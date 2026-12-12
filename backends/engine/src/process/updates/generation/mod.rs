@@ -332,7 +332,7 @@ pub(crate) fn kernels(
         if binding.has_peers() {
             if binding.await_peer_modules(generation)? {
                 let peer_binding = Arc::clone(binding);
-                if let Err(error) = boundary(Box::new(move |background| {
+                if let Err(error) = boundary(Box::new(move |_| {
                     peer_binding
                         .load_peer_modules(generation)
                         .map_err(anyhow::Error::from)
@@ -343,7 +343,7 @@ pub(crate) fn kernels(
             }
             if binding.await_peer_prepare(generation)? {
                 let peer_binding = Arc::clone(binding);
-                if let Err(error) = boundary(Box::new(move |background| {
+                if let Err(error) = boundary(Box::new(move |_| {
                     peer_binding
                         .prepare_peer_workers(generation)
                         .map_err(anyhow::Error::from)
@@ -522,7 +522,7 @@ pub(crate) fn kernels(
                             return Ok(());
                         }
                         let peer_binding = Arc::clone(binding);
-                        boundary(Box::new(move |background| {
+                        boundary(Box::new(move |_| {
                             peer_binding
                                 .load_peer_modules(generation)
                                 .map_err(anyhow::Error::from)
@@ -549,7 +549,7 @@ pub(crate) fn kernels(
                     .map_err(|error| given_back(error.into()))?
             {
                 let peer_binding = Arc::clone(binding);
-                boundary(Box::new(move |background| {
+                boundary(Box::new(move |_| {
                     peer_binding
                         .load_peer_modules(generation)
                         .map_err(anyhow::Error::from)

@@ -1160,11 +1160,7 @@ fn runtime_device_kind(launch: &EngineArgs) -> DeviceKind {
 /// Resolves the non-empty CUDA device list for `launch`: uses `launch.devices` when stated, or
 /// enumerates every CUDA device visible to this process (`0..DeviceId::count()`) so a CUDA host
 /// runtime never opens with an empty device list.
-fn resolve_host_devices(
-    background: &Background,
-    kind: DeviceKind,
-    launch: &EngineArgs,
-) -> Result<Vec<DeviceId>> {
+fn resolve_host_devices(kind: DeviceKind, launch: &EngineArgs) -> Result<Vec<DeviceId>> {
     let devices: Vec<DeviceId> = launch
         .devices
         .iter()
@@ -1193,7 +1189,7 @@ pub(crate) fn open_host_runtime(
     launch: &EngineArgs,
 ) -> Result<Arc<dyn DeviceRuntime>> {
     let kind = runtime_device_kind(launch);
-    let devices = resolve_host_devices(background, kind, launch)?;
+    let devices = resolve_host_devices(kind, launch)?;
     let config = RuntimeConfig {
         devices,
         slab_bytes: None,

@@ -788,14 +788,14 @@ impl EpochLoop {
                         });
                         *service::lock(&start_result) = Some(outcome);
                     },
-                    |(), proc, background| {
+                    |(), proc, _| {
                         proc.start_done = None;
                         if let Some(handle) = proc.start_handle.take() {
                             let _ = handle.join();
                         }
                         let started = service::lock(&proc.start_result).take();
                         if let Some(started) = started {
-                            proc.started(background, started);
+                            proc.started(started);
                         }
                     },
                 ),
@@ -876,7 +876,7 @@ impl EpochLoop {
                     kind: Some(engine_command::Kind::MediaFetched(fetched)),
                 })) => self.media_fetched(front, fetched, media),
                 Some(wire::to_engine::Kind::Engine(command)) => {
-                    self.engine_command(background, front, command);
+                    self.engine_command(front, command);
                 }
                 Some(wire::to_engine::Kind::Follow(follow)) => self.follow_request(follow),
                 Some(wire::to_engine::Kind::CancelFollow(cancel)) => {
@@ -1029,13 +1029,13 @@ impl EpochLoop {
             Output::NumericalFault(batch, requests) => {
                 self.numerical_fault(background, batch, requests)
             }
-            Output::Shrunk(region, units) => self.shrunk(background, region, units),
+            Output::Shrunk(region, units) => self.shrunk(region, units),
             Output::ExpandArena {
                 target,
                 donor,
                 units,
                 flight_id,
-            } => self.expand_arena(background, scheduler, target, donor, units, flight_id),
+            } => self.expand_arena(scheduler, target, donor, units, flight_id),
             Output::CacheDelta(delta) => {
                 self.broadcast(&from_engine::Kind::CacheDelta(delta));
             }
@@ -1383,12 +1383,7 @@ impl EpochLoop {
     }
 
     /// One command of the request interface for the whole engine.
-    fn engine_command(
-        &mut self,
-        background: &Background,
-        front: usize,
-        command: wire::EngineCommand,
-    ) {
+    fn engine_command(&mut self, front: usize, command: wire::EngineCommand) {
         use engine_command::Kind;
 
         let Some(kind) = command.kind else {
@@ -1512,29 +1507,28 @@ impl EpochLoop {
                     .map(|(module, order)| (module, order.experts))
                     .collect();
                 self.on_ranks(
-                    background,
                     front,
                     prepare.id,
                     Ok(RankOperation::PrepareExperts { orders }),
                 );
             }
-            Kind::StartExperts(start) => self.start_experts(background, front, start.id),
+            Kind::StartExperts(start) => self.start_experts(front, start.id),
             Kind::AbortExperts(abort) => {
                 self.storage.prepared_experts.clear();
-                self.on_ranks(background, front, abort.id, Ok(RankOperation::AbortExperts));
+                self.on_ranks(front, abort.id, Ok(RankOperation::AbortExperts));
             }
             Kind::LoadAdapter(load) => {
                 let operation = RankOperation::LoadAdapter {
                     slot: load.slot,
                     path: PathBuf::from(load.path),
                 };
-                self.on_ranks(background, front, load.id, Ok(operation));
+                self.on_ranks(front, load.id, Ok(operation));
             }
             Kind::UnloadAdapter(unload) => {
                 let operation = RankOperation::UnloadAdapter { slot: unload.slot };
-                self.on_ranks(background, front, unload.id, Ok(operation));
+                self.on_ranks(front, unload.id, Ok(operation));
             }
-            Kind::ReadSpans(read) => self.read_spans(background, front, read.id, read.since),
+            Kind::ReadSpans(read) => self.read_spans(front, read.id, read.since),
             Kind::FetchResponse(response) => self.fetch_response(front, response),
             // An answer of media reaches its handler with them (`input`); this one came with none.
             Kind::MediaFetched(fetched) => self.media_fetched(front, fetched, Vec::new()),
@@ -1556,7 +1550,7 @@ impl EpochLoop {
             Kind::Tune(tune) => self.tune(front, &tune),
             Kind::HoldSanitizer(hold) => self.hold_sanitizer(front, &hold),
             Kind::SetTransfer(set_transfer) => self.set_transfer(front, set_transfer),
-            Kind::ResizeCache(resize) => self.resize_cache(background, front, &resize),
+            Kind::ResizeCache(resize) => self.resize_cache(front, &resize),
             Kind::CommitExperts(commit) => {
                 self.storage.prepared_experts.clear();
                 let order: BTreeMap<String, Vec<u32>> = commit
