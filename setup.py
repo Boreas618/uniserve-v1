@@ -6,10 +6,11 @@ with, its sysroot (``builder::sysroot``): the built-in packages, every package
 a deployment may name by path, the interface crate, the workspace manifest,
 lockfile, toolchain and Cargo configuration they build with, and the compile
 environment's project, laid out as the repository lays them out, under
-``<prefix>/share/hlse``. The installed executable finds that directory
-beside itself, so an installation serves the sources it was installed with
-wherever its prefix lies, and the checkout that built it may be moved, edited
-or removed.
+``<prefix>/share/hlse``. The workspace manifest and its lockfile are
+generated for the members the sysroot holds. The installed executable finds
+that directory beside itself, so an installation serves the sources it was
+installed with wherever its prefix lies, and the checkout that built it may be
+moved, edited or removed.
 
 An editable install (the repository's development environment, ``uv sync``)
 installs no data files: its ``hlse`` is a development build, which serves
@@ -21,6 +22,8 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
+import subprocess
 import tempfile
 import tomllib
 from collections import defaultdict
@@ -35,9 +38,12 @@ ROOT = Path(__file__).resolve().parent
 DATADIR = "share/hlse"
 
 #: Where the build writes the files of the sysroot it generates rather than
-#: copies (the workspace manifest), relative to the repository: the
-#: setuptools build directory, which Git ignores.
+#: copies (the workspace manifest and its lockfile), relative to the
+#: repository: the setuptools build directory, which Git ignores.
 GENERATED = "build/hlse-sysroot"
+
+#: The lockfile of a Cargo workspace, at its root.
+LOCKFILE = "Cargo.lock"
 
 #: The workspace members every package of the sysroot is reached from: the
 #: packages (`packages/`) a deployment is composed of, the built-in ones among
@@ -47,10 +53,9 @@ GENERATED = "build/hlse-sysroot"
 PACKAGES = "packages/"
 
 #: Files at the root of the sysroot, as the repository holds them: the
-#: lockfile every package of the sysroot resolves by (and a deployment's
-#: lockfile is seeded from), the pinned toolchain, and the Cargo
-#: configuration of every build under the root.
-ROOT_FILES = ("Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml")
+#: pinned toolchain and the Cargo configuration of every build under the
+#: root. The sysroot's lockfile is generated (:func:`_lockfile`).
+ROOT_FILES = ("rust-toolchain.toml", ".cargo/config.toml")
 
 #: The compile environment's project (``builder::PROJECT``), without its
 #: tests: the locked Python project kernels compile in.
@@ -181,13 +186,51 @@ def _members(workspace: dict) -> list[str]:
 
 def _manifest(members: list[str]) -> Path:
     """Write the sysroot manifest atomically under :data:`GENERATED`."""
-    written = subset_manifest_text(ROOT, members)
-    path = ROOT / GENERATED / "Cargo.toml"
+    return _generated("Cargo.toml", subset_manifest_text(ROOT, members))
+
+
+def _lockfile(manifest: Path, files: list[str]) -> Path:
+    """Write the sysroot's lockfile atomically under :data:`GENERATED`: the
+    repository's lockfile as Cargo prunes it to the packages the sysroot's
+    workspace (`manifest`, whose members' files are `files`) resolves.
+
+    The repository's lockfile locks every member of the repository's
+    workspace, and the sysroot's workspace holds a subset of them, so Cargo
+    run with ``--locked``, as an installed executable reads the built-in
+    packages, refuses the repository's lockfile as out of date. ``cargo
+    update --workspace`` resolves the sysroot's workspace against it in a
+    scratch copy of the sysroot: it updates only the workspace's own
+    packages, which are path packages with no version to choose, keeps every
+    version the repository locks, and removes what the workspace no longer
+    reaches. It honours Cargo's own network settings (``net.offline``).
+    """  # noqa: D205
+    with tempfile.TemporaryDirectory(prefix="hlse-sysroot-") as scratch:
+        tree = Path(scratch)
+        for file in files:
+            copied = tree / file
+            copied.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / file, copied)
+        shutil.copyfile(manifest, tree / "Cargo.toml")
+        shutil.copyfile(ROOT / LOCKFILE, tree / LOCKFILE)
+        # Run in the copy, so rustup selects the toolchain its
+        # `rust-toolchain.toml` pins and Cargo reads its configuration.
+        subprocess.run(
+            ["cargo", "update", "--workspace", "--quiet"], cwd=tree, check=True
+        )
+        written = (tree / LOCKFILE).read_text(encoding="utf-8")
+    return _generated(LOCKFILE, written)
+
+
+def _generated(name: str, written: str) -> Path:
+    """Write `written` atomically to `name` under :data:`GENERATED`, leaving
+    a file that already holds it untouched.
+    """  # noqa: D205
+    path = ROOT / GENERATED / name
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.is_file() and path.read_text(encoding="utf-8") == written:
         return path
     fd, tmp_name = tempfile.mkstemp(
-        prefix=".Cargo.toml.", suffix=".tmp", dir=path.parent
+        prefix=f".{name}.", suffix=".tmp", dir=path.parent
     )
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -223,12 +266,16 @@ def sysroot_files() -> list[tuple[str, list[str]]]:
     workspace = _workspace()
     members = _members(workspace)
 
-    placed: dict[str, list[str]] = defaultdict(list)
-    placed[DATADIR].append(os.path.relpath(_manifest(members), ROOT))
-
     files = list(ROOT_FILES)
     for member in members:
         files.extend(_files(member))
+    manifest = _manifest(members)
+    lockfile = _lockfile(manifest, files)
+
+    placed: dict[str, list[str]] = defaultdict(list)
+    placed[DATADIR].extend(
+        os.path.relpath(generated, ROOT) for generated in (manifest, lockfile)
+    )
     files.extend(
         file
         for file in _files(COMPILE_PROJECT)
