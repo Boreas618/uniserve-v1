@@ -55,7 +55,6 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
-use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 pub use service::{Cancel, Cancellation};
@@ -64,37 +63,17 @@ pub use service::{Cancel, Cancellation};
 /// `/proc` VmRSS provides no fd notification without a delegated cgroup).
 const MEMORY_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Write end of the forked reaper's `SIGCHLD` self-pipe when `pidfd_open` is unavailable.
-/// Used exclusively inside the forked single-threaded reaper process via async-signal-safe `write`.
-static REAPER_SIGCHLD_PIPE_WRITE: AtomicI32 = AtomicI32::new(-1);
-
-extern "C" fn reaper_sigchld_handler(_sig: libc::c_int) {
-    // SAFETY: `__errno_location` returns the calling thread's `errno` slot; preserving it keeps
-    // the signal handler strictly POSIX async-signal-safe.
-    let saved_errno = unsafe { *libc::__errno_location() };
-    let fd = REAPER_SIGCHLD_PIPE_WRITE.load(Ordering::Relaxed);
-    if fd >= 0 {
-        let byte = 1_u8;
-        // SAFETY: `write(2)` is async-signal-safe and `fd` is a non-blocking self-pipe write end.
-        let _ = unsafe { libc::write(fd, (&raw const byte).cast(), 1) };
-    }
-    // SAFETY: restores the thread-local `errno` slot saved on handler entry.
-    unsafe {
-        *libc::__errno_location() = saved_errno;
-    }
-}
-
 /// Opens a Linux `pidfd` for `pid` (`O_CLOEXEC` is applied automatically by the kernel) so
 /// `poll(2)` wakes immediately when `pid` exits without periodic sleeps.
-fn pidfd_open(pid: libc::pid_t) -> Option<OwnedFd> {
+fn pidfd_open(pid: libc::pid_t) -> io::Result<OwnedFd> {
     // SAFETY: `SYS_pidfd_open` is a kernel syscall taking `(pid, flags=0)` and returning a fresh
     // close-on-exec file descriptor or `-1` with `errno`.
     let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0 as libc::c_uint) };
     if raw < 0 {
-        return None;
+        return Err(io::Error::last_os_error());
     }
     // SAFETY: `raw` is a newly created descriptor owned exclusively here.
-    Some(unsafe { OwnedFd::from_raw_fd(raw as RawFd) })
+    Ok(unsafe { OwnedFd::from_raw_fd(raw as RawFd) })
 }
 
 /// The file a process's direct children are listed in (`CONFIG_PROC_CHILDREN`), which the reaper
@@ -442,7 +421,20 @@ impl Child {
         drop((lifeline_read, status_write, exec_write));
         nonblocking(&exec_read);
 
-        let reaper_pidfd = pidfd_open(reaper);
+        let reaper_pidfd = match pidfd_open(reaper) {
+            Ok(fd) => fd,
+            Err(error) => {
+                drop(lifeline_write);
+                let mut status = 0;
+                // SAFETY: `reaper` is a direct child created by `fork` above; reap it before returning.
+                while unsafe { libc::waitpid(reaper, &mut status, 0) } < 0 && errno() == libc::EINTR
+                {
+                }
+                return Err(Error::Unconfined(format!(
+                    "pidfd_open for child reaper failed: {error}"
+                )));
+            }
+        };
         let mut streams = Streams::new(stdin_write, self.input, stdout_read, stderr_read);
         let started = Instant::now();
         let mut deadline = started + self.timeout;
@@ -498,9 +490,7 @@ impl Child {
             // descriptor wakeups for `cancel_signal` and `exec_read`, zero polling when no RSS cap
             // is active).
             let mut watch = Vec::with_capacity(3);
-            if let Some(pidfd) = &reaper_pidfd {
-                watch.push(pidfd.as_raw_fd());
-            }
+            watch.push(reaper_pidfd.as_raw_fd());
             if limited.is_none() {
                 if let Some(cancel_signal) = &self.cancel_signal {
                     watch.push(cancel_signal.0.as_fd().as_raw_fd());
@@ -510,7 +500,7 @@ impl Child {
                 }
             }
             let wait = if limited.is_some() {
-                reaper_pidfd.is_none().then_some(MEMORY_CHECK_INTERVAL)
+                None
             } else {
                 let mut until = deadline.saturating_duration_since(Instant::now());
                 if self.memory > 0 && executed {
@@ -518,9 +508,6 @@ impl Child {
                         MEMORY_CHECK_INTERVAL.saturating_sub(prev.elapsed())
                     });
                     until = until.min(next_mem);
-                }
-                if reaper_pidfd.is_none() {
-                    until = until.min(MEMORY_CHECK_INTERVAL);
                 }
                 Some(until)
             };
@@ -666,10 +653,12 @@ fn read_all(status: OwnedFd) -> Record {
     record
 }
 
-/// Lowers the calling background thread's CPU scheduling priority (`nice 19` + `SCHED_BATCH`) so
-/// background compilation, module teardown, and host heap purging never preempt live serving
-/// worker or scheduler threads. Best-effort: failures keep the default scheduling policy.
-pub fn lower_thread_priority() {
+/// Lowers the calling Linux thread/process CPU scheduling priority (`nice 19` + `SCHED_BATCH`).
+///
+/// # Safety
+///
+/// Async-signal-safe raw system calls operating solely on the calling thread/process (`0`).
+unsafe fn lower_cpu_priority() {
     // SAFETY: `setpriority(PRIO_PROCESS, 0, 19)` and `sched_setscheduler(0, SCHED_BATCH, ...)`
     // target only the calling Linux thread (`who = 0` / `pid = 0`), require no privilege, and
     // touch no shared Rust memory.
@@ -677,6 +666,16 @@ pub fn lower_thread_priority() {
         let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 19);
         let param = libc::sched_param { sched_priority: 0 };
         let _ = libc::sched_setscheduler(0, libc::SCHED_BATCH, &param);
+    }
+}
+
+/// Lowers the calling background thread's CPU scheduling priority (`nice 19` + `SCHED_BATCH`) so
+/// background compilation, module teardown, and host heap purging never preempt live serving
+/// worker or scheduler threads. Best-effort: failures keep the default scheduling policy.
+pub fn lower_thread_priority() {
+    // SAFETY: `lower_cpu_priority` targets only the calling thread and touches no shared memory.
+    unsafe {
+        lower_cpu_priority();
     }
 }
 
@@ -697,9 +696,7 @@ pub(crate) unsafe fn lower_child_priority() {
     // SAFETY: every call below is an async-signal-safe raw Linux syscall operating solely on the
     // calling process (`0`) and stack values.
     unsafe {
-        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 19);
-        let param = libc::sched_param { sched_priority: 0 };
-        let _ = libc::sched_setscheduler(0, libc::SCHED_BATCH, &param);
+        lower_cpu_priority();
         let idle = IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT;
         if libc::syscall(
             libc::SYS_ioprio_set,
@@ -740,7 +737,7 @@ unsafe fn reap(prepared: &Prepared) -> ! {
             prepared.status,
             prepared.exec,
         ];
-        close_others(&keep);
+        close_others(keep);
         // Out of the base's session and process group: the signals that end the base's session
         // or group end the base, whose lifeline then ends this tree, and never this reaper
         // before it ended the tree (a freshly forked process leads no group, so this succeeds).
@@ -776,37 +773,17 @@ unsafe fn reap(prepared: &Prepared) -> ! {
             libc::close(fd);
         }
 
-        // Event-driven child-exit descriptor: prefer `pidfd_open(program)` on Linux >= 5.3, and
-        // fall back to a `SIGCHLD` self-pipe (zero periodic polling in either mode). If neither
-        // event notification mechanism can be established, fail closed immediately rather than
-        // blocking solely on `lifeline` and hanging normal child exits until timeout.
-        let mut sigchld_fds: [RawFd; 2] = [-1, -1];
-        let mut program_pidfd =
+        // Event-driven child-exit descriptor via `pidfd_open(program)` (Linux >= 5.3, guaranteed
+        // on every kernel supporting Landlock >= 5.13). Fail closed if `pidfd_open` fails rather
+        // than blocking solely on `lifeline`.
+        let program_pidfd =
             libc::syscall(libc::SYS_pidfd_open, program, 0 as libc::c_uint) as RawFd;
         if program_pidfd < 0 {
-            if libc::pipe2(sigchld_fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) != 0 {
-                let err = *libc::__errno_location();
-                let mut status = None;
-                kill_tree(program, &mut status);
-                report(prepared.status, STARTING, err);
-                libc::_exit(0);
-            }
-            REAPER_SIGCHLD_PIPE_WRITE.store(sigchld_fds[1], Ordering::Release);
-            let mut action: libc::sigaction = std::mem::zeroed();
-            action.sa_sigaction = reaper_sigchld_handler as *const () as usize;
-            action.sa_flags = libc::SA_RESTART | libc::SA_NOCLDSTOP;
-            libc::sigemptyset(&mut action.sa_mask);
-            if libc::sigaction(libc::SIGCHLD, &action, std::ptr::null_mut()) != 0 {
-                let err = *libc::__errno_location();
-                REAPER_SIGCHLD_PIPE_WRITE.store(-1, Ordering::Release);
-                libc::close(sigchld_fds[0]);
-                libc::close(sigchld_fds[1]);
-                let mut status = None;
-                kill_tree(program, &mut status);
-                report(prepared.status, STARTING, err);
-                libc::_exit(0);
-            }
-            program_pidfd = sigchld_fds[0];
+            let err = *libc::__errno_location();
+            let mut status = None;
+            kill_tree(program, &mut status);
+            report(prepared.status, STARTING, err);
+            libc::_exit(0);
         }
 
         let mut status: Option<libc::c_int> = None;
@@ -842,18 +819,8 @@ unsafe fn reap(prepared: &Prepared) -> ! {
             if ready > 0 && fds[0].revents != 0 {
                 break;
             }
-            if sigchld_fds[0] >= 0 && ready > 0 && fds[1].revents != 0 {
-                let mut drain = [0_u8; 64];
-                while libc::read(sigchld_fds[0], drain.as_mut_ptr().cast(), drain.len()) > 0 {}
-            }
         }
-        REAPER_SIGCHLD_PIPE_WRITE.store(-1, Ordering::Release);
-        if sigchld_fds[0] >= 0 {
-            libc::close(sigchld_fds[0]);
-            libc::close(sigchld_fds[1]);
-        } else if program_pidfd >= 0 {
-            libc::close(program_pidfd);
-        }
+        libc::close(program_pidfd);
 
         kill_tree(program, &mut status);
         if let Some(status) = status {
@@ -1009,12 +976,9 @@ unsafe fn report(fd: RawFd, kind: i32, value: i32) {
 /// # Safety
 ///
 /// As [`reap`].
-unsafe fn close_others(keep: &[RawFd]) {
-    let mut sorted = [0 as RawFd; 8];
-    let count = keep.len().min(sorted.len());
-    sorted[..count].copy_from_slice(&keep[..count]);
-    let sorted = &mut sorted[..count];
-    sorted.sort_unstable();
+unsafe fn close_others<const N: usize>(mut keep: [RawFd; N]) {
+    keep.sort_unstable();
+    let sorted = &keep[..];
 
     let mut close_range_ok = true;
     let mut first: libc::c_uint = 0;
@@ -1620,10 +1584,30 @@ mod landlock {
         // SAFETY: the kernel just opened `fd`, which nothing else owns.
         let ruleset = unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) };
 
-        let protected: Vec<PathBuf> = crate::seal::key_directories()
-            .iter()
-            .filter_map(|directory| directory.canonicalize().ok())
-            .collect();
+        let key_dirs = crate::seal::key_directories().map_err(|error| {
+            Error::Unconfined(format!("cannot resolve sealing key directories: {error}"))
+        })?;
+        let mut protected = Vec::with_capacity(key_dirs.len());
+        for (index, directory) in key_dirs.into_iter().enumerate() {
+            match directory.canonicalize() {
+                Ok(canonical) => protected.push(canonical),
+                // Secondary cache-root key directories remembered across earlier runs in the same
+                // process (e.g. dropped tempdirs in tests) no longer hold any file if removed.
+                Err(error) if index > 0 && error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(Error::Unconfined(format!(
+                        "cannot canonicalize sealing key directory {}: {error}",
+                        directory.display()
+                    )));
+                }
+            }
+        }
+        if protected.is_empty() {
+            return Err(Error::Unconfined(
+                "no sealing key directories resolved; refusing to allow unrestricted read of /"
+                    .to_owned(),
+            ));
+        }
 
         allow(&ruleset, Path::new("/"), READ_DIR, true)?;
         for directory in writable {
@@ -1650,10 +1634,7 @@ mod landlock {
             allow(&ruleset, file, file_rights, true)?;
         }
 
-        match protected.is_empty() {
-            false => readable_except(&ruleset, &protected)?,
-            true => allow(&ruleset, Path::new("/"), READ_FILE, true)?,
-        }
+        readable_except(&ruleset, &protected)?;
         Ok(ruleset)
     }
 
@@ -1785,39 +1766,9 @@ mod landlock {
 mod tests {
     use std::ffi::{OsStr, OsString};
     use std::io::Read as _;
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::time::{Duration, Instant};
 
-    use super::{Child, Outcome, REAPER_SIGCHLD_PIPE_WRITE, Sink, reaper_sigchld_handler};
-
-    #[test]
-    fn reaper_sigchld_handler_preserves_errno() {
-        let mut fds = [-1; 2];
-        // SAFETY: `pipe2` writes two fresh non-blocking descriptors.
-        let pipe_rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
-        assert_eq!(pipe_rc, 0);
-        // SAFETY: `fds` are newly opened descriptors exclusively owned here.
-        let (read_fd, write_fd) =
-            unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-        // Keep `read_fd` open and fill the non-blocking pipe until `write` fails with `EAGAIN`,
-        // verifying `reaper_sigchld_handler` restores our sentinel `ENOENT` rather than leaving
-        // `EAGAIN` in `errno` (and never triggering `SIGPIPE`).
-        let chunk = [0_u8; 4096];
-        // SAFETY: `write_fd` is a valid non-blocking pipe write end; stops once full (`EAGAIN`).
-        while unsafe { libc::write(write_fd.as_raw_fd(), chunk.as_ptr().cast(), chunk.len()) } > 0 {
-        }
-        REAPER_SIGCHLD_PIPE_WRITE.store(write_fd.as_raw_fd(), std::sync::atomic::Ordering::Release);
-        // SAFETY: `__errno_location` returns the calling thread's `errno` slot.
-        unsafe {
-            *libc::__errno_location() = libc::ENOENT;
-        }
-        reaper_sigchld_handler(libc::SIGCHLD);
-        // SAFETY: reads the calling thread's `errno` slot.
-        let after = unsafe { *libc::__errno_location() };
-        REAPER_SIGCHLD_PIPE_WRITE.store(-1, std::sync::atomic::Ordering::Release);
-        drop((read_fd, write_fd));
-        assert_eq!(after, libc::ENOENT);
-    }
+    use super::{Child, Outcome, Sink};
 
     #[test]
     fn cancel_with_terminates_running_child_promptly() {

@@ -354,7 +354,13 @@ impl Environment {
 
         // Written whole, fsynced, and renamed under a globally unique staged name so concurrent
         // NFS hosts never collide and crashes never leave a half-written record.
-        let written = directory.join(format!(".{COMPLETE_LOCK}.{}", crate::seal::unique_tag()));
+        let tag = crate::seal::unique_tag().map_err(|error| {
+            missing(format!(
+                "cannot generate unique staging tag for {} ({error})",
+                record.display()
+            ))
+        })?;
+        let written = directory.join(format!(".{COMPLETE_LOCK}.{tag}"));
         let persisted = std::fs::File::create(&written)
             .and_then(|mut file| {
                 use std::io::Write as _;
@@ -570,10 +576,30 @@ pub struct Kernels {
     pub python_digest: String,
 }
 
+/// Wire representation of [`Toolchain`] used to automatically populate [`Toolchain::identities`]
+/// on every deserialization without requiring callers to invoke [`Toolchain::rebuild_identities`].
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToolchainWire {
+    interpreter: PathBuf,
+    driver: String,
+    #[serde(default)]
+    drivers: BTreeMap<String, String>,
+    kernels: Entry<Kernels>,
+    distributions: BTreeMap<String, String>,
+    triton: Entry<String>,
+    cute_dsl: Entry<String>,
+    cuda: Entry<Cuda>,
+    cudnn: Entry<Cudnn>,
+    host_compiler: Entry<HostCompiler>,
+    #[serde(default)]
+    installed: String,
+}
+
 /// The toolchain description `python -m hlse_compile toolchain --json` prints
 /// (`hlse_compile.toolchain.Toolchain`), which a compile job is passed back in its request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "ToolchainWire")]
 pub struct Toolchain {
     /// The environment's interpreter, which runs every compile job.
     pub interpreter: PathBuf,
@@ -581,7 +607,6 @@ pub struct Toolchain {
     pub driver: String,
     /// Per-compiler-kind digests of the compile driver's relevant files, keyed by [`Kind::name`]
     /// (`triton`, `cute_dsl`, `cuda`).
-    #[serde(default)]
     pub drivers: BTreeMap<String, String>,
     /// The kernel sources' shared library: its digests and its include directory.
     pub kernels: Entry<Kernels>,
@@ -595,26 +620,43 @@ pub struct Toolchain {
     /// The SHA-256 of what the environment installs beyond the distributions' names and
     /// versions: every distribution's normalized record of its files and every normalized `.pth`
     /// file of its site directories (`hlse_compile.toolchain.installed`).
-    #[serde(default)]
     pub installed: String,
-    /// The combined and per-kind identities computed when the description is read, never printed
-    /// by the environment.
-    #[serde(default, skip_serializing)]
+    /// The combined and per-kind identities computed automatically on deserialization, never
+    /// printed by the environment.
+    #[serde(skip_serializing)]
     identities: Toolchains,
 }
 
+impl From<ToolchainWire> for Toolchain {
+    fn from(wire: ToolchainWire) -> Self {
+        let mut toolchain = Self {
+            interpreter: wire.interpreter,
+            driver: wire.driver,
+            drivers: wire.drivers,
+            kernels: wire.kernels,
+            distributions: wire.distributions,
+            triton: wire.triton,
+            cute_dsl: wire.cute_dsl,
+            cuda: wire.cuda,
+            cudnn: wire.cudnn,
+            host_compiler: wire.host_compiler,
+            installed: wire.installed,
+            identities: Toolchains::default(),
+        };
+        toolchain.identities = toolchain.compute_identities();
+        toolchain
+    }
+}
+
 impl Toolchain {
-    /// Parses a JSON toolchain description printed by the compile environment and computes its
-    /// combined and per-kind identities ([`Self::identities`]).
+    /// Parses a JSON toolchain description printed by the compile environment; combined and
+    /// per-kind identities ([`Self::identities`]) are computed automatically on deserialization.
     fn from_json(bytes: &[u8]) -> std::result::Result<Self, serde_json::Error> {
-        let mut toolchain: Self = serde_json::from_slice(bytes)?;
-        toolchain.rebuild_identities();
-        Ok(toolchain)
+        serde_json::from_slice(bytes)
     }
 
-    /// Recomputes the combined and per-kind identities (`identities` is skipped during
-    /// serialization so a child process deserializing a pre-resolved [`Toolchain`] calls this
-    /// before passing it to [`crate::Jobs::new`]).
+    /// Recomputes the combined and per-kind identities after in-place field mutation.
+    /// Deserialization computes identities automatically via `ToolchainWire`.
     pub fn rebuild_identities(&mut self) {
         self.identities = self.compute_identities();
     }
@@ -905,6 +947,22 @@ mod tests {
             "installed": "same-installed",
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn serde_roundtrip_automatically_populates_toolchain_identities() {
+        let original = Toolchain::from_json(&sample_toolchain_json(
+            "cuda-v1",
+            "triton-v1",
+            "kern-all-v1",
+            "kern-py-v1",
+            "13.0.48",
+        ))
+        .unwrap();
+        let wire = serde_json::to_vec(&original).unwrap();
+        let decoded: Toolchain = serde_json::from_slice(&wire).unwrap();
+        assert_eq!(decoded.identities(), original.identities());
+        assert!(!decoded.identity().is_empty());
     }
 
     #[test]

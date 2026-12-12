@@ -376,6 +376,17 @@ pub(super) fn save() {
     }
 }
 
+/// Retains at most `limit` most recently confirmed entries in `map`.
+fn retain_recent<K, V>(map: &mut HashMap<K, V>, limit: usize, confirmed: impl Fn(&V) -> u64) {
+    if map.len() <= limit {
+        return;
+    }
+    let mut ages: Vec<u64> = map.values().map(&confirmed).collect();
+    ages.sort_unstable();
+    let oldest = ages[ages.len() - limit];
+    map.retain(|_, value| confirmed(value) >= oldest);
+}
+
 /// The index's bytes as its file holds them when an entry changed since the last snapshot, the
 /// least recently confirmed entries beyond the bounds dropped; clears `saving` and returns `None`
 /// atomically under the index mutex when nothing changed.
@@ -386,34 +397,11 @@ fn snapshot_or_finish() -> Option<Vec<u8>> {
         return None;
     }
     index.saves += 1;
-    if index.entries.len() > ENTRIES {
-        let mut ages: Vec<u64> = index
-            .entries
-            .values()
-            .map(|entry| entry.confirmed)
-            .collect();
-        ages.sort_unstable();
-        let oldest = ages[ages.len() - ENTRIES];
-        index.entries.retain(|_, entry| entry.confirmed >= oldest);
-    }
-    if index.manifests.len() > MANIFESTS {
-        let mut ages: Vec<u64> = index
-            .manifests
-            .values()
-            .map(|manifest| manifest.confirmed)
-            .collect();
-        ages.sort_unstable();
-        let oldest = ages[ages.len() - MANIFESTS];
-        index
-            .manifests
-            .retain(|_, manifest| manifest.confirmed >= oldest);
-    }
-    if index.graphs.len() > GRAPHS {
-        let mut ages: Vec<u64> = index.graphs.values().map(|graph| graph.confirmed).collect();
-        ages.sort_unstable();
-        let oldest = ages[ages.len() - GRAPHS];
-        index.graphs.retain(|_, graph| graph.confirmed >= oldest);
-    }
+    retain_recent(&mut index.entries, ENTRIES, |entry| entry.confirmed);
+    retain_recent(&mut index.manifests, MANIFESTS, |manifest| {
+        manifest.confirmed
+    });
+    retain_recent(&mut index.graphs, GRAPHS, |graph| graph.confirmed);
     match serde_json::to_vec(&*index) {
         Ok(bytes) => {
             index.dirty = false;
