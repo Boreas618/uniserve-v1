@@ -19,6 +19,10 @@ Options:
   states.
 - ``--time-scale``: the factor every wait of an end-to-end case is stretched
   by, for a run whose processes run under a tool.
+- ``--cache-dir``: the run's cache directory (``XDG_CACHE_HOME`` of every
+  daemon of the run), which a runner keeps across runs of one build so their
+  deployments' package modules are built once; a directory of this run's
+  temporary files when unset.
 - ``--compile-cache``: a directory of compile roots the run's sessions share
   (:func:`hlse_testing.deployments.compile_roots`): the sessions of a host
   publish into one root there and read every other root read-only.
@@ -83,6 +87,16 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         type=float,
         default=1.0,
         help="the factor every wait of an end-to-end case is stretched by",
+    )
+    e2e.addoption(
+        "--cache-dir",
+        type=Path,
+        default=None,
+        metavar="DIR",
+        help="the run's cache directory (XDG_CACHE_HOME of every daemon of "
+        "the run) on this host's own storage, kept across runs of one build "
+        "so their package modules are built once; a directory of this run's "
+        "temporary files when unset",
     )
     e2e.addoption(
         "--compile-cache",
