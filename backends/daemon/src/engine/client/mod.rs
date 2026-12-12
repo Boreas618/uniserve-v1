@@ -128,9 +128,11 @@ impl WriteReply {
     }
 }
 
-/// One outbound engine frame queued for the dedicated `engine-writer` thread.
+/// One outbound engine frame queued for the dedicated `engine-writer` thread; with no frame, a
+/// barrier whose reply says that every frame queued before it on its lane was written
+/// ([`EngineClient::flush`]).
 struct Outbound {
-    frame: wire::ToEngine,
+    frame: Option<wire::ToEngine>,
     media: Vec<Arc<MappedMedia>>,
     reply: Option<WriteReply>,
 }
@@ -165,7 +167,10 @@ fn is_bulk_outbound(outbound: &Outbound) -> bool {
         return true;
     }
     matches!(
-        outbound.frame.kind,
+        outbound
+            .frame
+            .as_ref()
+            .and_then(|frame| frame.kind.as_ref()),
         Some(to_engine::Kind::Engine(wire::EngineCommand {
             kind: Some(
                 wire::engine_command::Kind::FetchResponse(_)
@@ -259,7 +264,10 @@ impl WriteQueue {
 /// off Tokio worker threads.
 fn write_frames(mut writer: Connection, queue: Arc<WriteQueue>) {
     while let Some(outbound) = queue.next() {
-        let result = write_outbound(&mut writer, &outbound.frame, &outbound.media);
+        let result = match &outbound.frame {
+            Some(frame) => write_outbound(&mut writer, frame, &outbound.media),
+            None => Ok(()),
+        };
         if let Some(reply) = outbound.reply {
             reply.send(result);
         } else if let Err(error) = result {
@@ -372,7 +380,7 @@ impl Shared {
     fn write_blocking(&self, kind: to_engine::Kind) -> std::io::Result<()> {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let outbound = Outbound {
-            frame: wire::ToEngine { kind: Some(kind) },
+            frame: Some(wire::ToEngine { kind: Some(kind) }),
             media: Vec::new(),
             reply: Some(WriteReply::Sync(tx)),
         };
@@ -405,7 +413,7 @@ impl Shared {
     ) -> std::io::Result<()> {
         let (tx, rx) = oneshot::channel();
         let outbound = Outbound {
-            frame: wire::ToEngine { kind: Some(kind) },
+            frame: Some(wire::ToEngine { kind: Some(kind) }),
             media: media.to_vec(),
             reply: Some(WriteReply::Async(tx)),
         };
@@ -423,11 +431,27 @@ impl Shared {
         })
     }
 
+    /// Waits until the writer wrote every frame queued before this call on the priority lane:
+    /// the commands of requests (`Cancel`, `Consumed`, `Takeover`) and control commands.
+    fn flush(&self) {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let barrier = Outbound {
+            frame: None,
+            media: Vec::new(),
+            reply: Some(WriteReply::Sync(tx)),
+        };
+        // A closed queue or an ended writer writes nothing more: the connection is gone, and with
+        // it every request the engine streamed on it.
+        if self.writer.enqueue(barrier) {
+            let _ = rx.recv();
+        }
+    }
+
     /// Enqueues one fire-and-forget frame to the engine's priority lane without blocking; a closed
     /// connection is the reader's to report.
     fn send(&self, kind: to_engine::Kind) {
         let outbound = Outbound {
-            frame: wire::ToEngine { kind: Some(kind) },
+            frame: Some(wire::ToEngine { kind: Some(kind) }),
             media: Vec::new(),
             reply: None,
         };
@@ -1300,6 +1324,17 @@ impl EngineClient {
             .send(to_engine::Kind::Engine(wire::EngineCommand {
                 kind: Some(wire::engine_command::Kind::FlushCache(wire::FlushCache {})),
             }));
+    }
+
+    /// Waits until every request command queued on this engine's connection (and on its peers')
+    /// was written: a daemon's exec ends the streams it does not hand over with commands that must
+    /// reach the engines before the process exits, which it does without running destructors.
+    /// Blocks the calling thread.
+    pub fn flush(&self) {
+        self.shared.flush();
+        for peer in &self.peers {
+            peer.flush();
+        }
     }
 
     /// Commands the engine to dial the request socket `requests` again, which it then serves as
@@ -2352,6 +2387,13 @@ impl EventStream {
     /// stream over by; `None` for a request the engine did not admit.
     pub fn engine_id(&self) -> Option<RequestId> {
         self.engine
+    }
+
+    /// Whether `client`'s engine feeds the stream. Engines number their requests each on its own,
+    /// so the request identity ([`Self::engine_id`]) names the request only on this engine: a
+    /// daemon's exec hands the stream to its next image on the replica whose client this is.
+    pub fn is_from(&self, client: &EngineClient) -> bool {
+        Arc::ptr_eq(&self.shared, &client.shared)
     }
 
     /// Registers a fire-once callback invoked as soon as the prefill engine reports

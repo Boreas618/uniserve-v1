@@ -227,7 +227,6 @@ impl EpochLoop {
         now: Instant,
         in_flight: &mut Vec<Option<(Instant, Option<BatchId>)>>,
     ) {
-        self.reap_closed_fronts(now);
         if self.lifecycle == Lifecycle::Starting
             && self
                 .telemetry
@@ -748,11 +747,14 @@ impl EpochLoop {
         ));
     }
 
-    /// An attach ended: the daemon at `address` is a further front, told what this engine is.
-    /// When `process` is present (cross-host leader handover), the new leader's process link
-    /// replaces the previous one before announcing `State` on the new request front.
+    /// An attach `predecessor`'s front asked for ended: the daemon at `address` is a further
+    /// front, told what this engine is, and the successor that may take `predecessor`'s streams
+    /// over; a failed attach leaves `predecessor` without it. When `process` is present
+    /// (cross-host leader handover), the new leader's process link replaces the previous one
+    /// before announcing `State` on the new request front.
     pub(in crate::process) fn attached(
         &mut self,
+        predecessor: usize,
         address: &str,
         attached: Result<(Connection, NonZeroU32)>,
         process: Option<Result<Connection>>,
@@ -773,6 +775,7 @@ impl EpochLoop {
                         error = %format!("{error:#}"),
                         "attaching the new process interface failed"
                     );
+                    self.attach_ended(predecessor, None);
                     return;
                 }
             }
@@ -782,6 +785,7 @@ impl EpochLoop {
             Err(error) => {
                 // A failed hot restart, not this engine's end: the fronts it has serve on.
                 tracing::warn!(daemon = address, error = %format!("{error:#}"), "an attach failed");
+                self.attach_ended(predecessor, None);
                 return;
             }
         };
@@ -792,9 +796,11 @@ impl EpochLoop {
             Ok(front) => front,
             Err(error) => {
                 tracing::warn!(daemon = address, error = %format!("{error:#}"), "an attach failed");
+                self.attach_ended(predecessor, None);
                 return;
             }
         };
+        self.attach_ended(predecessor, Some(front));
         let state = wire::State {
             state: self.lifecycle.state() as i32,
             info: self.links.announced.clone(),
