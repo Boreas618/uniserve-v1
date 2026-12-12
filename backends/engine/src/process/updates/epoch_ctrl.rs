@@ -950,9 +950,10 @@ impl EpochLoop {
             self.report(lifecycle::rolled_back(reason));
         }
         // The daemon's client reads this before the first request ends migratable, on the same
-        // connection, so a request that moves never finds this engine serving.
+        // connection, so a request that moves never finds this engine serving. The requests the
+        // gate holds were never admitted, and go back to the daemon for the engine that serves.
         self.announce(false);
-        self.refuse_held("the engine drains and admits nothing");
+        self.hand_back_held();
 
         let Some(engine) = self.engine.as_ref() else {
             return;

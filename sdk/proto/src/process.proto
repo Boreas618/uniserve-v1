@@ -752,7 +752,9 @@ message Rollback {
   bool untrusted = 3;
 }
 
-// The engine stops at its next step boundary: it admits nothing more, and a
+// The engine stops at its next step boundary: it admits nothing more (a
+// request it is sent, or one its paused gate holds, ends at once as
+// migratable with nothing stored, for the engine that serves now), and a
 // token request it runs ends as migratable with its blocks committed under
 // their keys, the partial last one too, and a video request at its next
 // denoising step boundary with its trajectory saved. The request slots' step

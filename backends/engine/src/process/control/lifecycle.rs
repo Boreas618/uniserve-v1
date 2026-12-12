@@ -81,7 +81,8 @@ pub(crate) enum Lifecycle {
     Parked,
     /// It admits and executes requests.
     Serving,
-    /// It admits nothing more, and steps its requests in flight until each ends by itself or the
+    /// It admits nothing more, handing every request it is sent back to the daemon
+    /// ([`Admission::HandBack`]), and steps its requests in flight until each ends by itself or the
     /// drain's deadline ends it as migratable; parked once every scheduler drained, or returned
     /// immediately to `Serving` if a rollback `Promote` cancels the drain.
     Draining,
@@ -89,6 +90,21 @@ pub(crate) enum Lifecycle {
     Stopped,
     /// It failed and serves nothing more.
     Failed,
+}
+
+/// What an engine does with a submitted request ([`Lifecycle::admission`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Admission {
+    /// The engine admits the request.
+    Admit,
+    /// The engine stopped admitting because the daemon drained it, and returns the request
+    /// unadmitted as a drain's migration that stored nothing (`Migratable { Drain }`): the daemon
+    /// submits it again, as it was, where the deployment serves now. The front read the drain's
+    /// `Draining` before it, so the daemon does not send the request back to this engine unless
+    /// a promotion makes it serve again.
+    HandBack,
+    /// The engine refuses the request with this reason: it serves nothing yet, or nothing more.
+    Refuse(&'static str),
 }
 
 /// Where a serving engine's generation update is; each state names the generation it concerns.
@@ -125,14 +141,19 @@ impl Lifecycle {
         }
     }
 
-    /// Why a submission is refused in this state; `None` when the engine admits.
-    pub(crate) fn refusal(self) -> Option<&'static str> {
+    /// What the engine does with a submission in this state.
+    ///
+    /// The daemon routes a request only to an engine whose front stated `Serving`, so a request
+    /// that finds the engine draining, or parked after its drain, was routed before the daemon
+    /// read the drain's `Draining` on that front: the drain command and the request travel on
+    /// different connections, which the engine reads in no order. Such a request belongs to the
+    /// engine that serves now, and the engine hands it back unadmitted rather than failing it.
+    pub(crate) fn admission(self) -> Admission {
         match self {
-            Self::Serving => None,
-            Self::Starting => Some("the engine is starting and serves nothing yet"),
-            Self::Parked => Some("the engine is parked and serves nothing"),
-            Self::Draining => Some("the engine is draining and admits nothing"),
-            Self::Stopped | Self::Failed => Some("the engine serves nothing more"),
+            Self::Serving => Admission::Admit,
+            Self::Draining | Self::Parked => Admission::HandBack,
+            Self::Starting => Admission::Refuse("the engine is starting and serves nothing yet"),
+            Self::Stopped | Self::Failed => Admission::Refuse("the engine serves nothing more"),
         }
     }
 
@@ -622,23 +643,26 @@ mod tests {
     fn a_start_ends_serving_or_parked_as_its_launch_states() {
         assert_eq!(started(false), Lifecycle::Serving);
         assert_eq!(started(false).state(), EngineState::Serving);
-        assert!(started(false).refusal().is_none());
+        assert_eq!(started(false).admission(), Admission::Admit);
 
         assert_eq!(started(true), Lifecycle::Parked);
         assert_eq!(started(true).state(), EngineState::Parked);
-        assert!(started(true).refusal().is_some());
+        assert_ne!(started(true).admission(), Admission::Admit);
     }
 
+    /// Only a serving engine admits. A drained engine, draining or parked, hands a request it
+    /// was sent back to the daemon to submit where the deployment serves; an engine that serves
+    /// nothing yet or nothing more refuses it.
     #[test]
-    fn only_a_serving_engine_admits() {
-        for refusing in [
-            Lifecycle::Starting,
-            Lifecycle::Parked,
-            Lifecycle::Draining,
-            Lifecycle::Stopped,
-            Lifecycle::Failed,
-        ] {
-            assert!(refusing.refusal().is_some(), "{refusing:?} admitted");
+    fn only_a_serving_engine_admits_and_a_drained_one_hands_requests_back() {
+        for drained in [Lifecycle::Draining, Lifecycle::Parked] {
+            assert_eq!(drained.admission(), Admission::HandBack, "{drained:?}");
+        }
+        for refusing in [Lifecycle::Starting, Lifecycle::Stopped, Lifecycle::Failed] {
+            assert!(
+                matches!(refusing.admission(), Admission::Refuse(_)),
+                "{refusing:?} did not refuse"
+            );
         }
         assert_eq!(Lifecycle::Starting.state(), EngineState::Starting);
         assert_eq!(Lifecycle::Draining.state(), EngineState::Draining);
@@ -651,7 +675,7 @@ mod tests {
         let mut lifecycle = Lifecycle::Serving;
         assert_eq!(drain(&mut lifecycle, 4), Ok(true));
         assert_eq!(lifecycle.state(), EngineState::Draining);
-        assert!(lifecycle.refusal().is_some());
+        assert_eq!(lifecycle.admission(), Admission::HandBack);
 
         drained(&mut lifecycle, &mut false);
         assert_eq!(lifecycle, Lifecycle::Parked);
