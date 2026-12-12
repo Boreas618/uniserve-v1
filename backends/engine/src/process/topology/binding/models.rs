@@ -587,9 +587,22 @@ impl WeightBinding {
                 })
                 .collect()
         });
-        ranks
+        let added = ranks
             .into_iter()
-            .try_fold(AddedWeights::default(), |added, rank| Ok(added.join(rank?)))
+            .try_fold(AddedWeights::default(), |added, rank| {
+                Ok::<_, Error>(added.join(rank?))
+            })?;
+        // Each host of the epoch states its own ranks' part, which an operator reads beside the
+        // leader's decision to tell which host's ranks the modules change.
+        tracing::info!(
+            ranks = self.ranks.len(),
+            weights = added.weights,
+            bytes = added.bytes,
+            first = added.first.as_deref().unwrap_or_default(),
+            "opened the model of other modules on the meta device: the weights this process's \
+             ranks would read that they do not serve"
+        );
+        Ok(added)
     }
 
     /// The weights `rank`'s model of `target` reads that the rank does not serve
