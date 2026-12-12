@@ -5,7 +5,8 @@
 (* `Updater::take`) in its four forms (a generation inside the serving    *)
 (* engines, a program swapped in place, an epoch started beside the       *)
 (* serving one, a recovery of closed replicas), the retention of closed   *)
-(* epochs' weights, the epoch records it keeps, and the deployment's      *)
+(* epochs' weights, the retirement of the epochs no update retired, the   *)
+(* epoch records it keeps, and the deployment's                           *)
 (* revisions in its state directory (backends/daemon/src/package/         *)
 (* revision.rs, as backends/daemon/src/node/bridge.rs drives them).         *)
 (*                                                                         *)
@@ -99,6 +100,10 @@ NoCont == [k |-> "none", ticket |-> 0, next |-> 0, hosts |-> << >>, steps |-> <<
 \* the hosts were asked (`began`), the retentions in flight `keeping` and whether one failed.
 NoRetention == [on |-> FALSE, epochs |-> << >>, hosts |-> << >>, stopping |-> << >>,
                 unproven |-> FALSE, began |-> FALSE, keeping |-> << >>, failed |-> FALSE]
+\* The retirement of the epochs awaiting it while no update is in flight (`Input::Retire`): the
+\* epochs it retires (`retiring`), its claims `steps`, the one in flight `cursor` with `ticket`,
+\* and whether one was refused (`err`).
+NoRetirement == [on |-> FALSE, retiring |-> {}, steps |-> << >>, cursor |-> 0, ticket |-> 0, err |-> FALSE]
 \* A program update's swap: its replicas ([host, launch] of the engine holding each world's first
 \* rank, the first building), the indices of those executing the target's program in the order
 \* they took it, whether the serving records state the target's program, and the standbys.
@@ -262,6 +267,19 @@ UnprovenEpochs(u, ls) ==
        \cup (IF u.form = "epoch" /\ \E j \in DOMAIN u.targets : u.targets[j].launch \in open
              THEN {u.te} ELSE {})
 
+\* Each `<<epoch, launch>>` of an engine among `ls` not proven ended, with the epoch it executes
+\* (`unproven_pairs`): the storage held for it.
+UnprovenPairs(u, ls) ==
+    LET open == Unproven(u, ls)
+    IN {<<u.nodes[i].epoch, u.nodes[i].launch>> : i \in {i \in DOMAIN u.nodes : u.nodes[i].launch \in open}}
+       \cup (IF u.form = "epoch"
+             THEN {<<u.te, u.targets[j].launch>> : j \in {j \in DOMAIN u.targets : u.targets[j].launch \in open}}
+             ELSE {})
+
+\* `hold_pairs`: the storage of each epoch of `epochs` an engine of `pairs` may still use stays held
+\* past the update, one pair for each such engine, until its end is proven (`ProveHeld`).
+Hold(w, pairs, epochs) == [w EXCEPT !.d.held = @ \cup {p \in pairs : p[1] \in epochs}]
+
 ClaimAsk(w, s) ==
     Ask(w, [k |-> "claim", ticket |-> Ticket(w), host |-> s.host, epoch |-> s.epoch, scopes |-> s.scopes,
             retire |-> s.retire, release |-> s.release])
@@ -274,17 +292,20 @@ ClaimsCont(steps, cursor, err, finish, ticket, stopped, awaiting) ==
 \* retires the storage of an epoch whose engines among `stopped` were not proven ended, nor
 \* releases its scopes: a claim of such an epoch keeps the scopes it would release with the
 \* ones it names, so a host where none of the epoch's other engines runs keeps the storage an
-\* unproven engine of it may still use. With no steps the sequence ends at once, as `Fin`
-\* states. Hazard `ReclaimUnproven`: the claims reclaim it all the same.
+\* unproven engine of it may still use. The storage of an epoch a claim would retire but for such
+\* an engine stays held until that engine's end is proven (`Hold`). With no steps the sequence
+\* ends at once, as `Fin` states. Hazard `ReclaimUnproven`: the claims reclaim it all the same.
 BeginWith(w, steps, finish, stopped, Fin(_, _, _, _, _)) ==
     LET open == IF "ReclaimUnproven" \in Hazards THEN {} ELSE UnprovenEpochs(U(w), stopped)
+        withheld == UNION {steps[i].retire \cap open : i \in DOMAIN steps}
+        w1 == Hold(w, UnprovenPairs(U(w), stopped), withheld)
         kept == [i \in DOMAIN steps |->
                    [steps[i] EXCEPT !.retire = @ \ open,
                                     !.scopes = IF steps[i].epoch \in open THEN @ \cup steps[i].release ELSE @,
                                     !.release = IF steps[i].epoch \in open THEN {} ELSE @]]
     IN IF kept # << >>
-       THEN ClaimAsk(SetCont(w, ClaimsCont(kept, 1, FALSE, finish, Ticket(w), stopped, {})), kept[1])
-       ELSE Fin(w, finish, stopped, FALSE, FALSE)
+       THEN ClaimAsk(SetCont(w1, ClaimsCont(kept, 1, FALSE, finish, Ticket(w1), stopped, {})), kept[1])
+       ELSE Fin(w1, finish, stopped, FALSE, FALSE)
 
 \* `start_claim_seq`: the claims await the stops of the engines whose storage they reclaim that
 \* are not proven ended. Hazard `ReclaimUnproven`: they go out at once.
@@ -336,8 +357,8 @@ ReleaseHeldSanitizers(w) ==
 (* The claims of an abandoned epoch update (`abandon_claims` and the      *)
 (* abandon's end of `complete_claim_seq`): its target epoch, once claimed, *)
 (* is retired everywhere once its targets are proven ended; an unclaimed  *)
-(* one is retired by the next epoch update's first claim, as long as its  *)
-(* targets are proven ended, and its storage stays held otherwise.        *)
+(* one awaits retirement, as long as its targets are proven ended, and    *)
+(* its storage stays held until they are otherwise.                       *)
 (* `reply` tells the end of the last claim's reply from an end with no    *)
 (* claim sent.                                                            *)
 (***************************************************************************)
@@ -345,7 +366,8 @@ AbandonEnd(w, f, stopped, err, reply) ==
     LET w1 == IF (reply /\ ~err) \/ (~reply /\ f.claimed)
               THEN GrowOn(w, f.growHosts, U(w).nodes)
               ELSE LET proven == Unproven(U(w), stopped) = {}
-                   IN IF proven THEN SetU(w, "retire", U(w).retire \cup {f.epoch}) ELSE w
+                   IN IF proven THEN SetU(w, "retire", U(w).retire \cup {f.epoch})
+                      ELSE Hold(w, UnprovenPairs(U(w), stopped), {f.epoch})
     IN Settle(ReleaseHeldSanitizers(w1))
 
 AbandonClaims(w) ==
@@ -960,9 +982,66 @@ Undelivered(w, host, launch, n) ==
        ELSE w
 
 (***************************************************************************)
+(* The storage held for engines not proven ended (`held`), and the        *)
+(* retirement of the epochs awaiting it (`retire`) while no update is in  *)
+(* flight.                                                                 *)
+(***************************************************************************)
+\* `prove_held`: the exit of the engine of launch `l`, which its node reaped, proves it ended: every
+\* pair of the storage held for it goes, and an epoch no pair left names awaits retirement.
+ProveHeld(w, l) ==
+    LET gone == {p \in w.d.held : p[2] = l}
+        left == w.d.held \ gone
+        freed == {p[1] : p \in gone} \ {p[1] : p \in left}
+    IN [w EXCEPT !.d.held = left, !.d.retire = @ \cup freed]
+
+\* Every exit of a wake proves the storage held for its engine, whatever update is in flight or
+\* none, before anything else moves. Hazard `DropIdleExits`: an exit taken while no update is in
+\* flight is dropped, and the storage held for its engine stays held for good.
+ProveHeldAll(w, es) ==
+    Fold(es, w, LAMBDA x, e :
+           IF e.k = "exit" /\ ~("DropIdleExits" \in Hazards /\ ~x.d.active) THEN ProveHeld(x, e.launch) ELSE x)
+
+\* `layout_steps`: each epoch `nodes` serve, ascending, claimed on every host of `hosts` keeping
+\* every scope it executes there, each claim retiring `retire`; one batch per serving epoch.
+LayoutSteps(nodes, hosts, retire) ==
+    LET hs == Sorted(ToSet(hosts))
+        serving == Sorted({nodes[i].epoch : i \in DOMAIN nodes})
+    IN FoldRange(Len(serving), << >>, LAMBDA acc, i :
+         acc \o ClaimSteps(hs, serving[i], Filter(nodes, LAMBDA n : n.epoch = serving[i]), retire, << >>, i - 1))
+
+\* `retire_queued`: with nothing in flight, the epochs awaiting retirement are retired by claims of
+\* the layout that serves now, which the leader states (`nodes`, `hosts`); with no claim to send
+\* nothing changes, and so it does while an update, a retention or a retirement is in flight.
+RetireQueued(w, input) ==
+    IF w.d.active \/ w.d.retention.on \/ w.d.retirement.on \/ w.d.retire = {} THEN w
+    ELSE LET steps == LayoutSteps(input.nodes, input.hosts, w.d.retire)
+         IN IF steps = << >> THEN w
+            ELSE ClaimAsk([w EXCEPT !.d.retirement = [on |-> TRUE, retiring |-> w.d.retire, steps |-> steps,
+                                                       cursor |-> 1, ticket |-> Ticket(w), err |-> FALSE]],
+                          steps[1])
+
+\* `retirement_claimed`: the next claim of the retirement, past the rest of a refused claim's batch;
+\* after the last, the retirement ends, and the epochs it retired no longer await retirement unless
+\* a claim was refused.
+RetirementClaimed(w, ok) ==
+    LET r == w.d.retirement
+        batch == r.steps[r.cursor].batch
+        after == {j \in (r.cursor + 1)..Len(r.steps) : ok \/ r.steps[j].batch # batch}
+        cursor == IF after = {} THEN Len(r.steps) + 1 ELSE CHOOSE j \in after : \A x \in after : j <= x
+        err == r.err \/ ~ok
+    IN IF cursor <= Len(r.steps)
+       THEN ClaimAsk([w EXCEPT !.d.retirement.cursor = cursor, !.d.retirement.err = err,
+                               !.d.retirement.ticket = Ticket(w)], r.steps[cursor])
+       ELSE [w EXCEPT !.d.retirement = NoRetirement, !.d.retire = IF err THEN @ ELSE @ \ r.retiring]
+
+\* Whether `ticket` is the claim in flight of the retirement in flight.
+Retires(w, ticket) == w.d.retirement.on /\ w.d.retirement.ticket = ticket
+
+(***************************************************************************)
 (* `Update::advance`: each event while the update has not left, an ended  *)
 (* update awaiting only the proof that the engines it stopped ended, then *)
-(* `progress`. With no update or a recovery in flight, nothing moves.     *)
+(* `progress`. Every exit first proves the storage held for its engine;   *)
+(* beyond that, with no update or a recovery in flight, nothing moves.    *)
 (***************************************************************************)
 Events(w, es) ==
     Fold(es, w, LAMBDA x, e :
@@ -973,8 +1052,9 @@ Events(w, es) ==
                   [] e.k = "exit" -> Exit(x, e.host, e.launch))
 
 AdvanceUpdater(w, es) ==
-    IF ~w.d.active \/ U(w).form = "recovery" THEN w
-    ELSE Settle(Progress(ResolveStops(Events(w, es), 0)))
+    LET w0 == ProveHeldAll(w, es)
+    IN IF ~w0.d.active \/ U(w0).form = "recovery" THEN w0
+       ELSE Settle(Progress(ResolveStops(Events(w0, es), 0)))
 
 (***************************************************************************)
 (* Starting an update (`apply_update`).                                   *)
@@ -1109,8 +1189,9 @@ RecoveryPublished(w, ticket) ==
        ELSE IF rest # << >> THEN [w EXCEPT !.d.cont.pending = rest]
        ELSE Settle(SetCont(w, NoCont))
 
+\* One update at a time, and none while a retirement's claims are in flight.
 ApplyUpdate(w, input) ==
-    IF w.d.active THEN w
+    IF w.d.active \/ w.d.retirement.on THEN w
     ELSE IF input.form = "recovery" THEN StartRecovery(w, input)
     ELSE LET w1 == [w EXCEPT !.d.active = TRUE, !.d.u = NewUpdate(input, w.d), !.d.trial = FALSE,
                              !.d.retire = IF input.form = "epoch" THEN {} ELSE @]
@@ -1130,7 +1211,7 @@ ApplyUpdate(w, input) ==
 (* stopped, and once every stop proved its end each host keeps the        *)
 (* weights of each epoch (`KeepWeights`); a stop that ended without proof *)
 (* keeps them from being kept. Its end is `retained`. A retention while   *)
-(* another is in flight is refused.                                       *)
+(* another, or a retirement, is in flight is refused.                     *)
 (***************************************************************************)
 Retains(w, ticket) ==
     w.d.retention.on /\ (\/ \E i \in DOMAIN w.d.retention.stopping : w.d.retention.stopping[i].ticket = ticket
@@ -1154,7 +1235,7 @@ RetentionProgress(w) ==
                ELSE Retained(st.w, ~r.failed)
 
 Retain(w, input) ==
-    IF w.d.retention.on THEN Send(w, [k |-> "retained", kept |-> FALSE])
+    IF w.d.retention.on \/ w.d.retirement.on THEN Send(w, [k |-> "retained", kept |-> FALSE])
     ELSE LET st == Fold(input.engines, [w |-> w, s |-> << >>], LAMBDA x, l :
                           IF l \in input.reaped THEN x
                           ELSE [w |-> Stop(x.w, l), s |-> Append(x.s, [ticket |-> Ticket(x.w), launch |-> l])])
@@ -1295,7 +1376,10 @@ HandleDone(w, input) ==
               [] e.k = "keep" /\ Retains(w0, t) -> RetentionKept(w0, t, o)
               [] e.k = "stop" /\ Retains(w0, t) -> RetentionStopped(w0, t, o)
               [] OTHER -> w0
-       ELSE CASE e.k \in {"copy", "spawn", "claim"} -> Reply(w0, t, e, o)
+       ELSE CASE e.k \in {"copy", "spawn"} -> Reply(w0, t, e, o)
+              \* A claim is the retirement's, which runs only while no update is in flight, or the
+              \* update's continuation's.
+              [] e.k = "claim" -> IF Retires(w0, t) THEN RetirementClaimed(w0, o.k = "done") ELSE Reply(w0, t, e, o)
               [] e.k = "keep" -> IF Retains(w0, t) THEN RetentionKept(w0, t, o) ELSE w0
               [] e.k = "command" -> Settle(Progress(Undelivered(w0, e.host, e.launch, e.n)))
               [] e.k = "stop" -> IF Retains(w0, t) THEN RetentionStopped(w0, t, o)
@@ -1413,10 +1497,13 @@ RevisionInputs == {"begin", "converged", "ended", "abandon", "start"}
 (***************************************************************************)
 Act(d, input) ==
     LET w == [d |-> d, out |-> << >>]
+    \* An adoption takes the records, the unavailable marks and the storage awaiting retirement a
+    \* deployment carries over.
     IN CASE input.k = "adopt" ->
                [w EXCEPT !.d.recs = [x \in DOMAIN @ \cup DOMAIN input.recs |->
                                        IF x \in DOMAIN input.recs THEN input.recs[x] ELSE @[x]],
-                         !.d.unavailable = @ \cup input.unavailable]
+                         !.d.unavailable = @ \cup input.unavailable,
+                         !.d.retire = @ \cup input.retire, !.d.held = @ \cup input.held]
          [] input.k = "apply" -> ApplyUpdate(w, input)
          [] input.k = "advance" -> AdvanceUpdater(w, input.events)
          [] input.k = "commit" -> CommitUpdate(w)
@@ -1434,6 +1521,7 @@ Act(d, input) ==
                LET w1 == PromoteCmd(w, [launch |-> input.launch], FALSE, FALSE)
                IN IF input.program THEN ProgramAsk(w1, input.launch, FALSE, TRUE) ELSE w1
          [] input.k = "retain" -> Retain(w, input)
+         [] input.k = "retire" -> RetireQueued(w, input)
          [] input.k \in RevisionInputs -> [w EXCEPT !.d = RevisionStep(d, input)]
 
 Step(d, input) == Act(d, input).d
@@ -1444,7 +1532,8 @@ Sent(d, input) == Act(d, input).out
 (* epoch's, no revision, nothing asked.                                    *)
 (***************************************************************************)
 InitDaemon(recs) ==
-    [active |-> FALSE, u |-> NoUpdate, ended |-> << >>, unavailable |-> {}, retire |-> {},
+    [active |-> FALSE, u |-> NoUpdate, ended |-> << >>, unavailable |-> {}, retire |-> {}, held |-> {},
      recs |-> recs, trial |-> FALSE, cur |-> 0, revs |-> [n \in {} |-> 0],
-     asked |-> {}, ticket |-> 1, cont |-> NoCont, retention |-> NoRetention, refusals |-> 0]
+     asked |-> {}, ticket |-> 1, cont |-> NoCont, retention |-> NoRetention, retirement |-> NoRetirement,
+     refusals |-> 0]
 =============================================================================

@@ -51,7 +51,7 @@ use engine::batch::{
     BatchOutput, CallOutput, CallStatus, ErrorCode, Rows, ScheduleOutput, TimingCounters,
 };
 use engine::executor::Executor;
-use engine::scheduler::{BatchFailure, Message};
+use engine::scheduler::{BatchFailure, Mapping, Message};
 use proto::request::RequestId;
 use service::lock;
 use storage::runtime::{self, Completion, GroupId, Location, OwnerId, Page, Request, Stamps};
@@ -819,71 +819,9 @@ impl State {
     }
 }
 
-impl Executor for FakeExecutor {
-    fn submit(&self, batch: ScheduleOutput) {
-        let mut state = self.lock();
-        let breaches = state.unwritable(&batch);
-        state.violations.extend(breaches);
-        let breaches = state.unheld(&batch);
-        state.violations.extend(breaches);
-        state.submitted.push(batch.clone());
-
-        let Some(tables) = state.groups.get_mut(&batch.group) else {
-            let message = format!(
-                "batch {} names group {}, which this executor does not serve",
-                batch.id.0, batch.group.0
-            );
-            state.violate(message.clone());
-            state.send(Message::Output(batch, Err(Error::Executor(message))));
-            return;
-        };
-        tables.launched += 1;
-        let sequence = tables.launched;
-        for copy in tables
-            .copies
-            .iter_mut()
-            .filter(|copy| copy.started.is_none())
-        {
-            copy.started = Some(sequence);
-        }
-        // The moves waiting for a batch: every entry that names a moved page names its new
-        // place, and each move's `Moved` returns stamped with this batch.
-        let mut moved = Vec::new();
-        for (id, page, to) in std::mem::take(&mut tables.moves) {
-            if let Location::Page(to) = to {
-                for entry in tables.entries.values_mut() {
-                    for held in &mut entry.pages {
-                        if *held == page {
-                            *held = to;
-                        }
-                    }
-                }
-                for carried in tables.carried.values_mut() {
-                    if *carried == page {
-                        *carried = to;
-                    }
-                }
-                tables.carried.insert((page.arena, page.offset), to);
-            }
-            moved.push(Request::Moved {
-                id,
-                ok: true,
-                after: vec![(batch.group, sequence)],
-            });
-        }
-        if !moved.is_empty() {
-            state.send(Message::Submit(moved));
-        }
-
-        if state.holding {
-            state.held.push_back((sequence, batch));
-            return;
-        }
-        let result = state.execute(&batch);
-        state.end(sequence, batch, result);
-    }
-
-    fn map(
+impl FakeExecutor {
+    /// Checks and applies one completion of an [`Executor::map`] call, in the call's order.
+    fn map_one(
         &self,
         group: GroupId,
         slot: u32,
@@ -976,6 +914,83 @@ impl Executor for FakeExecutor {
             }
         }
         state.violations.extend(breaches);
+    }
+}
+
+impl Executor for FakeExecutor {
+    fn submit(&self, batch: ScheduleOutput) {
+        let mut state = self.lock();
+        let breaches = state.unwritable(&batch);
+        state.violations.extend(breaches);
+        let breaches = state.unheld(&batch);
+        state.violations.extend(breaches);
+        state.submitted.push(batch.clone());
+
+        let Some(tables) = state.groups.get_mut(&batch.group) else {
+            let message = format!(
+                "batch {} names group {}, which this executor does not serve",
+                batch.id.0, batch.group.0
+            );
+            state.violate(message.clone());
+            state.send(Message::Output(batch, Err(Error::Executor(message))));
+            return;
+        };
+        tables.launched += 1;
+        let sequence = tables.launched;
+        for copy in tables
+            .copies
+            .iter_mut()
+            .filter(|copy| copy.started.is_none())
+        {
+            copy.started = Some(sequence);
+        }
+        // The moves waiting for a batch: every entry that names a moved page names its new
+        // place, and each move's `Moved` returns stamped with this batch.
+        let mut moved = Vec::new();
+        for (id, page, to) in std::mem::take(&mut tables.moves) {
+            if let Location::Page(to) = to {
+                for entry in tables.entries.values_mut() {
+                    for held in &mut entry.pages {
+                        if *held == page {
+                            *held = to;
+                        }
+                    }
+                }
+                for carried in tables.carried.values_mut() {
+                    if *carried == page {
+                        *carried = to;
+                    }
+                }
+                tables.carried.insert((page.arena, page.offset), to);
+            }
+            moved.push(Request::Moved {
+                id,
+                ok: true,
+                after: vec![(batch.group, sequence)],
+            });
+        }
+        if !moved.is_empty() {
+            state.send(Message::Submit(moved));
+        }
+
+        if state.holding {
+            state.held.push_back((sequence, batch));
+            return;
+        }
+        let result = state.execute(&batch);
+        state.end(sequence, batch, result);
+    }
+
+    fn map(&self, group: GroupId, mappings: Vec<Mapping>) {
+        for mapping in mappings {
+            self.map_one(
+                group,
+                mapping.slot,
+                mapping.id,
+                mapping.request,
+                mapping.completion,
+            );
+        }
     }
 
     fn stamp(&self, group: GroupId, requests: Vec<Request>) {
@@ -1495,7 +1510,15 @@ mod tests {
     /// Plays the scheduler: the pool responded to request `id`, and the response is mapped on `A`.
     fn mapped(fake: &FakeExecutor, id: u64, request: Request, completion: Completion) {
         respond(fake, id, &request, &completion);
-        fake.map(A, SLOT, runtime::RequestId(id), Some(request), completion);
+        fake.map(
+            A,
+            vec![Mapping {
+                slot: SLOT,
+                id: runtime::RequestId(id),
+                request: Some(request),
+                completion,
+            }],
+        );
     }
 
     /// The owner attached in `SLOT`, holding writable blocks at positions 0 and 1 (units 5 and 6)
@@ -1801,10 +1824,12 @@ mod tests {
         // A completion the buffer pool did not write.
         fake.map(
             A,
-            SLOT,
-            runtime::RequestId(30),
-            Some(allocate(9)),
-            allocated(9, 12),
+            vec![Mapping {
+                slot: SLOT,
+                id: runtime::RequestId(30),
+                request: Some(allocate(9)),
+                completion: allocated(9, 12),
+            }],
         );
         assert_eq!(fake.violations().len(), 1);
 
@@ -1814,10 +1839,12 @@ mod tests {
         submitted(&messages);
         fake.map(
             A,
-            SLOT,
-            runtime::RequestId(31),
-            Some(allocate(7)),
-            allocated(7, 10),
+            vec![Mapping {
+                slot: SLOT,
+                id: runtime::RequestId(31),
+                request: Some(allocate(7)),
+                completion: allocated(7, 10),
+            }],
         );
         assert_eq!(fake.violations().len(), 2);
         assert!(fake.violations()[1].contains("after a request that names position 7"));

@@ -278,7 +278,7 @@ impl EpochLoop {
         // The schedulers serve the modules of the generation's packages: the ones its graph
         // options state, or the serving ones.
         let stated = stated_graphs.as_ref().unwrap_or(&self.generations.options);
-        let (builtins, package) = (stated.builtins.clone(), stated.package.clone());
+        let (builtins, package) = (Arc::clone(&stated.builtins), stated.package.clone());
         let (next_drafts, next_drafter) = (stated.num_draft_tokens, stated.drafter.clone());
         let serving_options = self.generations.options.clone();
         let serving_numerics = engine.schedulers.numerics;
@@ -335,8 +335,8 @@ impl EpochLoop {
         let inputs = PrepareInputs {
             generation,
             stated_graphs,
-            builtins,
-            package,
+            builtins: Arc::unwrap_or_clone(builtins),
+            package: package.map(Arc::unwrap_or_clone),
             next_drafts,
             next_drafter,
             serving_options,
@@ -460,9 +460,15 @@ impl EpochLoop {
             self.end_program_update();
             return self.operated(front, id, Err(error));
         }
+        // The generation's options and the launch configuration share the program's packages.
+        let (builtins, package) = (Arc::new(builtins), package.map(Arc::new));
         let replaced = (
-            std::mem::replace(&mut self.generations.options.builtins, builtins.clone()),
-            std::mem::replace(&mut self.generations.options.package, package.clone()),
+            Arc::unwrap_or_clone(std::mem::replace(
+                &mut self.generations.options.builtins,
+                Arc::clone(&builtins),
+            )),
+            std::mem::replace(&mut self.generations.options.package, package.clone())
+                .map(Arc::unwrap_or_clone),
         );
         self.launch.engine_config.builtins = builtins;
         self.launch.engine_config.package = package;
@@ -473,7 +479,7 @@ impl EpochLoop {
         {
             probing.serve(
                 &self.generations.options.builtins,
-                self.generations.options.package.as_ref(),
+                self.generations.options.package.as_deref(),
             );
         }
         let _ = self.services.controller.invalidate();
@@ -489,7 +495,7 @@ impl EpochLoop {
     /// once an epoch update's switch began (`Controller::target_lost`), responding with
     /// `TargetLostStated`.
     pub(in crate::process) fn read_target_lost(&mut self, front: usize, id: u64) {
-        let builtins = self.generations.options.builtins.clone();
+        let builtins = Arc::clone(&self.generations.options.builtins);
         let package = self.generations.options.package.clone();
         let slot = Arc::clone(&self.services.controller);
         let version = slot.version();
@@ -500,7 +506,7 @@ impl EpochLoop {
         self.dispatch(OperatedJob::new(Lane::AdminPool, front, id, move |_| {
             let target_lost = slot.with_host(
                 version,
-                || build_controllers(&builtins, package.as_ref(), &store, &egress),
+                || build_controllers(&builtins, package.as_deref(), &store, &egress),
                 |host, fresh| {
                     if fresh && !launch_states.is_empty() {
                         host.restore_policies(&launch_states);
@@ -530,7 +536,7 @@ impl EpochLoop {
         req: wire::TuneControllers,
     ) {
         let id = req.id;
-        let builtins = self.generations.options.builtins.clone();
+        let builtins = Arc::clone(&self.generations.options.builtins);
         let package = self.generations.options.package.clone();
         let slot = Arc::clone(&self.services.controller);
         let version = slot.version();
@@ -604,7 +610,7 @@ impl EpochLoop {
             let asked = controllers::Asked::of(&ctx);
             let tuned = slot.with_host(
                 version,
-                || build_controllers(&builtins, package.as_ref(), &store, &egress),
+                || build_controllers(&builtins, package.as_deref(), &store, &egress),
                 |host, _| host.tune_with_policies(&options, ctx, asked, &incoming_states),
             )?;
 
@@ -827,7 +833,7 @@ impl EpochLoop {
             if let Some(probing) = engine.observability.probing.as_ref() {
                 probing.serve(
                     &self.generations.options.builtins,
-                    self.generations.options.package.as_ref(),
+                    self.generations.options.package.as_deref(),
                 );
             }
             self.services.reset_packages();
@@ -1180,7 +1186,7 @@ impl EpochLoop {
             if let Some(probing) = engine.observability.probing.as_ref() {
                 probing.serve(
                     &self.generations.options.builtins,
-                    self.generations.options.package.as_ref(),
+                    self.generations.options.package.as_deref(),
                 );
             }
             self.services.reset_packages();
@@ -1270,11 +1276,7 @@ mod program_occupancy_tests {
             profiling: Default::default(),
             kv_events: Default::default(),
             package: None,
-            builtins: proto::config::Package {
-                directory: String::new(),
-                digest: String::new(),
-                kernels: Default::default(),
-            },
+            builtins: Default::default(),
         }
     }
 

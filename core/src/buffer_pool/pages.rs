@@ -2766,6 +2766,7 @@ impl BufferPool {
         }
         self.clear_block_unheld(bid);
         let ghost pre_blocks = self.store.blocks@;
+        let ghost pre_host = *self;
         let mut slot = self.store.blocks[bid].take();
         if let Some(mut b) = slot {
             if let Some(mut paged) = b.paged {
@@ -2775,6 +2776,7 @@ impl BufferPool {
             slot = Some(b);
         }
         self.store.blocks.set(bid, slot);
+        proof { super::swap::lemma_host_lent_meta(pre_host, *self); }
         proof {
             super::lemma_regions_covered_same_runs(self.topology.regions@, pre_blocks, self.store.blocks@);
             assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
@@ -3165,6 +3167,7 @@ impl BufferPool {
         let mut num_pages: usize = 0;
         let mut rw_region: u8 = 0;
         let mut has_rw_region = false;
+        let ghost pre_host = *self;
         let mut slot = self.store.blocks[bid].take();
         if let Some(mut b) = slot {
             if let Some(mut paged) = b.paged {
@@ -3228,6 +3231,7 @@ impl BufferPool {
             slot = Some(b);
         }
         self.store.blocks.set(bid, slot);
+        proof { super::swap::lemma_host_lent_meta(pre_host, *self); }
         proof {
             super::lemma_regions_covered_same_runs(self.topology.regions@, pre_blocks, self.store.blocks@);
             assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
@@ -3923,6 +3927,28 @@ impl BufferPool {
             assert(self.workload.wf());
             assert(self.struct_inv());
             assert(self.refs_balanced());
+            // The position leaves the owner's table: every host block an owner names it named
+            // before (P9).
+            assert forall|p: u32| #[trigger] super::owner_names_host(new_owner, class as int, p, self.store.blocks@, self.topology.regions@)
+                implies super::owner_names_host(pre_owner, class as int, p, self.store.blocks@, self.topology.regions@)
+                    || self.handoffs.lends.dom_spec().contains((client, owner))
+            by {
+                if p != position {
+                    assert(table_lookup_spec(new_owner.tables@[class as int]@, p)
+                        == table_lookup_spec(pre_owner.tables@[class as int]@, p));
+                }
+            };
+            assert(pre_owners_map[(client, owner)] == pre_owner);
+            super::lemma_host_blocks_lent_table(
+                pre_owners_map,
+                self.workload.owners.map_view(),
+                (client, owner),
+                new_owner,
+                class as int,
+                self.handoffs.lends.dom_spec(),
+                self.store.blocks@,
+                self.topology.regions@,
+            );
             assert(self.roles_inv());
         }
         self.disown_block(bid);
@@ -6137,7 +6163,9 @@ impl BufferPool {
             return;
         }
         let ghost old_regions = self.topology.regions@;
+        let ghost pre_host = *self;
         self.topology.regions[r_idx].set_target_units(target);
+        proof { super::swap::lemma_host_lent_meta(pre_host, *self); }
         proof {
             super::lemma_immutable_partners_wf_frame(
                 old_regions,

@@ -27,5 +27,6 @@ pub(crate) mod updates;
 
 pub use crate::leader::{AdapterSelection, Leader, experts, replay_buffer, standby, wal};
 pub use crate::node::{serve, succession};
+pub use crate::supervision::gpus::Devices;
 pub use crate::supervision::lease::DEFAULT_NODE_LEASE;
 pub use crate::supervision::{Daemon, DaemonOptions, JOIN_TIMEOUT, JOIN_WAIT};

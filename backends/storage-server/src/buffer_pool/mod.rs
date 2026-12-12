@@ -8,20 +8,7 @@
 pub(crate) mod serde_image {
     use hlse_core::buffer_pool::{BufferPool, Output, Snapshot};
     use serde::de::Error as _;
-    use serde::ser::Error as _;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    /// Borrowed wrapper serializing a [`BufferPool`] via its [`Snapshot`].
-    pub(crate) struct PoolRef<'a>(pub(crate) &'a BufferPool);
-
-    impl Serialize for PoolRef<'_> {
-        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            self.0
-                .snapshot()
-                .map_err(S::Error::custom)?
-                .serialize(serializer)
-        }
-    }
+    use serde::{Deserialize, Deserializer};
 
     /// Owned wrapper deserializing a [`BufferPool`] via its [`Snapshot`], with the tokens of the
     /// questions and moves its ledgers have open, which the backend that made the snapshot held
@@ -37,9 +24,32 @@ pub(crate) mod serde_image {
         }
     }
 
-    /// Encodes `pool` into a MessagePack image byte vector.
-    pub(crate) fn to_vec(pool: &BufferPool) -> Result<Vec<u8>, rmp_serde::encode::Error> {
-        rmp_serde::to_vec(&PoolRef(pool))
+    /// Encodes `pool` into a MessagePack image of format `format`, one of
+    /// [`hlse_core::buffer_pool::FORMATS`] ([`Snapshot::express`]): `Ok(None)` while the pool is
+    /// in a state that format cannot state, which a later state of the pool can.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the pool has no snapshot ([`BufferPool::snapshot`]) or it cannot be encoded.
+    pub(crate) fn to_vec(pool: &BufferPool, format: u32) -> Result<Option<Vec<u8>>, String> {
+        let mut snapshot = pool.snapshot()?;
+        if snapshot.express(format).is_err() {
+            return Ok(None);
+        }
+        rmp_serde::to_vec(&snapshot)
+            .map(Some)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Encodes `pool` into a MessagePack image of this build's newest format, which states every
+    /// state of a pool: the image a trace or an enumeration of this build reads back.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`to_vec`] does.
+    pub(crate) fn to_newest(pool: &BufferPool) -> Result<Vec<u8>, String> {
+        to_vec(pool, hlse_core::buffer_pool::FORMATS.newest())?
+            .ok_or_else(|| "the newest image format states every pool".to_owned())
     }
 
     /// Decodes a [`BufferPool`] from a MessagePack image byte slice, with the tokens of the
@@ -67,7 +77,7 @@ use storage::ServerSettings;
 
 pub use hlse_core::buffer_pool::{
     Allocate, BufferPool, Class, ClientId, FORMATS, ImportWork, Input, LentBlocks, Memories,
-    Migrate, Move, NamedPage, Output, QueueId, Revoke, SpanEvent, Validity,
+    Migrate, Move, NamedPage, Output, QueueId, Reserved, Revoke, SpanEvent, Validity,
 };
 
 /// A run of units by the name of its region, its first unit and its count: how the ranks of this
@@ -258,7 +268,7 @@ mod image_tests {
         };
         while pool.next_completion().is_some() {}
 
-        let image = serde_image::to_vec(&pool).unwrap();
+        let image = serde_image::to_newest(&pool).unwrap();
         let (mut restored, outstanding) = serde_image::from_slice(&image).unwrap();
         restored.check().unwrap();
         let [Output::Allocate(resumed)] = &outstanding[..] else {
@@ -321,9 +331,9 @@ mod image_tests {
                 items: vec![(OwnerId(1), vec![(0, 1)])],
             },
         );
-        assert!(serde_image::to_vec(&pool).is_err());
+        assert!(serde_image::to_newest(&pool).is_err());
         answer(&mut pool, vec![Some(0)]);
-        assert!(serde_image::to_vec(&pool).is_ok());
+        assert!(serde_image::to_newest(&pool).is_ok());
     }
 
     /// `restore_format` accepts the current snapshot format and rejects older formats (such as
@@ -331,7 +341,7 @@ mod image_tests {
     #[test]
     fn restore_format_accepts_current_format_and_rejects_older_format() {
         let pool = roundtrip_pool();
-        let image = serde_image::to_vec(&pool).unwrap();
+        let image = serde_image::to_newest(&pool).unwrap();
         let (restored, _) = log::restore_format(&image, FORMATS.newest(), (0, 0)).unwrap();
         restored.check().unwrap();
 

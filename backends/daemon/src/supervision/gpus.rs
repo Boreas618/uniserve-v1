@@ -40,8 +40,8 @@
 //! closes; an unlock acts on the open file description itself.
 //!
 //! A GPU is named by its ordinal among the node's GPUs: the CUDA ordinal a launch states, read
-//! through `CUDA_VISIBLE_DEVICES` when the daemon's environment narrows the devices it sees, so
-//! every deployment names one physical GPU alike.
+//! through the daemon's [`Devices`] (the `CUDA_VISIBLE_DEVICES` of its environment at its start),
+//! so every deployment names one physical GPU alike.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
@@ -78,6 +78,8 @@ pub(crate) struct Gpus {
     held: BTreeSet<u32>,
     /// The GPUs the deployment's epochs keep storage on.
     retention: Retention,
+    /// The GPUs of the node this daemon places engines on, by the ordinals launches state.
+    devices: Devices,
 }
 
 /// A GPU another deployment holds.
@@ -232,16 +234,21 @@ pub(crate) struct GpusSnapshot {
     holder: String,
     held: BTreeSet<u32>,
     retention: Retention,
+    /// A predecessor whose build states no devices read them from its environment, which its
+    /// successor shares.
+    #[serde(default = "Devices::of_environment")]
+    devices: Devices,
 }
 
 impl Gpus {
     /// The claims of `deployment` in the registration file `path`, created readable and
-    /// writable by every user when absent; none is held yet.
+    /// writable by every user when absent, of a daemon that places engines on `devices`; none is
+    /// held yet.
     ///
     /// # Errors
     ///
     /// Fails when the file cannot be opened or created.
-    pub(crate) fn open(path: &Path, deployment: &str) -> io::Result<Self> {
+    pub(crate) fn open(path: &Path, deployment: &str, devices: Devices) -> io::Result<Self> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -266,7 +273,13 @@ impl Gpus {
             ),
             held: BTreeSet::new(),
             retention: Retention::default(),
+            devices,
         })
+    }
+
+    /// The GPUs of the node this daemon places engines on.
+    pub(crate) fn devices(&self) -> &Devices {
+        &self.devices
     }
 
     /// Claims `gpus`, by physical node ordinal, for this deployment: before claiming any GPU
@@ -443,6 +456,7 @@ impl Gpus {
             holder: self.holder.clone(),
             held: std::mem::take(&mut self.held),
             retention: std::mem::take(&mut self.retention),
+            devices: self.devices.clone(),
         })
     }
 }
@@ -463,6 +477,7 @@ impl service::Checkpointable for Gpus {
             holder: snap.holder,
             held: snap.held,
             retention: snap.retention,
+            devices: snap.devices,
         })
     }
 }
@@ -507,55 +522,6 @@ fn read_slot(file: &File, gpu: u32) -> io::Result<String> {
     Ok(String::from_utf8_lossy(named).into_owned())
 }
 
-/// Maps `(logical_ordinal, physical_ordinal, uuid)` for every GPU visible to this daemon under
-/// `cuda_visible_devices` and the host's `/proc/driver/nvidia/gpus` inventory.
-pub(crate) fn visible_devices_from(
-    cuda_visible_devices: Option<&str>,
-    host_gpus: &[storage_server::transfer::HostDevice],
-) -> Vec<(u32, u32, Option<String>)> {
-    let Some(visible) = cuda_visible_devices else {
-        return host_gpus
-            .iter()
-            .map(|device| {
-                (
-                    device.ordinal,
-                    device.ordinal,
-                    device.uuid.map(|u| u.to_string()),
-                )
-            })
-            .collect();
-    };
-    if matches!(visible.trim(), "" | "NoDevFiles") {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for (logical, raw) in visible
-        .split(',')
-        .map(str::trim)
-        .filter(|entry| !entry.is_empty())
-        .enumerate()
-    {
-        let logical = u32::try_from(logical).unwrap_or(u32::MAX);
-        if let Ok(physical) = raw.parse::<u32>() {
-            let uuid = host_gpus
-                .iter()
-                .find(|device| device.ordinal == physical)
-                .and_then(|device| device.uuid.map(|u| u.to_string()));
-            out.push((logical, physical, uuid));
-        } else if raw.starts_with("GPU-")
-            && let Some(device) = host_gpus.iter().find(|device| {
-                device.uuid.is_some_and(|uuid| {
-                    let text = uuid.to_string();
-                    text == raw || text.starts_with(raw)
-                })
-            })
-        {
-            out.push((logical, device.ordinal, device.uuid.map(|u| u.to_string())));
-        }
-    }
-    out
-}
-
 /// Converts a live `storage_server::transfer::GpuRecoveryAction` into wire fields.
 pub(crate) fn proto_recovery_action(
     action: storage_server::transfer::GpuRecoveryAction,
@@ -573,10 +539,13 @@ pub(crate) fn proto_recovery_action(
 
 /// Reads this node's visible GPUs, their live registration holders in `registration_path`, and
 /// their live NVML hardware recovery actions for inter-node `GpusQuery` replies.
-pub(crate) fn node_gpus_report(host: &str, registration_path: &Path) -> proto::process::GpusReport {
-    let visible_env = std::env::var("CUDA_VISIBLE_DEVICES").ok();
+pub(crate) fn node_gpus_report(
+    host: &str,
+    registration_path: &Path,
+    devices: &Devices,
+) -> proto::process::GpusReport {
     let host_gpus = storage_server::transfer::host_gpus();
-    let visible = visible_devices_from(visible_env.as_deref(), &host_gpus);
+    let visible = devices.visible(&host_gpus);
     let physicals: Vec<u32> = visible.iter().map(|&(_, physical, _)| physical).collect();
     let holders = Gpus::inspect_file(registration_path, &physicals).unwrap_or_else(|error| {
         tracing::warn!(%error, "could not inspect GPU registration holders");
@@ -631,37 +600,114 @@ fn unlock(file: &File, gpu: u32) -> io::Result<()> {
     service::ofd_unlock(file.as_fd(), offset(gpu), SLOT)
 }
 
-/// The node ordinal of the GPU a launch names by `ordinal`: the ordinal itself, or, when the
-/// daemon's environment narrows the devices it sees (`CUDA_VISIBLE_DEVICES`), the physical device
-/// ordinal that entry names (by integer index or `GPU-<uuid>` resolved through NVIDIA procfs).
-///
-/// # Errors
-///
-/// Fails when the variable lists no such entry, or names a device whose physical ordinal cannot be
-/// resolved.
-pub(crate) fn physical(ordinal: u32) -> Result<u32, String> {
-    let Ok(visible) = std::env::var("CUDA_VISIBLE_DEVICES") else {
-        return Ok(ordinal);
-    };
-    let entry = visible
-        .split(',')
-        .map(str::trim)
-        .nth(ordinal as usize)
-        .ok_or_else(|| {
-            format!("CUDA_VISIBLE_DEVICES ({visible}) lists no device of ordinal {ordinal}")
+/// The GPUs of its node a daemon places engines on, by the CUDA ordinal a launch states: every
+/// GPU of the node under its own ordinal, or the devices the daemon's environment narrows it to
+/// (`CUDA_VISIBLE_DEVICES`), the `n`th entry of the list at ordinal `n`. A list names a device by
+/// its integer node ordinal or by its `GPU-<uuid>` (full or prefix); an empty list, or the value
+/// `NoDevFiles`, names none, as CUDA reads the variable. A daemon reads its environment once, at
+/// its start ([`Devices::of_environment`]); a daemon a test runs states its devices itself.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Devices {
+    /// Every GPU of the node, each under its node ordinal.
+    All,
+    /// The devices a `CUDA_VISIBLE_DEVICES` list names, in its order.
+    Listed(Vec<String>),
+}
+
+impl Devices {
+    /// The devices this process's environment states.
+    pub fn of_environment() -> Self {
+        match std::env::var("CUDA_VISIBLE_DEVICES") {
+            Ok(value) => Self::listed(&value),
+            Err(_) => Self::All,
+        }
+    }
+
+    /// The devices the `CUDA_VISIBLE_DEVICES` value `value` names.
+    pub fn listed(value: &str) -> Self {
+        if value.trim() == "NoDevFiles" {
+            return Self::Listed(Vec::new());
+        }
+        Self::Listed(
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|entry| !entry.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        )
+    }
+
+    /// The node ordinal of the GPU a launch names by `ordinal`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the list names no device at `ordinal`, or names one that is neither an integer
+    /// ordinal nor a `GPU-<uuid>` the NVIDIA driver's procfs resolves.
+    pub(crate) fn physical(&self, ordinal: u32) -> Result<u32, String> {
+        let Self::Listed(entries) = self else {
+            return Ok(ordinal);
+        };
+        let entry = entries.get(ordinal as usize).ok_or_else(|| {
+            format!(
+                "CUDA_VISIBLE_DEVICES ({}) lists no device of ordinal {ordinal}",
+                entries.join(",")
+            )
         })?;
-    if let Ok(index) = entry.parse::<u32>() {
-        return Ok(index);
+        if let Ok(index) = entry.parse::<u32>() {
+            return Ok(index);
+        }
+        if entry.starts_with("GPU-")
+            && let Some(minor) = nvidia_minor_for_uuid(Path::new("/proc/driver/nvidia/gpus"), entry)
+        {
+            return Ok(minor);
+        }
+        Err(format!(
+            "CUDA_VISIBLE_DEVICES names device {entry}, which is neither an integer ordinal nor a \
+             resolvable NVIDIA GPU UUID"
+        ))
     }
-    if entry.starts_with("GPU-")
-        && let Some(minor) = nvidia_minor_for_uuid(Path::new("/proc/driver/nvidia/gpus"), entry)
-    {
-        return Ok(minor);
+
+    /// `(logical ordinal, node ordinal, uuid)` of every device these devices name among the
+    /// host's GPUs `host_gpus`; a listed entry that names no GPU of the host is left out.
+    pub(crate) fn visible(
+        &self,
+        host_gpus: &[storage_server::transfer::HostDevice],
+    ) -> Vec<(u32, u32, Option<String>)> {
+        let Self::Listed(entries) = self else {
+            return host_gpus
+                .iter()
+                .map(|device| {
+                    (
+                        device.ordinal,
+                        device.ordinal,
+                        device.uuid.map(|u| u.to_string()),
+                    )
+                })
+                .collect();
+        };
+        let mut out = Vec::new();
+        for (logical, raw) in entries.iter().enumerate() {
+            let logical = u32::try_from(logical).unwrap_or(u32::MAX);
+            if let Ok(physical) = raw.parse::<u32>() {
+                let uuid = host_gpus
+                    .iter()
+                    .find(|device| device.ordinal == physical)
+                    .and_then(|device| device.uuid.map(|u| u.to_string()));
+                out.push((logical, physical, uuid));
+            } else if raw.starts_with("GPU-")
+                && let Some(device) = host_gpus.iter().find(|device| {
+                    device.uuid.is_some_and(|uuid| {
+                        let text = uuid.to_string();
+                        text == *raw || text.starts_with(raw.as_str())
+                    })
+                })
+            {
+                out.push((logical, device.ordinal, device.uuid.map(|u| u.to_string())));
+            }
+        }
+        out
     }
-    Err(format!(
-        "CUDA_VISIBLE_DEVICES names device {entry}, which is neither an integer ordinal nor a \
-         resolvable NVIDIA GPU UUID"
-    ))
 }
 
 /// Resolves a `GPU-<uuid>` (full or prefix match) to its NVIDIA `Device Minor` ordinal under
@@ -704,8 +750,8 @@ mod tests {
     fn a_second_deployment_is_refused_a_held_gpu_naming_the_holder() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join(NODE);
-        let mut first = Gpus::open(&path, "first").unwrap();
-        let mut second = Gpus::open(&path, "second").unwrap();
+        let mut first = Gpus::open(&path, "first", Devices::All).unwrap();
+        let mut second = Gpus::open(&path, "second", Devices::All).unwrap();
 
         first.claim(&[0, 1]).unwrap();
         first.claim(&[1, 0]).unwrap();
@@ -727,7 +773,7 @@ mod tests {
         let path = directory.path().join(NODE);
         // The registration makes the file, which the holder opens without creating it, so it
         // exists before the holder starts.
-        let mut claims = Gpus::open(&path, "this").unwrap();
+        let mut claims = Gpus::open(&path, "this", Devices::All).unwrap();
         // A process of its own takes the lock of GPU 0's slot as a daemon's claim does, and
         // holds it until it reads its standard input's end.
         let mut holder = std::process::Command::new("python3")
@@ -773,7 +819,7 @@ mod tests {
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join(NODE);
-        let mut first = Gpus::open(&path, "first").unwrap();
+        let mut first = Gpus::open(&path, "first", Devices::All).unwrap();
         first.claim(&[0]).unwrap();
 
         // Pass a duplicate of `first`'s open file description into a child process that signals
@@ -795,7 +841,7 @@ mod tests {
         assert_eq!(line, "ready\n");
 
         drop(first);
-        let mut second = Gpus::open(&path, "second").unwrap();
+        let mut second = Gpus::open(&path, "second", Devices::All).unwrap();
         let claimed = second.claim(&[0]);
 
         child.stdin.take().unwrap().write_all(b"\n").unwrap();
@@ -811,14 +857,14 @@ mod tests {
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join(NODE);
-        let mut previous = Gpus::open(&path, "first").unwrap();
+        let mut previous = Gpus::open(&path, "first", Devices::All).unwrap();
         previous.claim(&[0]).unwrap();
         let mut fds = FdTable::new();
         let snap = previous.checkpoint(&mut fds).unwrap();
         let next = Gpus::restore(snap, &mut fds, &()).unwrap();
         assert_eq!(next.held(), &BTreeSet::from([0]));
 
-        let mut other = Gpus::open(&path, "second").unwrap();
+        let mut other = Gpus::open(&path, "second", Devices::All).unwrap();
         assert!(other.claim(&[0]).is_err());
 
         drop(next);
@@ -860,8 +906,8 @@ mod tests {
     fn the_gpus_an_epoch_update_left_are_released_once_the_previous_epoch_retired() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join(NODE);
-        let mut first = Gpus::open(&path, "first").unwrap();
-        let mut second = Gpus::open(&path, "second").unwrap();
+        let mut first = Gpus::open(&path, "first", Devices::All).unwrap();
+        let mut second = Gpus::open(&path, "second", Devices::All).unwrap();
 
         serve(&mut first, 1, 1, &[0, 1]);
         let target = serve(&mut first, 2, 2, &[2, 3]);
@@ -893,8 +939,8 @@ mod tests {
     fn a_previous_epoch_kept_as_its_weights_keeps_its_gpus_for_a_rollback() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join(NODE);
-        let mut first = Gpus::open(&path, "first").unwrap();
-        let mut second = Gpus::open(&path, "second").unwrap();
+        let mut first = Gpus::open(&path, "first", Devices::All).unwrap();
+        let mut second = Gpus::open(&path, "second", Devices::All).unwrap();
 
         let previous = serve(&mut first, 1, 1, &[0, 1]);
         serve(&mut first, 2, 2, &[2, 3]);
@@ -922,8 +968,8 @@ mod tests {
     fn a_released_gpu_is_claimed_again_unless_another_deployment_took_it() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join(NODE);
-        let mut first = Gpus::open(&path, "first").unwrap();
-        let mut second = Gpus::open(&path, "second").unwrap();
+        let mut first = Gpus::open(&path, "first", Devices::All).unwrap();
+        let mut second = Gpus::open(&path, "second", Devices::All).unwrap();
 
         serve(&mut first, 1, 1, &[0, 1]);
         first.claimed(StorageClaim {
@@ -951,7 +997,7 @@ mod tests {
     fn a_scope_keeps_its_gpu_while_some_claimant_names_it() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join(NODE);
-        let mut first = Gpus::open(&path, "first").unwrap();
+        let mut first = Gpus::open(&path, "first", Devices::All).unwrap();
 
         let scopes = serve(&mut first, 1, 1, &[0, 1]);
         first.claimed(StorageClaim {
@@ -993,7 +1039,7 @@ mod tests {
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join(NODE);
-        let mut previous = Gpus::open(&path, "first").unwrap();
+        let mut previous = Gpus::open(&path, "first", Devices::All).unwrap();
         serve(&mut previous, 1, 1, &[0]);
         serve(&mut previous, 2, 2, &[1]);
         let mut fds = FdTable::new();
@@ -1027,8 +1073,8 @@ mod tests {
     fn reconcile_prunes_stale_named_entries_and_releases_gpus_while_keeping_server_retained_ones() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join(NODE);
-        let mut first = Gpus::open(&path, "first").unwrap();
-        let mut second = Gpus::open(&path, "second").unwrap();
+        let mut first = Gpus::open(&path, "first", Devices::All).unwrap();
+        let mut second = Gpus::open(&path, "second", Devices::All).unwrap();
 
         // Epoch 1 on GPU 0 (still claimed on server), epoch 2 on GPU 1 (dropped from server ledger
         // but still draining device bytes), epoch 3 on GPU 2 (rolled back completely on server).
@@ -1078,18 +1124,27 @@ mod tests {
         assert_eq!(first.held(), &BTreeSet::from([0, 3]));
     }
 
-    /// A launch's ordinal names the device the daemon's visible devices list at it.
+    /// A launch's ordinal names the GPU the daemon's devices state at it: the ordinal itself when
+    /// they narrow nothing, the listed entry's ordinal otherwise. An empty list, as an empty
+    /// `CUDA_VISIBLE_DEVICES` states it, names no device at any ordinal, and the refusal says so.
     #[test]
-    fn an_ordinal_names_the_physical_gpu() {
-        // The test's environment states no narrowing of its devices, or one by ordinals.
-        if let Ok(visible) = std::env::var("CUDA_VISIBLE_DEVICES") {
-            let first = visible.split(',').next().unwrap().trim();
-            if let Ok(first) = first.parse::<u32>() {
-                assert_eq!(physical(0), Ok(first));
-            }
-        } else {
-            assert_eq!(physical(5), Ok(5));
+    fn an_ordinal_names_the_gpu_its_devices_list_at_it() {
+        assert_eq!(Devices::All.physical(5), Ok(5));
+        assert_eq!(Devices::listed("3, 1").physical(1), Ok(1));
+        assert_eq!(Devices::listed("3, 1").physical(0), Ok(3));
+        for empty in ["", " ", "NoDevFiles"] {
+            assert_eq!(Devices::listed(empty), Devices::Listed(Vec::new()));
+            assert_eq!(
+                Devices::listed(empty).physical(0),
+                Err("CUDA_VISIBLE_DEVICES () lists no device of ordinal 0".to_owned())
+            );
         }
+        assert!(
+            Devices::listed("3, 1")
+                .physical(2)
+                .unwrap_err()
+                .contains("lists no device of ordinal 2")
+        );
     }
 
     /// Before claiming any GPU — even one already held by this deployment — live NVML recovery
@@ -1102,7 +1157,7 @@ mod tests {
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join(NODE);
-        let mut claims = Gpus::open(&path, "svc").unwrap();
+        let mut claims = Gpus::open(&path, "svc", Devices::All).unwrap();
 
         // Healthy GPU 0 claims cleanly.
         claims
@@ -1175,8 +1230,8 @@ mod tests {
     fn inspect_file_reports_holders_for_own_other_and_free_slots() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join(NODE);
-        let mut first = Gpus::open(&path, "alpha").unwrap();
-        let mut second = Gpus::open(&path, "beta").unwrap();
+        let mut first = Gpus::open(&path, "alpha", Devices::All).unwrap();
+        let mut second = Gpus::open(&path, "beta", Devices::All).unwrap();
 
         first.claim(&[0]).unwrap();
         second.claim(&[2]).unwrap();
@@ -1202,10 +1257,10 @@ mod tests {
         assert_eq!(after_drop[&2], None);
     }
 
-    /// `visible_devices_from` resolves unset, empty, ordinal-indexed, and UUID-indexed
-    /// `CUDA_VISIBLE_DEVICES` consistently against host procfs devices.
+    /// The devices a daemon states resolve against the host's GPUs alike whether they narrow
+    /// nothing, name none, or list them by ordinal or by UUID.
     #[test]
-    fn visible_devices_from_maps_unset_empty_indices_and_uuids() {
+    fn devices_resolve_every_way_they_name_the_hosts_gpus() {
         use storage_server::transfer::HostDevice;
 
         let u0 = "GPU-00000000-0000-0000-0000-000000000000".parse().unwrap();
@@ -1229,17 +1284,17 @@ mod tests {
         ];
 
         assert_eq!(
-            visible_devices_from(None, &host),
+            Devices::All.visible(&host),
             vec![
                 (0, 0, Some(u0.to_string())),
                 (1, 1, None),
                 (2, 2, Some(u2.to_string())),
             ]
         );
-        assert!(visible_devices_from(Some(""), &host).is_empty());
-        assert!(visible_devices_from(Some("NoDevFiles"), &host).is_empty());
+        assert!(Devices::listed("").visible(&host).is_empty());
+        assert!(Devices::listed("NoDevFiles").visible(&host).is_empty());
         assert_eq!(
-            visible_devices_from(Some("2, 1, 0"), &host),
+            Devices::listed("2, 1, 0").visible(&host),
             vec![
                 (0, 2, Some(u2.to_string())),
                 (1, 1, None),
@@ -1247,7 +1302,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            visible_devices_from(Some("GPU-22222222"), &host),
+            Devices::listed("GPU-22222222").visible(&host),
             vec![(0, 2, Some(u2.to_string()))]
         );
     }

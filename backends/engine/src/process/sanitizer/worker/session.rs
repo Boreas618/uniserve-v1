@@ -545,7 +545,7 @@ impl<'a> Session<'a> {
     ) -> std::result::Result<Build, Failure> {
         let background = self.background;
         let sources = Arc::new(
-            crate::modules::sources(&stated.builtins, stated.package.as_ref(), None)
+            crate::modules::sources(&stated.builtins, stated.package.as_deref(), None)
                 .map_err(|error| Failure::clean(format!("reading kernel sources: {error}")))?,
         );
         let kernels_only = same_model_options(stated, golden)

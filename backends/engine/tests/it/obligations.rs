@@ -90,6 +90,7 @@ use engine::executor::upstream::Upstream;
 use engine::runner::buckets::Bucket;
 use engine::runner::graphs::Graphs;
 use engine::runner::{Forward, HostForward, Runner};
+use engine::scheduler::Mapping;
 use engine::storage::pool::{BlockCopy, PageTable};
 use engine::worker::completion::{Status, Submission};
 use engine::worker::{Error, Result};
@@ -306,6 +307,7 @@ fn store(id: u64, from: Page, to: Page) -> Hand {
         group: GROUP,
         keys: vec![key(id as u8)],
         tier: Medium::Host,
+        reservation: None,
     };
     map(0, id, request, copied(id, from, to))
 }
@@ -1545,10 +1547,15 @@ impl<'a> Replay<'a> {
                 completion,
             } => {
                 self.expected.map(slot, id, &request, &completion);
-                let submitted =
-                    self.group
-                        .route
-                        .map(GROUP, slot, RequestId(id), Some(request), completion);
+                let submitted = self.group.route.map(
+                    GROUP,
+                    vec![Mapping {
+                        slot,
+                        id: RequestId(id),
+                        request: Some(request),
+                        completion,
+                    }],
+                );
                 self.push(index, submitted, Vec::new());
             }
             Hand::Stamp(request) => {
@@ -1607,10 +1614,12 @@ impl<'a> Replay<'a> {
                     .map(slot, RESPONSES + copy, &finish, &response);
                 let submitted = self.group.route.map(
                     GROUP,
-                    slot,
-                    RequestId(RESPONSES + copy),
-                    Some(finish),
-                    response,
+                    vec![Mapping {
+                        slot,
+                        id: RequestId(RESPONSES + copy),
+                        request: Some(finish),
+                        completion: response,
+                    }],
                 );
                 self.push(index, submitted, Vec::new());
             }

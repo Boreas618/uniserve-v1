@@ -283,11 +283,22 @@ use crate::runtime::{Open, Opened};
 /// tail of a segment query does not speak, so such a server refuses to succeed one that serves it
 /// (`storage_server::server::succession`) instead of answering its reclaim with the whole segment
 /// table; no request of an older version is answered differently.
-pub const VERSIONS: service::Versions = service::Versions::new(59, TAIL_PAGES);
+/// In version 63 ([`HOST_RESERVATIONS`]) a head reserves the exact units the stores of one reclaim
+/// take in a switch host region ([`Request::ReserveHost`], [`Request::EndReservation`]), which
+/// alone grows the region on the head's host, and its own attachment of the region binds its
+/// classes and parts and grows nothing ([`Request::AttachHost`]); the stores name their
+/// reservation on the session's queue pairs (buffer-pool runtime interface 23,
+/// `runtime::Request::Store::reservation`). A head of an older version attaches as before.
+pub const VERSIONS: service::Versions = service::Versions::new(59, HOST_RESERVATIONS);
 
 /// The protocol version from which a head's segment query resolves the cached blocks in the pages
 /// of a device arena's tail ([`TailPages`], [`Response::Cached`]).
 pub const TAIL_PAGES: u32 = 62;
+
+/// The protocol version from which a head reserves the units its reclaim's stores take in a
+/// switch host region ([`Request::ReserveHost`]) and its own attachment of the region grows
+/// nothing ([`Request::AttachHost`]).
+pub const HOST_RESERVATIONS: u32 = 63;
 
 /// How long a server of another host may take to respond to a request it responds from what it holds
 /// (a hello, a borrow or return of a lend, a task's submission, a connector's
@@ -989,10 +1000,31 @@ pub enum Request {
     Spans { since: u64 },
     /// From the connection that opened its engine's session (version 51): attach a temporary host
     /// region to the open session for switch-time KV offload, binding the stated classes and
-    /// per-group host parts. A head's units replace its previous demand
-    /// in the shared region. A peer maps the active prefix the head
-    /// reports. Responded with [`Response::HostAttached`].
+    /// per-group host parts. From version 63 a head's attachment grows the region by nothing:
+    /// its units are what [`Request::ReserveHost`] reserves. Before version 63 a head's units
+    /// replace its previous demand in the shared region. A peer (a session that states no parts)
+    /// maps the active prefix the head reports, and this host admits that prefix's memory.
+    /// Responded with [`Response::HostAttached`].
     AttachHost(crate::runtime::HostAttachment),
+    /// From the connection that opened its engine's session (version 63): reserve `units` free
+    /// units of the session's switch host region `region` for the stores of one reclaim, which
+    /// name the reservation (`runtime::Request::Store::reservation`) and take their units from it
+    /// alone, while every store that names none takes only the free units no reservation holds.
+    /// When fewer free units are unreserved, the region first grows by exactly the units it lacks,
+    /// to at most `limit` active units (the head's host budget for the region) within its address
+    /// range, once this host admits their memory. Responded with [`Response::HostReserved`], or
+    /// with [`Response::HostShort`], reserving and growing nothing, when the limit, the range or
+    /// this host's memory cannot hold the units it lacks.
+    ReserveHost {
+        region: String,
+        units: u32,
+        limit: u32,
+    },
+    /// From the connection that opened its engine's session (version 63): end reservation
+    /// `reservation` of the session; the units it still holds return to every store. A
+    /// reservation ends with its session too, and when the session detaches its region.
+    /// Responded with [`Response::ReservationEnded`].
+    EndReservation { reservation: u64 },
     /// From the connection that opened its engine's session (version 51): detach host region
     /// `region` from the open session. Once no open session names `region`, the pool retires it
     /// and the server releases its host parts. Responded with [`Response::HostDetached`].
@@ -1307,6 +1339,24 @@ pub enum Response {
     HostDetached {
         retired: bool,
     },
+    /// A [`Request::ReserveHost`] reserved its units under `reservation`; the region holds
+    /// `units` active units on this host, the prefix its parts' memory backs, which the head maps
+    /// and states to the hosts of its other parts.
+    HostReserved {
+        reservation: u64,
+        units: u32,
+    },
+    /// A [`Request::ReserveHost`] reserved nothing: the region lacks `units` units past its
+    /// unreserved free units and the growth its limit and address range allow; `bytes` is the
+    /// host memory of a growth this host could not admit (`0` when the limit or the range bound
+    /// it).
+    HostShort {
+        units: u32,
+        bytes: u64,
+    },
+    /// A [`Request::EndReservation`] ended the reservation, or found it ended with its session or
+    /// region already.
+    ReservationEnded,
     /// The caller now holds the exclusive per-GPU device measurement window ([`Request::WindowBegin`]).
     WindowEntered,
     /// The per-GPU device measurement window exited and settled the measured bytes ([`Request::WindowEnd`]).

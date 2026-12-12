@@ -1445,7 +1445,7 @@ impl Completion {
             return Err(wire_err_u8(
                 "completion variant ",
                 tag,
-                " is of no version this build speaks (21)",
+                " is of no version this build speaks (23)",
             ));
         };
         reader.end()?;

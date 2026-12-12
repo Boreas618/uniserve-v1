@@ -54,6 +54,7 @@ pub(crate) fn single_node(
     DaemonOptions {
         deployment: DEPLOYMENT.to_owned(),
         gpus: runtime.path().join("gpus"),
+        devices: daemon::Devices::All,
         runtime,
         nnodes: 1,
         node_rank: 0,

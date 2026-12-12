@@ -104,6 +104,13 @@ safetensors.workspace = true
 # `scheduler::policy`; the engine's own wasmtime compiles binary modules only.
 wat.workspace = true
 
+[features]
+# The replays of the worker group's control-plane obligations through every interleaving of their
+# recordings (`tests/it/obligations.rs`), which take a build without optimization tens of minutes,
+# become cases of the integration tests: the scheduler model's suite builds them with optimization
+# (`tools/verification/scheduler`), a serving build and the workspace's tests never do.
+verification = []
+
 # The integration tests' helper executable: the `storage-server` command, which the Storage Server
 # of a test that allocates device storage runs its Transfer Server from
 # (`CARGO_BIN_EXE_engine-helper`), as a daemon's server runs it from the `hlse` executable.

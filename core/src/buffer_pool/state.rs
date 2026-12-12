@@ -473,7 +473,8 @@ impl BufferPool {
             Target::Owner { owner, .. }
             | Target::Slot { owner }
             | Target::Import { owner, .. }
-            | Target::Memory { owner, .. } => self.workload.owners_find(client, owner).is_some(),
+            | Target::Memory { owner, .. }
+            | Target::Swap { owner, .. } => self.workload.owners_find(client, owner).is_some(),
             Target::Entry { .. } => true,
         }
     }
@@ -2818,13 +2819,15 @@ impl BufferPool {
                     Target::Import { .. } => true,
                     Target::Slot { .. } => false,
                     Target::Memory { .. } => true,
+                    Target::Swap { .. } => true,
                 };
                 let is_slot = !cp.fill && match cp.to {
                     Target::Slot { .. } => true,
                     Target::Owner { .. }
                     | Target::Entry { .. }
                     | Target::Import { .. }
-                    | Target::Memory { .. } => false,
+                    | Target::Memory { .. }
+                    | Target::Swap { .. } => false,
                 };
                 if is_priv {
                     count_inc(&mut cw, cp.write)?;
@@ -2981,7 +2984,8 @@ impl BufferPool {
                     | Target::Slot { .. } => true,
                     Target::Entry { remote: true, .. }
                     | Target::Import { .. }
-                    | Target::Memory { .. } => false,
+                    | Target::Memory { .. }
+                    | Target::Swap { .. } => false,
                 };
                 if is_worker {
                     let mut ri: usize = 0;
@@ -3593,7 +3597,8 @@ impl BufferPool {
                     | Target::Slot { .. } => true,
                     Target::Entry { remote: true, .. }
                     | Target::Import { .. }
-                    | Target::Memory { .. } => false,
+                    | Target::Memory { .. }
+                    | Target::Swap { .. } => false,
                 };
                 if is_worker {
                     has_worker = true;
@@ -4174,6 +4179,11 @@ impl BufferPool {
                         }
                     }
                     Target::Memory { .. } => {}
+                    Target::Swap { .. } => {
+                        if cp.fill {
+                            return Err("swap copy cannot be a fill copy".to_owned());
+                        }
+                    }
                 }
                 ci = ci + 1;
             }
@@ -4397,6 +4407,106 @@ impl BufferPool {
         self.validate_pins_visible(&makers)?;
         self.validate_fills_visible(&makers)?;
         self.validate_imported_sources()?;
+        self.validate_host_isolation()?;
+        Ok(())
+    }
+
+    /// Validates host isolation (`host_blocks_lent_wf`, P9) on a restored pool image: every owner
+    /// whose table names a block in host memory is lent.
+    fn validate_host_isolation(&self) -> (res: Result<(), String>)
+        requires
+            self.struct_inv(),
+        ensures
+            res.is_ok() ==> super::host_blocks_lent_wf(
+                self.workload.owners.map_view(),
+                self.handoffs.lends.dom_spec(),
+                self.store.blocks@,
+                self.topology.regions@,
+            ),
+    {
+        let mut oi: usize = 0;
+        while oi < self.workload.owners.len()
+            invariant
+                self.struct_inv(),
+                0 <= oi <= self.workload.owners.keys_spec().len(),
+                forall|j: int, c: int, k: int|
+                    0 <= j < oi
+                        && 0 <= c < self.workload.owners.vals_spec()[j].tables@.len()
+                        && 0 <= k < self.workload.owners.vals_spec()[j].tables@[c]@.len()
+                        && self.on_host_spec(#[trigger] self.workload.owners.vals_spec()[j].tables@[c]@[k].1.block_id_spec())
+                    ==> self.handoffs.lends.dom_spec().contains(self.workload.owners.keys_spec()[j]),
+            decreases self.workload.owners.keys_spec().len() - oi,
+        {
+            let key = *self.workload.owners.key_at(oi);
+            let lent = self.handoffs.lends.contains_key(&key);
+            let tables = &self.workload.owners.val_at(oi).tables;
+            let mut c: usize = 0;
+            while c < tables.len()
+                invariant
+                    self.struct_inv(),
+                    oi < self.workload.owners.keys_spec().len(),
+                    key == self.workload.owners.keys_spec()[oi as int],
+                    lent <==> self.handoffs.lends.dom_spec().contains(key),
+                    tables@ == self.workload.owners.vals_spec()[oi as int].tables@,
+                    0 <= c <= tables@.len(),
+                    forall|j: int, cc: int, k: int|
+                        0 <= j < oi
+                            && 0 <= cc < self.workload.owners.vals_spec()[j].tables@.len()
+                            && 0 <= k < self.workload.owners.vals_spec()[j].tables@[cc]@.len()
+                            && self.on_host_spec(#[trigger] self.workload.owners.vals_spec()[j].tables@[cc]@[k].1.block_id_spec())
+                        ==> self.handoffs.lends.dom_spec().contains(self.workload.owners.keys_spec()[j]),
+                    forall|cc: int, k: int|
+                        0 <= cc < c && 0 <= k < tables@[cc]@.len()
+                            && self.on_host_spec(#[trigger] tables@[cc]@[k].1.block_id_spec())
+                        ==> lent,
+                decreases tables@.len() - c,
+            {
+                let table = &tables[c];
+                let mut k: usize = 0;
+                while k < table.len()
+                    invariant
+                        self.struct_inv(),
+                        c < tables@.len(),
+                        table@ == tables@[c as int]@,
+                        0 <= k <= table@.len(),
+                        forall|kk: int| 0 <= kk < k && self.on_host_spec(#[trigger] table@[kk].1.block_id_spec()) ==> lent,
+                    decreases table@.len() - k,
+                {
+                    if !lent && self.lies_on_host(table[k].1.block_id()) {
+                        return Err("an owner that is not lent holds a block in host memory".to_owned());
+                    }
+                    k = k + 1;
+                }
+                proof {
+                    assert forall|cc: int, kk: int|
+                        0 <= cc < c + 1 && 0 <= kk < tables@[cc]@.len()
+                            && self.on_host_spec(#[trigger] tables@[cc]@[kk].1.block_id_spec())
+                    implies lent by {
+                        if cc == c as int {
+                            assert(table@[kk] == tables@[cc]@[kk]);
+                        }
+                    };
+                }
+                c = c + 1;
+            }
+            oi = oi + 1;
+        }
+        proof {
+            reveal(super::host_blocks_lent_wf);
+            self.workload.owners.lemma_wf_lens();
+            assert forall|o: (ClientId, OwnerId), c: int, p: u32|
+                self.workload.owners.map_view().dom().contains(o)
+                    && #[trigger] super::owner_names_host(self.workload.owners.map_view()[o], c, p, self.store.blocks@, self.topology.regions@)
+                implies self.handoffs.lends.dom_spec().contains(o)
+            by {
+                let j = choose|j: int| 0 <= j < self.workload.owners.keys_spec().len()
+                    && self.workload.owners.keys_spec()[j] == o;
+                self.workload.owners.lemma_map_view_at(j);
+                let table = self.workload.owners.vals_spec()[j].tables@[c]@;
+                let k = choose|k: int| 0 <= k < table.len() && (#[trigger] table[k]).0 == p;
+                assert(self.on_host_spec(table[k].1.block_id_spec()));
+            };
+        }
         Ok(())
     }
 
@@ -5300,7 +5410,8 @@ impl BufferPool {
             hi2 = hi2 + 1;
         }
 
-        // P2: pins are cached; entries are valid in their group's memory when spread == 1.
+        // P2: pins are cached; entries are valid in their group's memory when spread == 1, but a
+        // lent owner's blocks in host memory (P9), which an import reads and no step does.
         let mut oi3: usize = 0;
         while oi3 < self.workload.owners.len()
             invariant
@@ -5309,8 +5420,9 @@ impl BufferPool {
                 0 <= oi3 <= self.workload.owners.keys_spec().len(),
             decreases self.workload.owners.keys_spec().len() - oi3,
         {
-            let (client, _owner) = *self.workload.owners.key_at(oi3);
+            let (client, owner) = *self.workload.owners.key_at(oi3);
             let found = self.workload.owners.val_at(oi3);
+            let lent = self.handoffs.lends.contains_key(&(client, owner));
             let memory = self.memory(client, found.group);
             let gidx = self.workload.groups_find(client, found.group);
             let mut cls: usize = 0;
@@ -5343,7 +5455,8 @@ impl BufferPool {
                     if !held_item.is_private() && (bid >= shared_flag.len() || !shared_flag[bid]) {
                         return Err("owner pins a block that is not cached".to_owned());
                     }
-                    if spread.count() == 1 && !self.store.valid(bid).meets(spread) {
+                    let swapped = lent && self.lies_on_host(bid);
+                    if spread.count() == 1 && !self.store.valid(bid).meets(spread) && !swapped {
                         return Err("owner holds a block not valid in its group".to_owned());
                     }
                     tj = tj + 1;

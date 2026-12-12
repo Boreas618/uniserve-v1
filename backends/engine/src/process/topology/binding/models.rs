@@ -125,7 +125,7 @@ impl WeightBinding {
             rejection_sampling: options.rejection_sampling,
             drafter: options.drafter.clone(),
             package: options.package.clone(),
-            builtins: options.builtins.clone(),
+            builtins: Arc::clone(&options.builtins),
             ..self.target()
         }
     }
@@ -562,14 +562,14 @@ impl WeightBinding {
     ) -> Result<AddedWeights> {
         let serving = self.target();
         if crate::modules::computes_alike(
-            (&serving.builtins, serving.package.as_ref()),
+            (&serving.builtins, serving.package.as_deref()),
             (builtins, package),
         )? {
             return Ok(AddedWeights::default());
         }
         let target = Target {
-            builtins: builtins.clone(),
-            package: package.cloned(),
+            builtins: Arc::new(builtins.clone()),
+            package: package.cloned().map(Arc::new),
             ..serving
         };
 
@@ -644,7 +644,7 @@ impl WeightBinding {
                 })?;
         let sources = crate::modules::sources(
             &target.builtins,
-            target.package.as_ref(),
+            target.package.as_deref(),
             Some(serving_kernels.sources()),
         )?;
         let kernels = serving_kernels

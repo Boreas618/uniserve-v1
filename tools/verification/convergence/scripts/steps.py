@@ -49,6 +49,7 @@ SETS = {
     "acked", "parked", "tserving", "drained", "tleft", "texited", "prevExited",
     "relaunchDue", "sanHeld", "tlayouts", "retire", "scopes", "unavailable", "release", "asked", "stopped",
     "awaiting", "growHosts", "started", "reaped", "tlost", "trelaunchDue", "tstaying", "beside",
+    "held", "retiring",
 }
 # The fields whose lists name hosts.
 HOST_LISTS = {"hosts", "rhosts", "growHosts"}
@@ -183,7 +184,10 @@ def initial_daemon():
                  "stopped": [], "awaiting": [], "pending": []},
         "retention": {"on": False, "epochs": [], "hosts": [], "stopping": [], "unproven": False,
                       "began": False, "keeping": [], "failed": False},
-        "refusals": 0, "ended": [], "unavailable": [], "retire": [], "recs": {}, "trial": False,
+        "retirement": {"on": False, "retiring": [], "steps": [], "cursor": 0, "ticket": 0,
+                       "err": False},
+        "refusals": 0, "ended": [], "unavailable": [], "retire": [], "held": [], "recs": {},
+        "trial": False,
     }
 
 

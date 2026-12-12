@@ -786,6 +786,9 @@ mod tests {
                     ("Device", Some("properties")) => output(&Properties {
                         capability: (self.0, self.1),
                         multiprocessors: self.2,
+                        memory_bandwidth: 0,
+                        bf16_throughput: None,
+                        nvfp4_throughput: None,
                     }),
                     other => Err(hlse::Error::new(format!("unexpected call {other:?}"))),
                 }

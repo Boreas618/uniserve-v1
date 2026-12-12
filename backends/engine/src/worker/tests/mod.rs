@@ -1379,7 +1379,7 @@ fn a_shape_rolled_back_on_trial_captures_no_further_bucket() {
             ),
             drafter: None,
             package: stated.package.clone(),
-            builtins: stated.builtins.clone(),
+            builtins: Arc::clone(&stated.builtins),
         };
         let reshape = Arc::new(super::Reshape {
             options,

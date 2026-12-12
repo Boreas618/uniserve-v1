@@ -524,6 +524,25 @@ LEMMA RetentionFieldsS ==
   PROVE  WorldS(w2)
   BY DEF WorldS, RouteOK, DaemonRouted
 
+(* The retirement record's cursor, error and ticket changed, or the        *)
+(* retirement ended with the epochs awaiting retirement changed: daemon     *)
+(* fields no routing fact reads.                                            *)
+LEMMA RetirementFieldsS ==
+  ASSUME NEW w, WorldS(w), NEW a, NEW e, NEW t, NEW x
+  PROVE  /\ WorldS([w EXCEPT !.d.retirement.cursor = a, !.d.retirement.err = e, !.d.retirement.ticket = t])
+         /\ WorldS([w EXCEPT !.d.retirement = NoRetirement, !.d.retire = IF e THEN @ ELSE @ \ x])
+  <1> DEFINE w1 == [w EXCEPT !.d.retirement.cursor = a, !.d.retirement.err = e, !.d.retirement.ticket = t]
+             w2 == [w EXCEPT !.d.retirement = NoRetirement, !.d.retire = IF e THEN @ ELSE @ \ x]
+  <1>1. WorldOK(w1) /\ WorldOK(w2)
+    BY RetirementFieldsW DEF WorldS
+  <1>2. DOMAIN w = {"d", "out"} /\ DOMAIN w.d = DFields
+    BY WorldFactsS
+  <1>3. /\ w1.out = w.out /\ w1.d.u = w.d.u /\ w1.d.cont = w.d.cont /\ w1.d.active = w.d.active
+        /\ w2.out = w.out /\ w2.d.u = w.d.u /\ w2.d.cont = w.d.cont /\ w2.d.active = w.d.active
+    BY <1>2 DEF DFields
+  <1> QED
+    BY <1>1, <1>3, RetentionFieldsS
+
 -----------------------------------------------------------------------------
 (* What the machine sends.                                                  *)
 

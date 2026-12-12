@@ -35,6 +35,7 @@
 //! given connections and a [`Start`], the function that builds the [`Engine`]. The binary's
 //! start loads ranks and opens a session with the node's Storage Server; a test's builds fakes,
 //! and everything above that seam is the same code.
+pub(in crate::process) mod account;
 pub(in crate::process) mod daemon;
 pub(crate) mod host;
 pub(crate) mod jobs;
@@ -309,26 +310,26 @@ pub(super) fn run_epoch(
         // Load the schedule wasm module on a background thread while the ranks initialize their
         // communicators, profile models, and warm up graphs so schedule instantiation adds zero
         // wall-clock startup latency.
-        let builtins = launch.engine_config.builtins.clone();
+        let builtins = Arc::clone(&launch.engine_config.builtins);
         let package = launch.engine_config.package.clone();
         let schedule_ctx = ctx.clone();
         let schedule = std::thread::Builder::new()
             .name("engine-schedule-load".to_owned())
             .spawn(move || {
                 let _ctx = schedule_ctx.enter();
-                generation::schedule(&builtins, package.as_ref())
+                generation::schedule(&builtins, package.as_deref())
             })
             .context("starting schedule module load")?;
         // The packages' device slices, which a module built without them builds on demand, are
         // built beside the ranks' start too: only the schedulers' keys wait for them.
-        let builtins = launch.engine_config.builtins.clone();
+        let builtins = Arc::clone(&launch.engine_config.builtins);
         let package = launch.engine_config.package.clone();
         let slices_ctx = ctx;
         let slices = std::thread::Builder::new()
             .name("engine-slices".to_owned())
             .spawn(move || {
                 let _ctx = slices_ctx.enter();
-                crate::modules::slices(&builtins, package.as_ref())
+                crate::modules::slices(&builtins, package.as_deref())
                     .context("building the packages' device slices")
             })
             .context("starting the device slices' build")?;
@@ -830,36 +831,66 @@ impl EpochLoop {
             for output in &outputs {
                 select.recv(output);
             }
-            if let Ok(ready) = select.select_deadline(deadline) {
-                match ready.index() {
+            let waited = account::Turn::start();
+            let ready = select.select_deadline(deadline);
+            self.telemetry
+                .control
+                .end(waited, account::Work::WAIT, None);
+            if let Ok(ready) = ready {
+                // Each turn is accounted by the message it applies (`account`): the thread's
+                // time is what every stream's next token waits behind.
+                let turn = account::Turn::start();
+                let cpu_started = service::thread_cpu_us();
+                let work = match ready.index() {
                     0 => {
                         // The control thread holds a sender of its own inbox: it never closes.
-                        if let Ok(input) = ready.recv(&inbox) {
-                            self.input(background, input);
+                        match ready.recv(&inbox) {
+                            Ok(input) => {
+                                let work = account::Work::input(&input);
+                                self.input(background, input);
+                                work
+                            }
+                            Err(_) => account::Work::closed("input"),
                         }
                     }
-                    1 => {
-                        if let Ok(done) = ready.recv(&completed) {
+                    1 => match ready.recv(&completed) {
+                        Ok(done) => {
+                            let work = account::Work::completion(done.kind());
                             done.apply(&mut self, background);
+                            work
                         }
-                    }
+                        Err(_) => account::Work::closed("completion"),
+                    },
                     index => {
                         let scheduler = index - 2;
                         match ready.recv(&outputs[scheduler]) {
-                            Ok(output) => self.output(background, scheduler, output),
-                            Err(_) => self.fail(
-                                format!("scheduler {scheduler} stopped"),
-                                lifecycle::fault(
-                                    proto::process::FaultKind::Scheduler,
-                                    "its thread ended".to_owned(),
-                                    None,
-                                ),
-                            ),
+                            Ok(output) => {
+                                let work = account::Work::output(&output);
+                                self.output(background, scheduler, output);
+                                work
+                            }
+                            Err(_) => {
+                                self.fail(
+                                    format!("scheduler {scheduler} stopped"),
+                                    lifecycle::fault(
+                                        proto::process::FaultKind::Scheduler,
+                                        "its thread ended".to_owned(),
+                                        None,
+                                    ),
+                                );
+                                account::Work::closed("output")
+                            }
                         }
                     }
-                }
+                };
+                self.telemetry.control.end(turn, work, Some(cpu_started));
             }
+            let watched = account::Turn::start();
+            let cpu_started = service::thread_cpu_us();
             self.watch(Instant::now(), &mut in_flight);
+            self.telemetry
+                .control
+                .end(watched, account::Work::WATCH, Some(cpu_started));
         }
     }
 
@@ -2458,8 +2489,16 @@ mod tests {
             }
         };
 
-        // 1. First stage transition emits `Starting { stage: "meeting_peers" }`.
-        let first = recv_starting(&mut daemon);
+        // 1. First stage transition emits `Starting { stage: "meeting_peers" }`. A periodic
+        //    heartbeat may reach the daemon before it: the heartbeat's period counts from the
+        //    epoch loop's construction, not from the start thread's first report, so a slow start
+        //    thread lets one fire while startup is still in the stage it began in, `"starting"`.
+        let first = loop {
+            let state = recv_starting(&mut daemon);
+            if state.stage != "starting" {
+                break state;
+            }
+        };
         assert_eq!(first.stage, "meeting_peers");
 
         // 2. Advance to `"loading_ranks"` and confirm both the transition frame and a subsequent

@@ -283,11 +283,6 @@ enum Outbound {
 pub(crate) struct ConnectionManager {
     state: Mutex<ManagerState>,
     max_buffer_bytes: AtomicUsize,
-    /// The intake as the machine states it after its last step, `(open, outstanding)`
-    /// (`Connections::intake_open`, and `Connections::taking` plus `Connections::dialing`): what
-    /// wakes the accept loops when an exec stops or resumes the intake, and an exec's stop once
-    /// every granted take and dial settled.
-    intake: watch::Sender<(bool, u64)>,
     /// Write-locked by [`ConnectionManager::stop_accepting`] during daemon `exec` while every
     /// `drive_accept` cycle holds a read lock (`try_read_owned`), ensuring no handler call runs
     /// across the handover and every accepted compute request registers before stream pause.
@@ -362,6 +357,12 @@ impl Drop for Held {
 
 struct ManagerState {
     machine: Connections,
+    /// The intake as the machine states it after its last step, `(open, outstanding)`
+    /// (`Connections::intake_open`, and `Connections::taking` plus `Connections::dialing`): what
+    /// wakes the accept loops when an exec stops or resumes the intake, and an exec's stop once
+    /// every granted take and dial settled. Only [`Self::step`] sends it, under this state's
+    /// lock, so its last value is always the machine's ([`ConnectionManager::intake`]).
+    intake: watch::Sender<(bool, u64)>,
     live: BTreeMap<ConnId, LiveConnection>,
     next_id: u64,
     /// Cancelled once an exec's grace for the handler calls in flight ran out: each call still
@@ -375,8 +376,9 @@ struct ManagerState {
 
 impl ManagerState {
     /// Takes `input` and carries out the writes and closes it gives under the same lock, so they
-    /// reach each connection's writer in the machine's order; returns the other outputs: the
-    /// permits the caller acts on and the records.
+    /// reach each connection's writer in the machine's order, and publishes the intake the
+    /// machine then states; returns the other outputs: the permits the caller acts on and the
+    /// records.
     fn step(&mut self, input: Input) -> Vec<Output> {
         self.machine.take(input);
         let mut kept = Vec::new();
@@ -401,6 +403,17 @@ impl ManagerState {
                 other => kept.push(other),
             }
         }
+
+        // Published under the lock the step holds, so the values follow the machine's steps in
+        // their order. A value read after one step and sent after the lock was released could
+        // arrive after the value of a later step and stay the last one: an exec's stop would
+        // then wait for takes that settled, with no further step to correct it.
+        let intake = intake_of(&self.machine);
+        self.intake.send_if_modified(|published| {
+            let changed = *published != intake;
+            *published = intake;
+            changed
+        });
         kept
     }
 
@@ -454,16 +467,17 @@ impl ConnectionManager {
     pub(crate) fn new(max_buffer_bytes: usize) -> Arc<Self> {
         let machine = Connections::new([CLIENT_LISTENER, ADMIN_LISTENER]);
         let engine = machine.engine_alive().then(|| machine.engine_gen());
+        let intake = intake_of(&machine);
         Arc::new(Self {
             state: Mutex::new(ManagerState {
                 machine,
+                intake: watch::Sender::new(intake),
                 live: BTreeMap::new(),
                 next_id: 1,
                 abandon: CancellationToken::new(),
                 consumer: None,
             }),
             max_buffer_bytes: AtomicUsize::new(max_buffer_bytes),
-            intake: watch::Sender::new((true, 0)),
             accept_gate: Arc::new(tokio::sync::RwLock::new(())),
             engine: watch::Sender::new(engine),
             host_responses: arc_swap::ArcSwap::from_pointee(hlse::handler::HostResponses::default()),
@@ -516,13 +530,13 @@ impl ConnectionManager {
         let manager = Arc::new(Self {
             state: Mutex::new(ManagerState {
                 machine,
+                intake: watch::Sender::new(intake),
                 live: BTreeMap::new(),
                 next_id,
                 abandon: CancellationToken::new(),
                 consumer: None,
             }),
             max_buffer_bytes: AtomicUsize::new(default_limit),
-            intake: watch::Sender::new(intake),
             accept_gate: Arc::new(tokio::sync::RwLock::new(())),
             engine: watch::Sender::new(engine),
             host_responses: arc_swap::ArcSwap::from_pointee(hlse::handler::HostResponses::default()),
@@ -547,7 +561,6 @@ impl ConnectionManager {
             if let Some(fault) = refusal(&finished) {
                 anyhow::bail!("the restored connections refused their adoption: {fault}");
             }
-            manager.intake.send_replace(intake_of(&state.machine));
         }
         Ok(manager)
     }
@@ -619,7 +632,7 @@ impl ConnectionManager {
         listener: Listener,
         accepting: CancellationToken,
     ) -> io::Result<()> {
-        let mut intake = self.intake.subscribe();
+        let mut intake = self.intake();
         let mut exhaust_backoff = Duration::from_millis(10);
         loop {
             let Some(take) = self.take(listener_id) else {
@@ -685,11 +698,7 @@ impl ConnectionManager {
     /// A take of one connection from `listener`'s backlog, when the machine grants it (its
     /// [`Grant`]); `None` while an exec stops the intake.
     pub(crate) fn take(self: &Arc<Self>, listener: ListenerId) -> Option<Take> {
-        let mut state = service::lock(&self.state);
-        let outputs = state.step(Input::Take { listener });
-        let intake = intake_of(&state.machine);
-        drop(state);
-        self.intake.send_replace(intake);
+        let outputs = service::lock(&self.state).step(Input::Take { listener });
         let grant = outputs.into_iter().find_map(|output| match output {
             Output::Grant(grant) => Some(grant),
             _ => None,
@@ -700,13 +709,16 @@ impl ConnectionManager {
         })
     }
 
-    /// Steps the machine's intake with `input` and publishes the intake it then states.
+    /// Steps the machine's intake with `input`, which publishes the intake it then states.
     fn step_intake(&self, input: Input) {
-        let mut state = service::lock(&self.state);
-        let _ = state.step(input);
-        let intake = intake_of(&state.machine);
-        drop(state);
-        self.intake.send_replace(intake);
+        let _ = service::lock(&self.state).step(input);
+    }
+
+    /// The intake as the machine states it after each of its steps, `(open, outstanding)`: what
+    /// the accept loops and an exec's stop of the intake wait on. Takes the state's lock, so the
+    /// caller must not hold it.
+    fn intake(&self) -> watch::Receiver<(bool, u64)> {
+        service::lock(&self.state).intake.subscribe()
     }
 
     /// Registers one already-connected TCP or Unix stream under `listener_id` in [`Connections`]
@@ -757,7 +769,6 @@ impl ConnectionManager {
         let id: ConnId = state.next_id;
         state.next_id = state.next_id.saturating_add(1);
         let outputs = state.step(grant.accepted(id));
-        self.intake.send_replace(intake_of(&state.machine));
         let accepted = outputs.iter().any(
             |output| matches!(output, Output::Accepted(accepted) if accepted.connection() == id),
         );
@@ -893,7 +904,7 @@ impl ConnectionManager {
     /// still running past [`ACCEPT_GRACE`], leaving their bytes unread). Dropping the returned
     /// [`AcceptStop`] resumes both if the exec does not replace the process.
     pub(crate) async fn stop_accepting(self: &Arc<Self>) -> AcceptStop {
-        let mut intake = self.intake.subscribe();
+        let mut intake = self.intake();
         self.step_intake(Input::StopIntake);
         let mut stop = AcceptStop {
             manager: Arc::clone(self),

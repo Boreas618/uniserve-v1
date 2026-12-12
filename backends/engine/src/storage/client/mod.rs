@@ -67,7 +67,7 @@ use storage::runtime::{Open, Opened};
 use storage::{Claim, Client, Key, Location, Quota, Role, Scope, StorageTag, TensorRecord};
 
 pub(crate) use accounting::{AccountingGuard, ReclaimGpuInfo};
-use accounting::{DeviceAccounting, SanitizerAccounting, ServingAccounting};
+use accounting::{DeltaLedger, DeviceAccounting, SanitizerAccounting, ServingAccounting};
 #[cfg(test)]
 pub(in crate::storage) use rpc::available_device_room_from_quotas;
 use transport::{FullDuplex, unexpected_response};
@@ -391,16 +391,6 @@ impl StorageClient {
         &self.inner.buffers
     }
 
-    /// Registers `device` with `platform::private` so every private VMM allocation
-    /// (`StorageTag::Private` or `StorageTag::Sanitizer`) pre-books against the Storage Server
-    /// before `cuMemCreate` and every [`platform::private::MeasuredWindow`] serializes through a
-    /// dedicated Storage Server connection without deadlocking on `self.state`.
-    ///
-    /// Serving ranks register into the per-device [`DeviceAccounting`] (one entry per distinct
-    /// epoch on `device`) so co-resident co-resident epochs seamlessly share `platform::private` and a
-    /// retiring slot cleanly zeroes its own `ProcessQuota` without tearing down accounting for
-    /// surviving slots. Returns `Ok(None)` if another rank of the same epoch already registered
-    /// `device`.
     /// Registers the active isolated [`platform::private::PrivateScope`]'s sanitizer accounting
     /// backend on `device`, enforcing `memory_limit` before any raising Storage Server reservation.
     pub(crate) fn register_sanitizer_device(
@@ -454,6 +444,17 @@ impl StorageClient {
         lock(&self.inner.sanitizer_accounting).insert(device, Arc::downgrade(backend));
     }
 
+    /// Registers `device` with `platform::private` for a serving rank of this client's epoch, so
+    /// every private VMM allocation pre-books against the Storage Server before `cuMemCreate` and
+    /// every [`platform::private::MeasuredWindow`] serializes through a dedicated Storage Server
+    /// connection without deadlocking on `self.state`.
+    ///
+    /// The private storage the epoch's threads create in its serving private scope is booked on
+    /// this client's connection under the epoch itself. The process's driver memory and the
+    /// default scope's private storage are booked once per OS process and device through the
+    /// per-device [`DeviceAccounting`] (one entry per distinct epoch on `device`), so a retiring
+    /// slot zeroes only what it held for the process without tearing down accounting for surviving
+    /// slots. Returns `Ok(None)` if another rank of the same epoch already registered `device`.
     pub(crate) fn register_private_device(
         self: &Arc<Self>,
         background: &Background,
@@ -484,6 +485,9 @@ impl StorageClient {
             total,
             client: dedicated,
             active: AtomicBool::new(false),
+            ledger: Mutex::new(DeltaLedger::default()),
+            raising: Mutex::new(()),
+            scope: platform::private::current_scope(),
         });
         Ok(hub.register_slot(background, self.inner.epoch, backend)?)
     }
@@ -495,8 +499,8 @@ impl StorageClient {
         DeviceAccounting::for_device(device).record_baseline_process(bytes);
     }
 
-    /// Returns the retiring same-process predecessor `(process, private)` bytes snapshotted when
-    /// this client's epoch superseded an active older epoch on `device`, or zeros otherwise.
+    /// Returns the retiring same-process predecessor driver bytes snapshotted when this client's
+    /// epoch superseded an active older epoch on `device`, or zero otherwise.
     pub(crate) fn co_resident_predecessor_bytes(&self, device: DeviceId) -> CoResidentPredecessor {
         DeviceAccounting::for_device(device).co_resident_predecessor(self.inner.epoch)
     }

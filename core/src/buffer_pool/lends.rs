@@ -838,8 +838,10 @@ impl BufferPool {
             super::borrows_preserved(*old(self), *final(self)),
             super::live_copies_preserved(*old(self), *final(self)),
     {
-        let lender = match self.lends_remove(client, owner) {
-            Some(queue) => queue,
+        // The lend ends with its owner: the owner goes first, so that no owner outlives its lend
+        // holding a host block ([`super::host_blocks_lent_wf`]).
+        let lender = match self.handoffs.lends_find(client, owner) {
+            Some(idx) => (client, self.handoffs.lends.val_at(idx).1),
             None => {
                 proof {
                     super::lemma_reclaim_frame_preserves(*old(self), *self);
@@ -881,6 +883,7 @@ impl BufferPool {
                     self._ghost_priv@ == old(self)._ghost_priv@,
                     self._ghost_commit@ == old(self)._ghost_commit@,
                     0 <= i <= blocks@.len(),
+                    !self.workload.owners.dom_spec().contains((client, owner)),
                     forall|b: BlockId| #[trigger] held_at(old(self)._ghost_priv@, b) <= held_at(old(self)._ghost_held@, b)
                         && held_at(old(self)._ghost_commit@, b) <= held_at(old(self)._ghost_held@, b),
                     forall|b: BlockId| #[trigger] held_at(after_rm, b)
@@ -921,6 +924,7 @@ impl BufferPool {
                 assert(blocks@.subrange(0, blocks@.len() as int) =~= blocks@);
             }
         }
+        let _ = self.lends_remove(client, owner);
         self.sweep();
         let ghost after_sweep = *self;
         proof {
@@ -2504,7 +2508,9 @@ impl BufferPool {
                             blocks.push((class, at));
                         }
                         if let Some(oi) = self.workload.owners_find(client, owner) {
-                            if (class as usize) < self.workload.owners.val_at(oi).tables.len() {
+                            if (class as usize) < self.workload.owners.val_at(oi).tables.len()
+                                && self.may_name(client, owner, dst_bid)
+                            {
                                 self.retain_block(dst_bid);
                                 proof {
                                     self.workload.owners.lemma_map_view_at(oi as int);
@@ -2565,6 +2571,11 @@ impl BufferPool {
             Ok(idx) => self.workload.owners.val_at(idx).group,
             Err(c) => return Err(c),
         };
+        // A lend whose swap to host memory runs is read once its copies landed: the pages the
+        // lend names change when they do.
+        if lender.endpoint.is_none() && self.swapping(lender.session, lender.owner) {
+            return Err(Cause::Copy);
+        }
         let memory = self.memory(client, group);
         proof {
             assert forall|b: BlockId|
@@ -3178,7 +3189,7 @@ impl BufferPool {
             let mut allocated: Vec<BlockId> = Vec::new();
             if !self.paged_class(client, class) {
                 let encoding = self.topology.representation(client, class);
-                allocated = self.obtain(region, class, encoding, count, size, Validity::In(memory));
+                allocated = self.obtain((region, None), class, encoding, count, size, Validity::In(memory));
                 if allocated.len() < count as usize {
                     // Nothing of the import is held: what was taken goes back.
                     let ghost alloc_v = allocated;
@@ -3709,7 +3720,7 @@ impl BufferPool {
 
     /// Mounts one pre-deduplicated `imported_sources` entry into `owner`'s table as `Held::Shared`
     /// and appends its stated pages to `runs`, preserving metadata of all `ghost_held` blocks.
-    fn mount_imported_reused(
+    pub(super) fn mount_imported_reused(
         &mut self,
         client: ClientId,
         owner: OwnerId,
@@ -3761,7 +3772,9 @@ impl BufferPool {
                 pi = pi + 1;
             }
             if let Some(oi) = self.workload.owners_find(client, owner) {
-                if (class as usize) < self.workload.owners.val_at(oi).tables.len() {
+                if (class as usize) < self.workload.owners.val_at(oi).tables.len()
+                    && self.may_name(client, owner, dst_bid)
+                {
                     let ghost pre_blocks = self.store.blocks@;
                     self.retain_block(dst_bid);
                     proof {
@@ -3918,7 +3931,9 @@ impl BufferPool {
             pi = pi + 1;
         }
         if let Some(oi) = self.workload.owners_find(client, owner) {
-            if (class as usize) < self.workload.owners.val_at(oi).tables.len() {
+            if (class as usize) < self.workload.owners.val_at(oi).tables.len()
+                && self.may_name(client, owner, mount_bid)
+            {
                 self.retain_block(mount_bid);
                 let ghost post_ret_blocks = self.store.blocks@;
                 proof {
@@ -4015,7 +4030,9 @@ impl BufferPool {
             pi = pi + 1;
         }
         if let Some(oi) = self.workload.owners_find(client, owner) {
-            if (class as usize) < self.workload.owners.val_at(oi).tables.len() {
+            if (class as usize) < self.workload.owners.val_at(oi).tables.len()
+                && self.may_name(client, owner, write_id)
+            {
                 let ghost pre_owners = self.workload.owners;
                 self.own_block(write_id);
                 let ghost post_own_blocks = self.store.blocks@;
@@ -4063,7 +4080,7 @@ impl BufferPool {
     /// (`Held::Shared`) when `source_opt` names an immutable shareable source block of open session
     /// `client`, otherwise mounts `Held::Private`.
     #[verifier::spinoff_prover]
-    fn mount_imported_copy_slot(
+    pub(super) fn mount_imported_copy_slot(
         &mut self,
         (client, owner, class, at): (ClientId, OwnerId, u8, u32),
         write_id: BlockId,

@@ -842,6 +842,7 @@ fn same_request_ignoring_stamps(lhs: &Request, rhs: &Request) -> bool {
         | Request::Pin { .. }
         | Request::Clone { .. }
         | Request::Evict { .. }
+        | Request::EvictHost { .. }
         | Request::Load { .. }
         | Request::Store { .. }
         | Request::Save { .. }
@@ -855,7 +856,8 @@ fn same_request_ignoring_stamps(lhs: &Request, rhs: &Request) -> bool {
         | Request::Instance
         | Request::Lease { .. }
         | Request::Owners
-        | Request::Take { .. } => lhs == rhs,
+        | Request::Take { .. }
+        | Request::SwapOut { .. } => lhs == rhs,
     }
 }
 

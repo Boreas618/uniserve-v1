@@ -8,6 +8,8 @@
 
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -37,6 +39,41 @@ impl<P: Serialize + DeserializeOwned> crate::Message for HandoverReply<P> {
 
     fn decode(payload: &[u8]) -> io::Result<Self> {
         crate::msgpack::decode_lenient(payload)
+    }
+}
+
+/// The files a process restored from its predecessor's checkpoint and does not own yet: the
+/// sockets and records at the predecessor's paths stay the predecessor's while it serves, so a
+/// successor that refuses the handover, or cannot tell its predecessor that it serves, removes
+/// none of them as it drops what it restored. Once the successor told its predecessor that it
+/// serves ([`HandoverReply::Serving`]), it calls [`Inheritance::serve`], and every file restored
+/// under the inheritance is its own from then on, removed when it stops. Clones share one state.
+#[derive(Debug, Clone, Default)]
+pub struct Inheritance(Arc<AtomicBool>);
+
+impl Inheritance {
+    /// The files of a handover that has not passed: removed by no one this process restored.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The files of a process that owns what it restores at once, as a restore within one
+    /// process does.
+    pub fn owned() -> Self {
+        let inheritance = Self::new();
+        inheritance.serve();
+        inheritance
+    }
+
+    /// This process serves in its predecessor's place: the files restored under this
+    /// inheritance are its own.
+    pub fn serve(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    /// Whether this process owns the files restored under this inheritance.
+    pub fn owns(&self) -> bool {
+        self.0.load(Ordering::Acquire)
     }
 }
 

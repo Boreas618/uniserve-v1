@@ -459,6 +459,7 @@ impl BufferPool {
         let prev = self.workload.groups.insert((client, group), found);
         let ghost pre_sync_regions = self.topology.regions@;
         sync_immutable_partners(&mut self.topology.regions, &self.workload.groups);
+        proof { super::swap::lemma_host_lent_meta(*old(self), *self); }
         proof {
             reveal(crate::collections::dense_insert_vals_spec);
             lemma_regions_partner_only_preserves(
@@ -751,6 +752,7 @@ impl BufferPool {
         let ghost pre_sync_regions = self.topology.regions@;
         if res.is_some() {
             sync_immutable_partners(&mut self.topology.regions, &self.workload.groups);
+        proof { super::swap::lemma_host_lent_meta(*old(self), *self); }
         }
         proof {
             reveal(crate::collections::dense_remove_vals_spec);
@@ -1982,6 +1984,9 @@ impl BufferPool {
                 at,
                 count,
             } => self.take_lent(queue, owner, (session, lent), (class, at, count)),
+            Request::SwapOut { owner, reservations } => {
+                self.swap_out(queue, id, owner, reservations.as_slice())
+            }
             Request::Pin {
                 owner,
                 class,
@@ -2034,7 +2039,10 @@ impl BufferPool {
                     }
                 },
             },
-            Request::Evict { .. } | Request::List | Request::SetTarget { .. } => Err(Cause::Request),
+            Request::Evict { .. }
+            | Request::EvictHost { .. }
+            | Request::List
+            | Request::SetTarget { .. } => Err(Cause::Request),
             Request::Clone {
                 owner,
                 class,
@@ -2047,10 +2055,17 @@ impl BufferPool {
                 at,
                 keys,
             } => self.load(queue, id, owner, class, at, keys.as_slice()),
+            // A remote store takes no host region's units, so it names no reservation.
+            Request::Store {
+                tier: Medium::Remote,
+                reservation: Some(_),
+                ..
+            } => Err(Cause::Request),
             Request::Store {
                 group,
                 keys,
                 tier: Medium::Remote,
+                reservation: None,
             } => {
                 if self.workload.groups_find(queue.0, group).is_none() {
                     Err(Cause::Group)
@@ -2058,8 +2073,8 @@ impl BufferPool {
                     self.put(queue, id, keys.as_slice())
                 }
             }
-            Request::Store { group, keys, tier } => {
-                self.store(queue, id, group, keys.as_slice(), tier)
+            Request::Store { group, keys, tier, reservation } => {
+                self.store(queue, id, group, keys.as_slice(), tier, reservation)
             }
             Request::Save { owner, key, units } => self.save(queue, id, owner, key, units),
             Request::Restore { owner, key } => self.restore(queue, id, owner, key),

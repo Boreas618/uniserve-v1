@@ -31,11 +31,15 @@ use crate::batch::{BatchId, Capacity, ErrorCode, ScheduleOutput};
 ///   device. The runner derives the device row record `prepare_inputs` reads (`[rows, 6]`: slot,
 ///   first token, tokens, extent, a staged row's first draw and cache position, `u32::MAX` to
 ///   continue at the slot's length) from these columns alone.
-/// - `map`: the device tables' only writer. A completion of the buffer pool that places, moves or
-///   frees pages, with the request it responds (`None` for a completion that responds to no
-///   request) and that request's number, is applied to `group`'s device tables before the
-///   group's next batch launches, under `slot` (the slot row of the request's owner on that
-///   group; `u32::MAX` for a completion that names no owner):
+/// - `map`: the device tables' only writer. Each [`Mapping`] of the call, in order, is a
+///   completion of the buffer pool that places, moves or frees pages, with the request it
+///   responds (`None` for a completion that responds to no request) and that request's number;
+///   it is applied to `group`'s device tables before the group's next batch launches, under its
+///   `slot` (the slot row of the request's owner on that group; `u32::MAX` for a completion that
+///   names no owner). A call hands the workers one job for all its mappings, which they apply
+///   in the call's order as the group's consecutive table jobs, exactly as consecutive calls of
+///   one mapping each would be applied: the many moves of a shrinking arena cost one hand-off
+///   per call rather than one per move:
 ///   - `Attach` / `Attached`: the owner holds `slot`;
 ///   - `Grow` / `Place { owner, blocks }`: each new block `(class, position, pages)` is entered in
 ///     the owner's per-layer page tables of its class (an appended context: one page per layer
@@ -69,19 +73,23 @@ pub trait Executor: Send {
     /// Runs a batch on its group.
     fn submit(&self, batch: ScheduleOutput);
 
-    /// Applies a completion of the buffer pool to `group`'s device tables (the contract above),
-    /// with the request it responds, if any.
-    fn map(
-        &self,
-        group: GroupId,
-        slot: u32,
-        id: storage::runtime::RequestId,
-        request: Option<storage::runtime::Request>,
-        completion: storage::runtime::Completion,
-    );
+    /// Applies completions of the buffer pool to `group`'s device tables, in order (the contract
+    /// above), each with the request it responds, if any.
+    fn map(&self, group: GroupId, mappings: Vec<Mapping>);
 
     /// Applies requests to `group`'s device tables and returns them stamped.
     fn stamp(&self, group: GroupId, requests: Vec<storage::runtime::Request>);
+}
+
+/// A completion of the buffer pool for a group's device tables ([`Executor::map`]): the slot row
+/// it is entered under (`u32::MAX` when it names no owner), the number of the request it
+/// responds (0 for one that responds to none), that request, and the completion.
+#[derive(Clone, Debug)]
+pub struct Mapping {
+    pub slot: u32,
+    pub id: storage::runtime::RequestId,
+    pub request: Option<storage::runtime::Request>,
+    pub completion: storage::runtime::Completion,
 }
 
 /// A fault of the schedule: what ends or unregisters the implementation that serves.
@@ -255,6 +263,34 @@ impl Clock {
     }
 }
 
+/// The reservations of switch host regions that the host stores of one reclaim take their units
+/// from, by context class: each the number the buffer pool answered the engine's
+/// `Request::ReserveHost` of the class's region with. A store of a class named here names its
+/// reservation (`runtime::Request::Store::reservation`) and takes units from it alone; a store of
+/// a class not named here (one the session gives a permanent host tier, or one with nothing to
+/// keep) takes only the free units no reservation holds, as every other host store does.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Reservations(Option<Arc<[(u8, u64)]>>);
+
+impl Reservations {
+    /// The reservations `by_class` states, each `(class, reservation)`.
+    pub fn new(by_class: Vec<(u8, u64)>) -> Self {
+        if by_class.is_empty() {
+            return Self::default();
+        }
+        Self(Some(by_class.into()))
+    }
+
+    /// The reservation the stores of `class` take their units from, if any.
+    pub(crate) fn of(&self, class: u8) -> Option<u64> {
+        self.0
+            .as_deref()?
+            .iter()
+            .find(|(reserved, _)| *reserved == class)
+            .map(|&(_, reservation)| reservation)
+    }
+}
+
 /// The authority a scheduler has to make room for a bound.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BoundMode {
@@ -269,20 +305,45 @@ pub enum BoundMode {
     /// tail pages by address (`Message::TailPages`). The scheduler places pages but does not
     /// know which page a mapped cached block occupies, so these keys alone tell which running
     /// requests hold pages past the bound and which of their blocks the host must keep before
-    /// they give way; the blocks below the bound stay on the device.
-    Reclaim { yields: Option<Arc<[Key]>> },
+    /// they give way; the blocks below the bound stay on the device. `reservations` are those
+    /// the engine made for the host copies of the tail ([`Message::TailDemand`]): every host
+    /// store the bound issues to keep a block of the tail takes its units from them, both the
+    /// yield's and, in a pass that does not yield, the store of a block that lost its last
+    /// holder while the bound waited.
+    Reclaim {
+        yields: Option<Arc<[Key]>>,
+        reservations: Reservations,
+    },
 }
 
 impl BoundMode {
     pub(super) fn yields(&self) -> bool {
-        matches!(self, Self::Yield | Self::Reclaim { yields: Some(_) })
+        matches!(
+            self,
+            Self::Yield
+                | Self::Reclaim {
+                    yields: Some(_),
+                    ..
+                }
+        )
     }
 
     /// The published blocks past the bound whose holders give way, when the mode states them.
     pub(super) fn yielded_tail(&self) -> Option<&[Key]> {
         match self {
-            Self::Reclaim { yields: Some(tail) } => Some(tail),
-            Self::Wait | Self::Yield | Self::Reclaim { yields: None } => None,
+            Self::Reclaim {
+                yields: Some(tail), ..
+            } => Some(tail),
+            Self::Wait | Self::Yield | Self::Reclaim { yields: None, .. } => None,
+        }
+    }
+
+    /// The reservations the host stores of the bound take their units from: those a reclaim
+    /// states, else none (every store of the bound takes the unreserved free units).
+    pub(in crate::scheduler) fn reservations(&self) -> Option<&Reservations> {
+        match self {
+            Self::Reclaim { reservations, .. } => Some(reservations),
+            Self::Wait | Self::Yield => None,
         }
     }
 }
@@ -304,7 +365,8 @@ pub enum StoreLoss {
     /// The host tier of the block's class was detached while the store was in flight.
     Detached,
     /// The store never reached the pool: the block's class takes no more stores, or an earlier
-    /// store of the same group and class failed, so the rest of that bucket was dropped.
+    /// store of the same group and class under the same reservation failed, so the rest of that
+    /// reservation's queue was dropped.
     Dropped,
 }
 
@@ -332,7 +394,8 @@ impl fmt::Display for StoreLoss {
             Self::Dropped => write!(
                 formatter,
                 "its store was dropped before it reached the buffer pool: the class takes no \
-                 more stores, or an earlier store of the same group and class failed"
+                 more stores, or an earlier store of the same group and class under the same \
+                 reservation failed"
             ),
         }
     }
@@ -408,10 +471,6 @@ pub struct TailState {
     pub past_unowned: usize,
     /// Number of running requests holding pages strictly past the proposed unit bound.
     pub past_running: usize,
-    /// Exact count of blocks per context class currently stored in the host tier
-    /// (`Contexts::tier_blocks`, deduplicated by digest), replacing monotonic cumulative counters
-    /// so incremental host growth reflects authoritative live host occupancy.
-    pub hosted_by_class: Vec<u32>,
     /// Exact live additional unit demand queued on this arena from pending handoff imports and
     /// active shortage requests (`0` when no import or shortage awaits space on this arena).
     pub pending_demand: u32,

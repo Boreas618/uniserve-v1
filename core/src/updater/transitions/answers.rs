@@ -25,7 +25,9 @@ impl Updater {
             Input::Adopt {
                 records,
                 unavailable,
-            } => self.adopt(records, unavailable),
+                retire,
+                held,
+            } => self.adopt(records, unavailable, retire, held),
             Input::Apply { spec, now_ns } => self.apply_update(spec, now_ns),
             Input::Events { events, now_ns } => self.handle_events(events, now_ns),
             Input::Commit { now_ns } => self.handle_commit(now_ns),
@@ -56,6 +58,7 @@ impl Updater {
                 epochs,
                 hosts,
             } => self.retain(engines, ended, epochs, hosts),
+            Input::Retire { nodes, hosts } => self.retire_queued(nodes, hosts),
         }
     }
 
@@ -205,7 +208,12 @@ impl Updater {
                 self.reply(ticket, Effect::Spawn { index, host, launch }, outcome, now_ns);
             }
             Effect::Claim { host, epoch } => {
-                self.reply(ticket, Effect::Claim { host, epoch }, outcome, now_ns);
+                if self.retirement_claims(ticket) {
+                    // The claim of a retirement, which runs only while no update is in flight.
+                    self.retirement_claimed(outcome);
+                } else {
+                    self.reply(ticket, Effect::Claim { host, epoch }, outcome, now_ns);
+                }
             }
             Effect::KeepWeights { host, .. } => {
                 // Only a retention keeps weights: the end of one that is not the retention in

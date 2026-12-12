@@ -59,6 +59,14 @@ impl Client {
         Self::open(Connection::new(UnixStream::connect(socket)?)?, role, None)
     }
 
+    /// Connect to the server at `socket` as `role`, saying hello in `window` alone rather than
+    /// in this build's whole window: as a client of an older build that speaks no newer
+    /// version than `window` does.
+    pub fn connect_speaking(socket: &Path, role: Role, window: service::Versions) -> Result<Self> {
+        let connection = Connection::new(UnixStream::connect(socket)?)?;
+        Self::open_in(connection, role, None, None, window)
+    }
+
     /// Say hello as `role` on `connection`, a connection to this host's server that exists
     /// already: a child's channel, whose other end the server made and keeps as the child's own
     /// (its Mooncake connector's or its Transfer Server's).
@@ -173,13 +181,24 @@ impl Client {
     }
 
     fn open_with(
-        mut connection: Connection,
+        connection: Connection,
         role: Role,
         secret: Option<&PeerSecret>,
         interrupt: Option<(BorrowedFd<'_>, Instant)>,
     ) -> Result<Self> {
+        Self::open_in(connection, role, secret, interrupt, VERSIONS)
+    }
+
+    /// [`Self::open_with`] in the versions of `window`.
+    fn open_in(
+        mut connection: Connection,
+        role: Role,
+        secret: Option<&PeerSecret>,
+        interrupt: Option<(BorrowedFd<'_>, Instant)>,
+        window: service::Versions,
+    ) -> Result<Self> {
         let remote = secret.is_some();
-        let hello = Hello::new(VERSIONS, role);
+        let hello = Hello::new(window, role);
         connection.send(&ClientMessage::Hello(hello.clone()))?;
         let (interrupt_fd, deadline) = match interrupt {
             Some((fd, deadline)) => (Some(fd), Some(deadline)),
@@ -202,7 +221,7 @@ impl Client {
             other => return Err(Error::Protocol(format!("{other:?} before a welcome"))),
         };
         let version = welcome
-            .version(VERSIONS)
+            .version(window)
             .map_err(Error::Protocol)?
             .ok_or_else(|| Error::Protocol("the server refused the hello unstated".into()))?;
         Ok(Self {
@@ -1327,6 +1346,43 @@ impl Client {
                 limit,
             } => Ok((region, units, limit)),
             other => Err(unexpected("attach_host", &other)),
+        }
+    }
+
+    /// See [`Request::ReserveHost`]: reserve `units` free units of switch host region `region`
+    /// of the open session, growing it to at most `limit` active units, returning
+    /// `Ok((reservation, active_units))`, or `Err(lacking_units)` when it reserved nothing.
+    pub fn reserve_host(
+        &mut self,
+        region: String,
+        units: u32,
+        limit: u32,
+    ) -> Result<std::result::Result<(u64, u32), u32>> {
+        match self
+            .request(
+                &Request::ReserveHost {
+                    region,
+                    units,
+                    limit,
+                },
+                &[],
+            )?
+            .0
+        {
+            Response::HostReserved { reservation, units } => Ok(Ok((reservation, units))),
+            Response::HostShort { units, .. } => Ok(Err(units)),
+            other => Err(unexpected("reserve_host", &other)),
+        }
+    }
+
+    /// See [`Request::EndReservation`]: end reservation `reservation` of the open session.
+    pub fn end_reservation(&mut self, reservation: u64) -> Result<()> {
+        match self
+            .request(&Request::EndReservation { reservation }, &[])?
+            .0
+        {
+            Response::ReservationEnded => Ok(()),
+            other => Err(unexpected("end_reservation", &other)),
         }
     }
 

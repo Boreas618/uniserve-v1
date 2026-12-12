@@ -1630,6 +1630,16 @@ pub(crate) enum Target {
         group: GroupId,
         from: u8,
     },
+    /// A host block that a lent owner's position names once the copy landed
+    /// ([`crate::storage::Request::SwapOut`]): with no key, the owner's private block there;
+    /// with a key, its session's one host copy of a shared device block, which the session's
+    /// import index then holds under that key and the owner pins.
+    Swap {
+        owner: OwnerId,
+        class: u8,
+        at: u32,
+        key: Option<ImportSourceKey>,
+    },
 }
 
 /// A copy in flight, run by a worker, the Transfer Server or the

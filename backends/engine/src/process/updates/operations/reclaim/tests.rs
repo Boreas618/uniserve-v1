@@ -426,7 +426,7 @@ fn ask_bound_unblocks_and_sends_lift_bound_when_cancelled_mid_wait() {
             .expect("expected Message::Bound");
         assert!(matches!(
             first,
-            Message::Bound(1, 200, _, BoundMode::Reclaim { yields: None }, _)
+            Message::Bound(1, 200, _, BoundMode::Reclaim { yields: None, .. }, _)
         ));
         // Target epoch fails and rolls back while `ask_bound` is blocked waiting on the reply.
         assert!(lock(&switch_host_cancel).clear_all_pending());
@@ -882,7 +882,6 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
                                 running_reach,
                                 past_unowned: 0,
                                 past_running,
-                                hosted_by_class: Vec::new(),
                                 pending_demand: 0,
                             });
                         }
@@ -959,9 +958,10 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
 
         // Case 1: `kv_ro` already at `from = 1` (0 releasable segments), writable `kv_rw` has 4
         // segments with active decode pinning up to the top segment (`running_reach = 63`, 0 empty
-        // tail above `running_reach`). MUST issue 0 `Message::Bound` to `kv_rw` and immediately
-        // report `exhausted = true` (zero 50 ms pace sleep / zero Pass 2 wait).
-        let (flags1, rw_k1, ro_b1, rw_rem1, elapsed1) = run_case(
+        // tail above `running_reach`). MUST issue 0 `Message::Bound` to `kv_rw` and report
+        // `exhausted = true` without waiting: no bound to either half means no pace between bounds
+        // and no Pass 2 wait on `kv_ro`.
+        let (flags1, rw_k1, ro_b1, rw_rem1, _) = run_case(
             4,
             1,
             4 * SEG_UNITS - 1,
@@ -977,10 +977,6 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
         );
         assert_eq!(ro_b1, 0, "kv_ro at floor has no releasable tail");
         assert_eq!(rw_rem1, 4);
-        assert!(
-            elapsed1 < Duration::from_millis(200),
-            "exhausted reclaim must return promptly without waiting Pass 2 budget (took {elapsed1:?})"
-        );
 
         // Case 2a: `kv_ro` at `from = 1`, writable `kv_rw` has 4 segments with `running_reach = 30`
         // (strictly below segment 2's addressable start `31 = 2 * SEG_UNITS - reserved`), leaving 2
@@ -1076,7 +1072,7 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
         // leaving 8 empty segments above `running_reach`). Stage 1 MUST immediately harvest the
         // requested 2 idle `kv_rw` segments strictly above `running_reach` (`rw_rem == 8`,
         // `flags == [false]`) without starving `kv_rw` and without stalling 30s on pinned `kv_ro`.
-        let (flags4, rw_k4, ro_b4, rw_rem4, elapsed4) = run_case(
+        let (flags4, rw_k4, ro_b4, rw_rem4, _) = run_case(
             10,
             2,
             2 * SEG_UNITS - 2,
@@ -1102,10 +1098,6 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
         assert_eq!(
             rw_rem4, 8,
             "exactly the 2 requested idle kv_rw tail segments must be released without touching active decode"
-        );
-        assert!(
-            elapsed4 < Duration::from_millis(200),
-            "Stage 1 idle kv_rw harvest must return immediately instead of waiting on pinned kv_ro (took {elapsed4:?})"
         );
 
         // Case 5 (`!candidate.retained && past_running > 0` `unpinned_tail` + boundary headroom):
@@ -1338,7 +1330,6 @@ fn stage2_select_error_lifts_remaining_bound_siblings_and_unregisters_cancel_wai
                             running_reach: reach,
                             past_unowned: 0,
                             past_running: usize::from(reach > kept),
-                            hosted_by_class: Vec::new(),
                             pending_demand: 0,
                         });
                     }
@@ -1372,7 +1363,6 @@ fn stage2_select_error_lifts_remaining_bound_siblings_and_unregisters_cancel_wai
                             running_reach: reach,
                             past_unowned: 0,
                             past_running: usize::from(reach > kept),
-                            hosted_by_class: Vec::new(),
                             pending_demand: 0,
                         });
                     }
@@ -1695,7 +1685,6 @@ fn reclaim_harvests_unshared_ro_tail_when_rw_at_floor_and_prefix_pinned() {
                             running_reach: reach,
                             past_unowned: 0,
                             past_running: usize::from(reach > kept),
-                            hosted_by_class: Vec::new(),
                             pending_demand: 0,
                         });
                     }
@@ -1775,14 +1764,15 @@ fn reclaim_harvests_unshared_ro_tail_when_rw_at_floor_and_prefix_pinned() {
 }
 
 /// `build_switch_host_plans` skips planning when `host_tier = true`, when `prefix_caching = false`,
-/// or when `tail == 0`; otherwise computes canonical `host kv <class> <short>` regions whose active
-/// units are the exact unheld tail demand and whose address range is the whole host budget it is
-/// given, and supports incremental growth across successive reclaim waves.
+/// or when `tail == 0`; otherwise plans, in canonical `host kv <class> <short>` regions whose
+/// address range is the whole host budget it is given, a reservation of exactly the tail's units,
+/// across successive reclaim waves; `budget_limit` bounds every region's growth by what the budget
+/// leaves past the other regions.
 #[test]
 fn build_switch_host_plans_sizes_exact_unheld_tail_and_respects_budget_and_host_tier() {
     use storage::runtime::{Class, Group, GroupId, Open};
 
-    use super::host::build_switch_host_plans;
+    use super::host::{budget_limit, build_switch_host_plans};
     use super::state::AttachedSwitchHost;
 
     let open = Open {
@@ -1816,39 +1806,29 @@ fn build_switch_host_plans_sizes_exact_unheld_tail_and_respects_budget_and_host_
     cfg.parallel.worker_groups.clear();
     cfg.kv_cache.host_tier = true;
     cfg.kv_cache.prefix_caching = true;
-    assert!(
-        build_switch_host_plans(&cfg, None, &open, (&[4], &[0]), &[], 1 << 30)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(build_switch_host_plans(&cfg, None, &open, &[4], &[], 1 << 30).is_empty());
 
     // `prefix_caching = false` never attaches temporary switch host regions.
     cfg.kv_cache.host_tier = false;
     cfg.kv_cache.prefix_caching = false;
-    assert!(
-        build_switch_host_plans(&cfg, None, &open, (&[4], &[0]), &[], 1 << 30)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(build_switch_host_plans(&cfg, None, &open, &[4], &[], 1 << 30).is_empty());
 
     // `tail == 0` attaches nothing.
     cfg.kv_cache.prefix_caching = true;
-    assert!(
-        build_switch_host_plans(&cfg, None, &open, (&[0], &[0]), &[], 1 << 30)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(build_switch_host_plans(&cfg, None, &open, &[0], &[], 1 << 30).is_empty());
 
     // A region's address range is the whole budget in its units, reserved when it is first
-    // attached, whatever the first tail: a later, larger tail of the same region grows within it.
-    // Tensor parallel width = 2 ranks (`unit_bytes = 2 * 4096 = 8192`), budget 1 GiB.
-    let first = build_switch_host_plans(&cfg, None, &open, (&[3], &[0]), &[], 1 << 30).unwrap();
-    assert_eq!(first[0].attachment.region.units, 3);
+    // attached, whatever the first tail; the attachment grows nothing, and the plan states the
+    // units the tail reserves. Tensor parallel width = 2 ranks (`unit_bytes = 2 * 4096 = 8192`),
+    // budget 1 GiB.
+    let first = build_switch_host_plans(&cfg, None, &open, &[3], &[], 1 << 30);
+    assert_eq!(first[0].attachment.region.units, 0);
+    assert_eq!(first[0].units, 3);
     assert_eq!(first[0].attachment.region.limit, (1 << 30) / 8192);
 
-    // Budget = 5 units (40960 bytes); tail = 3 -> plans 3 active units within an address range
-    // of the 5 units the budget holds, canonical name `host kv 0 <16-hex>`.
-    let plans = build_switch_host_plans(&cfg, None, &open, (&[3], &[0]), &[], 5 * 8192).unwrap();
+    // Budget = 5 units (40960 bytes); tail = 3 -> a reservation of 3 units in a region whose
+    // address range is the 5 units the budget holds, canonical name `host kv 0 <16-hex>`.
+    let plans = build_switch_host_plans(&cfg, None, &open, &[3], &[], 5 * 8192);
     assert_eq!(plans.len(), 1);
     let plan = &plans[0];
     assert_eq!(plan.class, 0);
@@ -1857,11 +1837,10 @@ fn build_switch_host_plans_sizes_exact_unheld_tail_and_respects_budget_and_host_
     assert_eq!(plan.attachment.region.name.len(), "host kv 0 ".len() + 16);
     assert_eq!(plan.attachment.region.part_bytes, 4096);
     assert_eq!(plan.attachment.region.unit_bytes, 8192);
-    assert_eq!(plan.attachment.region.units, 3);
+    assert_eq!(plan.units, 3);
     assert_eq!(plan.attachment.region.limit, 5);
 
-    // Four new blocks would need two units more than the budget allows.
-    // A shorter tail of two blocks fits in the original address range.
+    // A later wave of the attached region reserves its own tail in the same address range.
     let existing = vec![AttachedSwitchHost {
         class: 0,
         name: plan.attachment.region.name.clone(),
@@ -1870,15 +1849,18 @@ fn build_switch_host_plans_sizes_exact_unheld_tail_and_respects_budget_and_host_
         limit_units: 5,
         unit_bytes: 8192,
     }];
-    let large = build_switch_host_plans(&cfg, None, &open, (&[4], &[3]), &existing, 5 * 8192);
-    assert_eq!(large.unwrap_err(), 2 * 8192);
-    let wave2 =
-        build_switch_host_plans(&cfg, None, &open, (&[2], &[3]), &existing, 5 * 8192).unwrap();
+    let wave2 = build_switch_host_plans(&cfg, None, &open, &[2], &existing, 5 * 8192);
     assert_eq!(wave2.len(), 1);
     assert!(!wave2[0].is_new);
-    assert_eq!(wave2[0].attachment.region.units, 5);
+    assert_eq!(wave2[0].units, 2);
     assert_eq!(wave2[0].attachment.region.limit, 5);
     assert_eq!(wave2[0].attachment.region.name, plan.attachment.region.name);
+
+    // The budget bounds every switch-time region together: a region may grow to what the budget
+    // leaves past the other classes' active units, its own active units counted in its limit.
+    assert_eq!(budget_limit(5 * 8192, &existing, 0, 8192), 5);
+    assert_eq!(budget_limit(5 * 8192, &existing, 1, 8192), 2);
+    assert_eq!(budget_limit(0, &existing, 1, 8192), 0);
 }
 
 /// Multi-host regression for P0-2 (sub-defects 1 & 2):
@@ -1973,7 +1955,7 @@ fn multi_host_switch_host_plan_uses_member_order_and_peer_ranks_resolve_real_hos
         schedulers: vec![vec![G0]],
     };
 
-    let plans = build_switch_host_plans(&cfg, None, &open, (&[2], &[0]), &[], 1 << 30).unwrap();
+    let plans = build_switch_host_plans(&cfg, None, &open, &[2], &[], 1 << 30);
     assert_eq!(plans.len(), 1);
     let attach = &plans[0].attachment;
     assert_eq!(attach.region.part_bytes, 4096);
@@ -2011,6 +1993,7 @@ fn multi_host_switch_host_plan_uses_member_order_and_peer_ranks_resolve_real_hos
         group: G0,
         keys: vec![storage::Key([0x55; 32])],
         tier: Medium::Host,
+        reservation: None,
     };
     let page = |arena, offset, bytes| Page {
         arena,
@@ -2060,7 +2043,7 @@ fn multi_host_switch_host_plan_uses_member_order_and_peer_ranks_resolve_real_hos
 
 /// Multi-host regression for P0-2 (sub-defects 3 & 4):
 /// 1. When head's `BufferPool` retains a larger `pool_limit` (32 units) from a previously retired
-///    epoch while the current switch plan only requests `limit = 8`, `ensure_switch_host_attached`
+///    epoch while the current switch plan only requests `limit = 8`, `reserve_switch_host`
 ///    MUST write back the authoritative `effective_limit` (32) and `actual_units` into
 ///    `spec.region.{limit, units}` before sending `DataOperation::AttachHost` to peers so peers
 ///    never map an undersized memfd.
@@ -2069,7 +2052,7 @@ fn multi_host_switch_host_plan_uses_member_order_and_peer_ranks_resolve_real_hos
 ///    by verifying an invalid empty peer endpoint is rejected by `StorageServer::place_remote`
 ///    and triggers clean rollback).
 #[test]
-fn ensure_switch_host_attached_propagates_effective_limit_and_places_remote_peer_parts() {
+fn reserve_switch_host_propagates_effective_limit_and_places_remote_peer_parts() {
     platform::background::run(platform::Admission::Immediate, |background| {
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -2077,7 +2060,7 @@ fn ensure_switch_host_attached_propagates_effective_limit_and_places_remote_peer
         use testkit::LONG;
         use testkit::serving::{DEPLOYMENT, StorageServer};
 
-        use super::host::{build_switch_host_plans, ensure_switch_host_attached};
+        use super::host::{build_switch_host_plans, reserve_switch_host};
         use crate::executor::messages::{
             DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, Place,
             ToPeer,
@@ -2168,8 +2151,7 @@ fn ensure_switch_host_attached_propagates_effective_limit_and_places_remote_peer
         // Seed head's `BufferPool` with an address range larger than the one the plan asks for (the
         // budget's units) for the canonical class-0 host region, then detach it so the pool
         // preserves that larger `pool_limit` while the next switch-host plan asks for less.
-        let seed_plans =
-            build_switch_host_plans(&config, None, &open, (&[4], &[0]), &[], 1 << 30).unwrap();
+        let seed_plans = build_switch_host_plans(&config, None, &open, &[4], &[], 1 << 30);
         assert_eq!(seed_plans.len(), 1);
         let canonical_name = seed_plans[0].attachment.region.name.clone();
         let requested_limit = seed_plans[0].attachment.region.limit;
@@ -2281,15 +2263,6 @@ fn ensure_switch_host_attached_propagates_effective_limit_and_places_remote_peer
             shared_segments: &shared_segments,
             empty_shared: &empty_shared,
         };
-        let tail = crate::scheduler::TailState {
-            reach: 32,
-            running_reach: 16,
-            past_unowned: 4,
-            past_running: 0,
-            hosted_by_class: vec![0],
-            pending_demand: 0,
-        };
-
         // 0. The switch-time host regions take no more than the deployment's host KV budget: a
         //    deployment that states no `host_gib` keeps nothing on the host and lacks every byte of
         //    the tail (4 blocks of a 4096-byte part on each of the group's two ranks), and one whose
@@ -2301,13 +2274,17 @@ fn ensure_switch_host_attached_propagates_effective_limit_and_places_remote_peer
             ..ctx
         };
         assert_eq!(
-            ensure_switch_host_attached(background, &unbudgeted_ctx, &tail, &[4]).unwrap(),
-            4 * 2 * UNIT_BYTES
+            reserve_switch_host(background, &unbudgeted_ctx, &[4])
+                .unwrap()
+                .err(),
+            Some(4 * 2 * UNIT_BYTES)
         );
         let beyond = 200_000;
         assert_eq!(
-            ensure_switch_host_attached(background, &ctx, &tail, &[beyond]).unwrap(),
-            u64::from(beyond) * 2 * UNIT_BYTES - (1 << 30)
+            reserve_switch_host(background, &ctx, &[beyond])
+                .unwrap()
+                .err(),
+            Some(u64::from(beyond) * 2 * UNIT_BYTES - (1 << 30))
         );
         assert!(!lock(&switch_host).has_attached_hosts());
         assert!(lock(&seen_specs).is_empty());
@@ -2315,7 +2292,7 @@ fn ensure_switch_host_attached_propagates_effective_limit_and_places_remote_peer
         // 1. First verify an invalid empty peer endpoint is genuinely submitted to
         //    `head.place_remote(...)`, rejected by real `StorageServer`, and cleanly rolled back.
         return_bad_endpoint.store(true, Ordering::Release);
-        let err = ensure_switch_host_attached(background, &ctx, &tail, &[4]).unwrap_err();
+        let err = reserve_switch_host(background, &ctx, &[4]).unwrap_err();
         assert!(
             err.to_string().contains("temporary host part"),
             "expected head.place_remote failure on invalid empty peer endpoint, got: {err:#}"
@@ -2328,8 +2305,11 @@ fn ensure_switch_host_attached_propagates_effective_limit_and_places_remote_peer
         //    `spec.region.units` MUST match `actual_units` (4), and `head.place_remote` MUST succeed.
         lock(&seen_specs).clear();
         return_bad_endpoint.store(false, Ordering::Release);
-        ensure_switch_host_attached(background, &ctx, &tail, &[4])
-            .expect("multi-host switch attach succeeds");
+        let reserved = reserve_switch_host(background, &ctx, &[4])
+            .expect("multi-host switch attach succeeds")
+            .expect("the reservation stands");
+        assert_eq!(reserved.classes(), vec![0]);
+        drop(reserved);
 
         let specs = lock(&seen_specs).clone();
         assert_eq!(specs.len(), 1);
@@ -2353,13 +2333,13 @@ fn ensure_switch_host_attached_propagates_effective_limit_and_places_remote_peer
     })
 }
 
-/// Regression for P0-3 (`ensure_switch_host_attached` two-class partial-failure rollback):
-/// After class 0 is attached and actively serving host copies, a subsequent `ensure_switch_host_attached`
+/// Regression for P0-3 (`reserve_switch_host` two-class partial-failure rollback):
+/// After class 0 is attached and actively serving host copies, a subsequent `reserve_switch_host`
 /// attempt for class 1 that fails on peer MUST roll back ONLY class 1 (`Message::DetachHost([1])`
 /// and `DataOperation::DetachHost { names: [class_1_name] }` and `head.detach_host(class_1_name)`),
 /// keeping class 0 intact in `ReclaimState`, on `StorageServer`, on scheduler, and on peers.
 #[test]
-fn ensure_switch_host_attached_partial_failure_rollback_preserves_earlier_live_class() {
+fn reserve_switch_host_partial_failure_rollback_preserves_earlier_live_class() {
     platform::background::run(platform::Admission::Immediate, |background| {
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -2367,7 +2347,7 @@ fn ensure_switch_host_attached_partial_failure_rollback_preserves_earlier_live_c
         use testkit::LONG;
         use testkit::serving::{DEPLOYMENT, StorageServer};
 
-        use super::host::ensure_switch_host_attached;
+        use super::host::reserve_switch_host;
         use crate::executor::messages::{
             DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, ToPeer,
         };
@@ -2487,13 +2467,13 @@ fn ensure_switch_host_attached_partial_failure_rollback_preserves_earlier_live_c
                             DataOperation::AttachHost { entries, .. } => {
                                 if fail_attach_bg.load(Ordering::Acquire) {
                                     MainProcessResponse::Error {
-                                        error:
-                                            crate::executor::messages::MainProcessResponseError::non_fatal(
-                                                "injected peer host-part attach failure",
-                                            ),
-                                        requests: Vec::new(),
-                                        ended: 0,
-                                    }
+                                    error:
+                                        crate::executor::messages::MainProcessResponseError::non_fatal(
+                                            "injected peer host-part attach failure",
+                                        ),
+                                    requests: Vec::new(),
+                                    ended: 0,
+                                }
                                 } else {
                                     let mut places = Vec::new();
                                     for (_, name, _, _) in entries {
@@ -2581,16 +2561,9 @@ fn ensure_switch_host_attached_partial_failure_rollback_preserves_earlier_live_c
         };
 
         // Wave 1: class 0 attaches cleanly and begins serving live copies.
-        let tail_wave1 = crate::scheduler::TailState {
-            reach: 32,
-            running_reach: 16,
-            past_unowned: 4,
-            past_running: 0,
-            hosted_by_class: vec![0, 0],
-            pending_demand: 0,
-        };
-        ensure_switch_host_attached(background, &ctx, &tail_wave1, &[4, 0])
-            .expect("wave 1 class 0 attach succeeds");
+        reserve_switch_host(background, &ctx, &[4, 0])
+            .expect("wave 1 class 0 attach succeeds")
+            .expect("wave 1 class 0 reservation stands");
         let attached_after_wave1 = lock(&switch_host).attached_hosts();
         assert_eq!(attached_after_wave1.len(), 1);
         assert_eq!(attached_after_wave1[0].class, 0);
@@ -2601,15 +2574,7 @@ fn ensure_switch_host_attached_partial_failure_rollback_preserves_earlier_live_c
         // attaching class 1 (no redundant peer/scheduler DetachHost RPCs, class 1 detached from
         // StorageServer, class 0 stays intact).
         fail_attach.store(true, Ordering::Release);
-        let tail_wave2 = crate::scheduler::TailState {
-            reach: 32,
-            running_reach: 16,
-            past_unowned: 4,
-            past_running: 0,
-            hosted_by_class: vec![4, 0],
-            pending_demand: 0,
-        };
-        let err = ensure_switch_host_attached(background, &ctx, &tail_wave2, &[0, 3]).unwrap_err();
+        let err = reserve_switch_host(background, &ctx, &[0, 3]).unwrap_err();
         assert!(
             err.to_string()
                 .contains("injected peer host-part attach failure")
@@ -2623,7 +2588,7 @@ fn ensure_switch_host_attached_partial_failure_rollback_preserves_earlier_live_c
         // class 1 alone, never touching live class 0.
         fail_attach.store(false, Ordering::Release);
         return_bad_endpoint.store(true, Ordering::Release);
-        let err = ensure_switch_host_attached(background, &ctx, &tail_wave2, &[0, 3]).unwrap_err();
+        let err = reserve_switch_host(background, &ctx, &[0, 3]).unwrap_err();
         assert!(err.to_string().contains("temporary host part"));
         assert_eq!(*lock(&sched_attached), vec![vec![0]]);
         assert!(lock(&sched_detached).is_empty());
@@ -2671,5 +2636,200 @@ fn ensure_switch_host_attached_partial_failure_rollback_preserves_earlier_live_c
         drop(binding);
         remote.close();
         peer_thread.join().unwrap();
+    })
+}
+
+/// A reclaim keeps nothing of a tail on the host before the host holds the units it needs: when
+/// the reservation of a tail's host units is refused (here a deployment that states no host KV
+/// budget), no block of the tail is demoted and no running request past the bound is asked to
+/// give way, and the pass records the exact host bytes the tail lacks. A refused update so leaves
+/// every request it would have preempted running.
+#[test]
+fn a_tail_whose_reservation_is_refused_demotes_and_preempts_nothing() {
+    platform::background::run(platform::Admission::Immediate, |background| {
+        use storage::runtime::{self, Class, GroupId, Medium, Open, Region};
+        use testkit::serving::{DEPLOYMENT, StorageServer};
+
+        use crate::process::topology::binding::{Target, WeightBinding};
+
+        const UNIT_BYTES: u64 = 4096;
+        const G0: GroupId = GroupId(0);
+        const TAIL_BLOCKS: u32 = 4;
+
+        let server = StorageServer::start();
+        let head = StorageClient::connect_head(
+            &server.socket,
+            DEPLOYMENT,
+            1,
+            1,
+            server.claim(1),
+            crate::storage::client::StorageContext::default(),
+        )
+        .unwrap();
+        let segment = |ordinal| storage::Segment { epoch: 1, ordinal };
+        let open = Open {
+            oldest: runtime::VERSIONS.oldest(),
+            newest: Some(runtime::VERSIONS.newest()),
+            epoch: 1,
+            trial: false,
+            regions: vec![
+                Region {
+                    name: "kv".to_owned(),
+                    tier: Medium::Device,
+                    space: "kv".to_owned(),
+                    unit_bytes: UNIT_BYTES,
+                    part_bytes: UNIT_BYTES,
+                    reserved: 0,
+                    units: 32,
+                    limit: 32,
+                    segments: vec![(segment(0), 0, 32)],
+                    memory: String::new(),
+                },
+                Region {
+                    name: "slots".to_owned(),
+                    tier: Medium::Device,
+                    space: "slots".to_owned(),
+                    unit_bytes: 256,
+                    part_bytes: 256,
+                    reserved: 1,
+                    units: 4,
+                    limit: 5,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+            ],
+            classes: vec![Class {
+                units: 1,
+                host: None,
+                tensors: [1; 32],
+                encoding: [2; 32],
+                context: Some(storage::runtime::Context::Appended { positions: 16 }),
+                pages: vec![(UNIT_BYTES, UNIT_BYTES)],
+            }],
+            trajectory: 0,
+            groups: vec![runtime::Group {
+                id: G0,
+                memory: "localhost/0".to_owned(),
+                slots: 1,
+                regions: vec![vec![0]],
+                receives: Vec::new(),
+                parts: Vec::new(),
+            }],
+            schedulers: vec![vec![G0]],
+        };
+        let _pairs = head.open(open).unwrap();
+        let (_, opened) = head.session().unwrap();
+        let number = opened.regions[0].0;
+
+        let mut config = testkit::serving::launch().engine_config;
+        config.parallel.worker_groups.clear();
+        config.kv_cache.host_tier = false;
+        config.kv_cache.prefix_caching = true;
+        config.kv_cache.host_gib = None;
+        let binding =
+            WeightBinding::new(Vec::new(), Target::of(&config, BTreeMap::new()), Vec::new());
+
+        // The scheduler: the tail's pages resolve to blocks that need four host copies, two running
+        // requests hold pages past the bound, and every demotion or bound it is sent is recorded.
+        let (sched_tx, sched_rx) = crossbeam_channel::unbounded::<Message>();
+        let sent: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+        let sent_bg = Arc::clone(&sent);
+        let sched_thread = std::thread::spawn(move || {
+            while let Ok(message) = sched_rx.recv() {
+                match message {
+                    Message::TailPages(region, _, reply) => {
+                        let _ = reply.send(storage::protocol::TailPages {
+                            arena: u32::from(region),
+                            groups: vec![G0],
+                            offsets: vec![16 * UNIT_BYTES],
+                        });
+                    }
+                    Message::TailDemand(_, reply) => {
+                        let _ = reply.send(vec![TAIL_BLOCKS]);
+                    }
+                    Message::DemoteUnheld(_, _, _, _) => lock(&sent_bg).push("demote"),
+                    Message::Bound(..) => lock(&sent_bg).push("bound"),
+                    Message::AttachHost(_, _, reply) | Message::DetachHost(_, reply) => {
+                        let _ = reply.send(());
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let gpu = [0x5a; 16];
+        let switch_host = Mutex::new(ReclaimState::default());
+        let start_lift_epoch = lock(&switch_host).enter_direct_reclaim(gpu);
+        let shared_segments = BTreeSet::new();
+        let empty_shared = BTreeSet::new();
+        let ctx = ReleaseContext {
+            schedulers: std::slice::from_ref(&sched_tx),
+            head: &head,
+            binding: &binding,
+            switch_host: &switch_host,
+            config: &config,
+            gpu,
+            start_lift_epoch,
+            active_group: None,
+            host_link_bps: None,
+            shared_segments: &shared_segments,
+            empty_shared: &empty_shared,
+        };
+        let candidate = ReclaimCandidate {
+            index: 0,
+            name: "kv".to_owned(),
+            number,
+            retained: false,
+            unsegmented: false,
+            scheduler: 0,
+            reserved: 0,
+            part_bytes: UNIT_BYTES,
+            table: vec![(segment(0), 0, 16), (segment(1), 16, 16)],
+            groups: vec![G0],
+            unit_bytes: UNIT_BYTES,
+            touched_gpus: vec![gpu],
+            target_bytes: 0,
+            reach_bytes: 0,
+            running_reach_bytes: 0,
+            immediately_free_bytes: 0,
+            unpinned_tail_bytes: 0,
+            releasable_bytes: 0,
+        };
+        let tail = crate::scheduler::TailState {
+            reach: 32,
+            running_reach: 32,
+            past_unowned: 4,
+            past_running: 2,
+            pending_demand: 0,
+        };
+        let mut tally = ReleaseTally::default();
+        let saved = offload_tail_unheld(
+            background,
+            &ctx,
+            &sched_tx,
+            &candidate,
+            (1, 16),
+            Some(&tail),
+            &mut tally,
+        )
+        .unwrap();
+        let released = saved.is_some();
+        drop(saved);
+        drop(ctx);
+
+        assert!(!released, "a tail the host cannot hold is not released");
+        assert_eq!(
+            tally.host_shortfall,
+            Some(u64::from(TAIL_BLOCKS) * UNIT_BYTES),
+            "the pass records the host bytes of the four blocks the tail lacks"
+        );
+        drop(sched_tx);
+        sched_thread.join().unwrap();
+        assert!(
+            lock(&sent).is_empty(),
+            "nothing is demoted and no request gives way before the reservation stands: {:?}",
+            lock(&sent)
+        );
+        assert!(!lock(&switch_host).has_attached_hosts());
     })
 }

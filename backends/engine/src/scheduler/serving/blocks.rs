@@ -733,11 +733,7 @@ impl Scheduler {
                 self.take(Input::Reclaim { block });
             }
         }
-        if !evict_tier.is_empty() {
-            self.take(Input::ForgetTier {
-                digests: evict_tier,
-            });
-        }
+        self.forget_tier(evict_tier);
         self.perform();
     }
 
@@ -2109,7 +2105,7 @@ impl Scheduler {
                 .and_then(PendingImport::transfer)
                 .is_some_and(|transfer| !transfer.needs.is_empty());
             let exceeds_numbered = if has_needs {
-                match self.numbered_holds(index, top, writes) {
+                match self.holds_alone(index, top, writes, super::relief::Extent::Numbered) {
                     Ok(holds) => !holds,
                     Err(error) => {
                         self.fail(error);
@@ -2394,7 +2390,9 @@ impl Scheduler {
                 |key| contexts.holder_count(index, &hlse_core::key::Key(key.0)),
                 |key| {
                     eviction_demotes.contains(key)
-                        || storing.get(key).is_some_and(|store| store.demotes())
+                        || storing
+                            .get(key)
+                            .is_some_and(|storing| storing.store.demotes())
                 },
             );
             unheld.extend(oldest.into_iter().map(|(block, _)| block));
@@ -2469,7 +2467,7 @@ impl Scheduler {
             }
         }
         for (rw, deficit) in deficits {
-            self.request_arena_expansion(rw, deficit, false, 0);
+            self.request_arena_expansion(rw, deficit, 0);
         }
         needs.keys().any(|&arena| self.arenas.is_expanding(arena))
     }

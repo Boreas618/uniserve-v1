@@ -409,6 +409,7 @@ fn a_group_holds_at_most_its_queue_depth_of_batches_on_the_device() {
 fn a_slow_consumer_stops_its_request_at_its_window_while_others_run() {
     let mut harness = Deployment::tokens().build();
     let slow = harness.submit(token(1, 6, 200));
+    harness.consume_by_hand(slow);
     harness.run_until(200, |harness| harness.tokens(slow).len() >= UNCONSUMED);
     let owner = harness.owner(slow, A).unwrap();
     let carried = harness.batches_of(slow).len();
@@ -449,6 +450,8 @@ fn a_terminal_is_sent_behind_a_full_window() {
     let mut harness = Deployment::tokens().build();
     let ending = harness.submit(token(1, 6, UNCONSUMED));
     let stopped = harness.submit(token(2, 6, 200));
+    harness.consume_by_hand(ending);
+    harness.consume_by_hand(stopped);
     harness.run_until(300, |harness| {
         harness.terminal(ending).is_some() && harness.tokens(stopped).len() >= UNCONSUMED
     });
