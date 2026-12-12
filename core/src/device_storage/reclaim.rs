@@ -2109,6 +2109,12 @@ impl ReclaimQueue {
         out
     }
 
+    /// Admission requests in queue order, including the epochs each
+    /// request can reclaim from.
+    pub fn pending(&self) -> &[PendingEntry] {
+        self.pending.as_slice()
+    }
+
     /// Standing reclaim demands currently active.
     pub fn demands(&self) -> &[ReclaimDemand] {
         self.demands.as_slice()

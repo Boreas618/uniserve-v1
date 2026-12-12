@@ -42,7 +42,7 @@ use super::epoch::{self, ask, at_boundary, resume, stopped};
 use super::generation::PeerModules;
 use crate::process::sanitizer::SanitizerMember;
 use crate::process::topology::binding::WeightBinding;
-use crate::scheduler::{Bounded, Message};
+use crate::scheduler::{BoundMode, Bounded, Message};
 use crate::storage::client::StorageClient;
 use crate::worker::Worker;
 
@@ -259,7 +259,17 @@ pub(crate) fn shrink_for_limits(
                                   deadline: Option<Instant>,
                                   yields: bool| {
                 let bounded = ask(std::slice::from_ref(peer_inbox), |reply| {
-                    Message::Bound(peer_region, target_units, deadline, yields, reply)
+                    Message::Bound(
+                        peer_region,
+                        target_units,
+                        deadline,
+                        if yields {
+                            BoundMode::Yield
+                        } else {
+                            BoundMode::Wait
+                        },
+                        reply,
+                    )
                 })?;
                 Ok(bounded.into_iter().next())
             };
@@ -345,7 +355,17 @@ pub(crate) fn shrink_for_limits(
             }
             let deadline = Instant::now() + wait;
             let bounded = ask(std::slice::from_ref(inbox), |reply| {
-                Message::Bound(number, kept, Some(deadline), demote, reply)
+                Message::Bound(
+                    number,
+                    kept,
+                    Some(deadline),
+                    if demote {
+                        BoundMode::Yield
+                    } else {
+                        BoundMode::Wait
+                    },
+                    reply,
+                )
             })?;
             match bounded.first() {
                 Some(Bounded::Reached(reached_units)) => {

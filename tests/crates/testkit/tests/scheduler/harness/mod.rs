@@ -671,6 +671,24 @@ impl Harness {
         self.pool.held_blocks()
     }
 
+    /// Resolve the scheduler's page addresses through its live pool before
+    /// asking it to preserve the cached blocks in the tail.
+    pub(crate) fn demote_unheld(
+        &mut self,
+        region: u8,
+        units: u32,
+        reply: crossbeam_channel::Sender<engine::scheduler::DemotedUnheld>,
+    ) {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.apply(Message::TailPages(region, units, tx));
+        let pages = rx.try_recv().expect("tail pages");
+        let blocks = self
+            .pool
+            .cached_blocks(self.epoch, pages)
+            .expect("open pool session");
+        self.apply(Message::DemoteUnheld(region, blocks.into(), reply));
+    }
+
     /// Attaches a temporary switch-time host region named `name` with `units` blocks to both the
     /// in-process buffer pool and the scheduler (`Message::AttachHost`), mirroring live
     /// switch-time host offload when steady-state `host_tier = false`.

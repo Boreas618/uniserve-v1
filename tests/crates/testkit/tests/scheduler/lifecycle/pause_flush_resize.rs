@@ -10,7 +10,7 @@
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, bounded};
-use engine::scheduler::{Bounded, Message};
+use engine::scheduler::{BoundMode, Bounded, Message};
 use proto::request::FinishReason;
 use storage::Key;
 use storage::runtime::{Completion, Page, Request};
@@ -879,7 +879,17 @@ fn bound_yielding(
 ) -> Receiver<Bounded> {
     let kv = harness.region("kv-0");
     let (reply, replied) = bounded(1);
-    harness.apply(Message::Bound(kv, units, Some(deadline), yields, reply));
+    harness.apply(Message::Bound(
+        kv,
+        units,
+        Some(deadline),
+        if yields {
+            BoundMode::Yield
+        } else {
+            BoundMode::Wait
+        },
+        reply,
+    ));
     replied
 }
 
@@ -1071,6 +1081,12 @@ fn a_bound_past_its_deadline_states_what_holds_the_units_past_it() {
 /// bound, and generates every token it would have.
 #[test]
 fn a_yielding_bound_has_the_request_past_it_give_way_and_resume_from_the_host_tier() {
+    let (mut control, uninterrupted, _) = running_past(Deployment::tokens().host(256));
+    control.settle(400);
+    assert!(control.finished_with(uninterrupted, FinishReason::MaxTokens));
+    let expected = control.tokens(uninterrupted);
+    assert_eq!(expected.len(), 24);
+
     let (mut harness, running, units) = running_past(Deployment::tokens().host(256));
     let skip = harness.responses().len();
     let taken = harness.taken().len();
@@ -1089,7 +1105,7 @@ fn a_yielding_bound_has_the_request_past_it_give_way_and_resume_from_the_host_ti
 
     harness.settle(400);
     assert!(harness.finished_with(running, FinishReason::MaxTokens));
-    assert_eq!(harness.tokens(running).len(), 24);
+    assert_eq!(harness.tokens(running), expected);
     let loaded = harness
         .taken()
         .into_iter()

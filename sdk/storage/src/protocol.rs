@@ -295,6 +295,56 @@ pub use crate::quota::*;
 pub use crate::records::*;
 pub use crate::transfer::*;
 
+/// Physical pages in the tail of a local device arena. Offsets name
+/// page starts in bytes, including any page crossing the release bound.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TailPages {
+    pub arena: u32,
+    pub groups: Vec<crate::runtime::GroupId>,
+    pub offsets: Vec<u64>,
+}
+
+/// One evictable device block. The host copy is usable only if the
+/// requesting group can read every part it would otherwise write.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedBlock {
+    pub group: crate::runtime::GroupId,
+    pub class: u8,
+    pub key: Key,
+    pub hosted: bool,
+}
+
+impl TailPages {
+    /// Resolve each cached key once, preserving the first readable
+    /// source group in the caller's tail-first page order.
+    pub fn resolve(
+        self,
+        pool: &hlse_core::buffer_pool::BufferPool,
+        client: hlse_core::buffer_pool::ClientId,
+    ) -> Vec<CachedBlock> {
+        let mut seen = std::collections::HashSet::new();
+        let mut blocks = Vec::new();
+        for offset in self.offsets {
+            for &group in &self.groups {
+                if let Some((key, class, hosted)) =
+                    pool.cached_page(client, group, self.arena, offset)
+                {
+                    if seen.insert(key) {
+                        blocks.push(CachedBlock {
+                            group,
+                            key,
+                            class,
+                            hosted,
+                        });
+                    }
+                    break;
+                }
+            }
+        }
+        blocks
+    }
+}
+
 /// A client's request. Head requests come from a [`Role::Head`] client and
 /// worker requests from a [`Role::Worker`] client; `List` from any. The
 /// connector's, the Transfer Server's and a peer's requests say which they
@@ -906,7 +956,9 @@ pub enum Request {
     Spans { since: u64 },
     /// From the connection that opened its engine's session (version 51): attach a temporary host
     /// region to the open session for switch-time KV offload, binding the stated classes and
-    /// per-group host parts. Responded with [`Response::HostAttached`].
+    /// per-group host parts. A head's units replace its previous demand
+    /// in the shared region. A peer maps the active prefix the head
+    /// reports. Responded with [`Response::HostAttached`].
     AttachHost(crate::runtime::HostAttachment),
     /// From the connection that opened its engine's session (version 51): detach host region
     /// `region` from the open session. Once no open session names `region`, the pool retires it
@@ -946,8 +998,15 @@ pub enum Request {
     ExpirePending { deployment: String, epoch: u64 },
     /// From the connection that opened its engine's session, on the host (version 53): read the
     /// authoritative segment table currently held by the buffer pool for the memory space of
-    /// device region `region`. Responded with [`Response::Segments`].
-    Segments { region: String },
+    /// device region `region`. A head may instead resolve the pages it
+    /// needs to release, in which case it requires [`Response::Cached`].
+    /// A server unaware of the optional field returns [`Response::Segments`],
+    /// which cannot establish that the tail is safe to release.
+    Segments {
+        region: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tail: Option<TailPages>,
+    },
     /// From an engine head (version 57): report completion of a delegated [`Event::LocalCopy`]
     /// task `number`. When `fallback` is true, the engine host could not resolve all spans in
     /// process and the server dispatches the same spans through the Transfer Server instead.
@@ -1197,7 +1256,7 @@ pub enum Response {
     Spans {
         spans: Vec<service::span::Span>,
     },
-    /// A [`Request::AttachHost`] attached the host region under `region` with `units` active
+    /// A [`Request::AttachHost`] attached the host region under `region` with `units` active across all sessions
     /// units and `limit` maximum unit capacity (`0` from older servers that omit `limit`).
     HostAttached {
         region: u8,
@@ -1234,6 +1293,10 @@ pub enum Response {
         #[serde(default)]
         sessions: Option<u32>,
     },
+    /// The distinct readable, unheld blocks of the supplied tail pages.
+    Cached {
+        blocks: Vec<CachedBlock>,
+    },
     /// A [`Request::LocalCopyDone`] completion report was recorded (version 57).
     LocalCopyNoted,
     /// Explicit peer stop-evidence answer to [`Request::ConfirmStopped`] (version 59): `stopped`
@@ -1246,6 +1309,23 @@ pub enum Response {
         kind: ErrorKind,
         message: String,
     },
+}
+
+impl Response {
+    /// Reads the reply to a segment query carrying [`TailPages`].
+    /// A peer that ignored the optional query has not identified any
+    /// block, so the engine must refuse the reclaim before releasing pages.
+    pub fn into_cached_blocks(self) -> crate::Result<Vec<CachedBlock>> {
+        match self {
+            Self::Cached { blocks } => Ok(blocks),
+            Self::Segments { .. } => Err(crate::Error::Protocol(
+                "the storage server cannot resolve cached blocks in a segment tail".into(),
+            )),
+            _ => Err(crate::Error::Protocol(
+                "expected a cache block listing".into(),
+            )),
+        }
+    }
 }
 
 /// A message the server sends outside the responses to requests: the
@@ -1572,6 +1652,57 @@ mod tests {
 
     fn operator(versions: Versions) -> Hello {
         Hello::new(versions, Role::Operator)
+    }
+
+    #[test]
+    fn segment_queries_cross_a_server_handover_without_mistaking_an_unknown_tail_for_an_empty_one()
+    {
+        #[derive(Debug, Serialize, Deserialize, PartialEq)]
+        #[serde(rename_all = "snake_case")]
+        enum SegmentQuery {
+            Segments { region: String },
+        }
+
+        let region = "kv".to_owned();
+        let plain = SegmentQuery::Segments {
+            region: region.clone(),
+        };
+        let received: Request = decode(&encode(&plain).unwrap()).unwrap();
+        assert_eq!(
+            received,
+            Request::Segments {
+                region: region.clone(),
+                tail: None
+            }
+        );
+
+        let query = Request::Segments {
+            region,
+            tail: Some(TailPages {
+                arena: 0,
+                groups: vec![crate::runtime::GroupId(0)],
+                offsets: vec![0],
+            }),
+        };
+        assert_eq!(
+            decode::<SegmentQuery>(&encode(&query).unwrap()).unwrap(),
+            plain
+        );
+        let reply = Response::Segments {
+            segments: Vec::new(),
+            peer_mapped_units: None,
+            sessions: Some(1),
+        };
+        assert!(matches!(
+            reply.into_cached_blocks(),
+            Err(crate::Error::Protocol(_))
+        ));
+        assert!(
+            Response::Cached { blocks: Vec::new() }
+                .into_cached_blocks()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     /// A server serves a client in the newest version both windows hold, and states it in the

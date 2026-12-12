@@ -475,6 +475,7 @@ impl StorageClient {
             .transport
             .request(&Request::Segments {
                 region: region.to_owned(),
+                tail: None,
             })
             .with_context(|| format!("reading the authoritative state of region {region}"))?
             .0
@@ -490,6 +491,25 @@ impl StorageClient {
                 )),
             ),
         }
+    }
+
+    /// The pool owns the page-to-block mapping. An ordinary segment
+    /// answer from a peer without this query provides no such mapping.
+    pub(crate) fn cached_blocks(
+        &self,
+        region: &str,
+        tail: storage::protocol::TailPages,
+    ) -> anyhow::Result<Vec<storage::protocol::CachedBlock>> {
+        let request = Request::Segments {
+            region: region.to_owned(),
+            tail: Some(tail),
+        };
+        Ok(self
+            .inner
+            .transport
+            .request(&request)?
+            .0
+            .into_cached_blocks()?)
     }
 
     /// Queries the authoritative region state for dual-arena pair `(rw_name, ro_name)` under a

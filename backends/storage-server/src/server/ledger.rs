@@ -805,7 +805,9 @@ impl Server {
         // Atomically advance the ledger, synchronize the derived quota tally, and drain every
         // output before carrying any out (carrying one out may feed the ledger an input of its
         // own, whose outputs follow these).
+        let readings = self.reclaim.read(&self.store, &input);
         let outputs = self.store.apply(input);
+        self.reclaim.settle(&self.store, readings);
         let mut answer = Answer::Taken;
         let mut moves = Vec::new();
         for output in outputs {

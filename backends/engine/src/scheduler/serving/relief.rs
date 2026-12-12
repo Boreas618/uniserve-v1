@@ -768,6 +768,23 @@ impl Scheduler {
             {
                 continue;
             }
+            // A continuation already knows its source position before its
+            // pages have landed. It cannot release that many pages here,
+            // or finish a preemption while the import waits for space.
+            if self
+                .requests
+                .get(&request)
+                .and_then(|entry| entry.owner)
+                .and_then(|(owner, _)| self.handoff.imports.get(&owner))
+                .is_some_and(|entry| {
+                    matches!(
+                        entry.phase,
+                        crate::scheduler::handoff::ImportPhase::Handoff { .. }
+                    )
+                })
+            {
+                continue;
+            }
             let places = held_places(request);
             let held_rw = places.total_pages();
             let oversized = if let Some(view) = self.serving.view(request)
@@ -1230,7 +1247,10 @@ impl Scheduler {
             if entry.home != index {
                 continue;
             }
+            // Waiting transfers compete for space in submit_roomed_imports.
+            // Only a submitted transfer can consume this step's reservation.
             if let Some(transfer) = entry.transfer()
+                && transfer.submitted_at.is_some()
                 && let runtime::Request::Import { tables, .. } = &transfer.request
             {
                 for &(table_class, _, count) in tables {
@@ -1292,7 +1312,10 @@ impl Scheduler {
             if entry.home != index {
                 continue;
             }
-            if let crate::scheduler::handoff::ImportPhase::Handoff { token, .. } = &entry.phase {
+            if let crate::scheduler::handoff::ImportPhase::Handoff { token, transfer } =
+                &entry.phase
+                && transfer.submitted_at.is_some()
+            {
                 let (base, top) = token.positions();
                 blocks = blocks.saturating_add(step_publish(token.request(), base, top));
             }
@@ -1992,6 +2015,11 @@ impl Scheduler {
         }
         self.take(Input::Preempt { request: id });
         if self.serving.preempted().contains(&id) {
+            tracing::info!(
+                request = id.0,
+                realtime_ms = crate::profiling::markers::realtime() / 1_000_000,
+                "the scheduler preempted a request"
+            );
             self.count_preempted();
         }
     }
@@ -2064,6 +2092,11 @@ impl Scheduler {
                 blocked_groups.insert(home);
                 continue;
             }
+            tracing::info!(
+                request = id.0,
+                realtime_ms = crate::profiling::markers::realtime() / 1_000_000,
+                "the scheduler readmitted a preempted request"
+            );
             self.take(Input::Resume { request: id });
             self.perform();
         }

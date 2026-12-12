@@ -41,11 +41,27 @@ pub struct ReleasedSegments {
 }
 
 impl ReleasedSegments {
-    pub(super) fn empty() -> Self {
+    /// Start a release batch for private leases whose mapping has already
+    /// gone away, including a mapping that failed to install.
+    pub fn empty() -> Self {
         Self {
             unmap_result: Ok(()),
             items: Vec::new(),
         }
+    }
+
+    /// Retire a private lease with its unmapped segments. The final handle
+    /// and its charge follow the same completion even when the lease and
+    /// the detached mapping carried references to the same allocation.
+    pub fn retire_private(
+        &mut self,
+        lease: crate::runtime::SlabLease,
+        reservation: crate::private::PrivateReservation,
+    ) {
+        self.items.push(ReleasedItem::Dual {
+            backing: SegmentBacking::Slabs(lease.retire()),
+            reservation: Some(reservation),
+        });
     }
 
     /// Extracts detached physical handles on the calling thread (zero CUDA driver calls) and

@@ -287,21 +287,6 @@ impl Blocks {
         self.entries.get(&id).is_some_and(|entry| entry.tail)
     }
 
-    /// Read-only iterator over all currently live published blocks of `class` in LRU eviction
-    /// order (superseded checkpoints first, then least-recently-used to most-recently-used)
-    /// without mutating LRU timestamps.
-    pub(super) fn unheld_lru_entries(&self, class: u8) -> impl Iterator<Item = (usize, Key)> + '_ {
-        self.unheld
-            .get(usize::from(class))
-            .into_iter()
-            .flat_map(move |order| {
-                order.iter().filter_map(move |&(_, id)| {
-                    let entry = self.entries.get(&id)?;
-                    Some((id, entry.key))
-                })
-            })
-    }
-
     /// Associates an overwritten snapshot key with the appended-context block key ending at the
     /// same token boundary.
     pub(super) fn anchor_snapshot(&mut self, snapshot: Key, appended: Key) {
@@ -773,7 +758,6 @@ mod tests {
         }
         assert_eq!(blocks.class_count(class), 32);
         assert_eq!(blocks.unheld[0].len(), 32);
-        assert_eq!(blocks.unheld_lru_entries(class).count(), 32);
 
         for &id in &ids[32..] {
             assert!(blocks.forget(id).is_some());
