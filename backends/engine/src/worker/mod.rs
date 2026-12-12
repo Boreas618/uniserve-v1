@@ -1232,7 +1232,7 @@ impl Worker {
         watermark: Arc<Watermark>,
         rank: usize,
     ) -> Result<Self> {
-        Self::spawn_with(
+        Self::spawn_with(background, 
             device,
             runners,
             kernels,
@@ -1250,7 +1250,7 @@ impl Worker {
         reason = "adds explicit per-slot markers and nvtx_ranges handles without a wrapper bag"
     )]
     pub(crate) fn spawn_with(
-        device: Option<DeviceId>,
+        background: &Background, device: Option<DeviceId>,
         runners: Vec<Box<dyn Runner>>,
         kernels: Arc<Generation>,
         tables: PageTable,

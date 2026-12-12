@@ -1352,7 +1352,7 @@ impl WeightBinding {
     /// # Errors
     ///
     /// As [`Self::instantiate_here`], or a peer's failure.
-    pub(crate) fn instantiate_graphs(&self) -> Result<()> {
+    pub(crate) fn instantiate_graphs(&self, background: &Background) -> Result<()> {
         let responses = self.ask_peers(None, || DataOperation::InstantiateGraphs)?;
         let here = self.instantiate_here(background);
         both(here, expect_unit(responses)).map(drop)
@@ -1661,7 +1661,7 @@ impl WeightBinding {
                 OperatedReply::Unit
             }
             Op::InstantiateGraphs => {
-                self.instantiate_graphs()?;
+                self.instantiate_graphs(background)?;
                 OperatedReply::Unit
             }
             Op::CommitExperts { order } => {

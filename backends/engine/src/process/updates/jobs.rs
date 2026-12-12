@@ -144,7 +144,7 @@ pub(super) fn prepare_generation(background: &Background, inputs: PrepareInputs)
             return service::logging::timed("load", || job(background));
         }
         let (reply, replied) = crossbeam_channel::bounded(1);
-        if !control.post(move |proc| proc.load_modules(generation, job, reply)) {
+        if !control.post(move |proc, _| proc.load_modules(generation, job, reply)) {
             bail!("the control thread ended before loading modules");
         }
         replied
@@ -435,7 +435,7 @@ struct GrowStep {
 pub(super) fn dispatch_grow_round(background: &Background, proc: &mut EpochLoop, mut state: GrowState) {
     proc.dispatch(FnJob::new(
         Lane::Serial,
-        move |_| -> Result<GrowStep> {
+        move |background| -> Result<GrowStep> {
             // A round creates segments and grows the dual arenas from the layouts it reads, with
             // no wait on running requests: it holds the structural lock throughout.
             let binding = Arc::clone(&state.binding);
@@ -521,7 +521,7 @@ pub(super) fn dispatch_grow_round(background: &Background, proc: &mut EpochLoop,
                 }
             }
         },
-        move |outcome: Result<GrowStep>, proc: &mut EpochLoop| match outcome {
+        move |outcome: Result<GrowStep>, proc: &mut EpochLoop, background| match outcome {
             Ok(GrowStep {
                 predecessor_retired,
                 next: Some(mut next),
@@ -535,7 +535,7 @@ pub(super) fn dispatch_grow_round(background: &Background, proc: &mut EpochLoop,
                     && update_steady
                     && !lock(&proc.storage.switch_host).has_active_reclaim()
                 {
-                    dispatch_grow_round(proc, *next);
+                    dispatch_grow_round(background, proc, *next);
                     return;
                 }
                 let schedulers = next.schedulers;

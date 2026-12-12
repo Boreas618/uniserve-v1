@@ -120,10 +120,13 @@ pub(crate) fn open_ranks_with(
         })
         .collect();
     let opened = match run_rank_opens(
+        background,
         ranks.iter_mut().zip(specs),
         &union_groups,
         |rank| rank.model_runner.rank(),
-        |rank, spec, open_abort| open_rank(background, rank, spec, markers, store, open_abort),
+        |background, rank, spec, open_abort| {
+            open_rank(background, rank, spec, markers, store, open_abort)
+        },
     ) {
         Ok(opened) => opened,
         Err(error) => {
@@ -191,10 +194,11 @@ impl Drop for OpenAbortGuard<'_> {
 /// blocked in `HostGroup` collectives unwind immediately, joins every spawned thread, and reports
 /// the root-cause failure(s) before secondary abort consequences.
 fn run_rank_opens<R, S, T>(
+    background: &Background,
     items: impl ExactSizeIterator<Item = (R, S)>,
     union_groups: &[Arc<crate::parallel::HostGroup>],
     rank_id: impl Fn(&R) -> u32,
-    work: impl Fn(R, S, &AtomicBool) -> Result<T> + Sync,
+    work: impl Fn(&Background, R, S, &AtomicBool) -> Result<T> + Sync,
 ) -> Result<Vec<T>>
 where
     R: Send,
@@ -211,21 +215,25 @@ where
             let ctx = open_ctx.clone();
             let open_abort = &open_abort;
             let work = &work;
-            let handle = std::thread::Builder::new()
-                .name(format!("rank-open-{index}"))
-                .spawn_scoped(scope, move || {
+            // Each rank opens on a thread of its own with a capability of its own, admitted as
+            // the opening thread's is: an open maps, registers and captures.
+            let handle = background.spawn_scoped(
+                std::thread::Builder::new().name(format!("rank-open-{index}")),
+                scope,
+                move |background| {
                     let mut guard = OpenAbortGuard {
                         abort: open_abort,
                         groups: union_groups,
                         armed: true,
                     };
                     let _ctx = ctx.enter();
-                    let result = work(item, spec, open_abort);
+                    let result = work(background, item, spec, open_abort);
                     if result.is_ok() {
                         guard.armed = false;
                     }
                     result
-                });
+                },
+            );
             if handle.is_err() {
                 open_abort.store(true, Ordering::Release);
                 for group in union_groups {
@@ -1434,7 +1442,7 @@ pub(crate) fn spawn_workers(
             .iter()
             .find(|group| group.group() == *id)
             .context("every placed group has a watermark")?;
-        let worker = Worker::spawn_with(
+        let worker = Worker::spawn_with(background, 
             device,
             runners,
             Arc::clone(&rank.kernels),

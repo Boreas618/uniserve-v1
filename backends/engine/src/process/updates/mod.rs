@@ -349,7 +349,7 @@ impl EpochLoop {
         self.dispatch(FnJob::new(
             Lane::Detached("work"),
             move |background| prepare_generation(background, inputs),
-            move |result, proc: &mut EpochLoop| proc.prepared(background, generation, updating, result),
+            move |result, proc: &mut EpochLoop, background| proc.prepared(background, generation, updating, result),
         ));
     }
 
@@ -420,11 +420,7 @@ impl EpochLoop {
             Lane::Serial,
             move |_| apply_program_swap(&schedulers, &chat, &router, &handlers, *program, queued),
             move |ProgramSwap {
-                      target,
-                      built,
-                      result,
-                  },
-                  proc: &mut EpochLoop| {
+                      target, built, _| {
                 proc.program_installed(front, id, target, built, result);
             },
         ));
@@ -746,12 +742,12 @@ impl EpochLoop {
         // A switch of the trial's buckets that fails ends the trial in a rollback.
         let control = self.jobs.control();
         let failed: generation::Failed = Box::new(move |reason| {
-            let _ = control.post(move |proc| proc.switching_failed(background, generation, reason));
+            let _ = control.post(move |proc, background| proc.switching_failed(background, generation, reason));
         });
         let shaped = shaped.map(Box::new);
         self.dispatch(FnJob::new(
             Lane::Serial,
-            move |background| {
+            move |_| {
                 generation::switch(
                     &schedulers,
                     route.as_ref(),
@@ -763,7 +759,7 @@ impl EpochLoop {
                     (kept_numerics, numerics),
                 )
             },
-            move |result, proc: &mut EpochLoop| {
+            move |result, proc: &mut EpochLoop, background| {
                 proc.switched(background, generation, (shaped.map(|s| *s), numerics), result);
             },
         ));
@@ -857,13 +853,13 @@ impl EpochLoop {
         if engine.peers.upstream.is_some() {
             return self.dispatch(FnJob::new(
                 Lane::Serial,
-                move |background| {
+                move |_| {
                     binding
                         .commit_regions(generation)
                         .and_then(|()| binding.commit_models(generation))
                         .map_err(anyhow::Error::from)
                 },
-                move |result, proc: &mut EpochLoop| proc.committed(generation, result),
+                move |result, proc: &mut EpochLoop, background| proc.committed(background, generation, result),
             ));
         }
         let schedulers = engine.inboxes();
@@ -924,16 +920,16 @@ impl EpochLoop {
                     result: committed,
                 }
             },
-            move |outcome, proc: &mut EpochLoop| match outcome {
+            move |outcome, proc: &mut EpochLoop, background| match outcome {
                 CommitOutcome::Committed { generation, result } => {
-                    proc.committed(generation, result)
+                    proc.committed(background, generation, result)
                 }
                 CommitOutcome::RolledBack {
                     kept,
                     update,
                     reason,
                     result,
-                } => proc.rolled_back(kept, update, reason, result),
+                } => proc.rolled_back(background, kept, update, reason, result),
             },
         ));
     }
@@ -1041,7 +1037,7 @@ impl EpochLoop {
         // once those ranks no longer address them.
         if engine.peers.upstream.is_some() {
             let updating = self.generations.updating;
-            return self.rolled_back(kept, updating, reason, Ok(()));
+            return self.rolled_back(background, kept, updating, reason, Ok(()));
         }
         let schedulers = engine.inboxes();
         let route = engine.execution.groups.clone();
@@ -1090,7 +1086,7 @@ impl EpochLoop {
                 }
                 rolled
             },
-            move |result, proc: &mut EpochLoop| proc.rolled_back(kept, updating, reason, result),
+            move |result, proc: &mut EpochLoop, background| proc.rolled_back(background, kept, updating, reason, result),
         ));
     }
 

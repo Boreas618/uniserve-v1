@@ -1068,7 +1068,7 @@ pub(crate) fn start(
         // only once that job has returned (`EpochLoop::started`), so no other structural operation
         // on this engine's arenas runs beside it.
         if !standby(launch) {
-            epoch::settle_warm(&head, &binding, arena)?;
+            epoch::settle_warm(background, &head, &binding, arena)?;
         } else {
             epoch::sync_mapped_tables(&head, &binding)?;
         }

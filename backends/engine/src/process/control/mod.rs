@@ -780,7 +780,7 @@ impl EpochLoop {
                         });
                         *service::lock(&start_result) = Some(outcome);
                     },
-                    |(), proc| {
+                    |(), proc, background| {
                         proc.start_done = None;
                         if let Some(handle) = proc.start_handle.take() {
                             let _ = handle.join();
@@ -838,7 +838,7 @@ impl EpochLoop {
                     index => {
                         let scheduler = index - 2;
                         match ready.recv(&outputs[scheduler]) {
-                            Ok(output) => self.output(scheduler, output),
+                            Ok(output) => self.output(background, scheduler, output),
                             Err(_) => self.fail(
                                 format!("scheduler {scheduler} stopped"),
                                 lifecycle::fault(
@@ -1062,12 +1062,12 @@ impl EpochLoop {
     }
 
     /// Applies every output the schedulers have sent, before what arrived after them.
-    pub(in crate::process) fn outputs_sent(&mut self) {
+    pub(in crate::process) fn outputs_sent(&mut self, background: &Background) {
         let mut outputs = Vec::new();
         self.fill_outputs(&mut outputs);
         for (index, outputs) in outputs.into_iter().enumerate() {
             for output in outputs.try_iter() {
-                self.output(index, output);
+                self.output(background, index, output);
             }
         }
     }
@@ -1472,7 +1472,7 @@ impl EpochLoop {
                         };
                         (requests, attached, process)
                     },
-                    move |(address, result, process), proc| {
+                    move |(address, result, _| {
                         proc.attached(front, &address, result, process);
                     },
                 );

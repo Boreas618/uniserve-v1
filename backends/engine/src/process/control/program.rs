@@ -236,7 +236,7 @@ impl EpochLoop {
                     instances,
                 })))
             },
-            move |prepared, proc| match prepared {
+            move |prepared, proc, _| match prepared {
                 Ok(Program::Swap(program)) => proc.install_program(front, id, program),
                 Ok(Program::Generation(built)) => {
                     proc.end_program_update();
@@ -363,7 +363,7 @@ impl EpochLoop {
                     }
                 }
             },
-            move |program, proc| {
+            move |program, proc, _| {
                 // A program kept is the swapped one's alternative only while nothing changed since.
                 if changes == proc.generations.changes {
                     proc.generations.kept_program = program;
