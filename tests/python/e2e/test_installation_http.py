@@ -55,6 +55,9 @@ def prefix(repository: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
         ["uv", "venv", "--python", sys.executable, str(installed)],
         check=True,
     )
+    # The README's command: the build runs isolated, in an environment of
+    # the backend `pyproject.toml` declares (`[build-system]`), since the
+    # fresh environment holds no build backend of its own.
     subprocess.run(
         [
             "uv",
@@ -62,7 +65,6 @@ def prefix(repository: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
             "install",
             "--python",
             str(installed / "bin" / "python"),
-            "--no-build-isolation",
             str(source),
         ],
         env=dict(os.environ),
