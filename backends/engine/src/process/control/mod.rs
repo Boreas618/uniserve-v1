@@ -1012,6 +1012,7 @@ impl EpochLoop {
                 units,
                 flight_id,
             } => self.expand_arena(scheduler, target, donor, units, flight_id),
+            Output::Demand { region, bytes } => self.demand(scheduler, region, bytes),
             Output::CacheDelta(delta) => {
                 self.broadcast(&from_engine::Kind::CacheDelta(delta));
             }

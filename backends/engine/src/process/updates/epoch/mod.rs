@@ -25,11 +25,13 @@
 //! in the KV region beside its pages, so every job names a KV region whose memory the ranks
 //! change.
 
+mod demand;
 mod dual_arena;
 mod growth;
 mod lifecycle;
 mod rpc;
 
+pub(crate) use demand::answer_demand;
 #[cfg(test)]
 pub(super) use dual_arena::dual_pair_sessions;
 pub(crate) use dual_arena::{

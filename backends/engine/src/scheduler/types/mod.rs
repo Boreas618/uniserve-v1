@@ -14,8 +14,8 @@ use crossbeam_channel::Receiver;
 use proto::config::{SchedulerConfig, Tuning};
 use proto::report::SchedulerStats;
 use proto::request::{Event, MigrationCause, RequestId};
-use storage::{Key, QueuePair};
 use storage::runtime::{self, GroupId, OwnerId};
+use storage::{Key, QueuePair};
 
 use crate::batch::{BatchId, Capacity, ErrorCode, ScheduleOutput};
 
@@ -488,6 +488,13 @@ pub enum Output {
         units: u32,
         flight_id: ExpandFlightId,
     },
+    /// During an update, the epoch that takes requests over lacks `bytes` of device region
+    /// `region` (by number): what the region's imports or growing steps need past its capacity,
+    /// what it holds and what the imports in flight reserve. Every such byte comes from the
+    /// leaving epoch, so the engine head creates the region's next segments, which the Storage
+    /// Server grants from the leaving epoch's release plan, and answers with
+    /// `Message::Answered`. A region has at most one demand without an answer.
+    Demand { region: u8, bytes: u64 },
     /// Step-coalesced device/host cache presence delta emitted while multi-scheduler cache
     /// reporting is enabled (`Message::SetCacheReporting(true)`).
     CacheDelta(proto::request::wire::CacheDelta),
@@ -502,6 +509,18 @@ pub enum Output {
     DrainFailed(String),
     /// The scheduler stopped.
     Failed(Error),
+}
+
+/// Why the engine head did not give the bytes of an [`Output::Demand`] (`Message::Answered`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    /// The bytes of the demand the region still lacks after the answer: the bytes asked less
+    /// the growth the region's segment table shows once the head created what it could.
+    pub shortfall: u64,
+    /// The refusal as the Storage Server or the engine stated it; a refusal of the Storage
+    /// Server states its own shortfall on the GPU and whether the leaving epoch's retirement
+    /// gives it.
+    pub cause: String,
 }
 
 /// Monotonic flight identifier distinguishing each [`Output::ExpandArena`] issuance so stale
