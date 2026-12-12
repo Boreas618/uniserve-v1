@@ -1718,7 +1718,7 @@ fn sanitizer_slot_multi_group_fifo_interleaves_and_releases_worker_ownership() {
     active_epochs.publish_route(
         &key,
         &route,
-        true,
+        None,
         BTreeMap::from([
             (DeviceId(20), GROUP_A),
             (DeviceId(21), GROUP_A),

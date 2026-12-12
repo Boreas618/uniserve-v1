@@ -390,9 +390,12 @@ struct ServingRouteInfo {
     route_id: u64,
     route: Weak<Route>,
     in_dispatch: Arc<(Mutex<usize>, Condvar)>,
-    /// `true` on the scheduler node (whose `Route` drives both local workers and remote peers);
-    /// `false` on a peer host driven by `Upstream`.
-    is_scheduler_node: bool,
+    /// `None` on the scheduler node (whose `Route` drives both local workers and remote peers);
+    /// on a peer host driven by `Upstream`, the engine number of the scheduler node's main
+    /// process (`World::scheduler`). Each host of a multi-host engine numbers its own process,
+    /// so the scheduler node's number is the one name every host of the engine shares
+    /// ([`Self::engine`]).
+    driven_by: Option<u64>,
     /// Local GPUs served by this epoch's workers on this host, mapped to their worker `GroupId`.
     local_devices: BTreeMap<DeviceId, GroupId>,
     /// Worker groups in this route that span remote peer hosts.
@@ -475,7 +478,7 @@ impl ActiveEpochs {
         &self,
         key: &EpochKey,
         route: &Arc<Route>,
-        is_scheduler_node: bool,
+        driven_by: Option<u64>,
         local_devices: BTreeMap<DeviceId, GroupId>,
         remote_groups: BTreeSet<GroupId>,
     ) {
@@ -484,7 +487,7 @@ impl ActiveEpochs {
                 route_id: route.id(),
                 route: Arc::downgrade(route),
                 in_dispatch: Arc::new((Mutex::new(0), Condvar::new())),
-                is_scheduler_node,
+                driven_by,
                 local_devices,
                 remote_groups,
                 slot_asks: None,
@@ -576,8 +579,12 @@ impl ActiveEpochs {
             let Some(route) = info.route.upgrade() else {
                 continue;
             };
-            if info.is_scheduler_node {
-                snapshot.scheduler_epochs.push(key.clone());
+            // The serving engine as every one of its hosts names it. The hosts of a sanitizer
+            // session exchange these names, so a name that held this host's own engine number
+            // would match on no other host.
+            let engine = info.engine(key);
+            if info.driven_by.is_none() {
+                snapshot.scheduler_epochs.push(engine.clone());
             }
 
             let mut matched_groups: BTreeSet<GroupId> = BTreeSet::new();
@@ -592,14 +599,14 @@ impl ActiveEpochs {
                 }
             }
 
-            if !info.is_scheduler_node {
+            if info.driven_by.is_some() {
                 if !matched_groups.is_empty() {
                     snapshot
                         .peer_asks
-                        .push((key.clone(), info.slot_asks.clone()));
+                        .push((engine.clone(), info.slot_asks.clone()));
                 }
                 for group_id in matched_groups {
-                    snapshot.peer_driven_groups.push((key.clone(), group_id));
+                    snapshot.peer_driven_groups.push((engine.clone(), group_id));
                 }
                 continue;
             }
@@ -607,7 +614,7 @@ impl ActiveEpochs {
             // Include any group of this scheduler-node route that overlapped sanitizer GPUs on a
             // remote peer host (including remote-only groups with zero local GPUs on this host).
             for (peer_key, peer_group) in extra_peer_groups {
-                if peer_key == key && info.remote_groups.contains(peer_group) {
+                if *peer_key == engine && info.remote_groups.contains(peer_group) {
                     matched_groups.insert(*peer_group);
                 }
             }
@@ -714,6 +721,15 @@ impl Drop for ContextGuard {
         CURRENT_CONTEXT.with(|cell| {
             *cell.borrow_mut() = previous;
         });
+    }
+}
+
+impl ServingRouteInfo {
+    /// The serving engine of the route published under `key`, as every host of the engine
+    /// names it: the deployment, the epoch, and the engine number of its scheduler node's
+    /// process, which is this process's own on the scheduler node.
+    fn engine(&self, key: &EpochKey) -> EpochKey {
+        (key.0.clone(), key.1, self.driven_by.unwrap_or(key.2))
     }
 }
 
@@ -870,14 +886,14 @@ pub(crate) fn serving_weight_stores(device: DeviceId) -> Vec<Arc<WeightStore>> {
 /// [`ActiveEpochs`] so colocated multi-GPU sanitizers fence collectives through `Route`.
 pub(crate) fn publish_serving_route(
     route: &Arc<Route>,
-    is_scheduler_node: bool,
+    driven_by: Option<u64>,
     local_devices: BTreeMap<DeviceId, GroupId>,
     remote_groups: BTreeSet<GroupId>,
 ) {
     CURRENT_CONTEXT.with(|cell| {
         let ctx = cell.borrow();
         if let (Some(active), Some(key)) = (&ctx.active_epochs, &ctx.epoch_key) {
-            active.publish_route(key, route, is_scheduler_node, local_devices, remote_groups);
+            active.publish_route(key, route, driven_by, local_devices, remote_groups);
         }
     });
 }

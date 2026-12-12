@@ -857,7 +857,7 @@ fn step_sync_dispatch_step_orders_every_shared_gpu_through_its_serving_worker() 
     active_epochs.publish_route(
         &epoch_key,
         &route,
-        true,
+        None,
         BTreeMap::from([(DeviceId(10), group), (DeviceId(11), group)]),
         BTreeSet::new(),
     );
@@ -930,7 +930,7 @@ fn step_sync_dispatch_step_orders_every_shared_gpu_through_its_serving_worker() 
     active_epochs.publish_route(
         &replica_key,
         &replica_route,
-        true,
+        None,
         BTreeMap::from([(DeviceId(20), replica_group)]),
         BTreeSet::new(),
     );
@@ -1131,7 +1131,9 @@ fn a_step_on_a_peer_host_is_ordered_by_the_serving_epochs_scheduler_node() {
     drop(scheduler_entered);
 
     // The peer host sees the group serve on its GPU, driven by the other host.
+    // Each host numbers its own process of the engine: 7 on the scheduler node, 8 here.
     let serving_epoch = ("dep".to_owned(), 4_u64, 8_u64);
+    let serving_engine = ("dep".to_owned(), 4_u64, 7_u64);
     peer_epochs.register(
         serving_epoch.clone(),
         PrefixCompatibility::of(&testkit::serving::launch().engine_config),
@@ -1139,10 +1141,47 @@ fn a_step_on_a_peer_host_is_ordered_by_the_serving_epochs_scheduler_node() {
     peer_epochs.publish_route(
         &serving_epoch,
         &peer_route,
-        false,
+        Some(serving_engine.2),
         BTreeMap::from([(peer_device, group)]),
         BTreeSet::new(),
     );
+
+    // Both hosts name the serving engine alike, by its scheduler node's process, so a session
+    // that spans both recognises that the scheduler node is one of its hosts and has that host
+    // enqueue the slot, rather than also asking for it over the peer link: a second slot of the
+    // same step would wait behind the first for ever.
+    let scheduler_epochs = Arc::new(ActiveEpochs::default());
+    scheduler_epochs.register(
+        serving_engine.clone(),
+        PrefixCompatibility::of(&testkit::serving::launch().engine_config),
+    );
+    scheduler_epochs.publish_route(
+        &serving_engine,
+        &scheduler_route,
+        None,
+        BTreeMap::from([(scheduler_device, group)]),
+        BTreeSet::from([group]),
+    );
+    let on_peer = peer_epochs.overlapping_routes(&[peer_device], &[]);
+    assert_eq!(
+        on_peer.peer_driven_groups,
+        [(serving_engine.clone(), group)]
+    );
+    let on_scheduler = scheduler_epochs.overlapping_routes(&[], &on_peer.peer_driven_groups);
+    assert_eq!(
+        on_scheduler.scheduler_epochs,
+        std::slice::from_ref(&serving_engine)
+    );
+    assert_eq!(
+        on_scheduler
+            .scheduler_routes
+            .iter()
+            .map(|(_, groups)| groups.clone())
+            .collect::<Vec<_>>(),
+        [vec![group]],
+        "the scheduler node enqueues the slot across the group its peer host reported"
+    );
+    drop(on_scheduler);
 
     // One step of a single-rank sanitizer on the peer host's GPU. It reports, once it ended,
     // whether it launched on the sanitizer's own thread.
