@@ -81,6 +81,7 @@ impl Session {
                 poisoned: false,
                 agreed: true,
                 cancelled: false,
+                room: 0,
             }),
         }
     }
@@ -531,6 +532,7 @@ impl Session {
                     poisoned: false,
                     agreed: true,
                     cancelled: false,
+                    room: 0,
                 });
             }
         };

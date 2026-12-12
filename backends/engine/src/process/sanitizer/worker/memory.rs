@@ -238,6 +238,11 @@ pub(in crate::process::sanitizer) fn reserve_outside(
     limit: u64,
 ) -> Result<()> {
     if bytes > limit {
+        // The refusal is recorded with the request's exact size, so a verification that fails
+        // for room states how much room it lacked (`Session::build`).
+        if let Some(client) = client {
+            client.note_sanitizer_refused(device, bytes);
+        }
         bail!(
             "sanitizer storage on {device} ({bytes} bytes) exceeds configured \
              sanitizer_config.memory_limit ({limit} bytes); failing fast without waiting on \
@@ -265,6 +270,9 @@ pub(super) fn settle_nvml_outside(
     };
     if measured > limit {
         let _ = reserve_outside(client, device, 0, limit);
+        if let Some(client) = client {
+            client.note_sanitizer_refused(device, measured);
+        }
         bail!(
             "sanitizer storage on {device} after `{phase}` ({measured} bytes) exceeds configured \
              sanitizer_config.memory_limit ({limit} bytes); failing fast"
