@@ -1306,10 +1306,12 @@ impl Updater {
     }
 
     /// Waits until any update in a terminal phase (`Committed`, `RolledBack`, or `Abandoned`)
-    /// finishes its post-update cleanup effects and [`Self::is_quiescent`] holds, up to `timeout`.
-    /// Fails immediately when an active (non-terminal) update is in flight.
-    pub(crate) async fn wait_quiescent(&self, timeout: Duration) -> anyhow::Result<()> {
-        let deadline = tokio::time::Instant::now() + timeout;
+    /// finishes its post-update cleanup effects and [`Self::is_quiescent`] holds. Fails
+    /// immediately when an active (non-terminal) update is in flight.
+    ///
+    /// The wait ends: every cleanup effect a terminal update awaits ends by its node's reply or
+    /// its own deadline ([`effects`]), and a retention ends with its effects.
+    pub(crate) async fn wait_quiescent(&self) -> anyhow::Result<()> {
         let mut phase = self.phase.subscribe();
         loop {
             match *phase.borrow_and_update() {
@@ -1322,33 +1324,16 @@ impl Updater {
                     );
                 }
             }
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                anyhow::bail!(
-                    "the updater did not settle within {:?}: a terminal update's cleanup is \
-                     still in flight",
-                    timeout
-                );
-            }
-            match tokio::time::timeout(remaining, phase.changed()).await {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => break,
-                Err(_) => anyhow::bail!(
-                    "the updater did not settle within {:?}: a terminal update's cleanup is \
-                     still in flight",
-                    timeout
-                ),
+            if phase.changed().await.is_err() {
+                break;
             }
         }
         let mut quiescent = self.quiescent.subscribe();
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        match tokio::time::timeout(remaining, quiescent.wait_for(|ready| *ready)).await {
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(_)) if self.is_quiescent() => Ok(()),
-            Ok(Err(_)) | Err(_) => anyhow::bail!(
-                "the updater did not become quiescent within {:?}: an update effect or \
-                 retention is still in flight",
-                timeout
+        match quiescent.wait_for(|ready| *ready).await {
+            Ok(_) => Ok(()),
+            Err(_) if self.is_quiescent() => Ok(()),
+            Err(_) => anyhow::bail!(
+                "the updater ended while an update effect or retention was still in flight"
             ),
         }
     }
@@ -1542,6 +1527,44 @@ impl Updater {
                 self.module_keys.flush();
             }
         }
+        self.finish_publish(expire);
+    }
+
+    /// Tells the update in flight that the engine `launch` on `host`, a target of an epoch update
+    /// that rolls back, is of no use to any request any more ([`EngineClient::handed_back`]): the
+    /// rollback stops it without waiting for its own `Drained` ([`core::EngineReport::HandedBack`]).
+    ///
+    /// [`EngineClient::handed_back`]: crate::engine::client::EngineClient::handed_back
+    pub(crate) fn handed_back(&self, host: &str, launch: u64) {
+        let expire = {
+            let mut state = self.lock();
+            let now_ns = self.now_ns();
+            let mut driven = Driven::default();
+            self.settle(&mut state, &mut driven);
+            let input_json = Some(json!({
+                "k": "advance",
+                "events": [{
+                    "k": "report",
+                    "host": host,
+                    "launch": launch,
+                    "r": {"k": "handed_back"},
+                }],
+            }));
+            self.take(
+                &mut state,
+                core::Input::Events {
+                    events: vec![core::EngineEvent::Report {
+                        host: host.to_owned(),
+                        launch,
+                        report: core::EngineReport::HandedBack,
+                    }],
+                    now_ns,
+                },
+                input_json,
+                &mut driven,
+            );
+            self.publish(&state, driven, now_ns)
+        };
         self.finish_publish(expire);
     }
 

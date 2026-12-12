@@ -109,10 +109,10 @@ LEMMA LifeKept ==
       BY <2>4, <1>0, ExceptLife, ExceptRevoke
   <1>4. CASE \E l \in Launches :
                \/ Receive(l) \/ PrepareEnds(l) \/ Fault(l) \/ Lose(l) \/ Greet(l) \/ Park(l)
-               \/ Undeliver(l) \/ GiveBack(l) \/ Drained(l) \/ Run(l) \/ \E b \in Buckets : Install(l, b)
+               \/ Undeliver(l) \/ GiveBack(l) \/ Drained(l) \/ HandBack(l) \/ Run(l) \/ \E b \in Buckets : Install(l, b)
     <2> SUFFICES ASSUME NEW l \in Launches,
                         \/ Receive(l) \/ PrepareEnds(l) \/ Fault(l) \/ Lose(l) \/ Greet(l) \/ Park(l)
-                        \/ Undeliver(l) \/ GiveBack(l) \/ Drained(l) \/ Run(l) \/ \E b \in Buckets : Install(l, b)
+                        \/ Undeliver(l) \/ GiveBack(l) \/ Drained(l) \/ HandBack(l) \/ Run(l) \/ \E b \in Buckets : Install(l, b)
                  PROVE  LiveKept
       BY <1>4
     <2>0. DOMAIN eng[l] = EFields /\ DOMAIN eng = Launches
@@ -175,8 +175,8 @@ LEMMA LifeKept ==
         BY <2>5 DEF Park, Drained
       <3> QED
         BY <3>1, ExceptLife
-    <2>6. CASE Fault(l) \/ Undeliver(l) \/ GiveBack(l) \/ Run(l) \/ \E b \in Buckets : Install(l, b)
-      BY <2>6, <1>0 DEF Fault, Undeliver, GiveBack, Run, Install, engineVars
+    <2>6. CASE Fault(l) \/ Undeliver(l) \/ GiveBack(l) \/ HandBack(l) \/ Run(l) \/ \E b \in Buckets : Install(l, b)
+      BY <2>6, <1>0 DEF Fault, Undeliver, GiveBack, HandBack, Run, Install, engineVars
     <2> QED
       BY <2>1, <2>2, <2>3, <2>4, <2>5, <2>6
   <1>5. CASE \E w \in Worlds : \/ SwitchWhole(w) \/ SwitchEnds(w) \/ GoesBack(w)
@@ -756,10 +756,10 @@ LEMMA RouteNext ==
       BY <2>3, <2>4, <2>6, <1>0, <1>a, <1>b DEF RouteEnvInv, Launched, LaunchedNext, DoneFact, DoneFactNext
   <1>10. CASE \E l \in Launches :
                \/ Receive(l) \/ PrepareEnds(l) \/ Fault(l) \/ Lose(l) \/ Greet(l) \/ Park(l)
-               \/ Undeliver(l) \/ GiveBack(l) \/ Drained(l) \/ Run(l) \/ \E b \in Buckets : Install(l, b)
+               \/ Undeliver(l) \/ GiveBack(l) \/ Drained(l) \/ HandBack(l) \/ Run(l) \/ \E b \in Buckets : Install(l, b)
     <2> SUFFICES ASSUME NEW l \in Launches,
                         \/ Receive(l) \/ PrepareEnds(l) \/ Fault(l) \/ Lose(l) \/ Greet(l) \/ Park(l)
-                        \/ Undeliver(l) \/ GiveBack(l) \/ Drained(l) \/ Run(l) \/ \E b \in Buckets : Install(l, b)
+                        \/ Undeliver(l) \/ GiveBack(l) \/ Drained(l) \/ HandBack(l) \/ Run(l) \/ \E b \in Buckets : Install(l, b)
                  PROVE  RouteEnvInv'
       BY <1>10
     (* Each of these steps keeps the daemon and the asks, and appends at most *)
@@ -767,8 +767,8 @@ LEMMA RouteNext ==
     <2>0. /\ Len(reports) \in Nat /\ IsSeq(reports) /\ Len(replies) \in Nat /\ IsSeq(replies)
       BY <1>0, IsSeqLen DEF TypeInv, KindsIn, RepliesOK
     <2>1. UNCHANGED <<d, asks>>
-      BY DEF Receive, PrepareEnds, Fault, Lose, Greet, Park, Undeliver, GiveBack, Drained, Run, Install,
-             daemonVars, effectVars
+      BY DEF Receive, PrepareEnds, Fault, Lose, Greet, Park, Undeliver, GiveBack, Drained, HandBack, Run,
+             Install, daemonVars, effectVars
     <2>2. \/ UNCHANGED reports
           \/ \E r : /\ reports' = Append(reports, [k |-> "report", host |-> Info[l].host, launch |-> l, r |-> r])
                     /\ r.k = "serving" => eng'[l].life = "serving"
@@ -827,8 +827,8 @@ LEMMA RouteNext ==
         <4> QED
           BY <4>2, <4>3
       <3>2. CASE ~Receive(l)
-        BY <3>2 DEF PrepareEnds, Fault, Lose, Greet, Park, Undeliver, GiveBack, Drained, Run, Install, Report,
-                    engineVars
+        BY <3>2 DEF PrepareEnds, Fault, Lose, Greet, Park, Undeliver, GiveBack, Drained, HandBack, Run, Install,
+                    Report, engineVars
       <3> QED
         BY <3>1, <3>2
     <2>3. \/ UNCHANGED replies
@@ -836,8 +836,8 @@ LEMMA RouteNext ==
                                          effect |-> [k |-> "command", host |-> Info[l].host, launch |-> l,
                                                      n |-> CmdUpdate(Head(cmds[l]))],
                                          outcome |-> Outcome("failed")])
-      BY DEF Receive, PrepareEnds, Fault, Lose, Greet, Park, Undeliver, GiveBack, Drained, Run, Install,
-             effectVars
+      BY DEF Receive, PrepareEnds, Fault, Lose, Greet, Park, Undeliver, GiveBack, Drained, HandBack, Run,
+             Install, effectVars
     <2>4. \A i \in 1..Len(reports') : reports'[i].r.k = "serving" => LaunchedNext(reports'[i].launch)
       <3>1. CASE UNCHANGED reports
         BY <3>1, <1>0, <1>a
@@ -1014,10 +1014,10 @@ LEMMA RoutedStep ==
     BY <1>8 DEF Perform
   <1>9. CASE \E l \in Launches :
                \/ Receive(l) \/ PrepareEnds(l) \/ Fault(l) \/ Lose(l) \/ Greet(l) \/ Park(l)
-               \/ Undeliver(l) \/ GiveBack(l) \/ Drained(l) \/ Run(l) \/ \E b \in Buckets : Install(l, b)
+               \/ Undeliver(l) \/ GiveBack(l) \/ Drained(l) \/ HandBack(l) \/ Run(l) \/ \E b \in Buckets : Install(l, b)
     <2>1. PICK l \in Launches :
             \/ Receive(l) \/ PrepareEnds(l) \/ Fault(l) \/ Lose(l) \/ Greet(l) \/ Park(l)
-            \/ Undeliver(l) \/ GiveBack(l) \/ Drained(l) \/ Run(l) \/ \E b \in Buckets : Install(l, b)
+            \/ Undeliver(l) \/ GiveBack(l) \/ Drained(l) \/ HandBack(l) \/ Run(l) \/ \E b \in Buckets : Install(l, b)
       BY ONLY <1>9
     <2>2. CASE Receive(l)
       <3>1. UNCHANGED <<daemonVars, hellos, exits, faults, effectVars, pos, installed, ran,
@@ -1042,12 +1042,14 @@ LEMMA RoutedStep ==
       BY ONLY <2>9 DEF GiveBack, blockVars
     <2>10. CASE Drained(l)
       BY ONLY <2>10 DEF Drained, blockVars
+    <2>10a. CASE HandBack(l)
+      BY ONLY <2>10a DEF HandBack, blockVars
     <2>11. CASE Run(l)
       BY ONLY <2>11 DEF Run, blockVars
     <2>12. CASE \E b \in Buckets : Install(l, b)
       BY ONLY <2>12 DEF Install, blockVars
     <2> QED
-      BY ONLY <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7, <2>8, <2>9, <2>10, <2>11, <2>12
+      BY ONLY <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7, <2>8, <2>9, <2>10, <2>10a, <2>11, <2>12
   <1>10. CASE \E w \in Worlds : \/ SwitchWhole(w) \/ SwitchEnds(w) \/ GoesBack(w)
                                 \/ \E b \in Buckets : SwitchBucket(w, b) \/ Batch(w, b)
     BY <1>10 DEF SwitchWhole, SwitchEnds, GoesBack, SwitchBucket, Batch, blockVars

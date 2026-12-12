@@ -805,7 +805,12 @@ TargetReport(w, j, r) ==
        ELSE IF u.phase = "switching" /\ ~u.back /\ r.k = "serving"
             THEN IF w.d.recs[u.te].gen # 0 /\ w.d.recs[u.te].gen # r.g THEN RollBack(w, j)
                  ELSE SetU(IF u.tserving = {} THEN Route(w, u.te, u.share) ELSE w, "tserving", u.tserving \cup {j})
-       ELSE IF u.phase = "switching" /\ u.back /\ r.k = "drained" THEN SetU(w, "tleft", u.tleft \cup {j})
+       \* A rollback's target leaves once it drained, or once the daemon accounts that it holds no
+       \* request any more (`handed_back`): every request it ran ended or generates where it
+       \* continues, so nothing waits on the target's own drain, which may wait on what only the
+       \* target's end releases.
+       ELSE IF u.phase = "switching" /\ u.back /\ r.k \in {"drained", "handed_back"}
+            THEN SetU(w, "tleft", u.tleft \cup {j})
        \* A target that drains for a rollback released memory on a host: the previous engines
        \* there grow into it, their request slots' step pages first (`ReleaseSteps`).
        ELSE IF u.phase = "switching" /\ u.back /\ r.k = "shrunk"

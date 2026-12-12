@@ -20,7 +20,7 @@
 //! only once the stop reported the process gone, or once the engine itself reported that it
 //! stopped before its link closed.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -105,6 +105,11 @@ struct Requests {
     /// registers before the end, which then answers it, or is refused: none lands in the table
     /// after the end took the requests it answers.
     closed: Option<String>,
+    /// The requests that left the engine with a lend of their positions while their stream was
+    /// still consumed, whose continuation the daemon has not yet seen land where it continues.
+    /// That engine may still read what this engine lent them, so the engine stays of use to them
+    /// until each one's [`Landing`] is dropped ([`EngineClient::handed_back`]).
+    left: HashSet<RequestId>,
 }
 
 /// Delivery notification for an outbound frame processed by the dedicated `engine-writer` thread.
@@ -315,7 +320,9 @@ struct Shared {
     /// `shutdown(SHUT_RDWR)` without acquiring a lock held across blocking socket writes.
     socket_fd: OwnedFd,
     requests: Mutex<Requests>,
-    /// Notified whenever the last request in flight ends ([`EngineClient::drained`]).
+    /// Notified whenever the last request in flight ends ([`EngineClient::drained`]), and
+    /// whenever the last request that left the engine with a lend lands where it continues
+    /// ([`EngineClient::handed_back`]).
     drained: tokio::sync::Notify,
     /// Monotonic counter incremented whenever any request completes or aborts, waking waiters
     /// blocked on scheduler admission capacity without fixed-interval polling.
@@ -375,6 +382,16 @@ type Responder = oneshot::Sender<Result<Response, String>>;
 pub(super) type Response = Option<wire::operated::Reports>;
 
 impl Shared {
+    /// The continuation of `id`, a request that left the engine with a lend, landed where it
+    /// continues, or the request ended: the engine is no longer of use to it
+    /// ([`EngineClient::handed_back`]).
+    fn landed(&self, id: RequestId) {
+        let mut requests = lock(&self.requests);
+        if requests.left.remove(&id) && requests.left.is_empty() && requests.pending.is_empty() {
+            self.drained.notify_waiters();
+        }
+    }
+
     /// Enqueues one frame synchronously on the dedicated `engine-writer` thread and waits for its
     /// write result (used by synchronous live-exec `attach_to`).
     fn write_blocking(&self, kind: to_engine::Kind) -> std::io::Result<()> {
@@ -999,6 +1016,7 @@ impl EngineClient {
             consumed: 0,
             reported: 0,
             open: true,
+            handed: false,
         };
         match self.shared.submit(&request, scheduler).await {
             Ok(()) => {}
@@ -1135,6 +1153,7 @@ impl EngineClient {
             consumed,
             reported: consumed,
             open: true,
+            handed: false,
         };
         self.shared.command(
             request,
@@ -1270,6 +1289,29 @@ impl EngineClient {
                 return;
             }
             ended.await;
+        }
+    }
+
+    /// Resolves once the engine is of no use to any request the daemon gave it: none is in flight
+    /// there, and each one that left it with a lend ended or landed on the engine that serves it
+    /// next (its [`Landing`] was dropped). A rollback's target that resolves this can be
+    /// stopped without losing a request or a lend another engine still reads.
+    ///
+    /// The caller must have stopped routing new requests to the engine: a request submitted
+    /// after this resolved is not awaited.
+    pub async fn handed_back(&self) {
+        loop {
+            // Registered before the table is read, so a change between the two is not missed.
+            let changed = self.shared.drained.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            {
+                let requests = lock(&self.shared.requests);
+                if requests.pending.is_empty() && requests.left.is_empty() {
+                    return;
+                }
+            }
+            changed.await;
         }
     }
 
@@ -2302,8 +2344,19 @@ fn file(shared: &Shared, id: RequestId, events: Vec<Event>) {
     if let Some(responder) = pending.accepted.take() {
         let _ = responder.send(None);
     }
-    let _ = pending.events.send(events);
+    // A request that leaves with a lend of its positions stays the engine's concern until its
+    // continuation lands where it continues ([`Landing`]): that engine reads the lent positions
+    // from this one. One that leaves without a lend needs nothing more of this engine, and one
+    // whose consumer is gone has no continuation. The send and the record happen under one lock
+    // with the stream's own release ([`Shared::landed`]).
+    let migrates = events
+        .last()
+        .is_some_and(|event| matches!(event, Event::Migratable { lend: Some(_), .. }));
+    let consumed = pending.events.send(events).is_ok();
     if terminal {
+        if migrates && consumed {
+            requests.left.insert(id);
+        }
         requests.pending.remove(&id);
         shared
             .completions
@@ -2359,9 +2412,37 @@ pub struct EventStream {
     /// Whether the request may still be cancelled: neither ended nor
     /// cancelled.
     open: bool,
+    /// Whether the stream handed the release of its request, should it have left with a lend, to
+    /// a [`Landing`]; a stream that did not releases it as it drops.
+    handed: bool,
+}
+
+/// The engine's interest in a request that left it with a lend, held by whatever carries the
+/// request's continuation until the engine that serves it next sends its first event or the
+/// request ends: dropping it tells the engine's client the request landed
+/// ([`EngineClient::handed_back`]).
+pub struct Landing {
+    shared: Arc<Shared>,
+    id: RequestId,
+}
+
+impl Drop for Landing {
+    fn drop(&mut self) {
+        self.shared.landed(self.id);
+    }
 }
 
 impl EventStream {
+    /// Moves the release of this stream's request, should it have left the engine with a lend,
+    /// to the returned [`Landing`], which its continuation holds until it lands.
+    pub fn landing(&mut self) -> Landing {
+        self.handed = true;
+        Landing {
+            shared: Arc::clone(&self.shared),
+            id: self.id,
+        }
+    }
+
     /// Provenance of private cache pages when this request resumes elsewhere:
     /// the epoch and the engine's identity of the request; `None` for a
     /// request the engine did not admit, which computed no page.
@@ -2537,6 +2618,9 @@ impl Drop for EventStream {
     fn drop(&mut self) {
         self.report_consumed();
         self.cancel();
+        if !self.handed {
+            self.shared.landed(self.id);
+        }
     }
 }
 

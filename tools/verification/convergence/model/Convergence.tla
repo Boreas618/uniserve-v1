@@ -819,6 +819,25 @@ Drained(l) ==
     /\ Report(l, [k |-> "drained", epoch |-> Info[l].epoch])
     /\ UNCHANGED <<daemonVars, cmds, hellos, exits, faults, effectVars, batchVars, blockVars>>
 
+\* The daemon's account of a rollback's target (`EngineClient::handed_back`), kept from when the
+\* deployment routes its new requests to another epoch again (`EpochFollow::watch_handed_back`): no
+\* request the target was given still runs there, and no continuation still reads a lend of it,
+\* so every request ended or continues without it. The daemon then reports for the
+\* target what its drain would (`handed_back`), and the rollback stops it whether or not its own
+\* drain ever ends. A continuation whose lend ended unread (`LendEnds`) needs nothing of the
+\* target, and waits for room the target's stop may give. Hazard `NoHandBack`: the daemon keeps
+\* no such account, and a rollback waits for the target's own drain.
+HandBack(l) ==
+    LET at == NodeOf(d.u, Info[l].host, l)
+    IN /\ "NoHandBack" \notin Hazards
+       /\ IsHead(l) /\ Info[l].kind = "target"
+       /\ d.active /\ d.u.form = "epoch" /\ d.u.phase = "switching" /\ d.u.back
+       /\ at.i # 0 /\ at.target /\ at.i \notin d.u.tleft /\ served # Info[l].epoch
+       /\ \A i \in 1..Len(reports) : reports[i].launch = l => reports[i].r.k # "handed_back"
+       /\ \A q \in Requests : ~(req[q].engine = l /\ req[q].st \in {"running", "lent"})
+       /\ Report(l, [k |-> "handed_back"])
+       /\ UNCHANGED <<daemonVars, cmds, hellos, exits, eng, faults, effectVars, batchVars, blockVars>>
+
 (***************************************************************************)
 (* Worlds and ranks: the scheduler node forms batches; every rank takes   *)
 (* its world's stream in order.                                           *)
@@ -1007,7 +1026,7 @@ Next ==
     \/ \E x \in Executors : Perform(x)
     \/ \E l \in Launches :
           Receive(l) \/ PrepareEnds(l) \/ Fault(l) \/ Lose(l) \/ Greet(l) \/ Park(l) \/ Undeliver(l)
-          \/ GiveBack(l) \/ Drained(l) \/ Run(l) \/ \E b \in Buckets : Install(l, b)
+          \/ GiveBack(l) \/ Drained(l) \/ HandBack(l) \/ Run(l) \/ \E b \in Buckets : Install(l, b)
     \/ \E w \in Worlds : SwitchWhole(w) \/ SwitchEnds(w) \/ GoesBack(w) \/ \E b \in Buckets : SwitchBucket(w, b) \/ Batch(w, b)
     \/ \E q \in Requests : Decode(q) \/ Finish(q) \/ Migrate(q) \/ LendEnds(q) \/ \E r \in Replicas : Arrive(q, r)
     \/ \E r \in Replicas : Follow(r) \/ \E x \in Roles : RoleSwitch(r, x)

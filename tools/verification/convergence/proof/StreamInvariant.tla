@@ -1695,18 +1695,18 @@ LEMMA StreamNext ==
       BY <2>4, <2>6, <2>7, <2>8, <2>8a, <2>9, <2>10, <2>11
   <1>4. CASE \E l \in Launches :
                \/ Receive(l) \/ PrepareEnds(l) \/ Fault(l) \/ Lose(l) \/ Greet(l) \/ Park(l)
-               \/ Undeliver(l) \/ GiveBack(l) \/ Drained(l) \/ Run(l) \/ \E b \in Buckets : Install(l, b)
+               \/ Undeliver(l) \/ GiveBack(l) \/ Drained(l) \/ HandBack(l) \/ Run(l) \/ \E b \in Buckets : Install(l, b)
     <2> SUFFICES ASSUME NEW l \in Launches,
                         \/ Receive(l) \/ PrepareEnds(l) \/ Fault(l) \/ Lose(l) \/ Greet(l) \/ Park(l)
-                        \/ Undeliver(l) \/ GiveBack(l) \/ Drained(l) \/ Run(l) \/ \E b \in Buckets : Install(l, b)
+                        \/ Undeliver(l) \/ GiveBack(l) \/ Drained(l) \/ HandBack(l) \/ Run(l) \/ \E b \in Buckets : Install(l, b)
                  PROVE  StreamInv'
       BY <1>4
     <2>1. CASE Receive(l)
       BY <2>1, StepReceive
     <2>2. CASE PrepareEnds(l)
       BY <2>2, StepPrepareEnds
-    <2>3. CASE Fault(l) \/ Undeliver(l) \/ GiveBack(l)
-      BY <2>3, <1>0 DEF Fault, Undeliver, GiveBack, batchVars
+    <2>3. CASE Fault(l) \/ Undeliver(l) \/ GiveBack(l) \/ HandBack(l)
+      BY <2>3, <1>0 DEF Fault, Undeliver, GiveBack, HandBack, batchVars
     <2>4. CASE Lose(l)
       <3>1. eng' = [eng EXCEPT ![l].life = "exited"]
         BY <2>4 DEF Lose, EndRequests
