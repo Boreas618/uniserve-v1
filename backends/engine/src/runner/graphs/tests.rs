@@ -1999,14 +1999,13 @@ fn plan_instantiate_executes_off_worker_in_deterministic_order_and_guards_renewa
             "test runner must hold at least 2 captured buckets"
         );
         let gen_num = serving.number();
-        // A capture under a meta context records nothing: its recording is a meta one.
-        let meta = ops::Context::meta(None);
-        let _meta = meta.enter();
-
         // Attach real uninstantiated `MetaRecording` executables to every captured graph, marking the
         // last bucket `at_first_replay = true` so we verify eager warm-up filtering.
         let deferred_bucket = buckets.last().unwrap().clone();
         {
+            // A capture under a meta context records nothing: its recording is a meta one.
+            let meta = ops::Context::meta(None);
+            let _meta = meta.enter();
             let mut state = runner.graphs.state.borrow_mut();
             for bucket in &buckets {
                 let graph = state.graphs.get_mut(&(bucket.clone(), gen_num)).unwrap();
