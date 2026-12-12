@@ -178,9 +178,10 @@ class Stream:
     """A streamed chat completion, read on a thread of its own.
 
     It records each content delta as it arrives, with the moment it arrived
-    (``time.monotonic``), every finish reason its chunks state, and what its
-    reader raised, which a refusal, a timeout and a stall otherwise all show
-    as a stream that produced nothing. A caller waits on the stream itself
+    (``time.monotonic``), every finish reason its chunks state, the error
+    document the server ended it with, and what its reader raised, which a
+    refusal, a timeout and a stall otherwise all show as a stream that
+    produced nothing. A caller waits on the stream itself
     (:meth:`wait_for`), which wakes at each frame and when the stream ends.
     """
 
@@ -193,6 +194,10 @@ class Stream:
         self.arrivals: list[float] = []
         self.reasons: list[str] = []
         self.usage: dict[str, Any] | None = None
+        #: The error document of the frame the server ended the stream with
+        #: (``{"message", "type", "param", "code"}``): a response whose head
+        #: left ends so when its request fails, with no finish reason.
+        self.failure: dict[str, Any] | None = None
         #: The data frames read, whether or not they carry content.
         self.frames = 0
         #: What the reader raised, unless the caller closed the stream.
@@ -287,12 +292,14 @@ class Stream:
                 self._changed.notify_all()
 
     def _take(self, chunk: dict[str, Any]) -> None:
-        """Record one data frame's deltas and finish reasons."""
+        """Record one data frame's deltas, finish reasons and error."""
         moment = time.monotonic()
         with self._changed:
             self.frames += 1
             if chunk.get("usage") is not None:
                 self.usage = chunk["usage"]
+            if chunk.get("error") is not None:
+                self.failure = chunk["error"]
             for choice in chunk.get("choices", ()):
                 content = (choice.get("delta") or {}).get("content")
                 if content:

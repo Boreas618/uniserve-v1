@@ -1286,22 +1286,73 @@ def test_a_relaunched_epoch_hands_its_own_storage_to_the_next_target(
         )
 
 
+def _waiting_requests(server: Server, after: int) -> int:
+    """The requests the schedulers hold in their waiting queues, as the
+    gauge states them in a second after the moment `after`.
+    """  # noqa: D205
+    return int(
+        sum(
+            sample.value
+            for sample in admin.gauge(
+                server, "hlse_scheduler_waiting_requests", after=after
+            )
+        )
+    )
+
+
+def _assert_ended_by_the_rollback(stream: Stream) -> int:
+    """Wait for the count's end; the server ended it with an error document
+    for the client to ask again, after numbers that lost and repeated
+    nothing: the response is a prefix of the count, never the text of two
+    epochs joined. Returns how many whole numbers it wrote.
+    """  # noqa: D205
+    stream.join()
+    assert stream.error is None, f"the count failed: {stream.error!r}"
+    assert stream.failure is not None, (
+        f"the count ended {stream.reasons} with no error document"
+    )
+    assert stream.failure["code"] == "server_error", stream.failure
+    assert stream.failure["message"], stream.failure
+    assert stream.reasons == [], f"the count also ended {stream.reasons}"
+    # The last number may be cut where the stream ended.
+    whole = numbers(stream.text)[:-1]
+    assert whole == list(range(1, len(whole) + 1)), stream.text[-400:]
+    return len(whole)
+
+
 def test_a_fault_on_trial_returns_to_the_previous_epoch_under_a_request(
     deployments: Deployments,
 ):
-    """A target lost on trial rolls back with no request lost.
+    """A target lost on trial rolls back, and no response joins two epochs.
+
+    The loss of the target's main process leaves what the target computed
+    untrusted (``docs/architecture.md``, Failure handling). The deployment
+    runs one request at a time. Once the update is on trial, a count streams
+    from the target and a second count waits behind it, having streamed
+    nothing; the case then ends the target's main process. Both counts start
+    on trial, so both are in flight at the fault however long the update
+    took to prepare.
+
+    - The count that streamed the target's tokens ends with an error
+      document after a prefix of the count: the client asks again.
+    - The count that streamed nothing finishes whole on the previous epoch.
+    - The previous epoch responds as it did before the update.
 
     The previous epoch's drained processes stay parked through the trial, and
     the rollback promotes them again. The trial outlasts the case, which ends
-    it by ending the target's main process.
+    it by ending the target's main process. A rollback whose failure leaves
+    the target's outputs trusted keeps every stream whole
+    (``test_a_trial_rolls_back_once_its_failed_requests_pass_the_registered_rate``).
     """
     name = "qwen3-live-rollback"
-    options = merged(OPTIONS, {"update_config": {"trial": HELD_TRIAL}})
+    options = merged(
+        OPTIONS,
+        {"max_running_requests": 1, "update_config": {"trial": HELD_TRIAL}},
+    )
     with _serve(deployments, name, options=options) as server:
         revision = updates.epoch_change(1)
         before = updates.running_engine_pids(server)
         response = _ask(server.base_url, name, RECOVERY_PROMPT, tokens=32)
-        stream = _start_count(server, name)
         applying = admin.now(server)
         with admin.changing(server, revision) as applied:
             trial_event = admin.wait_for_log(
@@ -1312,23 +1363,45 @@ def test_a_fault_on_trial_returns_to_the_previous_epoch_under_a_request(
             target_pid = admin.serving_engine(server, after=trial_event.time)[
                 "pid"
             ]
+
+            # The target serves from its switch on: the first count runs on
+            # it, and the second waits for the one request slot.
+            streamed = _start_count(server, name)
+            waiting = _count(server.base_url, name)
+            server.wait_until(
+                lambda: (
+                    _waiting_requests(server, trial_event.time) >= 1
+                    or streamed.ended
+                    or waiting.ended
+                ),
+                ADMITTED_S,
+                "the second count did not enter the waiting queue",
+            )
+            assert not streamed.ended, "the first count ended before the fault"
+            assert not waiting.deltas, (
+                f"the second count streamed {len(waiting.deltas)} deltas "
+                f"beside the first (ended: {waiting.ended})"
+            )
+
             # The target serves until it is lost, and the previous epoch then
             # serves again.
             update = _fail_the_target(server, applying)
             print("rolled back:", json.dumps(update))
+            assert update["failure"]["kind"] == "process_exit", update
         _rolled_back(applied.result())
         after_pids = updates.running_engine_pids(server)
         assert after_pids, "no engine process serves after rollback"
         if target_pid in before:
             # Same-layout epochs co-reside in one engine OS process, so
             # killing the target's PID also ends the parked predecessor and
-            # rollback relaunches a fresh process to finish the stream.
+            # rollback relaunches a fresh process for the previous epoch.
             assert target_pid not in after_pids, (target_pid, after_pids)
         else:
             # When epochs run in distinct processes, rollback promotes the
             # parked previous epoch without starting a new process.
             assert before <= after_pids, (before, after_pids)
-        _assert_whole(stream)
+        _assert_ended_by_the_rollback(streamed)
+        _assert_whole(waiting)
         assert _ask(server.base_url, name, RECOVERY_PROMPT, tokens=32) == (
             response
         )
