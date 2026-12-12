@@ -35,16 +35,16 @@ use crate::worker::completion::Status;
 use platform::Background;
 
 /// Starts this process as a peer of its epoch's scheduler node, over `channel`, its registered
-/// connection, once its ranks (`ranks`, of `model_runner`) loaded (module documentation): it
-/// reads the session the scheduler node relays, opens the session's host regions at its own
-/// host's Storage Server (`storage`), opens, binds, spawns and warms its ranks over the relayed
-/// session, responds with what they hold, and serves the scheduler node's jobs and operations,
-/// among them the reservation of its ranks' warm processes and the segments their quotas then
-/// hold, which the scheduler node's start asks for once every rank is warm.
+/// connection, whose loss `liveness` watches, once its ranks (`ranks`, of `model_runner`) loaded
+/// (module documentation): it reads the session the scheduler node relays, opens the session's
+/// host regions at its own host's Storage Server (`storage`), opens, binds, spawns and warms its
+/// ranks over the relayed session, responds with what they hold, and serves the scheduler node's
+/// jobs and operations, among them the reservation of its ranks' warm processes and the segments
+/// their quotas then hold, which the scheduler node's start asks for once every rank is warm.
 ///
 /// The engine of a peer holds no scheduler and no session head: the scheduler node's schedulers
 /// drive its ranks, and its `session` closes the host regions' session at its host. It holds
-/// `numerics`, what its kernels compute with, as the generation its updates keep.
+/// `numerics`, what its ranks' kernels compute with, as the generation its updates keep.
 ///
 /// # Errors
 ///
@@ -53,9 +53,8 @@ pub(super) fn start_peer(
     background: &Background,
     launch: &EngineArgs,
     startup: &mut Startup<'_>,
-    (model_runner, mut ranks): (&ModelRunner, Vec<LoadedRank>),
-    (mut channel, numerics): (service::Connection, Numerics),
-    liveness: Arc<Liveness>,
+    (model_runner, mut ranks, numerics): (&ModelRunner, Vec<LoadedRank>, Numerics),
+    (mut channel, liveness): (service::Connection, Arc<Liveness>),
     (store, egress, nvtx_ranges, kernel_records): (
         Arc<crate::stats::Store>,
         Arc<dyn registry::Egress>,
