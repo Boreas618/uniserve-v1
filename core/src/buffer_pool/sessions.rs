@@ -1907,7 +1907,37 @@ impl BufferPool {
                         }
                     };
                 }
+                let ghost pre_reuse = *self;
                 self.topology.regions[r] = region;
+                proof {
+                    // No live block lies in the reused region: every block an owner names lies
+                    // where it lay (P9).
+                    super::swap::lemma_owner_entries_live(pre_reuse);
+                    assert forall|o: (ClientId, OwnerId), c: int, p: u32|
+                        self.workload.owners.map_view().dom().contains(o)
+                            && #[trigger] super::owner_names_host(self.workload.owners.map_view()[o], c, p, self.store.blocks@, self.topology.regions@)
+                        implies self.handoffs.lends.dom_spec().contains(o) || (
+                            self.workload.owners.map_view().dom().contains(o)
+                                && super::owner_names_host(self.workload.owners.map_view()[o], c, p, self.store.blocks@, pre_reuse.topology.regions@)
+                                && (self.handoffs.lends.dom_spec().contains(o) ==> self.handoffs.lends.dom_spec().contains(o))
+                        )
+                    by {
+                        let b = super::table_lookup_spec(self.workload.owners.map_view()[o].tables@[c]@, p).unwrap().block_id_spec();
+                        let run0 = self.store.blocks@[b as int].unwrap().runs@[0];
+                        assert(run0.region != r as u8);
+                        assert(self.topology.regions@[run0.region as int] == pre_reuse.topology.regions@[run0.region as int]);
+                    };
+                    super::lemma_host_blocks_lent(
+                        self.workload.owners.map_view(),
+                        self.handoffs.lends.dom_spec(),
+                        self.store.blocks@,
+                        pre_reuse.topology.regions@,
+                        self.workload.owners.map_view(),
+                        self.handoffs.lends.dom_spec(),
+                        self.store.blocks@,
+                        self.topology.regions@,
+                    );
+                }
                 proof {
                     assert(super::regions_covered(self.topology.regions@, self.store.blocks@)) by {
                         assert forall|ri: int, u: int|
@@ -1960,7 +1990,9 @@ impl BufferPool {
                 }
             }
             None => {
+                let ghost pre_push = *self;
                 self.topology.regions.push(region);
+                proof { super::swap::lemma_host_lent_meta(pre_push, *self); }
                 proof {
                     assert(super::regions_covered(self.topology.regions@, self.store.blocks@)) by {
                         assert forall|ri: int, u: int|
@@ -2014,6 +2046,7 @@ impl BufferPool {
             }
         }
         let ghost pre_sync = self.topology.regions@;
+        let ghost pre_sync_pool = *self;
         super::sync_immutable_partners(&mut self.topology.regions, &self.workload.groups);
         proof {
             super::lemma_regions_partner_only_preserves(
@@ -2021,6 +2054,28 @@ impl BufferPool {
                 self.topology.regions@,
                 self.store.blocks@,
                 self.workload.groups.vals_spec(),
+            );
+            // The partner sync changes no region's tier and no block, so every block an owner
+            // names lies where it lay (P9). Every live block's runs lie in regions of `pre_sync`.
+            assert forall|b: int|
+                0 <= b < self.store.blocks@.len()
+                    && (#[trigger] self.store.blocks@[b]).is_some()
+                    && self.store.blocks@[b].unwrap().runs@.len() > 0
+                implies (self.store.blocks@[b].unwrap().runs@[0].region as int) < pre_sync.len()
+            by {
+                assert(match self.store.blocks@[b] {
+                    None => true,
+                    Some(blk) => blk.wf(pre_sync),
+                });
+            };
+            super::lemma_host_blocks_lent_runs_kept(
+                pre_sync_pool.workload.owners.map_view(),
+                self.workload.owners.map_view(),
+                self.handoffs.lends.dom_spec(),
+                self.store.blocks@,
+                pre_sync,
+                self.store.blocks@,
+                self.topology.regions@,
             );
         }
         id
@@ -2616,6 +2671,10 @@ impl BufferPool {
                 g_idx = g_idx + 1;
             }
         }
+
+        // The session's host copies of swapped-out shared blocks (`Request::SwapOut`) that no
+        // owner pins any more are held by its import index alone: they leave with the region.
+        self.evict_client_imported_in_region(client, region);
 
         let named = self.named_by_sessions();
         if contains_u8(named.as_slice(), region) {
@@ -5752,6 +5811,17 @@ impl BufferPool {
             };
         }
 
+        // The session's lends end with its owners, all gone now.
+        proof {
+            assert forall|o: (ClientId, crate::storage::OwnerId)| #[trigger] self.workload.owners.dom_spec().contains(o)
+                implies o.0 != client
+            by {
+                if o.0 == client {
+                    assert(!self.workload.owners.dom_spec().contains((client, o.1)));
+                }
+            };
+        }
+        self.lends_remove_client(client);
         let caps_before = self.snapshot_region_caps_for_peer(client);
         self.clear_imported_for_client(client);
         self.sessions_remove(client);
@@ -5762,7 +5832,6 @@ impl BufferPool {
         }
         self.close_ledgers(client, &group_ids);
         self.numbers_remove_client(client);
-        self.lends_remove_client(client);
         self.close_follows_for_client(client);
         self.maintenance_remove_client(client);
         let ghost before = *self;

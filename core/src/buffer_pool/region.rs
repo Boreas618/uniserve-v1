@@ -1662,6 +1662,7 @@ impl Region {
         requires
             old(self).wf(old(self).id),
         ensures
+            final(self).tier == old(self).tier,
             final(self).wf(old(self).id),
             final(self).state() == old(self).state(),
             final(self).free@ == old(self).free@,
@@ -1682,6 +1683,7 @@ impl Region {
         requires
             old(self).wf(old(self).id),
         ensures
+            final(self).tier == old(self).tier,
             final(self).wf(old(self).id),
             final(self).state() == old(self).state(),
             final(self).free@ == old(self).free@,
@@ -1701,6 +1703,7 @@ impl Region {
         requires
             old(self).wf(old(self).id),
         ensures
+            final(self).tier == old(self).tier,
             final(self).wf(old(self).id),
             !final(self).closed,
             final(self).free@ =~= old(self).free@,
@@ -1722,6 +1725,7 @@ impl Region {
             old(self).wf(old(self).id),
             (old(self).span.1 as int) * (old(self).unit_bytes as int) <= u64::MAX as int,
         ensures
+            final(self).tier == old(self).tier,
             final(self).wf(old(self).id),
             final(self).closed,
             final(self).free_units == 0,
@@ -1775,6 +1779,7 @@ impl Region {
         requires
             old(self).wf(old(self).id),
         ensures
+            final(self).tier == old(self).tier,
             final(self).wf(old(self).id),
             final(self).state() == old(self).state(),
             final(self).free@ =~= old(self).free@,
@@ -1827,6 +1832,7 @@ impl Region {
             old(self).wf(old(self).id),
             count > 0,
         ensures
+            final(self).tier == old(self).tier,
             final(self).wf(old(self).id),
             final(self).outside@ =~= old(self).outside@,
             final(self).units == old(self).units,
@@ -1923,6 +1929,7 @@ impl Region {
             old(self).free@[idx as int].first <= unit,
             (unit as int) < old(self).free@[idx as int].end_spec(),
         ensures
+            final(self).tier == old(self).tier,
             final(self).wf(old(self).id),
             final(self).outside@ =~= old(self).outside@,
             final(self).units == old(self).units,
@@ -2024,6 +2031,7 @@ impl Region {
         requires
             old(self).wf(old(self).id),
         ensures
+            final(self).tier == old(self).tier,
             final(self).wf(old(self).id),
             final(self).outside@ =~= old(self).outside@,
             final(self).units == old(self).units,
@@ -2047,6 +2055,7 @@ impl Region {
         while self.returned.len() > 0
             invariant
                 self.wf(old(self).id),
+                self.tier == old(self).tier,
                 self.free@ =~= old(self).free@,
                 self.outside@ =~= old(self).outside@,
                 self.units == old(self).units,
@@ -2104,6 +2113,7 @@ impl Region {
             old(self).free_set().disjoint(run.unit_set()),
             old(self).outside_set().disjoint(run.unit_set()),
         ensures
+            final(self).tier == old(self).tier,
             final(self).wf(old(self).id),
             final(self).outside@ =~= old(self).outside@,
             final(self).units == old(self).units,
@@ -2133,6 +2143,7 @@ impl Region {
             old(self).free_set().disjoint(run.unit_set()),
             old(self).outside_set().disjoint(run.unit_set()),
         ensures
+            final(self).tier == old(self).tier,
             final(self).wf(old(self).id),
             final(self).outside@ =~= old(self).outside@,
             final(self).units == old(self).units,
@@ -2172,6 +2183,7 @@ impl Region {
             old(self).wf(old(self).id),
             (old(self).span.1 as int) * (old(self).unit_bytes as int) <= u64::MAX as int,
         ensures
+            final(self).tier == old(self).tier,
             final(self).wf(old(self).id),
             final(self).span == old(self).span,
             final(self).memory == old(self).memory,
@@ -2360,6 +2372,7 @@ impl Region {
             (old(self).span.1 as int) * (old(self).unit_bytes as int) <= u64::MAX as int,
         ensures
             final(self).wf(old(self).id),
+            final(self).tier == old(self).tier,
             ranges_wf(final(quota)@),
             grown <= count,
             final(self).span == old(self).span,

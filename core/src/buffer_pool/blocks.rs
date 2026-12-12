@@ -8,7 +8,7 @@ use crate::collections::{
     lemma_seq_sum_at, lemma_seq_sum_ext, lemma_seq_sum_remove, lemma_seq_sum_update, seq_sum,
 };
 use crate::key::Key;
-use crate::storage::Page;
+use crate::storage::{Medium, Page};
 
 use super::BufferPool;
 use super::arena;
@@ -23,7 +23,7 @@ use super::proofs::*;
 use super::region::Region;
 use super::region::Run;
 use super::types::*;
-use super::util::sat_add_u32;
+use super::util::{medium_eq, sat_add_u32};
 
 verus! {
 
@@ -719,7 +719,9 @@ impl BufferPool {
         requires
             old(self).inv(),
         ensures
+            forall|b: BlockId| #[trigger] final(self).on_host_spec(b) == old(self).on_host_spec(b),
             final(self).inv(),
+            final(self).handoffs.lends == old(self).handoffs.lends,
             keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@ == old(self).topology.regions@,
@@ -844,6 +846,11 @@ impl BufferPool {
                 }
             }
         }
+        proof {
+            if old(self).roles_inv() {
+                super::swap::lemma_host_lent_meta(*old(self), *self);
+            }
+        }
     }
 
     /// Increments `owned` of a live arena block.
@@ -851,6 +858,8 @@ impl BufferPool {
         requires
             old(self).inv(),
         ensures
+            final(self).handoffs.lends == old(self).handoffs.lends,
+            forall|b: BlockId| #[trigger] final(self).on_host_spec(b) == old(self).on_host_spec(b),
             final(self).inv(),
             final(self)._ghost_held@ == old(self)._ghost_held@,
             final(self)._ghost_priv@ == old(self)._ghost_priv@,
@@ -945,6 +954,11 @@ impl BufferPool {
                 );
             }
         }
+        proof {
+            if old(self).roles_inv() {
+                super::swap::lemma_host_lent_meta(*old(self), *self);
+            }
+        }
     }
 
     /// Decrements `owned` of a live arena block (saturating at 0).
@@ -952,6 +966,8 @@ impl BufferPool {
         requires
             old(self).inv(),
         ensures
+            final(self).handoffs.lends == old(self).handoffs.lends,
+            forall|b: BlockId| #[trigger] final(self).on_host_spec(b) == old(self).on_host_spec(b),
             final(self).inv(),
             final(self)._ghost_held@ == old(self)._ghost_held@,
             final(self)._ghost_priv@ == old(self)._ghost_priv@,
@@ -1050,6 +1066,11 @@ impl BufferPool {
                 );
             }
         }
+        proof {
+            if old(self).roles_inv() {
+                super::swap::lemma_host_lent_meta(*old(self), *self);
+            }
+        }
     }
 
     /// Updates `valid` of a live arena block (clearing validity is allowed only when the block
@@ -1064,6 +1085,8 @@ impl BufferPool {
                 ==> (held_at(old(self)._ghost_priv@, id) >= 1
                     || seq_sum(old(self).store.cache.vals_spec(), f_entry_host_refs(id)) == 1),
         ensures
+            final(self).handoffs.lends == old(self).handoffs.lends,
+            forall|b: BlockId| #[trigger] final(self).on_host_spec(b) == old(self).on_host_spec(b),
             final(self).topology.sessions == old(self).topology.sessions,
             final(self).inv(),
             final(self)._ghost_held@ == old(self)._ghost_held@,
@@ -1354,6 +1377,11 @@ impl BufferPool {
                 }
             }
         }
+        proof {
+            if old(self).roles_inv() {
+                super::swap::lemma_host_lent_meta(*old(self), *self);
+            }
+        }
     }
 
     /// Updates `cached` of a live arena block (requires only `struct_inv` so `recount` may call it).
@@ -1361,6 +1389,8 @@ impl BufferPool {
         requires
             old(self).struct_inv(),
         ensures
+            final(self).handoffs.lends == old(self).handoffs.lends,
+            forall|b: BlockId| #[trigger] final(self).on_host_spec(b) == old(self).on_host_spec(b),
             final(self).topology.sessions == old(self).topology.sessions,
             final(self).struct_inv(),
             old(self).refs_balanced() ==> final(self).refs_balanced(),
@@ -1488,6 +1518,11 @@ impl BufferPool {
                 }
             }
         }
+        proof {
+            if old(self).roles_inv() {
+                super::swap::lemma_host_lent_meta(*old(self), *self);
+            }
+        }
     }
 
     /// Marks a live arena block committed ([`Block::committed`]): a commit left it with its owner
@@ -1496,6 +1531,8 @@ impl BufferPool {
         requires
             old(self).struct_inv(),
         ensures
+            final(self).handoffs.lends == old(self).handoffs.lends,
+            forall|b: BlockId| #[trigger] final(self).on_host_spec(b) == old(self).on_host_spec(b),
             final(self).topology.sessions == old(self).topology.sessions,
             final(self).struct_inv(),
             old(self).refs_balanced() ==> final(self).refs_balanced(),
@@ -1628,6 +1665,11 @@ impl BufferPool {
                 }
             }
         }
+        proof {
+            if old(self).roles_inv() {
+                super::swap::lemma_host_lent_meta(*old(self), *self);
+            }
+        }
     }
 
     /// Sets `owned` of a live arena block directly (for `recount`).
@@ -1635,6 +1677,8 @@ impl BufferPool {
         requires
             old(self).struct_inv(),
         ensures
+            final(self).handoffs.lends == old(self).handoffs.lends,
+            forall|b: BlockId| #[trigger] final(self).on_host_spec(b) == old(self).on_host_spec(b),
             final(self).struct_inv(),
             old(self).refs_balanced() ==> final(self).refs_balanced(),
             regions_covered(old(self).topology.regions@, old(self).store.blocks@)
@@ -1761,6 +1805,11 @@ impl BufferPool {
                 }
             }
         }
+        proof {
+            if old(self).roles_inv() {
+                super::swap::lemma_host_lent_meta(*old(self), *self);
+            }
+        }
     }
 
     /// Sets `refs` of a live arena block directly (must be `>= 1`, for `recount` and `reclaim`).
@@ -1769,6 +1818,8 @@ impl BufferPool {
             old(self).struct_inv(),
             refs > 0,
         ensures
+            final(self).handoffs.lends == old(self).handoffs.lends,
+            forall|b: BlockId| #[trigger] final(self).on_host_spec(b) == old(self).on_host_spec(b),
             final(self).topology.sessions == old(self).topology.sessions,
             final(self).handoffs.imports == old(self).handoffs.imports,
             final(self).struct_inv(),
@@ -1839,6 +1890,11 @@ impl BufferPool {
                 }
             }
         }
+        proof {
+            if old(self).roles_inv() {
+                super::swap::lemma_host_lent_meta(*old(self), *self);
+            }
+        }
     }
 
     /// Allocates a free slot in `self.store.blocks` (reusing `self.store.free_blocks` when possible)
@@ -1869,6 +1925,7 @@ impl BufferPool {
                 ),
         ensures
             final(self).inv(),
+            final(self).handoffs.lends == old(self).handoffs.lends,
             held_eq(final(self)._ghost_held@, held_inc(old(self)._ghost_held@, id, block.refs as nat)),
             held_eq(final(self)._ghost_priv@, held_inc(old(self)._ghost_priv@, id, 1)),
             final(self)._ghost_commit@ == old(self)._ghost_commit@,
@@ -2121,6 +2178,7 @@ impl BufferPool {
                 self.topology.sessions.map_view(),
             );
         }
+        proof { super::swap::lemma_host_lent_frame(*old(self), *self); }
         id
     }
 
@@ -2175,16 +2233,19 @@ impl BufferPool {
             return None;
         }
         let ghost old_regions = self.topology.regions@;
+        let ghost pre_host = *self;
         let run = match self.topology.regions[r_idx].take(size) {
             Some(r) => r,
             None => {
                 proof {
+                    super::swap::lemma_host_lent_meta(pre_host, *self);
                     lemma_regions_covered_same_nonfree(old_regions, self.topology.regions@, self.store.blocks@, r_idx as int);
                     lemma_immutable_partners_wf_frame(old_regions, self.topology.regions@, self.workload.groups.vals_spec(), self.workload.groups.vals_spec());
                 }
                 return None;
             }
         };
+        proof { super::swap::lemma_host_lent_meta(pre_host, *self); }
         proof {
             lemma_immutable_partners_wf_frame(old_regions, self.topology.regions@, self.workload.groups.vals_spec(), self.workload.groups.vals_spec());
             // Prove every existing block remains well-formed and disjoint from `run`.
@@ -2299,16 +2360,19 @@ impl BufferPool {
             return None;
         }
         let ghost old_regions = self.topology.regions@;
+        let ghost pre_host = *self;
         let run = match self.topology.regions[r_idx].take_row() {
             Some(r) => r,
             None => {
                 proof {
+                    super::swap::lemma_host_lent_meta(pre_host, *self);
                     lemma_regions_covered_same_nonfree(old_regions, self.topology.regions@, self.store.blocks@, r_idx as int);
                     lemma_immutable_partners_wf_frame(old_regions, self.topology.regions@, self.workload.groups.vals_spec(), self.workload.groups.vals_spec());
                 }
                 return None;
             }
         };
+        proof { super::swap::lemma_host_lent_meta(pre_host, *self); }
         let slot_unit = run.first();
         proof {
             lemma_immutable_partners_wf_frame(old_regions, self.topology.regions@, self.workload.groups.vals_spec(), self.workload.groups.vals_spec());
@@ -2413,18 +2477,26 @@ impl BufferPool {
         if id >= self.store.blocks.len() || self.store.blocks[id].is_none() || r_idx >= self.topology.regions.len() || size == 0 {
             return false;
         }
+        // A crossing copies a block between device memories (one rank's product buffer into
+        // another's); a block in host memory is a lent owner's alone (P9), and none is given one.
+        if medium_eq(self.topology.regions[r_idx].tier, Medium::Host) {
+            return false;
+        }
         let ghost old_regions = self.topology.regions@;
         let ghost old_blocks = self.store.blocks@;
+        let ghost pre_host = *self;
         let run = match self.topology.regions[r_idx].take(size) {
             Some(r) => r,
             None => {
                 proof {
+                    super::swap::lemma_host_lent_meta(pre_host, *self);
                     lemma_regions_covered_same_nonfree(old_regions, self.topology.regions@, self.store.blocks@, r_idx as int);
                     lemma_immutable_partners_wf_frame(old_regions, self.topology.regions@, self.workload.groups.vals_spec(), self.workload.groups.vals_spec());
                 }
                 return false;
             }
         };
+        proof { super::swap::lemma_host_lent_meta(pre_host, *self); }
         let mut slot = self.store.blocks[id].take();
         if let Some(mut b) = slot {
             b.runs.push(run);
@@ -2588,6 +2660,42 @@ impl BufferPool {
                 self.handoffs.imported_sources.vals_spec(),
                 self.workload.owners.map_view(),
                 self.topology.sessions.map_view(),
+            );
+        }
+        proof {
+            // The block keeps its first run, or, with none before, its first run lies in a device
+            // region: every block an owner names lies where it lay (P9).
+            super::swap::lemma_owner_entries_live(*old(self));
+            assert forall|o: (ClientId, crate::storage::OwnerId), c: int, p: u32|
+                self.workload.owners.map_view().dom().contains(o)
+                    && #[trigger] owner_names_host(self.workload.owners.map_view()[o], c, p, self.store.blocks@, self.topology.regions@)
+                implies self.handoffs.lends.dom_spec().contains(o) || (
+                    old(self).workload.owners.map_view().dom().contains(o)
+                        && owner_names_host(old(self).workload.owners.map_view()[o], c, p, old(self).store.blocks@, old(self).topology.regions@)
+                        && (old(self).handoffs.lends.dom_spec().contains(o) ==> self.handoffs.lends.dom_spec().contains(o))
+                )
+            by {
+                let b = table_lookup_spec(self.workload.owners.map_view()[o].tables@[c]@, p).unwrap().block_id_spec();
+                let pre_blk = old(self).store.blocks@[b as int].unwrap();
+                assert(pre_blk.wf(old(self).topology.regions@));
+                if b == id && pre_blk.runs@.len() == 0 {
+                    assert(self.store.blocks@[b as int].unwrap().runs@[0] == run);
+                    assert(self.topology.regions@[r_idx as int].tier == old(self).topology.regions@[r_idx as int].tier);
+                } else {
+                    assert(self.store.blocks@[b as int].unwrap().runs@[0] == pre_blk.runs@[0]);
+                    let r = pre_blk.runs@[0].region as int;
+                    assert(self.topology.regions@[r].tier == old(self).topology.regions@[r].tier);
+                }
+            };
+            lemma_host_blocks_lent(
+                old(self).workload.owners.map_view(),
+                old(self).handoffs.lends.dom_spec(),
+                old(self).store.blocks@,
+                old(self).topology.regions@,
+                self.workload.owners.map_view(),
+                self.handoffs.lends.dom_spec(),
+                self.store.blocks@,
+                self.topology.regions@,
             );
         }
         true
@@ -2992,6 +3100,7 @@ impl BufferPool {
             };
         }
         let mut i: usize = 0;
+        proof { super::swap::lemma_host_lent_frame(*old(self), *self); }
         while i < runs.len()
             invariant
                 self.topology.sessions == old(self).topology.sessions,
@@ -3050,9 +3159,13 @@ impl BufferPool {
             let r_idx = run.region as usize;
             let ghost prev_regions = self.topology.regions@;
             if is_row {
+                let ghost pre_host = *self;
                 self.topology.regions[r_idx].give_row(run);
+                proof { super::swap::lemma_host_lent_meta(pre_host, *self); }
             } else {
+                let ghost pre_host = *self;
                 self.topology.regions[r_idx].give(run);
+                proof { super::swap::lemma_host_lent_meta(pre_host, *self); }
             }
             proof {
                 lemma_immutable_partners_wf_frame(prev_regions, self.topology.regions@, self.workload.groups.vals_spec(), self.workload.groups.vals_spec());
@@ -3322,6 +3435,8 @@ impl BufferPool {
             final(self).store.blocks@[id as int].is_some(),
             final(self).store.blocks@[id as int].unwrap().valid == valid,
             final(self).store.blocks@[id as int].unwrap().has_storage_spec(),
+            final(self).store.blocks@[id as int].unwrap().paged.is_some(),
+            final(self).handoffs.lends == old(self).handoffs.lends,
             final(self).store.blocks@.len() >= old(self).store.blocks@.len(),
             forall|b: int| 0 <= b < old(self).store.blocks@.len() && old(self).store.blocks@[b].is_some()
                 ==> final(self).store.blocks@[b] == old(self).store.blocks@[b],

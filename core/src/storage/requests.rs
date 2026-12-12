@@ -390,7 +390,7 @@ impl Request {
             matches!(
                 *self,
                 Self::Grow {.. } | Self::Reply {.. } | Self::Moved {.. } | Self::Instance | Self::Lease {.. }
-                    | Self::Owners | Self::Take {.. }
+                    | Self::Owners | Self::Take {.. } | Self::SwapOut {.. }
             ),
         ensures
             final(record)@ =~= old(record)@ + spec_encode_request(id, *self),
@@ -450,6 +450,10 @@ impl Request {
                         + spec_u32_to_le_bytes(*count));
                 }
             }
+            Self::SwapOut { owner } => {
+                record.push(29);
+                push_u64_le(record, owner.0);
+            }
             _ => {}
         }
     }
@@ -486,7 +490,8 @@ impl Request {
             | Self::Instance
             | Self::Lease {.. }
             | Self::Owners
-            | Self::Take {.. } => self.encode_part_d(id, record),
+            | Self::Take {.. }
+            | Self::SwapOut {.. } => self.encode_part_d(id, record),
         }
     }
 
@@ -1349,7 +1354,7 @@ impl Request {
         Ok(decoded)
     }
 
-    /// Decodes request variants 21 through 28 after the record's identity and tag.
+    /// Decodes request variants 21 through 29 after the record's identity and tag.
     ///
     /// Every variant of three or more fields is decoded by its own function whose proof chains
     /// [`lemma_seq_step`] over the fields read so far, as [`Self::decode_tag_b`] does.
@@ -1360,7 +1365,7 @@ impl Request {
     ) -> (res: Result<DecodedRequest, WireError>)
         requires
             old(reader).wf(),
-            21 <= tag && tag <= 28,
+            21 <= tag && tag <= 29,
         ensures
             final(reader).wf(),
             final(reader).buf == old(reader).buf,
@@ -1379,7 +1384,8 @@ impl Request {
             25 => Ok(DecodedRequest::Ready(Self::Lease { arena: reader.word()? })),
             26 => Ok(DecodedRequest::Ready(Self::Owners)),
             27 => Err(wire_err("request variant 27 is of no version this build speaks")),
-            _ => Self::decode_take(Ghost(id), reader),
+            28 => Self::decode_take(Ghost(id), reader),
+            _ => Ok(DecodedRequest::Ready(Self::SwapOut { owner: OwnerId(reader.long()?) })),
         }
     }
 
@@ -1402,7 +1408,7 @@ impl Request {
             Self::decode_tag_b(Ghost(id), tag, &mut reader)?
         } else if tag <= 20 {
             Self::decode_tag_c(Ghost(id), tag, &mut reader)?
-        } else if tag <= 28 {
+        } else if tag <= 29 {
             Self::decode_tag_d(Ghost(id), tag, &mut reader)?
         } else {
             return Err(wire_err_u8(

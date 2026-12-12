@@ -43,6 +43,7 @@ mod sessions;
 mod settle;
 pub mod spec;
 mod state;
+mod swap;
 mod take;
 mod tasks;
 mod topology;
@@ -263,6 +264,12 @@ impl BufferPool {
             self.workload.owners.map_view(),
             self.topology.sessions.map_view(),
         )
+        &&& host_blocks_lent_wf(
+            self.workload.owners.map_view(),
+            self.handoffs.lends.dom_spec(),
+            self.store.blocks@,
+            self.topology.regions@,
+        )
     }
 
     /// No session is part-way through `close` (between the removal of its groups and of its
@@ -387,6 +394,7 @@ impl BufferPool {
             reveal(fills_visible_wf);
             reveal(imported_sources_wf);
             reveal(imported_by_block_wf);
+            reveal(host_blocks_lent_wf);
             reveal(pending_maintenance_wf);
             reveal(dirty_ledgers_wf);
             reveal(immutable_partners_wf);

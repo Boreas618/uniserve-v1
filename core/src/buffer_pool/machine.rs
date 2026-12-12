@@ -33,7 +33,7 @@ use super::bridge::{
 use super::pages::Reply;
 use super::spec::SpecPoolState;
 #[cfg(verus_keep_ghost)]
-use super::spec::{spec_p1_isolation, spec_p5_trial_visibility};
+use super::spec::{spec_p1_isolation, spec_p5_trial_visibility, spec_p9_host_isolation};
 use super::{BufferPool, ClientId, LentBlocks, NamedPage, QueueId, Revoke, Revoked};
 #[cfg(verus_keep_ghost)]
 use super::{completions_of_others, seq_extends};
@@ -342,6 +342,8 @@ pub open spec fn spec_revokes(pre: Seq<Output>, post: Seq<Output>) -> bool {
 ///   memory), and every pin names a cached unit of an owner whose group exists.
 /// - **Trial visibility.** After every step the design model's P5 holds of the pool: an owner
 ///   pins a device copy that an epoch on trial made only while its session is that epoch.
+/// - **Host isolation.** After every step the design model's P9 holds of the pool: only a lent
+///   owner's table names a block in host memory, so no step's kernel reads a swapped-out block.
 /// - **Clock and regions.** `Tick(now)` sets the clock to `now`; every other input leaves it.
 ///   Only `Admit` numbers new regions.
 #[verifier::opaque]
@@ -351,6 +353,7 @@ pub open spec fn spec_take(pre: PoolView, post: PoolView, input: Input) -> bool 
     &&& spec_p2_integrity_except_pins(post.kv)
     &&& spec_p2_pins_except_validity(post.kv)
     &&& spec_p5_trial_visibility(post.kv)
+    &&& spec_p9_host_isolation(post.kv)
     &&& spec_tasks_kept(pre, post)
     &&& match input {
         Input::Close { client, .. } => seq_extends(
@@ -826,12 +829,14 @@ impl Machine for BufferPool {
             }
         }
         proof {
-            // The design model's capacity conservation, isolation (P1) and integrity (P2) apart
-            // from the validity of pins, from the representation invariant.
+            // The design model's capacity conservation, isolation (P1), integrity (P2) apart from
+            // the validity of pins, trial visibility (P5) and host isolation (P9), from the
+            // representation invariant.
             self.lemma_inv_refines_spec_conservation();
             self.lemma_inv_refines_spec_isolation();
             self.lemma_inv_refines_spec_pins_except_validity();
             self.lemma_inv_refines_spec_visibility();
+            self.lemma_inv_refines_spec_host_isolation();
             reveal(spec_take);
         }
     }

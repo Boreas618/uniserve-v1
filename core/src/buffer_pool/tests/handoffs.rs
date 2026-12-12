@@ -4416,3 +4416,275 @@ fn detached_owner_during_paged_import_placing_settles_without_starting() {
         assert!(pool.check().is_ok());
     }
 }
+
+/// A lent owner's swap to host memory: the swap responds with the copies its group's workers
+/// run, from each device page into a host block of the class's host region; once they landed,
+/// the owner's positions name the host blocks, its private device pages return to the arena, and
+/// a shared block's device copy stays cached for others. An import of the lend then reads the
+/// host blocks, and the lend's end gives the private host block back while the session's host
+/// copy of the shared block stays until the host region is detached.
+#[test]
+fn a_swapped_lend_is_imported_from_host_memory() {
+    let mut fixture = Fixture::with_host_units(4);
+    let device = fixture.free(UNITS);
+    let host = fixture.free(HOST);
+    fixture.attach(1, PREFILL);
+    let lent = fixture.allocate(1, 0, 2);
+    assert_eq!(
+        fixture.commit(1, 0, 7, Vec::new()),
+        Some(Completion::Committed)
+    );
+    let lend = Request::Lend {
+        owner: OwnerId(1),
+        lease: 1_000,
+        after: Vec::new(),
+    };
+    assert_eq!(fixture.ask(lend), Some(Completion::Done));
+
+    let swap = fixture.submit(QUEUE, Request::SwapOut { owner: OwnerId(1) });
+    let Some(Completion::Copy {
+        group,
+        keys,
+        from,
+        to,
+        encodings,
+        parts,
+    }) = fixture.response(swap)
+    else {
+        panic!("a swap with blocks on a device copies them");
+    };
+    assert_eq!(group, PREFILL);
+    assert!(keys.is_empty());
+    assert_eq!(from, [page(lent[0]), page(lent[1])]);
+    assert_eq!(to.len(), 2);
+    assert!(
+        to.iter()
+            .all(|place| place.arena == u32::from(HOST) && place.bytes == 64)
+    );
+    assert_eq!(encodings, None);
+    assert_eq!(parts, [1, 1], "each copy writes the group's one host part");
+    assert_eq!(fixture.free(HOST), host - 2);
+
+    // The lend's pages change when the copies land: no import reads it meanwhile.
+    fixture.attach(2, DECODE);
+    let early = fixture.submit(QUEUE, import(2, 0, 2, 1));
+    assert_eq!(
+        fixture.response(early),
+        Some(Completion::Refused { cause: Cause::Copy })
+    );
+
+    assert_eq!(fixture.finish(swap, true), Some(Completion::Done));
+    assert_eq!(
+        fixture.free(UNITS),
+        device - 1,
+        "the private page returns, the shared one stays cached"
+    );
+
+    // The import reads the host blocks the copies wrote.
+    let id = fixture.submit(QUEUE, import(2, 0, 2, 1));
+    assert_eq!(drain_started(&mut fixture.pool), [(QUEUE, id)]);
+    let work = fixture.pool.import_work((QUEUE, id)).unwrap();
+    let host_name = fixture.pool.region_name(HOST).to_owned();
+    let read: Vec<Vec<(String, u64, u64)>> =
+        work.pages.iter().map(|(.., read)| read.clone()).collect();
+    let mut wrote: Vec<(String, u64, u64)> = to
+        .iter()
+        .map(|place| (host_name.clone(), place.offset, place.bytes))
+        .collect();
+    wrote.sort();
+    let mut named: Vec<(String, u64, u64)> = read.into_iter().flatten().collect();
+    named.sort();
+    assert_eq!(named, wrote);
+
+    assert!(fixture.pool.give_back(SERVING, OwnerId(1)));
+    fixture.pool.ended((QUEUE, id), true);
+    fixture.checked();
+    assert!(matches!(
+        fixture.response(id),
+        Some(Completion::Imported { .. })
+    ));
+    assert_eq!(
+        fixture.free(HOST),
+        host - 1,
+        "the session keeps its host copy of the shared block"
+    );
+
+    // Detaching the host region, which no class binds any more, retires it: the host copy no
+    // owner pins leaves with it, so no unit of the region stays held.
+    let (retired, unnamed) = fixture.pool.detach_host(SERVING, HOST);
+    fixture.checked();
+    assert!(unnamed);
+    assert!(
+        retired,
+        "the host copy no owner pins leaves with the region"
+    );
+}
+
+/// The design model's tables name device blocks alone, and a lend holds by place the host blocks
+/// a swap gave its owner: once a swap's copies landed, the pool states the swapped positions on
+/// the owner's `lent` line, each with the host unit it names, and no longer on its `owner` line.
+#[test]
+fn a_swapped_lend_states_its_host_blocks_on_its_lent_line() {
+    let mut fixture = Fixture::with_host_units(4);
+    fixture.attach(1, PREFILL);
+    fixture.allocate(1, 0, 2);
+    assert_eq!(
+        fixture.commit(1, 0, 7, Vec::new()),
+        Some(Completion::Committed)
+    );
+    let lend = Request::Lend {
+        owner: OwnerId(1),
+        lease: 1_000,
+        after: Vec::new(),
+    };
+    assert_eq!(fixture.ask(lend), Some(Completion::Done));
+    let swap = fixture.submit(QUEUE, Request::SwapOut { owner: OwnerId(1) });
+    assert!(matches!(
+        fixture.response(swap),
+        Some(Completion::Copy { .. })
+    ));
+    assert_eq!(fixture.finish(swap, true), Some(Completion::Done));
+
+    let mut names = crate::buffer_pool::model::SessionNames::default();
+    names.update(&fixture.pool.open_sessions());
+    let state = fixture.pool.replay_stated(&names, &[], 0);
+    let owner = state
+        .lines()
+        .find(|line| line.starts_with("owner ") && line.contains(" live "))
+        .expect("the lent owner is live");
+    let name = owner.split(' ').nth(1).unwrap();
+    assert!(
+        !owner.contains(" p0=") && !owner.contains(" p1="),
+        "{state}"
+    );
+    let lent = state
+        .lines()
+        .find(|line| line.starts_with(&format!("lent o={name}")))
+        .expect("the owner's lend stands");
+    for position in ["p0", "p1"] {
+        let place = lent
+            .split(' ')
+            .find_map(|word| word.strip_prefix(&format!("{position}=")))
+            .unwrap_or_else(|| panic!("{position} is stated on the lent line: {state}"));
+        assert!(place.starts_with(&format!("{HOST}:")), "{state}");
+    }
+}
+
+/// Two lent owners that share a cached block hold one host copy of it: the second swap mounts
+/// the copy the first one made and copies nothing.
+#[test]
+fn swapped_lends_share_one_host_copy_of_a_shared_block() {
+    let mut fixture = Fixture::with_host_units(4);
+    let host = fixture.free(HOST);
+    fixture.cached(1, 7);
+    for owner in [2, 3] {
+        fixture.attach(owner, PREFILL);
+        assert!(matches!(
+            fixture.pin(owner, 0, &[7]),
+            Some(Completion::Pinned { .. })
+        ));
+        let lend = Request::Lend {
+            owner: OwnerId(owner),
+            lease: 1_000,
+            after: Vec::new(),
+        };
+        assert_eq!(fixture.ask(lend), Some(Completion::Done));
+    }
+
+    let first = fixture.submit(QUEUE, Request::SwapOut { owner: OwnerId(2) });
+    assert!(matches!(
+        fixture.response(first),
+        Some(Completion::Copy { .. })
+    ));
+    assert_eq!(fixture.finish(first, true), Some(Completion::Done));
+    assert_eq!(fixture.free(HOST), host - 1);
+
+    assert_eq!(
+        fixture.ask(Request::SwapOut { owner: OwnerId(3) }),
+        Some(Completion::Done)
+    );
+    assert_eq!(
+        fixture.free(HOST),
+        host - 1,
+        "the second swap mounts the first one's copy"
+    );
+}
+
+/// A swap names a lent owner nothing reads: an owner that is not lent is refused, as is a lend an
+/// import reads; a host region short of room for every copy changes nothing.
+#[test]
+fn a_swap_is_refused_for_an_owner_that_is_not_lent_or_whose_lend_is_read() {
+    let mut fixture = Fixture::with_host_units(1);
+    let device = fixture.free(UNITS);
+    fixture.attach(1, PREFILL);
+    fixture.allocate(1, 0, 2);
+    assert_eq!(
+        fixture.ask(Request::SwapOut { owner: OwnerId(1) }),
+        Some(Completion::Refused {
+            cause: Cause::Owner
+        })
+    );
+
+    let lend = Request::Lend {
+        owner: OwnerId(1),
+        lease: 1_000,
+        after: Vec::new(),
+    };
+    assert_eq!(fixture.ask(lend), Some(Completion::Done));
+    // One host unit holds one of the two copies: the swap takes none.
+    assert_eq!(
+        fixture.ask(Request::SwapOut { owner: OwnerId(1) }),
+        Some(Completion::Shortage {
+            owner: Some(OwnerId(1)),
+            rollback_pages: Vec::new()
+        })
+    );
+    assert_eq!(fixture.free(HOST), 1);
+    assert_eq!(fixture.free(UNITS), device - 2);
+
+    fixture.attach(2, DECODE);
+    let id = fixture.submit(QUEUE, import(2, 0, 2, 1));
+    assert_eq!(drain_started(&mut fixture.pool), [(QUEUE, id)]);
+    assert_eq!(
+        fixture.ask(Request::SwapOut { owner: OwnerId(1) }),
+        Some(Completion::Refused { cause: Cause::Copy })
+    );
+}
+
+/// A block in host memory is never taken in place: a take of a swapped lend takes nothing, and
+/// the continuation imports the blocks from host memory instead.
+#[test]
+fn a_take_of_a_swapped_lend_takes_no_host_block() {
+    let mut fixture = Fixture::with_host_units(4);
+    fixture.attach(1, PREFILL);
+    fixture.allocate(1, 0, 1);
+    assert_eq!(
+        fixture.commit(1, 0, 7, Vec::new()),
+        Some(Completion::Committed)
+    );
+    let lend = Request::Lend {
+        owner: OwnerId(1),
+        lease: 1_000,
+        after: Vec::new(),
+    };
+    assert_eq!(fixture.ask(lend), Some(Completion::Done));
+    let swap = fixture.submit(QUEUE, Request::SwapOut { owner: OwnerId(1) });
+    assert!(matches!(
+        fixture.response(swap),
+        Some(Completion::Copy { .. })
+    ));
+    assert_eq!(fixture.finish(swap, true), Some(Completion::Done));
+
+    fixture.attach(5, PREFILL);
+    assert_eq!(
+        fixture.ask(Request::Take {
+            owner: OwnerId(5),
+            session: SERVING,
+            lent: OwnerId(1),
+            class: KV,
+            at: 0,
+            count: 1,
+        }),
+        Some(Completion::Taken { blocks: Vec::new() })
+    );
+}

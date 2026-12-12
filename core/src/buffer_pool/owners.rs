@@ -214,6 +214,11 @@ impl BufferPool {
                             && k.client == old(self).workload.owners.keys_spec()[oidx as int].0
                 ),
             },
+            // Host isolation (P9): a block lying in a host region enters a lent owner's table alone.
+            ((held.block_id_spec() as int) < old(self).store.blocks@.len()
+                && old(self).store.blocks@[held.block_id_spec() as int].is_some()
+                && block_on_host(old(self).store.blocks@[held.block_id_spec() as int].unwrap(), old(self).topology.regions@))
+                ==> old(self).handoffs.lends.dom_spec().contains(old(self).workload.owners.keys_spec()[oidx as int]),
         ensures
             final(self).inv(),
             final(self).topology.sessions == old(self).topology.sessions,
@@ -436,6 +441,20 @@ impl BufferPool {
                 pos,
                 held,
             );
+            // Every position the insert leaves names what it named, but `pos` of `class`, which
+            // names `held`: a host block there is a lent owner's by the precondition (P9).
+            lemma_host_blocks_lent_insert(
+                pre_owners_map,
+                self.workload.owners.map_view(),
+                okey,
+                new_owner,
+                class as int,
+                pos,
+                held,
+                self.handoffs.lends.dom_spec(),
+                self.store.blocks@,
+                self.topology.regions@,
+            );
             // A pin the insert adds is either a cached device copy the owner's session sees (P5)
             // or a session-scoped imported source block belonging to this session (`okey.0`).
             lemma_owner_table_insert_visibility(
@@ -502,6 +521,19 @@ impl BufferPool {
         owner.moving = moving;
         let ghost new_owner = owner;
         self.workload.owners.swap_val(oidx, &mut owner);
+        proof {
+            // The tables are unchanged: every owner names the blocks it named (P9).
+            old(self).workload.owners.lemma_map_view_at(oidx as int);
+            assert(self.workload.owners.map_view() =~= pre_owners_map.insert(okey, new_owner));
+            assert(new_owner.tables@ == pre_owners_map[okey].tables@);
+            lemma_host_blocks_lent_owners(
+                pre_owners_map,
+                self.workload.owners.map_view(),
+                self.handoffs.lends.dom_spec(),
+                self.store.blocks@,
+                self.topology.regions@,
+            );
+        }
         proof {
             // The tables are unchanged: no pin is added (P5).
             assert(pins_visible_wf(self.workload.owners.map_view(), self.store.cache.map_view(), self.topology.sessions.map_view())) by {
@@ -731,6 +763,24 @@ impl BufferPool {
         let ghost pre_owners_map = self.workload.owners.map_view();
         let ghost pre_gh = self._ghost_held@;
         let res = self.workload.owners.remove(&(client, owner));
+        proof {
+            // Every remaining owner keeps its tables (P9).
+            assert forall|o: (ClientId, OwnerId)| #[trigger] self.workload.owners.map_view().dom().contains(o)
+                implies (pre_owners_map.dom().contains(o)
+                    && self.workload.owners.map_view()[o].tables@ == pre_owners_map[o].tables@)
+                    || forall|c: int| 0 <= c < self.workload.owners.map_view()[o].tables@.len()
+                        ==> (#[trigger] self.workload.owners.map_view()[o].tables@[c])@.len() == 0
+            by {
+                assert(self.workload.owners.map_view()[o] == pre_owners_map[o]);
+            };
+            lemma_host_blocks_lent_owners(
+                pre_owners_map,
+                self.workload.owners.map_view(),
+                self.handoffs.lends.dom_spec(),
+                self.store.blocks@,
+                self.topology.regions@,
+            );
+        }
         proof {
             // Removing an owner removes only its pins (P5).
             let none = |_b: BlockId| false;
@@ -1295,6 +1345,27 @@ impl BufferPool {
         };
         let ghost ins_o = new_owner;
         let _ = self.workload.owners.insert((client, owner), new_owner);
+        proof {
+            // The new owner's tables are empty: it names no block (P9).
+            assert(self.workload.owners.map_view() =~= pre_owners_map.insert((client, owner), ins_o));
+            assert forall|o: (ClientId, OwnerId)| #[trigger] self.workload.owners.map_view().dom().contains(o)
+                implies (pre_owners_map.dom().contains(o)
+                    && self.workload.owners.map_view()[o].tables@ == pre_owners_map[o].tables@)
+                    || forall|c: int| 0 <= c < self.workload.owners.map_view()[o].tables@.len()
+                        ==> (#[trigger] self.workload.owners.map_view()[o].tables@[c])@.len() == 0
+            by {
+                if o != (client, owner) {
+                    assert(pre_owners_map.dom().contains(o));
+                }
+            };
+            lemma_host_blocks_lent_owners(
+                pre_owners_map,
+                self.workload.owners.map_view(),
+                self.handoffs.lends.dom_spec(),
+                self.store.blocks@,
+                self.topology.regions@,
+            );
+        }
         proof {
             reveal(crate::collections::dense_insert_vals_spec);
             // The new owner's tables are empty: it pins nothing (P5).
@@ -1905,12 +1976,13 @@ impl BufferPool {
             Vec::new()
         };
         // A lent owner's `Detach` is its lender ending the lend: the lend, which holds nothing
-        // of its own, ends with the owner. What still reads the owner's blocks keeps them (R9).
-        let _ = self.lends_remove(queue.0, owner);
+        // of its own, ends with the owner, which goes first so that no owner outlives its lend
+        // holding a host block. What still reads the owner's blocks keeps them (R9).
         let found = match self.owners_remove(queue.0, owner) {
             Some(f) => f,
             None => return Err(Cause::Owner),
         };
+        let _ = self.lends_remove(queue.0, owner);
         let blocks = self.disown_owner(found);
         self.retire(queue.0, blocks, after);
         if caps_before.len() > 0 {
@@ -2024,6 +2096,7 @@ impl BufferPool {
                 &&& (blocks@[j] as int) < self.store.blocks@.len()
                 &&& self.store.blocks@[blocks@[j] as int].is_some()
                 &&& seq_sum(self.store.cache.vals_spec(), f_entry_device_refs(blocks@[j])) == 1
+                &&& !self.on_host_spec(blocks@[j])
             },
     {
         let mut blocks: Vec<BlockId> = Vec::new();
@@ -2043,17 +2116,19 @@ impl BufferPool {
                     &&& (blocks@[j] as int) < self.store.blocks@.len()
                     &&& self.store.blocks@[blocks@[j] as int].is_some()
                     &&& seq_sum(self.store.cache.vals_spec(), f_entry_device_refs(blocks@[j])) == 1
+                    &&& !self.on_host_spec(blocks@[j])
                 },
             decreases keys@.len() - ki,
         {
             // A page another queue pair's workers move is repointed in their tables alone, and a
             // block whose device pages extend past what `client` maps in a segmented device region
             // cannot be addressed by `client`: the pin stops short of that block, as at a key no
-            // device copy serves.
+            // device copy serves. A step reads no block in host memory (P9).
             match self.usable(client, group, class, &keys[ki]) {
                 Some(bid) => {
                     if self.moved_elsewhere(queue, bid)
                         || !self.block_within_client_mapped(client, bid)
+                        || self.lies_on_host(bid)
                     {
                         break;
                     }
@@ -2119,6 +2194,9 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).topology.regions@ == old(self).topology.regions@,
+            forall|b: BlockId| old(self).on_host_spec(b) == #[trigger] final(self).on_host_spec(b),
+            final(self).handoffs.lends == old(self).handoffs.lends,
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
             final(self).store.cache == old(self).store.cache,
@@ -2150,6 +2228,9 @@ impl BufferPool {
                 self.topology.sessions == old(self).topology.sessions,
                 self.handoffs.imported_sources == old(self).handoffs.imported_sources,
                 self.store.blocks@.len() == old(self).store.blocks@.len(),
+                self.topology.regions@ == old(self).topology.regions@,
+                forall|b: BlockId| old(self).on_host_spec(b) == #[trigger] self.on_host_spec(b),
+                self.handoffs.lends == old(self).handoffs.lends,
                 forall|j: int| 0 <= j < blocks@.len() ==> {
                     &&& (blocks@[j] as int) < self.store.blocks@.len()
                     &&& self.store.blocks@[blocks@[j] as int].is_some()
@@ -2162,8 +2243,12 @@ impl BufferPool {
         {
             let bid = blocks[bi];
             stated.push(self.block_stated(bid));
+            let ghost before = *self;
             self.retain_block(bid);
             proof {
+                assert forall|b: BlockId| old(self).on_host_spec(b) == #[trigger] self.on_host_spec(b) by {
+                    assert(before.on_host_spec(b) == self.on_host_spec(b));
+                };
                 assert(blocks@.subrange(0, bi + 1).drop_last() =~= blocks@.subrange(0, bi as int));
                 assert(blocks@.subrange(0, bi + 1).last() == blocks@[bi as int]);
                 assert forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b)
@@ -2214,6 +2299,9 @@ impl BufferPool {
             forall|p: u32, bid: BlockId|
                 table_lookup_spec(old(table)@, p) == Some(Held::Private(bid))
                     ==> table_lookup_spec(final(table)@, p) == Some(Held::Private(bid)),
+            forall|p: u32| #[trigger] table_lookup_spec(final(table)@, p) == table_lookup_spec(old(table)@, p)
+                || exists|j: int| 0 <= j < blocks@.len()
+                    && table_lookup_spec(final(table)@, p) == Some(Held::Shared(#[trigger] blocks@[j])),
             forall|k: int|
                 0 <= k < final(table)@.len() ==> match (#[trigger] final(table)@[k]).1 {
                     Held::Private(bid) => (bid as int) < _pool_blocks@.len()
@@ -2246,6 +2334,9 @@ impl BufferPool {
                 forall|p: u32, bid: BlockId|
                     table_lookup_spec(pre_tbl, p) == Some(Held::Private(bid))
                         ==> table_lookup_spec(table@, p) == Some(Held::Private(bid)),
+                forall|p: u32| #[trigger] table_lookup_spec(table@, p) == table_lookup_spec(pre_tbl, p)
+                    || exists|j: int| 0 <= j < blocks@.len()
+                        && table_lookup_spec(table@, p) == Some(Held::Shared(#[trigger] blocks@[j])),
                 forall|k: int|
                     0 <= k < table@.len() ==> match (#[trigger] table@[k]).1 {
                         Held::Private(bid) => (bid as int) < _pool_blocks@.len()
@@ -2300,6 +2391,16 @@ impl BufferPool {
                     implies table_lookup_spec(table@, p) == Some(Held::Private(bid)) by {
                         assert(table_lookup_spec(before_t, p) == Some(Held::Private(bid)));
                         assert(p != pos);
+                    };
+                    assert forall|p: u32| #[trigger] table_lookup_spec(table@, p) == table_lookup_spec(pre_tbl, p)
+                        || exists|j: int| 0 <= j < blocks@.len()
+                            && table_lookup_spec(table@, p) == Some(Held::Shared(#[trigger] blocks@[j]))
+                    by {
+                        if p == pos {
+                            assert(table_lookup_spec(table@, p) == Some(Held::Shared(blocks@[pos_off as int])));
+                        } else {
+                            assert(table_lookup_spec(table@, p) == table_lookup_spec(before_t, p));
+                        }
                     };
                     assert(blocks@.subrange(0, pos_off + 1).drop_last() =~= blocks@.subrange(0, pos_off as int));
                     assert(blocks@.subrange(0, pos_off + 1).last() == bid_i);
@@ -2535,7 +2636,14 @@ impl BufferPool {
             return Err(Cause::Position);
         }
         let host = self.pin_count_host(client, group, class, keys, blocks.len());
+        let ghost pre_retain = *self;
         let stated = self.pin_retain_blocks(&blocks);
+        proof {
+            // Every pinned block lies on a device (P9).
+            assert forall|j: int| 0 <= j < blocks@.len() implies !self.on_host_spec(#[trigger] blocks@[j]) by {
+                assert(pre_retain.on_host_spec(blocks@[j]) == self.on_host_spec(blocks@[j]));
+            };
+        }
 
         if let Some(oidx) = self.workload.owners_find(client, owner) {
             proof {
@@ -2563,6 +2671,33 @@ impl BufferPool {
             }
             let ghost new_owner = found;
             self.workload.owners.swap_val(oidx, &mut found);
+            proof {
+                self.workload.owners.lemma_map_view_at(oidx as int);
+                assert(self.workload.owners.map_view() =~= pre_owners_map.insert((client, owner), new_owner));
+                assert(pre_owners_map[(client, owner)] == pre_owner);
+                // Every pinned block lies on a device: each position names what it named or one
+                // of them (P9).
+                assert forall|p: u32| #[trigger] owner_names_host(new_owner, class as int, p, self.store.blocks@, self.topology.regions@)
+                    implies owner_names_host(pre_owner, class as int, p, self.store.blocks@, self.topology.regions@)
+                        || self.handoffs.lends.dom_spec().contains((client, owner))
+                by {
+                    if table_lookup_spec(new_owner.tables@[class as int]@, p) != table_lookup_spec(pre_tbl, p) {
+                        let j = choose|j: int| 0 <= j < blocks@.len()
+                            && table_lookup_spec(new_owner.tables@[class as int]@, p) == Some(Held::Shared(#[trigger] blocks@[j]));
+                        assert(!self.on_host_spec(blocks@[j]));
+                    }
+                };
+                lemma_host_blocks_lent_table(
+                    pre_owners_map,
+                    self.workload.owners.map_view(),
+                    (client, owner),
+                    new_owner,
+                    class as int,
+                    self.handoffs.lends.dom_spec(),
+                    self.store.blocks@,
+                    self.topology.regions@,
+                );
+            }
             proof {
                 self.workload.owners.lemma_map_view_at(oidx as int);
                 assert(self.workload.owners.map_view() =~= pre_owners_map.insert((client, owner), new_owner));
@@ -2919,6 +3054,38 @@ impl BufferPool {
         }
         let ghost new_owner = found;
         self.workload.owners.swap_val(oidx, &mut found);
+        proof {
+            // Releasing positions names no block a position did not name (P9).
+            let okey = self.workload.owners.keys_spec()[oidx as int];
+            old(self).workload.owners.lemma_map_view_at(oidx as int);
+            assert(pre_owners_map[okey] == pre_owner);
+            assert(self.workload.owners.map_view() =~= pre_owners_map.insert(okey, new_owner));
+            assert forall|o: (ClientId, OwnerId), c: int, p: u32|
+                self.workload.owners.map_view().dom().contains(o)
+                    && #[trigger] owner_names_host(self.workload.owners.map_view()[o], c, p, self.store.blocks@, self.topology.regions@)
+                implies self.handoffs.lends.dom_spec().contains(o) || (
+                    pre_owners_map.dom().contains(o)
+                        && owner_names_host(pre_owners_map[o], c, p, self.store.blocks@, self.topology.regions@)
+                        && (self.handoffs.lends.dom_spec().contains(o) ==> self.handoffs.lends.dom_spec().contains(o))
+                )
+            by {
+                if o == okey {
+                    if c != class as int {
+                        assert(new_owner.tables@[c] == pre_owner.tables@[c]);
+                    }
+                }
+            };
+            lemma_host_blocks_lent(
+                pre_owners_map,
+                self.handoffs.lends.dom_spec(),
+                self.store.blocks@,
+                self.topology.regions@,
+                self.workload.owners.map_view(),
+                self.handoffs.lends.dom_spec(),
+                self.store.blocks@,
+                self.topology.regions@,
+            );
+        }
         proof {
             // Releasing positions only removes pins (P5).
             let okey = self.workload.owners.keys_spec()[oidx as int];
