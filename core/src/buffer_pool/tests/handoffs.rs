@@ -4529,6 +4529,58 @@ fn a_swapped_lend_is_imported_from_host_memory() {
     );
 }
 
+/// An image of a format before the one that states a swap's copies is not written while the
+/// copies run: the snapshot of the pool states them only in the newest format. Once the copies
+/// landed, the positions name their host blocks, which every format states.
+#[test]
+fn a_swap_whose_copies_run_is_stated_in_the_newest_image_format_alone() {
+    let mut fixture = Fixture::with_host_units(4);
+    fixture.attach(1, PREFILL);
+    fixture.allocate(1, 0, 2);
+    assert_eq!(
+        fixture.commit(1, 0, 7, Vec::new()),
+        Some(Completion::Committed)
+    );
+    let lend = Request::Lend {
+        owner: OwnerId(1),
+        lease: 1_000,
+        after: Vec::new(),
+    };
+    assert_eq!(fixture.ask(lend), Some(Completion::Done));
+    let swap = fixture.submit(
+        QUEUE,
+        Request::SwapOut {
+            owner: OwnerId(1),
+            reservations: Vec::new(),
+        },
+    );
+    assert!(matches!(
+        fixture.response(swap),
+        Some(Completion::Copy { .. })
+    ));
+
+    let formats = crate::buffer_pool::FORMATS;
+    let running = fixture.pool.snapshot().unwrap();
+    assert!(running.clone().express(formats.newest()).is_ok());
+    let refused = running
+        .clone()
+        .express(crate::buffer_pool::image::SWAP_COPIES - 1)
+        .expect_err("an older format states no swap copy");
+    assert!(refused.contains("swap to host memory"), "{refused}");
+    // The newest format's image of the running swap restores a pool that holds the copies.
+    let (restored, _) = crate::buffer_pool::BufferPool::resume(running.clone()).unwrap();
+    restored.check().unwrap();
+
+    assert_eq!(fixture.finish(swap, true), Some(Completion::Done));
+    let landed = fixture.pool.snapshot().unwrap();
+    for format in formats.oldest()..=formats.newest() {
+        assert!(
+            landed.clone().express(format).is_ok(),
+            "format {format} states a landed swap"
+        );
+    }
+}
+
 /// The design model's tables name device blocks alone, and a lend holds by place the host blocks
 /// a swap gave its owner: once a swap's copies landed, the pool states the swapped positions on
 /// the owner's `lent` line, each with the host unit it names, and no longer on its `owner` line.
