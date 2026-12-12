@@ -640,30 +640,33 @@ fn quiesce_beside_a_capturing_thread_records_no_point_into_the_capture() {
     const ROUNDS: usize = 500;
 
     let _driver = exclusive_driver();
-    let captured = Stream::with_least_priority(DEVICE).unwrap();
-    let serving = Stream::with_least_priority(DEVICE).unwrap();
-    let device = DeviceAllocation::linear(DEVICE, 256).unwrap();
-    let start = Arc::new(Barrier::new(2));
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let captured = Stream::with_least_priority(DEVICE).unwrap();
+        let serving = Stream::with_least_priority(DEVICE).unwrap();
+        let device = DeviceAllocation::linear(background, DEVICE, 256).unwrap();
+        let start = Arc::new(Barrier::new(2));
 
-    let capturer = {
-        let start = Arc::clone(&start);
-        thread::spawn(move || {
-            start.wait();
-            for _ in 0..ROUNDS {
-                let capture = Capture::begin(&captured, CaptureMode::Relaxed).unwrap();
-                capture.end().unwrap();
-            }
-        })
-    };
+        let capturer = {
+            let start = Arc::clone(&start);
+            crate::spawn_background(move |background| {
+                start.wait();
+                for _ in 0..ROUNDS {
+                    let capture =
+                        Capture::begin(background, &captured, CaptureMode::Relaxed).unwrap();
+                    capture.end().unwrap();
+                }
+            })
+        };
 
-    start.wait();
-    // SAFETY: the range lies inside the allocation, which outlives the stream's work.
-    let whole = unsafe { at(&device, 0, 256) };
-    for _ in 0..ROUNDS {
-        platform::fill_u8(&whole, 0, &serving).map(drop).unwrap();
-        platform::quiesce(DEVICE).unwrap();
-    }
-    capturer.join().unwrap();
+        start.wait();
+        // SAFETY: the range lies inside the allocation, which outlives the stream's work.
+        let whole = unsafe { at(&device, 0, 256) };
+        for _ in 0..ROUNDS {
+            platform::fill_u8(&whole, 0, &serving).map(drop).unwrap();
+            platform::quiesce(background, DEVICE).unwrap();
+        }
+        capturer.join().unwrap();
+    });
 }
 
 /// Multi-granularity single `cuMemCreate`/`cuMemMap` allocations (`4 * granularity`) must pass
