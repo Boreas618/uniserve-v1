@@ -1455,6 +1455,11 @@ fn sanitizer_accounting_charge_refusal_does_not_mutate_private_bytes_or_drift_en
         10 * MIB,
         "refused Storage Server RPC must never advance SanitizerAccounting committed_bytes"
     );
+    assert_eq!(
+        accounting.take_refused_excess(),
+        0,
+        "a request the Storage Server refuses within memory_limit lacks no room under the limit"
+    );
 
     // 3. Subsequent `end_window(5 MiB)` computes `5 + 10 = 15 MiB` (NOT `5 + 40 = 45 MiB`),
     //    staying within both server room (25 + 15 = 40 <= 50 MiB) and `memory_limit` (50 MiB).
@@ -1478,6 +1483,11 @@ fn sanitizer_accounting_charge_refusal_does_not_mutate_private_bytes_or_drift_en
         service::lock(&accounting.ledger).delta.committed_bytes(),
         10 * MIB
     );
+
+    // The refused request would have brought the sanitizer to 51 MiB under a 50 MiB limit: the
+    // room it lacked is stated once, from the request's exact size.
+    assert_eq!(accounting.take_refused_excess(), MIB);
+    assert_eq!(accounting.take_refused_excess(), 0);
 
     accounting.clear_reservations();
     let _ = sibling.reserve(

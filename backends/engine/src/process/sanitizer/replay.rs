@@ -1379,24 +1379,13 @@ where
         if total_tokens == 0 || total_tokens > max_replay_tokens {
             return None;
         }
-        let sub = ReplayBatch {
-            seq,
-            rows: rows.to_vec(),
-        };
-        let plan = CalibratedPlan::build(&sub, shape, page).ok()?;
-        let slots = plan.full.slots + 1;
-        let non_arena = non_arena_bytes_for_plan(slots, &plan.all_buckets);
-        let arena_budget = avail_bytes.checked_sub(non_arena)?;
         // Evaluate feasibility and rank candidates by their strictly monotonic compact minimum
         // GPU footprint: `build_poison_layout` opportunistically upgrades to dense per-slot
-        // guards when `arena_budget` permits, so comparing dense-or-compact `placed.total_bytes`
-        // would penalize a lighter batch for affording dense guards over a heavier batch that
-        // fell back to compact guards.
-        let compact = poison::build_compact_poison_layout(layout, &plan.full.pages);
-        let unit = crate::storage::pool::layout::MAX_ALIGN;
-        let units = compact.total_bytes.div_ceil(unit);
-        let compact_arena_bytes = units.saturating_mul(unit);
-        (compact_arena_bytes <= arena_budget).then(|| non_arena.saturating_add(compact_arena_bytes))
+        // guards when the arena budget permits, so comparing dense-or-compact
+        // `placed.total_bytes` would penalize a lighter batch for affording dense guards over a
+        // heavier batch that fell back to compact guards.
+        let bytes = content_bytes(seq, rows, layout, shape, &non_arena_bytes_for_plan)?;
+        (bytes <= avail_bytes).then_some(bytes)
     };
 
     // Track `(batch, trimmed, total_bytes)`:
@@ -1496,6 +1485,62 @@ where
     }
 
     best_multi.or(fallback_single).map(|(batch, _, _)| batch)
+}
+
+/// Exact device bytes the replay content of `rows` (a form of the real batch `seq`) takes on a
+/// rank at its smallest: `non_arena_bytes_for_plan(slots, all_buckets)` and the `PoisonPool`
+/// arena of the compact guard layout, in whole arena units. `None` when no plan builds from
+/// `rows`.
+fn content_bytes<F>(
+    seq: u64,
+    rows: &[ReplayRow],
+    layout: &CacheLayout,
+    shape: &ReplayShape,
+    non_arena_bytes_for_plan: &F,
+) -> Option<u64>
+where
+    F: Fn(u32, &[Bucket]) -> u64,
+{
+    let page = layout.positions.max(1);
+    let sub = ReplayBatch {
+        seq,
+        rows: rows.to_vec(),
+    };
+    let plan = CalibratedPlan::build(&sub, shape, page).ok()?;
+    let non_arena = non_arena_bytes_for_plan(plan.full.slots + 1, &plan.all_buckets);
+
+    let compact = poison::build_compact_poison_layout(layout, &plan.full.pages);
+    let unit = crate::storage::pool::layout::MAX_ALIGN;
+    let compact_arena_bytes = compact.total_bytes.div_ceil(unit).saturating_mul(unit);
+    Some(non_arena.saturating_add(compact_arena_bytes))
+}
+
+/// The fewest exact device bytes any replay content [`select_fitting_batch`] can select from
+/// `batches` takes on a rank: the smallest [`content_bytes`] over the one-row forms of every
+/// batch (its first replayable row, verbatim and trimmed to each cap of [`shrink_prefix_caps`]).
+/// A session whose required storage leaves less than this has no replay content to select, and
+/// states this number beside what it holds. `None` when no batch has a replayable row.
+pub(crate) fn smallest_content_bytes<F>(
+    batches: &[ReplayBatch],
+    layout: &CacheLayout,
+    shape: &ReplayShape,
+    non_arena_bytes_for_plan: F,
+) -> Option<u64>
+where
+    F: Fn(u32, &[Bucket]) -> u64,
+{
+    let page = layout.positions.max(1);
+    batches
+        .iter()
+        .filter_map(|batch| {
+            let rows = replayable_rows(batch, shape);
+            narrowed_forms(&rows, 1, page)
+                .filter_map(|form| {
+                    content_bytes(batch.seq, &form, layout, shape, &non_arena_bytes_for_plan)
+                })
+                .min()
+        })
+        .min()
 }
 
 type PrefillItem<'a> = (u32, usize, &'a [u32]);

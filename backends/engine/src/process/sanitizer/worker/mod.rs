@@ -67,8 +67,20 @@ type Stated = (String, bool);
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Built {
     pub(super) failure: Option<Stated>,
+    /// The room this host's failed build lacked ([`Failure::room`]); zero when the build
+    /// succeeded or failed for another reason.
+    pub(super) room: u64,
     pub(super) changed: bool,
     pub(super) opens: u64,
+}
+
+/// Why the hosts of a session could not build a candidate, as they agree on it.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub(super) struct Unbuilt {
+    pub(super) reason: String,
+    pub(super) poisoned: bool,
+    /// The most room a host's build lacked ([`Failure::room`]).
+    pub(super) room: u64,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -78,7 +90,7 @@ pub(super) struct Decided {
 }
 
 impl Built {
-    pub(super) fn decide(parts: Vec<Self>) -> std::result::Result<Decided, Stated> {
+    pub(super) fn decide(parts: Vec<Self>) -> std::result::Result<Decided, Unbuilt> {
         let mut first: Option<Stated> = None;
         for part in &parts {
             if let Some((reason, poisoned)) = &part.failure {
@@ -91,8 +103,12 @@ impl Built {
                 }
             }
         }
-        if let Some(failure) = first {
-            return Err(failure);
+        if let Some((reason, poisoned)) = first {
+            return Err(Unbuilt {
+                reason,
+                poisoned,
+                room: parts.iter().map(|part| part.room).max().unwrap_or(0),
+            });
         }
         Ok(Decided {
             changed: parts.iter().any(|part| part.changed),
@@ -108,6 +124,12 @@ pub(in crate::process::sanitizer) struct Failure {
     pub(in crate::process::sanitizer) poisoned: bool,
     pub(in crate::process::sanitizer) agreed: bool,
     pub(in crate::process::sanitizer) cancelled: bool,
+    /// Bytes of `sanitizer_config.memory_limit` a candidate's build needs free beside the
+    /// replay content when it failed because a request of its own storage was refused under
+    /// the limit: the refused total less what the sanitizer held before the build, both exact
+    /// ([`super::session::Session::build`]). Zero for every other failure. A verification that
+    /// fails with room is run again over replay content narrowed by that room.
+    pub(in crate::process::sanitizer) room: u64,
 }
 
 impl Failure {
@@ -117,6 +139,7 @@ impl Failure {
             poisoned: false,
             agreed: false,
             cancelled: false,
+            room: 0,
         }
     }
 
@@ -126,6 +149,7 @@ impl Failure {
             poisoned: true,
             agreed: false,
             cancelled: false,
+            room: 0,
         }
     }
 
@@ -135,6 +159,7 @@ impl Failure {
             poisoned: false,
             agreed: false,
             cancelled: true,
+            room: 0,
         }
     }
 }
@@ -157,6 +182,8 @@ pub(super) enum WorkerEvent {
         reason: String,
         poisoned: bool,
         cancelled: bool,
+        /// The room a candidate's build lacked ([`Failure::room`]); zero otherwise.
+        room: u64,
     },
 }
 
@@ -532,6 +559,7 @@ fn run_leader_loop(
                 reason: format!("{error:#}"),
                 poisoned: false,
                 cancelled: cancel.is_cancelled(),
+                room: 0,
             });
             return;
         }
@@ -544,6 +572,7 @@ fn run_leader_loop(
                 reason: format!("{error:#}"),
                 poisoned: false,
                 cancelled: cancel.is_cancelled(),
+                room: 0,
             });
             return;
         }
@@ -554,6 +583,7 @@ fn run_leader_loop(
             reason: format!("sanitizer lost a cross-host peer during startup: {reason}"),
             poisoned: true,
             cancelled: false,
+            room: 0,
         });
         return;
     }
@@ -568,6 +598,7 @@ fn run_leader_loop(
                 reason: failure.reason,
                 poisoned: failure.poisoned,
                 cancelled: failure.cancelled,
+                room: 0,
             });
             return;
         }
@@ -589,6 +620,7 @@ fn run_leader_loop(
             reason: failure.reason,
             poisoned: failure.poisoned,
             cancelled: failure.cancelled,
+            room: 0,
         });
         return;
     }
@@ -623,6 +655,7 @@ fn run_leader_loop(
                     reason: format!("sanitizer lost a cross-host peer: {reason}"),
                     poisoned: true,
                     cancelled: false,
+                    room: 0,
                 });
                 return;
             }
@@ -646,6 +679,7 @@ fn run_leader_loop(
                 reason: format!("relaying a request to the sanitizer's members: {error:#}"),
                 poisoned: true,
                 cancelled: cancel.is_cancelled(),
+                room: 0,
             });
             session.teardown(true);
             return;
@@ -695,6 +729,7 @@ fn run_leader_loop(
                     reason: failure.reason,
                     poisoned,
                     cancelled: failure.cancelled,
+                    room: failure.room,
                 });
                 if poisoned || failure.cancelled {
                     session.teardown(poisoned);

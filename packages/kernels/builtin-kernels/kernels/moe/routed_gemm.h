@@ -26,10 +26,6 @@
 // tactic once per device, with the routing counts zeroed so every CTA exits before reading an
 // operand (`plan`).
 //
-// A launch holds the same rule from its side (`launch`): under a capture it refuses a tactic its
-// device has not run outside one, so the cubin's load is never captured, and a launch outside a
-// capture records its tactic as a plan's run does.
-//
 // The build states the shape as definitions (`routed_gemm_build.shape_definitions`).
 
 #pragma once
@@ -318,14 +314,6 @@ int workspace_of(Call* call, typename Product::Runner& runner, Problem const& pr
   return 0;
 }
 
-// The tactics each device ran outside a capture, by a plan's run or by a launch: a tactic is one
-// kernel of the runner's table, and the library loads its cubin inside the tactic's first run on a
-// context.
-hlse::DeviceSet<int32_t>& planned_tactics() {
-  static hlse::DeviceSet<int32_t> set;
-  return set;
-}
-
 // The launch itself: every check the entry makes, then the library's product.
 //
 // It returns 0 or a refusal with `call->error` filled, and it may throw: the library's runner
@@ -352,25 +340,12 @@ int launch(Call* call, void* stream) {
     return refuse(call, "the entry could not read the device the call runs on");
   }
 
-  // The tactic's first run on a device loads its cubin, and a load is never captured
-  // (`hlse_planning.h`): a capture that reaches a tactic this device has not run is refused, and
-  // the step runs eagerly instead, which is the run that records the tactic below.
-  bool const captured = hlse::capturing(stream);
-  if (hlse::captures_first_use(planned_tactics(), device, config, captured)) {
-    return refuse(call,
-                  "this graph was captured before the routed product ran this tactic on this "
-                  "device: plan the call (hlse_plan) or run it once outside a capture first");
-  }
-
   // The GEMM bounds its M by the padded route count the sort wrote on the device, which is the
   // replay's own: a graph captured once reads each step's count.
   auto* padded_routes = const_cast<int32_t*>(call->total_padded_tokens);
   {
     std::lock_guard<std::mutex> held(runner_mutex());
     Product::run(runner, call, problem, padded_routes, call->workspace, device, order, config);
-  }
-  if (!captured) {
-    planned_tactics().insert(device, config);
   }
   return 0;
 }
@@ -408,6 +383,13 @@ template <typename Call, typename = void>
 struct Scales : std::false_type {};
 template <typename Call>
 struct Scales<Call, std::void_t<decltype(std::declval<Call&>().out_scale)>> : std::true_type {};
+
+// The tactics a plan ran on each device: a tactic is one kernel of the runner's table, and the
+// library loads its cubin once per context.
+hlse::DeviceSet<int32_t>& planned_tactics() {
+  static hlse::DeviceSet<int32_t> set;
+  return set;
+}
 
 // The plan itself: the launch's checks and tactic choice, then, once per device and tactic, the
 // library's product over the plan's scratch.
