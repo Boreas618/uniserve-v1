@@ -459,8 +459,9 @@ fn sysroot() -> Option<&'static Path> {
 
 /// The compile environment of the executable's sysroot ([`sysroot`]) brought to its lock, with
 /// its toolchain ([`builder::Environment::of`]): what a start's compile jobs compile with
-/// ([`start`]). A sysroot the host has not served before is synced here (`uv sync`, seconds), so a
-/// start runs this beside the work that does not need it.
+/// ([`start`]). The environment of a lock no build has used under the environments root yet is
+/// installed here (`uv sync`), and one already recorded complete is found without running uv,
+/// so a start runs this beside the work that does not need it.
 ///
 /// # Errors
 ///
@@ -887,7 +888,7 @@ pub(crate) fn share_compiler_in_scope() -> Option<Arc<Compiler>> {
 
 /// The already-resolved compile environment and toolchain description of this process's compiler,
 /// allowing child processes (such as the colocated sanitizer) to skip re-running
-/// `hlse-compile toolchain --json` on every spawn.
+/// `python -m hlse_compile toolchain --json` on every spawn.
 pub(crate) fn resolved_environment() -> Option<(builder::Environment, builder::Toolchain)> {
     compiler()?
         .jobs

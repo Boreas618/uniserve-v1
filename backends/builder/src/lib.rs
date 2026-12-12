@@ -25,7 +25,7 @@
 mod cache;
 pub mod cargo;
 pub mod child;
-mod environment;
+pub mod environment;
 mod jobs;
 mod key;
 pub mod package;
@@ -37,9 +37,7 @@ mod target;
 use std::path::{Path, PathBuf};
 
 pub use cache::{COMMITTED, Cache, Record, TOOLCHAIN};
-pub use environment::{
-    Cuda, Cudnn, Entry, Environment, HostCompiler, Kernels, PROJECT, Toolchain, venv_dir,
-};
+pub use environment::{Cuda, Cudnn, Entry, Environment, HostCompiler, Kernels, PROJECT, Toolchain};
 pub use jobs::{Jobs, Request, validate_workspace_path};
 pub use key::{Build, Key, Toolchains, digest};
 pub use source::{File, Kind};

@@ -24,7 +24,7 @@
 //!
 //! The cache of pinned third-party sources is shared by every job of the host, so a job only
 //! reads it: a job that misses a pinned file records the miss and fails, and the base provisions
-//! what it missed with the environment's own program (`hlse-compile provision`, which runs
+//! what it missed with the environment's own program (`python -m hlse_compile provision`, which runs
 //! nothing of a package and verifies every file against its pin as it writes it) and runs the
 //! job again until no new misses are reported. No job can change a pinned file another job
 //! verified and uses.
@@ -863,7 +863,7 @@ impl Jobs {
     }
 
     /// Provisions the files of a pinned source a job of `request` missed into the cache of pins:
-    /// the environment's program fetches and verifies them (`hlse-compile provision`), a
+    /// the environment's program fetches and verifies them (`python -m hlse_compile provision`), a
     /// toolchain child that writes the cache alone and runs no code of a package, within the
     /// job's limits.
     ///
