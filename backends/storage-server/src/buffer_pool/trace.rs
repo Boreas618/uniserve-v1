@@ -41,7 +41,8 @@ pub(super) type Task = (QueueId, RequestId);
 
 // The kinds of the records of a trace's inputs.
 // Retired kinds (never reused): 1, 2 (legacy unbudgeted CLOSE), 3 (legacy unbudgeted REQUEST),
-// 9, 11 (legacy unbudgeted ROLL_BACK), 14, 15, 17, 25, 29 (legacy unbudgeted RETIRE_REGION),
+// 9, 11 (legacy unbudgeted ROLL_BACK), 14, 15, 17, 22 (a grant without the epoch it was made on
+// behalf of), 23 (a withdrawal without that epoch), 25, 29 (legacy unbudgeted RETIRE_REGION),
 // 31 (legacy unbudgeted DETACH_HOST).
 pub(super) const IMAGE: u8 = 0;
 pub(super) const COMPLETED: u8 = 4;
@@ -57,10 +58,8 @@ pub(super) const COMPLETION: u8 = 16;
 pub(super) const BORROW: u8 = 18;
 pub(super) const GIVE_BACK: u8 = 19;
 pub(super) const RELEASE_BORROWS: u8 = 20;
-// An `Open`, a grant and a withdrawal with the pool's response.
+// An `Open` with the pool's response.
 pub(super) const OPEN: u8 = 21;
-pub(super) const GRANT: u8 = 22;
-pub(super) const WITHDRAW: u8 = 23;
 /// The kind of the records that state the host's real-time clock beside the pool's monotonic
 /// one: no input, but what places a trace's inputs on one time line with other hosts' traces and
 /// other processes' records (`super::plane`). A replay skips them.
@@ -80,6 +79,9 @@ pub(super) const REQUEST: u8 = 37;
 pub(super) const ROLL_BACK: u8 = 38;
 pub(super) const RETIRE_REGION: u8 = 39;
 pub(super) const DETACH_HOST: u8 = 40;
+// A grant and a withdrawal with the epoch they were made on behalf of and the pool's response.
+pub(super) const GRANT: u8 = 41;
+pub(super) const WITHDRAW: u8 = 42;
 
 /// An input the buffer pool's thread acts on, as a trace records it.
 pub(crate) enum Input {
@@ -117,10 +119,16 @@ pub(crate) enum Input {
     ReleaseHolds(u64),
     /// A run of consecutive segments of a region, by the region's name,
     /// granted from its first unit with each segment's units, or a segment
-    /// withdrawn; each with the pool's response, as
-    /// [`BufferPool::grant_segments`] and [`BufferPool::withdraw_segment`] gave it.
-    Grant(String, u32, Vec<(Segment, u32)>, Result<(), String>),
-    Withdraw(String, Segment, Result<(), String>),
+    /// withdrawn; each with the epoch it was made on behalf of (`None` for none) and the pool's
+    /// response, as [`BufferPool::grant_segments`] and [`BufferPool::withdraw_segment`] gave it.
+    Grant(
+        String,
+        u32,
+        Vec<(Segment, u32)>,
+        Option<u64>,
+        Result<(), String>,
+    ),
+    Withdraw(String, Segment, Option<u64>, Result<(), String>),
     /// Another host's server, by its connection, borrows the lend of a session's owner.
     Borrow(u64, ClientId, OwnerId),
     /// Another host's server, by its connection, opens a streaming follow of a running owner.
@@ -158,6 +166,17 @@ pub fn node_directory(directory: &std::path::Path, node: &str) -> std::path::Pat
 }
 
 impl Input {
+    /// The pool's response the record states for an input that has one: an `Open`, a grant and
+    /// a withdrawal. A replay holds the response its own pool gives to it.
+    pub(crate) fn response(&self) -> Option<&Result<(), String>> {
+        match self {
+            Self::Open(_, _, response)
+            | Self::Grant(.., response)
+            | Self::Withdraw(.., response) => Some(response),
+            _ => None,
+        }
+    }
+
     /// The kind and the body of the input's record.
     pub(super) fn encode(&self) -> io::Result<(u8, Vec<u8>)> {
         let mut body = Vec::new();
@@ -234,7 +253,7 @@ impl Input {
                 RELEASE_HOLDS
             }
             // The first unit, the run's length as a `u32`, each segment with its units.
-            Self::Grant(region, first, run, response) => {
+            Self::Grant(region, first, run, by_epoch, response) => {
                 let length = u32::try_from(run.len()).map_err(io::Error::other)?;
                 body.extend_from_slice(&first.to_le_bytes());
                 body.extend_from_slice(&length.to_le_bytes());
@@ -242,12 +261,14 @@ impl Input {
                     segmented(&mut body, segment);
                     body.extend_from_slice(&units.to_le_bytes());
                 }
+                epoched(&mut body, *by_epoch);
                 responded(&mut body, response)?;
                 body.extend_from_slice(region.as_bytes());
                 GRANT
             }
-            Self::Withdraw(region, segment, response) => {
+            Self::Withdraw(region, segment, by_epoch, response) => {
                 segmented(&mut body, *segment);
+                epoched(&mut body, *by_epoch);
                 responded(&mut body, response)?;
                 body.extend_from_slice(region.as_bytes());
                 WITHDRAW
@@ -354,6 +375,18 @@ fn responded(body: &mut Vec<u8>, response: &Result<(), String>) -> io::Result<()
     Ok(())
 }
 
+/// The epoch an input was made on behalf of: a byte, 0 for none, else 1 followed by the epoch
+/// as a little-endian `u64`.
+fn epoched(body: &mut Vec<u8>, by_epoch: Option<u64>) {
+    match by_epoch {
+        None => body.push(0),
+        Some(epoch) => {
+            body.push(1);
+            body.extend_from_slice(&epoch.to_le_bytes());
+        }
+    }
+}
+
 fn segmented(body: &mut Vec<u8>, segment: Segment) {
     body.extend_from_slice(&segment.epoch.to_le_bytes());
     body.extend_from_slice(&segment.ordinal.to_le_bytes());
@@ -411,13 +444,15 @@ impl Input {
                 for _ in 0..length {
                     run.push((segment(body)?, u32::from_le_bytes(field(body)?)));
                 }
+                let by_epoch = epoch(body)?;
                 let response = response(body)?;
-                Self::Grant(named(body)?, first, run, response)
+                Self::Grant(named(body)?, first, run, by_epoch, response)
             }
             WITHDRAW => {
                 let segment = segment(body)?;
+                let by_epoch = epoch(body)?;
                 let response = response(body)?;
-                Self::Withdraw(named(body)?, segment, response)
+                Self::Withdraw(named(body)?, segment, by_epoch, response)
             }
             BORROW => Self::Borrow(
                 u64::from_le_bytes(field(body)?),
@@ -546,6 +581,15 @@ fn response(body: &mut &[u8]) -> Result<Result<(), String>, String> {
             Ok(Err(refusal))
         }
         [other] => Err(format!("a response of the kind {other}")),
+    }
+}
+
+/// The epoch an input was made on behalf of, as [`epoched`] wrote it.
+fn epoch(body: &mut &[u8]) -> Result<Option<u64>, String> {
+    match field::<1>(body)? {
+        [0] => Ok(None),
+        [1] => Ok(Some(u64::from_le_bytes(field(body)?))),
+        [other] => Err(format!("an epoch of the kind {other}")),
     }
 }
 
@@ -758,16 +802,23 @@ mod tests {
                 "units".into(),
                 16,
                 vec![(segment, 17), (segment, 2)],
+                Some(3),
                 Ok(()),
             ),
             Input::Grant(
                 "units".into(),
                 16,
                 vec![(segment, 17)],
+                None,
                 Err("in the table".into()),
             ),
-            Input::Withdraw("units".into(), segment, Ok(())),
-            Input::Withdraw("units".into(), segment, Err("a unit is in a region".into())),
+            Input::Withdraw("units".into(), segment, None, Ok(())),
+            Input::Withdraw(
+                "units".into(),
+                segment,
+                Some(3),
+                Err("a unit is in a region".into()),
+            ),
             Input::Borrow(20, 2, OwnerId(21)),
             Input::BorrowFollow(20, 2, OwnerId(22)),
             Input::FollowRemoteBatch(task, vec![(0, 1), (1, 2)]),
