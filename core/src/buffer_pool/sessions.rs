@@ -6205,6 +6205,7 @@ impl BufferPool {
     /// Clears trial maker `Some(epoch)` on cache entry at index `i`, appending promoted device
     /// blocks to `promoted`. Shared by [`Self::commit_update`] and bounded
     /// [`Self::commit_update_slice`].
+    #[verifier::spinoff_prover]
     pub(crate) fn commit_update_entry(
         &mut self,
         i: usize,

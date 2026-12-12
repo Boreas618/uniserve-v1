@@ -6,9 +6,11 @@
 //! enabled outside Verus verification).
 //!
 //! [`BufferPool::from_snapshot`] is verified: it refuses a snapshot whose regions, quota,
-//! tables or blocks are not a pool's, and the pool it restores holds the representation
-//! invariant [`BufferPool::safe_inv`] and has the snapshot's state ([`Snapshot::state`],
-//! [`BufferPool::state`]).
+//! tables, blocks, block numbers or free list are not a pool's, and the pool it restores holds
+//! the representation invariant [`BufferPool::safe_inv`] and has the snapshot's state
+//! ([`Snapshot::state`], [`BufferPool::state`]): every block under the number the imaged pool
+//! gave it, and the imaged pool's free list in its order, so the restored pool numbers the
+//! blocks it creates and visits its blocks as the imaged pool would have.
 
 use std::collections::HashMap;
 
@@ -25,8 +27,6 @@ use super::Validity;
 use super::arena::{Arenas, LedgerSnapshot};
 #[cfg(verus_keep_ghost)]
 use super::arena::{LedgerState, ledger_state};
-#[cfg(verus_keep_ghost)]
-use super::blocks_disjoint;
 use super::lends::{Follow, Import, PeerFollow};
 use super::machine::Output;
 #[cfg(verus_keep_ghost)]
@@ -42,6 +42,8 @@ use super::{
     Block, BlockId, BufferPool, ClientId, Copy, Deferred, Entry, Group, Held, ImportSourceKey,
     LedgerId, Memories, Owner, QueueId,
 };
+#[cfg(verus_keep_ghost)]
+use super::{blocks_disjoint, free_blocks_wf};
 
 /// The snapshot formats this build reads and writes ([`Snapshot::express`]).
 ///
@@ -73,7 +75,15 @@ use super::{
 /// Format 25 states the move ends the pool holds back while a live copy reads the moved block
 /// (`Snapshot::held_ends`, [`HeldEnd`]): an image of an older format states none, which it can
 /// only once no end is held (`Snapshot::express`).
-pub const FORMATS: crate::storage::Versions = crate::storage::Versions::new(21, 25);
+///
+/// Format 26 ([`BLOCK_NUMBERS`]) names every block by the pool's own number and states the
+/// pool's free block list, which an older image leaves out: a pool restored from such an image
+/// numbers its blocks by their place in the image and has no empty slot in its block table.
+pub const FORMATS: crate::storage::Versions = crate::storage::Versions::new(21, 26);
+
+/// The first image format that names every block by the pool's own number and states the pool's
+/// free block list ([`Snapshot::block_numbers`], [`Snapshot::free_blocks`]).
+pub(crate) const BLOCK_NUMBERS: u32 = 26;
 
 verus! {
 
@@ -88,7 +98,9 @@ pub struct Snapshot {
     pub(crate) memories: Vec<(String, Option<u32>)>,
     pub(crate) quota: Vec<Vec<(u64, u64)>>,
     pub(crate) segments: Vec<Segments>,
-    /// Every live block held by at least one holder, compacted into `0..blocks.len()`.
+    /// Every live block held by at least one holder. Block `i` has the number `block_numbers[i]`
+    /// in the pool, and every reference to a block in the snapshot uses that number; a snapshot
+    /// without `block_numbers` numbers its blocks `0..blocks.len()`.
     pub(crate) blocks: Vec<Block>,
     pub(crate) cache: Vec<(Key, Entry)>,
     pub(crate) owners: Vec<((ClientId, OwnerId), Owner)>,
@@ -135,9 +147,21 @@ pub struct Snapshot {
     /// The successful move ends the pool holds back while a live copy reads the moved block, in
     /// the order they arrived ([`HeldEnd`]). `None` in an image of a format before
     /// [`HELD_ENDS`], which leaves the field out of its encoding: the image is MessagePack by
-    /// position, so the field is the last one and is left out only as a whole.
+    /// position, so the field is left out only as a whole.
     #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default, skip_serializing_if = "Option::is_none"))]
     pub(crate) held_ends: Option<Vec<HeldEnd>>,
+    /// The pool's own number of each block of `blocks`, in the same order: every block the
+    /// snapshot names, it names by this number, and each number is a distinct slot of the pool's
+    /// block table (a pool's snapshot states them ascending). Absent in an image of a format
+    /// before [`BLOCK_NUMBERS`], which numbers each block by its place in `blocks`.
+    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default, skip_serializing_if = "Option::is_none"))]
+    pub(crate) block_numbers: Option<Vec<BlockId>>,
+    /// The pool's free block list as the pool holds it: every empty slot of its block table once,
+    /// in the order the pool freed them (the next block takes the last). The block table has
+    /// `blocks.len() + free_blocks.len()` slots. Absent in an image of a format before
+    /// [`BLOCK_NUMBERS`], whose pool has no empty slot.
+    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default, skip_serializing_if = "Option::is_none"))]
+    pub(crate) free_blocks: Option<Vec<BlockId>>,
 }
 
 // -------------------------------------------------------------------------
@@ -175,10 +199,12 @@ pub(crate) ghost struct BlockState {
     pub(crate) uid: u64,
 }
 
-/// The state of a pool: its tables, regions, blocks, queues and words, without the counts the
-/// pool derives from its holders (`cached`, `owned`, `refs`, `free_units`) and without the
-/// arena's free list. It is the abstraction a restart in place hands over: a snapshot states it
-/// ([`Snapshot::state`]) and [`BufferPool::from_snapshot`] restores it.
+/// The state of a pool: its tables, regions, block table, free list, queues and words, without
+/// the counts the pool derives from its holders (`cached`, `owned`, `refs`, `free_units`). It is
+/// the abstraction a restart in place hands over: a snapshot states it ([`Snapshot::state`]) and
+/// [`BufferPool::from_snapshot`] restores it. The block table keeps every block at the number
+/// its holders name it by, with the empty slots between, and the free list keeps its order,
+/// because the pool visits blocks by number and reuses the slots of the free list from its end.
 #[cfg(verus_keep_ghost)]
 pub(crate) ghost struct PoolState {
     pub(crate) classes: Map<ClientId, (Vec<Class>, u8)>,
@@ -188,6 +214,7 @@ pub(crate) ghost struct PoolState {
     pub(crate) quota: Seq<Vec<(u64, u64)>>,
     pub(crate) segments: Seq<Segments>,
     pub(crate) blocks: Seq<Option<BlockState>>,
+    pub(crate) free_blocks: Seq<BlockId>,
     pub(crate) cache: Map<Key, Entry>,
     pub(crate) owners: Map<(ClientId, OwnerId), Owner>,
     pub(crate) groups: Map<(ClientId, GroupId), Group>,
@@ -307,9 +334,39 @@ pub(crate) open spec fn blocks_state(blocks: Seq<Option<Block>>) -> Seq<Option<B
     )
 }
 
-/// A dense list of snapshot blocks projected to `Option<BlockState>`.
-pub(crate) open spec fn snapshot_blocks_state(blocks: Seq<Block>) -> Seq<Option<BlockState>> {
-    blocks.map_values(|b: Block| Some(b.state()))
+/// The block table, without derived counts, that a snapshot's blocks and their numbers state:
+/// `slots` slots, slot `numbers[i]` holding block `blocks[i]` and every other slot empty. The
+/// blocks are placed in list order, so with distinct numbers the order does not matter.
+pub(crate) open spec fn placed_blocks_state(
+    blocks: Seq<Block>,
+    numbers: Seq<BlockId>,
+    slots: nat,
+) -> Seq<Option<BlockState>>
+    decreases blocks.len(),
+{
+    if blocks.len() == 0 {
+        Seq::new(slots, |_b: int| None)
+    } else {
+        let last = blocks.len() - 1;
+        placed_blocks_state(blocks.drop_last(), numbers, slots).update(
+            numbers[last] as int,
+            Some(blocks[last].state()),
+        )
+    }
+}
+
+/// Placing one more block of a list places it on the table the blocks before it state.
+proof fn lemma_placed_blocks_push(blocks: Seq<Block>, numbers: Seq<BlockId>, slots: nat, i: int)
+    requires
+        0 <= i < blocks.len(),
+    ensures
+        placed_blocks_state(blocks.subrange(0, i + 1), numbers, slots)
+            == placed_blocks_state(blocks.subrange(0, i), numbers, slots).update(
+            numbers[i] as int,
+            Some(blocks[i].state()),
+        ),
+{
+    assert(blocks.subrange(0, i + 1).drop_last() =~= blocks.subrange(0, i));
 }
 
 /// The regions without their derived counts.
@@ -327,7 +384,41 @@ pub(crate) open spec fn snapshot_ledgers_pairs(
     ledgers.map_values(|l: LedgerSnapshot| ((l.owner, l.tag), l.state()))
 }
 
+/// The pool's numbers of `count` blocks a snapshot states: `numbers`, or `0..count` for a
+/// snapshot of a format that states none.
+pub(crate) open spec fn stated_numbers(numbers: Option<Vec<BlockId>>, count: nat) -> Seq<BlockId> {
+    match numbers {
+        Some(numbers) => numbers@,
+        None => Seq::new(count, |i: int| i as BlockId),
+    }
+}
+
+/// The pool's free list a snapshot states: `free`, or empty for a snapshot of a format that
+/// states none.
+pub(crate) open spec fn stated_free(free: Option<Vec<BlockId>>) -> Seq<BlockId> {
+    match free {
+        Some(free) => free@,
+        None => Seq::empty(),
+    }
+}
+
 impl Snapshot {
+    /// The pool's number of each block of the snapshot.
+    pub(crate) open spec fn numbers_spec(&self) -> Seq<BlockId> {
+        stated_numbers(self.block_numbers, self.blocks@.len())
+    }
+
+    /// The pool's free list.
+    pub(crate) open spec fn free_spec(&self) -> Seq<BlockId> {
+        stated_free(self.free_blocks)
+    }
+
+    /// The number of slots of the pool's block table: one for every block and one for every
+    /// empty slot, which the free list names each once.
+    pub(crate) open spec fn slots_spec(&self) -> nat {
+        (self.blocks@.len() + self.free_spec().len()) as nat
+    }
+
     /// The state the snapshot states. A snapshot holds no trace ids of imports, no span events,
     /// and no control responses: those parts of its state are empty.
     pub(crate) open spec fn state(&self) -> PoolState {
@@ -338,7 +429,8 @@ impl Snapshot {
             memories: self.memories@,
             quota: self.quota@,
             segments: self.segments@,
-            blocks: snapshot_blocks_state(self.blocks@),
+            blocks: placed_blocks_state(self.blocks@, self.numbers_spec(), self.slots_spec()),
+            free_blocks: self.free_spec(),
             cache: pairs_map(self.cache@),
             owners: pairs_map(self.owners@),
             groups: pairs_map(self.groups@),
@@ -386,6 +478,7 @@ impl BufferPool {
             quota: self.topology.quota@,
             segments: self.topology.segments@,
             blocks: blocks_state(self.store.blocks@),
+            free_blocks: self.store.free_blocks@,
             cache: self.store.cache.map_view(),
             owners: self.workload.owners.map_view(),
             groups: self.workload.groups.map_view(),
@@ -428,9 +521,11 @@ impl BufferPool {
         &&& self.same_but_blocks(other)
     }
 
-    /// Two pools that have the same state but for their blocks', of which they hold as many.
+    /// Two pools that have the same state but for their blocks', with block tables of the same
+    /// length and the same free list.
     pub open(crate) spec fn same_but_blocks(&self, other: &BufferPool) -> bool {
         &&& self.store.blocks@.len() == other.store.blocks@.len()
+        &&& self.store.free_blocks@ == other.store.free_blocks@
         &&& regions_state(self.topology.regions@) == regions_state(other.topology.regions@)
         &&& self.topology.classes == other.topology.classes
         &&& self.topology.spaces == other.topology.spaces
@@ -615,22 +710,31 @@ fn no_region(index: usize) -> String {
     message
 }
 
-fn check_block_id(bid: BlockId, num_blocks: usize) -> Result<(), String> {
-    if bid >= num_blocks {
-        Err(no_block(bid))
-    } else {
+/// Whether the restored block table holds a block numbered `bid`. The holder tables and the
+/// places of paged blocks name only slots that hold a block, because the pool drops a holder's
+/// reference before it empties the slot; publish retries alone may name an empty slot
+/// (`check_unpublished`).
+fn holds_block(block_table: &Vec<Option<Block>>, bid: BlockId) -> bool {
+    bid < block_table.len() && block_table[bid].is_some()
+}
+
+/// Refuses a reference to block `bid` unless the restored block table holds a block there.
+fn check_block_id(bid: BlockId, block_table: &Vec<Option<Block>>) -> Result<(), String> {
+    if holds_block(block_table, bid) {
         Ok(())
+    } else {
+        Err(no_block(bid))
     }
 }
 
-fn check_block_ids(ids: &Vec<BlockId>, num_blocks: usize) -> Result<(), String> {
+fn check_block_ids(ids: &Vec<BlockId>, block_table: &Vec<Option<Block>>) -> Result<(), String> {
     let mut i: usize = 0;
     while i < ids.len()
         invariant
             0 <= i <= ids@.len(),
         decreases ids@.len() - i,
     {
-        check_block_id(ids[i], num_blocks)?;
+        check_block_id(ids[i], block_table)?;
         i = i + 1;
     }
     Ok(())
@@ -676,8 +780,11 @@ fn check_ranges(s: &Vec<(u64, u64)>) -> (ok: bool)
     true
 }
 
-/// Validates every block id in `cache` lies in `0..num_blocks`.
-fn check_cache(cache: &Vec<(Key, Entry)>, num_blocks: usize) -> Result<(), String> {
+/// Validates every block id in `cache` names a block the restored block table holds.
+fn check_cache(
+    cache: &Vec<(Key, Entry)>,
+    block_table: &Vec<Option<Block>>,
+) -> Result<(), String> {
     let mut i: usize = 0;
     while i < cache.len()
         invariant
@@ -691,11 +798,11 @@ fn check_cache(cache: &Vec<(Key, Entry)>, num_blocks: usize) -> Result<(), Strin
                 0 <= d <= entry.device@.len(),
             decreases entry.device@.len() - d,
         {
-            check_block_id(entry.device[d].0, num_blocks)?;
+            check_block_id(entry.device[d].0, block_table)?;
             d = d + 1;
         }
         if let Some((bid, _, _)) = entry.host {
-            check_block_id(bid, num_blocks)?;
+            check_block_id(bid, block_table)?;
         }
         i = i + 1;
     }
@@ -708,12 +815,13 @@ spec fn owner_wf(owner: Owner) -> bool {
         0 <= cls < owner.tables@.len() ==> table_sorted((#[trigger] owner.tables@[cls])@)
 }
 
-/// Validates every table of `owner` has strictly ascending positions and block ids in `0..num_blocks`.
-fn check_owner(owner: &Owner, num_blocks: usize) -> (res: Result<(), String>)
+/// Validates every table of `owner` has strictly ascending positions and names only blocks the
+/// restored block table holds.
+fn check_owner(owner: &Owner, block_table: &Vec<Option<Block>>) -> (res: Result<(), String>)
     ensures
         res.is_ok() ==> owner_wf(*owner),
 {
-    check_block_id(owner.slot, num_blocks)?;
+    check_block_id(owner.slot, block_table)?;
     let mut cls: usize = 0;
     while cls < owner.tables.len()
         invariant
@@ -739,7 +847,7 @@ fn check_owner(owner: &Owner, num_blocks: usize) -> (res: Result<(), String>)
                 Held::Private(b) => b,
                 Held::Shared(b) => b,
             };
-            check_block_id(bid, num_blocks)?;
+            check_block_id(bid, block_table)?;
             proof {
                 assert forall|a: int, b: int|
                     #![trigger table@[a], table@[b]]
@@ -760,7 +868,7 @@ fn check_owner(owner: &Owner, num_blocks: usize) -> (res: Result<(), String>)
 /// Validates and inserts `owners` into a [`DenseMap`] satisfying [`super::owner_tables_wf`].
 fn owners_into_map(
     owners: Vec<((ClientId, OwnerId), Owner)>,
-    num_blocks: usize,
+    block_table: &Vec<Option<Block>>,
 ) -> (res: Result<DenseMap<(ClientId, OwnerId), Owner>, String>)
     ensures
         match res {
@@ -779,7 +887,7 @@ fn owners_into_map(
             forall|j: int| 0 <= j < k ==> owner_wf((#[trigger] owners@[j]).1),
         decreases owners@.len() - k,
     {
-        check_owner(&owners[k].1, num_blocks)?;
+        check_owner(&owners[k].1, block_table)?;
         k = k + 1;
     }
     let ghost orig = owners@;
@@ -815,8 +923,12 @@ fn owners_into_map(
     Ok(map)
 }
 
-/// Validates every block id in `groups`' deferred items lies in `0..num_blocks`.
-fn check_groups(groups: &Vec<((ClientId, GroupId), Group)>, num_blocks: usize) -> Result<(), String> {
+/// Validates every block id in `groups`' deferred items names a block the restored block table
+/// holds.
+fn check_groups(
+    groups: &Vec<((ClientId, GroupId), Group)>,
+    block_table: &Vec<Option<Block>>,
+) -> Result<(), String> {
     let mut i: usize = 0;
     while i < groups.len()
         invariant
@@ -831,9 +943,9 @@ fn check_groups(groups: &Vec<((ClientId, GroupId), Group)>, num_blocks: usize) -
             decreases deferred@.len() - d,
         {
             match &deferred[d].1 {
-                Deferred::Release { blocks } => check_block_ids(blocks, num_blocks)?,
-                Deferred::Commit { block, .. } => check_block_id(*block, num_blocks)?,
-                Deferred::Replicate { block, .. } => check_block_id(*block, num_blocks)?,
+                Deferred::Release { blocks } => check_block_ids(blocks, block_table)?,
+                Deferred::Commit { block, .. } => check_block_id(*block, block_table)?,
+                Deferred::Replicate { block, .. } => check_block_id(*block, block_table)?,
                 Deferred::Lend { .. } | Deferred::Finish { .. } => {}
             }
             d = d + 1;
@@ -843,10 +955,10 @@ fn check_groups(groups: &Vec<((ClientId, GroupId), Group)>, num_blocks: usize) -
     Ok(())
 }
 
-/// Validates every block id in `copies` lies in `0..num_blocks`.
+/// Validates every block id in `copies` names a block the restored block table holds.
 fn check_copies(
     copies: &Vec<((QueueId, RequestId), Vec<Copy>)>,
-    num_blocks: usize,
+    block_table: &Vec<Option<Block>>,
 ) -> Result<(), String> {
     let mut i: usize = 0;
     while i < copies.len()
@@ -861,8 +973,8 @@ fn check_copies(
                 0 <= c <= list@.len(),
             decreases list@.len() - c,
         {
-            check_block_ids(&list[c].reads, num_blocks)?;
-            check_block_id(list[c].write, num_blocks)?;
+            check_block_ids(&list[c].reads, block_table)?;
+            check_block_id(list[c].write, block_table)?;
             c = c + 1;
         }
         i = i + 1;
@@ -870,15 +982,19 @@ fn check_copies(
     Ok(())
 }
 
-/// Validates every block id in a table of block lists lies in `0..num_blocks`.
-fn check_block_list_pairs<K>(pairs: &Vec<(K, Vec<BlockId>)>, num_blocks: usize) -> Result<(), String> {
+/// Validates every block id in a table of block lists names a block the restored block table
+/// holds.
+fn check_block_list_pairs<K>(
+    pairs: &Vec<(K, Vec<BlockId>)>,
+    block_table: &Vec<Option<Block>>,
+) -> Result<(), String> {
     let mut i: usize = 0;
     while i < pairs.len()
         invariant
             0 <= i <= pairs@.len(),
         decreases pairs@.len() - i,
     {
-        check_block_ids(&pairs[i].1, num_blocks)?;
+        check_block_ids(&pairs[i].1, block_table)?;
         i = i + 1;
     }
     Ok(())
@@ -1001,10 +1117,10 @@ fn build_imported_by_block(
     Ok(rev)
 }
 
-/// Validates every block id in `imported_sources` lies in `0..num_blocks`.
+/// Validates every block id in `imported_sources` names a block the restored block table holds.
 fn check_imported_sources(
     pairs: &Vec<(ImportSourceKey, BlockId)>,
-    num_blocks: usize,
+    block_table: &Vec<Option<Block>>,
 ) -> Result<(), String> {
     let mut i: usize = 0;
     while i < pairs.len()
@@ -1012,14 +1128,17 @@ fn check_imported_sources(
             0 <= i <= pairs@.len(),
         decreases pairs@.len() - i,
     {
-        check_block_id(pairs[i].1, num_blocks)?;
+        check_block_id(pairs[i].1, block_table)?;
         i = i + 1;
     }
     Ok(())
 }
 
-/// Validates every block id in `placing` lies in `0..num_blocks`.
-fn check_placing(placing: &Vec<(u64, Placing)>, num_blocks: usize) -> Result<(), String> {
+/// Validates every block id in `placing` names a block the restored block table holds.
+fn check_placing(
+    placing: &Vec<(u64, Placing)>,
+    block_table: &Vec<Option<Block>>,
+) -> Result<(), String> {
     let mut i: usize = 0;
     while i < placing.len()
         invariant
@@ -1033,7 +1152,7 @@ fn check_placing(placing: &Vec<(u64, Placing)>, num_blocks: usize) -> Result<(),
                 0 <= b <= blocks@.len(),
             decreases blocks@.len() - b,
         {
-            check_block_id(blocks[b].0, num_blocks)?;
+            check_block_id(blocks[b].0, block_table)?;
             b = b + 1;
         }
         i = i + 1;
@@ -1041,17 +1160,22 @@ fn check_placing(placing: &Vec<(u64, Placing)>, num_blocks: usize) -> Result<(),
     Ok(())
 }
 
-/// Validates every block id in `places` lies in `0..num_blocks`.
-fn check_places(places: &Vec<((u32, u64), u64)>, num_blocks: usize) -> Result<(), String> {
+/// Validates every block id in `places` names a block the restored block table holds.
+fn check_places(
+    places: &Vec<((u32, u64), u64)>,
+    block_table: &Vec<Option<Block>>,
+) -> Result<(), String> {
     let mut i: usize = 0;
     while i < places.len()
         invariant
             0 <= i <= places@.len(),
         decreases places@.len() - i,
     {
-        if places[i].1 >= num_blocks as u64 {
-            return Err(no_block(places[i].1 as usize));
+        let bid = places[i].1;
+        if bid >= block_table.len() as u64 {
+            return Err(no_block(bid as usize));
         }
+        check_block_id(bid as usize, block_table)?;
         i = i + 1;
     }
     Ok(())
@@ -1347,13 +1471,15 @@ fn sort_run_entries(items: &mut Vec<(Run, usize, usize)>)
 
 /// Whether every block's runs lie in their regions' spans apart from the regions' free and
 /// outside runs, and no two runs of the blocks share a unit; runs in O(|runs| log |runs|) time
-/// and O(|runs|) memory via sorted interval sweep (`S9-011`).
+/// and O(|runs|) memory via sorted interval sweep (`S9-011`). Empty slots of the block table hold
+/// no runs.
 fn blocks_fit(blocks: &Vec<Option<Block>>, regions: &Vec<Region>) -> (ok: bool)
     requires
         regions@.len() <= 255,
         forall|i: int| 0 <= i < regions@.len() ==> (#[trigger] regions@[i]).wf(i as u8),
-        forall|b: int| 0 <= b < blocks@.len() ==> (#[trigger] blocks@[b]).is_some(),
-        forall|b: int| 0 <= b < blocks@.len() ==> (#[trigger] blocks@[b]).unwrap().refs > 0,
+        forall|b: int|
+            0 <= b < blocks@.len() && (#[trigger] blocks@[b]).is_some()
+                ==> blocks@[b].unwrap().refs > 0,
     ensures
         ok ==> forall|b: int| 0 <= b < blocks@.len() ==> match #[trigger] blocks@[b] {
             None => true,
@@ -1367,8 +1493,9 @@ fn blocks_fit(blocks: &Vec<Option<Block>>, regions: &Vec<Region>) -> (ok: bool)
         invariant
             regions@.len() <= 255,
             forall|i: int| 0 <= i < regions@.len() ==> (#[trigger] regions@[i]).wf(i as u8),
-            forall|x: int| 0 <= x < blocks@.len() ==> (#[trigger] blocks@[x]).is_some(),
-            forall|x: int| 0 <= x < b ==> (#[trigger] blocks@[x]).unwrap().runs@.len() <= usize::MAX,
+            forall|x: int|
+                0 <= x < b && (#[trigger] blocks@[x]).is_some()
+                    ==> blocks@[x].unwrap().runs@.len() <= usize::MAX,
             0 <= b <= blocks@.len(),
             forall|b1: int, k1: int|
                 #![trigger run_of(blocks@, b1, k1)]
@@ -1381,7 +1508,10 @@ fn blocks_fit(blocks: &Vec<Option<Block>>, regions: &Vec<Region>) -> (ok: bool)
     {
         let block = match &blocks[b] {
             Some(block) => block,
-            None => return false,
+            None => {
+                b = b + 1;
+                continue;
+            },
         };
         let _block_runs_len = block.runs.len();
         let mut k: usize = 0;
@@ -1389,8 +1519,9 @@ fn blocks_fit(blocks: &Vec<Option<Block>>, regions: &Vec<Region>) -> (ok: bool)
             invariant
                 regions@.len() <= 255,
                 forall|i: int| 0 <= i < regions@.len() ==> (#[trigger] regions@[i]).wf(i as u8),
-                forall|x: int| 0 <= x < blocks@.len() ==> (#[trigger] blocks@[x]).is_some(),
-                forall|x: int| 0 <= x < b ==> (#[trigger] blocks@[x]).unwrap().runs@.len() <= usize::MAX,
+                forall|x: int|
+                    0 <= x < b && (#[trigger] blocks@[x]).is_some()
+                        ==> blocks@[x].unwrap().runs@.len() <= usize::MAX,
                 0 <= b < blocks@.len(),
                 blocks@[b as int] == Some(*block),
                 block.runs@.len() <= usize::MAX,
@@ -1544,23 +1675,26 @@ fn blocks_fit(blocks: &Vec<Option<Block>>, regions: &Vec<Region>) -> (ok: bool)
             None => true,
             Some(block) => block.wf(regions@),
         } by {
-            let block = blocks@[x].unwrap();
-            assert forall|k: int| 0 <= k < block.runs@.len() implies run_fits(
-                regions@,
-                #[trigger] block.runs@[k],
-            ) by {
-                assert(has_run(blocks@, x, k));
-                assert(run_of(blocks@, x, k) == block.runs@[k]);
-            };
-            assert forall|ia: int, ib: int|
-                #![trigger block.runs@[ia], block.runs@[ib]]
-                0 <= ia < ib < block.runs@.len()
-                    && block.runs@[ia].region == block.runs@[ib].region
-                implies block.runs@[ia].unit_set().disjoint(block.runs@[ib].unit_set())
-            by {
-                assert(run_of(blocks@, x, ia) == block.runs@[ia] && run_of(blocks@, x, ib) == block.runs@[ib]);
-                assert(has_run(blocks@, x, ia) && has_run(blocks@, x, ib));
-            };
+            if blocks@[x].is_some() {
+                let block = blocks@[x].unwrap();
+                assert forall|k: int| 0 <= k < block.runs@.len() implies run_fits(
+                    regions@,
+                    #[trigger] block.runs@[k],
+                ) by {
+                    assert(has_run(blocks@, x, k));
+                    assert(run_of(blocks@, x, k) == block.runs@[k]);
+                };
+                assert forall|ia: int, ib: int|
+                    #![trigger block.runs@[ia], block.runs@[ib]]
+                    0 <= ia < ib < block.runs@.len()
+                        && block.runs@[ia].region == block.runs@[ib].region
+                    implies block.runs@[ia].unit_set().disjoint(block.runs@[ib].unit_set())
+                by {
+                    assert(run_of(blocks@, x, ia) == block.runs@[ia]);
+                    assert(run_of(blocks@, x, ib) == block.runs@[ib]);
+                    assert(has_run(blocks@, x, ia) && has_run(blocks@, x, ib));
+                };
+            }
         };
         assert forall|b1: int, b2: int, k1: int, k2: int|
             #![trigger blocks@[b1].unwrap().runs@[k1], blocks@[b2].unwrap().runs@[k2]]
@@ -1723,10 +1857,12 @@ fn restore_cross_ledger_publish_pins(ledgers: &mut DenseMap<LedgerId, Arenas>)
     }
 }
 
-/// Validates that every persisted unpublished publish-retry entry names a valid block index.
+/// Validates that every persisted unpublished publish-retry entry names a slot of the restored
+/// block table. The slot may be empty: the pool keeps a retry whose block it reclaimed until the
+/// retry comes up, and drops it then.
 fn check_unpublished(
     entries: &Vec<(UnpublishedKey, UnpublishedItem)>,
-    num_blocks: usize,
+    block_table: &Vec<Option<Block>>,
 ) -> Result<(), String> {
     let mut i: usize = 0;
     while i < entries.len()
@@ -1735,7 +1871,7 @@ fn check_unpublished(
         decreases entries@.len() - i,
     {
         let ((k_bid, _, _), item) = entries[i];
-        if k_bid >= num_blocks || item.block >= num_blocks {
+        if k_bid >= block_table.len() || item.block >= block_table.len() {
             return Err("the snapshot's unpublished retry names an unknown block".to_owned());
         }
         i = i + 1;
@@ -2004,6 +2140,314 @@ fn copies_fill_disjoint_check(copies: &DenseMap<(QueueId, RequestId), Vec<Copy>>
 }
 
 // -------------------------------------------------------------------------
+// The block table and free list a snapshot states
+// -------------------------------------------------------------------------
+
+/// The numbers `0..count`, which a snapshot of a format that states no block numbers gives its
+/// blocks.
+fn dense_numbers(count: usize) -> (res: Vec<BlockId>)
+    ensures
+        res@ == Seq::new(count as nat, |i: int| i as BlockId),
+{
+    let mut numbers: Vec<BlockId> = Vec::with_capacity(count);
+    let mut i: usize = 0;
+    while i < count
+        invariant
+            0 <= i <= count,
+            numbers@ =~= Seq::new(i as nat, |j: int| j as BlockId),
+        decreases count - i,
+    {
+        numbers.push(i);
+        i = i + 1;
+    }
+    numbers
+}
+
+/// The number of `true` entries of `marks`.
+spec fn count_marked(marks: Seq<bool>) -> nat
+    decreases marks.len(),
+{
+    if marks.len() == 0 {
+        0
+    } else {
+        count_marked(marks.drop_last()) + if marks.last() { 1nat } else { 0nat }
+    }
+}
+
+/// An unmarked entry once marked counts one more.
+proof fn lemma_count_marked_set(marks: Seq<bool>, i: int)
+    requires
+        0 <= i < marks.len(),
+        !marks[i],
+    ensures
+        count_marked(marks.update(i, true)) == count_marked(marks) + 1,
+    decreases marks.len(),
+{
+    let set = marks.update(i, true);
+    if i == marks.len() - 1 {
+        assert(set.drop_last() =~= marks.drop_last());
+    } else {
+        assert(set.drop_last() =~= marks.drop_last().update(i, true));
+        lemma_count_marked_set(marks.drop_last(), i);
+    }
+}
+
+/// At most every entry is marked.
+proof fn lemma_count_marked_le(marks: Seq<bool>)
+    ensures
+        count_marked(marks) <= marks.len(),
+    decreases marks.len(),
+{
+    if marks.len() > 0 {
+        lemma_count_marked_le(marks.drop_last());
+    }
+}
+
+/// When as many entries are marked as there are entries, every entry is marked.
+proof fn lemma_count_marked_all(marks: Seq<bool>)
+    requires
+        count_marked(marks) == marks.len(),
+    ensures
+        forall|i: int| 0 <= i < marks.len() ==> #[trigger] marks[i],
+    decreases marks.len(),
+{
+    if marks.len() > 0 {
+        let rest = marks.drop_last();
+        lemma_count_marked_le(rest);
+        lemma_count_marked_all(rest);
+        assert forall|i: int| 0 <= i < marks.len() implies #[trigger] marks[i] by {
+            if i < rest.len() {
+                assert(rest[i] == marks[i]);
+            }
+        };
+    }
+}
+
+/// The pool's block table and free list that a snapshot's `blocks`, block numbers and free list
+/// state: a table of `blocks.len() + free.len()` slots holding block `blocks[i]` at slot
+/// `numbers[i]` and nothing elsewhere, with each block's derived holder counts (`cached`,
+/// `owned`, `refs`) reset for [`BufferPool::recount`], and the free list as stated.
+///
+/// The table has one slot for each block and one for each entry of the free list, so numbers
+/// that name distinct slots of the table and a free list that names distinct other slots of it
+/// leave no slot out: the restored free list names every empty slot exactly once.
+///
+/// # Errors
+///
+/// Refuses a snapshot that states block numbers without a free list or the reverse, numbers
+/// that are fewer or more than its blocks, number two blocks alike or a block past the table,
+/// and a free list that names a slot past the table, a slot holding a block, or one slot twice.
+fn block_table_from_snapshot(
+    blocks: Vec<Block>,
+    numbers: Option<Vec<BlockId>>,
+    free: Option<Vec<BlockId>>,
+) -> (res: Result<(Vec<Option<Block>>, Vec<BlockId>), String>)
+    ensures
+        match res {
+            Ok((table, free_list)) => {
+                &&& blocks_state(table@) == placed_blocks_state(
+                    blocks@,
+                    stated_numbers(numbers, blocks@.len()),
+                    (blocks@.len() + stated_free(free).len()) as nat,
+                )
+                &&& free_list@ == stated_free(free)
+                &&& free_blocks_wf(free_list@, table@)
+                &&& forall|b: int|
+                    0 <= b < table@.len() && (#[trigger] table@[b]).is_some()
+                        ==> table@[b].unwrap().refs > 0
+            },
+            Err(_) => true,
+        },
+{
+    let ghost orig = blocks@;
+    let ghost stated_n = stated_numbers(numbers, blocks@.len());
+    let ghost stated_f = stated_free(free);
+    let count = blocks.len();
+    let (numbers, free) = match numbers {
+        Some(numbers) => match free {
+            Some(free) => (numbers, free),
+            None => return Err("the snapshot states block numbers without a free list".to_owned()),
+        },
+        None => match free {
+            Some(_) => {
+                return Err("the snapshot states a free list without block numbers".to_owned());
+            },
+            None => (dense_numbers(count), Vec::new()),
+        },
+    };
+    proof {
+        assert(numbers@ =~= stated_n);
+        assert(free@ =~= stated_f);
+    }
+    if numbers.len() != count {
+        return Err("the snapshot's blocks and block numbers differ in number".to_owned());
+    }
+    if free.len() > usize::MAX - count {
+        return Err("the snapshot's block table has more slots than a pool".to_owned());
+    }
+    let slots = count + free.len();
+
+    // Every slot starts empty and unmarked; `marked[b]` records whether a block or an entry of
+    // the free list seen so far takes slot `b`.
+    let mut table: Vec<Option<Block>> = Vec::with_capacity(slots);
+    let mut marked: Vec<bool> = Vec::with_capacity(slots);
+    let mut z: usize = 0;
+    while z < slots
+        invariant
+            0 <= z <= slots,
+            table@.len() == z,
+            marked@.len() == z,
+            forall|b: int| 0 <= b < z ==> (#[trigger] table@[b]).is_none() && !marked@[b],
+            count_marked(marked@) == 0,
+        decreases slots - z,
+    {
+        let ghost before = marked@;
+        table.push(None);
+        marked.push(false);
+        proof {
+            assert(marked@.drop_last() =~= before);
+        }
+        z = z + 1;
+    }
+    proof {
+        assert(
+            blocks_state(table@)
+                =~= placed_blocks_state(orig.subrange(0, 0), numbers@, slots as nat)
+        );
+    }
+
+    // Each block goes to the slot of its number, which no other block takes.
+    let mut rev = vec_reverse(blocks);
+    let mut i: usize = 0;
+    while rev.len() > 0
+        invariant
+            count == orig.len(),
+            numbers@.len() == count,
+            i as int + rev@.len() == orig.len(),
+            forall|j: int| 0 <= j < rev@.len() ==> (#[trigger] rev@[j]) == orig[orig.len() - 1 - j],
+            table@.len() == slots,
+            marked@.len() == slots,
+            forall|b: int| 0 <= b < slots ==> (#[trigger] marked@[b]) == table@[b].is_some(),
+            count_marked(marked@) == i,
+            blocks_state(table@)
+                == placed_blocks_state(orig.subrange(0, i as int), numbers@, slots as nat),
+            forall|b: int|
+                0 <= b < table@.len() && (#[trigger] table@[b]).is_some()
+                    ==> table@[b].unwrap().refs > 0,
+        decreases rev@.len(),
+    {
+        if let Some(mut block) = rev.pop() {
+            let ghost orig_b = block;
+            let number = numbers[i];
+            if number >= slots || marked[number] {
+                return Err(
+                    "the snapshot numbers two blocks alike or a block past its block table".to_owned(),
+                );
+            }
+            block.cached = None;
+            block.owned = 0;
+            block.refs = 1;
+            let ghost table_before = table@;
+            let ghost marked_before = marked@;
+            table.set(number, Some(block));
+            marked.set(number, true);
+            proof {
+                assert(orig_b == orig[i as int]);
+                assert(block.state() == orig_b.state());
+                lemma_placed_blocks_push(orig, numbers@, slots as nat, i as int);
+                assert(
+                    blocks_state(table@)
+                        =~= blocks_state(table_before).update(number as int, Some(block.state()))
+                );
+                lemma_count_marked_set(marked_before, number as int);
+            }
+            i = i + 1;
+        }
+    }
+    proof {
+        assert(orig.subrange(0, orig.len() as int) =~= orig);
+    }
+
+    // Each entry of the free list names a slot no block and no earlier entry takes.
+    let mut k: usize = 0;
+    while k < free.len()
+        invariant
+            table@.len() == slots,
+            marked@.len() == slots,
+            slots == count + free@.len(),
+            0 <= k <= free@.len(),
+            count_marked(marked@) == count + k,
+            forall|b: int| 0 <= b < slots && (#[trigger] table@[b]).is_some() ==> marked@[b],
+            forall|j: int|
+                0 <= j < k ==> {
+                    &&& ((#[trigger] free@[j]) as int) < slots
+                    &&& table@[free@[j] as int].is_none()
+                    &&& marked@[free@[j] as int]
+                },
+            forall|j1: int, j2: int|
+                #![trigger free@[j1], free@[j2]]
+                0 <= j1 < j2 < k ==> free@[j1] != free@[j2],
+            forall|b: int|
+                0 <= b < slots && (#[trigger] marked@[b]) ==> table@[b].is_some() || exists|j: int|
+                    0 <= j < k && free@[j] == b as BlockId,
+        decreases free@.len() - k,
+    {
+        let slot = free[k];
+        if slot >= slots || marked[slot] {
+            return Err(
+                "the snapshot's free list names a slot twice or one that holds a block".to_owned(),
+            );
+        }
+        let ghost before = marked@;
+        marked.set(slot, true);
+        proof {
+            lemma_count_marked_set(before, slot as int);
+            assert forall|j: int| 0 <= j < k + 1 implies {
+                &&& ((#[trigger] free@[j]) as int) < slots
+                &&& table@[free@[j] as int].is_none()
+                &&& marked@[free@[j] as int]
+            } by {
+                if j < k {
+                    assert(before[free@[j] as int]);
+                }
+            };
+            assert forall|j1: int, j2: int|
+                #![trigger free@[j1], free@[j2]]
+                0 <= j1 < j2 < k + 1 implies free@[j1] != free@[j2]
+            by {
+                if j2 == k as int {
+                    assert(before[free@[j1] as int]);
+                }
+            };
+            assert forall|b: int|
+                0 <= b < slots && (#[trigger] marked@[b]) implies table@[b].is_some() || exists|j: int|
+                    0 <= j < k + 1 && free@[j] == b as BlockId
+            by {
+                if b == slot as int {
+                    assert(free@[k as int] == slot);
+                } else {
+                    assert(before[b]);
+                }
+            };
+        }
+        k = k + 1;
+    }
+
+    // Every slot is marked, as many as there are slots: an empty slot is one the free list names.
+    proof {
+        lemma_count_marked_all(marked@);
+        reveal(free_blocks_wf);
+        assert forall|c: BlockId|
+            (c as int) < table@.len() && (#[trigger] table@[c as int]).is_none()
+            implies free@.contains(c)
+        by {
+            assert(marked@[c as int]);
+        };
+    }
+    Ok((table, free))
+}
+
+// -------------------------------------------------------------------------
 // Restoring a pool from its snapshot
 // -------------------------------------------------------------------------
 
@@ -2016,7 +2460,9 @@ impl BufferPool {
     ///
     /// Fails if the snapshot names a block it does not hold, holds a block with no holder,
     /// numbers more regions or memories than a pool does, contains an ill-formed region, quota,
-    /// ledger or owner table, or has blocks whose runs leave their regions or share units.
+    /// ledger or owner table, has blocks whose runs leave their regions or share units, numbers
+    /// two blocks alike or a block past its block table, or states a free list that does not name
+    /// every empty slot of the table exactly once.
     pub(crate) fn from_snapshot(snapshot: Snapshot) -> (res: Result<Self, String>)
         ensures
             match res {
@@ -2063,6 +2509,8 @@ impl BufferPool {
             unpublished: raw_unpublished,
             issued: raw_issued,
             held_ends: raw_held_ends,
+            block_numbers: raw_block_numbers,
+            free_blocks: raw_free_blocks,
         } = snapshot;
 
         if raw_regions.len() > 255 {
@@ -2079,54 +2527,10 @@ impl BufferPool {
                 "the snapshot's memory spaces, quotas and segment tables differ in number".to_owned(),
             );
         }
-        let num_blocks = raw_blocks.len();
-
-        // Reset derived holder counts (`cached`, `owned`, `refs`) before `recount()`.
-        let ghost orig_blocks = raw_blocks@;
-        let mut rev_blocks = vec_reverse(raw_blocks);
-        let mut blocks: Vec<Option<Block>> = Vec::with_capacity(num_blocks);
-        let mut i: usize = 0;
-        while rev_blocks.len() > 0
-            invariant
-                num_blocks == orig_blocks.len(),
-                i as int + rev_blocks@.len() == orig_blocks.len(),
-                forall|j: int|
-                    0 <= j < rev_blocks@.len()
-                        ==> (#[trigger] rev_blocks@[j]) == orig_blocks[orig_blocks.len() - 1 - j],
-                blocks@.len() == i,
-                forall|b: int|
-                    0 <= b < i ==> (#[trigger] blocks@[b]).is_some()
-                        && blocks@[b].unwrap().refs > 0,
-                blocks_state(blocks@) =~= snapshot_blocks_state(orig_blocks).subrange(0, i as int),
-            decreases rev_blocks@.len(),
-        {
-            if let Some(mut block) = rev_blocks.pop() {
-                let ghost orig_b = block;
-                block.cached = None;
-                block.owned = 0;
-                block.refs = 1;
-                let ghost before = blocks@;
-                blocks.push(Some(block));
-                proof {
-                    assert(orig_b == orig_blocks[i as int]);
-                    assert(block.state() == orig_b.state());
-                    assert(blocks@ =~= before.push(Some(block)));
-                    assert(
-                        snapshot_blocks_state(orig_blocks).subrange(0, i as int + 1)
-                            =~= snapshot_blocks_state(orig_blocks)
-                                .subrange(0, i as int)
-                                .push(Some(orig_b.state()))
-                    );
-                }
-                i = i + 1;
-            }
-        }
-        proof {
-            assert(
-                snapshot_blocks_state(orig_blocks).subrange(0, num_blocks as int)
-                    =~= snapshot_blocks_state(orig_blocks)
-            );
-        }
+        // The block table with every block at its number and the free list, both as the imaged
+        // pool had them; the derived holder counts are reset for `recount()`.
+        let (blocks, free_blocks) =
+            block_table_from_snapshot(raw_blocks, raw_block_numbers, raw_free_blocks)?;
 
         // Validate every region against `Region::wf(r as u8)` and recompute `free_units`.
         let ghost orig_regions = raw_regions@;
@@ -2201,20 +2605,20 @@ impl BufferPool {
         }
 
         // Validate block indices across all holder tables before building maps.
-        check_cache(&raw_cache, num_blocks)?;
-        check_groups(&raw_groups, num_blocks)?;
-        check_copies(&raw_copies, num_blocks)?;
-        check_block_list_pairs(&raw_holds, num_blocks)?;
-        check_imported_sources(&raw_imported_sources, num_blocks)?;
-        check_block_list_pairs(&raw_borrows, num_blocks)?;
-        check_placing(&raw_placing, num_blocks)?;
-        check_places(&raw_places, num_blocks)?;
-        check_unpublished(&raw_unpublished, num_blocks)?;
+        check_cache(&raw_cache, &blocks)?;
+        check_groups(&raw_groups, &blocks)?;
+        check_copies(&raw_copies, &blocks)?;
+        check_block_list_pairs(&raw_holds, &blocks)?;
+        check_imported_sources(&raw_imported_sources, &blocks)?;
+        check_block_list_pairs(&raw_borrows, &blocks)?;
+        check_placing(&raw_placing, &blocks)?;
+        check_places(&raw_places, &blocks)?;
+        check_unpublished(&raw_unpublished, &blocks)?;
         check_held_ends(&raw_held_ends)?;
 
         let classes = pairs_into_map(raw_classes);
         let cache = pairs_into_map(raw_cache);
-        let owners = owners_into_map(raw_owners, num_blocks)?;
+        let owners = owners_into_map(raw_owners, &blocks)?;
         let groups = pairs_into_map(raw_groups);
         let ghost pre_sync_regions = regions@;
         super::sync_immutable_partners(&mut regions, &groups);
@@ -2308,11 +2712,12 @@ impl BufferPool {
         let stopped = vec_into_queue(raw_stopped);
 
         let ghost orig_blocks = blocks;
+        let ghost orig_free = free_blocks;
         let ghost orig_cache = cache;
         let ghost orig_holds = holds;
         let mut store = super::blocks::BlockStore {
             blocks,
-            free_blocks: Vec::new(),
+            free_blocks,
             next_block_uid: raw_next_block_uid,
             cache,
             trial_keys: DenseMap::new(),
@@ -2336,7 +2741,7 @@ impl BufferPool {
                 forall|j: int| 0 <= j < ci && super::entry_has_trial(store.cache.vals_spec()[j])
                     ==> store.trial_keys.dom_spec().contains(#[trigger] store.cache.keys_spec()[j]),
                 store.blocks == orig_blocks,
-                store.free_blocks@ == Seq::<BlockId>::empty(),
+                store.free_blocks == orig_free,
                 store.next_block_uid == raw_next_block_uid,
                 store.cache == orig_cache,
                 store.holds == orig_holds,
@@ -2385,7 +2790,7 @@ impl BufferPool {
                     super::non_paged_keys_wf(store.non_paged_keys),
                     store.trial_keys.wf(),
                     store.blocks == orig_blocks,
-                    store.free_blocks@ == Seq::<BlockId>::empty(),
+                    store.free_blocks == orig_free,
                     store.next_block_uid == raw_next_block_uid,
                     store.cache == orig_cache,
                     store.holds == orig_holds,
@@ -2511,12 +2916,30 @@ impl BufferPool {
     /// successor restores asks the same questions in the same order as the pool it was made from
     /// (`buffer-pool-verify handover`).
     ///
+    /// The snapshot is of the newest image format this build writes ([`Self::snapshot_in`]).
+    ///
     /// # Errors
     ///
     /// Fails if outputs for the backend are still queued, if any ledger still holds queued
     /// outputs, or if a holder references an absent arena slot.
     pub fn snapshot(&self) -> Result<Snapshot, String> {
+        self.snapshot_in(FORMATS.newest())
+    }
+
+    /// The pool's snapshot in image format `format`. From [`BLOCK_NUMBERS`] on, the snapshot
+    /// names every block by the pool's own number and states the pool's free block list, so the
+    /// pool restored from it numbers the blocks it makes next as this pool does; the pool scans
+    /// its blocks and frees their pages in the order of their numbers. Before it, the blocks are
+    /// numbered by their place in the snapshot, in the order of the pool's numbers, and no free
+    /// block list is stated.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::snapshot`].
+    pub fn snapshot_in(&self, format: u32) -> Result<Snapshot, String> {
+        // Every live block, in ascending order of the pool's numbers (`blocks_scan`).
         let held = self.blocks_scan();
+        let own_numbers = format >= BLOCK_NUMBERS;
         let mut index: HashMap<BlockId, BlockId> = HashMap::with_capacity(held.len());
         let mut blocks: Vec<Block> = Vec::with_capacity(held.len());
         for (number, &(bid, _, _)) in held.iter().enumerate() {
@@ -2526,7 +2949,7 @@ impl BufferPool {
                 .get(bid)
                 .and_then(|slot| slot.as_ref())
                 .ok_or_else(|| "scanned block missing from arena".to_owned())?;
-            index.insert(bid, number);
+            index.insert(bid, if own_numbers { bid } else { number });
             blocks.push(Block {
                 class: block.class,
                 runs: block.runs.clone(),
@@ -2867,7 +3290,11 @@ impl BufferPool {
         let mut unpublished: Vec<(UnpublishedKey, UnpublishedItem)> =
             Vec::with_capacity(self.paging.unpublished.len());
         for (&(bid, page_index, arena), item) in self.paging.unpublished.iter() {
-            if let Some(&new_bid) = index.get(&bid) {
+            if own_numbers {
+                // The pool keeps a retry whose block it freed until the retry's turn comes, and
+                // such retries hold places in the retry queues: the image keeps them all.
+                unpublished.push(((bid, page_index, arena), *item));
+            } else if let Some(&new_bid) = index.get(&bid) {
                 let mut remapped = *item;
                 remapped.block = new_bid;
                 unpublished.push(((new_bid, page_index, arena), remapped));
@@ -2954,6 +3381,8 @@ impl BufferPool {
             unpublished,
             issued: Some(self.topology.issued),
             held_ends: Some(held_ends),
+            block_numbers: own_numbers.then(|| held.iter().map(|&(bid, _, _)| bid).collect()),
+            free_blocks: own_numbers.then(|| self.store.free_blocks.clone()),
         })
     }
 
@@ -3058,6 +3487,9 @@ impl Snapshot {
                  format {format} cannot state"
             ));
         }
+        if format < BLOCK_NUMBERS {
+            self.compact_block_numbers()?;
+        }
         if format < HELD_ENDS {
             self.held_ends = None;
         }
@@ -3071,6 +3503,104 @@ impl Snapshot {
                 ledger.pending_migrate = None;
             }
         }
+        Ok(())
+    }
+
+    /// Rewrites a snapshot carrying explicit [`Self::block_numbers`] and [`Self::free_blocks`]
+    /// into the compacted `0..blocks.len()` block numbering expected by formats before
+    /// [`BLOCK_NUMBERS`], leaving both optional fields out of the encoding.
+    fn compact_block_numbers(&mut self) -> Result<(), String> {
+        let Some(numbers) = self.block_numbers.take() else {
+            self.free_blocks = None;
+            return Ok(());
+        };
+        self.free_blocks = None;
+        if numbers.len() != self.blocks.len() {
+            return Err("the snapshot's block numbers differ in count from its blocks".to_owned());
+        }
+        let mut index: HashMap<BlockId, BlockId> = HashMap::with_capacity(numbers.len());
+        for (compact, &bid) in numbers.iter().enumerate() {
+            if index.insert(bid, compact).is_some() {
+                return Err("the snapshot numbers two blocks alike".to_owned());
+            }
+        }
+        let remap = |bid: BlockId| -> Result<BlockId, String> {
+            index
+                .get(&bid)
+                .copied()
+                .ok_or_else(|| "a holder holds a block the snapshot does not list".to_owned())
+        };
+
+        for (_, entry) in &mut self.cache {
+            for (bid, _) in &mut entry.device {
+                *bid = remap(*bid)?;
+            }
+            if let Some((bid, _, _)) = &mut entry.host {
+                *bid = remap(*bid)?;
+            }
+        }
+        for (_, owner) in &mut self.owners {
+            owner.slot = remap(owner.slot)?;
+            for table in &mut owner.tables {
+                for (_, held) in table {
+                    match held {
+                        Held::Private(bid) | Held::Shared(bid) => *bid = remap(*bid)?,
+                    }
+                }
+            }
+        }
+        for (_, group) in &mut self.groups {
+            for (_, work) in &mut group.deferred {
+                match work {
+                    Deferred::Release { blocks } => {
+                        for bid in blocks {
+                            *bid = remap(*bid)?;
+                        }
+                    }
+                    Deferred::Commit { block, .. } | Deferred::Replicate { block, .. } => {
+                        *block = remap(*block)?;
+                    }
+                    Deferred::Lend { .. } | Deferred::Finish { .. } => {}
+                }
+            }
+        }
+        for (_, copies) in &mut self.copies {
+            for cp in copies {
+                for bid in &mut cp.reads {
+                    *bid = remap(*bid)?;
+                }
+                cp.write = remap(cp.write)?;
+            }
+        }
+        for (_, blks) in &mut self.holds {
+            for bid in blks {
+                *bid = remap(*bid)?;
+            }
+        }
+        for (_, blks) in &mut self.borrows {
+            for bid in blks {
+                *bid = remap(*bid)?;
+            }
+        }
+        for (_, waiting) in &mut self.placing {
+            for (bid, _, _, _) in &mut waiting.blocks {
+                *bid = remap(*bid)?;
+            }
+        }
+        for (_, bid) in &mut self.places {
+            *bid = remap(*bid as BlockId)? as u64;
+        }
+        for (_, bid) in &mut self.imported_sources {
+            *bid = remap(*bid)?;
+        }
+        let mut compacted_unpublished = Vec::with_capacity(self.unpublished.len());
+        for ((bid, page_index, arena), mut item) in std::mem::take(&mut self.unpublished) {
+            if let Some(&new_bid) = index.get(&bid) {
+                item.block = new_bid;
+                compacted_unpublished.push(((new_bid, page_index, arena), item));
+            }
+        }
+        self.unpublished = compacted_unpublished;
         Ok(())
     }
 
