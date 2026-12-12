@@ -9,6 +9,7 @@
 //! handoffs. Production arenas therefore always use a single compact linear per-page layout
 //! (`immut_pages == 0`, `mutable_index_base == 0`) backed directly by [`ExclusiveStorage`].
 
+use platform::Background;
 use std::sync::Arc;
 
 use platform::{CopyBatch, DeviceId, DualMapping, Event, Lease, Recording, SmCopyBatch, Stream};
@@ -164,7 +165,8 @@ impl PerPage {
     }
 
     /// Creates per-page state for appended class `class` over `mut_pages` pages (meta when
-    /// `device` is `None`, or process-local device storage when `device` is `Some`).
+    /// `device` is `None`, or process-local device storage when `device` is `Some`, which the
+    /// capability of background work it carries allocates).
     ///
     /// # Errors
     ///
@@ -174,10 +176,10 @@ impl PerPage {
         appended: &Appended,
         positions: u32,
         (immut_pages, mut_pages): (usize, usize),
-        device: Option<(DeviceId, &Stream)>,
+        device: Option<(&Background, DeviceId, &Stream)>,
     ) -> Result<Self> {
         let granularity = match &device {
-            Some((dev, _)) => DualMapping::granularity(*dev)?,
+            Some((background, dev, _)) => DualMapping::granularity(background, *dev)?,
             None => MAX_ALIGN as usize,
         };
         let layout = PerPageLayout::new(
@@ -190,9 +192,9 @@ impl PerPage {
         let scaled_parts: Vec<bool> = appended.parts.iter().map(|part| part.scaled()).collect();
 
         let backing = match device {
-            Some((dev, stream)) => {
+            Some((background, dev, stream)) => {
                 let mut init = Event::recording(stream);
-                let written = Storage::exportable(dev, mut_pages.max(1), &[])?;
+                let written = Storage::exportable(background, dev, mut_pages.max(1), &[])?;
                 if mut_pages > 0 {
                     let flags = written.lease().slice(0, mut_pages as u64)?;
                     init.join(platform::fill_u8(&flags, 0, stream)?)?;
@@ -206,7 +208,7 @@ impl PerPage {
                     let bytes = mut_pages.checked_mul(4).ok_or_else(|| {
                         Error::Invalid("per-page scale byte length overflows".into())
                     })?;
-                    let storage = Storage::exportable(dev, bytes.max(4), &[])?;
+                    let storage = Storage::exportable(background, dev, bytes.max(4), &[])?;
                     if mut_pages > 0 {
                         let entries = storage.lease().slice(0, bytes as u64)?;
                         init.join(platform::fill_u32(&entries, UNIT_SCALE, stream)?)?;
@@ -241,6 +243,7 @@ impl PerPage {
     /// local VMM storage through the same path. All initialization fills are joined into `init` so
     /// their leases stay alive until the caller waits on `init`.
     pub(crate) fn open_shared(
+        background: &Background,
         class: u8,
         appended: &Appended,
         positions: u32,
@@ -248,7 +251,7 @@ impl PerPage {
         taken: &Taken<'_>,
         init: &mut Event<Recording>,
     ) -> Result<Self> {
-        let granularity = DualMapping::granularity(taken.device)?;
+        let granularity = DualMapping::granularity(background, taken.device)?;
         let layout = PerPageLayout::new(0, indices, appended.align, positions, granularity)?;
         let scaled_parts: Vec<bool> = appended.parts.iter().map(|part| part.scaled()).collect();
         let scale_bytes = indices
@@ -285,7 +288,7 @@ impl PerPage {
             }
         }
 
-        let mut allocated = taken.owner.exclusive(&configs)?.into_iter();
+        let mut allocated = taken.owner.exclusive(background, &configs)?.into_iter();
         let (written, created) = allocated.next().ok_or_else(|| {
             Error::Invariant("a class's written flags' storage is missing".into())
         })?;

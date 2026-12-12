@@ -52,6 +52,7 @@ pub(crate) mod host;
 mod local;
 mod waves;
 
+use platform::Background;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::os::unix::fs::FileExt as _;
 use std::sync::Arc;
@@ -129,7 +130,7 @@ impl Drop for RetainedRecordGuard {
     fn drop(&mut self) {
         if let Some(key) = self.key.take() {
             let client = Arc::clone(&self.client);
-            crate::reaper::run(move || {
+            crate::reaper::run(move |_| {
                 let _ = client.end_retention(
                     &BTreeSet::from([key]),
                     "releasing temporary small direct weight blob on error",
@@ -166,6 +167,7 @@ pub(crate) struct Derived {
 /// read, the manifest cannot be computed, a derivation or a conversion fails, a weight needs
 /// a conversion this process cannot compile, or another rank of the meeting failed first.
 pub(crate) fn derive(
+    background: &Background,
     store: &WeightStore,
     loads: &[(WeightKey, bool, u64)],
     weight_peers: &[String],
@@ -235,7 +237,14 @@ pub(crate) fn derive(
         plan: shared,
         handoff,
     } = host.state(stated, |all, lend| {
-        derive_host((store, member), &listing, all, weight_peers, lend)
+        derive_host(
+            background,
+            (store, member),
+            &listing,
+            all,
+            weight_peers,
+            lend,
+        )
     })?;
     if targets.is_empty() {
         return Ok(outcome);
@@ -319,6 +328,7 @@ pub(crate) fn derive(
     }
     if let Some(wave_guard) = wave_guard {
         convert_host_waves(
+            background,
             (store, here),
             (rank as usize, &shared),
             part.small_blob
@@ -330,6 +340,7 @@ pub(crate) fn derive(
         )?;
     } else if let Some(blob) = &part.small_blob {
         unpack_small_blob(
+            background,
             store,
             blob,
             small_blob_guard.as_mut(),
@@ -543,6 +554,7 @@ fn open_migration_session(
 /// direct weights (packing `< granularity` weights into one contiguous blob per GPU) in one
 /// request whose copies run as one task in the manifest's rounds.
 fn derive_host(
+    background: &Background,
     (store, lender): (&WeightStore, usize),
     listing: &storage::protocol::Listing,
     stated: &[host::Stated],
@@ -733,7 +745,8 @@ fn derive_host(
         let spans: Vec<Span> = spans.into_iter().map(|(_, span)| span).collect();
 
         if resident_single_host
-            && let Some(bytes) = try_derive_local_copy(store, &tensors, &spans, &source_handles)?
+            && let Some(bytes) =
+                try_derive_local_copy(background, store, &tensors, &spans, &source_handles)?
         {
             return Ok(bytes);
         }

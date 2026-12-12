@@ -1,6 +1,7 @@
 //! [`ExclusiveStorage`] implementation over [`StorageClient`] for cache planes and segmented
 //! VMM-backed buffer pool regions.
 
+use platform::Background;
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::fd::OwnedFd;
 use std::sync::{Arc, Weak};
@@ -22,7 +23,11 @@ use crate::storage::exclusive::{ExclusiveConfig, ExclusiveStorage, SegmentedConf
 /// maps them itself) at once; the buffer pool, not a writer, keeps their blocks apart. The rank
 /// is recorded as a standby of each, so a new claim of the deployment fences it.
 impl ExclusiveStorage for StorageClient {
-    fn exclusive(&self, configs: &[ExclusiveConfig<'_>]) -> Result<Vec<(Arc<Storage>, bool)>> {
+    fn exclusive(
+        &self,
+        background: &Background,
+        configs: &[ExclusiveConfig<'_>],
+    ) -> Result<Vec<(Arc<Storage>, bool)>> {
         let mut keyed = Vec::with_capacity(configs.len());
         for config in configs {
             let gpu = self.gpu(config.device)?;
@@ -59,12 +64,14 @@ impl ExclusiveStorage for StorageClient {
                 Some((record, descriptor)) => {
                     let storage = match record.location {
                         Location::Host { .. } => Storage::map_host(
+                            background,
                             descriptor,
                             record.bytes as usize,
                             config.device,
                             true,
                         )?,
                         Location::Device { .. } => Storage::map_device(
+                            background,
                             &descriptor,
                             record.bytes as usize,
                             config.device,
@@ -83,6 +90,7 @@ impl ExclusiveStorage for StorageClient {
                         None,
                     )?;
                     let storage = Storage::map_device(
+                        background,
                         &descriptor,
                         record.bytes as usize,
                         config.device,
@@ -148,8 +156,12 @@ impl ExclusiveStorage for StorageClient {
         Ok(())
     }
 
-    fn segmented(&self, config: &SegmentedConfig<'_>) -> Result<(Arc<Storage>, Vec<bool>)> {
-        let mut results = self.segmented_many(std::slice::from_ref(config))?;
+    fn segmented(
+        &self,
+        background: &Background,
+        config: &SegmentedConfig<'_>,
+    ) -> Result<(Arc<Storage>, Vec<bool>)> {
+        let mut results = self.segmented_many(background, std::slice::from_ref(config))?;
         results
             .pop()
             .ok_or_else(|| Error::Invariant("segmented_many returned no storage".into()))
@@ -157,6 +169,7 @@ impl ExclusiveStorage for StorageClient {
 
     fn segmented_many(
         &self,
+        background: &Background,
         configs: &[SegmentedConfig<'_>],
     ) -> Result<Vec<(Arc<Storage>, Vec<bool>)>> {
         if configs.is_empty() {
@@ -221,23 +234,26 @@ impl ExclusiveStorage for StorageClient {
         // Phase 2: reserve `DualMapping` VA ranges and import existing VMM segments in parallel
         // across planes.
         let t_import = std::time::Instant::now();
-        let reserve = |config: &SegmentedConfig<'_>| -> Result<Arc<Storage>> {
-            Storage::segmented(
-                config.device,
-                &config.segments(),
-                config.access,
-                self.runtime().cloned(),
-                self.cancel().cloned(),
-            )
-        };
+        // The reservation runs on each plane's own thread, which hands its own capability.
+        let reserve =
+            |background: &Background, config: &SegmentedConfig<'_>| -> Result<Arc<Storage>> {
+                Storage::segmented(
+                    background,
+                    config.device,
+                    &config.segments(),
+                    config.access,
+                    self.runtime().cloned(),
+                    self.cancel().cloned(),
+                )
+            };
         let imported: Vec<(Arc<Storage>, Vec<bool>)> = if configs.len() == 1 {
             let config = &configs[0];
             let item = fetched
                 .pop()
                 .ok_or_else(|| Error::Invariant("segmented_many fetched no plane".into()))?;
             let keys = item.keys;
-            let storage = reserve(config)?;
-            let mapped = import_found(&storage, &keys, item.found)?;
+            let storage = reserve(background, config)?;
+            let mapped = import_found(background, &storage, &keys, item.found)?;
             fetched.push(Fetched {
                 keys,
                 found: BTreeMap::new(),
@@ -250,11 +266,22 @@ impl ExclusiveStorage for StorageClient {
                 for (config, item) in configs.iter().zip(fetched.iter_mut()) {
                     let found = std::mem::take(&mut item.found);
                     let keys = &item.keys;
-                    handles.push(scope.spawn(move || -> Result<(Arc<Storage>, Vec<bool>)> {
-                        let storage = reserve(config)?;
-                        let mapped = import_found(&storage, keys, found)?;
-                        Ok((storage, mapped))
-                    }));
+                    // Each plane maps its parts on a thread of its own, with a capability admitted
+                    // as the caller's is.
+                    let handle = background
+                        .spawn_scoped(
+                            std::thread::Builder::new().name("plane-import".into()),
+                            scope,
+                            move |background| -> Result<(Arc<Storage>, Vec<bool>)> {
+                                let storage = reserve(background, config)?;
+                                let mapped = import_found(background, &storage, keys, found)?;
+                                Ok((storage, mapped))
+                            },
+                        )
+                        .map_err(|error| {
+                            Error::Invariant(format!("starting a plane import thread: {error}"))
+                        })?;
+                    handles.push(handle);
                 }
                 for handle in handles {
                     results.push(handle.join().map_err(|_| {
@@ -289,7 +316,12 @@ impl ExclusiveStorage for StorageClient {
                 if let Some(key) = key {
                     missing.push((plane_idx, part_idx, *key));
                 } else {
-                    storage.create_segment_local_pooled(part_idx, self.inner.epoch, part.length)?;
+                    storage.create_segment_local_pooled(
+                        background,
+                        part_idx,
+                        self.inner.epoch,
+                        part.length,
+                    )?;
                 }
                 flags[part_idx] = true;
             }
@@ -323,7 +355,7 @@ impl ExclusiveStorage for StorageClient {
                 }
             }
         }
-        self.create_and_publish_segments(&plane_refs, &missing)?;
+        self.create_and_publish_segments(background, &plane_refs, &missing)?;
         let create_ms = t_create.elapsed().as_millis() as u64;
         if total_found + missing_count >= 64 {
             tracing::info!(
@@ -396,15 +428,17 @@ impl ExclusiveStorage for StorageClient {
 
     fn release_segments(
         &self,
+        background: &Background,
         config: &SegmentedConfig<'_>,
         storage: &Storage,
         segments: &[usize],
     ) -> Result<()> {
-        self.release_many(&[(config, storage)], segments)
+        self.release_many(background, &[(config, storage)], segments)
     }
 
     fn release_segments_with_keys(
         &self,
+        background: &Background,
         config: &SegmentedConfig<'_>,
         storage: &Storage,
         segments: &[usize],
@@ -432,7 +466,7 @@ impl ExclusiveStorage for StorageClient {
             // `Storage::release_segments` detaches every retiring segment from
             // `DeviceBufferRegistry` and drains all active in-process `LocalCopy` leases BEFORE
             // executing `cuMemUnmap`.
-            storage.release_segments(segments)?
+            storage.release_segments(background, segments)?
         };
         let unmapping = unmapped.elapsed();
 
@@ -440,7 +474,7 @@ impl ExclusiveStorage for StorageClient {
         // waiting for those bytes: this process's handles of the parts are back at the driver
         // before the retentions end.
         let releasing = std::time::Instant::now();
-        await_returned([returned])?;
+        await_returned(background, [returned])?;
         let release_ms = releasing.elapsed().as_millis() as u64;
 
         let retaining = std::time::Instant::now();
@@ -473,6 +507,7 @@ impl ExclusiveStorage for StorageClient {
 
     fn release_many(
         &self,
+        background: &Background,
         releases: &[(&SegmentedConfig<'_>, &Storage)],
         segments: &[usize],
     ) -> Result<()> {
@@ -499,14 +534,14 @@ impl ExclusiveStorage for StorageClient {
         for &(_, storage) in releases {
             let unmapped = std::time::Instant::now();
             // Detaches segment registrations and drains active `LocalCopy` leases BEFORE unmap.
-            returned.push(storage.release_segments(segments)?);
+            returned.push(storage.release_segments(background, segments)?);
             unmapping += unmapped.elapsed();
         }
 
         // As in `release_segments_with_keys`: the driver has every plane's handles back before
         // the Storage Server hears that the retentions ended.
         let releasing = std::time::Instant::now();
-        await_returned(returned)?;
+        await_returned(background, returned)?;
         let release_ms = releasing.elapsed().as_millis() as u64;
 
         let retaining = std::time::Instant::now();
@@ -536,15 +571,17 @@ impl ExclusiveStorage for StorageClient {
 
     fn restore_segments(
         &self,
+        background: &Background,
         config: &SegmentedConfig<'_>,
         storage: &Storage,
         segments: &[usize],
     ) -> Result<()> {
-        self.restore_many(&[(config, storage)], segments)
+        self.restore_many(background, &[(config, storage)], segments)
     }
 
     fn restore_many(
         &self,
+        background: &Background,
         restores: &[(&SegmentedConfig<'_>, &Storage)],
         segments: &[usize],
     ) -> Result<()> {
@@ -556,10 +593,10 @@ impl ExclusiveStorage for StorageClient {
             restores,
             segments,
             |storage, part_idx, length| {
-                storage.create_segment_local_pooled(part_idx, self.inner.epoch, length)
+                storage.create_segment_local_pooled(background, part_idx, self.inner.epoch, length)
             },
             |storage, parts| {
-                let _ = storage.release_segments(&parts);
+                let _ = storage.release_segments(background, &parts);
             },
         )?;
 
@@ -579,7 +616,7 @@ impl ExclusiveStorage for StorageClient {
                 keys.push(key);
             }
         }
-        self.create_and_publish_segments(restores, &requests)?;
+        self.create_and_publish_segments(background, restores, &requests)?;
 
         let mut registrations = Vec::with_capacity(requests.len());
         {
@@ -608,6 +645,7 @@ impl ExclusiveStorage for StorageClient {
 
     fn import_existing_segments(
         &self,
+        background: &Background,
         config: &SegmentedConfig<'_>,
         storage: &Storage,
         segments: &[usize],
@@ -687,7 +725,7 @@ impl ExclusiveStorage for StorageClient {
         let mapped_count = imports.len();
         if mapped_count > 0 {
             let refs: Vec<(usize, &OwnedFd)> = imports.iter().map(|(idx, fd)| (*idx, fd)).collect();
-            if let Err(error) = storage.import_segments(&refs) {
+            if let Err(error) = storage.import_segments(background, &refs) {
                 let drop_keys: BTreeSet<Key> = kept_keys.into_iter().chain(skipped_keys).collect();
                 let _ = self.release_keys(&drop_keys, "undoing failed shared import");
                 return Err(error);
@@ -735,6 +773,7 @@ impl ExclusiveStorage for StorageClient {
 ///
 /// What the device refuses of a mapping.
 fn import_found(
+    background: &Background,
     storage: &Storage,
     keys: &[Option<Key>],
     mut found: BTreeMap<Key, OwnedFd>,
@@ -752,7 +791,7 @@ fn import_found(
         .iter()
         .map(|(index, descriptor)| (*index, descriptor))
         .collect();
-    storage.import_segments(&lent)?;
+    storage.import_segments(background, &lent)?;
 
     let mut imported = vec![false; keys.len()];
     for (index, _) in &imports {

@@ -1,6 +1,7 @@
 //! Host-coordinated multi-GB conversion waves, small-weight blob unpacking, and reusable wave
 //! staging management.
 
+use platform::Background;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
@@ -52,7 +53,7 @@ impl Drop for UnpublishedStorages {
         }
         if !remaining.is_empty() {
             let client = Arc::clone(&self.client);
-            crate::reaper::run(move || {
+            crate::reaper::run(move |_| {
                 let _ = client.put("freeing unpublished weight storages", remaining, Vec::new());
             });
         }
@@ -92,10 +93,10 @@ impl ReusableStaging {
             .map(|mapping| mapping.lease())
     }
 
-    fn release(mut self, synchronous_unmap: bool) -> Result<()> {
+    fn release(mut self, background: &Background, synchronous_unmap: bool) -> Result<()> {
         let unmapped = if let Some(mapping) = self.mapping.take() {
             if synchronous_unmap {
-                mapping.release_mapping()
+                mapping.release_mapping(background)
             } else {
                 drop(mapping);
                 Ok(())
@@ -124,7 +125,7 @@ impl Drop for ReusableStaging {
             self.retained = false;
             let client = Arc::clone(&self.client);
             let key = self.key;
-            crate::reaper::run(move || {
+            crate::reaper::run(move |_| {
                 let _ = client.end_retention(
                     &BTreeSet::from([key]),
                     "releasing reusable conversion wave staging on drop",
@@ -202,6 +203,7 @@ fn plan_small_packs(blob: &SmallBlob, gran: u64) -> Vec<Vec<(usize, u64, u64, u6
 /// Unpacks a rank's temporary contiguous `SmallBlob` into pre-allocated pack storages, publishes
 /// all unpacked weights in one `Request::Put`, and releases `blob.key`.
 fn finish_small_packs(
+    background: &Background,
     store: &WeightStore,
     blob: &SmallBlob,
     blob_guard: Option<&mut RetainedRecordGuard>,
@@ -215,10 +217,10 @@ fn finish_small_packs(
         UnpublishedStorages::new(store, allocated.iter().map(|(id, ..)| *id).collect(), None);
     let mut mappings = Vec::with_capacity(allocated.len());
     for (_, record, descriptor) in &allocated {
-        mappings.push(store.map_writable(descriptor, record.bytes as usize)?);
+        mappings.push(store.map_writable(background, descriptor, record.bytes as usize)?);
     }
 
-    let copied = store.with_record(blob.key, |src_lease| {
+    let copied = store.with_record(background, blob.key, |src_lease| {
         if src_lease.bytes() < blob.bytes {
             return Err(Error::Interface(format!(
                 "small weight blob ({} bytes) is shorter than expected {} bytes",
@@ -252,7 +254,7 @@ fn finish_small_packs(
     }
 
     for mapping in mappings {
-        mapping.release_mapping()?;
+        mapping.release_mapping(background)?;
     }
 
     let mut tensors = Vec::with_capacity(blob.entries.len());
@@ -294,6 +296,7 @@ fn finish_small_packs(
 /// Unpacks a rank's temporary contiguous `SmallBlob` of `< granularity` direct weights when the
 /// rank has no conversion waves to bundle its pack allocations into.
 pub(super) fn unpack_small_blob(
+    background: &Background,
     store: &WeightStore,
     blob: &SmallBlob,
     blob_guard: Option<&mut RetainedRecordGuard>,
@@ -304,7 +307,9 @@ pub(super) fn unpack_small_blob(
     let packs = plan_small_packs(blob, gran);
     let sizes = vec![gran; packs.len()];
     let allocated = store.allocate_batch("allocating packed direct weight storages", &sizes)?;
-    finish_small_packs(store, blob, blob_guard, targets, &packs, allocated, outcome)
+    finish_small_packs(
+        background, store, blob, blob_guard, targets, &packs, allocated, outcome,
+    )
 }
 
 /// What the server holds of the local sources `spans` read, for a refused derivation's error:
@@ -426,6 +431,7 @@ impl WaveConverter<'_> {
 /// 5. Async `gather_runs` launches per wave with one stream sync per wave, and one final
 ///    `Request::Put` publishing all converted target weights together.
 pub(super) fn convert_host_waves(
+    background: &Background,
     (store, here): (&WeightStore, Location),
     (rank, shared): (usize, &host::Plan),
     small_blob: Option<(&SmallBlob, Option<&mut RetainedRecordGuard>)>,
@@ -607,7 +613,8 @@ pub(super) fn convert_host_waves(
     let mut reusable_staging =
         if let Some(((staging_id, staging_record, staging_fd), cap)) = reusable_alloc {
             let mut staging_id_guard = UnpublishedStorages::new(store, vec![staging_id], None);
-            let staging_mapping = store.map_writable(&staging_fd, staging_record.bytes as usize)?;
+            let staging_mapping =
+                store.map_writable(background, &staging_fd, staging_record.bytes as usize)?;
             let gpu = shared.request.target.ranks[rank]
                 .gpu
                 .ok_or_else(|| Error::Invariant("target rank missing GPU UUID".into()))?;
@@ -645,6 +652,7 @@ pub(super) fn convert_host_waves(
     // `small_blob` before conversion waves start.
     if let (Some(blob), Some(packs)) = (small_blob, small_packs.as_deref()) {
         finish_small_packs(
+            background,
             store,
             blob,
             small_blob_guard,
@@ -657,14 +665,16 @@ pub(super) fn convert_host_waves(
 
     // Map the reusable index scratch once and upload every unique `weights::Runs` table once
     // with a single batched stream wait.
-    let index_mapping = store.map_writable(&index_descriptor, index_record.bytes as usize)?;
+    let index_mapping =
+        store.map_writable(background, &index_descriptor, index_record.bytes as usize)?;
     let mut uploaded_runs: HashMap<usize, DeviceRuns> = HashMap::with_capacity(unique_runs.len());
     {
         let base = index_mapping.lease();
         let mut pending = platform::Event::recording(store.stream());
         for (ptr, runs, offset) in &unique_runs {
             let slice = base.slice(*offset, Converter::index_bytes(runs))?;
-            let (device_runs, copy_event) = converter.upload_async(runs, &slice, store.stream())?;
+            let (device_runs, copy_event) =
+                converter.upload_async(background, runs, &slice, store.stream())?;
             if let Some(event) = copy_event {
                 pending.join(event)?;
             }
@@ -685,7 +695,7 @@ pub(super) fn convert_host_waves(
     if reusable_map.is_none()
         && let Some(staging) = reusable_staging.take()
     {
-        staging.release(true)?;
+        staging.release(background, true)?;
     }
 
     // The designated wave driver retains every local conversion source tensor across all ranks
@@ -712,7 +722,8 @@ pub(super) fn convert_host_waves(
     // Context (least stream priority, falling back gracefully to a least-priority primary-context
     // stream on older drivers/GPUs) so active serving decode retains full SM priority. Never used
     // for CUDA graph capture.
-    let conversion_stream = platform::Stream::with_background_green_context(store.device()).ok();
+    let conversion_stream =
+        platform::Stream::with_background_green_context(background, store.device()).ok();
     let mut converted_bytes = 0_u64;
     let mut wave_count = 0_usize;
     let reusable_mode = reusable_map.is_some();
@@ -738,7 +749,11 @@ pub(super) fn convert_host_waves(
                         let mut target_mappings = Vec::with_capacity(range.len());
                         for idx in range.clone() {
                             let (record, fd) = &target_allocs[idx];
-                            target_mappings.push(store.map_writable(fd, record.bytes as usize)?);
+                            target_mappings.push(store.map_writable(
+                                background,
+                                fd,
+                                record.bytes as usize,
+                            )?);
                         }
 
                         if decision.is_reusable() {
@@ -799,14 +814,15 @@ pub(super) fn convert_host_waves(
                                 target_mappings: &target_mappings,
                             };
                             for (staging_key, packed_items) in &slice.stagings {
-                                let ran = store.with_record(*staging_key, |src_lease| {
-                                    let stream = conversion_stream
-                                        .as_ref()
-                                        .unwrap_or_else(|| store.stream());
-                                    launcher.launch_packed(src_lease, packed_items, stream)?;
-                                    stream.synchronize()?;
-                                    Ok(())
-                                })?;
+                                let ran =
+                                    store.with_record(background, *staging_key, |src_lease| {
+                                        let stream = conversion_stream
+                                            .as_ref()
+                                            .unwrap_or_else(|| store.stream());
+                                        launcher.launch_packed(src_lease, packed_items, stream)?;
+                                        stream.synchronize()?;
+                                        Ok(())
+                                    })?;
                                 if ran.is_none() {
                                     return Err(Error::Interface(format!(
                                         "wave {wave_seq} staging {} is not retained",
@@ -817,7 +833,7 @@ pub(super) fn convert_host_waves(
                         }
 
                         for mapping in target_mappings {
-                            mapping.release_mapping()?;
+                            mapping.release_mapping(background)?;
                         }
                         cursor = range.end;
                     }
@@ -856,12 +872,12 @@ pub(super) fn convert_host_waves(
 
     // Release reusable wave staging, uploaded index sub-leases, and index scratch before exit.
     let staging_released = match reusable_staging {
-        Some(staging) => staging.release(wave_result.is_ok()),
+        Some(staging) => staging.release(background, wave_result.is_ok()),
         None => Ok(()),
     };
     drop(uploaded_runs);
     let index_unmapped = match &wave_result {
-        Ok(()) => index_mapping.release_mapping(),
+        Ok(()) => index_mapping.release_mapping(background),
         Err(_) => {
             drop(index_mapping);
             Ok(())
