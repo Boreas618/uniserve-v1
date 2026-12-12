@@ -220,25 +220,25 @@ impl Serving {
     {
         let ghost pre = *self;
         let request = arrival.request;
-        let prompt = arrival.prompt;
         let seed = arrival.seed;
         let stop = arrival.stop;
-        let home = arrival.home;
-        let inputs = arrival.inputs;
-        let salt = arrival.salt;
-        let skip_reading_prefix_cache = arrival.skip_reading_prefix_cache;
-        let no_write = arrival.no_write;
         let continues = arrival.continues;
         let import = arrival.import;
-        let chain = arrival.chain;
+        let context = arrival.context;
         // An import names positions of the prompt.
         let imports_within = match import {
-            Some(through) => through <= prompt.len(),
+            Some(through) => through <= context.prompt.len(),
             None => true,
         };
         // A request that may generate no token has nothing to compute (`Requests` refuses it).
-        if self.cordoned || self.ids.contains_key(&request) || prompt.len() == 0 || prompt.len() >= self.contexts.max_len
-            || home as usize >= self.contexts.shared.len() || !inputs_within(&inputs, prompt.len()) || !imports_within
+        if self.cordoned
+            || self.ids.contains_key(&request)
+            || context.prompt.len() == 0
+            || context.prompt.len() >= self.contexts.max_len
+            || context.home >= self.contexts.shared.len()
+            || context.home > u32::MAX as usize
+            || !inputs_within(&context.inputs, context.prompt.len())
+            || !imports_within
             || stop.max_tokens == 0
         {
             self.emit(Output::Emit(Emit { request, event: Event::End(End::Refused) }));
@@ -249,20 +249,15 @@ impl Serving {
         }
 
         // `Contexts` registers the request in its lowest free slot, which holds no request.
+        let home: GroupId = context.home as GroupId;
+        let skip_reading_prefix_cache = context.skip_reading_prefix_cache;
         let slot = self.contexts.first_free();
         let mut none: Vec<(usize, usize)> = Vec::new();
-        let registered = copy_vec(&prompt);
-        let ghost rows = inputs@;
-        let ghost key = salt@;
-        self.contexts.take(CtxInput::AddRequest {
-            home: home as usize,
-            prompt: registered,
-            inputs,
-            salt,
-            skip_reading_prefix_cache,
-            no_write,
-            chain,
-        });
+        let prompt = copy_vec(&context.prompt);
+        let ghost rows = context.inputs@;
+        let ghost key = context.salt@;
+        let ghost no_write = context.no_write;
+        self.contexts.take(CtxInput::AddRequest(context));
         let ghost added = self.contexts;
         let _ = self.drain_contexts(request, slot, home, 0, &mut none);
         let waits = slot < self.contexts.reqs.len() && match self.contexts.reqs[slot].state {

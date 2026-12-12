@@ -104,7 +104,7 @@ fn dual_arena_pool_capacity_admits_long_prompt_and_emits_expand_arena() {
     let rw = harness.region("kv-0");
     let ro = harness.region("kv-0-ro");
     // Epoch-private `kv-0` already holds its full 24-unit space quota at `admit`; declare total = 24.
-    harness.apply(Message::PoolCapacity(rw, 24));
+    harness.apply(Message::PoolCapacity(rw, 24, 1));
 
     // A 36-token prompt needs 9 blocks (> seed rw = 4, <= shared pool 24): must NOT be refused.
     let id = harness.submit(token(1, 36, 4));
@@ -123,6 +123,7 @@ fn dual_arena_pool_capacity_admits_long_prompt_and_emits_expand_arena() {
                     target,
                     donor,
                     units,
+                    ..
                 } => Some((*target, *donor, *units)),
                 _ => None,
             })
@@ -177,7 +178,7 @@ fn dual_arena_lookahead_batches_expansions_and_reaches_zero_vmm_steady_state() {
         .build();
     let rw = harness.region("kv-0");
     let ro = harness.region("kv-0-ro");
-    harness.apply(Message::PoolCapacity(rw, 64));
+    harness.apply(Message::PoolCapacity(rw, 64, 1));
 
     let mut cur_rw: u32 = 16;
     let mut cur_ro: u32 = 16;
@@ -198,6 +199,7 @@ fn dual_arena_lookahead_batches_expansions_and_reaches_zero_vmm_steady_state() {
                         target,
                         donor,
                         units,
+                        ..
                     } => Some((*target, *donor, *units)),
                     _ => None,
                 })
@@ -461,7 +463,7 @@ fn dual_arena_immutable_publish_never_steals_rw_while_ro_has_unheld_blocks() {
         .build();
     let rw = harness.region("kv-0");
     let ro = harness.region("kv-0-ro");
-    harness.apply(Message::PoolCapacity(rw, 64));
+    harness.apply(Message::PoolCapacity(rw, 64, 1));
 
     // Fill `ro` completely with unheld cached blocks via distinct sequential prompts.
     for seq in 1u64..=10 {
@@ -514,7 +516,7 @@ fn dual_arena_pinned_donor_waits_for_donor_freed_without_livelock() {
         .build();
     let rw = harness.region("kv-0");
     let ro = harness.region("kv-0-ro");
-    harness.apply(Message::PoolCapacity(rw, 36));
+    harness.apply(Message::PoolCapacity(rw, 36, 1));
 
     let mut seen_outputs = harness.outputs().len();
     let mut answer_pinned_expand = |harness: &mut Harness| -> usize {
@@ -599,7 +601,7 @@ fn dual_arena_drain_suppresses_expand_arena() {
         .kv_limit(64)
         .build();
     let rw = harness.region("kv-0");
-    harness.apply(Message::PoolCapacity(rw, 64));
+    harness.apply(Message::PoolCapacity(rw, 64, 1));
 
     let req1 = harness.submit(token(1, 16, 12));
     let req2 = harness.submit(token(2, 16, 12));
@@ -639,8 +641,8 @@ fn dual_arena_shared_session_blocks_cross_frontier_shift() {
         .build();
     let rw = harness.region("kv-0");
     let ro = harness.region("kv-0-ro");
-    harness.apply(Message::PoolCapacity(rw, 36));
-    harness.apply(Message::RegionSessions(ro, 2));
+    harness.apply(Message::PoolCapacity(rw, 36, 1));
+    harness.apply(Message::RegionSessions(ro, 2, 1));
 
     // Pressure `rw` with concurrent prompts while `ro` is shared across 2 sessions: every request
     // must still finish cleanly (via preemption) with strictly zero `ExpandArena` emitted.
@@ -663,7 +665,7 @@ fn dual_arena_shared_session_blocks_cross_frontier_shift() {
 
     // Once exclusive ownership returns (`RegionSessions(ro, 1)`), `rw` pressure emits a
     // cross-frontier `ExpandArena { target: rw, donor: ro }`.
-    harness.apply(Message::RegionSessions(ro, 1));
+    harness.apply(Message::RegionSessions(ro, 1, 2));
     let sole_start = harness.outputs().len();
     let wave2: Vec<_> = (10u64..=15)
         .map(|seq| harness.submit(token(seq, 12, 4)))
@@ -705,7 +707,7 @@ fn dual_arena_ro_bound_compacts_live_tail_with_demote_unheld_without_stalling_rw
         .build();
     let rw = harness.region("kv-0");
     let ro = harness.region("kv-0-ro");
-    harness.apply(Message::PoolCapacity(rw, 48));
+    harness.apply(Message::PoolCapacity(rw, 48, 1));
 
     // Fill offsets `0..16` of `kv_ro` with two unheld completed prompts (2 * 8 = 16 blocks), then
     // place `live_prefix_req` (8 blocks) at `16..24` and `unheld_tail_req` (8 blocks) at `24..32`
@@ -884,7 +886,7 @@ fn dual_arena_steady_state_rw_to_ro_expands_without_ping_pong() {
         .build();
     let rw = harness.region("kv-0");
     let ro = harness.region("kv-0-ro");
-    harness.apply(Message::PoolCapacity(rw, pool_units));
+    harness.apply(Message::PoolCapacity(rw, pool_units, 1));
 
     // Submit 8 concurrent decode-heavy requests (each prefills 3 blocks and decodes 8 more blocks,
     // pinning ~88 blocks in `kv_ro` while holding only active decode tails in `kv_rw` — expanding
@@ -907,6 +909,7 @@ fn dual_arena_steady_state_rw_to_ro_expands_without_ping_pong() {
                     target,
                     donor,
                     units,
+                    ..
                 } => Some((*target, *donor, *units)),
                 _ => None,
             })
@@ -975,7 +978,7 @@ fn dual_arena_host_hits_beyond_device_cache_finish_without_starvation() {
         .build();
     let rw = harness.region("kv-0");
     let ro = harness.region("kv-0-ro");
-    harness.apply(Message::PoolCapacity(rw, pool_units));
+    harness.apply(Message::PoolCapacity(rw, pool_units, 1));
 
     let mut seen_outputs = harness.outputs().len();
     let answer_expands = |harness: &mut Harness,
@@ -990,6 +993,7 @@ fn dual_arena_host_hits_beyond_device_cache_finish_without_starvation() {
                     target,
                     donor,
                     units,
+                    ..
                 } => Some((*target, *donor, *units)),
                 _ => None,
             })
@@ -1130,7 +1134,7 @@ fn dual_arena_rw_shortage_reclaims_unheld_blocks_stuck_in_rw_when_ro_at_floor() 
         .kv_limit(16)
         .build();
     let rw = harness.region("kv-0");
-    harness.apply(Message::PoolCapacity(rw, 16));
+    harness.apply(Message::PoolCapacity(rw, 16, 1));
 
     // Publish 12 blocks (48 tokens): at most 1 block fits in `kv_ro = 1`, leaving the remaining
     // unheld published blocks stuck in `kv_rw`.
@@ -1324,7 +1328,7 @@ fn dual_arena_import_shortage_expands_rw_from_free_ro_and_lands() {
     );
     let rw = dst.region("kv-dst-0");
     let ro = dst.region("kv-dst-0-ro");
-    dst.apply(Message::PoolCapacity(rw, 10));
+    dst.apply(Message::PoolCapacity(rw, 10, 1));
 
     let mut rw_mapped = 2u32;
     let mut ro_mapped = 8u32;
@@ -1348,6 +1352,7 @@ fn dual_arena_import_shortage_expands_rw_from_free_ro_and_lands() {
                     target,
                     donor,
                     units,
+                    ..
                 } => Some((*target, *donor, *units)),
                 _ => None,
             })

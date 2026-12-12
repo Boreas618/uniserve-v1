@@ -7,15 +7,21 @@ verus! {
 
 /// The facts the commit establishes are `spec_commit`.
 #[verifier::spinoff_prover]
-pub(crate) proof fn lemma_commit_refines(pre: Contexts, post: Contexts, r: int, snaps: Seq<usize>)
+pub(crate) proof fn lemma_commit_refines(
+    pre: Contexts,
+    post: Contexts,
+    r: int,
+    snaps: Seq<usize>,
+    adopted: Seq<CellRange>,
+)
     requires
         pre.state_wf(),
         0 <= r <= usize::MAX,
         commit_landing(pre, r),
-        commit_landed(pre, post, r, snaps),
+        commit_landed(pre, post, r, snaps, adopted),
         (pre.reqs@[r].no_write || !pre.publishing) ==> snaps.len() == 0,
     ensures
-        spec_commit(pre, post, r as usize, snaps),
+        spec_commit(pre, post, r as usize, snaps, adopted),
 {
     reveal(spec_commit);
     reveal(commit_map_at);
@@ -29,11 +35,17 @@ pub(crate) proof fn lemma_commit_refines(pre: Contexts, post: Contexts, r: int, 
 /// C17 WriteAround: a commit of a request that writes nothing, or while publication is suspended,
 /// publishes nothing. No block it fills is published (`commit_full` excludes it) and it lists no
 /// snapshot, so every group's catalogue is the one before the commit.
-pub(crate) proof fn lemma_commit_writes_around(pre: Contexts, post: Contexts, r: int, snaps: Seq<usize>)
+pub(crate) proof fn lemma_commit_writes_around(
+    pre: Contexts,
+    post: Contexts,
+    r: int,
+    snaps: Seq<usize>,
+    adopted: Seq<CellRange>,
+)
     requires
         pre.state_wf(),
         0 <= r <= usize::MAX,
-        spec_commit(pre, post, r as usize, snaps),
+        spec_commit(pre, post, r as usize, snaps, adopted),
         pre.reqs@[r].no_write || !pre.publishing,
     ensures
         forall|g: int, x: Key| #[trigger] post.has(g, x) <==> pre.has(g, x),
@@ -59,23 +71,29 @@ pub(crate) proof fn lemma_commit_writes_around(pre: Contexts, post: Contexts, r:
 /// The commit of `r` keeps the invariant, and grows the request's record by appending (C11);
 /// the request keeps its group (C7).
 #[verifier::spinoff_prover]
-pub(crate) proof fn lemma_commit_preserves(pre: Contexts, post: Contexts, r: int, snaps: Seq<usize>)
+pub(crate) proof fn lemma_commit_preserves(
+    pre: Contexts,
+    post: Contexts,
+    r: int,
+    snaps: Seq<usize>,
+    adopted: Seq<CellRange>,
+)
     requires
         pre.state_wf(),
         0 <= r <= usize::MAX,
-        spec_commit(pre, post, r as usize, snaps),
+        spec_commit(pre, post, r as usize, snaps, adopted),
     ensures
         post.state_wf(),
         spec_recorded(pre, post),
         spec_handoff_keeps(pre, post),
 {
-    lemma_commit_config(pre, post, r, snaps);
-    lemma_commit_shared_inv(pre, post, r, snaps);
-    lemma_commit_req_inv(pre, post, r, snaps);
-    lemma_commit_step_inv(pre, post, r, snaps);
-    lemma_commit_content_inv(pre, post, r, snaps);
-    lemma_commit_retained_inv(pre, post, r, snaps);
-    lemma_commit_snap_inv(pre, post, r, snaps);
+    lemma_commit_config(pre, post, r, snaps, adopted);
+    lemma_commit_shared_inv(pre, post, r, snaps, adopted);
+    lemma_commit_req_inv(pre, post, r, snaps, adopted);
+    lemma_commit_step_inv(pre, post, r, snaps, adopted);
+    lemma_commit_content_inv(pre, post, r, snaps, adopted);
+    lemma_commit_retained_inv(pre, post, r, snaps, adopted);
+    lemma_commit_snap_inv(pre, post, r, snaps, adopted);
     reveal(spec_commit);
     lemma_landing(pre, r);
     // The tier is unchanged and the committed prefixes only grow.
@@ -102,11 +120,17 @@ pub(crate) proof fn lemma_commit_preserves(pre: Contexts, post: Contexts, r: int
 /// committed positions, whose digest the extended record keeps, and the one it takes lies at the
 /// boundary it committed, under its own key over the step's record.
 #[verifier::spinoff_prover]
-pub(super) proof fn lemma_commit_snap_inv(pre: Contexts, post: Contexts, r: int, snaps: Seq<usize>)
+pub(super) proof fn lemma_commit_snap_inv(
+    pre: Contexts,
+    post: Contexts,
+    r: int,
+    snaps: Seq<usize>,
+    adopted: Seq<CellRange>,
+)
     requires
         pre.state_wf(),
         0 <= r <= usize::MAX,
-        spec_commit(pre, post, r as usize, snaps),
+        spec_commit(pre, post, r as usize, snaps, adopted),
     ensures
         post.snap_inv(),
 {
@@ -169,7 +193,7 @@ pub(super) proof fn lemma_commit_snap_inv(pre: Contexts, post: Contexts, r: int,
                 }
             by {
                 let cell = q.tab@[c]@[k];
-                assert(commit_cell(pre, p, snaps, c, k, cell));
+                assert(commit_cell(pre, p, snaps, adopted, c, k, cell));
                 if commit_snap(pre, p, snaps, c) && (k + 1) * b == bd {
                 } else if commit_snap(pre, p, snaps, c) {
                     // A snapshot held before is released.
@@ -191,11 +215,17 @@ pub(super) proof fn lemma_commit_snap_inv(pre: Contexts, post: Contexts, r: int,
 }
 
 /// The commit keeps the configuration and every request's shape and chain.
-pub(super) proof fn lemma_commit_config(pre: Contexts, post: Contexts, r: int, snaps: Seq<usize>)
+pub(super) proof fn lemma_commit_config(
+    pre: Contexts,
+    post: Contexts,
+    r: int,
+    snaps: Seq<usize>,
+    adopted: Seq<CellRange>,
+)
     requires
         pre.state_wf(),
         0 <= r <= usize::MAX,
-        spec_commit(pre, post, r as usize, snaps),
+        spec_commit(pre, post, r as usize, snaps, adopted),
     ensures
         post.config_wf(),
 {
@@ -280,11 +310,20 @@ pub(super) proof fn lemma_commit_fresh_val(pre: Contexts, r: int, c: int, k: int
 }
 
 /// A key the commit leaves a cell of the request mapping is in the group's catalogue.
-pub(super) proof fn lemma_commit_has(pre: Contexts, post: Contexts, r: int, snaps: Seq<usize>, c: int, k: int, x: Key)
+pub(super) proof fn lemma_commit_has(
+    pre: Contexts,
+    post: Contexts,
+    r: int,
+    snaps: Seq<usize>,
+    adopted: Seq<CellRange>,
+    c: int,
+    k: int,
+    x: Key,
+)
     requires
         pre.state_wf(),
         0 <= r <= usize::MAX,
-        spec_commit(pre, post, r as usize, snaps),
+        spec_commit(pre, post, r as usize, snaps, adopted),
         0 <= c < pre.decls@.len(),
         0 <= k < pre.num_indices as int,
         (commit_full(pre, pre.reqs@[r], c, k) && x.0@ == commit_pub_bytes(pre, pre.reqs@[r], c, k))
@@ -314,11 +353,17 @@ pub(super) proof fn lemma_commit_has(pre: Contexts, post: Contexts, r: int, snap
 
 /// The commit keeps C3, C4, C10 and the uniqueness of the pool's identities.
 #[verifier::spinoff_prover]
-pub(super) proof fn lemma_commit_shared_inv(pre: Contexts, post: Contexts, r: int, snaps: Seq<usize>)
+pub(super) proof fn lemma_commit_shared_inv(
+    pre: Contexts,
+    post: Contexts,
+    r: int,
+    snaps: Seq<usize>,
+    adopted: Seq<CellRange>,
+)
     requires
         pre.state_wf(),
         0 <= r <= usize::MAX,
-        spec_commit(pre, post, r as usize, snaps),
+        spec_commit(pre, post, r as usize, snaps, adopted),
     ensures
         post.shared_inv(),
 {
@@ -392,11 +437,19 @@ pub(super) proof fn lemma_commit_shared_inv(pre: Contexts, post: Contexts, r: in
 }
 
 /// What the commit leaves in cell `(c, k)` of the request it keeps running.
-pub(super) proof fn lemma_commit_cell(pre: Contexts, post: Contexts, r: int, snaps: Seq<usize>, c: int, k: int)
+pub(super) proof fn lemma_commit_cell(
+    pre: Contexts,
+    post: Contexts,
+    r: int,
+    snaps: Seq<usize>,
+    adopted: Seq<CellRange>,
+    c: int,
+    k: int,
+)
     requires
         pre.state_wf(),
         0 <= r <= usize::MAX,
-        spec_commit(pre, post, r as usize, snaps),
+        spec_commit(pre, post, r as usize, snaps, adopted),
         pre.reqs@[r].steps@[0].record@.len() < pre.max_len as int,
         0 <= c < pre.decls@.len(),
         0 <= k < pre.num_indices as int,
@@ -443,14 +496,14 @@ pub(super) proof fn lemma_commit_cell(pre: Contexts, post: Contexts, r: int, sna
     let m = p.steps@[0].committed_pos as int;
     let old_cell = p.tab@[c]@[k];
     let cell = q.tab@[c]@[k];
-    assert(commit_cell(pre, p, snaps, c, k, cell));
+    assert(commit_cell(pre, p, snaps, adopted, c, k, cell));
     assert(commit_reserved(pre, p, c) >= m);
     assert(k * b + b == (k + 1) * b) by (nonlinear_arith);
     if pre.decls@[c].kind == Kind::Append {
         assert(!commit_snap(pre, p, snaps, c));
         if let Cell::Shared(x) = cell {
             if commit_full(pre, p, c, k) {
-                lemma_commit_has(pre, post, r, snaps, c, k, x);
+                lemma_commit_has(pre, post, r, snaps, adopted, c, k, x);
             } else {
                 assert(old_cell == cell);
                 assert(!commit_passed(pre, p, c, k));
@@ -460,7 +513,7 @@ pub(super) proof fn lemma_commit_cell(pre: Contexts, post: Contexts, r: int, sna
     } else {
         if let Cell::Shared(x) = cell {
             if commit_snap(pre, p, snaps, c) && (k + 1) * b == commit_boundary(pre, p) {
-                lemma_commit_has(pre, post, r, snaps, c, k, x);
+                lemma_commit_has(pre, post, r, snaps, adopted, c, k, x);
             } else {
                 assert(pre.has(p.group as int, x));
             }
@@ -472,11 +525,19 @@ pub(super) proof fn lemma_commit_cell(pre: Contexts, post: Contexts, r: int, sna
 /// running: a block within the committed positions is a duplicate, one this commit handed the
 /// pool or one an earlier commit did, whose key over the record is published and stays so as
 /// the record grows; or a block of a request that writes nothing.
-pub(super) proof fn lemma_commit_filled(pre: Contexts, post: Contexts, r: int, snaps: Seq<usize>, c: int, k: int)
+pub(super) proof fn lemma_commit_filled(
+    pre: Contexts,
+    post: Contexts,
+    r: int,
+    snaps: Seq<usize>,
+    adopted: Seq<CellRange>,
+    c: int,
+    k: int,
+)
     requires
         pre.state_wf(),
         0 <= r <= usize::MAX,
-        spec_commit(pre, post, r as usize, snaps),
+        spec_commit(pre, post, r as usize, snaps, adopted),
         pre.reqs@[r].steps@[0].record@.len() < pre.max_len as int,
         0 <= c < pre.decls@.len(),
         pre.decls@[c].kind == Kind::Append,
@@ -490,7 +551,7 @@ pub(super) proof fn lemma_commit_filled(pre: Contexts, post: Contexts, r: int, s
     let q = post.reqs@[r];
     assert(pre.reqs@[r] == p);
     lemma_landing(pre, r);
-    lemma_commit_cell(pre, post, r, snaps, c, k);
+    lemma_commit_cell(pre, post, r, snaps, adopted, c, k);
     lemma_commit_pubs(pre, p, snaps);
     lemma_commit_skipped(pre, p);
     let b = pre.block_size as int;
@@ -533,11 +594,17 @@ pub(super) proof fn lemma_commit_filled(pre: Contexts, post: Contexts, r: int, s
 
 /// The commit keeps `req_inv`, Filled and Windowed included.
 #[verifier::spinoff_prover]
-pub(super) proof fn lemma_commit_req_inv(pre: Contexts, post: Contexts, r: int, snaps: Seq<usize>)
+pub(super) proof fn lemma_commit_req_inv(
+    pre: Contexts,
+    post: Contexts,
+    r: int,
+    snaps: Seq<usize>,
+    adopted: Seq<CellRange>,
+)
     requires
         pre.state_wf(),
         0 <= r <= usize::MAX,
-        spec_commit(pre, post, r as usize, snaps),
+        spec_commit(pre, post, r as usize, snaps, adopted),
     ensures
         post.req_inv(),
 {
@@ -644,10 +711,10 @@ pub(super) proof fn lemma_commit_req_inv(pre: Contexts, post: Contexts, r: int, 
                         }),
                 }
             by {
-                lemma_commit_cell(pre, post, r, snaps, c, k);
+                lemma_commit_cell(pre, post, r, snaps, adopted, c, k);
                 assert(spec_upper_c(q, pre.decls@[c].ahead as nat) == commit_reserved(pre, p, c));
                 if q.tab@[c]@[k] == Cell::Own && pre.decls@[c].kind == Kind::Append {
-                    lemma_commit_filled(pre, post, r, snaps, c, k);
+                    lemma_commit_filled(pre, post, r, snaps, adopted, c, k);
                 }
             };
             assert forall|c: int, k: int| 0 <= c < post.decls@.len() && 0 <= k < post.num_indices as int
@@ -658,11 +725,17 @@ pub(super) proof fn lemma_commit_req_inv(pre: Contexts, post: Contexts, r: int, 
 
 /// The commit keeps `step_inv`: C9 and the facts of the steps still in flight.
 #[verifier::spinoff_prover]
-pub(super) proof fn lemma_commit_step_inv(pre: Contexts, post: Contexts, r: int, snaps: Seq<usize>)
+pub(super) proof fn lemma_commit_step_inv(
+    pre: Contexts,
+    post: Contexts,
+    r: int,
+    snaps: Seq<usize>,
+    adopted: Seq<CellRange>,
+)
     requires
         pre.state_wf(),
         0 <= r <= usize::MAX,
-        spec_commit(pre, post, r as usize, snaps),
+        spec_commit(pre, post, r as usize, snaps, adopted),
     ensures
         post.step_inv(),
 {
@@ -759,7 +832,7 @@ pub(super) proof fn lemma_commit_step_inv(pre: Contexts, post: Contexts, r: int,
                 assert(commit_reserved(pre, p, c) <= spec_upper_c(p, ahead));
                 assert(step_index(k, p.n as int, spec_upper_c(p, ahead), b));
                 assert(p.tab@[c]@[k] == Cell::Own);
-                lemma_commit_cell(pre, post, r, snaps, c, k);
+                lemma_commit_cell(pre, post, r, snaps, adopted, c, k);
             };
         }
     };
@@ -769,11 +842,17 @@ pub(super) proof fn lemma_commit_step_inv(pre: Contexts, post: Contexts, r: int,
 /// every position cleared lies past the device's progress, and any block still private after
 /// the commit was already private before it.
 #[verifier::spinoff_prover]
-proof fn lemma_commit_content_own(pre: Contexts, post: Contexts, r: int, snaps: Seq<usize>)
+proof fn lemma_commit_content_own(
+    pre: Contexts,
+    post: Contexts,
+    r: int,
+    snaps: Seq<usize>,
+    adopted: Seq<CellRange>,
+)
     requires
         pre.state_wf(),
         0 <= r <= usize::MAX,
-        spec_commit(pre, post, r as usize, snaps),
+        spec_commit(pre, post, r as usize, snaps, adopted),
         post.reqs@[r].state == RequestState::Running,
     ensures
         ({
@@ -830,7 +909,7 @@ proof fn lemma_commit_content_own(pre: Contexts, post: Contexts, r: int, snaps: 
         lemma_div_mod_bounds(i, b, pre.max_len as int, ((pre.max_len as int) + b - 1) / b);
         assert(k < pre.num_indices as int) by (nonlinear_arith)
             requires k * b <= i, i < pre.max_len as int, pre.max_len as int <= pre.num_indices as int * b, b >= 1;
-        lemma_commit_cell(pre, post, r, snaps, c, k);
+        lemma_commit_cell(pre, post, r, snaps, adopted, c, k);
         assert(p.tab@[c]@[k] == Cell::Own);
         let ahead = pre.decls@[c].ahead as nat;
         assert(spec_written_max(m, commit_rest(p), ahead) >= dn);
@@ -842,11 +921,17 @@ proof fn lemma_commit_content_own(pre: Contexts, post: Contexts, r: int, snaps: 
 /// Every shared block held by the landing request after the commit is keyed over `q.rec@` (`r2`),
 /// either newly published over `r2` or previously held over `p.rec@` which `r2` extends.
 #[verifier::spinoff_prover]
-proof fn lemma_commit_content_shared(pre: Contexts, post: Contexts, r: int, snaps: Seq<usize>)
+proof fn lemma_commit_content_shared(
+    pre: Contexts,
+    post: Contexts,
+    r: int,
+    snaps: Seq<usize>,
+    adopted: Seq<CellRange>,
+)
     requires
         pre.state_wf(),
         0 <= r <= usize::MAX,
-        spec_commit(pre, post, r as usize, snaps),
+        spec_commit(pre, post, r as usize, snaps, adopted),
         post.reqs@[r].state == RequestState::Running,
     ensures
         ({
@@ -898,7 +983,7 @@ proof fn lemma_commit_content_shared(pre: Contexts, post: Contexts, r: int, snap
             _ => true,
         }
     by {
-        lemma_commit_cell(pre, post, r, snaps, c, k);
+        lemma_commit_cell(pre, post, r, snaps, adopted, c, k);
         if let Cell::Shared(d) = q.tab@[c]@[k] {
             if p.tab@[c]@[k] == q.tab@[c]@[k] {
                 // A block it held: keyed over the old record, which `r2` extends past it.
@@ -917,11 +1002,17 @@ proof fn lemma_commit_content_shared(pre: Contexts, post: Contexts, r: int, snap
 /// The commit keeps `content_inv`: the request it keeps running has the same device progress,
 /// the positions it clears lie past it, and a block it maps is keyed over `r2`.
 #[verifier::spinoff_prover]
-pub(super) proof fn lemma_commit_content_inv(pre: Contexts, post: Contexts, r: int, snaps: Seq<usize>)
+pub(super) proof fn lemma_commit_content_inv(
+    pre: Contexts,
+    post: Contexts,
+    r: int,
+    snaps: Seq<usize>,
+    adopted: Seq<CellRange>,
+)
     requires
         pre.state_wf(),
         0 <= r <= usize::MAX,
-        spec_commit(pre, post, r as usize, snaps),
+        spec_commit(pre, post, r as usize, snaps, adopted),
     ensures
         post.content_inv(),
 {
@@ -974,8 +1065,8 @@ pub(super) proof fn lemma_commit_content_inv(pre: Contexts, post: Contexts, r: i
         } else {
             let q = post.reqs@[r];
             lemma_commit_dev(pre, r, q);
-            lemma_commit_content_own(pre, post, r, snaps);
-            lemma_commit_content_shared(pre, post, r, snaps);
+            lemma_commit_content_own(pre, post, r, snaps, adopted);
+            lemma_commit_content_shared(pre, post, r, snaps, adopted);
         }
     };
 }
@@ -983,11 +1074,17 @@ pub(super) proof fn lemma_commit_content_inv(pre: Contexts, post: Contexts, r: i
 /// The commit keeps `retained_inv` (C2): what the window reads at `m` was held at `n`, or
 /// reserved past it.
 #[verifier::spinoff_prover]
-pub(super) proof fn lemma_commit_retained_inv(pre: Contexts, post: Contexts, r: int, snaps: Seq<usize>)
+pub(super) proof fn lemma_commit_retained_inv(
+    pre: Contexts,
+    post: Contexts,
+    r: int,
+    snaps: Seq<usize>,
+    adopted: Seq<CellRange>,
+)
     requires
         pre.state_wf(),
         0 <= r <= usize::MAX,
-        spec_commit(pre, post, r as usize, snaps),
+        spec_commit(pre, post, r as usize, snaps, adopted),
     ensures
         post.retained_inv(),
 {
@@ -1027,7 +1124,7 @@ pub(super) proof fn lemma_commit_retained_inv(pre: Contexts, post: Contexts, r: 
                 assert(pre.max_len as int <= pre.num_indices as int * b);
                 assert(k < pre.num_indices as int) by (nonlinear_arith)
                     requires k * b <= i, i < pre.max_len as int, pre.max_len as int <= pre.num_indices as int * b, b >= 1;
-                lemma_commit_cell(pre, post, r, snaps, c, k);
+                lemma_commit_cell(pre, post, r, snaps, adopted, c, k);
                 assert(!commit_passed(pre, p, c, k));
                 assert(commit_reserved(pre, p, c) >= m);
                 if i < p.n as int {

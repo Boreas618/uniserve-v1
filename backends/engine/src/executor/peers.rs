@@ -1419,10 +1419,26 @@ fn settle(rank: u32, sinks: &LinkSinks<'_>, FromPeer { id, response }: FromPeer)
             requests,
             ended,
         } => {
-            let failure = Error::transport(format!(
-                "rank {rank}'s engine process failed the job: {}",
-                error.message
-            ));
+            let origin_rank = error.rank.unwrap_or(rank);
+            let failure = if error.aborted_before_execute {
+                Error::PrepareAborted {
+                    reason: error.message,
+                }
+                .at_rank(origin_rank)
+            } else {
+                // Fail closed when a peer reports an unclassified error (code == None) on a job.
+                let code = error
+                    .code
+                    .unwrap_or(crate::batch::ErrorCode::FatalWorkerFailure);
+                let fatal = error.fatal || error.code.is_none() || code.fatal();
+                Error::Peer {
+                    rank: origin_rank,
+                    quota: error.quota,
+                    code,
+                    fatal,
+                    message: error.message,
+                }
+            };
             // The copies that started with a failed batch end with it, on every rank: the
             // scheduler gives each up with the `Finish` the peer's ranks returned.
             let failure = match super::messages::decode_requests(&requests) {

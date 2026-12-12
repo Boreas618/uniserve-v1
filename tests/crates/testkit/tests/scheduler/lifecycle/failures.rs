@@ -1,8 +1,12 @@
 //! Failures: what a failed batch and a failed call do to the requests they carried and to the
 //! scheduler.
 //!
-//! - A batch the device failed fails each request it carried, with an error naming the batch and
-//!   what the device said; the scheduler serves on.
+//! - A batch cleanly voided across its group by a non-fatal refusal fails each request it carried,
+//!   naming the batch, offending source/class, and reason; the scheduler serves on.
+//! - A fatal batch failure (device stall, invariant violation, fatal worker error, or partial
+//!   group execution) stops the scheduler immediately before dispatching queued work: every
+//!   request it holds leaves as `Migratable { Loss }`, which the daemon resubmits, and the engine
+//!   is told the failure.
 //! - A call that failed ends its request alone: an input the rank refused rejects it as invalid,
 //!   non-finite logits end it as `Migratable { Loss }` and are reported with the batch
 //!   (`Output::NumericalFault`), and a rank that can no longer serve stops the scheduler: every
@@ -10,7 +14,7 @@
 //!   is told the failure.
 
 use engine::batch::ErrorCode;
-use engine::scheduler::Output;
+use engine::scheduler::{BatchFailure, FailureSource, Output};
 use proto::request::{Event, FinishReason, MigrationCause, RejectionKind, RequestId};
 
 use crate::harness::{Deployment, Harness, token};
@@ -67,9 +71,10 @@ fn an_output_naming_other_calls_than_its_batch_fails_the_scheduler() {
     assert_eq!(harness.batches().len(), formed);
 }
 
-/// A batch the device failed after it launched (its workers respond to it with an error) fails the
-/// request it carried: an `Error` naming the batch and what the device said, then
-/// `Finished { Error }`. The scheduler serves on: the request waiting behind it runs to its end.
+/// A batch cleanly voided across its group by a non-fatal pre-execution refusal fails the
+/// requests it carried (`Error` naming the batch, source, class, and reason, then
+/// `Finished { Error }`), and the scheduler serves on: the request waiting behind it runs to its
+/// end.
 #[test]
 fn a_failed_batch_fails_its_requests_and_the_scheduler_serves_on() {
     let (mut harness, running, waiting) = decoding_and_waiting();
@@ -77,7 +82,15 @@ fn a_failed_batch_fails_its_requests_and_the_scheduler_serves_on() {
     let failed = batches[batches.len() - harness.fake.held()].clone();
     assert!(failed.requests.contains(&running));
 
-    assert!(harness.fake.fail_held("the forward stalled for 4.0 s") >= 1);
+    let reason = "workspace budget exceeded before launch";
+    assert!(
+        harness.fake.fail_held_with(BatchFailure {
+            source: FailureSource::Rank(0),
+            code: ErrorCode::ResourceError,
+            fatal: false,
+            message: reason.to_owned(),
+        }) >= 1
+    );
     harness.fake.resume();
     harness.settle(100);
     let events = harness.events(running);
@@ -94,13 +107,56 @@ fn a_failed_batch_fails_its_requests_and_the_scheduler_serves_on() {
     };
     for named in [
         format!("batch {}", failed.id.0),
-        "the forward stalled for 4.0 s".to_owned(),
+        "rank 0".to_owned(),
+        reason.to_owned(),
     ] {
         assert!(message.contains(&named), "{message} does not name {named}");
     }
     assert_eq!(harness.tokens(waiting).len(), 4);
     assert!(harness.finished_with(waiting, FinishReason::MaxTokens));
     assert_eq!(harness.failure(), None);
+}
+
+/// A fatal batch failure (device stall / `Error::Executor` or fatal `BatchFailure` such as an
+/// invariant violation) stops the scheduler immediately before dispatching queued work: every
+/// held request leaves as `Migratable { Loss }` and no further batches are formed.
+#[test]
+fn a_fatal_batch_failure_stops_the_scheduler_and_migrates_requests() {
+    // 1. Unrecoverable device/executor stall (`Error::Executor`).
+    let (mut harness, running, waiting) = decoding_and_waiting();
+    assert!(harness.fake.fail_held("the forward stalled for 4.0 s") >= 1);
+    harness.fake.resume();
+    harness.run_until(10, |harness| harness.failure().is_some());
+    let failure = harness.failure().unwrap();
+    assert!(
+        failure.contains("the forward stalled for 4.0 s"),
+        "{failure}"
+    );
+    assert!(lost(&harness, running) && lost(&harness, waiting));
+    let formed = harness.batches().len();
+    harness.run(5);
+    assert_eq!(harness.batches().len(), formed);
+
+    // 2. Structured fatal `BatchFailure` carrying offending rank and `ErrorCode::InvariantViolation`.
+    let (mut harness, running, waiting) = decoding_and_waiting();
+    assert!(
+        harness.fake.fail_held_with(BatchFailure {
+            source: FailureSource::Rank(1),
+            code: ErrorCode::InvariantViolation,
+            fatal: true,
+            message: "rank 1 table mismatch".to_owned(),
+        }) >= 1
+    );
+    harness.fake.resume();
+    harness.run_until(10, |harness| harness.failure().is_some());
+    let failure = harness.failure().unwrap();
+    for named in ["rank 1", "rank 1 table mismatch"] {
+        assert!(failure.contains(named), "{failure} does not name {named}");
+    }
+    assert!(lost(&harness, running) && lost(&harness, waiting));
+    let formed = harness.batches().len();
+    harness.run(5);
+    assert_eq!(harness.batches().len(), formed);
 }
 
 /// A call the rank refused for its input rejects its request as invalid with the rank's reason; the

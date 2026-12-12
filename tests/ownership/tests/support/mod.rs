@@ -14,7 +14,7 @@ use std::num::NonZeroU32;
 use hlse_core::Machine;
 use hlse_core::buffer_pool::{BufferPool, Input, Output};
 use hlse_core::contexts::{
-    ContextDecl, Contexts, Input as ContextInput, Kind, Output as ContextOutput,
+    ContextDecl, Contexts, Input as ContextInput, Kind, NewRequest, Output as ContextOutput,
 };
 use hlse_core::fault::RequestId as ServingRequest;
 use hlse_core::key::Key;
@@ -358,7 +358,7 @@ pub(crate) fn step(machine: &mut Contexts, input: ContextInput) -> Vec<ContextOu
 pub(crate) fn landed(machine: &mut Contexts, prompt: Vec<u32>) -> usize {
     let request = machine.requests().len();
     let length = prompt.len();
-    let input = ContextInput::AddRequest {
+    let input = ContextInput::AddRequest(NewRequest {
         home: 0,
         prompt,
         inputs: Vec::new(),
@@ -366,7 +366,7 @@ pub(crate) fn landed(machine: &mut Contexts, prompt: Vec<u32>) -> usize {
         skip_reading_prefix_cache: false,
         no_write: false,
         chain: None,
-    };
+    });
     step(machine, input);
     step(machine, ContextInput::Admit { request });
     let picked = step(
@@ -398,6 +398,7 @@ pub(crate) fn landed(machine: &mut Contexts, prompt: Vec<u32>) -> usize {
         ContextInput::Commit {
             request,
             snapshots: Vec::new(),
+            adopted: Vec::new(),
         },
     );
     assert!(
@@ -454,7 +455,15 @@ pub(crate) fn arrive(
 ) -> Vec<ServingOutput> {
     machine.take(ServingInput::Arrived(Arrival {
         request,
-        prompt: prompt.to_vec(),
+        context: NewRequest {
+            home: 0,
+            prompt: prompt.to_vec(),
+            inputs: Vec::new(),
+            salt: Vec::new(),
+            skip_reading_prefix_cache: false,
+            no_write: false,
+            chain: None,
+        },
         seed: 0,
         stop: Stop {
             max_tokens: 8,
@@ -462,15 +471,9 @@ pub(crate) fn arrive(
             eos: Vec::new(),
             ignore_eos: true,
         },
-        home: 0,
-        inputs: Vec::new(),
-        salt: Vec::new(),
-        skip_reading_prefix_cache: false,
-        no_write: false,
         import: None,
         // A fresh arrival: it continues no request another engine generated for.
         continues: false,
-        chain: None,
     }));
     settled(machine)
 }

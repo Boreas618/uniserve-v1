@@ -11,7 +11,7 @@ use storage::runtime::{GroupId, Medium, Open, Opened, Segments};
 
 use super::growth::{grant_held_with_blocked, withdraw_from};
 use super::rpc::{ask, groups_of, index_of, mapped_units, scheduler_of, session, stopped};
-use crate::process::topology::binding::{Released, WeightBinding};
+use crate::process::topology::binding::{DualPoolSnapshot, Released, WeightBinding};
 use crate::scheduler::{self, Message};
 use crate::storage::client::StorageClient;
 use crate::storage::pool::info::DualLayout;
@@ -317,8 +317,18 @@ pub(super) fn dual_pairs(open: &Open, opened: &Opened) -> Vec<DualPair> {
     pairs
 }
 
-/// Returns the authoritative open-session counts `(rw_sessions, ro_sessions)` naming the two
-/// device regions of a dual-arena pair from the Storage Server buffer pool (`Request::Segments`,
+/// Authoritative Storage Server session and `kv_ro` active-segment counts for a dual-arena
+/// `(rw, ro)` pair, stamped with a monotonic mirror version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DualPairState {
+    pub(super) rw_sessions: u32,
+    pub(super) ro_sessions: u32,
+    pub(super) ro_active: u32,
+    pub(super) version: u64,
+}
+
+/// Returns the authoritative open-session counts and active-segment counts naming the two device
+/// regions of a dual-arena pair from the Storage Server buffer pool (`Request::Segments`,
 /// protocol v54).
 ///
 /// Unlike GPU-wide `Room::elsewhere > 0` (which stays non-zero whenever any unrelated epoch,
@@ -329,7 +339,7 @@ pub(super) fn dual_pair_state(
     head: &StorageClient,
     rw_num: u8,
     ro_num: u8,
-) -> Result<((u32, u32), (u32, u32))> {
+) -> Result<DualPairState> {
     let (open, opened) = session(head)?;
     let rw_name = open
         .regions
@@ -345,56 +355,73 @@ pub(super) fn dual_pair_state(
         .clone();
     // Conservatively treat a missing `sessions` count (pre-v54 server) as shared (2) so
     // cross-frontier migration never violates `ExpandSingleSession`.
-    let (_, rw_active, rw_sessions) = head.server_region_state(&rw_name)?;
-    let (_, ro_active, ro_sessions) = head.server_region_state(&ro_name)?;
-    Ok((
-        (rw_sessions.unwrap_or(2), ro_sessions.unwrap_or(2)),
-        (rw_active.unwrap_or(0), ro_active.unwrap_or(0)),
-    ))
+    let states = head.dual_region_states_versioned(&rw_name, &ro_name)?;
+    Ok(DualPairState {
+        rw_sessions: states.rw_sessions.unwrap_or(2),
+        ro_sessions: states.ro_sessions.unwrap_or(2),
+        ro_active: states.ro_active.unwrap_or(0),
+        version: states.version,
+    })
 }
 
 pub(in crate::process::updates) fn dual_pair_sessions(
     head: &StorageClient,
     rw_num: u8,
     ro_num: u8,
-) -> Result<(u32, u32)> {
-    Ok(dual_pair_state(head, rw_num, ro_num)?.0)
+) -> Result<((u32, u32), u64)> {
+    let state = dual_pair_state(head, rw_num, ro_num)?;
+    Ok(((state.rw_sessions, state.ro_sessions), state.version))
 }
 
-/// Handles `Output::ExpandArena { target, donor, units }` on the operations thread (completely off
-/// the scheduler loop and worker step loop):
+/// Parameters for a single off-scheduler dual-arena expansion job dispatched from
+/// `Output::ExpandArena`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ExpandRequest {
+    pub(crate) target: u8,
+    pub(crate) donor: u8,
+    pub(crate) units: u32,
+    pub(crate) flight_id: scheduler::ExpandFlightId,
+}
+
+/// Handles `Output::ExpandArena { target, donor, units, flight_id }` on the operations thread
+/// (completely off the scheduler loop and worker step loop):
 /// - Always refreshes `RegionSessions` and live unmapped free-pool capacity (`Message::PoolFree`)
-///   so [`hlse_core::dual_pool::DualExpandPolicy`] never observes phantom `free_units` when the
-///   buffer pool caps a shared region below `DualPool`'s mapped extent.
+///   with monotonic mirror versions so [`hlse_core::dual_pool::DualExpandPolicy`] never observes
+///   phantom `free_units` or stale out-of-order snapshots.
 /// - If the dual-arena free pool holds parked handles, batch-maps them into `target` in one
-///   coalesced VMM call (`map_free_segments`, 0 `unmap`, 0 `fill_u8`, 0 stream wait), refreshes
-///   `Place` on local and peer ranks, and notifies the scheduler via `Message::PoolFree` +
-///   `Message::Resize`.
+///   coalesced VMM call (`map_free_segments_versioned`, 0 `unmap`, 0 `fill_u8`, 0 stream wait),
+///   refreshes `Place` on local and peer ranks, and notifies the scheduler via `Message::PoolFree`
+///   + `Message::Resize`.
 /// - Once the free pool is empty and another live session shares either side of the dual-arena
-///   pair, cancels the in-flight expansion locally via `Message::CancelExpand` (zero `BufferPool`
-///   round-trip and zero `Request::Lease`, so a peer epoch's concurrent `Promote` never loses its
-///   shared `kv_ro` ledger lease).
+///   pair, cancels the in-flight expansion locally via `Message::CancelExpand` carrying the exact
+///   `flight_id` (zero `BufferPool` round-trip and zero `Request::Lease`, so a peer epoch's
+///   concurrent `Promote` never loses its shared `kv_ro` ledger lease).
 /// - Otherwise, inspects `donor` and shrinks any unpinned tail immediately via [`bound_region_tail`]
 ///   (zero empirical wait or minimum batch constant, driven solely by scheduler replies), shifts
 ///   whole freed tail segments across the frontier via non-blocking off-worker
-///   `migrate_dual_segments` (one coalesced `move_segments_range`, 0 `fill_u8`, 0 stream wait),
-///   refreshes `Place`, and updates both regions via `Message::Resize`. If pinned pages or the
-///   1-segment floor prevent freeing a whole segment, settles locally via
-///   `Message::CancelExpand { donor_pinned: true }` so [`hlse_core::dual_pool::DualExpandPolicy`]
-///   marks the donor pinned cleanly until `DonorFreed` arrives without issuing a no-op
-///   `Request::Lease`.
+///   `migrate_dual_segments_versioned` (one coalesced `move_segments_range`, 0 `fill_u8`, 0
+///   stream wait), refreshes `Place`, and updates both regions via `Message::Resize`. If pinned
+///   pages or the 1-segment floor prevent freeing a whole segment, settles locally via
+///   `Message::CancelExpand { flight_id, donor_pinned: true }` so
+///   [`hlse_core::dual_pool::DualExpandPolicy`] marks the donor pinned cleanly until `DonorFreed`
+///   arrives without issuing a no-op `Request::Lease`.
 pub(crate) fn expand_arena(
     inbox: &Sender<Message>,
     head: &StorageClient,
     binding: &WeightBinding,
     reclaim_active: bool,
-    target: u8,
-    donor: u8,
-    units: u32,
+    request: ExpandRequest,
 ) -> Result<()> {
-    let cancel_local = |free_units: u32, donor_pinned: bool| {
+    let ExpandRequest {
+        target,
+        donor,
+        units,
+        flight_id,
+    } = request;
+    let cancel_local = |free_units: Option<(u32, u64)>, donor_pinned: bool| {
         let _ = inbox.send(Message::CancelExpand {
             target,
+            flight_id,
             free_units,
             donor_pinned,
         });
@@ -425,7 +452,7 @@ pub(crate) fn expand_arena(
             })
     };
     let Some((rw_num, ro_num, ro_idx, rw_reserved, ro_reserved, max_dual, groups)) = pair else {
-        cancel_local(0, false);
+        cancel_local(None, false);
         return Ok(());
     };
     let granted_ro_usable = |head: &StorageClient, ro_index: usize| -> Result<u32> {
@@ -437,18 +464,23 @@ pub(crate) fn expand_arena(
     // Never expand retained `kv_ro` from `free_slots` or `RwToRo` while switch reclaim is actively
     // shrinking GPU KV arenas, preventing free-pool tug-of-war loops during epoch switches.
     if target_is_ro && reclaim_active {
-        cancel_local(0, false);
+        cancel_local(None, false);
         return Ok(());
     }
 
-    let Some((ro_units, rw_units, free_units, seg_units)) =
-        binding.dual_pool_units(&groups, target)?
+    let Some(DualPoolSnapshot {
+        ro_units,
+        rw_units,
+        free_units,
+        seg_units,
+        version: init_pool_version,
+    }) = binding.dual_pool_units_versioned(&groups, target)?
     else {
-        cancel_local(0, false);
+        cancel_local(None, false);
         return Ok(());
     };
     if seg_units == 0 {
-        cancel_local(0, false);
+        cancel_local(None, false);
         return Ok(());
     }
 
@@ -476,16 +508,25 @@ pub(crate) fn expand_arena(
             .map_err(|_| anyhow!("scheduler dropped Resize reply during dual-arena expand"))
     };
 
-    let (rw_sessions, ro_sessions) = match dual_pair_sessions(head, rw_num, ro_num) {
-        Ok(sessions) => sessions,
-        Err(error) => {
-            cancel_local(free_units, false);
-            return Err(error);
-        }
-    };
-    let _ = inbox.send(Message::RegionSessions(rw_num, rw_sessions));
-    let _ = inbox.send(Message::RegionSessions(ro_num, ro_sessions));
-    let _ = inbox.send(Message::PoolFree(rw_num, free_units));
+    let ((rw_sessions, ro_sessions), sessions_version) =
+        match dual_pair_sessions(head, rw_num, ro_num) {
+            Ok(state) => state,
+            Err(error) => {
+                cancel_local(Some((free_units, init_pool_version)), false);
+                return Err(error);
+            }
+        };
+    let _ = inbox.send(Message::RegionSessions(
+        rw_num,
+        rw_sessions,
+        sessions_version,
+    ));
+    let _ = inbox.send(Message::RegionSessions(
+        ro_num,
+        ro_sessions,
+        sessions_version,
+    ));
+    let _ = inbox.send(Message::PoolFree(rw_num, free_units, init_pool_version));
 
     if free_segs > 0 {
         // When `kv_ro` expands from `free_slots`, map only its own `Immutable`-owned parked
@@ -499,18 +540,25 @@ pub(crate) fn expand_arena(
             want_segs.min(free_segs)
         };
         if map_segs == 0 {
-            cancel_local(0, false);
+            cancel_local(None, false);
             return Ok(());
         }
-        let mapped = match binding.map_free_segments(&groups, target, map_segs) {
+        let mapped = match binding.map_free_segments_versioned(&groups, target, map_segs) {
             Ok(mapped) => mapped,
             Err(error) => {
-                cancel_local(free_units, false);
+                cancel_local(Some((free_units, init_pool_version)), false);
                 return Err(error.into());
             }
         };
-        let Some((new_ro, new_rw, new_free, _)) = mapped else {
-            cancel_local(free_units, false);
+        let Some(DualPoolSnapshot {
+            ro_units: new_ro,
+            rw_units: new_rw,
+            free_units: new_free,
+            version: mapped_version,
+            ..
+        }) = mapped
+        else {
+            cancel_local(Some((free_units, init_pool_version)), false);
             return Ok(());
         };
         // If `kv_rw` mapped parked `Immutable`-owned handles under `ExpandSingleSession`,
@@ -547,10 +595,11 @@ pub(crate) fn expand_arena(
         }
         // Sync actual remaining free-pool units before `Resize` (so `in_flight` clearing on a
         // peer-capped `reached < new_target` never leaves phantom `free_units`) and again after
-        // `Resize` (so any grown extent plus remaining `new_free` stays exact).
-        let _ = inbox.send(Message::PoolFree(rw_num, new_free));
+        // `Resize` (using the same `mapped_version` so any newer VMM mutation arriving during
+        // `Resize` supersedes it instead of being overwritten).
+        let _ = inbox.send(Message::PoolFree(rw_num, new_free, mapped_version));
         let reached = send_resize(target, new_target_usable)?;
-        let _ = inbox.send(Message::PoolFree(rw_num, new_free));
+        let _ = inbox.send(Message::PoolFree(rw_num, new_free, mapped_version));
         tracing::info!(
             target,
             donor,
@@ -589,7 +638,7 @@ pub(crate) fn expand_arena(
                 ro_layout.map_or(ro_units / seg_units, |layout| layout.owned),
             ),
             (Err(error), _) | (_, Err(error)) => {
-                cancel_local(0, false);
+                cancel_local(None, false);
                 return Err(error.into());
             }
         };
@@ -606,25 +655,32 @@ pub(crate) fn expand_arena(
             ) {
                 Ok(grown) => grown,
                 Err(error) => {
-                    cancel_local(0, false);
+                    cancel_local(None, false);
                     return Err(error);
                 }
             };
-            if let Some((new_ro, new_rw, new_free)) = grown {
+            if let Some(DualPoolSnapshot {
+                ro_units: new_ro,
+                rw_units: new_rw,
+                free_units: new_free,
+                version: grown_version,
+                ..
+            }) = grown
+            {
                 let total_units = new_ro
                     .saturating_add(new_rw)
                     .saturating_add(new_free)
                     .min(max_dual);
-                let _ = inbox.send(Message::PoolCapacity(rw_num, total_units));
-                let _ = inbox.send(Message::PoolFree(rw_num, new_free));
+                let _ = inbox.send(Message::PoolCapacity(rw_num, total_units, grown_version));
+                let _ = inbox.send(Message::PoolFree(rw_num, new_free, grown_version));
                 let reached = match send_resize(rw_num, new_rw.saturating_sub(rw_reserved)) {
                     Ok(reached) => reached,
                     Err(error) => {
-                        cancel_local(new_free, false);
+                        cancel_local(Some((new_free, grown_version)), false);
                         return Err(error);
                     }
                 };
-                let _ = inbox.send(Message::PoolFree(rw_num, new_free));
+                let _ = inbox.send(Message::PoolFree(rw_num, new_free, grown_version));
                 tracing::info!(
                     target,
                     donor,
@@ -644,9 +700,9 @@ pub(crate) fn expand_arena(
 
     if rw_sessions > 1 || ro_sessions > 1 {
         // Settle locally without issuing `Message::Resize` (`Request::Lease`), preventing any
-        // shared-ledger lease theft from a peer epoch's concurrent `Promote`, while zeroing any
-        // phantom `free_units` so `DualExpandPolicy` immediately enforces `SharedSession`.
-        cancel_local(0, false);
+        // shared-ledger lease theft from a peer epoch's concurrent `Promote`, while reporting the
+        // observed zero `free_units` so `DualExpandPolicy` immediately enforces `SharedSession`.
+        cancel_local(Some((free_units, init_pool_version)), false);
         tracing::info!(
             target,
             donor,
@@ -668,7 +724,7 @@ pub(crate) fn expand_arena(
     const MIN_DONOR_SEGS: u32 = 1;
     let cur_donor_segs = cur_donor / seg_units;
     if cur_donor_segs <= MIN_DONOR_SEGS {
-        cancel_local(0, true);
+        cancel_local(Some((free_units, init_pool_version)), true);
         tracing::debug!(
             target,
             donor,
@@ -703,7 +759,7 @@ pub(crate) fn expand_arena(
     if ro_convert_via_release
         && ro_units.saturating_add(rw_units).saturating_add(free_units) < max_dual
     {
-        cancel_local(0, true);
+        cancel_local(Some((free_units, init_pool_version)), true);
         tracing::debug!(
             target,
             donor,
@@ -815,21 +871,35 @@ pub(crate) fn expand_arena(
                 let _ = grant_held_with_blocked(head, ro_index, &tables, &mut blocked)?;
             }
         }
-        let (new_ro, new_rw, new_free) = binding
-            .dual_pool_units(&groups, target)?
-            .map_or((ro_units, rw_units, 0), |(r, w, f, _)| (r, w, f));
+        let Some(DualPoolSnapshot {
+            ro_units: new_ro,
+            rw_units: new_rw,
+            free_units: new_free,
+            version: converted_version,
+            ..
+        }) = binding.dual_pool_units_versioned(&groups, target)?
+        else {
+            cancel_local(None, false);
+            return Err(anyhow!(
+                "dual-arena pool state vanished after RwToRo conversion on region {target}"
+            ));
+        };
         let total_units = new_ro
             .saturating_add(new_rw)
             .saturating_add(new_free)
             .min(max_dual);
-        let _ = inbox.send(Message::PoolCapacity(rw_num, total_units));
-        let _ = inbox.send(Message::PoolFree(rw_num, new_free));
+        let _ = inbox.send(Message::PoolCapacity(
+            rw_num,
+            total_units,
+            converted_version,
+        ));
+        let _ = inbox.send(Message::PoolFree(rw_num, new_free, converted_version));
         let mut ro_usable = new_ro.saturating_sub(target_reserved);
         if let Some(ro_index) = ro_idx {
             ro_usable = ro_usable.min(granted_ro_usable(head, ro_index)?);
         }
         let reached = send_resize(target, ro_usable)?;
-        let _ = inbox.send(Message::PoolFree(rw_num, new_free));
+        let _ = inbox.send(Message::PoolFree(rw_num, new_free, converted_version));
         tracing::info!(
             target,
             donor,
@@ -842,7 +912,7 @@ pub(crate) fn expand_arena(
             "converted idle Mutable segments into granted Immutable kv_ro segments"
         );
     } else if freed_segs > 0 {
-        let migrated = match binding.migrate_dual_segments(&groups, target, freed_segs) {
+        let migrated = match binding.migrate_dual_segments_versioned(&groups, target, freed_segs) {
             Ok(migrated) => migrated,
             Err(error) => {
                 // Partial VMM unmap divergence leaves live mappings shrunk/partial: never restore
@@ -862,21 +932,28 @@ pub(crate) fn expand_arena(
                         "failed to restore donor resize after migrate_dual_segments error"
                     );
                 }
-                cancel_local(0, false);
+                cancel_local(None, false);
                 return Err(error.into());
             }
         };
-        let Some((new_ro, new_rw, new_free, _)) = migrated else {
+        let Some(DualPoolSnapshot {
+            ro_units: new_ro,
+            rw_units: new_rw,
+            free_units: new_free,
+            version: migrated_version,
+            ..
+        }) = migrated
+        else {
             if donor_resized && new_donor_units != cur_donor {
                 send_resize(donor, cur_donor.saturating_sub(donor_reserved))?;
             }
-            cancel_local(0, false);
+            cancel_local(None, false);
             return Ok(());
         };
         binding.place_peers(head, Some(&groups))?;
         let new_donor_exact = if target_is_ro { new_rw } else { new_ro };
         let new_target_exact = if target_is_ro { new_ro } else { new_rw };
-        let _ = inbox.send(Message::PoolFree(rw_num, new_free));
+        let _ = inbox.send(Message::PoolFree(rw_num, new_free, migrated_version));
         // Always shrink `donor` in `BufferPool` before withdrawing migrated `kv_ro` tail segments
         // so `BufferPool::withdraw_segment` observes zero region units past `new_ro`.
         let _ = send_resize(donor, new_donor_exact.saturating_sub(donor_reserved))?;
@@ -908,7 +985,7 @@ pub(crate) fn expand_arena(
             target_usable = target_usable.min(granted_ro_usable(head, ro_index)?);
         }
         let reached = send_resize(target, target_usable)?;
-        let _ = inbox.send(Message::PoolFree(rw_num, new_free));
+        let _ = inbox.send(Message::PoolFree(rw_num, new_free, migrated_version));
         tracing::info!(
             target,
             donor,
@@ -925,7 +1002,7 @@ pub(crate) fn expand_arena(
         if donor_resized && new_donor_units != cur_donor {
             let _ = send_resize(donor, cur_donor.saturating_sub(donor_reserved))?;
         }
-        cancel_local(0, true);
+        cancel_local(Some((free_units, init_pool_version)), true);
         tracing::debug!(
             target,
             donor,
@@ -1477,7 +1554,7 @@ fn try_grow_private_rw(
     groups: &[GroupId],
     rw_num: u8,
     (rw_units, rw_owned, target_rw_owned): (u32, u32, u32),
-) -> Result<Option<(u32, u32, u32)>> {
+) -> Result<Option<DualPoolSnapshot>> {
     let sync_demand = |fallback: u32| {
         let actual = binding
             .dual_layout(groups, rw_num)
@@ -1521,17 +1598,17 @@ fn try_grow_private_rw(
         return Ok(None);
     }
 
-    let outcome = (|| -> Result<Option<(u32, u32, u32)>> {
+    let outcome = (|| -> Result<Option<DualPoolSnapshot>> {
         if let Some(after_rw) = binding.dual_layout(groups, rw_num)?
             && after_rw.parked_owned > 0
         {
             let _ = binding.map_free_segments(groups, rw_num, after_rw.parked_owned)?;
         }
         binding.place_peers(head, Some(groups))?;
-        let Some((new_ro, new_rw, new_free, _)) = binding.dual_pool_units(groups, rw_num)? else {
+        let Some(snapshot) = binding.dual_pool_units_versioned(groups, rw_num)? else {
             return Ok(None);
         };
-        Ok((new_rw > rw_units).then_some((new_ro, new_rw, new_free)))
+        Ok((snapshot.rw_units > rw_units).then_some(snapshot))
     })();
     sync_demand(rw_owned);
     outcome
@@ -1547,7 +1624,7 @@ mod tests {
     use testkit::LONG;
     use testkit::serving::{DEPLOYMENT, StorageServer};
 
-    use super::expand_arena;
+    use super::{ExpandRequest, expand_arena};
     use crate::executor::messages::{
         DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, MainProcessResponseError,
         OperatedReply, ToPeer,
@@ -1801,12 +1878,31 @@ mod tests {
         // Case 1: `CreateSegments` succeeds with zero growth (`grant_on_create == false`).
         // Must pass `target = rw_owned (4) + 1 = 5` (NOT `rw_mapped (2) + 1 = 3 <= rw_owned`),
         // reset `rw_demand_segments` back to `4`, and deliver `CancelExpand`.
-        expand_arena(&tx, &head1, &binding, false, rw_num, ro_num, SEG_UNITS).unwrap();
+        expand_arena(
+            &tx,
+            &head1,
+            &binding,
+            false,
+            ExpandRequest {
+                target: rw_num,
+                donor: ro_num,
+                units: SEG_UNITS,
+                flight_id: crate::scheduler::ExpandFlightId::PrivateQuota(1),
+            },
+        )
+        .unwrap();
         assert_eq!(*create_targets.lock().unwrap(), vec![Some(5)]);
         assert_eq!(*demand_history.lock().unwrap(), vec![5, 4]);
         let mut saw_cancel = false;
         while let Ok(msg) = rx.try_recv() {
-            if matches!(msg, Message::CancelExpand { target, .. } if target == rw_num) {
+            if matches!(
+                msg,
+                Message::CancelExpand {
+                    target,
+                    flight_id: crate::scheduler::ExpandFlightId::PrivateQuota(1),
+                    ..
+                } if target == rw_num
+            ) {
                 saw_cancel = true;
             }
         }
@@ -1821,13 +1917,31 @@ mod tests {
         demand_history.lock().unwrap().clear();
         grant_on_create.store(true, Ordering::Release);
         fail_places.store(true, Ordering::Release);
-        let err = expand_arena(&tx, &head1, &binding, false, rw_num, ro_num, SEG_UNITS);
+        let err = expand_arena(
+            &tx,
+            &head1,
+            &binding,
+            false,
+            ExpandRequest {
+                target: rw_num,
+                donor: ro_num,
+                units: SEG_UNITS,
+                flight_id: crate::scheduler::ExpandFlightId::PrivateQuota(2),
+            },
+        );
         assert!(err.is_err());
         assert_eq!(*create_targets.lock().unwrap(), vec![Some(5)]);
         assert_eq!(*demand_history.lock().unwrap(), vec![5, 5]);
         let mut saw_cancel_err = false;
         while let Ok(msg) = rx.try_recv() {
-            if matches!(msg, Message::CancelExpand { target, .. } if target == rw_num) {
+            if matches!(
+                msg,
+                Message::CancelExpand {
+                    target,
+                    flight_id: crate::scheduler::ExpandFlightId::PrivateQuota(2),
+                    ..
+                } if target == rw_num
+            ) {
                 saw_cancel_err = true;
             }
         }
@@ -2071,7 +2185,19 @@ mod tests {
             }
         });
 
-        expand_arena(&tx, &head, &binding, false, rw_num, ro_num, SEG_UNITS).unwrap();
+        expand_arena(
+            &tx,
+            &head,
+            &binding,
+            false,
+            ExpandRequest {
+                target: rw_num,
+                donor: ro_num,
+                units: SEG_UNITS,
+                flight_id: crate::scheduler::ExpandFlightId::Policy(1),
+            },
+        )
+        .unwrap();
         drop(tx);
         scheduler_thread.join().unwrap();
 
@@ -2297,8 +2423,19 @@ mod tests {
             }
         });
 
-        let err = expand_arena(&tx, &head, &binding, false, rw_num, ro_num, SEG_UNITS)
-            .expect_err("partial unmap during migration must return error");
+        let err = expand_arena(
+            &tx,
+            &head,
+            &binding,
+            false,
+            ExpandRequest {
+                target: rw_num,
+                donor: ro_num,
+                units: SEG_UNITS,
+                flight_id: crate::scheduler::ExpandFlightId::Policy(1),
+            },
+        )
+        .expect_err("partial unmap during migration must return error");
         drop(tx);
         scheduler_thread.join().unwrap();
 
@@ -2796,7 +2933,21 @@ mod tests {
         });
 
         // Case 1: convert 2 idle `kv_rw` segments into real `kv_ro` segments (`1 -> 3`, `11 -> 9`).
-        expand_arena(&tx, &head, &binding, false, ro_num, rw_num, 2 * SEG_UNITS).unwrap();
+        let expand = |flight| {
+            expand_arena(
+                &tx,
+                &head,
+                &binding,
+                false,
+                ExpandRequest {
+                    target: ro_num,
+                    donor: rw_num,
+                    units: 2 * SEG_UNITS,
+                    flight_id: crate::scheduler::ExpandFlightId::Policy(flight),
+                },
+            )
+        };
+        expand(1).unwrap();
         assert_eq!(ro_owned.load(Ordering::Acquire), 3);
         assert_eq!(rw_owned.load(Ordering::Acquire), 9);
         assert_eq!(*released_targets.lock().unwrap(), vec![(rw_num, 9)]);
@@ -2814,7 +2965,7 @@ mod tests {
         // Case 2: multi-segment `CreateSegments(Some(5))` hits `Quota` refusal -> falls back once
         // to `ro_before + 1 = Some(4)` and grows `kv_ro` cleanly to 4 segments.
         fail_ro_target.store(5, Ordering::Release);
-        expand_arena(&tx, &head, &binding, false, ro_num, rw_num, 2 * SEG_UNITS).unwrap();
+        expand(2).unwrap();
         assert_eq!(ro_owned.load(Ordering::Acquire), 4);
         assert_eq!(rw_owned.load(Ordering::Acquire), 7);
         assert_eq!(

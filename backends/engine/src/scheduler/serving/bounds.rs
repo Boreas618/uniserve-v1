@@ -192,13 +192,7 @@ impl Scheduler {
                 else {
                     continue;
                 };
-                if self
-                    .handoff
-                    .adopted_holders
-                    .effective_holder_count(contexts, group_idx, &key)
-                    != 0
-                    || !seen.insert(key)
-                {
+                if contexts.holder_count(group_idx, &digest) != 0 || !seen.insert(key) {
                     continue;
                 }
                 if self.blocks.catalogue.is_superseded(cat_block)
@@ -426,7 +420,7 @@ impl Scheduler {
         self.approach_bounds(Some(&[]));
     }
 
-    /// Records that published key `key` just dropped to zero effective holders so any active
+    /// Records that published key `key` just dropped to zero holders so any active
     /// non-yielding bound tracking `key` in `held_at_start` inspects only newly-unheld keys on its
     /// next [`Self::offload_unheld_bound_blocks`] pass.
     pub(in crate::scheduler) fn note_unheld_key_for_bounds(&mut self, key: Key) {
@@ -442,8 +436,8 @@ impl Scheduler {
 
     /// Collects published device-resident shared keys on `arena` of host-eligible classes that are
     /// currently held by running requests (`holder_count > 0`) and not yet present in the host
-    /// tier. Iterates active requests' bound cells and adopted holders instead of scanning the
-    /// entire device catalogue.
+    /// tier. Iterates active requests' bound cells instead of scanning the entire device
+    /// catalogue.
     fn held_hosted_keys_on_arena(&self, arena: u32) -> HashSet<Key, FastBuildHasher> {
         let mut eligible_ctxs: Vec<(usize, usize)> = Vec::new();
         for (group_idx, group) in self.groups.iter().enumerate() {
@@ -479,30 +473,9 @@ impl Scheduler {
                 if contexts
                     .shared_entry(group_idx, &digest)
                     .is_some_and(|shared| shared.id.is_some())
-                    && self
-                        .handoff
-                        .adopted_holders
-                        .effective_holder_count(contexts, group_idx, &key)
-                        > 0
+                    && contexts.holder_count(group_idx, &digest) > 0
                 {
                     keys.insert(key);
-                }
-            }
-        }
-        if !self.handoff.adopted_holders.is_empty_fast() {
-            for group_idx in 0..self.groups.len() {
-                for (ctx, key) in self.handoff.adopted_holders.keys_for_group(group_idx) {
-                    if !eligible_ctxs.contains(&(group_idx, ctx)) || keys.contains(&key) {
-                        continue;
-                    }
-                    let digest = hlse_core::key::Key(key.0);
-                    if !contexts.has_tier_block(&digest)
-                        && contexts
-                            .shared_entry(group_idx, &digest)
-                            .is_some_and(|shared| shared.id.is_some())
-                    {
-                        keys.insert(key);
-                    }
                 }
             }
         }
@@ -851,11 +824,7 @@ impl Scheduler {
                     && let Some(id) = shared.id
                 {
                     block_id.get_or_insert(id);
-                    holders = holders.saturating_add(
-                        self.handoff
-                            .adopted_holders
-                            .effective_holder_count(contexts, group_idx, &key),
-                    );
+                    holders = holders.saturating_add(contexts.holder_count(group_idx, &digest));
                 }
             }
             let Some(block) = block_id else {
@@ -1055,7 +1024,12 @@ impl Scheduler {
     /// [`hlse_core::dual_pool::DualExpandPolicy`].
     fn sync_expand_bound(&mut self, arena: u32) {
         let bounded = self.arenas.bounds.iter().any(|bound| bound.arena == arena);
-        self.expand_take(hlse_core::dual_pool::ExpandInput::SetBounded { arena, bounded });
+        if let Err(error) = self.arenas.expand_take_if_dual(
+            arena,
+            hlse_core::dual_pool::ExpandInput::SetBounded { arena, bounded },
+        ) {
+            self.fail(error);
+        }
     }
 
     /// The owner of every running request the scheduler holds, with its request. A preempted

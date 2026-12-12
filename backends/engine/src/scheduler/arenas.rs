@@ -11,7 +11,7 @@ use storage::runtime;
 
 use super::allocator::Allocator;
 use super::serving::Bound;
-use super::types::Output;
+use super::types::{Error, ExpandFlightId, Output};
 use super::{Scheduler, WorkerGroup};
 
 /// An unanswered declarative `Request::SetTarget` submitted to the buffer pool, tracked in
@@ -47,15 +47,20 @@ pub(super) struct ArenaState {
     /// The bytes each region's numbering spans, by number (`limit - reserved` units of its part
     /// bytes): the most its arena ever holds in this epoch.
     pub(super) numbered_bytes: HashMap<u32, u64>,
-    /// Active session count per region number reported via `Message::RegionSessions`.
-    pub(super) region_sessions: HashMap<u32, u32>,
+    /// Active session count and monotonic mirror version per region number reported via
+    /// `Message::RegionSessions`.
+    pub(super) region_sessions: HashMap<u32, (u32, u64)>,
     /// Bytes each arena with growth outstanding reaches through it (`Message::Growing`).
     pub(super) growth: HashMap<u32, u64>,
     /// Verified dual-arena expansion policy (`[MutableArena, ImmutableArena]`).
     pub(super) expand: DualExpandPolicy,
     /// Writable dual-arena regions (`kv_rw`) currently executing an epoch-private quota-backed
-    /// `ExpandArena` while sibling `kv_ro` is shared across coexisting sessions (`ro_sessions > 1`).
-    pub(super) rw_quota_grow_in_flight: HashSet<u32>,
+    /// `ExpandArena` while sibling `kv_ro` is shared across coexisting sessions (`ro_sessions > 1`),
+    /// keyed to the active `PrivateQuota` flight ID so stale cancellations cannot clear newer
+    /// flights.
+    pub(super) rw_quota_grow_in_flight: HashMap<u32, u64>,
+    /// Monotonic counter issuing `ExpandFlightId::PrivateQuota` identifiers.
+    pub(super) rw_quota_flight_seq: u64,
     /// Writable dual-arena regions (`kv_rw`) whose last epoch-private quota-backed `ExpandArena`
     /// hit quota exhaustion while `ro_sessions > 1`; cleared deterministically on any
     /// `SetSessions`, `SetPoolCapacity`, `Resized`, or `DonorFreed` event so no spin loop occurs.
@@ -78,6 +83,11 @@ pub(super) struct ContextDecls {
 impl ArenaState {
     /// Derives arena capacities, mapped-segment ceilings, and dual-arena expansion pairs from the
     /// opened session layout and worker groups, configuring `allocator`'s mapped limits in lockstep.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Storage`] if a dual-arena region is missing a positive `part_bytes` entry
+    /// or if [`DualExpandPolicy`] rejects pair registration.
     pub(super) fn from_layout(
         layout: &runtime::Open,
         opened: &runtime::Opened,
@@ -85,7 +95,7 @@ impl ArenaState {
         decls: ContextDecls,
         region_numbers: Vec<u8>,
         allocator: &mut Allocator,
-    ) -> Self {
+    ) -> Result<Self, Error> {
         let ContextDecls {
             contexts,
             overwritten,
@@ -147,8 +157,24 @@ impl ArenaState {
                     let ro = number(regs[1]);
                     if rw != ro && expand.dual_pair(rw).is_none() && expand.dual_pair(ro).is_none()
                     {
-                        let rw_part = part_bytes.get(&rw).copied().unwrap_or(0).max(1);
-                        let ro_part = part_bytes.get(&ro).copied().unwrap_or(0).max(1);
+                        let rw_part = part_bytes
+                            .get(&rw)
+                            .copied()
+                            .filter(|&bytes| bytes > 0)
+                            .ok_or_else(|| {
+                                Error::Storage(format!(
+                                    "dual-arena mutable region {rw} missing positive part_bytes"
+                                ))
+                            })?;
+                        let ro_part = part_bytes
+                            .get(&ro)
+                            .copied()
+                            .filter(|&bytes| bytes > 0)
+                            .ok_or_else(|| {
+                                Error::Storage(format!(
+                                    "dual-arena immutable region {ro} missing positive part_bytes"
+                                ))
+                            })?;
                         let rw_mapped =
                             u32::try_from(allocator.bytes(rw) / rw_part).unwrap_or(u32::MAX);
                         let ro_mapped =
@@ -174,12 +200,18 @@ impl ArenaState {
                             pool_units,
                             quantum_units,
                         });
-                        while expand.next().is_some() {}
+                        while let Some(out) = expand.next() {
+                            if let ExpandOutput::Refused { rule } = out {
+                                return Err(Error::Storage(format!(
+                                    "dual-arena pair ({rw}, {ro}) registration refused: {rule:?}"
+                                )));
+                            }
+                        }
                     }
                 }
             }
         }
-        Self {
+        Ok(Self {
             layout_classes: layout.classes.clone(),
             contexts,
             overwritten,
@@ -192,10 +224,25 @@ impl ArenaState {
             region_sessions: HashMap::new(),
             growth: HashMap::new(),
             expand,
-            rw_quota_grow_in_flight: HashSet::new(),
+            rw_quota_grow_in_flight: HashMap::new(),
+            rw_quota_flight_seq: 0,
             rw_quota_grow_exhausted: HashSet::new(),
             resizing: Vec::new(),
             bounds: Vec::new(),
+        })
+    }
+
+    /// Returns the positive `part_bytes` configured for `arena`, or an explicit [`Error::Storage`]
+    /// if the arena is absent from the session layout or has zero `part_bytes`.
+    pub(super) fn part_bytes_of(&self, arena: u32) -> Result<u64, Error> {
+        match self.part_bytes.get(&arena).copied() {
+            Some(bytes) if bytes > 0 => Ok(bytes),
+            Some(_) => Err(Error::Storage(format!(
+                "arena {arena} has invalid zero part_bytes in layout"
+            ))),
+            None => Err(Error::Storage(format!(
+                "arena {arena} is missing from scheduler layout part_bytes"
+            ))),
         }
     }
 
@@ -211,7 +258,9 @@ impl ArenaState {
 
     /// Active session count sharing `arena`, defaulting to `1` (unshared) when unreported.
     pub(super) fn region_sessions(&self, arena: u32) -> u32 {
-        self.region_sessions.get(&arena).copied().unwrap_or(1)
+        self.region_sessions
+            .get(&arena)
+            .map_or(1, |&(sessions, _)| sessions)
     }
 
     /// Whether a `Resize` of `arena` is still unanswered.
@@ -223,19 +272,44 @@ impl ArenaState {
     /// [`DualExpandPolicy`] free-pool/frontier transition or an epoch-private `kv_rw` quota-backed
     /// growth while sibling `kv_ro` is shared.
     pub(super) fn is_expanding(&self, arena: u32) -> bool {
-        self.expand.is_expanding(arena) || self.rw_quota_grow_in_flight.contains(&arena)
+        self.expand.is_expanding(arena) || self.rw_quota_grow_in_flight.contains_key(&arena)
     }
 
-    /// Feeds one control input into the verified [`DualExpandPolicy`] and drains any refusal
-    /// diagnostics, keeping epoch-private shared-`kv_ro` quota-grow flight/exhaustion tracking in
-    /// lockstep without wall-clock timers.
-    pub(super) fn expand_take(&mut self, input: ExpandInput) {
-        match input {
-            ExpandInput::CancelInFlight { arena } => {
-                if self.rw_quota_grow_in_flight.remove(&arena) {
-                    self.rw_quota_grow_exhausted.insert(arena);
+    /// Feeds one control input into the verified [`DualExpandPolicy`] and checks its outcome:
+    /// - returns `Ok(false)` without mutating quota-grow tracking when [`ExpandRule::StaleVersion`]
+    ///   rejects an out-of-order receipt or unmatched `flight_id`;
+    /// - returns `Err(Error::Storage)` when [`ExpandRule::UnknownPair`] or
+    ///   [`ExpandRule::InvalidPair`] indicates a missing/misaddressed dual-arena entry;
+    /// - otherwise returns `Ok(true)` and updates epoch-private shared-`kv_ro` quota-grow tracking
+    ///   in lockstep.
+    pub(super) fn expand_take_dual(&mut self, input: ExpandInput) -> Result<bool, Error> {
+        self.expand.take(input);
+        let mut stale = false;
+        while let Some(out) = self.expand.next() {
+            match out {
+                ExpandOutput::Refused {
+                    rule: ExpandRule::StaleVersion,
+                } => {
+                    stale = true;
                 }
+                ExpandOutput::Refused {
+                    rule: rule @ (ExpandRule::UnknownPair | ExpandRule::InvalidPair),
+                } => {
+                    return Err(Error::Storage(format!(
+                        "dual-arena expansion mirror rejected {input:?}: {rule:?}"
+                    )));
+                }
+                ExpandOutput::Refused { .. } | ExpandOutput::Expand { .. } => {}
             }
+        }
+        if stale {
+            tracing::debug!(
+                ?input,
+                "ignored stale out-of-order dual-arena mirror update"
+            );
+            return Ok(false);
+        }
+        match input {
             ExpandInput::Resized { arena, .. } => {
                 self.rw_quota_grow_in_flight.remove(&arena);
                 self.rw_quota_grow_exhausted.remove(&arena);
@@ -246,7 +320,9 @@ impl ArenaState {
             ExpandInput::SetPoolCapacity { rw_arena, .. } => {
                 self.rw_quota_grow_exhausted.remove(&rw_arena);
             }
-            ExpandInput::SetSessions { arena, sessions } if sessions <= 1 => {
+            ExpandInput::SetSessions {
+                arena, sessions, ..
+            } if sessions <= 1 => {
                 if let Some((rw, _)) = self.expand.dual_pair(arena) {
                     self.rw_quota_grow_exhausted.remove(&rw);
                 }
@@ -261,8 +337,20 @@ impl ArenaState {
             }
             _ => {}
         }
-        self.expand.take(input);
-        while self.expand.next().is_some() {}
+        Ok(true)
+    }
+
+    /// Applies `input` to [`DualExpandPolicy`] only when `arena` belongs to a registered dual
+    /// pair, skipping single-arena regions (e.g. slots or non-dual KV) cleanly.
+    pub(super) fn expand_take_if_dual(
+        &mut self,
+        arena: u32,
+        input: ExpandInput,
+    ) -> Result<bool, Error> {
+        if self.expand.dual_pair(arena).is_none() {
+            return Ok(false);
+        }
+        self.expand_take_dual(input)
     }
 }
 
@@ -283,36 +371,162 @@ impl Scheduler {
         arenas
     }
 
-    /// Feeds one control input into the verified [`DualExpandPolicy`] and drains any refusal
-    /// diagnostics.
-    pub(in crate::scheduler) fn expand_take(&mut self, input: ExpandInput) {
-        self.arenas.expand_take(input);
+    /// Updates [`DualExpandPolicy`]'s draining state (`ExpandInput::SetDraining`).
+    pub(in crate::scheduler) fn expand_set_draining(&mut self, draining: bool) {
+        if let Err(error) = self
+            .arenas
+            .expand_take_dual(ExpandInput::SetDraining { draining })
+        {
+            self.fail(error);
+        }
     }
 
     /// Sets [`DualExpandPolicy`]'s physical pool capacity to `rw_mapped + ro_mapped + free_units`
     /// using the scheduler's authoritative `BufferPool`-reached arena extents, eliminating phantom
     /// `free_units` whenever `DualPool` holds mapped segments past a peer-capped region extent.
-    pub(super) fn sync_free_pool(&mut self, region: u8, free_units: u32) {
-        let Some((rw, ro)) = self.dual_pair(u32::from(region)) else {
-            return;
-        };
-        let rw_part = self.arenas.part_bytes.get(&rw).copied().unwrap_or(0).max(1);
-        let ro_part = self.arenas.part_bytes.get(&ro).copied().unwrap_or(0).max(1);
+    ///
+    /// Rejects stale versions (`< pool_version`) cleanly without mutating mirror state, and
+    /// returns an explicit [`Error::Storage`] if `region` is not a registered dual pair or lacks
+    /// valid `part_bytes`.
+    pub(super) fn sync_free_pool(
+        &mut self,
+        region: u8,
+        free_units: u32,
+        version: u64,
+    ) -> Result<bool, Error> {
+        let arena = u32::from(region);
+        let (rw, ro) = self.dual_pair(arena).ok_or_else(|| {
+            Error::Storage(format!(
+                "PoolFree for unregistered dual-arena region {region}"
+            ))
+        })?;
+        let rw_part = self.arenas.part_bytes_of(rw)?;
+        let ro_part = self.arenas.part_bytes_of(ro)?;
         let rw_mapped = u32::try_from(self.allocator.bytes(rw) / rw_part).unwrap_or(u32::MAX);
         let ro_mapped = u32::try_from(self.allocator.bytes(ro) / ro_part).unwrap_or(u32::MAX);
         let pool_units = rw_mapped
             .saturating_add(ro_mapped)
             .saturating_add(free_units);
-        self.expand_take(ExpandInput::SetPoolCapacity {
+        self.arenas.expand_take_dual(ExpandInput::SetPoolCapacity {
             rw_arena: rw,
             pool_units,
-        });
+            version,
+        })
+    }
+
+    /// Handles `Message::CancelExpand`: validates the active `flight_id` (`Policy` or
+    /// `PrivateQuota`), optionally refreshes free-pool units if the operations thread observed a
+    /// real versioned snapshot, and then settles only that matching flight (leaving any newer
+    /// flight untouched and preserving `rw_quota_grow_exhausted` across the attached free-pool
+    /// sync).
+    pub(super) fn cancel_expand(
+        &mut self,
+        target: u8,
+        flight_id: ExpandFlightId,
+        free_units: Option<(u32, u64)>,
+        donor_pinned: bool,
+    ) -> Result<(), Error> {
+        let arena = u32::from(target);
+        if self.dual_pair(arena).is_none() {
+            return Err(Error::Storage(format!(
+                "CancelExpand for unregistered dual-arena region {target}"
+            )));
+        }
+        let was_expanding = self.arenas.is_expanding(arena);
+        match flight_id {
+            ExpandFlightId::Policy(id) => {
+                if self.arenas.expand.active_flight_id(arena) != Some(id) {
+                    tracing::debug!(
+                        arena,
+                        flight_id = id,
+                        "ignored stale Policy CancelExpand for superseded flight"
+                    );
+                    return Ok(());
+                }
+                if let Some((free, version)) = free_units {
+                    self.sync_free_pool(target, free, version)?;
+                }
+                let _ = self.arenas.expand_take_dual(ExpandInput::CancelInFlight {
+                    arena,
+                    flight_id: id,
+                    donor_pinned,
+                })?;
+            }
+            ExpandFlightId::PrivateQuota(id) => {
+                if self.arenas.rw_quota_grow_in_flight.get(&arena) != Some(&id) {
+                    tracing::debug!(
+                        arena,
+                        flight_id = id,
+                        "ignored stale PrivateQuota CancelExpand for superseded flight"
+                    );
+                    return Ok(());
+                }
+                if let Some((free, version)) = free_units {
+                    self.sync_free_pool(target, free, version)?;
+                }
+                self.arenas.rw_quota_grow_in_flight.remove(&arena);
+                self.arenas.rw_quota_grow_exhausted.insert(arena);
+            }
+        }
+        if was_expanding && !self.arenas.is_expanding(arena) {
+            self.wake_short_imports();
+            self.submit_roomed_imports();
+        }
+        Ok(())
+    }
+
+    /// Handles `Message::RegionSessions`: rejects missing layout regions with an explicit error
+    /// and ignores out-of-order updates carrying an older monotonic `version` than the last
+    /// applied session count.
+    pub(super) fn apply_region_sessions(
+        &mut self,
+        region: u8,
+        sessions: u32,
+        version: u64,
+    ) -> Result<(), Error> {
+        let arena = u32::from(region);
+        let _ = self.arenas.part_bytes_of(arena)?;
+        if let Some(&(_, prev_version)) = self.arenas.region_sessions.get(&arena)
+            && version < prev_version
+        {
+            tracing::debug!(
+                arena,
+                sessions,
+                version,
+                prev_version,
+                "ignored stale out-of-order RegionSessions update"
+            );
+            return Ok(());
+        }
+        if self.dual_pair(arena).is_some()
+            && !self.arenas.expand_take_dual(ExpandInput::SetSessions {
+                arena,
+                sessions,
+                version,
+            })?
+        {
+            return Ok(());
+        }
+        let prev = self
+            .arenas
+            .region_sessions
+            .insert(arena, (sessions, version))
+            .map(|(old, _)| old);
+        if prev.map_or(sessions <= 1, |old| sessions < old) {
+            self.trigger_hold_shrink(&[]);
+        }
+        Ok(())
     }
 
     /// Deterministic wake event: pages or cached blocks were freed/unheld in `arena`, clearing
     /// its pinned-donor bit inside [`DualExpandPolicy`] without wall-clock timers.
     pub(in crate::scheduler) fn expand_donor_freed(&mut self, arena: u32) {
-        self.expand_take(ExpandInput::DonorFreed { arena });
+        if let Err(error) = self
+            .arenas
+            .expand_take_if_dual(arena, ExpandInput::DonorFreed { arena })
+        {
+            self.fail(error);
+        }
     }
 
     /// Returns `Some((rw, ro))` when `arena` is either half of a dual-arena context class
@@ -323,27 +537,42 @@ impl Scheduler {
 
     /// Joint `(held_bytes, capacity_bytes)` across `arena` and its dual-arena partner (if any),
     /// including unmapped segments held in the shared physical pool.
-    pub(in crate::scheduler) fn joint_usage(&self, arena: u32) -> (u64, u64) {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Storage`] if a registered dual-arena pair lacks `part_bytes` or
+    /// `pool_units` in the mirror.
+    pub(in crate::scheduler) fn joint_usage(&self, arena: u32) -> Result<(u64, u64), Error> {
         let Some((rw, ro)) = self.dual_pair(arena) else {
-            return self.allocator.usage(arena);
+            return Ok(self.allocator.usage(arena));
         };
         let (rw_held, rw_size) = self.allocator.usage(rw);
         let (ro_held, ro_size) = self.allocator.usage(ro);
         let mapped = rw_size.saturating_add(ro_size);
-        let part = self.arenas.part_bytes.get(&rw).copied().unwrap_or(0).max(1);
-        let total = self
-            .arenas
-            .expand
-            .pool_units(rw)
-            .map_or(0, |units| u64::from(units).saturating_mul(part))
-            .max(mapped);
-        (rw_held.saturating_add(ro_held), total)
+        let part = self.arenas.part_bytes_of(rw)?;
+        let pool_units = self.arenas.expand.pool_units(rw).ok_or_else(|| {
+            Error::Storage(format!(
+                "dual-arena mirror missing pool_units for arena {rw}"
+            ))
+        })?;
+        let total = u64::from(pool_units).saturating_mul(part).max(mapped);
+        Ok((rw_held.saturating_add(ro_held), total))
     }
 
     /// Unmapped physical bytes remaining in the shared pool of dual-arena pair `(rw, ro)`.
-    pub(in crate::scheduler) fn free_pool_bytes(&self, rw: u32, _ro: u32) -> u64 {
-        let part = self.arenas.part_bytes.get(&rw).copied().unwrap_or(0).max(1);
-        u64::from(self.arenas.expand.free_units(rw)).saturating_mul(part)
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Storage`] if `rw` is missing `part_bytes` or unregistered in
+    /// [`DualExpandPolicy`].
+    pub(in crate::scheduler) fn free_pool_bytes(&self, rw: u32, _ro: u32) -> Result<u64, Error> {
+        let part = self.arenas.part_bytes_of(rw)?;
+        let free_units = self.arenas.expand.free_units(rw).ok_or_else(|| {
+            Error::Storage(format!(
+                "dual-arena mirror missing free_units for arena {rw}"
+            ))
+        })?;
+        Ok(u64::from(free_units).saturating_mul(part))
     }
 
     /// Proactive lookahead low-watermark (in bytes) for dual-arena pair keyed by `rw`, computed by
@@ -353,11 +582,20 @@ impl Scheduler {
         &self,
         rw: u32,
         step_demand_bytes: u64,
-    ) -> u64 {
-        let part = self.arenas.part_bytes.get(&rw).copied().unwrap_or(0).max(1);
+    ) -> Result<u64, Error> {
+        let part = self.arenas.part_bytes_of(rw)?;
         let step_units = u32::try_from(step_demand_bytes.div_ceil(part)).unwrap_or(u32::MAX);
-        let quantum = self.arenas.expand.quantum_units(rw).unwrap_or(1).max(1);
-        u64::from(lookahead_watermark_units(step_units, quantum)).saturating_mul(part)
+        let quantum = self
+            .arenas
+            .expand
+            .quantum_units(rw)
+            .filter(|&q| q > 0)
+            .ok_or_else(|| {
+                Error::Storage(format!(
+                    "dual-arena mirror missing positive quantum_units for arena {rw}"
+                ))
+            })?;
+        Ok(u64::from(lookahead_watermark_units(step_units, quantum)).saturating_mul(part))
     }
 
     /// Steady-state `kv_rw` headroom cushion (in bytes) for dual-arena pair keyed by `rw` when
@@ -367,11 +605,20 @@ impl Scheduler {
         &self,
         rw: u32,
         rw_reserve_bytes: u64,
-    ) -> u64 {
-        let part = self.arenas.part_bytes.get(&rw).copied().unwrap_or(0).max(1);
+    ) -> Result<u64, Error> {
+        let part = self.arenas.part_bytes_of(rw)?;
         let reserve_units = u32::try_from(rw_reserve_bytes.div_ceil(part)).unwrap_or(u32::MAX);
-        let quantum = self.arenas.expand.quantum_units(rw).unwrap_or(1).max(1);
-        u64::from(rw_headroom_units(reserve_units, quantum)).saturating_mul(part)
+        let quantum = self
+            .arenas
+            .expand
+            .quantum_units(rw)
+            .filter(|&q| q > 0)
+            .ok_or_else(|| {
+                Error::Storage(format!(
+                    "dual-arena mirror missing positive quantum_units for arena {rw}"
+                ))
+            })?;
+        Ok(u64::from(rw_headroom_units(reserve_units, quantum)).saturating_mul(part))
     }
 
     /// Whether writable dual-arena `rw` can request epoch-private quota-backed segment creation
@@ -379,25 +626,37 @@ impl Scheduler {
     /// `rw` is unshared (`rw_sessions <= 1`), `ro` is shared (`ro_sessions > 1`), no resize or
     /// quota-grow is already in flight or exhausted, and the dual pair still has unallocated
     /// numbering below its session ceiling.
-    pub(in crate::scheduler) fn can_grow_mutable_under_shared_ro(&self, rw: u32) -> bool {
+    pub(in crate::scheduler) fn can_grow_mutable_under_shared_ro(
+        &self,
+        rw: u32,
+    ) -> Result<bool, Error> {
         let Some((pair_rw, ro)) = self.dual_pair(rw) else {
-            return false;
+            return Ok(false);
         };
         if rw != pair_rw || !self.serving.allows_arena_expansion() {
-            return false;
+            return Ok(false);
         }
         if self.region_sessions(rw) > 1 || self.region_sessions(ro) <= 1 {
-            return false;
+            return Ok(false);
         }
         if self.resizing(rw)
-            || self.arenas.rw_quota_grow_in_flight.contains(&rw)
+            || self.arenas.rw_quota_grow_in_flight.contains_key(&rw)
             || self.arenas.rw_quota_grow_exhausted.contains(&rw)
         {
-            return false;
+            return Ok(false);
         }
-        let numbered = self.arenas.numbered_bytes.get(&rw).copied().unwrap_or(0);
-        let (_, total_pool_bytes) = self.joint_usage(rw);
-        total_pool_bytes < numbered
+        let numbered = self
+            .arenas
+            .numbered_bytes
+            .get(&rw)
+            .copied()
+            .ok_or_else(|| {
+                Error::Storage(format!(
+                    "dual-arena mutable region {rw} missing from numbered_bytes"
+                ))
+            })?;
+        let (_, total_pool_bytes) = self.joint_usage(rw)?;
+        Ok(total_pool_bytes < numbered)
     }
 
     /// Delegates dual-arena expansion admission and coarse batch sizing to the verified
@@ -411,23 +670,38 @@ impl Scheduler {
         ro_has_reclaimable: bool,
         rw_reserve_bytes: u64,
     ) -> bool {
+        match self.try_request_arena_expansion(
+            target,
+            missing_bytes,
+            ro_has_reclaimable,
+            rw_reserve_bytes,
+        ) {
+            Ok(emitted) => emitted,
+            Err(error) => {
+                self.fail(error);
+                false
+            }
+        }
+    }
+
+    fn try_request_arena_expansion(
+        &mut self,
+        target: u32,
+        missing_bytes: u64,
+        ro_has_reclaimable: bool,
+        rw_reserve_bytes: u64,
+    ) -> Result<bool, Error> {
         // Mutual exclusion with active drain (`NoExpandDuringDrain`), enforced by `core::Serving`.
         if !self.serving.allows_arena_expansion() {
-            return false;
+            return Ok(false);
         }
         let Some((rw, ro)) = self.dual_pair(target) else {
-            return false;
+            return Ok(false);
         };
-        let target_part = self
-            .arenas
-            .part_bytes
-            .get(&target)
-            .copied()
-            .unwrap_or(0)
-            .max(1);
+        let target_part = self.arenas.part_bytes_of(target)?;
         let missing_units =
             u32::try_from(missing_bytes.div_ceil(target_part).max(1)).unwrap_or(u32::MAX);
-        let rw_part = self.arenas.part_bytes.get(&rw).copied().unwrap_or(0).max(1);
+        let rw_part = self.arenas.part_bytes_of(rw)?;
         let (rw_held, _) = self.allocator.usage(rw);
         let rw_held_units = u32::try_from(rw_held.div_ceil(rw_part)).unwrap_or(u32::MAX);
         let rw_reserve_units =
@@ -448,6 +722,7 @@ impl Scheduler {
                     target_arena,
                     donor_arena,
                     units,
+                    flight_id,
                     ..
                 } => {
                     if let (Ok(target_u8), Ok(donor_u8)) =
@@ -457,6 +732,7 @@ impl Scheduler {
                             target: target_u8,
                             donor: donor_u8,
                             units,
+                            flight_id: ExpandFlightId::Policy(flight_id),
                         });
                         emitted = true;
                     }
@@ -466,36 +742,64 @@ impl Scheduler {
                 } => {
                     refused_shared_session = true;
                 }
+                ExpandOutput::Refused {
+                    rule: rule @ (ExpandRule::UnknownPair | ExpandRule::InvalidPair),
+                } => {
+                    return Err(Error::Storage(format!(
+                        "RequestExpand rejected for arena {target}: {rule:?}"
+                    )));
+                }
                 ExpandOutput::Refused { .. } => {}
             }
         }
         if !emitted
             && refused_shared_session
             && target == rw
-            && self.can_grow_mutable_under_shared_ro(rw)
+            && self.can_grow_mutable_under_shared_ro(rw)?
             && let (Ok(target_u8), Ok(donor_u8)) = (u8::try_from(rw), u8::try_from(ro))
         {
-            let numbered = self.arenas.numbered_bytes.get(&rw).copied().unwrap_or(0);
-            let (_, total_pool_bytes) = self.joint_usage(rw);
+            let numbered = self
+                .arenas
+                .numbered_bytes
+                .get(&rw)
+                .copied()
+                .ok_or_else(|| {
+                    Error::Storage(format!(
+                        "dual-arena mutable region {rw} missing from numbered_bytes"
+                    ))
+                })?;
+            let (_, total_pool_bytes) = self.joint_usage(rw)?;
             let spare_units =
                 u32::try_from(numbered.saturating_sub(total_pool_bytes) / rw_part).unwrap_or(0);
-            let quantum = self.arenas.expand.quantum_units(rw).unwrap_or(1).max(1);
+            let quantum = self
+                .arenas
+                .expand
+                .quantum_units(rw)
+                .filter(|&q| q > 0)
+                .ok_or_else(|| {
+                    Error::Storage(format!(
+                        "dual-arena mirror missing positive quantum_units for arena {rw}"
+                    ))
+                })?;
             let aligned = missing_units
                 .div_ceil(quantum)
                 .saturating_mul(quantum)
                 .max(quantum)
                 .min(spare_units);
             if aligned > 0 {
-                self.arenas.rw_quota_grow_in_flight.insert(rw);
+                self.arenas.rw_quota_flight_seq = self.arenas.rw_quota_flight_seq.saturating_add(1);
+                let flight_id = self.arenas.rw_quota_flight_seq;
+                self.arenas.rw_quota_grow_in_flight.insert(rw, flight_id);
                 self.emit(Output::ExpandArena {
                     target: target_u8,
                     donor: donor_u8,
                     units: aligned,
+                    flight_id: ExpandFlightId::PrivateQuota(flight_id),
                 });
                 emitted = true;
             }
         }
-        emitted
+        Ok(emitted)
     }
 
     /// The arena the buffer pool numbers the layout's region `region`.
@@ -533,7 +837,13 @@ impl Scheduler {
     /// reached, at its `Resized`.
     pub(super) fn resize(&mut self, region: u8, units: u32, reply: Sender<u32>) {
         let arena = u32::from(region);
-        let part = self.arenas.part_bytes.get(&arena).copied().unwrap_or(0);
+        let part = match self.arenas.part_bytes_of(arena) {
+            Ok(part) => part,
+            Err(error) => {
+                self.fail(error);
+                return;
+            }
+        };
         let bytes = u64::from(units).saturating_mul(part);
         if self
             .allocator
@@ -588,10 +898,15 @@ impl Scheduler {
             reply,
             lease_retried: false,
         });
-        self.expand_take(ExpandInput::SetResizing {
+        if let Err(error) = self.arenas.expand_take_if_dual(
             arena,
-            resizing: true,
-        });
+            ExpandInput::SetResizing {
+                arena,
+                resizing: true,
+            },
+        ) {
+            self.fail(error);
+        }
     }
 
     /// Whether a `SetTarget` of `arena` is still unanswered.
@@ -641,10 +956,15 @@ impl Scheduler {
                 bytes: pending.asked,
             });
             self.arenas.resizing.push(pending);
-            self.expand_take(ExpandInput::SetResizing {
+            if let Err(error) = self.arenas.expand_take_if_dual(
                 arena,
-                resizing: true,
-            });
+                ExpandInput::SetResizing {
+                    arena,
+                    resizing: true,
+                },
+            ) {
+                self.fail(error);
+            }
             return;
         }
 
@@ -655,23 +975,42 @@ impl Scheduler {
             "the buffer pool refused a SetTarget request; settling waiter with current arena units"
         );
         let cur_bytes = self.allocator.bytes(arena);
-        let part = self
-            .arenas
-            .part_bytes
-            .get(&arena)
-            .copied()
-            .unwrap_or(0)
-            .max(1);
+        let part = match self.arenas.part_bytes_of(arena) {
+            Ok(part) => part,
+            Err(error) => {
+                self.fail(error);
+                return;
+            }
+        };
         let cur_units = u32::try_from(cur_bytes / part).unwrap_or(u32::MAX);
         let still_resizing = self.resizing(arena);
         let was_expanding = self.arenas.is_expanding(arena);
-        self.expand_take(ExpandInput::SetResizing {
+        if let Err(error) = self.arenas.expand_take_if_dual(
             arena,
-            resizing: still_resizing,
-        });
-        self.expand_take(ExpandInput::CancelInFlight { arena });
+            ExpandInput::SetResizing {
+                arena,
+                resizing: still_resizing,
+            },
+        ) {
+            self.fail(error);
+            return;
+        }
+        if let Some(flight_id) = self.arenas.expand.active_flight_id(arena)
+            && let Err(error) = self.arenas.expand_take_dual(ExpandInput::CancelInFlight {
+                arena,
+                flight_id,
+                donor_pinned: false,
+            })
+        {
+            self.fail(error);
+            return;
+        }
+        if self.arenas.rw_quota_grow_in_flight.remove(&arena).is_some() {
+            self.arenas.rw_quota_grow_exhausted.insert(arena);
+        }
         if was_expanding && !self.arenas.is_expanding(arena) {
             self.wake_short_imports();
+            self.submit_roomed_imports();
         }
         if let Some(reply) = pending.reply {
             let _ = reply.send(cur_units);
@@ -706,13 +1045,13 @@ impl Scheduler {
 
     /// The `Resized` of the first unanswered `SetTarget` of `arena`, which takes `bytes`.
     pub(super) fn resized(&mut self, arena: u32, bytes: u64, given: u64) {
-        let part = self
-            .arenas
-            .part_bytes
-            .get(&arena)
-            .copied()
-            .unwrap_or(0)
-            .max(1);
+        let part = match self.arenas.part_bytes_of(arena) {
+            Ok(part) => part,
+            Err(error) => {
+                self.fail(error);
+                return;
+            }
+        };
         let units = u32::try_from(bytes / part).unwrap_or(u32::MAX);
         let given_units = u32::try_from(given / part).unwrap_or(u32::MAX);
         // The units the answered `SetTarget` asked for. For a group's `slots` region they are
@@ -763,15 +1102,27 @@ impl Scheduler {
             .map(|position| self.arenas.resizing.remove(position));
         let still_resizing = self.resizing(arena);
         let was_expanding = self.arenas.is_expanding(arena);
-        self.expand_take(ExpandInput::SetResizing {
+        if let Err(error) = self.arenas.expand_take_if_dual(
             arena,
-            resizing: still_resizing,
-        });
-        self.expand_take(ExpandInput::Resized {
+            ExpandInput::SetResizing {
+                arena,
+                resizing: still_resizing,
+            },
+        ) {
+            self.fail(error);
+            return;
+        }
+        if let Err(error) = self.arenas.expand_take_if_dual(
             arena,
-            units,
-            given_units,
-        });
+            ExpandInput::Resized {
+                arena,
+                units,
+                given_units,
+            },
+        ) {
+            self.fail(error);
+            return;
+        }
         if bytes > given || (was_expanding && !self.arenas.is_expanding(arena)) {
             self.wake_short_imports();
         }

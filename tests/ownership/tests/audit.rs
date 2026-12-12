@@ -5,7 +5,7 @@
 mod support;
 
 use hlse_core::Fault;
-use hlse_core::contexts::{Input, Output};
+use hlse_core::contexts::{Input, NewRequest, Output};
 use hlse_core::fault::RequestId;
 use hlse_core::handles::{Access, Extent, Handles};
 use hlse_core::key::Key;
@@ -168,7 +168,7 @@ fn u02_a_replaced_version_s_blocks_are_never_mapped_again() {
     // Under the version that wrote them, the blocks are a prefix a request maps.
     step(
         &mut machine,
-        Input::AddRequest {
+        Input::AddRequest(NewRequest {
             home: 0,
             prompt: vec![1, 2, 3, 4, 5],
             inputs: Vec::new(),
@@ -176,7 +176,7 @@ fn u02_a_replaced_version_s_blocks_are_never_mapped_again() {
             skip_reading_prefix_cache: false,
             no_write: false,
             chain: None,
-        },
+        }),
     );
     let admitted = step(&mut machine, Input::Admit { request: 1 });
     assert!(
@@ -202,7 +202,7 @@ fn u02_a_replaced_version_s_blocks_are_never_mapped_again() {
 
     step(
         &mut machine,
-        Input::AddRequest {
+        Input::AddRequest(NewRequest {
             home: 0,
             prompt: vec![1, 2, 3, 4, 5],
             inputs: Vec::new(),
@@ -210,7 +210,7 @@ fn u02_a_replaced_version_s_blocks_are_never_mapped_again() {
             skip_reading_prefix_cache: false,
             no_write: false,
             chain: None,
-        },
+        }),
     );
     let admitted = step(&mut machine, Input::Admit { request: 2 });
     assert!(
@@ -233,7 +233,7 @@ fn u07_positions_no_completed_step_wrote_are_never_published() {
     let mut machine = contexts();
     step(
         &mut machine,
-        Input::AddRequest {
+        Input::AddRequest(NewRequest {
             home: 0,
             prompt: vec![1, 2, 3, 4],
             inputs: Vec::new(),
@@ -241,7 +241,7 @@ fn u07_positions_no_completed_step_wrote_are_never_published() {
             skip_reading_prefix_cache: false,
             no_write: false,
             chain: None,
-        },
+        }),
     );
     step(&mut machine, Input::Admit { request: 0 });
     let picked = step(
@@ -262,6 +262,7 @@ fn u07_positions_no_completed_step_wrote_are_never_published() {
         Input::Commit {
             request: 0,
             snapshots: Vec::new(),
+            adopted: Vec::new(),
         },
     );
     assert!(
@@ -282,6 +283,7 @@ fn u07_positions_no_completed_step_wrote_are_never_published() {
         Input::Commit {
             request: 0,
             snapshots: Vec::new(),
+            adopted: Vec::new(),
         },
     );
     assert!(
@@ -293,7 +295,7 @@ fn u07_positions_no_completed_step_wrote_are_never_published() {
     // No request maps a prefix of the unwritten positions.
     step(
         &mut machine,
-        Input::AddRequest {
+        Input::AddRequest(NewRequest {
             home: 0,
             prompt: vec![1, 2, 3, 4, 5],
             inputs: Vec::new(),
@@ -301,7 +303,7 @@ fn u07_positions_no_completed_step_wrote_are_never_published() {
             skip_reading_prefix_cache: false,
             no_write: false,
             chain: None,
-        },
+        }),
     );
     let admitted = step(&mut machine, Input::Admit { request: 1 });
     assert!(

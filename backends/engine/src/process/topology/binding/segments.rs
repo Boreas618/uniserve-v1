@@ -12,6 +12,17 @@ use crate::storage::pool::info::{DualLayout, SegmentReach};
 /// exact count of parked segments mapped by one `MapFreeSegments` step.
 pub(super) type MappedDualPool = ((u32, u32, u32, u32), u32);
 
+/// Monotonically versioned dual-arena pool unit capacities captured at a VMM transition or
+/// authoritative snapshot (`version >= 1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DualPoolSnapshot {
+    pub(crate) ro_units: u32,
+    pub(crate) rw_units: u32,
+    pub(crate) free_units: u32,
+    pub(crate) seg_units: u32,
+    pub(crate) version: u64,
+}
+
 impl WeightBinding {
     /// The ranks' side of a release from segment `first` on (module documentation): every rank
     /// of the worker groups `groups`, which state the device region `region` (the buffer pool's
@@ -1006,6 +1017,36 @@ impl WeightBinding {
         Ok(tables)
     }
 
+    /// Serializes a dual-pool observation or VMM transition against other dual-pool mirror
+    /// snapshots and stamps the resulting pool unit snapshot with a strictly increasing version.
+    fn with_dual_mirror_version(
+        &self,
+        op: impl FnOnce() -> Result<Option<(u32, u32, u32, u32)>>,
+    ) -> Result<Option<DualPoolSnapshot>> {
+        let mut seq = lock(&self.dual_mirror_seq);
+        let Some((ro_units, rw_units, free_units, seg_units)) = op()? else {
+            return Ok(None);
+        };
+        *seq = seq.saturating_add(1);
+        Ok(Some(DualPoolSnapshot {
+            ro_units,
+            rw_units,
+            free_units,
+            seg_units,
+            version: *seq,
+        }))
+    }
+
+    /// Dual-arena pool unit capacities paired with a strictly monotonic mirror version (`>= 1`)
+    /// for out-of-order-safe scheduler sync.
+    pub(crate) fn dual_pool_units_versioned(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+    ) -> Result<Option<DualPoolSnapshot>> {
+        self.with_dual_mirror_version(|| self.dual_pool_units(groups, region))
+    }
+
     /// Dual-arena pool unit capacities `(ro_units, rw_units, free_units, seg_units)` across every
     /// rank of `groups` (here and on peers), or `None` outside `"always"` dual-arena mode.
     pub(crate) fn dual_pool_units(
@@ -1135,6 +1176,17 @@ impl WeightBinding {
         })
     }
 
+    /// Versioned variant of [`Self::map_free_segments`], returning the resulting pool capacities
+    /// together with the strictly monotonic mirror version captured at the VMM transition.
+    pub(crate) fn map_free_segments_versioned(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+        count: u32,
+    ) -> Result<Option<DualPoolSnapshot>> {
+        self.with_dual_mirror_version(|| self.map_free_segments(groups, region, count))
+    }
+
     /// Maps `count` physical segments from the dual-arena free pool into `region`'s subregion
     /// across every rank of `groups` (here and on peers) in one batched VMM call per rank,
     /// returning the resulting `(ro_units, rw_units, free_units, seg_units)`.
@@ -1232,6 +1284,18 @@ impl WeightBinding {
             }
             Ok(pool.map(|p| (p, actual_mapped)))
         })
+    }
+
+    /// Versioned variant of [`Self::migrate_dual_segments`], returning the resulting pool
+    /// capacities together with the strictly monotonic mirror version captured at the VMM
+    /// transition.
+    pub(crate) fn migrate_dual_segments_versioned(
+        &self,
+        groups: &[GroupId],
+        target_region: u8,
+        count: u32,
+    ) -> Result<Option<DualPoolSnapshot>> {
+        self.with_dual_mirror_version(|| self.migrate_dual_segments(groups, target_region, count))
     }
 
     /// Migrates `count` physical segments across the dual-arena frontier into `target_region`

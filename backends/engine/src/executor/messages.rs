@@ -744,6 +744,12 @@ pub(crate) struct MainProcessResponseError {
     /// parsing.
     #[serde(default)]
     pub quota: bool,
+    /// Originating rank on the peer host, when attributed to a specific rank.
+    #[serde(default)]
+    pub rank: Option<u32>,
+    /// Whether this failure is a secondary Phase-1 prepare-barrier abort before execution.
+    #[serde(default)]
+    pub aborted_before_execute: bool,
     /// Optional worker phase that failed.
     pub phase: Option<String>,
     /// Call kind of the failed batch (for example `prefill`), or the forward
@@ -761,6 +767,8 @@ impl MainProcessResponseError {
             code: None,
             fatal: false,
             quota: false,
+            rank: None,
+            aborted_before_execute: false,
             phase: None,
             route: None,
         }
@@ -774,6 +782,8 @@ impl MainProcessResponseError {
             code: None,
             fatal: false,
             quota: true,
+            rank: None,
+            aborted_before_execute: false,
             phase: None,
             route: None,
         }
@@ -787,6 +797,8 @@ impl MainProcessResponseError {
             code: None,
             fatal: true,
             quota: false,
+            rank: None,
+            aborted_before_execute: false,
             phase: None,
             route: None,
         }
@@ -948,6 +960,66 @@ impl MainProcessResponse {
         Self::Error {
             error,
             requests: records(finished),
+            ended,
+        }
+    }
+
+    /// Constructs a classified response from a typed [`crate::error::Error`], preserving its
+    /// protocol `code`, `fatal` flag, originating `rank`, prepare-abort marker, and stamped copy
+    /// completions.
+    pub(crate) fn from_error(error: &crate::error::Error, ended: u64) -> Self {
+        Self::Error {
+            error: MainProcessResponseError {
+                message: error.to_string(),
+                code: Some(error.code()),
+                fatal: error.is_fatal(),
+                quota: error.is_quota(),
+                rank: error.source_rank(),
+                aborted_before_execute: error.is_prepare_aborted(),
+                phase: None,
+                route: None,
+            },
+            requests: records(error.finished()),
+            ended,
+        }
+    }
+
+    /// Constructs a classified response from a submission [`crate::error::Fault`], downcasting
+    /// to [`crate::error::Error`] when present and failing closed otherwise.
+    pub(crate) fn from_fault(fault: &crate::error::Fault, ended: u64) -> Self {
+        if let Some(error) = fault.downcast_ref::<crate::error::Error>() {
+            return Self::from_error(error, ended);
+        }
+        Self::Error {
+            error: MainProcessResponseError {
+                message: fault.to_string(),
+                code: Some(ErrorCode::FatalWorkerFailure),
+                fatal: true,
+                quota: false,
+                rank: None,
+                aborted_before_execute: false,
+                phase: None,
+                route: None,
+            },
+            requests: Vec::new(),
+            ended,
+        }
+    }
+
+    /// Constructs a fatal cancellation response when workers closed before completing the job.
+    pub(crate) fn cancelled(message: String, ended: u64) -> Self {
+        Self::Error {
+            error: MainProcessResponseError {
+                message,
+                code: Some(ErrorCode::FatalWorkerFailure),
+                fatal: true,
+                quota: false,
+                rank: None,
+                aborted_before_execute: false,
+                phase: None,
+                route: None,
+            },
+            requests: Vec::new(),
             ended,
         }
     }
@@ -1550,6 +1622,8 @@ mod link_tests {
                     code: Some(ErrorCode::ComputeError),
                     fatal: false,
                     quota: false,
+                    rank: Some(2),
+                    aborted_before_execute: false,
                     phase: Some("execute".into()),
                     route: Some("und.decode".into()),
                 },

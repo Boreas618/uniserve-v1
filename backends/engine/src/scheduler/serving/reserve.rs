@@ -495,11 +495,28 @@ impl Scheduler {
             if !wanted.is_empty() {
                 let mut evict_wanted = Places::default();
                 for (&size @ (arena, _, _), &pages) in wanted.iter() {
-                    let dual_rw_handled = self.dual_pair(arena).is_some_and(|(rw, ro)| {
-                        arena == rw
-                            && (self.free_pool_bytes(rw, ro) > 0 || self.allocator.bytes(ro) > 0)
-                            && !self.dual_mutable_holds_unheld_cache(index, rw, ro)
-                    });
+                    let dual_rw_handled = if let Some((rw, ro)) = self.dual_pair(arena)
+                        && arena == rw
+                    {
+                        let free_pool = match self.free_pool_bytes(rw, ro) {
+                            Ok(bytes) => bytes,
+                            Err(error) => {
+                                self.fail(error);
+                                return;
+                            }
+                        };
+                        let holds_unheld = match self.dual_mutable_holds_unheld_cache(index, rw, ro)
+                        {
+                            Ok(v) => v,
+                            Err(error) => {
+                                self.fail(error);
+                                return;
+                            }
+                        };
+                        (free_pool > 0 || self.allocator.bytes(ro) > 0) && !holds_unheld
+                    } else {
+                        false
+                    };
                     if !dual_rw_handled {
                         evict_wanted.add(size, pages);
                     }
@@ -507,16 +524,25 @@ impl Scheduler {
                 for (arena, lack_bytes) in wanted.bytes() {
                     if let Some((rw, ro)) = self.dual_pair(arena)
                         && arena == rw
-                        && (self.free_pool_bytes(rw, ro) > 0
-                            || (self.allocator.bytes(ro) > 0
-                                && self.immutable_has_shiftable_room(index, ro)))
                     {
-                        // In dual-arena mode (`[rw, ro]`), committed cached blocks publish to `ro`,
-                        // not `rw`: evicting the prefix cache on `rw`'s reserve check would destroy
-                        // `ro`'s cache without freeing `rw`. Expand `rw` from the shared free pool
-                        // or shift the frontier `ro -> rw` instead (only when `ro` has at least one
-                        // whole free segment or an unheld cached block to give up).
-                        self.request_arena_expansion(rw, lack_bytes, false, 0);
+                        let free_pool = match self.free_pool_bytes(rw, ro) {
+                            Ok(bytes) => bytes,
+                            Err(error) => {
+                                self.fail(error);
+                                return;
+                            }
+                        };
+                        if free_pool > 0
+                            || (self.allocator.bytes(ro) > 0
+                                && self.immutable_has_shiftable_room(index, ro))
+                        {
+                            // In dual-arena mode (`[rw, ro]`), committed cached blocks publish to `ro`,
+                            // not `rw`: evicting the prefix cache on `rw`'s reserve check would destroy
+                            // `ro`'s cache without freeing `rw`. Expand `rw` from the shared free pool
+                            // or shift the frontier `ro -> rw` instead (only when `ro` has at least one
+                            // whole free segment or an unheld cached block to give up).
+                            self.request_arena_expansion(rw, lack_bytes, false, 0);
+                        }
                     }
                 }
                 if !evict_wanted.is_empty() {
@@ -555,8 +581,21 @@ impl Scheduler {
                 }
                 let (rw_held, rw_size) = self.allocator.usage(rw);
                 let rw_free = rw_size.saturating_sub(rw_held);
-                if self.free_pool_bytes(rw, ro) > 0 {
-                    let low = self.dual_low_watermark_bytes(rw, step_demand);
+                let free_pool = match self.free_pool_bytes(rw, ro) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        self.fail(error);
+                        return;
+                    }
+                };
+                if free_pool > 0 {
+                    let low = match self.dual_low_watermark_bytes(rw, step_demand) {
+                        Ok(bytes) => bytes,
+                        Err(error) => {
+                            self.fail(error);
+                            return;
+                        }
+                    };
                     if rw_free < low {
                         let lack = low.saturating_sub(rw_free);
                         self.request_arena_expansion(rw, lack, false, 0);
@@ -567,7 +606,13 @@ impl Scheduler {
                     // holds at least one whole free segment or an unheld cached block (never
                     // sub-segment tail fragmentation) and returning `rw` frees do not already cover
                     // it.
-                    let steady = self.dual_steady_rw_headroom_bytes(rw, step_demand);
+                    let steady = match self.dual_steady_rw_headroom_bytes(rw, step_demand) {
+                        Ok(bytes) => bytes,
+                        Err(error) => {
+                            self.fail(error);
+                            return;
+                        }
+                    };
                     let rw_effective_free =
                         rw_free.saturating_add(rw_returning_bytes.get(&rw).copied().unwrap_or(0));
                     if rw_effective_free < steady && self.immutable_has_shiftable_room(index, ro) {
@@ -630,11 +675,24 @@ impl Scheduler {
                 if active_bounds.iter().any(|&(a, _)| a == ro) {
                     continue;
                 }
-                if self.free_pool_bytes(rw, ro) > 0 {
+                let free_pool = match self.free_pool_bytes(rw, ro) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        self.fail(error);
+                        return;
+                    }
+                };
+                if free_pool > 0 {
                     let (ro_held, ro_size) = self.allocator.usage(ro);
                     let ro_free = ro_size.saturating_sub(ro_held);
                     let ro_step_demand = ro_need.bytes().get(&ro).copied().unwrap_or(0);
-                    let low = self.dual_low_watermark_bytes(rw, ro_step_demand);
+                    let low = match self.dual_low_watermark_bytes(rw, ro_step_demand) {
+                        Ok(bytes) => bytes,
+                        Err(error) => {
+                            self.fail(error);
+                            return;
+                        }
+                    };
                     let step_lack = ro_wanted_bytes.get(&ro).copied().unwrap_or(0);
                     let lack = step_lack.max(low.saturating_sub(ro_free));
                     if lack > 0 {
@@ -656,9 +714,14 @@ impl Scheduler {
                 continue;
             }
             let ro_bounded = active_bounds.iter().any(|&(a, _)| a == ro);
-            if !ro_bounded
-                && (self.free_pool_bytes(rw, ro) > 0 || self.immutable_awaiting_growth(ro))
-            {
+            let free_pool = match self.free_pool_bytes(rw, ro) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    self.fail(error);
+                    return;
+                }
+            };
+            if !ro_bounded && (free_pool > 0 || self.immutable_awaiting_growth(ro)) {
                 continue;
             }
             // Step 2 (steady state `free_pool == 0`, or active shrinking bound on `ro`): recycle
@@ -699,17 +762,22 @@ impl Scheduler {
     /// single block to relocate out of `rw`. In either case reclaiming unheld cache relieves `rw`
     /// directly (or unblocks `retry_unpublished` out of `rw`) instead of livelocking while `ro`
     /// cannot donate.
-    pub(super) fn dual_mutable_holds_unheld_cache(&self, index: usize, rw: u32, ro: u32) -> bool {
-        if self.free_pool_bytes(rw, ro) > 0 {
-            return false;
+    pub(super) fn dual_mutable_holds_unheld_cache(
+        &self,
+        index: usize,
+        rw: u32,
+        ro: u32,
+    ) -> Result<bool, super::super::Error> {
+        if self.free_pool_bytes(rw, ro)? > 0 {
+            return Ok(false);
         }
         let (ro_held, ro_size) = self.allocator.usage(ro);
-        let ro_part = self.part(ro).max(1);
+        let ro_part = self.arenas.part_bytes_of(ro)?;
         if ro_size > ro_part && !self.arenas.expand.donor_pinned(ro) {
-            return false;
+            return Ok(false);
         }
         let Some(group) = self.groups.get(index) else {
-            return false;
+            return Ok(false);
         };
         let mut unheld_bytes: u64 = 0;
         let mut min_block_bytes: u64 = u64::MAX;
@@ -731,9 +799,9 @@ impl Scheduler {
             }
         }
         if unheld_bytes == 0 {
-            return false;
+            return Ok(false);
         }
-        unheld_bytes > ro_held || ro_size.saturating_sub(ro_held) < min_block_bytes
+        Ok(unheld_bytes > ro_held || ro_size.saturating_sub(ro_held) < min_block_bytes)
     }
 
     /// Whether immutable arena `ro` on group `index` holds at least one whole free segment or an
@@ -848,8 +916,8 @@ impl Scheduler {
     ///
     /// When a same-layout successor shares an already-populated `kv_ro` (`bytes(ro) > 0` and
     /// `region_sessions(ro) >= 2`) while waiting for its predecessor to retire, cold unheld
-    /// blocks in `kv_ro` must recycle in place (with `AdoptedHolders` protecting active shared
-    /// prefixes) so `kv_rw` does not fill with unpublished commits and stall decode.
+    /// blocks in `kv_ro` must recycle in place (with `Contexts` shared holders protecting active
+    /// shared prefixes) so `kv_rw` does not fill with unpublished commits and stall decode.
     fn immutable_awaiting_growth(&self, ro: u32) -> bool {
         self.allocator.bytes(ro) == 0
             || (self.arenas.growth.contains_key(&ro) && self.region_sessions(ro) <= 1)
@@ -884,7 +952,14 @@ impl Scheduler {
         }
         let ro_bounded = self.active_bounds().iter().any(|&(a, _)| a == ro);
         if !ro_bounded {
-            if self.free_pool_bytes(rw, ro) > 0 {
+            let free_pool = match self.free_pool_bytes(rw, ro) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    self.fail(error);
+                    return;
+                }
+            };
+            if free_pool > 0 {
                 self.request_arena_expansion(ro, missing_bytes, false, 0);
                 return;
             }
@@ -1153,11 +1228,10 @@ impl Scheduler {
         }
         let single_group = self.groups.len() <= 1;
         let contexts = self.serving.contexts();
-        let adopted_holders = &self.handoff.adopted_holders;
         let eviction_demotes = &self.tier.eviction_demotes;
         let storing = &self.tier.storing;
         let loading = &self.tier.loading;
-        let holders = |key: &Key| adopted_holders.effective_holder_count(contexts, index, key);
+        let holders = |key: &Key| contexts.holder_count(index, &hlse_core::key::Key(key.0));
         let skip_protected = |key: &Key| {
             eviction_demotes.contains(key)
                 || storing.get(key).is_some_and(|store| store.demotes())

@@ -250,6 +250,7 @@ impl Serving {
         let slot = imported.slot;
         let top = imported.top;
         let tokens = imported.tokens;
+        let adopted = imported.adopted;
         if slot >= self.entries.len() || slot >= self.contexts.reqs.len() {
             self.refuse();
             proof {
@@ -441,7 +442,7 @@ impl Serving {
         // is the request's only step and the pool placed it, so the commit leaves no cell to an
         // answer of the pool (its `dropped` is empty).
         let mut dropped: Vec<(usize, usize)> = Vec::new();
-        let landed = self.land_row((slot, request, group), 0, &tokens, &mut dropped, Ghost(pre));
+        let landed = self.land_row((slot, request, group), 0, &tokens, adopted, &mut dropped, Ghost(pre));
         let (n, m, length) = match landed {
             Some(landed) => landed,
             None => {

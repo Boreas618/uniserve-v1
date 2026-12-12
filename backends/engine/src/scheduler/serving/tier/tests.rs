@@ -857,42 +857,141 @@ fn chain_for_prompt(sched: &Scheduler, prompt: &[u32]) -> hlse_core::contexts::C
     .expect("chained digests for hybrid prompt")
 }
 
-/// Registers an active in-place adopted continuation holding `shared_blocks` in context 0 so
-/// tests can exercise post-import eviction and detach paths before any new arrival arrives.
-fn register_adopted_continuation(
+/// Drives active in-place adopted continuations through `Attach`, `Request::Take` of
+/// `take_blocks` full appended blocks (`class 0`), tail `Request::Import`, and `Request::Commit`
+/// with `cache.read = false` so the blocks land purely via `Contexts::Commit(adopted)` (without
+/// arrival-time `Pin` anchoring or follow-up decode dispatches) before any new arrival arrives.
+fn register_adopted_continuations(
     sched: &mut Scheduler,
-    id: u64,
-    prompt: Vec<u32>,
-    shared_blocks: &[Key],
+    pool: &mut QueuePair,
+    stamped: &Arc<Mutex<Vec<PoolRequest>>>,
+    continuations: &[(u64, Vec<u32>, u32, u64)],
 ) {
-    let req_id = ProtoRequestId(id);
-    let Request::Generation(req) = gen_request(id, prompt) else {
-        unreachable!();
-    };
-    let mut entry = crate::scheduler::entry::Entry::new(*req, 1, Instant::now(), 16, false);
-    for (idx, &key) in shared_blocks.iter().enumerate() {
-        entry.binding.shared.insert((0, idx), key);
+    if sched.handoff.transports.is_empty() {
+        sched
+            .handoff
+            .transports
+            .push(storage::runtime::TransportCode(1));
     }
-    sched.requests.insert(req_id, entry);
-    sched.requests.homes.insert(req_id, 0);
-    let entries: Vec<(usize, usize, Key)> = shared_blocks
-        .iter()
-        .enumerate()
-        .map(|(idx, &key)| (0, idx, key))
-        .collect();
-    sched.track_adopted_holders(req_id, 0, &entries);
+    let root = sched.lend_root_for_test(0);
+    for (id, prompt, lent_tokens, _) in continuations {
+        let Request::Generation(mut req) = gen_request(*id, prompt.clone()) else {
+            unreachable!();
+        };
+        req.cache = CachePolicy {
+            read: false,
+            write: true,
+            ..CachePolicy::default()
+        };
+        req.lend = Some(proto::request::Lend {
+            endpoint: None,
+            session: 2,
+            owner: *id,
+            tokens: *lent_tokens,
+            stored: 0,
+            root: Some(root),
+        });
+        sched.apply(Message::AddRequest(
+            Request::Generation(req),
+            NonZeroU32::new(16).unwrap(),
+            Vec::new(),
+        ));
+    }
+    let take_blocks = continuations[0].3;
+    let mut took = 0usize;
+    let mut imported = 0usize;
+    let mut next_tail_page = take_blocks;
+    let mut next_slot = 0u32;
+    let mut commits_answered = 0usize;
+    for _ in 0..20 {
+        if imported == continuations.len() {
+            sched.lifecycle.paused = true;
+        }
+        sched.step();
+        flush_stamped(sched, stamped);
+        let batch = drain_requests(pool);
+        if batch.is_empty()
+            && stamped.lock().unwrap().is_empty()
+            && imported == continuations.len()
+            && commits_answered >= continuations.len()
+        {
+            break;
+        }
+        for (req_id, req) in batch {
+            match req {
+                PoolRequest::Attach { .. } => {
+                    let slot = next_slot;
+                    next_slot += 1;
+                    push_completion(pool, req_id, Completion::Attached { slot });
+                }
+                PoolRequest::Take { class, count, .. } => {
+                    if class == 0 {
+                        assert_eq!(u64::from(count), take_blocks);
+                        took += 1;
+                        let blocks = (0..take_blocks)
+                            .map(|idx| {
+                                vec![Page {
+                                    arena: 0,
+                                    offset: idx * PAGE,
+                                    bytes: PAGE,
+                                }]
+                            })
+                            .collect();
+                        push_completion(pool, req_id, Completion::Taken { blocks });
+                    } else {
+                        push_completion(pool, req_id, Completion::Taken { blocks: Vec::new() });
+                    }
+                }
+                PoolRequest::Import { .. } => {
+                    imported += 1;
+                    let page_idx = next_tail_page;
+                    next_tail_page += 1;
+                    push_completion(
+                        pool,
+                        req_id,
+                        Completion::Imported {
+                            pages: vec![Page {
+                                arena: 0,
+                                offset: page_idx * PAGE,
+                                bytes: PAGE,
+                            }],
+                        },
+                    );
+                }
+                PoolRequest::Commit { .. } => {
+                    commits_answered += 1;
+                    push_completion(pool, req_id, Completion::Committed);
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(
+        took,
+        continuations.len(),
+        "every continuation must run in-place Request::Take"
+    );
+    assert_eq!(
+        imported,
+        continuations.len(),
+        "every continuation must finish Import"
+    );
+    assert!(
+        stamped.lock().unwrap().is_empty(),
+        "all stamped commits from adopted continuations must settle"
+    );
 }
 
 /// A resident overwritten snapshot shallower than the exact shared-prefix branch boundary
 /// (e.g. `k = 2` inside a 4-block shared prefix) must be anchored on both lazy post-import
-/// eviction (`AdoptedHolders`, before any new arrival) and host-tier arrival anchoring, so
-/// LRU eviction recycles ordinary cold snapshots first and subsequent arrivals still hit the
-/// shared prefix instead of dropping to `0`.
+/// eviction (in-place adopted `Contexts` holders, before any new arrival) and host-tier arrival
+/// anchoring, so LRU eviction recycles ordinary cold snapshots first and subsequent arrivals
+/// still hit the shared prefix instead of dropping to `0`.
 #[test]
 fn non_boundary_shared_prefix_snapshot_anchored_and_preserved_across_eviction() {
     use super::super::reserve::{ClassRoom, Places};
 
-    let (mut sched, mut pool, _, _) = make_hybrid_scheduler();
+    let (mut sched, mut pool, _, stamped) = make_hybrid_scheduler();
     finish_listing(&mut sched, &mut pool, Vec::new());
 
     let shared_prefix: Vec<u32> = (100..164).collect();
@@ -941,12 +1040,17 @@ fn non_boundary_shared_prefix_snapshot_anchored_and_preserved_across_eviction() 
     sched.apply(Message::Relist);
     finish_listing(&mut sched, &mut pool, listed);
 
-    // (1) Post-import `AdoptedHolders` window BEFORE any brand-new arrival arrives: two
-    //     continuations share `app_shared[0..4]`. Evicting 2 overwritten blocks must lazily
-    //     anchor `snap_shared_k2` to `app_shared[1]` and recycle `snap_cold_1` + `snap_cold_2`
-    //     while preserving `snap_shared_k2`.
-    register_adopted_continuation(&mut sched, 10, prompt_a.clone(), &app_shared);
-    register_adopted_continuation(&mut sched, 11, prompt_b.clone(), &app_shared);
+    // (1) Post-import window BEFORE any brand-new arrival arrives: two continuations that
+    //     diverged into block 5 (`lent_tokens = 84`, unique `k = 5` checkpoints) adopt
+    //     `app_shared[0..4]` in place through `Contexts::Commit`. Evicting 2 overwritten blocks
+    //     must lazily anchor `snap_shared_k2` to `app_shared[1]` and recycle `snap_cold_1` +
+    //     `snap_cold_2` while preserving `snap_shared_k2`.
+    register_adopted_continuations(
+        &mut sched,
+        &mut pool,
+        &stamped,
+        &[(10, prompt_a.clone(), 84, 5), (11, prompt_b.clone(), 84, 5)],
+    );
     assert!(sched.blocks.shared_snapshot_anchors_dirty);
 
     let mut class1_page = Places::default();
@@ -985,6 +1089,7 @@ fn non_boundary_shared_prefix_snapshot_anchored_and_preserved_across_eviction() 
 
     // (2) Observable hit check: a brand-new arrival sharing `shared_prefix` matches and loads
     //     the surviving `snap_shared_k2` and `app_shared[0..2]` (32 tokens hit instead of 0).
+    sched.lifecycle.paused = false;
     sched.apply(Message::AddRequest(
         gen_request(12, prompt_c.clone()),
         NonZeroU32::new(16).unwrap(),
@@ -1042,7 +1147,7 @@ fn non_boundary_shared_prefix_snapshot_anchored_and_preserved_across_eviction() 
     // (3) Host-tier non-boundary snapshot anchoring: when `snap_shared_k2` resides ONLY on the
     //     host tier (`held = 0, hosts = 1`), `anchor_shared_prefix_snapshots` still discovers
     //     and anchors it to `app_shared[1]`.
-    let (mut sched_host, mut pool_host, _, _) = make_hybrid_scheduler();
+    let (mut sched_host, mut pool_host, _, stamped_host) = make_hybrid_scheduler();
     finish_listing(&mut sched_host, &mut pool_host, Vec::new());
     let (htx, hrx) = crossbeam_channel::bounded(1);
     sched_host.apply(Message::AttachHost(vec![0, 1], None, htx));
@@ -1055,19 +1160,22 @@ fn non_boundary_shared_prefix_snapshot_anchored_and_preserved_across_eviction() 
     }
     sched_host.apply(Message::Relist);
     finish_listing(&mut sched_host, &mut pool_host, host_listed);
-    register_adopted_continuation(&mut sched_host, 20, prompt_a, &app_shared);
-    register_adopted_continuation(&mut sched_host, 21, prompt_b, &app_shared);
+    register_adopted_continuations(
+        &mut sched_host,
+        &mut pool_host,
+        &stamped_host,
+        &[(20, prompt_a, 84, 5), (21, prompt_b, 84, 5)],
+    );
     sched_host.anchor_shared_prefix_snapshots(0, &chain_c);
     assert!(
         sched_host
             .blocks
             .catalogue
             .is_anchored_shared_key(&snap_shared_k2, |anchor| {
-                sched_host.handoff.adopted_holders.effective_holder_count(
-                    sched_host.serving.contexts(),
-                    0,
-                    anchor,
-                )
+                sched_host
+                    .serving
+                    .contexts()
+                    .holder_count(0, &hlse_core::key::Key(anchor.0))
             }),
         "host-tier non-boundary shared snapshot k = 2 must be anchored to shared prefix"
     );

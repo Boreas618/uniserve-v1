@@ -119,17 +119,19 @@ fn a_continuation_learns_the_pools_blocks_and_clones_its_predecessors_tail() {
     let mut next = serving(2);
     next.take(Input::Arrived(Arrival {
         request: RequestId(7),
-        prompt: (1..=10).collect(),
         seed: 0,
         stop: stop(7),
-        home: 0,
-        inputs: Vec::new(),
-        salt: Vec::new(),
-        skip_reading_prefix_cache: false,
-        no_write: false,
+        context: NewRequest {
+            home: 0,
+            prompt: (1..=10).collect(),
+            inputs: Vec::new(),
+            salt: Vec::new(),
+            skip_reading_prefix_cache: false,
+            no_write: false,
+            chain: None,
+        },
         continues: true,
         import: None,
-        chain: None,
     }));
     let out = settled(&mut next);
     assert!(!contains(&out, |o| matches!(
@@ -262,17 +264,19 @@ fn a_continuation_loads_the_blocks_the_pools_tier_holds_then_is_admitted() {
     let mut next = serving(2);
     next.take(Input::Arrived(Arrival {
         request: RequestId(7),
-        prompt: prompt.to_vec(),
         seed: 0,
         stop: stop(8),
-        home: 0,
-        inputs: Vec::new(),
-        salt: Vec::new(),
-        skip_reading_prefix_cache: false,
-        no_write: false,
+        context: NewRequest {
+            home: 0,
+            prompt: prompt.to_vec(),
+            inputs: Vec::new(),
+            salt: Vec::new(),
+            skip_reading_prefix_cache: false,
+            no_write: false,
+            chain: None,
+        },
         continues: true,
         import: None,
-        chain: None,
     }));
     let list = settled(&mut next)
         .into_iter()

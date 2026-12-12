@@ -595,13 +595,14 @@ Commit(r) ==
         skippedFilled == {x \in Appended \X Indices : skippedFull(x[1], x[2])}
         pubKey(c, k) == BlockKey(ver, c, Salt[r], r2, k)
         \* A filled block whose key a shared block of the group holds already
-        \* stays the request's own: it holds what the group's block holds. The
-        \* commit hands it to the pool all the same, which keeps whichever copy
-        \* it still holds under the key (the request's own when another session
-        \* evicted the group's), so its key is one the commit published. It
-        \* stays private until the request ends or its window passes it: no
-        \* later commit hands it to the pool again.
+        \* either stays the request's own (its own copy holds the same content
+        \* until the request ends or its window passes it) or is adopted onto
+        \* the group's shared block when the pool already holds that shared
+        \* block in place for the request. Either way the commit hands it to
+        \* the pool under its key, so its key is one the commit published, and
+        \* no later commit hands it to the pool again.
         dup(c, k) == full(c, k) /\ Found(g, pubKey(c, k))
+        dups == {x \in Appended \X Indices : dup(x[1], x[2])}
         fresh == {x \in Appended \X Indices : full(x[1], x[2]) /\ ~dup(x[1], x[2])}
         filled == {x \in Appended \X Indices : full(x[1], x[2])}
         \* Positions the step computed past what was kept, which no later step
@@ -613,9 +614,9 @@ Commit(r) ==
         \* committed. `SnapshotDraft` takes it at a boundary the step only computed.
         reach == IF "SnapshotDraft" \in Hazards THEN s.top ELSE m
         boundary == IF (reach \div B) * B > s.base THEN (reach \div B) * B ELSE 0
-        newTab(c, k) ==
+        newTab(c, k, adopted) ==
             IF dropped(c, k) \/ unheld(c, k) THEN None
-            ELSE IF full(c, k) /\ ~dup(c, k) THEN Ref(pubKey(c, k))
+            ELSE IF full(c, k) /\ (~dup(c, k) \/ <<c, k>> \in adopted) THEN Ref(pubKey(c, k))
             ELSE tab[r][c][k]
         \* A request that reaches its length ends, and the steps still in
         \* flight behind it are discarded.
@@ -634,15 +635,6 @@ Commit(r) ==
         LET snaps == IF boundary > 0 THEN listed ELSE {}
             snapKey(c) == SnapKey(ver, c, Salt[r], s.inputs, boundary)
             newSnaps == {c \in snaps : ~Found(g, snapKey(c))}
-            \* A context that takes a snapshot holds it alone: the snapshot it
-            \* held before (its admission's, or an earlier commit's) is released
-            \* and stays in the group for later requests. `SnapshotsHeld` keeps
-            \* holding every snapshot the request took.
-            t == [c \in Contexts |-> [k \in Indices |->
-                    IF c \in snaps /\ k * B = boundary THEN Ref(snapKey(c))
-                    ELSE IF c \in snaps /\ "SnapshotsHeld" \notin Hazards THEN None
-                    ELSE IF c \in Appended THEN newTab(c, k)
-                    ELSE tab[r][c][k]]]
         IN
         /\ (r \notin NoWrite /\ publishing) \/ "PublishNoWrite" \in Hazards \/ listed = {}
         /\ shared' = shared
@@ -654,14 +646,25 @@ Commit(r) ==
         \* under its key, a duplicate's too.
         /\ pubs' = pubs \cup {pubKey(x[1], x[2]) : x \in filled} \cup {snapKey(c) : c \in snaps}
         /\ skipped' = skipped \cup {pubKey(x[1], x[2]) : x \in skippedFilled}
-        /\ tab' = [tab EXCEPT ![r] = IF done THEN Empty ELSE t]
-        /\ pval' = [pval EXCEPT ![r] =
-              IF done THEN BlankTab
-              ELSE [c \in Contexts |-> [k \in Indices |->
-                      IF t[c][k] # Own THEN Blank
-                      ELSE [j \in Slots |-> IF clear(c, k, j) THEN Nothing ELSE pval[r][c][k][j]]]]]
         /\ live' = [live EXCEPT ![r] = IF done THEN NoLive ELSE live[r]]
         /\ lval' = [lval EXCEPT ![r] = IF done THEN NoVal ELSE lval[r]]
+        /\ \E adopted \in SUBSET dups :
+            LET \* A context that takes a snapshot holds it alone: the snapshot it
+                \* held before (its admission's, or an earlier commit's) is released
+                \* and stays in the group for later requests. `SnapshotsHeld` keeps
+                \* holding every snapshot the request took.
+                t == [c \in Contexts |-> [k \in Indices |->
+                        IF c \in snaps /\ k * B = boundary THEN Ref(snapKey(c))
+                        ELSE IF c \in snaps /\ "SnapshotsHeld" \notin Hazards THEN None
+                        ELSE IF c \in Appended THEN newTab(c, k, adopted)
+                        ELSE tab[r][c][k]]]
+            IN
+            /\ tab' = [tab EXCEPT ![r] = IF done THEN Empty ELSE t]
+            /\ pval' = [pval EXCEPT ![r] =
+                  IF done THEN BlankTab
+                  ELSE [c \in Contexts |-> [k \in Indices |->
+                          IF t[c][k] # Own THEN Blank
+                          ELSE [j \in Slots |-> IF clear(c, k, j) THEN Nothing ELSE pval[r][c][k][j]]]]]
     /\ phase' = [phase EXCEPT ![r] = IF done THEN "done" ELSE "running"]
     /\ rec' = [rec EXCEPT ![r] = r2]
     /\ n' = [n EXCEPT ![r] = IF done THEN 0 ELSE kept]
