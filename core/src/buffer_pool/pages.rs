@@ -1753,6 +1753,7 @@ impl BufferPool {
             final(self).topology.classes == old(self).topology.classes,
             final(self).topology.trial == old(self).topology.trial,
             final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).handoffs.lends == old(self).handoffs.lends,
             final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
@@ -2024,6 +2025,7 @@ impl BufferPool {
             final(self).topology.classes == old(self).topology.classes,
             final(self).topology.trial == old(self).topology.trial,
             final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).handoffs.lends == old(self).handoffs.lends,
             final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
@@ -2145,6 +2147,7 @@ impl BufferPool {
             final(self).topology.classes == old(self).topology.classes,
             final(self).topology.trial == old(self).topology.trial,
             final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).handoffs.lends == old(self).handoffs.lends,
             final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
@@ -2166,6 +2169,7 @@ impl BufferPool {
                 self.topology.classes == old(self).topology.classes,
                 self.topology.trial == old(self).topology.trial,
                 self.handoffs.borrows == old(self).handoffs.borrows,
+                self.handoffs.lends == old(self).handoffs.lends,
                 self.paging.placing == old(self).paging.placing,
                 self.store.blocks@ == old(self).store.blocks@,
             decreases rest@.len(),
@@ -2921,6 +2925,7 @@ impl BufferPool {
             final(self).topology.classes == old(self).topology.classes,
             final(self).topology.trial == old(self).topology.trial,
             final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).handoffs.lends == old(self).handoffs.lends,
             final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
@@ -2971,6 +2976,7 @@ impl BufferPool {
             final(self).topology.classes == old(self).topology.classes,
             final(self).topology.trial == old(self).topology.trial,
             final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).handoffs.lends == old(self).handoffs.lends,
             final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
@@ -6269,6 +6275,7 @@ impl BufferPool {
             super::regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
             final(self).topology.sessions == old(self).topology.sessions,
             super::reclaim_frame(*old(self), *final(self)),
+            final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
     {
         let r_idx = region as usize;
         if r_idx >= self.topology.regions.len() {
@@ -6778,6 +6785,7 @@ impl BufferPool {
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             super::reclaim_frame(*old(self), *final(self)),
+            final(self).workload.owners == old(self).workload.owners,
     {
         let ghost pre_gh = self._ghost_held@;
         let ghost pre_gp = self._ghost_priv@;
@@ -6805,6 +6813,7 @@ impl BufferPool {
                 self.inv(),
                 keeps_outputs(*old(self), *self),
                 super::reclaim_frame(*old(self), *self),
+                self.workload.owners == old(self).workload.owners,
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
                 0 <= i <= lists@.len(),
@@ -6831,6 +6840,7 @@ impl BufferPool {
                     self.inv(),
                     keeps_outputs(*old(self), *self),
                     super::reclaim_frame(*old(self), *self),
+                    self.workload.owners == old(self).workload.owners,
                     self.workload.now == old(self).workload.now,
                     self.topology.regions@.len() == old(self).topology.regions@.len(),
                     0 <= i < lists@.len(),
@@ -7071,6 +7081,7 @@ impl BufferPool {
             final(self).workload.owners == old(self).workload.owners,
             final(self).store.cache == old(self).store.cache,
             final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).handoffs.lends == old(self).handoffs.lends,
             final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
@@ -7095,6 +7106,7 @@ impl BufferPool {
                     self.store.cache == old(self).store.cache,
                     self.handoffs.imported_sources == old(self).handoffs.imported_sources,
                     self.handoffs.borrows == old(self).handoffs.borrows,
+                    self.handoffs.lends == old(self).handoffs.lends,
                     self.paging.placing == old(self).paging.placing,
                     self.store.blocks@ == old(self).store.blocks@,
                     0 <= i <= paged.pages@.len(),
@@ -7276,6 +7288,7 @@ impl BufferPool {
             final(self).topology.sessions == old(self).topology.sessions,
             super::regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
             super::reclaim_frame(*old(self), *final(self)),
+            final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
     {
         proof {
             reveal(super::dirty_ledgers_wf);
@@ -7309,6 +7322,7 @@ impl BufferPool {
                 self.topology.sessions == old(self).topology.sessions,
                 super::regions_units_le(old(self).topology.regions@, self.topology.regions@),
                 super::reclaim_frame(*old(self), *self),
+                self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
                 0 <= k <= dirty@.len(),
             decreases dirty@.len() - k,
         {
@@ -7338,6 +7352,7 @@ impl BufferPool {
             final(self).topology.regions@ == old(self).topology.regions@,
             final(self).topology.sessions == old(self).topology.sessions,
             final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
             final(self).workload.copies == old(self).workload.copies,
             final(self).handoffs.borrows == old(self).handoffs.borrows,
             final(self).paging.placing == old(self).paging.placing,
@@ -7391,6 +7406,7 @@ impl BufferPool {
             final(self).topology.sessions == old(self).topology.sessions,
             super::regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
             super::reclaim_frame(*old(self), *final(self)),
+            final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
     {
         let dirty = self.flush_dirty_ledgers(false);
         let mut shrink_targets: Vec<(u8, u64, u32)> = Vec::new();
@@ -7425,6 +7441,7 @@ impl BufferPool {
                 self.topology.sessions == old(self).topology.sessions,
                 super::regions_units_le(old(self).topology.regions@, self.topology.regions@),
                 super::reclaim_frame(*old(self), *self),
+                self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
                 0 <= si <= shrink_targets@.len(),
             decreases shrink_targets@.len() - si,
         {
@@ -7452,6 +7469,7 @@ impl BufferPool {
                 self.topology.sessions == old(self).topology.sessions,
                 super::regions_units_le(old(self).topology.regions@, self.topology.regions@),
                 super::reclaim_frame(*old(self), *self),
+                self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
                 0 <= k <= dirty@.len(),
             decreases dirty@.len() - k,
         {

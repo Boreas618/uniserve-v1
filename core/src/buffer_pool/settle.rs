@@ -344,6 +344,7 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
             groups_deferred_weight(final(self).workload.groups.vals_spec())
                 <= groups_deferred_weight(old(self).workload.groups.vals_spec()) + after_in@.len() + 1,
             after_in@.len() > 0 ==> groups_deferred_weight(final(self).workload.groups.vals_spec())
@@ -871,6 +872,7 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).workload.owners == old(self).workload.owners,
             groups_deferred_weight(final(self).workload.groups.vals_spec())
                 <= groups_deferred_weight(old(self).workload.groups.vals_spec()) + 1,
             super::borrows_preserved(*old(self), *final(self)),
@@ -1254,6 +1256,7 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
             super::borrows_preserved(*old(self), *final(self)),
             super::live_copies_preserved(*old(self), *final(self)),
     {
@@ -1284,6 +1287,7 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
             super::borrows_preserved(*old(self), *final(self)),
             super::live_copies_preserved(*old(self), *final(self)),
     {
@@ -1303,6 +1307,7 @@ impl BufferPool {
                 keeps_outputs(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
+                self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
                 super::borrows_preserved(*old(self), *self),
                 super::live_copies_preserved(*old(self), *self),
             decreases groups_deferred_weight(self.workload.groups.vals_spec()), if keep_going { 1int } else { 0int },
@@ -1351,6 +1356,7 @@ impl BufferPool {
                     keeps_outputs(*old(self), *self),
                     self.workload.now == old(self).workload.now,
                     self.topology.regions@.len() == old(self).topology.regions@.len(),
+                    self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
                     self.workload.groups.keys_spec().len() == n_groups,
                     0 <= gi <= n_groups,
                     groups_deferred_weight(self.workload.groups.vals_spec()) + due_list_weight(due.view()) == start_weight,
@@ -1388,6 +1394,7 @@ impl BufferPool {
                         keeps_outputs(*old(self), *self),
                         self.workload.now == old(self).workload.now,
                         self.topology.regions@.len() == old(self).topology.regions@.len(),
+                        self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
                         self.workload.groups.keys_spec().len() == n_groups,
                         self.workload.groups.vals_spec().len() == n_groups,
                         gi < n_groups,
@@ -1675,6 +1682,7 @@ impl BufferPool {
                     keeps_outputs(*old(self), *self),
                     self.workload.now == old(self).workload.now,
                     self.topology.regions@.len() == old(self).topology.regions@.len(),
+                    self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
                     groups_deferred_weight(self.workload.groups.vals_spec()) + due_list_weight(due.view()) <= start_weight,
                     progress ==> groups_deferred_weight(self.workload.groups.vals_spec()) + due_list_weight(due.view()) < start_weight,
                     held_eq(self._ghost_priv@, orig_gp),
@@ -1876,6 +1884,7 @@ impl BufferPool {
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
             match res {
                 Some(w) => deferred_work_weight(w) == 1
                     && (forall|b: BlockId| deferred_commit_refs(w, b) == 0)
@@ -1903,6 +1912,7 @@ impl BufferPool {
                         keeps_pending_commits(*old(self), *self),
                         keeps_outputs(*old(self), *self),
                         super::reclaim_frame(*old(self), *self),
+                        self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
                         self.workload.now == old(self).workload.now,
                         self.topology.regions@.len() == old(self).topology.regions@.len(),
                         self.workload.groups == old(self).workload.groups,
@@ -2068,6 +2078,7 @@ impl BufferPool {
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
             super::reclaim_frame(*old(self), *final(self)),
     {
         let region = self.store.region(block);
@@ -2248,6 +2259,7 @@ impl BufferPool {
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@ == old(self).topology.regions@,
             final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
             final(self).handoffs.borrows == old(self).handoffs.borrows,
             final(self).paging.placing == old(self).paging.placing,
             final(self).workload.copies == old(self).workload.copies,

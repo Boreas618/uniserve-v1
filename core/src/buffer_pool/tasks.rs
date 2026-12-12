@@ -628,6 +628,7 @@ impl BufferPool {
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
             match res {
                 Some(Deferred::Replicate { rest, .. }) => rest@.len() == 0,
                 None => true,
@@ -849,6 +850,7 @@ impl BufferPool {
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
                 self.workload.groups == old(self).workload.groups,
+                self.workload.owners == old(self).workload.owners,
                 self.workload.copies == old(self).workload.copies,
                 self.handoffs.borrows == old(self).handoffs.borrows,
                 self.paging.placing == old(self).paging.placing,
