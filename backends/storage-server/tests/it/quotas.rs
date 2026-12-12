@@ -1846,6 +1846,139 @@ fn partial_reclaim_renotifies_exact_remaining_shortfall() {
     let _target_worker = target_thread.join().unwrap();
 }
 
+/// The next Reclaim event `head` receives, failing the test on anything else.
+fn next_reclaim(head: &mut Client) -> u64 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    match head.wait_next_event(None, Some(deadline)).unwrap() {
+        ::storage::client::Wait::Done((::storage::protocol::Event::Reclaim { gpu, bytes }, _)) => {
+            assert_eq!(gpu, GPU);
+            bytes
+        }
+        other => panic!("expected Event::Reclaim, got {other:?}"),
+    }
+}
+
+/// A transfer context that a successor's own transfer session pins, and that overruns the
+/// quota beside the successor's waiting reservation, is no release the reservation can wait
+/// for: the session ends only after the predecessor retires. The predecessor is told the
+/// reservation's whole current gap, its ledger shortfall plus the overrun, both when the
+/// overrun appears and after the overrun took the bytes the predecessor released; the
+/// reservation completes once the predecessor frees that gap.
+#[test]
+fn overrun_beside_a_waiting_reservation_names_the_whole_gap_to_the_predecessor() {
+    use ::storage::protocol::{
+        ContextBytes, Link, LinkBandwidth, LinkEnd, Request as ServerRequest,
+    };
+
+    let (server, mut transfer, _transfer_keepalive, _handoff_dir) =
+        crate::server::with_transfer_client();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let measured = transfer
+        .submit(
+            &ServerRequest::Measured {
+                bandwidths: ::storage::protocol::Bandwidths {
+                    links: vec![LinkBandwidth {
+                        link: Link {
+                            source: LinkEnd::Host,
+                            destination: LinkEnd::Host,
+                        },
+                        bytes_per_second: 1 << 30,
+                    }],
+                    ..::storage::protocol::Bandwidths::default()
+                },
+                contexts: vec![ContextBytes {
+                    gpu: GPU,
+                    bytes: 300,
+                }],
+                platform: None,
+                granularities: vec![(GPU, 1)],
+            },
+            &[],
+        )
+        .unwrap();
+    transfer
+        .wait_response(measured, None, Some(deadline))
+        .unwrap();
+
+    let mut daemon = head(&server.socket);
+    let claim = daemon
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    daemon.publish(vec![1]).unwrap();
+    daemon
+        .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+
+    let mut pred_head = Client::connect(
+        &server.socket,
+        Role::Head {
+            deployment: "model".to_owned(),
+            epoch: 1,
+            generation: 1,
+            claim: Some(claim),
+        },
+    )
+    .unwrap();
+    let mut pred_worker = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+    pred_worker
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 900)])
+        .unwrap();
+
+    // The successor's head holds a transfer session on the GPU, as an epoch update's target
+    // does from its start until its predecessor retires.
+    let mut succ_head = Client::connect(
+        &server.socket,
+        Role::Head {
+            deployment: "model".to_owned(),
+            epoch: 2,
+            generation: 2,
+            claim: Some(claim),
+        },
+    )
+    .unwrap();
+    succ_head.open_session(vec![GPU]).unwrap();
+
+    // The successor reserves 500 bytes of the 1000-byte quota the predecessor fills to 900:
+    // its shortfall is 400 bytes.
+    let socket = server.socket.clone();
+    let succ_thread = std::thread::spawn(move || {
+        let mut succ_worker = epoch_worker(&socket, scope("text", 0), 2, claim);
+        succ_worker
+            .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 500)])
+            .unwrap();
+        succ_worker
+    });
+    assert_eq!(next_reclaim(&mut pred_head), 400);
+
+    // The session's context settles 300 bytes while only 100 are left in the quota: the
+    // remaining 200 bytes stand as an overrun, and the reservation's gap becomes 500 bytes of
+    // ledger shortfall plus the 200-byte overrun.
+    transfer.window_begin(GPU).unwrap();
+    transfer
+        .window_end(GPU, 2000, StorageTag::TransferContext, 300)
+        .unwrap();
+    assert_eq!(next_reclaim(&mut pred_head), 700);
+
+    // The predecessor releases 150 bytes and reports its pass: the overrun absorbs them and
+    // drops to 50 bytes, so the gap is still 500 bytes of ledger shortfall plus the overrun.
+    pred_worker
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 750)])
+        .unwrap();
+    pred_head.reclaimed(GPU, false).unwrap();
+    let mut asked = next_reclaim(&mut pred_head);
+    while asked != 550 {
+        assert!(asked < 550, "the predecessor was asked for {asked} bytes");
+        asked = next_reclaim(&mut pred_head);
+    }
+
+    // Releasing those 550 bytes absorbs the overrun and admits the reservation.
+    pred_worker
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 200)])
+        .unwrap();
+    pred_head.reclaimed(GPU, false).unwrap();
+    let _succ_worker = succ_thread.join().unwrap();
+}
+
 /// An engine head whose reclaim pass failed is not taken for an exhausted epoch: the request
 /// that waited for its memory is refused with the cause of the failure, and a pass the head
 /// completes afterwards is answered as an exhausted one again.
@@ -4531,8 +4664,9 @@ fn older_epoch_overrun_and_raise_never_target_newer_same_deployment_epoch() {
     }
 
     // While epoch 2 is queued in `ReclaimQueue` AND holds `cache_segment 2/0`, older epoch 1
-    // settles a 200 B `WindowEnd` overrun: epoch 1 must self-absorb (`Event::Reclaim(200)` to
-    // epoch 1) and must NOT target epoch 2 or evict epoch 2's pending reserve.
+    // settles a 200 B `WindowEnd` overrun: epoch 1 must self-absorb and must NOT target epoch 2
+    // or evict epoch 2's pending reserve. Epoch 1 is told the waiting reserve's whole gap: its
+    // 150 B shortfall plus the 200 B overrun (`Event::Reclaim(350)`).
     let wb = pred_worker
         .submit(&ServerRequest::WindowBegin { gpu: GPU }, &[])
         .unwrap();
@@ -4553,9 +4687,9 @@ fn older_epoch_overrun_and_raise_never_target_newer_same_deployment_epoch() {
     match pred_head.wait_next_event(None, Some(deadline)).unwrap() {
         ::storage::client::Wait::Done((Event::Reclaim { gpu, bytes }, _)) => {
             assert_eq!(gpu, GPU);
-            assert_eq!(bytes, 200);
+            assert_eq!(bytes, 350);
         }
-        other => panic!("expected self-absorption Event::Reclaim(200) on epoch 1, got {other:?}"),
+        other => panic!("expected self-absorption Event::Reclaim(350) on epoch 1, got {other:?}"),
     }
     assert!(
         matches!(
