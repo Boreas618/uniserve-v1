@@ -5,9 +5,8 @@
 //! the deployment's `sanitizer_config`; this controller decides nothing while an
 //! update prepares ([`TrialPhase::Preparing`]).
 //!
-//! - During [`TrialPhase::Trial`], reads the series the base publishes of the trial
-//!   (`hlse::controller::TRIAL_*`) and the deployment's own series: the share of the trial's
-//!   requests that failed, what each bounded metric added up over the trial, and, once a whole
+//! - During [`TrialPhase::Trial`], uses the trial's request counts to compute the failure rate.
+//!   The deployment's series provide the sum of each bounded metric and, once a whole
 //!   [`Thresholds::window`] of the trial passed, the target's average step and throughput over
 //!   that window against the kept side's before the switch. Any breach returns
 //!   `Some(trial.kept)`, telling the base to switch directly back to the kept side without
@@ -34,8 +33,8 @@ use std::collections::BTreeMap;
 
 pub use hlse::controller::TargetLost;
 use hlse::controller::{
-    self, Controller, TRIAL_KEPT_STEP_SECONDS, TRIAL_KEPT_TOKENS_PER_SECOND, TRIAL_REQUESTS_ENDED,
-    TRIAL_REQUESTS_FAILED, TRIAL_STEP_SECONDS, TRIAL_TOKENS_PER_SECOND, Trial, TrialPhase,
+    self, Controller, TRIAL_KEPT_STEP_SECONDS, TRIAL_KEPT_TOKENS_PER_SECOND, TRIAL_STEP_SECONDS,
+    TRIAL_TOKENS_PER_SECOND, Trial, TrialPhase,
 };
 use hlse::options::Options;
 use hlse::register;
@@ -153,14 +152,13 @@ impl TrialJudge {
         let thresholds = &self.thresholds;
         let kept = || Some(trial.kept.clone());
 
-        // The trial's requests and the deployment's metrics are read over the whole trial: the
-        // base publishes the requests' counters from the trial's beginning on.
-        if let Some(limit) = thresholds.failure_rate {
-            let ended = stats(TRIAL_REQUESTS_ENDED).window(elapsed).sum();
-            let failed = stats(TRIAL_REQUESTS_FAILED).window(elapsed).sum();
-            if ended > 0.0 && (failed / ended) > limit {
-                return kept();
-            }
+        // A trial may begin partway through a statistics bucket. Deltas from the initial
+        // counts include exactly the requests that ended after the trial began.
+        if let Some(limit) = thresholds.failure_rate
+            && trial.requests_ended > 0
+            && trial.requests_failed as f64 / trial.requests_ended as f64 > limit
+        {
+            return kept();
         }
 
         for (metric, bound) in &thresholds.metrics {
@@ -277,6 +275,8 @@ mod tests {
             kept: kept.clone(),
             since: Instant::from_nanos(0),
             phase,
+            requests_ended: 0,
+            requests_failed: 0,
         }));
         base
     }
@@ -286,9 +286,15 @@ mod tests {
     #[test]
     fn the_default_thresholds_decide_nothing_on_a_trial() {
         let kept = options(&[]);
-        let mut base = judging(&kept, TrialPhase::Trial, 120_000_000_000);
-        base.series(TRIAL_REQUESTS_ENDED, 4.0);
-        base.series(TRIAL_REQUESTS_FAILED, 4.0);
+        let mut base = Base::default();
+        base.at(120_000_000_000);
+        base.set_trial(Some(Trial {
+            kept: kept.clone(),
+            since: Instant::from_nanos(0),
+            phase: TrialPhase::Trial,
+            requests_ended: 4,
+            requests_failed: 4,
+        }));
         base.series(TRIAL_KEPT_STEP_SECONDS, 0.001);
         base.series(TRIAL_STEP_SECONDS, 1.0);
         base.series("departed_tokens_total", 10.0);
@@ -317,7 +323,7 @@ mod tests {
     #[test]
     fn a_failure_rate_rolls_back_past_its_share() {
         let kept = options(&[]);
-        let mut base = judging(&kept, TrialPhase::Trial, 1_000_000_000);
+        let mut base = Base::default();
         let mut judge = TrialJudge::new(Thresholds {
             failure_rate: Some(0.25),
             step_time_regression: Some(0.1),
@@ -325,11 +331,24 @@ mod tests {
             ..Thresholds::default()
         });
 
-        base.series(TRIAL_REQUESTS_ENDED, 4.0);
-        base.series(TRIAL_REQUESTS_FAILED, 1.0);
+        // All requests end within the first partial second, before a complete bucket exists.
+        let trial = Trial {
+            kept: kept.clone(),
+            since: Instant::from_nanos(100_000_000),
+            phase: TrialPhase::Trial,
+            requests_ended: 4,
+            requests_failed: 1,
+        };
+        base.at(200_000_000);
+        base.set_trial(Some(trial.clone()));
         assert_eq!(base.run(|| judge.tune(&options(&[]))), None);
 
-        base.series(TRIAL_REQUESTS_FAILED, 2.0);
+        base.at(300_000_000);
+        base.set_trial(Some(Trial {
+            requests_ended: 5,
+            requests_failed: 2,
+            ..trial
+        }));
         assert_eq!(base.run(|| judge.tune(&options(&[]))), Some(kept));
     }
 

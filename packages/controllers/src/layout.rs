@@ -577,6 +577,8 @@ mod tests {
             kept,
             since: Instant::from_nanos(0),
             phase: TrialPhase::Trial,
+            requests_ended: 0,
+            requests_failed: 0,
         }));
         assert_eq!(tune_layout(&mut base, &mut layout, 2, 1), None);
         assert_eq!(layout.calls, 0);

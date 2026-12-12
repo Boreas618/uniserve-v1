@@ -520,6 +520,8 @@ impl Trial {
             kept: self.kept_options.clone(),
             since: hlse::time::Instant::from_nanos(self.began_ns),
             phase: hlse::controller::TrialPhase::Trial,
+            requests_ended: requests.0,
+            requests_failed: requests.1,
         };
         let trial = hlse::abi::encode(&trial_state).ok()?;
         Some(TrialSample {
@@ -703,7 +705,12 @@ mod tests {
         observer.record(2, 0, &stats(30_000, 10, 500));
         trial.sample((14, 2)).expect("the options encode");
         // A sample with no report since publishes no step again.
-        trial.sample((15, 2)).expect("the options encode");
+        let sample = trial.sample((15, 2)).expect("the options encode");
+        let published = hlse::abi::decode::<hlse::controller::Trial>(&sample.trial).unwrap();
+        assert_eq!(
+            (published.requests_ended, published.requests_failed),
+            (5, 1)
+        );
 
         let series = recorder.store().stats();
         let read = |name: &str| series.series(name).window(Duration::from_secs(60));

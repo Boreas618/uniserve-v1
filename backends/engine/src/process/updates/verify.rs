@@ -268,6 +268,8 @@ fn judge(
             kept: kept.clone(),
             since: hlse::time::Instant::from_nanos(now_ns),
             phase: hlse::controller::TrialPhase::Preparing,
+            requests_ended: 0,
+            requests_failed: 0,
         }),
         now_ns,
         series,
