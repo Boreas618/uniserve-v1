@@ -123,7 +123,7 @@ pub(crate) fn open_ranks_with(
         ranks.iter_mut().zip(specs),
         &union_groups,
         |rank| rank.model_runner.rank(),
-        |rank, spec, open_abort| open_rank(rank, spec, markers, store, open_abort),
+        |rank, spec, open_abort| open_rank(background, rank, spec, markers, store, open_abort),
     ) {
         Ok(opened) => opened,
         Err(error) => {
@@ -284,9 +284,10 @@ fn cleanup_failed_open(background: &Background, ranks: &mut [LoadedRank]) {
             .iter_mut()
             .enumerate()
             .map(|(index, rank)| {
-                std::thread::Builder::new()
-                    .name(format!("rank-open-cleanup-{index}"))
-                    .spawn_scoped(scope, move || {
+                background.spawn_scoped(
+                    std::thread::Builder::new().name(format!("rank-open-cleanup-{index}")),
+                    scope,
+                    move |background| {
                         let Loaded::Text(text) = &mut rank.loaded;
                         let member = text.runner.as_mut().and_then(Runner::leave_union);
                         drop(text.runner.take());
@@ -298,7 +299,8 @@ fn cleanup_failed_open(background: &Background, ranks: &mut [LoadedRank]) {
                         if let Some(member) = member {
                             let _ = member.release(background);
                         }
-                    })
+                    },
+                )
             })
             .collect();
         for handle in handles.into_iter().flatten() {
@@ -451,7 +453,7 @@ fn initial_single_held(
 /// Opens one rank over `region`, its KV region(s) of `units` units, the padding unit included, as
 /// the session numbers it, and the region's segment table `table` (steps 16-22, [`open_ranks`]).
 fn open_rank(
-    rank: &mut LoadedRank,
+    background: &Background, rank: &mut LoadedRank,
     region: Option<RankRegionSpec<'_>>,
     markers: Option<&Arc<crate::profiling::markers::Markers>>,
     store: &Arc<crate::stats::Store>,
@@ -672,7 +674,7 @@ fn open_rank(
             rank.media = Some(runner);
             return Ok(created);
         }
-        let mut runner = model_runner.runner(
+        let mut runner = model_runner.runner(background, 
             Arc::clone(&rank.model),
             config.clone(),
             Graphs::meta(Arc::clone(kernels), inputs),
@@ -828,7 +830,7 @@ fn open_rank(
         graphs.hold_planning(plan);
     }
     check_open_alive()?;
-    let runner = model_runner.runner(
+    let runner = model_runner.runner(background, 
         Arc::clone(&rank.model),
         config.clone(),
         graphs,
@@ -897,7 +899,7 @@ fn media_runner(
     Ok(MediaRunner::new(
         Arc::clone(&rank.model),
         (functions, captures),
-        (graphs, buffers, rank.peaks.inputs),
+        (graphs, buffers, (rank.peaks.inputs, rank.peaks.buffers)),
         stream,
         Arc::clone(cache),
         model_runner.partitionings(&rank.block_axes),

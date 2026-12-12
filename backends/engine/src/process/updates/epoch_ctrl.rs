@@ -709,7 +709,7 @@ impl EpochLoop {
         ));
     }
 
-    pub(super) fn opened(&mut self, promote_gen: u64, opened: Result<epoch::Opening>) {
+    pub(super) fn opened(&mut self, background: &Background, promote_gen: u64, opened: Result<epoch::Opening>) {
         if self.storage.promote_gen != promote_gen {
             return;
         }
@@ -780,7 +780,7 @@ impl EpochLoop {
         {
             self.dispatch(FnJob::new(
                 Lane::Serial,
-                move |_| settle_retired_predecessor(&schedulers, &binding, predecessor),
+                move |_| settle_retired_predecessor(background, &schedulers, &binding, predecessor),
                 move |retired, proc| {
                     if retired && proc.storage.relist_predecessor == Some(predecessor) {
                         proc.storage.relist_predecessor = None;
@@ -1046,7 +1046,7 @@ impl EpochLoop {
                         );
                     }
                 }
-                proc.draining(epoch, drain_gen, replies, idle_replies);
+                proc.draining(background, epoch, drain_gen, replies, idle_replies);
             },
         ));
     }

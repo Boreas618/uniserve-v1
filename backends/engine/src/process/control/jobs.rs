@@ -105,13 +105,14 @@ pub(crate) trait Job: Send + 'static {
     /// `background`, and returns the typed outcome. No lane serves an online step.
     fn run(self, background: &Background) -> Self::Output;
 
-    /// Applies the job's outcome on the control thread.
-    fn finish(output: Self::Output, proc: &mut EpochLoop);
+    /// Applies the job's outcome on the control thread, whose capability of background work is
+    /// `background`.
+    fn finish(output: Self::Output, proc: &mut EpochLoop, background: &Background);
 }
 
 /// Type-erased completion applied on the control thread (`EpochLoop::serve`).
 pub(crate) trait Finished: Send {
-    fn apply(self: Box<Self>, proc: &mut EpochLoop);
+    fn apply(self: Box<Self>, proc: &mut EpochLoop, background: &Background);
 }
 
 /// Boxed completion sent from a worker lane back to the control thread.
@@ -120,16 +121,16 @@ pub(crate) type Done = Box<dyn Finished>;
 struct FinishedJob<J: Job>(J::Output);
 
 impl<J: Job> Finished for FinishedJob<J> {
-    fn apply(self: Box<Self>, proc: &mut EpochLoop) {
-        J::finish(self.0, proc);
+    fn apply(self: Box<Self>, proc: &mut EpochLoop, background: &Background) {
+        J::finish(self.0, proc, background);
     }
 }
 
 struct Callback<F>(F);
 
-impl<F: FnOnce(&mut EpochLoop) + Send + 'static> Finished for Callback<F> {
-    fn apply(self: Box<Self>, proc: &mut EpochLoop) {
-        (self.0)(proc);
+impl<F: FnOnce(&mut EpochLoop, &Background) + Send + 'static> Finished for Callback<F> {
+    fn apply(self: Box<Self>, proc: &mut EpochLoop, background: &Background) {
+        (self.0)(proc, background);
     }
 }
 
@@ -158,9 +159,12 @@ pub(crate) struct ControlHandle {
 }
 
 impl ControlHandle {
-    /// Enqueues `apply` to run on the control thread. Returns `false` if the control thread has
-    /// already exited.
-    pub(crate) fn post(&self, apply: impl FnOnce(&mut EpochLoop) + Send + 'static) -> bool {
+    /// Enqueues `apply` to run on the control thread, with the control thread's capability.
+    /// Returns `false` if the control thread has already exited.
+    pub(crate) fn post(
+        &self,
+        apply: impl FnOnce(&mut EpochLoop, &Background) + Send + 'static,
+    ) -> bool {
         self.tx.send(Box::new(Callback(apply))).is_ok()
     }
 }
@@ -460,7 +464,7 @@ where
         (self.front, self.id, (self.work)(background))
     }
 
-    fn finish((front, id, result): Self::Output, proc: &mut EpochLoop) {
+    fn finish((front, id, result): Self::Output, proc: &mut EpochLoop, _: &Background) {
         proc.operated(front, id, result);
     }
 }
@@ -477,7 +481,7 @@ pub(crate) struct FnJob<W, F, O> {
 impl<W, F, O> FnJob<W, F, O>
 where
     W: FnOnce(&Background) -> O + Send + 'static,
-    F: FnOnce(O, &mut EpochLoop) + Send + 'static,
+    F: FnOnce(O, &mut EpochLoop, &Background) + Send + 'static,
     O: Send + 'static,
 {
     pub(crate) fn new(lane: Lane, work: W, finish: F) -> Self {
@@ -493,7 +497,7 @@ where
 impl<W, F, O> Job for FnJob<W, F, O>
 where
     W: FnOnce(&Background) -> O + Send + 'static,
-    F: FnOnce(O, &mut EpochLoop) + Send + 'static,
+    F: FnOnce(O, &mut EpochLoop, &Background) + Send + 'static,
     O: Send + 'static,
 {
     type Output = (O, F);
@@ -506,8 +510,8 @@ where
         ((self.work)(background), self.finish)
     }
 
-    fn finish((output, finish): Self::Output, proc: &mut EpochLoop) {
-        finish(output, proc);
+    fn finish((output, finish): Self::Output, proc: &mut EpochLoop, background: &Background) {
+        finish(output, proc, background);
     }
 }
 
@@ -540,7 +544,7 @@ impl<F: FnOnce(&Background) + Send + 'static> Job for SilentJob<F> {
         (self.work)(background);
     }
 
-    fn finish((): (), _proc: &mut EpochLoop) {}
+    fn finish((): (), _proc: &mut EpochLoop, _: &Background) {}
 }
 
 #[cfg(test)]
@@ -568,7 +572,7 @@ mod tests {
             self.value
         }
 
-        fn finish(_output: usize, _proc: &mut EpochLoop) {}
+        fn finish(_output: usize, _proc: &mut EpochLoop, _: &Background) {}
     }
 
     #[test]

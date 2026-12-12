@@ -1354,7 +1354,7 @@ impl WeightBinding {
     /// As [`Self::instantiate_here`], or a peer's failure.
     pub(crate) fn instantiate_graphs(&self) -> Result<()> {
         let responses = self.ask_peers(None, || DataOperation::InstantiateGraphs)?;
-        let here = self.instantiate_here();
+        let here = self.instantiate_here(background);
         both(here, expect_unit(responses)).map(drop)
     }
 
@@ -1367,7 +1367,7 @@ impl WeightBinding {
     /// `EpochContext::current()`, ensuring at most one GPU holds `lock_device_window` and
     /// Storage Server `WindowBegin` at any instant, and stopping immediately on the first error
     /// or `epoch_shutting_down()`), and installs completed executables back in microseconds.
-    fn instantiate_here(&self) -> Result<()> {
+    fn instantiate_here(&self, background: &Background) -> Result<()> {
         if self.ranks.is_empty() {
             return Ok(());
         }
@@ -1653,7 +1653,7 @@ impl WeightBinding {
                 OperatedReply::Unit
             }
             Op::ReserveServing => {
-                self.reserve_serving()?;
+                self.reserve_serving(background)?;
                 OperatedReply::Unit
             }
             Op::SettleProcess => {
