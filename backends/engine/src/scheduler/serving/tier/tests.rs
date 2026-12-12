@@ -263,14 +263,23 @@ fn finish_listing(
     pool: &mut QueuePair,
     keys: Vec<(Key, u8, u16, u8, u64, u64)>,
 ) {
-    sched.step();
-    for (id, req) in drain_requests(pool) {
-        if matches!(req, PoolRequest::List) {
-            push_completion(pool, id, Completion::Listing { keys: keys.clone() });
+    // Answer every `Request::List` the scheduler queued (for example, `AttachHost`'s catalogue
+    // listing followed by an explicit `Message::Relist`): each `List` occupies the cold lane's
+    // whole completion ring budget while unanswered, so dropping a subsequent `List` without
+    // completing it would block every later cold-lane request (`Evict`, `EvictHost`).
+    loop {
+        sched.step();
+        let mut listed = false;
+        for (id, req) in drain_requests(pool) {
+            if matches!(req, PoolRequest::List) {
+                push_completion(pool, id, Completion::Listing { keys: keys.clone() });
+                listed = true;
+            }
+        }
+        if !listed {
+            break;
         }
     }
-    sched.step();
-    let _ = drain_requests(pool);
 }
 
 fn gen_request(id: u64, prompt: Vec<u32>) -> Request {
