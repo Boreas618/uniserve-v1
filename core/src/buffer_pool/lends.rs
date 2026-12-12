@@ -2056,7 +2056,7 @@ impl BufferPool {
     /// Ends the transfer of the lend of `client`'s `owner`: the importing session's borrow of
     /// its blocks is released, and what nothing else holds is reclaimed. Returns whether such a
     /// transfer stood.
-    fn end_transfer(&mut self, client: ClientId, owner: OwnerId) -> (ended: bool)
+    pub(crate) fn end_transfer(&mut self, client: ClientId, owner: OwnerId) -> (ended: bool)
         requires
             old(self).inv(),
         ensures
