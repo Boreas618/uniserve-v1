@@ -428,6 +428,7 @@ impl Local {
                 reply.kind = Some(reply::Kind::Gpus(super::gpus::node_gpus_report(
                     &query.host,
                     &self.gpus_path,
+                    self.supervisor.devices(),
                 )));
             }
             Some(request::Kind::Nodes(_)) => {
