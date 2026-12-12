@@ -1,8 +1,10 @@
 """The ``hlse-compile`` program: the compile cache's environment.
 
-The compile cache (``backends/builder``) runs it for three things:
+The compile cache (``backends/builder``) runs it as ``python -m hlse_compile``
+with the shared environment's interpreter and the sysroot's sources of this
+package and of ``hlse_kernels`` on ``PYTHONPATH``, for three things:
 
-``hlse-compile toolchain --json``
+``python -m hlse_compile toolchain --json``
     prints the toolchain description (:mod:`hlse_compile.toolchain`), which
     the cache reads once and digests into every key.
 
@@ -16,7 +18,7 @@ The compile cache (``backends/builder``) runs it for three things:
     source's build module states ``compile(request)``, which calls
     :mod:`hlse_compile.cuda`'s routines.
 
-``hlse-compile provision PIN --cache DIR``
+``python -m hlse_compile provision PIN --cache DIR``
     fetches and verifies a pinned third-party source into the cache of pins
     (:mod:`hlse_compile.fetch`): what the compile cache runs for each pinned
     file a compile job missed, since a job only reads the cache.
