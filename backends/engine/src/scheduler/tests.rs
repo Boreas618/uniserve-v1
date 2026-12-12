@@ -4534,42 +4534,63 @@ fn complete_batch_with_token(batch: ScheduleOutput, committed: u32, token: u32) 
 /// Builds a CPU scheduler with full prefill + decode buckets and a handoff transport so
 /// `SetTransfer` tests drive real prefill/decode batches and `Input::Lend` completions cleanly.
 fn make_transfer_scheduler() -> DualSchedulerFixture {
+    transfer_scheduler(false)
+}
+
+/// [`make_transfer_scheduler`] over a KV region of its own (`dual = false`), or over a dual
+/// arena whose writable half (`kv-rw`, the class's first region, where every page of a request is
+/// placed) and read-only half (`kv-ro`) take 64 units each (`dual = true`).
+fn transfer_scheduler(dual: bool) -> DualSchedulerFixture {
     let mut pool = QueuePair::create(1 << 20, 1).unwrap();
     let engine = QueuePair::open(pool.duplicate().unwrap(), true).unwrap();
     let mut scratch = Vec::new();
     while pool.next_request(&mut scratch).unwrap() {}
     let group_id = GroupId(0);
+    let kv = |name: &str| Region {
+        name: name.to_owned(),
+        tier: Medium::Device,
+        space: "kv".to_owned(),
+        unit_bytes: PAGE,
+        part_bytes: PAGE,
+        reserved: 0,
+        units: 64,
+        limit: 128,
+        segments: Vec::new(),
+        memory: String::new(),
+    };
+    let slots = Region {
+        name: "slots 1".to_owned(),
+        tier: Medium::Device,
+        space: "slots 1".to_owned(),
+        unit_bytes: 256,
+        part_bytes: 256,
+        reserved: 0,
+        units: 4,
+        limit: 4,
+        segments: Vec::new(),
+        memory: String::new(),
+    };
+    let (regions, kv_regions, opened_regions, limits) = if dual {
+        (
+            vec![kv("kv-rw"), kv("kv-ro"), slots],
+            vec![0, 1],
+            vec![(0, 64), (1, 64), (2, 4)],
+            vec![128, 128, 4],
+        )
+    } else {
+        (
+            vec![kv("kv-rw"), slots],
+            vec![0],
+            vec![(0, 64), (1, 4)],
+            vec![128, 4],
+        )
+    };
     let layout = Open {
         oldest: runtime::VERSIONS.oldest(),
         newest: Some(runtime::VERSIONS.newest()),
         epoch: 1,
         trial: false,
-        regions: vec![
-            Region {
-                name: "kv-rw".to_owned(),
-                tier: Medium::Device,
-                space: "kv".to_owned(),
-                unit_bytes: PAGE,
-                part_bytes: PAGE,
-                reserved: 0,
-                units: 64,
-                limit: 128,
-                segments: Vec::new(),
-                memory: String::new(),
-            },
-            Region {
-                name: "slots 1".to_owned(),
-                tier: Medium::Device,
-                space: "slots 1".to_owned(),
-                unit_bytes: 256,
-                part_bytes: 256,
-                reserved: 0,
-                units: 4,
-                limit: 4,
-                segments: Vec::new(),
-                memory: String::new(),
-            },
-        ],
+        regions,
         classes: vec![
             Class {
                 units: 1,
@@ -4593,16 +4614,16 @@ fn make_transfer_scheduler() -> DualSchedulerFixture {
             id: group_id,
             memory: "memory".to_owned(),
             slots: 16,
-            regions: vec![vec![0], Vec::new()],
+            regions: vec![kv_regions, Vec::new()],
             receives: Vec::new(),
             parts: Vec::new(),
         }],
         schedulers: vec![vec![group_id]],
     };
     let opened = Opened {
-        regions: vec![(0, 64), (1, 4)],
-        segments: vec![Segments::default(), Segments::default()],
-        limits: vec![128, 4],
+        segments: vec![Segments::default(); opened_regions.len()],
+        regions: opened_regions,
+        limits,
         registers: vec![Registers { completed: vec![0] }],
         session: 1,
         version: Some(runtime::VERSIONS.newest()),
@@ -9944,5 +9965,196 @@ fn segment_holders_name_the_owner_of_each_segment() {
     assert!(
         holders[1].holders.is_empty(),
         "no page lies past the request's page"
+    );
+}
+
+/// The writable half of a dual arena gives back the handles it borrows of its read-only half only
+/// by unmapping every slot from its lowest borrowed one (its floor) on, so the release plan names
+/// each request whose page lies past the floor as a holder of that return, and no other. While
+/// the writable half is fenced at the floor, no page of a later request lies past it: it waits
+/// while the units below the floor are taken and lies in the room a request below the floor
+/// leaves when it ends.
+#[test]
+fn a_writable_floor_names_its_holders_and_keeps_new_pages_below() {
+    let DualSchedulerFixture {
+        mut sched,
+        mut pool,
+        submitted,
+        stamped,
+        ..
+    } = transfer_scheduler(true);
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+    let writable = (0..=u32::from(u8::MAX))
+        .find(|&arena| sched.dual_pair(arena).is_some_and(|(rw, _)| rw == arena))
+        .expect("the fixture has a dual arena");
+    let region = u8::try_from(writable).unwrap();
+    let length = std::num::NonZeroU32::new(16).unwrap();
+
+    let owner_of = |sched: &Scheduler, id: proto::request::RequestId| {
+        sched
+            .requests
+            .get(&id)
+            .and_then(|entry| entry.owner)
+            .map(|(owner, _)| owner)
+            .expect("a running request has an owner")
+    };
+    // The pool asks the allocator to place one writable page of request `id`'s context, as it
+    // does for a step that grows it (`Completion::Upcall`); returns where the allocator placed it.
+    let mut question = 0_u64;
+    let mut place = |sched: &mut Scheduler, pool: &mut QueuePair, id| -> Option<u64> {
+        question += 1;
+        let demand = storage::runtime::Demand {
+            owner: owner_of(sched, id),
+            context: 0,
+            position: 16,
+            arena: writable,
+            bytes: PAGE,
+            align: PAGE,
+            optional: false,
+            copy_of: None,
+        };
+        push_completion(
+            pool,
+            RequestId(0),
+            Completion::Upcall {
+                question,
+                migrate: false,
+                arena: Some(writable),
+                demands: vec![demand],
+                held: None,
+            },
+        );
+        sched.step();
+        drain_requests(pool)
+            .into_iter()
+            .find_map(|(_, request)| match request {
+                Request::Reply {
+                    question: answered,
+                    offsets,
+                    ..
+                } if answered == question => Some(offsets.first().copied().flatten()),
+                _ => None,
+            })
+            .expect("the allocator answers the pool's question")
+    };
+    // The writable pages of request `id`, as `(offset, bytes)`.
+    let pages_of = |sched: &Scheduler, id: proto::request::RequestId| -> Vec<(u64, u64)> {
+        let owner = Some(owner_of(sched, id));
+        sched
+            .allocator
+            .held_past(writable, 0)
+            .into_iter()
+            .filter(|&(_, _, holder)| holder == owner)
+            .map(|(offset, bytes, _)| (offset, bytes))
+            .collect()
+    };
+    // The pool frees the writable pages `pages` of an owner that ended or was swapped out.
+    let free = |sched: &mut Scheduler, pool: &mut QueuePair, pages: &[(u64, u64)]| {
+        let pages = pages
+            .iter()
+            .map(|&(offset, bytes)| Page {
+                arena: writable,
+                offset,
+                bytes,
+            })
+            .collect();
+        push_completion(pool, RequestId(0), Completion::Freed { pages });
+        sched.step();
+    };
+    // Completes every batch in flight with no further step formed.
+    let settle = |sched: &mut Scheduler, pool: &mut QueuePair| {
+        sched.lifecycle.paused = true;
+        let batches: Vec<ScheduleOutput> = std::mem::take(&mut *submitted.lock().unwrap());
+        for batch in batches {
+            sched.apply(complete_batch_with_token(batch, 16, 42));
+        }
+        let _ = pump_pool_for_transfer(sched, pool, &stamped, 8);
+    };
+
+    // Admits request `id`: the pool attaches its owner to a slot of its own, and its prefill
+    // completes with no further step formed.
+    let mut slot = 0_u32;
+    let mut admit = |sched: &mut Scheduler, pool: &mut QueuePair, id: proto::request::RequestId| {
+        sched.resume();
+        sched.apply(Message::AddRequest(
+            gen_req(id.0, 16, false),
+            length,
+            Vec::new(),
+        ));
+        sched.step();
+        flush_stamped(sched, &stamped);
+        for (number, request) in drain_requests(pool) {
+            match request {
+                Request::Attach { .. } => {
+                    push_completion(pool, number, Completion::Attached { slot });
+                    slot += 1;
+                }
+                Request::Take { .. } => {
+                    push_completion(pool, number, Completion::Taken { blocks: Vec::new() });
+                }
+                _ => {}
+            }
+        }
+        let _ = pump_pool_for_transfer(sched, pool, &stamped, 8);
+        settle(sched, pool);
+    };
+
+    // Two running requests with their prompts placed and no step in flight.
+    let first = [
+        proto::request::RequestId(501),
+        proto::request::RequestId(502),
+    ];
+    for id in first {
+        admit(&mut sched, &mut pool, id);
+    }
+    let offsets = first.map(|id| {
+        place(&mut sched, &mut pool, id).expect("the empty writable half places the page")
+    });
+    let (below, holder, floor) = if offsets[0] < offsets[1] {
+        (first[0], first[1], offsets[1])
+    } else {
+        (first[1], first[0], offsets[0])
+    };
+    // The floor stands where the higher request's page starts, as if the slot that holds it
+    // mapped a borrowed handle.
+    assert!(
+        pages_of(&sched, below)
+            .iter()
+            .all(|&(offset, bytes)| offset + bytes <= floor),
+        "the two requests' pages lie apart"
+    );
+    let key = sched
+        .request_key(holder)
+        .expect("every admitted request has a key");
+
+    // The request whose page lies past the floor holds the return; the other does not.
+    let (reply, replies) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Holders(region, vec![floor], Arc::from([]), reply));
+    let found = replies.try_recv().expect("answered at once");
+    assert_eq!(found[0].holders, vec![(key, false)]);
+    assert!(!found[0].foreign);
+
+    // Fenced at the floor, the writable half places no page of a later request past it, though
+    // the units past the holder's page are free: while the units below the floor are taken the
+    // page waits unplaced, and once the request below the floor ended it lies in the room left.
+    sched.apply(Message::Fence(region, Some(floor)));
+    let later = proto::request::RequestId(503);
+    admit(&mut sched, &mut pool, later);
+    let fenced = place(&mut sched, &mut pool, later);
+    assert!(
+        fenced.is_none_or(|offset| offset + PAGE <= floor),
+        "no page lies past the fence: {fenced:?} (floor {floor})"
+    );
+    let ended = pages_of(&sched, below);
+    sched.apply(Message::Cancel(
+        below,
+        proto::request::FinishReason::Cancelled,
+    ));
+    let _ = pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 8);
+    free(&mut sched, &mut pool, &ended);
+    let placed = place(&mut sched, &mut pool, later).expect("the room below the floor takes it");
+    assert!(
+        placed + PAGE <= floor,
+        "the later page lies below the floor: {placed} (floor {floor})"
     );
 }
