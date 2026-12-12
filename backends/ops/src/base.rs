@@ -974,13 +974,28 @@ mod allocator_tests {
 // Execution hooks and handles
 // ---------------------------------------------------------------------------
 
-/// The host rendezvous of the ranks of one group that are threads of this process, before each
+/// The host rendezvous of the ranks of one group that are threads of this process, around each
 /// launch that waits on its device for the group's other ranks.
 ///
-/// One round of the meeting is one such launch of every rank: [`Meeting::meet`] returns on every
-/// rank once each of them has called it, so no rank's device waits in a launch for a rank whose
-/// thread has not reached it. Every rank issues the group's launches in the same order, so the
-/// `n`-th call of every rank belongs to the same launch.
+/// Each such launch takes two rounds of every rank. [`Meeting::meet`] returns on every rank once
+/// each of them has called it.
+///
+/// - Before the launch, so no rank's device waits in a launch for a rank whose thread has not
+///   reached it.
+/// - After the launch, once every rank issued its part, so no rank goes on past the launch while
+///   a peer has not issued it. The first use of a kernel (the first `cuKernelSetAttribute`, which
+///   cuBLASLt issues inside a first `cublasLtMatmul` and a native launch inside
+///   `cudaFuncSetAttribute`, and a lazily loaded module's first launch) takes a lock of the whole
+///   process and waits for its device to drain. A rank that went on to such a call while a peer
+///   in this process had not issued the launch would hold that lock for a device that waits for
+///   the peer, and the peer would queue on the lock in front of its part. Once every rank issued
+///   its part, every device that waits in the launch is waited for by kernels that are all
+///   issued, so the lock's wait for a drain ends. Ranks in other processes take no lock of this
+///   one.
+///
+/// The rounds wait for host threads, never for a device: the stream runs on behind the launch.
+/// Every rank issues the group's launches in the same order, so the `n`-th call of every rank
+/// belongs to the same round.
 ///
 /// A rank that will not come would hold the others in the meeting for good. Whoever learns that
 /// a rank stops (its epoch is cancelled, its worker retires, its device faults, its forward
@@ -1668,6 +1683,12 @@ impl Group {
             Some(meeting) if stream.capture_status()? == CaptureStatus::None => meeting.meet(),
             _ => Ok(()),
         }
+    }
+
+    /// Meets the group's other ranks in this process again once each issued the collective it
+    /// met for ([`Self::meet_host`]): the round after the launch of [`Meeting`]'s documentation.
+    pub(crate) fn meet_launched(&self, stream: &Stream) -> Result<()> {
+        self.meet_host(stream)
     }
 }
 
