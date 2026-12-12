@@ -691,25 +691,69 @@ impl ReplayPlan {
 /// How one [`Bisection`] divides a real batch between its matched-sample half-batches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BisectionKind {
-    /// Rows at even indices (`[0, 2, 4, ...]`) against rows at odd indices (`[1, 3, 5, ...]`).
-    Interleaved,
-    /// The first `B / 2` rows against the remaining rows.
-    Contiguous,
+    /// The rows whose index has bit `bit` clear against the rows whose index has it set
+    /// ([`row_bit_halves`]). Bit 0 parts even rows from odd ones; the highest bit parts the low
+    /// rows from the high ones.
+    RowBit { bit: u32 },
     /// The single row of a one-row batch, re-fed in two prefill passes split at `T / 2` tokens.
     Tokens,
 }
 
+/// Progress and log phases of the halves of the row-bit bisections, by bit and half. A batch of
+/// more than `2^16` rows is past what a replay shape states; its further bits share one name.
+const ROW_BIT_PHASES: [[&str; 2]; 16] = [
+    ["golden_row_bit_0_half_0", "golden_row_bit_0_half_1"],
+    ["golden_row_bit_1_half_0", "golden_row_bit_1_half_1"],
+    ["golden_row_bit_2_half_0", "golden_row_bit_2_half_1"],
+    ["golden_row_bit_3_half_0", "golden_row_bit_3_half_1"],
+    ["golden_row_bit_4_half_0", "golden_row_bit_4_half_1"],
+    ["golden_row_bit_5_half_0", "golden_row_bit_5_half_1"],
+    ["golden_row_bit_6_half_0", "golden_row_bit_6_half_1"],
+    ["golden_row_bit_7_half_0", "golden_row_bit_7_half_1"],
+    ["golden_row_bit_8_half_0", "golden_row_bit_8_half_1"],
+    ["golden_row_bit_9_half_0", "golden_row_bit_9_half_1"],
+    ["golden_row_bit_10_half_0", "golden_row_bit_10_half_1"],
+    ["golden_row_bit_11_half_0", "golden_row_bit_11_half_1"],
+    ["golden_row_bit_12_half_0", "golden_row_bit_12_half_1"],
+    ["golden_row_bit_13_half_0", "golden_row_bit_13_half_1"],
+    ["golden_row_bit_14_half_0", "golden_row_bit_14_half_1"],
+    ["golden_row_bit_15_half_0", "golden_row_bit_15_half_1"],
+];
+
 impl BisectionKind {
     /// Progress and log phase of half-batch `half` of a bisection of this kind.
     pub(crate) fn phase(self, half: usize) -> &'static str {
-        match (self, half) {
-            (Self::Interleaved, 0) => "golden_interleaved_half_0",
-            (Self::Interleaved, _) => "golden_interleaved_half_1",
-            (Self::Contiguous, 0) => "golden_contiguous_half_0",
-            (Self::Contiguous, _) => "golden_contiguous_half_1",
-            (Self::Tokens, _) => "golden_token_halves",
+        match self {
+            Self::RowBit { bit } => ROW_BIT_PHASES
+                .get(bit as usize)
+                .map_or("golden_row_bit_half", |halves| halves[half.min(1)]),
+            Self::Tokens => "golden_token_halves",
         }
     }
+}
+
+/// The row divisions a batch of `rows` rows (`rows >= 2`) is calibrated over: for each bit of
+/// a row index, the rows with the bit clear against the rows with it set, in index order.
+///
+/// A row's logits vary with the rows it is batched with, so the natural noise of a row is
+/// measured by replaying it beside other rows. Two distinct indices differ in some bit, so for
+/// every pair of rows one division puts them in different halves: every row is replayed both
+/// beside and apart from each other row. `ceil(log2(rows))` divisions are the fewest that part
+/// every pair, since `k` divisions tell at most `2^k` rows apart, and that count is the number
+/// of bits of the largest index. Every bit below that count has rows on both sides, so no half
+/// is empty.
+pub(crate) fn row_bit_halves(rows: usize) -> Vec<[Vec<usize>; 2]> {
+    let bits = match rows {
+        0 | 1 => 0,
+        _ => usize::BITS - (rows - 1).leading_zeros(),
+    };
+    (0..bits)
+        .map(|bit| {
+            let (set, clear): (Vec<usize>, Vec<usize>) =
+                (0..rows).partition(|row| (row >> bit) & 1 == 1);
+            [clear, set]
+        })
+        .collect()
 }
 
 /// One division of a real batch into matched-sample half-batches re-executed on `GoldenRef`.
@@ -731,8 +775,8 @@ pub(crate) struct CalibratedPlan {
     /// Full `B`-row plan executed on `GoldenRef` and on `Candidate`.
     pub(crate) full: ReplayPlan,
     /// Matched-sample perturbation plans executed on `GoldenRef`:
-    /// - [`BisectionKind::Interleaved`] and [`BisectionKind::Contiguous`] when `B >= 3`;
-    /// - [`BisectionKind::Interleaved`] alone when `B == 2`, whose two rows part one way only;
+    /// - one [`BisectionKind::RowBit`] for each bit of a row index when `B >= 2`
+    ///   ([`row_bit_halves`]), so every two rows are parted by one of them;
     /// - [`BisectionKind::Tokens`] when `B == 1`.
     pub(crate) bisections: Vec<Bisection>,
     /// Union of all buckets across `full` and every half of `bisections`, so `step::ModelRunner`
@@ -764,28 +808,17 @@ impl CalibratedPlan {
             let rows: Vec<ReplayRow> = indices.iter().map(|&row| batch.rows[row].clone()).collect();
             ReplayPlan::build_subset(&rows, indices, shape, page, true)
         };
-        let bisect = |kind: BisectionKind, parts: &[Vec<usize>; 2]| -> Result<Bisection> {
-            Ok(Bisection {
-                kind,
-                halves: vec![half(&parts[0])?, half(&parts[1])?],
-            })
-        };
-
         let bisections = if b >= 2 {
-            // The two divisions are complementary: interleaving changes every row's neighbours,
-            // while the contiguous division keeps neighbours together and changes which rows
-            // share a prefill chunk and a decode tile.
-            let interleaved: [Vec<usize>; 2] =
-                [(0..b).step_by(2).collect(), (1..b).step_by(2).collect()];
-            let contiguous: [Vec<usize>; 2] = [(0..b / 2).collect(), (b / 2..b).collect()];
-
-            let mut bisections = vec![bisect(BisectionKind::Interleaved, &interleaved)?];
-            // Two rows part one way only: both divisions are `[0]` against `[1]`, and replaying
-            // the same halves twice would count every row of them twice.
-            if contiguous != interleaved {
-                bisections.push(bisect(BisectionKind::Contiguous, &contiguous)?);
-            }
-            bisections
+            row_bit_halves(b)
+                .iter()
+                .zip(0_u32..)
+                .map(|(parts, bit)| {
+                    Ok(Bisection {
+                        kind: BisectionKind::RowBit { bit },
+                        halves: vec![half(&parts[0])?, half(&parts[1])?],
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?
         } else {
             vec![Bisection {
                 kind: BisectionKind::Tokens,
