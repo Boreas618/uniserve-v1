@@ -49,7 +49,11 @@ use super::{
 /// record kinds `36..=40`, retiring legacy unbudgeted kinds `2/3/11/29/31`) with the snapshot
 /// format so cross-version live handovers are refused cleanly during `Message::Versions`
 /// negotiation rather than misinterpreting `Message::Log` frames.
-pub const FORMATS: crate::storage::Versions = crate::storage::Versions::new(21, 21);
+///
+/// Format 22 states each ledger's pending step-end `migrate` (`LedgerSnapshot::pending_migrate`),
+/// which a format-21 image leaves out: a pool restored from such an image asks no step-end
+/// `migrate` the imaged pool had pending.
+pub const FORMATS: crate::storage::Versions = crate::storage::Versions::new(21, 22);
 
 verus! {
 
