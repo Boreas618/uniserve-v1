@@ -396,14 +396,14 @@ fn give_back(
         is_cancelled: &never,
         wait: epoch::TailWait::Immediate,
     };
-    Ok(epoch::return_peer_borrowed_tail(
+    epoch::return_peer_borrowed_tail(
         parts.schedulers,
         parts.head,
         parts.binding,
         held,
         &target,
         options,
-    )?)
+    )
 }
 
 /// Gives back now the handles of `region` the writable half of its dual arena borrows when no
@@ -779,6 +779,10 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
             .retain(|(key, _)| !plans.handed.contains(key));
     }
     plan.holders.retain(|key, _| !plans.handed.contains(key));
+    for waits in plan.returns.values_mut() {
+        waits.retain(|(key, _)| !plans.handed.contains(key));
+    }
+    plan.returns.retain(|_, waits| !waits.is_empty());
     plans.gpus.insert(gpu, plan);
     let mut lowest: BTreeMap<u8, usize> = BTreeMap::new();
     for object in plans.gpus.values().flat_map(|plan| &plan.objects) {
@@ -1333,6 +1337,10 @@ fn forget_handed(plans: &Mutex<Plans>, request: RequestKey) {
     plans.handed.insert(request);
     for plan in plans.gpus.values_mut() {
         plan.holders.remove(&request);
+        for waits in plan.returns.values_mut() {
+            waits.retain(|&(key, _)| key != request);
+        }
+        plan.returns.retain(|_, waits| !waits.is_empty());
         for object in &mut plan.objects {
             object.holders.retain(|&(key, _)| key != request);
         }
