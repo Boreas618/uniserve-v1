@@ -1696,54 +1696,63 @@ mod tests {
 
     #[test]
     fn end_cleanly_joins_readers_and_shuts_down_links() {
-        let (engine_requests, daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
-        let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
-        let main = EpochLoop::new(
-            Connection::new(engine_requests).unwrap(),
-            std::num::NonZeroU32::MIN,
-            proto::Version(proto::ENGINE_INTERFACE.newest()),
-            Connection::new(engine_process).unwrap(),
-            testkit::serving::launch(),
-        )
-        .unwrap();
-        assert_eq!(main.links.readers.len(), 2);
-        assert!(main.end(Ok(())).is_ok(), "clean end succeeds");
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let (engine_requests, daemon_requests) =
+                std::os::unix::net::UnixStream::pair().unwrap();
+            let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
+            let main = EpochLoop::new(
+                Connection::new(engine_requests).unwrap(),
+                std::num::NonZeroU32::MIN,
+                proto::Version(proto::ENGINE_INTERFACE.newest()),
+                Connection::new(engine_process).unwrap(),
+                testkit::serving::launch(),
+            )
+            .unwrap();
+            assert_eq!(main.links.readers.len(), 2);
+            assert!(main.end(background, Ok(())).is_ok(), "clean end succeeds");
 
-        let mut daemon = Connection::new(daemon_requests).unwrap();
-        let frame = daemon
-            .recv::<wire::FromEngine>(std::time::Duration::from_secs(1))
-            .unwrap()
-            .expect("Stopped state announced before closing");
-        assert!(matches!(
-            frame.kind,
-            Some(from_engine::Kind::State(state))
-                if state.state == wire::EngineState::Stopped as i32
-        ));
+            let mut daemon = Connection::new(daemon_requests).unwrap();
+            let frame = daemon
+                .recv::<wire::FromEngine>(std::time::Duration::from_secs(1))
+                .unwrap()
+                .expect("Stopped state announced before closing");
+            assert!(matches!(
+                frame.kind,
+                Some(from_engine::Kind::State(state))
+                    if state.state == wire::EngineState::Stopped as i32
+            ));
+        })
     }
 
     #[test]
     fn end_on_sticky_fault_returns_failed_without_blocking() {
-        let (engine_requests, _daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
-        let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
-        let mut main = EpochLoop::new(
-            Connection::new(engine_requests).unwrap(),
-            std::num::NonZeroU32::MIN,
-            proto::Version(proto::ENGINE_INTERFACE.newest()),
-            Connection::new(engine_process).unwrap(),
-            testkit::serving::launch(),
-        )
-        .unwrap();
-        main.sticky_fault = true;
-        let failed = main
-            .end(Err(anyhow::anyhow!("simulated sticky device fault")))
-            .expect_err("fault end returns Err(Failed)");
-        assert!(failed.sticky_fault);
-        assert!(
-            failed
-                .error
-                .to_string()
-                .contains("simulated sticky device fault")
-        );
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let (engine_requests, _daemon_requests) =
+                std::os::unix::net::UnixStream::pair().unwrap();
+            let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
+            let mut main = EpochLoop::new(
+                Connection::new(engine_requests).unwrap(),
+                std::num::NonZeroU32::MIN,
+                proto::Version(proto::ENGINE_INTERFACE.newest()),
+                Connection::new(engine_process).unwrap(),
+                testkit::serving::launch(),
+            )
+            .unwrap();
+            main.sticky_fault = true;
+            let failed = main
+                .end(
+                    background,
+                    Err(anyhow::anyhow!("simulated sticky device fault")),
+                )
+                .expect_err("fault end returns Err(Failed)");
+            assert!(failed.sticky_fault);
+            assert!(
+                failed
+                    .error
+                    .to_string()
+                    .contains("simulated sticky device fault")
+            );
+        })
     }
 
     /// A sticky fault ends the control thread without waiting for a sanitizer run that does not
@@ -1752,55 +1761,61 @@ mod tests {
     /// `sanitizer_config.timeout`.
     #[test]
     fn end_on_sticky_fault_cancels_a_live_sanitizer_run_without_waiting_for_it() {
-        let (engine_requests, _daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
-        let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
-        let mut launch = testkit::serving::launch();
-        let sanitizer_timeout = std::time::Duration::from_secs(20);
-        launch.engine_config.sanitizer.timeout = sanitizer_timeout;
-        let mut main = EpochLoop::new(
-            Connection::new(engine_requests).unwrap(),
-            std::num::NonZeroU32::MIN,
-            proto::Version(proto::ENGINE_INTERFACE.newest()),
-            Connection::new(engine_process).unwrap(),
-            launch.clone(),
-        )
-        .unwrap();
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let (engine_requests, _daemon_requests) =
+                std::os::unix::net::UnixStream::pair().unwrap();
+            let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
+            let mut launch = testkit::serving::launch();
+            let sanitizer_timeout = std::time::Duration::from_secs(20);
+            launch.engine_config.sanitizer.timeout = sanitizer_timeout;
+            let mut main = EpochLoop::new(
+                Connection::new(engine_requests).unwrap(),
+                std::num::NonZeroU32::MIN,
+                proto::Version(proto::ENGINE_INTERFACE.newest()),
+                Connection::new(engine_process).unwrap(),
+                launch.clone(),
+            )
+            .unwrap();
 
-        let storage = crate::storage::client::StorageLaunch {
-            socket: "/tmp/test-storage.sock".to_owned(),
-            deployment: launch.deployment.clone(),
-            claim: [0; 16],
-            tcp: None,
-            peers: Vec::new(),
-            epoch: launch.epoch,
-            standby: false,
-            standby_storage: proto::request::StandbyStorage::Auto,
-        };
-        let sanitizer = crate::process::sanitizer::Sanitizer::spawn(
-            launch.clone(),
-            storage,
-            launch.engine_config.graph_options(),
-            None,
-        );
-        let run_cancel = sanitizer.begin_unfinished_run_for_test(1);
-        main.sanitizer.handle = Some(Arc::clone(&sanitizer));
-        main.sticky_fault = true;
+            let storage = crate::storage::client::StorageLaunch {
+                socket: "/tmp/test-storage.sock".to_owned(),
+                deployment: launch.deployment.clone(),
+                claim: [0; 16],
+                tcp: None,
+                peers: Vec::new(),
+                epoch: launch.epoch,
+                standby: false,
+                standby_storage: proto::request::StandbyStorage::Auto,
+            };
+            let sanitizer = crate::process::sanitizer::Sanitizer::spawn(
+                launch.clone(),
+                storage,
+                launch.engine_config.graph_options(),
+                None,
+            );
+            let run_cancel = sanitizer.begin_unfinished_run_for_test(1);
+            main.sanitizer.handle = Some(Arc::clone(&sanitizer));
+            main.sticky_fault = true;
 
-        let began = std::time::Instant::now();
-        let failed = main
-            .end(Err(anyhow::anyhow!("simulated sticky device fault")))
-            .expect_err("fault end returns Err(Failed)");
-        let elapsed = began.elapsed();
+            let began = std::time::Instant::now();
+            let failed = main
+                .end(
+                    background,
+                    Err(anyhow::anyhow!("simulated sticky device fault")),
+                )
+                .expect_err("fault end returns Err(Failed)");
+            let elapsed = began.elapsed();
 
-        assert!(failed.sticky_fault);
-        assert!(
-            run_cancel.is_cancelled(),
-            "the sticky end cancels the sanitizer's live run"
-        );
-        assert!(
-            elapsed < sanitizer_timeout,
-            "the sticky end waited {elapsed:?} for a sanitizer run that never unwinds"
-        );
+            assert!(failed.sticky_fault);
+            assert!(
+                run_cancel.is_cancelled(),
+                "the sticky end cancels the sanitizer's live run"
+            );
+            assert!(
+                elapsed < sanitizer_timeout,
+                "the sticky end waited {elapsed:?} for a sanitizer run that never unwinds"
+            );
+        })
     }
 
     /// Receiving `Input::Terminate` (`StopEpoch` / `SIGTERM`) while rank startup is still running
@@ -1984,74 +1999,77 @@ mod tests {
     /// serving epochs inside the same resident `Process` stay alive without interruption.
     #[test]
     fn sanitizer_numerical_refusal_closes_candidate_engine_cleanly_without_sticky_fault() {
-        let (engine_requests, daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
-        let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
-        let mut launch = testkit::serving::launch();
-        launch.epoch = 4;
-        launch.predecessor = Some(wire::Predecessor {
-            epoch: 3,
-            ..Default::default()
-        });
-        let mut main = EpochLoop::new(
-            Connection::new(engine_requests).unwrap(),
-            std::num::NonZeroU32::MIN,
-            proto::Version(proto::ENGINE_INTERFACE.newest()),
-            Connection::new(engine_process).unwrap(),
-            launch.clone(),
-        )
-        .unwrap();
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let (engine_requests, daemon_requests) =
+                std::os::unix::net::UnixStream::pair().unwrap();
+            let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
+            let mut launch = testkit::serving::launch();
+            launch.epoch = 4;
+            launch.predecessor = Some(wire::Predecessor {
+                epoch: 3,
+                ..Default::default()
+            });
+            let mut main = EpochLoop::new(
+                Connection::new(engine_requests).unwrap(),
+                std::num::NonZeroU32::MIN,
+                proto::Version(proto::ENGINE_INTERFACE.newest()),
+                Connection::new(engine_process).unwrap(),
+                launch.clone(),
+            )
+            .unwrap();
 
-        let closed = Arc::new(AtomicBool::new(false));
-        let closed_session = Arc::clone(&closed);
-        main.engine = Some(started_test_engine(
-            &launch.engine_config,
-            Box::new(move || {
-                closed_session.store(true, Ordering::Release);
-                Ok(())
-            }),
-        ));
+            let closed = Arc::new(AtomicBool::new(false));
+            let closed_session = Arc::clone(&closed);
+            main.engine = Some(started_test_engine(
+                &launch.engine_config,
+                Box::new(move || {
+                    closed_session.store(true, Ordering::Release);
+                    Ok(())
+                }),
+            ));
 
-        main.sanitized(Ok(Some(sanitizer_refusal(0))));
-        let ending = main.take_ending().expect("refusal sets ending error");
-        let failed = main
-            .end(ending)
-            .expect_err("refused candidate returns Err(Failed)");
-        assert!(
-            !failed.sticky_fault,
-            "numerical sanitizer refusal must not set sticky_fault"
-        );
-        assert!(
-            failed.engine.is_none(),
-            "non-sticky candidate failure must close and release its Engine"
-        );
-        assert!(
-            closed.load(Ordering::Acquire),
-            "Engine::close must run and release session resources on non-sticky refusal"
-        );
-        assert!(failed.error.to_string().contains("d_mean 0.011508"));
+            main.sanitized(Ok(Some(sanitizer_refusal(0))));
+            let ending = main.take_ending().expect("refusal sets ending error");
+            let failed = main
+                .end(background, ending)
+                .expect_err("refused candidate returns Err(Failed)");
+            assert!(
+                !failed.sticky_fault,
+                "numerical sanitizer refusal must not set sticky_fault"
+            );
+            assert!(
+                failed.engine.is_none(),
+                "non-sticky candidate failure must close and release its Engine"
+            );
+            assert!(
+                closed.load(Ordering::Acquire),
+                "Engine::close must run and release session resources on non-sticky refusal"
+            );
+            assert!(failed.error.to_string().contains("d_mean 0.011508"));
 
-        let mut daemon = Connection::new(daemon_requests).unwrap();
-        let mut saw_failed = false;
-        loop {
-            match daemon.recv::<wire::FromEngine>(std::time::Duration::from_secs(1)) {
-                Ok(Some(frame)) => {
-                    if let Some(from_engine::Kind::State(state)) = frame.kind {
-                        assert_ne!(
-                            state.state,
-                            wire::EngineState::Stopped as i32,
-                            "non-sticky failure must not overwrite EngineState::Failed with Stopped"
-                        );
-                        if state.state == wire::EngineState::Failed as i32 {
-                            saw_failed = true;
+            let mut daemon = Connection::new(daemon_requests).unwrap();
+            let mut saw_failed = false;
+            loop {
+                match daemon.recv::<wire::FromEngine>(std::time::Duration::from_secs(1)) {
+                    Ok(Some(frame)) => {
+                        if let Some(from_engine::Kind::State(state)) = frame.kind {
+                            assert_ne!(
+                                state.state,
+                                wire::EngineState::Stopped as i32,
+                                "non-sticky failure must not overwrite EngineState::Failed with Stopped"
+                            );
+                            if state.state == wire::EngineState::Failed as i32 {
+                                saw_failed = true;
+                            }
                         }
                     }
+                    Ok(None) => break,
+                    Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                    Err(error) => panic!("unexpected daemon recv error: {error}"),
                 }
-                Ok(None) => break,
-                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
-                Err(error) => panic!("unexpected daemon recv error: {error}"),
             }
-        }
-        assert!(saw_failed, "daemon front must receive EngineState::Failed");
+            assert!(saw_failed, "daemon front must receive EngineState::Failed");
+        })
     }
 
     /// Candidate-epoch sanitizer refusal caused by bystander memory tampering
@@ -2060,43 +2078,46 @@ mod tests {
     /// sibling epochs.
     #[test]
     fn sanitizer_poison_tampering_refusal_escalates_to_sticky_fault() {
-        let (engine_requests, _daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
-        let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
-        let mut launch = testkit::serving::launch();
-        launch.epoch = 4;
-        launch.predecessor = Some(wire::Predecessor {
-            epoch: 3,
-            ..Default::default()
-        });
-        let mut main = EpochLoop::new(
-            Connection::new(engine_requests).unwrap(),
-            std::num::NonZeroU32::MIN,
-            proto::Version(proto::ENGINE_INTERFACE.newest()),
-            Connection::new(engine_process).unwrap(),
-            launch.clone(),
-        )
-        .unwrap();
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let (engine_requests, _daemon_requests) =
+                std::os::unix::net::UnixStream::pair().unwrap();
+            let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
+            let mut launch = testkit::serving::launch();
+            launch.epoch = 4;
+            launch.predecessor = Some(wire::Predecessor {
+                epoch: 3,
+                ..Default::default()
+            });
+            let mut main = EpochLoop::new(
+                Connection::new(engine_requests).unwrap(),
+                std::num::NonZeroU32::MIN,
+                proto::Version(proto::ENGINE_INTERFACE.newest()),
+                Connection::new(engine_process).unwrap(),
+                launch.clone(),
+            )
+            .unwrap();
 
-        let closed = Arc::new(AtomicBool::new(false));
-        let closed_session = Arc::clone(&closed);
-        main.engine = Some(started_test_engine(
-            &launch.engine_config,
-            Box::new(move || {
-                closed_session.store(true, Ordering::Release);
-                Ok(())
-            }),
-        ));
+            let closed = Arc::new(AtomicBool::new(false));
+            let closed_session = Arc::clone(&closed);
+            main.engine = Some(started_test_engine(
+                &launch.engine_config,
+                Box::new(move || {
+                    closed_session.store(true, Ordering::Release);
+                    Ok(())
+                }),
+            ));
 
-        main.sanitized(Ok(Some(sanitizer_refusal(4))));
-        let ending = main
-            .take_ending()
-            .expect("poison refusal sets ending error");
-        let failed = main
-            .end(ending)
-            .expect_err("poison refusal returns Err(Failed)");
-        assert!(failed.sticky_fault);
-        assert!(failed.engine.is_some());
-        assert!(!closed.load(Ordering::Acquire));
+            main.sanitized(Ok(Some(sanitizer_refusal(4))));
+            let ending = main
+                .take_ending()
+                .expect("poison refusal sets ending error");
+            let failed = main
+                .end(background, ending)
+                .expect_err("poison refusal returns Err(Failed)");
+            assert!(failed.sticky_fault);
+            assert!(failed.engine.is_some());
+            assert!(!closed.load(Ordering::Acquire));
+        })
     }
 
     /// When orderly `Engine::close` fails while tearing down a non-sticky candidate failure,
@@ -2104,38 +2125,41 @@ mod tests {
     /// be reclaimed cleanly.
     #[test]
     fn failed_teardown_of_non_sticky_candidate_escalates_to_sticky_fault() {
-        let (engine_requests, _daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
-        let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
-        let mut launch = testkit::serving::launch();
-        launch.epoch = 4;
-        launch.predecessor = Some(wire::Predecessor {
-            epoch: 3,
-            ..Default::default()
-        });
-        let mut main = EpochLoop::new(
-            Connection::new(engine_requests).unwrap(),
-            std::num::NonZeroU32::MIN,
-            proto::Version(proto::ENGINE_INTERFACE.newest()),
-            Connection::new(engine_process).unwrap(),
-            launch.clone(),
-        )
-        .unwrap();
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let (engine_requests, _daemon_requests) =
+                std::os::unix::net::UnixStream::pair().unwrap();
+            let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
+            let mut launch = testkit::serving::launch();
+            launch.epoch = 4;
+            launch.predecessor = Some(wire::Predecessor {
+                epoch: 3,
+                ..Default::default()
+            });
+            let mut main = EpochLoop::new(
+                Connection::new(engine_requests).unwrap(),
+                std::num::NonZeroU32::MIN,
+                proto::Version(proto::ENGINE_INTERFACE.newest()),
+                Connection::new(engine_process).unwrap(),
+                launch.clone(),
+            )
+            .unwrap();
 
-        main.engine = Some(started_test_engine(
-            &launch.engine_config,
-            Box::new(|| Err(anyhow::anyhow!("simulated storage session close failure"))),
-        ));
+            main.engine = Some(started_test_engine(
+                &launch.engine_config,
+                Box::new(|| Err(anyhow::anyhow!("simulated storage session close failure"))),
+            ));
 
-        main.sanitized(Ok(Some(sanitizer_refusal(0))));
-        let ending = main.take_ending().expect("refusal sets ending error");
-        let failed = main
-            .end(ending)
-            .expect_err("teardown failure returns Err(Failed)");
-        assert!(
-            failed.sticky_fault,
-            "failed Engine::close teardown must escalate to sticky_fault"
-        );
-        assert!(failed.engine.is_none());
+            main.sanitized(Ok(Some(sanitizer_refusal(0))));
+            let ending = main.take_ending().expect("refusal sets ending error");
+            let failed = main
+                .end(background, ending)
+                .expect_err("teardown failure returns Err(Failed)");
+            assert!(
+                failed.sticky_fault,
+                "failed Engine::close teardown must escalate to sticky_fault"
+            );
+            assert!(failed.engine.is_none());
+        })
     }
 
     /// Losing a peer link during multi-host candidate startup (`Lifecycle::Starting`) is a
