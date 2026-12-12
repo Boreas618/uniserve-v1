@@ -433,28 +433,33 @@ fn calibrated_plan_multi_row_and_single_row_warmup() {
     assert_eq!(
         halves_of(&plan),
         vec![
-            (BisectionKind::Interleaved, vec![vec![1, 3], vec![2, 4]]),
-            (BisectionKind::Contiguous, vec![vec![1, 2], vec![3, 4]]),
+            (
+                BisectionKind::RowBit { bit: 0 },
+                vec![vec![1, 3], vec![2, 4]],
+            ),
+            (
+                BisectionKind::RowBit { bit: 1 },
+                vec![vec![1, 2], vec![3, 4]],
+            ),
         ]
     );
     assert_eq!(plan.full.scored_step_count(), 1 + FOLLOWUP_DECODE_STEPS);
 
-    // An odd row count puts the extra row in the first interleaved half and in the second
-    // contiguous half.
+    // Three row indices take two bits: the last row is alone on the set side of the high bit.
     let odd = CalibratedPlan::build(&sample_multi_row_batch(9, 3), &shape, 16).unwrap();
     assert_eq!(
         halves_of(&odd),
         vec![
-            (BisectionKind::Interleaved, vec![vec![1, 3], vec![2]]),
-            (BisectionKind::Contiguous, vec![vec![1], vec![2, 3]]),
+            (BisectionKind::RowBit { bit: 0 }, vec![vec![1, 3], vec![2]]),
+            (BisectionKind::RowBit { bit: 1 }, vec![vec![1, 2], vec![3]]),
         ]
     );
 
-    // Two rows part one way only, so a two-row batch has a single bisection.
+    // Two row indices take one bit, so a two-row batch has a single bisection.
     let pair = CalibratedPlan::build(&sample_multi_row_batch(10, 2), &shape, 16).unwrap();
     assert_eq!(
         halves_of(&pair),
-        vec![(BisectionKind::Interleaved, vec![vec![1], vec![2]])]
+        vec![(BisectionKind::RowBit { bit: 0 }, vec![vec![1], vec![2]])]
     );
 
     // Verify `candidate_buckets` covers every bucket across all halved shrink sizes.
@@ -2283,12 +2288,16 @@ fn multi_row_calibration_halves_bisect_rows_two_ways_and_split_prefill_chunks() 
     let shape = test_shape(16);
     let plan = CalibratedPlan::build(&batch, &shape, 64).expect("build 8-row decode plan");
 
-    assert_eq!(plan.bisections.len(), 2);
-    let (interleaved, contiguous) = (&plan.bisections[0], &plan.bisections[1]);
-    assert_eq!(interleaved.kind, BisectionKind::Interleaved);
+    // Eight row indices take three bits: the lowest parts even rows from odd ones, the highest
+    // the first four rows from the last four.
+    assert_eq!(plan.bisections.len(), 3);
+    let (interleaved, contiguous) = (&plan.bisections[0], &plan.bisections[2]);
+    assert_eq!(interleaved.kind, BisectionKind::RowBit { bit: 0 });
+    assert_eq!(plan.bisections[1].halves[0].active_slots, vec![1, 2, 5, 6]);
+    assert_eq!(plan.bisections[1].halves[1].active_slots, vec![3, 4, 7, 8]);
     assert_eq!(interleaved.halves[0].active_slots, vec![1, 3, 5, 7]);
     assert_eq!(interleaved.halves[1].active_slots, vec![2, 4, 6, 8]);
-    assert_eq!(contiguous.kind, BisectionKind::Contiguous);
+    assert_eq!(contiguous.kind, BisectionKind::RowBit { bit: 2 });
     assert_eq!(contiguous.halves[0].active_slots, vec![1, 2, 3, 4]);
     assert_eq!(contiguous.halves[1].active_slots, vec![5, 6, 7, 8]);
 
@@ -4482,7 +4491,9 @@ fn self_calibration_takes_maximum_and_mean_over_every_row_of_every_batch_and_bis
     // bisection of the pinned batch, so an estimate from that bisection alone would be smaller.
     let pinned_interleaved = expected
         .iter()
-        .filter(|&&(seq, kind, _)| seq == pinned.batch.seq && kind == BisectionKind::Interleaved)
+        .filter(|&&(seq, kind, _)| {
+            seq == pinned.batch.seq && kind == BisectionKind::RowBit { bit: 0 }
+        })
         .map(|&(_, _, js)| js)
         .fold(0.0, f64::max);
     assert!(
@@ -4886,4 +4897,94 @@ fn offloaded_sanitizer_ranks_are_placed_on_the_devices_the_sanitizer_serves() {
     assert_eq!(devices, [2, 3]);
     let ranks = &launch.engine_config.parallel.worker_groups[0].ranks;
     assert_eq!(ranks[1].device, RankDevice::cuda(0));
+}
+
+/// The divisions a batch is calibrated over part every two of its rows, with the fewest
+/// divisions that can: one for each bit of a row index. Every row is therefore replayed both
+/// beside and apart from each other row, wherever the batch placed them, so which rows happen
+/// to be neighbours no longer decides whether a row's variation with its batch is measured.
+#[test]
+fn calibration_divisions_part_every_two_rows_whatever_their_order() {
+    use super::replay::row_bit_halves;
+
+    for rows in 2_usize..=65 {
+        let divisions = row_bit_halves(rows);
+        let fewest = (0_u32..).find(|bits| 1_usize << bits >= rows).unwrap();
+        assert_eq!(divisions.len(), fewest as usize, "{rows} rows");
+
+        for halves in &divisions {
+            // Each division replays every row once, and neither half is empty.
+            assert!(halves.iter().all(|half| !half.is_empty()), "{rows} rows");
+            let mut replayed: Vec<usize> = halves.iter().flatten().copied().collect();
+            replayed.sort_unstable();
+            assert_eq!(replayed, (0..rows).collect::<Vec<_>>(), "{rows} rows");
+        }
+        for first in 0..rows {
+            for second in first + 1..rows {
+                assert!(
+                    divisions.iter().any(|halves| halves[0].contains(&first)
+                        != halves[1].contains(&first)
+                        && halves[0].contains(&first) != halves[0].contains(&second)),
+                    "rows {first} and {second} of {rows} are never parted"
+                );
+            }
+        }
+    }
+
+    // A discrete deviation that one row shows only apart from one particular other row (two
+    // near-tied logits that move one step of the output dtype). Whatever places the two rows
+    // take in the batch, a calibration over these divisions replays the row apart from the
+    // other and measures the step; over the even/odd and first/second halves alone it measured
+    // it for some orders only.
+    let step = 0.004359_f64;
+    let rows = 16_usize;
+    let measured = |divisions: &[[Vec<usize>; 2]], row: usize, other: usize| {
+        divisions
+            .iter()
+            .filter(|halves| halves[0].contains(&row) != halves[0].contains(&other))
+            .map(|_| step)
+            .fold(0.0, f64::max)
+    };
+    let two_ways = [
+        [
+            (0..rows).step_by(2).collect::<Vec<_>>(),
+            (1..rows).step_by(2).collect::<Vec<_>>(),
+        ],
+        [(0..rows / 2).collect(), (rows / 2..rows).collect()],
+    ];
+    let by_bit = row_bit_halves(rows);
+    let mut two_ways_estimates = BTreeSet::new();
+    for row in 0..rows {
+        for other in (0..rows).filter(|&other| other != row) {
+            assert_eq!(measured(&by_bit, row, other), step, "rows {row}, {other}");
+            two_ways_estimates.insert(measured(&two_ways, row, other).to_bits());
+        }
+    }
+    assert_eq!(
+        two_ways_estimates.len(),
+        2,
+        "the two fixed divisions measured the step for some row orders and missed it for others"
+    );
+
+    // The plans of a real batch are those divisions, in the batch's own slots.
+    let plan = CalibratedPlan::build(&sample_multi_row_batch(1100, 5), &test_shape(8), 16).unwrap();
+    let slots: Vec<Vec<Vec<u32>>> = plan
+        .bisections
+        .iter()
+        .map(|bisection| {
+            bisection
+                .halves
+                .iter()
+                .map(|half| half.active_slots.clone())
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        slots,
+        vec![
+            vec![vec![1, 3, 5], vec![2, 4]],
+            vec![vec![1, 2, 5], vec![3, 4]],
+            vec![vec![1, 2, 3, 4], vec![5]],
+        ]
+    );
 }
