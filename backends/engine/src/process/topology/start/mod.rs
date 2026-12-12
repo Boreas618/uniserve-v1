@@ -503,7 +503,11 @@ impl Engine {
     /// The first failure: a scheduler or a worker thread that panicked, a leaked worker strong
     /// reference, the session's end, or a context's reset. Every step runs whatever an earlier one
     /// returned.
-    pub fn close(self, background: &Background, mut forward: impl FnMut(usize, Output)) -> Result<()> {
+    pub fn close(
+        self,
+        background: &Background,
+        mut forward: impl FnMut(usize, Output),
+    ) -> Result<()> {
         let Self {
             schedulers,
             execution,
@@ -670,7 +674,8 @@ impl Startup<'_> {
 /// failed its start or whose link was lost; and segments the ranks of one region created
 /// differently, here and on peers.
 pub(crate) fn start(
-    background: &Background, launch: &EngineArgs,
+    background: &Background,
+    launch: &EngineArgs,
     storage: &crate::storage::client::StorageLaunch,
     (schedule, slices): Loading,
     liveness: Arc<Liveness>,
@@ -855,7 +860,8 @@ pub(crate) fn start(
         } else {
             None
         };
-        let mut ranks = load_ranks_with_hook(background, 
+        let mut ranks = load_ranks_with_hook(
+            background,
             model_runner.ranks()?,
             backing,
             launch,
@@ -892,7 +898,8 @@ pub(crate) fn start(
         let nvtx_ranges = Arc::new(AtomicBool::new(launch.engine_config.profiling.nvtx_ranges));
         let kernel_records = Arc::new(crate::profiling::kernel_records::KernelRecords::new());
         if let Some(channel) = upstream {
-            return start_peer(background, 
+            return start_peer(
+                background,
                 launch,
                 startup,
                 (&model_runner, ranks),
@@ -935,14 +942,27 @@ pub(crate) fn start(
         // Range markers and the tracing mode of a graph's launch attach to what each rank's `Graphs`
         // captures and instantiates, so instrument before opening ranks and spawning workers.
         let (probing, markers) = if !meta {
-            let (probing, markers) =
-                instrument(background, launch, &model_runner, compiler.as_deref(), &store, &egress)?;
+            let (probing, markers) = instrument(
+                background,
+                launch,
+                &model_runner,
+                compiler.as_deref(),
+                &store,
+                &egress,
+            )?;
             (Some(probing), markers)
         } else {
             (None, None)
         };
         let host_parts = crate::process::control::host::EpochContext::current().shared_host_parts();
-        let mut created = open_ranks_with(background, &mut ranks, &open, &opened, markers.as_ref(), &store)?;
+        let mut created = open_ranks_with(
+            background,
+            &mut ranks,
+            &open,
+            &opened,
+            markers.as_ref(),
+            &store,
+        )?;
         bind(&mut ranks, &open, &opened, Placing::Here, &host_parts)?;
 
         let registers = |group: GroupId| head.completed_registers(group, &pairs);

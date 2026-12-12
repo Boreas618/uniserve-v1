@@ -109,7 +109,10 @@ pub(super) struct PrepareInputs {
 }
 
 /// Builds, verifies, compiles, and stages a candidate generation beside live serving.
-pub(super) fn prepare_generation(background: &Background, inputs: PrepareInputs) -> Result<(Prepared, Vec<String>)> {
+pub(super) fn prepare_generation(
+    background: &Background,
+    inputs: PrepareInputs,
+) -> Result<(Prepared, Vec<String>)> {
     let PrepareInputs {
         generation,
         stated_graphs,
@@ -217,7 +220,8 @@ pub(super) fn prepare_generation(background: &Background, inputs: PrepareInputs)
     // The models this process opens for the generation: its binding counts every open of a
     // rank's model, and the preparation is the only one that opens any while it runs.
     let opened_before = binding.opens();
-    generation::kernels(background, 
+    generation::kernels(
+        background,
         &workers,
         (generation, options.as_ref()),
         &binding,
@@ -370,7 +374,8 @@ pub(super) enum CommitOutcome {
 /// `Item::Process` reservation across local and peer ranks (releasing any co-resident same-PID
 /// over-charge before KV growth), and refreshes the unaccounted-memory baseline.
 pub(in crate::process) fn settle_retired_predecessor(
-    background: &Background, schedulers: &[Sender<crate::scheduler::Message>],
+    background: &Background,
+    schedulers: &[Sender<crate::scheduler::Message>],
     binding: &binding::WeightBinding,
     predecessor: u64,
 ) -> bool {

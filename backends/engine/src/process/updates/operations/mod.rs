@@ -619,7 +619,8 @@ pub(crate) fn operator(
 ///
 /// What the operation fails with.
 fn operate(
-    background: &Background, (binding, workers): (&Arc<WeightBinding>, &[std::sync::Weak<Worker>]),
+    background: &Background,
+    (binding, workers): (&Arc<WeightBinding>, &[std::sync::Weak<Worker>]),
     (peer_modules, sanitizer, hosts, tuning): (
         &Arc<PeerModules>,
         &SanitizerMember,

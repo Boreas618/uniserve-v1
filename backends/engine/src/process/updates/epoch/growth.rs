@@ -419,7 +419,8 @@ pub(crate) fn sync_mapped_tables(head: &StorageClient, binding: &WeightBinding) 
 /// A driver that refuses an instantiation, a quota that refuses the reservation, or a stated arena
 /// the quota cannot hold.
 pub(crate) fn settle_warm(
-    background: &Background, head: &StorageClient,
+    background: &Background,
+    head: &StorageClient,
     binding: &WeightBinding,
     arena: Option<u64>,
 ) -> Result<()> {

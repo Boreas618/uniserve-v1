@@ -82,7 +82,11 @@ pub(super) fn build_controllers(
 
 impl EpochLoop {
     /// One command of the process interface.
-    pub(in crate::process) fn command(&mut self, background: &Background, command: proto::process::Command) {
+    pub(in crate::process) fn command(
+        &mut self,
+        background: &Background,
+        command: proto::process::Command,
+    ) {
         let Some(kind) = command.kind else {
             return;
         };
@@ -94,7 +98,9 @@ impl EpochLoop {
         );
         match kind {
             command::Kind::Prepare(prepare) => self.prepare(background, prepare),
-            command::Kind::Switch(switch) => self.switch(background, switch.generation, switch.update),
+            command::Kind::Switch(switch) => {
+                self.switch(background, switch.generation, switch.update)
+            }
             command::Kind::Commit(commit) => self.commit(background, commit.update),
             command::Kind::Rollback(rollback) => {
                 let reason = if rollback.reason.is_empty() {
@@ -116,7 +122,13 @@ impl EpochLoop {
                 }
                 match lifecycle::rollback(self.lifecycle, &mut self.generations.update, &reason) {
                     Ok((generation, executed)) => {
-                        self.roll_back(background, generation, executed, rollback.untrusted, reason);
+                        self.roll_back(
+                            background,
+                            generation,
+                            executed,
+                            rollback.untrusted,
+                            reason,
+                        );
                     }
                     // A refusal answers the command's own update.
                     Err(report) => self.report(lifecycle::tagged(report, rollback.update)),
@@ -349,7 +361,9 @@ impl EpochLoop {
         self.dispatch(FnJob::new(
             Lane::Detached("work"),
             move |background| prepare_generation(background, inputs),
-            move |result, proc: &mut EpochLoop, background| proc.prepared(background, generation, updating, result),
+            move |result, proc: &mut EpochLoop, background| {
+                proc.prepared(background, generation, updating, result)
+            },
         ));
     }
 
@@ -626,7 +640,8 @@ impl EpochLoop {
     }
 
     pub(super) fn prepared(
-        &mut self, background: &Background,
+        &mut self,
+        background: &Background,
         generation: u64,
         update: u64,
         prepared: Result<(Prepared, Vec<String>)>,
@@ -689,7 +704,9 @@ impl EpochLoop {
             if let Err(error) = generation::discard(&workers, &binding, generation) {
                 tracing::warn!(generation, %error, "a discarded generation was not released");
             }
-            if let Err(error) = generation::reclaim_at_boundary(background, &schedulers, &workers, &binding) {
+            if let Err(error) =
+                generation::reclaim_at_boundary(background, &schedulers, &workers, &binding)
+            {
                 tracing::warn!(generation, %error, "boundary reclamation after discard failed");
             }
         }));
@@ -747,7 +764,9 @@ impl EpochLoop {
         // A switch of the trial's buckets that fails ends the trial in a rollback.
         let control = self.jobs.control();
         let failed: generation::Failed = Box::new(move |reason| {
-            let _ = control.post(move |proc, background| proc.switching_failed(background, generation, reason));
+            let _ = control.post(move |proc, background| {
+                proc.switching_failed(background, generation, reason)
+            });
         });
         let shaped = shaped.map(Box::new);
         self.dispatch(FnJob::new(
@@ -765,7 +784,12 @@ impl EpochLoop {
                 )
             },
             move |result, proc: &mut EpochLoop, background| {
-                proc.switched(background, generation, (shaped.map(|s| *s), numerics), result);
+                proc.switched(
+                    background,
+                    generation,
+                    (shaped.map(|s| *s), numerics),
+                    result,
+                );
             },
         ));
     }
@@ -773,7 +797,8 @@ impl EpochLoop {
     /// The switch to `generation`, of graph options `shaped` where they differ from the serving
     /// ones and of kernels that compute with `numerics`, ended: on trial once it switched.
     pub(super) fn switched(
-        &mut self, background: &Background,
+        &mut self,
+        background: &Background,
         generation: u64,
         (shaped, numerics): (Option<Shaped>, Numerics),
         switched: Result<Option<generation::Switching>>,
@@ -864,7 +889,9 @@ impl EpochLoop {
                         .and_then(|()| binding.commit_models(generation))
                         .map_err(anyhow::Error::from)
                 },
-                move |result, proc: &mut EpochLoop, background| proc.committed(background, generation, result),
+                move |result, proc: &mut EpochLoop, background| {
+                    proc.committed(background, generation, result)
+                },
             ));
         }
         let schedulers = engine.inboxes();
@@ -941,7 +968,12 @@ impl EpochLoop {
 
     /// The switch of generation `generation`'s buckets during its trial failed for `reason`: a
     /// generation still on trial rolls back by itself, as one whose batches fault does.
-    pub(super) fn switching_failed(&mut self, background: &Background, generation: u64, reason: String) {
+    pub(super) fn switching_failed(
+        &mut self,
+        background: &Background,
+        generation: u64,
+        reason: String,
+    ) {
         if self.generations.update != Update::Trial(generation) {
             return;
         }
@@ -957,7 +989,12 @@ impl EpochLoop {
     /// the sandbox's baseline and the source of the next generation's kernels, and `Committed`
     /// tells the daemon so; a failed commit fails the process. Either way the commit ended, and a
     /// prepare that waited for it is taken.
-    pub(super) fn committed(&mut self, background: &Background, generation: u64, committed: Result<()>) {
+    pub(super) fn committed(
+        &mut self,
+        background: &Background,
+        generation: u64,
+        committed: Result<()>,
+    ) {
         match committed {
             Ok(()) => self.commit_released(generation),
             Err(error) => {
@@ -1020,7 +1057,8 @@ impl EpochLoop {
     /// running requests are preempted and resumed from pre-trial trusted blocks even if the kept
     /// generation shares the trial's numerics.
     pub(in crate::process) fn roll_back(
-        &mut self, background: &Background,
+        &mut self,
+        background: &Background,
         generation: u64,
         executed: bool,
         untrusted: bool,
@@ -1073,7 +1111,8 @@ impl EpochLoop {
         self.dispatch(FnJob::new(
             Lane::Serial,
             move |background| {
-                let rolled = generation::rollback(background, 
+                let rolled = generation::rollback(
+                    background,
                     &schedulers,
                     route.as_deref(),
                     (&workers, &binding),
@@ -1091,7 +1130,9 @@ impl EpochLoop {
                 }
                 rolled
             },
-            move |result, proc: &mut EpochLoop, background| proc.rolled_back(background, kept, updating, reason, result),
+            move |result, proc: &mut EpochLoop, background| {
+                proc.rolled_back(background, kept, updating, reason, result)
+            },
         ));
     }
 
@@ -1107,7 +1148,8 @@ impl EpochLoop {
 
     /// A switch back to `kept` ended.
     pub(super) fn rolled_back(
-        &mut self, background: &Background,
+        &mut self,
+        background: &Background,
         kept: u64,
         update: u64,
         reason: String,

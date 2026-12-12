@@ -172,7 +172,8 @@ impl QuotaLedger {
     /// allocations, and Storage Server storages. Returns `true` when new reservations were
     /// established (false if already reserved or rankless).
     pub(super) fn reserve_here(
-        &self, background: &Background,
+        &self,
+        background: &Background,
         ranks: &[BoundRank],
         each: impl FnOnce(&str, &dyn Fn(usize, &BoundRank) -> Work<u64>) -> Result<Vec<u64>>,
     ) -> Result<bool> {

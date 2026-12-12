@@ -1094,7 +1094,10 @@ impl std::fmt::Display for Job {
 ///
 /// As [`Graphs::planning`](crate::runner::graphs::Graphs::planning) and
 /// [`Graphs::beside`](crate::runner::graphs::Graphs::beside).
-pub(crate) fn planning(background: &Background, runner: &dyn Runner) -> crate::error::Result<crate::runner::graphs::Graphs> {
+pub(crate) fn planning(
+    background: &Background,
+    runner: &dyn Runner,
+) -> crate::error::Result<crate::runner::graphs::Graphs> {
     let captured = runner.buckets();
     match captured.is_empty() {
         true => runner.graphs().beside(),
@@ -1233,7 +1236,8 @@ impl Worker {
         watermark: Arc<Watermark>,
         rank: usize,
     ) -> Result<Self> {
-        Self::spawn_with(background, 
+        Self::spawn_with(
+            background,
             device,
             runners,
             kernels,
@@ -1251,7 +1255,8 @@ impl Worker {
         reason = "adds explicit per-slot markers and nvtx_ranges handles without a wrapper bag"
     )]
     pub(crate) fn spawn_with(
-        background: &Background, device: Option<DeviceId>,
+        background: &Background,
+        device: Option<DeviceId>,
         runners: Vec<Box<dyn Runner>>,
         kernels: Arc<Generation>,
         tables: PageTable,
@@ -1712,23 +1717,26 @@ impl Worker {
         sources: Option<Arc<ops::compute::Sources>>,
     ) -> Result<Vec<Option<Profiled>>> {
         let asked = model.clone();
-        let made = self.call("making the instances of another model", move |background, runners| {
-            runners
-                .iter()
-                .map(|runner| {
-                    let Some(instances) = runner.instances(background, &asked)? else {
-                        return Ok(None);
-                    };
-                    let graphs = runner.graphs();
-                    let room = (graphs.region_bytes(), graphs.values_bytes());
-                    Ok(Some((
-                        instances,
-                        room,
-                        keyed(graphs.kernels(), sources.as_ref()),
-                    )))
-                })
-                .collect::<Result<Vec<_>>>()
-        })?;
+        let made = self.call(
+            "making the instances of another model",
+            move |background, runners| {
+                runners
+                    .iter()
+                    .map(|runner| {
+                        let Some(instances) = runner.instances(background, &asked)? else {
+                            return Ok(None);
+                        };
+                        let graphs = runner.graphs();
+                        let room = (graphs.region_bytes(), graphs.values_bytes());
+                        Ok(Some((
+                            instances,
+                            room,
+                            keyed(graphs.kernels(), sources.as_ref()),
+                        )))
+                    })
+                    .collect::<Result<Vec<_>>>()
+            },
+        )?;
 
         // The device's context is current on the calling thread while it profiles, as on the
         // capture thread whose instances these are: a native module reads the device from the

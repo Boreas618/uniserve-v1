@@ -1027,7 +1027,11 @@ impl Compiler {
     /// # Errors
     ///
     /// A module the device refuses to load.
-    pub(crate) fn finish_load(&self, background: &Background, prepared: PreparedModules) -> Result<Vec<(Key, Arc<Image>)>> {
+    pub(crate) fn finish_load(
+        &self,
+        background: &Background,
+        prepared: PreparedModules,
+    ) -> Result<Vec<(Key, Arc<Image>)>> {
         self.finish_load_ref(background, &prepared)
     }
 
