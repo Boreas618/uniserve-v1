@@ -67,7 +67,8 @@ TaskLine(t) ==
     CASE t.kind \in {"import", "lend", "borrow"} ->
            [kind |-> t.kind, o |-> t.o, p |-> "-", to |-> "-", places |-> t.places,
             units |-> t.units, writes |-> t.writes, h |-> "-", expired |-> 0, k |-> "-", parts |-> {},
-            s |-> "-"]
+            \* A transfer's borrow states the session it holds the blocks for.
+            s |-> IF t.kind = "borrow" /\ t.to # NONE THEN t.to ELSE "-"]
       [] t.kind = "replicate" ->
            [kind |-> "replicate", o |-> t.o, p |-> t.p, to |-> t.to, places |-> {},
             units |-> t.units, writes |-> t.writes, h |-> "-", expired |-> 0, k |-> "-", parts |-> {},
@@ -117,8 +118,11 @@ Matches(st) ==
             y \in {x \in Keys : cache[x] # NONE \/ hcache[x] # NONE \/ x \in remote}}
     \* The memories of every device block an owner, the cache or a waiting
     \* commit holds, and the host parts of every cached host block.
+    \* A lend's host blocks are its owner's table's in the Rust pool, which
+    \* states their memories as it does the table's other blocks.
     /\ LET live == {o \in Owners : ostate[o] = "live"}
            blocks == ({table[o][q].u : o \in live, q \in Positions} \cup {cache[y] : y \in Keys}
+                        \cup (UNION {t.units : t \in {x \in tasks : x.kind = "lend"}})
                         \cup {hcache[y] : y \in Keys} \cup UNION {d.units : d \in Waiting("commit")})
                        \ {NONE}
        IN st.valid = {<<b, valid[b]>> : b \in blocks}
@@ -192,8 +196,10 @@ Start(x) ==
             ELSE NONE
         Copied(l, j) ==
             [id |-> ident(j), kind |-> l.kind, o |-> ownerOf(l), p |-> IF l.p = "-" THEN NONE ELSE l.p,
+             \* A swap copy caches nothing, whatever key its source is cached under.
              k |-> IF l.k # "-" THEN l.k
-                   ELSE IF cachedAs(l.read) # {} THEN CHOOSE y \in cachedAs(l.read) : TRUE ELSE NONE,
+                   ELSE IF l.kind # "swap" /\ cachedAs(l.read) # {}
+                   THEN CHOOSE y \in cachedAs(l.read) : TRUE ELSE NONE,
              g |-> groupOf(l), read |-> l.read, write |-> l.write,
              fill |-> (l.kind \in {"load", "store"} /\ l.fill = 1) \/ l.kind = "restore",
              \* A store's fill writes the host parts its block lacks.
@@ -241,8 +247,10 @@ Start(x) ==
                     rl \in st.releases}
        /\ tasks =
               {CASE tl.kind \in {"import", "lend", "borrow"} ->
+                      \* A transfer's borrow states the importing session (`s`).
                       [kind |-> tl.kind, k |-> NONE, h |-> NONE,
-                       expired |-> FALSE, p |-> NONE, o |-> tl.o, to |-> NONE, held |-> TRUE,
+                       expired |-> FALSE, p |-> NONE, o |-> tl.o,
+                       to |-> IF tl.kind = "borrow" /\ tl.s # "-" THEN tl.s ELSE NONE, held |-> TRUE,
                        units |-> tl.units, writes |-> tl.writes, places |-> tl.places]
                  [] tl.kind = "replicate" ->
                       [kind |-> "replicate", k |-> NONE, h |-> NONE,
@@ -402,6 +410,13 @@ Step(in) ==
     \* An import of the positions the input names, from the lend it names
     \* (`in.lender`, NONE for one of another host's pool).
     \/ "Import" \in in.acts /\ \E o \in in.os : Import(o, in.ps, in.lender) /\ UNCHANGED rare
+    \/ "TransferImport" \in in.acts /\ \E o \in in.os : TransferImport(o, in.ps, in.lender)
+                                      /\ UNCHANGED rare
+    \* A swap, a take from the lent owner the input names, and a transfer to the session the
+    \* next state's borrow states.
+    \/ "SwapOut" \in in.acts /\ \E o \in in.os : SwapOut(o) /\ UNCHANGED rare
+    \/ "Take" \in in.acts /\ \E o \in in.os : Take(o, in.lender, in.ps) /\ UNCHANGED rare
+    \/ "Transfer" \in in.acts /\ \E o \in in.os, e \in Epochs : Transfer(o, e) /\ UNCHANGED rare
     \/ "Borrow" \in in.acts /\ \E o \in in.os : Borrow(o) /\ UNCHANGED rare
     \* A lend ends, given back or its lease passed; a borrow is returned.
     \/ "GiveBack" \in in.acts /\ \E t \in tasks : t.o \in in.os /\ GiveBack(t) /\ UNCHANGED rare

@@ -129,3 +129,39 @@ rules = ["R3", "R5", "R11"]
 assumptions = ["A1", "A2", "A4", "A9"]
 violated_by = "A group on one host loads the host copy a group on another host stored, reading a host part that does not hold it (R11 left out): `CopiesPlaced`."
 status = "proved"
+
+[[property]]
+id = "P9"
+file = "KvP9.tla"
+name = "Host isolation"
+kind = "safety"
+statement = """No step reads or writes a block in host memory: no executor's table names one and no \
+batch in flight addresses one (`HostUnread`). Only a lent owner holds host blocks: a swap \
+(`SwapOut`) moves each position of a standing lend to a host block the lend holds by position, \
+the owner's table names device blocks alone, and every host block a lend holds is allocated to \
+its live owner and holds content (`HostLent`). An import reads only units that hold content \
+(`ImportsReadContent`). After a transfer (`Transfer`), the borrow that holds the old lend's \
+host blocks for the importing session is their only record: the old owner is gone and no lend \
+holds them (`TransferExclusive`)."""
+formulas = ["HostUnread", "HostLent", "ImportsReadContent", "TransferExclusive"]
+rules = ["R1", "R2", "R3", "R9"]
+assumptions = ["A1", "A2", "A3", "A4", "A5"]
+violated_by = "A swap copy's landing hands the host block to the owner's executor (H17): `HostUnread`; a transfer that leaves the old lend's record of the blocks (H18): `TransferExclusive`; a take that adopts a host block (H20): `TypeOK`."
+status = "checked"
+
+[[property]]
+id = "P10"
+file = "KvP9.tla"
+name = "Handover progress"
+kind = "liveness"
+statement = """A lend wholly in host memory that nothing reads does not keep its session from \
+ending: it ends, its old epoch answered `Returned`, or an import reads it \
+(`HostLendReturned`). After a transfer, the borrow that holds the blocks ends, its import \
+having completed or not (`TransferFinality`). Under `SwapLiveSpec` of `MC_Swap`: weak fairness \
+of each owner's transfer and of the importing session's return of a transfer's borrow; no \
+fairness of a lend's lease."""
+formulas = ["HostLendReturned", "TransferFinality"]
+rules = ["R1", "R2"]
+assumptions = ["A5"]
+violated_by = "No transfer (H19): a lend wholly in host memory stands for ever: `HostLendReturned`."
+status = "checked"

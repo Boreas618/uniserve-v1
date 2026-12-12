@@ -77,6 +77,9 @@ PoolServing ==
     \/ \E t \in tasks : GiveBack(t) \/ ReleaseBorrow(t) \/ BorrowerGone(t) \/ Revoked(t)
     \/ \E t \in tasks : ImportLost(t) \/ LostEnd(t)
     \/ \E t \in tasks, ok \in BOOLEAN : ImportEnd(t, ok) \/ ReplicateEnd(t, ok)
+    \/ \E o \in Owners : SwapOut(o)
+    \/ \E o \in Owners, e \in Epochs : Transfer(o, e)
+    \/ \E o, l \in Owners, ps \in SUBSET Positions : TransferImport(o, ps, l) \/ Take(o, l, ps)
     \/ \E e \in Epochs : CommitUpdate(e) \/ Rollback(e)
     \/ \E u \in AllUnits : Shrink(u) \/ Grow(u)
 
