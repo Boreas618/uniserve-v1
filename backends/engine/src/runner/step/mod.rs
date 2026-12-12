@@ -80,9 +80,8 @@
 //! 7. the step's outputs are copied to page-locked host memory behind it (`readback`);
 //! 8. the point behind that copy is observed, which is the step's end on the runner's stream;
 //!    one `CallOutput` per call is assembled from the outputs on the host, in the batch's order,
-//!    a refused call's as a failure. The copies the batch took end with the batch: the worker,
-//!    or for a step that lands on the runner's lander thread that thread, observes their pending
-//!    work.
+//!    a refused call's as a failure. The block copies that started beside the batch are no part
+//!    of its end: the worker observes theirs apart (`crate::worker`, "Copies").
 //!
 //! Steps 4 to 7 are issued on one stream in that order, which is the only synchronization
 //! between them: the replay reads the slot state, the pooled page tables and the pages as the
@@ -104,9 +103,8 @@
 //! again only once the stream has passed the copies that read them.
 //!
 //! A batch with no rows, which a group with copies queued and no other work is sent,
-//! takes only step 8: the table's changes and the copies
-//! reached the runner before it, nothing is replayed, the copies are waited for, and its output
-//! names no call. A step that fails waits for the copies all the same before it returns.
+//! takes only step 8: the table's changes and the copies reached the runner before it, nothing is
+//! replayed, and its output names no call.
 //!
 //! ## Page work
 //!
@@ -359,7 +357,6 @@ impl StepFlight {
         &mut self,
         batch: &Arc<ScheduleOutput>,
         flight: Flight,
-        copies: &mut Option<Event<platform::Pending>>,
         store: &Arc<crate::stats::Store>,
         resume: Waker,
     ) -> Result<()> {
@@ -368,7 +365,6 @@ impl StepFlight {
         let landing = Landing {
             flight,
             batch: Arc::clone(batch),
-            copies: copies.take(),
             readback,
             store: Arc::clone(store),
             landed: Arc::clone(&landed),
@@ -380,8 +376,7 @@ impl StepFlight {
         };
         // A step no thread lands would never be read: it is read here, which frees its turn,
         // and the batch fails.
-        if let Err(mut landing) = watched {
-            *copies = landing.copies.take();
+        if let Err(landing) = watched {
             let _ = land(&landing.readback, &landing.store, batch, landing.flight);
             return Err(Error::State("a runner's lander thread has stopped"));
         }
@@ -533,8 +528,7 @@ struct Flight {
 }
 
 /// The outputs of a step the runner's lander thread landed, which the batch's settling turn
-/// takes ([`Runner::execute`]), with the observed end of the step and of the copies that started
-/// with its batch.
+/// takes ([`Runner::execute`]), with the observed end of the step.
 #[derive(Default)]
 struct Landed(Mutex<Option<Result<Event<Completed, BatchOutput>>>>);
 
@@ -543,9 +537,6 @@ struct Landed(Mutex<Option<Result<Event<Completed, BatchOutput>>>>);
 struct Landing {
     flight: Flight,
     batch: Arc<ScheduleOutput>,
-    /// The pending work of the copies that started with this batch, observed here on the lander
-    /// thread rather than on the worker thread, which issues the next steps meanwhile.
-    copies: Option<Event<platform::Pending>>,
     readback: Arc<Mutex<Readback>>,
     store: Arc<crate::stats::Store>,
     landed: Arc<Landed>,
@@ -553,22 +544,13 @@ struct Landing {
 }
 
 impl Landing {
-    /// Waits until the device completed the step, its outputs reached the host, and this batch's
-    /// own copies completed; assembles the batch's output, leaves it for the settling turn, and
-    /// wakes the worker. Both device waits and host decoding run completely lock-free so the
-    /// worker thread never contends on `self.readback` while issuing subsequent steps.
+    /// Waits until the device completed the step and its outputs reached the host; assembles the
+    /// batch's output, leaves it for the settling turn, and wakes the worker. The block copies
+    /// that started with the batch are not waited for: their end is observed apart from the
+    /// step's (`crate::worker`, "Copies"). Both the device wait and host decoding run lock-free,
+    /// so the worker thread never contends on `self.readback` while issuing subsequent steps.
     fn land(self) {
-        let landed_output = land(&self.readback, &self.store, &self.batch, self.flight);
-        let copied = self
-            .copies
-            .unwrap_or_else(Event::empty)
-            .wait()
-            .map_err(Error::from);
-        // The batch's end is the step's joined with its copies'.
-        let output = landed_output.and_then(|output| {
-            let copied = copied?;
-            Ok(output.join(copied).split().0)
-        });
+        let output = land(&self.readback, &self.store, &self.batch, self.flight);
         *lock(&self.landed.0) = Some(output);
         (self.resume)();
     }

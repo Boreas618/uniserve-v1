@@ -30,7 +30,8 @@ impl ModelRunner {
 
         // Any other batch that names no call has no rows: it carries the table's changes and the
         // copies alone, which reached the runner before it, and computes nothing. Its output
-        // names no call, and the worker ends the copies with it. The runner issued nothing.
+        // names no call, and the worker observes the copies' end apart from it. The runner issued
+        // nothing.
         if batch.requests.is_empty() && batch.columns.calls() == 0 {
             return Ok(Event::pending(BatchOutput::default(), Vec::new(), Vec::new()).wait()?);
         }
@@ -1286,7 +1287,6 @@ impl Runner for ModelRunner {
         &mut self,
         batch: &Arc<ScheduleOutput>,
         tables: &PageTable,
-        copies: &mut Option<Event<platform::Pending>>,
         resume: Waker,
     ) -> Result<bool> {
         if !self.overlaps(batch) {
@@ -1294,14 +1294,13 @@ impl Runner for ModelRunner {
         }
         self.flight.ensure_lander()?;
         let flight = self.launch(batch, tables, Instant::now())?;
-        self.flight
-            .submit(batch, flight, copies, &self.store, resume)?;
+        self.flight.submit(batch, flight, &self.store, resume)?;
         Ok(true)
     }
 
     /// One step of `batch` over `tables` (module documentation), or the settling of the step
     /// [`Runner::start`] launched for it, whose outputs its lander thread landed with the observed
-    /// end of the step and of the copies that started with it.
+    /// end of the step.
     fn execute(
         &mut self,
         batch: &ScheduleOutput,

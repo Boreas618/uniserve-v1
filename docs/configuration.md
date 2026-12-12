@@ -500,7 +500,7 @@ Effect: `step` for `watchdog_timeout`, `join_timeout` (read by the next process 
 | `watchdog_timeout` | `"150s"` | Time a job may stay in flight on a worker before it is reported stalled, which fails the epoch (an update on trial rolls back); positive when set |
 | `join_timeout` | `"5m"` | How long the main processes of an epoch spanning several hosts wait for one another as they start |
 | `report_period` | Unset (runtime cadence, `"1s"` for periodic scheduler stats) | Optional reporting interval for each main process's metrics and each scheduler's statistics; positive when set |
-| `copy_budget` | Unset (derived dynamically from measured transfer bandwidth and step cadence) | Optional per-step byte cap, summed over a worker group's ranks, for copies started beside a forward batch; a larger copy starts alone |
+| `copy_budget` | Unset (no cap) | Optional byte cap, summed over a worker group's ranks, on the page moves one batch carries (a larger move starts alone) and on the host-tier stores a group has in flight; the block copies between device and host memory start with the next batch whatever their size, and a batch's output never waits for them |
 | `host_threads` | Half the CPUs the process may run on | Threads of a main process's host work: its media pool and condition media conversion |
 | `host_queue_depth` | `4` | Tasks one media pool thread has room for |
 | `standby` | `false` | Keep a parked standby beside every node's main process of the serving epoch, promoted in place on `Failover` when its failure domain fails; each holds its own CUDA context, graph pools and workspaces within `mem_fraction_static` |

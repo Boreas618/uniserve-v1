@@ -47,21 +47,17 @@ type Started = (MediaRow, Arc<Landed>, Vec<(String, u32, u32)>);
 /// wait's outcome.
 type Landed = Mutex<Option<std::result::Result<Event<Completed>, String>>>;
 
-/// A started call to land: the event behind its last copy, the batch's block copies observed on
-/// this lander thread, where its outcome goes, and what wakes the worker once it is there.
+/// A started call to land: the event behind its last copy, where its outcome goes, and what wakes
+/// the worker once it is there.
 struct Landing {
     point: Point,
-    copies: Option<Event<Pending>>,
     landed: Arc<Landed>,
     resume: crate::error::Waker,
 }
 
 impl Landing {
     fn land(self) {
-        let mut pending = Event::pending((), Vec::new(), vec![self.point]);
-        if let Some(copies) = self.copies {
-            pending.join(copies);
-        }
+        let pending = Event::pending((), Vec::new(), vec![self.point]);
         let outcome = pending.wait().map_err(|error| error.to_string());
         *lock(&self.landed) = Some(outcome);
         (self.resume)();
@@ -93,13 +89,11 @@ impl AsyncFlight {
         row: &MediaRow,
         finished: Vec<(String, u32, u32)>,
         point: Point,
-        copies: &mut Option<Event<Pending>>,
         resume: crate::error::Waker,
     ) -> Result<()> {
         let landed = Arc::new(Landed::default());
         let landing = Landing {
             point,
-            copies: copies.take(),
             landed: Arc::clone(&landed),
             resume,
         };
@@ -107,8 +101,7 @@ impl AsyncFlight {
             Some(lander) => lander.submit(landing),
             None => Err(Box::new(landing)),
         };
-        if let Err(mut landing) = submitted {
-            *copies = landing.copies.take();
+        if submitted.is_err() {
             return Err(Error::State("the media runner's lander has stopped"));
         }
         self.started.insert(batch, (row.clone(), landed, finished));
@@ -442,7 +435,6 @@ impl MediaRunner {
         &mut self,
         (batch, function): (BatchId, &str),
         row: &MediaRow,
-        copies: &mut Option<Event<Pending>>,
         resume: crate::error::Waker,
     ) -> Result<bool> {
         if !self.topology.is_every_member(function)
@@ -455,7 +447,7 @@ impl MediaRunner {
             return Ok(false);
         };
         let barrier = self.captures.launch_barrier(function);
-        let outcome = self.start_captured((batch, function), row, &media, barrier, copies, resume);
+        let outcome = self.start_captured((batch, function), row, &media, barrier, resume);
         if outcome.is_err() {
             self.graphs.abort_pending_launch(Some(batch.0));
         }
@@ -468,7 +460,6 @@ impl MediaRunner {
         row: &MediaRow,
         media: &Arc<Media>,
         barrier: Option<Arc<super::graphs::LaunchBarrier>>,
-        copies: &mut Option<Event<Pending>>,
         resume: crate::error::Waker,
     ) -> Result<bool> {
         let bucket = media_bucket(function, media);
@@ -509,10 +500,7 @@ impl MediaRunner {
                 return Err(error.into());
             }
         };
-        if let Err(error) = self
-            .flight
-            .submit(batch, row, finished, point, copies, resume)
-        {
+        if let Err(error) = self.flight.submit(batch, row, finished, point, resume) {
             self.synchronize()?;
             return Err(error);
         }
@@ -727,7 +715,6 @@ impl Runner for MediaRunner {
         &mut self,
         batch: &Arc<ScheduleOutput>,
         _tables: &PageTable,
-        copies: &mut Option<Event<Pending>>,
         resume: crate::error::Waker,
     ) -> Result<bool> {
         let [row] = batch.media.as_slice() else {
@@ -736,7 +723,7 @@ impl Runner for MediaRunner {
         if !batch.shape.is_media() {
             return Ok(false);
         }
-        self.start_call((batch.id, &batch.function), row, copies, resume)
+        self.start_call((batch.id, &batch.function), row, resume)
             .inspect_err(|error| {
                 tracing::warn!(
                     request = row.request.0,
