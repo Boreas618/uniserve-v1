@@ -29,12 +29,16 @@ pub enum QueryError {
     Storage(String),
     /// Invalid SQL statement or runtime evaluation error (maps to HTTP 400 `sql_error`).
     Query(String),
+    /// The statement's result does not fit in the linear memory of the instance executing it
+    /// (maps to HTTP 507 `result_too_large`): its rows are refused whole, and the instance goes
+    /// on serving, instead of ending as an allocation it cannot make would end it.
+    Capacity(String),
 }
 
 impl std::fmt::Display for QueryError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Storage(msg) | Self::Query(msg) => f.write_str(msg),
+            Self::Storage(msg) | Self::Query(msg) | Self::Capacity(msg) => f.write_str(msg),
         }
     }
 }
@@ -411,7 +415,8 @@ fn has_aggregate(expr: &Expr) -> bool {
 /// A statement's result: its rows, each rendered as its JSON object as soon as the statement
 /// produces it, back to back as the elements of one JSON array. A result holds its rows' text
 /// alone, never a tree of values per row (which takes several times the text's bytes), so a
-/// statement answers any result whose text fits in its instance's memory.
+/// statement answers any result whose text fits in its instance's memory; a result that does not
+/// fit is refused with [`QueryError::Capacity`] when its text can grow no further.
 #[derive(Debug)]
 pub struct Rows {
     /// `[`, then the rows' objects separated by `,`: the array [`Rows::into_json_array`] closes.
@@ -445,13 +450,30 @@ impl Rows {
     ///
     /// # Errors
     ///
-    /// Why `row` has no JSON rendering.
-    pub fn push(&mut self, row: &impl Serialize) -> Result<(), String> {
-        if !self.starts.is_empty() {
+    /// [`QueryError::Query`] when `row` has no JSON rendering; [`QueryError::Capacity`] when the
+    /// instance's memory cannot hold the result with `row`.
+    pub fn push(&mut self, row: &impl Serialize) -> Result<(), QueryError> {
+        self.push_text(&render(row)?)
+    }
+
+    /// Appends the rendered JSON object `text` as the result's last row. The result's buffers
+    /// grow fallibly: the largest allocations a statement makes are theirs, so a result beyond the
+    /// instance's memory is refused here rather than ending the instance.
+    fn push_text(&mut self, text: &[u8]) -> Result<(), QueryError> {
+        // Room for the array's closing bracket stays reserved, so closing the array
+        // ([`Rows::into_json_array`]) never grows the buffer.
+        let separator = usize::from(!self.starts.is_empty());
+        if self.text.try_reserve(separator + text.len() + 1).is_err()
+            || self.starts.try_reserve(1).is_err()
+        {
+            return Err(too_large(self.len(), self.text.len()));
+        }
+        if separator == 1 {
             self.text.push(b',');
         }
         self.starts.push(self.text.len());
-        serde_json::to_writer(&mut self.text, row).map_err(|error| error.to_string())
+        self.text.extend_from_slice(text);
+        Ok(())
     }
 
     /// The JSON object of row `index`.
@@ -483,29 +505,27 @@ impl Rows {
         }
     }
 
-    /// The rows in the order `order` lists their indices.
-    fn reordered(&self, order: &[usize]) -> Rows {
-        let mut rows = Rows {
-            text: Vec::with_capacity(self.text.len()),
-            starts: Vec::with_capacity(order.len()),
-        };
-        rows.text.push(b'[');
-        for &index in order {
-            if !rows.starts.is_empty() {
-                rows.text.push(b',');
-            }
-            rows.starts.push(rows.text.len());
-            rows.text.extend_from_slice(self.row(index));
-        }
-        rows
-    }
-
     /// The rows as one JSON array of objects, the response body of a statement, made from the
     /// result's own text without a copy.
     pub fn into_json_array(mut self) -> Vec<u8> {
         self.text.push(b']');
         self.text
     }
+}
+
+/// The JSON text of `row`, one row's worth of bytes.
+fn render(row: &impl Serialize) -> Result<Vec<u8>, QueryError> {
+    serde_json::to_vec(row).map_err(|error| QueryError::Query(error.to_string()))
+}
+
+/// The refusal of a result that does not fit in the instance's memory, after `rows` rows of
+/// `bytes` bytes of text.
+fn too_large(rows: usize, bytes: usize) -> QueryError {
+    QueryError::Capacity(format!(
+        "the statement's result does not fit in the memory of the query handler's instance \
+         (it stopped growing after {rows} rows, {bytes} bytes of JSON); select fewer rows with \
+         WHERE or LIMIT, or fewer columns"
+    ))
 }
 
 /// One row of a statement, as its projection produced it, before it is rendered into the result.
@@ -548,19 +568,38 @@ fn order_keys(
         .collect()
 }
 
-/// The rows of a statement as it produces them: each is rendered into the result at once, and
-/// keeps only the values its `ORDER BY` sorts it by.
+/// One row of an ordered statement, kept until the statement's order places it.
+struct Ranked {
+    /// The row's sort values ([`order_keys`]).
+    keys: Vec<Value>,
+    /// The row's position among the rows the statement produced, which orders rows whose sort
+    /// values are equal as they were produced, as a stable sort does.
+    arrival: usize,
+    /// The row's rendered JSON object.
+    text: Vec<u8>,
+}
+
+/// The rows of a statement as it produces them.
+///
+/// A statement without an order renders each row into its result at once. A statement with an
+/// order keeps each row's sort values and text until its order places it; with a `LIMIT` of `k`,
+/// it keeps only the `k` rows that rank first so far, so `ORDER BY time DESC LIMIT 3` over a
+/// table of any size holds three rows' text, not the table's.
 struct Produced<'a> {
     rows: Rows,
-    /// Each row's sort values ([`order_keys`]), empty when the statement has no order.
-    keys: Vec<Vec<Value>>,
+    /// The rows of an ordered statement that may still be in its result.
+    ranked: Vec<Ranked>,
+    /// The number of rows produced, each row's [`Ranked::arrival`].
+    arrivals: usize,
     /// The number of columns of the first row, which an `ORDER BY` ordinal may name.
     first_width: Option<usize>,
     order_by: &'a OrderItems,
+    /// The statement's `LIMIT`.
+    limit: Option<usize>,
 }
 
 impl Produced<'_> {
-    /// Renders `row` into the result and keeps its sort values.
+    /// Renders `row` into the result, or ranks it among the rows of an ordered statement.
     fn push(
         &mut self,
         row: &ProjectedRow,
@@ -568,12 +607,78 @@ impl Produced<'_> {
         now_ns: i64,
     ) -> Result<(), QueryError> {
         self.first_width.get_or_insert(row.cols.len());
-        if !self.order_by.is_empty() {
-            self.keys
-                .push(order_keys(self.order_by, row, tables, now_ns));
+        if self.order_by.is_empty() {
+            return self.rows.push(&row.output);
         }
-        self.rows.push(&row.output).map_err(QueryError::Query)
+        if self.limit == Some(0) {
+            return Ok(());
+        }
+
+        let ranked = Ranked {
+            keys: order_keys(self.order_by, row, tables, now_ns),
+            arrival: self.arrivals,
+            text: render(&row.output)?,
+        };
+        self.arrivals += 1;
+        if self.ranked.try_reserve(1).is_err() {
+            let bytes = self.ranked.iter().map(|kept| kept.text.len()).sum();
+            return Err(too_large(self.ranked.len(), bytes));
+        }
+        self.ranked.push(ranked);
+
+        // Once twice the limit's rows are kept, the limit's first by the order stay: each row is
+        // compared a constant number of times on average, and at most `2 * limit` rows are held.
+        if let Some(limit) = self.limit
+            && self.ranked.len() >= limit.saturating_mul(2)
+        {
+            let order_by = self.order_by;
+            self.ranked
+                .select_nth_unstable_by(limit - 1, |a, b| rank(order_by, a, b));
+            self.ranked.truncate(limit);
+        }
+        Ok(())
     }
+
+    /// The statement's result: its rows, in its order and within its limit.
+    fn into_rows(self) -> Result<Rows, QueryError> {
+        let Produced {
+            mut rows,
+            mut ranked,
+            order_by,
+            limit,
+            ..
+        } = self;
+        if order_by.is_empty() {
+            if let Some(limit) = limit {
+                rows.truncate(limit);
+            }
+            return Ok(rows);
+        }
+
+        // The arrival breaks every tie, so the unstable sort places the rows as a stable sort of
+        // them in their order of production does.
+        ranked.sort_unstable_by(|a, b| rank(order_by, a, b));
+        if let Some(limit) = limit {
+            ranked.truncate(limit);
+        }
+        for row in ranked {
+            rows.push_text(&row.text)?;
+        }
+        Ok(rows)
+    }
+}
+
+/// The order of two rows of a statement whose order is `order_by`: item by item, each ascending
+/// or descending as it states, then in their order of production.
+fn rank(order_by: &OrderItems, a: &Ranked, b: &Ranked) -> Ordering {
+    for (index, (_, _, desc)) in order_by.iter().enumerate() {
+        let ord = compare_values(&a.keys[index], &b.keys[index]);
+        let ord = if *desc { ord.reverse() } else { ord };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a.arrival.cmp(&b.arrival)
 }
 
 fn wildcard_columns(from: Option<&str>) -> &'static [&'static str] {
@@ -806,9 +911,11 @@ fn exec_select(
     let mut key = Vec::new();
     let mut produced = Produced {
         rows: Rows::default(),
-        keys: Vec::new(),
+        ranked: Vec::new(),
+        arrivals: 0,
         first_width: None,
         order_by: &order_by,
+        limit: select.limit,
     };
     // What the result's order reads of each row it keeps.
     let ordinals = order_by.iter().any(|(ordinal, _, _)| ordinal.is_some());
@@ -922,13 +1029,6 @@ fn exec_select(
         }
     }
 
-    let Produced {
-        mut rows,
-        keys,
-        first_width,
-        ..
-    } = produced;
-
     if !order_by.is_empty() {
         for (ordinal, _, _) in &order_by {
             if let Some(ordinal) = *ordinal {
@@ -939,7 +1039,7 @@ fn exec_select(
                 }
                 let col_idx = usize::try_from(ordinal - 1)
                     .map_err(|_| format!("ORDER BY ordinal {ordinal} out of range"))?;
-                if let Some(width) = first_width
+                if let Some(width) = produced.first_width
                     && col_idx >= width
                 {
                     return Err(QueryError::Query(format!(
@@ -948,30 +1048,9 @@ fn exec_select(
                 }
             }
         }
-        // A stable sort of the rows' indices by their sort values, item by item; the rows'
-        // text is then laid out once in that order.
-        let mut order: Vec<usize> = (0..rows.len()).collect();
-        order.sort_by(|&a, &b| {
-            for (index, (_, _, desc)) in order_by.iter().enumerate() {
-                let ord = compare_values(&keys[a][index], &keys[b][index]);
-                let ord = if *desc { ord.reverse() } else { ord };
-                if ord != Ordering::Equal {
-                    return ord;
-                }
-            }
-            Ordering::Equal
-        });
-        if let Some(limit) = select.limit {
-            order.truncate(limit);
-        }
-        rows = rows.reordered(&order);
     }
 
-    if let Some(limit) = select.limit {
-        rows.truncate(limit);
-    }
-
-    Ok(rows)
+    produced.into_rows()
 }
 
 fn default_col_name(expr: &Expr, idx: usize) -> String {
