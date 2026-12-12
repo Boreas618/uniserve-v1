@@ -473,8 +473,7 @@ impl Updater {
         {
             let epoch = records[i].0;
             let record = clone_epoch_record(&records[i].1);
-            let status = record.status;
-            let generation = record.generation;
+            let emitted = clone_epoch_record(&record);
             let ghost dom = records_dom(self.records@);
             records_insert(&mut self.records, epoch, record);
             proof {
@@ -484,8 +483,7 @@ impl Updater {
             }
             self.emit(Output::EpochRecorded {
                 epoch,
-                status,
-                generation,
+                record: emitted,
                 build: None,
             });
             i = i + 1;
@@ -747,13 +745,18 @@ impl Updater {
                     }
                     i = i + 1;
                 }
+                let form = if u.program.is_some() {
+                    ChangeForm::Program
+                } else {
+                    ChangeForm::Generation
+                };
                 UpdateSnapshot {
                     number: u.number,
                     digest: clone_string(&u.digest),
                     serving_epoch: u.serving_epoch,
                     target_epoch: u.serving_epoch,
                     stage: u.stage,
-                    is_epoch: false,
+                    form,
                     back: u.back,
                     failure: clone_opt_failure(&u.failure),
                     commit_asked: u.commit_asked,
@@ -772,8 +775,6 @@ impl Updater {
                     on_target: clone_unserved(u.on_target.as_slice()),
                     storage_kept: clone_string_vec(u.storage_kept.as_slice()),
                     publish_failed: clone_string_vec(u.publish_failed.as_slice()),
-                    program: u.program.is_some(),
-                    recovery: false,
                 }
             }
             ActiveForm::Epoch(t) => {
@@ -796,7 +797,7 @@ impl Updater {
                     serving_epoch: u.serving_epoch,
                     target_epoch: t.plan.epoch,
                     stage: u.stage,
-                    is_epoch: true,
+                    form: ChangeForm::Epoch,
                     back: u.back,
                     failure: clone_opt_failure(&u.failure),
                     commit_asked: u.commit_asked,
@@ -815,8 +816,6 @@ impl Updater {
                     on_target: clone_unserved(u.on_target.as_slice()),
                     storage_kept: clone_string_vec(u.storage_kept.as_slice()),
                     publish_failed: clone_string_vec(u.publish_failed.as_slice()),
-                    program: false,
-                    recovery: false,
                 }
             }
             ActiveForm::Recovery(r) => UpdateSnapshot {
@@ -825,7 +824,7 @@ impl Updater {
                 serving_epoch: u.serving_epoch,
                 target_epoch: r.epoch,
                 stage: u.stage,
-                is_epoch: false,
+                form: ChangeForm::Recovery,
                 back: u.back,
                 failure: clone_opt_failure(&u.failure),
                 commit_asked: u.commit_asked,
@@ -844,8 +843,6 @@ impl Updater {
                 on_target: clone_unserved(u.on_target.as_slice()),
                 storage_kept: clone_string_vec(u.storage_kept.as_slice()),
                 publish_failed: clone_string_vec(u.publish_failed.as_slice()),
-                program: false,
-                recovery: true,
             },
         }
     }
@@ -1061,7 +1058,7 @@ impl Updater {
     }
 
     /// Marks every recorded epoch in `epochs` as switched to `target_modules` (retaining its
-    /// previous modules and moving `Serving` to `Trial`) and emits [`Output::EpochSwitched`].
+    /// previous modules and moving `Serving` to `Trial`) and emits [`Output::EpochRecorded`].
     fn record_epochs_switched(&mut self, epochs: &[u64], target_modules: &String)
         requires
             old(self).wf(),
@@ -1096,15 +1093,20 @@ impl Updater {
                 if epoch_status_eq(rec.status, EpochStatus::Serving) {
                     rec.status = EpochStatus::Trial;
                 }
+                let emitted = clone_epoch_record(&rec);
                 records_insert(&mut self.records, epoch, rec);
+                self.emit(Output::EpochRecorded {
+                    epoch,
+                    record: emitted,
+                    build: None,
+                });
             }
-            self.emit(Output::EpochSwitched { epoch });
             i = i + 1;
         }
     }
 
     /// Commits every recorded epoch in `epochs` (clearing `previous` and restoring `Serving`)
-    /// and emits [`Output::EpochCommitted`].
+    /// and emits [`Output::EpochRecorded`].
     fn record_epochs_committed(&mut self, epochs: &[u64])
         requires
             old(self).wf(),
@@ -1135,15 +1137,20 @@ impl Updater {
                 let mut rec = clone_epoch_record(&self.records[ridx].1);
                 rec.previous = None;
                 rec.status = EpochStatus::Serving;
+                let emitted = clone_epoch_record(&rec);
                 records_insert(&mut self.records, epoch, rec);
+                self.emit(Output::EpochRecorded {
+                    epoch,
+                    record: emitted,
+                    build: None,
+                });
             }
-            self.emit(Output::EpochCommitted { epoch });
             i = i + 1;
         }
     }
 
     /// Restores every recorded epoch in `epochs` back to its `previous` modules and `Serving`
-    /// status, and emits [`Output::EpochRolledBack`].
+    /// status, and emits [`Output::EpochRecorded`].
     fn record_epochs_rolled_back(&mut self, epochs: &[u64])
         requires
             old(self).wf(),
@@ -1176,9 +1183,14 @@ impl Updater {
                     rec.modules = prev;
                 }
                 rec.status = EpochStatus::Serving;
+                let emitted = clone_epoch_record(&rec);
                 records_insert(&mut self.records, epoch, rec);
+                self.emit(Output::EpochRecorded {
+                    epoch,
+                    record: emitted,
+                    build: None,
+                });
             }
-            self.emit(Output::EpochRolledBack { epoch });
             i = i + 1;
         }
     }

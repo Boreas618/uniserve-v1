@@ -46,6 +46,7 @@ BASE = {
     "SendW",
     "AskW",
     "CmdW",
+    "RollbackCmdW",
     "SwitchCmdW",
     "PromoteCmdW",
     "DrainCmdW",

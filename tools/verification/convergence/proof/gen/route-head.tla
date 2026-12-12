@@ -577,6 +577,11 @@ LEMMA CmdS ==
   PROVE  WorldS(Cmd(w, node, kind)) /\ U(Cmd(w, node, kind)) = U(w)
   BY SendPlainS DEF Cmd
 
+LEMMA RollbackCmdS ==
+  ASSUME NEW w, WorldS(w), NEW node, NEW untrusted
+  PROVE  WorldS(RollbackCmd(w, node, untrusted)) /\ U(RollbackCmd(w, node, untrusted)) = U(w)
+  BY SendPlainS DEF RollbackCmd
+
 LEMMA SwitchCmdS ==
   ASSUME NEW w, WorldS(w), NEW node, NEW g
   PROVE  WorldS(SwitchCmd(w, node, g)) /\ U(SwitchCmd(w, node, g)) = U(w)
@@ -588,8 +593,8 @@ LEMMA PromoteCmdS ==
   BY SendPlainS DEF PromoteCmd
 
 LEMMA DrainCmdS ==
-  ASSUME NEW w, WorldS(w), NEW node, NEW epoch, NEW shrink
-  PROVE  WorldS(DrainCmd(w, node, epoch, shrink)) /\ U(DrainCmd(w, node, epoch, shrink)) = U(w)
+  ASSUME NEW w, WorldS(w), NEW node, NEW epoch, NEW shrink, NEW lend
+  PROVE  WorldS(DrainCmd(w, node, epoch, shrink, lend)) /\ U(DrainCmd(w, node, epoch, shrink, lend)) = U(w)
   BY SendPlainS DEF DrainCmd
 
 LEMMA StopS ==

@@ -3543,18 +3543,15 @@ fn default_report_period_none_publishes_stats_and_copy_stream_time_at_stats_peri
 /// During an in-place generation trial (`SetSchedule` -> `CommitSchedule` / `RollbackSchedule`):
 /// 1. `SetSchedule` pauses prefix-cache publication on `Contexts` (`publishing() == false`), so
 ///    trial commits keep filled blocks private and never register them in the pool;
-/// 2. Any pre-trial `Completion::Move(kv_rw -> kv_ro)` stays deferred without head-of-line
-///    blocking intra-arena `kv_rw -> kv_rw` compaction moves while workers hold `begin_trial`,
-///    and does NOT trigger `has_idle_moves()` busy-spinning on idle groups;
-/// 3. `CommitSchedule` and `RollbackSchedule` immediately restore `publishing() == true`,
-///    re-arm `has_idle_moves()`, and dispatch deferred `kv_rw -> kv_ro` moves.
+/// 2. Because only pre-trial trusted blocks are registered, pre-trial `Completion::Move(kv_rw ->
+///    kv_ro)` moves are no longer deferred and dispatch immediately alongside intra-arena moves;
+/// 3. `CommitSchedule` and `RollbackSchedule` immediately restore `publishing() == true`.
 #[test]
-fn generation_trial_pauses_publishing_and_defers_immutable_moves_until_commit_or_rollback() {
+fn generation_trial_pauses_publishing_without_deferring_pre_trial_immutable_moves() {
     let DualSchedulerFixture {
         mut sched,
         mut pool,
         mapped,
-        submitted,
         ..
     } = make_dual_scheduler_full(512, 512);
     finish_initial_listing(&mut sched, &mut pool, Vec::new());
@@ -3581,8 +3578,8 @@ fn generation_trial_pauses_publishing_and_defers_immutable_moves_until_commit_or
         "SetSchedule must pause prefix-cache publication during a generation trial"
     );
 
-    // A pre-trial `kv_rw -> kv_ro` move queued ahead of an intra-arena `kv_rw -> kv_rw` move
-    // stays deferred without head-of-line blocking the compaction move.
+    // A pre-trial `kv_rw -> kv_ro` move is already trusted because trial blocks are never
+    // published, so it dispatches immediately on the next scheduler step.
     let publish_move = Completion::Move {
         id: 10,
         page: Page {
@@ -3597,95 +3594,29 @@ fn generation_trial_pauses_publishing_and_defers_immutable_moves_until_commit_or
         }),
         after: Vec::new(),
     };
-    let compact_move = Completion::Move {
-        id: 11,
-        page: Page {
-            arena: 0,
-            offset: PAGE,
-            bytes: PAGE,
-        },
-        to: Location::Page(Page {
-            arena: 0,
-            offset: 2 * PAGE,
-            bytes: PAGE,
-        }),
-        after: Vec::new(),
-    };
     push_completion(&mut pool, RequestId(0), publish_move);
-    sched.step();
-    let _ = drain_requests(&mut pool);
-    assert!(
-        mapped.lock().unwrap().is_empty(),
-        "deferred rw -> ro move must not dispatch during generation trial"
-    );
-    assert!(
-        !sched.has_idle_moves(),
-        "deferred rw -> ro move alone on an idle group must not spin Scheduler::run via idle_moves"
-    );
-    assert!(
-        !sched.has_active_moves(),
-        "deferred rw -> ro move alone must not count as an active move"
-    );
-
-    push_completion(&mut pool, RequestId(0), compact_move);
     sched.step();
     let _ = drain_requests(&mut pool);
     {
         let mapped_now = mapped.lock().unwrap();
-        assert_eq!(mapped_now.len(), 1, "only intra-arena move should dispatch");
+        assert_eq!(
+            mapped_now.len(),
+            1,
+            "pre-trial rw -> ro move must dispatch immediately during generation trial"
+        );
         assert!(
-            matches!(mapped_now[0], Completion::Move { id: 11, .. }),
-            "expected intra-arena move id=11, got {:?}",
+            matches!(mapped_now[0], Completion::Move { id: 10, .. }),
+            "expected rw -> ro move id=10, got {:?}",
             mapped_now[0]
         );
     }
 
-    // Complete the carrier batch for move id=11 so the group is idle again.
-    let carrier = submitted
-        .lock()
-        .unwrap()
-        .pop()
-        .expect("empty carrier batch submitted for intra-arena move");
-    sched.apply(Message::Output(
-        carrier,
-        Ok(BatchOutput {
-            calls: Vec::new(),
-            timing: TimingCounters::default(),
-            forward_stats: None,
-        }),
-    ));
-    sched.step();
-    assert_eq!(
-        mapped.lock().unwrap().len(),
-        1,
-        "deferred rw -> ro publish move must remain held while trial is active"
-    );
-    assert!(
-        !sched.has_idle_moves(),
-        "idle group holding only a deferred rw -> ro move must remain quiescent after compaction finishes"
-    );
-
-    // `CommitSchedule` ends the trial: publication resumes immediately, `has_idle_moves()` wakes
-    // the idle group, and the deferred `rw -> ro` move dispatches on the next step.
+    // `CommitSchedule` ends the trial and restores publication immediately.
     sched.apply(Message::CommitSchedule);
     assert!(
         sched.serving.contexts().publishing(),
         "CommitSchedule must resume prefix-cache publication"
     );
-    assert!(
-        sched.has_idle_moves(),
-        "CommitSchedule must make the deferred rw -> ro move immediately runnable on the idle group"
-    );
-    sched.step();
-    {
-        let mapped_now = mapped.lock().unwrap();
-        assert_eq!(
-            mapped_now.len(),
-            2,
-            "deferred rw -> ro move must dispatch once CommitSchedule clears generation_trial"
-        );
-        assert!(matches!(mapped_now[1], Completion::Move { id: 10, .. }));
-    }
 
     // `RollbackSchedule` also clears `generation_trial` and restores `publishing`.
     enter_trial(&mut sched);

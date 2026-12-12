@@ -17,9 +17,7 @@ use std::io::Write as _;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use serde_json::{Value, json};
-
-use proto::process;
+use serde_json::Value;
 
 /// Where a trace's records go.
 #[derive(Debug)]
@@ -125,15 +123,4 @@ pub(crate) fn config_name(config: &proto::config::EngineConfig) -> String {
     let mut built = config.clone();
     built.executable = String::new();
     name_of(&built)
-}
-
-/// The scopes `scopes` as the model names them: `group/rank`.
-pub(crate) fn scopes(scopes: &[process::Scope]) -> Value {
-    let mut names: Vec<String> = scopes
-        .iter()
-        .map(|scope| format!("{}/{}", scope.group, scope.rank))
-        .collect();
-    names.sort();
-    names.dedup();
-    json!(names)
 }

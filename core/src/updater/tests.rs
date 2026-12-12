@@ -215,8 +215,11 @@ fn shared_harness_enumerates_generation_updater_without_invariant_violations() {
                     "{:?}|{:?}|{:?}",
                     s.in_flight(),
                     s.ended_updates(),
-                    s.active_model()
-                        .map(|u| (u.acknowledged, u.back, u.commit_asked))
+                    s.active().map(|u| {
+                        let ack: std::collections::BTreeSet<usize> =
+                            u.acknowledged.iter().copied().collect();
+                        (ack, u.back, u.commit_asked)
+                    })
                 )
             },
             alphabet: |_: &Updater| alphabet.clone(),
@@ -749,7 +752,16 @@ fn a_program_update_commits_once_every_replica_takes_the_program() {
 
     u.take(build.swapped(20));
     let (mut programs, others) = programs_of(drain(&mut u));
-    assert!(others.contains(&Output::EpochSwitched { epoch: 1 }));
+    assert!(others.contains(&Output::EpochRecorded {
+        epoch: 1,
+        record: EpochRecord {
+            status: EpochStatus::Trial,
+            modules: "next".to_owned(),
+            previous: Some("base".to_owned()),
+            generation: Some(1),
+        },
+        build: None,
+    }));
     assert_eq!(programs.len(), 1);
     let install = programs.remove(0);
     assert_eq!(
@@ -757,10 +769,20 @@ fn a_program_update_commits_once_every_replica_takes_the_program() {
         (5, false, false)
     );
     assert_eq!(u.stage_of(1), Some(Stage::Switching));
+    assert_eq!(u.snapshot().unwrap().form, ChangeForm::Program);
 
     u.take(install.swapped(30));
     let outputs = drain(&mut u);
-    assert!(outputs.contains(&Output::EpochCommitted { epoch: 1 }));
+    assert!(outputs.contains(&Output::EpochRecorded {
+        epoch: 1,
+        record: EpochRecord {
+            status: EpochStatus::Serving,
+            modules: "next".to_owned(),
+            previous: None,
+            generation: Some(1),
+        },
+        build: None,
+    }));
     assert_eq!(ended_of(&outputs), Some((Stage::Committed, None, false)));
     assert!(
         outputs
@@ -802,7 +824,16 @@ fn a_replica_that_does_not_take_the_program_rolls_every_replica_back() {
 
     u.take(restore.failed("the engine did not answer within 600s".to_owned(), 40));
     let outputs = drain(&mut u);
-    assert!(outputs.contains(&Output::EpochRolledBack { epoch: 1 }));
+    assert!(outputs.contains(&Output::EpochRecorded {
+        epoch: 1,
+        record: EpochRecord {
+            status: EpochStatus::Serving,
+            modules: "base".to_owned(),
+            previous: None,
+            generation: Some(1),
+        },
+        build: None,
+    }));
     let (stage, reason, marked) = ended_of(&outputs).expect("the update ended");
     assert_eq!(stage, Stage::RolledBack);
     assert!(
@@ -835,7 +866,10 @@ fn a_program_the_first_replica_declines_goes_on_as_a_generation_update() {
         now_ns: 10,
     });
     let (mut programs, _) = programs_of(drain(&mut u));
-    assert_eq!(u.snapshot().map(|update| update.program), Some(true));
+    assert_eq!(
+        u.snapshot().map(|update| update.form),
+        Some(ChangeForm::Program)
+    );
 
     u.take(programs.remove(0).declined(20));
     let (programs, others) = programs_of(drain(&mut u));
@@ -852,7 +886,10 @@ fn a_program_the_first_replica_declines_goes_on_as_a_generation_update() {
         })
         .collect();
     assert_eq!(prepared, BTreeSet::from([4, 5]));
-    assert_eq!(u.snapshot().map(|update| update.program), Some(false));
+    assert_eq!(
+        u.snapshot().map(|update| update.form),
+        Some(ChangeForm::Generation)
+    );
     assert_eq!(u.stage_of(1), Some(Stage::Preparing));
 }
 
@@ -1117,8 +1154,12 @@ fn a_recovery_commits_once_every_replica_started_and_every_host_published() {
     assert!(publications.is_empty());
     assert!(others.contains(&Output::EpochRecorded {
         epoch: 2,
-        status: EpochStatus::Preparing,
-        generation: None,
+        record: EpochRecord {
+            status: EpochStatus::Preparing,
+            modules: "next".to_owned(),
+            previous: None,
+            generation: None,
+        },
         build: None,
     }));
     assert_eq!(
@@ -1161,8 +1202,12 @@ fn a_recovery_commits_once_every_replica_started_and_every_host_published() {
     let (_, publications, others) = recovery_effects_of(drain(&mut u));
     assert!(others.contains(&Output::EpochRecorded {
         epoch: 2,
-        status: EpochStatus::Serving,
-        generation: None,
+        record: EpochRecord {
+            status: EpochStatus::Serving,
+            modules: "next".to_owned(),
+            previous: None,
+            generation: None,
+        },
         build: None,
     }));
     assert!(others.contains(&Output::Route {
@@ -1181,7 +1226,7 @@ fn a_recovery_commits_once_every_replica_started_and_every_host_published() {
     u.take(refused.failed("no claim of the deployment".to_owned(), 50));
     let snapshot = ended_snapshot(&drain(&mut u)).expect("the recovery ended");
     assert_eq!(snapshot.stage, Stage::Committed);
-    assert!(snapshot.recovery && snapshot.failure.is_none());
+    assert!(snapshot.form == ChangeForm::Recovery && snapshot.failure.is_none());
     assert_eq!(snapshot.publish_failed.len(), 1);
     assert_eq!(u.refusals(), 0);
     assert!(u.check().is_ok());
@@ -1235,8 +1280,12 @@ fn a_failed_start_is_the_recoverys_failure() {
     assert!(publications.is_empty());
     assert!(others.contains(&Output::EpochRecorded {
         epoch: 2,
-        status: EpochStatus::Released,
-        generation: None,
+        record: EpochRecord {
+            status: EpochStatus::Released,
+            modules: "next".to_owned(),
+            previous: None,
+            generation: None,
+        },
         build: None,
     }));
     assert!(!others.contains(&Output::Route {
@@ -1332,18 +1381,18 @@ fn epoch_spec(number: u64, target_epoch: u64, share: u32, relaunch: bool) -> Upd
         form: UpdateForm::Epoch(Box::new(EpochPlan {
             epoch: target_epoch,
             modules: "next".to_owned(),
-            launches: vec![TargetLaunch {
-                host: "host-0".to_owned(),
-                rank: 0,
-                launch: 10,
-                head: 10,
-                scopes: vec![Scope {
+            launches: vec![Node::new(
+                "host-0".to_owned(),
+                0,
+                10,
+                10,
+                vec![Scope {
                     group: "model".to_owned(),
                     rank: 0,
                 }],
-                layout: "L0".to_owned(),
-                epoch: target_epoch,
-            }],
+                "L0".to_owned(),
+                target_epoch,
+            )],
             recompute: false,
             share,
             complete: false,
@@ -1357,12 +1406,15 @@ fn epoch_spec(number: u64, target_epoch: u64, share: u32, relaunch: bool) -> Upd
 /// Drives an epoch update on `u` from `Apply` through `HoldSanitizer`, `Spawn`, `Claim`, `Parked`,
 /// `Serving`, and (when `share == WHOLE`) `Drained` until it enters `Stage::Trial`.
 fn epoch_to_trial(u: &mut Updater, spec: UpdateSpec) {
-    let target_epoch = match &spec.form {
-        UpdateForm::Epoch(plan) => plan.epoch,
-        _ => panic!("expected epoch spec"),
-    };
-    let share = match &spec.form {
-        UpdateForm::Epoch(plan) => plan.share,
+    let (target_epoch, share, target_launches): (u64, u32, Vec<(String, u64)>) = match &spec.form {
+        UpdateForm::Epoch(plan) => (
+            plan.epoch,
+            plan.share,
+            plan.launches
+                .iter()
+                .map(|launch| (launch.host.clone(), launch.launch))
+                .collect(),
+        ),
         _ => panic!("expected epoch spec"),
     };
     u.take(Input::Apply { spec, now_ns: 10 });
@@ -1399,28 +1451,34 @@ fn epoch_to_trial(u: &mut Updater, spec: UpdateSpec) {
         outputs = drain(u);
     }
 
-    // Target parks -> Updater switches (Promote).
+    // Every target parks -> Updater switches (Promote).
     u.take(Input::Events {
-        events: vec![EngineEvent::Report {
-            host: "host-0".to_owned(),
-            launch: 10,
-            report: EngineReport::Parked {
-                generation: 2,
-                shares_regions: Some(true),
-            },
-        }],
+        events: target_launches
+            .iter()
+            .map(|(host, launch)| EngineEvent::Report {
+                host: host.clone(),
+                launch: *launch,
+                report: EngineReport::Parked {
+                    generation: 2,
+                    shares_regions: Some(true),
+                },
+            })
+            .collect(),
         now_ns: t,
     });
     let _ = drain(u);
     t += 10;
 
-    // Target reports Serving.
+    // Every target reports Serving.
     u.take(Input::Events {
-        events: vec![EngineEvent::Report {
-            host: "host-0".to_owned(),
-            launch: 10,
-            report: EngineReport::Serving { generation: 2 },
-        }],
+        events: target_launches
+            .iter()
+            .map(|(host, launch)| EngineEvent::Report {
+                host: host.clone(),
+                launch: *launch,
+                report: EngineReport::Serving { generation: 2 },
+            })
+            .collect(),
         now_ns: t,
     });
     let _ = drain(u);
@@ -1962,7 +2020,7 @@ fn rollback_during_epoch_switching_takes_effect_immediately_and_promotes_undrain
     });
     let outputs = drain(&mut u);
     assert!(
-        u.active_model().is_some_and(|m| m.back),
+        u.active().is_some_and(|m| m.back),
         "rollback in Switching must take effect immediately instead of deferring"
     );
     assert!(
@@ -2085,7 +2143,7 @@ fn rollback_during_generation_switching_takes_effect_immediately() {
     });
     let outputs = drain(&mut u);
     assert!(
-        u.active_model().is_some_and(|m| m.back),
+        u.active().is_some_and(|m| m.back),
         "generation rollback in Switching must set back=true immediately"
     );
     let rolled_launches: Vec<u64> = outputs
@@ -2130,7 +2188,7 @@ fn drain_failed_on_previous_and_target_exits_switching_cleanly() {
         now_ns: 95,
     });
     assert!(drain(&mut u).is_empty());
-    assert!(!u.active_model().unwrap().back);
+    assert!(!u.active().unwrap().back);
 
     // Matching epoch tag triggers immediate rollback and promotes launch 4.
     u.take(Input::Events {
@@ -2145,7 +2203,7 @@ fn drain_failed_on_previous_and_target_exits_switching_cleanly() {
         now_ns: 100,
     });
     let outputs = drain(&mut u);
-    assert!(u.active_model().is_some_and(|m| m.back));
+    assert!(u.active().is_some_and(|m| m.back));
     assert!(outputs.iter().any(|o| matches!(
         o,
         Output::Command(c)
@@ -2266,11 +2324,259 @@ fn drain_failed_during_trial_after_steering_to_whole_rolls_back_immediately() {
         now_ns: 210,
     });
     let outputs = drain(&mut u);
-    assert!(u.active_model().is_some_and(|m| m.back));
+    assert!(u.active().is_some_and(|m| m.back));
     assert!(outputs.iter().any(|o| matches!(
         o,
         Output::Command(c)
             if c.launch() == 4 && matches!(c.command(), EngineCommand::Promote { .. })
     )));
     assert!(u.check().is_ok());
+}
+
+/// Regression test (`HANDOFF.md:342-351`): when an epoch update's target fails with
+/// `FailureKind::Incorrect` (or any untrusted failure kind), the rollback promotes the previous
+/// epoch with `recompute = true` and drains surviving targets with `lend = false`. Conversely, an
+/// operator `Decision` rollback preserves lending (`recompute = false`, `lend = true`).
+#[test]
+fn epoch_rollback_lends_only_on_trusted_failure_kinds() {
+    let mut u = Updater::new();
+    adopt_serving(&mut u);
+    let mut spec = epoch_spec(1, 2, WHOLE, false);
+    if let UpdateForm::Epoch(ref mut plan) = spec.form {
+        plan.launches.push(Node::new(
+            "host-1".to_owned(),
+            0,
+            11,
+            11,
+            vec![Scope {
+                group: "model".to_owned(),
+                rank: 0,
+            }],
+            "L0".to_owned(),
+            2,
+        ));
+    }
+    epoch_to_trial(&mut u, spec);
+    assert_eq!(u.snapshot().unwrap().form, ChangeForm::Epoch);
+
+    // Target 10 reports `FailureKind::Incorrect` during trial -> rollback promotes launch 4 with
+    // `recompute: true` (even though `plan.recompute == false`).
+    u.take(Input::Events {
+        events: vec![EngineEvent::Report {
+            host: "host-0".to_owned(),
+            launch: 10,
+            report: EngineReport::Fault(Failure::new(
+                FailureKind::Incorrect,
+                "non-finite logits".to_owned(),
+            )),
+        }],
+        now_ns: 200,
+    });
+    let outputs = drain(&mut u);
+    assert!(
+        outputs.iter().any(|o| matches!(
+            o,
+            Output::Command(c)
+                if c.launch() == 4
+                    && matches!(
+                        c.command(),
+                        EngineCommand::Promote {
+                            recompute: true,
+                            ..
+                        }
+                    )
+        )),
+        "Incorrect failure must promote previous epoch with recompute=true: {outputs:?}"
+    );
+
+    // Once previous engine 4 serves again, surviving target 11 is drained with `lend: false`.
+    u.take(Input::Events {
+        events: vec![EngineEvent::Report {
+            host: "host-0".to_owned(),
+            launch: 4,
+            report: EngineReport::Serving { generation: 1 },
+        }],
+        now_ns: 210,
+    });
+    let outputs = drain(&mut u);
+    assert!(
+        outputs.iter().any(|o| matches!(
+            o,
+            Output::Command(c)
+                if c.launch() == 11
+                    && matches!(c.command(), EngineCommand::Drain { lend: false, .. })
+        )),
+        "Incorrect failure must drain surviving target with lend=false: {outputs:?}"
+    );
+    assert!(u.check().is_ok());
+
+    // Trusted rollback (`FailureKind::Decision`) keeps `recompute: false` and `lend: true`.
+    let mut trusted = Updater::new();
+    adopt_serving(&mut trusted);
+    epoch_to_trial(&mut trusted, epoch_spec(1, 2, WHOLE, false));
+    trusted.take(Input::Rollback {
+        failure: Failure::new(FailureKind::Decision, "operator".to_owned()),
+        now_ns: 200,
+    });
+    let outputs = drain(&mut trusted);
+    assert!(
+        outputs.iter().any(|o| matches!(
+            o,
+            Output::Command(c)
+                if c.launch() == 4
+                    && matches!(
+                        c.command(),
+                        EngineCommand::Promote {
+                            recompute: false,
+                            ..
+                        }
+                    )
+        )),
+        "operator rollback must keep recompute=false: {outputs:?}"
+    );
+    trusted.take(Input::Events {
+        events: vec![EngineEvent::Report {
+            host: "host-0".to_owned(),
+            launch: 4,
+            report: EngineReport::Serving { generation: 1 },
+        }],
+        now_ns: 210,
+    });
+    let outputs = drain(&mut trusted);
+    assert!(
+        outputs.iter().any(|o| matches!(
+            o,
+            Output::Command(c)
+                if c.launch() == 10
+                    && matches!(c.command(), EngineCommand::Drain { lend: true, .. })
+        )),
+        "operator rollback must drain target with lend=true: {outputs:?}"
+    );
+    assert!(trusted.check().is_ok());
+}
+
+/// Regression test (`HANDOFF.md:342`): in-place generation rollback sets `untrusted` on
+/// `EngineCommand::Rollback` solely from `FailureKind::is_untrusted()` (`Fault`, `Incorrect`,
+/// `RolledBack`, `ProcessExit` => `true`; `Decision`, `Threshold` => `false`), while `abandon`
+/// before switching always emits `untrusted: false`.
+#[test]
+fn generation_rollback_sets_untrusted_flag_from_failure_kind() {
+    let drive_to_trial = |u: &mut Updater| {
+        adopt_serving(u);
+        u.take(Input::Apply {
+            spec: gen_spec(),
+            now_ns: 10,
+        });
+        let _ = drain(u);
+        u.take(Input::Events {
+            events: vec![
+                EngineEvent::Report {
+                    host: "host-0".to_owned(),
+                    launch: 4,
+                    report: EngineReport::Prepared {
+                        generation: 2,
+                        uncompared: Vec::new(),
+                        update: 1,
+                    },
+                },
+                EngineEvent::Report {
+                    host: "host-1".to_owned(),
+                    launch: 5,
+                    report: EngineReport::Prepared {
+                        generation: 2,
+                        uncompared: Vec::new(),
+                        update: 1,
+                    },
+                },
+            ],
+            now_ns: 20,
+        });
+        let _ = drain(u);
+        u.take(Input::Events {
+            events: vec![
+                EngineEvent::Report {
+                    host: "host-0".to_owned(),
+                    launch: 4,
+                    report: EngineReport::Switched {
+                        generation: 2,
+                        update: 1,
+                    },
+                },
+                EngineEvent::Report {
+                    host: "host-1".to_owned(),
+                    launch: 5,
+                    report: EngineReport::Switched {
+                        generation: 2,
+                        update: 1,
+                    },
+                },
+            ],
+            now_ns: 30,
+        });
+        let _ = drain(u);
+        assert_eq!(u.snapshot().unwrap().form, ChangeForm::Generation);
+    };
+
+    for (kind, expected_untrusted) in [
+        (FailureKind::Fault, true),
+        (FailureKind::Incorrect, true),
+        (FailureKind::RolledBack, true),
+        (FailureKind::ProcessExit, true),
+        (FailureKind::Decision, false),
+        (FailureKind::Threshold, false),
+    ] {
+        assert_eq!(kind.is_untrusted(), expected_untrusted);
+        let mut u = Updater::new();
+        drive_to_trial(&mut u);
+        u.take(Input::Rollback {
+            failure: Failure::new(kind, "test".to_owned()),
+            now_ns: 40,
+        });
+        let outputs = drain(&mut u);
+        let rollback_flags: Vec<bool> = outputs
+            .iter()
+            .filter_map(|o| match o {
+                Output::Command(c) => match c.command() {
+                    EngineCommand::Rollback { untrusted, .. } => Some(*untrusted),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            rollback_flags,
+            vec![expected_untrusted, expected_untrusted],
+            "kind {kind:?} must emit untrusted={expected_untrusted}"
+        );
+    }
+
+    // Abandoning in `Preparing` (even on `Fault`) emits `untrusted: false` because the trial never
+    // switched onto the serving engines.
+    let mut prep = Updater::new();
+    adopt_serving(&mut prep);
+    prep.take(Input::Apply {
+        spec: gen_spec(),
+        now_ns: 10,
+    });
+    let _ = drain(&mut prep);
+    prep.take(Input::Events {
+        events: vec![EngineEvent::Report {
+            host: "host-0".to_owned(),
+            launch: 4,
+            report: EngineReport::Fault(Failure::new(FailureKind::Incorrect, "prep fault".into())),
+        }],
+        now_ns: 20,
+    });
+    let outputs = drain(&mut prep);
+    let flags: Vec<bool> = outputs
+        .iter()
+        .filter_map(|o| match o {
+            Output::Command(c) => match c.command() {
+                EngineCommand::Rollback { untrusted, .. } => Some(*untrusted),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(flags, vec![false, false]);
 }

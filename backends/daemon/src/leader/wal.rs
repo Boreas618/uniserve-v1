@@ -781,27 +781,15 @@ impl Wal {
     }
 }
 
-/// Returns `true` when an update rollback failure indicates untrustworthy trial execution
-/// (non-finite logits, engine/device/weights fault, stall, schedule fault, target process crash,
-/// or autonomous engine rollback) that requires [`Wal::terminate_untrusted_streams`].
+/// Whether the rollback an update ended with for `failure` leaves what its trial computed
+/// untrusted, which requires [`Wal::terminate_untrusted_streams`]; otherwise the responses in
+/// flight continue ([`Wal::cancel_trial`]).
 ///
-/// Classification uses solely the typed [`proto::admin::FailureKind`] reported by the engine and
-/// updater — never error-text matching. Healthy rollbacks — operator/submitter `Decision` (e.g.
-/// `SIGINT` or controller selecting the kept configuration), trial `Deadline` expiration, and
-/// pre-serving setup refusals — keep in-flight streams alive via [`Wal::cancel_trial`].
+/// The update state machine decides it, by the failure's kind alone
+/// (`hlse_core::updater::FailureKind::is_untrusted`): the daemon settles its responses by the
+/// kind the rollback and promote commands were sent with, never by a list of its own.
 pub fn is_untrusted_rollback(failure: Option<&proto::admin::Failure>) -> bool {
-    use proto::admin::FailureKind;
-    matches!(
-        failure.map(|f| f.kind),
-        Some(
-            FailureKind::NonFiniteLogits
-                | FailureKind::Fault(_)
-                | FailureKind::Stalled
-                | FailureKind::ScheduleRolledBack
-                | FailureKind::ProcessExit
-                | FailureKind::RolledBack
-        )
-    )
+    failure.is_some_and(|failure| crate::updates::update::kind_to_core(failure.kind).is_untrusted())
 }
 
 /// Routes a migrated request's continuation to the next serving replica target.

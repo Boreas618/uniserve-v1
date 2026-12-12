@@ -106,7 +106,7 @@ NoProgram == [on |-> FALSE, replicas |-> << >>, swapped |-> << >>, switched |-> 
 
 NoUpdate ==
     [n |-> 0, form |-> "generation", digest |-> "", se |-> 0, phase |-> "committed", back |-> FALSE,
-     failed |-> FALSE, incorrect |-> FALSE, commitAsked |-> FALSE, trialBegan |-> FALSE,
+     failed |-> FALSE, incorrect |-> FALSE, untrusted |-> FALSE, commitAsked |-> FALSE, trialBegan |-> FALSE,
      switchBegan |-> FALSE, nodes |-> << >>, acked |-> {}, tmods |-> "", source |-> FALSE, te |-> 0,
      launches |-> << >>, targets |-> << >>, build |-> "", parked |-> {}, tserving |-> {},
      draining |-> FALSE, drained |-> {}, tdraining |-> FALSE, tleft |-> {}, texited |-> {},
@@ -133,17 +133,19 @@ Ask(w, m) == Send([w EXCEPT !.d.ticket = @ + 1, !.d.asked = @ \cup {w.d.ticket}]
 \* A generation command names the update that sends it, and the engine echoes that number in the
 \* reports the command causes.
 Cmd(w, node, kind) == Send(w, [k |-> kind, to |-> node.launch, n |-> U(w).n])
+RollbackCmd(w, node, untrusted) ==
+    Send(w, [k |-> "rollback", to |-> node.launch, n |-> U(w).n, untrusted |-> untrusted])
 SwitchCmd(w, node, g) == Send(w, [k |-> "switch", to |-> node.launch, g |-> g, n |-> U(w).n])
 PromoteCmd(w, node, recompute, grow) ==
     Send(w, [k |-> "promote", to |-> node.launch, recompute |-> recompute, grow |-> grow])
 \* A drain stops the engine at its next step boundary. It gives memory back (`shrink`) when the
 \* engines that serve next hold their pages in regions of their own, and it lends the requests it
 \* runs (`lend`) for their continuations to import, whichever regions those engines hold, unless
-\* the update recomputes their state (`recompute`). The rollback's drain of the targets lends
-\* alike.
-DrainCmd(w, node, epoch, shrink) ==
+\* the update recomputes their state (`recompute`) or rolls back targets after an untrusted
+\* failure (`untrusted`).
+DrainCmd(w, node, epoch, shrink, lend) ==
     Send(w, [k |-> "drain", to |-> node.launch, epoch |-> epoch, shrink |-> shrink,
-             lend |-> ~U(w).recompute, complete |-> U(w).complete])
+             lend |-> lend, complete |-> U(w).complete])
 Stop(w, launch) == Ask(w, [k |-> "stop", ticket |-> Ticket(w), launch |-> launch])
 \* `Output::Route`: `share` thousandths of the new requests of the replicas the update moves go to
 \* `epoch`, the rest to the epoch each serves.
@@ -362,7 +364,7 @@ Abandon(w) ==
         u == U(w)
     IN IF u.form # "epoch"
        THEN \* A program update sent its engines no command: nothing is discarded on them.
-            LET w1 == IF u.program.on THEN w0 ELSE Fold(u.nodes, w0, LAMBDA x, n : Cmd(x, n, "rollback"))
+            LET w1 == IF u.program.on THEN w0 ELSE Fold(u.nodes, w0, LAMBDA x, n : RollbackCmd(x, n, FALSE))
             IN Settle(Enter(w1, "abandoned"))
        ELSE LET w1 == StopAll(SetRec(w0, u.te, "status", "released"), u.targets)
                 w2 == Enter(w1, "abandoned")
@@ -418,7 +420,7 @@ PreviousServes(w, i) ==
     IN SetU(w1, "acked", u.acked \cup {i})
 
 PromotePrevious(w, i) ==
-    PromoteCmd(w, U(w).nodes[i], U(w).recompute, DrainsAcross(U(w), U(w).nodes[i]))
+    PromoteCmd(w, U(w).nodes[i], U(w).recompute \/ U(w).untrusted, DrainsAcross(U(w), U(w).nodes[i]))
 
 (***************************************************************************)
 (* `progress` and what it fires.                                           *)
@@ -472,14 +474,16 @@ Committed(w) ==
 DrainNodes(w) ==
     FoldRange(Len(U(w).nodes), w, LAMBDA x, i :
                 IF i \in U(x).drained THEN x
-                ELSE DrainCmd(x, U(x).nodes[i], U(x).nodes[i].epoch, DrainsAcross(U(x), U(x).nodes[i])))
+                ELSE DrainCmd(x, U(x).nodes[i], U(x).nodes[i].epoch,
+                              DrainsAcross(U(x), U(x).nodes[i]), ~U(x).recompute))
 
 \* A target that keeps serving a replica the rollback could not return (`tstaying`) is not
 \* drained.
 DrainTargets(w) ==
     FoldRange(Len(U(w).targets), w, LAMBDA x, j :
                 IF j \in U(x).tleft \/ U(x).targets[j].launch \in U(x).tstaying THEN x
-                ELSE DrainCmd(x, U(x).targets[j], U(x).te, GrowsAcross(U(x), U(x).targets[j])))
+                ELSE DrainCmd(x, U(x).targets[j], U(x).te,
+                              GrowsAcross(U(x), U(x).targets[j]), ~U(x).recompute /\ ~U(x).untrusted))
 
 \* The targets of `u` that left or keep serving a replica: those the rollback awaits no more.
 TargetsGone(u) == {j \in DOMAIN u.targets : j \in u.tleft \/ u.targets[j].launch \in u.tstaying}
@@ -608,8 +612,21 @@ ProgramDeclined(w) ==
 
 ProgramUnbuilt(w, rest) == Abandon(SetCont(w, IF rest # << >> THEN ProgramsCont(rest) ELSE NoCont))
 
+\* A fault an engine reports: `incorrect` when it states a wrong value the engine computed
+\* (non-finite logits, a device fault, corrupt weights; `FailureKind::Incorrect`), else `fault`.
+IsFailure(r) == r.k \in {"fault", "incorrect"}
+
+\* The update fails on report `r` (`roll_back` keeps the first failure): whether its failure is a
+\* wrong value a target computed or an untrusted failure (`FailureKind::is_untrusted`) is that of
+\* the first.
+FailsOn(w, r) == IF ~U(w).failed THEN SetU(SetU(w, "incorrect", r.k = "incorrect"), "untrusted", TRUE) ELSE w
+FailsUntrusted(w) == IF ~U(w).failed THEN SetU(w, "untrusted", TRUE) ELSE w
+\* The update is abandoned on report `r` or on an untrusted failure (`abandon` states it).
+AbandonsOn(w, r) == SetU(SetU(w, "incorrect", r.k = "incorrect"), "untrusted", IsFailure(r))
+AbandonsUntrusted(w) == SetU(w, "untrusted", TRUE)
+
 ProgramInstalled(w, i, rest, ok) ==
-    IF ~ok THEN ProgramRollBack(w, rest)
+    IF ~ok THEN ProgramRollBack(FailsUntrusted(w), rest)
     ELSE LET w1 == MarkSwapped(w, i, TRUE)
          IN IF rest = << >> THEN CommitProgram(SetCont(w1, NoCont))
             ELSE SetCont(w1, ProgramsCont(rest))
@@ -659,7 +676,7 @@ RollBack(w, failed) ==
     IN IF u.form # "epoch"
        THEN LET w2 == FoldRange(Len(u.nodes), w1, LAMBDA x, i :
                                   IF i = failed THEN SetU(x, "acked", U(x).acked \cup {i})
-                                  ELSE Cmd(x, u.nodes[i], "rollback"))
+                                  ELSE RollbackCmd(x, u.nodes[i], u.untrusted))
             IN ProgressRollback(w2)
        ELSE LET w2 == SetRec(w1, u.te, "status", "released")
                 w3 == IF failed # 0 /\ failed \notin u.tleft
@@ -752,16 +769,6 @@ NodeOf(u, host, launch) ==
         n == FirstIndex(u.nodes, LAMBDA x : x.host = host /\ x.launch = launch)
     IN IF t # 0 THEN [i |-> t, target |-> TRUE] ELSE [i |-> n, target |-> FALSE]
 
-\* A fault an engine reports: `incorrect` when it states a wrong value the engine computed
-\* (non-finite logits, a device fault, corrupt weights; `FailureKind::Incorrect`), else `fault`.
-IsFailure(r) == r.k \in {"fault", "incorrect"}
-
-\* The update fails on report `r` (`roll_back` keeps the first failure): whether its failure is a
-\* wrong value a target computed is that of the first.
-FailsOn(w, r) == IF ~U(w).failed THEN SetU(w, "incorrect", r.k = "incorrect") ELSE w
-\* The update is abandoned on report `r`, which is its failure (`abandon` states it).
-AbandonsOn(w, r) == SetU(w, "incorrect", r.k = "incorrect")
-
 \* The reports of a generation's preparation, switch and rollback, which name the update whose
 \* command caused them.
 UpdateReports == {"prepared", "prepare_failed", "switched", "rolled_back"}
@@ -779,7 +786,7 @@ GenerationReport(w, i, r) ==
           ELSE IF r.k = "prepare_failed" \/ IsFailure(r) THEN Abandon(AbandonsOn(w, r)) ELSE w
        ELSE IF u.phase = "switching" /\ ~u.back /\ r.k = "switched" THEN SetU(w, "acked", u.acked \cup {i})
        ELSE IF (u.phase = "switching" /\ ~u.back /\ r.k = "rolled_back") \/ (u.phase = "trial" /\ r.k = "rolled_back")
-            THEN RollBack(w, i)
+            THEN RollBack(FailsUntrusted(w), i)
        ELSE IF u.phase = "switching" /\ u.back /\ r.k = "rolled_back" THEN SetU(w, "acked", u.acked \cup {i})
        ELSE IF ((u.phase = "switching" /\ ~u.back) \/ u.phase = "trial") /\ IsFailure(r)
             THEN RollBack(FailsOn(w, r), 0)
@@ -792,7 +799,9 @@ TargetReport(w, j, r) ==
        THEN LET w1 == SetU(w, "targets", [u.targets EXCEPT ![j].gen = r.g, ![j].shares = r.shares])
                 w2 == SetRec(w1, u.te, "gen", r.g)
             IN SetU(w2, "parked", u.parked \cup {j})
-       ELSE IF u.phase = "preparing" THEN (IF IsFailure(r) \/ r.k \in {"prepare_failed", "drain_failed"} THEN Abandon(w) ELSE w)
+       ELSE IF u.phase = "preparing"
+            THEN IF r.k = "drain_failed" THEN Abandon(AbandonsUntrusted(w))
+                 ELSE IF IsFailure(r) \/ r.k = "prepare_failed" THEN Abandon(w) ELSE w
        ELSE IF u.phase = "switching" /\ ~u.back /\ r.k = "serving"
             THEN IF w.d.recs[u.te].gen # 0 /\ w.d.recs[u.te].gen # r.g THEN RollBack(w, j)
                  ELSE SetU(IF u.tserving = {} THEN Route(w, u.te, u.share) ELSE w, "tserving", u.tserving \cup {j})
@@ -816,7 +825,7 @@ PreviousReport(w, i, r) ==
        THEN SetU(w, "drained", u.drained \cup {i})
        ELSE IF (u.phase = "switching" \/ u.phase = "trial") /\ ~u.back /\ u.draining
                /\ r.k = "drain_failed" /\ (r.epoch = 0 \/ r.epoch = u.nodes[i].epoch)
-            THEN RollBack(w, 0)
+            THEN RollBack(FailsUntrusted(w), 0)
        ELSE IF u.phase = "switching" /\ u.back /\ r.k = "serving" THEN PreviousServes(w, i)
        \* A draining previous engine released memory on a host, its request slots' step pages
        \* (`ReleaseSteps`) or pages it gave back across layouts (`GiveBack`): the targets there
@@ -875,24 +884,24 @@ Exit(w, host, launch) ==
        ELSE IF u.form # "epoch" /\ u.program.on
             \* A program update's replica exited: the update is abandoned while the first
             \* replica builds, and goes back once the replicas switch.
-            THEN IF u.phase = "preparing" THEN Abandon(w)
+            THEN IF u.phase = "preparing" THEN Abandon(AbandonsUntrusted(w))
                  ELSE IF u.phase = "switching" /\ ~u.back /\ u.switchBegan
-                 THEN ProgramRollBack(w, IF w.d.cont.k = "programs" THEN w.d.cont.pending ELSE << >>)
+                 THEN ProgramRollBack(FailsUntrusted(w), IF w.d.cont.k = "programs" THEN w.d.cont.pending ELSE << >>)
                  ELSE w
        ELSE IF u.form # "epoch"
-            THEN IF u.phase = "preparing" THEN Abandon(w)
+            THEN IF u.phase = "preparing" THEN Abandon(AbandonsUntrusted(w))
                  \* An engine that exits while the rollback runs sends no `RolledBack`.
                  ELSE IF u.phase = "switching" /\ u.back THEN SetU(w, "acked", u.acked \cup {i})
-                 ELSE IF u.phase \in {"switching", "trial"} THEN RollBack(w, i) ELSE w
+                 ELSE IF u.phase \in {"switching", "trial"} THEN RollBack(FailsUntrusted(w), i) ELSE w
        ELSE IF at.target
             \* Its node reaped it: the target is proven ended.
             THEN LET w1 == SetU(SetU(w, "tleft", u.tleft \cup {i}), "texited", u.texited \cup {launch})
                  \* Lost once the switch began, on its way to the trial or on it, a target is started
                  \* again in its place when the plan relaunches lost targets, the controllers reading
                  \* the loss; otherwise the update rolls back at once, waiting for no start.
-                 IN IF u.phase = "preparing" THEN Abandon(w1)
+                 IN IF u.phase = "preparing" THEN Abandon(AbandonsUntrusted(w1))
                     ELSE IF u.phase = "trial" \/ (u.phase = "switching" /\ ~u.back)
-                    THEN IF u.relaunch THEN RelaunchTarget(w1, i, launch) ELSE RollBack(w1, i)
+                    THEN IF u.relaunch THEN RelaunchTarget(w1, i, launch) ELSE RollBack(FailsUntrusted(w1), i)
                     ELSE w1
        ELSE LET w1 == SetU(w, "prevExited", u.prevExited \cup {i})
                 \* A previous engine that exited serves no request: it counts as drained.
@@ -906,7 +915,7 @@ Exit(w, host, launch) ==
                                        [k |-> "relaunch", ticket |-> Ticket(w3), launch |-> launch])
                               ELSE w3
                       ELSE w1
-            IN IF u.phase = "preparing" THEN Abandon(w2) ELSE w2
+            IN IF u.phase = "preparing" THEN Abandon(AbandonsUntrusted(w2)) ELSE w2
 
 (***************************************************************************)
 (* The end of a stop, and a command that did not reach its engine.        *)
@@ -928,16 +937,16 @@ Undelivered(w, host, launch, n) ==
         i == at.i
     IN IF ~w.d.active \/ i = 0 \/ (n # 0 /\ n # u.n) THEN w
        ELSE IF at.target
-            THEN IF u.phase = "preparing" THEN Abandon(w)
-                 ELSE IF (u.phase = "switching" /\ ~u.back) \/ u.phase = "trial" THEN RollBack(w, i)
+            THEN IF u.phase = "preparing" THEN Abandon(AbandonsUntrusted(w))
+                 ELSE IF (u.phase = "switching" /\ ~u.back) \/ u.phase = "trial" THEN RollBack(FailsUntrusted(w), i)
                  ELSE IF u.phase = "switching" /\ u.back /\ i \notin u.tleft
                  THEN Stop(SetU(w, "tleft", u.tleft \cup {i}), launch)
                  ELSE w
        ELSE IF u.form # "epoch"
-            THEN IF u.phase = "preparing" THEN Abandon(w)
+            THEN IF u.phase = "preparing" THEN Abandon(AbandonsUntrusted(w))
                  ELSE IF u.phase = "switching" /\ u.back
                  THEN IF i \notin u.acked THEN Stop(w, launch) ELSE w
-                 ELSE IF u.phase \in {"switching", "trial"} THEN RollBack(w, i)
+                 ELSE IF u.phase \in {"switching", "trial"} THEN RollBack(FailsUntrusted(w), i)
                  ELSE w
        ELSE IF u.phase \in {"switching", "trial"} /\ ~u.back /\ i \notin u.drained
             THEN Stop(SetU(w, "drained", u.drained \cup {i}), launch)
@@ -1229,7 +1238,7 @@ TargetRelaunched(w, j, previous, outcome) ==
                 w2 == SetU(SetU(w1, "targets", targets), "tlost", u.tlost \ {j})
             IN Settle(Progress(IF u.back THEN w2 ELSE SetU(w2, "tleft", u.tleft \ {j})))
        ELSE IF u.back \/ "RelaunchFailedServes" \in Hazards THEN Settle(Progress(w1))
-       ELSE Settle(RollBack(w1, 0))
+       ELSE Settle(RollBack(FailsUntrusted(w1), 0))
 
 \* `serve_on`: the targets of launches `ls` may keep serving a replica: there is one at least,
 \* the targets are not draining yet, and each is a target that has not left, ended or been lost.

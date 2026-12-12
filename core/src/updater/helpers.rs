@@ -532,6 +532,20 @@ pub(super) fn clone_node(n: &Node) -> (res: Node)
     }
 }
 
+/// Whether an optional update failure treats the trial's outputs as untrusted.
+pub(super) fn opt_failure_untrusted(f: &Option<Failure>) -> (res: bool)
+    ensures
+        res == match f {
+            Some(failure) => failure.kind.spec_untrusted(),
+            None => false,
+        },
+{
+    match f {
+        Some(failure) => failure.kind.is_untrusted(),
+        None => false,
+    }
+}
+
 pub(super) fn clone_nodes(src: &[Node]) -> (res: Vec<Node>)
     ensures
         res@.len() == src@.len(),
@@ -545,36 +559,6 @@ pub(super) fn clone_nodes(src: &[Node]) -> (res: Vec<Node>)
         decreases src@.len() - i,
     {
         out.push(clone_node(&src[i]));
-        i = i + 1;
-    }
-    out
-}
-
-pub(super) fn clone_target_launch(t: &TargetLaunch) -> TargetLaunch {
-    TargetLaunch {
-        host: clone_string(&t.host),
-        rank: t.rank,
-        launch: t.launch,
-        head: t.head,
-        scopes: clone_scopes(t.scopes.as_slice()),
-        layout: clone_string(&t.layout),
-        epoch: t.epoch,
-    }
-}
-
-pub(super) fn clone_target_launches(src: &[TargetLaunch]) -> (res: Vec<TargetLaunch>)
-    ensures
-        res@.len() == src@.len(),
-{
-    let mut out: Vec<TargetLaunch> = Vec::new();
-    let mut i: usize = 0;
-    while i < src.len()
-        invariant
-            0 <= i <= src@.len(),
-            out@.len() == i,
-        decreases src@.len() - i,
-    {
-        out.push(clone_target_launch(&src[i]));
         i = i + 1;
     }
     out
