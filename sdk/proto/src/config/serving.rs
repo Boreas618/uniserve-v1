@@ -701,7 +701,9 @@ pub struct ProfilingConfig {
     /// the device and its streams' device time (`engine::profiling::counters`). Off, the process
     /// never loads CUPTI, for neither the counters nor NVTX's injection, and serves without
     /// them; `kernel_records` then has nothing to record with and is refused. A process
-    /// subscribes only as it starts, so a change starts a new epoch.
+    /// subscribes or keeps CUPTI unloaded only as its first epoch starts, so a change starts a
+    /// new epoch, which the node's supervisor places in an engine process of the new setting: a
+    /// resident host process takes only epochs of its own setting.
     #[reload(epoch)]
     pub counters: bool,
 }

@@ -569,13 +569,16 @@ impl Supervisor {
         let placement = Placement::of(&launch)
             .map_err(|error| format!("placing engine {}: {error}", spawn.generation))?;
         let shared = !use_previous && !is_standby(&launch);
+        // CUPTI is subscribed or kept unloaded once per OS process, as its first epoch starts:
+        // an epoch joins only a process of its own setting, and otherwise starts one.
+        let counters = launch.engine_config.profiling.counters;
 
         if shared {
             let now = Instant::now();
             if let Some(process_id) = self
                 .processes
                 .values()
-                .find(|process| process.accepts_shared(&self.build, now))
+                .find(|process| process.accepts_shared(&self.build, counters, now))
                 .map(|process| process.id)
             {
                 let key = Key {
@@ -592,7 +595,7 @@ impl Supervisor {
             if let Some(process_id) = self
                 .processes
                 .values()
-                .find(|process| process.awaiting_hello(&self.build))
+                .find(|process| process.awaiting_hello(&self.build, counters))
                 .map(|process| process.id)
                 && let Some(process) = self.processes.get_mut(&process_id)
             {
@@ -811,6 +814,7 @@ impl Supervisor {
                 id: process_id,
                 build,
                 shared,
+                counters: Some(launch.engine_config.profiling.counters),
                 child,
                 control,
                 ready: false,
@@ -1937,11 +1941,15 @@ impl Supervisor {
             self.mark_stopped_key(&queued.key);
             return;
         }
-        let outcome = if self
-            .processes
-            .get(&process_id)
-            .is_some_and(|process| process.accepts_shared(&self.build, Instant::now()))
-        {
+        // The spawn queued into this process for its CUPTI setting; a launch that does not read
+        // is refused by `spawn_or_defer`, which reads it again.
+        let counters = serde_json::from_slice::<proto::config::EngineArgs>(&queued.spawn.launch)
+            .ok()
+            .map(|launch| launch.engine_config.profiling.counters);
+        let outcome = if let Some(counters) = counters
+            && self.processes.get(&process_id).is_some_and(|process| {
+                process.accepts_shared(&self.build, counters, Instant::now())
+            }) {
             match self.check_reservations(queued.key.owner, &queued.spawn) {
                 Ok(()) => {
                     match serde_json::from_slice::<proto::config::EngineArgs>(&queued.spawn.launch)
@@ -2455,6 +2463,7 @@ impl ::service::Checkpointable for Supervisor {
                     id: process_id,
                     build: proc_snap.build,
                     shared,
+                    counters: proc_snap.counters,
                     child,
                     control,
                     ready,

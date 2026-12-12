@@ -109,6 +109,7 @@ fn supervise(
             id: process_id,
             build: String::new(),
             shared: false,
+            counters: Some(true),
             child,
             control: None,
             ready: false,
@@ -729,6 +730,7 @@ fn supervise_shared_process_with(
             id: process_id,
             build: supervisor.build.clone(),
             shared: true,
+            counters: Some(true),
             child,
             control: Some(daemon_conn),
             ready,
@@ -1021,6 +1023,58 @@ fn standby_launch_runs_isolated_while_same_build_shared_process_is_ready() {
         .unwrap();
     assert!(!standby_proc.shared);
     assert!(standby_proc.control.is_none());
+
+    let exits = exits_within(&mut supervisor, Duration::from_secs(30));
+    assert_eq!(exits.len(), 1);
+    assert_eq!(exits[0].1.generation, 2);
+}
+
+/// CUPTI is subscribed or kept unloaded once per OS process as its first epoch starts, so a
+/// same-build launch whose `profiling_config.counters` differs from a ready shared process's
+/// starts a shared OS process of its own instead of multiplexing into the one that cannot give
+/// it its counters.
+#[test]
+fn launch_of_other_counters_starts_its_own_shared_process() {
+    let _ = shell();
+    let dir = tempfile::tempdir().unwrap();
+    let current_marker = dir.path().join("counters.out");
+    let current_bin = dir.path().join("hlse-counters");
+    marker_script(&current_bin, "counters", &current_marker);
+
+    let gpus =
+        crate::supervision::gpus::Gpus::open(&dir.path().join("gpus"), "deployment").unwrap();
+    let mut supervisor = Supervisor::new("n0".to_owned(), gpus, current_bin);
+    let build = supervisor.build.clone();
+    // The resident process started with the counters on.
+    let (shared_pid, mut host_peer) =
+        supervise_shared_process(&mut supervisor, true, 1, BTreeSet::new());
+
+    let mut spawn = build_spawn(2, &build);
+    let mut launch: proto::config::EngineArgs = serde_json::from_slice(&spawn.launch).unwrap();
+    launch.engine_config.profiling.counters = false;
+    spawn.launch = serde_json::to_vec(&launch).unwrap();
+
+    let outcome = supervisor
+        .spawn_or_defer(storage::Claimant::Head, Asker::Updater, 93, &spawn)
+        .unwrap();
+    let SpawnOutcome::Spawned(pid) = outcome else {
+        panic!("a launch of other counters must start its own process, got {outcome:?}");
+    };
+    assert_ne!(pid, shared_pid);
+    assert!(
+        host_peer.try_recv::<ToHost>().unwrap().is_none(),
+        "a launch of other counters must not multiplex into the resident process"
+    );
+    let started = supervisor
+        .processes
+        .values()
+        .find(|process| process.child.id() == pid)
+        .unwrap();
+    assert!(
+        started.shared,
+        "the new process takes later epochs of its setting"
+    );
+    assert_eq!(started.counters, Some(false));
 
     let exits = exits_within(&mut supervisor, Duration::from_secs(30));
     assert_eq!(exits.len(), 1);
