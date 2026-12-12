@@ -259,7 +259,7 @@ pub(super) const COUNT_PERIOD: std::time::Duration = std::time::Duration::from_s
 /// A worker prepares its shapes at a batch boundary of its scheduler, where it serves nothing
 /// and gives no memory back. Whatever a shape maps there that counts in the device's quota is
 /// therefore booked before, while the worker serves, and handed over here: the regions as
-/// leases, the step pages as reservations.
+/// leases, the step pages and the other private allocations as reservations.
 pub(crate) struct Reshape {
     pub(crate) options: GraphOptions,
     /// The model the generation loaded for its shapes: the serving checkpoint with its drafter
@@ -275,6 +275,11 @@ pub(crate) struct Reshape {
     /// `None` for a shape that holds none, and once taken. A reservation no preparation took
     /// is given back when the reshape drops.
     pub(crate) pages: Vec<Mutex<Option<platform::private::PrivateReservation>>>,
+    /// For each runner, the storage booked on the worker's device for the other private
+    /// allocations of its shape (`Measured::private`), which its preparation draws the segments
+    /// it maps from; `None` for a shape that books none, and once taken. What no preparation
+    /// took is given back when the reshape drops.
+    pub(crate) private: Vec<Mutex<Option<platform::private::PrivateReservation>>>,
     /// Precomputed bucket profiles from [`Worker::measure`] per runner, adopted onto each
     /// reshaped runner's graphs so capture avoids redundant meta-forward examinations.
     pub(crate) profiles: Vec<Option<crate::runner::graphs::Profiles>>,
@@ -330,12 +335,15 @@ pub(crate) struct Replacement {
 /// generation a runner serves, with `sources`, the kernel sources of the generation's packages,
 /// when they are stated.
 /// What a runner's region holds now, which a shape measured for it is set against
-/// ([`Measured`]): the region's bytes, its base address and the bytes of its call state.
+/// ([`Measured`]): the region's bytes, its base address, the bytes of its call state, and the
+/// bytes of the planning region its walks plan in, on the GPU the runner's graphs issue on.
 #[derive(Clone, Copy)]
 struct Held {
     region: u64,
     region_base: u64,
     state: u64,
+    planning: u64,
+    gpu: Option<platform::DeviceId>,
 }
 
 /// What `graphs`, a runner's serving graphs, hold now ([`Held`]).
@@ -343,6 +351,8 @@ fn held(graphs: &crate::runner::graphs::Graphs) -> Held {
     Held {
         region: graphs.region_bytes(),
         region_base: graphs.region_base(),
+        planning: graphs.planning_bytes(),
+        gpu: graphs.gpu(),
         state: graphs.state_bytes(),
     }
 }
@@ -365,6 +375,17 @@ fn measured(measure: Option<(crate::runner::Measure, Held)>) -> Result<Option<Me
     let peak = graphs.peak();
     let captured = instance.buckets();
     let planning = graphs.planning_peak(&captured);
+    // A shape whose captured buckets plan past the runner's planning region takes a planning
+    // region of its own at its preparation (`Graphs::over`), a private allocation beside the
+    // runner's measure's.
+    let own_planning = match held.gpu {
+        Some(gpu) if planning > held.planning => {
+            let bytes = usize::try_from(planning)
+                .map_err(|_| Error::Invalid("a planning region past the address space".into()))?;
+            platform::private::segment_bytes(gpu, bytes)?
+        }
+        _ => 0,
+    };
 
     Ok(Some(Measured {
         keys: graphs.keys(),
@@ -376,6 +397,7 @@ fn measured(measure: Option<(crate::runner::Measure, Held)>) -> Result<Option<Me
         region_base: held.region_base,
         held_state: held.state,
         pages: measure.pages,
+        private: measure.private + own_planning,
     }))
 }
 
@@ -483,6 +505,10 @@ pub(crate) struct Measured {
     /// preparation maps on the worker's device; zero for a shape that steps through the pages
     /// the runner's arena laid out.
     pub(crate) pages: u64,
+    /// The bytes the device's quota books for the shape's other private allocations, which its
+    /// preparation makes on the worker's device: the runner's (`Measure::private`), and a
+    /// planning region of its own when its captured buckets plan past the runner's.
+    pub(crate) private: u64,
 }
 
 impl Measured {

@@ -1247,7 +1247,8 @@ fn shaped_keys(
 /// `binding` maps on the runner's device for `generation` until the generation commits, which
 /// replaces the runner's region with it, or is given back. A shape that steps through more step
 /// pages than its runner's arena laid out holds pages of its own, whose storage is booked on
-/// the runner's device here ([`book_pages`]) and mapped by the worker's preparation.
+/// the runner's device here ([`book_pages`]) and mapped by the worker's preparation, and so is
+/// the storage of the shape's other private allocations ([`Measured::private`]).
 ///
 /// Each region and booking is one exact raise of its device's quota, made before the schedulers
 /// are held for the workers' preparation. The serving epoch's KV cache fills that quota, and no
@@ -1291,11 +1292,13 @@ fn regions(
     for ((worker, measured), model) in workers.iter().zip(shapes).zip(models) {
         let mut regions = Vec::with_capacity(measured.len());
         let mut pages = Vec::with_capacity(measured.len());
+        let mut private = Vec::with_capacity(measured.len());
         let mut profiles = Vec::with_capacity(measured.len());
         for (index, shape) in measured.iter().enumerate() {
             let Some(shape) = shape else {
                 regions.push((None, 0, 0, 0));
                 pages.push(Mutex::new(None));
+                private.push(Mutex::new(None));
                 profiles.push(None);
                 continue;
             };
@@ -1341,9 +1344,22 @@ fn regions(
                     shape.pages
                 )
             })?;
+            let allocations = book_pages(worker, shape.private);
+            if let Err(error) = &allocations
+                && let Err(released) = binding.release_regions(generation)
+            {
+                tracing::warn!(%error, %released, generation, "a region was not given back");
+            }
+            let allocations = allocations.with_context(|| {
+                format!(
+                    "booking {} bytes for the private allocations of runner {index}'s shape",
+                    shape.private
+                )
+            })?;
 
             regions.push((region, shape.values, shape.planning, state));
             pages.push(Mutex::new(booked));
+            private.push(Mutex::new(allocations));
             profiles.push(Some(shape.profiles.clone()));
         }
         let force_replan = model.is_some() || !same_mods || speculative_changed;
@@ -1352,6 +1368,7 @@ fn regions(
             model,
             regions,
             pages,
+            private,
             profiles,
             force_replan,
             recapture: options.recapture,
@@ -1363,8 +1380,9 @@ fn regions(
 /// The bytes each worker's device (by GPU UUID) is asked for by [`regions`] for the shapes of
 /// `shapes`: a region of its own for a shape that needs one ([`Measured::needs_region`]) and the
 /// step pages a shape holds of its own ([`Measured::pages`]), each rounded up to the device's
-/// allocation granularity, which is what the device maps for it. A worker of no device asks
-/// for none.
+/// allocation granularity, which is what the device maps for it, and what the quota books for
+/// the shape's other private allocations ([`Measured::private`]). Everything the preparation of
+/// the shapes maps on the device is among them. A worker of no device asks for none.
 ///
 /// # Errors
 ///
@@ -1381,7 +1399,9 @@ fn own_bytes(workers: &[Arc<Worker>], shapes: &Shapes) -> Result<BTreeMap<[u8; 1
             .flatten()
             .map(|shape| {
                 let region = if shape.needs_region() { shape.peak } else { 0 };
-                region.next_multiple_of(granularity) + shape.pages.next_multiple_of(granularity)
+                region.next_multiple_of(granularity)
+                    + shape.pages.next_multiple_of(granularity)
+                    + shape.private
             })
             .sum();
         *needed.entry(device.uuid()?.0).or_insert(0) += bytes;
@@ -1389,10 +1409,11 @@ fn own_bytes(workers: &[Arc<Worker>], shapes: &Shapes) -> Result<BTreeMap<[u8; 1
     Ok(needed)
 }
 
-/// Books `bytes` on `worker`'s device for the step pages a shape of one of its runners holds of
-/// its own (`Measured::pages`): the storage the worker's preparation maps for them at the batch
-/// boundary, which states nothing to the Storage Server there. `None` for a shape that holds no
-/// step pages of its own, and for a worker of no device, whose arena maps none.
+/// Books `bytes` on `worker`'s device for what a shape of one of its runners maps of its own at
+/// the batch boundary: its step pages (`Measured::pages`), or its other private allocations
+/// (`Measured::private`). The worker's preparation maps that storage over the booking and states
+/// nothing to the Storage Server there. `None` for no bytes, and for a worker of no device,
+/// whose shapes map none.
 ///
 /// # Errors
 ///

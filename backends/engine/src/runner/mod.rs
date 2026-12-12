@@ -167,6 +167,13 @@ pub struct Measure {
     /// books exactly these bytes on the runner's device before it holds the runner's worker
     /// ([`PrepareSpec::Shape`]).
     pub pages: u64,
+    /// The bytes the device's quota books for the rest of `storage`, the shape's private
+    /// allocations beside its step pages (its ban masks, its future, its content staging, its
+    /// state's constants), each as the private segment of its own it maps when no mapped
+    /// segment holds it (`platform::private::segment_bytes`): what those allocations take of
+    /// the quota at most. A preparation books these bytes before it holds the runner's worker
+    /// as well; zero for a runner of no device.
+    pub private: u64,
 }
 
 /// What two-phase hot-swappable resource a runner prepares alongside its serving state.
@@ -184,10 +191,10 @@ pub enum PrepareSpec<'a> {
     Model(&'a model::Model),
     /// Replacement graph shape (`Change::Shape`): options, optional model, kernels,
     /// `(region lease, input value bytes, planning region bytes)`, and the storage booked on
-    /// the runner's device for the step pages the shape holds of its own ([`Measure::pages`]),
-    /// `None` for a shape that holds none. The shape is prepared at a batch boundary, where
-    /// a raise of the device's quota would wait for memory the held rank cannot give back,
-    /// so what it maps there is booked before.
+    /// the runner's device for the step pages the shape holds of its own ([`Measure::pages`])
+    /// and for its other private allocations ([`Measure::private`]). The shape is prepared at
+    /// a batch boundary, where a raise of the device's quota would wait for memory the held
+    /// rank cannot give back, so what it maps there is booked before.
     Shape {
         options: &'a GraphOptions,
         model: Option<&'a model::Model>,
@@ -200,6 +207,10 @@ pub enum PrepareSpec<'a> {
         /// own (`crate::worker::Reshape::pages`), which the preparation maps; `None` for a
         /// shape that steps through the pages its arena laid out.
         pages: Option<platform::private::PrivateReservation>,
+        /// The storage booked on the runner's device for the shape's other private allocations
+        /// (`crate::worker::Reshape::private`), which they draw their segments from
+        /// (`platform::private::draw_from`); `None` for a shape that books none.
+        private: Option<platform::private::PrivateReservation>,
     },
 }
 

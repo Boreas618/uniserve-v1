@@ -1146,7 +1146,11 @@ impl ModelRunner {
     /// draft distributions the serving slots keep none of, a content staging buffer
     /// larger than the serving one, and the constants of its recurrent state with the step pages
     /// it holds of its own when it steps through more than the arena laid out.
-    fn shape_bytes(&self, shape: &Form) -> Result<u64> {
+    ///
+    /// Returns those bytes and what the device's quota books for the private allocations among
+    /// them beside the step pages: each is one private allocation, which at most maps a segment
+    /// of its own (`platform::private::segment_bytes`); none on a runner of no device.
+    fn shape_bytes(&self, shape: &Form) -> Result<(u64, u64)> {
         let vocabulary = self.active.model.vocabulary();
         let rows = shape.layout.logits() as u32;
         let bans = if rows == self.active.layout.logits() as u32 {
@@ -1166,10 +1170,25 @@ impl ModelRunner {
             }
             _ => 0,
         };
+        let pages = shape.state.as_ref().map_or(0, State::pages);
+        let constants = shape.state.as_ref().map_or(0, State::bytes) - pages;
 
-        let state = shape.state.as_ref().map_or(0, State::bytes);
-
-        Ok(bans + future + content + state)
+        // The allocations `Runner::shape` makes on a device: `Slots::with_rows`,
+        // `Slots::with_future`, `ContentState::with_tokens` and the state's constants.
+        let allocations = [bans, future, content, constants];
+        let private = match &self.stream {
+            Some(stream) => allocations
+                .iter()
+                .filter(|&&bytes| bytes > 0)
+                .map(|&bytes| {
+                    let bytes = usize::try_from(bytes)
+                        .map_err(|_| Error::Invalid("a shape's storage past memory".into()))?;
+                    Ok(platform::private::segment_bytes(stream.device(), bytes)?)
+                })
+                .sum::<Result<u64>>()?,
+            None => 0,
+        };
+        Ok((allocations.iter().sum::<u64>() + pages, private))
     }
 
     /// Whether the writer of each of `cache`'s appended contexts keeps a verification's drafts in
