@@ -1185,7 +1185,7 @@ fn reclaim_claimed_regions(
                             first: pos,
                             kept: unpinned_kept,
                             ..
-                        }) = offload_tail_unheld(
+                        }) = offload_tail_unheld(background, 
                             &release_ctx,
                             inbox,
                             &candidate,
@@ -1318,7 +1318,7 @@ fn reclaim_claimed_regions(
             continue;
         }
 
-        let Some(SavedTail { first, kept, .. }) = offload_tail_unheld(
+        let Some(SavedTail { first, kept, .. }) = offload_tail_unheld(background, 
             &release_ctx,
             inbox,
             &candidate,
@@ -1535,7 +1535,7 @@ fn reclaim_claimed_regions(
                 first,
                 kept,
                 blocks,
-            }) = offload_tail_unheld(
+            }) = offload_tail_unheld(background, 
                 &release_ctx,
                 inbox,
                 &candidate,

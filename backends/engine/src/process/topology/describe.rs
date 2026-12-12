@@ -29,6 +29,7 @@ use super::ranks::ModelRunner;
 use crate::storage::manifest;
 use crate::storage::storage_key;
 use weights::MetaWeights;
+use platform::Background;
 
 /// What placing each rank `describing.launch` places on its host on each GPU the launch gives
 /// those ranks costs ([`Description`]).
@@ -290,7 +291,7 @@ fn plan(describing: &Describing) -> Result<(DescribePlan, Phases)> {
                 let source_scope = source_scope.clone();
                 scope.spawn(move || {
                     let _guard = source_scope.enter();
-                    rank_storages(runner)
+                    rank_storages(background, runner)
                 })
             })
             .collect();
@@ -318,10 +319,10 @@ fn plan(describing: &Describing) -> Result<(DescribePlan, Phases)> {
 /// The weights of `runner`'s rank as a load of them on its device asks for them, each once, as
 /// copy-manifest storages alongside their retention record keys; a table the model writes after
 /// its load is no weight another epoch retains.
-fn rank_storages(runner: &ModelRunner) -> Result<(Vec<Storage>, Vec<storage::Key>)> {
+fn rank_storages(background: &Background, runner: &ModelRunner) -> Result<(Vec<Storage>, Vec<storage::Key>)> {
     let planned = MetaWeights::new();
     runner
-        .open_text(&planned, &runner.experts())
+        .open_text(background, &planned, &runner.experts())
         .with_context(|| format!("opening rank {}'s model on the meta device", runner.rank()))?;
     let mut seen = BTreeSet::new();
     let mut storages = Vec::new();

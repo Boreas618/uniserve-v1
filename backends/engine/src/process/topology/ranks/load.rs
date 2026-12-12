@@ -69,7 +69,7 @@ impl crate::process::topology::binding::ModelLoad for RankModel {
     ) -> std::result::Result<crate::runner::model::Model, String> {
         let model_runner = self.aimed(target).map_err(|error| format!("{error:#}"))?;
         model_runner
-            .load_text(weights, &target.experts)
+            .load_text(background, weights, &target.experts)
             .map(crate::runner::model::Model::from_text)
             .map_err(|error| format!("{error:#}"))
     }
@@ -1430,7 +1430,7 @@ fn load_rank(
                     let _ctx = meta_ctx.enter();
                     let planned = MetaWeights::new();
                     let meta = model_runner_ref
-                        .load_text(&planned, experts_ref)
+                        .load_text(background, &planned, experts_ref)
                         .context("loading the epoch's model from its checkpoint's headers")?;
                     Ok::<_, anyhow::Error>((planned, meta))
                 })
@@ -2824,7 +2824,7 @@ pub(crate) fn load_model_weights(
     let loaded = {
         let _guard = context.enter();
         model_runner
-            .load_text(weights, experts)
+            .load_text(background, weights, experts)
             .context("loading the epoch's model")?
     };
     let launched = context
@@ -2897,7 +2897,7 @@ fn profile_media(
                 .spawn_scoped(scope, move || -> Result<_> {
                     let _ctx = ctx.enter();
                     let instance = model_runner
-                        .load_text(&weights::MetaWeights::new(), experts)
+                        .load_text(background, &weights::MetaWeights::new(), experts)
                         .context("loading an instance of the epoch's model from its checkpoint's headers")?;
                     Ok(MediaRunner::profile(
                         instance.as_ref(),
@@ -3038,7 +3038,7 @@ fn profile_instances(
 ) -> Result<Vec<step::ModelRunner>> {
     let instance = |background: &Background| -> Result<step::ModelRunner> {
         let model = model_runner
-            .load_text(&weights::MetaWeights::new(), experts)
+            .load_text(background, &weights::MetaWeights::new(), experts)
             .context("loading an instance of the epoch's model from its checkpoint's headers")?;
         let (config, cache) = meta_owners(model_runner, model.as_ref(), layout)?;
         let mut runner = model_runner.runner(

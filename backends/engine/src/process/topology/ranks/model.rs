@@ -610,12 +610,12 @@ impl ModelRunner {
     /// reads is exactly what a load of another checkpoint or another expert order would, and a
     /// meta load responds to the same weights' element types and extents without reading them.
     pub(crate) fn load_text(
-        &self,
+        &self, background: &Background,
         weights: &dyn weights::RetainedWeights,
         experts: &ExpertOrder,
     ) -> Result<Arc<crate::package::PackageModel>> {
         let drafts = self.engine_config().speculative.num_draft_tokens;
-        self.load_drafting(weights, experts, drafts)
+        self.load_drafting(background, weights, experts, drafts)
     }
 
     /// [`ModelRunner::load_text`] for a deployment that drafts `drafts` tokens a step: the model
@@ -623,12 +623,16 @@ impl ModelRunner {
     /// ([`ModelRunner::text_split`]). What a kernel generation of other drafts loads beside
     /// the serving model.
     pub(crate) fn load_drafting(
-        &self,
+        &self, background: &Background,
         weights: &dyn weights::RetainedWeights,
         experts: &ExpertOrder,
         drafts: u32,
     ) -> Result<Arc<crate::package::PackageModel>> {
-        self.opening(weights, experts, drafts, crate::package::load_with_format)
+        self.opening(weights, experts, drafts, |modules, architecture, placement, loader, bracketed, format, drafts| {
+            crate::package::load_with_format(
+                background, modules, architecture, placement, loader, bracketed, format, drafts,
+            )
+        })
     }
 
     /// This rank's model opened over `weights` as [`ModelRunner::load_text`] opens it, without
@@ -636,12 +640,16 @@ impl ModelRunner {
     /// each weight the load asks for, in its order, at the cost of the model's open alone. What
     /// a plan of the rank's weights reads.
     pub(crate) fn open_text(
-        &self,
+        &self, background: &Background,
         weights: &dyn weights::RetainedWeights,
         experts: &ExpertOrder,
     ) -> Result<crate::package::Opened> {
         let drafts = self.engine_config().speculative.num_draft_tokens;
-        self.opening(weights, experts, drafts, crate::package::open_with_format)
+        self.opening(weights, experts, drafts, |modules, architecture, placement, loader, bracketed, format, drafts| {
+            crate::package::open_with_format(
+                background, modules, architecture, placement, loader, bracketed, format, drafts,
+            )
+        })
     }
 
     /// Calls `open` (a load or an open of the model) with this rank's modules, architecture,

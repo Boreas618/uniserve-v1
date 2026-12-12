@@ -496,7 +496,7 @@ impl EpochLoop {
             Lane::Detached("work"),
             front,
             id,
-            move |_| operations::on_ranks(background, &binding, &operation).map(rank_reports),
+            move |background| operations::on_ranks(background, &binding, &operation).map(rank_reports),
         ));
     }
 
@@ -520,7 +520,7 @@ impl EpochLoop {
             Lane::Detached("work"),
             front,
             id,
-            move |_| {
+            move |background| {
                 let cached = service::lock(&pager).take_page(since, page_bytes);
                 match cached {
                     Some(result) => result.map_err(anyhow::Error::from),
@@ -867,8 +867,8 @@ impl EpochLoop {
                 }));
             }
             Ok(wire::CacheChange::Wake) => {
-                self.dispatch(OperatedJob::new(Lane::Serial, front, id, move |_| {
-                    operations::wake(&schedulers, &head, &binding).map(|_| None)
+                self.dispatch(OperatedJob::new(Lane::Serial, front, id, move |background| {
+                    operations::wake(background, &schedulers, &head, &binding).map(|_| None)
                 }));
             }
             Ok(wire::CacheChange::Grow) => {
@@ -883,7 +883,7 @@ impl EpochLoop {
                 let config = Box::new(config);
                 self.dispatch(FnJob::new(
                     Lane::Serial,
-                    move |_| {
+                    move |background| {
                         let lowered = operations::set_shares(background, 
                             &schedulers,
                             &head,
