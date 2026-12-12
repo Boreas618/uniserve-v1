@@ -934,6 +934,9 @@ mod tests {
                     Some("properties") => output(&Properties {
                         capability: (10, 0),
                         multiprocessors: 148,
+                        memory_bandwidth: 0,
+                        bf16_throughput: None,
+                        nvfp4_throughput: None,
                     }),
                     Some("loads_modules") => output(&self.loads_modules),
                     Some("tensor_temporary") => {
