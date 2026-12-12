@@ -5204,6 +5204,11 @@ impl BufferPool {
             }
         }
 
+        // The positions of the owner that copies in flight write for, read once for the whole
+        // batch: nothing below changes the copies in flight before the batch is launched, and a
+        // read per ready position would cost every copy of the session times the batch's blocks.
+        let writing = self.writes_in_flight(client, fl.owner);
+
         // Intersect `ready_positions` with `fl.remaining` in O(|ready| * |remaining|) so
         // open-ended follows (`count = u32::MAX - at`) stay O(|committed|) per step.
         let mut batch_wanted: Vec<(u8, u32, u32, u8, u32)> = Vec::new();
@@ -5229,7 +5234,8 @@ impl BufferPool {
             let (class, pos) = ready_positions[pi];
             if in_ranges(fl.remaining.as_slice(), class, pos)
                 && !wanted_contains(batch_wanted.as_slice(), class, pos)
-                && self.free_positions(client, fl.owner, class, pos, 1)
+                && self.unheld_positions(client, fl.owner, class, pos, 1)
+                && !contains_pos(writing.as_slice(), class, pos)
             {
                 let size = match self.topology.class(client, class) {
                     Ok(c) => c.units,

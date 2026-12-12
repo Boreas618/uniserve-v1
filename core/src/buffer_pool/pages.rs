@@ -747,41 +747,16 @@ impl BufferPool {
                         && old(self).paging.ledgers.map_view()[q].unheld_contains_spec(idx, h)
                         && !(idx == arena && h.offset == offset),
     {
-        let mut keys: Vec<LedgerId> = Vec::new();
-        let mut i: usize = 0;
-        while i < self.paging.ledgers.len()
-            invariant
-                self.inv(),
-                0 <= i <= self.paging.ledgers.keys_spec().len(),
-                forall|j: int| 0 <= j < i ==> keys@.contains(#[trigger] self.paging.ledgers.keys_spec()[j]),
-            decreases self.paging.ledgers.keys_spec().len() - i,
-        {
-            let k = *self.paging.ledgers.key_at(i);
-            let ghost prev = keys@;
-            keys.push(k);
-            proof {
-                assert forall|j: int| 0 <= j < i + 1
-                    implies keys@.contains(#[trigger] self.paging.ledgers.keys_spec()[j]) by {
-                    if j < i {
-                        vstd::seq_lib::lemma_seq_contains_after_push(prev, k, self.paging.ledgers.keys_spec()[j]);
-                    } else {
-                        assert(keys@[prev.len() as int] == k);
-                    }
-                };
-            }
-            i = i + 1;
-        }
+        // Each ledger is read at its place in the table, and one that holds the arena is changed
+        // at that place: the table keeps its order, so no ledger is looked up by its identity,
+        // none leaves the table, and nothing is allocated for a page.
+        let mut ledger = arena::Arenas::vacant();
+        let ghost keys = self.paging.ledgers.keys_spec();
         proof {
             self.paging.ledgers.lemma_wf_lens();
-            assert forall|q: LedgerId| #[trigger] self.paging.ledgers.dom_spec().contains(q)
-                implies keys@.contains(q) by {
-                let j = choose|j: int| 0 <= j < self.paging.ledgers.keys_spec().len()
-                    && self.paging.ledgers.keys_spec()[j] == q;
-                assert(keys@.contains(self.paging.ledgers.keys_spec()[j]));
-            };
         }
-        let mut ki: usize = 0;
-        while ki < keys.len()
+        let mut i: usize = 0;
+        while i < self.paging.ledgers.len()
             invariant
                 self.inv(),
                 self.state() == old(self).state(),
@@ -800,78 +775,70 @@ impl BufferPool {
                 self._ghost_priv@ == old(self)._ghost_priv@,
                 self._ghost_commit@ == old(self)._ghost_commit@,
                 self._ghost_closing@ == old(self)._ghost_closing@,
+                self.paging.ledgers.keys_spec() == keys,
+                self.paging.ledgers.vals_spec().len() == keys.len(),
                 self.paging.ledgers.dom_spec() =~= old(self).paging.ledgers.dom_spec(),
                 forall|q: LedgerId| #[trigger] self.paging.ledgers.dom_spec().contains(q)
                     ==> self.paging.ledgers.map_view()[q].view() == old(self).paging.ledgers.map_view()[q].view(),
-                forall|q: LedgerId| #[trigger] self.paging.ledgers.dom_spec().contains(q) ==> keys@.contains(q),
                 forall|q: LedgerId, idx: u32, h: arena::Held|
                     self.paging.ledgers.dom_spec().contains(q)
                         && (#[trigger] self.paging.ledgers.map_view()[q].unheld_contains_spec(idx, h))
                         ==> old(self).paging.ledgers.dom_spec().contains(q)
                             && old(self).paging.ledgers.map_view()[q].unheld_contains_spec(idx, h),
                 forall|j: int, h: arena::Held|
-                    0 <= j < ki
-                        && self.paging.ledgers.dom_spec().contains(keys@[j])
-                        && (#[trigger] self.paging.ledgers.map_view()[keys@[j]].unheld_contains_spec(arena, h))
+                    0 <= j < i
+                        && (#[trigger] self.paging.ledgers.map_view()[keys[j]].unheld_contains_spec(arena, h))
                         ==> h.offset != offset,
-                0 <= ki <= keys@.len(),
-            decreases keys@.len() - ki,
+                0 <= i <= keys.len(),
+            decreases keys.len() - i,
         {
-            let q = keys[ki];
-            let holds = match self.paging.ledger_find(q) {
-                Some(lidx) => {
-                    proof {
-                        self.paging.ledgers.lemma_map_view_at(lidx as int);
-                    }
-                    self.paging.ledgers.val_at(lidx).holds_arena(arena)
-                }
-                None => false,
-            };
-            if holds {
+            let ghost q = keys[i as int];
+            proof {
+                self.paging.ledgers.lemma_map_view_at(i as int);
+            }
+            if self.paging.ledgers.val_at(i).holds_arena(arena) {
                 let ghost pre_map = self.paging.ledgers.map_view();
-                if let Some(mut ledger) = self.paging.ledgers.remove(&q) {
-                    proof {
-                        assert(pre_map.dom().contains(q));
-                        assert(ledger == pre_map[q]);
-                    }
-                    ledger.set_page_unheld(arena, offset, false);
-                    let _ = self.paging.ledgers.insert(q, ledger);
-                    proof {
-                        let post_map = self.paging.ledgers.map_view();
-                        assert(post_map.dom() =~= pre_map.dom());
-                        assert forall|q2: LedgerId| #[trigger] post_map.dom().contains(q2)
-                            implies post_map[q2].wf()
-                                && post_map[q2].spec_ledger() == q2
-                                && post_map[q2].view() == pre_map[q2].view() by {
-                            if q2 != q {
-                                assert(post_map[q2] == pre_map[q2]);
-                            }
-                        };
-                        assert(super::image::ledgers_state(post_map) =~= super::image::ledgers_state(pre_map));
-                        super::lemma_extents_unheld_sound_monotone_ledgers(
-                            pre_map,
-                            post_map,
-                            self.paging.places.map_view(),
-                            self.store.blocks@,
-                            self.store.cache.vals_spec(),
-                            self.handoffs.imported_by_block.dom_spec(),
-                        );
-                    }
+                self.paging.ledgers.swap_val(i, &mut ledger);
+                proof {
+                    assert(ledger == pre_map[q]);
+                }
+                ledger.set_page_unheld(arena, offset, false);
+                let ghost cleared = ledger;
+                self.paging.ledgers.swap_val(i, &mut ledger);
+                proof {
+                    let post_map = self.paging.ledgers.map_view();
+                    assert(post_map =~= pre_map.insert(q, cleared));
+                    assert(post_map.dom() =~= pre_map.dom());
+                    assert forall|q2: LedgerId| #[trigger] post_map.dom().contains(q2)
+                        implies post_map[q2].wf()
+                            && post_map[q2].spec_ledger() == q2
+                            && post_map[q2].view() == pre_map[q2].view() by {
+                        if q2 != q {
+                            assert(post_map[q2] == pre_map[q2]);
+                        }
+                    };
+                    assert(super::image::ledgers_state(post_map) =~= super::image::ledgers_state(pre_map));
+                    super::lemma_extents_unheld_sound_monotone_ledgers(
+                        pre_map,
+                        post_map,
+                        self.paging.places.map_view(),
+                        self.store.blocks@,
+                        self.store.cache.vals_spec(),
+                        self.handoffs.imported_by_block.dom_spec(),
+                    );
                 }
             } else {
                 proof {
-                    if self.paging.ledgers.dom_spec().contains(q) {
-                        assert(!self.paging.ledgers.map_view()[q].holds_arena_spec(arena));
-                        assert forall|h: arena::Held|
-                            !self.paging.ledgers.map_view()[q].unheld_contains_spec(arena, h) by {
-                            if self.paging.ledgers.map_view()[q].unheld_contains_spec(arena, h) {
-                                self.paging.ledgers.map_view()[q].lemma_unheld_requires_holds_arena(arena, h);
-                            }
-                        };
-                    }
+                    assert(!self.paging.ledgers.map_view()[q].holds_arena_spec(arena));
+                    assert forall|h: arena::Held|
+                        !self.paging.ledgers.map_view()[q].unheld_contains_spec(arena, h) by {
+                        if self.paging.ledgers.map_view()[q].unheld_contains_spec(arena, h) {
+                            self.paging.ledgers.map_view()[q].lemma_unheld_requires_holds_arena(arena, h);
+                        }
+                    };
                 }
             }
-            ki = ki + 1;
+            i = i + 1;
         }
         proof {
             assert forall|q: LedgerId, idx: u32, h: arena::Held|
@@ -879,9 +846,8 @@ impl BufferPool {
                     && (#[trigger] self.paging.ledgers.map_view()[q].unheld_contains_spec(idx, h))
             implies !(idx == arena && h.offset == offset) by {
                 if idx == arena {
-                    assert(keys@.contains(q));
-                    let j = choose|j: int| 0 <= j < keys@.len() && keys@[j] == q;
-                    assert(self.paging.ledgers.map_view()[keys@[j]].unheld_contains_spec(arena, h));
+                    let j = choose|j: int| 0 <= j < keys.len() && keys[j] == q;
+                    assert(self.paging.ledgers.map_view()[keys[j]].unheld_contains_spec(arena, h));
                     assert(h.offset != offset);
                 }
             };
@@ -1103,6 +1069,7 @@ impl BufferPool {
                 }
             }
         }
+        let mut ledger = arena::Arenas::vacant();
         let mut k: usize = 0;
         while k < to_mark.len()
             invariant
@@ -1138,17 +1105,21 @@ impl BufferPool {
                 proof {
                     self.paging.ledgers.lemma_map_view_at(lidx as int);
                 }
-                let q = *self.paging.ledgers.key_at(lidx);
+                let ghost q = self.paging.ledgers.keys_spec()[lidx as int];
                 let ghost pre_map = self.paging.ledgers.map_view();
-                if let Some(mut ledger) = self.paging.ledgers.remove(&q) {
+                // The ledger is changed at its place in the table and never leaves it.
+                self.paging.ledgers.swap_val(lidx, &mut ledger);
+                {
                     proof {
                         assert(pre_map.dom().contains(q));
                         assert(ledger == pre_map[q]);
                     }
                     ledger.set_page_unheld(a, o, true);
-                    let _ = self.paging.ledgers.insert(q, ledger);
+                    let ghost marked = ledger;
+                    self.paging.ledgers.swap_val(lidx, &mut ledger);
                     proof {
                         let post_map = self.paging.ledgers.map_view();
+                        assert(post_map =~= pre_map.insert(q, marked));
                         assert(post_map.dom() =~= pre_map.dom());
                         assert forall|q2: LedgerId| #[trigger] post_map.dom().contains(q2)
                             implies post_map[q2].wf()
