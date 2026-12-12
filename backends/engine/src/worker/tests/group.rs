@@ -28,7 +28,8 @@ fn ranks(ranks: usize, log: &Log) -> (Vec<LoggingRunner>, Arc<Generation>) {
 /// and host regions, whose `completed` word is held by `registers`. Returns the route, the
 /// workers and the group's sequences.
 fn group(
-    background: &Background, ranks: (Vec<LoggingRunner>, Arc<Generation>),
+    background: &Background,
+    ranks: (Vec<LoggingRunner>, Arc<Generation>),
     registers: Vec<(QueuePair, usize)>,
 ) -> (Route, Vec<Arc<Worker>>, Arc<Watermark>) {
     let regions = vec![vec![DEVICE, HOST]; ranks.0.len()];
@@ -37,7 +38,8 @@ fn group(
 
 /// As [`group`], with rank `i` mapping `regions[i]`.
 fn mapping(
-    background: &Background, (runners, kernels): (Vec<LoggingRunner>, Arc<Generation>),
+    background: &Background,
+    (runners, kernels): (Vec<LoggingRunner>, Arc<Generation>),
     registers: Vec<(QueuePair, usize)>,
     regions: &[Vec<u8>],
 ) -> (Route, Vec<Arc<Worker>>, Arc<Watermark>) {
@@ -47,7 +49,8 @@ fn mapping(
         .zip(regions)
         .enumerate()
         .map(|(rank, (runner, regions))| {
-            Arc::new(spawn(background, 
+            Arc::new(spawn(
+                background,
                 vec![Box::new(runner)],
                 &kernels,
                 &watermark,
@@ -92,72 +95,76 @@ fn attach_and_allocate(route: &Route) {
 
 #[test]
 fn a_completion_mapped_before_a_batch_is_seen_by_the_batch_on_every_rank() {
-    let log = Log::default();
-    let (route, _, _) = group(ranks(2, &log), Vec::new());
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let log = Log::default();
+        let (route, _, _) = group(background, ranks(2, &log), Vec::new());
 
-    // The map is a job: a batch submitted after it sees its entries, on each rank.
-    attach_and_allocate(&route);
-    output_of(&route.submit(reading(1, 2)).unwrap());
+        // The map is a job: a batch submitted after it sees its entries, on each rank.
+        attach_and_allocate(&route);
+        output_of(&route.submit(reading(1, 2)).unwrap());
 
-    let mut executed = entries(&log);
-    executed.sort();
-    let seen = "execute 1 at generation 1 reading slot 2 at [(0, (0, 7, 1)), (1, (0, 9, 1))]";
-    assert_eq!(
-        executed,
-        [format!("rank-0: {seen}"), format!("rank-1: {seen}")]
-    );
+        let mut executed = entries(&log);
+        executed.sort();
+        let seen = "execute 1 at generation 1 reading slot 2 at [(0, (0, 7, 1)), (1, (0, 9, 1))]";
+        assert_eq!(
+            executed,
+            [format!("rank-0: {seen}"), format!("rank-1: {seen}")]
+        );
 
-    // A pair the tables refuse fails the map, and gives no rank anything: an owner given a
-    // block at a position it holds.
-    let (again, place) = placed(1, &[(DEVICE, 11, 1)]);
-    let refused = route
-        .map(GROUP, 2, runtime::RequestId(3), Some(again), place)
-        .unwrap();
-    assert!(failure_of(&refused).contains("holds an entry"));
+        // A pair the tables refuse fails the map, and gives no rank anything: an owner given a
+        // block at a position it holds.
+        let (again, place) = placed(1, &[(DEVICE, 11, 1)]);
+        let refused = route
+            .map(GROUP, 2, runtime::RequestId(3), Some(again), place)
+            .unwrap();
+        assert!(failure_of(&refused).contains("holds an entry"));
 
-    output_of(&route.submit(reading(2, 2)).unwrap());
-    assert!(
-        entries(&log)
-            .last()
-            .unwrap()
-            .ends_with("reading slot 2 at [(0, (0, 7, 1)), (1, (0, 9, 1))]")
-    );
+        output_of(&route.submit(reading(2, 2)).unwrap());
+        assert!(
+            entries(&log)
+                .last()
+                .unwrap()
+                .ends_with("reading slot 2 at [(0, (0, 7, 1)), (1, (0, 9, 1))]")
+        );
 
-    // A group nothing here serves is refused by name.
-    let stray = route.map(
-        GroupId(9),
-        2,
-        runtime::RequestId(4),
-        Some(Request::List),
-        Completion::Done,
-    );
-    assert!(stray.unwrap_err().to_string().contains("worker group 9"));
+        // A group nothing here serves is refused by name.
+        let stray = route.map(
+            GroupId(9),
+            2,
+            runtime::RequestId(4),
+            Some(Request::List),
+            Completion::Done,
+        );
+        assert!(stray.unwrap_err().to_string().contains("worker group 9"));
+    })
 }
 
 /// A write of the tables that fails fails its batch and takes no change from the tables: the
 /// next batch writes every change the failed one did not, before it reads the tables.
 #[test]
 fn changes_a_failed_write_did_not_write_are_written_by_the_next_batch() {
-    let log = Log::default();
-    let (mut runners, kernels) = ranks(1, &log);
-    runners[0].writes = Some(1);
-    let (route, _, _) = group((runners, kernels), Vec::new());
-    attach_and_allocate(&route);
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let log = Log::default();
+        let (mut runners, kernels) = ranks(1, &log);
+        runners[0].writes = Some(1);
+        let (route, _, _) = group(background, (runners, kernels), Vec::new());
+        attach_and_allocate(&route);
 
-    assert!(failure_of(&route.submit(reading(1, 2)).unwrap()).contains("refuses the write"));
-    output_of(&route.submit(reading(2, 2)).unwrap());
+        assert!(failure_of(&route.submit(reading(1, 2)).unwrap()).contains("refuses the write"));
+        output_of(&route.submit(reading(2, 2)).unwrap());
 
-    let positions = "[(2, 0, Some((0, 7, 1))), (2, 1, Some((0, 9, 1)))]";
-    assert_eq!(
-        entries(&log),
-        [
-            format!("rank-0: refuse writing {positions}"),
-            format!("rank-0: write {positions}"),
-            "rank-0: execute 2 at generation 1 reading slot 2 at [(0, (0, 7, 1)), (1, (0, 9, \
-             1))]"
-                .to_owned(),
-        ]
-    );
+        let positions = "[(2, 0, Some((0, 7, 1))), (2, 1, Some((0, 9, 1)))]";
+        assert_eq!(
+            entries(&log),
+            [
+                format!("rank-0: refuse writing {positions}"),
+                format!("rank-0: write {positions}"),
+                "rank-0: execute 2 at generation 1 reading slot 2 at [(0, (0, 7, 1)), (1, (0, 9, \
+                 1))]"
+                    .to_owned(),
+            ]
+        );
+    })
 }
 
 /// A quiescing control operation (such as releasing KV cache segments on sleep or shrink) must
@@ -165,239 +172,253 @@ fn changes_a_failed_write_did_not_write_are_written_by_the_next_batch() {
 /// GPU table entry keeps naming a unit that is about to be unmapped.
 #[test]
 fn a_quiescing_control_operation_flushes_pending_table_clears_before_running() {
-    let log = Log::default();
-    let (mut runners, kernels) = ranks(1, &log);
-    runners[0].writes = Some(0);
-    let (route, workers, _) = group((runners, kernels), Vec::new());
-    attach_and_allocate(&route);
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let log = Log::default();
+        let (mut runners, kernels) = ranks(1, &log);
+        runners[0].writes = Some(0);
+        let (route, workers, _) = group(background, (runners, kernels), Vec::new());
+        attach_and_allocate(&route);
 
-    output_of(&route.submit(reading(1, 2)).unwrap());
-    let detach = Request::Detach {
-        owner: OwnerId(1),
-        after: Vec::new(),
-    };
-    returned_by(&route.stamp(GROUP, vec![detach]).unwrap());
+        output_of(&route.submit(reading(1, 2)).unwrap());
+        let detach = Request::Detach {
+            owner: OwnerId(1),
+            after: Vec::new(),
+        };
+        returned_by(&route.stamp(GROUP, vec![detach]).unwrap());
 
-    let control_log = Arc::clone(&log);
-    output_of(
-        &workers[0]
-            .control(
-                "detaching the cache's segments",
-                Box::new(move |_, _| {
-                    control_log
-                        .lock()
-                        .unwrap()
-                        .push("control: detach_release".to_owned());
-                    Ok(())
-                }),
-            )
-            .unwrap(),
-    );
+        let control_log = Arc::clone(&log);
+        output_of(
+            &workers[0]
+                .control(
+                    "detaching the cache's segments",
+                    Box::new(move |_, _| {
+                        control_log
+                            .lock()
+                            .unwrap()
+                            .push("control: detach_release".to_owned());
+                        Ok(())
+                    }),
+                )
+                .unwrap(),
+        );
 
-    let cleared = "rank-0: write [(2, 0, None), (2, 1, None)]";
-    let recorded = entries(&log);
-    let clear_pos = recorded.iter().position(|entry| entry == cleared);
-    let control_pos = recorded
-        .iter()
-        .position(|entry| entry == "control: detach_release");
-    assert!(
-        clear_pos.is_some() && clear_pos < control_pos,
-        "expected pending clearing table writes before quiescing control op; got {recorded:?}"
-    );
+        let cleared = "rank-0: write [(2, 0, None), (2, 1, None)]";
+        let recorded = entries(&log);
+        let clear_pos = recorded.iter().position(|entry| entry == cleared);
+        let control_pos = recorded
+            .iter()
+            .position(|entry| entry == "control: detach_release");
+        assert!(
+            clear_pos.is_some() && clear_pos < control_pos,
+            "expected pending clearing table writes before quiescing control op; got {recorded:?}"
+        );
+    })
 }
 
 #[test]
 fn a_stamped_release_removes_its_entries_and_carries_the_last_batch_launched_before_it() {
-    let log = Log::default();
-    let (route, workers, _) = group(ranks(2, &log), Vec::new());
-    attach_and_allocate(&route);
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let log = Log::default();
+        let (route, workers, _) = group(background, ranks(2, &log), Vec::new());
+        attach_and_allocate(&route);
 
-    let release = |at| Request::Release {
-        owner: OwnerId(1),
-        class: 0,
-        at,
-        count: 1,
-        after: Vec::new(),
-    };
-    let stamped = |at, sequence| Request::Release {
-        owner: OwnerId(1),
-        class: 0,
-        at,
-        count: 1,
-        after: vec![(GROUP, sequence)],
-    };
+        let release = |at| Request::Release {
+            owner: OwnerId(1),
+            class: 0,
+            at,
+            count: 1,
+            after: Vec::new(),
+        };
+        let stamped = |at, sequence| Request::Release {
+            owner: OwnerId(1),
+            class: 0,
+            at,
+            count: 1,
+            after: vec![(GROUP, sequence)],
+        };
 
-    // Before any batch, nothing a batch addresses can hold the entry: the stamp is 0.
-    let (_, requests) = returned_by(&route.stamp(GROUP, vec![release(0)]).unwrap());
-    assert_eq!(requests, [stamped(0, 0)]);
+        // Before any batch, nothing a batch addresses can hold the entry: the stamp is 0.
+        let (_, requests) = returned_by(&route.stamp(GROUP, vec![release(0)]).unwrap());
+        assert_eq!(requests, [stamped(0, 0)]);
 
-    // A stamp is the number of the last batch each rank launched when it applied the request:
-    // the batch queued ahead of it on every rank, which has not run yet when it is submitted.
-    let (first, held) = hold(&workers[0]);
-    let (second, also_held) = hold(&workers[1]);
-    let ahead = route.submit(reading(1, 2)).unwrap();
-    let stamping = route.stamp(GROUP, vec![release(1)]).unwrap();
-    assert!(stamping.status().is_none());
-    drop((first, second));
-    output_of(&held);
-    output_of(&also_held);
+        // A stamp is the number of the last batch each rank launched when it applied the request:
+        // the batch queued ahead of it on every rank, which has not run yet when it is submitted.
+        let (first, held) = hold(&workers[0]);
+        let (second, also_held) = hold(&workers[1]);
+        let ahead = route.submit(reading(1, 2)).unwrap();
+        let stamping = route.stamp(GROUP, vec![release(1)]).unwrap();
+        assert!(stamping.status().is_none());
+        drop((first, second));
+        output_of(&held);
+        output_of(&also_held);
 
-    output_of(&ahead);
-    let (_, requests) = returned_by(&stamping);
-    assert_eq!(requests, [stamped(1, 1)]);
+        output_of(&ahead);
+        let (_, requests) = returned_by(&stamping);
+        assert_eq!(requests, [stamped(1, 1)]);
 
-    // The entries left every rank's tables before the stamp was returned: the next batch reads
-    // none, and the batch before the stamp read both.
-    output_of(&route.submit(reading(2, 2)).unwrap());
-    let read: Vec<String> = entries(&log)
-        .into_iter()
-        .filter(|line| line.starts_with("rank-0"))
-        .collect();
-    assert_eq!(
-        read,
-        [
-            "rank-0: execute 1 at generation 1 reading slot 2 at [(1, (0, 9, 1))]",
-            "rank-0: execute 2 at generation 1 reading slot 2 at []",
-        ]
-    );
+        // The entries left every rank's tables before the stamp was returned: the next batch reads
+        // none, and the batch before the stamp read both.
+        output_of(&route.submit(reading(2, 2)).unwrap());
+        let read: Vec<String> = entries(&log)
+            .into_iter()
+            .filter(|line| line.starts_with("rank-0"))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                "rank-0: execute 1 at generation 1 reading slot 2 at [(1, (0, 9, 1))]",
+                "rank-0: execute 2 at generation 1 reading slot 2 at []",
+            ]
+        );
 
-    // Only a request the workers stamp is taken, and none is applied when one is refused.
-    let attach = Request::Attach {
-        owner: OwnerId(2),
-        group: GROUP,
-    };
-    assert!(route.stamp(GROUP, vec![release(5), attach]).is_err());
+        // Only a request the workers stamp is taken, and none is applied when one is refused.
+        let attach = Request::Attach {
+            owner: OwnerId(2),
+            group: GROUP,
+        };
+        assert!(route.stamp(GROUP, vec![release(5), attach]).is_err());
+    })
 }
 
 #[test]
 fn completed_is_the_smallest_ended_sequence_over_the_ranks_and_passes_no_batch_running() {
-    let log = Log::default();
-    let (pool, engine) = queue_pair(4);
-    let (entered, in_flight) = crossbeam_channel::bounded(1);
-    let (release, released) = crossbeam_channel::bounded::<()>(1);
-    let (mut runners, kernels) = ranks(2, &log);
-    runners[1].held = Some((vec![2], entered, released));
-    let (route, workers, sequences) = group((runners, kernels), vec![(engine, 2)]);
-    let word = || pool.register(2).load(Ordering::Acquire);
-    assert_eq!(word(), 0);
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let log = Log::default();
+        let (pool, engine) = queue_pair(4);
+        let (entered, in_flight) = crossbeam_channel::bounded(1);
+        let (release, released) = crossbeam_channel::bounded::<()>(1);
+        let (mut runners, kernels) = ranks(2, &log);
+        runners[1].held = Some((vec![2], entered, released));
+        let (route, workers, sequences) = group(background, (runners, kernels), vec![(engine, 2)]);
+        let word = || pool.register(2).load(Ordering::Acquire);
+        assert_eq!(word(), 0);
 
-    output_of(&route.submit(reading(1, 2)).unwrap());
-    assert_eq!(word(), 1);
+        output_of(&route.submit(reading(1, 2)).unwrap());
+        assert_eq!(word(), 1);
 
-    // Rank 1 is inside batch 2, which rank 0 has ended: the group's word stays at 1 even after
-    // rank 0 has finished both batch 2 and batch 3.
-    let second = route.submit(reading(2, 2)).unwrap();
-    assert_eq!(in_flight.recv_timeout(LONG), Ok(2));
-    let third = route.submit(reading(3, 2)).unwrap();
-    output_of(&workers[0].control("fence", Box::new(|_, _| Ok(()))).unwrap());
-    assert_eq!(word(), 1, "completed passed a batch that has not ended");
-    assert_eq!(sequences.completed(), 1);
+        // Rank 1 is inside batch 2, which rank 0 has ended: the group's word stays at 1 even after
+        // rank 0 has finished both batch 2 and batch 3.
+        let second = route.submit(reading(2, 2)).unwrap();
+        assert_eq!(in_flight.recv_timeout(LONG), Ok(2));
+        let third = route.submit(reading(3, 2)).unwrap();
+        output_of(
+            &workers[0]
+                .control("fence", Box::new(|_, _| Ok(())))
+                .unwrap(),
+        );
+        assert_eq!(word(), 1, "completed passed a batch that has not ended");
+        assert_eq!(sequences.completed(), 1);
 
-    // Once every rank ended the batches, the word covers them, before their outputs are read.
-    drop(release);
-    let (second, third) = (second.wait(), third.wait());
-    assert!(matches!(second, Status::Success(_)) && matches!(third, Status::Success(_)));
-    assert_eq!(word(), 3);
-    assert_eq!(sequences.completed(), 3);
+        // Once every rank ended the batches, the word covers them, before their outputs are read.
+        drop(release);
+        let (second, third) = (second.wait(), third.wait());
+        assert!(matches!(second, Status::Success(_)) && matches!(third, Status::Success(_)));
+        assert_eq!(word(), 3);
+        assert_eq!(sequences.completed(), 3);
+    })
 }
 
 #[test]
 fn a_copy_runs_once_with_the_next_batch_and_its_finish_carries_that_batch_s_stamp() {
-    let log = Log::default();
-    let (route, _, _) = group(ranks(2, &log), Vec::new());
-    attach_and_allocate(&route);
-    output_of(&route.submit(reading(1, 2)).unwrap());
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let log = Log::default();
+        let (route, _, _) = group(background, ranks(2, &log), Vec::new());
+        attach_and_allocate(&route);
+        output_of(&route.submit(reading(1, 2)).unwrap());
 
-    // A store of the block at position 0 to the host, which every rank runs.
-    let store = Request::Store {
-        group: GROUP,
-        keys: vec![storage::Key([4; 32])],
-        tier: Medium::Host,
-    };
-    let copy = Completion::Copy {
-        group: GROUP,
-        keys: vec![storage::Key([4; 32])],
-        from: vec![page((DEVICE, 7, 1))],
-        to: vec![page((HOST, 3, 1))],
-        encodings: None,
-        parts: Vec::new(),
-    };
-    map(&route, 0, 10, store, copy);
+        // A store of the block at position 0 to the host, which every rank runs.
+        let store = Request::Store {
+            group: GROUP,
+            keys: vec![storage::Key([4; 32])],
+            tier: Medium::Host,
+        };
+        let copy = Completion::Copy {
+            group: GROUP,
+            keys: vec![storage::Key([4; 32])],
+            from: vec![page((DEVICE, 7, 1))],
+            to: vec![page((HOST, 3, 1))],
+            encodings: None,
+            parts: Vec::new(),
+        };
+        map(&route, 0, 10, store, copy);
 
-    // The next batch, number 2, runs it on each rank and returns its `Finish` with its stamp.
-    let (_, requests) = returned_by(&route.submit(reading(2, 2)).unwrap());
-    let finish = Request::Finish {
-        copy: runtime::RequestId(10),
-        ok: true,
-        after: vec![(GROUP, 2)],
-    };
-    assert_eq!(requests, [finish]);
+        // The next batch, number 2, runs it on each rank and returns its `Finish` with its stamp.
+        let (_, requests) = returned_by(&route.submit(reading(2, 2)).unwrap());
+        let finish = Request::Finish {
+            copy: runtime::RequestId(10),
+            ok: true,
+            after: vec![(GROUP, 2)],
+        };
+        assert_eq!(requests, [finish]);
 
-    // The batch after it runs no copy and returns no `Finish`.
-    let (_, requests) = returned_by(&route.submit(reading(3, 2)).unwrap());
-    assert!(requests.is_empty());
+        // The batch after it runs no copy and returns no `Finish`.
+        let (_, requests) = returned_by(&route.submit(reading(3, 2)).unwrap());
+        assert!(requests.is_empty());
 
-    let copies: Vec<String> = entries(&log)
-        .into_iter()
-        .filter(|line| line.contains("copy"))
-        .collect();
-    assert_eq!(copies.len(), 2, "{copies:?}");
-    for rank in ["rank-0", "rank-1"] {
-        assert!(
-            copies.contains(&format!("{rank}: copy [(10, [((0, 7, 1), (1, 3, 1))])]")),
-            "{copies:?}"
-        );
-    }
+        let copies: Vec<String> = entries(&log)
+            .into_iter()
+            .filter(|line| line.contains("copy"))
+            .collect();
+        assert_eq!(copies.len(), 2, "{copies:?}");
+        for rank in ["rank-0", "rank-1"] {
+            assert!(
+                copies.contains(&format!("{rank}: copy [(10, [((0, 7, 1), (1, 3, 1))])]")),
+                "{copies:?}"
+            );
+        }
+    })
 }
 
 #[test]
 fn a_copy_given_up_before_a_batch_started_it_never_runs_and_returns_no_finish() {
-    let log = Log::default();
-    let (route, _, _) = group(ranks(2, &log), Vec::new());
-    attach_and_allocate(&route);
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let log = Log::default();
+        let (route, _, _) = group(background, ranks(2, &log), Vec::new());
+        attach_and_allocate(&route);
 
-    // A load into position 2, given up before any batch took it.
-    let load = Request::Load {
-        owner: OwnerId(1),
-        class: 0,
-        at: 2,
-        keys: vec![storage::Key([5; 32])],
-    };
-    let copy = Completion::Copy {
-        group: GROUP,
-        keys: vec![storage::Key([5; 32])],
-        from: vec![page((HOST, 0, 1))],
-        to: vec![page((DEVICE, 12, 1))],
-        encodings: None,
-        parts: Vec::new(),
-    };
-    map(&route, 2, 20, load, copy);
+        // A load into position 2, given up before any batch took it.
+        let load = Request::Load {
+            owner: OwnerId(1),
+            class: 0,
+            at: 2,
+            keys: vec![storage::Key([5; 32])],
+        };
+        let copy = Completion::Copy {
+            group: GROUP,
+            keys: vec![storage::Key([5; 32])],
+            from: vec![page((HOST, 0, 1))],
+            to: vec![page((DEVICE, 12, 1))],
+            encodings: None,
+            parts: Vec::new(),
+        };
+        map(&route, 2, 20, load, copy);
 
-    let give_up = Request::Finish {
-        copy: runtime::RequestId(20),
-        ok: false,
-        after: Vec::new(),
-    };
-    let (_, requests) = returned_by(&route.stamp(GROUP, vec![give_up]).unwrap());
-    let stamped = Request::Finish {
-        copy: runtime::RequestId(20),
-        ok: false,
-        after: vec![(GROUP, 0)],
-    };
-    assert_eq!(requests, [stamped]);
+        let give_up = Request::Finish {
+            copy: runtime::RequestId(20),
+            ok: false,
+            after: Vec::new(),
+        };
+        let (_, requests) = returned_by(&route.stamp(GROUP, vec![give_up]).unwrap());
+        let stamped = Request::Finish {
+            copy: runtime::RequestId(20),
+            ok: false,
+            after: vec![(GROUP, 0)],
+        };
+        assert_eq!(requests, [stamped]);
 
-    // No batch runs it, none returns a `Finish` for it, and its position stays empty.
-    for id in 1..=2 {
-        let (_, requests) = returned_by(&route.submit(reading(id, 2)).unwrap());
-        assert!(requests.is_empty());
-    }
-    let log = entries(&log);
-    assert!(log.iter().all(|line| !line.contains("copy")), "{log:?}");
-    assert!(
-        log.last()
-            .unwrap()
-            .ends_with("reading slot 2 at [(0, (0, 7, 1)), (1, (0, 9, 1))]")
-    );
+        // No batch runs it, none returns a `Finish` for it, and its position stays empty.
+        for id in 1..=2 {
+            let (_, requests) = returned_by(&route.submit(reading(id, 2)).unwrap());
+            assert!(requests.is_empty());
+        }
+        let log = entries(&log);
+        assert!(log.iter().all(|line| !line.contains("copy")), "{log:?}");
+        assert!(
+            log.last()
+                .unwrap()
+                .ends_with("reading slot 2 at [(0, (0, 7, 1)), (1, (0, 9, 1))]")
+        );
+    })
 }
 
 /// Maps, on every rank of `route`'s group, the `Copy` that responds to request `id`: a store to the
@@ -447,31 +468,33 @@ fn copied(log: &Log, rank: &str) -> Vec<String> {
 
 #[test]
 fn a_batch_starts_queued_copies_in_their_order_within_the_copy_budget() {
-    let log = Log::default();
-    let (route, _, _) = group(ranks(1, &log), Vec::new());
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let log = Log::default();
+        let (route, _, _) = group(background, ranks(1, &log), Vec::new());
 
-    // Copies of 2, 2, 1, 5 and 1 units under a budget of 3 units.
-    for (id, units) in [(10, 2), (11, 2), (12, 1), (13, 5), (14, 1)] {
-        store(&route, id, DEVICE, units);
-    }
+        // Copies of 2, 2, 1, 5 and 1 units under a budget of 3 units.
+        for (id, units) in [(10, 2), (11, 2), (12, 1), (13, 5), (14, 1)] {
+            store(&route, id, DEVICE, units);
+        }
 
-    // The second copy would pass the budget, and the third, which would fit, does not pass it
-    // in the queue; the copy larger than the budget runs, as the only copy of its batch.
-    let started: [&[u64]; 5] = [&[10], &[11, 12], &[13], &[14], &[]];
-    for (sequence, copies) in (1..).zip(started) {
-        let (_, requests) = returned_by(&route.submit(reading(sequence, 2)).unwrap());
-        assert_eq!(requests, finished(copies, sequence), "batch {sequence}");
-    }
+        // The second copy would pass the budget, and the third, which would fit, does not pass it
+        // in the queue; the copy larger than the budget runs, as the only copy of its batch.
+        let started: [&[u64]; 5] = [&[10], &[11, 12], &[13], &[14], &[]];
+        for (sequence, copies) in (1..).zip(started) {
+            let (_, requests) = returned_by(&route.submit(reading(sequence, 2)).unwrap());
+            assert_eq!(requests, finished(copies, sequence), "batch {sequence}");
+        }
 
-    assert_eq!(
-        copied(&log, "rank-0"),
-        [
-            "[(10, [((0, 160, 2), (1, 160, 2))])]",
-            "[(11, [((0, 176, 2), (1, 176, 2))]), (12, [((0, 192, 1), (1, 192, 1))])]",
-            "[(13, [((0, 208, 5), (1, 208, 5))])]",
-            "[(14, [((0, 224, 1), (1, 224, 1))])]",
-        ]
-    );
+        assert_eq!(
+            copied(&log, "rank-0"),
+            [
+                "[(10, [((0, 160, 2), (1, 160, 2))])]",
+                "[(11, [((0, 176, 2), (1, 176, 2))]), (12, [((0, 192, 1), (1, 192, 1))])]",
+                "[(13, [((0, 208, 5), (1, 208, 5))])]",
+                "[(14, [((0, 224, 1), (1, 224, 1))])]",
+            ]
+        );
+    })
 }
 
 #[test]
@@ -523,7 +546,8 @@ fn text_rank(background: &Background, log: &Log) -> Route {
     vision.regions = vec![PRODUCTS[0]];
 
     let watermark = Watermark::new(GROUP, 1, Vec::new());
-    let worker = spawn(background, 
+    let worker = spawn(
+        background,
         vec![Box::new(causal), Box::new(vision)],
         &kernels,
         &watermark,
@@ -594,114 +618,120 @@ fn a_copy_no_runner_maps_fails_and_the_copies_beside_it_run() {
 
 #[test]
 fn a_batch_a_rank_runs_alone_is_passed_by_the_others_and_ends_on_every_rank() {
-    let log = Log::default();
-    let (pool, engine) = queue_pair(1);
-    let (route, _, sequences) = group(ranks(3, &log), vec![(engine, 0)]);
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let log = Log::default();
+        let (pool, engine) = queue_pair(1);
+        let (route, _, sequences) = group(background, ranks(3, &log), vec![(engine, 0)]);
 
-    // A video decode round named for rank 1 of three.
-    let mut alone = batch(1, "decode", 1);
-    alone.media = vec![MediaRow {
-        request: RequestId(1),
-        slot: 1,
-        conditioning: Vec::new(),
-        media: Vec::new(),
-        step: 0,
-        steps: 1,
-        seed: 0,
-        width: 832,
-        height: 480,
-        frames: 25,
-        rounds: 1,
-        unit: 0,
-        rank: Some(1),
-        results: Vec::new(),
-        reads: 0,
-        record: None,
-        call: 0,
-        calls: 0,
-    }];
-    let output = output_of(&route.submit(alone.clone()).unwrap());
-    assert_eq!(output.calls[0].tokens, [1]);
-    assert_eq!(entries(&log), ["rank-1: execute 1 at generation 1"]);
+        // A video decode round named for rank 1 of three.
+        let mut alone = batch(1, "decode", 1);
+        alone.media = vec![MediaRow {
+            request: RequestId(1),
+            slot: 1,
+            conditioning: Vec::new(),
+            media: Vec::new(),
+            step: 0,
+            steps: 1,
+            seed: 0,
+            width: 832,
+            height: 480,
+            frames: 25,
+            rounds: 1,
+            unit: 0,
+            rank: Some(1),
+            results: Vec::new(),
+            reads: 0,
+            record: None,
+            call: 0,
+            calls: 0,
+        }];
+        let output = output_of(&route.submit(alone.clone()).unwrap());
+        assert_eq!(output.calls[0].tokens, [1]);
+        assert_eq!(entries(&log), ["rank-1: execute 1 at generation 1"]);
 
-    // Every rank took its number, so the group's word covers it.
-    assert_eq!(sequences.completed(), 1);
-    assert_eq!(pool.register(0).load(Ordering::Acquire), 1);
+        // Every rank took its number, so the group's word covers it.
+        assert_eq!(sequences.completed(), 1);
+        assert_eq!(pool.register(0).load(Ordering::Acquire), 1);
 
-    // A rank that is not this node's is refused before any rank takes a number.
-    alone.media[0].rank = Some(3);
-    assert!(route.submit(alone).is_err());
-    output_of(&route.submit(batch(2, "decode", 1)).unwrap());
-    assert_eq!(sequences.completed(), 2);
+        // A rank that is not this node's is refused before any rank takes a number.
+        alone.media[0].rank = Some(3);
+        assert!(route.submit(alone).is_err());
+        output_of(&route.submit(batch(2, "decode", 1)).unwrap());
+        assert_eq!(sequences.completed(), 2);
+    })
 }
 
 #[test]
 fn a_joined_submission_fails_with_the_rank_that_failed() {
-    let log = Log::default();
-    let (route, _, _) = group(ranks(2, &log), Vec::new());
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let log = Log::default();
+        let (route, _, _) = group(background, ranks(2, &log), Vec::new());
 
-    // Both ranks refuse the batch; the group's submission is the failure.
-    let submission = route.submit(batch(REFUSED, "decode", 2)).unwrap();
-    let refused = failure_of(&submission);
-    assert!(
-        refused.contains("the runner refuses this batch"),
-        "{refused}"
-    );
+        // Both ranks refuse the batch; the group's submission is the failure.
+        let submission = route.submit(batch(REFUSED, "decode", 2)).unwrap();
+        let refused = failure_of(&submission);
+        assert!(
+            refused.contains("the runner refuses this batch"),
+            "{refused}"
+        );
 
-    // A function no rank of the group serves is refused by name, and takes no number.
-    let refused = route.submit(batch(4, UNSERVED, 2)).unwrap_err().to_string();
-    assert!(
-        refused.contains("denoise") && refused.contains("[\"decode\", \"decode\"]"),
-        "{refused}"
-    );
+        // A function no rank of the group serves is refused by name, and takes no number.
+        let refused = route.submit(batch(4, UNSERVED, 2)).unwrap_err().to_string();
+        assert!(
+            refused.contains("denoise") && refused.contains("[\"decode\", \"decode\"]"),
+            "{refused}"
+        );
+    })
 }
 
 #[test]
 fn a_batch_that_fails_reports_the_copies_that_started_with_it_failed() {
-    let log = Log::default();
-    let (pool, engine) = queue_pair(1);
-    let (route, _, sequences) = group(ranks(2, &log), vec![(engine, 0)]);
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let log = Log::default();
+        let (pool, engine) = queue_pair(1);
+        let (route, _, sequences) = group(background, ranks(2, &log), vec![(engine, 0)]);
 
-    // A store every rank starts with the batch the runners refuse, the group's number 1.
-    store(&route, 10, DEVICE, 1);
-    let submission = route.submit(batch(REFUSED, "decode", 2)).unwrap();
-    let Some(Status::Failed(fault)) = submission.wait_timeout(LONG) else {
-        panic!("the refused batch fails");
-    };
-    assert!(
-        fault.to_string().contains("the runner refuses this batch"),
-        "{fault}"
-    );
+        // A store every rank starts with the batch the runners refuse, the group's number 1.
+        store(&route, 10, DEVICE, 1);
+        let submission = route.submit(batch(REFUSED, "decode", 2)).unwrap();
+        let Some(Status::Failed(fault)) = submission.wait_timeout(LONG) else {
+            panic!("the refused batch fails");
+        };
+        assert!(
+            fault.to_string().contains("the runner refuses this batch"),
+            "{fault}"
+        );
 
-    // The failure carries the copy's `Finish`, failed and stamped with the batch, and it was
-    // posted once every rank had ended the batch: the group's word covers it.
-    let finished = fault.downcast_ref::<Error>().map(Error::finished);
-    let failed = Request::Finish {
-        copy: runtime::RequestId(10),
-        ok: false,
-        after: vec![(GROUP, 1)],
-    };
-    assert_eq!(finished, Some(&[failed][..]));
-    assert_eq!(sequences.completed(), 1);
-    assert_eq!(pool.register(0).load(Ordering::Acquire), 1);
+        // The failure carries the copy's `Finish`, failed and stamped with the batch, and it was
+        // posted once every rank had ended the batch: the group's word covers it.
+        let finished = fault.downcast_ref::<Error>().map(Error::finished);
+        let failed = Request::Finish {
+            copy: runtime::RequestId(10),
+            ok: false,
+            after: vec![(GROUP, 1)],
+        };
+        assert_eq!(finished, Some(&[failed][..]));
+        assert_eq!(sequences.completed(), 1);
+        assert_eq!(pool.register(0).load(Ordering::Acquire), 1);
 
-    // The copy ended with the batch: no later batch starts it or reports it again.
-    let (_, requests) = returned_by(&route.submit(reading(2, 2)).unwrap());
-    assert!(requests.is_empty());
-    assert_eq!(
-        copied(&log, "rank-0"),
-        ["[(10, [((0, 160, 1), (1, 160, 1))])]"]
-    );
+        // The copy ended with the batch: no later batch starts it or reports it again.
+        let (_, requests) = returned_by(&route.submit(reading(2, 2)).unwrap());
+        assert!(requests.is_empty());
+        assert_eq!(
+            copied(&log, "rank-0"),
+            ["[(10, [((0, 160, 1), (1, 160, 1))])]"]
+        );
 
-    // A failed batch that started no copy carries none.
-    let submission = route.submit(batch(REFUSED, "decode", 2)).unwrap();
-    let Some(Status::Failed(fault)) = submission.wait_timeout(LONG) else {
-        panic!("the refused batch fails");
-    };
-    assert_eq!(
-        fault.downcast_ref::<Error>().map(Error::finished),
-        Some(&[][..])
-    );
+        // A failed batch that started no copy carries none.
+        let submission = route.submit(batch(REFUSED, "decode", 2)).unwrap();
+        let Some(Status::Failed(fault)) = submission.wait_timeout(LONG) else {
+            panic!("the refused batch fails");
+        };
+        assert_eq!(
+            fault.downcast_ref::<Error>().map(Error::finished),
+            Some(&[][..])
+        );
+    })
 }
 
 /// A batch numbered `id` of group `GROUP` with no rows: what a step sends a group whose worker
@@ -715,208 +745,227 @@ fn rowless(id: u64) -> ScheduleOutput {
 
 #[test]
 fn a_batch_with_no_rows_takes_its_number_runs_the_copies_and_no_forward() {
-    let log = Log::default();
-    let (pool, engine) = queue_pair(1);
-    let (route, workers, sequences) = group(ranks(2, &log), vec![(engine, 0)]);
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let log = Log::default();
+        let (pool, engine) = queue_pair(1);
+        let (route, workers, sequences) = group(background, ranks(2, &log), vec![(engine, 0)]);
 
-    // Two copies of two units under a budget of three: each batch with no rows starts one.
-    store(&route, 10, DEVICE, 2);
-    store(&route, 11, DEVICE, 2);
+        // Two copies of two units under a budget of three: each batch with no rows starts one.
+        store(&route, 10, DEVICE, 2);
+        store(&route, 11, DEVICE, 2);
 
-    for (sequence, copy) in [(1, 10), (2, 11)] {
-        let (output, requests) = returned_by(&route.submit(rowless(sequence)).unwrap());
-        assert!(output.calls.is_empty(), "batch {sequence}");
-        assert_eq!(requests, finished(&[copy], sequence), "batch {sequence}");
-        assert_eq!(sequences.completed(), sequence);
-    }
-    assert_eq!(pool.register(0).load(Ordering::Acquire), 2);
-    assert_eq!(
-        copied(&log, "rank-1"),
-        [
-            "[(10, [((0, 160, 2), (1, 160, 2))])]",
-            "[(11, [((0, 176, 2), (1, 176, 2))])]",
-        ]
-    );
+        for (sequence, copy) in [(1, 10), (2, 11)] {
+            let (output, requests) = returned_by(&route.submit(rowless(sequence)).unwrap());
+            assert!(output.calls.is_empty(), "batch {sequence}");
+            assert_eq!(requests, finished(&[copy], sequence), "batch {sequence}");
+            assert_eq!(sequences.completed(), sequence);
+        }
+        assert_eq!(pool.register(0).load(Ordering::Acquire), 2);
+        assert_eq!(
+            copied(&log, "rank-1"),
+            [
+                "[(10, [((0, 160, 2), (1, 160, 2))])]",
+                "[(11, [((0, 176, 2), (1, 176, 2))])]",
+            ]
+        );
 
-    // No forward ran: the workers spent no time in one.
-    for worker in &workers {
-        assert_eq!(worker.counters().1, 0);
-    }
+        // No forward ran: the workers spent no time in one.
+        for worker in &workers {
+            assert_eq!(worker.counters().1, 0);
+        }
 
-    // With nothing queued, a batch with no rows still takes its number and returns no `Finish`.
-    let (output, requests) = returned_by(&route.submit(rowless(3)).unwrap());
-    assert!(output.calls.is_empty() && requests.is_empty());
-    assert_eq!(sequences.completed(), 3);
+        // With nothing queued, a batch with no rows still takes its number and returns no `Finish`.
+        let (output, requests) = returned_by(&route.submit(rowless(3)).unwrap());
+        assert!(output.calls.is_empty() && requests.is_empty());
+        assert_eq!(sequences.completed(), 3);
+    })
 }
 
 #[test]
 fn a_group_s_ranks_on_another_host_take_its_jobs_and_state_what_they_ended() {
-    let log = Log::default();
-    let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
-    let address = listener.endpoint().to_string();
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let log = Log::default();
+        let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = listener.endpoint().to_string();
 
-    // The peer: an engine process holding the group's one rank, serving the scheduler node's
-    // jobs until the test closes the link. Its rank's kernels are made here, before any bounded
-    // wait: making them builds the tree's built-in packages on a process's first use
-    // (`registry::tree_builtins`), a cargo build that may take longer than a wait's bound when
-    // the build is cold or another process holds the build's lock.
-    let (release, released) = crossbeam_channel::bounded::<()>(1);
-    let peer = {
-        let peer_ranks = ranks(1, &log);
+        // The peer: an engine process holding the group's one rank, serving the scheduler node's
+        // jobs until the test closes the link. Its rank's kernels are made here, before any bounded
+        // wait: making them builds the tree's built-in packages on a process's first use
+        // (`registry::tree_builtins`), a cargo build that may take longer than a wait's bound when
+        // the build is cold or another process holds the build's lock.
+        let (release, released) = crossbeam_channel::bounded::<()>(1);
+        let peer = {
+            let peer_ranks = ranks(1, &log);
 
-        std::thread::spawn(move || {
-            let channel = register(&address, 0, 7, LONG).unwrap();
-            let (ranks, _, _) = group(peer_ranks, Vec::new());
-            let liveness = Liveness::new(Arc::new(|| {}));
-            // This test's scheduler node runs no operation of the data plane.
-            let upstream = Upstream::serve_jobs(channel, Arc::new(ranks), liveness).unwrap();
+            platform::background::spawn(
+                std::thread::Builder::new(),
+                platform::Admission::Immediate,
+                move |background| {
+                    let channel = register(&address, 0, 7, LONG).unwrap();
+                    let (ranks, _, _) = group(background, peer_ranks, Vec::new());
+                    let liveness = Liveness::new(Arc::new(|| {}));
+                    // This test's scheduler node runs no operation of the data plane.
+                    let upstream =
+                        Upstream::serve_jobs(channel, Arc::new(ranks), liveness).unwrap();
 
-            let _ = released.recv();
-            upstream.close();
-        })
-    };
+                    let _ = released.recv();
+                    upstream.close();
+                },
+            )
+            .unwrap()
+        };
 
-    // The scheduler node: it holds no rank of the group, only the link to the peer, whose
-    // ended sequence its register holds.
-    let (rank, channel) = accept(&listener, 1, 7, LONG).unwrap().pop().unwrap();
-    let liveness = Liveness::new(Arc::new(|| {}));
-    let remote = Remote::spawn(rank, channel, Arc::clone(&liveness)).unwrap();
-    let (pool, engine) = queue_pair(1);
-    let watermark = Watermark::new(GROUP, 1, vec![(engine, 0)]);
-    let node = Route::new(
-        vec![Arc::clone(&watermark)],
-        Vec::new(),
-        vec![(vec![GROUP], Arc::clone(&remote))],
-    )
-    .unwrap();
+        // The scheduler node: it holds no rank of the group, only the link to the peer, whose
+        // ended sequence its register holds.
+        let (rank, channel) = accept(&listener, 1, 7, LONG).unwrap().pop().unwrap();
+        let liveness = Liveness::new(Arc::new(|| {}));
+        let remote = Remote::spawn(rank, channel, Arc::clone(&liveness)).unwrap();
+        let (pool, engine) = queue_pair(1);
+        let watermark = Watermark::new(GROUP, 1, vec![(engine, 0)]);
+        let node = Route::new(
+            vec![Arc::clone(&watermark)],
+            Vec::new(),
+            vec![(vec![GROUP], Arc::clone(&remote))],
+        )
+        .unwrap();
 
-    // The completions and the batch reach the peer's rank in order, and the batch's output and
-    // the peer's ended sequence come back.
-    attach_and_allocate(&node);
-    let output = output_of(&node.submit(reading(1, 2)).unwrap());
-    assert_eq!(output.calls[0].tokens, [1]);
-    assert_eq!(
-        entries(&log),
-        ["rank-0: execute 1 at generation 1 reading slot 2 at [(0, (0, 7, 1)), (1, (0, 9, 1))]"]
-    );
-    assert_eq!(pool.register(0).load(Ordering::Acquire), 1);
+        // The completions and the batch reach the peer's rank in order, and the batch's output and
+        // the peer's ended sequence come back.
+        attach_and_allocate(&node);
+        let output = output_of(&node.submit(reading(1, 2)).unwrap());
+        assert_eq!(output.calls[0].tokens, [1]);
+        assert_eq!(
+            entries(&log),
+            [
+                "rank-0: execute 1 at generation 1 reading slot 2 at [(0, (0, 7, 1)), (1, (0, 9, 1))]"
+            ]
+        );
+        assert_eq!(pool.register(0).load(Ordering::Acquire), 1);
 
-    // A stamp is the peer's.
-    let release_entry = Request::Release {
-        owner: OwnerId(1),
-        class: 0,
-        at: 0,
-        count: 1,
-        after: Vec::new(),
-    };
-    let (_, requests) = returned_by(&node.stamp(GROUP, vec![release_entry]).unwrap());
-    assert_eq!(
-        requests,
-        [Request::Release {
+        // A stamp is the peer's.
+        let release_entry = Request::Release {
             owner: OwnerId(1),
             class: 0,
             at: 0,
             count: 1,
-            after: vec![(GROUP, 1)],
-        }]
-    );
+            after: Vec::new(),
+        };
+        let (_, requests) = returned_by(&node.stamp(GROUP, vec![release_entry]).unwrap());
+        assert_eq!(
+            requests,
+            [Request::Release {
+                owner: OwnerId(1),
+                class: 0,
+                at: 0,
+                count: 1,
+                after: vec![(GROUP, 1)],
+            }]
+        );
 
-    // A batch the peer's ranks refuse fails the scheduler's submission with the peer's reason.
-    let refused = failure_of(&node.submit(batch(REFUSED, "decode", 2)).unwrap());
-    assert!(
-        refused.contains("the runner refuses this batch"),
-        "{refused}"
-    );
+        // A batch the peer's ranks refuse fails the scheduler's submission with the peer's reason.
+        let refused = failure_of(&node.submit(batch(REFUSED, "decode", 2)).unwrap());
+        assert!(
+            refused.contains("the runner refuses this batch"),
+            "{refused}"
+        );
 
-    // A batch of a phase the peer's ranks do not serve, which the group's ranks of another
-    // process would, takes its number there and responds to no call.
-    let passed = output_of(&node.submit(batch(3, UNSERVED, 2)).unwrap());
-    assert!(passed.calls.is_empty());
+        // A batch of a phase the peer's ranks do not serve, which the group's ranks of another
+        // process would, takes its number there and responds to no call.
+        let passed = output_of(&node.submit(batch(3, UNSERVED, 2)).unwrap());
+        assert!(passed.calls.is_empty());
 
-    // A close the scheduler node asked for is not the loss of its peer.
-    remote.close();
-    drop(release);
-    peer.join().unwrap();
-    assert_eq!(liveness.lost(), None);
+        // A close the scheduler node asked for is not the loss of its peer.
+        remote.close();
+        drop(release);
+        peer.join().unwrap();
+        assert_eq!(liveness.lost(), None);
+    })
 }
 
 #[test]
 fn passing_rank_waits_for_single_rank_batch_before_collective_but_not_for_another_alone_batch() {
-    let log = Log::default();
-    let kernels = serving();
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let log = Log::default();
+        let kernels = serving();
 
-    let (entered_tx, entered_rx) = crossbeam_channel::unbounded();
-    let (release_tx, release_rx) = crossbeam_channel::unbounded();
+        let (entered_tx, entered_rx) = crossbeam_channel::unbounded();
+        let (release_tx, release_rx) = crossbeam_channel::unbounded();
 
-    let mut rank0 = LoggingRunner::new("rank-0", "decode", Arc::clone(&kernels), &log);
-    rank0.held = Some((vec![1, 3], entered_tx, release_rx));
-    let rank1 = LoggingRunner::new("rank-1", "decode", Arc::clone(&kernels), &log);
+        let mut rank0 = LoggingRunner::new("rank-0", "decode", Arc::clone(&kernels), &log);
+        rank0.held = Some((vec![1, 3], entered_tx, release_rx));
+        let rank1 = LoggingRunner::new("rank-1", "decode", Arc::clone(&kernels), &log);
 
-    let (route, workers, sequences) = group((vec![rank0, rank1], kernels), Vec::new());
+        let (route, workers, sequences) =
+            group(background, (vec![rank0, rank1], kernels), Vec::new());
 
-    let alone_on = |id: u64, rank: u32| {
-        let mut b = batch(id, "decode", 1);
-        b.media = vec![MediaRow {
-            request: RequestId(id),
-            slot: 1,
-            conditioning: Vec::new(),
-            media: Vec::new(),
-            step: 0,
-            steps: 1,
-            seed: 0,
-            width: 64,
-            height: 64,
-            frames: 1,
-            rounds: 1,
-            unit: 0,
-            rank: Some(rank),
-            results: Vec::new(),
-            reads: 0,
-            record: None,
-            call: 0,
-            calls: 0,
-        }];
-        b
-    };
+        let alone_on = |id: u64, rank: u32| {
+            let mut b = batch(id, "decode", 1);
+            b.media = vec![MediaRow {
+                request: RequestId(id),
+                slot: 1,
+                conditioning: Vec::new(),
+                media: Vec::new(),
+                step: 0,
+                steps: 1,
+                seed: 0,
+                width: 64,
+                height: 64,
+                frames: 1,
+                rounds: 1,
+                unit: 0,
+                rank: Some(rank),
+                results: Vec::new(),
+                reads: 0,
+                record: None,
+                call: 0,
+                calls: 0,
+            }];
+            b
+        };
 
-    // 1. Batch 1 runs alone on rank 0 (held); batch 2 is collective. Rank 1 must pass batch 1
-    //    without launching collective batch 2 until rank 0 completes batch 1.
-    let sub1 = route.submit(alone_on(1, 0)).unwrap();
-    let sub2 = route.submit(batch(2, "decode", 1)).unwrap();
+        // 1. Batch 1 runs alone on rank 0 (held); batch 2 is collective. Rank 1 must pass batch 1
+        //    without launching collective batch 2 until rank 0 completes batch 1.
+        let sub1 = route.submit(alone_on(1, 0)).unwrap();
+        let sub2 = route.submit(batch(2, "decode", 1)).unwrap();
 
-    assert_eq!(entered_rx.recv_timeout(LONG).unwrap(), 1);
-    std::thread::sleep(Duration::from_millis(40));
-    assert!(
-        !entries(&log)
-            .iter()
-            .any(|line| line.starts_with("rank-1: execute 2")),
-        "rank 1 entered collective batch 2 while rank 0 was still running single-rank batch 1: {:?}",
-        entries(&log)
-    );
+        assert_eq!(entered_rx.recv_timeout(LONG).unwrap(), 1);
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(
+            !entries(&log)
+                .iter()
+                .any(|line| line.starts_with("rank-1: execute 2")),
+            "rank 1 entered collective batch 2 while rank 0 was still running single-rank batch 1: {:?}",
+            entries(&log)
+        );
 
-    // 2. Release batch 1; both batch 1 and collective batch 2 now complete cleanly.
-    release_tx.send(()).unwrap();
-    let _ = output_of(&sub1);
-    let _ = output_of(&sub2);
-    assert_eq!(sequences.completed(), 2);
+        // 2. Release batch 1; both batch 1 and collective batch 2 now complete cleanly.
+        release_tx.send(()).unwrap();
+        let _ = output_of(&sub1);
+        let _ = output_of(&sub2);
+        assert_eq!(sequences.completed(), 2);
 
-    // 3. Two consecutive single-rank batches on DIFFERENT ranks (`3` on rank 0, `4` on rank 1)
-    //    do NOT serialize: rank 1 executes batch 4 while rank 0 is still holding batch 3.
-    let sub3 = route.submit(alone_on(3, 0)).unwrap();
-    let sub4 = route.submit(alone_on(4, 1)).unwrap();
-    assert_eq!(entered_rx.recv_timeout(LONG).unwrap(), 3);
-    output_of(&workers[1].control("fence", Box::new(|_, _| Ok(()))).unwrap());
-    assert!(
-        entries(&log)
-            .iter()
-            .any(|line| line.starts_with("rank-1: execute 4")),
-        "rank 1 should run its own single-rank batch 4 concurrently with rank 0's batch 3: {:?}",
-        entries(&log)
-    );
-    drop(release_tx);
-    let _ = output_of(&sub3);
-    let _ = output_of(&sub4);
-    assert_eq!(sequences.completed(), 4);
+        // 3. Two consecutive single-rank batches on DIFFERENT ranks (`3` on rank 0, `4` on rank 1)
+        //    do NOT serialize: rank 1 executes batch 4 while rank 0 is still holding batch 3.
+        let sub3 = route.submit(alone_on(3, 0)).unwrap();
+        let sub4 = route.submit(alone_on(4, 1)).unwrap();
+        assert_eq!(entered_rx.recv_timeout(LONG).unwrap(), 3);
+        output_of(
+            &workers[1]
+                .control("fence", Box::new(|_, _| Ok(())))
+                .unwrap(),
+        );
+        assert!(
+            entries(&log)
+                .iter()
+                .any(|line| line.starts_with("rank-1: execute 4")),
+            "rank 1 should run its own single-rank batch 4 concurrently with rank 0's batch 3: {:?}",
+            entries(&log)
+        );
+        drop(release_tx);
+        let _ = output_of(&sub3);
+        let _ = output_of(&sub4);
+        assert_eq!(sequences.completed(), 4);
+    })
 }
 
 /// The workers a failed start spawned all end, whatever order they are dropped in: dropped
@@ -925,26 +974,28 @@ fn passing_rank_waits_for_single_rank_batch_before_collective_but_not_for_anothe
 /// together rather than the first waiting in its join for a member whose queue stays open.
 #[test]
 fn a_failed_starts_workers_end_together() {
-    let log = Log::default();
-    let (mut runners, kernels) = ranks(2, &log);
-    let meeting = Arc::new(Barrier::new(2));
-    for runner in &mut runners {
-        runner.meets = Some(Arc::clone(&meeting));
-    }
-    let (route, workers, _sequences) = group((runners, kernels), Vec::new());
-    let closing = Closing::new(&workers);
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let log = Log::default();
+        let (mut runners, kernels) = ranks(2, &log);
+        let meeting = Arc::new(Barrier::new(2));
+        for runner in &mut runners {
+            runner.meets = Some(Arc::clone(&meeting));
+        }
+        let (route, workers, _sequences) = group(background, (runners, kernels), Vec::new());
+        let closing = Closing::new(&workers);
 
-    // The start's error path drops what it holds in reverse order of its making.
-    let (ended, ending) = crossbeam_channel::bounded(1);
-    std::thread::spawn(move || {
-        drop(closing);
-        drop(route);
-        drop(workers);
-        let _ = ended.send(());
-    });
-    ending
-        .recv_timeout(LONG)
-        .expect("a worker's end waited for a worker whose queue stayed open");
+        // The start's error path drops what it holds in reverse order of its making.
+        let (ended, ending) = crossbeam_channel::bounded(1);
+        std::thread::spawn(move || {
+            drop(closing);
+            drop(route);
+            drop(workers);
+            let _ = ended.send(());
+        });
+        ending
+            .recv_timeout(LONG)
+            .expect("a worker's end waited for a worker whose queue stayed open");
+    })
 }
 
 /// The bytes of a device test's page and the pages a held move copies: the source, which a
@@ -984,7 +1035,8 @@ impl HeldArena {
             ContextLayout::appended_planes("kv", (0, 0), 1, vec![field("keys"), field("values")]);
         let layout = Arc::new(CacheLayout::new(&[keys], 64, DType::BF16).unwrap());
         assert_eq!(layout.appended().next().unwrap().1.align, PAGE_BYTES);
-        let granularity = platform::DeviceAllocation::granularity(background, device).unwrap() as u64;
+        let granularity =
+            platform::DeviceAllocation::granularity(background, device).unwrap() as u64;
         let config = KvCacheConfig {
             layout,
             units: 8,
@@ -1080,7 +1132,10 @@ impl HeldArena {
 /// refilled on a stream of its own, as the buffer pool may then return it and a host tier's load
 /// write it. Returns the batch's submission, which has ended, whether `completed` reached the
 /// batch while its move was held, and the moved page's bytes.
-fn carry_a_held_move(background: &Background, batch: ScheduleOutput) -> (Submission, bool, Vec<u8>) {
+fn carry_a_held_move(
+    background: &Background,
+    batch: ScheduleOutput,
+) -> (Submission, bool, Vec<u8>) {
     let arena = HeldArena::open(background);
     arena.fill(SOURCE, 0x11);
     arena.fill(TARGET, 0);
@@ -1181,7 +1236,8 @@ fn a_batch_with_no_rows_ends_only_once_the_move_it_carries_was_copied() {
 #[ignore = "[hw:gpu1] requires a GPU"]
 fn a_failed_batch_ends_only_once_the_move_it_carries_was_copied() {
     platform::background::run(platform::Admission::Immediate, |background| {
-        let (submission, passed, bytes) = carry_a_held_move(background, batch(REFUSED, "decode", 1));
+        let (submission, passed, bytes) =
+            carry_a_held_move(background, batch(REFUSED, "decode", 1));
         assert!(
             bytes.iter().all(|byte| *byte == 0x11),
             "the moved page holds bytes written into its source after `completed` passed the \
@@ -1201,56 +1257,58 @@ fn a_failed_batch_ends_only_once_the_move_it_carries_was_copied() {
 /// sequential launches.
 #[test]
 fn stamped_lends_batch_settle_slot_into_one_all_slots_launch() {
-    let log = Log::default();
-    let (route, _, _) = group(ranks(1, &log), Vec::new());
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let log = Log::default();
+        let (route, _, _) = group(background, ranks(1, &log), Vec::new());
 
-    // Attach three owners to slots 1, 2, 3.
-    for (owner, slot) in [(OwnerId(10), 1u32), (OwnerId(11), 2), (OwnerId(12), 3)] {
-        map(
-            &route,
-            slot,
-            owner.0,
-            Request::Attach {
-                owner,
-                group: GROUP,
+        // Attach three owners to slots 1, 2, 3.
+        for (owner, slot) in [(OwnerId(10), 1u32), (OwnerId(11), 2), (OwnerId(12), 3)] {
+            map(
+                &route,
+                slot,
+                owner.0,
+                Request::Attach {
+                    owner,
+                    group: GROUP,
+                },
+                Completion::Attached { slot },
+            );
+        }
+
+        // 1. Single lend settles its specific slot once.
+        let single = Request::Lend {
+            owner: OwnerId(10),
+            lease: 1_000,
+            after: Vec::new(),
+        };
+        let (_, stamped_one) = returned_by(&route.stamp(GROUP, vec![single]).unwrap());
+        assert_eq!(stamped_one.len(), 1);
+        let settles_one: Vec<String> = entries(&log)
+            .into_iter()
+            .filter(|e| e.contains("settle "))
+            .collect();
+        assert_eq!(settles_one, vec!["rank-0: settle Some(1)"]);
+
+        // 2. Multi-request lend wave settles all active slots in ONE `None` call (not 2 separate calls).
+        lock(&log).clear();
+        let multi = vec![
+            Request::Lend {
+                owner: OwnerId(11),
+                lease: 1_000,
+                after: Vec::new(),
             },
-            Completion::Attached { slot },
-        );
-    }
-
-    // 1. Single lend settles its specific slot once.
-    let single = Request::Lend {
-        owner: OwnerId(10),
-        lease: 1_000,
-        after: Vec::new(),
-    };
-    let (_, stamped_one) = returned_by(&route.stamp(GROUP, vec![single]).unwrap());
-    assert_eq!(stamped_one.len(), 1);
-    let settles_one: Vec<String> = entries(&log)
-        .into_iter()
-        .filter(|e| e.contains("settle "))
-        .collect();
-    assert_eq!(settles_one, vec!["rank-0: settle Some(1)"]);
-
-    // 2. Multi-request lend wave settles all active slots in ONE `None` call (not 2 separate calls).
-    lock(&log).clear();
-    let multi = vec![
-        Request::Lend {
-            owner: OwnerId(11),
-            lease: 1_000,
-            after: Vec::new(),
-        },
-        Request::Lend {
-            owner: OwnerId(12),
-            lease: 1_000,
-            after: Vec::new(),
-        },
-    ];
-    let (_, stamped_multi) = returned_by(&route.stamp(GROUP, multi).unwrap());
-    assert_eq!(stamped_multi.len(), 2);
-    let settles_multi: Vec<String> = entries(&log)
-        .into_iter()
-        .filter(|e| e.contains("settle "))
-        .collect();
-    assert_eq!(settles_multi, vec!["rank-0: settle None"]);
+            Request::Lend {
+                owner: OwnerId(12),
+                lease: 1_000,
+                after: Vec::new(),
+            },
+        ];
+        let (_, stamped_multi) = returned_by(&route.stamp(GROUP, multi).unwrap());
+        assert_eq!(stamped_multi.len(), 2);
+        let settles_multi: Vec<String> = entries(&log)
+            .into_iter()
+            .filter(|e| e.contains("settle "))
+            .collect();
+        assert_eq!(settles_multi, vec!["rank-0: settle None"]);
+    })
 }
