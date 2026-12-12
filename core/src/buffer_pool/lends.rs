@@ -1254,7 +1254,7 @@ impl BufferPool {
                     assert(j == k as int);
                     assert(super::table_lookup_spec(table@, position) == Some(table@[k as int].1));
                 }
-                if !held.is_private() || self.store.committed(bid) {
+                if self.shareable(*held) {
                     blocks.push((c as u8, position, bid, true));
                 }
                 k = k + 1;
@@ -4925,6 +4925,153 @@ impl BufferPool {
     // Streaming KV follow (same-host & single-borrow cross-host)
     // -------------------------------------------------------------------------
 
+    /// A shared entry or a committed private entry may supply a streaming import.
+    spec fn readable(&self, held: Held) -> bool {
+        let b = held.block_id_spec() as int;
+        !held.is_private_spec() || (b < self.store.blocks@.len()
+            && self.store.blocks@[b].is_some() && self.store.blocks@[b].unwrap().committed)
+    }
+
+    fn shareable(&self, held: Held) -> (ready: bool)
+        ensures
+            ready == self.readable(held),
+    {
+        !held.is_private() || self.store.committed(held.block_id())
+    }
+
+    /// The outstanding interval usually begins beyond a long prefix that the destination
+    /// already owns. Seek directly to its first possible source entry. The exclusive end
+    /// is wider than a position so that an interval can include the last u32 position.
+    fn readable_in(&self, table: &[(u32, Held)], start: u32, count: u32) -> (ready: bool)
+        requires
+            super::table_sorted(table@),
+        ensures
+            ready == (exists|i: int| 0 <= i < table@.len()
+                && start <= (#[trigger] table@[i]).0 < start as int + count as int
+                && self.readable(table@[i].1)),
+    {
+        let mut lo = 0usize;
+        let mut hi = table.len();
+        while lo < hi
+            invariant
+                super::table_sorted(table@),
+                0 <= lo <= hi <= table@.len(),
+                forall|i: int| 0 <= i < lo ==> (#[trigger] table@[i]).0 < start,
+                forall|i: int| hi <= i < table@.len() ==> (#[trigger] table@[i]).0 >= start,
+            decreases hi - lo,
+        {
+            let mid = lo + (hi - lo) / 2;
+            if table[mid].0 < start {
+                proof {
+                    assert forall|i: int| 0 <= i <= mid implies (#[trigger] table@[i]).0 < start by {
+                        if i < mid {
+                            assert(table@[i].0 < table@[mid as int].0);
+                        }
+                    };
+                }
+                lo = mid + 1;
+            } else {
+                proof {
+                    assert forall|i: int| mid <= i < table@.len() implies (#[trigger] table@[i]).0 >= start by {
+                        if i > mid {
+                            assert(table@[i].0 > table@[mid as int].0);
+                        }
+                    };
+                }
+                hi = mid;
+            }
+        }
+
+        let end = start as u64 + count as u64;
+        while lo < table.len()
+            invariant
+                super::table_sorted(table@),
+                end == start as int + count as int,
+                0 <= lo <= table@.len(),
+                forall|i: int| 0 <= i < lo ==> (#[trigger] table@[i]).0 < start || !self.readable(table@[i].1),
+                forall|i: int| lo <= i < table@.len() ==> (#[trigger] table@[i]).0 >= start,
+            decreases table@.len() - lo,
+        {
+            let (pos, held) = table[lo];
+            if pos as u64 >= end {
+                proof {
+                    assert forall|i: int| lo <= i < table@.len() implies (#[trigger] table@[i]).0 >= end by {
+                        if i > lo {
+                            assert(table@[i].0 > table@[lo as int].0);
+                        }
+                    };
+                }
+                return false;
+            }
+            if self.shareable(held) {
+                proof {
+                    assert(self.readable(table@[lo as int].1));
+                }
+                return true;
+            }
+            lo = lo + 1;
+        }
+        false
+    }
+
+    spec fn no_readable(&self, tables: Seq<Vec<(u32, Held)>>, range: (u8, u32, u32)) -> bool {
+        let c = range.0 as int;
+        c < tables.len() ==> forall|i: int| 0 <= i < tables[c]@.len()
+            && range.1 <= (#[trigger] tables[c]@[i]).0 < range.1 as int + range.2 as int
+            ==> !self.readable(tables[c]@[i].1)
+    }
+
+    /// Only a source entry in a remaining range can start a local batch. Check the
+    /// current tables after settlement so that a delayed stamp, a completed load or a
+    /// newly released destination needs no separate notification or invalidation.
+    fn follow_ready(&self, fl: &Follow) -> (ready: bool)
+        requires
+            self.inv(),
+        ensures
+            !ready ==> {
+                let key = (fl.lender.session, fl.lender.owner);
+                let tables = self.workload.owners.map_view()[key].tables@;
+                &&& self.workload.owners.dom_spec().contains(key)
+                &&& !self.workload.owners.map_view()[key].moving
+                &&& forall|r: int| 0 <= r < fl.remaining@.len() ==>
+                    self.no_readable(tables, #[trigger] fl.remaining@[r])
+            },
+    {
+        let key = (fl.lender.session, fl.lender.owner);
+        let idx = match self.workload.settled(key.0, key.1) {
+            Ok(idx) => idx,
+            Err(_) => return true,
+        };
+        proof {
+            self.workload.owners.lemma_map_view_at(idx as int);
+        }
+        let source = self.workload.owners.val_at(idx);
+        if source.moving || self.workload.groups_find(key.0, source.group).is_none() {
+            return true;
+        }
+        let tables = &source.tables;
+        let mut r = 0usize;
+        while r < fl.remaining.len()
+            invariant
+                self.inv(),
+                self.workload.owners.dom_spec().contains(key),
+                tables@ == self.workload.owners.map_view()[key].tables@,
+                0 <= r <= fl.remaining@.len(),
+                forall|k: int| 0 <= k < r ==>
+                    self.no_readable(tables@, #[trigger] fl.remaining@[k]),
+            decreases fl.remaining@.len() - r,
+        {
+            let (class, start, count) = fl.remaining[r];
+            if (class as usize) < tables.len()
+                && self.readable_in(tables[class as usize].as_slice(), start, count)
+            {
+                return true;
+            }
+            r = r + 1;
+        }
+        false
+    }
+
     /// Advances one streaming follow `task`, launching the next batch of committed blocks
     /// (or completing with `Completion::Followed { done: true }` if finished/closed, or
     /// `Completion::Shortage` if the target region is short).
@@ -4951,6 +5098,19 @@ impl BufferPool {
                 super::lemma_preserved_refl(*self);
             }
             return;
+        }
+        if let Some(idx) = self.handoffs.follows_find(task) {
+            let fl = self.handoffs.follows.val_at(idx);
+            if !fl.in_flight && !fl.closing && fl.remaining.len() > 0
+                && fl.lender.endpoint.is_none()
+                && self.workload.settled(task.0.0, fl.owner).is_ok()
+                && !self.follow_ready(fl)
+            {
+                proof {
+                    super::lemma_preserved_refl(*self);
+                }
+                return;
+            }
         }
         let mut fl = match self.follows_remove(task) {
             Some(f) => f,
@@ -6005,6 +6165,80 @@ impl BufferPool {
         Some((mem_name, stated))
     }
 
+    /// A peer receives each committed position once per borrow. In the usual append-only
+    /// order the table and the announcements line up. A late commit or a released position
+    /// can break that order, so an index mismatch alone never establishes freshness.
+    fn peer_ready(&self, client: ClientId, owner: OwnerId, sent: &[(u8, u32)]) -> (ready: bool)
+        requires
+            self.inv(),
+        ensures
+            !ready ==> {
+                let key = (client, owner);
+                let tables = self.workload.owners.map_view()[key].tables@;
+                &&& self.workload.owners.dom_spec().contains(key)
+                &&& !self.workload.owners.map_view()[key].moving
+                &&& forall|c: int| 0 <= c < tables.len() && c <= u8::MAX ==>
+                    self.announced((#[trigger] tables[c])@, c as u8, sent@, tables[c]@.len())
+            },
+    {
+        let key = (client, owner);
+        let idx = match self.workload.settled(key.0, key.1) {
+            Ok(idx) => idx,
+            Err(_) => return true,
+        };
+        proof {
+            self.workload.owners.lemma_map_view_at(idx as int);
+        }
+        let source = self.workload.owners.val_at(idx);
+        if source.moving || self.workload.groups_find(client, source.group).is_none() {
+            return true;
+        }
+
+        let tables = &source.tables;
+        let mut c = 0usize;
+        let mut next = 0usize;
+        while c < tables.len() && c <= u8::MAX as usize
+            invariant
+                next <= sent@.len(),
+                0 <= c <= tables@.len(),
+                forall|k: int| 0 <= k < c ==>
+                    self.announced((#[trigger] tables@[k])@, k as u8, sent@, tables@[k]@.len()),
+            decreases tables@.len() - c,
+        {
+            let table = &tables[c];
+            let mut i = 0usize;
+            while i < table.len()
+                invariant
+                    next <= sent@.len(),
+                    0 <= i <= table@.len(),
+                    self.announced(table@, c as u8, sent@, i as nat),
+                decreases table@.len() - i,
+            {
+                let (pos, held) = table[i];
+                if self.shareable(held) {
+                    if next < sent.len() && sent[next].0 == c as u8 && sent[next].1 == pos {
+                        proof {
+                            assert(sent@.contains((c as u8, pos))) by {
+                                assert(sent@[next as int] == (c as u8, pos));
+                            };
+                        }
+                        next = next + 1;
+                    } else if !contains_pos(sent, c as u8, pos) {
+                        return true;
+                    }
+                }
+                i = i + 1;
+            }
+            c = c + 1;
+        }
+        false
+    }
+
+    spec fn announced(&self, table: Seq<(u32, Held)>, class: u8, sent: Seq<(u8, u32)>, end: nat) -> bool {
+        forall|i: int| 0 <= i < end && self.readable((#[trigger] table[i]).1)
+            ==> sent.contains((class, table[i].0))
+    }
+
     /// Checks one active [`PeerFollow`] for newly committed blocks, extends its single borrow in
     /// `handoffs.borrows`, and pushes `Output::FollowBatch` (or `Output::FollowEnded` if the
     /// lender stopped running).
@@ -6022,6 +6256,16 @@ impl BufferPool {
             super::borrows_preserved(*old(self), *final(self)),
             super::live_copies_preserved(*old(self), *final(self)),
     {
+        if let Some(pf) = self.handoffs.peer_follows.get(&key) {
+            if self.handoffs.borrows.contains_key(&key)
+                && !self.peer_ready(key.1, key.2, pf.sent.as_slice())
+            {
+                proof {
+                    super::lemma_preserved_refl(*self);
+                }
+                return;
+            }
+        }
         let mut pf = match self.peer_follows_remove(key) {
             Some(p) => p,
             None => {
@@ -6373,7 +6617,10 @@ fn wanted_contains(wanted: &[(u8, u32, u32, u8, u32)], class: u8, pos: u32) -> b
 }
 
 /// Whether `list` contains `(class, pos)`.
-fn contains_pos(list: &[(u8, u32)], class: u8, pos: u32) -> bool {
+fn contains_pos(list: &[(u8, u32)], class: u8, pos: u32) -> (found: bool)
+    ensures
+        found ==> list@.contains((class, pos)),
+{
     let mut i: usize = 0;
     while i < list.len()
         invariant
@@ -6381,6 +6628,9 @@ fn contains_pos(list: &[(u8, u32)], class: u8, pos: u32) -> bool {
         decreases list@.len() - i,
     {
         if list[i].0 == class && list[i].1 == pos {
+            proof {
+                assert(list@[i as int] == (class, pos));
+            }
             return true;
         }
         i = i + 1;
