@@ -615,23 +615,30 @@ impl Scheduler {
             }
         }
 
-        // An expansion's completion or cancellation wakes shortage waiters.
-        // Let the allocator report its new room before reclaiming any holders
-        // that the incoming continuations can use in place.
+        // While this epoch takes requests over from a leaving epoch, the bytes a growing step
+        // lacks are held by the leaving epoch: the step asks for exactly what its arenas lack
+        // with the group's other scheduled steps and the imports in flight, and waits for the
+        // answer, which wakes it. The group's pre-copy holders stay, as each holds what a
+        // continuation imports. An expansion's completion or cancellation wakes the step alike,
+        // so it waits for one under way rather than reclaim holders the continuations use.
         if growing_step && !lack.is_empty() {
-            if lack
+            let demanding = self.succeeding() && {
+                let needs = wanted.bytes();
+                let in_flight = self.in_flight_import_needs();
+                self.demand_room(&needs, &in_flight)
+            };
+            let expanding = lack
                 .bytes()
                 .into_iter()
                 .any(|(arena, _)| self.arenas.is_expanding(arena))
                 && self.handoff.imports.values().any(|entry| {
                     entry.home == index && entry.is_precopy() && !entry.held.is_empty()
-                })
-            {
+                });
+            if demanding || expanding {
                 self.take(Input::DeferShortage { request: id });
                 self.perform();
                 return;
             }
-            self.abandon_followers_on_group(index);
         }
 
         // The group's loads under way: each request loading there, the places its placed pages
