@@ -261,6 +261,24 @@ LEMMA TaskShapes ==
 LEMMA TierFromKeeps == TierOnce /\ TierFrom => TierOnce'
   BY DEF TierOnce, TierFrom
 
+(* The end of a copy keeps the tasks, unless it is a swap copy that lands. *)
+LEMMA FinishTasks ==
+  ASSUME NEW d, FinishDue(d)
+  PROVE  \E c \in copies : c.id = d.c /\ (tasks' = tasks \/ tasks' = LandTasks(c))
+  BY DEF FinishDue, LandTasks, LandLend, Drop, DropWith
+
+(* A lend that holds one more host block is still a lend of its owner.     *)
+LEMMA LandShapes ==
+  ASSUME IndInv, NEW c
+  PROVE  \A x \in LandTasks(c) : \E t \in tasks : x.kind = t.kind /\ x.o = t.o
+                                                 /\ (x.kind # "lend" => x = t)
+<1>1. \A t \in tasks :
+        LET y == [t EXCEPT !.units = @ \cup {c.write}, !.places = @ \cup {<<c.p, c.write>>}]
+        IN  y.kind = t.kind /\ y.o = t.o
+  BY TaskShapes
+<1> QED
+  BY <1>1 DEF LandTasks, LandLend
+
 LEMMA TierServing ==
   ASSUME IndInv, Serving
   PROVE  TierFrom
@@ -314,8 +332,14 @@ LEMMA TierServing ==
   BY TaskShapes DEF ReleaseDue, TierFrom, pool, plane
 <1>25. \A d \in deferred : CommitDue(d) => TierFrom
   BY TaskShapes DEF CommitDue, TierFrom, pool, plane
-<1>26. \A d \in deferred : FinishDue(d) => TierFrom
-  BY TaskShapes DEF FinishDue, TierFrom, pool, plane
+\* The end of a copy keeps the tasks, or a swap copy's landing changes a lend.
+<1>26. ASSUME NEW d \in deferred, FinishDue(d) PROVE TierFrom
+  <2>1. PICK c \in copies : c.id = d.c /\ (tasks' = tasks \/ tasks' = LandTasks(c))
+    BY <1>26, FinishTasks
+  <2>2. \A x \in LandTasks(c) : \E t \in tasks : x.kind = t.kind /\ (x.kind # "lend" => x = t)
+    BY LandShapes
+  <2> QED
+    BY <2>1, <2>2 DEF TierFrom, TierKinds
 <1>27. \A d \in deferred : LendDue(d) => TierFrom
   BY TaskShapes DEF LendDue, TierFrom, TierKinds, Task, pool, plane
 <1>28. \A d \in deferred : ReplicateDue(d) => TierFrom
@@ -352,8 +376,43 @@ LEMMA TierServing ==
   BY TaskShapes DEF Grow, TierFrom, pool, plane
 <1>44. \A o \in Owners, ps \in SUBSET Positions, l \in Owners \cup {NONE} : Follow(o, ps, l) => TierFrom
   BY TaskShapes DEF Follow, TierFrom, TierKinds, Task, pool, plane
+\* A swap adds copies alone.
+<1>45. \A o \in Owners : SwapOut(o) => TierFrom
+  BY DEF SwapOut, TierFrom
+\* A transfer replaces the owner's lend by a borrow.
+<1>46. \A o \in Owners, e \in Epochs : Transfer(o, e) => TierFrom
+  <2> SUFFICES ASSUME NEW o \in Owners, NEW e \in Epochs, Transfer(o, e) PROVE TierFrom
+    OBVIOUS
+  <2> DEFINE t == CHOOSE x \in tasks : x.kind = "lend" /\ x.o = o
+             b == [Task("borrow", NONE, NONE)
+                     EXCEPT !.o = o, !.to = e, !.units = t.units, !.places = t.places]
+  <2>1. "H18" \notin Hazards
+    BY Design
+  <2>2. tasks' = (tasks \ {t}) \cup {b}
+    BY <2>1 DEF Transfer
+  <2>3. b.kind = "borrow"
+    BY DEF Task
+  <2> QED
+    BY <2>2, <2>3 DEF TierFrom, TierKinds
+\* An import from a transfer's borrow adds an import.
+<1>47. \A o, l \in Owners, ps \in SUBSET Positions : TransferImport(o, ps, l) => TierFrom
+  BY DEF TransferImport, TierFrom, TierKinds, Task
+\* A take with no hazard keeps the tasks.
+<1>48. \A o, l \in Owners, ps \in SUBSET Positions : Take(o, l, ps) => TierFrom
+  <2> SUFFICES ASSUME NEW o \in Owners, NEW l \in Owners, NEW ps \in SUBSET Positions, Take(o, l, ps)
+               PROVE  TierFrom
+    OBVIOUS
+  <2>1. "H20" \notin Hazards
+    BY Design
+  <2>2. tasks' = tasks
+    BY <2>1 DEF Take
+  <2> QED
+    BY <2>2 DEF TierFrom
+\* A zero-copy return is a step of GiveBack or of ReleaseBorrow.
+<1>49. \A o, l \in Owners : ImportReturn(o, l) => TierFrom
+  BY <1>31, <1>32 DEF ImportReturn
 <1> QED
-  BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12, <1>13, <1>14, <1>15, <1>16, <1>17, <1>18, <1>19, <1>20, <1>21, <1>22, <1>23, <1>24, <1>25, <1>26, <1>27, <1>28, <1>29, <1>30, <1>31, <1>32, <1>33, <1>34, <1>35, <1>36, <1>37, <1>38, <1>39, <1>40, <1>41, <1>42, <1>43, <1>44 DEF Serving
+  BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12, <1>13, <1>14, <1>15, <1>16, <1>17, <1>18, <1>19, <1>20, <1>21, <1>22, <1>23, <1>24, <1>25, <1>26, <1>27, <1>28, <1>29, <1>30, <1>31, <1>32, <1>33, <1>34, <1>35, <1>36, <1>37, <1>38, <1>39, <1>40, <1>41, <1>42, <1>43, <1>44, <1>45, <1>46, <1>47, <1>48, <1>49 DEF Serving
 
 LEMMA TierKept ==
   ASSUME IndInv, TierOnce, [Next]_vars

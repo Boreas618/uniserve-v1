@@ -235,8 +235,25 @@ LEMMA CrossServing ==
   BY DEF ReleaseDue, CrossKeeps, CrossAux, CrossTasksKept, pool, plane
 <1>29. \A d \in deferred : CommitDue(d) => CrossKeeps
   BY DEF CommitDue, CrossKeeps, CrossAux, CrossTasksKept, pool, plane
-<1>30. \A d \in deferred : FinishDue(d) => CrossKeeps
-  BY DEF FinishDue, CrossKeeps, CrossAux, CrossTasksKept, pool, plane
+\* The end of a copy keeps every crossing's task; a swap copy that lands
+\* changes its owner's lend alone.
+<1>30. ASSUME NEW d \in deferred, FinishDue(d) PROVE CrossKeeps
+  <2>1. UNCHANGED <<ogroup, launched>> /\ deferred' \subseteq deferred
+    BY <1>30 DEF FinishDue
+  <2>2. \A x \in tasks' : x.kind = "replicate" => x \in tasks
+    <3>1. PICK c \in copies : c.id = d.c /\ (tasks' = tasks \/ tasks' = LandTasks(c))
+      BY <1>30, FinishTasks
+    <3>2. \A x \in LandTasks(c) : \E t \in tasks : x.kind = t.kind /\ (x.kind # "lend" => x = t)
+      BY LandShapes
+    <3> QED
+      BY <3>1, <3>2
+  <2>3. ReplicatesKept
+    BY <2>1 DEF ReplicatesKept
+  <2>4. /\ \A x \in deferred : x.kind = "replicate" => ogroup'[x.o] = ogroup[x.o]
+        /\ \A x \in deferred : x.kind = "replicate" => \A g \in Groups : x.after[g] <= launched'[g]
+    BY <2>1 DEF CrossAux
+  <2> QED
+    BY <2>2, <2>3, <2>4, CrossFrame DEF CrossTasksKept
 <1>31. \A d \in deferred : LendDue(d) => CrossKeeps
   BY DEF LendDue, CrossKeeps, CrossAux, CrossTasksKept, Task, pool, plane
 <1>32. \A d \in deferred : ReplicateDue(d) => CrossAux'
@@ -273,11 +290,44 @@ LEMMA CrossServing ==
   BY DEF Grow, CrossKeeps, CrossAux, CrossTasksKept, pool, plane
 <1>48. \A o \in Owners, ps \in SUBSET Positions, l \in Owners \cup {NONE} : Follow(o, ps, l) => CrossKeeps
   BY DEF Follow, CrossKeeps, CrossAux, CrossTasksKept, Task, pool, plane
+\* A swap asks for copies and changes nothing a crossing names.
+<1>49. \A o \in Owners : SwapOut(o) => CrossKeeps
+  BY DEF SwapOut, CrossKeeps, CrossAux, CrossTasksKept, pool, plane
+\* A transfer keeps the deferred work, every owner's group and the batches,
+\* and replaces the owner's lend by a borrow.
+<1>50. ASSUME NEW o \in Owners, NEW e \in Epochs, Transfer(o, e) PROVE CrossKeeps
+  <2> DEFINE t == CHOOSE x \in tasks : x.kind = "lend" /\ x.o = o
+             b == [Task("borrow", NONE, NONE)
+                     EXCEPT !.o = o, !.to = e, !.units = t.units, !.places = t.places]
+  <2>1. "H18" \notin Hazards
+    BY Design
+  <2>2. /\ tasks' = (tasks \ {t}) \cup {b}
+        /\ UNCHANGED <<ogroup, deferred, launched>>
+    BY <1>50, <2>1 DEF Transfer, plane
+  <2>3. b.kind = "borrow"
+    BY DEF Task
+  <2> QED
+    BY <2>2, <2>3 DEF CrossKeeps, CrossAux, CrossTasksKept
+\* An import from a transfer's borrow adds an import.
+<1>51. \A o, l \in Owners, ps \in SUBSET Positions : TransferImport(o, ps, l) => CrossKeeps
+  BY DEF TransferImport, CrossKeeps, CrossAux, CrossTasksKept, Task, pool, plane
+\* A take with no hazard keeps the tasks, the deferred work and the groups.
+<1>52. ASSUME NEW o \in Owners, NEW l \in Owners, NEW ps \in SUBSET Positions, Take(o, l, ps)
+       PROVE  CrossKeeps
+  <2>1. "H20" \notin Hazards
+    BY Design
+  <2>2. UNCHANGED <<tasks, ogroup, deferred, launched>>
+    BY <1>52, <2>1 DEF Take
+  <2> QED
+    BY <2>2 DEF CrossKeeps, CrossAux, CrossTasksKept
+\* A zero-copy return is a step of GiveBack or of ReleaseBorrow.
+<1>53. \A o, l \in Owners : ImportReturn(o, l) => CrossKeeps
+  BY <1>35, <1>36 DEF ImportReturn
 <1> QED
   BY <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12, <1>13, <1>14, <1>15, <1>16, <1>17,
      <1>18, <1>19, <1>20, <1>21, <1>22, <1>23, <1>24, <1>25, <1>26, <1>27, <1>28, <1>29, <1>30,
      <1>31, <1>32, <1>33, <1>34, <1>35, <1>36, <1>37, <1>38, <1>39, <1>40, <1>41, <1>42, <1>43,
-     <1>44, <1>45, <1>46, <1>47, <1>48
+     <1>44, <1>45, <1>46, <1>47, <1>48, <1>49, <1>50, <1>51, <1>52, <1>53
   DEF Serving, CrossKeeps
 
 LEMMA CrossStep ==
@@ -428,11 +478,11 @@ LEMMA FillOnce ==
 <1> QED
   BY <1>3, <1>4, <1>5
 
-(* A step keeps each copy's identity, fill, block and group, or creates a  *)
-(* copy.                                                                   *)
+(* A step keeps each copy's identity, fill, block and group, or asks for   *)
+(* copies: one, or one per position of a lend that a swap moves.          *)
 LEMMA CopyIds ==
   ASSUME IndInv, [Next]_vars
-  PROVE  \/ ncopy' = ncopy + 1
+  PROVE  \/ ncopy' \in (ncopy + 1) .. MaxCopies
          \/ /\ ncopy' = ncopy
             /\ \A x \in copies' : \E c \in copies :
                  c.id = x.id /\ c.fill = x.fill /\ c.write = x.write /\ c.g = x.g
@@ -830,16 +880,21 @@ LEMMA FillStep ==
     BY <2>1, <2>2, ReachedKept DEF FillWait, CrossInv, Inv
 <1>3. ncopy \in 0 .. MaxCopies /\ ncopy' \in 0 .. MaxCopies
   BY <1>1 DEF CrossInv, Inv, IndInv, TypeInv, TypeOK
-<1>4. ncopy' = ncopy + 1 \/ ncopy' = ncopy
+<1>4. ncopy' \in (ncopy + 1) .. MaxCopies \/ ncopy' = ncopy
   BY CopyIds DEF CrossInv, Inv
 <1>5. CASE ~Deferring(n)'
   BY <1>5 DEF FillGoal, FillDone
 <1>6. CASE Deferring(n)' /\ ~Filled(n)'
   BY <1>2, <1>6 DEF FillGoal, FillDone
-<1>7. CASE Deferring(n)' /\ Filled(n)' /\ ncopy' = ncopy + 1
-  <2>1. j - 1 \in 0 .. (j - 1) /\ ncopy' + (j - 1) = MaxCopies
-    BY <1>3, <1>7, Sizes DEF FillWait
-  <2>2. FillWait(n, j - 1)'
+\* New copies took numbers the pool may still give: as many fewer remain.
+<1>7. CASE Deferring(n)' /\ Filled(n)' /\ ncopy' \in (ncopy + 1) .. MaxCopies
+  \* j2 is a constant of the step, as FillWait(n, j2)' primes the state alone.
+  <2>1. PICK j2 \in 0 .. (j - 1) : ncopy' + j2 = MaxCopies
+    <3>1. MaxCopies - ncopy' \in 0 .. (j - 1) /\ ncopy' + (MaxCopies - ncopy') = MaxCopies
+      BY <1>3, <1>7, Sizes DEF FillWait
+    <3> QED
+      BY <3>1
+  <2>2. FillWait(n, j2)'
     BY <1>2, <1>7, <2>1 DEF FillWait
   <2> QED
     BY <2>1, <2>2 DEF FillGoal

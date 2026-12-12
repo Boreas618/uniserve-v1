@@ -67,11 +67,16 @@ CopyFrame ==
     /\ inflight' = inflight /\ launched' = launched
     /\ FinDefs' = FinDefs
 
+(* A step that asks for copies: one (a clone, a load, a store, a save, a   *)
+(* restore) or one per position of a lend (a swap). It takes the next      *)
+(* numbers up to its new count, and each new copy has not returned its     *)
+(* Finish.                                                                 *)
 Create ==
-    /\ ncopy < MaxCopies /\ ncopy' = ncopy + 1
+    /\ ncopy' \in (ncopy + 1) .. MaxCopies
     /\ copies \subseteq copies'
     /\ \A x \in copies' \ copies :
-         x.id = ncopy + 1 /\ ~x.done /\ (x.fill => x.kind \in {"load", "store", "restore"})
+         /\ x.id \in (ncopy + 1) .. ncopy'
+         /\ ~x.done /\ (x.fill => x.kind \in {"load", "store", "restore"})
     /\ requests' = requests /\ inflight' = inflight /\ launched' = launched
     /\ FinDefs' = FinDefs
 
@@ -99,6 +104,10 @@ LEMMA CopyServing ==
   PROVE  CopyMoves
 <1>0. On("R1") /\ On("R5") /\ On("R9") /\ "H5" \notin Hazards /\ "H1" \notin Hazards
   BY Design DEF On, AllRules
+\* A copy asked for one at a time takes the next number, which is a number
+\* the pool may still give.
+<1>00. ncopy \in 0 .. MaxCopies /\ MaxCopies \in Nat
+  BY Sizes DEF IndInv, TypeInv, TypeOK
 <1>1. \A o \in Owners, g \in Groups : Attach(o, g) => CopyFrame
   BY DEF Attach, CopyFrame, FinDefs, pool, plane
 <1>2. \A o \in Owners, p \in Positions : Allocate(o, p) => CopyFrame
@@ -106,15 +115,15 @@ LEMMA CopyServing ==
 <1>3. \A o \in Owners, p \in Positions, k \in Keys : Pin(o, p, k) => CopyFrame
   BY DEF Pin, CopyFrame, FinDefs, pool, plane
 <1>4. \A o \in Owners, p \in Positions, k \in Keys : Clone(o, p, k) => Create
-  BY <1>0 DEF Clone, Create, Copy, FinDefs, pool, plane
+  BY <1>0, <1>00 DEF Clone, Create, Copy, FinDefs, pool, plane
 <1>5. \A o \in Owners, p \in Positions, k \in Keys : Load(o, p, k) => Create
-  BY DEF Load, Create, Copy, FinDefs, pool, plane
+  BY <1>00 DEF Load, Create, Copy, FinDefs, pool, plane
 <1>6. \A o \in Owners, k \in Keys : Save(o, k) => Create
-  BY DEF Save, Create, Copy, FinDefs, pool, plane
+  BY <1>00 DEF Save, Create, Copy, FinDefs, pool, plane
 <1>7. \A o \in Owners, k \in Keys : Restore(o, k) => Create
-  BY DEF Restore, Create, Copy, FinDefs, pool, plane
+  BY <1>00 DEF Restore, Create, Copy, FinDefs, pool, plane
 <1>8. \A g \in Groups, k \in Keys : Store(g, k) => Create
-  BY DEF Store, Create, Copy, FinDefs, pool, plane
+  BY <1>00 DEF Store, Create, Copy, FinDefs, pool, plane
 <1>9. \A k \in Keys : Evict(k) => CopyFrame
   BY DEF Evict, CopyFrame, FinDefs, pool, plane
 <1>10. \A k \in Keys : EvictHost(k) => CopyFrame
@@ -155,10 +164,48 @@ LEMMA CopyServing ==
   BY DEF Shrink, Grow, CopyFrame, FinDefs, pool, plane
 <1>28. \A o \in Owners, ps \in SUBSET Positions, l \in Owners \cup {NONE} : Follow(o, ps, l) => CopyFrame
   BY DEF Follow, CopyFrame, FinDefs, pool, plane
+\* A swap asks for one copy per position of the lend at once: the numbers
+\* ncopy + 1 to its new count, none of them done.
+<1>29. ASSUME NEW o \in Owners, SwapOut(o) PROVE Create
+  <2> DEFINE ps == {p \in Positions : table[o][p] # Empty}
+  <2>1. PICK n \in (ncopy + 1) .. MaxCopies :
+          \E w \in [ps -> HostUnits], id \in [ps -> (ncopy + 1) .. n] :
+            /\ copies' = copies \cup
+                 {[Copy("swap", o, p, NONE, ogroup[o], table[o][p].u, w[p]) EXCEPT !.id = id[p]] :
+                    p \in ps}
+            /\ ncopy' = n
+    BY <1>29 DEF SwapOut
+  <2>2. PICK w \in [ps -> HostUnits], id \in [ps -> (ncopy + 1) .. n] :
+          /\ copies' = copies \cup
+               {[Copy("swap", o, p, NONE, ogroup[o], table[o][p].u, w[p]) EXCEPT !.id = id[p]] :
+                  p \in ps}
+          /\ ncopy' = n
+    BY <2>1
+  <2>3. \A p \in ps :
+          LET x == [Copy("swap", o, p, NONE, ogroup[o], table[o][p].u, w[p]) EXCEPT !.id = id[p]]
+          IN  x.id = id[p] /\ ~x.done /\ ~x.fill
+    BY DEF Copy
+  <2>4. \A x \in copies' \ copies :
+          /\ x.id \in (ncopy + 1) .. ncopy'
+          /\ ~x.done /\ (x.fill => x.kind \in {"load", "store", "restore"})
+    BY <2>2, <2>3
+  <2>5. UNCHANGED <<requests, inflight, launched, deferred>>
+    BY <1>29 DEF SwapOut, plane
+  <2> QED
+    BY <2>1, <2>2, <2>4, <2>5 DEF Create, FinDefs
+<1>30. \A o \in Owners, e \in Epochs : Transfer(o, e) => CopyFrame
+  BY DEF Transfer, CopyFrame, FinDefs, pool, plane
+<1>31. \A o, l \in Owners, ps \in SUBSET Positions : TransferImport(o, ps, l) => CopyFrame
+  BY DEF TransferImport, CopyFrame, FinDefs, pool, plane
+<1>32. \A o, l \in Owners, ps \in SUBSET Positions : Take(o, l, ps) => CopyFrame
+  BY DEF Take, CopyFrame, FinDefs, pool, plane
+\* A zero-copy return is a step of GiveBack or of ReleaseBorrow.
+<1>33. \A o, l \in Owners : ImportReturn(o, l) => CopyFrame
+  BY <1>21 DEF ImportReturn
 <1> QED
   BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12, <1>13, <1>14,
      <1>15, <1>16, <1>17, <1>18, <1>19, <1>20, <1>21, <1>22, <1>23, <1>24, <1>25, <1>26, <1>27,
-     <1>28
+     <1>28, <1>29, <1>30, <1>31, <1>32, <1>33
   DEF Serving, CopyMoves
 
 LEMMA CopyNext ==
@@ -982,7 +1029,9 @@ LEMMA ReachedKept ==
 (* twice each copy whose Finish may still come and three times each copy  *)
 (* the pool may still create: a stamp takes a stamp, a take a request, a  *)
 (* copy's Finish adds a request for a copy whose Finish may come no more, *)
-(* a new copy adds one whose Finish may come, and nothing else grows it.  *)
+(* each new copy (a swap asks for several in one step) adds one whose     *)
+(* Finish may come and takes one the pool may still create, and nothing   *)
+(* else grows it.                                                          *)
 
 PairsOf(R) == {x \in R \X Groups : x[2] \in x[1].sg \ x[1].by}
 Pairs == PairsOf(requests)
@@ -1201,30 +1250,52 @@ LEMMA DrainLess ==
 <1> QED
   BY <1>2, <1>3, MrParts DEF DrainOk
 
+(* A step that asks for k copies adds at most k copies whose Finish may    *)
+(* come, 2 * k to the measure, and takes k of those the pool may still     *)
+(* create, 3 * k from it: the measure falls by at least k, and k >= 1.     *)
 LEMMA DrainCreate ==
   ASSUME Inv, Create
   PROVE  DrainOk
-<1>1. Undone' \subseteq Undone \cup {ncopy + 1}
+<1> DEFINE New == (ncopy + 1) .. ncopy'
+<1>0. ncopy \in 0 .. MaxCopies /\ MaxCopies \in Nat /\ ncopy' \in (ncopy + 1) .. MaxCopies
+  BY Sizes DEF Create, Inv, IndInv, TypeInv, TypeOK
+<1>1. Undone' \subseteq Undone \cup New
   BY DEF Create, Undone
-<1>2. Cardinality(Undone') <= Cardinality(Undone) + 1
-  <2>1. IsFiniteSet(Undone \cup {ncopy + 1})
-        /\ Cardinality(Undone \cup {ncopy + 1}) <= Cardinality(Undone) + 1
-    BY UndoneCount, FS_AddElement
-  <2>2. Cardinality(Undone') <= Cardinality(Undone \cup {ncopy + 1})
-    BY <1>1, <2>1, FS_Subset
-  <2>3. Cardinality(Undone \cup {ncopy + 1}) \in Nat
-    BY <2>1, FS_CardinalityType
+<1>2. IsFiniteSet(New) /\ Cardinality(New) = ncopy' - ncopy
+  BY <1>0, FS_Interval
+<1>3. Cardinality(Undone') <= Cardinality(Undone) + (ncopy' - ncopy)
+  <2>1. IsFiniteSet(Undone) /\ Cardinality(Undone) \in Nat
+    BY UndoneCount
+  <2>2. IsFiniteSet(Undone \cup New)
+        /\ Cardinality(Undone \cup New) = Cardinality(Undone) + Cardinality(New)
+                                           - Cardinality(Undone \cap New)
+    BY <1>2, <2>1, FS_Union
+  <2>3. IsFiniteSet(Undone \cap New) /\ Cardinality(Undone \cap New) \in Nat
+    BY <2>1, FS_Intersection, FS_CardinalityType
+  <2>4. Cardinality(Undone \cup New) <= Cardinality(Undone) + (ncopy' - ncopy)
+    BY <1>0, <1>2, <2>1, <2>2, <2>3
+  <2>5. Cardinality(Undone') <= Cardinality(Undone \cup New)
+    BY <1>1, <2>2, FS_Subset
+  <2>6. Cardinality(Undone') \in Nat /\ Cardinality(Undone \cup New) \in Nat
+    BY <2>2, UndoneCount, FS_CardinalityType
   <2> QED
-    BY <2>1, <2>2, <2>3, UndoneCount
-<1>3. requests' = requests /\ ncopy' = ncopy + 1
+    BY <1>0, <2>1, <2>4, <2>5, <2>6
+<1>4. requests' = requests
   BY DEF Create
-<1>4. Mr' < Mr /\ Mr' \in Nat
+<1>5. Mr' < Mr /\ Mr' \in Nat
   <2>1. Cardinality(Pairs') = Cardinality(Pairs)
-    BY <1>3 DEF Pairs
+    BY <1>4 DEF Pairs
+  <2>2. /\ Mr = Cardinality(requests) + Cardinality(Pairs) + 2 * Cardinality(Undone)
+                + 3 * (MaxCopies - ncopy)
+        /\ Mr' = Cardinality(requests') + Cardinality(Pairs') + 2 * Cardinality(Undone')
+                 + 3 * (MaxCopies - ncopy')
+        /\ Cardinality(requests) \in Nat /\ Cardinality(Pairs) \in Nat
+        /\ Cardinality(Undone) \in Nat /\ Cardinality(Undone') \in Nat
+    BY MrParts
   <2> QED
-    BY <1>2, <1>3, <2>1, MrParts DEF Create
+    BY <1>0, <1>3, <1>4, <2>1, <2>2
 <1> QED
-  BY <1>3, <1>4 DEF DrainOk
+  BY <1>4, <1>5 DEF DrainOk
 
 LEMMA DrainTakeOther ==
   ASSUME Inv, NEW r \in requests, TakeOther(r)
@@ -1458,7 +1529,9 @@ LEMMA EnDetach ==
 <1>0. On("R1") /\ On("R3") /\ On("R9") /\ "H1" \notin Hazards /\ "H5" \notin Hazards
   BY Design DEF On, AllRules
 <1> DEFINE X == {x \in tasks : ~(x.kind = "lend" /\ x.o = r.o)}
-           U == ({table[r.o][p].u : p \in Positions} \cup {oslot[r.o]}) \ {NONE}
+           \* The host blocks a swap gave the owner's lend, which end with it.
+           dLent == UNION {t.units : t \in {x \in tasks : x.kind = "lend" /\ x.o = r.o}}
+           U == ({table[r.o][p].u : p \in Positions} \cup {oslot[r.o]} \cup dLent) \ {NONE}
            tbl == [table EXCEPT ![r.o] = [p \in Positions |-> Empty]]
            slt == [oslot EXCEPT ![r.o] = NONE]
            rel == [kind |-> "release", units |-> U, after |-> r.after,
@@ -1473,7 +1546,8 @@ LEMMA EnDetach ==
            dExtra == IF dKeeps THEN {} ELSE UNION {t.units : t \in dMine}
            dCps == IF "H5" \in Hazards THEN {c \in copies : c.o # r.o} ELSE copies
            dLet == UNION {{c.read, c.write} : c \in copies \ dCps}
-           dU == ({table[r.o][p].u : p \in Positions} \cup {oslot[r.o]} \cup dExtra \cup dLet) \ {NONE}
+           dU == ({table[r.o][p].u : p \in Positions} \cup {oslot[r.o]} \cup dExtra \cup dLet
+                    \cup dLent) \ {NONE}
            gone == ReclaimedWith(dU, tbl, slt, cache, hcache, deferred, dCps, dTsk)
            ost == [ostate EXCEPT ![r.o] = IF @ = "live" THEN "gone" ELSE @]
            Refused == /\ requests' = requests \ {r} /\ handoff' = Kept(r)
@@ -1579,8 +1653,16 @@ LEMMA TakeEnabled ==
 <1>2. Submittable(r)
   <2>1. r.sg \subseteq Groups
     BY DEF Inv, IndInv, RequestsOk
+  \* A group of r's that has not stamped it would make a pair of Pairs.
+  <2>2. \A g \in r.sg : g \in r.by
+    <3> SUFFICES ASSUME NEW g \in r.sg, g \notin r.by PROVE FALSE
+      OBVIOUS
+    <3>1. <<r, g>> \in Pairs
+      BY <2>1 DEF Pairs, PairsOf
+    <3> QED
+      BY <3>1
   <2> QED
-    BY <2>1 DEF Pairs, PairsOf, Submittable, StampGroups
+    BY <2>2 DEF Submittable, StampGroups
 <1>3. r.kind \in {"release", "detach", "commit", "lend", "replicate", "finish"}
   BY DEF Inv, IndInv, RequestsOk
 <1>5. <<TakeAll>>_vars \in BOOLEAN
@@ -1740,8 +1822,8 @@ LEMMA EnDue ==
   ASSUME Inv, NEW d \in deferred, d.kind = "finish", Reached(d.after),
          NEW c \in copies, c.id = d.c
   PROVE  ENABLED (FinishDue(d) /\ UNCHANGED rare)
-<1>0. /\ On("R3") /\ On("R4")
-      /\ c.kind \in {"clone", "load", "store", "save", "restore"}
+<1>0. /\ On("R3") /\ On("R4") /\ "H17" \notin Hazards
+      /\ c.kind \in {"clone", "load", "store", "save", "restore", "swap"}
       /\ c.fill => c.kind \in {"load", "store", "restore"}
   BY Design DEF On, AllRules, Inv, IndInv, CopiesOk, CopyAux
 <1> DEFINE dfr == deferred \ {d}
@@ -1749,6 +1831,9 @@ LEMMA EnDue ==
            target == c.o # NONE /\ ostate[c.o] = "live" /\ table[c.o][c.p] = Empty
            cached == On("R4") /\ cache[c.k] # NONE
            hcached == On("R4") /\ hcache[c.k] # NONE
+           \* A swap copy lands: its owner's lend stands and the position still
+           \* names the block the copy read.
+           lands == ostate[c.o] = "live" /\ Standing(c.o) /\ table[c.o][c.p].u = c.read
            A1 == ~d.ok
            A2 == d.ok /\ c.kind = "clone" /\ target
            A3 == d.ok /\ c.kind = "clone" /\ ~target
@@ -1762,8 +1847,16 @@ LEMMA EnDue ==
            A11 == d.ok /\ c.kind = "store" /\ c.fill
            A12 == d.ok /\ c.kind \in {"store", "save"} /\ ~c.fill /\ hcached
            A13 == d.ok /\ c.kind \in {"store", "save"} /\ ~c.fill /\ ~hcached
+           A14 == d.ok /\ c.kind = "swap" /\ lands
+           A15 == d.ok /\ c.kind = "swap" /\ ~lands
            TP == [table EXCEPT ![c.o][c.p] = Private(c.write)]
            TS == [table EXCEPT ![c.o][c.p] = Shared(c.write)]
+           \* The swap's position leaves the table; its lend holds the host block.
+           TE == [table EXCEPT ![c.o][c.p] = Empty]
+           TL == {IF t.kind = "lend" /\ t.o = c.o
+                  THEN [t EXCEPT !.units = @ \cup {c.write},
+                                 !.places = @ \cup {<<c.p, c.write>>}]
+                  ELSE t : t \in tasks}
            HC == [hcache EXCEPT ![c.k] = c.write]
            hT == [g |-> c.g, o |-> c.o, p |-> c.p, u |-> c.write, w |-> TRUE]
            hF == [g |-> c.g, o |-> c.o, p |-> c.p, u |-> c.write, w |-> FALSE]
@@ -1773,14 +1866,15 @@ LEMMA EnDue ==
                          THEN dbt
                          ELSE [dbt EXCEPT ![h.g][h.o][h.p] = [u |-> h.u, w |-> h.w]]
                     ELSE dbt
-           TBL == IF A2 \/ A6 THEN TP ELSE IF A4 \/ A8 THEN TS ELSE table
+           TBL == IF A2 \/ A6 THEN TP ELSE IF A4 \/ A8 THEN TS ELSE IF A14 THEN TE ELSE table
+           TSK == IF A14 THEN TL ELSE tasks
            CCH == IF A8 \/ A9 THEN [cache EXCEPT ![c.k] = c.write] ELSE cache
            HCH == IF A13 THEN HC ELSE hcache
            VAL == IF A2 \/ A6 \/ A7 \/ A8 \/ A9
                   THEN [valid EXCEPT ![c.write] = {LiesIn(c.write, c.g)}]
                   ELSE IF A4 \/ A5 THEN [valid EXCEPT ![c.write] = @ \cup {LiesIn(c.write, c.g)}]
                   ELSE IF A11 THEN [valid EXCEPT ![c.write] = @ \cup c.parts]
-                  ELSE IF A13 THEN [valid EXCEPT ![c.write] = GroupParts[c.g]]
+                  ELSE IF A13 \/ A14 THEN [valid EXCEPT ![c.write] = GroupParts[c.g]]
                   ELSE valid
            VIS == IF d.ok /\ c.kind = "load" /\ ~c.fill /\ ~(On("R4") /\ cache[c.k] # NONE)
                   THEN [vis EXCEPT ![c.k].d = MadeBy(GroupEpoch[c.g])]
@@ -1790,12 +1884,14 @@ LEMMA EnDue ==
                   ELSE vis
            HO == IF A2 THEN GH(hT) ELSE IF A4 \/ A6 \/ A8 THEN GH(hF) ELSE handoff
            DB == IF A2 THEN GD(hT) ELSE IF A4 \/ A6 \/ A8 THEN GD(hF) ELSE dbt
-           GONE == IF A1 \/ A3 \/ A7 \/ A10 \/ A12
+           GONE == IF A1 \/ A3 \/ A7 \/ A10 \/ A12 \/ A15
                    THEN ReclaimedWith({c.read, c.write}, table, oslot, cache, hcache, dfr, cps, tasks)
                    ELSE IF A2 \/ A6
                    THEN ReclaimedWith({c.read}, TP, oslot, cache, hcache, dfr, cps, tasks)
                    ELSE IF A11
                    THEN ReclaimedWith({c.read}, table, oslot, cache, hcache, dfr, cps, tasks)
+                   ELSE IF A14
+                   THEN ReclaimedWith({c.read}, TE, oslot, cache, hcache, dfr, cps, TL)
                    ELSE ReclaimedWith({c.read}, table, oslot, cache, HC, dfr, cps, tasks)
            FREE == IF A4 \/ A5 \/ A8 \/ A9 THEN free ELSE free \cup GONE
            ALLOC == IF A4 \/ A5 THEN alloc
@@ -1808,12 +1904,12 @@ LEMMA EnDue ==
                  ELSE Reset(sharedKey, GONE)
            W == /\ free' = FREE /\ ostate' = ostate /\ ogroup' = ogroup /\ oslot' = oslot
                 /\ table' = TBL /\ cache' = CCH /\ hcache' = HCH /\ deferred' = dfr
-                /\ copies' = cps /\ ncopy' = ncopy /\ tasks' = tasks /\ valid' = VAL
+                /\ copies' = cps /\ ncopy' = ncopy /\ tasks' = TSK /\ valid' = VAL
                 /\ vis' = VIS /\ trial' = trial /\ member' = member /\ dbt' = DB
                 /\ launched' = launched /\ inflight' = inflight /\ handoff' = HO
                 /\ requests' = requests /\ alloc' = ALLOC /\ sharedKey' = SK
                 /\ remote' = remote /\ lost' = lost /\ bad' = bad
-<1>1. A1 \/ A2 \/ A3 \/ A4 \/ A5 \/ A6 \/ A7 \/ A8 \/ A9 \/ A10 \/ A11 \/ A12 \/ A13
+<1>1. A1 \/ A2 \/ A3 \/ A4 \/ A5 \/ A6 \/ A7 \/ A8 \/ A9 \/ A10 \/ A11 \/ A12 \/ A13 \/ A14 \/ A15
   BY <1>0
 <1> DEFINE Goal == FinishDue(d) /\ UNCHANGED rare
            Common == /\ d \in deferred /\ d.kind = "finish" /\ Reached(d.after) /\ c \in copies
@@ -1849,10 +1945,19 @@ LEMMA EnDue ==
     BY <1>2, <2>12 DEF FinishDue, Drop, DropWith, rare
   <2>13. CASE A13
     BY <1>2, <2>13 DEF FinishDue, rare
+  <2>14. CASE A14
+    BY <1>0, <1>2, <2>14 DEF FinishDue, DropWith, rare
+  <2>15. CASE A15
+    BY <1>2, <2>15 DEF FinishDue, Drop, DropWith, rare
   <2> QED
-    BY <1>1, <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7, <2>8, <2>9, <2>10, <2>11, <2>12, <2>13
+    BY <1>1, <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7, <2>8, <2>9, <2>10, <2>11, <2>12, <2>13,
+       <2>14, <2>15
+\* W gives each variable one next value; with those values hidden the
+\* solvers need not read the arms' expressions to see that.
 <1>4. ENABLED W
-  BY ExpandENABLED
+  <2> HIDE DEF FREE, TBL, TSK, CCH, HCH, VAL, VIS, HO, DB, ALLOC, SK, dfr, cps
+  <2> QED
+    BY ExpandENABLED
 <1>5. W \in BOOLEAN /\ Goal \in BOOLEAN
   BY DEF FinishDue
 <1>18. W \in BOOLEAN
