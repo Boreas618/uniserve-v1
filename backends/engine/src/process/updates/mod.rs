@@ -924,7 +924,7 @@ impl EpochLoop {
                     let reason = format!(
                         "generation {generation}'s buckets did not switch before its commit: {error:#}"
                     );
-                    let rolled = generation::rollback(background, 
+                    let rolled = generation::rollback(background,
                         &schedulers,
                         route.as_deref(),
                         (&workers, &binding),
@@ -940,7 +940,7 @@ impl EpochLoop {
                         result: rolled,
                     };
                 }
-                let committed = generation::commit(background, 
+                let committed = generation::commit(background,
                     &schedulers,
                     route.as_deref(),
                     (&workers, &binding),

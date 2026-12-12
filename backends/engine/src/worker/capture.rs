@@ -436,7 +436,7 @@ impl Capturer {
                 let mut deferred_work: VecDeque<Work> = VecDeque::new();
 
                 loop {
-                    drain_priority(background, 
+                    drain_priority(background,
                         device,
                         (&mut instances, &mut trial_instances),
                         None,
@@ -459,7 +459,7 @@ impl Capturer {
                         if !work.cancelled.load(Ordering::Acquire)
                             && readiness_thread.start_bg_work_for(generation)
                         {
-                            capture(background, 
+                            capture(background,
                                 device,
                                 (&mut instances, &mut trial_instances),
                                 &queue,
@@ -484,7 +484,7 @@ impl Capturer {
                             let Ok(pjob) = priority_rx.recv() else {
                                 break;
                             };
-                            handle_priority(background, 
+                            handle_priority(background,
                                 pjob,
                                 device,
                                 (&mut instances, &mut trial_instances),
@@ -503,7 +503,7 @@ impl Capturer {
                     crossbeam_channel::select! {
                         recv(priority_rx) -> msg => {
                             let Ok(pjob) = msg else { break; };
-                            handle_priority(background, 
+                            handle_priority(background,
                                 pjob,
                                 device,
                                 (&mut instances, &mut trial_instances),
