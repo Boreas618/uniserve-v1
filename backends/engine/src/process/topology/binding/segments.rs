@@ -6,6 +6,7 @@ use super::*;
 use crate::process::topology::ranks::Place;
 use crate::storage::capacity::CapacityPlanner;
 use crate::storage::client::unit_runs;
+use crate::storage::pool::StepChunks;
 use crate::storage::pool::info::{DualLayout, SegmentReach};
 
 /// Dual-arena pool unit capacities `(ro_units, rw_units, free_units, seg_units)` paired with the
@@ -2250,9 +2251,9 @@ impl WeightBinding {
         Ok(())
     }
 
-    /// Expands trailing unmapped chunked VMM step-page chunks (`column = 1`) across every local
-    /// and peer rank off worker threads, honoring live GPU room.
-    /// Returns the total number of chunks newly mapped across all ranks.
+    /// Maps the lowest unmapped step-page chunks (`column = 1`) that fit in the live GPU room
+    /// across every local and peer rank, off the worker threads: the capacity a serving epoch
+    /// grows into once memory frees. Returns the total number of chunks newly mapped.
     pub(crate) fn grow_step_pages(&self) -> Result<u32> {
         let responses = self.ask_peers(None, || DataOperation::GrowStepPages)?;
         let here = self.grow_step_pages_here();
@@ -2264,276 +2265,290 @@ impl WeightBinding {
         Ok(peers.into_iter().fold(here, |acc, n| acc.saturating_add(n)))
     }
 
-    /// Local ranks' side of [`Self::grow_step_pages`]: snapshots each rank's lock-free
-    /// [`crate::storage::pool::StepGrowHandle`], queries device room outside all cache mutexes
-    /// (coalesced per `DeviceId`), and maps all trailing chunks that fit in live room in parallel
-    /// off worker threads.
+    /// Local ranks' side of [`Self::grow_step_pages`]: queries each device's room outside all
+    /// cache mutexes (once per device), picks the lowest unmapped chunks that fit in it, and maps
+    /// them in parallel off the worker threads.
     pub(super) fn grow_step_pages_here(&self) -> Result<u32> {
-        let mut candidates = Vec::new();
+        let mut rooms_by_device: BTreeMap<DeviceId, Room> = BTreeMap::new();
+        let mut tasks = Vec::new();
         for (index, rank) in self.ranks.iter().enumerate() {
             let Some(cache) = rank.cache.as_ref() else {
                 continue;
             };
-            let handle = lock(cache).step_grow_handle();
-            let Some(handle) = handle else {
+            let Some(handle) = lock(cache).step_grow_handle() else {
                 continue;
             };
-            if handle.mapped_chunks() >= handle.total_chunks() {
+            let unmapped: Vec<usize> = (0..handle.total_chunks())
+                .filter(|&chunk| !handle.is_mapped(chunk))
+                .collect();
+            if unmapped.is_empty() {
                 continue;
             }
             // Refuse ranks whose worker already closed, matching `create_of`.
             let _worker = rank.worker()?;
-            candidates.push((
-                rank,
-                Arc::clone(cache),
-                handle,
-                rank.stream.clone(),
-                self.kv_gauge(index),
-            ));
-        }
-        if candidates.is_empty() {
-            return Ok(0);
-        }
-
-        let mut rooms_by_device: BTreeMap<DeviceId, Room> = BTreeMap::new();
-        let mut tasks = Vec::with_capacity(candidates.len());
-        for (rank, cache, handle, stream, gauge) in candidates {
-            let room = if let Some(&cached) = rooms_by_device.get(&rank.device) {
-                cached
-            } else {
-                let queried = cache_room(rank)?;
-                rooms_by_device.insert(rank.device, queried);
-                queried
-            };
-            let mapped = handle.mapped_chunks();
-            let lengths = handle.chunk_lengths();
-            let (target, planned_bytes) = planned_background_step_chunks(mapped, lengths, room);
-            if target > mapped {
-                if let Some(entry) = rooms_by_device.get_mut(&rank.device) {
-                    entry.quota = entry.quota.saturating_sub(planned_bytes);
-                    entry.free = entry.free.saturating_sub(planned_bytes);
+            let room = match rooms_by_device.get(&rank.device) {
+                Some(&room) => room,
+                None => {
+                    let room = cache_room(rank)?;
+                    rooms_by_device.insert(rank.device, room);
+                    room
                 }
-                tasks.push((rank.rank, cache, handle, stream, gauge, target));
+            };
+            let (chunks, planned) = fitting_step_chunks(&unmapped, handle.chunk_lengths(), room);
+            if chunks.is_empty() {
+                continue;
             }
+            if let Some(entry) = rooms_by_device.get_mut(&rank.device) {
+                entry.quota = entry.quota.saturating_sub(planned);
+                entry.free = entry.free.saturating_sub(planned);
+            }
+            tasks.push((index, handle, chunks));
         }
+        self.map_step_tasks(tasks, true)
+    }
+
+    /// Maps step-page chunks `chunks` of the ranks of `groups`, here and on every peer, off the
+    /// worker threads. Each chunk a rank lacks is an exact private reservation of its bytes,
+    /// which the Storage Server answers as any demand of the epoch: from the free quota or,
+    /// during an update, from what the leaving epoch releases; it waits for that answer. Called
+    /// from a background thread only.
+    ///
+    /// # Errors
+    ///
+    /// A refusal of a reservation, a driver failure, or a peer that does not respond.
+    pub(crate) fn map_step_chunks(&self, groups: &[GroupId], chunks: &[u32]) -> Result<()> {
+        let responses = self.ask_peers(Some(groups), || DataOperation::MapStepChunks {
+            groups: groups.to_vec(),
+            chunks: chunks.to_vec(),
+        })?;
+        let here = self.map_step_chunks_here(groups, chunks);
+        let peers = collect_replies(responses, |reply| match reply {
+            OperatedReply::Unit => Ok(()),
+            other => Err(other),
+        });
+        both(here, peers).map(|_| ())
+    }
+
+    /// Local ranks' side of [`Self::map_step_chunks`].
+    pub(crate) fn map_step_chunks_here(&self, groups: &[GroupId], chunks: &[u32]) -> Result<()> {
+        let chunks: Vec<usize> = chunks.iter().map(|&chunk| chunk as usize).collect();
+        let mut tasks = Vec::new();
+        for (index, rank) in self.ranks.iter().enumerate() {
+            if !rank.of(groups) {
+                continue;
+            }
+            let Some(cache) = rank.cache.as_ref() else {
+                continue;
+            };
+            let Some(handle) = lock(cache).step_grow_handle() else {
+                continue;
+            };
+            let _worker = rank.worker()?;
+            tasks.push((index, handle, chunks.clone()));
+        }
+        self.map_step_tasks(tasks, false).map(|_| ())
+    }
+
+    /// Maps the chunks of each `(rank index, handle, chunks)` task on a thread of its own. With
+    /// `best_effort`, a rank whose quota runs out keeps the chunks it mapped and reports them;
+    /// otherwise the refusal is the error.
+    fn map_step_tasks(
+        &self,
+        tasks: Vec<(usize, crate::storage::pool::StepGrowHandle, Vec<usize>)>,
+        best_effort: bool,
+    ) -> Result<u32> {
         if tasks.is_empty() {
             return Ok(0);
         }
-
         let mut total_mapped = 0u32;
         let mut failure = None;
         let slot_ctx = crate::process::control::host::EpochContext::current();
         std::thread::scope(|scope| {
             let handles: Vec<_> = tasks
                 .into_iter()
-                .map(|(rank_id, cache, handle, stream, gauge, target)| {
+                .map(|(index, handle, chunks)| {
+                    let rank = &self.ranks[index];
+                    let cache = rank.cache.as_ref().map(Arc::clone);
+                    let stream = rank.stream.clone();
+                    let gauge = self.kv_gauge(index);
                     let slot_ctx = slot_ctx.clone();
+                    let rank_id = rank.rank;
                     scope.spawn(move || -> Result<u32> {
                         let _ctx = slot_ctx.enter();
-                        let before = handle.mapped_chunks();
-                        let res =
-                            platform::reclaim::relaxed(|| handle.map_to(target, Some(&stream)));
-                        let mapped_now = match res {
-                            Ok(n) => n as u32,
-                            Err(error) if error.is_quota() => {
-                                let progressed = handle.mapped_chunks().saturating_sub(before);
-                                tracing::info!(
-                                    rank = rank_id,
-                                    target,
-                                    progressed,
-                                    error = %error,
-                                    "deferring remaining background step-page chunks until more \
-                                     GPU quota frees"
-                                );
-                                progressed as u32
+                        // Mapping is a driver call the online steps' launches wait behind: it
+                        // enters in the slack of the steps in flight.
+                        let _slack = platform::step_slack::StepSlack::new().enter();
+                        let mut mapped = 0u32;
+                        for chunk in chunks {
+                            let done =
+                                platform::reclaim::relaxed(|| handle.map(&[chunk], Some(&stream)));
+                            match done {
+                                Ok(count) => mapped += count as u32,
+                                Err(error) if best_effort && error.is_quota() => {
+                                    tracing::info!(
+                                        rank = rank_id,
+                                        chunk,
+                                        error = %error,
+                                        "deferring the step-page chunks the GPU quota does not \
+                                         hold yet"
+                                    );
+                                    break;
+                                }
+                                Err(error) => return Err(error),
                             }
-                            Err(error) => return Err(error),
-                        };
-                        if mapped_now > 0 {
-                            let guard = lock(&cache);
-                            publish(gauge.as_deref(), &guard);
                         }
-                        Ok(mapped_now)
+                        if mapped > 0
+                            && let Some(cache) = &cache
+                        {
+                            publish(gauge.as_deref(), &lock(cache));
+                        }
+                        Ok(mapped)
                     })
                 })
                 .collect();
-
             for handle in handles {
                 let ended = handle.join().unwrap_or_else(|_| {
                     Err(Error::Invariant(
-                        "a step-page grow worker thread panicked".into(),
+                        "a step-page mapping thread panicked".into(),
                     ))
                 });
                 match ended {
                     Ok(n) => total_mapped = total_mapped.saturating_add(n),
-                    Err(error) => {
-                        crate::error::merge_error(&mut failure, error);
-                    }
+                    Err(error) => crate::error::merge_error(&mut failure, error),
                 }
             }
         });
-
         match failure {
             Some(error) => Err(error),
             None => Ok(total_mapped),
         }
     }
 
-    /// Unmaps and releases all mapped chunked VMM step pages (`column = 1`) across every local
-    /// and peer rank once a draining epoch reaches `running == 0 && in_flight == 0` (even while
-    /// lent KV blocks still await successor import), synchronously releasing `Item::Private`
-    /// reservations and re-settling `Item::Process` in Storage Server.
+    /// Unmaps and releases step-page chunks `chunks` of the ranks of `groups`, here and on every
+    /// peer, off the worker threads: the chunks no request of the epoch holds a slot row in any
+    /// more. Returns the devices whose memory the release freed, by process, and the most bytes
+    /// it freed on one device. Called from a background thread only.
     ///
-    /// Idempotent: returns empty `(devices, 0)` once step pages are already unmapped.
-    pub(crate) fn release_step_pages(&self) -> Result<(Released, u64)> {
-        let responses = self.ask_peers(None, || DataOperation::ReleaseStepPages)?;
+    /// # Errors
+    ///
+    /// A driver failure, a cancelled epoch, or a peer that does not respond.
+    pub(crate) fn release_step_chunks(
+        &self,
+        groups: &[GroupId],
+        chunks: &[u32],
+    ) -> Result<(Released, u64)> {
+        let responses = self.ask_peers(Some(groups), || DataOperation::ReleaseStepChunks {
+            groups: groups.to_vec(),
+            chunks: chunks.to_vec(),
+        })?;
         let peers: Vec<u32> = responses.iter().map(|(rank, _)| *rank).collect();
-        let here = self.release_step_pages_here();
-        let peers_released = collect_replies(responses, |reply| match reply {
+        let here = self.release_step_chunks_here(groups, chunks);
+        let theirs = collect_replies(responses, |reply| match reply {
             OperatedReply::StepReleased { devices, bytes } => Ok((devices, bytes)),
             other => Err(other),
         });
-        let ((here_devices, here_bytes), theirs) = both(here, peers_released)?;
-
+        let ((here_devices, here_bytes), theirs) = both(here, theirs)?;
         let mut released = Vec::new();
         let mut max_bytes = here_bytes;
         if !here_devices.is_empty() {
             released.push((None, here_devices));
         }
-        for (peer_rank, (devices, bytes)) in peers.into_iter().zip(theirs) {
+        for (peer, (devices, bytes)) in peers.into_iter().zip(theirs) {
             max_bytes = max_bytes.max(bytes);
             if !devices.is_empty() {
-                released.push((Some(peer_rank), devices));
+                released.push((Some(peer), devices));
             }
         }
         Ok((released, max_bytes))
     }
 
-    /// Local ranks' side of [`Self::release_step_pages`]: verifies any rank holds mapped step
-    /// pages, drains every worker via [`Self::each_of`] so no forward batch or stream fill is in
-    /// flight on step pages, unmaps/releases all chunks in parallel off worker threads, updates KV
-    /// gauges, and settles Storage Server `Item::Process` alongside the synchronous
-    /// `PrivateReservation` drop.
-    pub(super) fn release_step_pages_here(&self) -> Result<(Vec<u32>, u64)> {
-        let any_mapped = self.ranks.iter().any(|rank| {
-            rank.cache
-                .as_ref()
-                .and_then(|cache| lock(cache).step_grow_handle())
-                .is_some_and(|handle| handle.mapped_chunks() > 0)
-        });
-        if !any_mapped {
-            return Ok((Vec::new(), 0));
-        }
-
-        // Phase 1: serialize behind every previously submitted worker job and detach any pending
-        // in-flight stream work before unmapping step pages.
-        let drained = self.each_of(
-            None,
-            "draining worker streams before releasing idle step pages",
-            |index, rank| {
-                let cache = rank.cache.as_ref().map(Arc::clone);
-                Box::new(move |_: &mut [Box<dyn Runner>]| {
-                    let Some(cache) = cache else {
-                        return Ok((index, None, Vec::new()));
-                    };
-                    let mut guard = lock(&cache);
-                    let handle = guard.step_grow_handle();
-                    let pending = if handle.as_ref().is_some_and(|h| h.mapped_chunks() > 0) {
-                        guard.take_in_flight_work()
-                    } else {
-                        Vec::new()
-                    };
-                    Ok((index, handle, pending))
-                })
-            },
-        )?;
-
+    /// Local ranks' side of [`Self::release_step_chunks`]: releases the chunks on each rank of
+    /// `groups` in parallel off the worker threads, each waiting for the launches its rank issued
+    /// before the release, then settles the process storage so the Storage Server's quota holds
+    /// the freed bytes at once. Returns the devices it freed memory on and the most bytes it freed
+    /// on one of them.
+    pub(crate) fn release_step_chunks_here(
+        &self,
+        groups: &[GroupId],
+        chunks: &[u32],
+    ) -> Result<(Vec<u32>, u64)> {
+        let chunks: Vec<usize> = chunks.iter().map(|&chunk| chunk as usize).collect();
         let mut tasks = Vec::new();
-        for (index, handle, pending) in drained {
-            let Some(handle) = handle else {
-                continue;
-            };
-            if handle.mapped_chunks() == 0 {
+        for (index, rank) in self.ranks.iter().enumerate() {
+            if !rank.of(groups) {
                 continue;
             }
-            let rank = &self.ranks[index];
             let Some(cache) = rank.cache.as_ref() else {
                 continue;
             };
-            tasks.push((
-                rank.device,
-                Arc::clone(cache),
-                handle,
-                rank.stream.clone(),
-                self.kv_gauge(index),
-                pending,
-            ));
+            let Some(handle) = lock(cache).step_grow_handle() else {
+                continue;
+            };
+            tasks.push((index, handle));
         }
         if tasks.is_empty() {
             return Ok((Vec::new(), 0));
         }
 
-        // Phase 2: await any detached zeroing events and control-stream fills, then release all
-        // mapped step-page VMM chunks off worker threads (`Storage::release_segments` drops every
-        // `PrivateReservation` synchronously, lowering `Item::Private` in Storage Server at once).
         let mut by_device: BTreeMap<u32, u64> = BTreeMap::new();
         let mut failure = None;
         let slot_ctx = crate::process::control::host::EpochContext::current();
         std::thread::scope(|scope| {
             let handles: Vec<_> = tasks
                 .into_iter()
-                .map(|(device, cache, handle, stream, gauge, pending)| {
+                .map(|(index, handle)| {
+                    let rank = &self.ranks[index];
+                    let device = rank.device;
+                    let cache = rank.cache.as_ref().map(Arc::clone);
+                    let gauge = self.kv_gauge(index);
                     let slot_ctx = slot_ctx.clone();
+                    let chunks = chunks.clone();
                     scope.spawn(move || -> Result<(u32, u64)> {
                         let _ctx = slot_ctx.enter();
-                        for event in pending {
-                            event.wait()?;
-                        }
-                        stream.synchronize()?;
-                        let (chunks, released_bytes) =
-                            platform::reclaim::relaxed(|| handle.release_all())?;
-                        if chunks > 0 {
-                            let guard = lock(&cache);
-                            publish(gauge.as_deref(), &guard);
+                        // The memory goes back to the driver for another epoch, which no step
+                        // of this one waits for: the unmap enters in the slack of the steps in
+                        // flight.
+                        let _slack = platform::step_slack::StepSlack::new().enter();
+                        let (released, bytes) =
+                            platform::reclaim::relaxed(|| handle.release(&chunks))?;
+                        if released > 0 {
+                            if let Some(cache) = &cache {
+                                publish(gauge.as_deref(), &lock(cache));
+                            }
                             crate::profiling::storage_remapped();
                         }
-                        Ok((device.0 as u32, released_bytes))
+                        Ok((device.0 as u32, bytes))
                     })
                 })
                 .collect();
-
             for handle in handles {
                 let ended = handle.join().unwrap_or_else(|_| {
                     Err(Error::Invariant(
-                        "a step-page release worker thread panicked".into(),
+                        "a step-page release thread panicked".into(),
                     ))
                 });
                 match ended {
-                    Ok((device_ord, bytes)) if bytes > 0 => {
-                        *by_device.entry(device_ord).or_insert(0) += bytes;
+                    Ok((device, bytes)) if bytes > 0 => {
+                        *by_device.entry(device).or_insert(0) += bytes;
                     }
                     Ok(_) => {}
-                    Err(error) => {
-                        crate::error::merge_error(&mut failure, error);
-                    }
+                    Err(error) => crate::error::merge_error(&mut failure, error),
                 }
             }
         });
-
         if let Some(error) = failure {
             return Err(error);
         }
         if by_device.is_empty() {
             return Ok((Vec::new(), 0));
         }
-
-        // Flush any deferred reclaim entries and settle exact `Item::Process` alongside the
-        // synchronous `Item::Private` drop so Storage Server quota reflects all freed bytes now.
+        // The released reservations lowered `Item::Private` synchronously; settling the exact
+        // `Item::Process` beside them states every freed byte to the Storage Server now.
         let _ = platform::reclaim::flush();
         if let Err(error) = self.ledger.settle_process(&self.ranks) {
             tracing::warn!(
                 error = %format!("{error:#}"),
-                "settling exact process storage after releasing idle step pages failed"
+                "settling exact process storage after releasing step-page chunks failed"
             );
         }
         let devices: Vec<u32> = by_device.keys().copied().collect();
@@ -2541,36 +2556,52 @@ impl WeightBinding {
         Ok((devices, max_bytes))
     }
 
-    /// Minimum number of leading 1-based request slots whose `column = 1` step pages are
-    /// currently pre-mapped across this process's ranks of `groups` (`u32::MAX` when none of
-    /// those ranks uses chunked step pages).
-    pub(crate) fn mapped_step_slots_here(&self, groups: &[GroupId]) -> u32 {
+    /// The step-page chunks every local rank of `groups` maps (unchunked when none of those ranks
+    /// chunks its step pages).
+    pub(crate) fn step_chunks_here(&self, groups: &[GroupId]) -> StepChunks {
         self.ranks
             .iter()
             .filter(|rank| rank.of(groups))
             .filter_map(|rank| rank.cache.as_ref())
-            .map(|cache| lock(cache).mapped_step_slots())
-            .min()
-            .unwrap_or(u32::MAX)
+            .map(|cache| lock(cache).step_chunks())
+            .fold(None, |met: Option<StepChunks>, chunks| {
+                Some(match met {
+                    Some(met) => met.meet(&chunks),
+                    None => chunks,
+                })
+            })
+            .unwrap_or_else(StepChunks::unchunked)
     }
 
-    /// Minimum number of leading 1-based request slots whose `column = 1` step pages are
-    /// currently pre-mapped across all local and peer ranks of `groups` (`u32::MAX` when no rank
-    /// of `groups` anywhere uses chunked step pages).
+    /// The step-page chunks every local and peer rank of `groups` maps.
     ///
     /// # Errors
     ///
     /// When a peer holding a rank of `groups` fails to respond.
-    pub(crate) fn mapped_step_slots(&self, groups: &[GroupId]) -> Result<u32> {
-        let responses = self.ask_peers(Some(groups), || DataOperation::MappedStepSlots {
+    pub(crate) fn step_chunks(&self, groups: &[GroupId]) -> Result<StepChunks> {
+        let responses = self.ask_peers(Some(groups), || DataOperation::StepChunks {
             groups: groups.to_vec(),
         })?;
-        let local = self.mapped_step_slots_here(groups);
+        let local = self.step_chunks_here(groups);
         let peers = collect_replies(responses, |reply| match reply {
-            OperatedReply::Count(slots) => Ok(slots),
+            OperatedReply::StepChunks(chunks) => Ok(chunks),
             other => Err(other),
         })?;
-        Ok(peers.into_iter().fold(local, u32::min))
+        Ok(peers
+            .into_iter()
+            .fold(local, |met, chunks| met.meet(&chunks)))
+    }
+
+    /// The step-page chunk lengths of the first local rank of `groups` on GPU `gpu`, in chunk
+    /// order (empty when it keeps no chunked step pages): the exact bytes a chunk frees there.
+    pub(crate) fn step_chunk_lengths(&self, groups: &[GroupId], gpu: [u8; 16]) -> Vec<u64> {
+        self.ranks
+            .iter()
+            .filter(|rank| rank.of(groups))
+            .filter(|rank| rank.device_uuid().is_ok_and(|uuid| uuid == gpu))
+            .filter_map(|rank| rank.cache.as_ref())
+            .find_map(|cache| lock(cache).step_grow_handle())
+            .map_or_else(Vec::new, |handle| handle.chunk_lengths().to_vec())
     }
 
     /// Returns the first local rank's [`crate::storage::pool::CacheLayout`], if any rank holds a
@@ -3141,28 +3172,24 @@ pub(super) fn release_free_slabs_on_runtime(
     total
 }
 
-/// Computes the target leading step-page chunk count and byte delta for off-hotpath step-page
-/// pre-mapping (`WeightBinding::grow_step_pages`).
-///
-/// Maps every trailing chunk that fits within live GPU quota and free memory (`room.holds`),
-/// regardless of whether another epoch still coexists on the GPU (`room.elsewhere`), because the
-/// inference worker hot path never maps step pages on demand.
-pub(super) fn planned_background_step_chunks(
-    mapped: usize,
+/// The chunks of `unmapped` (ascending) that fit together in `room`, lowest first, and their
+/// bytes (`WeightBinding::grow_step_pages`).
+pub(super) fn fitting_step_chunks(
+    unmapped: &[usize],
     lengths: &[u64],
     room: Room,
-) -> (usize, u64) {
-    let mut target = mapped;
-    let mut planned_bytes = 0u64;
-    while target < lengths.len() {
-        let next_bytes = planned_bytes.saturating_add(lengths[target]);
-        if !room.holds(next_bytes, 0) {
+) -> (Vec<usize>, u64) {
+    let mut chunks = Vec::new();
+    let mut planned = 0u64;
+    for &chunk in unmapped {
+        let next = planned.saturating_add(lengths[chunk]);
+        if !room.holds(next, 0) {
             break;
         }
-        planned_bytes = next_bytes;
-        target += 1;
+        planned = next;
+        chunks.push(chunk);
     }
-    (target, planned_bytes)
+    (chunks, planned)
 }
 
 /// Collects `(gpu_uuid, room, table, unit_bytes)` for every split rank returned by

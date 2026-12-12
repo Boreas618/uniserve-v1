@@ -288,6 +288,24 @@ pub struct SegmentHolders {
     pub foreign: bool,
 }
 
+/// The holders of one mapped step-page chunk of a group, as a release plan states them
+/// (`Message::SlotHolders`).
+///
+/// A chunk keeps the spare pages of a run of request slots, so the requests that hold it are the
+/// ones whose owners are attached on a row of those slots. A lent owner holds none: a lend
+/// settles its slot's ring into the live block before the pool takes the owner, so nothing in the
+/// chunk is kept for it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChunkHolders {
+    /// The chunk, by its index among the group's step-page chunks.
+    pub chunk: u32,
+    /// The requests whose owners are attached on a row of the chunk's slots, ascending.
+    pub holders: Vec<storage::protocol::RequestKey>,
+    /// Whether an owner that is no request's (a seeding target's shared-prefix helper) is
+    /// attached on a row of the chunk's slots: no hand over releases it.
+    pub foreign: bool,
+}
+
 /// How a hand over of a request (`Message::Hand`) ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Handed {
@@ -479,6 +497,17 @@ pub enum Output {
     NumericalFault(BatchId, Vec<RequestId>),
     /// A region, by its number, and its units after a shrink of a drain.
     Shrunk(u8, u32),
+    /// Map step-page chunks `chunks` of group `group` on every rank of the group: the slot row of
+    /// a continuation's holder lies in each of them. Each chunk is an exact demand of its bytes,
+    /// which the Storage Server answers from what the deployment's leaving epoch gives back; the
+    /// engine states the chunks the group maps afterwards (`Message::StepChunks`), whether the
+    /// mapping succeeded or not.
+    MapStepChunks { group: GroupId, chunks: Vec<u32> },
+    /// While the scheduler drains, step-page chunks `chunks` of group `group` lost the last
+    /// request whose slot row lay in them: the engine releases them on every rank of the group at
+    /// once and reports the freed bytes, which the update's other side grows into. Each chunk is
+    /// reported once per drain.
+    VacantStepChunks { group: GroupId, chunks: Vec<u32> },
     /// Requests the engine to expand dual-arena region `target` by at least `units` units from
     /// its shared physical pool (`map_free` while unmapped pool segments remain, or shrinking
     /// `donor` via `Message::Bound` and migrating segments `donor -> target` once full).

@@ -97,9 +97,9 @@ use requests::RequestRegistry;
 use serving::{Listing, TierState};
 pub(crate) use types::Budget;
 pub use types::{
-    BatchFailure, BoundMode, Bounded, Ceilings, Clock, DemotedUnheld, Error, Executor,
-    ExpandFlightId, FailureSource, GraphLimits, Handed, KeepFailure, ModelCheckpoint, Output,
-    Refusal, SegmentHolders, StoreLoss, TailState, ceilings,
+    BatchFailure, BoundMode, Bounded, Ceilings, ChunkHolders, Clock, DemotedUnheld, Error,
+    Executor, ExpandFlightId, FailureSource, GraphLimits, Handed, KeepFailure, ModelCheckpoint,
+    Output, Refusal, SegmentHolders, StoreLoss, TailState, ceilings,
 };
 
 /// Parameters for a cross-replica (`ToEngine::Follow`) streaming KV follow request.
@@ -174,11 +174,6 @@ pub enum Message {
     /// cache's lease, instead of being evicted. The reply is sent once no request remains and
     /// every lend the drain made ended.
     Drain(MigrationCause, Option<Instant>, bool, bool, Sender<()>),
-    /// Replies once the active drain has zero running, waiting, queued, or in-flight forward
-    /// batches (`running == 0 && in_flight == 0`), even while lent KV blocks still await
-    /// successor import, so idle per-epoch forward buffers (`StepPages`) can be released at once.
-    /// Dropped without replying if the drain is cancelled by `Resume`.
-    AwaitDrainIdle(Sender<()>),
     /// What a schedule of this scheduler is instantiated over (`Preparation`): the reply,
     /// which another thread instantiates a schedule with beside serving.
     Prepare(Sender<Preparation>),
@@ -266,6 +261,15 @@ pub enum Message {
         std::sync::Arc<[storage::protocol::CachedBlock]>,
         Sender<Vec<SegmentHolders>>,
     ),
+    /// The step-page chunks every rank of group `GroupId` maps, as the engine states them after
+    /// it mapped or released chunks or resized the group's `slots` region: a continuation whose
+    /// holder's row lies in a chunk now mapped is admitted ([`WorkerGroup::set_step_chunks`]).
+    StepChunks(storage::runtime::GroupId, crate::storage::pool::StepChunks),
+    /// The holders of each mapped step-page chunk of group `GroupId`, ascending by chunk: the
+    /// requests whose owners are attached on a row of the chunk's slots and not lent
+    /// ([`Scheduler::slot_holders`]). A release plan of the leaving epoch lists the chunks with
+    /// them.
+    SlotHolders(storage::runtime::GroupId, Sender<Vec<ChunkHolders>>),
     /// A release plan of the leaving epoch stands on device region `u8` (by number) from byte
     /// `u64` on: no page is placed and no cached block mapped there from now on; `None` lifts the
     /// region's fence ([`Scheduler::set_fence`]).
@@ -358,7 +362,6 @@ impl Message {
             Self::Resume => "Resume",
             Self::Relist => "Relist",
             Self::Drain(..) => "Drain",
-            Self::AwaitDrainIdle(..) => "AwaitDrainIdle",
             Self::Prepare(..) => "Prepare",
             Self::SetSchedule(..) => "SetSchedule",
             Self::RollbackSchedule(..) => "RollbackSchedule",
@@ -382,6 +385,8 @@ impl Message {
             Self::TailPages(..) => "TailPages",
             Self::TailDemand(..) => "TailDemand",
             Self::Holders(..) => "Holders",
+            Self::StepChunks(..) => "StepChunks",
+            Self::SlotHolders(..) => "SlotHolders",
             Self::Fence(..) => "Fence",
             Self::Unfence => "Unfence",
             Self::Hand(..) => "Hand",
@@ -1090,7 +1095,6 @@ impl Scheduler {
             Message::Drain(cause, deadline, shrink, lend, reply) => {
                 self.begin_drain(cause, deadline, shrink, lend, reply);
             }
-            Message::AwaitDrainIdle(reply) => self.await_drain_idle(reply),
             Message::Prepare(reply) => {
                 let _ = reply.send(self.schedule.preparation());
             }
@@ -1224,6 +1228,10 @@ impl Scheduler {
                 self.segment_holders(region, &starts, &blocks, reply);
             }
             Message::Answered { region, refusal } => self.answered(region, refusal),
+            Message::StepChunks(group, chunks) => self.set_step_chunks(group, chunks),
+            Message::SlotHolders(group, reply) => {
+                let _ = reply.send(self.slot_holders(group));
+            }
             Message::Fence(region, bytes) => self.set_fence(region, bytes),
             Message::Unfence => self.unfence(),
             Message::Hand(key, reply) => self.hand(key, reply),
@@ -1447,6 +1455,7 @@ impl Scheduler {
         self.perform();
         self.flush_deferred_lends();
         self.respond_to_drain();
+        self.report_vacant_chunks();
         self.give_back();
 
         self.pair.flush(self.executor.as_ref());
