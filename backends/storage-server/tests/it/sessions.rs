@@ -1932,10 +1932,21 @@ fn attach_host_part_and_detach_releases_switch_host_memory() {
 
     // Detaching session 1 keeps the region alive while session 2 still names it.
     assert!(!head1.detach_host(switch_name.clone()).unwrap());
-    let mut enlarged = attachment;
+    let mut enlarged = attachment.clone();
     enlarged.region.units = 9;
     assert_eq!(head2.attach_host(enlarged).unwrap(), (reg1, 9));
     assert_eq!(head2.region_state(switch_name.clone()).unwrap().1, Some(9));
+
+    // A request past the region's address range (12 units) is refused with the units it lacks
+    // instead of being granted in part, so the engine never stores past what it holds.
+    let mut beyond = attachment;
+    beyond.region.units = 13;
+    let refusal = head2.attach_host(beyond).unwrap_err().to_string();
+    assert!(
+        refusal.contains("grants 12 of the 13 units")
+            && refusal.contains("lacks 1 units (4096 bytes)"),
+        "a short grant must be refused with the exact units it lacks: {refusal}"
+    );
 
     // Detaching session 2 retires the region immediately and frees its host part.
     assert!(head2.detach_host(switch_name.clone()).unwrap());
@@ -2037,14 +2048,15 @@ fn reopened_host_region_after_retire_preserves_pool_limit_across_smaller_reattac
 
     // 2. Next switch reopens the SAME canonical region with a smaller caller `limit = 4, units = 2`.
     //    Storage Server MUST return `BufferPool`'s authoritative limit `8` and size `HostPart` to
-    //    `8` units so sibling session 2's growth to `units = 8` never overflows the memfd.
+    //    `8` units so sibling session 2's six units, which grow the region to `units = 8`, never
+    //    overflow the memfd.
     let (reg_reopen, units_reopen, limit_reopen) = head1
         .attach_host_with_limit(make_attach(&switch_name, 2, 4, true))
         .unwrap();
     assert_eq!((reg_reopen, units_reopen, limit_reopen), (reg1, 2, 8));
 
     let (reg_sib, units_sib, limit_sib) = head2
-        .attach_host_with_limit(make_attach(&switch_name, 8, 12, true))
+        .attach_host_with_limit(make_attach(&switch_name, 6, 12, true))
         .unwrap();
     assert_eq!((reg_sib, units_sib, limit_sib), (reg1, 8, 8));
 

@@ -1465,9 +1465,16 @@ impl Sessions {
                 reservations: BTreeMap::new(),
             }),
         };
+        // What this session was granted: the region's units past the other sessions'
+        // reservations. A grant short of the request is refused below with the units it lacks,
+        // so the engine never stores past what it holds.
+        let mut short = None;
         if local {
             let reserved = attach.region.units.min(units.saturating_sub(others));
             record.reservations.insert(pool, reserved);
+            if reserved < attach.region.units {
+                short = Some((reserved, others));
+            }
         }
         let effective_limit = record.limit;
         self.persistent
@@ -1480,6 +1487,17 @@ impl Sessions {
             && !session.host_regions.contains(&attach.region.name)
         {
             session.host_regions.push(attach.region.name.clone());
+        }
+        if let Some((granted, others)) = short {
+            let lacking = attach.region.units - granted;
+            return Err(invalid(&format!(
+                "host region {} grants {granted} of the {} units this session asks for and \
+                 lacks {lacking} units ({} bytes): it holds {units} units within an address \
+                 range of {effective_limit}, {others} of them reserved by other sessions",
+                attach.region.name,
+                attach.region.units,
+                u64::from(lacking).saturating_mul(attach.region.unit_bytes),
+            )));
         }
         Ok(Handling::Response(
             Response::HostAttached {
