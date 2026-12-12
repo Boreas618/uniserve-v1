@@ -6,6 +6,8 @@
 EXTENDS KvInductive, KvProof, KvFrame, TLAPS
 
 USE Sizes, Design
+(* The host blocks a lend or a transfer holds are read through.           *)
+USE DEF HostHeld
 
 -----------------------------------------------------------------------------
 (* EndBatch                                                                *)
@@ -203,7 +205,7 @@ LEMMA Launch_TasksOk ==
     <2>1. TaskOk(t)
       BY TasksOkEach DEF IndInv
     <2> QED
-      BY <1>1, <1>2, <2>1, Launch_Effect, TaskOkCopies
+      BY <1>1, <1>2, <2>1, Launch_Effect, TaskOkCopies DEF rare
   <1>4. TrialVisibility'
     BY Launch_Copies, Launch_Effect DEF IndInv, TrialVisibility, MadeBy
   <1> QED
@@ -234,6 +236,7 @@ LEMMA Launch_Rows ==
   ASSUME IndInv, NEW g \in Groups, Launch(g), NEW o \in Owners, NEW p \in Rows,
          dbt[g][o][p].u # NONE
   PROVE  /\ dbt[g][o][p].u \notin free
+         /\ dbt[g][o][p].u \notin HostUnits
          /\ alloc[dbt[g][o][p].u] \in {o, "shared"}
          /\ dbt[g][o][p].u \in Units => LiesIn(dbt[g][o][p].u, g) \in valid[dbt[g][o][p].u]
          /\ Covered(NewBatch(g), o, dbt[g][o][p].u)
@@ -257,6 +260,7 @@ LEMMA Launch_Rows ==
              /\ table[o][p].k = "private"
              /\ ~\E d \in deferred : d.kind \in {"commit", "replicate"} /\ u \in d.units
              /\ ~\E t \in tasks : t.kind = "replicate" /\ u \in t.units
+             /\ ~\E t \in tasks : u \in Reads(t)
     BY DEF IndInv, TablesMapped
   <1>3. /\ ~\E d \in deferred : d.kind = "lend" /\ d.o = o
         /\ ~\E t \in tasks : t.kind = "lend" /\ t.o = o
@@ -294,14 +298,17 @@ LEMMA Launch_Rows ==
         BY CrossingsOkEach DEF IndInv, CrossTaskOk
       <3> QED
         BY <2>2, <3>1
-    (* What an import or a borrow reads is a device block, not a slot row. *)
+    (* What an import or a borrow reads is a device or host block, not a   *)
+    (* slot row.                                                            *)
     <2>6. \A t \in tasks : u \notin Reads(t)
-      <3>1. \A t \in tasks : Reads(t) \subseteq Units
+      <3>1. \A t \in tasks : Reads(t) \subseteq Units \cup HostUnits
         BY DEF IndInv, TasksOk, Reads
       <3> QED
         BY <2>2, <3>1
+    <2>7. u \notin HostUnits
+      BY <2>2
     <2> QED
-      BY <1>6, <1>7, <2>2, <2>3, <2>4, <2>5, <2>6
+      BY <1>6, <1>7, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7
   <1>9. CASE p \in Positions
     <2>1. /\ table[o][p].u = u /\ u \in Units
           /\ table[o][p].k = "private" => alloc[u] = o
@@ -317,21 +324,14 @@ LEMMA Launch_Rows ==
         BY <1>2, <1>9, <2>1, <2>3 DEF IndInv, Tables
       <3> QED
         BY <2>3, <3>1 DEF IndInv, RequestsOk, FreezesRow
-    (* A block a batch may write is its owner's private one; what an import *)
-    (* or a borrow reads is shared or a lent or gone owner's, and a lent     *)
-    (* owner's rows are in no table.                                         *)
+    (* A block a batch may write is named writable by its table, which     *)
+    (* names writable no block a task reads (TablesMapped).                 *)
     <2>4. dbt[g][o][p].w => \A t \in tasks : u \notin Reads(t)
-      <3> SUFFICES ASSUME dbt[g][o][p].w, NEW t \in tasks, u \in Reads(t) PROVE FALSE
-        OBVIOUS
-      <3>1. alloc[u] = o
-        BY <1>2, <1>9, <2>1
-      <3>2. \/ alloc[u] = "shared"
-            \/ alloc[u] \in Owners /\ (Live(alloc[u]) => \E x \in tasks : x.kind = "lend" /\ x.o = alloc[u])
-        BY DEF IndInv, TasksOk
-      <3> QED
-        BY <1>2, <1>3, <3>1, <3>2
+      BY <1>2, <1>9
+    <2>5. u \notin HostUnits
+      BY <2>1
     <2> QED
-      BY <1>2, <1>6, <1>7, <1>9, <2>1, <2>2, <2>3, <2>4
+      BY <1>2, <1>6, <1>7, <1>9, <2>1, <2>2, <2>3, <2>4, <2>5
   <1> QED
     BY <1>8, <1>9 DEF Rows
 
@@ -355,6 +355,7 @@ LEMMA Launch_BatchesOk ==
   (* The rows the new batch addresses.                                     *)
   <1>3. ASSUME NEW o \in Owners, NEW p \in Rows, dbt[g][o][p].u # NONE
         PROVE  /\ dbt[g][o][p].u \notin free
+               /\ dbt[g][o][p].u \notin HostUnits
                /\ alloc[dbt[g][o][p].u] \in {o, "shared"}
                /\ dbt[g][o][p].u \in Units => LiesIn(dbt[g][o][p].u, g) \in valid[dbt[g][o][p].u]
                /\ Covered(nb, o, dbt[g][o][p].u)
@@ -369,6 +370,7 @@ LEMMA Launch_BatchesOk ==
     BY <1>0, <1>3, Launch_Rows
   <1>4. /\ \A x \in nb.reads :
              /\ x[1] \in Owners /\ x[2] \notin free' /\ alloc'[x[2]] \in {x[1], "shared"}
+             /\ x[2] \notin HostUnits
              /\ (x[2] \in Units => LiesIn(x[2], nb.g) \in valid'[x[2]])
              /\ Covered(nb, x[1], x[2])'
         /\ \A x \in nb.writes :
@@ -652,8 +654,10 @@ LEMMA ExecFinish_CopiesOk ==
     <2>1. /\ \A x \in copies' : \E y \in copies : SameCopy(x, y)
           /\ \A x \in copies' : x.seq <= launched'[x.g] /\ (x.done => x.seq > 0)
       BY <1>1, <1>2 DEF SameCopy
+    <2>0. \A x, y \in copies : x.id = y.id => x = y
+      BY DEF IndInv, CopiesOk
     <2>2. \A x, y \in copies' : x.id = y.id => x = y
-      BY <1>1, <1>2 DEF IndInv, CopiesOk
+      BY <1>1, <1>2, <2>0
     <2> QED
       BY <1>3, <2>1, <2>2, CopiesMap DEF IndInv
   <1>5. DeferredOk'
@@ -670,7 +674,7 @@ LEMMA ExecFinish_CopiesOk ==
       <3>1. TaskOk(t)
         BY TasksOkEach DEF IndInv
       <3> QED
-        BY <1>3, <2>1, <2>4, <3>1, ExecFinish_Effect, TaskOkCopies
+        BY <1>3, <2>1, <2>4, <3>1, ExecFinish_Effect, TaskOkCopies DEF rare
     <2>3. TrialVisibility'
       BY <1>1, <1>2, ExecFinish_Effect DEF IndInv, TrialVisibility, MadeBy
     <2> QED

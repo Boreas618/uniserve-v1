@@ -6,8 +6,9 @@
 EXTENDS KvInductive, KvProof, KvFrame, TLAPS
 
 USE Sizes, Design
-(* A reader's row and the readers of an owner's class are read through.   *)
-USE DEF ReaderRow, ReadersOf
+(* A reader's row, the readers of an owner's class and the host blocks a  *)
+(* lend holds are read through.                                           *)
+USE DEF ReaderRow, ReadersOf, HostHeld
 
 (* Taking a request keeps CrossingsOk when it adds no crossing, leaves the *)
 (* crossings' tasks, the copies, groups, caches and validity alone,        *)
@@ -49,21 +50,23 @@ LEMMA CrossingsTake ==
     BY <1>1, <1>2, CrossingsOkEach
 
 (* The tasks stay as IndInv describes them across a step that adds none,   *)
-(* lends no owner that imports, keeps the allocation of what they hold,    *)
-(* attaches no owner, keeps a lent live owner's lend and table, and leaves *)
-(* an import's new blocks to it alone and its positions free.             *)
+(* lends no owner that imports, keeps the allocation of what they hold and *)
+(* where their blocks are valid, attaches no owner, keeps a lent live       *)
+(* owner's lend, leaves an import's new blocks to it alone and its         *)
+(* positions free, and leaves the host blocks of a lend or a transfer's    *)
+(* borrow to it, at positions its owner's table leaves empty.              *)
 LEMMA TasksStay ==
   ASSUME TasksOk,
          \A x \in tasks' : x \in tasks,
-         \A x \in tasks : \A u \in x.units : alloc'[u] = alloc[u],
+         UNCHANGED <<valid, lost>>,
+         \A x \in tasks' : \A u \in x.units : alloc'[u] = alloc[u],
          \A x \in tasks : x.kind = "prefetch" => alloc'[x.h] = alloc[x.h],
          \A x \in tasks : x.kind = "put" => hcache'[x.k] = hcache[x.k] /\ vis'[x.k].h = vis[x.k].h,
          \A q \in Owners : ostate[q] # "new" => ostate'[q] # "new",
          \A q \in Owners : ostate'[q] = "live" => ostate[q] = "live",
          \A q \in Owners :
            (ostate'[q] = "live" /\ \E x \in tasks : x.kind = "lend" /\ x.o = q) =>
-               /\ \E x \in tasks' : x.kind = "lend" /\ x.o = q
-               /\ TableUnits(q)' = TableUnits(q),
+               \E x \in tasks' : x.kind = "lend" /\ x.o = q,
          \A x \in tasks : x.kind = "import" =>
            /\ \A u \in x.writes :
                 /\ \A q \in Owners, p \in Positions : table'[q][p].u # u
@@ -80,7 +83,12 @@ LEMMA TasksStay ==
              /\ \A d \in deferred' : u \notin d.units
              /\ \A c \in copies' : c.read # u /\ c.write # u,
          \A x \in tasks' : x.kind = "lend" =>
-           ostate'[x.o] = "live" /\ ~\E d \in deferred' : d.kind = "lend" /\ d.o = x.o
+           /\ ostate'[x.o] = "live" /\ ~\E d \in deferred' : d.kind = "lend" /\ d.o = x.o
+           /\ \A y \in x.places : table'[x.o][y[1]] = Empty,
+         \A x \in tasks' : (x.kind = "lend" \/ (x.kind = "borrow" /\ x.to # NONE)) =>
+           \A u \in x.units :
+             /\ \A d \in deferred' : u \notin d.units
+             /\ \A c \in copies' : c.read # u /\ c.write # u
   PROVE  TasksOk'
   <1> SUFFICES ASSUME NEW t \in tasks' PROVE TaskOk(t)'
     BY TasksOkEach
@@ -91,15 +99,20 @@ LEMMA TasksStay ==
   <1>3. \A q \in Owners : Importing(q)' => Importing(q)
     BY DEF Importing
   <1>4. t.kind = "lend" =>
-          /\ ostate'[t.o] = "live" /\ t.units = {}
+          /\ ostate'[t.o] = "live"
           /\ \A x \in tasks' : (x.kind = "lend" /\ x.o = t.o) => x = t
           /\ ~\E d \in deferred' : d.kind = "lend" /\ d.o = t.o
           /\ ~Importing(t.o)'
+          /\ \A x \in t.places : table'[t.o][x[1]] = Empty
     BY <1>1, <1>3 DEF TaskOk
-  <1>5. (t.kind = "borrow" /\ ostate'[t.o] = "live") =>
-          /\ \E x \in tasks' : x.kind = "lend" /\ x.o = t.o
-          /\ t.units = TableUnits(t.o)'
+  <1>5. /\ (t.kind = "borrow" /\ t.to = NONE /\ ostate'[t.o] = "live") =>
+             \E x \in tasks' : x.kind = "lend" /\ x.o = t.o
+        /\ (t.kind = "borrow" /\ t.to # NONE) =>
+             /\ ostate'[t.o] # "live"
+             /\ \A x \in tasks' : (x.kind = "borrow" /\ x.to # NONE /\ x.o = t.o) => x = t
     BY <1>1 DEF TaskOk, Live
+  <1>11. (t.kind = "lend" \/ (t.kind = "borrow" /\ t.to # NONE)) => HostHeld(t)'
+    BY <1>1 DEF TaskOk
   <1>6. t.kind = "import" =>
           /\ \A u \in t.writes :
                /\ alloc'[u] = t.o
@@ -114,10 +127,10 @@ LEMMA TasksStay ==
                \A x \in t.places : table'[t.o][x[1]] = Empty /\ ~CopyFor(t.o, x[1])'
     BY <1>1, <1>2 DEF TaskOk
   <1>7. \A u \in Reads(t) :
-          \/ alloc'[u] = "shared"
-          \/ alloc'[u] \in Owners /\ (ostate'[alloc'[u]] = "live" =>
-                                        \E x \in tasks' : x.kind = "lend" /\ x.o = alloc'[u])
-    BY <1>1, <1>2 DEF TaskOk, Live
+          /\ alloc'[u] \in Owners \cup {"shared"}
+          /\ valid'[u] # {}
+          /\ u \in HostUnits => alloc'[u] \in Owners
+    BY <1>1, <1>2 DEF TaskOk
   <1>8. t.kind = "prefetch" =>
           /\ t.h \in HostUnits /\ alloc'[t.h] = "task"
           /\ \A x \in tasks' : (x.kind = "prefetch" /\ x.h = t.h) => x = t
@@ -132,7 +145,46 @@ LEMMA TasksStay ==
     <2> QED
       BY <2>1 DEF OrphanOk
   <1> QED
-    BY <1>1, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10 DEF TaskOk, Live
+    BY <1>1, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11 DEF TaskOk, Live
+
+(* A step that only adds deferred work keeps every copy as CopiesOk       *)
+(* states it, given that no copy's owner starts or stops lending and that  *)
+(* a swap's block is held by no other owner's commit.                      *)
+LEMMA CopiesDeferred ==
+  ASSUME CopiesOk,
+         UNCHANGED <<copies, ncopy, lost, launched, alloc, cache, hcache, valid, table, ostate,
+                     ogroup, tasks>>,
+         \A c \in copies : c.o \in Owners => Lending(c.o)' = Lending(c.o),
+         \A c \in copies : c.kind = "swap" =>
+           \A d \in deferred' : (d.kind = "commit" /\ c.read \in d.units) => d.o = c.o
+  PROVE  CopiesOk'
+  <1> SUFFICES ASSUME NEW c \in copies PROVE CopyOk(c)'
+    BY CopiesOkEach
+  <1>1. CopyOk(c)
+    BY CopiesOkEach
+  <1> QED
+    BY <1>1 DEF CopyOk, Live
+
+(* The host blocks a lend or a transfer holds are its own: no deferred     *)
+(* work holds them and no copy reads or writes them; a lend's positions     *)
+(* are empty in its owner's table.                                         *)
+LEMMA LentHeld ==
+  ASSUME TasksOk, NEW t \in tasks, t.kind = "lend" \/ (t.kind = "borrow" /\ t.to # NONE)
+  PROVE  /\ t.units \subseteq HostUnits /\ t.o \in Owners
+         /\ t.places \subseteq Positions \X HostUnits
+         /\ \A u \in t.units : /\ \A d \in deferred : u \notin d.units
+                              /\ \A c \in copies : c.read # u /\ c.write # u
+         /\ t.kind = "lend" => \A y \in t.places : table[t.o][y[1]] = Empty
+  <1>1. TaskOk(t)
+    BY TasksOkEach
+  <1>2. HostHeld(t) /\ (t.kind = "lend" => \A y \in t.places : table[t.o][y[1]] = Empty)
+    BY <1>1 DEF TaskOk
+  <1>3. t.units \subseteq HostUnits
+    BY <1>2 DEF HostHeld
+  <1>4. t.o \in Owners
+    BY <1>1 DEF TaskOk
+  <1> QED
+    BY <1>2, <1>3, <1>4 DEF HostHeld
 
 -----------------------------------------------------------------------------
 (* TakeFinish                                                              *)
@@ -214,10 +266,18 @@ LEMMA TakeFinish_Inv ==
         BY <3>2, <3>3
     <2>8. CopiesOk' /\ TasksOk'
       <3>1. CopiesOk'
-        <4>1. SUFFICES ASSUME NEW c \in copies PROVE CopyOk(c)'
-          BY <1>1, CopiesOkEach
+        <4>1. \A c \in copies : c.kind = "swap" =>
+                \A d \in deferred' : (d.kind = "commit" /\ c.read \in d.units) => d.o = c.o
+          <5> SUFFICES ASSUME NEW c \in copies, c.kind = "swap", NEW d \in deferred',
+                              d.kind = "commit", c.read \in d.units
+                       PROVE  d.o = c.o
+            OBVIOUS
+          <5>1. d \in deferred
+            BY <1>4, <2>1
+          <5> QED
+            BY <5>1, CopiesOkEach DEF IndInv, CopyOk
         <4> QED
-          BY <1>1, <2>3, CopiesOkEach DEF CopyOk, Live, Mem, IndInv
+          BY <1>1, <2>3, <4>1, CopiesDeferred DEF IndInv
       <3>2. TasksOk'
         <4>1. SUFFICES ASSUME NEW t \in tasks PROVE TaskOk(t)'
           BY <1>1, TasksOkEach
@@ -354,12 +414,28 @@ LEMMA TakeLend_Inv ==
         BY <3>2, <3>3
     <2>12. CopiesOk' /\ TasksOk'
       <3>1. CopiesOk'
-        <4>1. SUFFICES ASSUME NEW c \in copies PROVE CopyOk(c)'
-          BY <1>1, CopiesOkEach
-        <4>2. CopyOk(c) /\ c.o # r.o
-          BY <1>4, CopiesOkEach DEF IndInv
+        <4>2. \A x \in copies : x.o # r.o
+          BY <1>4
+        <4>3. \A x \in copies : x.kind = "swap" =>
+                \A d \in deferred' : (d.kind = "commit" /\ x.read \in d.units) => d.o = x.o
+          <5> SUFFICES ASSUME NEW x \in copies, x.kind = "swap", NEW d \in deferred',
+                              d.kind = "commit", x.read \in d.units
+                       PROVE  d.o = x.o
+            OBVIOUS
+          <5>1. d \in deferred
+            BY <1>4, <2>1
+          <5> QED
+            BY <5>1, CopiesOkEach DEF IndInv, CopyOk
+        <4>4. \A x \in copies : x.o \in Owners => Lending(x.o)' = Lending(x.o)
+          <5> SUFFICES ASSUME NEW x \in copies, x.o \in Owners
+                       PROVE  Lending(x.o)' = Lending(x.o)
+            OBVIOUS
+          <5>1. x.o # r.o
+            BY <4>2
+          <5> QED
+            BY <2>3, <5>1 DEF Lending
         <4> QED
-          BY <1>1, <2>3, <4>2 DEF CopyOk, Live, Mem
+          BY <1>1, <4>3, <4>4, CopiesDeferred DEF IndInv
       <3>2. TasksOk'
         <4>0. TasksOk
           BY DEF IndInv
@@ -418,8 +494,19 @@ LEMMA TakeLend_Inv ==
                   /\ \A d \in deferred' : u \notin d.units
                   /\ \A c \in copies' : c.read # u /\ c.write # u
           BY <1>1, <1>4, <2>1 DEF IndInv, TasksOk
+        (* The lend that waits holds nothing, and no table changes.         *)
+        <4>6. /\ UNCHANGED <<valid, lost>>
+              /\ \A x \in tasks' : x.kind = "lend" => \A y \in x.places : table'[x.o][y[1]] = Empty
+              /\ \A x \in tasks' : (x.kind = "lend" \/ (x.kind = "borrow" /\ x.to # NONE)) =>
+                   \A u \in x.units :
+                     /\ \A d \in deferred' : u \notin d.units
+                     /\ \A c \in copies' : c.read # u /\ c.write # u
+          <5>1. \A d \in deferred' : d \in deferred \/ d.units = {}
+            BY <1>4, <2>1
+          <5> QED
+            BY <1>1, <5>1, LentHeld DEF IndInv
         <4> QED
-          BY <4>0, <4>1, <4>2, <4>3, <4>4, <4>5, TasksStay
+          BY <4>0, <4>1, <4>2, <4>3, <4>4, <4>5, <4>6, TasksStay
       <3> QED
         BY <3>1, <3>2
     <2>16. CrossingsOk' /\ CopiesPlaced' /\ CrossingsPlaced' /\ ImportsPlaced'
@@ -644,10 +731,29 @@ LEMMA TakeCommit_Inv ==
         BY <3>2, <3>3
     <2>12. CopiesOk' /\ TasksOk'
       <3>1. CopiesOk'
-        <4>1. SUFFICES ASSUME NEW c \in copies PROVE CopyOk(c)'
-          BY <1>1, CopiesOkEach
+        (* A swap that reads the committed block is of the block's owner,   *)
+        (* the owner whose commit waits.                                    *)
+        <4>1. \A c \in copies : c.kind = "swap" =>
+                \A d \in deferred' : (d.kind = "commit" /\ c.read \in d.units) => d.o = c.o
+          <5> SUFFICES ASSUME NEW c \in copies, c.kind = "swap", NEW d \in deferred',
+                              d.kind = "commit", c.read \in d.units
+                       PROVE  d.o = c.o
+            OBVIOUS
+          <5>1. CopyOk(c)
+            BY CopiesOkEach DEF IndInv
+          <5>2. CASE d \in deferred
+            BY <5>1, <5>2 DEF CopyOk
+          <5>3. CASE d = nd
+            <6>1. c.read = u /\ d.o = r.o
+              BY <5>3, <2>3
+            <6>2. alloc[c.read] \in {c.o, "shared"} /\ c.o \in Owners
+              BY <5>1 DEF CopyOk
+            <6> QED
+              BY <6>1, <6>2, <2>2, <2>4
+          <5> QED
+            BY <1>4, <2>1, <5>2, <5>3
         <4> QED
-          BY <1>1, <2>6, CopiesOkEach DEF CopyOk, Live, Mem, IndInv
+          BY <1>1, <2>6, <4>1, CopiesDeferred DEF IndInv
       <3>2. TasksOk'
         <4>0. TasksOk
           BY DEF IndInv
@@ -723,8 +829,21 @@ LEMMA TakeCommit_Inv ==
             BY <2>2, <5>1
           <5> QED
             BY <1>1, <1>4, <2>1, <2>3, <5>1, <5>2
+        (* The commit holds a device block, and no table changes.           *)
+        <4>6. /\ UNCHANGED <<valid, lost>>
+              /\ \A x \in tasks' : x.kind = "lend" => \A y \in x.places : table'[x.o][y[1]] = Empty
+              /\ \A x \in tasks' : (x.kind = "lend" \/ (x.kind = "borrow" /\ x.to # NONE)) =>
+                   \A v \in x.units :
+                     /\ \A e \in deferred' : v \notin e.units
+                     /\ \A c \in copies' : c.read # v /\ c.write # v
+          <5>1. u \in Units
+            BY <2>4
+          <5>2. \A d \in deferred' : d \in deferred \/ d.units = {u}
+            BY <1>4, <2>1, <2>3
+          <5> QED
+            BY <1>1, <5>1, <5>2, LentHeld DEF IndInv
         <4> QED
-          BY <4>0, <4>1, <4>2, <4>3, <4>4, <4>5, TasksStay
+          BY <4>0, <4>1, <4>2, <4>3, <4>4, <4>5, <4>6, TasksStay
       <3> QED
         BY <3>1, <3>2
     <2>13. LendingUnmapped'
@@ -1097,20 +1216,36 @@ LEMMA TakeRelease_Taken ==
         BY <2>3, DeferredOkEach DEF IndInv
       <3>2. d.kind = "commit" => \A u \in d.units : u \in AllUnits /\ Held(u)'
         BY <1>0, <1>7, <2>3, <3>1 DEF DeferOk, Held, HeldIn, AllUnits
+      (* What the deferred work holds stays held, so keeps its allocation.   *)
+      <3>3. d.kind = "release" => \A u \in d.units : alloc'[u] = alloc[u]
+        <4> SUFFICES ASSUME d.kind = "release", NEW u \in d.units PROVE alloc'[u] = alloc[u]
+          OBVIOUS
+        <4>1. u \in AllUnits
+          BY <3>1 DEF DeferOk
+        <4>2. d \in deferred'
+          BY <1>7, <2>3
+        <4>3. Held(u)'
+          BY <4>2 DEF Held, HeldIn
+        <4> QED
+          BY <1>7, <4>1, <4>3
       <3> QED
-        BY <1>1, <1>4, <1>5, <1>6, <1>7, <2>2, <3>1, <3>2 DEF DeferOk, Importing
+        BY <1>1, <1>4, <1>5, <1>6, <1>7, <2>2, <3>1, <3>2, <3>3 DEF DeferOk, Importing
     <2>4. CASE d = NR
       <3>1. /\ \A o \in Owners : oslot[o] \notin U
             /\ \A o \in Owners, p \in Positions : table'[o][p].k = "private" => table'[o][p].u \notin U
             /\ \A c \in copies : ~c.fill => c.write \notin U
+            /\ U \subseteq AllUnits /\ \A u \in U : u \notin HostUnits
         <4>1. \A o \in Owners : oslot[o] \notin U
           BY <1>0, <1>4 DEF OwnerTyped
         <4>2. \A o \in Owners, p \in Positions : table'[o][p].k = "private" => table'[o][p].u \notin U
           BY <1>4, <2>2 DEF Empty
         <4>3. \A c \in copies : ~c.fill => c.write \notin U
           BY <1>4, <1>6 DEF IndInv, CopiesOk
+        (* The release holds device blocks of the owner's table.              *)
+        <4>4. U \subseteq AllUnits /\ \A u \in U : u \notin HostUnits
+          BY <1>4 DEF AllUnits
         <4> QED
-          BY <4>1, <4>2, <4>3
+          BY <4>1, <4>2, <4>3, <4>4
       <3> QED
         BY <1>4, <1>5, <2>4, <3>1 DEF DeferOk
     <2> QED
@@ -1129,8 +1264,23 @@ LEMMA TakeRelease_Taken ==
         BY <1>4, <3>2 DEF Empty, AllUnits
       <3>5. c.kind \in {"clone", "load"} => table'[c.o][c.p] = Empty
         BY <1>4, <3>2 DEF CopyOk
+      (* A swap's owner lends, so the release, refused to a lent owner, is   *)
+      (* of another owner.                                                   *)
+      <3>6. (c.kind = "swap" /\ Live(c.o)) => table'[c.o][c.p] = table[c.o][c.p]
+        <4> SUFFICES ASSUME c.kind = "swap", Live(c.o) PROVE table'[c.o][c.p] = table[c.o][c.p]
+          OBVIOUS
+        <4>1. c.o \in Owners /\ c.p \in Positions /\ \E t \in tasks : t.kind = "lend" /\ t.o = c.o
+          BY <3>2 DEF CopyOk
+        <4> QED
+          BY <4>1, <1>4
+      <3>7. alloc'[c.read] = alloc[c.read] /\ alloc'[c.write] = alloc[c.write]
+        BY <1>7, <3>2, <3>3
+      <3>8. \A d \in deferred' : d.kind = "commit" => d \in deferred
+        BY <1>5, <1>7
+      <3>9. CopyOk(c)
+        BY <3>2
       <3> QED
-        BY <1>1, <1>7, <2>1, <3>2, <3>3, <3>4, <3>5 DEF CopyOk, Live, Mem
+        BY <1>1, <2>1, <3>4, <3>5, <3>6, <3>7, <3>8, <3>9 DEF CopyOk, Live, Mem
     <2>3. TasksOk'
       <3>1. /\ \A x \in tasks : \A u \in x.units : alloc'[u] = alloc[u]
             /\ \A x \in tasks : x.kind = "prefetch" => alloc'[x.h] = alloc[x.h]
@@ -1225,8 +1375,54 @@ LEMMA TakeRelease_Taken ==
           BY <1>5, <3>3, <3>5, <4>1
       <3>8. TasksOk
         BY DEF IndInv
+      (* The release holds device blocks of the owner's table; a lend's or  *)
+      (* a transfer's host blocks stay its own, at positions still empty.   *)
+      <3>10. /\ UNCHANGED <<valid, lost>>
+             /\ \A x \in tasks' : x.kind = "lend" => \A y \in x.places : table'[x.o][y[1]] = Empty
+             /\ \A x \in tasks' : (x.kind = "lend" \/ (x.kind = "borrow" /\ x.to # NONE)) =>
+                  \A u \in x.units :
+                    /\ \A d \in deferred' : u \notin d.units
+                    /\ \A c \in copies' : c.read # u /\ c.write # u
+        <4>1. \A u \in U : u \in Units
+          BY <1>4 DEF RelUnits, OwnerTyped, Empty, Private, Shared
+        <4>2. \A d \in deferred' : d \in deferred \/ d.units = U
+          BY <1>5, <1>7
+        <4>3. \A x \in tasks : x.kind = "lend" =>
+                \A y \in x.places : table[x.o][y[1]] = Empty => table'[x.o][y[1]] = Empty
+          <5> SUFFICES ASSUME NEW x \in tasks, x.kind = "lend", NEW y \in x.places,
+                              table[x.o][y[1]] = Empty
+                       PROVE  table'[x.o][y[1]] = Empty
+            OBVIOUS
+          <5>1. x.o \in Owners /\ y[1] \in Positions
+            BY LentHeld DEF IndInv
+          <5> QED
+            BY <5>1, <1>4 DEF Empty
+        <4>4. UNCHANGED <<valid, lost>>
+          BY <1>1
+        <4>5. \A x \in tasks' : x.kind = "lend" => \A y \in x.places : table'[x.o][y[1]] = Empty
+          BY <4>3, LentHeld DEF IndInv
+        <4>6. \A x \in tasks' : (x.kind = "lend" \/ (x.kind = "borrow" /\ x.to # NONE)) =>
+                \A u \in x.units :
+                  /\ \A d \in deferred' : u \notin d.units
+                  /\ \A c \in copies' : c.read # u /\ c.write # u
+          <5> SUFFICES ASSUME NEW x \in tasks',
+                              x.kind = "lend" \/ (x.kind = "borrow" /\ x.to # NONE),
+                              NEW u \in x.units
+                       PROVE  /\ \A d \in deferred' : u \notin d.units
+                              /\ \A c \in copies' : c.read # u /\ c.write # u
+            OBVIOUS
+          <5>1. /\ u \in HostUnits
+                /\ \A d \in deferred : u \notin d.units
+                /\ \A c \in copies : c.read # u /\ c.write # u
+            BY LentHeld DEF IndInv
+          <5>2. u \notin U
+            BY <4>1, <5>1, Sizes
+          <5> QED
+            BY <4>2, <5>1, <5>2
+        <4> QED
+          BY <4>4, <4>5, <4>6
       <3> QED
-        BY <3>1, <3>2, <3>4, <3>6, <3>7, <3>8, <3>9, TasksStay
+        BY <3>1, <3>2, <3>4, <3>6, <3>7, <3>8, <3>9, <3>10, TasksStay
     <2> QED
       BY <2>2, <2>3
   <1>14. LendingUnmapped' /\ TablesMapped' /\ HandoffOk'
@@ -1361,9 +1557,11 @@ LEMMA TakeRelease_Inv ==
 -----------------------------------------------------------------------------
 (* TakeDetach                                                              *)
 
-(* The blocks and slot row a detach takes away, and the owner's table and  *)
-(* slot without them.                                                      *)
-DetUnits(r) == ({table[r.o][p].u : p \in Positions} \cup {oslot[r.o]}) \ {NONE}
+(* The blocks and slot row a detach takes away, with the host blocks the   *)
+(* owner's lend holds since swaps moved its positions to the host, and the *)
+(* owner's table and slot without them.                                    *)
+LentUnits(r) == UNION {t.units : t \in {x \in tasks : x.kind = "lend" /\ x.o = r.o}}
+DetUnits(r) == ({table[r.o][p].u : p \in Positions} \cup {oslot[r.o]} \cup LentUnits(r)) \ {NONE}
 DetTable(r) == [table EXCEPT ![r.o] = [p \in Positions |-> Empty]]
 DetSlot(r) == [oslot EXCEPT ![r.o] = NONE]
 (* The tasks without the owner's lend, which ends with it.                 *)
@@ -1408,10 +1606,11 @@ LEMMA TakeDetach_Effect ==
                extra == IF keeps THEN {} ELSE UNION {t.units : t \in mine}
                cps == IF "H5" \in Hazards THEN {c \in copies : c.o # r.o} ELSE copies
                let == UNION {{c.read, c.write} : c \in copies \ cps}
+               lent == UNION {t.units : t \in {x \in tasks : x.kind = "lend" /\ x.o = r.o}}
     <2>1. /\ tasks' = tsk
           /\ copies' = cps
           /\ ReleaseUnits(({table[r.o][p].u : p \in Positions} \cup {oslot[r.o]} \cup extra
-                              \cup let) \ {NONE},
+                              \cup let \cup lent) \ {NONE},
                           r.after,
                           [table EXCEPT ![r.o] = [p \in Positions |-> Empty]],
                           [oslot EXCEPT ![r.o] = NONE],
@@ -1421,13 +1620,13 @@ LEMMA TakeDetach_Effect ==
       BY <1>1, <1>4 DEF TakeDetach
     <2>2. /\ tsk = DetTasks(r)
           /\ cps = copies
-          /\ ({table[r.o][p].u : p \in Positions} \cup {oslot[r.o]} \cup extra \cup let) \ {NONE}
-               = DetUnits(r)
+          /\ ({table[r.o][p].u : p \in Positions} \cup {oslot[r.o]} \cup extra \cup let \cup lent)
+               \ {NONE} = DetUnits(r)
           /\ [table EXCEPT ![r.o] = [p \in Positions |-> Empty]] = DetTable(r)
           /\ [oslot EXCEPT ![r.o] = NONE] = DetSlot(r)
           /\ [ostate EXCEPT ![r.o] = IF @ = "live" THEN "gone" ELSE @]
                = [ostate EXCEPT ![r.o] = "gone"]
-      BY <1>1, <1>4 DEF DetTasks, DetUnits, DetTable, DetSlot
+      BY <1>1, <1>4 DEF DetTasks, DetUnits, DetTable, DetSlot, LentUnits
     <2>3. /\ tasks' = DetTasks(r)
           /\ copies' = copies
           /\ ReleaseUnits(DetUnits(r), r.after, DetTable(r), DetSlot(r), DetTasks(r), copies)
@@ -1461,8 +1660,8 @@ LEMMA TakeDetach_Facts ==
          /\ \A x \in Owners, p \in Positions :
               DetTable(r)[x][p] = IF x = r.o THEN Empty ELSE table[x][p]
          /\ \A x \in Owners : DetSlot(r)[x] = IF x = r.o THEN NONE ELSE oslot[x]
-         /\ DetUnits(r) = TableUnits(r.o) \cup {oslot[r.o]}
-         /\ TableUnits(r.o) \subseteq Units
+         /\ DetUnits(r) = TableUnits(r.o) \cup {oslot[r.o]} \cup LentUnits(r)
+         /\ TableUnits(r.o) \subseteq Units /\ LentUnits(r) \subseteq HostUnits
          /\ \A u \in DetUnits(r) : alloc[u] = r.o \/ alloc[u] = "shared"
          /\ \A x \in Owners, p \in Positions :
               (table[x][p].k = "private" /\ table[x][p].u \in DetUnits(r)) => x = r.o
@@ -1473,8 +1672,15 @@ LEMMA TakeDetach_Facts ==
               (\A x \in requests :
                  TakesRow(x, r.o, p) => b.g \in x.sg /\ (b.g \in x.by => x.after[b.g] >= b.seq))
               => r.after[b.g] >= b.seq
-         (* The owner's lend holds nothing.                                *)
-         /\ \A t \in tasks : (t.kind = "lend" /\ t.o = r.o) => t.units = {} /\ t.h = NONE
+         (* The owner's lend holds host blocks of its own, which nothing    *)
+         (* deferred and no copy holds, and no other lend or transfer.      *)
+         /\ \A t \in tasks : (t.kind = "lend" /\ t.o = r.o) => t.units \subseteq HostUnits /\ t.h = NONE
+         /\ \A u \in LentUnits(r) :
+              /\ alloc[u] = r.o
+              /\ \A d \in deferred : u \notin d.units
+              /\ \A c \in copies : c.read # u /\ c.write # u
+         /\ \A t \in tasks : (t.kind = "lend" \/ (t.kind = "borrow" /\ t.to # NONE)) =>
+              \A u \in t.units : alloc[u] = t.o /\ u \in HostUnits
   <1>0. OwnerTyped /\ RequestTyped
     BY OwnerTypes, RequestTypes
   <1>1. r.o \in Owners /\ r.after \in Stamps
@@ -1485,10 +1691,22 @@ LEMMA TakeDetach_Facts ==
              DetTable(r)[x][p] = IF x = r.o THEN Empty ELSE table[x][p]
         /\ \A x \in Owners : DetSlot(r)[x] = IF x = r.o THEN NONE ELSE oslot[x]
     BY <1>0, <1>1 DEF DetTable, DetSlot, OwnerTyped
-  <1>4. TableUnits(r.o) \subseteq Units /\ DetUnits(r) = TableUnits(r.o) \cup {oslot[r.o]}
-    BY <1>0, <1>1, <1>2 DEF TableUnits, DetUnits, OwnerTyped, Empty, Private, Shared
-  <1>5. \A u \in TableUnits(r.o) : alloc[u] = r.o \/ alloc[u] = "shared"
-    BY <1>0, <1>1 DEF IndInv, Tables, TableUnits, OwnerTyped, Empty, Private, Shared
+  <1>11. /\ \A t \in tasks : (t.kind = "lend" /\ t.o = r.o) => t.units \subseteq HostUnits /\ t.h = NONE
+         /\ \A u \in LentUnits(r) :
+              /\ alloc[u] = r.o
+              /\ \A d \in deferred : u \notin d.units
+              /\ \A c \in copies : c.read # u /\ c.write # u
+         /\ \A t \in tasks : (t.kind = "lend" \/ (t.kind = "borrow" /\ t.to # NONE)) =>
+              \A u \in t.units : alloc[u] = t.o /\ u \in HostUnits
+    BY DEF IndInv, TasksOk, HostHeld, LentUnits
+  <1>4. /\ TableUnits(r.o) \subseteq Units /\ LentUnits(r) \subseteq HostUnits
+        /\ DetUnits(r) = TableUnits(r.o) \cup {oslot[r.o]} \cup LentUnits(r)
+    <2>1. LentUnits(r) \subseteq HostUnits /\ NONE \notin LentUnits(r)
+      BY <1>11 DEF LentUnits
+    <2> QED
+      BY <1>0, <1>1, <1>2, <2>1 DEF TableUnits, DetUnits, OwnerTyped, Empty, Private, Shared
+  <1>5. \A u \in TableUnits(r.o) \cup LentUnits(r) : alloc[u] = r.o \/ alloc[u] = "shared"
+    BY <1>0, <1>1, <1>11 DEF IndInv, Tables, TableUnits, OwnerTyped, Empty, Private, Shared
   <1>6. \A x \in Owners, p \in Positions :
           (table[x][p].k = "private" /\ table[x][p].u \in DetUnits(r)) => x = r.o
     <2> SUFFICES ASSUME NEW x \in Owners, NEW p \in Positions, table[x][p].k = "private",
@@ -1517,8 +1735,6 @@ LEMMA TakeDetach_Facts ==
               TakesRow(x, r.o, p) => b.g \in x.sg /\ (b.g \in x.by => x.after[b.g] >= b.seq))
            => r.after[b.g] >= b.seq
     BY DEF TakesRow
-  <1>11. \A t \in tasks : (t.kind = "lend" /\ t.o = r.o) => t.units = {} /\ t.h = NONE
-    BY DEF IndInv, TasksOk
   <1> QED
     BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11
 
@@ -1555,7 +1771,8 @@ LEMMA TakeDetach_Taken ==
         /\ \A x \in Owners, p \in Positions : table'[x][p] = IF x = r.o THEN Empty ELSE table[x][p]
         /\ \A x \in Owners : oslot'[x] = IF x = r.o THEN NONE ELSE oslot[x]
         /\ \A x \in Owners : ostate'[x] = IF x = r.o THEN "gone" ELSE ostate[x]
-        /\ U = TableUnits(r.o) \cup {oslot[r.o]} /\ TableUnits(r.o) \subseteq Units
+        /\ U = TableUnits(r.o) \cup {oslot[r.o]} \cup LentUnits(r) /\ TableUnits(r.o) \subseteq Units
+        /\ LentUnits(r) \subseteq HostUnits
         /\ \A u \in U : alloc[u] = r.o \/ alloc[u] = "shared"
         /\ \A x \in Owners, p \in Positions :
              (table[x][p].k = "private" /\ table[x][p].u \in U) => x = r.o
@@ -1566,16 +1783,25 @@ LEMMA TakeDetach_Taken ==
              (\A x \in requests :
                 TakesRow(x, r.o, p) => b.g \in x.sg /\ (b.g \in x.by => x.after[b.g] >= b.seq))
              => r.after[b.g] >= b.seq
-        /\ \A t \in tasks : (t.kind = "lend" /\ t.o = r.o) => t.units = {} /\ t.h = NONE
+        /\ \A t \in tasks : (t.kind = "lend" /\ t.o = r.o) => t.units \subseteq HostUnits /\ t.h = NONE
+        /\ \A u \in LentUnits(r) :
+             /\ alloc[u] = r.o
+             /\ \A d \in deferred : u \notin d.units
+             /\ \A c \in copies : c.read # u /\ c.write # u
+        /\ \A t \in tasks : (t.kind = "lend" \/ (t.kind = "borrow" /\ t.to # NONE)) =>
+             \A u \in t.units : alloc[u] = t.o /\ u \in HostUnits
     BY <1>0, <1>1, <1>2, TakeDetach_Facts DEF OwnerTyped
-  (* The tasks after the step are those before but the owner's lend, which *)
-  (* holds nothing.                                                        *)
+  (* The tasks after the step are those before but the owner's lend, whose *)
+  (* host blocks the detach takes away with the owner's table and slot.     *)
   <1>20. /\ \A t \in tasks' : t \in tasks
          /\ \A t \in tasks : ~(t.kind = "lend" /\ t.o = r.o) => t \in tasks'
          /\ \A t \in tasks : t.kind # "lend" => t \in tasks'
          /\ \A x \in AllUnits :
               (\E t \in tasks' : t.held /\ (x \in t.units \/ x = t.h))
-                <=> (\E t \in tasks : t.held /\ (x \in t.units \/ x = t.h))
+                => (\E t \in tasks : t.held /\ (x \in t.units \/ x = t.h))
+         /\ \A x \in AllUnits :
+              (\E t \in tasks : t.held /\ (x \in t.units \/ x = t.h))
+                => (\E t \in tasks' : t.held /\ (x \in t.units \/ x = t.h)) \/ x \in LentUnits(r)
          /\ \A o \in Owners : o # r.o =>
               ((\E t \in tasks' : t.kind = "lend" /\ t.o = o)
                  <=> (\E t \in tasks : t.kind = "lend" /\ t.o = o))
@@ -1585,7 +1811,7 @@ LEMMA TakeDetach_Taken ==
     <2>1. NONE \notin AllUnits
       BY DEF AllUnits
     <2> QED
-      BY <1>4, <2>1 DEF DetTasks, Crossings, Lending, Importing, ReleaseWait
+      BY <1>4, <2>1 DEF DetTasks, Crossings, Lending, Importing, ReleaseWait, LentUnits
   <1>5. /\ NR.kind = "release" /\ NR.units = U /\ NR.after = r.after
         /\ NR.o = NONE /\ NR.p = NONE /\ NR.k = NONE /\ NR.c = 0 /\ NR.g = NONE /\ NR.to = NONE
     BY <1>3 DEF ReleaseWait
@@ -1605,7 +1831,7 @@ LEMMA TakeDetach_Taken ==
                  \/ \E o \in Owners, p \in Positions : table'[o][p].u = x
                  \/ \E o \in Owners : oslot'[o] = x
                  \/ x \in U
-        /\ \A x \in U : (\E p \in Positions : table[r.o][p].u = x) \/ oslot[r.o] = x
+        /\ \A x \in U : (\E p \in Positions : table[r.o][p].u = x) \/ oslot[r.o] = x \/ x \in LentUnits(r)
         /\ \A o \in Owners, p \in Positions : table'[o][p].u # NONE => table'[o][p] = table[o][p]
         /\ \A o \in Owners : oslot'[o] # NONE => oslot'[o] = oslot[o]
     BY <1>4 DEF Empty, AllUnits, TableUnits
@@ -1621,7 +1847,10 @@ LEMMA TakeDetach_Taken ==
     <2>1. \A x : Held(x)' = HeldIn(x, table', oslot', cache, hcache, deferred', copies, tasks')
       BY DEF Held
     <2>2. \A x \in U : Held(x)
-      BY <1>4, <1>7 DEF Held, HeldIn
+      <3>1. \A x \in LentUnits(r) : \E t \in tasks : t.held /\ x \in t.units
+        BY TasksHeld DEF LentUnits
+      <3> QED
+        BY <1>4, <1>7, <3>1 DEF Held, HeldIn
     <2>3. AllocOwner'
       <3>1. \A x \in AllUnits : alloc'[x] = alloc[x] \/ alloc'[x] = NONE
         <4>1. CASE UNCHANGED alloc
@@ -1647,13 +1876,53 @@ LEMMA TakeDetach_Taken ==
         <4>2. \A x \in AllUnits :
                 HeldIn(x, table', oslot', cache, hcache, deferred', copies, tasks')
                   = HeldIn(x, table, oslot, cache, hcache, deferred, copies, tasks)
-          BY <1>4, <1>7, <1>20, <4>1 DEF HeldIn
+          <5> SUFFICES ASSUME NEW x \in AllUnits
+                       PROVE  HeldIn(x, table', oslot', cache, hcache, deferred', copies, tasks')
+                                = HeldIn(x, table, oslot, cache, hcache, deferred, copies, tasks)
+            OBVIOUS
+          (* What the detach lets go waits in the release, and was held.       *)
+          <5>1. CASE x \in U
+            <6>1. HeldIn(x, table', oslot', cache, hcache, deferred', copies, tasks')
+              BY <4>1, <5>1 DEF HeldIn
+            <6>2. HeldIn(x, table, oslot, cache, hcache, deferred, copies, tasks)
+              BY <2>2, <5>1 DEF Held
+            <6> QED
+              BY <6>1, <6>2
+          (* Anything else is held after the step as it was before.            *)
+          <5>2. CASE x \notin U
+            <6>1. (\E d \in deferred' : x \in d.units) = (\E d \in deferred : x \in d.units)
+              BY <4>1, <5>2
+            <6>2. LentUnits(r) \subseteq U
+              BY <1>4
+            <6>3. (\E t \in tasks' : t.held /\ (x \in t.units \/ x = t.h))
+                    = (\E t \in tasks : t.held /\ (x \in t.units \/ x = t.h))
+              BY <1>20, <5>2, <6>2
+            <6>4. (\/ \E o \in Owners, p \in Positions : table'[o][p].u = x
+                   \/ \E o \in Owners : oslot'[o] = x)
+                    = (\/ \E o \in Owners, p \in Positions : table[o][p].u = x
+                       \/ \E o \in Owners : oslot[o] = x)
+              BY <1>7, <5>2
+            <6> QED
+              BY <6>1, <6>3, <6>4 DEF HeldIn
+          <5> QED
+            BY <5>1, <5>2
         <4> QED
           BY <2>1, <4>2 DEF Held
       <3>3. UnitTyped'
         BY <1>0, <2>4 DEF UnitTyped
       <3>4. WorkTyped'
-        BY <1>0, <1>4, <1>5, <1>20, <3>1 DEF WorkTyped, NONE, AllUnits
+        <4>1. U \subseteq AllUnits
+          BY <1>4 DEF AllUnits
+        <4>2. \A d \in deferred' :
+                /\ d.units \subseteq AllUnits /\ d.after \in Stamps
+                /\ d.o \in Owners \cup {NONE} /\ d.p \in Positions \cup {NONE}
+                /\ d.k \in Keys \cup {NONE}
+                /\ d.c \in 0 .. MaxCopies /\ d.g \in Groups \cup {NONE} /\ d.to \in Groups \cup {NONE}
+          BY <1>0, <1>4, <1>5, <3>1, <4>1 DEF WorkTyped
+        <4>3. \A t \in tasks' : t \in tasks
+          BY <1>20
+        <4> QED
+          BY <1>0, <4>2, <4>3 DEF WorkTyped
       <3>5. /\ FreeClean' /\ NoLeak' /\ Outside' /\ Regions'
             /\ SharedIff' /\ SharedCached' /\ CacheShared'
         BY <1>0, <2>4, <3>2 DEF IndInv, FreeClean, NoLeak, InRegion, Outside, Regions, OneRegion,
@@ -1680,7 +1949,10 @@ LEMMA TakeDetach_Taken ==
         <4>2. \A x \in AllUnits :
                 HeldIn(x, table, oslot, cache, hcache, deferred, copies, tasks)
                   => HeldIn(x, table', oslot', cache, hcache, deferred, copies, tasks') \/ x \in U
-          BY <1>7, <1>20 DEF HeldIn
+          <5>1. LentUnits(r) \subseteq U
+            BY <1>4
+          <5> QED
+            BY <1>7, <1>20, <5>1 DEF HeldIn
         <4>3. U \subseteq AllUnits
           BY <1>4 DEF AllUnits
         <4> QED
@@ -1743,14 +2015,56 @@ LEMMA TakeDetach_Taken ==
       <3>2. d.kind = "commit" => \A u \in d.units : u \in AllUnits /\ Held(u)'
         BY <1>0, <1>8, <2>3, <3>1 DEF DeferOk, Held, HeldIn, AllUnits
       <3>3. d.kind = "release" => \A o \in Owners : oslot'[o] \notin d.units
-        BY <1>4, <3>1 DEF DeferOk
+        BY <1>4, <3>1 DEF DeferOk, AllUnits
+      (* What the deferred work holds stays held, so keeps its allocation.   *)
+      <3>4. \A u \in d.units : alloc'[u] = alloc[u]
+        <4> SUFFICES ASSUME NEW u \in d.units PROVE alloc'[u] = alloc[u]
+          OBVIOUS
+        <4>1. u \in AllUnits
+          BY <1>0, <2>3 DEF WorkTyped
+        <4>2. d \in deferred'
+          BY <1>8, <2>3
+        <4>3. Held(u)'
+          BY <4>2 DEF Held, HeldIn
+        <4> QED
+          BY <1>8, <4>1, <4>3
+      <3>5. CASE d.kind = "release"
+        <4>1. \A o \in Owners, p \in Positions :
+                table'[o][p].k = "private" => table'[o][p].u \notin d.units
+          BY <2>2, <3>1, <3>5 DEF DeferOk
+        <4> QED
+          BY <3>1, <3>3, <3>4, <3>5, <4>1 DEF DeferOk
+      <3>6. CASE d.kind = "commit"
+        <4>1. \A o \in Owners, p \in Positions :
+                table'[o][p].u \in d.units => o = d.o /\ p = d.p /\ table'[o][p].k = "private"
+          <5> SUFFICES ASSUME NEW o \in Owners, NEW p \in Positions, table'[o][p].u \in d.units
+                       PROVE  o = d.o /\ p = d.p /\ table'[o][p].k = "private"
+            OBVIOUS
+          <5>1. table'[o][p].u # NONE
+            BY <3>1, <3>6 DEF DeferOk
+          <5>2. table'[o][p] = table[o][p]
+            BY <1>7, <5>1
+          <5> QED
+            BY <3>1, <3>6, <5>2 DEF DeferOk
+        <4>2. \A e \in deferred' : (e.kind = "commit" /\ e.units = d.units) => e = d
+          BY <1>5, <1>8, <3>1, <3>6 DEF DeferOk
+        <4> QED
+          BY <1>1, <3>1, <3>4, <3>6, <4>1, <4>2 DEF DeferOk
+      <3>7. CASE d.kind \in {"finish", "lend", "replicate"}
+        <4>1. \A e \in deferred' : e.kind = "finish" => e \in deferred
+          BY <1>5, <1>8
+        <4>2. d.kind = "lend" => ostate'[d.o] # "new" /\ ~Importing(d.o)'
+          BY <1>6, <1>20, <3>1 DEF DeferOk
+        <4> QED
+          BY <3>1, <3>7, <4>1, <4>2 DEF DeferOk
       <3> QED
-        BY <1>1, <1>4, <1>5, <1>6, <1>7, <1>8, <1>20, <2>2, <3>1, <3>2, <3>3 DEF DeferOk
+        BY <3>1, <3>5, <3>6, <3>7 DEF DeferOk
     <2>4. CASE d = NR
       <3>1. /\ \A o \in Owners : oslot'[o] \notin U
             /\ \A o \in Owners, p \in Positions : table'[o][p].k = "private" => table'[o][p].u \notin U
             /\ \A c \in copies : ~c.fill => c.write \notin U
-            /\ U \subseteq Units \cup Slots
+            /\ U \subseteq AllUnits
+            /\ \A u \in U : u \in HostUnits => alloc'[u] \in Owners
         <4>1. \A o \in Owners : oslot'[o] \notin U
           BY <1>4 DEF AllUnits
         <4>2. \A o \in Owners, p \in Positions : table'[o][p].k = "private" => table'[o][p].u \notin U
@@ -1762,12 +2076,23 @@ LEMMA TakeDetach_Taken ==
             BY CopiesOkEach DEF IndInv
           <5>2. c.write # oslot[r.o]
             BY <1>4, <5>1 DEF CopyOk
-          <5>3. c.write \in TableUnits(r.o)
-            BY <1>4, <5>2
+          <5>3. c.write \notin LentUnits(r)
+            BY <1>4
+          <5>4. c.write \in TableUnits(r.o)
+            BY <1>4, <5>2, <5>3
           <5> QED
-            BY <1>4, <5>1, <5>3 DEF CopyOk, TableUnits
+            BY <1>4, <5>1, <5>4 DEF CopyOk, TableUnits
+        <4>4. \A u \in U : u \in HostUnits => alloc'[u] \in Owners
+          <5> SUFFICES ASSUME NEW u \in U, u \in HostUnits PROVE alloc'[u] \in Owners
+            OBVIOUS
+          <5>1. u \in LentUnits(r)
+            BY <1>4, <1>0 DEF TableUnits, OwnerTyped, AllUnits
+          <5>2. Held(u)'
+            BY <2>4, <1>9 DEF Held, HeldIn
+          <5> QED
+            BY <5>1, <5>2, <1>4, <1>8 DEF AllUnits
         <4> QED
-          BY <1>4, <4>1, <4>2, <4>3
+          BY <1>4, <4>1, <4>2, <4>3, <4>4 DEF AllUnits
       <3> QED
         BY <1>4, <1>5, <2>4, <3>1 DEF DeferOk
     <2> QED
@@ -1788,23 +2113,46 @@ LEMMA TakeDetach_Taken ==
         BY <1>4, <3>2 DEF CopyOk
       <3>6. c.o \in Owners => (ostate'[c.o] # "new" /\ (Live(c.o)' => Live(c.o)))
         BY <1>6, <3>2 DEF CopyOk
+      <3>7. alloc'[c.read] = alloc[c.read] /\ alloc'[c.write] = alloc[c.write]
+        BY <1>8, <3>2, <3>3
+      (* A swap's owner that stays live is not the detached owner, so keeps  *)
+      (* its lend and its table.                                             *)
+      <3>8. (c.kind = "swap" /\ Live(c.o)') =>
+              /\ \E t \in tasks' : t.kind = "lend" /\ t.o = c.o
+              /\ table'[c.o][c.p] = table[c.o][c.p]
+        <4> SUFFICES ASSUME c.kind = "swap", Live(c.o)'
+                     PROVE  /\ \E t \in tasks' : t.kind = "lend" /\ t.o = c.o
+                            /\ table'[c.o][c.p] = table[c.o][c.p]
+          OBVIOUS
+        <4>1. c.o \in Owners /\ c.p \in Positions /\ c.o # r.o /\ Live(c.o)
+          BY <1>6, <3>2, <3>6 DEF CopyOk
+        <4>2. \E t \in tasks : t.kind = "lend" /\ t.o = c.o
+          BY <3>2, <4>1 DEF CopyOk
+        <4> QED
+          BY <1>4, <1>20, <4>1, <4>2
+      <3>9. \A d \in deferred' : d.kind = "commit" => d \in deferred
+        BY <1>5, <1>8
+      <3>10. \A u : (\A t \in tasks : u \notin t.units) => \A t \in tasks' : u \notin t.units
+        BY <1>20
+      <3>11. CopyOk(c)
+        BY <3>2
       <3> QED
-        BY <1>1, <1>8, <1>20, <2>1, <3>2, <3>3, <3>4, <3>5, <3>6 DEF CopyOk, Mem
+        BY <1>1, <2>1, <3>4, <3>5, <3>6, <3>7, <3>8, <3>9, <3>10, <3>11 DEF CopyOk, Mem
     <2>3. TasksOk'
-      <3>1. /\ \A x \in tasks : \A u \in x.units : alloc'[u] = alloc[u]
+      <3>1. /\ \A x \in tasks' : \A u \in x.units : alloc'[u] = alloc[u]
             /\ \A x \in tasks : x.kind = "prefetch" => alloc'[x.h] = alloc[x.h]
         <4>1. \A x \in tasks :
                 /\ x.units \subseteq AllUnits /\ x.held
                 /\ x.kind = "prefetch" => x.h \in HostUnits
           BY <1>0, TasksHeld DEF WorkTyped, IndInv, TasksOk
-        <4>2. /\ \A x \in tasks : \A u \in x.units : Held(u)'
+        <4>2. /\ \A x \in tasks' : \A u \in x.units : Held(u)'
               /\ \A x \in tasks : x.kind = "prefetch" => Held(x.h)'
-          <5>1. \A x \in tasks : x \notin tasks' => x.units = {} /\ x.kind = "lend"
-            BY <1>4, <1>20
+          <5>1. \A x \in tasks : x.kind = "prefetch" => x \in tasks'
+            BY <1>20
           <5> QED
             BY <1>20, <4>1, <5>1 DEF Held, HeldIn
         <4> QED
-          BY <1>8, <4>1, <4>2 DEF AllUnits
+          BY <1>8, <1>20, <4>1, <4>2 DEF AllUnits
       <3>2. /\ \A x \in tasks : x.kind = "put" => hcache'[x.k] = hcache[x.k] /\ vis'[x.k].h = vis[x.k].h
             /\ \A q \in Owners : ostate[q] # "new" => ostate'[q] # "new"
             /\ \A q \in Owners : ostate'[q] = "live" => ostate[q] = "live" /\ q # r.o
@@ -1830,9 +2178,8 @@ LEMMA TakeDetach_Taken ==
           BY <1>4, <1>5, <1>8, <4>1, <4>2 DEF Empty
       <3>4. \A q \in Owners :
               (ostate'[q] = "live" /\ \E x \in tasks : x.kind = "lend" /\ x.o = q) =>
-                  /\ \E x \in tasks' : x.kind = "lend" /\ x.o = q
-                  /\ TableUnits(q)' = TableUnits(q)
-        BY <1>4, <1>20, <3>2 DEF TableUnits
+                  \E x \in tasks' : x.kind = "lend" /\ x.o = q
+        BY <1>4, <1>20, <3>2
       <3>5. \A x \in tasks : x.kind = "import" =>
               /\ ~Lending(x.o)'
               /\ ostate'[x.o] = "live" =>
@@ -1849,18 +2196,50 @@ LEMMA TakeDetach_Taken ==
         <4> QED
           BY <1>4, <1>20, <3>2, <4>1 DEF Live, CopyFor
       <3>6. \A x \in tasks' : x.kind = "lend" =>
-              ostate'[x.o] = "live" /\ ~\E d \in deferred' : d.kind = "lend" /\ d.o = x.o
+              /\ ostate'[x.o] = "live" /\ ~\E d \in deferred' : d.kind = "lend" /\ d.o = x.o
+              /\ \A y \in x.places : table'[x.o][y[1]] = Empty
         <4> SUFFICES ASSUME NEW x \in tasks', x.kind = "lend"
-                     PROVE  ostate'[x.o] = "live" /\ ~\E d \in deferred' : d.kind = "lend" /\ d.o = x.o
+                     PROVE  /\ ostate'[x.o] = "live" /\ ~\E d \in deferred' : d.kind = "lend" /\ d.o = x.o
+                            /\ \A y \in x.places : table'[x.o][y[1]] = Empty
           OBVIOUS
         <4>0. x \in tasks /\ x.o # r.o
           BY <1>20 DEF DetTasks
         <4>1. x \in tasks /\ x.o # r.o /\ x.o \in Owners
           BY <4>0 DEF IndInv, TasksOk
-        <4>2. Live(x.o) /\ ~\E d \in deferred : d.kind = "lend" /\ d.o = x.o
+        <4>2. /\ Live(x.o) /\ ~\E d \in deferred : d.kind = "lend" /\ d.o = x.o
+              /\ \A y \in x.places : table[x.o][y[1]] = Empty /\ y[1] \in Positions
           BY <4>1 DEF IndInv, TasksOk
         <4> QED
           BY <1>4, <1>5, <1>8, <4>1, <4>2 DEF Live
+      (* A remaining lend's or transfer's host blocks are its owner's, not  *)
+      (* the detached owner's: the release holds none of them.               *)
+      <3>10. \A x \in tasks' : (x.kind = "lend" \/ (x.kind = "borrow" /\ x.to # NONE)) =>
+               \A u \in x.units :
+                 /\ \A d \in deferred' : u \notin d.units
+                 /\ \A c \in copies' : c.read # u /\ c.write # u
+        <4> SUFFICES ASSUME NEW x \in tasks', x.kind = "lend" \/ (x.kind = "borrow" /\ x.to # NONE),
+                            NEW u \in x.units
+                     PROVE  /\ \A d \in deferred' : u \notin d.units
+                            /\ \A c \in copies' : c.read # u /\ c.write # u
+          OBVIOUS
+        <4>1. x \in tasks /\ HostHeld(x) /\ x.o \in Owners
+          BY <1>20 DEF IndInv, TasksOk
+        <4>2. alloc[u] = x.o /\ u \in HostUnits
+          BY <4>1, <1>4
+        <4>3. x.kind = "lend" => x.o # r.o
+          BY <1>20 DEF DetTasks
+        <4>4. x.kind = "borrow" => x.o # r.o
+          <5>1. x.kind = "borrow" /\ x.to # NONE => ~Live(x.o)
+            BY <4>1 DEF IndInv, TasksOk
+          <5> QED
+            BY <5>1, <1>4
+        <4>5. u \notin U
+          <5>1. u \notin LentUnits(r)
+            BY <4>2, <4>3, <4>4, <1>4
+          <5> QED
+            BY <5>1, <4>2, <1>4, <1>0 DEF TableUnits, OwnerTyped, AllUnits
+        <4> QED
+          BY <4>1, <4>5, <1>5, <1>8
       <3>7. \A x \in tasks : x.kind = "import" =>
               /\ \A u \in x.writes :
                    /\ \A q \in Owners, p \in Positions : table'[q][p].u # u
@@ -1902,8 +2281,10 @@ LEMMA TakeDetach_Taken ==
           BY DEF IndInv, TasksOk
         <4> QED
           BY <3>3, <4>1
+      <3>11. UNCHANGED <<valid, lost>>
+        BY <1>1
       <3> QED
-        BY <3>1, <3>2, <3>4, <3>6, <3>7, <3>8, <3>9, TasksStay
+        BY <3>1, <3>2, <3>4, <3>6, <3>7, <3>8, <3>9, <3>10, <3>11, TasksStay
     <2> QED
       BY <2>2, <2>3
   <1>15. LendingUnmapped' /\ TablesMapped' /\ HandoffOk'
@@ -1920,8 +2301,10 @@ LEMMA TakeDetach_Taken ==
         BY <1>5, <1>8
       <3> QED
         BY <1>1, <1>5, <1>8, <1>20, <3>1 DEF IndInv, LendingUnmapped, Kept
+    <2>7. \A u : (\E t \in tasks' : u \in Reads(t)) => (\E t \in tasks : u \in Reads(t))
+      BY <1>20
     <2>4. TablesMapped'
-      BY <1>1, <1>4, <1>5, <1>6, <1>8, <2>2, <2>6 DEF IndInv, TablesMapped, Empty
+      BY <1>1, <1>4, <1>5, <1>6, <1>8, <2>2, <2>6, <2>7 DEF IndInv, TablesMapped, Empty
     (* A completion kept is of another owner, whose rows, validity and     *)
     (* state the detach leaves alone.                                       *)
     <2>5. HandoffOk'
@@ -1936,6 +2319,7 @@ LEMMA TakeDetach_Taken ==
                                     /\ ~\E d \in deferred' :
                                           d.kind \in {"commit", "replicate"} /\ y.u \in d.units
                                     /\ ~\E t \in tasks' : t.kind = "replicate" /\ y.u \in t.units
+                                    /\ ~\E t \in tasks' : y.u \in Reads(t)
         BY DEF HandoffOk, Live
       <3>1. y \in handoff /\ y.o # r.o /\ y.o \in Owners /\ y.p \in Rows
         BY <1>0, <1>1, <1>4 DEF Kept, RequestTyped
@@ -1950,6 +2334,7 @@ LEMMA TakeDetach_Taken ==
                       /\ table[y.o][y.p].k = "private"
                       /\ ~\E d \in deferred : d.kind \in {"commit", "replicate"} /\ y.u \in d.units
                       /\ ~\E t \in tasks : t.kind = "replicate" /\ y.u \in t.units
+                      /\ ~\E t \in tasks : y.u \in Reads(t)
         BY <3>1 DEF IndInv, HandoffOk, Live
       <3>4. /\ ostate'[y.o] = ostate[y.o]
             /\ HoldsAt(y.o, y.p, y.u)' = HoldsAt(y.o, y.p, y.u)
@@ -1959,7 +2344,7 @@ LEMMA TakeDetach_Taken ==
       <3>5. \A d \in deferred' : d.kind \in {"commit", "replicate"} => d \in deferred
         BY <1>5, <1>8
       <3> QED
-        BY <2>6, <3>2, <3>3, <3>4, <3>5
+        BY <2>6, <2>7, <3>2, <3>3, <3>4, <3>5
     <2> QED
       BY <2>3, <2>4, <2>5
   <1>16. TrialVisibility' /\ NoBad'

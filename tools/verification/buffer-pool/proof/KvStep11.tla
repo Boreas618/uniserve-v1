@@ -23,6 +23,13 @@ LEMMA HeldUnfold ==
                        \/ \E t \in tasks' : t.held /\ (x \in t.units \/ x = t.h)
   BY DEF Held, HeldIn
 
+(* A step that adds or removes no task but a crossing's adds no block the   *)
+(* tasks read: a crossing reads nothing an import or a borrow would.       *)
+LEMMA CrossReads ==
+  ASSUME \A y \in tasks' : y \in tasks \/ y.kind = "replicate"
+  PROVE  \A u : (\E t \in tasks' : u \in Reads(t)) => (\E t \in tasks : u \in Reads(t))
+  BY DEF Reads
+
 -----------------------------------------------------------------------------
 (* A task keeps what TasksOk states of it across a step of a crossing: one *)
 (* that leaves the owners, the tables, the caches and the copies alone,    *)
@@ -31,12 +38,14 @@ LEMMA HeldUnfold ==
 (* no task but a crossing's.                                               *)
 LEMMA TaskStays ==
   ASSUME NEW x, TaskOk(x), x.units \subseteq AllUnits,
-         UNCHANGED <<ostate, table, cache, hcache, vis, copies>>,
+         UNCHANGED <<ostate, table, cache, hcache, vis, copies, lost>>,
          \A u \in x.units : alloc'[u] = alloc[u],
+         \A v \in Units \cup HostUnits : valid[v] \subseteq valid'[v],
          x.kind = "prefetch" => alloc'[x.h] = alloc[x.h],
          \A d \in deferred' :
            \/ d \in deferred
-           \/ d.kind = "replicate" /\ (x.kind \in {"import", "lost"} => d.units \cap x.writes = {}),
+           \/ /\ d.kind = "replicate" /\ d.units \subseteq Units
+              /\ (x.kind \in {"import", "lost"} => d.units \cap x.writes = {}),
          \A y \in tasks' :
            \/ y \in tasks
            \/ y.kind = "replicate" /\ (x.kind \in {"import", "lost"} => y.units \cap x.writes = {}),
@@ -50,10 +59,10 @@ LEMMA TaskStays ==
   <1>2. /\ x.held
         /\ x.kind \in {"import", "lend", "borrow", "prefetch", "put", "replicate", "lost"}
         /\ x.kind \in {"import", "lend", "borrow", "lost"} =>
-             /\ x.h = NONE /\ x.p = NONE /\ x.to = NONE
+             /\ x.h = NONE /\ x.p = NONE /\ (x.kind # "borrow" => x.to = NONE)
              /\ x.o \in Owners /\ ostate'[x.o] # "new"
-             /\ x.units \subseteq Units
-        /\ x.kind \in {"lend", "borrow"} => x.writes = {} /\ x.places = {}
+             /\ x.units \subseteq Units \cup HostUnits /\ x.writes \subseteq Units
+        /\ x.kind \in {"lend", "borrow"} => x.writes = {}
     BY DEF TaskOk
   (* A lost import's blocks are held by it alone: a crossing added holds    *)
   (* none of them.                                                         *)
@@ -66,16 +75,35 @@ LEMMA TaskStays ==
       BY <2>1 DEF OrphanOk
     <2> QED
       BY <2>1, <2>2 DEF OrphanOk
+  (* The host blocks of a lend or of a transfer's borrow keep their         *)
+  (* allocation and content, and a crossing holds no host block.           *)
+  <1>9. HostHeld(x) => HostHeld(x)'
+    <2> SUFFICES ASSUME HostHeld(x) PROVE HostHeld(x)'
+      OBVIOUS
+    <2>1. x.units \subseteq HostUnits
+      BY DEF HostHeld
+    <2>2. \A u \in x.units : \A d \in deferred' : u \notin d.units
+      BY <2>1 DEF HostHeld
+    <2>3. \A u \in x.units : valid[u] \subseteq valid'[u]
+      BY <2>1
+    <2> QED
+      BY <2>2, <2>3 DEF HostHeld
   <1>3. x.kind = "lend" =>
-          /\ Live(x.o)' /\ x.units = {}
+          /\ Live(x.o)'
           /\ \A y \in tasks' : (y.kind = "lend" /\ y.o = x.o) => y = x
           /\ ~\E d \in deferred' : d.kind = "lend" /\ d.o = x.o
           /\ ~Importing(x.o)'
-    BY <1>1 DEF TaskOk, Live
-  <1>4. (x.kind = "borrow" /\ Live(x.o)') =>
-          /\ \E y \in tasks' : y.kind = "lend" /\ y.o = x.o
-          /\ x.units = TableUnits(x.o)'
-    BY <1>1 DEF TaskOk, Live, TableUnits
+          /\ HostHeld(x)'
+          /\ \A y \in x.places : table'[x.o][y[1]] = Empty
+    BY <1>1, <1>9 DEF TaskOk, Live
+  <1>4. /\ (x.kind = "borrow" /\ x.to = NONE) =>
+             /\ x.places = {}
+             /\ Live(x.o)' => \E y \in tasks' : y.kind = "lend" /\ y.o = x.o
+        /\ (x.kind = "borrow" /\ x.to # NONE) =>
+             /\ ~Live(x.o)' /\ x.to \in Epochs \ lost'
+             /\ HostHeld(x)'
+             /\ \A y \in tasks' : (y.kind = "borrow" /\ y.to # NONE /\ y.o = x.o) => y = x
+    BY <1>1, <1>9 DEF TaskOk, Live
   <1>5. x.kind = "import" =>
           /\ x.writes = {y[2] : y \in x.places} /\ x.writes \subseteq x.units
           /\ \A y, z \in x.places : (y[1] = z[1] \/ y[2] = z[2]) => y = z
@@ -146,20 +174,24 @@ LEMMA TaskStays ==
     <2> QED
       BY <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7
   <1>6. \A u \in Reads(x) :
-          (\/ alloc[u] = "shared"
-           \/ alloc[u] \in Owners /\ (Live(alloc[u]) => \E y \in tasks : y.kind = "lend" /\ y.o = alloc[u]))'
+          (/\ alloc[u] \in Owners \cup {"shared"}
+           /\ valid[u] # {}
+           /\ u \in HostUnits => alloc[u] \in Owners)'
     <2> SUFFICES ASSUME NEW u \in Reads(x)
-                 PROVE  (\/ alloc[u] = "shared"
-                         \/ alloc[u] \in Owners
-                            /\ (Live(alloc[u]) => \E y \in tasks : y.kind = "lend" /\ y.o = alloc[u]))'
+                 PROVE  (/\ alloc[u] \in Owners \cup {"shared"}
+                         /\ valid[u] # {}
+                         /\ u \in HostUnits => alloc[u] \in Owners)'
       OBVIOUS
-    <2>1. u \in x.units /\ alloc'[u] = alloc[u]
-      BY DEF Reads
-    <2>2. \/ alloc[u] = "shared"
-          \/ alloc[u] \in Owners /\ (Live(alloc[u]) => \E y \in tasks : y.kind = "lend" /\ y.o = alloc[u])
+    <2>1. u \in x.units /\ alloc'[u] = alloc[u] /\ u \in Units \cup HostUnits
+      BY <1>2 DEF Reads
+    <2>3. valid[u] \subseteq valid'[u]
+      BY <2>1
+    <2>2. /\ alloc[u] \in Owners \cup {"shared"}
+          /\ valid[u] # {}
+          /\ u \in HostUnits => alloc[u] \in Owners
       BY DEF TaskOk
     <2> QED
-      BY <1>1, <2>1, <2>2 DEF Live
+      BY <2>1, <2>2, <2>3
   <1>7. /\ x.kind \in {"prefetch", "put"} => x.units = {} /\ x.writes = {} /\ x.places = {}
         /\ x.kind = "prefetch" =>
              /\ x.h \in HostUnits /\ alloc'[x.h] = "task"
@@ -297,10 +329,19 @@ LEMMA TakeReplicate_Facts ==
   <1>7. \A c \in copies : ~c.fill => c.write # Named(r)
     BY <1>1, <1>3 DEF IndInv, CopiesOk, Named
   <1>8. \A c \in copies : c.o = r.o => c.p # r.p \/ c.kind \in {"save", "restore", "store"}
-    <2> SUFFICES ASSUME NEW c \in copies, c.o = r.o, c.kind \in {"clone", "load"} PROVE c.p # r.p
+    <2> SUFFICES ASSUME NEW c \in copies, c.o = r.o, c.kind \in {"clone", "load", "swap"}
+                 PROVE  c.p # r.p
       BY DEF IndInv, CopiesOk
+    (* A swap is of a lent owner, and the crossing's owner does not move.   *)
+    <2>1. c.kind # "swap"
+      <3> SUFFICES ASSUME c.kind = "swap" PROVE FALSE
+        OBVIOUS
+      <3>1. \E t \in tasks : t.kind = "lend" /\ t.o = r.o
+        BY <1>1, <1>2 DEF IndInv, CopiesOk, Live
+      <3> QED
+        BY <3>1 DEF CrossingTaken, Moving, Lending
     <2> QED
-      BY <1>1 DEF CrossingTaken, IndInv, CopiesOk
+      BY <1>1, <2>1 DEF CrossingTaken, IndInv, CopiesOk
   <1>9. /\ \A g \in Groups, p \in Rows : (dbt[g][r.o][p].u # NONE /\ FreezesRow(r, r.o, p))
                                             => ~dbt[g][r.o][p].w
         /\ \A b \in inflight : b.g \in r.sg => b.g \in r.by
@@ -414,6 +455,7 @@ LEMMA TakeReplicate_Answer ==
                              /\ ~\E d \in deferred' :
                                    d.kind \in {"commit", "replicate"} /\ dbt'[x][q][p].u \in d.units
                              /\ ~\E t \in tasks' : t.kind = "replicate" /\ dbt'[x][q][p].u \in t.units
+                             /\ ~\E t \in tasks' : dbt'[x][q][p].u \in Reads(t)
       BY DEF TablesMapped, Live
     <2>1. CASE Eager /\ x = r.to /\ q = r.o /\ p = r.p /\ ~\E y \in requests' : Names(y, h)
       <3>1. dbt'[x][q][p] = [u |-> Named(r), w |-> FALSE]
@@ -439,6 +481,7 @@ LEMMA TakeReplicate_Answer ==
                                   /\ ~\E d \in deferred' :
                                         d.kind \in {"commit", "replicate"} /\ y.u \in d.units
                                   /\ ~\E t \in tasks' : t.kind = "replicate" /\ y.u \in t.units
+                                  /\ ~\E t \in tasks' : y.u \in Reads(t)
       BY DEF HandoffOk, Live
     <2>1. CASE y = h
       BY <1>1, <1>2, <1>3, <2>1 DEF Live, ReaderRow, ReadersOf, Mem, HoldsAt
@@ -584,8 +627,12 @@ LEMMA TakeReplicate_Wait ==
     <2>1. CopiesOk'
       <3>1. SUFFICES ASSUME NEW c \in copies PROVE CopyOk(c)'
         BY <1>1, CopiesOkEach
+      <3>2. CopyOk(c)
+        BY CopiesOkEach DEF IndInv
+      <3>3. \A d \in deferred' : d \in deferred \/ d.kind = "replicate"
+        BY <1>3
       <3> QED
-        BY <1>1, <1>5, CopiesOkEach DEF CopyOk, Live, Mem, IndInv
+        BY <1>1, <1>5, <3>2, <3>3 DEF CopyOk, Live, Mem
     <2>2. TasksOk'
       <3>1. SUFFICES ASSUME NEW t \in tasks PROVE TaskOk(t)'
         BY <1>1, TasksOkEach
@@ -596,7 +643,7 @@ LEMMA TakeReplicate_Wait ==
       <3>4. t.units \subseteq AllUnits
         BY <1>0 DEF WorkTyped
       <3> QED
-        BY <1>1, <1>3, <3>2, <3>3, <3>4, TaskStays
+        BY <1>1, <1>2, <1>3, <3>2, <3>3, <3>4, TaskStays
     <2> QED
       BY <2>1, <2>2
   <1>12. CrossingsOk'
@@ -884,10 +931,12 @@ LEMMA ReplicateDue_Start ==
       BY <1>1, CopiesOkEach
     <2>2. CopyOk(c)
       BY CopiesOkEach DEF IndInv
-    <2>3. (c.kind \in {"clone", "load"} /\ ~c.fill) => c.write \notin t0.units
+    <2>3. (c.kind \in {"clone", "load", "swap"} /\ ~c.fill) => c.write \notin t0.units
       BY <1>2, <1>3
+    <2>4. \A x \in tasks' : x \in tasks \/ x = t0
+      BY <1>3
     <2> QED
-      BY <1>1, <1>5, <2>2, <2>3 DEF CopyOk, Live, Mem
+      BY <1>1, <1>5, <2>2, <2>3, <2>4 DEF CopyOk, Live, Mem
   <1>10. TasksOk'
     <2>1. SUFFICES ASSUME NEW t \in tasks' PROVE TaskOk(t)'
       BY TasksOkEach
@@ -949,10 +998,12 @@ LEMMA ReplicateDue_Start ==
     <2>2. \A x : (\E e \in deferred' : e.kind \in {"commit", "replicate"} /\ x \in e.units)
                    => (\E e \in deferred : e.kind \in {"commit", "replicate"} /\ x \in e.units)
       BY <1>5
+    <2>5. \A x : (\E t \in tasks' : x \in Reads(t)) => (\E t \in tasks : x \in Reads(t))
+      BY <1>3, CrossReads
     <2>3. TablesMapped'
-      BY <1>1, <2>1, <2>2 DEF IndInv, TablesMapped, Live, HoldsAt, ReaderRow, ReadersOf, Mem
+      BY <1>1, <2>1, <2>2, <2>5 DEF IndInv, TablesMapped, Live, HoldsAt, ReaderRow, ReadersOf, Mem
     <2>4. HandoffOk'
-      BY <1>1, <2>1, <2>2 DEF IndInv, HandoffOk, Live, HoldsAt, ReaderRow, ReadersOf, Mem
+      BY <1>1, <2>1, <2>2, <2>5 DEF IndInv, HandoffOk, Live, HoldsAt, ReaderRow, ReadersOf, Mem
     <2> QED
       BY <2>3, <2>4
   <1>14. BatchesOk'
@@ -1109,8 +1160,10 @@ LEMMA ReplicateDue_Answer ==
     <2>2. CopiesOk'
       <3>1. SUFFICES ASSUME NEW c \in copies PROVE CopyOk(c)'
         BY <1>1, CopiesOkEach
+      <3>2. CopyOk(c)
+        BY CopiesOkEach DEF IndInv
       <3> QED
-        BY <1>1, <1>3, <1>6, CopiesOkEach DEF CopyOk, Live, Mem, IndInv
+        BY <1>1, <1>3, <1>6, <3>2 DEF CopyOk, Live, Mem
     <2>3. TasksOk'
       <3>1. SUFFICES ASSUME NEW t \in tasks PROVE TaskOk(t)'
         BY <1>1, TasksOkEach
@@ -1156,6 +1209,7 @@ LEMMA ReplicateDue_Answer ==
                              /\ ~\E e \in deferred' :
                                    e.kind \in {"commit", "replicate"} /\ dbt'[x][q][r].u \in e.units
                              /\ ~\E t \in tasks' : t.kind = "replicate" /\ dbt'[x][q][r].u \in t.units
+                             /\ ~\E t \in tasks' : dbt'[x][q][r].u \in Reads(t)
       BY DEF TablesMapped, Live
     <2>1. CASE Eager /\ x = h.g /\ q = h.o /\ r = h.p /\ Unnamed(h)
       <3>1. dbt'[x][q][r] = [u |-> u, w |-> FALSE]
@@ -1181,6 +1235,7 @@ LEMMA ReplicateDue_Answer ==
                                   /\ ~\E e \in deferred' :
                                         e.kind \in {"commit", "replicate"} /\ y.u \in e.units
                                   /\ ~\E t \in tasks' : t.kind = "replicate" /\ y.u \in t.units
+                                  /\ ~\E t \in tasks' : y.u \in Reads(t)
       BY DEF HandoffOk, Live
     <2>1. CASE y = h
       BY <1>1, <1>2, <1>4, <2>1 DEF Live, ReaderRow, ReadersOf, Mem, HoldsAt
@@ -1446,7 +1501,7 @@ LEMMA ReplicateEnd_Back ==
     <2>3. x.units \subseteq AllUnits
       BY <1>0, <2>2 DEF WorkTyped
     <2> QED
-      BY <1>1, <1>3, <2>2, <2>3, TaskStays
+      BY <1>1, <1>3, <1>4, <2>2, <2>3, TaskStays
   <1>14. CrossingsOk'
     <2>1. \A x \in deferred' : CrossWaitOk(x)'
       BY <1>1, <1>3, <1>7, CrossingsOkEach DEF IndInv, CrossWaitOk, ReadersOf, MadeBy
@@ -1497,6 +1552,7 @@ LEMMA ReplicateEnd_Back ==
                              /\ ~\E e \in deferred' :
                                    e.kind \in {"commit", "replicate"} /\ dbt'[x][q][r].u \in e.units
                              /\ ~\E y \in tasks' : y.kind = "replicate" /\ dbt'[x][q][r].u \in y.units
+                             /\ ~\E y \in tasks' : dbt'[x][q][r].u \in Reads(y)
       BY DEF TablesMapped, Live, ReaderRow, HoldsAt
     <2>0. ReadersOf(q)' = ReadersOf(q)
       BY <1>1 DEF ReadersOf
@@ -1520,6 +1576,7 @@ LEMMA ReplicateEnd_Back ==
                  /\ ~\E e \in deferred :
                        e.kind \in {"commit", "replicate"} /\ dbt[x][q][r].u \in e.units
                  /\ ~\E y \in tasks : y.kind = "replicate" /\ dbt[x][q][r].u \in y.units
+                 /\ ~\E y \in tasks : dbt[x][q][r].u \in Reads(y)
         BY <3>1 DEF IndInv, TablesMapped, Live, ReaderRow, HoldsAt
       (* A reader's row names a block of a table, which stays valid where it  *)
       (* was.                                                                *)
@@ -1543,6 +1600,7 @@ LEMMA ReplicateEnd_Back ==
                                   /\ ~\E e \in deferred' :
                                         e.kind \in {"commit", "replicate"} /\ y.u \in e.units
                                   /\ ~\E z \in tasks' : z.kind = "replicate" /\ y.u \in z.units
+                                  /\ ~\E z \in tasks' : y.u \in Reads(z)
       BY DEF HandoffOk, Live
     <2>1. CASE y = h
       BY <1>1, <1>2, <1>5, <2>1 DEF Live
@@ -1558,6 +1616,7 @@ LEMMA ReplicateEnd_Back ==
                       /\ table[y.o][y.p].k = "private"
                       /\ ~\E e \in deferred : e.kind \in {"commit", "replicate"} /\ y.u \in e.units
                       /\ ~\E z \in tasks : z.kind = "replicate" /\ y.u \in z.units
+                      /\ ~\E z \in tasks : y.u \in Reads(z)
         BY <3>1 DEF IndInv, HandoffOk, Live
       <3>3. ReaderRow(y.g, y.o, y.p, y.u, y.w) /\ HoldsAt(y.o, y.p, y.u)
               => ReaderRow(y.g, y.o, y.p, y.u, y.w)'
@@ -1827,7 +1886,7 @@ LEMMA ReplicateEnd_Away ==
     <2>6. x.kind = "prefetch" => alloc'[x.h] = alloc[x.h]
       BY <2>3, <2>5
     <2> QED
-      BY <1>1, <2>2, <2>4, <2>6, TaskStays
+      BY <1>1, <1>6, <2>2, <2>4, <2>6, TaskStays
   <1>15. CrossingsOk'
     <2>1. \A x \in deferred' : CrossWaitOk(x)'
       <3> SUFFICES ASSUME NEW x \in deferred PROVE CrossWaitOk(x)'
@@ -1886,6 +1945,7 @@ LEMMA ReplicateEnd_Away ==
                                /\ ~\E e \in deferred' :
                                      e.kind \in {"commit", "replicate"} /\ dbt[x][q][r].u \in e.units
                                /\ ~\E y \in tasks' : y.kind = "replicate" /\ dbt[x][q][r].u \in y.units
+                               /\ ~\E y \in tasks' : dbt[x][q][r].u \in Reads(y)
         BY <1>1 DEF TablesMapped, Live, ReaderRow, HoldsAt
       <3>1. /\ ostate[q] = "live"
             /\ \/ ogroup[q] = x
@@ -1897,6 +1957,7 @@ LEMMA ReplicateEnd_Away ==
                  /\ ~\E e \in deferred :
                        e.kind \in {"commit", "replicate"} /\ dbt[x][q][r].u \in e.units
                  /\ ~\E y \in tasks : y.kind = "replicate" /\ dbt[x][q][r].u \in y.units
+                 /\ ~\E y \in tasks : dbt[x][q][r].u \in Reads(y)
         BY DEF IndInv, TablesMapped, Live, ReaderRow, HoldsAt
       <3>2. r \in Positions => valid[dbt[x][q][r].u] \subseteq valid'[dbt[x][q][r].u]
         BY <2>1, <2>4, <3>1
@@ -1916,6 +1977,7 @@ LEMMA ReplicateEnd_Away ==
                                     /\ ~\E e \in deferred' :
                                           e.kind \in {"commit", "replicate"} /\ y.u \in e.units
                                     /\ ~\E z \in tasks' : z.kind = "replicate" /\ y.u \in z.units
+                                    /\ ~\E z \in tasks' : y.u \in Reads(z)
         BY <1>1 DEF HandoffOk, Live, ReaderRow, HoldsAt
       <3>1. /\ y.o \in Owners /\ y.g \in Groups /\ GroupEpoch[y.g] = OwnerEpoch[y.o]
             /\ (~\E x \in requests : Names(x, y)) =>
@@ -1928,6 +1990,7 @@ LEMMA ReplicateEnd_Away ==
                       /\ table[y.o][y.p].k = "private"
                       /\ ~\E e \in deferred : e.kind \in {"commit", "replicate"} /\ y.u \in e.units
                       /\ ~\E z \in tasks : z.kind = "replicate" /\ y.u \in z.units
+                      /\ ~\E z \in tasks : y.u \in Reads(z)
         BY DEF IndInv, HandoffOk, Live, ReaderRow, HoldsAt
       <3>2. y.u \in AllUnits
         BY <1>0 DEF RequestTyped

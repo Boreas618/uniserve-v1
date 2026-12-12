@@ -8,18 +8,22 @@ EXTENDS KvInductive, KvProof, KvFrame, TLAPS
 USE Sizes, Design
 
 (* The tasks stay as IndInv describes them across deferred work and copies *)
-(* that end: the tasks and owners stay, no block an import, a borrow or a  *)
-(* lost import holds changes its allocation but a read one that becomes    *)
-(* shared, the new blocks of an import or a lost import stay out of the    *)
-(* tables and caches, and the positions an import fills and the tables a   *)
-(* borrow holds stay.                                                      *)
+(* that end: the tasks, the owners and the lost epochs stay, no block a    *)
+(* task holds changes its allocation but a device block an import, a       *)
+(* borrow or a lost import reads that becomes shared, none loses all its   *)
+(* content, the new blocks of an import or a lost import stay out of the   *)
+(* tables and caches, and the positions an import fills or a lend holds a  *)
+(* host block for stay empty.                                              *)
 LEMMA TasksEnd ==
   ASSUME TasksOk,
-         UNCHANGED <<tasks, ostate>>,
+         UNCHANGED <<tasks, ostate, lost>>,
          \A x \in deferred' : x \in deferred,
          \A c \in copies' : c \in copies,
          \A x \in tasks : x.kind \in {"import", "borrow", "lost"} =>
-           \A u \in x.units : alloc'[u] = alloc[u] \/ (u \in Reads(x) /\ alloc'[u] = "shared"),
+           \A u \in x.units :
+             alloc'[u] = alloc[u] \/ (u \in Reads(x) /\ u \in Units /\ alloc'[u] = "shared"),
+         \A x \in tasks : x.kind = "lend" => \A u \in x.units : alloc'[u] = alloc[u],
+         \A x \in tasks : \A u \in x.units : valid[u] # {} => valid'[u] # {},
          \A x \in tasks : x.kind = "prefetch" => alloc'[x.h] = alloc[x.h],
          \A x \in tasks : x.kind = "put" => hcache'[x.k] = hcache[x.k] /\ vis'[x.k].h = vis[x.k].h,
          \A x \in tasks : x.kind = "import" =>
@@ -31,8 +35,7 @@ LEMMA TasksEnd ==
            \A u \in x.writes :
              /\ \A q \in Owners, p \in Positions : table'[q][p].u # u
              /\ \A k \in Keys : cache'[k] # u,
-         \A x \in tasks : (x.kind = "borrow" /\ ostate[x.o] = "live") =>
-           TableUnits(x.o)' = TableUnits(x.o)
+         \A x \in tasks : x.kind = "lend" => \A y \in x.places : table'[x.o][y[1]] = Empty
   PROVE  TasksOk'
   <1> SUFFICES ASSUME NEW t \in tasks PROVE TaskOk(t)'
     BY TasksOkEach
@@ -103,23 +106,64 @@ LEMMA TasksEnd ==
       BY <1>3, <2>1 DEF Live
     <2> QED
       BY <2>1, <2>2, <2>3, <2>4, <2>5
+  (* What a task reads keeps its owner or becomes shared, and keeps content; *)
+  (* a host block among it is no device block, so it keeps its owner.       *)
   <1>5. \A u \in Reads(t) :
-          \/ alloc'[u] = "shared"
-          \/ alloc'[u] \in Owners /\ (ostate[alloc'[u]] = "live" =>
-                                        \E x \in tasks : x.kind = "lend" /\ x.o = alloc'[u])
-    BY <1>1, <1>2 DEF TaskOk, Live
-  <1>6. (t.kind = "borrow" /\ ostate[t.o] = "live") => t.units = TableUnits(t.o)'
-    BY <1>1 DEF TaskOk, Live
+          /\ alloc'[u] \in Owners \cup {"shared"}
+          /\ valid'[u] # {}
+          /\ u \in HostUnits => alloc'[u] \in Owners
+    <2> SUFFICES ASSUME NEW u \in Reads(t)
+                 PROVE  /\ alloc'[u] \in Owners \cup {"shared"}
+                        /\ valid'[u] # {}
+                        /\ u \in HostUnits => alloc'[u] \in Owners
+      OBVIOUS
+    <2>1. /\ alloc[u] \in Owners \cup {"shared"} /\ valid[u] # {}
+          /\ u \in HostUnits => alloc[u] \in Owners
+      BY <1>1 DEF TaskOk
+    <2>2. t.kind \in {"import", "borrow", "lost"} /\ u \in t.units
+      BY <1>2
+    <2>3. alloc'[u] = alloc[u] \/ (u \in Units /\ alloc'[u] = "shared")
+      BY <2>2
+    <2>4. u \in HostUnits => u \notin Units
+      BY Sizes
+    <2> QED
+      BY <2>1, <2>2, <2>3, <2>4
+  (* The host blocks a lend or a transfer's borrow holds keep their owner,  *)
+  (* their content and no other holder.                                    *)
+  <1>6. (t.kind = "lend" \/ (t.kind = "borrow" /\ t.to # NONE)) => HostHeld(t)'
+    <2> SUFFICES ASSUME t.kind = "lend" \/ (t.kind = "borrow" /\ t.to # NONE) PROVE HostHeld(t)'
+      OBVIOUS
+    <2>1. HostHeld(t)
+      BY <1>1 DEF TaskOk
+    <2>2. \A u \in t.units : alloc'[u] = alloc[u]
+      <3> SUFFICES ASSUME NEW u \in t.units PROVE alloc'[u] = alloc[u]
+        OBVIOUS
+      <3>1. CASE t.kind = "lend"
+        BY <3>1
+      <3>2. CASE t.kind = "borrow"
+        <4>1. u \in HostUnits /\ u \notin Units
+          BY <2>1, Sizes DEF HostHeld
+        <4> QED
+          BY <3>2, <4>1
+      <3> QED
+        BY <3>1, <3>2
+    <2>3. \A u \in t.units : valid'[u] # {}
+      BY <2>1 DEF HostHeld
+    <2> QED
+      BY <2>1, <2>2, <2>3 DEF HostHeld
+  <1>8. t.kind = "lend" => \A x \in t.places : table'[t.o][x[1]] = Empty
+    OBVIOUS
   <1> QED
-    BY <1>1, <1>3, <1>4, <1>5, <1>6, <1>7 DEF TaskOk, Live
+    BY <1>1, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8 DEF TaskOk, Live
 
 (* TasksEnd for a step that leaves the tables and the device cache alone.  *)
 LEMMA TasksEndKeep ==
   ASSUME TasksOk,
-         UNCHANGED <<tasks, ostate, table, cache>>,
+         UNCHANGED <<tasks, ostate, table, cache, lost>>,
          \A x \in deferred' : x \in deferred,
          \A c \in copies' : c \in copies,
          \A x \in tasks : \A u \in x.units : alloc'[u] = alloc[u],
+         \A x \in tasks : \A u \in x.units : valid[u] # {} => valid'[u] # {},
          \A x \in tasks : x.kind = "prefetch" => alloc'[x.h] = alloc[x.h],
          \A x \in tasks : x.kind = "put" => hcache'[x.k] = hcache[x.k] /\ vis'[x.k].h = vis[x.k].h
   PROVE  TasksOk'
@@ -129,11 +173,10 @@ LEMMA TasksEndKeep ==
                /\ \A k \in Keys : cache'[k] # u
           /\ ostate[x.o] = "live" => \A y \in x.places : table'[x.o][y[1]] = Empty
     BY DEF TasksOk, Live
-  <1>2. \A x \in tasks : (x.kind = "borrow" /\ ostate[x.o] = "live") =>
-          TableUnits(x.o)' = TableUnits(x.o)
-    BY DEF TableUnits
+  <1>2. \A x \in tasks : x.kind = "lend" => \A y \in x.places : table'[x.o][y[1]] = Empty
+    BY DEF TasksOk
   <1>3. \A x \in tasks : x.kind \in {"import", "borrow", "lost"} =>
-          \A u \in x.units : alloc'[u] = alloc[u] \/ (u \in Reads(x) /\ alloc'[u] = "shared")
+          \A u \in x.units : alloc'[u] = alloc[u] \/ (u \in Reads(x) /\ u \in Units /\ alloc'[u] = "shared")
     OBVIOUS
   <1>4. \A x \in tasks : x.kind = "lost" =>
           \A u \in x.writes :
@@ -219,7 +262,10 @@ LEMMA CommitDue_Share ==
   (* What IndInv says of the block the commit holds.                       *)
   <1>1. /\ \A o \in Owners, p \in Positions :
              table[o][p].u = u => o = d.o /\ p = d.p /\ table[o][p].k = "private"
-        /\ \A c \in copies : c.write # u /\ c.read # u
+        /\ \A c \in copies : c.write # u
+        (* Only a swap of the owner's lend reads the block it commits.       *)
+        /\ \A c \in copies :
+             c.read = u => c.kind = "swap" /\ c.o = d.o /\ GroupEpoch[c.g] = OwnerEpoch[d.o]
         /\ \A k \in Keys : cache[k] # u /\ hcache[k] # u
         /\ sharedKey[u] = NONE
         /\ Held(u) /\ u \in member /\ u \notin free
@@ -230,11 +276,23 @@ LEMMA CommitDue_Share ==
     <2>1. \A o \in Owners, p \in Positions :
             table[o][p].u = u => o = d.o /\ p = d.p /\ table[o][p].k = "private"
       BY DEF IndInv, DeferredOk
-    <2>2. \A c \in copies : c.write # u /\ c.read # u
+    <2>2. /\ \A c \in copies : c.write # u
+          /\ \A c \in copies :
+               c.read = u => c.kind = "swap" /\ c.o = d.o /\ GroupEpoch[c.g] = OwnerEpoch[d.o]
       <3>1. \A c \in copies : c.write # u
         BY DEF IndInv, DeferredOk
-      <3>2. \A c \in copies : c.read # u
-        BY <1>0 DEF IndInv, CopiesOk, OwnerTyped, NONE, AllUnits
+      <3>2. ASSUME NEW c \in copies, c.read = u
+            PROVE  c.kind = "swap" /\ c.o = d.o /\ GroupEpoch[c.g] = OwnerEpoch[d.o]
+        <4>1. CopyOk(c)
+          BY CopiesOkEach DEF IndInv
+        <4>2. c.kind # "save"
+          BY <3>2, <4>1, Sizes DEF CopyOk
+        <4>3. c.kind = "swap"
+          BY <3>2, <4>1, <4>2, Sizes DEF CopyOk
+        <4>4. c.o = d.o
+          BY <3>2, <4>1, <4>3, Sizes DEF CopyOk
+        <4> QED
+          BY <4>1, <4>3, <4>4 DEF CopyOk
       <3> QED
         BY <3>1, <3>2
     <2>3. /\ \A k \in Keys : cache[k] # u /\ hcache[k] # u
@@ -384,33 +442,56 @@ LEMMA CommitDue_Share ==
       OBVIOUS
     <2>7. \A o \in Owners, p \in Positions : table[o][p].u # u => table'[o][p] = table[o][p]
       BY <1>2 DEF Private
+    (* A host block a release holds is no device block, so keeps its owner. *)
+    <2>8. \A v \in e.units : v \in HostUnits => alloc'[v] = alloc[v]
+      BY <1>0, <1>2, <2>2, Sizes DEF WorkTyped, AllUnits
     <2> QED
-      BY <2>2, <2>3, <2>4, <2>5, <2>6, <2>7 DEF DeferOk, Importing
+      BY <2>2, <2>3, <2>4, <2>5, <2>6, <2>7, <2>8 DEF DeferOk, Importing
   <1>9. CopiesOk'
     <2>1. SUFFICES ASSUME NEW c \in copies PROVE CopyOk(c)'
       BY CopiesOkEach
-    <2>2. CopyOk(c) /\ c.read \in AllUnits /\ c.write \in AllUnits /\ c.k \in Keys
+    <2>2. /\ CopyOk(c) /\ c.read \in AllUnits /\ c.write \in AllUnits
+          /\ (c.kind # "swap" => c.k \in Keys)
       BY <1>0, CopiesOkEach DEF IndInv, WorkTyped
     <2>3. (c.fill /\ c.kind = "load") => c.k # d.k
       BY <1>1, <2>2 DEF CopyOk, AllUnits
     <2>4. c.kind \in {"clone", "load"} => table'[c.o][c.p] = table[c.o][c.p]
       BY <1>2, <2>2 DEF CopyOk, Empty, Private
-    <2>5. \A o \in Owners : Lending(o)' = Lending(o)
+    <2>5. /\ \A o \in Owners : Lending(o)' = Lending(o)
+          /\ \A o \in Owners : (\E t \in tasks' : t.kind = "lend" /\ t.o = o)
+                                = (\E t \in tasks : t.kind = "lend" /\ t.o = o)
       BY DEF Lending
+    (* The block a swap reads stays at its position, private or now shared. *)
+    <2>6. c.kind = "swap" =>
+            /\ alloc'[c.read] \in {c.o, "shared"}
+            /\ c.o \in Owners /\ c.p \in Positions
+            /\ table'[c.o][c.p].u = table[c.o][c.p].u
+            /\ \A e \in deferred' : (e.kind = "commit" /\ c.read \in e.units) => e.o = c.o
+      <3> SUFFICES ASSUME c.kind = "swap"
+                   PROVE  /\ alloc'[c.read] \in {c.o, "shared"}
+                          /\ c.o \in Owners /\ c.p \in Positions
+                          /\ table'[c.o][c.p].u = table[c.o][c.p].u
+                          /\ \A e \in deferred' : (e.kind = "commit" /\ c.read \in e.units) => e.o = c.o
+        OBVIOUS
+      <3>1. c.o \in Owners /\ c.p \in Positions /\ alloc[c.read] \in {c.o, "shared"}
+        BY <2>2 DEF CopyOk
+      <3> QED
+        BY <1>2, <3>1, <2>2 DEF CopyOk
+    <2>7. c.kind # "swap" => c.read # u
+      BY <1>1
     <2> QED
-      BY <1>1, <1>2, <2>2, <2>3, <2>4, <2>5 DEF CopyOk, Live, Mem
+      BY <1>1, <1>2, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7 DEF CopyOk, Live, Mem
   <1>10. TasksOk'
-    <2>3. \A o \in Owners : TableUnits(o)' = TableUnits(o)
-      BY <1>2 DEF TableUnits
     (* The block the commit shares is no new block of an import or of a     *)
     (* lost import; an import, a borrow or a lost import reads it, if any   *)
     (* does.                                                                *)
     <2>4. \A x \in tasks : x.kind \in {"import", "lost"} => u \notin x.writes
       BY DEF IndInv, TasksOk
     <2>5. \A x \in tasks : x.kind \in {"import", "borrow", "lost"} =>
-            \A v \in x.units : alloc'[v] = alloc[v] \/ (v \in Reads(x) /\ alloc'[v] = "shared")
+            \A v \in x.units :
+              alloc'[v] = alloc[v] \/ (v \in Reads(x) /\ v \in Units /\ alloc'[v] = "shared")
       <3> SUFFICES ASSUME NEW x \in tasks, x.kind \in {"import", "borrow", "lost"}, NEW v \in x.units
-                   PROVE  alloc'[v] = alloc[v] \/ (v \in Reads(x) /\ alloc'[v] = "shared")
+                   PROVE  alloc'[v] = alloc[v] \/ (v \in Reads(x) /\ v \in Units /\ alloc'[v] = "shared")
         OBVIOUS
       <3>1. v \in AllUnits /\ (x.kind = "borrow" => x.writes = {})
         BY <1>0 DEF WorkTyped, IndInv, TasksOk
@@ -476,10 +557,23 @@ LEMMA CommitDue_Share ==
         BY <1>2
       <3> QED
         BY <1>1, <3>1, <3>2
-    <2>8. \A x \in tasks : (x.kind = "borrow" /\ ostate[x.o] = "live") =>
-            TableUnits(x.o)' = TableUnits(x.o)
-      BY <2>3 DEF IndInv, TasksOk
-    <2>9. /\ TasksOk /\ UNCHANGED <<tasks, ostate>>
+    (* A lend holds host blocks, none the device block the commit shares,  *)
+    (* at positions the tables leave empty, which stay so.                 *)
+    <2>8. /\ \A x \in tasks : x.kind = "lend" => \A v \in x.units : alloc'[v] = alloc[v]
+          /\ \A x \in tasks : \A v \in x.units : valid[v] # {} => valid'[v] # {}
+          /\ \A x \in tasks : x.kind = "lend" => \A y \in x.places : table'[x.o][y[1]] = Empty
+      <3>1. \A x \in tasks : x.kind = "lend" =>
+              /\ x.units \subseteq HostUnits /\ x.o \in Owners
+              /\ x.places \subseteq Positions \X HostUnits
+              /\ \A y \in x.places : table[x.o][y[1]] = Empty
+        BY DEF IndInv, TasksOk, HostHeld
+      <3>2. \A x \in tasks : x.kind = "lend" => \A v \in x.units : v # u /\ v \in AllUnits
+        BY <3>1, Sizes DEF AllUnits
+      <3>3. \A q \in Owners, r \in Positions : table'[q][r] = Empty <=> table[q][r] = Empty
+        BY <1>2 DEF Empty, Private, Shared
+      <3> QED
+        BY <1>2, <3>1, <3>2, <3>3
+    <2>9. /\ TasksOk /\ UNCHANGED <<tasks, ostate, lost>>
           /\ \A x \in copies' : x \in copies
       BY <1>1 DEF IndInv
     <2>10. \A x \in tasks : x.kind = "lost" =>
@@ -523,6 +617,7 @@ LEMMA CommitDue_Share ==
                                /\ ~\E e \in deferred' :
                                      e.kind \in {"commit", "replicate"} /\ dbt[g][o][p].u \in e.units
                                /\ ~\E t \in tasks' : t.kind = "replicate" /\ dbt[g][o][p].u \in t.units
+                               /\ ~\E t \in tasks' : dbt[g][o][p].u \in Reads(t)
         BY DEF TablesMapped
       <3>1. /\ Live(o) /\ (ogroup[o] = g \/ ReaderRow(g, o, p, dbt[g][o][p].u, dbt[g][o][p].w))
             /\ HoldsAt(o, p, dbt[g][o][p].u)
@@ -531,6 +626,7 @@ LEMMA CommitDue_Share ==
                  /\ ~\E e \in deferred :
                        e.kind \in {"commit", "replicate"} /\ dbt[g][o][p].u \in e.units
                  /\ ~\E t \in tasks : t.kind = "replicate" /\ dbt[g][o][p].u \in t.units
+                 /\ ~\E t \in tasks : dbt[g][o][p].u \in Reads(t)
         BY DEF IndInv, TablesMapped
       <3>2. (p \in Positions /\ dbt[g][o][p].w) => dbt[g][o][p].u # u
         BY <3>1
@@ -553,6 +649,7 @@ LEMMA CommitDue_Share ==
                                     /\ ~\E e \in deferred' :
                                           e.kind \in {"commit", "replicate"} /\ h.u \in e.units
                                     /\ ~\E t \in tasks' : t.kind = "replicate" /\ h.u \in t.units
+                                    /\ ~\E t \in tasks' : h.u \in Reads(t)
         BY DEF HandoffOk
       <3>1. /\ h.o \in Owners /\ h.g \in Groups /\ GroupEpoch[h.g] = OwnerEpoch[h.o]
             /\ (~\E r \in requests : Names(r, h)) =>
@@ -562,6 +659,7 @@ LEMMA CommitDue_Share ==
                       /\ table[h.o][h.p].k = "private"
                       /\ ~\E e \in deferred : e.kind \in {"commit", "replicate"} /\ h.u \in e.units
                       /\ ~\E t \in tasks : t.kind = "replicate" /\ h.u \in t.units
+                      /\ ~\E t \in tasks : h.u \in Reads(t)
         BY DEF IndInv, HandoffOk
       <3>2. ((~\E r \in requests : Names(r, h)) /\ h.p \in Positions /\ h.w) =>
               table'[h.o][h.p].k = "private"
@@ -741,6 +839,7 @@ LEMMA CommitDue_Inv ==
 EndStep(d, c) ==
     /\ c.id = d.c
     /\ copies' = copies \ {c}
+    /\ ~(d.ok /\ c.kind = "swap") => UNCHANGED tasks
     /\ vis' = IF d.ok /\ c.kind = "load" /\ ~c.fill /\ ~(On("R4") /\ cache[c.k] # NONE)
               THEN [vis EXCEPT ![c.k].d = MadeBy(GroupEpoch[c.g])]
               ELSE IF /\ d.ok /\ c.kind \in {"store", "save"}
@@ -791,6 +890,24 @@ EndStep(d, c) ==
                       /\ alloc' = [alloc EXCEPT ![c.write] = "shared"]
                       /\ sharedKey' = [sharedKey EXCEPT ![c.write] = c.k]
                       /\ UNCHANGED hcache
+            [] d.ok /\ c.kind = "swap" ->
+                 IF ostate[c.o] = "live" /\ Standing(c.o) /\ table[c.o][c.p].u = c.read
+                 THEN LET tbl == [table EXCEPT ![c.o][c.p] = Empty]
+                          tsk == {IF t.kind = "lend" /\ t.o = c.o
+                                  THEN [t EXCEPT !.units = @ \cup {c.write},
+                                                 !.places = @ \cup {<<c.p, c.write>>}]
+                                  ELSE t : t \in tasks}
+                      IN /\ table' = tbl
+                         /\ tasks' = tsk
+                         /\ valid' = [valid EXCEPT ![c.write] = GroupParts[c.g]]
+                         /\ DropWith({c.read}, tbl, oslot, cache, hcache, deferred', copies', tsk)
+                         /\ IF "H17" \in Hazards
+                            THEN Give([g |-> c.g, o |-> c.o, p |-> c.p, u |-> c.write,
+                                       w |-> FALSE])
+                            ELSE UNCHANGED <<dbt, handoff>>
+                         /\ UNCHANGED <<cache, hcache>>
+                 ELSE /\ Drop({c.read, c.write}, table, oslot, cache, hcache, deferred', copies')
+                      /\ UNCHANGED <<table, tasks, cache, hcache, valid, dbt, handoff>>
             [] d.ok /\ c.kind = "restore" ->
                  /\ Drop({c.read, c.write}, table, oslot, cache, hcache, deferred', copies')
                  /\ UNCHANGED <<table, cache, hcache, valid, dbt, handoff>>
@@ -814,13 +931,31 @@ EndStep(d, c) ==
 Target(c) == c.o # NONE /\ ostate[c.o] = "live" /\ table[c.o][c.p] = Empty
 Entry(c, wr) == [g |-> c.g, o |-> c.o, p |-> c.p, u |-> c.write, w |-> wr]
 
+(* Whether swap copy c lands: its owner is attached, its lend stands, and  *)
+(* its position still names the block the copy read. The owner's table and *)
+(* the tasks once it lands: the position is empty, and the lend holds the  *)
+(* host block the copy wrote, at that position.                           *)
+Lands(c) == ostate[c.o] = "live" /\ Standing(c.o) /\ table[c.o][c.p].u = c.read
+LandTable(c) == [table EXCEPT ![c.o][c.p] = Empty]
+LandLend(c, t) == [t EXCEPT !.units = @ \cup {c.write}, !.places = @ \cup {<<c.p, c.write>>}]
+LandTasks(c) == {IF t.kind = "lend" /\ t.o = c.o THEN LandLend(c, t) ELSE t : t \in tasks}
+
 LEMMA FinishDue_Effect ==
   ASSUME NEW d \in deferred, FinishDue(d)
   PROVE  /\ d.kind = "finish" /\ Reached(d.after) /\ deferred' = deferred \ {d}
          /\ \E c \in copies : EndStep(d, c)
-         /\ UNCHANGED <<ostate, ogroup, oslot, ncopy, tasks, trial, member, launched, inflight,
+         /\ UNCHANGED <<ostate, ogroup, oslot, ncopy, trial, member, launched, inflight,
                         requests>>
-  BY DEF FinishDue, EndStep, On, AllRules
+  (* The end of the copy is FinishDue's own text, matched without the rest *)
+  (* of the context: the formula is too large for the SMT solver at once.  *)
+  <1>1. /\ d.kind = "finish" /\ Reached(d.after) /\ deferred' = deferred \ {d}
+        /\ UNCHANGED <<ostate, ogroup, oslot, ncopy, trial, member, launched, inflight,
+                       requests>>
+    BY DEF FinishDue, On, AllRules
+  <1>2. \E c \in copies : EndStep(d, c)
+    BY ONLY FinishDue(d) DEF FinishDue, EndStep
+  <1> QED
+    BY <1>1, <1>2
 
 (* What IndInv says of the copy that ends and of its Finish.               *)
 LEMMA FinishDue_Facts ==
@@ -829,9 +964,9 @@ LEMMA FinishDue_Facts ==
   PROVE  /\ d.units = {}
          /\ \A b \in inflight : ~(c.g = b.g /\ c.seq = b.seq)
          /\ CopyOk(c)
-         /\ c.read \in AllUnits /\ c.write \in AllUnits /\ c.k \in Keys
+         /\ c.read \in AllUnits /\ c.write \in AllUnits /\ (c.kind # "swap" => c.k \in Keys)
          /\ c.g \in Groups /\ GroupEpoch[c.g] \notin lost
-         /\ (c.o \in Owners /\ Live(c.o)) => ogroup[c.o] = c.g /\ ~Lending(c.o)
+         /\ (c.o \in Owners /\ Live(c.o)) => ogroup[c.o] = c.g /\ (c.kind # "swap" => ~Lending(c.o))
          /\ c.o \in Owners => OwnerEpoch[c.o] = GroupEpoch[c.g]
          /\ \A x \in copies : x.id = c.id => x = c
          (* The new block a clone or a load writes is the copy's alone.    *)
@@ -907,13 +1042,13 @@ LEMMA FinishDue_Facts ==
 LEMMA CopyFacts ==
   ASSUME IndInv, NEW x \in copies
   PROVE  /\ CopyOk(x)
-         /\ x.read \in AllUnits /\ x.write \in AllUnits /\ x.k \in Keys
+         /\ x.read \in AllUnits /\ x.write \in AllUnits /\ (x.kind # "swap" => x.k \in Keys)
          /\ (x.fill /\ x.kind = "load") => x.write \in Units /\ cache[x.k] = x.write
   <1>0. UnitTyped /\ WorkTyped
     BY UnitTypes, WorkTypes
   <1>1. CopyOk(x)
     BY CopiesOkEach DEF IndInv
-  <1>2. x.read \in AllUnits /\ x.write \in AllUnits /\ x.k \in Keys
+  <1>2. x.read \in AllUnits /\ x.write \in AllUnits /\ (x.kind # "swap" => x.k \in Keys)
     BY <1>0 DEF WorkTyped
   <1>3. (x.fill /\ x.kind = "load") => cache[x.k] = x.write
     BY <1>1 DEF CopyOk
@@ -921,6 +1056,25 @@ LEMMA CopyFacts ==
     BY <1>0, <1>2, <1>3 DEF UnitTyped, AllUnits
   <1> QED
     BY <1>1, <1>2, <1>3, <1>4
+
+(* What IndInv says of a task, whatever its kind: the blocks it holds are  *)
+(* device or host blocks, and a lend's owner lends.                         *)
+LEMMA EndTaskFacts ==
+  ASSUME IndInv, NEW t \in tasks
+  PROVE  /\ TaskOk(t) /\ t.held
+         /\ t.units \subseteq AllUnits /\ t.writes \subseteq AllUnits
+         /\ t.units \subseteq Units \cup HostUnits
+         /\ t.h \in HostUnits \cup {NONE}
+         /\ t.kind = "lend" => t.o \in Owners /\ Lending(t.o)
+  <1>1. /\ TaskOk(t) /\ t.units \subseteq AllUnits /\ t.writes \subseteq AllUnits
+        /\ t.h \in HostUnits \cup {NONE}
+    BY WorkTypes, TasksOkEach DEF IndInv, WorkTyped
+  <1>2. t.kind = "replicate" => t.units \subseteq Units
+    BY CrossingsOkEach DEF IndInv, CrossTaskOk
+  <1>3. t.units \subseteq Units \cup HostUnits
+    BY <1>1, <1>2 DEF TaskOk
+  <1> QED
+    BY <1>1, <1>3 DEF TaskOk, Lending
 
 (* The blocks the tables hold are device blocks.                           *)
 LEMMA TableTypes ==
@@ -1343,7 +1497,16 @@ LEMMA FinishDue_Private ==
     <2>3. LiesIn(w, ogroup[o]) \in valid'[w]
       BY <1>1, <1>4
     <2>4. Tables'
-      BY <1>0, <1>1, <1>6, <2>1, <2>2, <2>3, TablesEntry DEF IndInv, Private, Shared
+      <3>1. /\ o \in Owners /\ p \in Positions /\ w \in Units
+            /\ Live(o) /\ table[o][p] = Empty /\ alloc'[w] = o
+            /\ \A q \in Owners, r \in Positions : table[q][r].u # w
+            /\ Tables /\ OwnerTyped
+        BY <1>0, <1>1, <1>6 DEF IndInv
+      <3>2. \A q \in Owners, r \in Positions :
+              table[q][r].u = w => table[q][r].k = "shared" /\ valid[w] \subseteq valid'[w]
+        BY <3>1
+      <3> QED
+        BY <3>1, <3>2, <2>1, <2>2, <2>3, TablesEntry DEF Private, Shared
     <2>5. OwnersOk'
       <3>1. \A q \in Owners, r \in Positions : q # o => table'[q][r] = table[q][r]
         BY <1>4
@@ -1369,10 +1532,15 @@ LEMMA FinishDue_Private ==
     <2>3. /\ x.write # w /\ x.read # w
           /\ x.kind \in {"clone", "load"} => (x.o # o \/ x.p # p)
       BY <1>1, <1>2, <2>2 DEF CopyOk
-    <2>4. \A q \in Owners : Lending(q)' => Lending(q)
+    (* A swap is of a lent owner, so not of the owner that takes the block. *)
+    <2>5. x.kind = "swap" => x.o # o
+      BY <1>1, <2>2 DEF CopyOk, Lending, Live
+    <2>4. /\ \A q \in Owners : Lending(q)' => Lending(q)
+          /\ \A q \in Owners : (\E t \in tasks' : t.kind = "lend" /\ t.o = q)
+                                = (\E t \in tasks : t.kind = "lend" /\ t.o = q)
       BY DEF Lending
     <2> QED
-      BY <1>1, <1>4, <1>6, <2>2, <2>3, <2>4 DEF CopyOk, Live, Mem, Private
+      BY <1>1, <1>4, <1>6, <2>2, <2>3, <2>4, <2>5 DEF CopyOk, Live, Mem, Private
   <1>12. TasksOk'
     <2>1. \A x \in tasks : x.kind = "import" =>
             /\ \A v \in x.writes :
@@ -1393,11 +1561,26 @@ LEMMA FinishDue_Private ==
         BY DEF CopyFor
       <3> QED
         BY <1>1, <1>4, <3>1, <3>2, <3>3 DEF TaskOk, Live, Private
-    <2>2. \A x \in tasks : (x.kind = "borrow" /\ ostate[x.o] = "live") =>
-            x.o \in Owners /\ x.o # o
-      BY <1>1 DEF IndInv, TasksOk, Lending
-    <2>3. \A q \in Owners : q # o => TableUnits(q)' = TableUnits(q)
-      BY <1>4 DEF TableUnits
+    (* The new block is no task's: what the tasks hold keeps its owner and *)
+    (* its content, and a lend is of another owner than the copy's.        *)
+    <2>2. /\ \A x \in tasks : \A v \in x.units : valid'[v] = valid[v]
+          /\ \A x \in tasks : x.kind = "lend" =>
+               \A y \in x.places : table'[x.o][y[1]] = table[x.o][y[1]]
+      <3>1. \A x \in tasks : x.units \subseteq Units \cup HostUnits /\ w \notin x.units
+        BY <1>1, EndTaskFacts
+      <3>2. \A x \in tasks : x.kind = "lend" =>
+              /\ x.o # o /\ x.o \in Owners
+              /\ \A y \in x.places : y[1] \in Positions
+        BY <1>1, EndTaskFacts DEF TaskOk, HostHeld
+      <3>3. \A x \in tasks : \A v \in x.units : valid'[v] = valid[v]
+        BY <1>4, <3>1
+      <3>4. \A x \in tasks : x.kind = "lend" =>
+              \A y \in x.places : table'[x.o][y[1]] = table[x.o][y[1]]
+        BY <1>4, <3>2
+      <3> QED
+        BY <3>3, <3>4
+    <2>3. \A x \in tasks : x.kind = "lend" => \A y \in x.places : table'[x.o][y[1]] = Empty
+      BY <2>2 DEF IndInv, TasksOk
     (* The new block is no task's, so it is none a lost import wrote.      *)
     <2>4. \A x \in tasks : x.kind = "lost" =>
             \A v \in x.writes :
@@ -1427,7 +1610,7 @@ LEMMA FinishDue_Private ==
     <2>4. table'[o][p].u = w
       BY <1>1, <1>4 DEF Private
     <2>5. /\ wr => \A t \in tasks' : w \notin t.units
-          /\ \A t \in tasks' : t.kind \in {"import", "lend", "borrow", "replicate"} => t \in tasks
+          /\ \A t \in tasks' : t.kind \in {"import", "lend", "borrow", "replicate", "lost"} => t \in tasks
           /\ \A u \in Units : (\E q \in Owners, r \in Positions : table[q][r].u = u) =>
                               valid[u] \subseteq valid'[u]
       BY <1>1, <1>4
@@ -1718,16 +1901,22 @@ LEMMA FinishDue_Fill ==
         BY <1>1, <3>2
       <3>4. ~x.fill => x.write # w
         <4>1. ~x.fill =>
-                /\ x.kind \in {"clone", "load", "store", "save"}
+                /\ x.kind \in {"clone", "load", "store", "save", "swap"}
                 /\ x.kind \in {"clone", "load"} => alloc[x.write] = x.o /\ x.o \in Owners
-                /\ x.kind \in {"store", "save"} => x.write \in HostUnits
+                /\ x.kind \in {"store", "save", "swap"} => x.write \in HostUnits
           BY <3>2 DEF CopyOk
         <4> QED
           BY <1>1, <4>1
       <3>5. x.kind \in {"clone", "load"} => (x.o # o \/ x.p # p)
         BY <1>1, <3>2 DEF CopyOk
+      (* A swap is of a lent owner, so not of the owner that pins the block. *)
+      <3>6. x.kind = "swap" => x.o # o
+        BY <2>1, <3>2 DEF CopyOk, Lending, Live
+      <3>7. \A q \in Owners : (\E t \in tasks' : t.kind = "lend" /\ t.o = q)
+                              = (\E t \in tasks : t.kind = "lend" /\ t.o = q)
+        OBVIOUS
       <3> QED
-        BY <1>1, <1>2, <1>4, <2>2, <3>2, <3>3, <3>4, <3>5 DEF CopyOk, Live, Mem, Shared
+        BY <1>1, <1>2, <1>4, <2>2, <3>2, <3>3, <3>4, <3>5, <3>6, <3>7 DEF CopyOk, Live, Mem, Shared
     <2>8. TasksOk'
       <3>1. \A x \in tasks : x.kind = "import" =>
               /\ \A v \in x.writes :
@@ -1748,11 +1937,26 @@ LEMMA FinishDue_Fill ==
           BY DEF CopyFor
         <4> QED
           BY <2>1, <2>2, <4>1, <4>2, <4>3 DEF TaskOk, Live, Shared
-      <3>2. \A x \in tasks : (x.kind = "borrow" /\ ostate[x.o] = "live") =>
-              x.o \in Owners /\ x.o # o
-        BY <2>1 DEF IndInv, TasksOk, Lending
-      <3>3. \A q \in Owners : q # o => TableUnits(q)' = TableUnits(q)
-        BY <2>2 DEF TableUnits
+      (* What the tasks hold keeps its content, and a lend is of another    *)
+      (* owner than the copy's, whose table alone changes.                  *)
+      <3>2. /\ \A x \in tasks : \A v \in x.units : valid[v] # {} => valid'[v] # {}
+            /\ \A x \in tasks : x.kind = "lend" => \A y \in x.places : table'[x.o][y[1]] = Empty
+        <4>1. \A x \in tasks :
+                /\ x.units \subseteq Units \cup HostUnits
+                /\ x.kind = "lend" =>
+                     /\ x.o # o /\ x.o \in Owners
+                     /\ \A y \in x.places : y[1] \in Positions
+          BY <2>1, EndTaskFacts DEF TaskOk, HostHeld
+        <4>2. \A x \in tasks : x.kind = "lend" => \A y \in x.places : table[x.o][y[1]] = Empty
+          BY DEF IndInv, TasksOk
+        <4>3. \A x \in tasks : \A v \in x.units : valid[v] # {} => valid'[v] # {}
+          BY <1>2, <4>1
+        <4>4. \A x \in tasks : x.kind = "lend" => \A y \in x.places : table'[x.o][y[1]] = Empty
+          BY <2>2, <4>1, <4>2
+        <4> QED
+          BY <4>3, <4>4
+      <3>3. \A x \in tasks : \A v \in x.units : alloc'[v] = alloc[v]
+        OBVIOUS
       (* The block the load filled is the copy's, so none a lost import     *)
       (* wrote.                                                             *)
       <3>4. \A x \in tasks : x.kind = "lost" =>
@@ -1780,7 +1984,7 @@ LEMMA FinishDue_Fill ==
         BY <2>2
       <3>3. table'[o][p].u = w
         BY <2>1, <2>2 DEF Shared
-      <3>4. /\ \A t \in tasks' : t.kind \in {"import", "lend", "borrow", "replicate"} => t \in tasks
+      <3>4. /\ \A t \in tasks' : t.kind \in {"import", "lend", "borrow", "replicate", "lost"} => t \in tasks
             /\ \A u \in Units : (\E q \in Owners, r \in Positions : table[q][r].u = u) =>
                                 valid[u] \subseteq valid'[u]
         BY <1>2
@@ -1863,8 +2067,13 @@ LEMMA FinishDue_Fill ==
     <2>6. TasksOk'
       <3>1. TasksOk
         BY DEF IndInv
+      <3>2. \A x \in tasks : \A v \in x.units : valid[v] # {} => valid'[v] # {}
+        <4>1. \A x \in tasks : x.units \subseteq Units \cup HostUnits
+          BY EndTaskFacts
+        <4> QED
+          BY <1>2, <4>1
       <3> QED
-        BY <1>6, <3>1, TasksEndKeep
+        BY <1>6, <3>1, <3>2, TasksEndKeep
     <2>7. /\ LendingUnmapped' /\ LostOk' /\ TablesMapped' /\ HandoffOk' /\ RequestsOk'
           /\ TrialVisibility' /\ NoBad'
       BY <1>2, <1>6, EndPlane, EndVisible DEF IndInv
@@ -2093,8 +2302,11 @@ LEMMA FinishDue_Cache ==
           BY <1>1, <1>2, <2>1, <2>5 DEF AllUnits
         <4>2. Tables /\ OwnerTyped
           BY <1>0, <2>3
+        <4>3. \A q \in Owners, r \in Positions :
+                table[q][r].u = w => table[q][r].k = "shared" /\ valid[w] \subseteq valid'[w]
+          BY <4>1
         <4> QED
-          BY <2>2, <3>1, <3>2, <4>1, <4>2, TablesEntry, SMTT(20) DEF Private, Shared
+          BY <2>2, <3>1, <3>2, <4>1, <4>2, <4>3, TablesEntry DEF Private, Shared
       <3>4. OwnersOk'
         <4>1. \A q \in Owners, r \in Positions : q # o => table'[q][r] = table[q][r]
           BY <1>2
@@ -2118,7 +2330,7 @@ LEMMA FinishDue_Cache ==
       BY DeferredOkEach
     <2>2. e \in deferred /\ e # d /\ DeferOk(e) /\ DeferOk(d)
       BY DeferredOkEach DEF IndInv
-    <2>3. e.kind = "commit" => \A v \in e.units : alloc'[v] = alloc[v] /\ v # w
+    <2>3. \A v \in e.units : alloc'[v] = alloc[v] /\ v # w
       BY <1>0, <1>1, <1>2, <2>2 DEF WorkTyped
     <2>4. e.kind = "finish" => \A x \in copies : x.id = e.c => x \in copies'
       BY <2>2 DEF DeferOk
@@ -2132,18 +2344,25 @@ LEMMA FinishDue_Cache ==
     <2>1. SUFFICES ASSUME NEW x \in copies' PROVE CopyOk(x)'
       BY CopiesOkEach
     <2>2. /\ x \in copies /\ x # c /\ CopyOk(x) /\ x.read \in AllUnits /\ x.write \in AllUnits
-          /\ x.k \in Keys
+          /\ (x.kind # "swap" => x.k \in Keys)
           /\ (x.fill /\ x.kind = "load") => x.write \in Units
       BY CopyFacts
     <2>3. /\ x.write # w /\ x.read # w
           /\ (x.kind = "load" /\ x.fill) => x.k # c.k
           /\ x.kind \in {"clone", "load"} => (x.o # o \/ x.p # p)
       BY <1>1, <2>2 DEF CopyOk
+    (* A swap is of a lent owner, so not of an owner that takes the block.  *)
+    <2>4. x.kind = "swap" => (Target(c) => x.o # o)
+      <3>1. Target(c) => Live(o) /\ ~Lending(o)
+        BY <1>1, FinishDue_Facts DEF Target, Live
+      <3> QED
+        BY <2>2, <3>1 DEF CopyOk, Lending, Live
+    <2>5. \A q \in Owners : (\E t \in tasks' : t.kind = "lend" /\ t.o = q)
+                            = (\E t \in tasks : t.kind = "lend" /\ t.o = q)
+      OBVIOUS
     <2> QED
-      BY <1>1, <1>2, <1>4, <2>2, <2>3 DEF CopyOk, Live, Mem, Shared
+      BY <1>1, <1>2, <1>4, <2>2, <2>3, <2>4, <2>5 DEF CopyOk, Live, Mem, Shared
   <1>10. TasksOk'
-    <2>3. \A q \in Owners : ~(Target(c) /\ q = o) => TableUnits(q)' = TableUnits(q)
-      BY <1>2 DEF TableUnits
     <2>4. Target(c) => ~Lending(o)
       BY <1>1, FinishDue_Facts DEF Target, Live
     <2>5. \A x \in tasks :
@@ -2176,17 +2395,23 @@ LEMMA FinishDue_Cache ==
         BY DEF CopyFor
       <3> QED
         BY <1>1, <1>2, <2>5, <3>1, <3>2, <3>3 DEF TaskOk, Live, Shared
-    <2>8. \A x \in tasks : (x.kind = "borrow" /\ ostate[x.o] = "live") =>
-            x.o \in Owners /\ (Target(c) => x.o # o)
-      <3> SUFFICES ASSUME NEW x \in tasks, x.kind = "borrow", ostate[x.o] = "live"
-                   PROVE  x.o \in Owners /\ (Target(c) => x.o # o)
-        OBVIOUS
-      <3>1. TaskOk(x)
-        BY TasksOkEach DEF IndInv
-      <3>2. x.o \in Owners /\ \E y \in tasks : y.kind = "lend" /\ y.o = x.o
-        BY <3>1 DEF TaskOk, Live
+    (* What the tasks hold keeps its content: the new shared block is no    *)
+    (* task's. A lend is of another owner than the one that takes the block.*)
+    <2>8. /\ \A x \in tasks : \A v \in x.units : valid[v] # {} => valid'[v] # {}
+          /\ \A x \in tasks : x.kind = "lend" => \A y \in x.places : table'[x.o][y[1]] = Empty
+      <3>1. \A x \in tasks : /\ x.units \subseteq Units \cup HostUnits /\ w \notin x.units
+                             /\ x.kind = "lend" =>
+                                  /\ Lending(x.o) /\ x.o \in Owners
+                                  /\ \A y \in x.places : y[1] \in Positions
+        BY <1>1, EndTaskFacts DEF TaskOk, HostHeld
+      <3>2. \A x \in tasks : x.kind = "lend" => \A y \in x.places : table[x.o][y[1]] = Empty
+        BY DEF IndInv, TasksOk
+      <3>3. \A x \in tasks : \A v \in x.units : valid[v] # {} => valid'[v] # {}
+        BY <1>2, <3>1
+      <3>4. \A x \in tasks : x.kind = "lend" => \A y \in x.places : table'[x.o][y[1]] = Empty
+        BY <1>2, <2>4, <3>1, <3>2 DEF Target
       <3> QED
-        BY <2>4, <3>2 DEF Lending
+        BY <3>3, <3>4
     (* Nor is it a block a lost import wrote.                              *)
     <2>9. \A x \in tasks : x.kind = "lost" =>
             \A v \in x.writes :
@@ -2205,7 +2430,7 @@ LEMMA FinishDue_Cache ==
       <3> QED
         BY <1>1, <1>2, <3>1, <3>2 DEF Shared
     <2> QED
-      BY <2>3, <2>6, <2>7, <2>8, <2>9, TasksEnd DEF IndInv
+      BY <2>6, <2>7, <2>8, <2>9, TasksEnd DEF IndInv
   <1>11. LendingUnmapped' /\ LostOk' /\ TablesMapped' /\ HandoffOk' /\ RequestsOk'
     <2>1. CASE Target(c) /\ table' = [table EXCEPT ![c.o][c.p] = Shared(c.write)]
                /\ Give(Entry(c, FALSE))
@@ -2217,7 +2442,7 @@ LEMMA FinishDue_Cache ==
         BY <1>2
       <3>4. table'[o][p].u = w
         BY <1>1, <1>2, <2>1 DEF Shared
-      <3>5. /\ \A t \in tasks' : t.kind \in {"import", "lend", "borrow", "replicate"} => t \in tasks
+      <3>5. /\ \A t \in tasks' : t.kind \in {"import", "lend", "borrow", "replicate", "lost"} => t \in tasks
             /\ \A u \in Units : (\E q \in Owners, r \in Positions : table[q][r].u = u) =>
                                 valid[u] \subseteq valid'[u]
         BY <1>1, <1>2
@@ -2271,8 +2496,12 @@ LEMMA FinishDue_Cache ==
       <3>2. CASE k # c.k
         <4>1. cache[k] # NONE => cache[k] \in Units
           BY <1>0 DEF UnitTyped
+        <4>2. cache'[k] # NONE =>
+                \A q \in Owners, r \in Positions :
+                  table'[q][r] = Shared(cache'[k]) => table[q][r] = Shared(cache[k])
+          BY <2>3, <2>4, <3>2, <4>1 DEF Shared
         <4> QED
-          BY <2>0, <2>3, <2>4, <3>2, <4>1 DEF TrialVisibility
+          BY <2>0, <2>3, <2>4, <3>2, <4>1, <4>2 DEF TrialVisibility
       <3> QED
         BY <3>1, <3>2
     <2> QED
@@ -2414,8 +2643,11 @@ LEMMA FinishDue_Host ==
         BY <1>0, <3>1 DEF TaskOk, WorkTyped
       <3>3. CrossTaskOk(t)
         BY CrossingsOkEach DEF IndInv
+      <3>4. t.units \subseteq Units \cup HostUnits
+        BY EndTaskFacts
       <3> QED
-        BY <1>0, <2>2, <2>3, <3>1, <3>2, <3>3 DEF TaskOk, WorkTyped, CrossTaskOk
+        BY <1>0, <2>2, <2>3, <3>1, <3>2, <3>3, <3>4, Sizes
+           DEF TaskOk, WorkTyped, CrossTaskOk, HostHeld, OrphanOk, Reads
     <2>7. \A b \in inflight : \A x \in b.reads : x[2] # w
       <3> SUFFICES ASSUME NEW b \in inflight, NEW x \in b.reads, x[2] = w PROVE FALSE
         OBVIOUS
@@ -2577,7 +2809,7 @@ LEMMA FinishDue_Host ==
       BY DeferredOkEach
     <2>2. e \in deferred /\ e # d /\ DeferOk(e) /\ DeferOk(d)
       BY DeferredOkEach DEF IndInv
-    <2>3. e.kind = "commit" => \A v \in e.units : alloc'[v] = alloc[v]
+    <2>3. \A v \in e.units : alloc'[v] = alloc[v]
       BY <1>0, <1>1, <1>7, <1>8, <2>2 DEF WorkTyped
     <2>4. e.kind = "finish" => \A x \in copies : x.id = e.c => x \in copies'
       BY <2>2 DEF DeferOk
@@ -2601,7 +2833,7 @@ LEMMA FinishDue_Host ==
       <3> QED
         BY <1>3, <3>1
     <2>7. (x.fill /\ x.kind = "store") => hcache'[x.k] = hcache[x.k]
-      <3>1. x.k \in Keys
+      <3>1. x.kind = "store" => x.k \in Keys
         BY <2>2, CopyFacts
       <3> QED
         BY <1>3, <2>5, <3>1
@@ -2623,8 +2855,14 @@ LEMMA FinishDue_Host ==
         BY <1>3, <3>1
     <2>3. TasksOk
       BY DEF IndInv
+    (* The host block the copy wrote is no task's; every other validity stays. *)
+    <2>4. \A x \in tasks : \A v \in x.units : valid[v] # {} => valid'[v] # {}
+      <3>1. \A x \in tasks : x.units \subseteq Units \cup HostUnits /\ w \notin x.units
+        BY <1>1, EndTaskFacts
+      <3> QED
+        BY <1>3, <3>1
     <2> QED
-      BY <2>1, <2>2, <2>3, TasksEndKeep
+      BY <2>1, <2>2, <2>3, <2>4, TasksEndKeep
   <1>13. /\ LendingUnmapped' /\ LostOk' /\ TablesMapped' /\ HandoffOk' /\ RequestsOk' /\ NoBad'
     BY <1>3, EndPlane DEF IndInv
   <1>14. TrialVisibility'
@@ -2853,8 +3091,14 @@ LEMMA FinishDue_HostFill ==
   <1>12. TasksOk'
     <2>1. TasksOk
       BY DEF IndInv
+    (* Validity only grows: the filled host parts join the host block's.  *)
+    <2>2. \A x \in tasks : \A v \in x.units : valid[v] # {} => valid'[v] # {}
+      <3>1. \A x \in tasks : x.units \subseteq Units \cup HostUnits
+        BY EndTaskFacts
+      <3> QED
+        BY <1>3, <3>1
     <2> QED
-      BY <1>5, <2>1, TasksEndKeep
+      BY <1>5, <2>1, <2>2, TasksEndKeep
   <1>13. /\ LendingUnmapped' /\ LostOk' /\ TablesMapped' /\ HandoffOk' /\ RequestsOk'
          /\ TrialVisibility' /\ NoBad'
     BY <1>3, EndPlane, EndVisible DEF IndInv
@@ -2897,26 +3141,727 @@ LEMMA FinishDue_HostFill ==
   <1> QED
     BY <1>7, <1>8, <1>9, <1>10, <1>11, <1>12, <1>13, <1>14, <1>15, <1>16 DEF IndInv
 
+(* A swap copy that lands: the position of the lent owner it copied is     *)
+(* empty from now on, and the owner's lend holds the host block the copy   *)
+(* wrote, at that position, valid on the host parts of the copy's group.   *)
+(* The device block the copy read goes with the reference the position     *)
+(* held: it is reclaimed when nothing else holds it. Nothing names the     *)
+(* lent owner in an executor's table, so the executors see no change.      *)
+LEMMA FinishDue_Swap ==
+  ASSUME IndInv, NEW d \in deferred, d.kind = "finish", Reached(d.after),
+         deferred' = deferred \ {d}, NEW c \in copies, c.id = d.c, copies' = copies \ {c},
+         c.kind = "swap", Lands(c),
+         table' = LandTable(c),
+         tasks' = LandTasks(c),
+         valid' = [valid EXCEPT ![c.write] = GroupParts[c.g]],
+         DropWith({c.read}, LandTable(c), oslot, cache, hcache, deferred', copies', LandTasks(c)),
+         UNCHANGED <<ostate, ogroup, oslot, cache, hcache, ncopy, trial, member, vis,
+                     dbt, launched, inflight, handoff, requests, remote, lost, bad>>
+  PROVE  IndInv'
+  <1>0. UnitTyped /\ OwnerTyped /\ PlaneTyped /\ WorkTyped /\ RequestTyped
+    BY UnitTypes, OwnerTypes, PlaneTypes, WorkTypes, RequestTypes
+  <1> DEFINE o == c.o  p == c.p  w == c.write  r == c.read
+             L == CHOOSE x \in tasks : x.kind = "lend" /\ x.o = c.o
+             L2 == LandLend(c, L)
+             G == ReclaimedWith({r}, LandTable(c), oslot, cache, hcache, deferred', copies',
+                                LandTasks(c))
+  (* What IndInv says of the copy: a swap of the attached lent owner, whose *)
+  (* new host block is the owner's and held by the copy alone.             *)
+  <1>1. /\ o \in Owners /\ p \in Positions /\ Live(o)
+        /\ c.g \in Groups /\ ogroup[o] = c.g /\ GroupParts[c.g] # {}
+        /\ GroupParts[c.g] \subseteq HostParts
+        /\ r \in Units /\ alloc[r] \in {o, "shared"} /\ table[o][p].u = r
+        /\ w \in HostUnits /\ alloc[w] = o /\ ~c.fill
+        /\ \A x \in copies : x # c => x.write # w /\ x.read # w
+        /\ \A x \in copies : (x.kind = "swap" /\ x.o = o /\ x.p = p) => x = c
+        /\ \A x \in tasks : w \notin x.units /\ x.h # w
+        /\ \A k \in Keys : cache[k] # w /\ hcache[k] # w
+        /\ \A e \in deferred : w \notin e.units
+        /\ \A q \in Owners, s \in Positions : table[q][s].u # w
+        /\ \A q \in Owners : oslot[q] # w
+        /\ \A b \in inflight : ~(c.g = b.g /\ c.seq = b.seq)
+        /\ \A x \in copies : x.id = c.id => x = c
+        /\ d.units = {}
+        /\ CopyOk(c)
+    <2>1. /\ CopyOk(c) /\ d.units = {} /\ c.g \in Groups
+          /\ \A b \in inflight : ~(c.g = b.g /\ c.seq = b.seq)
+          /\ \A x \in copies : x.id = c.id => x = c
+          /\ c.read \in AllUnits /\ c.write \in AllUnits
+      BY FinishDue_Facts
+    <2>2. /\ o \in Owners /\ p \in Positions /\ Live(o) /\ GroupParts[c.g] # {}
+          /\ r \in Units /\ alloc[r] \in {o, "shared"} /\ table[o][p].u = r
+          /\ w \in HostUnits /\ alloc[w] = o /\ ~c.fill
+          /\ ogroup[o] = c.g
+          /\ \A x \in copies : x.write = w => x = c
+          /\ \A x \in copies : (x.kind = "swap" /\ x.o = o /\ x.p = p) => x = c
+          /\ \A x \in tasks : w \notin x.units
+          /\ \A q \in Owners, s \in Positions : table[q][s].u # w
+      BY <2>1 DEF CopyOk, Lands, Live
+    <2>3. GroupParts[c.g] \subseteq HostParts
+      BY <2>1, Sizes
+    <2>4. \A x \in copies : x # c => x.read # w
+      <3> SUFFICES ASSUME NEW x \in copies, x # c, x.read = w PROVE FALSE
+        OBVIOUS
+      <3>1. CopyOk(x)
+        BY CopiesOkEach DEF IndInv
+      <3> QED
+        BY <3>1, <2>2, Sizes DEF CopyOk
+    <2>5. \A x \in tasks : x.h # w
+      <3> SUFFICES ASSUME NEW x \in tasks, x.h = w PROVE FALSE
+        OBVIOUS
+      <3>1. TaskOk(x) /\ x.h \in HostUnits \cup {NONE}
+        BY EndTaskFacts
+      <3>2. x.kind \in {"prefetch", "put"}
+        <4>1. CrossTaskOk(x)
+          BY CrossingsOkEach DEF IndInv
+        <4> QED
+          BY <3>1, <4>1, <2>2, Sizes DEF TaskOk, CrossTaskOk
+      <3>3. CASE x.kind = "prefetch"
+        BY <3>1, <3>3, <2>2, Sizes DEF TaskOk
+      <3>4. CASE x.kind = "put"
+        <4>1. hcache[x.k] = w /\ x.k \in Keys
+          BY <3>1, <3>4, <1>0 DEF TaskOk, WorkTyped
+        <4>2. alloc[w] = "shared"
+          <5>1. hcache[x.k] # NONE
+            BY <4>1, <2>2, Sizes
+          <5> QED
+            BY <4>1, <5>1, HostCached
+        <4> QED
+          BY <4>2, <2>2, Sizes
+      <3> QED
+        BY <3>2, <3>3, <3>4
+    <2>6. \A k \in Keys : cache[k] # w /\ hcache[k] # w
+      <3> SUFFICES ASSUME NEW k \in Keys PROVE cache[k] # w /\ hcache[k] # w
+        OBVIOUS
+      <3>1. cache[k] # w
+        BY <1>0, <2>2, Sizes DEF UnitTyped
+      <3>2. hcache[k] # w
+        <4> SUFFICES ASSUME hcache[k] = w PROVE FALSE
+          OBVIOUS
+        <4>1. hcache[k] # NONE
+          BY <2>2, Sizes
+        <4>2. alloc[w] = "shared"
+          BY <4>1, HostCached
+        <4> QED
+          BY <4>2, <2>2, Sizes
+      <3> QED
+        BY <3>1, <3>2
+    <2>7. \A e \in deferred : w \notin e.units
+      <3> SUFFICES ASSUME NEW e \in deferred, w \in e.units PROVE FALSE
+        OBVIOUS
+      <3>1. DeferOk(e) /\ CrossWaitOk(e)
+        BY DeferredOkEach, CrossingsOkEach DEF IndInv
+      <3>2. e.kind = "release"
+        BY <3>1, <2>2, Sizes DEF DeferOk, CrossWaitOk
+      <3> QED
+        BY <3>1, <3>2, <2>2 DEF DeferOk
+    <2>8. \A q \in Owners : oslot[q] # w
+      BY <1>0, <2>2, Sizes DEF OwnerTyped
+    <2> QED
+      BY <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7, <2>8
+  (* The owner's lend, its only one, and the position, which it holds no   *)
+  (* host block for since the position names a device block.               *)
+  <1>2. /\ L \in tasks /\ L.kind = "lend" /\ L.o = o /\ TaskOk(L)
+        /\ \A x \in tasks : (x.kind = "lend" /\ x.o = o) => x = L
+        /\ HostHeld(L)
+        /\ \A y \in L.places : table[o][y[1]] = Empty
+        /\ \A y \in L.places : y[1] # p
+        /\ w \notin L.units
+        /\ L.writes = {} /\ L.h = NONE /\ L.held
+        /\ ~Importing(o) /\ Lending(o)
+        /\ ~\E e \in deferred : e.kind = "lend" /\ e.o = o
+    <2>1. L \in tasks /\ L.kind = "lend" /\ L.o = o
+      BY DEF Lands, Standing
+    <2>2. TaskOk(L)
+      BY <2>1, EndTaskFacts
+    <2>3. \A y \in L.places : y[1] # p
+      <3> SUFFICES ASSUME NEW y \in L.places, y[1] = p PROVE FALSE
+        OBVIOUS
+      <3>1. table[o][p] = Empty
+        BY <2>1, <2>2 DEF TaskOk
+      <3> QED
+        BY <3>1, <1>1, Sizes DEF Empty
+    <2> QED
+      BY <2>1, <2>2, <2>3, <1>1 DEF TaskOk, Lending
+  (* The lend after the step, field by field.                              *)
+  <1>3. /\ L2 = [kind |-> "lend", k |-> L.k, h |-> L.h, expired |-> L.expired, p |-> L.p,
+                 o |-> o, to |-> L.to, held |-> L.held, units |-> L.units \cup {w},
+                 writes |-> L.writes, places |-> L.places \cup {<<p, w>>}]
+        /\ L2.kind = "lend" /\ L2.o = o /\ L2.units = L.units \cup {w}
+        /\ L2.places = L.places \cup {<<p, w>>}
+        /\ L2 \notin tasks
+        /\ \A x \in tasks' : x = L2 \/ (x \in tasks /\ x # L)
+        /\ \A x \in tasks : x # L => x \in tasks'
+        /\ L2 \in tasks'
+    <2>1. L = [kind |-> L.kind, k |-> L.k, h |-> L.h,
+               expired |-> L.expired, p |-> L.p, o |-> L.o, to |-> L.to, held |-> L.held,
+               units |-> L.units, writes |-> L.writes, places |-> L.places]
+      BY <1>0, <1>2 DEF WorkTyped
+    <2>2. L2 = [kind |-> "lend", k |-> L.k, h |-> L.h, expired |-> L.expired, p |-> L.p,
+                o |-> o, to |-> L.to, held |-> L.held, units |-> L.units \cup {w},
+                writes |-> L.writes, places |-> L.places \cup {<<p, w>>}]
+      BY <2>1, <1>2 DEF LandLend
+    <2>3. L2 \notin tasks
+      BY <2>2, <1>2, <1>1
+    <2>4. LandTasks(c) = (tasks \ {L}) \cup {L2}
+      BY <1>2 DEF LandTasks
+    <2> QED
+      BY <2>2, <2>3, <2>4
+  <1>4. /\ \A q \in Owners, s \in Positions :
+             table'[q][s] = IF q = o /\ s = p THEN Empty ELSE table[q][s]
+        /\ \A q \in Owners, s \in Positions : table'[q][s].u = table[q][s].u \/ table'[q][s] = Empty
+        /\ \A q \in Owners, s \in Positions : table[q][s] = Empty => table'[q][s] = Empty
+        /\ \A u \in Units : valid'[u] = valid[u]
+        /\ \A u \in HostUnits : u # w => valid'[u] = valid[u]
+        /\ valid'[w] = GroupParts[c.g]
+    BY <1>0, <1>1, Sizes DEF OwnerTyped, UnitTyped, LandTable
+  (* Who holds what: the copy let go of both blocks, the lend took the     *)
+  (* host block and the position let go of the device block.               *)
+  <1>5. /\ \A x : Held(x)' = HeldIn(x, LandTable(c), oslot, cache, hcache, deferred', copies',
+                                     LandTasks(c))
+        /\ G = {x \in {r} : ~Held(x)'}
+        /\ free' = free \cup G /\ alloc' = Reset(alloc, G) /\ sharedKey' = Reset(sharedKey, G)
+    BY ReclaimedHeld DEF Held, DropWith, On, AllRules
+  <1>6. /\ \A x \in AllUnits : x # r => (Held(x)' = Held(x))
+        /\ Held(w)' /\ Held(r)
+        /\ \A x \in AllUnits : Held(x)' => Held(x)
+        /\ \A x \in AllUnits : Held(x) => Held(x)' \/ x \in G
+        /\ \A x \in G : Held(x) /\ ~Held(x)'
+        /\ G \subseteq AllUnits /\ G \subseteq {r}
+    <2>1. \A x \in AllUnits : (x # r /\ x # w) =>
+            /\ (\E q \in Owners, s \in Positions : table'[q][s].u = x)
+                 <=> (\E q \in Owners, s \in Positions : table[q][s].u = x)
+            /\ (\E e \in deferred' : x \in e.units) <=> (\E e \in deferred : x \in e.units)
+            /\ (\E y \in copies' : x = y.read \/ x = y.write)
+                 <=> (\E y \in copies : x = y.read \/ x = y.write)
+            /\ (\E y \in tasks' : y.held /\ (x \in y.units \/ x = y.h))
+                 <=> (\E y \in tasks : y.held /\ (x \in y.units \/ x = y.h))
+      BY <1>1, <1>2, <1>3, <1>4 DEF Empty, AllUnits
+    <2>2. \A x \in AllUnits : (x # r /\ x # w) => (Held(x)' = Held(x))
+      BY <1>5, <2>1 DEF Held, HeldIn
+    <2>3. Held(w)' /\ Held(w) /\ Held(r)
+      BY <1>1, <1>2, <1>3, <1>5 DEF Held, HeldIn
+    <2>4. G \subseteq {r} /\ G \subseteq AllUnits
+      BY <1>5, <1>1 DEF AllUnits
+    <2> QED
+      BY <1>5, <2>2, <2>3, <2>4, <1>1, Sizes DEF AllUnits
+  <1>7. /\ \A v \in AllUnits : alloc'[v] = IF v \in G THEN NONE ELSE alloc[v]
+        /\ \A v \in AllUnits : sharedKey'[v] = IF v \in G THEN NONE ELSE sharedKey[v]
+        /\ \A v \in AllUnits : Held(v)' => alloc'[v] = alloc[v] /\ sharedKey'[v] = sharedKey[v]
+    BY <1>5, <1>6 DEF Reset
+  (* What a table, a slot, a cache, deferred work, a copy or a task holds  *)
+  (* after the step keeps its allocation.                                  *)
+  <1>8. /\ \A q \in Owners, s \in Positions : \A x \in AllUnits : table'[q][s].u = x => Held(x)'
+        /\ \A q \in Owners : \A x \in AllUnits : oslot[q] = x => Held(x)'
+        /\ \A k \in Keys : \A x \in AllUnits : (cache[k] = x \/ hcache[k] = x) => Held(x)'
+        /\ \A e \in deferred' : \A x \in e.units : Held(x)'
+        /\ \A y \in copies' : Held(y.read)' /\ Held(y.write)'
+        /\ \A y \in tasks' : y.held => \A x \in y.units \cup {y.h} : Held(x)'
+    BY <1>5 DEF HeldIn, LandTable
+  <1>9. TypeInv'
+    <2>1. UnitTyped'
+      BY <1>0, <1>1, <1>4, <1>5, <1>6, <1>7, LiesInMemory DEF UnitTyped, Reset
+    <2>2. OwnerTyped'
+      <3>1. /\ DOMAIN table' = Owners
+            /\ \A q \in Owners : DOMAIN table'[q] = Positions
+        BY <1>0, <1>1 DEF OwnerTyped, LandTable
+      <3> QED
+        BY <1>0, <1>4, <3>1 DEF OwnerTyped, Empty
+    <2>3. WorkTyped'
+      <3>1. /\ L2.units \subseteq AllUnits /\ L2.writes \subseteq AllUnits
+            /\ L2.k \in Keys \cup {NONE} /\ L2.h \in HostUnits \cup {NONE}
+            /\ L2.o \in Owners \cup {NONE}
+            /\ L2.to \in Groups \cup Epochs \cup {NONE} /\ (L2.kind # "borrow" => L2.to \in Groups \cup {NONE})
+            /\ L2.p \in Positions \cup {NONE}
+            /\ L2.places \subseteq Positions \X (Units \cup HostUnits)
+            /\ ~(L2.kind \in {"import", "lost"})
+            /\ (L2.kind \in {"import", "lend", "borrow", "replicate", "lost"} <=> L2.k = NONE)
+            /\ L2.kind # "prefetch"
+        BY <1>0, <1>1, <1>2, <1>3 DEF WorkTyped, AllUnits
+      <3> QED
+        BY <1>0, <1>3, <3>1 DEF WorkTyped
+    <2> QED
+      BY <2>1, <2>2, <2>3, <1>0, PlaneTypedFrame, RequestTypedFrame, TypeInvNext
+  <1>10. FreeClean' /\ NoLeak' /\ Outside' /\ Regions'
+    BY <1>0, <1>5, <1>6, <1>7, FreeReclaim DEF IndInv
+  <1>11. AllocOwner' /\ SharedIff' /\ SharedCached' /\ CacheShared'
+    <2>1. AllocOwner' /\ SharedIff'
+      BY <1>7 DEF IndInv, AllocOwner, SharedIff, NONE
+    <2>2. \A v \in AllUnits : alloc[v] = "shared" /\ v \notin G =>
+            cache[sharedKey[v]] = v \/ hcache[sharedKey[v]] = v
+      BY DEF IndInv, SharedCached
+    <2>3. SharedCached'
+      BY <1>7, <2>2 DEF SharedCached, NONE
+    <2>4. CacheShared'
+      BY <1>0, <1>7, <1>8 DEF IndInv, CacheShared, UnitTyped, AllUnits
+    <2> QED
+      BY <2>1, <2>3, <2>4
+  <1>12. Tables' /\ OwnersOk'
+    <2>1. \A q \in Owners, s \in Positions :
+            table'[q][s].u # NONE =>
+              /\ table'[q][s] = table[q][s]
+              /\ alloc'[table[q][s].u] = alloc[table[q][s].u]
+              /\ valid'[table[q][s].u] = valid[table[q][s].u]
+      BY <1>0, <1>4, <1>7, <1>8, TableTypes DEF Empty, AllUnits
+    <2>2. \A q \in Owners : oslot[q] # NONE => alloc'[oslot[q]] = alloc[oslot[q]]
+      BY <1>0, <1>7, <1>8 DEF OwnerTyped, AllUnits
+    <2>3. Tables'
+      BY <1>4, <2>1 DEF IndInv, Tables, Live, Mem, Empty
+    <2>4. OwnersOk'
+      BY <1>4, <2>2 DEF IndInv, OwnersOk, Live, Empty
+    <2> QED
+      BY <2>3, <2>4
+  <1>13. DeferredOk'
+    <2>1. SUFFICES ASSUME NEW e \in deferred' PROVE DeferOk(e)'
+      BY DeferredOkEach
+    <2>2. e \in deferred /\ e # d /\ DeferOk(e) /\ DeferOk(d)
+      BY DeferredOkEach DEF IndInv
+    <2>3. e.kind = "finish" => \A x \in copies : x.id = e.c => x \in copies'
+      BY <2>2 DEF DeferOk
+    <2>4. \A u \in e.units : alloc'[u] = alloc[u]
+      BY <1>0, <1>7, <1>8 DEF WorkTyped
+    <2>5. \A q : Importing(q)' = Importing(q)
+      BY <1>2, <1>3 DEF Importing
+    <2> QED
+      BY <1>4, <2>2, <2>3, <2>4, <2>5 DEF DeferOk, Empty
+  <1>14. CopiesOk'
+    <2>1. SUFFICES ASSUME NEW x \in copies' PROVE CopyOk(x)'
+      BY CopiesOkEach
+    <2>2. /\ x \in copies /\ x # c /\ CopyOk(x)
+          /\ (x.fill /\ x.kind = "load") => x.write \in Units
+      BY CopyFacts
+    <2>3. /\ alloc'[x.read] = alloc[x.read] /\ alloc'[x.write] = alloc[x.write]
+          /\ x.write # w /\ x.read # w
+          /\ x.kind = "swap" => (x.o # o \/ x.p # p)
+      BY <1>0, <1>1, <1>7, <1>8, <2>2 DEF WorkTyped
+    <2>4. /\ \A q : Lending(q)' => Lending(q)
+          /\ \A q : (\E y \in tasks' : y.kind = "lend" /\ y.o = q)
+                      <=> (\E y \in tasks : y.kind = "lend" /\ y.o = q)
+      BY <1>2, <1>3 DEF Lending
+    <2>5. \A y \in tasks' : x.write \in y.units => \E z \in tasks : x.write \in z.units
+      BY <1>2, <1>3, <2>3
+    <2>6. (x.fill /\ x.kind = "load") => valid'[x.write] = valid[x.write]
+      BY <1>4, <2>2
+    <2>7. CASE x.kind \in {"clone", "load"}
+      BY <2>7, <1>4, <2>2, <2>3, <2>4, <2>5, <2>6 DEF CopyOk, Live, Mem, Empty
+    <2>8. CASE x.kind = "swap"
+      <3>1. x.o \in Owners /\ x.p \in Positions /\ ~x.fill /\ table'[x.o][x.p] = table[x.o][x.p]
+        BY <2>8, <2>2, <2>3, <1>4 DEF CopyOk
+      <3>2. \A q \in Owners, s \in Positions : table'[q][s].u # x.write
+        BY <2>8, <3>1, <2>2, <1>4, Sizes DEF CopyOk, Empty
+      <3>3. \A y \in tasks' : x.write \notin y.units
+        BY <2>8, <3>1, <2>2, <2>5 DEF CopyOk
+      <3> QED
+        BY <2>8, <3>1, <3>2, <3>3, <2>2, <2>3, <2>4 DEF CopyOk, Live, Mem
+    <2>9. CASE x.kind \in {"store", "save", "restore"}
+      BY <2>9, <1>4, <2>2, <2>3, <2>4, <2>6 DEF CopyOk, Live, Mem, Empty
+    <2> QED
+      BY <2>2, <2>7, <2>8, <2>9 DEF CopyOk
+  <1>15. TasksOk'
+    <2>1. SUFFICES ASSUME NEW y \in tasks' PROVE TaskOk(y)'
+      BY TasksOkEach
+    <2>2. /\ \A q : Lending(q)' => Lending(q)
+          /\ \A q : Importing(q)' = Importing(q)
+          /\ \A q, s : CopyFor(q, s)' => CopyFor(q, s)
+          /\ \A q : (\E z \in tasks' : z.kind = "lend" /\ z.o = q)
+                      <=> (\E z \in tasks : z.kind = "lend" /\ z.o = q)
+      BY <1>2, <1>3 DEF Lending, Importing, CopyFor
+    <2>3. CASE y = L2
+      (* The lend keeps its clauses, and holds the new host block too.      *)
+      <3>1. HostHeld(y)'
+        <4>1. /\ L.places \subseteq Positions \X HostUnits
+              /\ L.units = {z[2] : z \in L.places}
+              /\ \A z1, z2 \in L.places : (z1[1] = z2[1] \/ z1[2] = z2[2]) => z1 = z2
+              /\ \A u \in L.units :
+                   /\ alloc[u] = o /\ valid[u] # {}
+                   /\ \A e \in deferred : u \notin e.units
+                   /\ \A z \in copies : z.read # u /\ z.write # u
+          BY <1>2 DEF HostHeld
+        <4>2. \A u \in L.units : u # w /\ u \in AllUnits /\ u \in HostUnits
+          <5> SUFFICES ASSUME NEW u \in L.units PROVE u # w /\ u \in AllUnits /\ u \in HostUnits
+            OBVIOUS
+          <5>1. PICK z \in L.places : u = z[2]
+            BY <4>1
+          <5>2. z[2] \in HostUnits
+            BY <4>1
+          <5> QED
+            BY <5>1, <5>2, <1>2 DEF AllUnits
+        <4>3. /\ alloc'[w] = o /\ valid'[w] # {}
+              /\ \A u \in L.units : alloc'[u] = o /\ valid'[u] # {}
+          BY <1>1, <1>4, <1>6, <1>7, <1>8, <4>1, <4>2, <1>3, Sizes DEF AllUnits
+        <4>5. /\ y.places \subseteq Positions \X HostUnits
+              /\ y.units = {z[2] : z \in y.places}
+          BY <2>3, <1>1, <1>3, <4>1
+        <4>6. \A z1, z2 \in y.places : (z1[1] = z2[1] \/ z1[2] = z2[2]) => z1 = z2
+          <5> SUFFICES ASSUME NEW z1 \in y.places, NEW z2 \in y.places,
+                              z1[1] = z2[1] \/ z1[2] = z2[2]
+                       PROVE  z1 = z2
+            OBVIOUS
+          <5>1. \A z \in L.places : z[1] # p /\ z[2] # w /\ z[2] \in L.units
+            BY <1>2, <4>1
+          <5>2. CASE z1 \in L.places /\ z2 \in L.places
+            BY <5>2, <4>1
+          <5>3. CASE z1 = <<p, w>> \/ z2 = <<p, w>>
+            BY <2>3, <5>1, <5>3, <1>3
+          <5> QED
+            BY <2>3, <5>2, <5>3, <1>3
+        <4>7. \A u \in y.units : u \in L.units \/ u = w
+          BY <2>3, <1>3
+        <4>8. \A u \in y.units :
+                /\ alloc'[u] = y.o /\ valid'[u] # {}
+                /\ \A e \in deferred' : u \notin e.units
+                /\ \A z \in copies' : z.read # u /\ z.write # u
+          BY <2>3, <1>1, <1>3, <4>1, <4>3, <4>7
+        <4> QED
+          BY <4>5, <4>6, <4>8 DEF HostHeld
+      <3>2. \A z \in y.places : table'[o][z[1]] = Empty
+        <4> SUFFICES ASSUME NEW z \in y.places PROVE table'[o][z[1]] = Empty
+          OBVIOUS
+        <4>1. z[1] \in Positions /\ (z = <<p, w>> \/ (z \in L.places /\ table[o][z[1]] = Empty))
+          BY <2>3, <1>2, <1>3, <3>1 DEF HostHeld
+        <4> QED
+          BY <1>1, <1>4, <4>1
+      <3>3. \A z \in tasks' : (z.kind = "lend" /\ z.o = o) => z = y
+        BY <2>3, <1>2, <1>3
+      <3>4. /\ y.held /\ y.h = NONE /\ y.p = NONE /\ y.to = NONE
+            /\ y.units \subseteq Units \cup HostUnits /\ y.writes = {}
+            /\ ostate'[o] = "live"
+        BY <2>3, <1>1, <1>2, <1>3 DEF TaskOk, HostHeld, Live
+      <3>5. Reads(y) = {}
+        BY <2>3, <1>3 DEF Reads
+      <3>6. /\ y.kind = "lend" /\ y.o = o /\ o \in Owners /\ ostate'[o] # "new"
+            /\ ~\E e \in deferred' : e.kind = "lend" /\ e.o = o
+            /\ ~Importing(o)'
+        BY <2>3, <1>1, <1>2, <1>3, <2>2 DEF TaskOk
+      <3> QED
+        BY <3>1, <3>2, <3>3, <3>4, <3>5, <3>6 DEF TaskOk, Live
+    <2>4. CASE y # L2
+      <3>1. y \in tasks /\ y # L /\ TaskOk(y)
+        BY <2>4, <1>3, EndTaskFacts
+      <3>2. /\ \A u \in y.units : u # w /\ alloc'[u] = alloc[u] /\ valid'[u] = valid[u]
+            /\ y.h # NONE => alloc'[y.h] = alloc[y.h]
+        <4>1. y \in tasks' /\ y.held /\ y.h \in HostUnits \cup {NONE}
+          BY <3>1, <1>3, EndTaskFacts DEF TaskOk
+        <4>2. y.units \subseteq Units \cup HostUnits /\ y.writes \subseteq Units
+          <5>1. CrossTaskOk(y)
+            BY <3>1, CrossingsOkEach DEF IndInv
+          <5> QED
+            BY <3>1, <5>1 DEF TaskOk, CrossTaskOk
+        <4>3. \A u \in y.units : u # w
+          BY <1>1, <3>1
+        <4> QED
+          BY <1>4, <1>7, <1>8, <4>1, <4>2, <4>3 DEF AllUnits
+      <3>3. y.kind = "lend" => y.o # o
+        BY <3>1, <1>2
+      <3>4. \A u \in y.writes : u \in Units /\ u # w
+        <4>1. CrossTaskOk(y)
+          BY <3>1, CrossingsOkEach DEF IndInv
+        <4> QED
+          BY <3>1, <4>1, <1>1, Sizes DEF TaskOk, CrossTaskOk
+      (* The tasks after the step but y: the lend that took the host block, *)
+      (* whose blocks y's are not, and the tasks before.                    *)
+      <3>5. /\ \A x \in tasks' : x = L2 \/ x \in tasks
+            /\ \A x \in tasks' : x.kind # "lend" => x \in tasks
+            /\ \A x \in tasks' : (x.kind = "lend" /\ x.o # o) => x \in tasks
+            /\ \A u \in y.writes : u \notin L2.units
+        <4>1. \A u \in y.writes : u \notin L.units
+          BY <3>4, <1>2, Sizes DEF HostHeld
+        <4> QED
+          BY <1>3, <3>4, <4>1
+      <3>6. /\ \A q \in Owners, s \in Positions : table[q][s] = Empty => table'[q][s] = Empty
+            /\ \A q \in Owners, s \in Positions : \A u \in y.writes : table'[q][s].u # u \/ table[q][s].u = u
+        BY <1>4, <3>4, Sizes DEF Empty
+      <3>a. CASE y.kind = "import"
+        <4>1. y.places \subseteq Positions \X Units /\ y.o \in Owners
+          BY <3>a, <3>1, <1>0 DEF WorkTyped, TaskOk
+        <4>2. \A u \in y.writes :
+                /\ alloc'[u] = y.o
+                /\ \A q \in Owners, s \in Positions : table'[q][s].u # u
+                /\ \A k \in Keys : cache'[k] # u
+                /\ \A e \in deferred' : u \notin e.units
+                /\ \A z \in copies' : z.read # u /\ z.write # u
+                /\ \A x \in tasks' : x # y => u \notin x.units
+          BY <3>a, <3>1, <3>2, <3>5, <3>6 DEF TaskOk
+        <4>3. /\ \A x \in tasks' : (x.kind = "import" /\ x.o = y.o) => x = y
+              /\ ~Lending(y.o)'
+              /\ Live(y.o)' => \A x \in y.places : table'[y.o][x[1]] = Empty /\ ~CopyFor(y.o, x[1])'
+          BY <3>a, <3>1, <3>5, <3>6, <2>2, <4>1 DEF TaskOk, Live
+        <4>4. \A u \in Reads(y) :
+                /\ alloc'[u] \in Owners \cup {"shared"}
+                /\ valid'[u] # {}
+                /\ u \in HostUnits => alloc'[u] \in Owners
+          BY <3>a, <3>1, <3>2 DEF TaskOk, Reads
+        <4> QED
+          BY <3>a, <3>1, <4>2, <4>3, <4>4 DEF TaskOk, Live
+      <3>b. CASE y.kind = "lend"
+        BY <3>b, <3>1, <3>2, <3>3, <3>5, <3>6, <2>2 DEF TaskOk, Live, HostHeld, Reads
+      <3>c. CASE y.kind = "borrow"
+        <4>1. CASE y.to = NONE
+          BY <3>c, <4>1, <3>1, <3>2, <3>5, <2>2 DEF TaskOk, Live, Reads
+        <4>2. CASE y.to # NONE
+          <5>1. HostHeld(y)'
+            BY <3>c, <4>2, <3>1, <3>2 DEF TaskOk, HostHeld
+          <5> QED
+            BY <3>c, <4>2, <5>1, <3>1, <3>2, <3>5, <2>2 DEF TaskOk, Live, Reads
+        <4> QED
+          BY <4>1, <4>2
+      <3>d. CASE y.kind = "lost"
+        BY <3>d, <3>1, <3>2, <3>4, <3>5, <3>6 DEF TaskOk, OrphanOk, Reads
+      <3>e. CASE y.kind \in {"prefetch", "put", "replicate"}
+        BY <3>e, <3>1, <3>2, <3>5 DEF TaskOk, Reads
+      <3> QED
+        BY <3>1, <3>a, <3>b, <3>c, <3>d, <3>e DEF TaskOk
+    <2> QED
+      BY <2>3, <2>4
+  <1>16. LendingUnmapped' /\ LostOk' /\ RequestsOk' /\ NoBad'
+    <2>1. LendingUnmapped'
+      <3>1. \A q : Lending(q)' => Lending(q)
+        BY <1>2, <1>3 DEF Lending
+      <3> QED
+        BY <3>1 DEF IndInv, LendingUnmapped
+    <2>2. RequestsOk'
+      BY DEF IndInv, RequestsOk
+    <2> QED
+      BY <2>1, <2>2, LostOkFrame, NoBadFrame DEF IndInv
+  (* No executor's table names the lent owner; every other entry, and what *)
+  (* the tasks read, stay as they were.                                    *)
+  <1>17. TablesMapped' /\ HandoffOk'
+    <2>1. /\ \A g \in Groups, s \in Rows : dbt[g][o][s].u = NONE
+          /\ \A h \in handoff : h.o # o
+      BY <1>1, <1>2 DEF IndInv, LendingUnmapped, Lending
+    <2>2. \A q \in Owners, s \in Rows : q # o => \A x : HoldsAt(q, s, x)' = HoldsAt(q, s, x)
+      BY <1>4 DEF HoldsAt, Rows
+    <2>3. \A q \in Owners, s \in Positions : q # o => table'[q][s] = table[q][s]
+      BY <1>4
+    <2>4. /\ \A u : (\E z \in tasks' : u \in Reads(z)) <=> (\E z \in tasks : u \in Reads(z))
+          /\ \A u : (\E z \in tasks' : z.kind = "replicate" /\ u \in z.units)
+                      <=> (\E z \in tasks : z.kind = "replicate" /\ u \in z.units)
+      BY <1>2, <1>3 DEF Reads
+    <2>5. \A g \in Groups, q \in Owners, s \in Rows : \A x, wr :
+            (HoldsAt(q, s, x) /\ x # NONE) => (ReaderRow(g, q, s, x, wr)' = ReaderRow(g, q, s, x, wr))
+      <3> SUFFICES ASSUME NEW g \in Groups, NEW q \in Owners, NEW s \in Rows, NEW x, NEW wr,
+                          HoldsAt(q, s, x), x # NONE
+                   PROVE  ReaderRow(g, q, s, x, wr)' = ReaderRow(g, q, s, x, wr)
+        OBVIOUS
+      <3>1. s \in Positions => x \in Units
+        BY <1>0, TableTypes DEF HoldsAt
+      <3> QED
+        BY <3>1, <1>4 DEF ReaderRow, ReadersOf, Mem
+    <2>6. TablesMapped'
+      <3> SUFFICES ASSUME NEW g \in Groups, NEW q \in Owners, NEW s \in Rows, dbt[g][q][s].u # NONE
+                   PROVE  /\ Live(q)'
+                          /\ \/ ogroup'[q] = g
+                             \/ ReaderRow(g, q, s, dbt[g][q][s].u, dbt[g][q][s].w)'
+                          /\ HoldsAt(q, s, dbt[g][q][s].u)'
+                          /\ (s \in Positions /\ dbt[g][q][s].w) =>
+                               /\ table'[q][s].k = "private"
+                               /\ ~\E e \in deferred' :
+                                     e.kind \in {"commit", "replicate"} /\ dbt[g][q][s].u \in e.units
+                               /\ ~\E z \in tasks' : z.kind = "replicate" /\ dbt[g][q][s].u \in z.units
+                               /\ ~\E z \in tasks' : dbt[g][q][s].u \in Reads(z)
+        BY DEF TablesMapped
+      <3>1. /\ Live(q) /\ (ogroup[q] = g \/ ReaderRow(g, q, s, dbt[g][q][s].u, dbt[g][q][s].w))
+            /\ HoldsAt(q, s, dbt[g][q][s].u)
+            /\ (s \in Positions /\ dbt[g][q][s].w) =>
+                 /\ table[q][s].k = "private"
+                 /\ ~\E e \in deferred :
+                       e.kind \in {"commit", "replicate"} /\ dbt[g][q][s].u \in e.units
+                 /\ ~\E z \in tasks : z.kind = "replicate" /\ dbt[g][q][s].u \in z.units
+                 /\ ~\E z \in tasks : dbt[g][q][s].u \in Reads(z)
+        BY DEF IndInv, TablesMapped
+      <3>2. q # o
+        BY <2>1
+      <3> QED
+        BY <3>1, <3>2, <2>2, <2>3, <2>4, <2>5 DEF Live
+    <2>7. HandoffOk'
+      <3> SUFFICES ASSUME NEW h \in handoff
+                   PROVE  /\ h.o \in Owners /\ h.g \in Groups /\ GroupEpoch[h.g] = OwnerEpoch[h.o]
+                          /\ (~\E rq \in requests' : Names(rq, h)') =>
+                               /\ Live(h.o)'
+                               /\ ogroup'[h.o] = h.g \/ ReaderRow(h.g, h.o, h.p, h.u, h.w)'
+                               /\ HoldsAt(h.o, h.p, h.u)'
+                               /\ (h.p \in Positions /\ h.w) =>
+                                    /\ table'[h.o][h.p].k = "private"
+                                    /\ ~\E e \in deferred' :
+                                          e.kind \in {"commit", "replicate"} /\ h.u \in e.units
+                                    /\ ~\E z \in tasks' : z.kind = "replicate" /\ h.u \in z.units
+                                    /\ ~\E z \in tasks' : h.u \in Reads(z)
+        BY DEF HandoffOk
+      <3>1. /\ h.o \in Owners /\ h.g \in Groups /\ GroupEpoch[h.g] = OwnerEpoch[h.o]
+            /\ (~\E rq \in requests : Names(rq, h)) =>
+                 /\ Live(h.o) /\ (ogroup[h.o] = h.g \/ ReaderRow(h.g, h.o, h.p, h.u, h.w))
+                 /\ HoldsAt(h.o, h.p, h.u)
+                 /\ (h.p \in Positions /\ h.w) =>
+                      /\ table[h.o][h.p].k = "private"
+                      /\ ~\E e \in deferred : e.kind \in {"commit", "replicate"} /\ h.u \in e.units
+                      /\ ~\E z \in tasks : z.kind = "replicate" /\ h.u \in z.units
+                      /\ ~\E z \in tasks : h.u \in Reads(z)
+        BY DEF IndInv, HandoffOk
+      <3>2. h.o # o /\ h.p \in Rows /\ h.u \in AllUnits
+        BY <2>1, <1>0 DEF RequestTyped
+      <3>3. (\E rq \in requests' : Names(rq, h)') <=> (\E rq \in requests : Names(rq, h))
+        BY DEF Names
+      <3>4. h.u # NONE
+        BY <3>2 DEF AllUnits
+      <3> QED
+        BY <3>1, <3>2, <3>3, <3>4, <2>2, <2>3, <2>4, <2>5 DEF Live
+    <2> QED
+      BY <2>6, <2>7
+  <1>18. BatchesOk'
+    <2>1. SUFFICES ASSUME NEW b \in inflight PROVE BatchOk(b)'
+      BY BatchesOkEach
+    <2>2. BatchOk(b)
+      BY BatchesOkEach DEF IndInv
+    <2>3. \A q \in Owners, x \in AllUnits : Covered(b, q, x) => Covered(b, q, x)' /\ Held(x)'
+      <3> SUFFICES ASSUME NEW q \in Owners, NEW x \in AllUnits, Covered(b, q, x)
+                   PROVE  Covered(b, q, x)' /\ Held(x)'
+        OBVIOUS
+      <3>1. CASE /\ Live(q) /\ (ogroup[q] = b.g \/ b.g \in ReadersOf(q))
+                 /\ \E s \in Rows :
+                      /\ HoldsAt(q, s, x)
+                      /\ \A rq \in requests :
+                           TakesRow(rq, q, s) => b.g \in rq.sg /\ (b.g \in rq.by => rq.after[b.g] >= b.seq)
+                 /\ \A e \in deferred : (e.kind = "lend" /\ e.o = q) => e.after[b.g] >= b.seq
+                 /\ ~\E z \in tasks : z.kind = "lend" /\ z.o = q
+        <4>1. q # o
+          BY <3>1, <1>2
+        <4>2. PICK s \in Rows : /\ HoldsAt(q, s, x)
+                                /\ \A rq \in requests :
+                                     TakesRow(rq, q, s) => b.g \in rq.sg /\ (b.g \in rq.by => rq.after[b.g] >= b.seq)
+          BY <3>1
+        <4>3. HoldsAt(q, s, x)'
+          BY <4>1, <4>2, <1>4 DEF HoldsAt, Rows
+        <4>4. ~\E z \in tasks' : z.kind = "lend" /\ z.o = q
+          BY <3>1, <4>1, <1>2, <1>3
+        <4>5. Covered(b, q, x)'
+          BY <3>1, <4>2, <4>3, <4>4 DEF Covered, Live, ReadersOf
+        <4>6. Held(x)'
+          <5>1. CASE s \in Positions
+            BY <5>1, <4>3, <1>8 DEF HoldsAt
+          <5>2. CASE s = SLOT
+            BY <5>2, <4>3, <1>8 DEF HoldsAt
+          <5> QED
+            BY <5>1, <5>2 DEF Rows
+        <4> QED
+          BY <4>5, <4>6
+      <3>2. CASE \E e \in deferred : e.kind = "release" /\ x \in e.units /\ e.after[b.g] >= b.seq
+        <4>1. PICK e \in deferred : e.kind = "release" /\ x \in e.units /\ e.after[b.g] >= b.seq
+          BY <3>2
+        <4>2. e \in deferred'
+          BY <4>1
+        <4> QED
+          BY <4>1, <4>2, <1>8 DEF Covered
+      <3> QED
+        BY <3>1, <3>2 DEF Covered
+    <2>4. \A x \in b.reads : x[1] \in Owners /\ x[2] \in AllUnits /\ Covered(b, x[1], x[2])
+      BY <1>0, <2>2 DEF BatchOk, RequestTyped
+    <2>5. \A x \in b.reads : x[2] \notin free' /\ alloc'[x[2]] = alloc[x[2]]
+      BY <1>5, <1>6, <1>7, <2>2, <2>3, <2>4 DEF BatchOk
+    <2>6. \A x \in b.writes, s \in Positions : table'[x[1]][s].u = x[2] => table[x[1]][s].u = x[2]
+      BY <1>4, <2>2, <2>4 DEF BatchOk, Empty, AllUnits
+    <2>7. /\ \A x \in b.cw : \E y \in copies' : y.write = x /\ y.g = b.g /\ y.seq = b.seq
+          /\ \A x \in b.cr : \E y \in copies' : y.read = x /\ y.g = b.g /\ y.seq = b.seq
+      BY <1>1, <2>2 DEF BatchOk
+    <2>8. \A x \in b.reads : x[2] \in Units => valid'[x[2]] = valid[x[2]]
+      BY <1>4
+    <2> QED
+      BY <2>2, <2>3, <2>4, <2>5, <2>6, <2>7, <2>8 DEF BatchOk, Mem
+  <1>19. CrossingsOk'
+    <2>1. \A q : Lending(q)' => Lending(q)
+      BY <1>2, <1>3 DEF Lending
+    <2>2. \A e \in deferred' : CrossWaitOk(e)'
+      <3> SUFFICES ASSUME NEW e \in deferred' PROVE CrossWaitOk(e)'
+        OBVIOUS
+      <3>1. e \in deferred /\ CrossWaitOk(e)
+        BY CrossingsOkEach DEF IndInv
+      <3>2. \A u \in e.units : alloc'[u] = alloc[u]
+        BY <1>0, <1>7, <1>8, <3>1 DEF WorkTyped
+      <3> QED
+        BY <2>1, <3>1, <3>2 DEF CrossWaitOk, ReadersOf, MadeBy
+    <2>3. \A z \in tasks' : CrossTaskOk(z)'
+      <3> SUFFICES ASSUME NEW z \in tasks' PROVE CrossTaskOk(z)'
+        OBVIOUS
+      <3>1. CASE z.kind = "replicate"
+        <4>1. z \in tasks /\ CrossTaskOk(z) /\ z.held
+          BY <3>1, <1>3, CrossingsOkEach, EndTaskFacts DEF IndInv, TaskOk
+        <4>2. /\ z.writes \subseteq z.units /\ z.units \subseteq Units
+          BY <3>1, <4>1 DEF CrossTaskOk
+        <4>3. \A u \in z.writes : alloc'[u] = alloc[u] /\ valid'[u] = valid[u]
+          BY <4>1, <4>2, <1>4, <1>7, <1>8 DEF AllUnits
+        <4>4. \A x \in tasks' : x.kind = "replicate" => x \in tasks
+          BY <1>3
+        <4> QED
+          BY <2>1, <4>1, <4>3, <4>4, <3>1 DEF CrossTaskOk, ReadersOf, Mem
+      <3>2. CASE z.kind # "replicate"
+        BY <3>2 DEF CrossTaskOk
+      <3> QED
+        BY <3>1, <3>2
+    <2> QED
+      BY <2>2, <2>3, CrossingsOkEach
+  <1>20. TrialVisibility'
+    <2>1. \A z \in tasks' : z.kind \in {"put", "replicate"} => z \in tasks
+      BY <1>3
+    <2>2. \A q \in Owners, s \in Positions : \A x : table'[q][s] = Shared(x) => table[q][s] = Shared(x)
+      BY <1>4 DEF Shared, Empty
+    <2> QED
+      BY <2>1, <2>2 DEF IndInv, TrialVisibility, MadeBy
+  <1>21. CopiesPlaced' /\ CrossingsPlaced' /\ ImportsPlaced'
+    <2>1. CopiesPlaced'
+      <3> SUFFICES ASSUME NEW x \in copies' PROVE CopyPlaced(x)'
+        BY PlacedEach
+      <3>1. x \in copies /\ CopyPlaced(x) /\ x.read # w /\ x.write # w
+        BY <1>1, PlacedEach DEF IndInv
+      <3> QED
+        BY <3>1, <1>4, Sizes DEF CopyPlaced, Mem
+    <2>2. CrossingsPlaced'
+      <3> SUFFICES ASSUME NEW z \in tasks' PROVE CrossingPlaced(z)'
+        BY PlacedEach
+      <3>1. CASE z.kind = "replicate"
+        <4>1. z \in tasks /\ CrossingPlaced(z) /\ z.units \subseteq Units
+          BY <3>1, <1>3, PlacedEach, CrossingsOkEach DEF IndInv, CrossTaskOk
+        <4> QED
+          BY <4>1, <1>4 DEF CrossingPlaced, Mem
+      <3>2. CASE z.kind # "replicate"
+        BY <3>2 DEF CrossingPlaced
+      <3> QED
+        BY <3>1, <3>2
+    <2>3. ImportsPlaced'
+      <3> SUFFICES ASSUME NEW z \in tasks' PROVE ImportPlaced(z)'
+        BY PlacedEach
+      <3>1. z.kind \in {"import", "borrow", "lost"} => z \in tasks
+        BY <1>3
+      <3> QED
+        BY <3>1, PlacedEach DEF IndInv, ImportPlaced
+    <2> QED
+      BY <2>1, <2>2, <2>3
+  <1> QED
+    BY <1>9, <1>10, <1>11, <1>12, <1>13, <1>14, <1>15, <1>16, <1>17, <1>18, <1>19, <1>20, <1>21
+       DEF IndInv
+
+
 LEMMA FinishDue_Inv ==
   ASSUME IndInv, NEW d \in deferred, FinishDue(d), UNCHANGED rare
   PROVE  IndInv'
   <1>1. /\ d.kind = "finish" /\ Reached(d.after) /\ deferred' = deferred \ {d}
-        /\ UNCHANGED <<ostate, ogroup, oslot, ncopy, tasks, trial, member, launched, inflight,
+        /\ UNCHANGED <<ostate, ogroup, oslot, ncopy, trial, member, launched, inflight,
                        requests, remote, lost, bad>>
     BY FinishDue_Effect DEF rare
   <1>2. PICK c \in copies : EndStep(d, c)
     BY FinishDue_Effect
   <1>3. c.id = d.c /\ copies' = copies \ {c}
     BY <1>2 DEF EndStep
-  <1>4. /\ c.kind \in {"clone", "load", "store", "save", "restore"}
-        /\ c.kind \in {"clone", "save"} => ~c.fill
-    BY <1>1, <1>3, FinishDue_Facts DEF CopyOk
+  (* Only a swap copy that lands changes the tasks.                        *)
+  <1>t. ~(d.ok /\ c.kind = "swap") => UNCHANGED tasks
+    BY <1>2 DEF EndStep
+  <1>4. /\ c.kind \in {"clone", "load", "store", "save", "restore", "swap"}
+        /\ c.kind \in {"clone", "save", "swap"} => ~c.fill
+    BY <1>1, <1>t, <1>3, FinishDue_Facts DEF CopyOk
   <1>5. CASE ~d.ok
     <2>1. /\ DropWith({c.read, c.write}, table, oslot, cache, hcache, deferred', copies', tasks)
           /\ UNCHANGED <<table, cache, hcache, valid, dbt, handoff, vis>>
       BY <1>2, <1>5 DEF EndStep, Drop
     <2> QED
-      BY <1>1, <1>3, <2>1, FinishDue_Drop
+      BY <1>1, <1>t, <1>3, <1>5, <2>1, FinishDue_Drop
   <1>6. CASE d.ok /\ c.kind = "clone"
     <2>1. vis' = vis
       BY <1>2, <1>6 DEF EndStep
@@ -2928,13 +3873,13 @@ LEMMA FinishDue_Inv ==
             /\ UNCHANGED <<cache, hcache>>
         BY <1>2, <1>6, <2>2 DEF EndStep, Target, Entry, Drop
       <3> QED
-        BY <1>1, <1>3, <1>4, <1>6, <2>1, <2>2, <3>1, FinishDue_Private
+        BY <1>1, <1>t, <1>3, <1>4, <1>6, <2>1, <2>2, <3>1, FinishDue_Private
     <2>3. CASE ~Target(c)
       <3>1. /\ DropWith({c.read, c.write}, table, oslot, cache, hcache, deferred', copies', tasks)
             /\ UNCHANGED <<table, cache, hcache, valid, dbt, handoff>>
         BY <1>2, <1>6, <2>3 DEF EndStep, Target, Drop
       <3> QED
-        BY <1>1, <1>3, <2>1, <3>1, FinishDue_Drop
+        BY <1>1, <1>t, <1>3, <1>6, <2>1, <3>1, FinishDue_Drop
     <2> QED
       BY <2>2, <2>3
   <1>7. CASE d.ok /\ c.kind = "load" /\ c.fill
@@ -2946,7 +3891,7 @@ LEMMA FinishDue_Inv ==
           /\ UNCHANGED <<free, cache, hcache, alloc, sharedKey>>
       BY <1>2, <1>7 DEF EndStep, Target, Entry
     <2> QED
-      BY <1>1, <1>3, <1>7, <2>1, FinishDue_Fill
+      BY <1>1, <1>t, <1>3, <1>7, <2>1, FinishDue_Fill
   <1>8. CASE d.ok /\ c.kind = "load" /\ ~c.fill
     <2>1. CASE cache[c.k] # NONE
       <3>1. /\ vis' = vis
@@ -2959,13 +3904,13 @@ LEMMA FinishDue_Inv ==
               /\ DropWith({c.read}, table', oslot, cache, hcache, deferred', copies', tasks)
           BY <1>2, <1>8, <2>1, <3>2 DEF EndStep, Target, Entry, Drop, On, AllRules
         <4> QED
-          BY <1>1, <1>3, <1>8, <3>1, <3>2, <4>1, FinishDue_Private
+          BY <1>1, <1>t, <1>3, <1>8, <3>1, <3>2, <4>1, FinishDue_Private
       <3>3. CASE ~Target(c)
         <4>1. /\ DropWith({c.read, c.write}, table, oslot, cache, hcache, deferred', copies', tasks)
               /\ UNCHANGED <<table, dbt, handoff>>
           BY <1>2, <1>8, <2>1, <3>3 DEF EndStep, Target, Drop, On, AllRules
         <4> QED
-          BY <1>1, <1>3, <1>8, <3>1, <4>1, FinishDue_Drop
+          BY <1>1, <1>t, <1>3, <1>8, <3>1, <4>1, FinishDue_Drop
       <3> QED
         BY <3>2, <3>3
     <2>2. CASE cache[c.k] = NONE
@@ -2981,7 +3926,7 @@ LEMMA FinishDue_Inv ==
             /\ UNCHANGED hcache
         BY <1>2, <1>8, <2>2 DEF EndStep, Target, Entry, On, AllRules
       <3> QED
-        BY <1>1, <1>3, <1>8, <2>2, <3>1, FinishDue_Cache
+        BY <1>1, <1>t, <1>3, <1>8, <2>2, <3>1, FinishDue_Cache
     <2> QED
       BY <2>1, <2>2
   <1>9. CASE d.ok /\ c.kind = "restore"
@@ -2989,23 +3934,23 @@ LEMMA FinishDue_Inv ==
           /\ UNCHANGED <<table, cache, hcache, valid, dbt, handoff, vis>>
       BY <1>2, <1>9 DEF EndStep, Drop
     <2> QED
-      BY <1>1, <1>3, <2>1, FinishDue_Drop
+      BY <1>1, <1>t, <1>3, <1>9, <2>1, FinishDue_Drop
   <1>11. CASE d.ok /\ c.kind = "store" /\ c.fill
     <2>0. hcache[c.k] # NONE
-      BY <1>1, <1>3, <1>11, FinishDue_Facts DEF CopyOk
+      BY <1>1, <1>t, <1>3, <1>11, FinishDue_Facts DEF CopyOk
     <2>1. /\ valid' = [valid EXCEPT ![c.write] = @ \cup c.parts]
           /\ DropWith({c.read}, table, oslot, cache, hcache, deferred', copies', tasks)
           /\ UNCHANGED <<table, cache, hcache, dbt, handoff, vis>>
       BY <1>2, <1>11, <2>0 DEF EndStep, Drop, On, AllRules
     <2> QED
-      BY <1>1, <1>3, <1>11, <2>1, FinishDue_HostFill
+      BY <1>1, <1>t, <1>3, <1>11, <2>1, FinishDue_HostFill
   <1>10. CASE d.ok /\ c.kind \in {"store", "save"} /\ ~c.fill
     <2>1. CASE hcache[c.k] # NONE
       <3>1. /\ DropWith({c.read, c.write}, table, oslot, cache, hcache, deferred', copies', tasks)
             /\ UNCHANGED <<table, cache, hcache, valid, dbt, handoff, vis>>
         BY <1>2, <1>10, <2>1 DEF EndStep, Drop, On, AllRules
       <3> QED
-        BY <1>1, <1>3, <3>1, FinishDue_Drop
+        BY <1>1, <1>t, <1>3, <1>10, <3>1, FinishDue_Drop
     <2>2. CASE hcache[c.k] = NONE
       <3>1. /\ hcache' = [hcache EXCEPT ![c.k] = c.write]
             /\ valid' = [valid EXCEPT ![c.write] = GroupParts[c.g]]
@@ -3021,11 +3966,30 @@ LEMMA FinishDue_Inv ==
             /\ UNCHANGED <<table, cache, dbt, handoff>>
         BY <1>2, <1>10, <2>2 DEF EndStep, On, AllRules
       <3> QED
-        BY <1>1, <1>3, <1>10, <2>2, <3>1, FinishDue_Host
+        BY <1>1, <1>t, <1>3, <1>10, <2>2, <3>1, FinishDue_Host
     <2> QED
       BY <2>1, <2>2
+  <1>12. CASE d.ok /\ c.kind = "swap"
+    <2>1. vis' = vis
+      BY <1>2, <1>12 DEF EndStep
+    <2>2. CASE Lands(c)
+      <3>1. /\ table' = LandTable(c) /\ tasks' = LandTasks(c)
+            /\ valid' = [valid EXCEPT ![c.write] = GroupParts[c.g]]
+            /\ DropWith({c.read}, LandTable(c), oslot, cache, hcache, deferred', copies', LandTasks(c))
+            /\ UNCHANGED <<dbt, handoff, cache, hcache>>
+        BY <1>2, <1>12, <2>2 DEF EndStep, Lands, LandTable, LandTasks, LandLend
+      <3> QED
+        BY <1>1, <1>3, <1>12, <2>1, <2>2, <3>1, FinishDue_Swap
+    <2>3. CASE ~Lands(c)
+      <3>1. /\ DropWith({c.read, c.write}, table, oslot, cache, hcache, deferred', copies', tasks)
+            /\ UNCHANGED <<table, tasks, cache, hcache, valid, dbt, handoff>>
+        BY <1>2, <1>12, <2>3 DEF EndStep, Lands, Drop
+      <3> QED
+        BY <1>1, <1>3, <2>1, <3>1, FinishDue_Drop
+    <2> QED
+      BY <2>2, <2>3
   <1> QED
-    BY <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11
+    BY <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12
 
 -----------------------------------------------------------------------------
 

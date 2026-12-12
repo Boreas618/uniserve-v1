@@ -131,8 +131,10 @@ LEMMA TierTypes ==
          \A t \in tasks' :
            /\ t.units \subseteq AllUnits /\ t.writes \subseteq AllUnits
            /\ t.k \in Keys \cup {NONE} /\ t.h \in HostUnits \cup {NONE}
-           /\ t.o \in Owners \cup {NONE} /\ t.to \in Groups \cup {NONE}
-           /\ t.places \subseteq Positions \X Units
+           /\ t.o \in Owners \cup {NONE} /\ t.to \in Groups \cup Epochs \cup {NONE}
+           /\ t.kind # "borrow" => t.to \in Groups \cup {NONE}
+           /\ t.places \subseteq Positions \X (Units \cup HostUnits)
+           /\ t.kind \in {"import", "lost"} => t.places \subseteq Positions \X Units
            /\ t.p \in Positions \cup {NONE}
            /\ t.kind \in {"import", "lend", "borrow", "replicate", "lost"} <=> t.k = NONE
            /\ t.kind = "prefetch" => t.to \in Groups
@@ -148,8 +150,8 @@ LEMMA TierTypes ==
 (* no unit of the tasks' own.                                              *)
 LEMMA TierTaskStays ==
   ASSUME NEW x, TaskOk(x), x.units \subseteq AllUnits,
-         UNCHANGED <<ostate, table, cache, copies, deferred>>,
-         \A u \in x.units : alloc'[u] = alloc[u],
+         UNCHANGED <<ostate, table, cache, copies, deferred, lost>>,
+         \A u \in x.units : alloc'[u] = alloc[u] /\ valid'[u] = valid[u],
          x.kind = "prefetch" =>
            /\ alloc'[x.h] = alloc[x.h]
            /\ \A y \in tasks' : (y.kind = "prefetch" /\ y.h = x.h) => y = x,
@@ -165,10 +167,10 @@ LEMMA TierTaskStays ==
   <1>2. /\ x.held
         /\ x.kind \in {"import", "lend", "borrow", "prefetch", "put", "replicate", "lost"}
         /\ x.kind \in {"import", "lend", "borrow", "lost"} =>
-             /\ x.h = NONE /\ x.p = NONE /\ x.to = NONE
+             /\ x.h = NONE /\ x.p = NONE /\ (x.kind # "borrow" => x.to = NONE)
              /\ x.o \in Owners /\ ostate'[x.o] # "new"
-             /\ x.units \subseteq Units
-        /\ x.kind \in {"lend", "borrow"} => x.writes = {} /\ x.places = {}
+             /\ x.units \subseteq Units \cup HostUnits /\ x.writes \subseteq Units
+        /\ x.kind \in {"lend", "borrow"} => x.writes = {}
     BY DEF TaskOk
   (* A lost import's blocks keep their holder: no task added holds a unit. *)
   <1>8. x.kind = "lost" => OrphanOk(x)'
@@ -180,16 +182,26 @@ LEMMA TierTaskStays ==
       BY <2>1, <1>2 DEF OrphanOk
     <2> QED
       BY <2>1, <2>2 DEF OrphanOk
+  (* The host blocks a lend or a transfer's borrow holds keep their        *)
+  (* allocation and content, and no deferred work or copy takes them.      *)
+  <1>9. HostHeld(x) => HostHeld(x)'
+    BY DEF HostHeld
   <1>3. x.kind = "lend" =>
-          /\ Live(x.o)' /\ x.units = {}
+          /\ Live(x.o)'
           /\ \A y \in tasks' : (y.kind = "lend" /\ y.o = x.o) => y = x
           /\ ~\E d \in deferred' : d.kind = "lend" /\ d.o = x.o
           /\ ~Importing(x.o)'
-    BY <1>1 DEF TaskOk, Live
-  <1>4. (x.kind = "borrow" /\ Live(x.o)') =>
-          /\ \E y \in tasks' : y.kind = "lend" /\ y.o = x.o
-          /\ x.units = TableUnits(x.o)'
-    BY <1>1 DEF TaskOk, Live, TableUnits
+          /\ HostHeld(x)'
+          /\ \A y \in x.places : table'[x.o][y[1]] = Empty
+    BY <1>1, <1>9 DEF TaskOk, Live
+  <1>4. /\ (x.kind = "borrow" /\ x.to = NONE) =>
+             /\ x.places = {}
+             /\ Live(x.o)' => \E y \in tasks' : y.kind = "lend" /\ y.o = x.o
+        /\ (x.kind = "borrow" /\ x.to # NONE) =>
+             /\ ~Live(x.o)' /\ x.to \in Epochs \ lost'
+             /\ HostHeld(x)'
+             /\ \A y \in tasks' : (y.kind = "borrow" /\ y.to # NONE /\ y.o = x.o) => y = x
+    BY <1>1, <1>9 DEF TaskOk, Live
   <1>5. x.kind = "import" =>
           /\ x.writes = {y[2] : y \in x.places} /\ x.writes \subseteq x.units
           /\ \A y, z \in x.places : (y[1] = z[1] \/ y[2] = z[2]) => y = z
@@ -259,20 +271,22 @@ LEMMA TierTaskStays ==
     <2> QED
       BY <2>1, <2>2, <2>3, <2>5, <2>6, <2>7
   <1>6. \A u \in Reads(x) :
-          (\/ alloc[u] = "shared"
-           \/ alloc[u] \in Owners /\ (Live(alloc[u]) => \E y \in tasks : y.kind = "lend" /\ y.o = alloc[u]))'
+          (/\ alloc[u] \in Owners \cup {"shared"}
+           /\ valid[u] # {}
+           /\ u \in HostUnits => alloc[u] \in Owners)'
     <2> SUFFICES ASSUME NEW u \in Reads(x)
-                 PROVE  (\/ alloc[u] = "shared"
-                         \/ alloc[u] \in Owners
-                            /\ (Live(alloc[u]) => \E y \in tasks : y.kind = "lend" /\ y.o = alloc[u]))'
+                 PROVE  (/\ alloc[u] \in Owners \cup {"shared"}
+                         /\ valid[u] # {}
+                         /\ u \in HostUnits => alloc[u] \in Owners)'
       OBVIOUS
-    <2>1. u \in x.units /\ alloc'[u] = alloc[u]
+    <2>1. u \in x.units /\ alloc'[u] = alloc[u] /\ valid'[u] = valid[u]
       BY DEF Reads
-    <2>2. \/ alloc[u] = "shared"
-          \/ alloc[u] \in Owners /\ (Live(alloc[u]) => \E y \in tasks : y.kind = "lend" /\ y.o = alloc[u])
+    <2>2. /\ alloc[u] \in Owners \cup {"shared"}
+          /\ valid[u] # {}
+          /\ u \in HostUnits => alloc[u] \in Owners
       BY DEF TaskOk
     <2> QED
-      BY <1>1, <2>1, <2>2 DEF Live
+      BY <2>1, <2>2
   <1>7. /\ x.kind \in {"prefetch", "put"} => x.units = {} /\ x.writes = {} /\ x.places = {}
         /\ x.kind = "prefetch" =>
              /\ x.h \in HostUnits /\ alloc'[x.h] = "task"
@@ -394,8 +408,15 @@ LEMMA PrefetchInv ==
       BY DEF IndInv, DeferredOk
     <2>5. \A q : Importing(q)' = Importing(q)
       BY <1>6, HandoffTasksSame
+    (* A release holds no free unit, so not the prefetch's host block.     *)
+    <2>6. \A d \in deferred : \A v \in d.units : alloc'[v] = alloc[v]
+      <3>1. \A d \in deferred : d.units \subseteq AllUnits /\ h \notin d.units
+        BY WorkTypes DEF IndInv, WorkTyped, PrefetchAt, Unheld
+      <3> QED
+        BY <3>1, <1>4
     <2> QED
-      BY <2>1, <2>2, <2>3, <2>4, <2>5 DEF PrefetchAt, IndInv, Tables, OwnersOk, DeferredOk, Live, Mem
+      BY <2>1, <2>2, <2>3, <2>4, <2>5, <2>6 DEF PrefetchAt, IndInv, Tables, OwnersOk, DeferredOk,
+         Live, Mem
   <1>13. CopiesOk'
     <2>1. \A c \in copies : c.read # h /\ c.write # h
       BY DEF PrefetchAt, Unheld
@@ -525,8 +546,10 @@ LEMMA StoreRemoteInv ==
     <2>2. \A t \in tasks' :
             /\ t.units \subseteq AllUnits /\ t.writes \subseteq AllUnits
             /\ t.k \in Keys \cup {NONE} /\ t.h \in HostUnits \cup {NONE}
-            /\ t.o \in Owners \cup {NONE} /\ t.to \in Groups \cup {NONE}
-            /\ t.places \subseteq Positions \X Units
+            /\ t.o \in Owners \cup {NONE} /\ t.to \in Groups \cup Epochs \cup {NONE}
+            /\ t.kind # "borrow" => t.to \in Groups \cup {NONE}
+            /\ t.places \subseteq Positions \X (Units \cup HostUnits)
+            /\ t.kind \in {"import", "lost"} => t.places \subseteq Positions \X Units
             /\ t.p \in Positions \cup {NONE}
             /\ t.kind \in {"import", "lend", "borrow", "replicate", "lost"} <=> t.k = NONE
             /\ t.kind = "prefetch" => t.to \in Groups
@@ -592,8 +615,10 @@ LEMMA RelabelInv ==
     <2>1. \A y \in tasks' :
             /\ y.units \subseteq AllUnits /\ y.writes \subseteq AllUnits
             /\ y.k \in Keys \cup {NONE} /\ y.h \in HostUnits \cup {NONE}
-            /\ y.o \in Owners \cup {NONE} /\ y.to \in Groups \cup {NONE}
-            /\ y.places \subseteq Positions \X Units
+            /\ y.o \in Owners \cup {NONE} /\ y.to \in Groups \cup Epochs \cup {NONE}
+            /\ y.kind # "borrow" => y.to \in Groups \cup {NONE}
+            /\ y.places \subseteq Positions \X (Units \cup HostUnits)
+            /\ y.kind \in {"import", "lost"} => y.places \subseteq Positions \X Units
             /\ y.p \in Positions \cup {NONE}
             /\ y.kind \in {"import", "lend", "borrow", "replicate", "lost"} <=> y.k = NONE
             /\ y.kind = "prefetch" => y.to \in Groups
@@ -705,38 +730,51 @@ LEMMA PrefetchSole ==
     <2> SUFFICES ASSUME NEW d \in deferred PROVE t.h \notin d.units
       OBVIOUS
     <2>1. /\ d.kind \in {"release", "commit", "finish", "lend", "replicate"}
-          /\ d.kind = "release" => d.units \subseteq Units \cup Slots
+          /\ d.kind = "release" => \A u \in d.units : u \in HostUnits => alloc[u] \in Owners
           /\ d.kind \in {"finish", "lend"} => d.units = {}
           /\ d.kind = "commit" => d.units \subseteq Units
       BY DEF IndInv, DeferredOk
     <2>2. d.kind = "replicate" => d.units \subseteq Units
       BY DEF IndInv, CrossingsOk
     <2> QED
-      BY <2>1, <2>2, <1>3
+      BY <2>1, <2>2, <1>2, <1>3
+  (* A copy reads a shared block, a slot row or a device block, and writes  *)
+  (* a device block, a host block of its own or of an owner's swap, or a   *)
+  (* cached block: none is the prefetch's.                                 *)
   <1>7. \A c \in copies : c.read # t.h /\ c.write # t.h
     <2> SUFFICES ASSUME NEW c \in copies PROVE c.read # t.h /\ c.write # t.h
       OBVIOUS
-    <2>1. /\ IF c.kind = "save" THEN c.read \in Slots ELSE alloc[c.read] = "shared"
+    <2>1. /\ IF c.kind = "save" THEN c.read \in Slots
+             ELSE IF c.kind = "swap" THEN c.read \in Units
+             ELSE alloc[c.read] = "shared"
           /\ ~c.fill =>
-               /\ c.kind \in {"clone", "load", "store", "save"}
+               /\ c.kind \in {"clone", "load", "store", "save", "swap"}
                /\ c.kind \in {"clone", "load"} => c.write \in Units
                /\ c.kind \in {"store", "save"} => alloc[c.write] = "copy"
+               /\ c.kind = "swap" => alloc[c.write] = c.o
           /\ c.fill =>
                \/ c.kind = "load" /\ cache[c.k] = c.write
                \/ c.kind = "restore" /\ c.write \in Slots
                \/ c.kind = "store" /\ hcache[c.k] = c.write
+          /\ c.kind = "swap" => c.o \in Owners
       BY DEF IndInv, CopiesOk
-    <2>2. c.k \in Keys
+    <2>2. c.kind # "swap" => c.k \in Keys
       BY DEF IndInv, TypeInv
-    <2>3. cache[c.k] \in Units \cup {NONE}
+    <2>3. c.kind # "swap" => cache[c.k] \in Units \cup {NONE}
       BY <1>1, <2>2 DEF TypeOK
     <2> QED
       BY <2>1, <2>2, <2>3, <1>2, <1>3, <1>5
+  (* What another task holds is a device block, or a block an import or a   *)
+  (* borrow reads, shared or an owner's, or a host block of a lend or of a  *)
+  (* transfer's borrow, its owner's: none is the prefetch's.               *)
   <1>8. \A x \in tasks : x # t => t.h \notin x.units /\ t.h # x.h
     <2> SUFFICES ASSUME NEW x \in tasks, x # t PROVE t.h \notin x.units /\ t.h # x.h
       OBVIOUS
     <2>1. /\ x.kind \in {"import", "lend", "borrow", "prefetch", "put", "replicate", "lost"}
-          /\ x.kind \in {"import", "lend", "borrow", "lost"} => x.units \subseteq Units /\ x.h = NONE
+          /\ x.kind \in {"import", "lend", "borrow", "lost"} => x.h = NONE /\ x.writes \subseteq Units
+          /\ x.kind \in {"lend", "borrow"} => x.writes = {}
+          /\ x.kind = "lend" => HostHeld(x)
+          /\ \A u \in Reads(x) : alloc[u] \in Owners \cup {"shared"}
           /\ x.kind \in {"prefetch", "put"} => x.units = {}
           /\ x.kind = "put" => hcache[x.k] = x.h
       BY DEF IndInv, TasksOk
@@ -744,8 +782,12 @@ LEMMA PrefetchSole ==
       BY DEF IndInv, TypeInv
     <2>3. x.kind = "replicate" => x.units \subseteq Units /\ x.h = NONE
       BY DEF IndInv, CrossingsOk
+    <2>4. x.kind = "lend" => \A u \in x.units : alloc[u] \in Owners
+      BY <2>1 DEF HostHeld, IndInv, TasksOk
+    <2>5. x.kind \in {"import", "borrow", "lost"} => x.units \subseteq x.writes \cup Reads(x)
+      BY DEF Reads
     <2> QED
-      BY <2>1, <2>2, <2>3, <1>2, <1>3, <1>5
+      BY <2>1, <2>2, <2>3, <2>4, <2>5, <1>2, <1>3, <1>5
   <1>9. \A b \in inflight : \A y \in b.reads : y[2] # t.h
     <2> SUFFICES ASSUME NEW b \in inflight, NEW y \in b.reads PROVE y[2] # t.h
       OBVIOUS
@@ -766,8 +808,8 @@ LEMMA PrefetchSole ==
 LEMMA TasksWithout ==
   ASSUME IndInv, NEW t \in tasks, t.kind = "prefetch",
          tasks' = tasks \ {t},
-         UNCHANGED <<deferred, copies, oslot, ostate, table, cache>>,
-         \A u \in Units : valid'[u] = valid[u],
+         UNCHANGED <<deferred, copies, oslot, ostate, table, cache, lost>>,
+         \A u \in Units \cup HostUnits : u # t.h => valid'[u] = valid[u],
          \A v \in AllUnits : v # t.h => alloc'[v] = alloc[v],
          \A j \in Keys : hcache[j] # NONE => hcache'[j] = hcache[j],
          \A j \in Keys : hcache[j] # NONE => vis'[j].h = vis[j].h
@@ -781,12 +823,22 @@ LEMMA TasksWithout ==
   <1>3. y \in tasks /\ y # t
     OBVIOUS
   <1>4. /\ y.units \subseteq AllUnits
-        /\ \A u \in y.units : alloc'[u] = alloc[u]
+        /\ \A u \in y.units : alloc'[u] = alloc[u] /\ valid'[u] = valid[u]
         /\ Reads(y) \subseteq y.units
     <2>1. y.units \subseteq AllUnits
       BY <1>3, WorkTypes DEF WorkTyped
+    (* A task holds device blocks and host blocks, no slot row.            *)
+    <2>2. y.units \subseteq Units \cup HostUnits
+      <3>1. /\ y.kind \in {"import", "lend", "borrow", "prefetch", "put", "replicate", "lost"}
+            /\ y.kind \in {"import", "lend", "borrow", "lost"} => y.units \subseteq Units \cup HostUnits
+            /\ y.kind \in {"prefetch", "put"} => y.units = {}
+        BY <1>3 DEF IndInv, TasksOk
+      <3>2. y.kind = "replicate" => y.units \subseteq Units
+        BY <1>3 DEF IndInv, CrossingsOk
+      <3> QED
+        BY <3>1, <3>2
     <2> QED
-      BY <1>1, <1>3, <2>1 DEF Reads
+      BY <1>1, <1>3, <2>1, <2>2 DEF Reads
   <1>5. y.kind = "prefetch" => y.h \in AllUnits
     BY <1>3 DEF IndInv, TasksOk, AllUnits
   <1>6. y.kind = "put" => y.k \in Keys /\ hcache[y.k] # NONE
@@ -963,8 +1015,15 @@ LEMMA PrefetchCachedInv ==
       BY DEF IndInv, DeferredOk
     <2>5. \A q : Importing(q)' = Importing(q)
       BY <1>7, HandoffTasksSame
+    (* No release holds the prefetch's host block (PrefetchSole).          *)
+    <2>6. \A d \in deferred : \A v \in d.units : alloc'[v] = alloc[v]
+      <3>1. \A d \in deferred : d.units \subseteq AllUnits /\ t.h \notin d.units
+        BY <1>2, WorkTypes DEF IndInv, WorkTyped
+      <3> QED
+        BY <3>1, <1>4
     <2> QED
-      BY <2>1, <2>2, <2>3, <2>4, <2>5, <1>20 DEF IndInv, Tables, OwnersOk, DeferredOk, Live, Mem
+      BY <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, <1>20 DEF IndInv, Tables, OwnersOk, DeferredOk, Live,
+         Mem
   <1>15. CopiesOk'
     <2>1. \A c \in copies : alloc'[c.read] = alloc[c.read] /\ alloc'[c.write] = alloc[c.write]
       <3>1. \A c \in copies : c.read \in AllUnits /\ c.write \in AllUnits
@@ -1133,8 +1192,14 @@ LEMMA PrefetchDroppedInv ==
       BY DEF IndInv, DeferredOk
     <2>5. \A q : Importing(q)' = Importing(q)
       BY <1>5, HandoffTasksSame
+    (* No release holds the prefetch's host block (PrefetchSole).          *)
+    <2>6. \A d \in deferred : \A v \in d.units : alloc'[v] = alloc[v]
+      <3>1. \A d \in deferred : d.units \subseteq AllUnits /\ t.h \notin d.units
+        BY <1>2, WorkTypes DEF IndInv, WorkTyped
+      <3> QED
+        BY <3>1, <1>4
     <2> QED
-      BY <2>1, <2>2, <2>3, <2>4, <2>5 DEF IndInv, Tables, OwnersOk, DeferredOk, Live, Mem
+      BY <2>1, <2>2, <2>3, <2>4, <2>5, <2>6 DEF IndInv, Tables, OwnersOk, DeferredOk, Live, Mem
   <1>11. CopiesOk'
     <2>1. \A c \in copies : alloc'[c.read] = alloc[c.read] /\ alloc'[c.write] = alloc[c.write]
       <3>1. \A c \in copies : c.read \in AllUnits /\ c.write \in AllUnits
@@ -1248,8 +1313,10 @@ LEMMA PutEndInv ==
     <2>1. \A y \in tasks' :
             /\ y.units \subseteq AllUnits /\ y.writes \subseteq AllUnits
             /\ y.k \in Keys \cup {NONE} /\ y.h \in HostUnits \cup {NONE}
-            /\ y.o \in Owners \cup {NONE} /\ y.to \in Groups \cup {NONE}
-            /\ y.places \subseteq Positions \X Units
+            /\ y.o \in Owners \cup {NONE} /\ y.to \in Groups \cup Epochs \cup {NONE}
+            /\ y.kind # "borrow" => y.to \in Groups \cup {NONE}
+            /\ y.places \subseteq Positions \X (Units \cup HostUnits)
+            /\ y.kind \in {"import", "lost"} => y.places \subseteq Positions \X Units
             /\ y.p \in Positions \cup {NONE}
             /\ y.kind \in {"import", "lend", "borrow", "replicate", "lost"} <=> y.k = NONE
             /\ y.kind = "prefetch" => y.to \in Groups

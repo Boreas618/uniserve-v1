@@ -6,6 +6,8 @@
 EXTENDS KvInductive, KvProof, KvFrame, TLAPS
 
 USE Sizes, Design
+(* The host blocks a lend or a transfer holds are read through.           *)
+USE DEF HostHeld
 (* A reader's row and the readers of an owner's class are read through.   *)
 USE DEF ReaderRow, ReadersOf
 
@@ -427,7 +429,14 @@ LEMMA ExecStamp_Drop ==
   <1>5. \A h : (\E x \in requests' : Names(x, h)) = (\E x \in requests : Names(x, h))
     BY DEF Names
   <1>6. LostOk' /\ HandoffOk' /\ RequestsOk'
-    BY <1>1, <1>5 DEF IndInv, LostOk, HandoffOk, RequestsOk, Live, HoldsAt
+    <2>1. LostOk'
+      BY <1>1 DEF IndInv, LostOk
+    <2>2. HandoffOk'
+      BY <1>1, <1>5 DEF IndInv, HandoffOk, Live, HoldsAt, ReaderRow, ReadersOf, Reads
+    <2>3. RequestsOk'
+      BY <1>1 DEF IndInv, RequestsOk
+    <2> QED
+      BY <2>1, <2>2, <2>3
   <1>7. BatchesOk'
     <2>1. SUFFICES ASSUME NEW b \in inflight PROVE BatchOk(b)'
       BY <1>1, BatchesOkEach
@@ -556,7 +565,7 @@ LEMMA ExecStamp_Give ==
         <4> QED
           BY <4>1, <4>2 DEF SameCopy
       <3> QED
-        BY <1>2, <3>2, <3>3, <3>4, TaskOkCopies
+        BY <1>2, <3>2, <3>3, <3>4, TaskOkCopies DEF rare
     <2>2. TrialVisibility'
       BY <1>2, <1>5 DEF IndInv, TrialVisibility, SameCopy, MadeBy
     <2>3. \A o \in Owners : Lending(o)' = Lending(o)
@@ -852,6 +861,7 @@ LEMMA ExecMap_Inv ==
              /\ table[h.o][h.p].k = "private"
              /\ ~\E d \in deferred : d.kind \in {"commit", "replicate"} /\ h.u \in d.units
              /\ ~\E t \in tasks : t.kind = "replicate" /\ h.u \in t.units
+             /\ ~\E t \in tasks : h.u \in Reads(t)
     BY <1>0, <1>1 DEF IndInv, HandoffOk, RequestTyped
   <1>3. /\ GroupEpoch[h.g] \notin lost
         /\ ~Lending(h.o)
