@@ -1,8 +1,13 @@
 //! What a generation's background capture costs on a device, over a layered model of the shape
 //! of a 48-layer dense decoder: each bucket's examination, planning and capture on a thread
 //! beside the one that serves, and the time of the serving steps while the capture runs beside
-//! them against their time without it (a graph is instantiated at its first replay, on the
-//! serving thread).
+//! them against their time without it. No step instantiates a graph: the captured graphs are
+//! instantiated with the background capability before the switch to them
+//! (`Graphs::instantiate`), and a step replays only a current executable.
+//!
+//! The measurement runs on a thread `platform::background::run` started, whose capability the
+//! loads, allocations, captures and instantiations take; the capture thread beside the steps
+//! holds a capability of its own (`Background::spawn_in`). The steps themselves take none.
 //!
 //! A measurement, not a check of behavior: it prints one JSON line per measured item and asserts
 //! only that the steps computed what they computed before. Needs GPU 0; its modules compile
@@ -28,7 +33,7 @@ use engine::storage::pool::PageTable;
 use engine::worker::{Error, Result};
 use ops::Generation;
 use ops::gemm::WeightOrder;
-use platform::{DeviceAllocation, Stream};
+use platform::{Background, DeviceAllocation, Stream};
 use storage::runtime::GroupId;
 use tensor::{DType, Tensor};
 
@@ -91,14 +96,14 @@ impl Layered {
     }
 
     /// The model over small deterministic weights on the device.
-    fn on_device(stream: &Stream) -> TestResult<Self> {
+    fn on_device(background: &Background, stream: &Stream) -> TestResult<Self> {
         let mut memory = Vec::new();
         let mut weight = |dims: &[usize], scale: f32| -> TestResult<Tensor> {
             let elements: usize = dims.iter().product();
             let values: Vec<f32> = (0..elements)
                 .map(|index| scale * ((index % 7) as f32 - 3.0))
                 .collect();
-            let (allocation, tensor) = device::weight(stream, &values, dims)?;
+            let (allocation, tensor) = device::weight(background, stream, &values, dims)?;
             memory.push(allocation);
             Ok(tensor)
         };
@@ -277,6 +282,7 @@ fn summary(times: &mut [Duration]) -> (f64, f64, f64) {
 /// What the capture thread does for one bucket of generation `kernels` beside `serving`, timed:
 /// whether it was captured and planned, the examination's and the planning walk's time, and its graph with what its capture cost.
 fn capture_bucket(
+    background: &Background,
     (capture, planning): (&dyn Forward, &dyn Forward),
     bucket: &Bucket,
     held: Option<&engine::runner::graphs::Launches>,
@@ -298,12 +304,18 @@ fn capture_bucket(
             .first_uses(bucket, serving, kernels, &FirstUses::new())?
             .is_empty();
     if plan {
-        planning.graphs().plan(planning, bucket, kernels)?;
+        planning
+            .graphs()
+            .plan(background, planning, bucket, kernels)?;
     }
     let planned = began.elapsed();
 
     let graph = if captured {
-        Some(capture.graphs().capture(capture, bucket, kernels)?)
+        Some(
+            capture
+                .graphs()
+                .capture(background, capture, bucket, kernels)?,
+        )
     } else {
         None
     };
@@ -336,91 +348,107 @@ fn print_capture(
 #[test]
 #[ignore = "[hw:benchmark] requires a GPU; a measurement"]
 fn capture_costs_beside_serving_steps() -> TestResult {
-    // The profile run states the keys and the region before anything touches the device, under
-    // the base keyed for it.
-    let mut kernels = Kernels::open()?;
-    let profiled = LayeredRunner {
-        model: Arc::new(Layered::meta()),
-        graphs: Graphs::meta(Arc::new(engine::modules::generation(0)), INPUTS),
-    };
-    profiled.graphs.profile_run(&profiled)?;
-    let keys = profiled.graphs.keys();
-    let serving = kernels.generation(1, &keys)?;
+    platform::background::run(platform::Admission::Immediate, |background| {
+        // The profile run states the keys and the region before anything touches the device,
+        // under the base keyed for it.
+        let mut kernels = Kernels::open()?;
+        let profiled = LayeredRunner {
+            model: Arc::new(Layered::meta()),
+            graphs: Graphs::meta(Arc::new(engine::modules::generation(0)), INPUTS),
+        };
+        profiled.graphs.profile_run(&profiled)?;
+        let keys = profiled.graphs.keys();
+        let serving = kernels.generation(background, 1, &keys)?;
 
-    let stream = Stream::with_least_priority(DEVICE)?;
-    let region = std::sync::Arc::new(DeviceAllocation::linear(
-        DEVICE,
-        profiled.graphs.peak() as usize,
-    )?);
-    let range = region.lease();
-    let mut runner = LayeredRunner {
-        model: Arc::new(Layered::on_device(&stream)?),
-        graphs: Graphs::new(
-            stream.clone(),
-            Arc::clone(&serving),
-            range,
-            (0, INPUTS),
-            profiled.graphs.input_peak(),
-            2,
-        )?,
-    };
-    runner.graphs.profile_run(&runner)?;
+        let stream = Stream::with_least_priority(DEVICE)?;
+        let region = std::sync::Arc::new(DeviceAllocation::linear(
+            background,
+            DEVICE,
+            profiled.graphs.peak() as usize,
+        )?);
+        let range = region.lease();
+        let mut runner = LayeredRunner {
+            model: Arc::new(Layered::on_device(background, &stream)?),
+            graphs: Graphs::new(
+                background,
+                stream.clone(),
+                Arc::clone(&serving),
+                range,
+                (0, INPUTS),
+                profiled.graphs.input_peak(),
+                2,
+            )?,
+        };
+        runner.graphs.profile_run(&runner)?;
 
-    // The warm-up, as the capture thread runs it.
-    let capture = runner.capturer(runner.graphs.beside()?)?;
-    let planning = runner.capturer(runner.graphs.planning(&runner.buckets())?)?;
-    for bucket in runner.buckets() {
-        let (examination, examined, planned, graph) =
-            capture_bucket((&*capture, &*planning), &bucket, None, None, &serving)?;
-        let graph = graph.expect("a warm-up captures every bucket");
-        print_capture(
-            "warm-up",
-            &bucket,
-            (examination, examined, planned),
-            graph.costs(),
-        );
-        runner.graphs.install(&bucket, 1, Some(graph))?;
-    }
+        // The warm-up, as the capture thread runs it, and the instantiation that ends it
+        // before the first step.
+        let capture = runner.capturer(runner.graphs.beside()?)?;
+        let planning = runner.capturer(runner.graphs.planning(background, &runner.buckets())?)?;
+        for bucket in runner.buckets() {
+            let (examination, examined, planned, graph) = capture_bucket(
+                background,
+                (&*capture, &*planning),
+                &bucket,
+                None,
+                None,
+                &serving,
+            )?;
+            let graph = graph.expect("a warm-up captures every bucket");
+            print_capture(
+                "warm-up",
+                &bucket,
+                (examination, examined, planned),
+                graph.costs(),
+            );
+            runner.graphs.install(&bucket, 1, Some(graph))?;
+        }
+        runner.graphs.instantiate(background)?;
 
-    // The steps alone.
-    let (_, served) = step(&mut runner, SERVED_ROWS)?;
-    let mut alone = Vec::new();
-    for _ in 0..1000 {
-        alone.push(step(&mut runner, SERVED_ROWS)?.0);
-    }
+        // The steps alone.
+        let (_, served) = step(&mut runner, SERVED_ROWS)?;
+        let mut alone = Vec::new();
+        for _ in 0..1000 {
+            alone.push(step(&mut runner, SERVED_ROWS)?.0);
+        }
 
-    // The same modules loaded again are other kernels under every key: every bucket is
-    // planned (the products are cuBLASLt's native entries) and captured again on a thread
-    // beside the steps.
-    let reloaded = kernels.generation(2, &keys)?;
-    let instances = (capture, planning);
-    let (mut beside, instances) = update_beside(&mut runner, instances, &reloaded, &served)?;
-    print_steps("native", &mut alone, &mut beside);
+        // The same modules loaded again are other kernels under every key: every bucket is
+        // planned (the products are cuBLASLt's native entries) and captured again on a thread
+        // beside the steps.
+        let reloaded = kernels.generation(background, 2, &keys)?;
+        let instances = (capture, planning);
+        let (mut beside, instances) =
+            update_beside(background, &mut runner, instances, &reloaded, &served)?;
+        print_steps("native", &mut alone, &mut beside);
 
-    // Every kernel but the products' loaded again: every bucket is captured again, and none is
-    // planned, which is a generation of compiled kernels.
-    let compiled: std::collections::BTreeSet<_> = keys
-        .iter()
-        .filter(|record| record.operator != "gemm")
-        .cloned()
-        .collect();
-    let fresh = kernels.generation(3, &compiled)?;
-    let modules: Vec<_> = fresh
-        .module_keys()
-        .filter_map(|key| Some((key.clone(), fresh.module(key)?)))
-        .collect();
-    let cubins = Arc::new(reloaded.next(3).with_modules(modules));
-    let (mut beside, _) = update_beside(&mut runner, instances, &cubins, &served)?;
-    print_steps("compiled", &mut alone, &mut beside);
-    Ok(())
+        // Every kernel but the products' loaded again: every bucket is captured again, and none
+        // is planned, which is a generation of compiled kernels.
+        let compiled: std::collections::BTreeSet<_> = keys
+            .iter()
+            .filter(|record| record.operator != "gemm")
+            .cloned()
+            .collect();
+        let fresh = kernels.generation(background, 3, &compiled)?;
+        let modules: Vec<_> = fresh
+            .module_keys()
+            .filter_map(|key| Some((key.clone(), fresh.module(key)?)))
+            .collect();
+        let cubins = Arc::new(reloaded.next(3).with_modules(modules));
+        let (mut beside, _) = update_beside(background, &mut runner, instances, &cubins, &served)?;
+        print_steps("compiled", &mut alone, &mut beside);
+        Ok(())
+    })
 }
 
 /// Prepares `next` on `runner` and has a thread plan and capture each of its buckets
 /// [`ROUNDS`] times while this one serves steps of [`SERVED_ROWS`] rows, each of which computes
-/// `served`; then switches to it and commits it. Returns the steps' times and the instances,
-/// which the thread takes and gives back, and prints each bucket's capture of the first round and
-/// the time of one round.
+/// `served`; then installs the last round's graphs, instantiates them with `background` (this
+/// thread's capability, which the steps do not take) and switches to and commits the
+/// generation. The capture thread holds a capability of its own, admitted as `background` is.
+/// Returns the steps' times and the instances, which the thread takes and gives back, and prints
+/// each bucket's capture of the first round and the time of one round.
 fn update_beside(
+    background: &Background,
     runner: &mut LayeredRunner,
     instances: Instances,
     next: &Arc<Generation>,
@@ -439,38 +467,42 @@ fn update_beside(
     let began = Instant::now();
     let (captured, instances) =
         std::thread::scope(|scope| -> TestResult<(Vec<Graph>, Instances)> {
-            let thread = scope.spawn(move || -> Result<(Vec<Graph>, Instances)> {
-                let (capture, planning) = &instances;
-                let (capture, planning) = (&**capture, &**planning);
-                let context = platform::PrimaryContext::retain(DEVICE)?;
-                let _current = context.enter()?;
+            let thread = background.spawn_in(
+                scope,
+                move |background| -> Result<(Vec<Graph>, Instances)> {
+                    let (capture, planning) = &instances;
+                    let (capture, planning) = (&**capture, &**planning);
+                    let context = platform::PrimaryContext::retain(DEVICE)?;
+                    let _current = context.enter()?;
 
-                let mut graphs = Vec::new();
-                for round in 0..ROUNDS {
-                    graphs.clear();
-                    for (bucket, held) in buckets_ref.iter().zip(held_ref) {
-                        let (examination, examined, planned, graph) = capture_bucket(
-                            (capture, planning),
-                            bucket,
-                            held.as_ref(),
-                            Some(serving_ref),
-                            next,
-                        )?;
-                        let graph = graph.expect("other kernels capture every bucket again");
-                        if round == 0 {
-                            let phase = format!("generation-{number}");
-                            print_capture(
-                                &phase,
+                    let mut graphs = Vec::new();
+                    for round in 0..ROUNDS {
+                        graphs.clear();
+                        for (bucket, held) in buckets_ref.iter().zip(held_ref) {
+                            let (examination, examined, planned, graph) = capture_bucket(
+                                background,
+                                (capture, planning),
                                 bucket,
-                                (examination, examined, planned),
-                                graph.costs(),
-                            );
+                                held.as_ref(),
+                                Some(serving_ref),
+                                next,
+                            )?;
+                            let graph = graph.expect("other kernels capture every bucket again");
+                            if round == 0 {
+                                let phase = format!("generation-{number}");
+                                print_capture(
+                                    &phase,
+                                    bucket,
+                                    (examination, examined, planned),
+                                    graph.costs(),
+                                );
+                            }
+                            graphs.push(graph);
                         }
-                        graphs.push(graph);
                     }
-                }
-                Ok((graphs, instances))
-            });
+                    Ok((graphs, instances))
+                },
+            );
 
             while !thread.is_finished() {
                 let (took, logits) = step(runner, SERVED_ROWS)?;
@@ -490,6 +522,7 @@ fn update_beside(
     for (bucket, graph) in buckets.iter().zip(captured) {
         runner.graphs.install(bucket, number, Some(graph))?;
     }
+    runner.graphs.instantiate(background)?;
     runner.graphs.switch(number)?;
     runner.graphs.stamp(number);
     assert_eq!(step(runner, SERVED_ROWS)?.1, served);
@@ -524,61 +557,68 @@ fn print_steps(phase: &str, alone: &mut [Duration], beside: &mut [Duration]) {
 #[test]
 #[ignore = "[hw:gpu1] requires a GPU"]
 fn a_runner_s_planning_walks_share_one_region_made_with_the_first() -> TestResult {
-    let mut kernels = Kernels::open()?;
-    let profiled = LayeredRunner {
-        model: Arc::new(Layered::meta()),
-        graphs: Graphs::meta(Arc::new(engine::modules::generation(0)), INPUTS),
-    };
-    profiled.graphs.profile_run(&profiled)?;
-    let keys = profiled.graphs.keys();
-    let serving = kernels.generation(1, &keys)?;
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let mut kernels = Kernels::open()?;
+        let profiled = LayeredRunner {
+            model: Arc::new(Layered::meta()),
+            graphs: Graphs::meta(Arc::new(engine::modules::generation(0)), INPUTS),
+        };
+        profiled.graphs.profile_run(&profiled)?;
+        let keys = profiled.graphs.keys();
+        let serving = kernels.generation(background, 1, &keys)?;
 
-    let stream = Stream::with_least_priority(DEVICE)?;
-    let bytes = profiled.graphs.peak() as usize;
-    let region = std::sync::Arc::new(DeviceAllocation::linear(DEVICE, bytes)?);
-    let range = region.lease();
-    let runner = LayeredRunner {
-        model: Arc::new(Layered::on_device(&stream)?),
-        graphs: Graphs::new(
-            stream.clone(),
-            Arc::clone(&serving),
-            range,
-            (0, INPUTS),
-            profiled.graphs.input_peak(),
-            2,
-        )?,
-    };
-    runner.graphs.profile_run(&runner)?;
-    let captured = runner.buckets();
-    let bucket = captured[0].clone();
-    let planned = runner.graphs.planning_peak(&captured);
-    let free = || stream.device().memory_info().map(|memory| memory.free);
+        let stream = Stream::with_least_priority(DEVICE)?;
+        let bytes = profiled.graphs.peak() as usize;
+        let region = std::sync::Arc::new(DeviceAllocation::linear(background, DEVICE, bytes)?);
+        let range = region.lease();
+        let runner = LayeredRunner {
+            model: Arc::new(Layered::on_device(background, &stream)?),
+            graphs: Graphs::new(
+                background,
+                stream.clone(),
+                Arc::clone(&serving),
+                range,
+                (0, INPUTS),
+                profiled.graphs.input_peak(),
+                2,
+            )?,
+        };
+        runner.graphs.profile_run(&runner)?;
+        let captured = runner.buckets();
+        let bucket = captured[0].clone();
+        let planned = runner.graphs.planning_peak(&captured);
+        let free = || stream.device().memory_info().map(|memory| memory.free);
 
-    // The first planning graphs make the region, and a planning walk walks in it.
-    let before = free()?;
-    let first = runner.capturer(runner.graphs.planning(&captured)?)?;
-    let made = before.saturating_sub(free()?);
-    first.graphs().plan(&*first, &bucket, &serving)?;
+        // The first planning graphs make the region, and a planning walk walks in it.
+        let before = free()?;
+        let first = runner.capturer(runner.graphs.planning(background, &captured)?)?;
+        let made = before.saturating_sub(free()?);
+        first
+            .graphs()
+            .plan(background, &*first, &bucket, &serving)?;
 
-    // A later generation's planning graphs take what graphs beside the runner's take (their
-    // launching context and stream), and no region of their own.
-    let before = free()?;
-    let _beside = runner.capturer(runner.graphs.beside()?)?;
-    let context = before.saturating_sub(free()?);
-    let before = free()?;
-    let later = runner.capturer(runner.graphs.planning(&captured)?)?;
-    later.graphs().plan(&*later, &bucket, &serving)?;
-    let shared = before.saturating_sub(free()?);
+        // A later generation's planning graphs take what graphs beside the runner's take (their
+        // launching context and stream), and no region of their own.
+        let before = free()?;
+        let _beside = runner.capturer(runner.graphs.beside()?)?;
+        let context = before.saturating_sub(free()?);
+        let before = free()?;
+        let later = runner.capturer(runner.graphs.planning(background, &captured)?)?;
+        later
+            .graphs()
+            .plan(background, &*later, &bucket, &serving)?;
+        let shared = before.saturating_sub(free()?);
 
-    assert!(
-        made >= shared + planned,
-        "the first planning graphs took {made} bytes, a later one's {shared}, for a \
-         {planned}-byte region"
-    );
-    assert!(
-        shared < context + planned,
-        "a later planning graphs took {shared} bytes beside {context} for graphs beside the \
-         runner's and a {planned}-byte region"
-    );
-    Ok(())
+        assert!(
+            made >= shared + planned,
+            "the first planning graphs took {made} bytes, a later one's {shared}, for a \
+             {planned}-byte region"
+        );
+        assert!(
+            shared < context + planned,
+            "a later planning graphs took {shared} bytes beside {context} for graphs beside the \
+             runner's and a {planned}-byte region"
+        );
+        Ok(())
+    })
 }

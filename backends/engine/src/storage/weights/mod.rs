@@ -1213,14 +1213,27 @@ impl Drop for WeightStore {
 /// A [`WeightStore`] lent to a load by a thread that holds the capability of background work:
 /// what the load maps, publishes and allocates enters the driver with that thread's capability,
 /// so a load of weights runs only where such a thread lends the store ([`WeightStore::bound`]).
-pub(crate) struct BoundStore<'a> {
+///
+/// It is the store's [`RetainedWeights`]: a load passes it to `weights::CheckpointLoader` as
+/// a rank's model load does, and a caller outside the engine (a test or a tool) loads through
+/// the same implementation. It borrows the store and the capability and owns neither, so it
+/// lives no longer than the thread's lend of the capability, and the store keeps what the load
+/// mapped and published once it is dropped ([`WeightStore::finish`] ends the load).
+pub struct BoundStore<'a> {
     pub(crate) store: &'a WeightStore,
     pub(crate) background: &'a Background,
 }
 
 impl WeightStore {
     /// The store as a load on the calling thread reads and publishes through it.
-    pub(crate) fn bound<'a>(&'a self, background: &'a Background) -> BoundStore<'a> {
+    ///
+    /// `background` is the capability of the calling thread (`platform::background`): every
+    /// mapping, publication and allocation the load makes through the returned
+    /// [`BoundStore`] is a driver call admitted with it, so only a thread that holds one can
+    /// load weights, and a thread that launches online steps, which holds none, cannot. The
+    /// returned store borrows `self` and `background` for `'a` and holds nothing past that
+    /// borrow; a load may bind the store again with the same capability as often as it needs.
+    pub fn bound<'a>(&'a self, background: &'a Background) -> BoundStore<'a> {
         BoundStore {
             store: self,
             background,

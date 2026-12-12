@@ -25,8 +25,9 @@
 //! before the store is the reference's `r`. The store rounds it to nearest even into BF16, whose
 //! 8 significant bits give a unit roundoff of 2^-8: `|got − r| ≤ 2^-8 · |r|` for every element.
 //!
-//! The cases need GPU 0 and compile their modules through the tree's compile environment. Run
-//! them on a GPU host:
+//! The cases need GPU 0 and compile their modules through the tree's compile environment. They
+//! run on a thread `platform::background::run` started, whose capability the module loads,
+//! allocations and page-locked copies take. Run them on a GPU host:
 //!
 //! ```text
 //! cargo test -p engine --test it pixels_device -- --ignored --test-threads 1
@@ -41,7 +42,7 @@ use engine::runner::buckets::Bucket;
 use engine::runner::graphs::{Forward, Graphs};
 use engine::worker::Result;
 use ops::Argument;
-use platform::{DeviceAllocation, Stream};
+use platform::{Background, DeviceAllocation, Stream};
 use tensor::{DType, Tensor};
 
 use device::{DEVICE, Kernels, TestResult};
@@ -133,17 +134,19 @@ fn cases() -> Vec<Case> {
 
 /// Device memory holding `bytes`, and the retained tensor of `dims` and `dtype` over it.
 fn upload(
+    background: &Background,
     stream: &Stream,
     bytes: &[u8],
     dims: &[usize],
     dtype: DType,
 ) -> (std::sync::Arc<DeviceAllocation>, Tensor) {
-    let allocation =
-        std::sync::Arc::new(DeviceAllocation::linear(DEVICE, bytes.len().max(1)).unwrap());
+    let allocation = std::sync::Arc::new(
+        DeviceAllocation::linear(background, DEVICE, bytes.len().max(1)).unwrap(),
+    );
 
     // The destination is the allocation just made for these bytes.
     let to = allocation.lease().slice(0, bytes.len() as u64).unwrap();
-    platform::copy_from_host(&to, bytes, stream)
+    platform::copy_from_host(background, &to, bytes, stream)
         .unwrap()
         .wait()
         .unwrap();
@@ -244,7 +247,7 @@ impl Forward for Preparation {
 }
 
 /// The BF16 elements of `tensor`, `elements` of them, read back from the device as FP32.
-fn read(stream: &Stream, tensor: &Tensor, elements: usize) -> Vec<f32> {
+fn read(background: &Background, stream: &Stream, tensor: &Tensor, elements: usize) -> Vec<f32> {
     let operand = ops::operand(tensor).unwrap();
     let mut bytes = vec![0_u8; elements * 2];
     // The source is the patches' elements.
@@ -253,7 +256,7 @@ fn read(stream: &Stream, tensor: &Tensor, elements: usize) -> Vec<f32> {
         .unwrap()
         .narrow(operand.address(), bytes.len() as u64)
         .unwrap();
-    platform::copy_to_host(&mut bytes, &from, stream).unwrap();
+    platform::copy_to_host(background, &mut bytes, &from, stream).unwrap();
     bytes
         .as_chunks::<2>()
         .0
@@ -264,7 +267,7 @@ fn read(stream: &Stream, tensor: &Tensor, elements: usize) -> Vec<f32> {
 
 /// Prepares `case`'s frame on the device and holds every element to the reference within BF16's
 /// rounding of it. Returns the largest error relative to the reference's magnitude.
-fn compare(case: &Case) -> TestResult<f32> {
+fn compare(background: &Background, case: &Case) -> TestResult<f32> {
     let operands = [
         (
             case.frame.clone(),
@@ -290,14 +293,15 @@ fn compare(case: &Case) -> TestResult<f32> {
         graphs: Graphs::meta(Arc::new(engine::modules::generation(0)), INPUTS),
     };
     profiled.graphs.profile_run(&profiled)?;
-    let generation = kernels.generation(1, &profiled.graphs.keys())?;
+    let generation = kernels.generation(background, 1, &profiled.graphs.keys())?;
 
     let stream = Stream::with_least_priority(DEVICE)?;
     let (memory, tensors): (Vec<_>, Vec<_>) = operands
         .iter()
-        .map(|(bytes, dims, dtype)| upload(&stream, bytes, dims, *dtype))
+        .map(|(bytes, dims, dtype)| upload(background, &stream, bytes, dims, *dtype))
         .unzip();
     let region = std::sync::Arc::new(DeviceAllocation::linear(
+        background,
         DEVICE,
         profiled.graphs.peak() as usize,
     )?);
@@ -309,6 +313,7 @@ fn compare(case: &Case) -> TestResult<f32> {
             grid: case.grid,
         }),
         graphs: Graphs::new(
+            background,
             stream.clone(),
             generation,
             range,
@@ -328,7 +333,12 @@ fn compare(case: &Case) -> TestResult<f32> {
 
     let (rows, columns) = case.grid;
     let frame = CHANNELS * PATCH * PATCH;
-    let got = read(&stream, &outputs[0], rows * columns * TEMPORAL * frame);
+    let got = read(
+        background,
+        &stream,
+        &outputs[0],
+        rows * columns * TEMPORAL * frame,
+    );
     assert_eq!(case.expected.len(), rows * columns * frame, "{}", case.name);
 
     // A row of the reference's is `[channel, y, x]` of one frame; a row of the kernel's is
@@ -362,12 +372,14 @@ fn compare(case: &Case) -> TestResult<f32> {
 #[test]
 #[ignore = "[hw:gpu1] requires a GPU"]
 fn a_frame_is_resized_normalized_and_patched_as_the_reference_processor_does() -> TestResult {
-    for case in cases() {
-        let largest = compare(&case)?;
-        eprintln!(
-            "{}: {}x{} to {}x{} patches, largest error {largest:e} of the reference",
-            case.name, case.width, case.height, case.grid.1, case.grid.0
-        );
-    }
-    Ok(())
+    platform::background::run(platform::Admission::Immediate, |background| {
+        for case in cases() {
+            let largest = compare(background, &case)?;
+            eprintln!(
+                "{}: {}x{} to {}x{} patches, largest error {largest:e} of the reference",
+                case.name, case.width, case.height, case.grid.1, case.grid.0
+            );
+        }
+        Ok(())
+    })
 }

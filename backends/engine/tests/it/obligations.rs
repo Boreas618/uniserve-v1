@@ -1255,8 +1255,10 @@ struct Ends {
 }
 
 /// The worker with no device of rank `rank` (the test's number), reporting to `sequences` as
-/// rank `place`, its reader serving batches in `turns`, with the test's ends of it.
+/// rank `place`, its reader serving batches in `turns`, with the test's ends of it. The worker
+/// starts with `background`, the capability of the replay's thread.
 fn worker(
+    background: &platform::Background,
     rank: usize,
     place: usize,
     watermark: &Arc<Watermark>,
@@ -1292,6 +1294,7 @@ fn worker(
         watch: Arc::clone(watch),
     };
     let worker = Worker::spawn(
+        background,
         None,
         vec![Box::new(runner)],
         kernels,
@@ -1335,7 +1338,7 @@ struct Group {
 }
 
 impl Group {
-    fn start(peers: &Peers, turns: Turns) -> Self {
+    fn start(background: &platform::Background, peers: &Peers, turns: Turns) -> Self {
         let pool = QueuePair::create(4096, 1).unwrap();
         let engine = QueuePair::open(pool.duplicate().unwrap(), true).unwrap();
         let waiter = QueuePair::open(pool.duplicate().unwrap(), false).unwrap();
@@ -1356,7 +1359,7 @@ impl Group {
             .pop()
             .unwrap();
         let held = Watermark::new(GROUP, 1, Vec::new());
-        let (far, far_ends) = worker(PEER, 0, &held, &watch, turns);
+        let (far, far_ends) = worker(background, PEER, 0, &held, &watch, turns);
         let ranks = Route::new(vec![held], vec![far], Vec::new()).unwrap();
         // The scheduler node runs no operation of the data plane here.
         let upstream = Upstream::serve_jobs(
@@ -1367,7 +1370,7 @@ impl Group {
         .unwrap();
 
         // The scheduler node: its rank 0, and the link that holds rank 1.
-        let (near, near_ends) = worker(0, 0, &watermark, &watch, turns);
+        let (near, near_ends) = worker(background, 0, 0, &watermark, &watch, turns);
         let remote = Remote::spawn(first, channel, Liveness::new(Arc::new(|| {}))).unwrap();
         let route = Route::new(
             vec![watermark],
@@ -1484,10 +1487,15 @@ fn batch(number: u64) -> ScheduleOutput {
 }
 
 impl<'a> Replay<'a> {
-    fn new(recording: &'a [Event], peers: &Peers, turns: Turns) -> Self {
+    fn new(
+        background: &platform::Background,
+        recording: &'a [Event],
+        peers: &Peers,
+        turns: Turns,
+    ) -> Self {
         Self {
             recording,
-            group: Group::start(peers, turns),
+            group: Group::start(background, peers, turns),
             expected: Expected::default(),
             views: Vec::new(),
             ended: [0; RANKS],
@@ -1709,27 +1717,30 @@ fn describe(recording: &[Event], path: &[Step]) -> String {
 
 /// Replays every interleaving of `recording`, of which there are `count`, with readers serving
 /// batches in `turns`, and fails at the first step where the group breaks an obligation, with the
-/// steps that led to it.
+/// steps that led to it. The replays run on a thread `platform::background::run` started, whose
+/// capability starts each group's workers.
 fn replay_all(recording: &[Event], count: usize, turns: Turns) {
     let paths = interleavings(recording, turns);
     assert_eq!(paths.len(), count, "the interleavings of the recording");
 
-    let peers = Peers::new();
-    for path in &paths {
-        let mut replay = Replay::new(recording, &peers, turns);
-        let failed = path
-            .iter()
-            .enumerate()
-            .find_map(|(at, step)| replay.step(*step).err().map(|finding| (at + 1, finding)));
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let peers = Peers::new();
+        for path in &paths {
+            let mut replay = Replay::new(background, recording, &peers, turns);
+            let failed = path
+                .iter()
+                .enumerate()
+                .find_map(|(at, step)| replay.step(*step).err().map(|finding| (at + 1, finding)));
 
-        replay.group.close();
-        if let Some((steps, finding)) = failed {
-            panic!(
-                "{finding}\nwith readers in {turns:?} turns, after: {}",
-                describe(recording, &path[..steps])
-            );
+            replay.group.close();
+            if let Some((steps, finding)) = failed {
+                panic!(
+                    "{finding}\nwith readers in {turns:?} turns, after: {}",
+                    describe(recording, &path[..steps])
+                );
+            }
         }
-    }
+    });
 }
 
 /// 1,992 interleavings, with a batch held in its one turn, which the prepare barrier orders
