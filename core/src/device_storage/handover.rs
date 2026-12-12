@@ -6,21 +6,26 @@
 //! update, or the target of a rollback). The leaving epoch's holdings are released on different
 //! conditions, some of which depend on the new epoch. The leaving epoch therefore states, when
 //! the Storage Server asks, a release plan of one GPU ([`ReleaseStep`]): its releasable objects (a
-//! region's tail segments and its step-page chunks) in the only order they can be released, since
-//! a region gives memory back from its tail and pages that requests hold cannot be moved while
-//! they hold them. Each object states its exact bytes and the requests that hold pages in it
-//! ([`Holder`]); an object no request holds releases now. The plan leaves out what releases only
-//! when the leaving epoch retires (its weights, graph pools and process storage), and it may cover
-//! only the tail a demand needs: a later plan extends it toward the regions' heads.
+//! region's tail segments and its step-page chunks) in the order it prefers to give them back.
+//! Each object states its exact bytes, the requests that hold pages in it ([`Holder`]), and the
+//! chain it releases in ([`ReleaseStep::chain`]). The objects of one chain release in plan order,
+//! each only once every object of its chain before it did: a region gives memory back from its
+//! tail, so its tail segments form a chain from the tail toward the head. An object of no chain,
+//! a step-page chunk that is mapped and unmapped on its own, releases as soon as no request holds
+//! it, wherever it stands in the plan and whatever holds the objects before it. An object releases
+//! now ([`ready`]) when no request holds it and no object of its chain before it has holders. The
+//! plan leaves out what releases only when the leaving epoch retires (its weights, graph pools and
+//! process storage), and it may cover only the part a demand needs: a later plan extends it.
 //!
 //! A demand is answered at once with one of three answers ([`Answer`]), never with "wait and
 //! see":
 //!
-//! - grant it from the free quota, together with the leading objects of the plan that release now,
-//!   which the Storage Server commands the leaving epoch to release;
-//! - hand over first a holder of the next object, which only the leaving epoch has to act on: the
-//!   holder's request leaves every object it holds once the hand over is done, and the demand is
-//!   answered again then;
+//! - grant it from the free quota, together with the objects of the plan that release now, taken
+//!   in plan order until they hold the demand, which the Storage Server commands the leaving epoch
+//!   to release; the released bytes are booked to the demanding epoch at once;
+//! - hand over first a holder of the first object in plan order that requests hold, which only the
+//!   leaving epoch has to act on: the holder's request leaves every object it holds once the hand
+//!   over is done, and the demand is answered again then;
 //! - refuse it with the exact shortfall when no condition the leaving epoch can meet alone gives
 //!   the bytes.
 //!
@@ -33,9 +38,12 @@
 //! yet done. Every answer and every command done makes it strictly smaller ([`HandoverBook::answer`],
 //! [`HandoverBook::released`], [`HandoverBook::handed`]), and a later plan never makes it larger
 //! ([`HandoverBook::declare`]), so an update's demands end in finitely many steps whatever the
-//! order of events. A wait on the book is always a wait for a command the leaving epoch carries
-//! out by itself: a hand over of a request whose pages are lent to the demanding epoch's import is
-//! staged through the host, since the import would otherwise have to complete first.
+//! order of events. A grant takes its objects out of the plan wherever they stand, and the bytes
+//! that remain planned and the bytes it releases add up to the bytes planned before it
+//! ([`HandoverBook::answer`]); a chain's objects leave the plan in plan order ([`lemma_chain_order`]).
+//! A wait on the book is always a wait for a command the leaving epoch carries out by itself: a
+//! hand over of a request whose pages are lent to the demanding epoch's import is staged through
+//! the host, since the import would otherwise have to complete first.
 
 use vstd::prelude::*;
 
@@ -72,6 +80,12 @@ pub struct ReleaseStep {
     pub object: u64,
     /// The exact bytes the object gives back, never zero.
     pub bytes: u64,
+    /// The chain the object releases in, or `None` for an object that releases on its own. The
+    /// objects of one chain release in plan order: one releases only once every object of its
+    /// chain before it in the plan did (a region's tail segments, from its tail toward its head,
+    /// whose chain the region names). An object of no chain (a step-page chunk) releases as soon
+    /// as no request holds it, whatever holds the objects before it.
+    pub chain: Option<u64>,
     /// The requests that hold pages in the object. An object without holders releases now: no
     /// request holds what it holds, or what it holds has a host copy or can be stored to the host
     /// first.
@@ -115,9 +129,83 @@ fn same_key(a: RequestKey, b: RequestKey) -> (same: bool)
     a.origin == b.origin && a.request == b.request
 }
 
-/// Whether an object releases now.
+/// Whether no request holds an object.
 pub open spec fn releases_now(step: ReleaseStep) -> bool {
     step.holders@.len() == 0
+}
+
+/// Whether object `i` of `steps` releases now: no request holds it, and when it is of a chain, no
+/// object of its chain before it in `steps` has holders.
+pub open spec fn ready(steps: Seq<ReleaseStep>, i: int) -> bool {
+    &&& steps[i].holders@.len() == 0
+    &&& steps[i].chain is Some ==> forall|j: int|
+        0 <= j < i && #[trigger] steps[j].chain == steps[i].chain ==> steps[j].holders@.len() == 0
+}
+
+/// The bytes of the objects among the leading `k` of `steps` that release now.
+pub open spec fn ready_sum(steps: Seq<ReleaseStep>, k: int) -> nat
+    decreases k,
+{
+    if k <= 0 {
+        0
+    } else {
+        ready_sum(steps, k - 1) + if ready(steps, k - 1) {
+            steps[k - 1].bytes as nat
+        } else {
+            0nat
+        }
+    }
+}
+
+/// The names of the objects among the leading `k` of `steps` that release now, in plan order.
+pub open spec fn ready_objects(steps: Seq<ReleaseStep>, k: int) -> Seq<u64>
+    decreases k,
+{
+    if k <= 0 {
+        Seq::empty()
+    } else if ready(steps, k - 1) {
+        ready_objects(steps, k - 1).push(steps[k - 1].object)
+    } else {
+        ready_objects(steps, k - 1)
+    }
+}
+
+/// The leading `k` objects of `steps` other than those that release now, in plan order.
+pub open spec fn kept(steps: Seq<ReleaseStep>, k: int) -> Seq<ReleaseStep>
+    decreases k,
+{
+    if k <= 0 {
+        Seq::empty()
+    } else if ready(steps, k - 1) {
+        kept(steps, k - 1)
+    } else {
+        kept(steps, k - 1).push(steps[k - 1])
+    }
+}
+
+/// Whether the free bytes and every object of `steps` that releases now hold less than `need`.
+pub open spec fn short(free: u64, need: u64, steps: Seq<ReleaseStep>) -> bool {
+    free as nat + ready_sum(steps, steps.len() as int) < need as nat
+}
+
+/// The objects of a chain release in plan order: when an object of a chain releases now, so does
+/// every object of its chain before it. A grant takes the objects that release now in plan order,
+/// so it never releases an object of a chain before one of the same chain that precedes it.
+pub proof fn lemma_chain_order(steps: Seq<ReleaseStep>, i: int, j: int)
+    requires
+        0 <= j < i < steps.len(),
+        ready(steps, i),
+        steps[i].chain is Some,
+        steps[j].chain == steps[i].chain,
+    ensures
+        ready(steps, j),
+{
+    assert(steps[j].holders@.len() == 0);
+    assert forall|m: int|
+        0 <= m < j && #[trigger] steps[m].chain == steps[j].chain implies steps[m].holders@.len()
+        == 0 by {
+        assert(steps[m].chain == steps[i].chain);
+    };
 }
 
 /// The holdings of `holders` by requests outside `handing`.
@@ -143,21 +231,6 @@ pub open spec fn bindings(steps: Seq<ReleaseStep>, handing: Seq<RequestKey>) -> 
         0
     } else {
         unnamed(steps[0].holders@, handing) + bindings(steps.drop_first(), handing)
-    }
-}
-
-/// The bytes of the objects of `steps` that release now.
-pub open spec fn now_sum(steps: Seq<ReleaseStep>) -> nat
-    decreases steps.len(),
-{
-    if steps.len() == 0 {
-        0
-    } else {
-        (if releases_now(steps[0]) {
-            steps[0].bytes as nat
-        } else {
-            0nat
-        }) + now_sum(steps.drop_first())
     }
 }
 
@@ -216,16 +289,16 @@ proof fn lemma_without_concat(a: Seq<Holder>, b: Seq<Holder>, request: RequestKe
     }
 }
 
-proof fn lemma_now_concat(a: Seq<ReleaseStep>, b: Seq<ReleaseStep>)
+proof fn lemma_bytes_concat(a: Seq<ReleaseStep>, b: Seq<ReleaseStep>)
     ensures
-        now_sum(a + b) == now_sum(a) + now_sum(b),
+        bytes_sum(a + b) == bytes_sum(a) + bytes_sum(b),
     decreases a.len(),
 {
     if a.len() == 0 {
         assert(a + b =~= b);
     } else {
         assert((a + b).drop_first() =~= a.drop_first() + b);
-        lemma_now_concat(a.drop_first(), b);
+        lemma_bytes_concat(a.drop_first(), b);
     }
 }
 
@@ -245,53 +318,60 @@ proof fn lemma_bindings_concat(a: Seq<ReleaseStep>, b: Seq<ReleaseStep>, h: Seq<
 /// A plan of one object weighs what the object weighs.
 proof fn lemma_single(step: ReleaseStep, h: Seq<RequestKey>)
     ensures
-        now_sum(seq![step]) == if releases_now(step) {
-            step.bytes as nat
-        } else {
-            0nat
-        },
+        bytes_sum(seq![step]) == step.bytes as nat,
         bindings(seq![step], h) == unnamed(step.holders@, h),
 {
     let one = seq![step];
     assert(one[0] == step);
     assert(one.drop_first() =~= Seq::<ReleaseStep>::empty());
-    assert(now_sum(Seq::<ReleaseStep>::empty()) == 0);
+    assert(bytes_sum(Seq::<ReleaseStep>::empty()) == 0);
     assert(bindings(Seq::<ReleaseStep>::empty(), h) == 0);
 }
 
-/// The bytes the leading `k` objects of `steps` release now grow by object `k`'s.
-proof fn lemma_now_take(steps: Seq<ReleaseStep>, k: int)
+/// Taking the objects that release now out of the leading `k` objects of a plan leaves their
+/// holdings as they were, keeps every object's bytes, and the bytes kept and the bytes taken out
+/// add up to the bytes of the `k` objects.
+proof fn lemma_kept(steps: Seq<ReleaseStep>, k: int, h: Seq<RequestKey>)
     requires
-        0 <= k < steps.len(),
+        0 <= k <= steps.len(),
     ensures
-        now_sum(steps.take(k + 1)) == now_sum(steps.take(k)) + if releases_now(steps[k]) {
-            steps[k].bytes as nat
+        bindings(kept(steps, k), h) == bindings(steps.take(k), h),
+        bytes_sum(kept(steps, k)) + ready_sum(steps, k) == bytes_sum(steps.take(k)),
+        well_formed(steps) ==> well_formed(kept(steps, k)),
+    decreases k,
+{
+    if k == 0 {
+        assert(steps.take(0) =~= Seq::<ReleaseStep>::empty());
+        assert(kept(steps, 0) =~= Seq::<ReleaseStep>::empty());
+    } else {
+        lemma_kept(steps, k - 1, h);
+        let step = steps[k - 1];
+        let before = kept(steps, k - 1);
+        assert(steps.take(k) =~= steps.take(k - 1) + seq![step]);
+        lemma_bindings_concat(steps.take(k - 1), seq![step], h);
+        lemma_bytes_concat(steps.take(k - 1), seq![step]);
+        lemma_single(step, h);
+        if ready(steps, k - 1) {
+            assert(kept(steps, k) == before);
+            assert(unnamed(step.holders@, h) == 0);
         } else {
-            0nat
-        },
-{
-    assert(steps.take(k + 1) =~= steps.take(k) + seq![steps[k]]);
-    lemma_now_concat(steps.take(k), seq![steps[k]]);
-    lemma_single(steps[k], Seq::empty());
-}
-
-/// Objects without holders count no holdings.
-proof fn lemma_bindings_now(steps: Seq<ReleaseStep>, h: Seq<RequestKey>)
-    requires
-        all_now(steps),
-    ensures
-        bindings(steps, h) == 0,
-    decreases steps.len(),
-{
-    if steps.len() > 0 {
-        assert(releases_now(steps[0]));
-        assert(steps[0].holders@ =~= Seq::<Holder>::empty());
-        assert forall|i: int| 0 <= i < steps.drop_first().len() implies releases_now(
-            #[trigger] steps.drop_first()[i],
-        ) by {
-            assert(steps.drop_first()[i] == steps[i + 1]);
-        };
-        lemma_bindings_now(steps.drop_first(), h);
+            assert(kept(steps, k) =~= before + seq![step]);
+            lemma_bindings_concat(before, seq![step], h);
+            lemma_bytes_concat(before, seq![step]);
+            if well_formed(steps) {
+                assert forall|m: int| 0 <= m < kept(steps, k).len() implies #[trigger] kept(
+                    steps,
+                    k,
+                )[m].bytes > 0 by {
+                    if m < before.len() {
+                        assert(kept(steps, k)[m] == before[m]);
+                    } else {
+                        assert(kept(steps, k)[m] == step);
+                        assert(steps[k - 1].bytes > 0);
+                    }
+                };
+            }
+        }
     }
 }
 
@@ -411,9 +491,8 @@ pub open spec fn decided(
 ) -> bool {
     match decision {
         Decision::Answer(answer) => answered(free, need, steps, handing, complete, retires, answer),
-        Decision::Wait => waits_for_hand(steps, handing),
-        Decision::Extend => !complete && all_now(steps) && free as nat + now_sum(steps)
-            < need as nat,
+        Decision::Wait => short(free, need, steps) && waits_for_hand(steps, handing),
+        Decision::Extend => !complete && all_now(steps) && short(free, need, steps),
     }
 }
 
@@ -428,26 +507,26 @@ pub open spec fn answered(
     answer: Answer,
 ) -> bool {
     match answer {
-        Answer::Grant { release } => {
-            let k = release@.len() as int;
-            &&& k <= steps.len()
-            &&& all_now(steps.take(k))
-            &&& forall|i: int| 0 <= i < k ==> #[trigger] release@[i] == steps[i].object
-            &&& free as nat + now_sum(steps.take(k)) >= need as nat
-        },
-        Answer::Hand { request, host_stage } => exists|k: int, j: int|
+        Answer::Grant { release } => exists|k: int|
+            #![trigger ready_objects(steps, k)]
+            0 <= k <= steps.len() && release@ == ready_objects(steps, k) && free as nat
+                + ready_sum(steps, k) >= need as nat,
+        Answer::Hand { request, host_stage } => short(free, need, steps) && exists|k: int, j: int|
             #![trigger steps[k].holders@[j]]
-            0 <= k < steps.len() && all_now(steps.take(k)) && free as nat + now_sum(steps.take(k))
-                < need as nat && 0 <= j < steps[k].holders@.len() && steps[k].holders@[j]
-                == (Holder { request, import: host_stage }) && !handing.contains(request),
-        Answer::Refuse { shortfall, retirement } => complete && all_now(steps) && free as nat
-            + now_sum(steps) < need as nat && shortfall as nat == need as nat - free as nat
-            - now_sum(steps) && retirement == retires,
+            0 <= k < steps.len() && all_now(steps.take(k)) && 0 <= j < steps[k].holders@.len()
+                && steps[k].holders@[j] == (Holder { request, import: host_stage })
+                && !handing.contains(request),
+        Answer::Refuse { shortfall, retirement } => complete && all_now(steps) && short(
+            free,
+            need,
+            steps,
+        ) && shortfall as nat == need as nat - free as nat - ready_sum(steps, steps.len() as int)
+            && retirement == retires,
     }
 }
 
 /// Whether a demand already has its answer in a hand over not yet done: the first object of
-/// `steps` that does not release now has holders, all of whose requests are in `handing`.
+/// `steps` that requests hold has holders all of whose requests are in `handing`.
 pub open spec fn waits_for_hand(steps: Seq<ReleaseStep>, handing: Seq<RequestKey>) -> bool {
     exists|k: int|
         #![trigger steps[k]]
@@ -481,15 +560,69 @@ fn contains_key(handing: &Vec<RequestKey>, key: RequestKey) -> (found: bool)
     false
 }
 
+/// Whether two chains are the same.
+fn same_chain(a: Option<u64>, b: Option<u64>) -> (same: bool)
+    ensures
+        same == (a == b),
+{
+    match (a, b) {
+        (Some(x), Some(y)) => x == y,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Whether object `i` of `steps` releases now ([`ready`]).
+fn is_ready(steps: &Vec<ReleaseStep>, i: usize) -> (now: bool)
+    requires
+        i < steps@.len(),
+    ensures
+        now == ready(steps@, i as int),
+{
+    let step = &steps[i];
+    if step.holders.len() > 0 {
+        return false;
+    }
+    match step.chain {
+        None => return true,
+        Some(_) => {},
+    }
+    let mut j: usize = 0;
+    while j < i
+        invariant
+            0 <= j <= i < steps@.len(),
+            *step == steps@[i as int],
+            step.holders@.len() == 0,
+            step.chain is Some,
+            forall|m: int|
+                0 <= m < j && #[trigger] steps@[m].chain == steps@[i as int].chain
+                    ==> steps@[m].holders@.len() == 0,
+        decreases i - j,
+    {
+        if same_chain(steps[j].chain, step.chain) && steps[j].holders.len() > 0 {
+            proof {
+                assert(steps@[j as int].chain == steps@[i as int].chain);
+                assert(steps@[j as int].holders@.len() > 0);
+            }
+            return false;
+        }
+        j = j + 1;
+    }
+    true
+}
+
 /// What the Storage Server does about a demand of `need` bytes when `free` bytes of the quota are
-/// free and the leaving epoch's plan, less the objects already released, is `steps` (tail first).
+/// free and the leaving epoch's plan, less the objects already released, is `steps`. Returns the
+/// decision and, for a grant, the number `k` of leading objects of `steps` among which the grant
+/// takes every object that releases now; for any other decision the number is zero.
 ///
-/// Objects are taken in the plan's order: an object can give its bytes back only once every object
-/// before it did. The demand is granted when the free bytes and the leading objects that release
-/// now hold `need`. Otherwise the first object with holders decides: its first holder no command
-/// named yet is handed over, and when a command named every holder the demand waits for them. A
-/// plan that ends first is extended unless it is `complete`, and a complete one refuses the demand
-/// with the exact shortfall, which the leaving epoch's retirement gives when it `retires`.
+/// The demand is granted when the free bytes and the objects that release now, taken in plan
+/// order, hold `need`: an object of no chain releases now whatever holds the objects before it,
+/// and an object of a chain only once no object of its chain before it has holders. Otherwise the
+/// first object with holders decides: its first holder no command named yet is handed over, and
+/// when a command named every holder the demand waits for them. A plan no request holds any part
+/// of is extended unless it is `complete`, and a complete one refuses the demand with the exact
+/// shortfall, which the leaving epoch's retirement gives when it `retires`.
 fn decide(
     free: u64,
     need: u64,
@@ -497,84 +630,115 @@ fn decide(
     handing: &Vec<RequestKey>,
     complete: bool,
     retires: bool,
-) -> (decision: Decision)
+) -> (result: (Decision, usize))
     ensures
-        decided(free, need, steps@, handing@, complete, retires, decision),
+        decided(free, need, steps@, handing@, complete, retires, result.0),
+        result.0 matches Decision::Answer(Answer::Grant { release }) ==> result.1 <= steps@.len()
+            && release@ == ready_objects(steps@, result.1 as int),
 {
     let mut held: u64 = free;
     let mut release: Vec<u64> = Vec::new();
-    proof {
-        assert(steps@.take(0) =~= Seq::<ReleaseStep>::empty());
-    }
     if held >= need {
-        return Decision::Answer(Answer::Grant { release });
+        proof {
+            assert(release@ =~= ready_objects(steps@, 0));
+        }
+        return (Decision::Answer(Answer::Grant { release }), 0);
     }
     let mut k: usize = 0;
     while k < steps.len()
         invariant
             0 <= k <= steps@.len(),
-            release@.len() == k,
-            all_now(steps@.take(k as int)),
-            forall|i: int| 0 <= i < k ==> #[trigger] release@[i] == steps@[i].object,
-            held as nat == free as nat + now_sum(steps@.take(k as int)),
+            release@ == ready_objects(steps@, k as int),
+            held as nat == free as nat + ready_sum(steps@, k as int),
             held < need,
         decreases steps@.len() - k,
     {
-        let step = &steps[k];
-        proof {
-            lemma_now_take(steps@, k as int);
-        }
-        if step.holders.len() == 0 {
-            release.push(step.object);
+        if is_ready(steps, k) {
+            release.push(steps[k].object);
             proof {
-                assert forall|i: int| 0 <= i < k + 1 implies releases_now(
-                    #[trigger] steps@.take(k as int + 1)[i],
-                ) by {
-                    if i < k {
-                        assert(steps@.take(k as int + 1)[i] == steps@.take(k as int)[i]);
-                    }
-                };
+                assert(ready_objects(steps@, k + 1) == ready_objects(steps@, k as int).push(
+                    steps@[k as int].object,
+                ));
+                assert(ready_sum(steps@, k + 1) == ready_sum(steps@, k as int)
+                    + steps@[k as int].bytes as nat);
             }
-            if step.bytes >= need - held {
-                return Decision::Answer(Answer::Grant { release });
-            }
-            held = held + step.bytes;
-            k = k + 1;
-        } else {
-            let mut j: usize = 0;
-            while j < step.holders.len()
-                invariant
-                    0 <= j <= step.holders@.len(),
-                    forall|m: int| 0 <= m < j ==> handing@.contains(
-                        #[trigger] step.holders@[m].request,
-                    ),
-                    0 <= k < steps@.len(),
-                    *step == steps@[k as int],
-                    step.holders@.len() > 0,
-                    all_now(steps@.take(k as int)),
-                    held as nat == free as nat + now_sum(steps@.take(k as int)),
-                    held < need,
-                decreases step.holders@.len() - j,
-            {
-                let holder = step.holders[j];
-                if !contains_key(handing, holder.request) {
-                    return Decision::Answer(
-                        Answer::Hand { request: holder.request, host_stage: holder.import },
-                    );
+            if steps[k].bytes >= need - held {
+                proof {
+                    assert(free as nat + ready_sum(steps@, k + 1) >= need as nat);
+                    assert(release@ == ready_objects(steps@, (k + 1) as usize as int));
                 }
-                j = j + 1;
+                return (Decision::Answer(Answer::Grant { release }), k + 1);
             }
-            return Decision::Wait;
+            held = held + steps[k].bytes;
+        } else {
+            proof {
+                assert(ready_objects(steps@, k + 1) == ready_objects(steps@, k as int));
+                assert(ready_sum(steps@, k + 1) == ready_sum(steps@, k as int));
+            }
         }
+        k = k + 1;
     }
+    // Neither the free bytes nor the objects that release now hold the demand: the first object
+    // that requests hold decides.
+    let mut first: usize = 0;
     proof {
-        assert(steps@.take(k as int) =~= steps@);
+        assert(steps@.take(0) =~= Seq::<ReleaseStep>::empty());
     }
-    if complete {
-        Decision::Answer(Answer::Refuse { shortfall: need - held, retirement: retires })
-    } else {
-        Decision::Extend
+    while first < steps.len() && steps[first].holders.len() == 0
+        invariant
+            0 <= first <= steps@.len(),
+            all_now(steps@.take(first as int)),
+            held as nat == free as nat + ready_sum(steps@, steps@.len() as int),
+            held < need,
+        decreases steps@.len() - first,
+    {
+        proof {
+            assert forall|i: int| 0 <= i < first + 1 implies releases_now(
+                #[trigger] steps@.take(first + 1)[i],
+            ) by {
+                if i < first {
+                    assert(steps@.take(first + 1)[i] == steps@.take(first as int)[i]);
+                }
+            };
+        }
+        first = first + 1;
     }
+    if first == steps.len() {
+        proof {
+            assert(steps@.take(first as int) =~= steps@);
+        }
+        if complete {
+            return (
+                Decision::Answer(Answer::Refuse { shortfall: need - held, retirement: retires }),
+                0,
+            );
+        }
+        return (Decision::Extend, 0);
+    }
+    let step = &steps[first];
+    let mut j: usize = 0;
+    while j < step.holders.len()
+        invariant
+            0 <= j <= step.holders@.len(),
+            forall|m: int| 0 <= m < j ==> handing@.contains(#[trigger] step.holders@[m].request),
+            0 <= first < steps@.len(),
+            *step == steps@[first as int],
+            step.holders@.len() > 0,
+            all_now(steps@.take(first as int)),
+            held as nat == free as nat + ready_sum(steps@, steps@.len() as int),
+            held < need,
+        decreases step.holders@.len() - j,
+    {
+        let holder = step.holders[j];
+        if !contains_key(handing, holder.request) {
+            return (
+                Decision::Answer(Answer::Hand { request: holder.request, host_stage: holder.import }),
+                0,
+            );
+        }
+        j = j + 1;
+    }
+    (Decision::Wait, 0)
 }
 
 /// The leaving epoch's plan of one GPU and the state of the commands the Storage Server sent for
@@ -872,12 +1036,12 @@ impl HandoverBook {
     /// `complete` states whether the plan covers every object the leaving epoch can release before
     /// it retires. The first plan of a book is taken when it covers no more than `held`, the bytes
     /// the leaving epoch holds alone on the GPU, which bounds every later plan. A later plan begins
-    /// with the book's objects, each with the same name and bytes and no more holders no command
-    /// named, less any leading ones released already, and may append objects that release after
-    /// them, toward the regions' heads, as long as every plan together covers no more than the
-    /// first bound. Every object gives back some
-    /// bytes. A plan that is not taken (`false`) leaves the book as it was, and the Storage Server
-    /// treats the leaving epoch's report as failed.
+    /// with the book's objects in the book's order, each with the same name, bytes and chain and no
+    /// more holders no command named; it leaves out the book's objects released already, wherever
+    /// they stand, and may append objects no object of the book names, as long as every plan
+    /// together covers no more than the first bound. Every object gives back some bytes. A plan
+    /// that is not taken (`false`) leaves the book as it was, and the Storage Server treats the
+    /// leaving epoch's report as failed.
     pub fn declare(&mut self, steps: Vec<ReleaseStep>, complete: bool, held: u64) -> (taken: bool)
         requires
             old(self).wf(),
@@ -908,75 +1072,98 @@ impl HandoverBook {
         }
         let ghost before = self.steps@;
         let ghost handing = self.handing@;
-        // The book's leading objects the plan leaves out were released already, by a command on
-        // another GPU that releases the same region's segments on every rank.
-        let mut dropped: usize = 0;
-        if steps.len() == 0 {
-            dropped = self.steps.len();
-        } else {
-            while dropped < self.steps.len() && self.steps[dropped].object != steps[0].object
-                invariant
-                    0 <= dropped <= self.steps@.len(),
-                    steps@.len() > 0,
-                decreases self.steps@.len() - dropped,
-            {
-                dropped = dropped + 1;
-            }
-        }
+        // The plan's leading objects are the book's in the book's order. A book object the plan
+        // leaves out was released already, by a command on another GPU that released the same
+        // object there: a region's segments are released on every rank it spans.
         let total = self.steps.len();
-        let kept = total - dropped;
-        if steps.len() < kept {
-            return false;
+        let mut matched: usize = 0;
+        let mut j: usize = 0;
+        proof {
+            assert(steps@.take(0) =~= Seq::<ReleaseStep>::empty());
+            assert(before.take(0) =~= Seq::<ReleaseStep>::empty());
         }
-        let mut i: usize = 0;
-        while i < kept
+        while j < total
             invariant
-                0 <= i <= kept,
-                dropped + kept == total,
-                total == self.steps@.len(),
-                kept <= steps@.len(),
+                0 <= matched <= j <= total,
+                total == before.len(),
+                matched <= steps@.len(),
                 self.steps@ == before,
                 self.handing@ == handing,
                 *self == *old(self),
                 old(self).wf(),
                 old(self).is_declared_spec(),
                 well_formed(steps@),
-                forall|m: int|
-                    0 <= m < i ==> unnamed(#[trigger] steps@[m].holders@, handing) <= unnamed(
-                        before[m + dropped].holders@,
-                        handing,
-                    ),
-            decreases kept - i,
+                bindings(steps@.take(matched as int), handing) <= bindings(
+                    before.take(j as int),
+                    handing,
+                ),
+            decreases total - j,
         {
-            let old_step = &self.steps[dropped + i];
-            if steps[i].object != old_step.object || steps[i].bytes != old_step.bytes
-                || Self::unnamed_count(&steps[i].holders, &self.handing) > Self::unnamed_count(
-                &old_step.holders,
-                &self.handing,
-            ) {
-                return false;
+            let old_step = &self.steps[j];
+            proof {
+                assert(before.take(j + 1) =~= before.take(j as int) + seq![before[j as int]]);
+                lemma_bindings_concat(before.take(j as int), seq![before[j as int]], handing);
+                lemma_single(before[j as int], handing);
             }
-            i = i + 1;
+            if matched < steps.len() && steps[matched].object == old_step.object {
+                if steps[matched].bytes != old_step.bytes || !same_chain(
+                    steps[matched].chain,
+                    old_step.chain,
+                ) || Self::unnamed_count(&steps[matched].holders, &self.handing)
+                    > Self::unnamed_count(&old_step.holders, &self.handing) {
+                    return false;
+                }
+                proof {
+                    assert(steps@.take(matched + 1) =~= steps@.take(matched as int) + seq![
+                        steps@[matched as int],
+                    ]);
+                    lemma_bindings_concat(
+                        steps@.take(matched as int),
+                        seq![steps@[matched as int]],
+                        handing,
+                    );
+                    lemma_single(steps@[matched as int], handing);
+                }
+                matched = matched + 1;
+            }
+            j = j + 1;
         }
-        let added = Self::bytes_from(&steps, kept);
+        // The objects the plan appends are new: none names an object of the book.
+        let mut a: usize = matched;
+        while a < steps.len()
+            invariant
+                matched <= a <= steps@.len(),
+                total == self.steps@.len(),
+                *self == *old(self),
+                old(self).wf(),
+            decreases steps@.len() - a,
+        {
+            let mut b: usize = 0;
+            while b < total
+                invariant
+                    0 <= b <= total,
+                    a < steps@.len(),
+                    total == self.steps@.len(),
+                    *self == *old(self),
+                    old(self).wf(),
+                decreases total - b,
+            {
+                if steps[a].object == self.steps[b].object {
+                    return false;
+                }
+                b = b + 1;
+            }
+            a = a + 1;
+        }
+        let added = Self::bytes_from(&steps, matched);
         if added == u64::MAX || added > self.cap - self.covered {
             return false;
         }
         proof {
-            let rest = before.skip(dropped as int);
-            assert(before =~= before.take(dropped as int) + rest);
-            lemma_bindings_concat(before.take(dropped as int), rest, handing);
-            let fresh = steps@.skip(kept as int);
-            assert(steps@ =~= steps@.take(kept as int) + fresh);
-            lemma_bindings_concat(steps@.take(kept as int), fresh, handing);
-            assert forall|m: int| 0 <= m < rest.len() implies unnamed(
-                #[trigger] steps@.take(kept as int)[m].holders@,
-                handing,
-            ) <= unnamed(rest[m].holders@, handing) by {
-                assert(steps@.take(kept as int)[m] == steps@[m]);
-                assert(rest[m] == before[m + dropped]);
-            };
-            lemma_bindings_pointwise(steps@.take(kept as int), handing, rest, handing, -1);
+            assert(before.take(total as int) =~= before);
+            let fresh = steps@.skip(matched as int);
+            assert(steps@ =~= steps@.take(matched as int) + fresh);
+            lemma_bindings_concat(steps@.take(matched as int), fresh, handing);
             if added == 0 {
                 lemma_bytes_empty(fresh);
                 assert(fresh.len() == 0);
@@ -989,10 +1176,122 @@ impl HandoverBook {
         true
     }
 
+    /// Whether each of the leading `k` objects of `steps` releases now, in plan order.
+    fn ready_flags(steps: &Vec<ReleaseStep>, k: usize) -> (flags: Vec<bool>)
+        requires
+            k <= steps@.len(),
+        ensures
+            flags@.len() == k,
+            forall|m: int| 0 <= m < k ==> #[trigger] flags@[m] == ready(steps@, m),
+    {
+        let mut flags: Vec<bool> = Vec::new();
+        let mut i: usize = 0;
+        while i < k
+            invariant
+                0 <= i <= k <= steps@.len(),
+                flags@.len() == i,
+                forall|m: int| 0 <= m < i ==> #[trigger] flags@[m] == ready(steps@, m),
+            decreases k - i,
+        {
+            let now = is_ready(steps, i);
+            flags.push(now);
+            i = i + 1;
+        }
+        flags
+    }
+
+    /// Takes out of the plan the objects among its leading `k` that release now, wherever they
+    /// stand, and keeps every other object in plan order.
+    fn take_ready(&mut self, k: usize)
+        requires
+            k <= old(self).steps@.len(),
+        ensures
+            final(self).steps@ == kept(old(self).steps@, k as int) + old(self).steps@.skip(
+                k as int,
+            ),
+            final(self).handing@ == old(self).handing@,
+            final(self).waiting == old(self).waiting,
+            final(self).releasing == old(self).releasing,
+            final(self).cap == old(self).cap,
+            final(self).covered == old(self).covered,
+            final(self).declared == old(self).declared,
+            final(self).complete == old(self).complete,
+    {
+        let ghost before = self.steps@;
+        let flags = Self::ready_flags(&self.steps, k);
+        let total = self.steps.len();
+        let mut rest: Vec<ReleaseStep> = Vec::new();
+        let mut i: usize = 0;
+        while i < k
+            invariant
+                0 <= i <= k <= total,
+                total == before.len(),
+                flags@.len() == k,
+                forall|m: int| 0 <= m < k ==> #[trigger] flags@[m] == ready(before, m),
+                self.steps@ == before.skip(i as int),
+                rest@ == kept(before, i as int),
+                self.handing@ == old(self).handing@,
+                self.waiting == old(self).waiting,
+                self.releasing == old(self).releasing,
+                self.cap == old(self).cap,
+                self.covered == old(self).covered,
+                self.declared == old(self).declared,
+                self.complete == old(self).complete,
+            decreases k - i,
+        {
+            let step = self.steps.remove(0);
+            proof {
+                assert(step == before[i as int]);
+                assert(before.skip(i as int).remove(0) =~= before.skip(i + 1));
+            }
+            if !flags[i] {
+                rest.push(step);
+            }
+            i = i + 1;
+        }
+        proof {
+            assert(before.skip(k as int).take(0) =~= Seq::<ReleaseStep>::empty());
+            assert(rest@ =~= kept(before, k as int) + before.skip(k as int).take(0));
+        }
+        while i < total
+            invariant
+                k <= i <= total,
+                total == before.len(),
+                self.steps@ == before.skip(i as int),
+                rest@ == kept(before, k as int) + before.skip(k as int).take(i - k),
+                self.handing@ == old(self).handing@,
+                self.waiting == old(self).waiting,
+                self.releasing == old(self).releasing,
+                self.cap == old(self).cap,
+                self.covered == old(self).covered,
+                self.declared == old(self).declared,
+                self.complete == old(self).complete,
+            decreases total - i,
+        {
+            let step = self.steps.remove(0);
+            proof {
+                assert(step == before[i as int]);
+                assert(before.skip(i as int).remove(0) =~= before.skip(i + 1));
+                assert(before.skip(k as int).take(i + 1 - k) =~= before.skip(k as int).take(
+                    i - k,
+                ).push(before[i as int]));
+            }
+            rest.push(step);
+            i = i + 1;
+        }
+        proof {
+            assert(before.skip(k as int).take(total - k) =~= before.skip(k as int));
+        }
+        self.steps = rest;
+    }
+
     /// Answers one waiting demand of `need` bytes with `free` bytes of the quota free, and records
-    /// the command the answer sends: the objects a grant releases leave the plan, and the request a
-    /// hand over names is commanded. `None` leaves the book as it was: the demand already has its
-    /// answer, hand overs not yet done. Any answer makes the measure strictly smaller.
+    /// the command the answer sends: the objects a grant releases leave the plan wherever they
+    /// stand, and the request a hand over names is commanded. A grant's objects are the leading
+    /// objects of the plan that release now, in plan order; the bytes that remain planned and the
+    /// bytes they release add up to the bytes planned before. `Wait` and `Extend` leave the book as
+    /// it was: the demand already has its answer in hand overs not yet done, or the plan has to be
+    /// extended first. Any answer makes the measure strictly smaller.
     pub fn answer(&mut self, free: u64, need: u64, retires: bool) -> (decision: Decision)
         requires
             old(self).wf(),
@@ -1009,44 +1308,61 @@ impl HandoverBook {
                 retires,
                 decision,
             ),
+            decision matches Decision::Answer(Answer::Grant { release }) ==> exists|k: int|
+                #![trigger ready_objects(old(self).steps_spec(), k)]
+                0 <= k <= old(self).steps_spec().len() && release@ == ready_objects(
+                    old(self).steps_spec(),
+                    k,
+                ) && final(self).steps_spec() == kept(old(self).steps_spec(), k) + old(
+                    self,
+                ).steps_spec().skip(k) && bytes_sum(final(self).steps_spec()) + ready_sum(
+                    old(self).steps_spec(),
+                    k,
+                ) == bytes_sum(old(self).steps_spec()),
             decision is Answer ==> measure_lt(final(self).measure(), old(self).measure()),
             !(decision is Answer) ==> *final(self) == *old(self),
     {
-        let decision = decide(free, need, &self.steps, &self.handing, self.complete, retires);
+        let (decision, k) = decide(free, need, &self.steps, &self.handing, self.complete, retires);
         let ghost before = self.steps@;
         let ghost handing = self.handing@;
         match &decision {
             Decision::Wait | Decision::Extend => {},
             Decision::Answer(Answer::Grant { release }) => {
-                let k = release.len();
-                let mut removed: usize = 0;
-                while removed < k
-                    invariant
-                        0 <= removed <= k <= before.len(),
-                        self.steps@ =~= before.skip(removed as int),
-                        self.handing@ == handing,
-                    decreases k - removed,
-                {
-                    let _ = self.steps.remove(0);
-                    proof {
-                        assert(before.skip(removed as int).remove(0) =~= before.skip(
-                            removed + 1,
-                        ));
-                    }
-                    removed = removed + 1;
-                }
+                self.take_ready(k);
                 proof {
-                    assert(before =~= before.take(k as int) + before.skip(k as int));
-                    lemma_bindings_concat(before.take(k as int), before.skip(k as int), handing);
-                    lemma_bindings_now(before.take(k as int), handing);
+                    let rest = kept(before, k as int);
+                    let tail = before.skip(k as int);
+                    lemma_kept(before, k as int, handing);
+                    assert(before =~= before.take(k as int) + tail);
+                    lemma_bindings_concat(before.take(k as int), tail, handing);
+                    lemma_bindings_concat(rest, tail, handing);
+                    lemma_bytes_concat(before.take(k as int), tail);
+                    lemma_bytes_concat(rest, tail);
                     assert forall|j: int| 0 <= j < self.steps@.len() implies #[trigger] self.steps@[j].bytes
                         > 0 by {
-                        assert(self.steps@[j] == before[j + k]);
+                        if j < rest.len() {
+                            assert(self.steps@[j] == rest[j]);
+                        } else {
+                            assert(self.steps@[j] == before[j - rest.len() + k]);
+                        }
                     };
+                    assert(ready_objects(before, k as int) == release@);
                 }
                 self.waiting = self.waiting - 1;
-                if k > 0 {
+                if release.len() > 0 {
                     self.releasing = self.releasing + 1;
+                }
+                proof {
+                    let taken = k as int;
+                    assert(old(self).steps_spec() == before);
+                    assert(self.steps_spec() == self.steps@);
+                    assert(0 <= taken <= old(self).steps_spec().len());
+                    assert(release@ == ready_objects(old(self).steps_spec(), taken));
+                    assert(self.steps_spec() == kept(old(self).steps_spec(), taken) + old(
+                        self,
+                    ).steps_spec().skip(taken));
+                    assert(bytes_sum(self.steps_spec()) + ready_sum(old(self).steps_spec(), taken)
+                        == bytes_sum(old(self).steps_spec()));
                 }
             },
             Decision::Answer(Answer::Hand { request, .. }) => {
@@ -1056,12 +1372,11 @@ impl HandoverBook {
                 };
                 let ghost (k, j) = choose|k: int, j: int|
                     #![trigger before[k].holders@[j]]
-                    0 <= k < before.len() && all_now(before.take(k)) && free as nat + now_sum(
-                        before.take(k),
-                    ) < need as nat && 0 <= j < before[k].holders@.len() && before[k].holders@[j]
-                        == (Holder { request: *request, import: staged }) && !handing.contains(
-                        *request,
-                    );
+                    0 <= k < before.len() && all_now(before.take(k)) && 0 <= j
+                        < before[k].holders@.len() && before[k].holders@[j] == (Holder {
+                        request: *request,
+                        import: staged,
+                    }) && !handing.contains(*request);
                 self.handing.push(*request);
                 proof {
                     let after = self.handing@;
@@ -1202,7 +1517,9 @@ impl HandoverBook {
         {
             let step = &self.steps[i];
             let holders = Self::holders_without(&step.holders, request);
-            steps.push(ReleaseStep { object: step.object, bytes: step.bytes, holders });
+            steps.push(
+                ReleaseStep { object: step.object, bytes: step.bytes, chain: step.chain, holders },
+            );
             i = i + 1;
         }
         let _ = self.handing.remove(at);
@@ -1260,18 +1577,12 @@ mod tests {
         RequestKey { origin: 3, request }
     }
 
-    fn now(object: u64, bytes: u64) -> ReleaseStep {
+    /// An object of `chain` (`None`: of no chain) that the requests `holders` hold.
+    fn step(object: u64, bytes: u64, chain: Option<u64>, holders: &[(u64, bool)]) -> ReleaseStep {
         ReleaseStep {
             object,
             bytes,
-            holders: Vec::new(),
-        }
-    }
-
-    fn held(object: u64, bytes: u64, holders: &[(u64, bool)]) -> ReleaseStep {
-        ReleaseStep {
-            object,
-            bytes,
+            chain,
             holders: holders
                 .iter()
                 .map(|&(request, import)| Holder {
@@ -1280,6 +1591,26 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    /// A tail segment of region 1 that no request holds.
+    fn now(object: u64, bytes: u64) -> ReleaseStep {
+        step(object, bytes, Some(1), &[])
+    }
+
+    /// A tail segment of region 1 that `holders` hold.
+    fn held(object: u64, bytes: u64, holders: &[(u64, bool)]) -> ReleaseStep {
+        step(object, bytes, Some(1), holders)
+    }
+
+    /// A tail segment of `region` that `holders` hold.
+    fn segment(region: u64, object: u64, holders: &[(u64, bool)]) -> ReleaseStep {
+        step(object, GIB, Some(region), holders)
+    }
+
+    /// A step-page chunk, of no chain, that `holders` hold.
+    fn chunk(object: u64, holders: &[(u64, bool)]) -> ReleaseStep {
+        step(object, GIB, None, holders)
     }
 
     fn book(steps: Vec<ReleaseStep>, complete: bool) -> HandoverBook {
@@ -1401,6 +1732,101 @@ mod tests {
             true,
             16 * GIB
         ));
+        book.demand();
+        assert_eq!(book.answer(0, GIB, false), hand(1, false));
+    }
+
+    #[test]
+    fn a_chunk_releases_once_its_holders_leave_whatever_holds_the_objects_before_it() {
+        let mut book = book(
+            vec![
+                segment(1, 10, &[(1, false), (2, false)]),
+                chunk(20, &[(2, false)]),
+                segment(1, 11, &[]),
+            ],
+            true,
+        );
+        assert_eq!(book.planned_bytes(), 3 * GIB);
+
+        book.demand();
+        assert_eq!(book.answer(0, GIB, false), hand(1, false));
+        assert_eq!(book.answer(0, GIB, false), hand(2, false));
+        assert_eq!(book.answer(0, GIB, false), Decision::Wait);
+
+        // Request 2 leaves both objects. The chunk releases at once, although request 1 still
+        // holds the segment before it; the segment behind that one stays.
+        assert!(book.handed(key(2)));
+        assert_eq!(book.answer(0, GIB, false), grant(vec![20]));
+        assert_eq!(book.planned_bytes(), 2 * GIB);
+        book.released();
+
+        // The region's segments release from its tail, once request 1 left the first.
+        book.demand();
+        assert_eq!(book.answer(0, 2 * GIB, false), Decision::Wait);
+        assert!(book.handed(key(1)));
+        assert_eq!(book.answer(0, 2 * GIB, false), grant(vec![10, 11]));
+        assert_eq!(book.planned_bytes(), 0);
+        book.released();
+        assert!(book.is_settled());
+    }
+
+    #[test]
+    fn a_regions_segments_release_from_its_tail_without_waiting_for_another_region() {
+        let mut book = book(
+            vec![
+                segment(1, 10, &[(1, false)]),
+                segment(2, 30, &[]),
+                segment(1, 11, &[]),
+                segment(2, 31, &[]),
+            ],
+            true,
+        );
+
+        // Region 1's segment 11 waits for segment 10 before it; region 2 gives both its own.
+        book.demand();
+        assert_eq!(book.answer(0, 2 * GIB, false), grant(vec![30, 31]));
+        assert_eq!(book.planned_bytes(), 2 * GIB);
+
+        book.demand();
+        assert_eq!(book.answer(0, 2 * GIB, false), hand(1, false));
+        assert!(book.handed(key(1)));
+        assert_eq!(book.answer(0, GIB, false), grant(vec![10]));
+        // What stays planned and what the grants released add up to the plan's bytes.
+        assert_eq!(book.planned_bytes(), GIB);
+    }
+
+    #[test]
+    fn a_later_plan_leaves_out_an_object_released_elsewhere_wherever_it_stands() {
+        let mut book = book(
+            vec![
+                segment(1, 10, &[(1, false)]),
+                chunk(20, &[]),
+                segment(1, 11, &[]),
+            ],
+            false,
+        );
+
+        // An object keeps its chain.
+        assert!(!book.declare(
+            vec![
+                chunk(10, &[(1, false)]),
+                chunk(20, &[]),
+                segment(1, 11, &[])
+            ],
+            false,
+            16 * GIB,
+        ));
+        // The release of chunk 20 on another GPU freed it on this one too.
+        assert!(book.declare(
+            vec![
+                segment(1, 10, &[(1, false)]),
+                segment(1, 11, &[]),
+                segment(1, 12, &[]),
+            ],
+            true,
+            16 * GIB,
+        ));
+        assert_eq!(book.planned_bytes(), 3 * GIB);
         book.demand();
         assert_eq!(book.answer(0, GIB, false), hand(1, false));
     }

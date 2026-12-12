@@ -11,8 +11,9 @@
 //!
 //! - **The plan** ([`describe_release`]). The objects are the tail segments of the epoch's KV
 //!   regions on the GPU, from each region's tail toward its head, the only order a region gives
-//!   memory back in. A segment shared with the other epoch frees no byte of this epoch's and is
-//!   not listed, nor is segment 0. Each object states the bytes it frees on the GPU and the
+//!   memory back in: each region's segments form one release chain, which the region's number
+//!   names, so a region's held segment holds back only that region's segments. A segment shared
+//!   with the other epoch frees no byte of this epoch's and is not listed, nor is segment 0. Each object states the bytes it frees on the GPU and the
 //!   requests that hold a page of it (`crate::scheduler::Message::Holders`); the regions' tails
 //!   are merged by taking, each time, the region tail with the fewest holders. A plan lists
 //!   objects until they cover the demand; a later plan starts with the objects that remain and
@@ -99,10 +100,13 @@ impl Object {
         object_id(self.region, self.segment)
     }
 
+    /// The object as the plan states it. A region gives memory back from its tail, so its
+    /// segments release in one chain, which the region's number names.
     fn step(&self) -> ReleaseStep {
         ReleaseStep {
             object: self.id(),
             bytes: self.bytes,
+            chain: Some(u64::from(self.region)),
             holders: self
                 .holders
                 .iter()
@@ -337,19 +341,14 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
     let _serial = lock(&serial);
     let regions = regions_on(parts, gpu)?;
     let mut plan = lock(parts.plans).gpus.remove(&gpu).unwrap_or_default();
-    // The leading objects whose segments a release on another GPU of their region already took
-    // leave the plan; the rest begins the new plan as they were.
-    let released = plan
-        .objects
-        .iter()
-        .take_while(|object| {
-            regions
-                .iter()
-                .find(|region| region.number == object.region)
-                .is_none_or(|region| object.segment >= region.table.len())
-        })
-        .count();
-    plan.objects.drain(..released);
+    // The objects whose segments a release on another GPU of their region already took leave the
+    // plan wherever they stand; the rest begins the new plan as they were, in their order.
+    plan.objects.retain(|object| {
+        regions
+            .iter()
+            .find(|region| region.number == object.region)
+            .is_some_and(|region| object.segment < region.table.len())
+    });
 
     // What each region still has to give below the objects already planned. A segment of a dual
     // arena's read-only half that the writable half maps is not this region's to give: the

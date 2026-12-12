@@ -1567,6 +1567,7 @@ mod link_tests {
                 steps: vec![storage::protocol::ReleaseStep {
                     object: (1 << 32) | 5,
                     bytes: 1 << 28,
+                    chain: Some(1),
                     holders: vec![storage::protocol::Holder {
                         request: storage::protocol::RequestKey {
                             origin: 3,
