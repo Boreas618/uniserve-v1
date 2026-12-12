@@ -61,9 +61,11 @@ tools/verification/scripts/verus.sh convergence
 # The shipped machine through TLC behaviours (builds the replay driver against `hlse-core` via Cargo).
 tools/verification/scripts/suite.sh convergence bidirectional
 
-# The implementation against the model.
-CONVERGENCE_TRANSITIONS=artifacts/verification/convergence/enumeration \
-    cargo test -p daemon --lib -- updates::enumeration
+# The implementation against the model: every configuration of `updates::enumeration` enumerated
+# by an optimized build with the daemon's `verification` feature, then every transition checked.
+# `just verify-enumeration` runs both from an empty directory.
+CONVERGENCE_TRANSITIONS="$PWD/artifacts/verification/convergence/enumeration" \
+    cargo test --release -p daemon --features verification --lib -- updates::enumeration
 tools/verification/convergence/scripts/steps.py enumeration artifacts/verification/convergence/enumeration
 tools/verification/convergence/scripts/steps.py trace artifacts/verification/convergence/traces/*.jsonl
 ```
