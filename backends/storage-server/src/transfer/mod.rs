@@ -1572,6 +1572,9 @@ impl TransferServer {
             | Event::Download { .. }
             | Event::PagesMoved { .. }
             | Event::LiftReclaim { .. }
+            | Event::DescribeRelease { .. }
+            | Event::Release { .. }
+            | Event::Hand { .. }
             | Event::LocalCopy { .. }
             | Event::FollowBatch { .. }
             | Event::FollowEnded { .. } => {}

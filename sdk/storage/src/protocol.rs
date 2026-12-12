@@ -298,6 +298,7 @@ pub use crate::handshake::*;
 pub use crate::quota::*;
 pub use crate::records::*;
 pub use crate::transfer::*;
+pub use hlse_core::device_storage::{Holder, ReleaseStep, RequestKey};
 
 /// Physical pages in the tail of a local device arena. Offsets name
 /// page starts in bytes, including any page crossing the release bound.
@@ -1011,6 +1012,25 @@ pub enum Request {
     /// waiting on the head's epoch alone are refused with `reason`. Responded with
     /// [`Response::ReclaimNoted`].
     ReclaimFailed { gpu: [u8; 16], reason: String },
+    /// From an engine head (version 62): the release plan of its epoch on `gpu`, answering
+    /// [`Event::DescribeRelease`]: the objects its regions and step pages give back for its epoch
+    /// alone, tail first in the only order they can be released, each with its exact bytes and the
+    /// requests that hold pages in it; what releases only when the epoch retires is not listed.
+    /// A plan may cover only the tail the demand needs; a later plan begins with the objects not
+    /// yet released and extends them toward the regions' heads, and `complete` states that the
+    /// plan covers every object the epoch can release before it retires. The head fences the
+    /// objects of the plan, so it allocates nothing new into them and a later plan leaves no more
+    /// holdings in them by requests no command named. Responded with [`Response::ReclaimNoted`].
+    ReleasePlan {
+        gpu: [u8; 16],
+        steps: Vec<ReleaseStep>,
+        complete: bool,
+    },
+    /// From an engine head (version 62): the command `command` on `gpu` ([`Event::Release`],
+    /// [`Event::Hand`]) is done. After a release the named objects' storage left the head's
+    /// epoch; after a hand over the request holds nothing in the objects of the plan. Responded with
+    /// [`Response::ReclaimNoted`].
+    CommandDone { gpu: [u8; 16], command: u64 },
     /// From a worker or the Transfer Server (version 51): after a driver OOM inside a device
     /// operation, request reclaiming at least `bytes` on `gpu` before retrying. Responded with
     /// [`Response::ReclaimSettled`].
@@ -1302,6 +1322,13 @@ pub enum Response {
     WindowSettled(Usage),
     /// A [`Request::Reclaimed`] report was recorded.
     ReclaimNoted,
+    /// A demand for device memory is refused (version 62): `shortfall` bytes are missing after
+    /// everything the deployment's leaving epoch can give, and with `retirement` that epoch's
+    /// retirement would give them. A requester grows again when the leaving epoch retires.
+    Refused {
+        shortfall: u64,
+        retirement: bool,
+    },
     /// A [`Request::RequestReclaim`] settled after `freed` bytes left the GPU.
     ReclaimSettled {
         freed: u64,
@@ -1510,8 +1537,35 @@ pub enum Event {
     /// blocks to a temporary host region and withdrawing freed tail segments).
     Reclaim { gpu: [u8; 16], bytes: u64 },
     /// To an engine head (version 51): no pending demand remains on `gpu`; lift any temporary
-    /// allocator bound and detach any temporary switch host region.
+    /// allocator bound and detach any temporary switch host region. From version 62 it also tells
+    /// the head of an epoch that no longer leaves its deployment (given up, serving again after a
+    /// rollback, or retired) that its release plan on `gpu` and the commands not yet done are
+    /// dropped, and the fences on the plan's objects are lifted.
     LiftReclaim { gpu: [u8; 16] },
+    /// To an engine head (version 62): state the release plan of the head's epoch on `gpu`
+    /// ([`Request::ReleasePlan`]); a demand of `need` bytes waits for it.
+    DescribeRelease { gpu: [u8; 16], need: u64 },
+    /// To an engine head (version 62): release the plan's `objects` on `gpu`, which release now,
+    /// and report [`Request::CommandDone`] for `command`. The released bytes are booked to the
+    /// epoch whose demand they grant.
+    Release {
+        gpu: [u8; 16],
+        command: u64,
+        objects: Vec<u64>,
+    },
+    /// To an engine head (version 62): hand `request` over to the deployment's other epoch now,
+    /// and report [`Request::CommandDone`] for `command` once the request holds nothing in the
+    /// objects of the head's plan on `gpu`: in a region the other epoch shares, its committed
+    /// blocks are taken over in place; otherwise its blocks are stored to the host and their
+    /// device copies released, and the other epoch loads them from there. `host_stage` states
+    /// that the request's pages are lent to the other epoch's import, which waits for the memory
+    /// they hold.
+    Hand {
+        gpu: [u8; 16],
+        command: u64,
+        request: RequestKey,
+        host_stage: bool,
+    },
     /// To an engine head (version 57): execute same-PID device-to-device copy `spans` for
     /// buffer-pool import task `number` directly through the host's in-process `CopyEngine`
     /// without Transfer Server IPC round-trips, and reply with [`Request::LocalCopyDone`].

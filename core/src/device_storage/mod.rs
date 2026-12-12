@@ -103,6 +103,7 @@ mod actions;
 mod claims;
 mod credit;
 mod derivations;
+mod handover;
 mod image;
 mod ledger;
 mod moves;
@@ -130,6 +131,7 @@ mod transfer_spec;
 mod types;
 
 pub use credit::Credit;
+pub use handover::{Answer, Decision, HandoverBook, Holder, ReleaseStep, RequestKey};
 #[cfg(verus_keep_ghost)]
 pub use image::image_state;
 #[cfg(verus_keep_ghost)]
