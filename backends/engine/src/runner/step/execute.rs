@@ -794,11 +794,13 @@ impl Runner for ModelRunner {
         graphs.host_staging(0) + slots + graphs.outputs_bytes()
     }
 
-    /// The encodes of the batch's image blocks ([`stage::ContentState::staging`]).
-    fn batch_staging(&self, batch: &ScheduleOutput) -> Result<u64> {
+    /// The encodes of the batch's image blocks ([`stage::ContentState::staging`]). A settle's
+    /// eager run ([`ModelRunner::settle_slot`]) is the one eager staging of a step that
+    /// [`Runner::host_staging`] states.
+    fn staging(&self, batch: &ScheduleOutput) -> u64 {
         match &self.active.content {
             Some(content) => content.staging(&self.active.model, &self.active.graphs, batch),
-            None => Ok(0),
+            None => 0,
         }
     }
 
