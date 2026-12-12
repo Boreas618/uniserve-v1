@@ -586,6 +586,43 @@ fn retained_storage_outlives_its_creator_and_changes_access_in_place() {
     retained.protect(&quiet, Protection::ReadOnly).unwrap();
 }
 
+/// A quiesce that runs while another thread of the process begins and ends captures on a stream
+/// of the same device neither records its point into a capture nor waits on an event recorded in
+/// one: every quiesce observes the device, and every capture ends with a graph.
+#[test]
+#[ignore = "[hw:gpu1] requires a CUDA device"]
+fn quiesce_beside_a_capturing_thread_records_no_point_into_the_capture() {
+    // Enough rounds that, without the exclusion, a quiesce reads a stream as not capturing and
+    // records into the capture that begins on it next.
+    const ROUNDS: usize = 500;
+
+    let _driver = exclusive_driver();
+    let captured = Stream::with_least_priority(DEVICE).unwrap();
+    let serving = Stream::with_least_priority(DEVICE).unwrap();
+    let device = DeviceAllocation::linear(DEVICE, 256).unwrap();
+    let start = Arc::new(Barrier::new(2));
+
+    let capturer = {
+        let start = Arc::clone(&start);
+        thread::spawn(move || {
+            start.wait();
+            for _ in 0..ROUNDS {
+                let capture = Capture::begin(&captured, CaptureMode::Relaxed).unwrap();
+                capture.end().unwrap();
+            }
+        })
+    };
+
+    start.wait();
+    // SAFETY: the range lies inside the allocation, which outlives the stream's work.
+    let whole = unsafe { at(&device, 0, 256) };
+    for _ in 0..ROUNDS {
+        platform::fill_u8(&whole, 0, &serving).map(drop).unwrap();
+        platform::quiesce(DEVICE).unwrap();
+    }
+    capturer.join().unwrap();
+}
+
 /// Multi-granularity single `cuMemCreate`/`cuMemMap` allocations (`4 * granularity`) must pass
 /// `cuMemSetAccess` intact on both initial grant and subsequent `protect` transitions without
 /// sub-slicing a single mapping (`cuda.h`: `cuMemSetAccess` requires whole mapped allocations).
