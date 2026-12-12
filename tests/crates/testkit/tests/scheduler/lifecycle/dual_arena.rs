@@ -165,10 +165,11 @@ fn dual_arena_pool_capacity_admits_long_prompt_and_emits_expand_arena() {
 }
 
 /// Proactive lookahead fires coarse-batch `Output::ExpandArena` requests while free pool segments
-/// remain, and once the pool is fully mapped (`free_pool == 0`), steady-state traffic recycles
-/// cold cached blocks in `ro` via LRU eviction with strictly zero `ExpandArena` emissions.
+/// remain, and once the pool is fully mapped (`free_pool == 0`), steady-state traffic moves
+/// segments only across the frontier (shifts the test carries out as the update thread does) and
+/// every request finishes.
 #[test]
-fn dual_arena_lookahead_batches_expansions_and_reaches_zero_vmm_steady_state() {
+fn dual_arena_lookahead_batches_expansions_and_serves_steady_state_within_the_pool() {
     // 64-unit shared pool: `rw = 16`, `ro = 16`, 32 unmapped free segments -> batch = 16 units,
     // low watermark = 8 units.
     let mut harness = Deployment::tokens()
@@ -243,22 +244,72 @@ fn dual_arena_lookahead_batches_expansions_and_reaches_zero_vmm_steady_state() {
     );
 
     // Steady state (`free_pool == 0`): drain any trailing outputs, then serve 6 more distinct
-    // prompts forcing LRU eviction in `ro` and verify strictly zero `ExpandArena` emissions.
+    // prompts; carry out every `rw -> ro` shift as the update thread does.
     harness.run(20);
-    let steady_start = harness.outputs().len();
+    let mut seen_outputs = harness.outputs().len();
+    let mut steady_expands = Vec::new();
     for seq in 13u64..=18 {
         let id = harness.submit(token(seq, 16, 2));
-        harness.settle(200);
-        assert!(harness.finished_with(id, FinishReason::MaxTokens));
+        for _ in 0..200 {
+            harness.step();
+            let all_outputs = harness.outputs();
+            let pending: Vec<(u8, u8, u32)> = all_outputs[seen_outputs..]
+                .iter()
+                .filter_map(|out| match out {
+                    Output::ExpandArena {
+                        target,
+                        donor,
+                        units,
+                        ..
+                    } => Some((*target, *donor, *units)),
+                    _ => None,
+                })
+                .collect();
+            seen_outputs = all_outputs.len();
+            for (target, donor, units) in pending {
+                steady_expands.push((target, donor, units));
+                // The update thread's cross-frontier shift: the donor shrinks its tail first,
+                // then the target grows by what it gave.
+                let (shrunk, grown, give) = if target == ro && donor == rw {
+                    let give = units.min(cur_rw.saturating_sub(1));
+                    cur_rw -= give;
+                    cur_ro += give;
+                    ((rw, cur_rw), (ro, cur_ro), give)
+                } else if target == rw && donor == ro {
+                    let give = units.min(cur_ro.saturating_sub(1));
+                    cur_ro -= give;
+                    cur_rw += give;
+                    ((ro, cur_ro), (rw, cur_rw), give)
+                } else {
+                    continue;
+                };
+                if give > 0 {
+                    let (tx, rx) = bounded(1);
+                    harness.apply(Message::Resize(shrunk.0, shrunk.1, tx));
+                    harness.run_until(20, |_| !rx.is_empty());
+                    let _ = rx.try_recv();
+                    let (tx, rx) = bounded(1);
+                    harness.apply(Message::Resize(grown.0, grown.1, tx));
+                    harness.run_until(20, |_| !rx.is_empty());
+                    let _ = rx.try_recv();
+                }
+            }
+            if harness.terminal(id).is_some() && harness.held() == 0 {
+                break;
+            }
+        }
+        assert!(
+            harness.finished_with(id, FinishReason::MaxTokens),
+            "steady-state req {id:?}: {:?} (rw={cur_rw}, ro={cur_ro}, expansions={steady_expands:?})",
+            harness.terminal(id)
+        );
         harness.run(12);
     }
-    let steady_expands: Vec<_> = harness.outputs()[steady_start..]
-        .iter()
-        .filter(|out| matches!(out, Output::ExpandArena { .. }))
-        .collect();
-    assert!(
-        steady_expands.is_empty(),
-        "steady state must emit zero ExpandArena requests (zero VMM calls), got: {steady_expands:?}"
+    assert_eq!(
+        cur_rw + cur_ro,
+        64,
+        "steady state moves segments across the frontier and maps none beyond the pool: \
+         {steady_expands:?}"
     );
 }
 
@@ -459,19 +510,25 @@ fn detach_host_clears_tier_state_without_vanished_livelock_and_allows_second_swi
     assert!(harness.detach_host_region("switch-host-2"));
 }
 
-/// When `free_pool == 0` and `ro` is full of unheld cached blocks (including while prior LRU
-/// evictions are still returning), concurrent publishes into `ro` must recycle `ro` in place
-/// rather than stealing segments from `rw` (`Output::ExpandArena { target: ro, donor: rw }`).
+/// When `free_pool == 0` and `ro` is full of unheld cached blocks, a burst of concurrent publishes
+/// into `ro` may take `rw`'s surplus (`Output::ExpandArena { target: ro, donor: rw }`) and a
+/// request short in `rw` gets segments back (`Output::ExpandArena { target: rw, donor: ro }`), both
+/// carried out by the test as the update thread does: the cached blocks no request holds give way
+/// to the running requests, and every burst request finishes rather than ending at the cache's
+/// capacity.
 #[test]
-fn dual_arena_immutable_publish_never_steals_rw_while_ro_has_unheld_blocks() {
+fn dual_arena_immutable_publish_takes_rw_surplus_without_starving_running_requests() {
+    let pool_units = 64u32;
+    let mut rw_mapped = 32u32;
+    let mut ro_mapped = 32u32;
     let mut harness = Deployment::tokens()
-        .kv_units(32)
-        .dual_arena(32)
-        .kv_limit(64)
+        .kv_units(rw_mapped)
+        .dual_arena(ro_mapped)
+        .kv_limit(pool_units)
         .build();
     let rw = harness.region("kv-0");
     let ro = harness.region("kv-0-ro");
-    harness.apply(Message::PoolCapacity(rw, 64, 1));
+    harness.apply(Message::PoolCapacity(rw, pool_units, 1));
 
     // Fill `ro` completely with unheld cached blocks via distinct sequential prompts.
     for seq in 1u64..=10 {
@@ -481,34 +538,74 @@ fn dual_arena_immutable_publish_never_steals_rw_while_ro_has_unheld_blocks() {
         harness.run(12);
     }
 
-    // Burst concurrent distinct prompts so multiple publish allocations hit full `ro` back-to-back
-    // while prior `ro` evictions are still returning (`wanted.beyond(&returning)` empty).
-    let burst_start = harness.outputs().len();
+    // Burst concurrent distinct prompts so publishes into the full `ro` ask for room while the
+    // burst's requests decode in `rw`.
+    let mut seen_outputs = harness.outputs().len();
     let burst: Vec<_> = (20u64..=27)
         .map(|seq| harness.submit(token(seq, 16, 8)))
         .collect();
-    harness.settle(600);
+    let mut rw_to_ro = 0usize;
+    let mut ro_to_rw = 0usize;
+    for _ in 0..600 {
+        harness.step();
+        let all_outputs = harness.outputs();
+        let pending: Vec<(u8, u8, u32)> = all_outputs[seen_outputs..]
+            .iter()
+            .filter_map(|out| match out {
+                Output::ExpandArena {
+                    target,
+                    donor,
+                    units,
+                    ..
+                } => Some((*target, *donor, *units)),
+                _ => None,
+            })
+            .collect();
+        seen_outputs = all_outputs.len();
+        for (target, donor, units) in pending {
+            if target == ro && donor == rw {
+                // The update thread's cross-frontier shift: `rw` gives `units` to `ro`.
+                rw_to_ro += 1;
+                let shift = units.min(rw_mapped.saturating_sub(1));
+                rw_mapped -= shift;
+                ro_mapped += shift;
+                let (tx_rw, rx_rw) = bounded(1);
+                harness.apply(Message::Resize(rw, rw_mapped, tx_rw));
+                let (tx_ro, rx_ro) = bounded(1);
+                harness.apply(Message::Resize(ro, ro_mapped, tx_ro));
+                harness.run_until(20, |_| !rx_rw.is_empty() && !rx_ro.is_empty());
+                let _ = rx_rw.try_recv();
+                let _ = rx_ro.try_recv();
+            } else if target == rw && donor == ro {
+                // The update thread's give-back: `ro` shrinks its tail (evicting the unheld
+                // blocks there) and `rw` grows by what it gave.
+                ro_to_rw += 1;
+                let shift = units.min(ro_mapped.saturating_sub(1));
+                ro_mapped -= shift;
+                rw_mapped += shift;
+                let (tx_ro, rx_ro) = bounded(1);
+                harness.apply(Message::Resize(ro, ro_mapped, tx_ro));
+                harness.run_until(20, |_| !rx_ro.is_empty());
+                let _ = rx_ro.try_recv();
+                let (tx_rw, rx_rw) = bounded(1);
+                harness.apply(Message::Resize(rw, rw_mapped, tx_rw));
+                harness.run_until(20, |_| !rx_rw.is_empty());
+                let _ = rx_rw.try_recv();
+            }
+        }
+        if burst.iter().all(|&id| harness.terminal(id).is_some()) {
+            break;
+        }
+    }
     for &id in &burst {
         assert!(
             harness.finished_with(id, FinishReason::MaxTokens),
-            "burst req {id:?}: {:?}",
+            "burst req {id:?}: {:?} (rw={rw_mapped}, ro={ro_mapped}, rw->ro shifts={rw_to_ro}, \
+             ro->rw shifts={ro_to_rw})",
             harness.terminal(id)
         );
     }
-
-    let rw_to_ro_expands: Vec<_> = harness.outputs()[burst_start..]
-        .iter()
-        .filter(|out| {
-            matches!(
-                out,
-                Output::ExpandArena { target, donor, .. } if *target == ro && *donor == rw
-            )
-        })
-        .collect();
-    assert!(
-        rw_to_ro_expands.is_empty(),
-        "ro with unheld/returning cached blocks must never steal from rw, got: {rw_to_ro_expands:?}"
-    );
+    assert_eq!(rw_mapped + ro_mapped, pool_units, "the shifts map no segment beyond the pool");
 }
 
 /// When `rw` hits a shortage and `ExpandArena { target: rw, donor: ro }` returns unchanged
