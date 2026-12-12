@@ -95,7 +95,7 @@ pub(crate) fn sleep(
 ///
 /// A rank's failure, the Storage Server's refusal of a grant, or a scheduler that stopped.
 pub(crate) fn wake(
-    schedulers: &[Sender<Message>],
+    background: &Background, schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
 ) -> Result<Vec<(u8, u32)>> {
@@ -103,10 +103,10 @@ pub(crate) fn wake(
         .restore_graphs()
         .context("restoring the graph pools")?;
     let held = binding.restructuring();
-    epoch::create_fitting(head, binding, None, None)?;
+    epoch::create_fitting(background, head, binding, None, None)?;
 
     // The regions are grown first, so the first request admitted finds its units.
-    let reached = epoch::grow_regions(schedulers, head, binding)?;
+    let reached = epoch::grow_regions(background, schedulers, head, binding)?;
     drop(held);
     resume(schedulers);
     Ok(reached)
@@ -306,7 +306,7 @@ pub(crate) fn shrink_for_limits(
                     ask_bound: &ask_peer_bound,
                 },
             };
-            match epoch::return_peer_borrowed_tail(
+            match epoch::return_peer_borrowed_tail(background, 
                 schedulers, head, binding, &mut held, &target, options,
             )? {
                 epoch::PeerTailReturn::Ready { layout, .. }
@@ -460,7 +460,7 @@ pub(crate) fn shrink_for_limits(
 /// As [`shrink_for_limits`], with nothing changed, when the cache cannot give back enough; the
 /// quota's refusal of the new limit.
 pub(crate) fn set_shares(
-    schedulers: &[Sender<Message>],
+    background: &Background, schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
     fractions: &BTreeMap<u32, f64>,
@@ -469,7 +469,7 @@ pub(crate) fn set_shares(
 ) -> Result<()> {
     let lowered = binding.lowered_limits(fractions)?;
     if !lowered.is_empty() {
-        shrink_for_limits(schedulers, head, binding, &lowered, demote, wait)?;
+        shrink_for_limits(background, schedulers, head, binding, &lowered, demote, wait)?;
     }
     binding
         .set_fractions(fractions)
@@ -494,13 +494,13 @@ pub(crate) fn flush(schedulers: &[Sender<Message>]) -> Result<()> {
 ///
 /// As [`WeightBinding::commit_experts`], or a scheduler that stopped.
 pub(crate) fn commit_experts(
-    schedulers: &[Sender<Message>],
+    background: &Background, schedulers: &[Sender<Message>],
     binding: &WeightBinding,
     order: &BTreeMap<String, Vec<u32>>,
 ) -> Result<Vec<WeightsUpdated>> {
     at_boundary(schedulers, || {
         binding
-            .commit_experts(order)
+            .commit_experts(background, order)
             .context("putting the experts' new order in place")
     })
 }
@@ -515,7 +515,7 @@ pub(crate) fn commit_experts(
 ///
 /// The operation's failure on a rank of this process or of a peer.
 pub(crate) fn on_ranks(
-    binding: &Arc<WeightBinding>,
+    background: &Background, binding: &Arc<WeightBinding>,
     operation: &RankOperation,
 ) -> Result<RankReports> {
     // Every process runs the operation at once, the peers' share on a thread of its own while
@@ -524,7 +524,7 @@ pub(crate) fn on_ranks(
     let slot_ctx = crate::process::control::host::EpochContext::current();
     let (here, peers) = std::thread::scope(|scope| {
         let peers = slot_ctx.spawn_scoped(scope, || binding.on_peers(operation));
-        (here(binding, operation), peers.join())
+        (here(background, binding, operation), peers.join())
     });
     let mut reports = here?;
     let peers = peers.map_err(|_| anyhow!("relaying a rank operation to the peers panicked"))??;
@@ -752,7 +752,7 @@ fn operate(
             hosts.reclaim_failed(gpu, &reason)?;
             OperatedReply::Unit
         }
-        Operation::Rank(operation) => OperatedReply::Rank(here(binding, &operation)?),
+        Operation::Rank(operation) => OperatedReply::Rank(here(background, binding, &operation)?),
         _ => unreachable!("handled by WeightBinding::run_data_operation"),
     };
     Ok(reply)

@@ -70,7 +70,7 @@ pub(super) enum PeerReturn {
 /// decode keeps full writable headroom while the returned `kv_ro` handles remain parked for
 /// zero-eviction release.
 pub(super) fn return_peer_borrowed_segments(
-    ctx: &ReleaseContext<'_>,
+    background: &Background, ctx: &ReleaseContext<'_>,
     candidate: &mut ReclaimCandidate,
     deadline: Option<Instant>,
 ) -> Result<PeerReturn> {
@@ -129,7 +129,7 @@ pub(super) fn return_peer_borrowed_segments(
             ask_bound: &ask_bound,
         },
     };
-    let outcome = epoch::return_peer_borrowed_tail(
+    let outcome = epoch::return_peer_borrowed_tail(background, 
         ctx.schedulers,
         ctx.head,
         ctx.binding,
@@ -477,7 +477,7 @@ pub(super) struct SavedTail {
 /// If the whole suffix cannot fit, the last segment is the smallest possible
 /// release. Its shortfall is the extra capacity required to make any progress.
 pub(super) fn offload_tail_unheld(
-    ctx: &ReleaseContext<'_>,
+    background: &Background, ctx: &ReleaseContext<'_>,
     inbox: &Sender<Message>,
     candidate: &ReclaimCandidate,
     plan: (usize, u32),
@@ -491,7 +491,7 @@ pub(super) fn offload_tail_unheld(
             blocks: Arc::from([]),
         }));
     };
-    let (mut missing, blocks) = save_tail(ctx, inbox, candidate, plan.1, tail)?;
+    let (mut missing, blocks) = save_tail(background, ctx, inbox, candidate, plan.1, tail)?;
     if ctx.is_cancelled() {
         return Ok(None);
     }
@@ -507,7 +507,7 @@ pub(super) fn offload_tail_unheld(
         let kept = candidate.table[last].1.saturating_sub(candidate.reserved);
         let tail = super::inspect_candidate_tail(inbox, candidate, kept)?
             .ok_or_else(|| anyhow::anyhow!("the scheduler did not report its last segment"))?;
-        let (last_missing, blocks) = save_tail(ctx, inbox, candidate, kept, &tail)?;
+        let (last_missing, blocks) = save_tail(background, ctx, inbox, candidate, kept, &tail)?;
         missing = last_missing;
         if ctx.is_cancelled() {
             return Ok(None);
@@ -535,7 +535,7 @@ pub(super) fn offload_tail_unheld(
 /// holders give way. Returns the additional host bytes needed, without copying any block, when
 /// the host cannot keep them all, and the blocks past `kept`.
 fn save_tail(
-    ctx: &ReleaseContext<'_>,
+    background: &Background, ctx: &ReleaseContext<'_>,
     inbox: &Sender<Message>,
     candidate: &ReclaimCandidate,
     kept: u32,
@@ -565,7 +565,7 @@ fn save_tail(
         Message::TailDemand(Arc::clone(&blocks), reply)
     })?
     .remove(0);
-    let missing = super::host::ensure_switch_host_attached(ctx, tail, &demand)?;
+    let missing = super::host::ensure_switch_host_attached(background, ctx, tail, &demand)?;
     if missing != 0 || ctx.is_cancelled() || blocks.is_empty() {
         return Ok((missing, keys));
     }

@@ -347,7 +347,7 @@ impl DerivedGraph {
     /// Finalizes every pending buffer still held by any Wasm instance at the end of `Model::open`,
     /// retaining them through `loader.derive` in deterministic creation order.
     pub(super) fn finalize_all(
-        &mut self,
+        &mut self, background: &Background,
         loader: &CheckpointLoader<'_>,
         opened: &mut HashMap<String, Tensor>,
     ) -> Result<(), String> {
@@ -371,7 +371,7 @@ impl DerivedGraph {
                 continue;
             }
             let mut visiting = BTreeSet::new();
-            self.finalize_group(root, &live, &mut visiting, loader, opened)?;
+            self.finalize_group(background, root, &live, &mut visiting, loader, opened)?;
         }
         Ok(())
     }
@@ -497,7 +497,7 @@ impl DerivedGraph {
                 .as_ref()
                 .is_some_and(|group| group.members.iter().any(|&m| live[m]));
             if dep_has_live {
-                self.finalize_group(dep_root, live, visiting, loader, opened)?;
+                self.finalize_group(background, dep_root, live, visiting, loader, opened)?;
             }
         }
         visiting.remove(&root);

@@ -867,7 +867,7 @@ impl EpochLoop {
     /// segments or migrates freed tail segments across the dual-arena frontier in one batched VMM
     /// call.
     pub(in crate::process) fn expand_arena(
-        &mut self,
+        &mut self, background: &Background,
         scheduler: usize,
         target: u8,
         donor: u8,
@@ -893,9 +893,9 @@ impl EpochLoop {
         let switch_host = Arc::clone(&self.storage.switch_host);
         self.dispatch(FnJob::new(
             Lane::Serial,
-            move |_| {
+            move |background| {
                 let reclaim_active = lock(&switch_host).has_active_reclaim();
-                epoch::expand_arena(
+                epoch::expand_arena(background, 
                     &inbox,
                     &head,
                     &binding,
@@ -1009,7 +1009,7 @@ impl EpochLoop {
         let (epoch, shrink) = (drain.epoch, drain.shrink);
         self.dispatch(FnJob::new(
             Lane::Serial,
-            move |_| {
+            move |background| {
                 let replies = epoch::drain(&schedulers, deadline, shrink, lend);
                 let idle_replies = if replies.is_ok() {
                     let mut waiters = Vec::with_capacity(schedulers.len());
@@ -1030,7 +1030,7 @@ impl EpochLoop {
                     None
                 };
                 let parked_result = if shrink && let Some(head) = head.as_ref() {
-                    epoch::release_parked_dual_segments(head, &binding)
+                    epoch::release_parked_dual_segments(background, head, &binding)
                 } else {
                     Ok(Vec::new())
                 };
@@ -1268,7 +1268,7 @@ impl EpochLoop {
     /// A scheduler's region `region` shrank to `units`: the segments it no longer covers are
     /// withdrawn and released on the operations thread on every rank that maps it, the peers'
     /// included, and the daemon is told once per host whose devices gave memory back.
-    pub(in crate::process) fn shrunk(&mut self, region: u8, units: u32) {
+    pub(in crate::process) fn shrunk(&mut self, background: &Background, region: u8, units: u32) {
         // An engine with no session head of its own holds no segment to release.
         let Some((engine, head)) = self
             .engine
@@ -1281,7 +1281,7 @@ impl EpochLoop {
         let binding = Arc::clone(&engine.execution.binding);
         self.dispatch(FnJob::new(
             Lane::Serial,
-            move |_| epoch::release(&schedulers, &head, &binding, region, units),
+            move |background| epoch::release(background, &schedulers, &head, &binding, region, units),
             move |released, proc: &mut EpochLoop, _| match released {
                 // One report per host whose quotas the release freed memory in: the daemon has the
                 // target engines with ranks there grow into it.
@@ -1437,7 +1437,7 @@ impl EpochLoop {
 
     /// Shrinks KV tail segments if `PrepareExperts` reported pending allocations, then starts
     /// experts on every rank.
-    pub(in crate::process) fn start_experts(&mut self, front: usize, id: u64) {
+    pub(in crate::process) fn start_experts(&mut self, background: &Background, front: usize, id: u64) {
         let devices = std::mem::take(&mut self.storage.prepared_experts);
         if devices.values().any(|&bytes| bytes > 0)
             && let Ok((schedulers, head, binding)) = self.segment_parts()
@@ -1445,8 +1445,8 @@ impl EpochLoop {
             let wait = self.launch.engine_config.worker.join_timeout;
             self.dispatch(FnJob::new(
                 Lane::Serial,
-                move |_| {
-                    operations::shrink_for_limits(
+                move |background| {
+                    operations::shrink_for_limits(background, 
                         &schedulers,
                         &head,
                         &binding,

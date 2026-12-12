@@ -478,7 +478,7 @@ pub(super) fn dispatch_grow_round(proc: &mut EpochLoop, mut state: GrowState) {
                 });
             }
 
-            match epoch::grow_round(
+            match epoch::grow_round(background, 
                 &state.schedulers,
                 &state.head,
                 &state.binding,

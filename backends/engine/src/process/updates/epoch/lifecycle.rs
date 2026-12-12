@@ -136,7 +136,7 @@ pub(crate) fn release(
                         .unwrap_or_default();
                     (name, scheduler_of(&open, &opened, region).ok())
                 };
-                if let Some((_, updated)) = try_rehome_unmapped_ro_tail(
+                if let Some((_, updated)) = try_rehome_unmapped_ro_tail(background, 
                     head,
                     binding,
                     ro_sched.and_then(|s| schedulers.get(s)),
@@ -193,7 +193,7 @@ pub(crate) fn release(
                         is_cancelled: &|| false,
                         wait: TailWait::Immediate,
                     };
-                    match return_peer_borrowed_tail(
+                    match return_peer_borrowed_tail(background, 
                         schedulers, head, binding, &mut held, &target, options,
                     )? {
                         PeerTailReturn::Ready { layout, .. }
@@ -476,7 +476,7 @@ pub(crate) fn ready_promotion(
         {
             let pinned_bytes = pinned_bytes_by_region(head, &pinned, &unshared_dual_rw)?;
             if !pinned_bytes.is_empty() {
-                grow_dual_rw_regions(
+                grow_dual_rw_regions(background, 
                     schedulers,
                     head,
                     binding,
@@ -509,7 +509,7 @@ pub(crate) fn ready_promotion(
     }
 
     // Each scheduler requests its own deficit after accounting for the seeded pages.
-    opening.precopied = precopy_beside(schedulers, head, binding, &unshared_dual_rw, &seeded_bytes)
+    opening.precopied = precopy_beside(background, schedulers, head, binding, &unshared_dual_rw, &seeded_bytes)
         .context("pre-copying the predecessor's running requests")?;
     opening.precopy_ms = elapsed_ms(began);
     Ok(opening)
@@ -816,7 +816,7 @@ fn grow_dual_rw_regions(
             .into_iter()
             .map(|plan| {
                 let slot_ctx = slot_ctx.clone();
-                scope.spawn(move || -> Result<(&UnsharedDualRw, bool)> {
+                background.spawn_in(scope, move |background| -> Result<(&UnsharedDualRw, bool)> {
                     let _ctx = slot_ctx.enter();
                     let region = plan.region;
                     let rw_num = region.rw_num;
@@ -911,7 +911,7 @@ fn grow_dual_rw_regions(
 /// Grows unshared target arenas to cover the assigned sources and returns the
 /// subset held after all local schedulers finish pre-copying.
 fn precopy_beside(
-    schedulers: &[Sender<Message>],
+    background: &Background, schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
     unshared_dual_rw: &[UnsharedDualRw],
@@ -944,7 +944,7 @@ fn precopy_beside(
             }
         }
         if !required.is_empty() {
-            grow_dual_rw_regions(
+            grow_dual_rw_regions(background, 
                 schedulers,
                 head,
                 binding,
@@ -1031,7 +1031,7 @@ pub(crate) fn promote(
 
     let began = Instant::now();
     let (resizing, wait_before_resume) =
-        ask_resizes(schedulers, head, binding).context("resizing the promoted engine's regions")?;
+        ask_resizes(background, schedulers, head, binding).context("resizing the promoted engine's regions")?;
     opening.resize_ms = elapsed_ms(began);
 
     // An engine that was not readied states its growth outstanding before it admits, so the

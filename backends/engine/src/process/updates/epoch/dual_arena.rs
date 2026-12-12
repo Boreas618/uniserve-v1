@@ -580,7 +580,7 @@ pub(crate) fn expand_arena(
             cancel_local(None, false);
             return Ok(());
         }
-        let mapped = match binding.map_free_segments_versioned(&groups, target, map_segs) {
+        let mapped = match binding.map_free_segments_versioned(background, &groups, target, map_segs) {
             Ok(mapped) => mapped,
             Err(error) => {
                 cancel_local(Some((free_units, init_pool_version)), false);
@@ -610,7 +610,7 @@ pub(crate) fn expand_arena(
             let _ = send_resize(ro_num, new_ro.saturating_sub(ro_reserved))?;
             let (w_from, w_res) = withdraw_from(head, ro_index, ro_info.mapped as usize);
             if w_res.is_ok() && w_from <= ro_info.mapped as usize {
-                let _ = binding.rehome_dual_segments(&groups, rw_num)?;
+                let _ = binding.rehome_dual_segments(background, &groups, rw_num)?;
             }
         }
         binding.place_peers(head, Some(&groups))?;
@@ -683,7 +683,7 @@ pub(crate) fn expand_arena(
         let max_rw_owned = max_segs.saturating_sub(ro_owned);
         let target_rw_owned = rw_owned.saturating_add(want_segs).min(max_rw_owned);
         if target_rw_owned > rw_owned {
-            let grown = match try_grow_private_rw(
+            let grown = match try_grow_private_rw(background, 
                 head,
                 binding,
                 &groups,
@@ -986,7 +986,7 @@ pub(crate) fn expand_arena(
                 return Ok(None);
             }
             let pool = binding
-                .migrate_dual_segments_versioned(&groups, target, count)?
+                .migrate_dual_segments_versioned(background, &groups, target, count)?
                 .context("the dual arena disappeared during segment migration")?;
             Ok(Some((pool, count)))
         };
@@ -1022,7 +1022,7 @@ pub(crate) fn expand_arena(
         let _ = inbox.send(Message::PoolFree(rw_num, new_free, migrated_version));
         resize_donor(new_donor_exact)?;
         if readonly.is_some() {
-            binding.rehome_dual_segments(&groups, rw_num)?;
+            binding.rehome_dual_segments(background, &groups, rw_num)?;
             binding.place_peers(head, Some(&groups))?;
         }
         let mut target_usable = new_target_exact.saturating_sub(target_reserved);
@@ -1414,7 +1414,7 @@ pub(in crate::process::updates) fn return_peer_borrowed_tail(
                 target_peer_bytes,
             ) {
                 if !target.unsegmented
-                    && let Some((from, updated)) = try_rehome_unmapped_ro_tail(
+                    && let Some((from, updated)) = try_rehome_unmapped_ro_tail(background, 
                         head,
                         binding,
                         schedulers.get(target.scheduler),
@@ -1597,7 +1597,7 @@ pub(in crate::process::updates) fn return_peer_borrowed_tail(
 ///
 /// Returns `Some((withdrawn_from, updated_info))` when the tail withdrawal and rehome ran.
 pub(in crate::process::updates) fn try_rehome_unmapped_ro_tail(
-    head: &StorageClient,
+    background: &Background, head: &StorageClient,
     binding: &WeightBinding,
     ro_inbox: Option<&Sender<Message>>,
     ro_name: &str,
@@ -1629,7 +1629,7 @@ pub(in crate::process::updates) fn try_rehome_unmapped_ro_tail(
         return Ok(None);
     }
 
-    let _ = binding.rehome_dual_segments(groups, info.peer_region)?;
+    let _ = binding.rehome_dual_segments(background, groups, info.peer_region)?;
     binding.place_peers(head, Some(groups))?;
     let updated = binding.dual_layout(groups, ro_region)?.unwrap_or(*info);
     Ok(Some((from, updated)))

@@ -471,7 +471,7 @@ impl WeightBinding {
                     "the ranks of a region hold different segments; those holding more give back \
                      the segments the others have no room for"
                 );
-                self.release_segments(groups, region, to)?;
+                self.release_segments(background, groups, region, to)?;
             }
             match self.create_segments(background, groups, region, Some(to)) {
                 Ok(tables) => return Ok(Some(tables)),
@@ -1738,12 +1738,12 @@ impl WeightBinding {
     /// capacities together with the strictly monotonic mirror version captured at the VMM
     /// transition.
     pub(crate) fn migrate_dual_segments_versioned(
-        &self,
+        &self, background: &Background,
         groups: &[GroupId],
         target_region: u8,
         count: u32,
     ) -> Result<Option<DualPoolSnapshot>> {
-        self.with_dual_mirror_version(|| self.migrate_dual_segments(groups, target_region, count))
+        self.with_dual_mirror_version(|| self.migrate_dual_segments(background, groups, target_region, count))
     }
 
     /// Migrates `count` physical segments across the dual-arena frontier into `target_region`
@@ -2028,7 +2028,7 @@ impl WeightBinding {
     /// The pool accepts or refuses a rehome from the state the hosts agree on, so such a split
     /// comes only from a host that cannot be reached.
     pub(crate) fn rehome_dual_segments(
-        &self,
+        &self, background: &Background,
         groups: &[GroupId],
         region: u8,
     ) -> Result<Option<(u32, u32, u32, u32)>> {

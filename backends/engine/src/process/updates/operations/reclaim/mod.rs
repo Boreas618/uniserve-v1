@@ -91,7 +91,7 @@ pub(crate) fn reclaim_queued_gpu(
 /// ([`close_switch_hosts`]) and enters the unified incremental growth state machine. Returns
 /// `Ok(false)` when stale, still reclaiming, or still sharing `gpu` with another epoch.
 pub(crate) fn lift_reclaim(
-    schedulers: &[Sender<Message>],
+    background: &Background, schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
     switch_host: &Mutex<ReclaimState>,
@@ -128,7 +128,7 @@ pub(crate) fn lift_reclaim(
     // taken only once they are idle, for the resizes that read the dual arenas.
     let grown = {
         let _held = binding.restructuring();
-        epoch::grow_regions(schedulers, head, binding)
+        epoch::grow_regions(background, schedulers, head, binding)
     };
     if let Err(error) = grown {
         tracing::warn!(
@@ -960,7 +960,7 @@ fn reclaim_claimed_regions(
             .get(candidate.scheduler)
             .ok_or_else(|| stopped(candidate.scheduler))?;
 
-        let dual_info = match return_peer_borrowed_segments(&release_ctx, &mut candidate, deadline)?
+        let dual_info = match return_peer_borrowed_segments(background, &release_ctx, &mut candidate, deadline)?
         {
             PeerReturn::Ready(info) => info,
             PeerReturn::Held => {
@@ -1480,7 +1480,7 @@ fn reclaim_claimed_regions(
                 .get(candidate.scheduler)
                 .ok_or_else(|| stopped(candidate.scheduler))?;
             let dual_info =
-                match return_peer_borrowed_segments(&release_ctx, &mut candidate, deadline)? {
+                match return_peer_borrowed_segments(background, &release_ctx, &mut candidate, deadline)? {
                     PeerReturn::Ready(info) => info,
                     PeerReturn::Held | PeerReturn::HeldWritable => {
                         held_by_running = true;

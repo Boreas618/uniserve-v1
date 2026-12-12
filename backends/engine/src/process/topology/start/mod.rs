@@ -1091,7 +1091,7 @@ pub(crate) fn start(
         if !standby(launch) {
             epoch::settle_warm(background, &head, &binding, arena)?;
         } else {
-            epoch::sync_mapped_tables(&head, &binding)?;
+            epoch::sync_mapped_tables(background, &head, &binding)?;
         }
         let relist_predecessor = beside(launch);
 
