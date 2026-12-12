@@ -2036,6 +2036,15 @@ impl Graphs {
         self.state.borrow().profiles.diagnostic_bytes_for(buckets)
     }
 
+    /// The most page-locked bytes one diagnostic forward of any of `buckets` holds at once from
+    /// the staging its thread reserves before it (`platform::reserve_pinned`): the comparison of
+    /// one call at a time, the call whose comparison holds the most
+    /// ([`ops::LaunchRecord::comparison_bytes`]), as the profile run of each bucket recorded it.
+    /// Zero for buckets no profile ran.
+    pub(crate) fn comparison_staging(&self, buckets: &[Bucket]) -> u64 {
+        self.state.borrow().profiles.readback_bytes_for(buckets)
+    }
+
     /// The bytes of the values area of one slot of the input buffer: what the host values of
     /// any profiled forward take there, each copy at the most its alignment adds to it
     /// ([`input_bound`]). A forward of no more copies and no more bytes than a profiled one
@@ -2875,18 +2884,21 @@ pub(crate) fn input_bound(copies: &[ops::InputCopy]) -> u64 {
         .sum()
 }
 
-/// The launch table of the forward `recorded` states, the fingerprint of each entry, and the
-/// most one of its launches carves from a shadow region when it is compared: its outputs and the
-/// operands it writes in place. A graph break carves nothing.
-pub(super) fn shadowed(recorded: Vec<LaunchRecord>) -> (Vec<LaunchRecord>, Vec<u64>, u64) {
+/// The launch table of the forward `recorded` states, the fingerprint of each entry, and, of the
+/// launches compared one at a time, the most one carves from a shadow region (its outputs and
+/// the operands it writes in place) and the most page-locked bytes one's comparison holds at once
+/// ([`LaunchRecord::comparison_bytes`]). A graph break carves nothing.
+pub(super) fn shadowed(recorded: Vec<LaunchRecord>) -> (Vec<LaunchRecord>, Vec<u64>, (u64, u64)) {
     let mut most = 0;
+    let mut readback = 0;
     let mut table = Vec::with_capacity(recorded.len());
     let mut prints = Vec::with_capacity(recorded.len());
 
     for record in recorded {
         most = most.max(record.shadow_bytes);
+        readback = readback.max(record.comparison_bytes);
         prints.push(record.fingerprint);
         table.push(LaunchRecord::new(record.operator, record.key, record.path));
     }
-    (table, prints, most)
+    (table, prints, (most, readback))
 }
