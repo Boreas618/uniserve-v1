@@ -1201,7 +1201,12 @@ impl Leader {
         // pure-program candidates (`program == true`) do not block waiting on an idle buffer;
         // explicit generation updates (`program == false`) wait up to `timeout` for real traffic.
         let replay_batches = if sanitizer_uses_replay(&next.engine) {
-            self.snapshot_replay_batches(&next.engine, !program).await?
+            let wait = if program {
+                ReplayWait::Never
+            } else {
+                ReplayWait::Always
+            };
+            self.snapshot_replay_batches(&next.engine, wait).await?
         } else {
             Vec::new()
         };
@@ -1467,7 +1472,8 @@ impl Leader {
         // paused and publish Gen 0 `GoldenRef` before any target engine spawns, and release each
         // surviving held sanitizer on abandon or rollback.
         let epoch_replay = if sanitizer_uses_replay(&engine) {
-            self.snapshot_replay_batches(&engine, false).await?
+            self.snapshot_replay_batches(&engine, ReplayWait::WhileServed)
+                .await?
         } else {
             Vec::new()
         };
@@ -1708,7 +1714,7 @@ impl Leader {
     async fn snapshot_replay_batches(
         &self,
         engine: &EngineConfig,
-        wait_if_empty: bool,
+        wait: ReplayWait,
     ) -> Result<Vec<u8>, UpdateError> {
         let filter = Self::replay_filter(engine);
         let buffer = Arc::clone(self.replay_buffer());
@@ -1722,23 +1728,36 @@ impl Leader {
                     "waiting for the predecessor's replay batches: {error}"
                 ))
             })?;
-        let mut batches = buffer.snapshot(&filter);
-        if batches.is_empty() && wait_if_empty {
+        let mut batches = buffer.calibration_snapshot(&filter);
+        // The ring hands out only batches of enough rows for the sanitizer's calibration
+        // ([`crate::leader::replay_buffer::TARGET_CALIBRATION_ROWS`]); smaller batches it
+        // recorded show that the deployment serves, and more concurrent traffic will come.
+        let waits = match wait {
+            ReplayWait::Always => true,
+            ReplayWait::WhileServed => !buffer.is_empty(),
+            ReplayWait::Never => false,
+        };
+        if batches.is_empty() && waits {
             let recording = buffer.enable_recording_temporarily();
             let timeout = engine.sanitizer.timeout;
             // The sanitizer verifies a candidate only on real traffic: the update waits for a
             // request, which the submitting command also reports ([`ReplayBuffer::traffic`]).
             tracing::info!(
                 timeout_s = timeout.as_secs(),
-                "the update waits for a real request: the sanitizer verifies only on real \
-                 traffic, and the replay buffer holds no batch it can use"
+                calibration_rows = crate::leader::replay_buffer::TARGET_CALIBRATION_ROWS,
+                "the update waits for real requests: the sanitizer verifies only on real \
+                 traffic, and the replay buffer holds no batch of enough concurrent requests"
             );
             let began = std::time::Instant::now();
             let wait_buf = Arc::clone(&buffer);
             let wait_filter = filter.clone();
             batches = tokio::task::spawn_blocking(move || {
                 let _recording = recording;
-                wait_buf.wait_for_matching(&wait_filter, timeout)
+                wait_buf.wait_for_matching(
+                    &wait_filter,
+                    crate::leader::replay_buffer::TARGET_CALIBRATION_ROWS,
+                    timeout,
+                )
             })
             .await
             .unwrap_or_default();
@@ -1746,14 +1765,16 @@ impl Leader {
                 tracing::info!(
                     waited_ms = began.elapsed().as_millis() as u64,
                     batches = batches.len(),
-                    "a real request arrived: the update goes on"
+                    "real requests arrived: the update goes on"
                 );
             }
             if batches.is_empty() {
                 return Err(UpdateError::Failed(anyhow::anyhow!(
-                    "sanitizer timed out after {}s waiting for a real request in ReplayBuffer \
-                     (send a real warmup request before triggering an idle update)",
-                    timeout.as_secs()
+                    "sanitizer timed out after {}s waiting for a ReplayBuffer batch of at least {} \
+                     concurrent real requests, which it calibrates its bound on (send concurrent \
+                     real requests before triggering an update)",
+                    timeout.as_secs(),
+                    crate::leader::replay_buffer::TARGET_CALIBRATION_ROWS
                 )));
             }
         }
@@ -1764,6 +1785,19 @@ impl Leader {
             UpdateError::Failed(anyhow::anyhow!("encoding ReplayBuffer batches: {error}"))
         })
     }
+}
+
+/// When an update waits for real traffic before it takes the replay batches its sanitizer
+/// verifies with ([`Leader::snapshot_replay_batches`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplayWait {
+    /// A generation's update: it verifies its candidate on the batches, so it waits for them.
+    Always,
+    /// An epoch update: it waits when the ring recorded traffic but no batch of enough rows; a
+    /// ring that recorded none leaves its target uncompared.
+    WhileServed,
+    /// A program's update: it takes what the ring holds now and does not wait.
+    Never,
 }
 
 /// Whether `engine` runs a real-GPU token sanitizer that consumes `ReplayBuffer` batches.

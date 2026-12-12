@@ -23,10 +23,14 @@ pub const MAX_FOLLOWUP_TOKENS: usize = 4;
 const MAX_STAGED_ROWS: usize = 64;
 
 /// Two matched halves (`B/2 + B/2`) used by sanitizer self-calibration, with at least two rows per
-/// half so both halves exercise multi-row tiling when concurrent traffic is available.
+/// half so both halves exercise multi-row tiling.
 const CALIBRATION_HALVES: usize = 2;
 const MIN_ROWS_PER_HALF: usize = 2;
-const TARGET_CALIBRATION_ROWS: usize = CALIBRATION_HALVES * MIN_ROWS_PER_HALF;
+/// The fewest rows of a batch the sanitizer calibrates its natural-noise bound on
+/// ([`ReplayBuffer::calibration_snapshot`]): the bound is a multiple of the largest divergence
+/// between the batch's halves, and a smaller batch makes it an under-sampled maximum, one a single
+/// row's near-tie position can decide.
+pub const TARGET_CALIBRATION_ROWS: usize = CALIBRATION_HALVES * MIN_ROWS_PER_HALF;
 
 /// Shared backing token log for a request recorded by reference in [`ReplayBuffer`].
 ///
@@ -570,12 +574,17 @@ impl ReplayBuffer {
     ///
     /// While it sleeps it states [`TrafficWait::Waiting`] ([`Self::traffic`]), and on return
     /// whether the traffic arrived.
-    pub fn wait_for_matching(&self, filter: &ReplayFilter, timeout: Duration) -> Vec<ReplayBatch> {
+    pub fn wait_for_matching(
+        &self,
+        filter: &ReplayFilter,
+        min_rows: usize,
+        timeout: Duration,
+    ) -> Vec<ReplayBatch> {
         if filter.max_batches == 0 || filter.max_total_tokens == 0 {
             return Vec::new();
         }
         let began = Instant::now();
-        let (batches, waited) = self.wait_matching(filter, timeout, began);
+        let (batches, waited) = self.wait_matching(filter, min_rows, timeout, began);
         if waited {
             self.traffic.send_replace(if batches.is_empty() {
                 TrafficWait::TimedOut
@@ -594,6 +603,7 @@ impl ReplayBuffer {
     fn wait_matching(
         &self,
         filter: &ReplayFilter,
+        min_rows: usize,
         timeout: Duration,
         began: Instant,
     ) -> (Vec<ReplayBatch>, bool) {
@@ -612,7 +622,7 @@ impl ReplayBuffer {
         let mut bumped_epoch = false;
         let mut waited = false;
         loop {
-            let batches = self.snapshot_locked(&mut state, filter);
+            let batches = self.snapshot_locked(&mut state, filter, min_rows);
             if !batches.is_empty() {
                 return (batches, waited);
             }
@@ -658,24 +668,50 @@ impl ReplayBuffer {
             return Vec::new();
         }
         let mut state = self.lock();
-        self.snapshot_locked(&mut state, filter)
+        self.snapshot_locked(&mut state, filter, 1)
     }
 
-    fn snapshot_locked(&self, state: &mut RingState, filter: &ReplayFilter) -> Vec<ReplayBatch> {
+    /// A snapshot as [`Self::snapshot`] takes it, of batches of at least
+    /// [`TARGET_CALIBRATION_ROWS`] rows only: the batches an update's sanitizer calibrates on.
+    /// Empty while the ring holds no such batch, never a batch of fewer rows.
+    pub fn calibration_snapshot(&self, filter: &ReplayFilter) -> Vec<ReplayBatch> {
         if filter.max_batches == 0 || filter.max_total_tokens == 0 {
             return Vec::new();
         }
-        self.flush_locked(state);
-        select_committed(&state.batches, filter)
+        let mut state = self.lock();
+        self.snapshot_locked(&mut state, filter, TARGET_CALIBRATION_ROWS)
+    }
+
+    fn snapshot_locked(
+        &self,
+        state: &mut RingState,
+        filter: &ReplayFilter,
+        min_rows: usize,
+    ) -> Vec<ReplayBatch> {
+        if filter.max_batches == 0 || filter.max_total_tokens == 0 {
+            return Vec::new();
+        }
+        // A calibration snapshot commits a staged list only once it holds enough rows: concurrent
+        // requests stage their rows one by one, and committing the first row alone (as a wait
+        // woken by it would) splits them into batches of one that no calibration takes.
+        self.flush_staged(state, min_rows);
+        select_committed(&state.batches, filter, min_rows)
     }
 
     fn flush_locked(&self, state: &mut RingState) -> bool {
+        self.flush_staged(state, 1)
+    }
+
+    /// Commits each staged list that holds at least `min_rows` rows (every non-empty one for
+    /// `1`), leaving a smaller one staged for more concurrent rows to join.
+    fn flush_staged(&self, state: &mut RingState, min_rows: usize) -> bool {
+        let min_rows = min_rows.max(1);
         let mut any = false;
-        if !state.staged_prefill.is_empty() {
+        if state.staged_prefill.len() >= min_rows {
             let rows = std::mem::take(&mut state.staged_prefill);
             any |= self.push_committed(state, rows).is_some();
         }
-        if !state.staged_decode.is_empty() {
+        if state.staged_decode.len() >= min_rows {
             let rows = std::mem::take(&mut state.staged_decode);
             any |= self.push_committed(state, rows).is_some();
         }
@@ -1180,8 +1216,14 @@ fn windowed_row_budget(filter: &ReplayFilter, target_rows: usize) -> usize {
     (per_batch.min(filter.max_total_tokens) / target_rows.max(1)).max(1)
 }
 
-/// Selects the highest-priority committed batches from `batches` matching `filter`.
-fn select_committed(batches: &VecDeque<RecordedBatch>, filter: &ReplayFilter) -> Vec<ReplayBatch> {
+/// Selects the highest-priority committed batches from `batches` matching `filter` with at least
+/// `min_rows` rows per batch (`1` for a general snapshot, [`TARGET_CALIBRATION_ROWS`] for the
+/// batches a sanitizer calibrates on).
+fn select_committed(
+    batches: &VecDeque<RecordedBatch>,
+    filter: &ReplayFilter,
+    min_rows: usize,
+) -> Vec<ReplayBatch> {
     // Single priority pass over newest-first real batches; keep only the highest non-empty
     // class (verbatim multi-row > windowed multi-row > verbatim single-row > windowed
     // single-row), preferring full calibration rows (`>= TARGET_CALIBRATION_ROWS`) then newest.
@@ -1202,11 +1244,12 @@ fn select_committed(batches: &VecDeque<RecordedBatch>, filter: &ReplayFilter) ->
                 total > 0 && filter.max_row_tokens.is_none_or(|cap| total <= cap)
             })
             .collect();
-        if eligible.is_empty() {
+        if eligible.len() < min_rows.max(1) {
             continue;
         }
 
-        let Some((class, candidate)) = select_candidate(batch.seq, &eligible, filter) else {
+        let Some((class, candidate)) = select_candidate(batch.seq, &eligible, filter, min_rows)
+        else {
             continue;
         };
         if class < best_class {
@@ -1254,18 +1297,21 @@ fn select_committed(batches: &VecDeque<RecordedBatch>, filter: &ReplayFilter) ->
     selected
 }
 
-/// Builds the highest-class candidate from one batch's `eligible` rows:
-/// - class 3: verbatim multi-row (two or more rows fitting inside `filter.max_total_tokens`),
-/// - class 2: windowed multi-row (when `eligible` cannot fit two rows verbatim),
-/// - class 1: verbatim single-row,
-/// - class 0: windowed single-row.
+/// Builds the highest-class candidate from one batch's `eligible` rows with at least `min_rows`:
+/// - class 3: verbatim multi-row (`max(2, min_rows)` or more rows fitting inside
+///   `filter.max_total_tokens`),
+/// - class 2: windowed multi-row (when `eligible` cannot fit that many rows verbatim),
+/// - class 1: verbatim single-row (only when `min_rows <= 1`),
+/// - class 0: windowed single-row (only when `min_rows <= 1`).
 fn select_candidate(
     seq: u64,
     eligible: &[&RecordedRow],
     filter: &ReplayFilter,
+    min_rows: usize,
 ) -> Option<(u8, ReplayBatch)> {
-    // A multi-row batch exercises multi-row tiling; a single row is the fallback.
-    let min_multi = 2;
+    // A multi-row batch exercises multi-row tiling; a single row is the fallback of a general
+    // snapshot alone.
+    let min_multi = min_rows.max(2);
     let mut verbatim_refs = Vec::new();
     let mut verbatim_tokens = 0usize;
     for &row in eligible {
@@ -1292,6 +1338,9 @@ fn select_candidate(
         && windowed.rows.len() >= min_multi
     {
         return Some((2, windowed));
+    }
+    if min_rows > 1 {
+        return None;
     }
     if !verbatim_refs.is_empty() {
         return Some((
@@ -1358,7 +1407,7 @@ mod tests {
         assert!(buf.is_empty());
         assert!(buf.snapshot(&ReplayFilter::default()).is_empty());
         assert!(
-            buf.wait_for_matching(&ReplayFilter::default(), Duration::from_millis(10))
+            buf.wait_for_matching(&ReplayFilter::default(), 1, Duration::from_millis(10))
                 .is_empty()
         );
     }
@@ -1589,7 +1638,7 @@ mod tests {
 
         // Must genuinely wait until timeout rather than returning immediately on non-matching rows.
         let started = Instant::now();
-        let timed_out = buf.wait_for_matching(&filter, Duration::from_millis(40));
+        let timed_out = buf.wait_for_matching(&filter, 1, Duration::from_millis(40));
         assert!(timed_out.is_empty());
         assert!(
             started.elapsed() >= Duration::from_millis(30),
@@ -1602,7 +1651,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(25));
             producer.record_request_step(row(2, &[10, 11], &[12], ReplayKind::Decode));
         });
-        let matched = buf.wait_for_matching(&filter, Duration::from_secs(2));
+        let matched = buf.wait_for_matching(&filter, 1, Duration::from_secs(2));
         handle.join().unwrap();
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0].rows[0].request_id, 2);
@@ -2065,14 +2114,14 @@ mod tests {
         let mut traffic = buf.traffic();
 
         assert!(
-            buf.wait_for_matching(&every_batch(), Duration::from_millis(20))
+            buf.wait_for_matching(&every_batch(), 1, Duration::from_millis(20))
                 .is_empty()
         );
         assert_eq!(*traffic.borrow_and_update(), TrafficWait::TimedOut);
 
         let recorder = Arc::clone(&buf);
         let waiting = std::thread::spawn(move || {
-            recorder.wait_for_matching(&every_batch(), Duration::from_secs(30))
+            recorder.wait_for_matching(&every_batch(), 1, Duration::from_secs(30))
         });
         let mut states = Vec::new();
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -2092,10 +2141,63 @@ mod tests {
 
         // A batch already recorded is taken without a wait, which states nothing.
         assert_eq!(
-            buf.wait_for_matching(&every_batch(), Duration::from_secs(30))
+            buf.wait_for_matching(&every_batch(), 1, Duration::from_secs(30))
                 .len(),
             1
         );
         assert!(!traffic.has_changed().unwrap());
+    }
+
+    #[test]
+    fn a_calibration_snapshot_hands_out_only_batches_of_enough_rows() {
+        let buf = Arc::new(ReplayBuffer::default());
+        let filter = ReplayFilter::default();
+
+        // One request at a time: a general snapshot takes its single row, a calibration snapshot
+        // takes nothing, and a wait for a calibration batch runs out.
+        buf.record_batch(vec![row(1, &[1, 2, 3], &[4], ReplayKind::Decode)]);
+        assert_eq!(buf.snapshot(&filter).len(), 1);
+        assert!(buf.calibration_snapshot(&filter).is_empty());
+        assert!(
+            buf.wait_for_matching(&filter, TARGET_CALIBRATION_ROWS, Duration::from_millis(20))
+                .is_empty()
+        );
+
+        // Concurrent requests: a batch of TARGET_CALIBRATION_ROWS rows arrives during the wait
+        // and is handed out whole.
+        let waiter = Arc::clone(&buf);
+        let waiting = std::thread::spawn(move || {
+            waiter.wait_for_matching(&filter, TARGET_CALIBRATION_ROWS, Duration::from_secs(30))
+        });
+        buf.record_batch(
+            (10..10 + TARGET_CALIBRATION_ROWS as u64)
+                .map(|request| row(request, &[1, 2, 3], &[4], ReplayKind::Decode))
+                .collect(),
+        );
+        let batches = waiting.join().unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].rows.len(), TARGET_CALIBRATION_ROWS);
+        assert_eq!(buf.calibration_snapshot(&ReplayFilter::default()), batches);
+    }
+
+    #[test]
+    fn concurrent_rows_recorded_during_a_calibration_wait_form_one_batch() {
+        let buf = Arc::new(ReplayBuffer::default());
+        let waiter = Arc::clone(&buf);
+        let waiting = std::thread::spawn(move || {
+            waiter.wait_for_matching(
+                &ReplayFilter::default(),
+                TARGET_CALIBRATION_ROWS,
+                Duration::from_secs(30),
+            )
+        });
+        // Each concurrent request stages its row on its own, waking the wait every time.
+        for request in 0..TARGET_CALIBRATION_ROWS as u64 {
+            buf.record_request_step(row(request, &[1, 2, 3], &[4], ReplayKind::Prefill));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let batches = waiting.join().unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].rows.len(), TARGET_CALIBRATION_ROWS);
     }
 }
