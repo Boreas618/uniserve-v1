@@ -856,6 +856,7 @@ pub(crate) fn hand(
         let (units, occupied) = match receive(replies.clone())?.ok_or_else(|| stopped(scheduler))? {
             Handed::Absent => continue,
             Handed::Done => {
+                forget_handed(parts.plans, request);
                 return command_done(parts, gpu, command);
             }
             Handed::Failed(reason) => return Err(anyhow!(reason)),
@@ -879,6 +880,7 @@ pub(crate) fn hand(
                     number = request.request,
                     "handed a request over to the deployment's other epoch"
                 );
+                forget_handed(parts.plans, request);
                 command_done(parts, gpu, command)
             }
             Handed::Failed(reason) => Err(anyhow!(reason)),
@@ -886,7 +888,22 @@ pub(crate) fn hand(
         };
     }
     // No scheduler holds the request: it ended, so it holds nothing.
+    forget_handed(parts.plans, request);
     command_done(parts, gpu, command)
+}
+
+/// Forgets `request` as a holder of every object of every GPU's plan: it was handed over, or it
+/// ended, and holds nothing in this epoch's device memory any more. The Storage Server took it out
+/// of its book's holders when the command was done, so a later plan that restates the objects
+/// names it no more.
+fn forget_handed(plans: &Mutex<Plans>, request: RequestKey) {
+    let mut plans = lock(plans);
+    for plan in plans.gpus.values_mut() {
+        plan.holders.remove(&request);
+        for object in &mut plan.objects {
+            object.holders.retain(|&(key, _)| key != request);
+        }
+    }
 }
 
 /// States the plan of `gpu` to the Storage Server that owns it: this host's, or a peer's.
