@@ -5,6 +5,7 @@ use crossbeam_channel::{Receiver, Sender};
 use storage::runtime::{GroupId, Medium, Open, Opened, Segments};
 
 use super::dual_arena::{dual_mutable_regions, dual_pair_state, dual_pairs};
+use crate::process::control::host::current_cancel;
 use crate::process::topology::binding::WeightBinding;
 use crate::scheduler::{self, Message};
 use crate::storage::client::StorageClient;
@@ -444,17 +445,31 @@ pub(in crate::process::updates) fn ask_resizes(
     Ok((replies, wait_before_resume))
 }
 
+/// A scheduler reply already in the channel takes precedence over cancellation.
+/// A closed channel leaves the caller to handle a stopped scheduler according to
+/// whether its reply was required or only an observation of the current demand.
+pub(in crate::process::updates) fn receive<T>(reply: Receiver<T>) -> Result<Option<T>> {
+    let Some(signal) = current_cancel() else {
+        return Ok(reply.recv().ok());
+    };
+    let cancelled = signal.channel();
+    crossbeam_channel::select_biased! {
+        recv(reply) -> result => Ok(result.ok()),
+        recv(cancelled) -> _ => Err(anyhow!("epoch cancelled while waiting for a scheduler reply")),
+    }
+}
+
 /// Waits for every reply of `resizing` ([`ask_resizes`]) and returns each region's number with
 /// the units it reached.
 ///
 /// # Errors
 ///
-/// When a scheduler stopped before it replied.
+/// The epoch was cancelled or a scheduler stopped before it replied.
 pub(in crate::process::updates) fn reached(resizing: Resizing) -> Result<Vec<(u8, u32)>> {
     resizing
         .into_iter()
         .map(|(scheduler, number, replied)| {
-            let reached = replied.recv().map_err(|_| stopped(scheduler))?;
+            let reached = receive(replied)?.ok_or_else(|| stopped(scheduler))?;
             Ok((number, reached))
         })
         .collect()
@@ -472,7 +487,7 @@ pub(in crate::process::updates) fn stopped(index: usize) -> anyhow::Error {
 ///
 /// # Errors
 ///
-/// When a scheduler has stopped before it replied.
+/// The epoch was cancelled or a scheduler stopped before it replied.
 pub(in crate::process::updates) fn ask<T>(
     schedulers: &[Sender<Message>],
     message: impl Fn(Sender<T>) -> Message,
@@ -486,7 +501,7 @@ pub(in crate::process::updates) fn ask<T>(
 
     replies
         .into_iter()
-        .map(|(index, replied)| replied.recv().map_err(|_| stopped(index)))
+        .map(|(index, replied)| receive(replied)?.ok_or_else(|| stopped(index)))
         .collect()
 }
 
@@ -521,8 +536,8 @@ pub(in crate::process::updates) fn resume(schedulers: &[Sender<Message>]) {
 ///
 /// # Errors
 ///
-/// What the work fails with, or a scheduler that stopped before it paused; the work does not
-/// run then.
+/// Returns the work's error. If cancellation or scheduler shutdown interrupts
+/// the pause, the schedulers resume without running the work.
 pub(crate) fn at_boundary<T>(
     schedulers: &[Sender<Message>],
     work: impl FnOnce() -> Result<T>,

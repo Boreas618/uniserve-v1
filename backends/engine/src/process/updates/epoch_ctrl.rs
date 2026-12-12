@@ -295,19 +295,21 @@ impl EpochLoop {
                 })
                 .cloned()
                 .collect();
-            if !scheduler_states.is_empty() {
-                for inbox in engine.inboxes() {
-                    let (tx, rx) = crossbeam_channel::bounded(1);
-                    if inbox
-                        .send(crate::scheduler::Message::RestorePolicies(
-                            scheduler_states.clone(),
-                            tx,
-                        ))
-                        .is_ok()
-                    {
-                        let _ = rx.recv();
-                    }
+            if !scheduler_states.is_empty()
+                && let Err(error) = epoch::ask(&engine.inboxes(), |reply| {
+                    crate::scheduler::Message::RestorePolicies(scheduler_states.clone(), reply)
+                })
+            {
+                // The engine owns running workers. Leave it with the epoch so
+                // the normal failed-start teardown can retire them.
+                self.engine = Some(engine);
+                if let Some((sanitizer, _)) = early_sanitized {
+                    sanitizer.close();
                 }
+                let reason = format!("restoring scheduler policies: {error:#}");
+                let fault =
+                    lifecycle::fault(proto::process::FaultKind::Start, reason.clone(), None);
+                return self.fail(reason, fault);
             }
         }
         // Multi-scheduler deployments route by the leader's cache view, which the schedulers'

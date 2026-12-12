@@ -34,7 +34,7 @@ use std::io::{Read as _, Seek as _, SeekFrom};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, IntoRawFd as _, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread::JoinHandle;
 
 use anyhow::{Context as _, Result, bail};
@@ -155,6 +155,7 @@ pub(crate) struct CancelSignal {
     state: Mutex<bool>,
     condvar: Condvar,
     listeners: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+    channel: OnceLock<crossbeam_channel::Receiver<()>>,
     /// The remap gate of the borrower this signal cancels; shared with every child signal, so a
     /// remap registered against any signal of the family waits for launches under any of them.
     remaps: Arc<RemapGate>,
@@ -184,6 +185,7 @@ impl Default for CancelSignal {
             state: Mutex::new(false),
             condvar: Condvar::new(),
             listeners: Mutex::new(Vec::new()),
+            channel: OnceLock::new(),
             remaps: Arc::default(),
         }
     }
@@ -211,6 +213,7 @@ impl CancelSignal {
             state: Mutex::new(false),
             condvar: Condvar::new(),
             listeners: Mutex::new(Vec::new()),
+            channel: OnceLock::new(),
             remaps: Arc::default(),
         })
     }
@@ -245,12 +248,16 @@ impl CancelSignal {
         child
     }
 
-    /// Returns a `crossbeam_channel::Receiver<()>` that disconnects immediately when cancellation
-    /// fires, allowing `crossbeam_channel::select!` waiters to abort in microseconds.
+    /// Disconnecting a single sender wakes every receiver, including later subscribers.
+    /// Repeated scheduler waits therefore retain only one callback for the epoch.
     pub(crate) fn channel(&self) -> crossbeam_channel::Receiver<()> {
-        let (tx, rx) = crossbeam_channel::bounded::<()>(0);
-        self.on_cancel(move || drop(tx));
-        rx
+        self.channel
+            .get_or_init(|| {
+                let (tx, rx) = crossbeam_channel::bounded(0);
+                self.on_cancel(move || drop(tx));
+                rx
+            })
+            .clone()
     }
 
     /// Whether cancellation has been triggered.

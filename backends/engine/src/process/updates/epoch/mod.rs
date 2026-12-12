@@ -55,7 +55,7 @@ pub(crate) use lifecycle::{
 pub(crate) use rpc::at_boundary;
 pub(in crate::process) use rpc::kv_regions;
 pub(super) use rpc::{
-    ask, bounded_mapped_segments, every, groups_of, resume, scheduler_of, session, stopped,
+    ask, bounded_mapped_segments, every, groups_of, receive, resume, scheduler_of, session, stopped,
 };
 #[cfg(test)]
 pub(super) use rpc::{ask_resizes, reached, unshared_kv_units};

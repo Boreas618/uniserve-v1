@@ -16,8 +16,8 @@ use super::dual_arena::{
 };
 use super::growth::{state_growth, withdraw_from};
 use super::rpc::{
-    ask_resizes, bounded_mapped_segments, groups_of, index_of, kv_regions, reached, resume,
-    scheduler_of, session, stopped, unshared_kv_units,
+    ask, ask_resizes, bounded_mapped_segments, groups_of, index_of, kv_regions, reached, receive,
+    resume, scheduler_of, session, stopped, unshared_kv_units,
 };
 use crate::process::topology::binding::{Released, WeightBinding};
 use crate::scheduler::Message;
@@ -944,7 +944,7 @@ fn precopy_beside(
         }
         let mut raw_unseeded: BTreeMap<(usize, u8), u64> = BTreeMap::new();
         for (scheduler, replied) in demand_replies {
-            for (region, bytes) in replied.recv().map_err(|_| stopped(scheduler))? {
+            for (region, bytes) in receive(replied)?.ok_or_else(|| stopped(scheduler))? {
                 if bytes > 0 {
                     *raw_unseeded.entry((scheduler, region)).or_insert(0) += bytes;
                 }
@@ -963,17 +963,7 @@ fn precopy_beside(
         }
     }
 
-    let mut replies = Vec::with_capacity(schedulers.len());
-    for (index, inbox) in schedulers.iter().enumerate() {
-        let (reply, replied) = crossbeam_channel::bounded(1);
-        inbox
-            .send(Message::Precopy(reply))
-            .map_err(|_| stopped(index))?;
-        replies.push((index, replied));
-    }
-    for (index, replied) in replies {
-        replied.recv().map_err(|_| stopped(index))?;
-    }
+    ask(schedulers, Message::Precopy)?;
     Ok(())
 }
 

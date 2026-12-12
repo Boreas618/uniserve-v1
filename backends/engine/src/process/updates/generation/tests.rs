@@ -167,6 +167,38 @@ fn a_rollback_leaves_the_kept_generation_alone() {
 }
 
 #[test]
+fn cancelling_an_unanswered_schedule_change_returns_the_live_scheduler_to_service() {
+    use crate::process::control::host::{CancelSignal, EpochContext};
+
+    let node = Node::start();
+    let first = node.schedulers[0].clone();
+    let prepared =
+        super::prepare_schedules(&[first.clone(), first.clone()], &modules(None)).unwrap();
+
+    // The second endpoint accepts the change but cannot answer. Keep the
+    // receiver alive so that cancellation, not disconnection, ends the wait.
+    let (unanswered, waiting) = crossbeam_channel::unbounded();
+    let cancel = Arc::new(CancelSignal::new().unwrap());
+    let mut context = EpochContext::default();
+    context.cancel = Some(Arc::clone(&cancel));
+    let (done, result) = crossbeam_channel::bounded(1);
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let _entered = context.enter();
+            done.send(super::swap_schedule(&[first, unanswered], prepared))
+                .unwrap();
+        });
+        let _pending = waiting.recv_timeout(LONG).unwrap();
+        cancel.trigger();
+        let error = result.recv_timeout(LONG).unwrap().unwrap_err();
+        assert!(error.to_string().contains("cancelled"), "{error:#}");
+    });
+
+    assert!(!keeps_a_schedule(&node));
+    assert!(node.steps_in_a_second() > 0);
+}
+
+#[test]
 fn a_schedule_a_scheduler_refuses_rolls_the_switch_back() {
     let node = Node::start();
     assert!(prepares(&node, 2));
