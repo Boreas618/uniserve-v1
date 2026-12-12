@@ -23,7 +23,8 @@
 //! BF16, and by a quarter of that share for FP16.
 //!
 //! The cases need GPU 0 and compile their modules through the tree's compile environment; their
-//! tensors take a few megabytes. Run them on a GPU host:
+//! tensors take a few megabytes. Each runs on a thread `platform::background::run` started, whose
+//! capability the module loads, allocations and page-locked copies take. Run them on a GPU host:
 //!
 //! ```text
 //! cargo test --release -p engine --test it routed_device -- --ignored --test-threads 1
@@ -39,7 +40,7 @@ use engine::runner::buckets::Bucket;
 use engine::runner::graphs::{Forward, Graphs};
 use engine::worker::Result;
 use ops::Argument;
-use platform::{DeviceAllocation, Stream};
+use platform::{Background, DeviceAllocation, Stream};
 use tensor::{DType, Device, Tensor};
 use weights::{Layout, Rows, Tiles};
 
@@ -128,17 +129,19 @@ fn block_major_k(
 
 /// Device memory holding `bytes`, and the retained tensor of `dims` and `dtype` over it.
 fn upload(
+    background: &Background,
     stream: &Stream,
     bytes: &[u8],
     dims: &[usize],
     dtype: DType,
 ) -> (std::sync::Arc<DeviceAllocation>, Tensor) {
-    let allocation =
-        std::sync::Arc::new(DeviceAllocation::linear(DEVICE, bytes.len().max(1)).unwrap());
+    let allocation = std::sync::Arc::new(
+        DeviceAllocation::linear(background, DEVICE, bytes.len().max(1)).unwrap(),
+    );
 
     // The destination is the allocation just made for these bytes.
     let to = allocation.lease().slice(0, bytes.len() as u64).unwrap();
-    platform::copy_from_host(&to, bytes, stream)
+    platform::copy_from_host(background, &to, bytes, stream)
         .unwrap()
         .wait()
         .unwrap();
@@ -312,7 +315,13 @@ impl Forward for Products {
 }
 
 /// The products of `rows` rows in the 16-bit `dtype`, read back from the device.
-fn read(stream: &Stream, tensor: &Tensor, rows: usize, dtype: DType) -> Vec<f32> {
+fn read(
+    background: &Background,
+    stream: &Stream,
+    tensor: &Tensor,
+    rows: usize,
+    dtype: DType,
+) -> Vec<f32> {
     let operand = ops::operand(tensor).unwrap();
     let mut bytes = vec![0_u8; rows * HIDDEN * 2];
     // The source is the products' leading rows.
@@ -321,7 +330,7 @@ fn read(stream: &Stream, tensor: &Tensor, rows: usize, dtype: DType) -> Vec<f32>
         .unwrap()
         .narrow(operand.address(), bytes.len() as u64)
         .unwrap();
-    platform::copy_to_host(&mut bytes, &from, stream).unwrap();
+    platform::copy_to_host(background, &mut bytes, &from, stream).unwrap();
     widened(&bytes, dtype)
 }
 
@@ -329,6 +338,7 @@ fn read(stream: &Stream, tensor: &Tensor, rows: usize, dtype: DType) -> Vec<f32>
 /// with `block`'s stacks of the element type `dtype`, and checks the live rows against the
 /// formula.
 fn compare(
+    background: &Background,
     (block, up_gate, down): (&Block, &[u8], &[u8]),
     (hidden, ids, weights): (&[f32], &[u32], &[f32]),
     (live, dtype): (usize, DType),
@@ -371,14 +381,15 @@ fn compare(
         graphs: Graphs::meta(Arc::new(engine::modules::generation(0)), INPUTS),
     };
     profiled.graphs.profile_run(&profiled)?;
-    let generation = kernels.generation(1, &profiled.graphs.keys())?;
+    let generation = kernels.generation(background, 1, &profiled.graphs.keys())?;
 
     let stream = Stream::with_least_priority(DEVICE)?;
     let (memory, tensors): (Vec<_>, Vec<_>) = operands
         .iter()
-        .map(|(bytes, dims, dtype)| upload(&stream, bytes, dims, *dtype))
+        .map(|(bytes, dims, dtype)| upload(background, &stream, bytes, dims, *dtype))
         .unzip();
     let region = std::sync::Arc::new(DeviceAllocation::linear(
+        background,
         DEVICE,
         profiled.graphs.peak() as usize,
     )?);
@@ -392,6 +403,7 @@ fn compare(
             dtype,
         }),
         graphs: Graphs::new(
+            background,
             stream.clone(),
             generation,
             range,
@@ -408,7 +420,7 @@ fn compare(
     })?;
     let outputs = runner.graphs.eager(&runner, &bucket)?;
     runner.graphs.wait()?;
-    let got = read(&stream, &outputs[0], live, dtype);
+    let got = read(background, &stream, &outputs[0], live, dtype);
 
     let expected: Vec<f32> = (0..live)
         .flat_map(|row| {
@@ -458,7 +470,7 @@ fn routes(rows: usize, draw: &mut Draw) -> (Vec<u32>, Vec<f32>) {
 
 /// Two source ranks' blocks of sixteen rows; the first sent twelve, the second fourteen, and
 /// the rows after each count route to no slot. This rank holds slots 8..16.
-fn dispatched_rows(dtype: DType) -> TestResult {
+fn dispatched_rows(background: &Background, dtype: DType) -> TestResult {
     const BLOCK_ROWS: usize = 16;
     let mut draw = Draw::new(7);
     let (block, up_gate, down) = Block::new(EXPERTS / 2, EXPERTS / 2, dtype, &mut draw);
@@ -473,6 +485,7 @@ fn dispatched_rows(dtype: DType) -> TestResult {
     }
 
     compare(
+        background,
         (&block, &up_gate, &down),
         (&hidden, &ids, &weights),
         (rows, dtype),
@@ -482,7 +495,7 @@ fn dispatched_rows(dtype: DType) -> TestResult {
 
 /// Three rows of four routes over the sixteen slots a rank holds whole, twelve routes for
 /// sixteen experts: the per-route products. Of the bucket's three rows the step holds two.
-fn decode_rows(dtype: DType) -> TestResult {
+fn decode_rows(background: &Background, dtype: DType) -> TestResult {
     let mut draw = Draw::new(11);
     let (block, up_gate, down) = Block::new(0, EXPERTS, dtype, &mut draw);
 
@@ -490,6 +503,7 @@ fn decode_rows(dtype: DType) -> TestResult {
     let hidden: Vec<f32> = (0..rows * HIDDEN).map(|_| draw.normal()).collect();
     let (ids, weights) = routes(rows, &mut draw);
     compare(
+        background,
         (&block, &up_gate, &down),
         (&hidden, &ids, &weights),
         (2, dtype),
@@ -500,23 +514,31 @@ fn decode_rows(dtype: DType) -> TestResult {
 #[test]
 #[ignore = "[hw:gpu1] requires a GPU"]
 fn the_products_of_dispatched_rows_sum_the_held_experts_routes() -> TestResult {
-    dispatched_rows(DType::BF16)
+    platform::background::run(platform::Admission::Immediate, |background| {
+        dispatched_rows(background, DType::BF16)
+    })
 }
 
 #[test]
 #[ignore = "[hw:gpu1] requires a GPU"]
 fn the_products_of_a_decode_step_with_fewer_routes_than_experts_sum_each_route() -> TestResult {
-    decode_rows(DType::BF16)
+    platform::background::run(platform::Admission::Immediate, |background| {
+        decode_rows(background, DType::BF16)
+    })
 }
 
 #[test]
 #[ignore = "[hw:gpu1] requires a GPU"]
 fn the_fp16_products_of_dispatched_rows_sum_the_held_experts_routes() -> TestResult {
-    dispatched_rows(DType::F16)
+    platform::background::run(platform::Admission::Immediate, |background| {
+        dispatched_rows(background, DType::F16)
+    })
 }
 
 #[test]
 #[ignore = "[hw:gpu1] requires a GPU"]
 fn the_fp16_products_of_a_decode_step_sum_each_route() -> TestResult {
-    decode_rows(DType::F16)
+    platform::background::run(platform::Admission::Immediate, |background| {
+        decode_rows(background, DType::F16)
+    })
 }
