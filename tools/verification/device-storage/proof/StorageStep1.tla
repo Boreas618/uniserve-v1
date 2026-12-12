@@ -1,7 +1,8 @@
 ---------------------------- MODULE StorageStep1 ----------------------------
 (***************************************************************************)
 (* The inductive step of IndInv for head actions: HeadConnect,             *)
-(* HeadDisconnect, ClaimWait, Claim, Unclaim, Publish and KeepWeights.     *)
+(* HeadDisconnect, HeadMove, ClaimWait, Claim, Unclaim, Publish and        *)
+(* KeepWeights.                                                            *)
 (***************************************************************************)
 EXTENDS StorageProof
 
@@ -84,6 +85,32 @@ THEOREM StepHeadDisconnect ==
     BY <1>1, ProcKept, TensorKept, ReservedKept, QuotaKept, DeviceKept, OutsideKept DEF IndInv, CoreInv
   <1> QED
     BY <1>2, <1>3, <1>4 DEF IndInv, CoreInv
+
+-----------------------------------------------------------------------------
+THEOREM StepHeadMove ==
+  ASSUME IndInv, NEW h \in Heads, NEW t \in Heads, HeadMove(h, t)
+  PROVE  CoreInv'
+  <1>0. TypeInv
+    BY DEF IndInv, CoreInv
+  <1> DEFINE d == HeadOf[h]
+  <1>1. /\ dep' = [dep EXCEPT ![d].head = t]
+        /\ UNCHANGED <<hconn, proc, shot, ten, sto, limits, outsideLimits, res, lost, wonly, sess, ts, task, rs, room>>
+    BY DEF HeadMove
+  <1>2. TypeInv'
+    <2>1. DepType'
+      <3>1. d \in Deployments /\ dep[d] \in DepRec
+        BY <1>0 DEF TypeInv, DepType
+      <3>2. [dep[d] EXCEPT !.head = t] \in DepRec
+        BY <3>1 DEF DepRec
+      <3> QED
+        BY <1>0, <1>1, <3>1, <3>2 DEF TypeInv, DepType
+    <2> QED
+      BY <1>0, <1>1, <2>1 DEF TypeInv, HconnType, ProcType, ShotType, TenType, StoType,
+                              LimitsType, ResType, LostType, WonlyType, SessType, TsType, TaskType, RsType
+  <1>3. ProcInv' /\ TensorInv' /\ TaskInv' /\ ReservedLive' /\ QuotaBound' /\ DeviceInv' /\ OutsideInv'
+    BY <1>1, ProcKept, TensorKept, TaskKept, ReservedKept, QuotaKept, DeviceKept, OutsideKept DEF IndInv, CoreInv
+  <1> QED
+    BY <1>2, <1>3 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 THEOREM StepClaimWait ==
@@ -525,7 +552,7 @@ THEOREM StepKeepWeights ==
     BY <1>2, <1>3, <1>4, <1>5 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
-(* DepInv preservation for the four head actions that modify `dep`.         *)
+(* DepInv preservation for the five head actions that modify `dep`.         *)
 THEOREM DepHeadDisconnect ==
   ASSUME IndInv, NEW h \in Heads, HeadDisconnect(h)
   PROVE  DepInv'
@@ -534,6 +561,17 @@ THEOREM DepHeadDisconnect ==
     BY DEF IndInv, CoreInv, TypeInv, DepType
   <1>2. dep' = [dep EXCEPT ![d].head = IF @ = h THEN None ELSE @]
     BY DEF HeadDisconnect
+  <1> QED
+    BY <1>1, <1>2 DEF IndInv, DepInv, DepRec
+
+THEOREM DepHeadMove ==
+  ASSUME IndInv, NEW h \in Heads, NEW t \in Heads, HeadMove(h, t)
+  PROVE  DepInv'
+  <1> DEFINE d == HeadOf[h]
+  <1>1. d \in Deployments /\ dep \in [Deployments -> DepRec] /\ dep[d] \in DepRec
+    BY DEF IndInv, CoreInv, TypeInv, DepType
+  <1>2. dep' = [dep EXCEPT ![d].head = t]
+    BY DEF HeadMove
   <1> QED
     BY <1>1, <1>2 DEF IndInv, DepInv, DepRec
 

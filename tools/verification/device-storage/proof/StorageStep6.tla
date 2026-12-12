@@ -399,6 +399,7 @@ LEMMA DeriveUnchanged ==
   ASSUME IndInv,
          \/ \E h \in Heads :
                \/ HeadConnect(h) \/ ClaimWait(h)
+               \/ \E t \in Heads : HeadMove(h, t)
                \/ \E E \in SUBSET Epochs : E # {} /\ Publish(h, E)
                \/ \E e \in Epochs, g \in Gens, c \in {0, dep[HeadOf[h]].claim} : OpenSession(h, e, g, c)
                \/ \E k \in Sessions : CloseSession(h, k)
@@ -423,7 +424,7 @@ LEMMA DeriveUnchanged ==
          \/ UNCHANGED vars
   PROVE  DeriveInv' /\ DstKept
   <1>1. UNCHANGED <<task, sto>>
-    BY DEF HeadConnect, ClaimWait, Publish, OpenSession, CloseSession, Launch, Connect, Die,
+    BY DEF HeadConnect, ClaimWait, HeadMove, Publish, OpenSession, CloseSession, Launch, Connect, Die,
            ShootDone, Kill, Fenced, ShootFail, Prune, GetWait, Get, PromoteWait, Promote,
            ReleaseWrite, Reserve, SessionEnd, TsStart, TsReserve, BeginRestart, Agree, GiveUp,
            Calibrate, SetOutsideLimit, vars
@@ -805,6 +806,7 @@ THEOREM DeriveInvStep ==
     OBVIOUS
   <1>1. CASE \E h \in Heads :
                \/ HeadConnect(h) \/ HeadDisconnect(h) \/ ClaimWait(h)
+               \/ \E t \in Heads : HeadMove(h, t)
                \/ \E cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :
                      e \notin R /\ Claim(h, cl, S, e, R)
                \/ \E e \in Epochs, S \in SUBSET Scopes : S # {} /\ Unclaim(h, e, S)
@@ -816,6 +818,7 @@ THEOREM DeriveInvStep ==
                \/ \E k \in Sessions : CloseSession(h, k)
     <2>1. PICK h \in Heads :
                \/ HeadConnect(h) \/ HeadDisconnect(h) \/ ClaimWait(h)
+               \/ \E t \in Heads : HeadMove(h, t)
                \/ \E cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :
                      e \notin R /\ Claim(h, cl, S, e, R)
                \/ \E e \in Epochs, S \in SUBSET Scopes : S # {} /\ Unclaim(h, e, S)
@@ -827,6 +830,7 @@ THEOREM DeriveInvStep ==
                \/ \E k \in Sessions : CloseSession(h, k)
       BY <1>1
     <2>2. CASE HeadConnect(h) \/ ClaimWait(h)
+               \/ (\E t \in Heads : HeadMove(h, t))
                \/ (\E E \in SUBSET Epochs : E # {} /\ Publish(h, E))
                \/ (\E e \in Epochs, g \in Gens, c \in {0, dep[HeadOf[h]].claim} : OpenSession(h, e, g, c))
                \/ (\E k \in Sessions : CloseSession(h, k))

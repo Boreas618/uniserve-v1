@@ -8384,6 +8384,74 @@ fn a_rollback_returns_what_was_booked_to_the_predecessor() {
     assert_eq!(reserved(&quota, StorageTag::Private, &[1]), 900);
 }
 
+/// A rollback is decided while the successor still runs: the head gives the successor up. What
+/// was booked to it and is unused returns to the quota at once, so the predecessor, which serves
+/// again, is admitted beside the successor's own storage; what the given-up successor releases
+/// from then on is booked to the predecessor, and the successor takes none of it back. Only an
+/// unpublished epoch the head holds is given up.
+#[test]
+fn a_given_up_successor_returns_its_booking_and_books_what_it_releases_to_the_predecessor() {
+    let server = with_stand_in();
+    let (mut daemon, mut predecessor_head, mut predecessor, claim) =
+        serving_epoch_beside_a_prepared_one(&server);
+
+    let socket = server.socket.clone();
+    let successor = std::thread::spawn(move || {
+        let mut successor = epoch_worker(&socket, scope("text", 0), 2, claim);
+        successor
+            .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 300)])
+            .unwrap();
+        successor
+    });
+    assert_eq!(demanded(&mut predecessor_head), 200);
+    predecessor
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 400)])
+        .unwrap();
+    predecessor_head.reclaimed(GPU, false).unwrap();
+    let mut successor = successor.join().unwrap();
+
+    // 300 bytes are free, 200 of them booked to the successor: the predecessor's raise of 300
+    // lacks them.
+    let refused =
+        quota_refusal(predecessor.reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 700)]));
+    assert!(refused.contains("epoch 1 lacks 200 bytes"), "{refused}");
+
+    // A published epoch is not given up; the successor is, and its booking returns at once.
+    assert!(daemon.give_up(vec![1]).is_err());
+    assert!(daemon.give_up(vec![2]).unwrap());
+    predecessor
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 700)])
+        .unwrap();
+    assert_eq!(quota_of(&mut daemon).usage(), 1000);
+
+    // The successor releases its 300 bytes: they are booked to the predecessor, which takes 200
+    // of them, and the successor is refused the 100 left.
+    successor
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 0)])
+        .unwrap();
+    predecessor
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 900)])
+        .unwrap();
+    let refused =
+        quota_refusal(successor.reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 100)]));
+    assert!(refused.contains("epoch 2 lacks 100 bytes"), "{refused}");
+    assert!(
+        refused.contains("100 bytes it released are booked"),
+        "{refused}"
+    );
+
+    // The rollback ends: the successor's process ends and the claim retires its epoch, which
+    // leaves the predecessor the whole quota.
+    successor.close().unwrap();
+    daemon
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], vec![2])
+        .unwrap();
+    predecessor
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 1000)])
+        .unwrap();
+    assert_eq!(quota_of(&mut daemon).usage(), 1000);
+}
+
 /// Only what the predecessor releases while it is asked to is booked: bytes it gives back
 /// once no demand stands against it are free to it again.
 #[test]
@@ -8461,6 +8529,51 @@ fn a_booking_survives_a_server_handover() {
         .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 500)])
         .unwrap();
     assert_eq!(quota_of(&mut daemon).usage(), 800);
+}
+
+/// An epoch given up stays given up across a server handover: what it releases after the
+/// handover is booked to the predecessor, and it takes none of it back.
+#[test]
+fn a_given_up_epoch_survives_a_server_handover() {
+    use crate::server::stand_in_program;
+
+    let mut server = with_stand_in();
+    let (mut daemon, mut predecessor_head, mut predecessor, claim) =
+        serving_epoch_beside_a_prepared_one(&server);
+
+    let socket = server.socket.clone();
+    let successor = std::thread::spawn(move || {
+        let mut successor = epoch_worker(&socket, scope("text", 0), 2, claim);
+        successor
+            .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 300)])
+            .unwrap();
+        successor
+    });
+    assert_eq!(demanded(&mut predecessor_head), 200);
+    predecessor
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 400)])
+        .unwrap();
+    predecessor_head.reclaimed(GPU, false).unwrap();
+    let mut successor = successor.join().unwrap();
+    assert!(daemon.give_up(vec![2]).unwrap());
+
+    // After the handover the successor releases its 300 bytes, all booked to the predecessor:
+    // 600 bytes are free, and a raise of 400 lacks the 100 it would take of the booking.
+    server.hand_over(Some(stand_in_program()));
+    successor
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 0)])
+        .unwrap();
+    let refused =
+        quota_refusal(successor.reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 400)]));
+    assert!(refused.contains("epoch 2 lacks 100 bytes"), "{refused}");
+    assert!(
+        refused.contains("300 bytes it released are booked"),
+        "{refused}"
+    );
+    predecessor
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 1000)])
+        .unwrap();
+    assert_eq!(quota_of(&mut daemon).usage(), 1000);
 }
 
 /// An epoch that raises its own reservation past its quota is refused at once with the bytes it

@@ -287,6 +287,20 @@ impl Local {
                     Err(error) => reply.error = format!("{error:#}"),
                 }
             }
+            Some(request::Kind::GiveUpEpochs(give_up)) => {
+                match self
+                    .claims
+                    .give_up_epochs(&give_up.deployment, &give_up.epochs)
+                {
+                    Ok(given_up) => {
+                        reply.kind =
+                            Some(reply::Kind::EpochsGivenUp(proto::process::EpochsGivenUp {
+                                given_up,
+                            }))
+                    }
+                    Err(error) => reply.error = format!("{error:#}"),
+                }
+            }
             Some(request::Kind::KeepWeights(keep)) => {
                 match self.claims.keep_weights(
                     &keep.deployment,
@@ -1656,6 +1670,9 @@ pub(crate) fn serve_member(
                 Ok(Some(ToMember {
                     kind: Some(to_member::Kind::MemberExecCommit(_)),
                 })) => {
+                    // The member is committed to this image, as the leader is: its claim speaks
+                    // the newest version this image and its Storage Server share.
+                    local.claims.upgrade();
                     return Ok(Ended::MemberExecCommit(Box::new(MemberState {
                         local,
                         leader,

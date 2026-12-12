@@ -273,6 +273,14 @@ pub enum Input {
     HeadDisconnect {
         head: HeadId,
     },
+    /// The head connection `to` takes its deployment's claim over from `from`, the connection
+    /// that holds it (`Request::TakeClaim`): `to` becomes the deployment's head, and the claim,
+    /// its epochs and everything they hold stay as they are. `from` stays connected, holding
+    /// nothing of the claim, until its connection closes.
+    HeadMove {
+        from: HeadId,
+        to: HeadId,
+    },
     /// `secret`: a fresh token from the kernel's random source, which becomes the claim's token
     /// when the head claims the deployment anew.
     Claim {

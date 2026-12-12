@@ -128,6 +128,82 @@ impl Server {
         }
     }
 
+    /// `take_claim`: see [`Request::TakeClaim`](::storage::protocol::Request::TakeClaim). The
+    /// head connection `id` of this host, stating the token of `deployment`'s claim, becomes the
+    /// deployment's head in place of the connection that holds the claim, which retires: it is
+    /// answered nothing more and ended once what it was owed is written.
+    ///
+    /// # Errors
+    ///
+    /// Refused when `claim` is not the deployment's claim, when the claim is held by no other
+    /// connected head, or when that connection has a request in flight.
+    pub(super) fn take_claim(
+        &mut self,
+        id: ClientId,
+        deployment: &str,
+        claim: Claim,
+    ) -> Result<Handling, (ErrorKind, String)> {
+        let Some(dep_id) = self.store.names.find_deployment(deployment) else {
+            return Err(invalid("the deployment holds no claim on this host"));
+        };
+        let Some(entry) = self.store.ledger().deployment(dep_id) else {
+            return Err(invalid("the deployment holds no claim on this host"));
+        };
+        if entry.claim == 0 || entry.secret != token(claim) {
+            return Err(invalid(&format!(
+                "the token stated is not the claim of {deployment}"
+            )));
+        }
+        let Some(from) = entry.head.filter(|&head| head != id) else {
+            return Err(invalid(&format!(
+                "no other connection holds the claim of {deployment}"
+            )));
+        };
+        let (from_version, quiet) = match self
+            .connections
+            .clients
+            .get(&id)
+            .zip(self.connections.clients.get(&from))
+        {
+            Some((taking, holding)) if taking.pidfd.is_some() => (
+                holding.version,
+                !holding.held && holding.high.is_empty() && holding.low.is_empty(),
+            ),
+            _ => {
+                return Err(invalid(
+                    "a claim is taken over on its host, from a connected head",
+                ));
+            }
+        };
+        if !quiet {
+            return Err(invalid(&format!(
+                "the connection holding the claim of {deployment} has a request in flight"
+            )));
+        }
+
+        self.report(Input::HeadMove { from, to: id });
+        if !self.claim_held_by(deployment, id) {
+            return Err(invalid(&format!(
+                "the ledger kept the claim of {deployment} where it was"
+            )));
+        }
+        let version = self
+            .connections
+            .clients
+            .get(&id)
+            .map_or(0, |client| client.version);
+        if let Some(holding) = self.connections.clients.get_mut(&from) {
+            holding.retiring = true;
+        }
+        tracing::info!(
+            deployment,
+            from = from_version,
+            to = version,
+            "a head connection took the deployment's claim over"
+        );
+        Ok(Handling::Response(Response::ClaimTaken, Vec::new()))
+    }
+
     /// `unclaim`: see [`::storage::protocol::Request::Unclaim`]. Every claimant of `epoch` stops
     /// naming `scopes`, and the epoch's retention of them ends.
     pub(super) fn unclaim(

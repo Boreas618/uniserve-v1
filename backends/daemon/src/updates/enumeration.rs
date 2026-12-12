@@ -128,6 +128,8 @@ enum Input {
     Report(u64, process::report::Kind),
     Hello(u64, &'static str),
     Exit(u64),
+    /// The leader accounts that the target engine of the launch holds no request any more.
+    HandedBack(u64),
     Commit,
     Rollback,
     BeginTrial,
@@ -539,6 +541,9 @@ impl Deployment {
                 self.engines.exit(host_of(*launch), *launch, "signal: 9");
                 self.updater.advance();
             }
+            Input::HandedBack(launch) => {
+                self.updater.handed_back(host_of(*launch), *launch);
+            }
             Input::Commit => {
                 self.updater.commit();
             }
@@ -817,6 +822,7 @@ fn alphabet(configuration: &Configuration) -> Vec<Input> {
         ));
         inputs.push(Input::Report(launch, fault()));
         inputs.push(Input::Exit(launch));
+        inputs.push(Input::HandedBack(launch));
     }
     inputs.extend([
         Input::Commit,

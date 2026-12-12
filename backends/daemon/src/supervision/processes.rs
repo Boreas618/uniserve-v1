@@ -292,6 +292,18 @@ impl Processes {
         ))
     }
 
+    /// Tells `host`'s node that the deployment gives up its unpublished `epochs`
+    /// ([`process::GiveUpEpochs`]); the reply only states how the node took it.
+    pub(crate) fn send_give_up(&mut self, host: &str, epochs: &[u64]) -> Result<u64, String> {
+        self.send(process::request::Kind::GiveUpEpochs(
+            process::GiveUpEpochs {
+                host: host.to_owned(),
+                deployment: self.deployment.clone(),
+                epochs: epochs.to_vec(),
+            },
+        ))
+    }
+
     /// What the node replied to a publication: `Err` says why it did not publish (it holds no
     /// claim of the deployment, or none of the epoch, or it did not reply in time).
     pub(crate) fn published(reply: Option<&process::Reply>) -> Result<(), String> {

@@ -1621,3 +1621,71 @@ async fn multi_host_peer_fault_surfaces_through_state_watches_and_terminate_reap
     stopped.sort_unstable();
     assert_eq!(stopped, vec![10, 11]);
 }
+
+/// An engine that ends each token request as migratable for a drain: the first `lending` of them
+/// with a lend of their positions, the rest without one.
+fn draining(lending: usize) -> (EngineClient, ScriptedEngine) {
+    let ended = std::sync::atomic::AtomicUsize::new(0);
+    scripted_client(1, move |arrival| match arrival {
+        Arrival::Submitted(Request::Generation(_)) => {
+            let lent = ended.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < lending;
+            vec![Event::Migratable {
+                cause: proto::request::MigrationCause::Drain,
+                denoised_steps: 0,
+                stored_layout: Vec::new(),
+                lend: lent.then_some(proto::request::Lend {
+                    endpoint: None,
+                    session: 1,
+                    owner: 1,
+                    tokens: 4,
+                    stored: 0,
+                    root: None,
+                }),
+            }]
+        }
+        Arrival::Submitted(Request::Media(_)) | Arrival::TakenOver(_) => Vec::new(),
+    })
+}
+
+/// An engine a request left with a lend stays of use to that request until its continuation
+/// lands: `handed_back` resolves only once the request's `Landing` is dropped, a stream dropped
+/// without handing its release on releases it itself, and a request that left without a lend
+/// needs nothing more of the engine.
+#[tokio::test]
+async fn an_engine_is_handed_back_once_its_migrated_requests_land() {
+    let (client, _engine) = draining(2);
+    let (mut stream, _) = client.submit(request(4), None).await.unwrap();
+    assert!(matches!(
+        until_end(&mut stream).await.last(),
+        Some(Event::Migratable { .. })
+    ));
+    assert_eq!(client.in_flight(), 0);
+    // The request left; its continuation has not landed.
+    let landing = stream.landing();
+    drop(stream);
+    let waiting = tokio::time::timeout(std::time::Duration::from_millis(50), client.handed_back());
+    assert!(
+        waiting.await.is_err(),
+        "a request that left has not landed yet"
+    );
+    drop(landing);
+    tokio::time::timeout(std::time::Duration::from_secs(1), client.handed_back())
+        .await
+        .expect("the engine is handed back once its request landed");
+
+    // A stream dropped without a continuation releases its own request.
+    let (mut stream, _) = client.submit(request(4), None).await.unwrap();
+    let _ = until_end(&mut stream).await;
+    drop(stream);
+    tokio::time::timeout(std::time::Duration::from_secs(1), client.handed_back())
+        .await
+        .expect("a dropped stream's request leaves nothing to land");
+
+    // A request that left without a lend leaves nothing to land, whatever holds its stream.
+    let (mut stream, _) = client.submit(request(4), None).await.unwrap();
+    let _ = until_end(&mut stream).await;
+    let _landing = stream.landing();
+    tokio::time::timeout(std::time::Duration::from_secs(1), client.handed_back())
+        .await
+        .expect("a request that left without a lend needs nothing more of its engine");
+}

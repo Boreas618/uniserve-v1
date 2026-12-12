@@ -511,15 +511,18 @@ struct PendingPayload {
     waiter: Waiter,
 }
 
-/// The handover of quota on one GPU from a serving epoch of a deployment to the epoch that
-/// succeeds it, while an update prepares the successor.
+/// The handover of quota on one GPU from the epoch of a deployment that is leaving to one that
+/// stays: from a serving epoch to the epoch that succeeds it while an update prepares the
+/// successor, and back from a given-up target to the serving epoch once the update rolls back
+/// ([`Request::GiveUp`](::storage::protocol::Request::GiveUp)).
 ///
-/// The bytes the predecessor (`source`) releases while the server's reclaim demand stands against
-/// it are booked to the successor (`target`) in a [`Credit`]: they are free in the deployment's
-/// quota, and the predecessor's own raises must leave them free ([`Server::check_credit`]). The
-/// successor's occupancy draws on the credit as it grows. The handover ends, and the booking with
-/// it, when the successor is published or either epoch leaves the deployment
-/// ([`Handover::active`]).
+/// The bytes the leaving epoch (`source`) releases, while the server's reclaim demand stands
+/// against it or once it was given up, are booked to the staying one (`target`) in a [`Credit`]:
+/// they are free in the deployment's quota, and the leaving epoch's own raises must leave them
+/// free ([`Server::check_credit`]). The staying epoch's occupancy draws on the credit as it grows.
+/// The handover ends, and the booking with it, once its source no longer leaves or its target
+/// does ([`Handover::active`]): the successor is published, the update gives the successor up,
+/// or either epoch leaves the deployment.
 #[derive(
     Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize,
 )]
@@ -534,12 +537,10 @@ pub(super) struct Handover {
 }
 
 impl Handover {
-    /// Whether the update this handover belongs to still prepares: both epochs are the
-    /// deployment's under the claim the handover opened with, the source serves (published) and
-    /// the target does not yet. A published target owns the quota like any serving epoch, and a
-    /// retired or discarded epoch (a commit's predecessor, a rollback's target) holds nothing a
-    /// booking could protect.
-    fn active(self, store: &super::ledger::Store) -> bool {
+    /// Whether the handover still moves quota the way it was opened: both epochs are the
+    /// deployment's under the claim it opened with, and its source leaves while its target stays
+    /// ([`leaving`]). A retired or discarded epoch holds nothing a booking could protect.
+    fn active(self, store: &super::ledger::Store, given_up: &BTreeSet<GivenUp>) -> bool {
         store
             .ledger()
             .deployment(self.deployment)
@@ -547,12 +548,38 @@ impl Handover {
                 dep.claim == self.claim
                     && dep.epochs.contains(&self.source)
                     && dep.epochs.contains(&self.target)
-                    && dep.published.contains(&self.source)
-                    && !dep.published.contains(&self.target)
-                    && !dep.discarded.contains(&self.source)
-                    && !dep.discarded.contains(&self.target)
+                    && leaving(store, given_up, self.deployment, self.source)
+                    && !leaving(store, given_up, self.deployment, self.target)
             })
     }
+}
+
+/// An epoch of a deployment its head gave up under one of its claims
+/// ([`Request::GiveUp`](::storage::protocol::Request::GiveUp)): (deployment, claim, epoch).
+pub(super) type GivenUp = (DeploymentId, u64, u64);
+
+/// Whether `epoch` of `deployment` is leaving the deployment: an epoch the head holds, not
+/// discarded, that it gave up under the current claim, or a published epoch while an epoch the
+/// head holds and did not give up is not yet published (the successor an update prepares). The
+/// one reading of which epoch leaves, for both directions of a [`Handover`].
+pub(super) fn leaving(
+    store: &super::ledger::Store,
+    given_up: &BTreeSet<GivenUp>,
+    deployment: DeploymentId,
+    epoch: u64,
+) -> bool {
+    store.ledger().deployment(deployment).is_some_and(|dep| {
+        let gave_up = |of: u64| given_up.contains(&(deployment, dep.claim, of));
+        dep.epochs.contains(&epoch)
+            && !dep.discarded.contains(&epoch)
+            && (gave_up(epoch)
+                || (dep.published.contains(&epoch)
+                    && dep.epochs.iter().any(|&other| {
+                        !dep.published.contains(&other)
+                            && !dep.discarded.contains(&other)
+                            && !gave_up(other)
+                    })))
+    })
 }
 
 /// What one ledger input may move on the quota of a deployment's handovers on one GPU, read
@@ -601,9 +628,11 @@ fn stated_reservations(
 
 /// Thin event-driven RPC shell owning [`ReclaimQueue`] and suspended [`Waiter`] payloads.
 pub(super) struct Coordinator {
-    /// The quota handovers open between a serving epoch and its successor, with the bytes booked
-    /// to the successor ([`Handover`]).
+    /// The quota handovers open from a leaving epoch to a staying one, with the bytes booked to
+    /// the staying one ([`Handover`]).
     credits: BTreeMap<Handover, Credit>,
+    /// The epochs the deployments' heads gave up and that the ledger still holds ([`GivenUp`]).
+    given_up: BTreeSet<GivenUp>,
     queue: ReclaimQueue,
     next_req: u64,
     pending: BTreeMap<u64, PendingPayload>,
@@ -645,6 +674,9 @@ pub(in crate::server) struct ReclaimBoundary {
     /// states none, and its successor opens them again with the next demand.
     #[serde(default)]
     credits: Vec<(Handover, Credit)>,
+    /// The epochs given up at the boundary. A predecessor that knows none states none.
+    #[serde(default)]
+    given_up: Vec<GivenUp>,
     pub(in crate::server) image: ReclaimImage,
     pub(in crate::server) next_req: u64,
     pub(in crate::server) in_flight_reclaim: Vec<(LocationId, DeploymentId, u64, u64)>,
@@ -657,6 +689,7 @@ impl MustBeEmpty for Coordinator {
     fn is_empty(&self) -> bool {
         let Self {
             credits: _,
+            given_up: _,
             queue,
             next_req: _,
             pending,
@@ -774,7 +807,7 @@ impl Coordinator {
             let mut released: BTreeMap<u64, u64> = BTreeMap::new();
             let mut drawn: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
             for pair in pairs {
-                if !pair.active(store) {
+                if !pair.active(store, &self.given_up) {
                     if let Some(credit) = self.credits.remove(&pair) {
                         tracing::info!(
                             ?gpu,
@@ -796,10 +829,14 @@ impl Coordinator {
                 let left = released
                     .entry(pair.source)
                     .or_insert_with(|| moved(pair.source).0);
+                // A given-up source books every byte it releases: giving it up is the demand.
                 if *left > 0
-                    && self
-                        .queue
-                        .has_demand_targeting(gpu, deployment, pair.source)
+                    && (self
+                        .given_up
+                        .contains(&(deployment, pair.claim, pair.source))
+                        || self
+                            .queue
+                            .has_demand_targeting(gpu, deployment, pair.source))
                 {
                     credit.released(*left);
                     tracing::info!(
@@ -846,6 +883,7 @@ impl Coordinator {
     pub(super) fn new() -> io::Result<Self> {
         Ok(Self {
             credits: BTreeMap::new(),
+            given_up: BTreeSet::new(),
             queue: ReclaimQueue::new(),
             next_req: 1,
             pending: BTreeMap::new(),
@@ -863,6 +901,7 @@ impl Coordinator {
     pub(super) fn checkpoint_boundary(&self, _empty: &EmptyWitness<Self>) -> ReclaimBoundary {
         let Self {
             credits,
+            given_up,
             queue,
             next_req,
             pending: _,
@@ -878,6 +917,7 @@ impl Coordinator {
                 .iter()
                 .map(|(pair, credit)| (*pair, *credit))
                 .collect(),
+            given_up: given_up.iter().copied().collect(),
             image: queue.image(),
             next_req: *next_req,
             in_flight_reclaim: in_flight_reclaim
@@ -895,6 +935,7 @@ impl Coordinator {
     pub(super) fn restore(boundary: ReclaimBoundary) -> io::Result<Self> {
         let ReclaimBoundary {
             credits,
+            given_up,
             image,
             next_req,
             in_flight_reclaim,
@@ -915,6 +956,7 @@ impl Coordinator {
         })?;
         Ok(Self {
             credits: credits.into_iter().collect(),
+            given_up: given_up.into_iter().collect(),
             queue,
             next_req: next_req.max(1),
             pending: BTreeMap::new(),
@@ -1203,6 +1245,10 @@ impl Server {
     /// releases any standing demands targeting it so pending waiters converge immediately without
     /// waiting on a retired epoch that can never reply to `Event::Reclaim`.
     pub(super) fn reclaim_epoch_retired(&mut self, deployment: DeploymentId, epoch: u64) {
+        // A retired epoch leaves nothing to give up: its storage ended with it.
+        self.reclaim
+            .given_up
+            .retain(|&(of, _, gave)| (of, gave) != (deployment, epoch));
         self.reclaim.clear_epoch_reclaim_notified(deployment, epoch);
         self.step_reclaim(ReclaimInput::EpochRetired { deployment, epoch });
         let demand_gpus: Vec<LocationId> = self
@@ -3241,13 +3287,110 @@ impl Server {
                 target,
                 claim,
             };
-            if target != source && pair.active(&self.store) {
+            if target != source && pair.active(&self.store, &self.reclaim.given_up) {
                 self.reclaim.credits.entry(pair).or_default();
             }
         }
     }
 
-    /// The bytes on `gpu` booked to the successors of `source` of `deployment`.
+    /// `give_up`: see [`Request::GiveUp`](::storage::protocol::Request::GiveUp). Refused unless
+    /// the caller holds the deployment's claim and every epoch listed is held and not published.
+    ///
+    /// Every handover that books to a given-up epoch ends here, its unused bytes returning to the
+    /// deployment's quota; on each GPU where the epoch held such a booking or storage of its own,
+    /// a handover opens from it to each published epoch of the deployment, so what it releases
+    /// from now on is booked to them. The waiting admissions of those GPUs are judged again.
+    pub(super) fn give_up(
+        &mut self,
+        id: ClientId,
+        deployment: &str,
+        epochs: &[u64],
+    ) -> Result<Handling, (ErrorKind, String)> {
+        if !self.claim_held_by(deployment, id) {
+            return Err(invalid(
+                "only the claiming head gives up its deployment's epochs",
+            ));
+        }
+        let Some(dep_id) = self.store.names.find_deployment(deployment) else {
+            return Err(invalid("the deployment holds no claim on this host"));
+        };
+        let Some(dep) = self.store.ledger().deployment(dep_id) else {
+            return Err(invalid("the deployment holds no claim on this host"));
+        };
+        let claim = dep.claim;
+        if let Some(epoch) = epochs
+            .iter()
+            .find(|epoch| !dep.epochs.contains(epoch) || dep.published.contains(epoch))
+        {
+            return Err(invalid(&format!(
+                "epoch {epoch} is not an unpublished epoch the head holds: only those are given up"
+            )));
+        }
+        let published: Vec<u64> = dep.published.clone();
+        for &epoch in epochs {
+            self.reclaim.given_up.insert((dep_id, claim, epoch));
+        }
+
+        // The bookings to the given-up epochs end, and the reverse handovers open where they
+        // took quota.
+        let mut gpus: BTreeSet<LocationId> = BTreeSet::new();
+        let ended: Vec<Handover> = self
+            .reclaim
+            .credits
+            .keys()
+            .filter(|pair| pair.deployment == dep_id && epochs.contains(&pair.target))
+            .copied()
+            .collect();
+        for pair in ended {
+            if let Some(credit) = self.reclaim.credits.remove(&pair) {
+                tracing::info!(
+                    gpu = ?pair.gpu,
+                    deployment,
+                    source = pair.source,
+                    target = pair.target,
+                    released = credit.recovered(),
+                    unused = credit.remaining(),
+                    "a given-up epoch's booking returned to the deployment's quota"
+                );
+            }
+            gpus.insert(pair.gpu);
+        }
+        for gpu in 0..GPUS {
+            if epochs
+                .iter()
+                .any(|&epoch| self.store.tally().exclusive_bytes(dep_id, gpu, epoch) > 0)
+            {
+                gpus.insert(gpu);
+            }
+        }
+        for &gpu in &gpus {
+            for &source in epochs {
+                for &target in &published {
+                    let pair = Handover {
+                        gpu,
+                        deployment: dep_id,
+                        source,
+                        target,
+                        claim,
+                    };
+                    if pair.active(&self.store, &self.reclaim.given_up) {
+                        self.reclaim.credits.entry(pair).or_default();
+                    }
+                }
+            }
+            self.reclaim.note_freed_gpu(gpu);
+        }
+        tracing::info!(
+            deployment,
+            ?epochs,
+            gpus = gpus.len(),
+            "the head gave up epochs of its deployment"
+        );
+        self.on_any_gpu_space_freed();
+        Ok(Handling::ok(Response::GivenUp))
+    }
+
+    /// The bytes on `gpu` booked away from `source` of `deployment`, which leaves.
     fn booked_against(&self, gpu: LocationId, deployment: DeploymentId, source: u64) -> u64 {
         self.reclaim
             .credits
@@ -3260,8 +3403,8 @@ impl Server {
             })
     }
 
-    /// Refuses a raise of `add` bytes inside the quota on `gpu` by an epoch whose released bytes
-    /// are booked to its successor, unless the raise fits beside them: the quota and the device
+    /// Refuses a raise of `add` bytes inside the quota on `gpu` by a leaving epoch whose released
+    /// bytes are booked to an epoch that stays, unless the raise fits beside them: the quota and the device
     /// must hold `add` and the booked bytes together. The refusal states the bytes the raise
     /// lacks. An epoch nothing is booked against, and a caller that is no epoch, pass.
     pub(super) fn check_credit(
@@ -3297,7 +3440,7 @@ impl Server {
             ErrorKind::Quota,
             format!(
                 "epoch {source} lacks {missing} bytes on GPU {name} to take {add} more: \
-                 {booked} bytes it released are booked to the epoch that succeeds it"
+                 {booked} bytes it released are booked to the epoch that stays"
             ),
         ))
     }

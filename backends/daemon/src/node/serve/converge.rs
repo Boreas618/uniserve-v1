@@ -229,11 +229,7 @@ impl Node {
         }
 
         // 2. Enforce `Handover.tla::Quiescent` and `Handover.tla::Moved` before freezing.
-        if let Err(error) = leader
-            .updater()
-            .wait_quiescent(Duration::from_secs(60))
-            .await
-        {
+        if let Err(error) = leader.updater().wait_quiescent().await {
             return rollback(format!("{error:#}")).await;
         }
         if leader.has_engines_on(&current_leader) {
@@ -588,6 +584,11 @@ impl Node {
                         proto::admin::FailureKind::Decision,
                         INTERRUPTED.to_owned(),
                     ));
+                    // The change ends with its update: the daemon refuses an exec, and the
+                    // deployment its next change, until the rollback stopped the targets and
+                    // released what they held. The rollback's end is the daemon's own to bring
+                    // about ([`hlse_core::updater::EngineReport::HandedBack`]), so the wait ends.
+                    let _ = leader.updater().settled(id).await;
                     return Err(ChangeError::new(INTERRUPTED));
                 }
             }
@@ -844,12 +845,7 @@ impl Node {
         // A rolled-back or abandoned update may still be finishing its target-stop cleanup
         // effects (`Stage::Abandoned` / `Stage::RolledBack`) when `converge` returns `Err`.
         // Wait for those terminal effects to settle before capturing the exec handoff.
-        if let Err(error) = live
-            .leader
-            .updater()
-            .wait_quiescent(Duration::from_secs(30))
-            .await
-        {
+        if let Err(error) = live.leader.updater().wait_quiescent().await {
             warn!(
                 "waiting for the rolled-back update to settle before executing previous image: \
                  {error:#}"

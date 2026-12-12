@@ -338,6 +338,13 @@ pub enum EngineReport {
         host: String,
     },
     Fault(Failure),
+    /// The daemon's own account of a rolled-back epoch update's target, which the engine does
+    /// not report: no request the daemon routed to it is in flight there any more, and every
+    /// request that left it either ended or generates on the engine that serves next. The target
+    /// is then of no use to any request, so the rollback stops it as it stops a target that
+    /// reported `Drained`, without waiting for the target's own drain, which may wait on what
+    /// only the target's end releases.
+    HandedBack,
 }
 
 /// One event from a supervised engine process.

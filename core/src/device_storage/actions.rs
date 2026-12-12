@@ -431,6 +431,7 @@ pub(crate) open spec fn spec_take(pre: DeviceStorageSpec, post: DeviceStorageSpe
     post == pre || match input {
         Input::HeadConnect { head, deployment } => spec_head_connect(pre, post, head, deployment),
         Input::HeadDisconnect { head } => spec_head_disconnect(pre, post, head),
+        Input::HeadMove { from, to } => spec_head_move(pre, post, from, to),
         Input::Claim { head, claimant, scopes, epoch, retire, .. } =>
             spec_claim(pre, post, head, claimant, scopes@.to_set(), epoch, retire@.to_set()) || spec_claim_wait(pre, post, head),
         Input::Unclaim { head, epoch, scopes } => spec_unclaim(pre, post, head, epoch, scopes@.to_set()),
@@ -720,6 +721,7 @@ impl Machine for DeviceStorage {
         match input {
             Input::HeadConnect { head, deployment } => self.do_head_connect(head, deployment),
             Input::HeadDisconnect { head } => self.do_head_disconnect(head),
+            Input::HeadMove { from, to } => self.do_head_move(from, to),
             Input::Claim { head, claimant, scopes, epoch, retire, secret } =>
                 self.do_claim(head, claimant, &scopes, epoch, &retire, secret),
             Input::Unclaim { head, epoch, scopes } => self.do_unclaim(head, epoch, &scopes),

@@ -1115,6 +1115,57 @@ impl DeviceStorage {
         }
     }
 
+    /// `HeadMove`: the connected head `to` takes the claim of its deployment over from the
+    /// connected head `from` that holds it; any other input of the kind changes nothing.
+    pub(crate) fn do_head_move(&mut self, from: HeadId, to: HeadId)
+        requires
+            old(self).wf_struct(),
+            old(self).spec_view().spec_inv(),
+        ensures
+            stepped(*old(self), *final(self), Input::HeadMove { from, to }),
+    {
+        proof { lemma_grew_refl(old(self).queued()); }
+        let (f_idx, t_idx) = match (self.find_head(from), self.find_head(to)) {
+            (Some(f), Some(t)) => (f, t),
+            _ => {
+                proof { lemma_effects_quiet(old(self).spec_view(), self.spec_view(), Seq::empty()); }
+                return;
+            }
+        };
+        let (dep_id, from_connected) = self.heads[f_idx].1;
+        let (to_dep, to_connected) = self.heads[t_idx].1;
+        if from == to || !from_connected || !to_connected || to_dep != dep_id {
+            proof { lemma_effects_quiet(old(self).spec_view(), self.spec_view(), Seq::empty()); }
+            return;
+        }
+        let d_idx = match self.find_dep(dep_id) {
+            Some(idx) => idx,
+            None => {
+                proof { lemma_effects_quiet(old(self).spec_view(), self.spec_view(), Seq::empty()); }
+                return;
+            }
+        };
+        if self.deployments[d_idx].1.head != Some(from) || self.deployments[d_idx].1.claim == 0 {
+            proof { lemma_effects_quiet(old(self).spec_view(), self.spec_view(), Seq::empty()); }
+            return;
+        }
+        let ghost pre_deps = self.deployments@;
+        self.deployments[d_idx].1.head = Some(to);
+        proof {
+            lemma_kv_field_update(pre_deps, self.deployments@, d_idx as int);
+            let pre = old(self).spec_view();
+            let post = self.spec_view();
+            assert(post.deployments =~= pre.deployments.insert(
+                dep_id,
+                SpecDep { head: Some(to), ..pre.deployments[dep_id] },
+            ));
+            assert(spec_head_move(pre, post, from, to));
+            lemma_step_misc_preserves(pre, post);
+            assert(appended(old(self).queued(), self.queued()) =~= Seq::<Output>::empty());
+            lemma_effects_quiet(pre, post, Seq::empty());
+        }
+    }
+
     pub(crate) fn do_head_disconnect(&mut self, head: HeadId)
         requires
             old(self).wf_struct(),

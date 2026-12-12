@@ -54,6 +54,7 @@ fn input(w: &[&str]) -> Input {
     match w[0] {
         "head_connect" => Input::HeadConnect { head: num(w[1]), deployment: num(w[2]) },
         "head_disconnect" => Input::HeadDisconnect { head: num(w[1]) },
+        "head_move" => Input::HeadMove { from: num(w[1]), to: num(w[2]) },
         "claim" => Input::Claim {
             head: num(w[1]),
             claimant: num(w[2]),

@@ -372,6 +372,17 @@ HeadDisconnect(h) ==
                                 THEN [task[t] EXCEPT !.cancel = TRUE] ELSE task[t]]
     /\ UNCHANGED <<proc, shot, ten, sto, limits, outsideLimits, res, lost, wonly, ts, rs, room>>
 
+(* The connected head `t` takes its deployment's claim over from the       *)
+(* connected head `f` that holds it (`Request::TakeClaim`): `t` becomes the *)
+(* deployment's head, and the claim, its epochs and everything they hold    *)
+(* stay as they are. `f` stays connected, holding nothing of the claim, and *)
+(* keeps the tasks and sessions it opened until its connection closes.      *)
+HeadMove(f, t) ==
+    /\ f # t /\ hconn[f] /\ hconn[t] /\ HeadOf[t] = HeadOf[f]
+    /\ dep[HeadOf[f]].head = f /\ dep[HeadOf[f]].claim > 0
+    /\ dep' = [dep EXCEPT ![HeadOf[f]].head = t]
+    /\ UNCHANGED <<hconn, proc, shot, ten, sto, limits, outsideLimits, res, lost, wonly, sess, ts, task, rs, room>>
+
 (* The processes that hold access to a deployment's tensors: their writer, *)
 (* a standby, or a process that wrote one and whose fence did not end.      *)
 Holders(d) ==
@@ -1265,6 +1276,7 @@ FreeStorage == CHOOSE s \in Storages : ~sto[s].on
 Next ==
     \/ \E h \in Heads :
         \/ HeadConnect(h) \/ HeadDisconnect(h) \/ ClaimWait(h)
+        \/ \E t \in Heads : HeadMove(h, t)
         \/ \E cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :
               e \notin R /\ Claim(h, cl, S, e, R)
         \/ \E e \in Epochs, S \in SUBSET Scopes : S # {} /\ Unclaim(h, e, S)

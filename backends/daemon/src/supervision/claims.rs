@@ -677,6 +677,39 @@ impl ClaimHolder {
         self.claim.as_ref().map(|(client, _)| client.version())
     }
 
+    /// Moves the node's claim to a connection in this image's window of the storage protocol, when
+    /// the connection holding it agreed on an older version: the claim's connection crosses every
+    /// change of the daemon's image and of its Storage Server's unchanged, so without this step
+    /// it would speak the version of the image that first claimed the node for as long as the
+    /// node serves ([`storage::ClaimClient::upgrade`]). Called once the deployment is committed
+    /// to this image: before then a rollback executes the previous image again, whose window may
+    /// not hold the newer version (its Storage Server's successor would refuse the connection).
+    /// A claim it cannot move stays where it is, with a warning.
+    pub(crate) fn upgrade(&mut self) {
+        let Some((client, _)) = &mut self.claim else {
+            return;
+        };
+        let held = client.version();
+        let moved = storage::socket(&self.runtime, &self.deployment)
+            .map_err(anyhow::Error::from)
+            .and_then(|socket| client.upgrade(&socket).map_err(anyhow::Error::from));
+        match moved {
+            Ok(Some(version)) => tracing::info!(
+                deployment = %self.deployment,
+                from = held,
+                to = version,
+                "the node's claim moved to a connection of this image's storage protocol"
+            ),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(
+                deployment = %self.deployment,
+                version = client.version(),
+                error = format!("{error:#}"),
+                "the node's claim could not move to a connection of this image's storage protocol"
+            ),
+        }
+    }
+
     /// Whether this node already holds an open deployment claim connection at its Storage Server.
     pub(crate) fn has_claim(&self) -> bool {
         self.claim.is_some()
@@ -699,6 +732,22 @@ impl ClaimHolder {
     ) -> anyhow::Result<()> {
         self.held(deployment)?.publish(epochs.to_vec())?;
         Ok(())
+    }
+
+    /// Gives up the unpublished `epochs` of `deployment` at this node's Storage Server
+    /// (`Request::GiveUp`), over the claim this daemon holds. `Ok(false)` from a server that
+    /// predates the request.
+    ///
+    /// # Errors
+    ///
+    /// Fails when this daemon holds no claim of the deployment, or the server cannot be reached
+    /// or refuses.
+    pub(crate) fn give_up_epochs(
+        &mut self,
+        deployment: &str,
+        epochs: &[u64],
+    ) -> anyhow::Result<bool> {
+        Ok(self.held(deployment)?.give_up(epochs.to_vec())?)
     }
 
     /// Has this node's Storage Server keep the weights alone of `epochs` of

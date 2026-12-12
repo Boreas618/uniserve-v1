@@ -934,6 +934,10 @@ impl LeaderService {
                 }
                 SwitchoverOp::MemberExecCommit => {
                     self.local.supervisor.clear_previous();
+                    // The deployment is committed to this image and never executes the previous
+                    // one again: the node's claim speaks the newest version this image and its
+                    // Storage Server share from now on.
+                    self.local.claims.upgrade();
                     for member in &mut self.members {
                         if !member.supports_exec {
                             continue;
@@ -1460,6 +1464,7 @@ fn target_host(request: &Request) -> Option<&str> {
         Some(request::Kind::ThrottleTransfers(throttle)) => Some(throttle.host.as_str()),
         Some(request::Kind::ExpirePending(expire)) => Some(expire.host.as_str()),
         Some(request::Kind::PublishEpochs(publish)) => Some(publish.host.as_str()),
+        Some(request::Kind::GiveUpEpochs(give_up)) => Some(give_up.host.as_str()),
         Some(request::Kind::ConfigureStorage(configure)) => Some(configure.host.as_str()),
         Some(request::Kind::Spans(query)) => Some(query.host.as_str()),
         Some(request::Kind::CopySource(copy)) => Some(copy.host.as_str()),

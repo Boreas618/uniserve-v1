@@ -423,7 +423,8 @@ impl Updater {
                     }
                 }
             }
-            (Stage::Switching, true, EngineReport::Drained { .. }) => {
+            (Stage::Switching, true, EngineReport::Drained { .. })
+            | (Stage::Switching, true, EngineReport::HandedBack) => {
                 if let Some(mut u) = self.active.take() {
                     if let ActiveForm::Epoch(mut t) = u.form {
                         let ghost tlen = t.targets@.len();
