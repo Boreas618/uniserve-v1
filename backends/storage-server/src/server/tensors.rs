@@ -361,12 +361,25 @@ impl Server {
             return Ok(held);
         }
         let prev_usage = self.device_total_usage(location);
+        // The bytes this statement lowers of each item, read before the ledger takes it: the
+        // owner's reservations that wait on this GPU were stated over what it held until now.
+        let lowered: Vec<(StorageTag, u64)> = items
+            .iter()
+            .filter_map(|&(tag, bytes)| {
+                let held = self.current_booked(owner, location, tag.slot_id()?);
+                (bytes < held).then(|| (tag, held - bytes))
+            })
+            .collect();
         match self.try_reserve_immediate(id, owner, gpu, (total, limit, outside_limit), items) {
             Ok(handling) => {
                 if matches!(owner, WindowOwner::TransferServer)
                     && self.transfer_staging_bytes_on(location) > 0
                 {
                     self.on_transfer_context_pinned(location);
+                }
+                if !lowered.is_empty() {
+                    self.reclaim
+                        .lower_pending_reservations(owner, location, &lowered);
                 }
                 if self.device_total_usage(location) < prev_usage {
                     self.reclaim.note_freed_gpu(location);
