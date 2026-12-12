@@ -2282,3 +2282,65 @@ fn offload_scans_only_target_epoch_bucket_in_multi_epoch_retained_table() {
     );
     assert!(m.tensor(key(1), 0).is_some());
 }
+
+/// A connected head of the deployment takes the claim over from the head that holds it: it
+/// claims further epochs under the same token, keeping the epochs and the processes that state
+/// the token, and the head it took the claim from holds nothing of it. A head of no claim, or one
+/// not connected, takes nothing over.
+#[test]
+fn a_head_takes_the_claim_over_with_its_epochs_and_token() {
+    let mut m = DeviceStorage::new(vec![]);
+    for head in [1, 2] {
+        m.take(Input::HeadConnect {
+            head,
+            deployment: 1,
+        });
+    }
+    // No claim yet: nothing to take over.
+    m.take(Input::HeadMove { from: 1, to: 2 });
+    assert_eq!(m.deployment(1).and_then(|d| d.head), None);
+
+    m.take(Input::Claim {
+        head: 1,
+        claimant: 0,
+        scopes: vec![1],
+        epoch: 1,
+        retire: vec![],
+        secret: SECRET,
+    });
+    let _ = outputs(&mut m);
+    let before = m.deployment(1).cloned().expect("the claimed deployment");
+
+    // A head that does not hold the claim moves nothing.
+    m.take(Input::HeadMove { from: 2, to: 1 });
+    assert_eq!(m.deployment(1), Some(&before));
+
+    m.take(Input::HeadMove { from: 1, to: 2 });
+    assert_eq!(outputs(&mut m), vec![]);
+    let after = m.deployment(1).cloned().expect("the claimed deployment");
+    assert_eq!(after.head, Some(2));
+    assert_eq!(
+        (after.claim, after.secret, &after.epochs),
+        (before.claim, before.secret, &before.epochs)
+    );
+
+    // The new head claims a further epoch under the same claim: no fence, the same token.
+    m.take(Input::Claim {
+        head: 2,
+        claimant: 0,
+        scopes: vec![1],
+        epoch: 2,
+        retire: vec![],
+        secret: SECRET + 1,
+    });
+    let claimed = m.deployment(1).cloned().expect("the claimed deployment");
+    assert_eq!(
+        (claimed.claim, claimed.secret),
+        (before.claim, before.secret)
+    );
+    assert!(claimed.epochs.contains(&1) && claimed.epochs.contains(&2));
+
+    // The head the claim left closes: the deployment keeps its head.
+    m.take(Input::HeadDisconnect { head: 1 });
+    assert_eq!(m.deployment(1).and_then(|d| d.head), Some(2));
+}

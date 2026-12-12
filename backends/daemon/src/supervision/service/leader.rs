@@ -934,6 +934,10 @@ impl LeaderService {
                 }
                 SwitchoverOp::MemberExecCommit => {
                     self.local.supervisor.clear_previous();
+                    // The deployment is committed to this image and never executes the previous
+                    // one again: the node's claim speaks the newest version this image and its
+                    // Storage Server share from now on.
+                    self.local.claims.upgrade();
                     for member in &mut self.members {
                         if !member.supports_exec {
                             continue;

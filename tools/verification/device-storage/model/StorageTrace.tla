@@ -89,6 +89,7 @@ Copies(keys) == {id \in Ids : id[1] \in keys /\ Exists(id)}
 Take(m) ==
     CASE m.in = "HeadConnect" -> HeadConnect(m.h)
       [] m.in = "HeadDisconnect" -> HeadDisconnect(m.h)
+      [] m.in = "HeadMove" -> HeadMove(m.f, m.t)
       [] m.in = "Claim" -> Claim(m.h, m.cl, m.scopes, m.e, m.retire) \/ ClaimWait(m.h)
       [] m.in = "Unclaim" -> Unclaim(m.h, m.e, m.scopes)
       [] m.in = "Publish" -> Publish(m.h, m.epochs)

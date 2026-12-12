@@ -139,6 +139,41 @@ pub open spec fn spec_head_connect(
     &&& post.sessions == pre.sessions
 }
 
+/// `HeadMove(f, t)` in `DeviceStorage.tla`: the connected head `to` of the deployment whose
+/// claim the connected head `from` holds becomes the deployment's head; nothing else changes.
+pub open spec fn spec_head_move(
+    pre: DeviceStorageSpec,
+    post: DeviceStorageSpec,
+    from: HeadId,
+    to: HeadId,
+) -> bool {
+    &&& from != to
+    &&& pre.heads.contains_key(from)
+    &&& pre.heads[from].1
+    &&& pre.heads.contains_key(to)
+    &&& pre.heads[to].1
+    &&& pre.heads[to].0 == pre.heads[from].0
+    &&& {
+        let d = pre.heads[from].0;
+        &&& pre.deployments.contains_key(d)
+        &&& pre.deployments[d].head == Some(from)
+        &&& pre.deployments[d].claim > 0
+        &&& post.deployments == pre.deployments.insert(d, SpecDep { head: Some(to), ..pre.deployments[d] })
+    }
+    &&& post.heads == pre.heads
+    &&& post.procs == pre.procs
+    &&& post.tensors == pre.tensors
+    &&& post.storages == pre.storages
+    &&& post.limits == pre.limits
+    &&& post.lost == pre.lost
+    &&& post.weights_only == pre.weights_only
+    &&& post.ts_res == pre.ts_res
+    &&& post.gpu_locations == pre.gpu_locations
+    &&& post.device_room == pre.device_room
+    &&& post.outside_limits == pre.outside_limits
+    &&& post.sessions == pre.sessions
+}
+
 /// The sessions `sessions` once their opener `head` is gone: each closes once the engine's
 /// processes are out.
 pub open spec fn spec_sessions_follow(
@@ -1867,6 +1902,7 @@ pub open spec fn spec_prune(
 pub open spec fn spec_next(pre: DeviceStorageSpec, post: DeviceStorageSpec) -> bool {
     ||| exists|h: HeadId, d: DeploymentId| spec_head_connect(pre, post, h, d)
     ||| exists|h: HeadId| spec_head_disconnect(pre, post, h)
+    ||| exists|f: HeadId, t: HeadId| spec_head_move(pre, post, f, t)
     ||| exists|h: HeadId| spec_claim_wait(pre, post, h)
     ||| exists|h: HeadId, cl: ClaimantId, scopes: Set<ScopeId>, ep: EpochId, ret: Set<EpochId>|
             spec_claim(pre, post, h, cl, scopes, ep, ret)

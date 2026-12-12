@@ -186,6 +186,7 @@ Forgettable == {{q \in Procs : ForgettableProc(q)}}
 
 SimHeadConnect(h) == TRUE /\ HeadConnect(h) /\ Same
 SimHeadDisconnect(h) == TRUE /\ HeadDisconnect(h) /\ Same
+SimHeadMove(h, t) == TRUE /\ HeadMove(h, t) /\ Same
 SimClaimWait(h) == TRUE /\ ClaimWait(h) /\ Same
 (* A claim by a head that does not hold the deployment, and one by its head.  *)
 SimClaim(h, cl, S, e, R) == dep[HeadOf[h]].head # h /\ e \notin R /\ Claim(h, cl, S, e, R) /\ Same
@@ -302,6 +303,7 @@ SimSpec == Init /\ mvsrc = [t \in Storages |-> 0] /\ batch = {{}} /\ [][SimNext]
 SIM_NEXT: tuple[tuple[str, str], ...] = (
     ("HeadConnect", r"\E h \in Heads : SimHeadConnect(h)"),
     ("HeadDisconnect", r"\E h \in Heads : SimHeadDisconnect(h)"),
+    ("HeadMove", r"\E h, t \in Heads : SimHeadMove(h, t)"),
     ("ClaimWait", r"\E h \in Heads : SimClaimWait(h)"),
     (
         "Claim",
@@ -830,6 +832,9 @@ class Replay:
                     )
                 )
         return self.take(f"head_disconnect {sym.head[h]}"), lambda r: closes
+
+    def on_head_move(self, pre: Tla, post: Tla, h: Any, t: Any) -> Any:
+        return self.take(f"head_move {self.sym.head[h]} {self.sym.head[t]}"), lambda r: []
 
     def on_claim_wait(self, pre: Tla, post: Tla, h: Any) -> Any:
         # A claim of a head that does not hold the deployment, with victims: its

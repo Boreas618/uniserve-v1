@@ -87,7 +87,7 @@ Every interface between a deployment's processes is spoken in a version window (
 | Storage Server protocol | `storage::protocol::VERSIONS` | Each connection's `Hello` |
 | Buffer pool runtime interface | `storage::runtime::VERSIONS` | Each session's `Open` |
 
-A daemon `Switchover` proceeds only when the next image's windows hold every version its connections and sessions agreed on ([admin](admin.md#dual-process-daemon-switchover)).
+A daemon `Switchover` proceeds only when the next image's windows hold every version its connections and sessions agreed on ([admin](admin.md#dual-process-daemon-switchover)). The node's claim connection crosses every change of the daemon's image and of its Storage Server unchanged, so once the deployment is committed to a new image (its update converged, and the previous image is no longer kept to execute again), the daemon opens a connection in its own window and moves the claim there with `Request::TakeClaim` (protocol version 61): the server makes the new connection the deployment's head at once, keeping the claim, its token and its epochs, and ends the old connection's sending side only after writing everything it owed it, which the daemon reads to its end. Before the commit the claim stays on the old connection, because a rollback executes the previous image again, whose window may not hold the newer version. A consequence is that a cross-build update from an image whose claim speaks version 59 cannot give its target up (`Request::GiveUp`, version 60) if it rolls back before it commits; every later update can.
 
 ## The threads of a main process
 

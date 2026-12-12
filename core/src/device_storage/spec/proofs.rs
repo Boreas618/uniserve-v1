@@ -1809,6 +1809,7 @@ pub(crate) proof fn lemma_step_misc_preserves(
         pre.spec_inv(),
         (exists|h: HeadId, d: DeploymentId| spec_head_connect(pre, post, h, d))
         || (exists|h: HeadId| spec_head_disconnect(pre, post, h))
+        || (exists|f: HeadId, t: HeadId| spec_head_move(pre, post, f, t))
         || (exists|h: HeadId| spec_claim_wait(pre, post, h))
         || (exists|h: HeadId, eps: Set<EpochId>| spec_publish(pre, post, h, eps))
         || (exists|p: ProcId, id: ProcIdentity, ep: EpochId, c: nat| spec_launch_proc(pre, post, p, id, ep, c))

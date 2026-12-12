@@ -2,7 +2,7 @@
 //! lasts while the client lives and crosses to another process with its
 //! connection.
 
-use ::storage::protocol::ErrorKind;
+use ::storage::protocol::{ErrorKind, Request, Response, Role, VERSIONS};
 use ::storage::{ClaimClient, ClaimSnapshot, Claimant, Error, Mode};
 use service::{Checkpointable, FdTable};
 
@@ -99,4 +99,100 @@ fn a_claim_crosses_to_a_successor_with_its_connection() {
     assert!(usage.quotas.is_empty(), "{:?}", usage.quotas);
     let peer = successor.status().unwrap().endpoints.peer;
     assert_eq!(peer.map(|peer| peer.to_string()), Some(server.tcp.clone()));
+}
+
+/// A claim that crossed from an image of an older storage protocol moves to a connection of this
+/// build's newest one: the server makes the new connection the head at once, with the claim's
+/// token, its epochs and the processes that state the token unchanged, and ends the connection
+/// that held the claim once it wrote what it owed it.
+#[test]
+fn a_claim_moves_to_a_connection_of_the_newest_protocol_with_its_token_and_epochs() {
+    let server = Running::with_children(None);
+    let mut claim = ClaimClient::connect(&server.socket, "model").unwrap();
+    let token = claim
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    let mut rank = epoch_worker(&server.socket, scope("text", 0), 1, token);
+
+    // The image that first claimed the node spoke an older version: its snapshot states it.
+    let mut fds = FdTable::new();
+    let mut snap = claim.checkpoint(&mut fds).unwrap();
+    snap.version = VERSIONS.newest() - 1;
+    let mut successor = <ClaimClient as Checkpointable>::restore(snap, &mut fds, &()).unwrap();
+    assert_eq!(successor.version(), VERSIONS.newest() - 1);
+
+    assert_eq!(
+        successor.upgrade(&server.socket).unwrap(),
+        Some(VERSIONS.newest())
+    );
+    assert_eq!(successor.version(), VERSIONS.newest());
+    // Speaking the newest version already, the claim stays where it is.
+    assert_eq!(successor.upgrade(&server.socket).unwrap(), None);
+
+    // The new connection holds the claim under the same token: the epoch it holds stays held, a
+    // further epoch is claimed under the token, and the worker that states it is still served.
+    assert_eq!(
+        successor
+            .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+            .unwrap(),
+        token
+    );
+    assert_eq!(
+        successor
+            .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
+            .unwrap(),
+        token
+    );
+    let (found, _) = rank.get(vec![key(1)], Mode::Read, Vec::new()).unwrap();
+    assert_eq!(found.missing, vec![key(1)]);
+
+    // The claim is held by a connected head: no other head takes the deployment.
+    let mut rival = ClaimClient::connect(&server.socket, "model").unwrap();
+    match rival.claim(Claimant::Head, 3, vec![scope("text", 0)], Vec::new()) {
+        Err(Error::Server {
+            kind: ErrorKind::Claimed,
+            ..
+        }) => {}
+        other => panic!("a second head claimed a moved claim: {other:?}"),
+    }
+}
+
+/// Only the claim's holder moves it: a connection stating another token takes nothing over, and
+/// the claim stays with the connection that holds it.
+#[test]
+fn a_claim_is_taken_over_only_by_its_token() {
+    let server = Running::with_children(None);
+    let mut claim = ClaimClient::connect(&server.socket, "model").unwrap();
+    let token = claim
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+
+    let mut taking = ::storage::Client::connect(
+        &server.socket,
+        Role::Head {
+            deployment: "model".to_owned(),
+            epoch: 0,
+            generation: 0,
+            claim: None,
+        },
+    )
+    .unwrap();
+    let mut forged = token;
+    forged.0[0] ^= 1;
+    match taking.call(&Request::TakeClaim { claim: forged }, &[]) {
+        Ok((
+            Response::Error {
+                kind: ErrorKind::Invalid,
+                ..
+            },
+            _,
+        )) => {}
+        other => panic!("a forged token took the claim over: {other:?}"),
+    }
+    assert_eq!(
+        claim
+            .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
+            .unwrap(),
+        token
+    );
 }
