@@ -525,6 +525,14 @@ pub trait Runner: Forward {
         None
     }
 
+    /// The number of the generation whose shape the runner switched to and serves on trial, the
+    /// shape it replaced kept for a rollback; `None` while the runner serves no shape on trial.
+    /// The shape's graphs are the runner's own from its switch on ([`Forward::graphs`]), and they
+    /// serve the generation as a start's graphs do, so the trial is the runner's to state.
+    fn trial_shape(&self) -> Option<u64> {
+        None
+    }
+
     /// The function names the prepared shape serves, which batches name from its switch on;
     /// none while no shape is prepared.
     fn reshaped_functions(&self) -> &[String] {

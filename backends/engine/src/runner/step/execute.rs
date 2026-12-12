@@ -948,6 +948,10 @@ impl Runner for ModelRunner {
             .map(|(number, shape)| (number, &shape.graphs))
     }
 
+    fn trial_shape(&self) -> Option<u64> {
+        self.shapes.kept().map(|(number, _)| number)
+    }
+
     fn reshaped_functions(&self) -> &[String] {
         self.shapes
             .prepared()
