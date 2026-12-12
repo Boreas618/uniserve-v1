@@ -551,26 +551,6 @@ impl BufferPool {
         Some((found.space, found.unit_bytes, found.span()))
     }
 
-    /// Grants device region `region` the run of consecutive segments `run`, each with its
-    /// units, the first from unit `first`: all of them, or none with the refusal.
-    pub fn grant_segments(
-        &mut self,
-        region: u8,
-        first: u32,
-        run: &[(Segment, u32)],
-    ) -> (res: Result<(), String>)
-        requires
-            old(self).inv(),
-        ensures
-            final(self).inv(),
-            super::keeps_held(*old(self), *final(self)),
-            super::keeps_outputs(*old(self), *final(self)),
-            final(self).now_spec() == old(self).now_spec(),
-            final(self).num_regions_spec() == old(self).num_regions_spec(),
-    {
-        self.grant_segments_for(region, first, run, None)
-    }
-
     /// Core implementation of [`Self::grant_segments`] without updating `self.topology.mapped`.
     fn grant_segments_raw(
         &mut self,
@@ -1239,9 +1219,12 @@ impl BufferPool {
         }
     }
 
-    /// Grants `region` the run `run` from unit `first` on behalf of `by_epoch`, advancing
-    /// `self.topology.mapped` for open sessions of `by_epoch` and notifying peers whose cap rose.
-    pub fn grant_segments_for(
+    /// Grants device region `region` the run of consecutive segments `run`, each with its units,
+    /// the first from unit `first`: all of them, or none with the refusal. A grant on behalf of
+    /// epoch `by_epoch` raises `self.topology.mapped` only for the open sessions of that epoch;
+    /// a grant on behalf of no epoch (`None`) raises it for every open session. Peers whose cap
+    /// rose are notified (`Output::RegionCapLifted`).
+    pub fn grant_segments(
         &mut self,
         region: u8,
         first: u32,
@@ -1319,8 +1302,10 @@ impl BufferPool {
     }
 
     /// Withdraws `segment` from `region` on behalf of `by_epoch`, tightening `self.topology.mapped` for
-    /// open sessions of `by_epoch` to at most the withdrawn segment's starting unit.
-    pub fn withdraw_segment_for(
+    /// open sessions of `by_epoch` to at most the withdrawn segment's starting unit. A withdrawal on
+    /// behalf of no epoch (`None`, the server reclaiming an entry nothing live holds) first shrinks a
+    /// device region no session names to the withdrawn entry and closes it once it holds no unit.
+    pub fn withdraw_segment(
         &mut self,
         region: u8,
         segment: Segment,
@@ -1355,7 +1340,7 @@ impl BufferPool {
                 }
             }
         }
-        let withdrawn = self.withdraw_segment(region, segment);
+        let withdrawn = self.withdraw_tail(region, segment);
         if withdrawn.is_ok() {
             if by_epoch.is_none()
                 && (region as usize) < self.topology.regions.len()
@@ -1540,7 +1525,7 @@ impl BufferPool {
     }
 
     /// Withdraw the tail in the region's address space. Preserve the table if any of its units are occupied.
-    pub fn withdraw_segment(&mut self, region: u8, segment: Segment) -> (res: Result<(), String>)
+    pub(crate) fn withdraw_tail(&mut self, region: u8, segment: Segment) -> (res: Result<(), String>)
         requires
             old(self).inv(),
         ensures
