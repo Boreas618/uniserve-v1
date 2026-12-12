@@ -687,10 +687,11 @@ pub(crate) fn serves(
     serves_architecture(builtins, module, architecture)
 }
 
-/// Where a model loads from and onto: its checkpoint, the mesh of its ranks, each block's mesh
+/// Where a model loads from and onto: its checkpoint with the format its weights are read in
+/// (`load.format`: `auto`, `safetensors`, `dummy`, ...), the mesh of its ranks, each block's mesh
 /// with the weights no block reads, and the order of its experts.
 pub(crate) type Placement<'a> = (
-    &'a Arc<weights::Checkpoint>,
+    (&'a Arc<weights::Checkpoint>, &'a str),
     DeviceMesh,
     (&'a BTreeMap<String, DeviceMesh>, &'a [String]),
     &'a ExpertOrder,
@@ -710,7 +711,7 @@ pub(crate) fn acceptance(
 
 /// The model the deployment's `module` or the built-in packages' module `builtins` registers
 /// for `architecture`, opened over `checkpoint` at the rank's place `mesh` and read through
-/// `loader` in `load_format`; `bracketed` names the module functions the generation's probes
+/// `loader` in `load_format` (both of the placement); `bracketed` names the module functions the generation's probes
 /// attach to, `drafts` states how many speculative draft tokens the deployment proposes per
 /// step (`0` without speculation) and `acceptance` how its verifications accept them (the rule,
 /// how the drafter drafts and the synthetic rule's rates), which the model reads when it opens,
@@ -726,10 +727,9 @@ pub(crate) fn load_with_format(
     background: &Background,
     (builtins, module): (&Module, Option<&Module>),
     architecture: &str,
-    (checkpoint, mesh, (blocks, unread), order): Placement<'_>,
+    ((checkpoint, load_format), mesh, (blocks, unread), order): Placement<'_>,
     loader: &CheckpointLoader<'_>,
     bracketed: &[String],
-    load_format: &str,
     (drafts, acceptance): (u32, &hlse::progress::Acceptance),
 ) -> weights::Result<Arc<crate::package::PackageModel>> {
     let placed_in_blocks = !blocks.is_empty();
@@ -744,8 +744,7 @@ pub(crate) fn load_with_format(
     } = shapes::cached_probe(
         (builtins, module),
         architecture,
-        (checkpoint, mesh, (blocks, unread), order),
-        load_format,
+        ((checkpoint, load_format), mesh, (blocks, unread), order),
         (drafts, acceptance),
     )?;
     let Opened {
@@ -761,10 +760,9 @@ pub(crate) fn load_with_format(
         background,
         (builtins, module),
         architecture,
-        (checkpoint, mesh, (blocks, unread), order),
+        ((checkpoint, load_format), mesh, (blocks, unread), order),
         loader,
         bracketed,
-        load_format,
         (drafts, acceptance),
     )?;
     #[derive(Debug)]
@@ -871,10 +869,9 @@ pub(crate) fn open_with_format(
     background: &Background,
     (builtins, module): (&Module, Option<&Module>),
     architecture: &str,
-    (checkpoint, mesh, (blocks, unread), order): Placement<'_>,
+    ((checkpoint, load_format), mesh, (blocks, unread), order): Placement<'_>,
     loader: &CheckpointLoader<'_>,
     bracketed: &[String],
-    load_format: &str,
     (drafts, acceptance): (u32, &hlse::progress::Acceptance),
 ) -> weights::Result<Opened> {
     if !serves_architecture(builtins, module, architecture)? {
@@ -2293,14 +2290,13 @@ mod tests {
                 (builtins, Some(&deployment)),
                 "TestkitPlannedMedia",
                 (
-                    &checkpoint,
+                    (&checkpoint, "safetensors"),
                     hlse::mesh::DeviceMesh::WHOLE,
                     (&blocks, &[]),
                     &ops::family::ExpertOrder::new(),
                 ),
                 &loader,
                 &[],
-                "safetensors",
                 (0, &hlse::progress::Acceptance::default()),
             )
             .expect("load TestkitPlannedMedia");

@@ -324,13 +324,7 @@ enum PriorityJob {
     /// Asynchronously plan (if needed), capture, and pre-instantiate one cold bucket off the
     /// serving worker thread so live serving never blocks on `cuStreamBeginCapture` or
     /// `cuGraphInstantiateWithFlags`.
-    CaptureCold {
-        generation: u64,
-        epoch: u64,
-        kernels: Arc<Generation>,
-        serving: Option<Arc<Generation>>,
-        key: Key,
-    },
+    CaptureCold(ColdCapture),
     /// Promote or install renewed capture/planning pairs for `generation`, drop every superseded
     /// pair and replaced model off the serving worker thread, and settle `completion` once every
     /// old handle is released.
@@ -348,6 +342,18 @@ enum PriorityJob {
         generation: u64,
         done: std::sync::mpsc::SyncSender<()>,
     },
+}
+
+/// One cold bucket's asynchronous capture as the worker admitted it
+/// ([`Readiness::try_start_cold_capture`]): the bucket by runner, the generation it is captured
+/// under with the epoch of its admission, and the generation that serves beside it (`None` at
+/// warm-up).
+struct ColdCapture {
+    generation: u64,
+    epoch: u64,
+    kernels: Arc<Generation>,
+    serving: Option<Arc<Generation>>,
+    key: Key,
 }
 
 /// A worker's capture thread.
@@ -388,7 +394,6 @@ impl Capturer {
         let (work_tx, work_rx) = crossbeam_channel::unbounded::<Work>();
         let (priority_tx, priority_rx) = crossbeam_channel::unbounded::<PriorityJob>();
         let readiness_thread = Arc::clone(&readiness);
-        let mut instances = instances;
         let slot_id = NEXT_CAPTURER_SLOT.fetch_add(1, Ordering::Relaxed);
         let name = match device {
             Some(device) => format!("capture-s{slot_id}-d{}", device.0),
@@ -429,46 +434,31 @@ impl Capturer {
                 // load and every generation the thread captures, and the independent shape tiers
                 // planned on the device: the plans native modules build for a bucket's shapes on
                 // its first launch are built by its planning walk.
-                let (mut used, startup_planned) = planned;
-                let mut planned = PlannedTiers::from_startup(startup_planned);
-                let mut trial_instances: BTreeMap<(u64, usize), Pair> = BTreeMap::new();
-                let mut pending_drains: Vec<(u64, std::sync::mpsc::SyncSender<()>)> = Vec::new();
-                let mut deferred_work: VecDeque<Work> = VecDeque::new();
+                let (used, startup_planned) = planned;
+                let mut thread = CaptureThread {
+                    device,
+                    instances,
+                    trial_instances: BTreeMap::new(),
+                    queue: &queue,
+                    priority_rx,
+                    work_rx,
+                    deferred_work: VecDeque::new(),
+                    readiness: &readiness_thread,
+                    used,
+                    planned: PlannedTiers::from_startup(startup_planned),
+                    pending_drains: Vec::new(),
+                };
 
                 loop {
-                    drain_priority(background,
-                        device,
-                        (&mut instances, &mut trial_instances),
-                        None,
-                        (&queue, &priority_rx, &work_rx, &mut deferred_work),
-                        &readiness_thread,
-                        (&mut used, &mut planned),
-                        &mut pending_drains,
-                    );
-                    flush_drains(
-                        &work_rx,
-                        &mut deferred_work,
-                        &mut trial_instances,
-                        &mut planned,
-                        &readiness_thread,
-                        &mut pending_drains,
-                    );
+                    thread.drain_priority(background, None);
+                    thread.flush_drains();
 
-                    if let Some(work) = deferred_work.pop_front() {
+                    if let Some(work) = thread.deferred_work.pop_front() {
                         let generation = work.kernels.number();
                         if !work.cancelled.load(Ordering::Acquire)
                             && readiness_thread.start_bg_work_for(generation)
                         {
-                            capture(background,
-                                device,
-                                (&mut instances, &mut trial_instances),
-                                &queue,
-                                (&priority_rx, &work_rx, &mut deferred_work),
-                                &readiness_thread,
-                                work,
-                                (&mut used, &mut planned),
-                                &mut pending_drains,
-                            );
+                            thread.capture(background, work);
                             // `work` has been moved into `capture()` and dropped before clearing
                             // `active_work` so every cancelled `Work::instances` CUDA lease is
                             // already gone.
@@ -480,20 +470,11 @@ impl Capturer {
                         {
                             // A high-priority `Renew` was registered before its channel message
                             // arrived; block on `priority_rx` instead of spinning.
-                            deferred_work.push_front(work);
-                            let Ok(pjob) = priority_rx.recv() else {
+                            thread.deferred_work.push_front(work);
+                            let Ok(pjob) = thread.priority_rx.recv() else {
                                 break;
                             };
-                            handle_priority(background,
-                                pjob,
-                                device,
-                                (&mut instances, &mut trial_instances),
-                                None,
-                                (&queue, &work_rx, &mut deferred_work),
-                                &readiness_thread,
-                                (&mut used, &mut planned),
-                                &mut pending_drains,
-                            );
+                            thread.handle_priority(background, pjob, None);
                         } else {
                             drop(work);
                         }
@@ -501,22 +482,13 @@ impl Capturer {
                     }
 
                     crossbeam_channel::select! {
-                        recv(priority_rx) -> msg => {
+                        recv(thread.priority_rx) -> msg => {
                             let Ok(pjob) = msg else { break; };
-                            handle_priority(background,
-                                pjob,
-                                device,
-                                (&mut instances, &mut trial_instances),
-                                None,
-                                (&queue, &work_rx, &mut deferred_work),
-                                &readiness_thread,
-                                (&mut used, &mut planned),
-                                &mut pending_drains,
-                            );
+                            thread.handle_priority(background, pjob, None);
                         }
-                        recv(work_rx) -> msg => {
+                        recv(thread.work_rx) -> msg => {
                             let Ok(work) = msg else { break; };
-                            deferred_work.push_back(work);
+                            thread.deferred_work.push_back(work);
                         }
                     }
                 }
@@ -626,13 +598,13 @@ impl Capturer {
         if let Some(notify) = notify {
             notify(generation, key.clone());
         }
-        if let Err(error) = self.send_priority(PriorityJob::CaptureCold {
+        if let Err(error) = self.send_priority(PriorityJob::CaptureCold(ColdCapture {
             generation,
             epoch,
             kernels,
             serving,
             key: key.clone(),
-        }) {
+        })) {
             self.readiness
                 .fail_cold_capture(generation, &key, error.to_string());
             return Err(error);
@@ -698,251 +670,588 @@ pub(super) fn deliver_captured(
     failed
 }
 
-/// Services every pending high-priority command currently queued on `priority_rx`.
-fn drain_priority(
-    background: &Background,
+/// What the capture thread owns and works over between its jobs: the device it captures on
+/// (`None` for a worker of no device), each runner's capture and planning instances, serving and
+/// of trial generations by `(generation, runner)`, the worker queue it hands what it makes to, its
+/// two channels with the background work it took off them and deferred, the readiness it settles,
+/// the native kernels whose first use was planned on the device and the shape tiers planned there,
+/// and the drain requests that wait until their generation holds no lease.
+///
+/// Its functions run on the capture thread alone, between the jobs it takes, and each one that
+/// can block on the driver borrows the thread's capability.
+struct CaptureThread<'a> {
     device: Option<DeviceId>,
-    (instances, trial_instances): (&mut Instances, &mut BTreeMap<(u64, usize), Pair>),
-    mut current_work: Option<&mut Work>,
-    (queue, priority_rx, work_rx, deferred_work): (
-        &Queue,
-        &Receiver<PriorityJob>,
-        &Receiver<Work>,
-        &mut VecDeque<Work>,
-    ),
-    readiness: &Readiness,
-    (used, planned): (&mut FirstUses, &mut PlannedTiers),
-    pending_drains: &mut Vec<(u64, std::sync::mpsc::SyncSender<()>)>,
-) {
-    while let Ok(pjob) = priority_rx.try_recv() {
-        handle_priority(
-            background,
-            pjob,
-            device,
-            (instances, trial_instances),
-            current_work.as_deref_mut(),
-            (queue, work_rx, deferred_work),
-            readiness,
-            (used, planned),
-            pending_drains,
-        );
-    }
+    instances: Instances,
+    trial_instances: BTreeMap<(u64, usize), Pair>,
+    queue: &'a Queue,
+    priority_rx: Receiver<PriorityJob>,
+    work_rx: Receiver<Work>,
+    deferred_work: VecDeque<Work>,
+    readiness: &'a Readiness,
+    used: FirstUses,
+    planned: PlannedTiers,
+    pending_drains: Vec<(u64, std::sync::mpsc::SyncSender<()>)>,
 }
 
-/// Handles one priority request on the capture thread. `DrainGeneration` requests whose target
-/// generation still holds a lease (such as `active_work`) remain in `pending_drains` until
-/// `CaptureCoordinator::flush_drains` confirms zero leases remain.
-#[expect(clippy::too_many_arguments)]
-fn handle_priority(
-    background: &Background,
-    job: PriorityJob,
-    device: Option<DeviceId>,
-    (instances, trial_instances): (&mut Instances, &mut BTreeMap<(u64, usize), Pair>),
-    mut current_work: Option<&mut Work>,
-    (queue, work_rx, deferred_work): (&Queue, &Receiver<Work>, &mut VecDeque<Work>),
-    readiness: &Readiness,
-    (used, planned): (&mut FirstUses, &mut PlannedTiers),
-    pending_drains: &mut Vec<(u64, std::sync::mpsc::SyncSender<()>)>,
-) {
-    match job {
-        PriorityJob::FinishCommit {
-            generation,
-            renews,
-            retired,
-            prior_error,
-            completion,
-        } => {
-            let mut result = match prior_error {
-                Some(error) => Err(error),
-                None => Ok(()),
-            };
-            while let Ok(work) = work_rx.try_recv() {
-                deferred_work.push_back(work);
-            }
-            for action in renews {
-                let runner = action.runner();
-                let is_promote = matches!(action, RenewAction::Promote { .. });
-                let next_pair = match action {
-                    RenewAction::Promote {
-                        runner,
-                        serving,
-                        profiles,
-                    } => {
-                        let pair = trial_instances
-                            .remove(&(generation, runner))
-                            .or_else(|| {
-                                current_work
-                                    .as_deref_mut()
-                                    .filter(|w| w.kernels.number() == generation)
-                                    .and_then(|w| w.instances.remove(&runner))
-                            })
-                            .or_else(|| {
-                                deferred_work
-                                    .iter_mut()
-                                    .find(|w| w.kernels.number() == generation)
-                                    .and_then(|w| w.instances.remove(&runner))
-                            });
-                        match pair {
-                            Some(pair) => {
-                                pair.0
-                                    .graphs()
-                                    .promote_committed(Arc::clone(&serving), profiles.clone());
-                                pair.1.graphs().promote_committed(serving, profiles);
-                                Ok(pair)
-                            }
-                            None => Err(Error::Invariant(format!(
-                                "generation {generation} had no trial capture instance for runner \
-                                 {runner}"
-                            ))),
-                        }
-                    }
-                    RenewAction::Install { pair, .. } => Ok(pair),
+impl CaptureThread<'_> {
+    /// Services every pending high-priority command currently queued on `priority_rx`.
+    fn drain_priority(&mut self, background: &Background, mut current_work: Option<&mut Work>) {
+        while let Ok(pjob) = self.priority_rx.try_recv() {
+            self.handle_priority(background, pjob, current_work.as_deref_mut());
+        }
+    }
+
+    /// Handles one priority request on the capture thread. `DrainGeneration` requests whose target
+    /// generation still holds a lease (such as `active_work`) remain in `pending_drains` until
+    /// `CaptureCoordinator::flush_drains` confirms zero leases remain.
+    fn handle_priority(
+        &mut self,
+        background: &Background,
+        job: PriorityJob,
+        mut current_work: Option<&mut Work>,
+    ) {
+        match job {
+            PriorityJob::FinishCommit {
+                generation,
+                renews,
+                retired,
+                prior_error,
+                completion,
+            } => {
+                let mut result = match prior_error {
+                    Some(error) => Err(error),
+                    None => Ok(()),
                 };
-                trial_instances.retain(|&(g, r), _| !(r == runner && g <= generation));
-                readiness.clear_trial_instances_up_to(runner, generation);
-                match next_pair {
-                    Ok(pair) => {
-                        if is_promote {
-                            planned.promote_trial(generation, runner);
-                        } else {
-                            planned.reset_runner(generation, runner);
-                        }
-                        let previous = instances.insert(runner, pair);
-                        drop(previous);
-                    }
-                    Err(error) => {
-                        if result.is_ok() {
-                            result = Err(error);
-                        }
-                    }
+                while let Ok(work) = self.work_rx.try_recv() {
+                    self.deferred_work.push_back(work);
                 }
-                readiness.run_renew_for(runner, generation);
+                for action in renews {
+                    let runner = action.runner();
+                    let is_promote = matches!(action, RenewAction::Promote { .. });
+                    let next_pair = match action {
+                        RenewAction::Promote {
+                            runner,
+                            serving,
+                            profiles,
+                        } => {
+                            let pair = self
+                                .trial_instances
+                                .remove(&(generation, runner))
+                                .or_else(|| {
+                                    current_work
+                                        .as_deref_mut()
+                                        .filter(|w| w.kernels.number() == generation)
+                                        .and_then(|w| w.instances.remove(&runner))
+                                })
+                                .or_else(|| {
+                                    self.deferred_work
+                                        .iter_mut()
+                                        .find(|w| w.kernels.number() == generation)
+                                        .and_then(|w| w.instances.remove(&runner))
+                                });
+                            match pair {
+                                Some(pair) => {
+                                    pair.0
+                                        .graphs()
+                                        .promote_committed(Arc::clone(&serving), profiles.clone());
+                                    pair.1.graphs().promote_committed(serving, profiles);
+                                    Ok(pair)
+                                }
+                                None => Err(Error::Invariant(format!(
+                                    "generation {generation} had no trial capture instance for runner \
+                                     {runner}"
+                                ))),
+                            }
+                        }
+                        RenewAction::Install { pair, .. } => Ok(pair),
+                    };
+                    self.trial_instances
+                        .retain(|&(g, r), _| !(r == runner && g <= generation));
+                    self.readiness
+                        .clear_trial_instances_up_to(runner, generation);
+                    match next_pair {
+                        Ok(pair) => {
+                            if is_promote {
+                                self.planned.promote_trial(generation, runner);
+                            } else {
+                                self.planned.reset_runner(generation, runner);
+                            }
+                            let previous = self.instances.insert(runner, pair);
+                            drop(previous);
+                        }
+                        Err(error) => {
+                            if result.is_ok() {
+                                result = Err(error);
+                            }
+                        }
+                    }
+                    self.readiness.run_renew_for(runner, generation);
+                }
+                drop(retired);
+                crate::heap::release_from_capture();
+                completion.complete(result);
             }
-            drop(retired);
-            crate::heap::release_from_capture();
-            completion.complete(result);
+            PriorityJob::DrainGeneration { generation, done } => {
+                self.trial_instances.retain(|&(g, _), _| g != generation);
+                self.planned.clear_trial(generation);
+                self.pending_drains.push((generation, done));
+                self.flush_drains();
+            }
+            PriorityJob::CaptureCold(cold) => {
+                let (generation, epoch) = (cold.generation, cold.epoch);
+                if self
+                    .readiness
+                    .is_cold_cancelled(generation, epoch, &cold.key)
+                    || !self.readiness.begin_active_cold(generation)
+                {
+                    self.readiness
+                        .finish_cold_cancelled(generation, epoch, &cold.key);
+                    return;
+                }
+                let _active_cold = ActiveColdGuard(self.readiness);
+                {
+                    // Move `cold` (its generation and serving generation) into this inner scope so
+                    // every generation/graph handle drops BEFORE `_active_cold` clears
+                    // `CaptureCoordinator::active_cold`.
+                    let cold = cold;
+                    let key = &cold.key;
+                    // Drain pending `Work` items before resolving trial instances so a `CaptureCold` for
+                    // a `foreground == 0` `Change::Model` / `Change::Shapes` trial never misses its
+                    // queued trial capture pair and never falls back to a superseded serving instance.
+                    while let Ok(work) = self.work_rx.try_recv() {
+                        self.deferred_work.push_back(work);
+                    }
+                    let (own_instances, work_force_replan) = current_work
+                        .as_deref()
+                        .filter(|w| w.kernels.number() == generation)
+                        .and_then(|w| w.instances.get(&key.0).map(|pair| (pair, w.force_replan)))
+                        .or_else(|| {
+                            self.deferred_work
+                                .iter()
+                                .find(|w| w.kernels.number() == generation)
+                                .and_then(|w| {
+                                    w.instances.get(&key.0).map(|pair| (pair, w.force_replan))
+                                })
+                        })
+                        .or_else(|| {
+                            self.trial_instances
+                                .get(&(generation, key.0))
+                                .map(|pair| (pair, false))
+                        })
+                        .map_or((None, false), |(pair, force)| (Some(pair), force));
+                    let is_trial_replan = own_instances.is_some()
+                        && (self.planned.has_trial(generation, key.0) || work_force_replan);
+                    let pair = match own_instances {
+                        Some(pair) => Ok(pair),
+                        None if self.readiness.has_trial_instance(generation, key.0) => {
+                            Err(Error::Invariant(format!(
+                                "background cold capture for trial generation {generation} runner {} \
+                                 found no trial capture instance",
+                                key.0
+                            )))
+                        }
+                        None => self.instances.get(&key.0).ok_or_else(|| {
+                            Error::Invariant(format!(
+                                "background cold capture for generation {generation} names runner {}, \
+                                 and the worker holds {}",
+                                key.0,
+                                self.instances.len()
+                            ))
+                        }),
+                    };
+                    let outcome = match pair {
+                        Ok((capture, planning)) => capture_cold_bucket(
+                            background,
+                            self.device,
+                            (&**capture, &**planning),
+                            &cold,
+                            is_trial_replan,
+                            (&mut self.used, &mut self.planned),
+                            self.readiness,
+                        ),
+                        Err(error) => Err(error),
+                    };
+                    match outcome {
+                        Ok(ColdCaptureOutcome::Captured(graph)) => {
+                            let install_key = key.clone();
+                            self.readiness.finish_cold_capture(
+                                generation,
+                                epoch,
+                                key,
+                                Ok(*graph),
+                                || {
+                                    let job = Job::InstallCold {
+                                        generation,
+                                        key: install_key,
+                                        action: ColdInstallAction::DirectInstall,
+                                    };
+                                    self.queue.submit(job).is_ok()
+                                },
+                            );
+                        }
+                        Ok(ColdCaptureOutcome::Cancelled) => {
+                            self.readiness.finish_cold_cancelled(generation, epoch, key);
+                        }
+                        Ok(ColdCaptureOutcome::TransientRetry) => {
+                            self.readiness.finish_cold_retryable(generation, epoch, key);
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                device = ?self.device,
+                                runner = key.0,
+                                bucket = %key.1,
+                                generation,
+                                %error,
+                                "background cold bucket capture failed deterministically; bucket will \
+                                 continue running eagerly"
+                            );
+                            self.readiness.finish_cold_capture(
+                                generation,
+                                epoch,
+                                key,
+                                Err(error),
+                                || true,
+                            );
+                        }
+                    }
+                    crate::heap::release_from_capture();
+                }
+            }
         }
-        PriorityJob::DrainGeneration { generation, done } => {
-            trial_instances.retain(|&(g, _), _| g != generation);
-            planned.clear_trial(generation);
-            pending_drains.push((generation, done));
-            flush_drains(
-                work_rx,
-                deferred_work,
-                trial_instances,
-                planned,
-                readiness,
-                pending_drains,
-            );
+    }
+
+    /// Drops any cancelled queued `Work` items from `work_rx` and `deferred_work` (releasing their
+    /// `Work::instances` CUDA leases) as well as any cancelled `trial_instances`, then asks
+    /// [`CaptureCoordinator::flush_drains`] which pending drains have reached zero leases and wakes
+    /// their waiters.
+    fn flush_drains(&mut self) {
+        if self.pending_drains.is_empty() {
+            return;
         }
-        PriorityJob::CaptureCold {
-            generation,
-            epoch,
-            kernels,
-            serving,
-            key,
-        } => {
-            if readiness.is_cold_cancelled(generation, epoch, &key)
-                || !readiness.begin_active_cold(generation)
+        self.trial_instances
+            .retain(|&(generation, _), _| !self.readiness.is_bg_cancelled(generation));
+        self.planned.retain_uncancelled(self.readiness);
+        while let Ok(work) = self.work_rx.try_recv() {
+            let generation = work.kernels.number();
+            if !work.cancelled.load(Ordering::Acquire)
+                && !self.readiness.is_bg_cancelled(generation)
             {
-                readiness.finish_cold_cancelled(generation, epoch, &key);
+                self.deferred_work.push_back(work);
+            }
+        }
+        self.deferred_work.retain(|work| {
+            !work.cancelled.load(Ordering::Acquire)
+                && !self.readiness.is_bg_cancelled(work.kernels.number())
+        });
+
+        let drained = self.readiness.flush_drains();
+        let waiters = std::mem::take(&mut self.pending_drains);
+        for (generation, done) in waiters {
+            if drained.contains(&generation) || self.readiness.is_drained(generation) {
+                let _ = done.send(());
+            } else {
+                self.pending_drains.push((generation, done));
+            }
+        }
+    }
+
+    /// Walks `preplans` on the isolated planning stream before `work.retargets`, `work.buckets`,
+    /// `Readiness::wait`, or `Thread::switch` can settle, ensuring every independent `(mode, stride,
+    /// tokens, logits, is_greedy, scored_tokens)` tier of every runner is planned before any live
+    /// collective eager forward can run under `work.kernels`. Returns `Some(planned_count)` when
+    /// pre-planning completed cleanly and `None` when cancelled or failed (after recording the failure
+    /// on `readiness`).
+    fn run_preplans(
+        &mut self,
+        background: &Background,
+        work: &mut Work,
+        preplans: Vec<Key>,
+    ) -> Option<usize> {
+        let generation = work.kernels.number();
+        let began = Instant::now();
+
+        // Phase 1: Inspect every tier before mutating `used`. If ANY tier of a runner introduces a
+        // newly loaded native `.so` `Image`, that `.so`'s tactic cache starts empty for ALL tiers of
+        // that runner, so we must plan every tier of that runner (not just the first bucket that
+        // encountered the `Image`).
+        let mut runner_new_native: BTreeSet<usize> = BTreeSet::new();
+        let mut scanned = Vec::with_capacity(preplans.len());
+        for (runner, bucket) in preplans {
+            self.drain_priority(background, Some(work));
+            if work.cancelled.load(Ordering::Acquire) || self.readiness.is_bg_cancelled(generation)
+            {
+                return None;
+            }
+            let inspected = match work
+                .instances
+                .get(&runner)
+                .or_else(|| self.instances.get(&runner))
+            {
+                Some((capture, _)) => {
+                    let graphs = capture.graphs();
+                    let serving = work.serving.as_deref();
+                    graphs
+                        .refresh_profile_if_stale(&**capture, &bucket, serving, &work.kernels)
+                        .and_then(|()| {
+                            graphs.first_uses(&bucket, serving, &work.kernels, &self.used)
+                        })
+                }
+                None => Err(Error::Invariant(format!(
+                    "generation {generation} pre-plan names runner {runner}, and the worker holds {}",
+                    self.instances.len()
+                ))),
+            };
+            match inspected {
+                Ok(first) => {
+                    if !first.is_empty() {
+                        runner_new_native.insert(runner);
+                    }
+                    scanned.push((runner, bucket, first));
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        device = ?self.device,
+                        runner,
+                        %bucket,
+                        generation,
+                        %error,
+                        "a pre-plan tier inspection failed; the generation is not ready"
+                    );
+                    self.readiness.fail_preplans(generation, error.to_string());
+                    return None;
+                }
+            }
+        }
+
+        // Phase 2: Execute `Graphs::plan` on the isolated planning stream for every tier needing
+        // planning. New native `Image` pointers are only committed into `used` once ALL tiers finish
+        // cleanly so a mid-pass failure or cancellation never poisons a later retry with the same `.so`.
+        let mut pending_used: Vec<Arc<ops::Image>> = Vec::new();
+        let mut new_native_done: BTreeMap<usize, TierSet> = BTreeMap::new();
+        let mut planned_count = 0_usize;
+        let mut total_runs = 0_u64;
+
+        for (runner, bucket, first) in &scanned {
+            self.drain_priority(background, Some(work));
+            if work.cancelled.load(Ordering::Acquire) || self.readiness.is_bg_cancelled(generation)
+            {
+                return None;
+            }
+
+            let is_trial = work.instances.contains_key(runner) && work.force_replan;
+            let new_native = runner_new_native.contains(runner);
+            let needs_plan = if is_trial {
+                !self.planned.covers_trial(generation, *runner, bucket)
+            } else if new_native {
+                !new_native_done
+                    .get(runner)
+                    .is_some_and(|set| set.covers(bucket))
+            } else {
+                !first.is_empty() || !self.planned.covers_default(*runner, bucket)
+            };
+            if !needs_plan {
+                continue;
+            }
+
+            let outcome = match work
+                .instances
+                .get(runner)
+                .or_else(|| self.instances.get(runner))
+            {
+                Some((_, planning)) => {
+                    planning
+                        .graphs()
+                        .plan(background, &**planning, bucket, &work.kernels)
+                }
+                None => Err(Error::Invariant(format!(
+                    "generation {generation} pre-plan names runner {runner}, and the worker holds {}",
+                    self.instances.len()
+                ))),
+            };
+            match outcome {
+                Ok(cost) => {
+                    planned_count += 1;
+                    total_runs += cost.planned.runs;
+                    if is_trial {
+                        self.planned.record_trial(generation, *runner, bucket);
+                    } else {
+                        self.planned.record_default(*runner, bucket);
+                    }
+                    if new_native {
+                        new_native_done.entry(*runner).or_default().record(bucket);
+                    }
+                    pending_used.extend(first.iter().cloned());
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        device = ?self.device,
+                        runner = *runner,
+                        %bucket,
+                        generation,
+                        %error,
+                        "a pre-plan tier walk failed; the generation is not ready"
+                    );
+                    self.readiness.fail_preplans(generation, error.to_string());
+                    return None;
+                }
+            }
+        }
+
+        for kernel in &pending_used {
+            self.used
+                .insert(Arc::as_ptr(kernel) as usize, Arc::downgrade(kernel));
+        }
+        tracing::info!(
+            device = ?self.device,
+            generation,
+            tiers = scanned.len(),
+            planned = planned_count,
+            runs = total_runs,
+            elapsed_ms = began.elapsed().as_secs_f64() * 1e3,
+            "generation pre-plan tiers completed"
+        );
+        self.readiness.finish_preplans(generation);
+        Some(planned_count)
+    }
+
+    /// Examines, plans and captures each bucket of `work` in order, and hands each result to
+    /// the worker. The first failure is passed too, and ends the work: no later bucket of the
+    /// generation is examined.
+    fn capture(&mut self, background: &Background, mut work: Work) {
+        let generation = work.kernels.number();
+
+        if work.force_replan {
+            for &runner in work.instances.keys() {
+                self.planned.begin_trial(generation, runner);
+            }
+        }
+
+        // Pre-plan every independent `(mode, stride, tokens, logits, is_greedy, scored_tokens)` tier
+        // before any retarget, capture, readiness settlement, or switch can complete for `generation`.
+        if !work.preplans.is_empty() {
+            let preplans = std::mem::take(&mut work.preplans);
+            if self.run_preplans(background, &mut work, preplans).is_none() {
                 return;
             }
-            let _active_cold = ActiveColdGuard(readiness);
-            {
-                // Move `kernels` and `serving` into this inner scope so every generation/graph
-                // handle drops BEFORE `_active_cold` clears `CaptureCoordinator::active_cold`.
-                let kernels = kernels;
-                let serving = serving;
-                // Drain pending `Work` items before resolving trial instances so a `CaptureCold` for
-                // a `foreground == 0` `Change::Model` / `Change::Shapes` trial never misses its
-                // queued trial capture pair and never falls back to a superseded serving instance.
-                while let Ok(work) = work_rx.try_recv() {
-                    deferred_work.push_back(work);
+        }
+
+        // Process pre-planned kernel-source graph retargets first (hottest MRU buckets first).
+        // Service incoming priority requests (on-demand capture, Renew, DrainGeneration) between
+        // graphs so live serving never stalls behind background retargeting.
+        if !work.retargets.is_empty() {
+            let retargets = std::mem::take(&mut work.retargets);
+            let total = retargets.len();
+            let began = Instant::now();
+            let mut failed = false;
+            let mut total_nodes = 0_usize;
+
+            for (key, plan) in retargets {
+                self.drain_priority(background, Some(&mut work));
+                if work.cancelled.load(Ordering::Acquire)
+                    || self.readiness.is_bg_cancelled(generation)
+                {
+                    break;
                 }
-                let (own_instances, work_force_replan) = current_work
-                    .as_deref()
-                    .filter(|w| w.kernels.number() == generation)
-                    .and_then(|w| w.instances.get(&key.0).map(|pair| (pair, w.force_replan)))
-                    .or_else(|| {
-                        deferred_work
-                            .iter()
-                            .find(|w| w.kernels.number() == generation)
-                            .and_then(|w| {
-                                w.instances.get(&key.0).map(|pair| (pair, w.force_replan))
-                            })
-                    })
-                    .or_else(|| {
-                        trial_instances
-                            .get(&(generation, key.0))
-                            .map(|pair| (pair, false))
-                    })
-                    .map_or((None, false), |(pair, force)| (Some(pair), force));
-                let is_trial_replan = own_instances.is_some()
-                    && (planned.has_trial(generation, key.0) || work_force_replan);
-                let pair = match own_instances {
-                    Some(pair) => Ok(pair),
-                    None if readiness.has_trial_instance(generation, key.0) => {
-                        Err(Error::Invariant(format!(
-                            "background cold capture for trial generation {generation} runner {} \
-                             found no trial capture instance",
-                            key.0
-                        )))
+                let templated = plan.build_template(background);
+                let built = match templated {
+                    Ok((mut graph, nodes, Some(inst_device))) => {
+                        self.drain_priority(background, Some(&mut work));
+                        if work.cancelled.load(Ordering::Acquire)
+                            || self.readiness.is_bg_cancelled(generation)
+                        {
+                            break;
+                        }
+                        let bytes = graph.costs().bytes;
+                        graph
+                            .instantiate(background, inst_device, bytes)
+                            .map(|()| (graph, nodes))
                     }
-                    None => instances.get(&key.0).ok_or_else(|| {
-                        Error::Invariant(format!(
-                            "background cold capture for generation {generation} names runner {}, \
-                             and the worker holds {}",
-                            key.0,
-                            instances.len()
-                        ))
-                    }),
-                };
-                let outcome = match pair {
-                    Ok((capture, planning)) => capture_cold_bucket(
-                        background,
-                        device,
-                        (&**capture, &**planning),
-                        &key,
-                        (epoch, &kernels, serving.as_deref()),
-                        is_trial_replan,
-                        (used, planned),
-                        readiness,
-                    ),
+                    Ok((graph, nodes, None)) => Ok((graph, nodes)),
                     Err(error) => Err(error),
                 };
-                match outcome {
-                    Ok(ColdCaptureOutcome::Captured(graph)) => {
-                        let install_key = key.clone();
-                        readiness.finish_cold_capture(generation, epoch, &key, Ok(*graph), || {
-                            let job = Job::InstallCold {
-                                generation,
-                                key: install_key,
-                                action: ColdInstallAction::DirectInstall,
-                            };
-                            queue.submit(job).is_ok()
-                        });
+                let result = match built {
+                    Ok((graph, nodes)) => {
+                        total_nodes = total_nodes.saturating_add(nodes);
+                        Ok(Some(graph))
                     }
-                    Ok(ColdCaptureOutcome::Cancelled) => {
-                        readiness.finish_cold_cancelled(generation, epoch, &key);
-                    }
-                    Ok(ColdCaptureOutcome::TransientRetry) => {
-                        readiness.finish_cold_retryable(generation, epoch, &key);
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            device = ?device,
-                            runner = key.0,
-                            bucket = %key.1,
-                            generation,
-                            %error,
-                            "background cold bucket capture failed deterministically; bucket will \
-                             continue running eagerly"
-                        );
-                        readiness.finish_cold_capture(generation, epoch, &key, Err(error), || true);
-                    }
+                    Err(error) => Err(error),
+                };
+                if deliver_captured(self.readiness, self.queue, generation, key, result) {
+                    failed = true;
+                    break;
                 }
-                crate::heap::release_from_capture();
+            }
+
+            tracing::info!(
+                device = ?self.device,
+                generation,
+                retargeted = total,
+                nodes = total_nodes,
+                elapsed_ms = began.elapsed().as_millis() as u64,
+                "background graph retargeting finished"
+            );
+            if failed
+                || work.cancelled.load(Ordering::Acquire)
+                || self.readiness.is_bg_cancelled(generation)
+            {
+                return;
+            }
+        }
+
+        for index in 0..work.buckets.len() {
+            self.drain_priority(background, Some(&mut work));
+            if work.cancelled.load(Ordering::Acquire) || self.readiness.is_bg_cancelled(generation)
+            {
+                break;
+            }
+
+            let key = work.buckets[index].0.clone();
+            if self.readiness.is_completed(generation, &key)
+                || self.readiness.is_ready(generation, &key)
+            {
+                continue;
+            }
+
+            let ((runner, bucket), held, examined) = &work.buckets[index];
+            let outcome = match work
+                .instances
+                .get(runner)
+                .or_else(|| self.instances.get(runner))
+            {
+                Some((capture, planning)) => capture_bucket(
+                    background,
+                    self.device,
+                    (&**capture, &**planning),
+                    (*runner, bucket),
+                    (held.as_ref(), *examined),
+                    (&work, &mut self.used, &mut self.planned),
+                ),
+                None => Err(Error::Invariant(format!(
+                    "generation {generation} names runner {runner}, and the worker holds {}",
+                    self.instances.len()
+                ))),
+            };
+            let result = match outcome {
+                Ok(CaptureOutcome::Captured(graph)) => Ok(Some(*graph)),
+                Ok(CaptureOutcome::Kept) => Ok(None),
+                Ok(CaptureOutcome::Cancelled) => break,
+                Err(error) => Err(error),
+            };
+            if deliver_captured(self.readiness, self.queue, generation, key, result) {
+                break;
+            }
+        }
+
+        // Retain model/shape instances for an uncancelled trial generation so an asynchronous
+        // `CaptureCold` hitting an uncaptured cold bucket during the trial captures over the trial
+        // model's own instances. Released on `Renew` (commit) or `DrainGeneration` (rollback).
+        if work.serving.is_some()
+            && !work.instances.is_empty()
+            && !work.cancelled.load(Ordering::Acquire)
+            && !self.readiness.is_bg_cancelled(generation)
+        {
+            for (runner, pair) in std::mem::take(&mut work.instances) {
+                self.trial_instances.insert((generation, runner), pair);
             }
         }
     }
@@ -978,44 +1287,6 @@ fn reclaim_for_cold_retry(background: &Background, device: Option<DeviceId>) {
     }
 }
 
-/// Drops any cancelled queued `Work` items from `work_rx` and `deferred_work` (releasing their
-/// `Work::instances` CUDA leases) as well as any cancelled `trial_instances`, then asks
-/// [`CaptureCoordinator::flush_drains`] which pending drains have reached zero leases and wakes
-/// their waiters.
-fn flush_drains(
-    work_rx: &Receiver<Work>,
-    deferred_work: &mut VecDeque<Work>,
-    trial_instances: &mut BTreeMap<(u64, usize), Pair>,
-    planned: &mut PlannedTiers,
-    readiness: &Readiness,
-    pending_drains: &mut Vec<(u64, std::sync::mpsc::SyncSender<()>)>,
-) {
-    if pending_drains.is_empty() {
-        return;
-    }
-    trial_instances.retain(|&(generation, _), _| !readiness.is_bg_cancelled(generation));
-    planned.retain_uncancelled(readiness);
-    while let Ok(work) = work_rx.try_recv() {
-        let generation = work.kernels.number();
-        if !work.cancelled.load(Ordering::Acquire) && !readiness.is_bg_cancelled(generation) {
-            deferred_work.push_back(work);
-        }
-    }
-    deferred_work.retain(|work| {
-        !work.cancelled.load(Ordering::Acquire) && !readiness.is_bg_cancelled(work.kernels.number())
-    });
-
-    let drained = readiness.flush_drains();
-    let waiters = std::mem::take(pending_drains);
-    for (generation, done) in waiters {
-        if drained.contains(&generation) || readiness.is_drained(generation) {
-            let _ = done.send(());
-        } else {
-            pending_drains.push((generation, done));
-        }
-    }
-}
-
 /// Plans (if not yet planned), captures, and pre-instantiates one cold bucket off the serving
 /// worker thread so its first replay never blocks on `cuStreamBeginCapture` or
 /// `cuGraphInstantiateWithFlags`.
@@ -1023,12 +1294,19 @@ fn capture_cold_bucket(
     background: &Background,
     device: Option<DeviceId>,
     (capture, planning): (&dyn Forward, &dyn Forward),
-    (runner, bucket): &Key,
-    (epoch, kernels, serving): (u64, &Arc<Generation>, Option<&Generation>),
+    cold: &ColdCapture,
     is_trial_replan: bool,
     (used, planned): (&mut FirstUses, &mut PlannedTiers),
     readiness: &Readiness,
 ) -> Result<ColdCaptureOutcome> {
+    let ColdCapture {
+        epoch,
+        kernels,
+        serving,
+        key: (runner, bucket),
+        ..
+    } = cold;
+    let (epoch, serving) = (*epoch, serving.as_deref());
     let generation = kernels.number();
     let key = (*runner, bucket.clone());
     let is_cancelled = || readiness.is_cold_cancelled(generation, epoch, &key);
@@ -1209,370 +1487,6 @@ fn capture_cold_bucket(
         "a cold bucket was captured and instantiated in the background"
     );
     Ok(ColdCaptureOutcome::Captured(Box::new(graph)))
-}
-
-/// Walks `preplans` on the isolated planning stream before `work.retargets`, `work.buckets`,
-/// `Readiness::wait`, or `Thread::switch` can settle, ensuring every independent `(mode, stride,
-/// tokens, logits, is_greedy, scored_tokens)` tier of every runner is planned before any live
-/// collective eager forward can run under `work.kernels`. Returns `Some(planned_count)` when
-/// pre-planning completed cleanly and `None` when cancelled or failed (after recording the failure
-/// on `readiness`).
-#[expect(clippy::too_many_arguments)]
-fn run_preplans(
-    background: &Background,
-    device: Option<DeviceId>,
-    (instances, trial_instances): (&mut Instances, &mut BTreeMap<(u64, usize), Pair>),
-    work: &mut Work,
-    (queue, priority_rx, work_rx, deferred_work): (
-        &Queue,
-        &Receiver<PriorityJob>,
-        &Receiver<Work>,
-        &mut VecDeque<Work>,
-    ),
-    readiness: &Readiness,
-    (used, planned): (&mut FirstUses, &mut PlannedTiers),
-    pending_drains: &mut Vec<(u64, std::sync::mpsc::SyncSender<()>)>,
-    preplans: Vec<Key>,
-) -> Option<usize> {
-    let generation = work.kernels.number();
-    let began = Instant::now();
-
-    // Phase 1: Inspect every tier before mutating `used`. If ANY tier of a runner introduces a
-    // newly loaded native `.so` `Image`, that `.so`'s tactic cache starts empty for ALL tiers of
-    // that runner, so we must plan every tier of that runner (not just the first bucket that
-    // encountered the `Image`).
-    let mut runner_new_native: BTreeSet<usize> = BTreeSet::new();
-    let mut scanned = Vec::with_capacity(preplans.len());
-    for (runner, bucket) in preplans {
-        drain_priority(
-            background,
-            device,
-            (instances, trial_instances),
-            Some(work),
-            (queue, priority_rx, work_rx, deferred_work),
-            readiness,
-            (used, planned),
-            pending_drains,
-        );
-        if work.cancelled.load(Ordering::Acquire) || readiness.is_bg_cancelled(generation) {
-            return None;
-        }
-        let inspected = match work
-            .instances
-            .get(&runner)
-            .or_else(|| instances.get(&runner))
-        {
-            Some((capture, _)) => {
-                let graphs = capture.graphs();
-                let serving = work.serving.as_deref();
-                graphs
-                    .refresh_profile_if_stale(&**capture, &bucket, serving, &work.kernels)
-                    .and_then(|()| graphs.first_uses(&bucket, serving, &work.kernels, used))
-            }
-            None => Err(Error::Invariant(format!(
-                "generation {generation} pre-plan names runner {runner}, and the worker holds {}",
-                instances.len()
-            ))),
-        };
-        match inspected {
-            Ok(first) => {
-                if !first.is_empty() {
-                    runner_new_native.insert(runner);
-                }
-                scanned.push((runner, bucket, first));
-            }
-            Err(error) => {
-                tracing::warn!(
-                    device = ?device,
-                    runner,
-                    %bucket,
-                    generation,
-                    %error,
-                    "a pre-plan tier inspection failed; the generation is not ready"
-                );
-                readiness.fail_preplans(generation, error.to_string());
-                return None;
-            }
-        }
-    }
-
-    // Phase 2: Execute `Graphs::plan` on the isolated planning stream for every tier needing
-    // planning. New native `Image` pointers are only committed into `used` once ALL tiers finish
-    // cleanly so a mid-pass failure or cancellation never poisons a later retry with the same `.so`.
-    let mut pending_used: Vec<Arc<ops::Image>> = Vec::new();
-    let mut new_native_done: BTreeMap<usize, TierSet> = BTreeMap::new();
-    let mut planned_count = 0_usize;
-    let mut total_runs = 0_u64;
-
-    for (runner, bucket, first) in &scanned {
-        drain_priority(
-            background,
-            device,
-            (instances, trial_instances),
-            Some(work),
-            (queue, priority_rx, work_rx, deferred_work),
-            readiness,
-            (used, planned),
-            pending_drains,
-        );
-        if work.cancelled.load(Ordering::Acquire) || readiness.is_bg_cancelled(generation) {
-            return None;
-        }
-
-        let is_trial = work.instances.contains_key(runner) && work.force_replan;
-        let new_native = runner_new_native.contains(runner);
-        let needs_plan = if is_trial {
-            !planned.covers_trial(generation, *runner, bucket)
-        } else if new_native {
-            !new_native_done
-                .get(runner)
-                .is_some_and(|set| set.covers(bucket))
-        } else {
-            !first.is_empty() || !planned.covers_default(*runner, bucket)
-        };
-        if !needs_plan {
-            continue;
-        }
-
-        let outcome = match work.instances.get(runner).or_else(|| instances.get(runner)) {
-            Some((_, planning)) => {
-                planning
-                    .graphs()
-                    .plan(background, &**planning, bucket, &work.kernels)
-            }
-            None => Err(Error::Invariant(format!(
-                "generation {generation} pre-plan names runner {runner}, and the worker holds {}",
-                instances.len()
-            ))),
-        };
-        match outcome {
-            Ok(cost) => {
-                planned_count += 1;
-                total_runs += cost.planned.runs;
-                if is_trial {
-                    planned.record_trial(generation, *runner, bucket);
-                } else {
-                    planned.record_default(*runner, bucket);
-                }
-                if new_native {
-                    new_native_done.entry(*runner).or_default().record(bucket);
-                }
-                pending_used.extend(first.iter().cloned());
-            }
-            Err(error) => {
-                tracing::warn!(
-                    device = ?device,
-                    runner = *runner,
-                    %bucket,
-                    generation,
-                    %error,
-                    "a pre-plan tier walk failed; the generation is not ready"
-                );
-                readiness.fail_preplans(generation, error.to_string());
-                return None;
-            }
-        }
-    }
-
-    for kernel in &pending_used {
-        used.insert(Arc::as_ptr(kernel) as usize, Arc::downgrade(kernel));
-    }
-    tracing::info!(
-        device = ?device,
-        generation,
-        tiers = scanned.len(),
-        planned = planned_count,
-        runs = total_runs,
-        elapsed_ms = began.elapsed().as_secs_f64() * 1e3,
-        "generation pre-plan tiers completed"
-    );
-    readiness.finish_preplans(generation);
-    Some(planned_count)
-}
-
-/// Examines, plans and captures each bucket of `work` in order, and hands each result to
-/// the worker. The first failure is passed too, and ends the work: no later bucket of the
-/// generation is examined.
-#[expect(clippy::too_many_arguments)]
-fn capture(
-    background: &Background,
-    device: Option<DeviceId>,
-    (instances, trial_instances): (&mut Instances, &mut BTreeMap<(u64, usize), Pair>),
-    queue: &Queue,
-    (priority_rx, work_rx, deferred_work): (
-        &Receiver<PriorityJob>,
-        &Receiver<Work>,
-        &mut VecDeque<Work>,
-    ),
-    readiness: &Readiness,
-    mut work: Work,
-    (used, planned): (&mut FirstUses, &mut PlannedTiers),
-    pending_drains: &mut Vec<(u64, std::sync::mpsc::SyncSender<()>)>,
-) {
-    let generation = work.kernels.number();
-
-    if work.force_replan {
-        for &runner in work.instances.keys() {
-            planned.begin_trial(generation, runner);
-        }
-    }
-
-    // Pre-plan every independent `(mode, stride, tokens, logits, is_greedy, scored_tokens)` tier
-    // before any retarget, capture, readiness settlement, or switch can complete for `generation`.
-    if !work.preplans.is_empty() {
-        let preplans = std::mem::take(&mut work.preplans);
-        if run_preplans(
-            background,
-            device,
-            (instances, trial_instances),
-            &mut work,
-            (queue, priority_rx, work_rx, deferred_work),
-            readiness,
-            (used, planned),
-            pending_drains,
-            preplans,
-        )
-        .is_none()
-        {
-            return;
-        }
-    }
-
-    // Process pre-planned kernel-source graph retargets first (hottest MRU buckets first).
-    // Service incoming priority requests (on-demand capture, Renew, DrainGeneration) between
-    // graphs so live serving never stalls behind background retargeting.
-    if !work.retargets.is_empty() {
-        let retargets = std::mem::take(&mut work.retargets);
-        let total = retargets.len();
-        let began = Instant::now();
-        let mut failed = false;
-        let mut total_nodes = 0_usize;
-
-        for (key, plan) in retargets {
-            drain_priority(
-                background,
-                device,
-                (instances, trial_instances),
-                Some(&mut work),
-                (queue, priority_rx, work_rx, deferred_work),
-                readiness,
-                (used, planned),
-                pending_drains,
-            );
-            if work.cancelled.load(Ordering::Acquire) || readiness.is_bg_cancelled(generation) {
-                break;
-            }
-            let templated = plan.build_template(background);
-            let built = match templated {
-                Ok((mut graph, nodes, Some(inst_device))) => {
-                    drain_priority(
-                        background,
-                        device,
-                        (instances, trial_instances),
-                        Some(&mut work),
-                        (queue, priority_rx, work_rx, deferred_work),
-                        readiness,
-                        (used, planned),
-                        pending_drains,
-                    );
-                    if work.cancelled.load(Ordering::Acquire)
-                        || readiness.is_bg_cancelled(generation)
-                    {
-                        break;
-                    }
-                    let bytes = graph.costs().bytes;
-                    graph
-                        .instantiate(background, inst_device, bytes)
-                        .map(|()| (graph, nodes))
-                }
-                Ok((graph, nodes, None)) => Ok((graph, nodes)),
-                Err(error) => Err(error),
-            };
-            let result = match built {
-                Ok((graph, nodes)) => {
-                    total_nodes = total_nodes.saturating_add(nodes);
-                    Ok(Some(graph))
-                }
-                Err(error) => Err(error),
-            };
-            if deliver_captured(readiness, queue, generation, key, result) {
-                failed = true;
-                break;
-            }
-        }
-
-        tracing::info!(
-            device = ?device,
-            generation,
-            retargeted = total,
-            nodes = total_nodes,
-            elapsed_ms = began.elapsed().as_millis() as u64,
-            "background graph retargeting finished"
-        );
-        if failed || work.cancelled.load(Ordering::Acquire) || readiness.is_bg_cancelled(generation)
-        {
-            return;
-        }
-    }
-
-    for index in 0..work.buckets.len() {
-        drain_priority(
-            background,
-            device,
-            (instances, trial_instances),
-            Some(&mut work),
-            (queue, priority_rx, work_rx, deferred_work),
-            readiness,
-            (used, planned),
-            pending_drains,
-        );
-        if work.cancelled.load(Ordering::Acquire) || readiness.is_bg_cancelled(generation) {
-            break;
-        }
-
-        let key = work.buckets[index].0.clone();
-        if readiness.is_completed(generation, &key) || readiness.is_ready(generation, &key) {
-            continue;
-        }
-
-        let ((runner, bucket), held, examined) = &work.buckets[index];
-        let outcome = match work.instances.get(runner).or_else(|| instances.get(runner)) {
-            Some((capture, planning)) => capture_bucket(
-                background,
-                device,
-                (&**capture, &**planning),
-                (*runner, bucket),
-                (held.as_ref(), *examined),
-                (&work, used, planned),
-            ),
-            None => Err(Error::Invariant(format!(
-                "generation {generation} names runner {runner}, and the worker holds {}",
-                instances.len()
-            ))),
-        };
-        let result = match outcome {
-            Ok(CaptureOutcome::Captured(graph)) => Ok(Some(*graph)),
-            Ok(CaptureOutcome::Kept) => Ok(None),
-            Ok(CaptureOutcome::Cancelled) => break,
-            Err(error) => Err(error),
-        };
-        if deliver_captured(readiness, queue, generation, key, result) {
-            break;
-        }
-    }
-
-    // Retain model/shape instances for an uncancelled trial generation so an asynchronous
-    // `CaptureCold` hitting an uncaptured cold bucket during the trial captures over the trial
-    // model's own instances. Released on `Renew` (commit) or `DrainGeneration` (rollback).
-    if work.serving.is_some()
-        && !work.instances.is_empty()
-        && !work.cancelled.load(Ordering::Acquire)
-        && !readiness.is_bg_cancelled(generation)
-    {
-        for (runner, pair) in std::mem::take(&mut work.instances) {
-            trial_instances.insert((generation, runner), pair);
-        }
-    }
 }
 
 /// Outcome of examining and capturing one background bucket, distinguishing an unchanged kept
@@ -3125,12 +3039,12 @@ mod tests {
 
             let (work_tx, work_rx) = crossbeam_channel::unbounded::<Work>();
             let (priority_tx, priority_rx) = crossbeam_channel::unbounded::<PriorityJob>();
-            let mut deferred_work = VecDeque::new();
-            let mut trial_instances = BTreeMap::new();
+            let deferred_work = VecDeque::new();
+            let trial_instances = BTreeMap::new();
             let mut current_work: Option<Work> = None;
-            let mut used = FirstUses::new();
-            let mut planned = PlannedTiers::default();
-            let mut pending_drains = Vec::new();
+            let used = FirstUses::new();
+            let planned = PlannedTiers::default();
+            let pending_drains = Vec::new();
             let queue = Queue::new(Vec::new());
 
             // Queue `Work(gen 2)` (with `foreground == 0` / empty buckets) in `work_rx`, then invoke
@@ -3155,25 +3069,29 @@ mod tests {
             let (epoch, _) = readiness.try_start_cold_capture(2, &key);
             let epoch = epoch.expect("cold capture admitted");
             priority_tx
-                .send(PriorityJob::CaptureCold {
+                .send(PriorityJob::CaptureCold(ColdCapture {
                     generation: 2,
                     epoch,
                     kernels: Arc::clone(&gen2),
                     serving: Some(Arc::clone(&gen1)),
                     key: key.clone(),
-                })
+                }))
                 .unwrap();
 
-            drain_priority(
-                background,
-                None,
-                (&mut instances, &mut trial_instances),
-                current_work.as_mut(),
-                (&queue, &priority_rx, &work_rx, &mut deferred_work),
-                &readiness,
-                (&mut used, &mut planned),
-                &mut pending_drains,
-            );
+            let mut thread = CaptureThread {
+                device: None,
+                instances,
+                trial_instances,
+                queue: &queue,
+                priority_rx,
+                work_rx,
+                deferred_work,
+                readiness: &readiness,
+                used,
+                planned,
+                pending_drains,
+            };
+            thread.drain_priority(background, current_work.as_mut());
 
             assert_eq!(*lock(&called), vec!["trial-gen2"]);
             assert!(matches!(
@@ -3643,14 +3561,10 @@ mod tests {
 
             let mut instances = Instances::new();
             instances.insert(0, make_pair(&gen1));
-            let mut trial_instances = BTreeMap::new();
             let (_work_tx, work_rx) = crossbeam_channel::unbounded::<Work>();
             let (_priority_tx, priority_rx) = crossbeam_channel::unbounded::<PriorityJob>();
-            let mut deferred_work = VecDeque::new();
             let queue = Queue::new(Vec::new());
             let readiness = Readiness::default();
-            let mut used = FirstUses::new();
-            let mut pending_drains = Vec::new();
 
             // Phase A: Running the 3 preceding buckets (`PREFILL_SCORED(64, 8192)`,
             // `PREFILL_GREEDY(64, 128)`, `PREFILL_OUTPUT(8, 8)`) must NOT falsely cover Step 4's
@@ -3669,15 +3583,22 @@ mod tests {
             };
             let mut planned = PlannedTiers::default();
             planned.begin_trial(2, 0);
-            let first_three = run_preplans(
+            let mut thread = CaptureThread {
+                device: None,
+                instances,
+                trial_instances: BTreeMap::new(),
+                queue: &queue,
+                priority_rx,
+                work_rx,
+                deferred_work: VecDeque::new(),
+                readiness: &readiness,
+                used: FirstUses::new(),
+                planned,
+                pending_drains: Vec::new(),
+            };
+            let first_three = thread.run_preplans(
                 background,
-                None,
-                (&mut instances, &mut trial_instances),
                 &mut work,
-                (&queue, &priority_rx, &work_rx, &mut deferred_work),
-                &readiness,
-                (&mut used, &mut planned),
-                &mut pending_drains,
                 vec![
                     (0, b_scored_wide.clone()),
                     (0, b_greedy_128.clone()),
@@ -3686,23 +3607,17 @@ mod tests {
             );
             assert_eq!(first_three, Some(3));
             assert!(
-                !planned.covers_trial(2, 0, &b_scored_tail),
+                !thread.planned.covers_trial(2, 0, &b_scored_tail),
                 "preceding non-scored/wider tiers must not mask Step 4 PREFILL_SCORED(8, 128)"
             );
 
             // Phase B: Running all 4 buckets in one `run_preplans` pass must genuinely plan all 4
             // (including Step 4's `PREFILL_SCORED(8, 128)`) and record its scored token tier.
-            let mut planned_all = PlannedTiers::default();
-            planned_all.begin_trial(2, 0);
-            let count_all = run_preplans(
+            thread.planned = PlannedTiers::default();
+            thread.planned.begin_trial(2, 0);
+            let count_all = thread.run_preplans(
                 background,
-                None,
-                (&mut instances, &mut trial_instances),
                 &mut work,
-                (&queue, &priority_rx, &work_rx, &mut deferred_work),
-                &readiness,
-                (&mut used, &mut planned_all),
-                &mut pending_drains,
                 vec![
                     (0, b_scored_wide),
                     (0, b_greedy_128),
@@ -3711,7 +3626,7 @@ mod tests {
                 ],
             );
             assert_eq!(count_all, Some(4));
-            assert!(planned_all.covers_trial(2, 0, &b_scored_tail));
+            assert!(thread.planned.covers_trial(2, 0, &b_scored_tail));
         });
     }
 
@@ -3765,13 +3680,13 @@ mod tests {
 
             let mut instances = Instances::new();
             instances.insert(0, make_pair(&gen1));
-            let mut trial_instances = BTreeMap::from([((2u64, 0usize), make_pair(&gen2))]);
+            let trial_instances = BTreeMap::from([((2u64, 0usize), make_pair(&gen2))]);
 
             let (_work_tx, work_rx) = crossbeam_channel::unbounded::<Work>();
             let (priority_tx, priority_rx) = crossbeam_channel::unbounded::<PriorityJob>();
-            let mut deferred_work = VecDeque::new();
-            let mut used = FirstUses::new();
-            let mut pending_drains = Vec::new();
+            let deferred_work = VecDeque::new();
+            let used = FirstUses::new();
+            let pending_drains = Vec::new();
             let queue = Queue::new(Vec::new());
 
             // Gen 1 default has `decode(8, true)` ONLY; trial gen 2 started `force_replan` (`begin_trial`)
@@ -3788,34 +3703,38 @@ mod tests {
                 let (epoch, _) = readiness.try_start_cold_capture(2, &key);
                 let epoch = epoch.expect("cold capture admitted");
                 priority_tx
-                    .send(PriorityJob::CaptureCold {
+                    .send(PriorityJob::CaptureCold(ColdCapture {
                         generation: 2,
                         epoch,
                         kernels: Arc::clone(&gen2),
                         serving: Some(Arc::clone(&gen1)),
                         key,
-                    })
+                    }))
                     .unwrap();
             }
 
-            drain_priority(
-                background,
-                None,
-                (&mut instances, &mut trial_instances),
-                None,
-                (&queue, &priority_rx, &work_rx, &mut deferred_work),
-                &readiness,
-                (&mut used, &mut planned),
-                &mut pending_drains,
-            );
+            let mut thread = CaptureThread {
+                device: None,
+                instances,
+                trial_instances,
+                queue: &queue,
+                priority_rx,
+                work_rx,
+                deferred_work,
+                readiness: &readiness,
+                used,
+                planned,
+                pending_drains,
+            };
+            thread.drain_priority(background, None);
 
-            assert!(planned.covers_trial(2, 0, &b16));
-            assert!(planned.covers_trial(2, 0, &b8));
+            assert!(thread.planned.covers_trial(2, 0, &b16));
+            assert!(thread.planned.covers_trial(2, 0, &b8));
             assert!(
-                !planned.covers_default(0, &b16),
+                !thread.planned.covers_default(0, &b16),
                 "trial CaptureCold must never pollute serving default PlannedTiers"
             );
-            assert!(planned.covers_default(0, &b8));
+            assert!(thread.planned.covers_default(0, &b8));
 
             // Rollback gen 2 (`DrainGeneration`): trial tiers vanish while serving default stays pure.
             readiness.cancel_and_drain(2);
@@ -3826,21 +3745,12 @@ mod tests {
                     done: done_tx,
                 })
                 .unwrap();
-            drain_priority(
-                background,
-                None,
-                (&mut instances, &mut trial_instances),
-                None,
-                (&queue, &priority_rx, &work_rx, &mut deferred_work),
-                &readiness,
-                (&mut used, &mut planned),
-                &mut pending_drains,
-            );
+            thread.drain_priority(background, None);
             done_rx.recv().unwrap();
 
-            assert!(!planned.has_trial(2, 0));
-            assert!(!planned.covers_default(0, &b16));
-            assert!(planned.covers_default(0, &b8));
+            assert!(!thread.planned.has_trial(2, 0));
+            assert!(!thread.planned.covers_default(0, &b16));
+            assert!(thread.planned.covers_default(0, &b8));
         });
     }
 
@@ -3937,21 +3847,21 @@ mod tests {
                 fail_oom_remaining: Arc::clone(&fail_oom_remaining),
                 fail_invalid: Arc::clone(&fail_invalid),
             };
-            let mut instances: Instances = BTreeMap::from([(
+            let instances: Instances = BTreeMap::from([(
                 0usize,
                 (
                     Box::new(cap_fwd) as Box<dyn Forward>,
                     Box::new(plan_fwd) as Box<dyn Forward>,
                 ),
             )]);
-            let mut trial_instances = BTreeMap::new();
+            let trial_instances = BTreeMap::new();
             let (_w_tx, work_rx) = crossbeam_channel::unbounded::<Work>();
             let (p_tx, priority_rx) = crossbeam_channel::unbounded::<PriorityJob>();
-            let mut deferred_work = VecDeque::new();
-            let mut used = FirstUses::new();
+            let deferred_work = VecDeque::new();
+            let used = FirstUses::new();
             let mut planned = PlannedTiers::default();
             planned.record_default(0, &b_oom);
-            let mut pending_drains = Vec::new();
+            let pending_drains = Vec::new();
             let queue = Queue::new(Vec::new());
             let r_oom = Readiness::default();
             r_oom.set_staged_cold_install(true);
@@ -3962,24 +3872,28 @@ mod tests {
             fail_oom_remaining.store(2, Ordering::Release);
             let waiter_retry = r_oom.wait_cold_ready(2, &k_oom);
             let (ep_a, _) = r_oom.try_start_cold_capture(2, &k_oom);
-            p_tx.send(PriorityJob::CaptureCold {
+            p_tx.send(PriorityJob::CaptureCold(ColdCapture {
                 generation: 2,
                 epoch: ep_a.unwrap(),
                 kernels: Arc::clone(&gen2),
                 serving: None,
                 key: k_oom.clone(),
-            })
+            }))
             .unwrap();
-            drain_priority(
-                background,
-                None,
-                (&mut instances, &mut trial_instances),
-                None,
-                (&queue, &priority_rx, &work_rx, &mut deferred_work),
-                &r_oom,
-                (&mut used, &mut planned),
-                &mut pending_drains,
-            );
+            let mut thread = CaptureThread {
+                device: None,
+                instances,
+                trial_instances,
+                queue: &queue,
+                priority_rx,
+                work_rx,
+                deferred_work,
+                readiness: &r_oom,
+                used,
+                planned,
+                pending_drains,
+            };
+            thread.drain_priority(background, None);
             assert!(matches!(waiter_retry.wait(), Status::Cancelled));
             assert_eq!(fail_oom_remaining.load(Ordering::Acquire), 0);
 
@@ -3988,24 +3902,15 @@ mod tests {
             let waiter_ok = r_oom.wait_cold_ready(2, &k_oom);
             let (ep_b, _) = r_oom.try_start_cold_capture(2, &k_oom);
             let ep_b = ep_b.expect("bucket must remain retryable after TransientRetry");
-            p_tx.send(PriorityJob::CaptureCold {
+            p_tx.send(PriorityJob::CaptureCold(ColdCapture {
                 generation: 2,
                 epoch: ep_b,
                 kernels: Arc::clone(&gen2),
                 serving: None,
                 key: k_oom.clone(),
-            })
+            }))
             .unwrap();
-            drain_priority(
-                background,
-                None,
-                (&mut instances, &mut trial_instances),
-                None,
-                (&queue, &priority_rx, &work_rx, &mut deferred_work),
-                &r_oom,
-                (&mut used, &mut planned),
-                &mut pending_drains,
-            );
+            thread.drain_priority(background, None);
             assert!(matches!(waiter_ok.wait(), Status::Success(_)));
             assert!(r_oom.take_cold_for_install(2, &k_oom).is_some());
 
@@ -4013,24 +3918,15 @@ mod tests {
             fail_invalid.store(true, Ordering::Release);
             let waiter_fail = r_oom.wait_cold_ready(2, &k_oom);
             let (ep_c, _) = r_oom.try_start_cold_capture(2, &k_oom);
-            p_tx.send(PriorityJob::CaptureCold {
+            p_tx.send(PriorityJob::CaptureCold(ColdCapture {
                 generation: 2,
                 epoch: ep_c.unwrap(),
                 kernels: Arc::clone(&gen2),
                 serving: None,
                 key: k_oom.clone(),
-            })
+            }))
             .unwrap();
-            drain_priority(
-                background,
-                None,
-                (&mut instances, &mut trial_instances),
-                None,
-                (&queue, &priority_rx, &work_rx, &mut deferred_work),
-                &r_oom,
-                (&mut used, &mut planned),
-                &mut pending_drains,
-            );
+            thread.drain_priority(background, None);
             assert!(matches!(waiter_fail.wait(), Status::Failed(_)));
             assert!(
                 r_oom.try_start_cold_capture(2, &k_oom).0.is_none(),

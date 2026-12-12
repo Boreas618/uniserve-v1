@@ -2005,14 +2005,13 @@ fn model_prepare_reconciles_cold_bucket_captured_between_profile_and_prepare() {
             (builtins, Some(&deployment)),
             "TestkitPlannedMedia",
             (
-                &checkpoint,
+                (&checkpoint, "safetensors"),
                 hlse::mesh::DeviceMesh::WHOLE,
                 (&blocks, &[]),
                 &ops::family::ExpertOrder::new(),
             ),
             &loader,
             &[],
-            "safetensors",
             (0, &hlse::progress::Acceptance::default()),
         )
         .unwrap();
@@ -2329,14 +2328,13 @@ fn unchanged_model_switch_preserves_unused_serving_graphs() {
             (builtins, Some(&deployment)),
             "TestkitPlannedMedia",
             (
-                &checkpoint,
+                (&checkpoint, "safetensors"),
                 hlse::mesh::DeviceMesh::WHOLE,
                 (&blocks, &[]),
                 &ops::family::ExpertOrder::new(),
             ),
             &loader,
             &[],
-            "safetensors",
             (0, &hlse::progress::Acceptance::default()),
         )
         .unwrap();
@@ -4000,14 +3998,13 @@ fn change_model_with_empty_order_gates_switch_and_ready_on_preplan_tiers() {
             (builtins, Some(&deployment)),
             "TestkitPlannedMedia",
             (
-                &checkpoint,
+                (&checkpoint, "safetensors"),
                 hlse::mesh::DeviceMesh::WHOLE,
                 (&blocks, &[]),
                 &ops::family::ExpertOrder::new(),
             ),
             &loader,
             &[],
-            "safetensors",
             (0, &hlse::progress::Acceptance::default()),
         )
         .unwrap();
