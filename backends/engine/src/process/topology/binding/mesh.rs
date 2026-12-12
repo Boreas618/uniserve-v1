@@ -3,7 +3,7 @@
 //! Isolates the remote links and peer-GPU routing map into a single lock domain (`peer_gpus`)
 //! separated from rank, arena, model, and quota state.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use service::lock;
@@ -39,6 +39,19 @@ impl PeerMesh {
 
     pub(super) fn is_empty(&self) -> bool {
         self.remotes.is_empty()
+    }
+
+    /// How many peer links this process holds.
+    pub(super) fn links(&self) -> usize {
+        self.remotes.len()
+    }
+
+    /// Every worker group some peer link holds a rank of.
+    pub(super) fn groups(&self) -> BTreeSet<GroupId> {
+        self.remotes
+            .iter()
+            .flat_map(|(held, _)| held.iter().copied())
+            .collect()
     }
 
     /// The first rank of each peer link that holds a rank of `groups`, in link order: the peers an
