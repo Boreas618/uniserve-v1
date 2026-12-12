@@ -281,15 +281,26 @@ impl SharedMulticast {
     /// Unmaps every device's whole `[mc_base, mc_base + total_bytes)` multicast mapping, frees
     /// its VA reservation, and releases `mc_handle`. Idempotent once `mc_handle == 0`.
     fn teardown(&mut self, background: &Background) -> Result<()> {
-        if reclaim::discarding() || self.mc_handle == 0 {
-            self.mc_handle = 0;
+        let mc_handle = std::mem::take(&mut self.mc_handle);
+        let mc_views = std::mem::take(&mut self.mc_views);
+        if reclaim::discarding() || mc_handle == 0 {
             return Ok(());
         }
-        let mc_handle = std::mem::take(&mut self.mc_handle);
-        let total_bytes = self.total_bytes;
+        Self::teardown_parts(background, mc_handle, self.total_bytes, mc_views)
+    }
+
+    fn teardown_parts(
+        background: &Background,
+        mc_handle: u64,
+        total_bytes: usize,
+        mc_views: Vec<(PrimaryContext, u64)>,
+    ) -> Result<()> {
+        if reclaim::discarding() || mc_handle == 0 {
+            return Ok(());
+        }
         let driver = driver()?;
         let mut result = Ok(());
-        for (context, mc_base) in &self.mc_views {
+        for (context, mc_base) in &mc_views {
             if *mc_base == 0 || reclaim::discarding() {
                 continue;
             }
@@ -329,17 +340,17 @@ impl SharedMulticast {
 
 impl Drop for SharedMulticast {
     fn drop(&mut self) {
-        // The teardown holds the driver's resource lock: it runs on the release thread, on a
-        // detached copy whose own drop finds nothing left to release.
-        let mut detached = Self {
-            mc_handle: std::mem::take(&mut self.mc_handle),
-            total_bytes: self.total_bytes,
-            mc_views: std::mem::take(&mut self.mc_views),
-        };
-        if detached.mc_handle == 0 || reclaim::discarding() {
+        if self.mc_handle == 0 || reclaim::discarding() {
             return;
         }
-        reclaim::defer(move |background| detached.teardown(background));
+        // The teardown holds the driver's resource lock: it runs on the release thread over the
+        // moved-out fields without reconstructing `Self`, so it can never re-enter `Drop`.
+        let mc_handle = std::mem::take(&mut self.mc_handle);
+        let total_bytes = self.total_bytes;
+        let mc_views = std::mem::take(&mut self.mc_views);
+        reclaim::defer(move |background| {
+            Self::teardown_parts(background, mc_handle, total_bytes, mc_views)
+        });
     }
 }
 
@@ -413,20 +424,25 @@ impl StagingMulticast {
 
 impl Drop for StagingMulticast {
     fn drop(&mut self) {
-        // The unwinding holds the driver's resource lock: it runs on the release thread, on a
-        // detached copy whose own drop finds nothing left to release.
-        let mut detached = Self {
-            mc_handle: std::mem::take(&mut self.mc_handle),
-            total_bytes: self.total_bytes,
-            num_devices: self.num_devices,
-            mc_views: std::mem::take(&mut self.mc_views),
-            entries: std::mem::take(&mut self.entries),
-        };
-        if detached.mc_handle == 0 || reclaim::discarding() {
+        if self.mc_handle == 0 || reclaim::discarding() {
             return;
         }
+        // The unwinding holds the driver's resource lock: it runs on the release thread over the
+        // moved-out fields without reconstructing `Self`, so it can never re-enter `Drop`.
+        let mc_handle = std::mem::take(&mut self.mc_handle);
+        let total_bytes = self.total_bytes;
+        let num_devices = self.num_devices;
+        let mc_views = std::mem::take(&mut self.mc_views);
+        let entries = std::mem::take(&mut self.entries);
         reclaim::defer(move |background| {
-            detached.unwind(background);
+            Self::unwind_parts(
+                background,
+                mc_handle,
+                total_bytes,
+                num_devices,
+                mc_views,
+                entries,
+            );
             Ok(())
         });
     }
@@ -434,20 +450,25 @@ impl Drop for StagingMulticast {
 
 impl StagingMulticast {
     /// Releases what a failed [`MulticastBuffer::create_batched`] bound, mapped or reserved, in
-    /// exact reverse CUDA order, and leaves nothing for its drop.
-    fn unwind(&mut self, background: &Background) {
-        if self.mc_handle == 0 || reclaim::discarding() {
+    /// exact reverse CUDA order.
+    fn unwind_parts(
+        background: &Background,
+        mc_handle: u64,
+        total_bytes: usize,
+        num_devices: usize,
+        mc_views: Vec<Option<(PrimaryContext, u64)>>,
+        entries: Vec<StagingEntry>,
+    ) {
+        if mc_handle == 0 || reclaim::discarding() {
             return;
         }
         let Ok(driver) = driver() else {
             return;
         };
-        let total_bytes = self.total_bytes;
-        let mc_handle = self.mc_handle;
 
         // 1. Unmap and free any already-mapped whole-object multicast views (1:1 with `cuMemMap`)
         //    before unbinding physical memory.
-        for view in self.mc_views.iter().flatten() {
+        for view in mc_views.iter().flatten() {
             let (context, mc_base) = view;
             if reclaim::discarding() {
                 return;
@@ -469,7 +490,6 @@ impl StagingMulticast {
 
         // 2. Unmap unicast slices (1:1 with `cuMemMap`), unbind bound physical memory (1:1 with
         //    `cuMulticastBindMem`), release physical handles, and free reserved team VA ranges.
-        let entries = std::mem::take(&mut self.entries);
         for entry in &entries {
             for slice in &entry.slices {
                 if reclaim::discarding() {
@@ -501,7 +521,7 @@ impl StagingMulticast {
                 });
             }
             if entry.team != 0 {
-                let team_bytes = entry.bytes * self.num_devices;
+                let team_bytes = entry.bytes * num_devices;
                 let first = entry.slices.first().map(|slice| &slice.context);
                 let free = |driver: &'static Driver| {
                     let _gate = crate::driver_gate::enter_driver_op(background, "cuMemAddressFree");
@@ -523,7 +543,6 @@ impl StagingMulticast {
             // SAFETY: all device bindings were unbound above.
             let _ = unsafe { driver.mem_release(mc_handle) };
         }
-        self.mc_handle = 0;
         drop(entries);
     }
 }
@@ -2101,5 +2120,36 @@ mod tests {
         cache.clear();
         assert_eq!(cache.probed(&quad), None);
         assert_eq!(cache.probed(&neg_pair), None);
+    }
+
+    #[test]
+    fn dropping_empty_multicast_guards_does_not_recurse() {
+        // Dropping an already-consumed `StagingMulticast` (via `into_buffers`) or an empty
+        // `SharedMulticast` must return immediately without reconstructing `Self` in `Drop`.
+        let staging = StagingMulticast {
+            mc_handle: 0,
+            total_bytes: 0,
+            num_devices: 0,
+            mc_views: Vec::new(),
+            entries: Vec::new(),
+        };
+        let buffers = staging.into_buffers();
+        assert!(buffers.is_empty());
+
+        let empty_staging = StagingMulticast {
+            mc_handle: 0,
+            total_bytes: 0,
+            num_devices: 0,
+            mc_views: Vec::new(),
+            entries: Vec::new(),
+        };
+        drop(empty_staging);
+
+        let empty_shared = SharedMulticast {
+            mc_handle: 0,
+            total_bytes: 0,
+            mc_views: Vec::new(),
+        };
+        drop(empty_shared);
     }
 }

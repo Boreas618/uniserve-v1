@@ -1608,67 +1608,54 @@ impl Drop for BoundLocal {
             return;
         }
         // The unmapping and unbinding hold the driver's resource lock: they run on the release
-        // thread, on a detached copy whose own drop finds nothing left to undo. The physical
-        // handles and the ledger reservation travel with it, released after the unbinding.
-        let mut detached = Self {
-            mc_handle: Arc::clone(&self.mc_handle),
-            rank: self.rank,
-            device: self.device,
-            context: self.context.clone(),
-            dev_handle: self.dev_handle,
-            gran: self.gran,
-            arena_bytes: self.arena_bytes,
-            phys: std::mem::take(&mut self.phys),
-            bound_granules: std::mem::take(&mut self.bound_granules),
-            mc_base: std::mem::take(&mut self.mc_base),
-            reservation: self.reservation.take(),
-        };
+        // thread without reconstructing `Self`, so the deferred closure can never re-enter `Drop`.
+        // The physical handles and the ledger reservation travel with it, released after unbinding.
+        let mc_handle = Arc::clone(&self.mc_handle);
+        let context = self.context.clone();
+        let dev_handle = self.dev_handle;
+        let gran = self.gran;
+        let arena_bytes = self.arena_bytes;
+        let phys = std::mem::take(&mut self.phys);
+        let bound_granules = std::mem::take(&mut self.bound_granules);
+        let mc_base = std::mem::take(&mut self.mc_base);
+        let reservation = self.reservation.take();
         reclaim::defer(move |background| {
-            detached.undo(background);
+            if !reclaim::discarding() {
+                let _ = in_context(context.raw(), |driver| {
+                    if mc_base != 0 {
+                        {
+                            let _op = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
+                            // SAFETY: `mc_base` was mapped whole-range for `arena_bytes` in Phase 3a.
+                            let _ = unsafe { driver.mem_unmap(mc_base, arena_bytes) };
+                        }
+                        {
+                            let _op =
+                                crate::driver_gate::enter_driver_op(background, "cuMemAddressFree");
+                            // SAFETY: `mc_base` was reserved for `arena_bytes`.
+                            let _ = unsafe { driver.mem_address_free(mc_base, arena_bytes) };
+                        }
+                    }
+                    if bound_granules > 0 {
+                        for (offset, bytes) in multicast_unbind_ranges(bound_granules, gran) {
+                            let _op = crate::driver_gate::enter_driver_op(
+                                background,
+                                "cuMulticastUnbind",
+                            );
+                            // SAFETY: each granule was bound at exact `(offset, bytes)` onto
+                            // `mc_handle` in Phase 3a.
+                            let _ = unsafe {
+                                driver.multicast_unbind(mc_handle.raw(), dev_handle, offset, bytes)
+                            };
+                        }
+                    }
+                    Ok(())
+                });
+            }
+            // Drop physical handles and reservation only after unmapping and unbinding complete.
+            drop(phys);
+            drop(reservation);
             Ok(())
         });
-    }
-}
-
-impl BoundLocal {
-    /// Unmaps the multicast range and unbinds the bound granules, leaving nothing for the drop.
-    fn undo(&mut self, background: &Background) {
-        if reclaim::discarding() {
-            return;
-        }
-        let _ = in_context(self.context.raw(), |driver| {
-            if self.mc_base != 0 {
-                {
-                    let _op = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
-                    // SAFETY: `mc_base` was mapped whole-range for `arena_bytes` in Phase 3a.
-                    let _ = unsafe { driver.mem_unmap(self.mc_base, self.arena_bytes) };
-                }
-                {
-                    let _op = crate::driver_gate::enter_driver_op(background, "cuMemAddressFree");
-                    // SAFETY: `mc_base` was reserved for `arena_bytes`.
-                    let _ = unsafe { driver.mem_address_free(self.mc_base, self.arena_bytes) };
-                }
-                self.mc_base = 0;
-            }
-            if self.bound_granules > 0 {
-                for (offset, bytes) in multicast_unbind_ranges(self.bound_granules, self.gran) {
-                    let _op = crate::driver_gate::enter_driver_op(background, "cuMulticastUnbind");
-                    // SAFETY: each granule was bound at exact `(offset, bytes)` onto `mc_handle`
-                    // in Phase 3a.
-                    let _ = unsafe {
-                        driver.multicast_unbind(
-                            self.mc_handle.raw(),
-                            self.dev_handle,
-                            offset,
-                            bytes,
-                        )
-                    };
-                }
-                self.bound_granules = 0;
-            }
-            Ok(())
-        });
-        // `self.phys` drops here after unbind.
     }
 }
 
