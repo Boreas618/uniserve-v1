@@ -479,6 +479,7 @@ impl Scheduler {
         if was_expanding && !self.arenas.is_expanding(arena) {
             self.wake_short_imports();
             self.submit_roomed_imports();
+            self.load_room();
         }
         Ok(())
     }
@@ -1101,6 +1102,7 @@ impl Scheduler {
         if was_expanding && !self.arenas.is_expanding(arena) {
             self.wake_short_imports();
             self.submit_roomed_imports();
+            self.load_room();
         }
         if let Some(reply) = pending.reply {
             let _ = reply.send(cur_units);
