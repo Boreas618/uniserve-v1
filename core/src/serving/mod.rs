@@ -105,8 +105,10 @@
 //!   arrives naming the positions the prefill computed; past the prefix it maps, it imports
 //!   them as one step of its own that the prefill host computed ([`Import`]): the pool places
 //!   and fills its pages, and the step lands as a row's does ([`Import::imported`]), its commit
-//!   publishing what it filled under the layer's own keys. Until a copy ends its cells are not
-//!   released, whatever ends the request meanwhile.
+//!   publishing what it filled under the layer's own keys. A request that imports none of the
+//!   positions its lend holds (the lend holds none, or the request maps them all) gives the lend
+//!   back ([`Return`]): the host that lent waits for that answer to every lend it made. Until a
+//!   copy or a return ends, the request's cells are not released, whatever ends it meanwhile.
 //! - **The end of a request**: a stop fact met, the record reaching the length limit, a
 //!   cancellation ([`Input::Cancelled`]), or a failed row ends it in all three machines. The
 //!   positions it held are released once no launched step of it still runs on the device, and
@@ -432,6 +434,13 @@ pub struct Imported {
     tokens: Option<Vec<Token>>,
 }
 
+/// The end of a [`Return`]: the pool answered it. Only [`Return::returned`] constructs one.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Returned {
+    request: RequestId,
+    slot: usize,
+}
+
 /// Everything that reaches [`Serving`].
 #[derive(Debug, PartialEq, Eq)]
 pub enum Input {
@@ -541,6 +550,7 @@ pub enum Input {
     Lend { request: RequestId },
     Lent(Lent),
     Imported(Imported),
+    Returned(Returned),
     Listed(Listed),
     Catalogued(Catalogue),
     /// The host tier no longer holds `digests` (e.g. a temporary switch-time host region was
@@ -768,6 +778,17 @@ pub struct Import {
     reserve: Vec<(usize, usize)>,
 }
 
+/// P/D disaggregation, the borrower's side: the request in `slot` of `group` imports none of
+/// the positions the lend it arrived with holds, and the backend gives that lend back to the
+/// host that made it, which waits for an answer to every lend. The model is asked nothing about
+/// the request until the pool answered ([`Return::returned`]).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Return {
+    request: RequestId,
+    slot: usize,
+    group: GroupId,
+}
+
 /// Everything [`Serving`] asks its backend to do.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Output {
@@ -788,6 +809,7 @@ pub enum Output {
     Store(Store),
     Lend(Lend),
     Import(Import),
+    Return(Return),
     /// The schedule in effect is at fault; the registry unregisters it.
     Fault(Fault),
 }
@@ -1131,6 +1153,26 @@ impl Import {
     }
 }
 
+impl Return {
+    pub fn request(&self) -> RequestId {
+        self.request
+    }
+
+    pub fn slot(&self) -> usize {
+        self.slot
+    }
+
+    pub fn group(&self) -> GroupId {
+        self.group
+    }
+
+    /// The pool answered the return, whatever its answer: the lend no longer waits for this
+    /// request, which computes its positions here.
+    pub fn returned(self) -> Input {
+        Input::Returned(Returned { request: self.request, slot: self.slot })
+    }
+}
+
 impl Load {
     /// The load of the tier's blocks `blocks` (`(context, index, digest)`) into `group` that
     /// `request`, in `slot`, waits for.
@@ -1414,6 +1456,8 @@ pub(crate) enum Handoff {
     /// The request imports positions another host computed: its reservation is that host's
     /// step.
     Import,
+    /// The request gives back a lend it imports nothing of.
+    Return,
 }
 
 /// A work of the pending answer, as its row will launch.

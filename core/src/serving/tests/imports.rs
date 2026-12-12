@@ -115,6 +115,69 @@ fn a_failed_import_computes_the_prompt_here() {
     assert!(told(&out).is_empty());
 }
 
+/// The `Return` of `outputs`, and the other outputs.
+fn take_return(outputs: Vec<Output>) -> (Return, Vec<Output>) {
+    let mut found = None;
+    let mut rest = Vec::new();
+    for output in outputs {
+        match output {
+            Output::Return(token) => found = Some(token),
+            other => rest.push(other),
+        }
+    }
+    (found.expect("the lend is given back"), rest)
+}
+
+/// P/D, a lend the request imports nothing of: a lend that holds no position (the lender had
+/// committed none), or one whose positions the request maps from its own cache. The lend stands
+/// at its lender until this host answers it, so it is given back, and the model is asked for the
+/// request's first step only once the pool answered: the request computes its positions here.
+#[test]
+fn a_request_that_imports_nothing_of_its_lend_gives_it_back_before_its_first_step() {
+    let mut s = serving(2);
+    let out = arrive_importing(&mut s, RequestId(1), &[1, 2, 3, 4, 5, 6], 0);
+    let (token, rest) = take_return(out);
+    assert_eq!(token.request(), RequestId(1));
+    assert!(!contains(&rest, |o| matches!(
+        o,
+        Output::Import(_) | Output::Next(_)
+    )));
+
+    s.take(token.returned());
+    let out = settled(&mut s);
+    assert!(contains(
+        &out,
+        |o| matches!(o, Output::Next(n) if n.view().computed == 0)
+    ));
+    assert!(told(&out).is_empty());
+}
+
+/// A request cancelled while its lend is given back is told so at once, and forgotten only once
+/// the pool answered: its owner takes no other request until then.
+#[test]
+fn a_request_cancelled_while_its_lend_is_given_back_is_forgotten_once_the_pool_answered() {
+    let mut s = serving(2);
+    let out = arrive_importing(&mut s, RequestId(1), &[1, 2, 3, 4, 5, 6], 0);
+    let (token, _) = take_return(out);
+    s.take(Input::Cancelled {
+        request: RequestId(1),
+    });
+    let out = settled(&mut s);
+    assert_eq!(
+        told(&out),
+        vec![(RequestId(1), &Event::End(End::Cancelled))]
+    );
+    assert!(!contains(&out, |o| matches!(o, Output::Forget(_))));
+
+    s.take(token.returned());
+    let out = settled(&mut s);
+    assert!(!contains(&out, |o| matches!(o, Output::Next(_))));
+    assert!(contains(
+        &out,
+        |o| matches!(o, Output::Forget(f) if f.request() == RequestId(1))
+    ));
+}
+
 /// P/D: a request cancelled while its positions are copied in is told so at once, and forgotten
 /// only once the copy ended: until then the pool writes its cells. They are never released: the
 /// pool enters an import's blocks in the owner's table only when every page was copied, and frees

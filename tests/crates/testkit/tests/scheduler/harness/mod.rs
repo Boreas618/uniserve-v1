@@ -145,6 +145,22 @@ impl Harness {
         target
     }
 
+    /// The epoch this one runs beside steps again, with both sessions open, as an update's
+    /// predecessor does while it drains beside the target that serves: the buffer pool is handed
+    /// to it, and this epoch is parked in its place, stepping no more until the returned epoch
+    /// hands the pool back the same way.
+    ///
+    /// # Panics
+    ///
+    /// When this epoch runs beside none.
+    pub(crate) fn switch_to_parked(mut self) -> Harness {
+        let mut other = *self.parked.take().expect("this epoch runs beside none");
+        let stand_in = InProcessPool::new(self.ring_bytes);
+        other.pool = std::mem::replace(&mut self.pool, stand_in);
+        other.parked = Some(Box::new(self));
+        other
+    }
+
     /// The rollback of the epoch [`Harness::beside`] opened: its session closes, and the
     /// epoch it ran beside serves again, promoted once more (its arenas resized to its own
     /// units), with whatever it knew of the shared regions when it was parked.

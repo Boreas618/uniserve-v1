@@ -571,6 +571,89 @@ fn a_drain_s_reply_comes_once_the_lease_of_its_unreturned_lend_passed() {
     );
 }
 
+/// A lending drain lends every request that runs at its deadline, one that has committed no
+/// position yet included: its lend holds none. The target that continues such a request imports
+/// nothing, so it gives the lend back and computes the request from its prompt. The drain, which
+/// waits for an answer to every lend it made and has no lease that ends one, is responded to
+/// once the target took both continuations, and both requests finish with their whole budget.
+#[test]
+fn a_lend_that_holds_no_position_is_returned_and_its_request_finishes_on_the_target() {
+    // Steps of one row: the second request runs without a step while the first prefills.
+    let lender = || Deployment::tokens().batch(1, 64).no_lease();
+    let mut first = lender().build();
+    let requests = [token(1, 2 * BLOCK, BUDGET), token(2, 2 * BLOCK, BUDGET)];
+    let ids = requests.clone().map(|request| first.submit(request));
+    first.step();
+
+    let replied = first.drain_lending(first.now());
+    first.run_until(60, |harness| {
+        ids.iter().all(|id| harness.terminal(*id).is_some())
+    });
+    let lends = ids.map(|id| match first.terminal(id) {
+        Some(Event::Migratable {
+            cause: MigrationCause::Drain,
+            lend: Some(lend),
+            ..
+        }) => lend,
+        _ => panic!("request {} was not lent: {:?}", id.0, first.events(id)),
+    });
+    assert!(
+        lends.iter().any(|lend| lend.tokens == 0),
+        "the case lends a request that committed no position: {lends:?}"
+    );
+    let generated = ids.map(|id| first.tokens(id));
+    assert!(
+        !replied_within(&mut first, &replied, 20),
+        "the drain was responded to while its lends stood"
+    );
+
+    // The target continues both requests, as the daemon resubmits them with their lends.
+    let mut target = first.beside(lender());
+    for ((request, lend), generated) in requests.into_iter().zip(lends).zip(&generated) {
+        let mut continuation = request;
+        continuation.cache.resume = Some(proto::request::CacheResume {
+            epoch: 1,
+            request_id: continuation.request_id.0,
+            num_computed_tokens: lend.tokens,
+        });
+        continuation.lend = Some(lend);
+        continuation.generated_token_ids = generated.clone();
+        target.submit(continuation);
+    }
+    target.run_until(400, |harness| {
+        ids.iter()
+            .all(|id| matches!(harness.terminal(*id), Some(Event::Finished { .. })))
+    });
+    for (id, generated) in ids.into_iter().zip(&generated) {
+        let Some(Event::Finished {
+            reason,
+            completion_tokens,
+            ..
+        }) = target.terminal(id)
+        else {
+            panic!("request {} did not finish: {:?}", id.0, target.events(id));
+        };
+        assert_eq!(
+            (reason, completion_tokens),
+            (FinishReason::MaxTokens, BUDGET)
+        );
+        assert_eq!(
+            generated.len() + target.tokens(id).len(),
+            BUDGET,
+            "request {} was sent its whole budget once over both epochs",
+            id.0
+        );
+    }
+
+    // Every lend was answered: the predecessor's drain ends.
+    let mut first = target.switch_to_parked();
+    assert!(
+        replied_within(&mut first, &replied, 40),
+        "the drain was not responded to after the target took its lends: {}",
+        first.summary()
+    );
+}
+
 /// The running requests of a lending drain (to an epoch of another layout, which gives the
 /// arenas' memory back) whose deadline is far away step on to their own ends on this engine,
 /// each on the owner it held before the drain: none is preempted, ended early or lent.

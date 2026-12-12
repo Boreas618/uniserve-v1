@@ -75,7 +75,7 @@ pub(super) use precopy::Precopy;
 pub(super) use tier::{Listing, TierState};
 
 use super::execution::Launched;
-use super::handoff::ImportPhase;
+use super::handoff::{AfterReturn, ImportPhase};
 use super::package::Fault;
 use super::probes::BlockEvent;
 use super::types::{Error, GrowItem};
@@ -201,6 +201,7 @@ impl Scheduler {
                 }
                 Output::Lend(lend) => self.lend(lend),
                 Output::Import(import) => self.import(import),
+                Output::Return(token) => self.give_lend_back(token),
                 Output::Store(store) => {
                     if let Some(key) = self.store(store)
                         && let Some(issued) = issued_stores.as_deref_mut()
@@ -2020,25 +2021,34 @@ impl Scheduler {
                         }
                         _ => {}
                     },
+                    // The lend was returned, or stood no more: whatever the pool answered, the
+                    // lender waits for this import no longer.
                     Some(ImportPhase::Returning { .. }) => {
                         if let Some(pending) = self.handoff.imports.remove(owner)
-                            && let ImportPhase::Returning { token } = pending.phase
+                            && let ImportPhase::Returning { then } = pending.phase
                         {
-                            if let Some(token) = token {
-                                self.count_import(None);
-                                self.release_adopted(*owner);
-                                self.take(token.failed());
-                                self.perform();
-                                self.wake_short_imports();
-                                if !self.serving.has_pending_imports() {
-                                    self.admit();
+                            match then {
+                                AfterReturn::Fail(token) => {
+                                    self.count_import(None);
+                                    self.release_adopted(*owner);
+                                    self.take(token.failed());
+                                    self.perform();
+                                    self.wake_short_imports();
+                                    if !self.serving.has_pending_imports() {
+                                        self.admit();
+                                    }
                                 }
-                            } else {
-                                self.exec.detaching.insert(*owner, pending.home);
-                                self.pair.submit(runtime::Request::Detach {
-                                    owner: *owner,
-                                    after: Vec::new(),
-                                });
+                                AfterReturn::Resume(token) => {
+                                    self.take(token.returned());
+                                    self.perform();
+                                }
+                                AfterReturn::Detach => {
+                                    self.exec.detaching.insert(*owner, pending.home);
+                                    self.pair.submit(runtime::Request::Detach {
+                                        owner: *owner,
+                                        after: Vec::new(),
+                                    });
+                                }
                             }
                         }
                     }
@@ -2416,11 +2426,32 @@ impl Scheduler {
                     self.unhold(home);
                     self.advance_prefix_seed_after_attach_failure();
                 }
-                ImportPhase::Returning { token: None } => {
+                ImportPhase::Returning {
+                    then: AfterReturn::Detach,
+                } => {
                     self.unhold(home);
                 }
+                // The request's owner was refused with its return on the way: the request ends
+                // refused, and the machine forgets it once the return is answered for it.
+                ImportPhase::Returning {
+                    then: AfterReturn::Resume(token),
+                } => {
+                    let id = token.request();
+                    self.clear_entry_owner(id, owner);
+                    self.refuse(
+                        id,
+                        format!(
+                            "the buffer pool could not attach the request to group {}: {completion:?}",
+                            group.0
+                        ),
+                    );
+                    self.take(token.returned());
+                    self.perform();
+                }
                 ImportPhase::Adopting { token, .. }
-                | ImportPhase::Returning { token: Some(token) } => {
+                | ImportPhase::Returning {
+                    then: AfterReturn::Fail(token),
+                } => {
                     self.handoff.adopted.remove(&owner);
                     self.handoff.adoptions_done.remove(&owner);
                     self.handoff.in_place.remove(&owner);

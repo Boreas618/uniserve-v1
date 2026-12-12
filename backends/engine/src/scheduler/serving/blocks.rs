@@ -10,7 +10,7 @@ use storage::Key;
 use storage::runtime::{self, Completion, OwnerId};
 
 use super::super::block_tracker::Pinning;
-use super::super::handoff::{BlockRanges, ImportPhase, ImportTransfer, MoveStage};
+use super::super::handoff::{AfterReturn, BlockRanges, ImportPhase, ImportTransfer, MoveStage};
 use super::super::probes::{BlockEvent, DEVICE};
 use super::super::types::Error;
 use super::super::{PendingImport, Scheduler};
@@ -1415,6 +1415,67 @@ impl Scheduler {
         self.submit_roomed_imports();
     }
 
+    /// `Return` (the borrower's side of a lend): the request imports none of the positions its
+    /// lend holds, because the lend holds none or the request maps them all, so no import of the
+    /// machine names the lend and it would stand at its lender, whose drain waits for an answer
+    /// to every lend it made. The request's owner submits the zero-page `Request::Import` that
+    /// has the Storage Server give the lend back (same-host `give_back` or cross-host
+    /// `Request::Return`), as an import whose every block was taken in place does. The owner
+    /// takes no other request until the pool answered, and the machine asks the model about the
+    /// request only then ([`hlse_core::serving::Return::returned`]).
+    pub(super) fn give_lend_back(&mut self, token: hlse_core::serving::Return) {
+        let id = token.request();
+        let named = self.requests.get(&id).and_then(|entry| {
+            let (owner, _) = entry.owner?;
+            let lend = entry.input.lend.clone()?;
+            Some((owner, lend, entry.input.trace))
+        });
+        let Some((owner, lend, trace)) = named else {
+            self.take(token.returned());
+            return;
+        };
+
+        // The positions the owner holds from a pre-copy holder it took are not the request's:
+        // it computes its positions here, and its steps' `Grow`s place them anew.
+        self.release_adopted(owner);
+
+        let lender = self.runtime_lender(&lend);
+        let transport = self
+            .handoff
+            .transports
+            .first()
+            .copied()
+            .unwrap_or(runtime::TransportCode(0));
+        tracing::info!(
+            request = id.0,
+            session = lend.session,
+            owner = lend.owner,
+            tokens = lend.tokens,
+            realtime_ms = crate::profiling::markers::realtime() / 1_000_000,
+            "a handoff's lend is returned: the request imports none of its positions"
+        );
+        self.pair.submit(runtime::Request::Import {
+            owner,
+            tables: Vec::new(),
+            lender,
+            follow: false,
+            transport,
+            trace,
+        });
+        self.handoff.imports.insert(
+            owner,
+            PendingImport {
+                owner,
+                home: token.group() as usize,
+                lender: Some((lend.session, OwnerId(lend.owner))),
+                held: BlockRanges::default(),
+                phase: ImportPhase::Returning {
+                    then: AfterReturn::Resume(token),
+                },
+            },
+        );
+    }
+
     /// Lands a completed (or zero-copy already-held) handoff import into the serving machine,
     /// clearing restore/stray state and adoption tracking uniformly across both completion paths.
     pub(super) fn complete_import(
@@ -1639,7 +1700,9 @@ impl Scheduler {
                     home,
                     lender: Some((lend.session, OwnerId(lend.owner))),
                     held: BlockRanges::default(),
-                    phase: ImportPhase::Returning { token: None },
+                    phase: ImportPhase::Returning {
+                        then: AfterReturn::Detach,
+                    },
                 },
             );
         }
@@ -1680,7 +1743,9 @@ impl Scheduler {
                     home,
                     lender,
                     held: BlockRanges::default(),
-                    phase: ImportPhase::Returning { token: Some(token) },
+                    phase: ImportPhase::Returning {
+                        then: AfterReturn::Fail(token),
+                    },
                 },
             );
         } else {
@@ -2936,7 +3001,7 @@ impl Scheduler {
     }
 
     /// Single reclamation entry point for all active request-owned imports in `HandoffState::imports`
-    /// (`Adopting`, `Handoff`, `Returning { token: Some(_) }`, and `Moving` across `Lending`,
+    /// (`Adopting`, `Handoff`, a request's `Returning`, and `Moving` across `Lending`,
     /// `WaitingSlot`, `Importing`, and `Committing`), called from [`Scheduler::forget`].
     ///
     /// Returns `(dropped_handoff, dropped_active_transfer)` so `forget` can wake shortage-waiting
@@ -2953,8 +3018,10 @@ impl Scheduler {
                         entry.phase,
                         ImportPhase::Adopting { .. }
                             | ImportPhase::Handoff { .. }
-                            | ImportPhase::Returning { token: Some(_) }
                             | ImportPhase::Moving { .. }
+                    ) || matches!(
+                        &entry.phase,
+                        ImportPhase::Returning { then } if then.request().is_some()
                     )
                 })
             })
@@ -2967,7 +3034,7 @@ impl Scheduler {
             return (false, false);
         };
         match pending.phase {
-            ImportPhase::Adopting { .. } | ImportPhase::Returning { token: Some(_) } => {
+            ImportPhase::Adopting { .. } | ImportPhase::Returning { .. } => {
                 self.handoff.adopted.remove(&key_owner);
                 self.handoff.adoptions_done.remove(&key_owner);
                 self.handoff.in_place.remove(&key_owner);
