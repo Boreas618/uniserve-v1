@@ -935,12 +935,13 @@ impl Runner for ModelRunner {
         let shape = self.shape(options, &isolated, false, None, |inputs| {
             self.active.graphs.measuring(Arc::clone(kernels), inputs)
         })?;
-        let storage = self.shape_bytes(&shape)?;
+        let (storage, private) = self.shape_bytes(&shape)?;
         let pages = shape.state.as_ref().map_or(0, |state| state.pages());
 
         Ok(Some(Measure {
             storage,
             pages,
+            private,
             instance: Box::new(self.instance(shape)),
         }))
     }
@@ -964,12 +965,13 @@ impl Runner for ModelRunner {
                 .graphs
                 .measuring_workspaces(Arc::clone(kernels), inputs)
         })?;
-        let storage = self.shape_bytes(&shape)?;
+        let (storage, private) = self.shape_bytes(&shape)?;
         let pages = shape.state.as_ref().map_or(0, |state| state.pages());
 
         Ok(Some(Measure {
             storage,
             pages,
+            private,
             instance: Box::new(self.instance(shape)),
         }))
     }
@@ -1065,6 +1067,7 @@ impl Runner for ModelRunner {
                 kernels,
                 region: (region, values, planning, state),
                 pages,
+                private,
             } => {
                 if self.shapes.is_active() {
                     return Err(Error::State(
@@ -1077,11 +1080,15 @@ impl Runner for ModelRunner {
                     return Ok(false);
                 };
                 let model = Arc::clone(model);
+                // The shape's private allocations draw the segments they map from the storage
+                // booked for them before the worker was held, so none raises the quota here.
+                let drawn = private.map(platform::private::draw_from).transpose()?;
                 let shape = self.shape(options, &model, true, pages, |inputs| {
                     self.active
                         .graphs
                         .over(kernels, region, inputs, (values, planning, state))
                 })?;
+                drop(drawn);
                 self.shapes.prepare(number, shape)?;
                 Ok(true)
             }
