@@ -66,12 +66,23 @@ impl Room {
     /// pools a process gives back free the device and the quota alike, because a rank that serves
     /// reserves them in the quota and a suspension takes them out of it.
     pub(crate) fn holds(self, bytes: u64, given_back: u64) -> bool {
+        self.shortfall_after(bytes, given_back) == 0
+    }
+
+    /// The bytes of a load of `bytes` that do not fit here now: zero when it fits.
+    pub(crate) fn shortfall(self, bytes: u64) -> u64 {
+        self.shortfall_after(bytes, 0)
+    }
+
+    /// The bytes of a load of `bytes` that do not fit here once `given_back` bytes of the device
+    /// leave: past what the quota leaves less its deficit, or past what the device has free.
+    fn shortfall_after(self, bytes: u64, given_back: u64) -> u64 {
         let quota = self
             .quota
             .saturating_add(given_back)
             .saturating_sub(self.quota_deficit);
         let free = self.free.saturating_add(given_back);
-        bytes <= quota.min(free)
+        bytes.saturating_sub(quota.min(free))
     }
 }
 

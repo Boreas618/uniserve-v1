@@ -932,13 +932,15 @@ impl Runner for ModelRunner {
         // `self.active.model` so `Worker::measure`'s `profile_run` never contends on serving
         // Wasm locks or mutates `Runtime::axes` concurrently with live batches.
         let isolated = model.clone_instance()?;
-        let shape = self.shape(options, &isolated, false, |inputs| {
+        let shape = self.shape(options, &isolated, false, None, |inputs| {
             self.active.graphs.measuring(Arc::clone(kernels), inputs)
         })?;
         let storage = self.shape_bytes(&shape)?;
+        let pages = shape.state.as_ref().map_or(0, |state| state.pages());
 
         Ok(Some(Measure {
             storage,
+            pages,
             instance: Box::new(self.instance(shape)),
         }))
     }
@@ -957,15 +959,17 @@ impl Runner for ModelRunner {
         // As `measure`, on an instance of its own, over graphs whose profile run asks each
         // native call's plan entry for its workspace and its device state.
         let isolated = model.clone_instance()?;
-        let shape = self.shape(options, &isolated, false, |inputs| {
+        let shape = self.shape(options, &isolated, false, None, |inputs| {
             self.active
                 .graphs
                 .measuring_workspaces(Arc::clone(kernels), inputs)
         })?;
         let storage = self.shape_bytes(&shape)?;
+        let pages = shape.state.as_ref().map_or(0, |state| state.pages());
 
         Ok(Some(Measure {
             storage,
+            pages,
             instance: Box::new(self.instance(shape)),
         }))
     }
@@ -1060,6 +1064,7 @@ impl Runner for ModelRunner {
                 model,
                 kernels,
                 region: (region, values, planning, state),
+                pages,
             } => {
                 if self.shapes.is_active() {
                     return Err(Error::State(
@@ -1072,7 +1077,7 @@ impl Runner for ModelRunner {
                     return Ok(false);
                 };
                 let model = Arc::clone(model);
-                let shape = self.shape(options, &model, true, |inputs| {
+                let shape = self.shape(options, &model, true, pages, |inputs| {
                     self.active
                         .graphs
                         .over(kernels, region, inputs, (values, planning, state))

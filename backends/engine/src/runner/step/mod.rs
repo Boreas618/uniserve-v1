@@ -180,6 +180,7 @@ use crate::batch::{BatchOutput, ScheduleOutput, Shape as BatchShape, TimingCount
 use hlse::progress::{KeptEntries, KeptEntriesArgs};
 use hlse::sampling::parameters::{PARAMETER_COLUMNS, TEMPERATURE};
 use ops::ForwardBatch;
+use platform::private::PrivateReservation;
 use platform::{Completed, Event, Stream};
 use service::span::{self, Stage};
 use tensor::{DType, Shape, Tensor};
@@ -1021,6 +1022,8 @@ impl ModelRunner {
     /// input layout, its ban masks, its samplers and the content staging, each of the serving
     /// shape's that the options leave as they are shared. On the `device`, what differs is
     /// allocated on the runner's stream; otherwise it is made of meta tensors, for a measurement.
+    /// `pages` is the storage booked on the device for the step pages a shape on the device
+    /// holds of its own ([`ModelRunner::shape_state`]), `None` for a measurement.
     ///
     /// `model` is the serving model, or the model a generation of other options loads. Every
     /// shape computes over the runner's views of the recurrent state and its slots' progress.
@@ -1034,6 +1037,7 @@ impl ModelRunner {
         options: &GraphOptions,
         model: &Arc<crate::package::PackageModel>,
         device: bool,
+        pages: Option<PrivateReservation>,
         graphs: impl FnOnce(u64) -> Result<Graphs>,
     ) -> Result<Form> {
         let mut config = StepConfig {
@@ -1113,7 +1117,7 @@ impl ModelRunner {
         // The recurrent state the shape steps through, its own step pages mapped on the device
         // when it needs more than the arena laid out; last, so nothing after it can refuse the
         // shape while it holds them.
-        let state = self.shape_state(&config, device)?;
+        let state = self.shape_state(&config, device, pages)?;
 
         let policy = Policy::new(
             (model.builtins(), model.module().as_ref()),

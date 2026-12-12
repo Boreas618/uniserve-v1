@@ -1114,6 +1114,10 @@ impl EpochLoop {
     /// (`WeightBinding::settle_process`). Every update's end grows. The grow waits as any grow
     /// does while the engine cannot apply it ([`Self::grow`]).
     fn grow_after_update(&mut self) {
+        // A generation that made room in the epoch's own KV cache (`EpochLoop::own_room`) may
+        // have stored the unheld blocks of the tail in switch-time host regions: they close
+        // once the requests that hit them loaded them back.
+        self.close_switch_hosts();
         self.grow();
     }
 

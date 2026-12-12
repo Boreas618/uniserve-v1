@@ -162,6 +162,11 @@ pub struct Measure {
     /// The device bytes the shape allocates beside its region and its graphs: what it does not
     /// share of the serving shape's storage.
     pub storage: u64,
+    /// Of `storage`, the bytes of the step pages the shape holds of its own, when it steps
+    /// through more of them than the runner's arena laid out; zero otherwise. A preparation
+    /// books exactly these bytes on the runner's device before it holds the runner's worker
+    /// ([`PrepareSpec::Shape`]).
+    pub pages: u64,
 }
 
 /// What two-phase hot-swappable resource a runner prepares alongside its serving state.
@@ -177,8 +182,12 @@ pub enum Resource {
 pub enum PrepareSpec<'a> {
     /// Replacement model loaded over the serving weights (`Change::Model`).
     Model(&'a model::Model),
-    /// Replacement graph shape (`Change::Shape`): options, optional model, kernels, and
-    /// `(region lease, input value bytes, planning region bytes)`.
+    /// Replacement graph shape (`Change::Shape`): options, optional model, kernels,
+    /// `(region lease, input value bytes, planning region bytes)`, and the storage booked on
+    /// the runner's device for the step pages the shape holds of its own ([`Measure::pages`]),
+    /// `None` for a shape that holds none. The shape is prepared at a batch boundary, where
+    /// a raise of the device's quota would wait for memory the held rank cannot give back,
+    /// so what it maps there is booked before.
     Shape {
         options: &'a GraphOptions,
         model: Option<&'a model::Model>,
@@ -187,6 +196,10 @@ pub enum PrepareSpec<'a> {
         /// replay's host values, of the planning region its captured buckets plan in, and of
         /// its native calls' device state, which a region of its own holds at its start.
         region: (Option<platform::Lease>, u64, u64, u64),
+        /// The storage booked on the runner's device for the step pages the shape holds of its
+        /// own (`crate::worker::Reshape::pages`), which the preparation maps; `None` for a
+        /// shape that steps through the pages its arena laid out.
+        pages: Option<platform::private::PrivateReservation>,
     },
 }
 
