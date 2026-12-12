@@ -40,10 +40,15 @@ pub(crate) struct ScriptedEngine {
     /// Whether the engine took the program it was asked last (`ProgramApplied::swapped`).
     pub(crate) answers: std::sync::mpsc::Sender<bool>,
     /// What the engine answers when asked which weights another module's model reads that its
-    /// ranks do not serve (`ReadAddedWeights`): none until a test states some, as an engine whose
-    /// modules computed over the serving weights answers.
-    pub(crate) added: Arc<std::sync::Mutex<wire::AddedWeights>>,
+    /// ranks do not serve (`ReadAddedWeights`), from the question it was asked: none until a test
+    /// states some, as an engine whose modules computed over the serving weights answers.
+    pub(crate) added: Arc<std::sync::Mutex<AddedAnswer>>,
 }
+
+/// How a scripted engine answers the question which weights another module's model reads that
+/// its ranks do not serve (`ReadAddedWeights`): a function of the question, called on the
+/// engine's thread when the question arrives.
+pub(crate) type AddedAnswer = Box<dyn FnMut(&wire::ReadAddedWeights) -> wire::AddedWeights + Send>;
 
 /// The line a scripted engine's handler takes for a compute request whose response it delivers
 /// elsewhere: `REPLY <address>\n` ([`scripted_client`]).
@@ -121,7 +126,8 @@ pub(crate) type Describe =
 /// welcomes every connection and responds to each stop of an engine process once `stop` returned
 /// for its launch number, with the error `stop` returns, if any, answers every claim it is asked
 /// for and publishes every epoch it is asked to ([`Self::publications`]). It
-/// copies the source of every launch, describes a target's launch as the test states
+/// copies every source it is asked to, recording each copy ([`Self::copies`]), describes a
+/// target's launch as the test states
 /// ([`Self::describing`]; [`Self::serve`] fails every description) and records each spawn it is
 /// asked for ([`Self::spawns`]), which it refuses: no engine process starts.
 /// Every other request is responded to with an error.
@@ -131,6 +137,7 @@ pub(crate) struct Supervision {
     pub(crate) endpoint: service::Endpoint,
     spawns: Arc<std::sync::Mutex<Vec<u64>>>,
     publications: Arc<std::sync::Mutex<Vec<proto::process::PublishEpochs>>>,
+    copies: Arc<std::sync::Mutex<Vec<proto::process::CopySource>>>,
     _directory: tempfile::TempDir,
 }
 
@@ -156,6 +163,8 @@ impl Supervision {
         let spawned = Arc::clone(&spawns);
         let publications = Arc::new(std::sync::Mutex::new(Vec::new()));
         let published = Arc::clone(&publications);
+        let copies = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let copied = Arc::clone(&copies);
         std::thread::Builder::new()
             .name("test-supervision".into())
             .spawn(move || {
@@ -200,7 +209,9 @@ impl Supervision {
                                 responded.kind =
                                     Some(reply::Kind::Claimed(proto::process::Claimed::default()));
                             }
-                            Some(request::Kind::CopySource(_)) => {}
+                            Some(request::Kind::CopySource(copy)) => {
+                                service::lock(&copied).push(copy);
+                            }
                             Some(request::Kind::Spawn(spawn)) => {
                                 service::lock(&spawned).push(spawn.generation);
                                 responded.error = "the test starts no engine process".to_owned();
@@ -252,6 +263,7 @@ impl Supervision {
             endpoint: service::Endpoint::unix(&path),
             spawns,
             publications,
+            copies,
             _directory: directory,
         }
     }
@@ -264,6 +276,14 @@ impl Supervision {
     /// Every publication of epochs the socket was asked for, in order.
     pub(crate) fn publications(&self) -> Vec<proto::process::PublishEpochs> {
         service::lock(&self.publications).clone()
+    }
+
+    /// Every copy of a source the socket was asked for, in order, as its request named it (the
+    /// leader's service fills the bytes, which no test's socket does). The record is shared, so a
+    /// test reads it from where it observes the deployment while the leader acts: a scripted
+    /// engine's answer to a question reads what each host held when it was asked.
+    pub(crate) fn copies(&self) -> Arc<std::sync::Mutex<Vec<proto::process::CopySource>>> {
+        Arc::clone(&self.copies)
     }
 }
 
@@ -362,7 +382,9 @@ fn scripted_units(
     let (tunes, tuned) = std::sync::mpsc::channel();
     let (asked_programs, programs) = std::sync::mpsc::channel();
     let (answers, answered_programs) = std::sync::mpsc::channel::<bool>();
-    let added = Arc::new(std::sync::Mutex::new(wire::AddedWeights::default()));
+    let added: Arc<std::sync::Mutex<AddedAnswer>> = Arc::new(std::sync::Mutex::new(Box::new(
+        |_: &wire::ReadAddedWeights| wire::AddedWeights::default(),
+    )));
     let answered_weights = Arc::clone(&added);
     std::thread::Builder::new()
         .name("scripted-engine".into())
@@ -959,7 +981,9 @@ fn scripted_units(
                     Some(wire::to_engine::Kind::Engine(wire::EngineCommand {
                         kind: Some(wire::engine_command::Kind::ReadAddedWeights(read)),
                     })) => {
-                        let added = service::lock(&answered_weights).clone();
+                        let mut answer = service::lock(&answered_weights);
+                        let added = answer(&read);
+                        drop(answer);
                         let operated = wire::Operated {
                             id: read.id,
                             reports: Some(wire::operated::Reports::AddedWeights(added)),
