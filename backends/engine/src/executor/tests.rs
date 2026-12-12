@@ -22,8 +22,8 @@ use tensor::Tensor;
 use super::WorkerExecutor;
 use crate::executor::Executor as _;
 use crate::scheduler::Message;
-use testkit::LONG;
 use platform::Background;
+use testkit::LONG;
 
 pub(crate) const GROUP: GroupId = GroupId(3);
 
@@ -174,13 +174,17 @@ fn sampled(token: u64) -> CallOutput {
 
 /// A node's `ranks` ranks of `GROUP` serving generation 1, each a worker over one [`Stub`], and
 /// the route over them.
-pub(crate) fn node(background: &Background, ranks: usize) -> (Arc<Route>, Vec<Arc<crate::worker::Worker>>) {
+pub(crate) fn node(
+    background: &Background,
+    ranks: usize,
+) -> (Arc<Route>, Vec<Arc<crate::worker::Worker>>) {
     node_with_hold(background, ranks, None)
 }
 
 /// As [`node`], injecting a per-test `hold` hook into every stub runner.
 fn node_with_hold(
-    background: &Background, ranks: usize,
+    background: &Background,
+    ranks: usize,
     hold: Option<(u64, HeldWakers)>,
 ) -> (Arc<Route>, Vec<Arc<crate::worker::Worker>>) {
     let kernels = Arc::new(crate::modules::kernels::meta_generation(1));
@@ -193,7 +197,8 @@ fn node_with_hold(
                 graphs: Graphs::meta(Arc::clone(&kernels), 0),
                 hold: hold.as_ref().map(|(id, w)| (*id, Arc::clone(w))),
             };
-            let worker = crate::worker::Worker::spawn(background, 
+            let worker = crate::worker::Worker::spawn(
+                background,
                 None,
                 vec![Box::new(runner)],
                 Arc::clone(&kernels),
@@ -309,113 +314,117 @@ pub(crate) fn host_batch(
 
 #[test]
 fn every_batch_s_output_reaches_the_scheduler_once_as_output() {
-    let (groups, messages) = served(2);
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let (groups, messages) = served(background, 2);
 
-    let mut stray = decode(4, 1);
-    stray.group = GroupId(9);
-    let mut unserved = decode(2, 1);
-    unserved.function = Cow::Borrowed("prefill");
+        let mut stray = decode(4, 1);
+        stray.group = GroupId(9);
+        let mut unserved = decode(2, 1);
+        unserved.function = Cow::Borrowed("prefill");
 
-    groups.submit(decode(1, 2));
-    groups.submit(unserved);
-    groups.submit(decode(FAILING, 1));
-    groups.submit(stray);
+        groups.submit(decode(1, 2));
+        groups.submit(unserved);
+        groups.submit(decode(FAILING, 1));
+        groups.submit(stray);
 
-    let sent = sent(groups, &messages);
-    let [
-        Message::Output(served, Ok(output)),
-        Message::Output(refused, Err(refusal)),
-        Message::Output(failed, Err(failure)),
-        Message::Output(other, Err(foreign)),
-    ] = sent.as_slice()
-    else {
-        panic!("one output per batch, and nothing else: {sent:?}");
-    };
+        let sent = sent(groups, &messages);
+        let [
+            Message::Output(served, Ok(output)),
+            Message::Output(refused, Err(refusal)),
+            Message::Output(failed, Err(failure)),
+            Message::Output(other, Err(foreign)),
+        ] = sent.as_slice()
+        else {
+            panic!("one output per batch, and nothing else: {sent:?}");
+        };
 
-    // Both ranks of the group ran batch 1; the scheduler is given its output once, one call per
-    // request.
-    assert_eq!(served.id, BatchId(1));
-    let tokens: Vec<&[u32]> = output.calls.iter().map(|call| &call.tokens[..]).collect();
-    assert_eq!(tokens, [[1], [1]]);
+        // Both ranks of the group ran batch 1; the scheduler is given its output once, one call per
+        // request.
+        assert_eq!(served.id, BatchId(1));
+        let tokens: Vec<&[u32]> = output.calls.iter().map(|call| &call.tokens[..]).collect();
+        assert_eq!(tokens, [[1], [1]]);
 
-    // A batch no rank serves, one the runners fail, and one of a group that is not the
-    // scheduler's arrive as their errors.
-    assert_eq!(refused.id, BatchId(2));
-    assert!(refusal.to_string().contains("prefill"), "{refusal}");
-    assert_eq!(failed.id, BatchId(FAILING));
-    assert!(
-        failure.to_string().contains("the runner fails this batch"),
-        "{failure}"
-    );
-    assert_eq!(other.id, BatchId(4));
-    assert!(
-        foreign.to_string().contains("not one of this scheduler's"),
-        "{foreign}"
-    );
+        // A batch no rank serves, one the runners fail, and one of a group that is not the
+        // scheduler's arrive as their errors.
+        assert_eq!(refused.id, BatchId(2));
+        assert!(refusal.to_string().contains("prefill"), "{refusal}");
+        assert_eq!(failed.id, BatchId(FAILING));
+        assert!(
+            failure.to_string().contains("the runner fails this batch"),
+            "{failure}"
+        );
+        assert_eq!(other.id, BatchId(4));
+        assert!(
+            foreign.to_string().contains("not one of this scheduler's"),
+            "{foreign}"
+        );
+    })
 }
 
 #[test]
 fn a_stamped_request_returns_as_submit_with_the_last_batch_its_group_launched() {
-    let (groups, messages) = served(2);
-    let release = |after| Request::Release {
-        owner: OwnerId(1),
-        class: 0,
-        at: 0,
-        count: 1,
-        after,
-    };
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let (groups, messages) = served(background, 2);
+        let release = |after| Request::Release {
+            owner: OwnerId(1),
+            class: 0,
+            at: 0,
+            count: 1,
+            after,
+        };
 
-    // Owner 1 in slot 2 with blocks at positions 0 and 1: maps send nothing.
-    let attach = Request::Attach {
-        owner: OwnerId(1),
-        group: GROUP,
-    };
-    groups.map(
-        GROUP,
-        2,
-        runtime::RequestId(1),
-        Some(attach),
-        Completion::Attached { slot: 2 },
-    );
-    let grow = Request::Grow {
-        group: GROUP,
-        stamp: 1,
-        items: vec![(OwnerId(1), vec![(0, 2)])],
-    };
-    let place = Completion::Place {
-        owner: OwnerId(1),
-        through: 2,
-        blocks: vec![
-            (0, 0, vec![page((DEVICE, 7, 1))]),
-            (0, 1, vec![page((DEVICE, 9, 1))]),
-        ],
-    };
-    groups.map(GROUP, 2, runtime::RequestId(2), Some(grow), place);
+        // Owner 1 in slot 2 with blocks at positions 0 and 1: maps send nothing.
+        let attach = Request::Attach {
+            owner: OwnerId(1),
+            group: GROUP,
+        };
+        groups.map(
+            GROUP,
+            2,
+            runtime::RequestId(1),
+            Some(attach),
+            Completion::Attached { slot: 2 },
+        );
+        let grow = Request::Grow {
+            group: GROUP,
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 2)])],
+        };
+        let place = Completion::Place {
+            owner: OwnerId(1),
+            through: 2,
+            blocks: vec![
+                (0, 0, vec![page((DEVICE, 7, 1))]),
+                (0, 1, vec![page((DEVICE, 9, 1))]),
+            ],
+        };
+        groups.map(GROUP, 2, runtime::RequestId(2), Some(grow), place);
 
-    groups.submit(decode(1, 1));
-    groups.stamp(GROUP, vec![release(Vec::new())]);
+        groups.submit(decode(1, 1));
+        groups.stamp(GROUP, vec![release(Vec::new())]);
 
-    // The batch's output and the stamped release, which do not wait for each other.
-    let sent = sent(groups, &messages);
-    let outputs: Vec<BatchId> = sent
-        .iter()
-        .filter_map(|message| match message {
-            Message::Output(batch, Ok(_)) => Some(batch.id),
-            _ => None,
-        })
-        .collect();
-    let stamped: Vec<&Vec<Request>> = sent
-        .iter()
-        .filter_map(|message| match message {
-            Message::Submit(stamped) => Some(stamped),
-            _ => None,
-        })
-        .collect();
-    assert_eq!((outputs.len(), stamped.len()), (1, 1), "{sent:?}");
-    assert_eq!(outputs[0], BatchId(1));
+        // The batch's output and the stamped release, which do not wait for each other.
+        let sent = sent(groups, &messages);
+        let outputs: Vec<BatchId> = sent
+            .iter()
+            .filter_map(|message| match message {
+                Message::Output(batch, Ok(_)) => Some(batch.id),
+                _ => None,
+            })
+            .collect();
+        let stamped: Vec<&Vec<Request>> = sent
+            .iter()
+            .filter_map(|message| match message {
+                Message::Submit(stamped) => Some(stamped),
+                _ => None,
+            })
+            .collect();
+        assert_eq!((outputs.len(), stamped.len()), (1, 1), "{sent:?}");
+        assert_eq!(outputs[0], BatchId(1));
 
-    // The group's first batch is number 1, and it was launched when the release was applied.
-    assert_eq!(stamped[0], &[release(vec![(GROUP, 1)])]);
+        // The group's first batch is number 1, and it was launched when the release was applied.
+        assert_eq!(stamped[0], &[release(vec![(GROUP, 1)])]);
+    })
 }
 
 /// A stamp returns once its group's ranks applied it, while a batch of the group passed before it
@@ -490,81 +499,85 @@ fn a_stamp_returns_while_a_batch_its_group_launched_before_it_still_runs() {
 
 #[test]
 fn a_copy_s_finish_arrives_just_before_the_output_of_the_batch_that_ran_it() {
-    let (groups, messages) = served(2);
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let (groups, messages) = served(background, 2);
 
-    // A store of a device block to the host, which every rank runs.
-    let store = Request::Store {
-        group: GROUP,
-        keys: vec![Key([4; 32])],
-        tier: Medium::Host,
-    };
-    let copy = Completion::Copy {
-        group: GROUP,
-        keys: vec![Key([4; 32])],
-        from: vec![page((DEVICE, 7, 1))],
-        to: vec![page((HOST, 3, 1))],
-        encodings: None,
-        parts: Vec::new(),
-    };
-    groups.map(GROUP, 0, runtime::RequestId(10), Some(store), copy);
-    groups.submit(decode(1, 1));
-    groups.submit(decode(2, 1));
+        // A store of a device block to the host, which every rank runs.
+        let store = Request::Store {
+            group: GROUP,
+            keys: vec![Key([4; 32])],
+            tier: Medium::Host,
+        };
+        let copy = Completion::Copy {
+            group: GROUP,
+            keys: vec![Key([4; 32])],
+            from: vec![page((DEVICE, 7, 1))],
+            to: vec![page((HOST, 3, 1))],
+            encodings: None,
+            parts: Vec::new(),
+        };
+        groups.map(GROUP, 0, runtime::RequestId(10), Some(store), copy);
+        groups.submit(decode(1, 1));
+        groups.submit(decode(2, 1));
 
-    let sent = sent(groups, &messages);
-    let [
-        Message::Submit(finished),
-        Message::Output(first, Ok(_)),
-        Message::Output(second, Ok(_)),
-    ] = sent.as_slice()
-    else {
-        panic!("the copy's `Finish`, the first batch's output, the second's output: {sent:?}");
-    };
-    assert_eq!((first.id, second.id), (BatchId(1), BatchId(2)));
+        let sent = sent(groups, &messages);
+        let [
+            Message::Submit(finished),
+            Message::Output(first, Ok(_)),
+            Message::Output(second, Ok(_)),
+        ] = sent.as_slice()
+        else {
+            panic!("the copy's `Finish`, the first batch's output, the second's output: {sent:?}");
+        };
+        assert_eq!((first.id, second.id), (BatchId(1), BatchId(2)));
 
-    // The copy ran with batch 1 on both ranks, and batch 1 is the group's stamp of its `Finish`.
-    let finish = Request::Finish {
-        copy: runtime::RequestId(10),
-        ok: true,
-        after: vec![(GROUP, 1)],
-    };
-    assert_eq!(finished, &[finish]);
+        // The copy ran with batch 1 on both ranks, and batch 1 is the group's stamp of its `Finish`.
+        let finish = Request::Finish {
+            copy: runtime::RequestId(10),
+            ok: true,
+            after: vec![(GROUP, 1)],
+        };
+        assert_eq!(finished, &[finish]);
+    })
 }
 
 #[test]
 fn a_failed_map_reaches_the_scheduler_as_failed_in_its_place_among_the_groups_jobs() {
-    let (groups, messages) = served(2);
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let (groups, messages) = served(background, 2);
 
-    // An `Attached` mapped under another slot than the one it states, which the tables refuse.
-    let attach = Request::Attach {
-        owner: OwnerId(1),
-        group: GROUP,
-    };
-    groups.submit(decode(1, 1));
-    groups.map(
-        GROUP,
-        2,
-        runtime::RequestId(7),
-        Some(attach),
-        Completion::Attached { slot: 5 },
-    );
-    groups.submit(decode(2, 1));
+        // An `Attached` mapped under another slot than the one it states, which the tables refuse.
+        let attach = Request::Attach {
+            owner: OwnerId(1),
+            group: GROUP,
+        };
+        groups.submit(decode(1, 1));
+        groups.map(
+            GROUP,
+            2,
+            runtime::RequestId(7),
+            Some(attach),
+            Completion::Attached { slot: 5 },
+        );
+        groups.submit(decode(2, 1));
 
-    let sent = sent(groups, &messages);
-    let [
-        Message::Output(before, Ok(_)),
-        Message::Failed(failure),
-        Message::Output(after, _),
-    ] = sent.as_slice()
-    else {
-        panic!("the batch before the map, the map's failure, the batch after it: {sent:?}");
-    };
-    assert_eq!((before.id, after.id), (BatchId(1), BatchId(2)));
+        let sent = sent(groups, &messages);
+        let [
+            Message::Output(before, Ok(_)),
+            Message::Failed(failure),
+            Message::Output(after, _),
+        ] = sent.as_slice()
+        else {
+            panic!("the batch before the map, the map's failure, the batch after it: {sent:?}");
+        };
+        assert_eq!((before.id, after.id), (BatchId(1), BatchId(2)));
 
-    let failure = failure.to_string();
-    assert!(
-        failure.contains("request 7") && failure.contains("slot 5"),
-        "{failure}"
-    );
+        let failure = failure.to_string();
+        assert!(
+            failure.contains("request 7") && failure.contains("slot 5"),
+            "{failure}"
+        );
+    })
 }
 
 /// A peer's process none of whose ranks serves a video encode round takes the round's number
@@ -600,7 +613,8 @@ fn a_remote_peer_returns_stamps_while_a_batch_still_runs() {
         use service::{Endpoint, Listener};
 
         let held: HeldWakers = Arc::default();
-        let (peer_route, _peer_workers) = node_with_hold(background, 1, Some((RUNNING, Arc::clone(&held))));
+        let (peer_route, _peer_workers) =
+            node_with_hold(background, 1, Some((RUNNING, Arc::clone(&held))));
 
         let listener = Listener::bind(&Endpoint::Tcp {
             host: "127.0.0.1".into(),
@@ -847,7 +861,8 @@ struct ProbeCounters {
 }
 
 fn spawn_probe_worker_with_global_rank(
-    background: &Background, watermark: Arc<Watermark>,
+    background: &Background,
+    watermark: Arc<Watermark>,
     rank: usize,
     global_rank: u32,
     counters: &ProbeCounters,
@@ -865,7 +880,8 @@ fn spawn_probe_worker_with_global_rank(
         on_abort_hook: counters.on_abort_hook.clone(),
     };
     Arc::new(
-        crate::worker::Worker::spawn(background, 
+        crate::worker::Worker::spawn(
+            background,
             None,
             vec![Box::new(runner)],
             Arc::clone(&kernels),
@@ -879,11 +895,13 @@ fn spawn_probe_worker_with_global_rank(
 }
 
 fn spawn_probe_worker_with(
-    background: &Background, watermark: Arc<Watermark>,
+    background: &Background,
+    watermark: Arc<Watermark>,
     rank: usize,
     counters: &ProbeCounters,
 ) -> Arc<crate::worker::Worker> {
-    spawn_probe_worker_with_global_rank(background, 
+    spawn_probe_worker_with_global_rank(
+        background,
         watermark,
         rank,
         u32::try_from(rank).unwrap_or(u32::MAX),
@@ -892,7 +910,8 @@ fn spawn_probe_worker_with(
 }
 
 fn spawn_probe_worker(
-    background: &Background, watermark: Arc<Watermark>,
+    background: &Background,
+    watermark: Arc<Watermark>,
     rank: usize,
     collective_entries: Arc<std::sync::atomic::AtomicUsize>,
     fail_tables_once: Arc<std::sync::atomic::AtomicBool>,
@@ -938,209 +957,219 @@ fn map_pending_block(groups: &WorkerExecutor) {
 /// `execute` and would hang forever in NCCL.
 #[test]
 fn cross_host_local_table_prepare_failure_aborts_remote_peer_before_collective() {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    platform::background::run(platform::Admission::Immediate, |background| {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    use super::peers::{Liveness, Remote, accept, register};
-    use super::upstream::Upstream;
-    use service::{Endpoint, Listener};
+        use super::peers::{Liveness, Remote, accept, register};
+        use super::upstream::Upstream;
+        use service::{Endpoint, Listener};
 
-    let local_entries = Arc::new(AtomicUsize::new(0));
-    let peer_entries = Arc::new(AtomicUsize::new(0));
-    let local_fail = Arc::new(AtomicBool::new(true));
-    let peer_fail = Arc::new(AtomicBool::new(false));
+        let local_entries = Arc::new(AtomicUsize::new(0));
+        let peer_entries = Arc::new(AtomicUsize::new(0));
+        let local_fail = Arc::new(AtomicBool::new(true));
+        let peer_fail = Arc::new(AtomicBool::new(false));
 
-    let peer_wm = Watermark::new(GROUP, 1, Vec::new());
-    let peer_worker = spawn_probe_worker(
-        Arc::clone(&peer_wm),
-        0,
-        Arc::clone(&peer_entries),
-        Arc::clone(&peer_fail),
-    );
-    let peer_route =
-        Arc::new(Route::new(vec![peer_wm], vec![peer_worker], Vec::new()).expect("peer route"));
+        let peer_wm = Watermark::new(GROUP, 1, Vec::new());
+        let peer_worker = spawn_probe_worker(
+            background,
+            Arc::clone(&peer_wm),
+            0,
+            Arc::clone(&peer_entries),
+            Arc::clone(&peer_fail),
+        );
+        let peer_route =
+            Arc::new(Route::new(vec![peer_wm], vec![peer_worker], Vec::new()).expect("peer route"));
 
-    let listener = Listener::bind(&Endpoint::Tcp {
-        host: "127.0.0.1".into(),
-        port: 0,
+        let listener = Listener::bind(&Endpoint::Tcp {
+            host: "127.0.0.1".into(),
+            port: 0,
+        })
+        .expect("peer listener");
+        let address = listener.endpoint().to_string();
+        let peer_liveness = Liveness::new(Arc::new(|| {}));
+        let head_liveness = Liveness::new(Arc::new(|| {}));
+
+        let peer_addr = address.clone();
+        let peer_route_bg = Arc::clone(&peer_route);
+        let peer_handle = std::thread::spawn(move || {
+            let channel = register(&peer_addr, 1, 11, LONG).expect("peer registers");
+            Upstream::serve_jobs(channel, peer_route_bg, peer_liveness).expect("peer serves")
+        });
+        let (_, channel) = accept(&listener, 1, 11, LONG)
+            .expect("accept peer")
+            .pop()
+            .expect("one peer");
+        let upstream = peer_handle.join().expect("peer thread");
+        let remote = Remote::spawn(1, channel, head_liveness).expect("remote link");
+
+        let head_wm = Watermark::new(GROUP, 2, Vec::new());
+        let local_worker = spawn_probe_worker(
+            background,
+            Arc::clone(&head_wm),
+            0,
+            Arc::clone(&local_entries),
+            Arc::clone(&local_fail),
+        );
+        let head_route = Arc::new(
+            Route::new(
+                vec![head_wm],
+                vec![local_worker],
+                vec![(vec![GROUP], Arc::clone(&remote))],
+            )
+            .expect("head route"),
+        );
+
+        let (inbox, messages) = crossbeam_channel::unbounded();
+        let groups =
+            WorkerExecutor::new(Arc::clone(&head_route), &[GROUP], inbox).expect("executor");
+        map_pending_block(&groups);
+
+        // Batch 1, whose row runs on the mapped slot, fails `write_tables` on local rank 0; remote
+        // peer MUST abort before entering collective `execute`.
+        groups.submit(decode_on(1, 1));
+        let first = messages
+            .recv_timeout(LONG)
+            .expect("batch 1 outcome must arrive without hanging");
+        assert!(
+            matches!(&first, Message::Output(batch, Err(_)) if batch.id == BatchId(1)),
+            "expected batch 1 failure, got {first:?}"
+        );
+        assert_eq!(
+            local_entries.load(Ordering::Acquire),
+            0,
+            "local rank must not enter collective execute after prepare failure"
+        );
+        assert_eq!(
+            peer_entries.load(Ordering::Acquire),
+            0,
+            "remote peer must abort at prepare barrier and never enter collective execute"
+        );
+
+        // A subsequent healthy batch must still succeed across both hosts with aligned watermarks.
+        groups.submit(decode(2, 1));
+        let second = messages
+            .recv_timeout(LONG)
+            .expect("batch 2 outcome must arrive");
+        assert!(
+            matches!(&second, Message::Output(batch, Ok(_)) if batch.id == BatchId(2)),
+            "expected batch 2 success, got {second:?}"
+        );
+        assert_eq!(local_entries.load(Ordering::Acquire), 1);
+        assert_eq!(peer_entries.load(Ordering::Acquire), 1);
+        assert_eq!(head_route.completed(GROUP).unwrap(), 2);
+
+        drop(groups);
+        remote.close();
+        upstream.close();
     })
-    .expect("peer listener");
-    let address = listener.endpoint().to_string();
-    let peer_liveness = Liveness::new(Arc::new(|| {}));
-    let head_liveness = Liveness::new(Arc::new(|| {}));
-
-    let peer_addr = address.clone();
-    let peer_route_bg = Arc::clone(&peer_route);
-    let peer_handle = std::thread::spawn(move || {
-        let channel = register(&peer_addr, 1, 11, LONG).expect("peer registers");
-        Upstream::serve_jobs(channel, peer_route_bg, peer_liveness).expect("peer serves")
-    });
-    let (_, channel) = accept(&listener, 1, 11, LONG)
-        .expect("accept peer")
-        .pop()
-        .expect("one peer");
-    let upstream = peer_handle.join().expect("peer thread");
-    let remote = Remote::spawn(1, channel, head_liveness).expect("remote link");
-
-    let head_wm = Watermark::new(GROUP, 2, Vec::new());
-    let local_worker = spawn_probe_worker(
-        Arc::clone(&head_wm),
-        0,
-        Arc::clone(&local_entries),
-        Arc::clone(&local_fail),
-    );
-    let head_route = Arc::new(
-        Route::new(
-            vec![head_wm],
-            vec![local_worker],
-            vec![(vec![GROUP], Arc::clone(&remote))],
-        )
-        .expect("head route"),
-    );
-
-    let (inbox, messages) = crossbeam_channel::unbounded();
-    let groups = WorkerExecutor::new(Arc::clone(&head_route), &[GROUP], inbox).expect("executor");
-    map_pending_block(&groups);
-
-    // Batch 1, whose row runs on the mapped slot, fails `write_tables` on local rank 0; remote
-    // peer MUST abort before entering collective `execute`.
-    groups.submit(decode_on(1, 1));
-    let first = messages
-        .recv_timeout(LONG)
-        .expect("batch 1 outcome must arrive without hanging");
-    assert!(
-        matches!(&first, Message::Output(batch, Err(_)) if batch.id == BatchId(1)),
-        "expected batch 1 failure, got {first:?}"
-    );
-    assert_eq!(
-        local_entries.load(Ordering::Acquire),
-        0,
-        "local rank must not enter collective execute after prepare failure"
-    );
-    assert_eq!(
-        peer_entries.load(Ordering::Acquire),
-        0,
-        "remote peer must abort at prepare barrier and never enter collective execute"
-    );
-
-    // A subsequent healthy batch must still succeed across both hosts with aligned watermarks.
-    groups.submit(decode(2, 1));
-    let second = messages
-        .recv_timeout(LONG)
-        .expect("batch 2 outcome must arrive");
-    assert!(
-        matches!(&second, Message::Output(batch, Ok(_)) if batch.id == BatchId(2)),
-        "expected batch 2 success, got {second:?}"
-    );
-    assert_eq!(local_entries.load(Ordering::Acquire), 1);
-    assert_eq!(peer_entries.load(Ordering::Acquire), 1);
-    assert_eq!(head_route.completed(GROUP).unwrap(), 2);
-
-    drop(groups);
-    remote.close();
-    upstream.close();
 }
 
 /// Symmetric case: remote peer host fails preparation while local rank is healthy; local rank
 /// must abort at the cross-host prepare barrier and never enter collective `execute`.
 #[test]
 fn cross_host_remote_table_prepare_failure_aborts_local_rank_before_collective() {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    platform::background::run(platform::Admission::Immediate, |background| {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    use super::peers::{Liveness, Remote, accept, register};
-    use super::upstream::Upstream;
-    use service::{Endpoint, Listener};
+        use super::peers::{Liveness, Remote, accept, register};
+        use super::upstream::Upstream;
+        use service::{Endpoint, Listener};
 
-    let local_entries = Arc::new(AtomicUsize::new(0));
-    let peer_entries = Arc::new(AtomicUsize::new(0));
-    let local_fail = Arc::new(AtomicBool::new(false));
-    let peer_fail = Arc::new(AtomicBool::new(true));
+        let local_entries = Arc::new(AtomicUsize::new(0));
+        let peer_entries = Arc::new(AtomicUsize::new(0));
+        let local_fail = Arc::new(AtomicBool::new(false));
+        let peer_fail = Arc::new(AtomicBool::new(true));
 
-    let peer_wm = Watermark::new(GROUP, 1, Vec::new());
-    let peer_worker = spawn_probe_worker(
-        Arc::clone(&peer_wm),
-        0,
-        Arc::clone(&peer_entries),
-        Arc::clone(&peer_fail),
-    );
-    let peer_route =
-        Arc::new(Route::new(vec![peer_wm], vec![peer_worker], Vec::new()).expect("peer route"));
+        let peer_wm = Watermark::new(GROUP, 1, Vec::new());
+        let peer_worker = spawn_probe_worker(
+            background,
+            Arc::clone(&peer_wm),
+            0,
+            Arc::clone(&peer_entries),
+            Arc::clone(&peer_fail),
+        );
+        let peer_route =
+            Arc::new(Route::new(vec![peer_wm], vec![peer_worker], Vec::new()).expect("peer route"));
 
-    let listener = Listener::bind(&Endpoint::Tcp {
-        host: "127.0.0.1".into(),
-        port: 0,
+        let listener = Listener::bind(&Endpoint::Tcp {
+            host: "127.0.0.1".into(),
+            port: 0,
+        })
+        .expect("peer listener");
+        let address = listener.endpoint().to_string();
+        let peer_liveness = Liveness::new(Arc::new(|| {}));
+        let head_liveness = Liveness::new(Arc::new(|| {}));
+
+        let peer_addr = address.clone();
+        let peer_route_bg = Arc::clone(&peer_route);
+        let peer_handle = std::thread::spawn(move || {
+            let channel = register(&peer_addr, 1, 12, LONG).expect("peer registers");
+            Upstream::serve_jobs(channel, peer_route_bg, peer_liveness).expect("peer serves")
+        });
+        let (_, channel) = accept(&listener, 1, 12, LONG)
+            .expect("accept peer")
+            .pop()
+            .expect("one peer");
+        let upstream = peer_handle.join().expect("peer thread");
+        let remote = Remote::spawn(1, channel, head_liveness).expect("remote link");
+
+        let head_wm = Watermark::new(GROUP, 2, Vec::new());
+        let local_worker = spawn_probe_worker(
+            background,
+            Arc::clone(&head_wm),
+            0,
+            Arc::clone(&local_entries),
+            Arc::clone(&local_fail),
+        );
+        let head_route = Arc::new(
+            Route::new(
+                vec![head_wm],
+                vec![local_worker],
+                vec![(vec![GROUP], Arc::clone(&remote))],
+            )
+            .expect("head route"),
+        );
+
+        let (inbox, messages) = crossbeam_channel::unbounded();
+        let groups =
+            WorkerExecutor::new(Arc::clone(&head_route), &[GROUP], inbox).expect("executor");
+        map_pending_block(&groups);
+
+        groups.submit(decode_on(1, 1));
+        let first = messages
+            .recv_timeout(LONG)
+            .expect("batch 1 outcome must arrive without hanging");
+        assert!(
+            matches!(&first, Message::Output(batch, Err(_)) if batch.id == BatchId(1)),
+            "expected batch 1 failure, got {first:?}"
+        );
+        assert_eq!(
+            local_entries.load(Ordering::Acquire),
+            0,
+            "local rank must abort at prepare barrier when remote peer fails prepare"
+        );
+        assert_eq!(
+            peer_entries.load(Ordering::Acquire),
+            0,
+            "remote peer must not enter collective execute after prepare failure"
+        );
+
+        groups.submit(decode(2, 1));
+        let second = messages
+            .recv_timeout(LONG)
+            .expect("batch 2 outcome must arrive");
+        assert!(
+            matches!(&second, Message::Output(batch, Ok(_)) if batch.id == BatchId(2)),
+            "expected batch 2 success, got {second:?}"
+        );
+        assert_eq!(local_entries.load(Ordering::Acquire), 1);
+        assert_eq!(peer_entries.load(Ordering::Acquire), 1);
+        assert_eq!(head_route.completed(GROUP).unwrap(), 2);
+
+        drop(groups);
+        remote.close();
+        upstream.close();
     })
-    .expect("peer listener");
-    let address = listener.endpoint().to_string();
-    let peer_liveness = Liveness::new(Arc::new(|| {}));
-    let head_liveness = Liveness::new(Arc::new(|| {}));
-
-    let peer_addr = address.clone();
-    let peer_route_bg = Arc::clone(&peer_route);
-    let peer_handle = std::thread::spawn(move || {
-        let channel = register(&peer_addr, 1, 12, LONG).expect("peer registers");
-        Upstream::serve_jobs(channel, peer_route_bg, peer_liveness).expect("peer serves")
-    });
-    let (_, channel) = accept(&listener, 1, 12, LONG)
-        .expect("accept peer")
-        .pop()
-        .expect("one peer");
-    let upstream = peer_handle.join().expect("peer thread");
-    let remote = Remote::spawn(1, channel, head_liveness).expect("remote link");
-
-    let head_wm = Watermark::new(GROUP, 2, Vec::new());
-    let local_worker = spawn_probe_worker(
-        Arc::clone(&head_wm),
-        0,
-        Arc::clone(&local_entries),
-        Arc::clone(&local_fail),
-    );
-    let head_route = Arc::new(
-        Route::new(
-            vec![head_wm],
-            vec![local_worker],
-            vec![(vec![GROUP], Arc::clone(&remote))],
-        )
-        .expect("head route"),
-    );
-
-    let (inbox, messages) = crossbeam_channel::unbounded();
-    let groups = WorkerExecutor::new(Arc::clone(&head_route), &[GROUP], inbox).expect("executor");
-    map_pending_block(&groups);
-
-    groups.submit(decode_on(1, 1));
-    let first = messages
-        .recv_timeout(LONG)
-        .expect("batch 1 outcome must arrive without hanging");
-    assert!(
-        matches!(&first, Message::Output(batch, Err(_)) if batch.id == BatchId(1)),
-        "expected batch 1 failure, got {first:?}"
-    );
-    assert_eq!(
-        local_entries.load(Ordering::Acquire),
-        0,
-        "local rank must abort at prepare barrier when remote peer fails prepare"
-    );
-    assert_eq!(
-        peer_entries.load(Ordering::Acquire),
-        0,
-        "remote peer must not enter collective execute after prepare failure"
-    );
-
-    groups.submit(decode(2, 1));
-    let second = messages
-        .recv_timeout(LONG)
-        .expect("batch 2 outcome must arrive");
-    assert!(
-        matches!(&second, Message::Output(batch, Ok(_)) if batch.id == BatchId(2)),
-        "expected batch 2 success, got {second:?}"
-    );
-    assert_eq!(local_entries.load(Ordering::Acquire), 1);
-    assert_eq!(peer_entries.load(Ordering::Acquire), 1);
-    assert_eq!(head_route.completed(GROUP).unwrap(), 2);
-
-    drop(groups);
-    remote.close();
-    upstream.close();
 }
 
 /// Helper connecting a peer host (`peer_workers`) to a TCP loopback `Upstream` + `Remote`.
@@ -1216,7 +1245,8 @@ fn cross_host_runner_prepare_failure_aborts_peer_clears_staged_and_preserves_cop
         );
 
         let (inbox, messages) = crossbeam_channel::unbounded();
-        let groups = WorkerExecutor::new(Arc::clone(&head_route), &[GROUP], inbox).expect("executor");
+        let groups =
+            WorkerExecutor::new(Arc::clone(&head_route), &[GROUP], inbox).expect("executor");
 
         // Queue a copy before batch 1; because batch 1 aborts at the prepare barrier before
         // `start_copies`, neither host pops the copy on batch 1 and both finish it cleanly on batch 2.
@@ -1324,7 +1354,8 @@ fn cross_host_remote_only_two_peers_prepare_failure_aborts_sibling_peer() {
         );
 
         let (inbox, messages) = crossbeam_channel::unbounded();
-        let groups = WorkerExecutor::new(Arc::clone(&head_route), &[GROUP], inbox).expect("executor");
+        let groups =
+            WorkerExecutor::new(Arc::clone(&head_route), &[GROUP], inbox).expect("executor");
 
         groups.submit(decode(1, 1));
         let first = messages.recv_timeout(LONG).expect("batch 1 outcome");
@@ -1686,7 +1717,8 @@ fn cross_host_peer_multi_rank_begin_close_after_rank0_prepared_aborts_head_never
 }
 
 fn spawn_probe_worker_in_group(
-    background: &Background, group: GroupId,
+    background: &Background,
+    group: GroupId,
     watermark: Arc<Watermark>,
     rank: usize,
     counters: &ProbeCounters,
@@ -1704,7 +1736,8 @@ fn spawn_probe_worker_in_group(
         on_abort_hook: counters.on_abort_hook.clone(),
     };
     Arc::new(
-        crate::worker::Worker::spawn(background, 
+        crate::worker::Worker::spawn(
+            background,
             None,
             vec![Box::new(runner)],
             Arc::clone(&kernels),
@@ -1749,10 +1782,14 @@ fn sanitizer_slot_multi_group_fifo_interleaves_and_releases_worker_ownership() {
         let counters_b = ProbeCounters::default();
         let wm_a = Watermark::new(GROUP_A, 2, Vec::new());
         let wm_b = Watermark::new(GROUP_B, 2, Vec::new());
-        let w0 = spawn_probe_worker_in_group(background, GROUP_A, Arc::clone(&wm_a), 0, &counters_a);
-        let w1 = spawn_probe_worker_in_group(background, GROUP_A, Arc::clone(&wm_a), 1, &counters_a);
-        let w2 = spawn_probe_worker_in_group(background, GROUP_B, Arc::clone(&wm_b), 0, &counters_b);
-        let w3 = spawn_probe_worker_in_group(background, GROUP_B, Arc::clone(&wm_b), 1, &counters_b);
+        let w0 =
+            spawn_probe_worker_in_group(background, GROUP_A, Arc::clone(&wm_a), 0, &counters_a);
+        let w1 =
+            spawn_probe_worker_in_group(background, GROUP_A, Arc::clone(&wm_a), 1, &counters_a);
+        let w2 =
+            spawn_probe_worker_in_group(background, GROUP_B, Arc::clone(&wm_b), 0, &counters_b);
+        let w3 =
+            spawn_probe_worker_in_group(background, GROUP_B, Arc::clone(&wm_b), 1, &counters_b);
         let devices = [DeviceId(20), DeviceId(21), DeviceId(22), DeviceId(23)];
         for (w, dev) in [&w0, &w1, &w2, &w3].into_iter().zip(devices) {
             w.set_slot_device(dev);
@@ -1890,10 +1927,12 @@ fn sanitizer_slot_cross_host_commits_parks_bystander_hosts_and_aborts_unready_pe
 
         let peer_counters = ProbeCounters::default();
         let peer_wm = Watermark::new(GROUP, 1, Vec::new());
-        let peer_worker = spawn_probe_worker_with(background, Arc::clone(&peer_wm), 0, &peer_counters);
+        let peer_worker =
+            spawn_probe_worker_with(background, Arc::clone(&peer_wm), 0, &peer_counters);
         peer_worker.set_slot_device(DeviceId(31));
-        let peer_route =
-            Arc::new(Route::new(vec![peer_wm], vec![Arc::clone(&peer_worker)], Vec::new()).unwrap());
+        let peer_route = Arc::new(
+            Route::new(vec![peer_wm], vec![Arc::clone(&peer_worker)], Vec::new()).unwrap(),
+        );
 
         let listener = Listener::bind(&Endpoint::Tcp {
             host: "127.0.0.1".into(),
@@ -1920,7 +1959,8 @@ fn sanitizer_slot_cross_host_commits_parks_bystander_hosts_and_aborts_unready_pe
         let _head_entered = head_ctx.enter();
         let head_counters = ProbeCounters::default();
         let head_wm = Watermark::new(GROUP, 2, Vec::new());
-        let head_worker = spawn_probe_worker_with(background, Arc::clone(&head_wm), 0, &head_counters);
+        let head_worker =
+            spawn_probe_worker_with(background, Arc::clone(&head_wm), 0, &head_counters);
         head_worker.set_slot_device(DeviceId(30));
         let head_route = Arc::new(
             Route::new(
@@ -2156,7 +2196,8 @@ fn sanitizer_slot_on_a_group_wider_than_the_sanitizer_parks_non_overlapping_rank
             .iter()
             .enumerate()
             .map(|(rank, &device)| {
-                let worker = spawn_probe_worker_with(background, Arc::clone(&watermark), rank, &counters);
+                let worker =
+                    spawn_probe_worker_with(background, Arc::clone(&watermark), rank, &counters);
                 worker.set_slot_device(device);
                 worker
             })
@@ -2246,10 +2287,16 @@ fn a_parked_sanitizer_slot_on_a_peer_never_holds_back_another_group_s_stamp() {
         let peer_counters = ProbeCounters::default();
         let peer_wm = Watermark::new(GROUP, 1, Vec::new());
         let peer_other_wm = Watermark::new(OTHER, 1, Vec::new());
-        let peer_worker = spawn_probe_worker_in_group(background, GROUP, Arc::clone(&peer_wm), 0, &peer_counters);
+        let peer_worker =
+            spawn_probe_worker_in_group(background, GROUP, Arc::clone(&peer_wm), 0, &peer_counters);
         peer_worker.set_slot_device(DeviceId(61));
-        let peer_other =
-            spawn_probe_worker_in_group(background, OTHER, Arc::clone(&peer_other_wm), 0, &peer_counters);
+        let peer_other = spawn_probe_worker_in_group(
+            background,
+            OTHER,
+            Arc::clone(&peer_other_wm),
+            0,
+            &peer_counters,
+        );
         peer_other.set_slot_device(DeviceId(62));
         let peer_route = Arc::new(
             Route::new(
@@ -2278,16 +2325,23 @@ fn a_parked_sanitizer_slot_on_a_peer_never_holds_back_another_group_s_stamp() {
             .pop()
             .expect("one peer");
         let upstream = peer_handle.join().expect("peer thread");
-        let remote = Remote::spawn(1, channel, Liveness::new(Arc::new(|| {}))).expect("remote link");
+        let remote =
+            Remote::spawn(1, channel, Liveness::new(Arc::new(|| {}))).expect("remote link");
 
         let _head_entered = head_ctx.enter();
         let head_counters = ProbeCounters::default();
         let head_wm = Watermark::new(GROUP, 2, Vec::new());
         let head_other_wm = Watermark::new(OTHER, 2, Vec::new());
-        let head_worker = spawn_probe_worker_in_group(background, GROUP, Arc::clone(&head_wm), 0, &head_counters);
+        let head_worker =
+            spawn_probe_worker_in_group(background, GROUP, Arc::clone(&head_wm), 0, &head_counters);
         head_worker.set_slot_device(DeviceId(60));
-        let head_other =
-            spawn_probe_worker_in_group(background, OTHER, Arc::clone(&head_other_wm), 0, &head_counters);
+        let head_other = spawn_probe_worker_in_group(
+            background,
+            OTHER,
+            Arc::clone(&head_other_wm),
+            0,
+            &head_counters,
+        );
         head_other.set_slot_device(DeviceId(63));
         let head_route = Arc::new(
             Route::new(
@@ -2597,7 +2651,8 @@ struct Dep4UnionFixture {
 /// Spawns 4 independent DP groups (`GroupId(0..4)`) coupled via one real 4-rank `HostGroup`
 /// expert union (`Member` + `worker.join` hook).
 fn spawn_dep4_union_route(
-    background: &Background, mut enter_gates: Vec<Option<UnionGate>>,
+    background: &Background,
+    mut enter_gates: Vec<Option<UnionGate>>,
     mut quiesce_signals: Vec<Option<crossbeam_channel::Sender<()>>>,
     base_device: i32,
 ) -> Dep4UnionFixture {
@@ -2666,7 +2721,8 @@ fn spawn_dep4_union_route(
             quiesce_joins: Arc::clone(&joins),
         };
         let worker = Arc::new(
-            crate::worker::Worker::spawn(background, 
+            crate::worker::Worker::spawn(
+                background,
                 None,
                 vec![Box::new(runner)],
                 kernels,
@@ -2735,7 +2791,8 @@ fn dep4_sanitizer_slot_quiesces_asymmetric_expert_union_without_abba_deadlock() 
             workers: _workers,
             host_groups: _host_groups,
             quiesce_joins,
-        } = spawn_dep4_union_route(background, 
+        } = spawn_dep4_union_route(
+            background,
             vec![
                 Some((g0_entered_tx, g0_release_rx)),
                 Some((g1_entered_tx, g1_release_rx)),
@@ -2891,7 +2948,8 @@ fn dep4_partial_overlap_sanitizer_slot_closes_over_coupled_expert_union() {
             workers: _workers,
             host_groups: _host_groups,
             quiesce_joins,
-        } = spawn_dep4_union_route(background, 
+        } = spawn_dep4_union_route(
+            background,
             vec![None, None, None, Some((g3_entered_tx, g3_release_rx))],
             vec![Some(g0_quiesce_tx), None, None, None],
             base_dev,
@@ -2992,7 +3050,8 @@ fn dep4_sanitizer_slot_quiesce_aborts_cleanly_on_host_group_shutdown() {
             workers,
             host_groups,
             quiesce_joins: _joins,
-        } = spawn_dep4_union_route(background, 
+        } = spawn_dep4_union_route(
+            background,
             vec![Some((g0_entered_tx, g0_release_rx)), None, None, None],
             vec![None, None, None, Some(g3_quiesce_tx)],
             base_dev,
@@ -3062,7 +3121,8 @@ fn cross_host_remote_prepare_failure_preserves_rank_code_and_fatality() {
         // exact offending global worker rank attribution travels across the peer wire protocol rather
         // than colliding with head rank 0 or collapsing to peer base rank 1.
         let peer_wm = Watermark::new(GROUP, 1, Vec::new());
-        let peer_worker = spawn_probe_worker_with_global_rank(background, Arc::clone(&peer_wm), 0, 5, &peer);
+        let peer_worker =
+            spawn_probe_worker_with_global_rank(background, Arc::clone(&peer_wm), 0, 5, &peer);
         let (remote, upstream, _peer_route) = connect_peer(1, 29, peer_wm, vec![peer_worker]);
 
         let head_wm = Watermark::new(GROUP, 2, Vec::new());
@@ -3077,7 +3137,8 @@ fn cross_host_remote_prepare_failure_preserves_rank_code_and_fatality() {
         );
 
         let (inbox, messages) = crossbeam_channel::unbounded();
-        let groups = WorkerExecutor::new(Arc::clone(&head_route), &[GROUP], inbox).expect("executor");
+        let groups =
+            WorkerExecutor::new(Arc::clone(&head_route), &[GROUP], inbox).expect("executor");
 
         // 1. Remote non-fatal `Error::Invalid` on peer rank 5.
         peer.fail_prepare_once.store(true, Ordering::Release);
@@ -3093,7 +3154,9 @@ fn cross_host_remote_prepare_failure_preserves_rank_code_and_fatality() {
                     "recoverable prepare refusal must not be fatal"
                 );
             }
-            other => panic!("expected structured non-fatal BatchFailure from rank 5, got {other:?}"),
+            other => {
+                panic!("expected structured non-fatal BatchFailure from rank 5, got {other:?}")
+            }
         }
         assert_eq!(local.collective_entries.load(Ordering::Acquire), 0);
         assert_eq!(peer.collective_entries.load(Ordering::Acquire), 0);
