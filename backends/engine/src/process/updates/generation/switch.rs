@@ -11,7 +11,7 @@ use crossbeam_channel::Sender;
 use crate::batch::{Generations, Numerics};
 use crate::executor::Route;
 use crate::process::topology::binding::WeightBinding;
-use crate::process::updates::epoch::{ask, at_boundary, every, stopped};
+use crate::process::updates::epoch::{ask, at_boundary, every, receive, stopped};
 use crate::scheduler::{GraphLimits, Message};
 use crate::worker::Worker;
 use crate::worker::capture::Key;
@@ -85,23 +85,37 @@ pub(crate) fn prepare_schedules(
 ///
 /// # Errors
 ///
-/// A scheduler that stopped.
+/// If the epoch is cancelled or a scheduler stops, every scheduler that
+/// received the switch is told to roll it back before the boundary resumes.
 fn set_schedules(
     schedulers: &[Sender<Message>],
     prepared: Vec<crate::scheduler::Prepared>,
 ) -> Result<Vec<std::result::Result<(), crate::scheduler::Error>>> {
-    let mut replies = Vec::with_capacity(schedulers.len());
-    for (index, (inbox, prepared)) in schedulers.iter().zip(prepared).enumerate() {
-        let (reply, replied) = crossbeam_channel::bounded(1);
-        inbox
-            .send(Message::SetSchedule(Box::new(prepared), reply))
-            .map_err(|_| stopped(index))?;
-        replies.push((index, replied));
+    let mut pending = Vec::with_capacity(schedulers.len());
+    let switched = (|| {
+        for (index, (inbox, prepared)) in schedulers.iter().zip(prepared).enumerate() {
+            let (reply, replied) = crossbeam_channel::bounded(1);
+            inbox
+                .send(Message::SetSchedule(Box::new(prepared), reply))
+                .map_err(|_| stopped(index))?;
+            pending.push(replied);
+        }
+        pending
+            .iter()
+            .enumerate()
+            .map(|(index, replied)| receive(replied.clone())?.ok_or_else(|| stopped(index)))
+            .collect::<Result<Vec<_>>>()
+    })();
+    if switched.is_err() {
+        // A missing reply cannot tell us whether this scheduler switched.
+        // FIFO order puts rollback after its switch and before any Resume.
+        // A closed inbox must not prevent rollback on the other schedulers.
+        for inbox in &schedulers[..pending.len()] {
+            let (reply, _) = crossbeam_channel::bounded(1);
+            let _ = inbox.send(Message::RollbackSchedule(reply));
+        }
     }
-    replies
-        .into_iter()
-        .map(|(index, replied)| replied.recv().map_err(|_| stopped(index)))
-        .collect()
+    switched
 }
 
 /// Replaces every scheduler's serving schedule with its schedule of `prepared`

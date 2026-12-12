@@ -10,7 +10,7 @@ use storage::Segment;
 use storage::runtime::{GroupId, Medium, Open, Opened, Segments};
 
 use super::growth::{grant_held_with_blocked, withdraw_from};
-use super::rpc::{ask, groups_of, index_of, mapped_units, scheduler_of, session, stopped};
+use super::rpc::{ask, groups_of, index_of, mapped_units, receive, scheduler_of, session, stopped};
 use crate::process::topology::binding::{DualPoolSnapshot, Released, WeightBinding};
 use crate::scheduler::{self, Message};
 use crate::storage::client::StorageClient;
@@ -50,7 +50,7 @@ pub(super) fn sync_dual_rw_demand(
         if inbox.send(Message::InspectTail(rw_num, 0, tx)).is_err() {
             continue;
         }
-        let Ok(tail) = rx.recv() else {
+        let Some(tail) = receive(rx)? else {
             continue;
         };
         let used_units = tail.running_reach.max(tail.reach);
@@ -503,9 +503,7 @@ pub(crate) fn expand_arena(
         inbox
             .send(Message::Resize(region, new_units, reply))
             .map_err(|_| anyhow!("scheduler stopped during dual-arena expand"))?;
-        replied
-            .recv()
-            .map_err(|_| anyhow!("scheduler dropped Resize reply during dual-arena expand"))
+        receive(replied)?.context("scheduler dropped Resize reply during dual-arena expand")
     };
 
     let ((rw_sessions, ro_sessions), sessions_version) =
@@ -1091,7 +1089,7 @@ pub(in crate::process::updates) fn bound_region_tail(
             inbox
                 .send(Message::InspectTail(region, target_units, inspect_tx))
                 .map_err(|_| stopped(scheduler))?;
-            let tail = inspect_rx.recv().map_err(|_| stopped(scheduler))?;
+            let tail = receive(inspect_rx)?.ok_or_else(|| stopped(scheduler))?;
             let pinned_segs = reserved
                 .saturating_add(tail.running_reach)
                 .div_ceil(seg_units);
@@ -1116,7 +1114,7 @@ pub(in crate::process::updates) fn bound_region_tail(
             inbox
                 .send(Message::Resize(region, achievable_units, resize_tx))
                 .map_err(|_| stopped(scheduler))?;
-            let mut reached = resize_rx.recv().map_err(|_| stopped(scheduler))?;
+            let mut reached = receive(resize_rx)?.ok_or_else(|| stopped(scheduler))?;
             let kept_segs = reserved
                 .saturating_add(reached)
                 .div_ceil(seg_units)
@@ -1131,7 +1129,7 @@ pub(in crate::process::updates) fn bound_region_tail(
                 inbox
                     .send(Message::Resize(region, aligned_units, align_tx))
                     .map_err(|_| stopped(scheduler))?;
-                reached = align_rx.recv().map_err(|_| stopped(scheduler))?;
+                reached = receive(align_rx)?.ok_or_else(|| stopped(scheduler))?;
             }
             if kept_segs <= target_segs {
                 Ok(TailBound::Reached {
