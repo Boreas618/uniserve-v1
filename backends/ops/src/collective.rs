@@ -233,7 +233,10 @@ pub fn symmetric_demand_bytes(deferred: &[DeferredSymmetric]) -> Result<BTreeMap
 /// # Errors
 ///
 /// [`Error::Platform`] when any reservation cannot be made or exceeds the fabric arena.
-pub fn commit_symmetric(deferred: impl IntoIterator<Item = DeferredSymmetric>) -> Result<()> {
+pub fn commit_symmetric(
+    background: &platform::Background,
+    deferred: impl IntoIterator<Item = DeferredSymmetric>,
+) -> Result<()> {
     struct TeamBatch {
         heap: SymmetricHeap,
         entries: std::collections::BTreeSet<(String, Reservation)>,
@@ -253,7 +256,7 @@ pub fn commit_symmetric(deferred: impl IntoIterator<Item = DeferredSymmetric>) -
             .iter()
             .map(|(name, reservation)| (name.as_str(), *reservation))
             .collect();
-        let windows = batch.heap.reserve_batch(&requests)?;
+        let windows = batch.heap.reserve_batch(background, &requests)?;
         for ((name, reservation), window) in specs.iter().zip(windows) {
             tracing::info!(
                 name = %name,
@@ -274,56 +277,44 @@ pub fn commit_symmetric(deferred: impl IntoIterator<Item = DeferredSymmetric>) -
 /// buffers ([`crate::context::Member::symmetric`]), the same answer under every context of a
 /// forward, or outside any context.
 ///
-/// A buffer is its name and its reservation. The first reservation of the two, under any context
-/// but one whose stream is being captured, makes the buffer for every rank of the axis, filled as
-/// `reservation` states; every later reservation of both returns the same buffer, and one of the
-/// name that states another reservation (a generation whose kernel resized its buffer) is another
-/// buffer, beside the one the serving generation keeps. A meta context reserves as a launching one
-/// does unless deferred profiling is active ([`Context::set_defer_symmetric`]), in which case it
-/// records the reservation and returns a placeholder window so parallel profiling threads commit
-/// every buffer in canonical order once joined ([`commit_symmetric`]). A forward being captured
-/// only finds its buffers: making one allocates and fills memory of every rank and waits for it,
-/// host work a graph cannot record.
+/// A buffer is its name and its reservation; one of the name that states another reservation (a
+/// generation whose kernel resized its buffer) is another buffer, beside the one the serving
+/// generation keeps. A forward never makes a buffer: making one maps, binds and fills memory of
+/// every rank and waits for it, which only background work does ([`platform::Background`]), and
+/// a forward runs on threads that launch steps. A meta context's forward (a profile run) records
+/// the reservation and returns a placeholder window; the runner then makes every recorded buffer
+/// in canonical order ([`Context::take_deferred_symmetric`], [`commit_symmetric`]). A launching
+/// forward, captured or not, finds its buffers.
 ///
 /// # Errors
 ///
-/// [`Error::Collective`] for a reservation under a capture that finds no buffer of its name and
-/// reservation; [`Error::Platform`] for a buffer the driver cannot make.
+/// [`Error::Collective`] for a launching forward that finds no buffer of its name and
+/// reservation, which no profile run recorded.
 pub fn symmetric(name: &str, reservation: Reservation) -> Result<Option<SymmetricWindow>> {
     let Some(context) = context::installed() else {
         return Ok(None);
     };
-    let (heap, defer) = {
-        let state = context.state();
-        (state.symmetric.clone(), state.defer_symmetric)
-    };
+    let heap = context.state().symmetric.clone();
     let Some(heap) = heap else {
         return Ok(None);
     };
 
-    let capturing = match context.stream() {
-        Some(stream) => stream.capture_status()? != CaptureStatus::None,
-        None => false,
-    };
-    if !capturing {
-        if context.stream().is_none() && defer {
-            let window = heap.meta_window(reservation)?;
-            let mut state = context.state();
-            state
-                .deferred_symmetric
-                .entry((name.to_owned(), reservation, heap.team_id()))
-                .or_insert(heap);
-            return Ok(Some(window));
-        }
-        return Ok(Some(heap.reserve(name, reservation)?));
+    if context.stream().is_none() {
+        let window = heap.meta_window(reservation)?;
+        let mut state = context.state();
+        state
+            .deferred_symmetric
+            .entry((name.to_owned(), reservation, heap.team_id()))
+            .or_insert(heap);
+        return Ok(Some(window));
     }
     match heap.reserved(name, reservation) {
         Some(window) => Ok(Some(window)),
         None => Err(misuse(
             "symmetric",
             format!(
-                "symmetric buffer `{name}` ({reservation}) is reserved first under a capture, \
-                 which cannot make it; a forward reserves its buffers before it is captured"
+                "symmetric buffer `{name}` ({reservation}) was recorded by no profile run, so no \
+                 one made it; a launching forward only finds the buffers a profile run recorded"
             ),
         )),
     }

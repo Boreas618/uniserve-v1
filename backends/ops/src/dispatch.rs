@@ -113,7 +113,11 @@ pub fn stage(directory: &std::path::Path) -> Result<StagedModule> {
 /// # Errors
 ///
 /// A driver or native-library refusal.
-pub fn load_staged(device: &platform::Device, staged: &StagedModule) -> Result<Image> {
+pub fn load_staged(
+    background: &platform::Background,
+    device: &platform::Device,
+    staged: &StagedModule,
+) -> Result<Image> {
     match staged {
         StagedModule::Native {
             directory,
@@ -134,7 +138,7 @@ pub fn load_staged(device: &platform::Device, staged: &StagedModule) -> Result<I
             Ok(image)
         }
         StagedModule::Cubin { bytes, metadata } => {
-            Image::load_cubin(device, bytes, metadata.clone())
+            Image::load_cubin(background, device, bytes, metadata.clone())
         }
     }
 }
@@ -148,9 +152,13 @@ pub fn load_staged(device: &platform::Device, staged: &StagedModule) -> Result<I
 ///
 /// [`Error::Metadata`] for a directory that holds neither form or an unreadable file; a driver's
 /// or the library's refusal.
-pub fn load(device: &platform::Device, directory: &std::path::Path) -> Result<Image> {
+pub fn load(
+    background: &platform::Background,
+    device: &platform::Device,
+    directory: &std::path::Path,
+) -> Result<Image> {
     let staged = stage(directory)?;
-    load_staged(device, &staged)
+    load_staged(background, device, &staged)
 }
 
 /// Compiles `source` (named by package files) with `constants` for the installed context's device,

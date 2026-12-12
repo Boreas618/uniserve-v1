@@ -1078,17 +1078,19 @@ impl Image {
     /// once, before any launch: the launch path never sets an attribute, so nothing an operator
     /// does can surprise a capture.
     pub(crate) fn load_cubin(
+        background: &platform::Background,
         device: &Device,
         image: &[u8],
         metadata: CubinMetadata,
     ) -> Result<Self> {
-        let library = Library::load(device, image)?;
+        let library = Library::load(background, device, image)?;
         let function = library.kernel(&metadata.name)?;
         let default_limit = device
             .id()
             .attribute(DeviceAttribute::MaxSharedMemoryPerBlock)?;
         if i64::from(metadata.shared) > i64::from(default_limit) {
             function.set_attribute(
+                background,
                 FunctionAttribute::MaxDynamicSharedMemory,
                 metadata.shared as i32,
             )?;

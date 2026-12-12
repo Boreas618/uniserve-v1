@@ -609,8 +609,9 @@ impl Comparison {
     ///
     /// # Errors
     ///
-    /// A page-locked buffer that cannot be allocated, or a copy or wait the driver refuses; the
-    /// pending calls are then dropped unrecorded.
+    /// No room in the page-locked staging reserved for the comparison
+    /// ([`platform::PinnedBuffer::carve`]), or a copy or wait the driver refuses; the pending
+    /// calls are then dropped unrecorded.
     fn read_pending(&mut self, stream: &Stream) -> Result<()> {
         let bytes = (DIFFERENCE_BYTES * self.pending_pairs) as usize;
         if bytes == 0 {
@@ -619,7 +620,9 @@ impl Comparison {
         }
         let held = self.host.as_ref().map_or(0, |host| host.len());
         if held < bytes {
-            let grown = PinnedBuffer::new(stream.device(), bytes.next_power_of_two())?;
+            // A diagnostic forward runs on a thread that launches steps: it carves from the
+            // staging reserved for the comparison and allocates none.
+            let grown = PinnedBuffer::carve(stream.device(), bytes.next_power_of_two())?;
             if let Some(old) = self.host.replace(Arc::new(grown)) {
                 self.retired.push(old);
             }
@@ -931,8 +934,9 @@ fn part_copies(
 ///
 /// # Errors
 ///
-/// An operand that is not row-major or not leased, a copy the driver refuses, or what the
-/// arguments' spans refuse.
+/// An operand that is not row-major or not leased, no room in the reserved page-locked staging
+/// ([`platform::copy_to_host_reserved`]), a copy the driver refuses, or what the arguments'
+/// spans refuse.
 pub fn spans(extents: &dyn Extents, stream: &Stream) -> Result<Vec<Vec<Span>>> {
     extents.spans(&mut |operand: &Operand| {
         if !operand.is_row_major() {
@@ -942,7 +946,7 @@ pub fn spans(extents: &dyn Extents, stream: &Stream) -> Result<Vec<Vec<Span>>> {
         }
         let bytes = operand.byte_len()?;
         let mut host = vec![0_u8; bytes as usize];
-        platform::copy_to_host(&mut host, &span(operand, bytes)?, stream)?;
+        platform::copy_to_host_reserved(&mut host, &span(operand, bytes)?, stream)?;
         Ok(host)
     })
 }
