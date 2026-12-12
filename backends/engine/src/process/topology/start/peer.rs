@@ -435,9 +435,9 @@ pub(super) fn instrument(
     Arc<crate::probes::Probing>,
     Option<Arc<crate::profiling::markers::Markers>>,
 )> {
-    let (builtins, package) = (
+    let (builtins, package): (&proto::config::Package, _) = (
         &launch.engine_config.builtins,
-        launch.engine_config.package.as_ref(),
+        launch.engine_config.package.as_deref(),
     );
     let probing = Arc::new(crate::probes::Probing::start(
         builtins,

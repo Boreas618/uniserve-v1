@@ -80,7 +80,7 @@ pub(super) fn send(processes: &mut Processes, effect: Awaited, now: Instant, now
         Awaited::Source { spawn, launch, .. } => {
             let config = &launch.engine_config;
             processes
-                .send_copy(spawn.host(), (config.package.as_ref(), &config.builtins))
+                .send_copy(spawn.host(), (config.package.as_deref(), &config.builtins))
                 .map(|id| (id, COPY_BOUND))
         }
         Awaited::Spawn(_) => Err("a spawn is sent once its source is copied".to_owned()),

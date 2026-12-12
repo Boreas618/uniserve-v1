@@ -101,11 +101,11 @@ impl Deployment {
         updater.adopt_records(Vec::new());
         // The target serves another module of the deployment's root package.
         let mut target = serving.clone();
-        target.engine.package = Some(proto::config::Package {
+        target.engine.package = Some(std::sync::Arc::new(proto::config::Package {
             directory: "/deployment".to_owned(),
             digest: "next".to_owned(),
             kernels: proto::config::Kernels::new(),
-        });
+        }));
         Self {
             epochs,
             updater,

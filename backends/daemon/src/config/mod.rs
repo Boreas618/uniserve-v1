@@ -817,11 +817,11 @@ pub fn engine_config(config: &Config) -> anyhow::Result<proto::config::EngineCon
         chat: chat(&config.checkpoint.chat)?,
         profiling: config.diagnostics.profiling.clone(),
         kv_events: config.diagnostics.kv_events.clone(),
-        package: config.engine.package.clone(),
+        package: config.engine.package.clone().map(std::sync::Arc::new),
         // A configuration no package was read for (one an earlier executable handed over, whose
         // engines run the built-in packages it compiled in, or a test's) names no built-in
         // packages: the empty package, which differs from every package read from a source tree.
-        builtins: config.engine.builtins.clone().unwrap_or_default(),
+        builtins: std::sync::Arc::new(config.engine.builtins.clone().unwrap_or_default()),
     };
     refuse_split_union(&engine)?;
     Ok(engine)

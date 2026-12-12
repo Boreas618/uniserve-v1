@@ -187,8 +187,8 @@ impl Target {
                 .speculative
                 .drafter()
                 .map(std::path::Path::to_path_buf),
-            package: config.package.clone().map(Arc::new),
-            builtins: Arc::new(config.builtins.clone()),
+            package: config.package.clone(),
+            builtins: Arc::clone(&config.builtins),
         }
     }
 }
