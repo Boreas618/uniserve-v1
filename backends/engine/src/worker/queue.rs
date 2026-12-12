@@ -950,7 +950,7 @@ mod tests {
     fn control_job() -> Job {
         Job::Control {
             label: "control".to_owned(),
-            operation: Box::new(|_| Ok(())),
+            operation: Box::new(|_, _| Ok(())),
             quiesce: true,
         }
     }
@@ -1035,94 +1035,100 @@ mod tests {
 
     #[test]
     fn a_failed_batchs_settlement_takes_no_table_jobs_place_before_a_control() {
-        let queue = Queue::new(vec!["decode".to_owned()]);
-        let _ = queue.submit(batch_job(1, 0)).unwrap();
-        let (failed, background) = queue.next(progress(0, 0)).expect("the batch is taken");
-        assert!(
-            background.is_none(),
-            "a batch's turn holds no background capability"
-        );
+    platform::background::run(platform::Admission::Immediate, |background| {
+            let queue = Queue::new(vec!["decode".to_owned()]);
+            let _ = queue.submit(batch_job(1, 0)).unwrap();
+            let (failed, background) = queue.next(background, progress(0, 0)).expect("the batch is taken");
+            assert!(
+                background.is_none(),
+                "a batch's turn holds no background capability"
+            );
 
-        // The batch failed: its settlement goes to the lane of table jobs before the map and
-        // the control operation that runs behind the map are submitted.
-        queue.requeue(Entry {
-            job: Job::Settle {
-                sequence: Some(1),
-                stamp: 1,
-                error: Box::new(Error::State("the batch failed")),
-                copies: Vec::new(),
-            },
-            ..failed
-        });
-        let _ = queue.submit(map_job(1)).unwrap();
-        let _ = queue.submit(control_job()).unwrap();
+            // The batch failed: its settlement goes to the lane of table jobs before the map and
+            // the control operation that runs behind the map are submitted.
+            queue.requeue(Entry {
+                job: Job::Settle {
+                    sequence: Some(1),
+                    stamp: 1,
+                    error: Box::new(Error::State("the batch failed")),
+                    copies: Vec::new(),
+                },
+                ..failed
+            });
+            let _ = queue.submit(map_job(1)).unwrap();
+            let _ = queue.submit(control_job()).unwrap();
 
-        let (settle, background) = queue.next(progress(0, 1)).expect("the settlement is taken");
-        assert!(matches!(settle.job, Job::Settle { .. }));
-        assert!(
-            background.is_some(),
-            "a settlement holds the background capability"
-        );
-        assert_eq!(taken(&queue, progress(0, 1)), "M1");
-        assert_eq!(taken(&queue, progress(1, 1)), "C");
-    }
+            let (settle, background) = queue.next(background, progress(0, 1)).expect("the settlement is taken");
+            assert!(matches!(settle.job, Job::Settle { .. }));
+            assert!(
+                background.is_some(),
+                "a settlement holds the background capability"
+            );
+            assert_eq!(taken(&queue, progress(0, 1)), "M1");
+            assert_eq!(taken(&queue, progress(1, 1)), "C");
+        })
+}
 
     #[test]
     fn begin_close_cancels_pending_and_holds_idle_worker_until_finish_close() {
-        let queue = Arc::new(Queue::new(vec!["decode".to_owned()]));
-        let pending = queue.submit(decode_job()).expect("submit before close");
+    platform::background::run(platform::Admission::Immediate, |background| {
+            let queue = Arc::new(Queue::new(vec!["decode".to_owned()]));
+            let pending = queue.submit(decode_job()).expect("submit before close");
 
-        // Phase 1: `begin_close` atomically reports `in_flight = false, cancelled_execute = true`,
-        // cancels pending submissions, rejects new submissions, and keeps `next()` parked.
-        let report = queue.begin_close();
-        assert_eq!(
-            report,
-            CloseReport {
-                in_flight: false,
-                cancelled_execute: true,
-            }
-        );
-        assert!(matches!(pending.wait(), Status::Cancelled));
-        assert!(queue.submit(decode_job()).is_err());
+            // Phase 1: `begin_close` atomically reports `in_flight = false, cancelled_execute = true`,
+            // cancels pending submissions, rejects new submissions, and keeps `next()` parked.
+            let report = queue.begin_close();
+            assert_eq!(
+                report,
+                CloseReport {
+                    in_flight: false,
+                    cancelled_execute: true,
+                }
+            );
+            assert!(matches!(pending.wait(), Status::Cancelled));
+            assert!(queue.submit(decode_job()).is_err());
 
-        let (exited_tx, exited_rx) = crossbeam_channel::bounded::<bool>(1);
-        let q = Arc::clone(&queue);
-        let worker = std::thread::spawn(move || {
-            let next = q.next(Progress::default()).map(|(entry, _)| entry);
-            let _ = exited_tx.send(next.is_none());
-        });
+            let (exited_tx, exited_rx) = crossbeam_channel::bounded::<bool>(1);
+            let q = Arc::clone(&queue);
+            let worker = std::thread::spawn(move || {
+                let next = q.next(background, Progress::default()).map(|(entry, _)| entry);
+                let _ = exited_tx.send(next.is_none());
+            });
 
-        // While only `begin_close` has run (`closed == false`), `next()` must not return `None`.
-        assert!(exited_rx.try_recv().is_err());
+            // While only `begin_close` has run (`closed == false`), `next()` must not return `None`.
+            assert!(exited_rx.try_recv().is_err());
 
-        // Phase 2: `finish_close` releases the idle worker out of `next()`.
-        queue.finish_close();
-        assert!(
-            exited_rx
-                .recv_timeout(std::time::Duration::from_secs(2))
-                .expect("worker exits after finish_close")
-        );
-        worker.join().expect("worker joins");
-    }
+            // Phase 2: `finish_close` releases the idle worker out of `next()`.
+            queue.finish_close();
+            assert!(
+                exited_rx
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .expect("worker exits after finish_close")
+            );
+            worker.join().expect("worker joins");
+        })
+}
 
     #[test]
     fn begin_close_atomically_reports_in_flight_job() {
-        let queue = Queue::new(vec!["decode".to_owned()]);
-        let submission = queue.submit(decode_job()).expect("submit");
-        let (entry, _) = queue.next(Progress::default()).expect("worker takes job");
+    platform::background::run(platform::Admission::Immediate, |background| {
+            let queue = Queue::new(vec!["decode".to_owned()]);
+            let submission = queue.submit(decode_job()).expect("submit");
+            let (entry, _) = queue.next(background, Progress::default()).expect("worker takes job");
 
-        let report = queue.begin_close();
-        assert_eq!(
-            report,
-            CloseReport {
-                in_flight: true,
-                cancelled_execute: false,
-            }
-        );
-        queue.complete(entry.submission, Ok((BatchOutput::default(), Vec::new())));
-        assert!(matches!(submission.wait(), Status::Success(_)));
+            let report = queue.begin_close();
+            assert_eq!(
+                report,
+                CloseReport {
+                    in_flight: true,
+                    cancelled_execute: false,
+                }
+            );
+            queue.complete(entry.submission, Ok((BatchOutput::default(), Vec::new())));
+            assert!(matches!(submission.wait(), Status::Success(_)));
 
-        queue.finish_close();
-        assert!(queue.next(Progress::default()).is_none());
-    }
+            queue.finish_close();
+            assert!(queue.next(background, Progress::default()).is_none());
+        })
+}
 }
