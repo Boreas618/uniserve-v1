@@ -73,6 +73,26 @@ impl OwnerLedger {
         }
     }
 
+    /// Forgets every page attributed to `owner`, which detached: the pool freed its pages or
+    /// published them as cached blocks, which no owner holds.
+    fn forget(&mut self, owner: OwnerId) {
+        let page_owner = &mut self.page_owner;
+        self.by_owner.retain(|&(arena, held), pages| {
+            if held != owner {
+                return true;
+            }
+            for &(_, offset) in pages.iter() {
+                if page_owner
+                    .get(&(arena, offset))
+                    .is_some_and(|&(attributed, _)| attributed == owner)
+                {
+                    page_owner.remove(&(arena, offset));
+                }
+            }
+            false
+        });
+    }
+
     fn owner_of(&self, arena: u32, offset: u64) -> Option<OwnerId> {
         self.page_owner
             .get(&(arena, offset))
@@ -542,6 +562,15 @@ impl Allocator {
     #[cfg(test)]
     pub(super) fn past(&self, arena: u32, end: u64) -> (usize, BTreeSet<OwnerId>) {
         self.instances[self.instance_of(arena)].past(arena, end)
+    }
+
+    /// Forgets the attribution of every page to `owner` once it detached: a page the pool keeps
+    /// after the detach is a cached block's, which no owner holds, so no bound or reclaim counts
+    /// it as a request's.
+    pub(super) fn forget_owner(&mut self, owner: OwnerId) {
+        for instance in &mut self.instances {
+            instance.owners.forget(owner);
+        }
     }
 
     pub(super) fn any_owner_past<'a>(
