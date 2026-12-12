@@ -534,7 +534,7 @@ impl Session {
         cancel: &CancelSignal,
     ) -> std::result::Result<Build, Failure> {
         let sources = Arc::new(
-            crate::modules::sources(&stated.builtins, stated.package.as_ref(), None)
+            crate::modules::sources(&stated.builtins, stated.package.as_deref(), None)
                 .map_err(|error| Failure::clean(format!("reading kernel sources: {error}")))?,
         );
         let kernels_only = same_model_options(stated, golden)
@@ -1240,7 +1240,7 @@ fn prepare_golden_launch(spec: &SanitizerSpec) -> proto::config::EngineArgs {
     config.speculative.synthetic_acceptance_length = golden.synthetic_acceptance_length;
     config.speculative.model = None;
     config.speculative.model_dir = golden.drafter.as_ref().map(PathBuf::from);
-    config.package.clone_from(&golden.package);
+    config.package = golden.package.as_deref().cloned();
     config.builtins.clone_from(&golden.builtins);
     launch
 }

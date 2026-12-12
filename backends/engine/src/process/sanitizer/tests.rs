@@ -3286,22 +3286,21 @@ fn isomorphic_fingerprints_skip_identical_updates_and_never_skip_divergent_or_ze
 
     // Bare unpopulated GraphOptions produce [0; 32] (never skip verification).
     let mut bare = default_graph_options();
-    bare.builtins.digest.clear();
-    bare.builtins.kernels.clear();
+    Arc::make_mut(&mut bare.builtins).digest.clear();
+    Arc::make_mut(&mut bare.builtins).kernels.clear();
     bare.package = None;
     assert_eq!(options_digest_of(&bare), [0; 32]);
 
     // Populated builtins digest changes when code/drafting changes, ignores cuda_graph/max_logprobs.
     let mut gen0 = default_graph_options();
-    gen0.builtins.digest = "a".repeat(64);
+    Arc::make_mut(&mut gen0.builtins).digest = "a".repeat(64);
     gen0.max_logprobs = 4;
     let mut runtime_only = gen0.clone();
     runtime_only.max_logprobs = 16;
     assert_eq!(options_digest_of(&gen0), options_digest_of(&runtime_only));
 
     let mut kernel_edited = gen0.clone();
-    kernel_edited
-        .builtins
+    Arc::make_mut(&mut kernel_edited.builtins)
         .kernels
         .entry("hlse".to_owned())
         .or_default()
@@ -3962,13 +3961,13 @@ fn cross_epoch_isomorphic_skip_rejects_every_weight_numerical_config_package_and
     cfg.model.max_model_len = 8192;
 
     let mut golden = default_graph_options();
-    golden.builtins.digest = "a".repeat(64);
+    Arc::make_mut(&mut golden.builtins).digest = "a".repeat(64);
     golden.package = None;
 
     // 1. Fail-closed `options_digest_of` when `package` is `Some(empty_pkg)` alongside populated
     //    `builtins`: MUST return `[0; 32]`, NEVER skip verification!
     let mut with_empty_pkg = golden.clone();
-    with_empty_pkg.package = Some(Package::default());
+    with_empty_pkg.package = Some(Arc::new(Package::default()));
     assert_eq!(
         options_digest_of(&with_empty_pkg),
         [0; 32],
@@ -3977,11 +3976,11 @@ fn cross_epoch_isomorphic_skip_rejects_every_weight_numerical_config_package_and
 
     // Populated `package` alongside populated `builtins` produces a distinct non-zero digest.
     let mut with_pop_pkg = golden.clone();
-    with_pop_pkg.package = Some(Package {
+    with_pop_pkg.package = Some(Arc::new(Package {
         directory: "/pkg".to_owned(),
         digest: "c".repeat(64),
         kernels: Default::default(),
-    });
+    }));
     assert_ne!(options_digest_of(&with_pop_pkg), [0; 32]);
     assert_ne!(options_digest_of(&with_pop_pkg), options_digest_of(&golden));
 

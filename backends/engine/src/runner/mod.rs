@@ -145,10 +145,12 @@ pub struct GraphOptions {
     /// its `drafter` component; the runner reads none of it.
     pub drafter: Option<std::path::PathBuf>,
     /// The deployment's root package whose module's model the runner computes with; `None`
-    /// for the engine's own family.
-    pub package: Option<proto::config::Package>,
-    /// The built-in packages whose module the runner's registries layer `package`'s over.
-    pub builtins: proto::config::Package,
+    /// for the engine's own family. Shared with the generation's options
+    /// (`proto::config::GraphOptions::package`), never copied.
+    pub package: Option<std::sync::Arc<proto::config::Package>>,
+    /// The built-in packages whose module the runner's registries layer `package`'s over, shared
+    /// as `package` is.
+    pub builtins: std::sync::Arc<proto::config::Package>,
 }
 
 /// A runner's shape under a generation's options, measured before anything of it is made

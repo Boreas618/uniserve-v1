@@ -176,13 +176,13 @@ impl EpochLoop {
                     )
                 };
                 let alike = service::logging::timed("alike", || -> weights::Result<bool> {
-                    if device_probes(&serving.0, serving.1.as_ref())
+                    if device_probes(&serving.0, serving.1.as_deref())
                         != device_probes(&target.0, target.1.as_ref())
                     {
                         return Ok(false);
                     }
                     crate::modules::computes_alike(
-                        (&serving.0, serving.1.as_ref()),
+                        (&serving.0, serving.1.as_deref()),
                         (&target.0, target.1.as_ref()),
                     )
                 })?;
