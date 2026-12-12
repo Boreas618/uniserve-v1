@@ -612,7 +612,20 @@ impl EpochLoop {
                     precopy_ms = opening.precopy_ms,
                     "the target was readied for its promotion before it parks"
                 );
-                self.storage.readied = Some(opening);
+                self.storage.readied = true;
+                if !opening.precopied.is_empty()
+                    && let Some(source) = &self.launch.predecessor
+                {
+                    self.storage.precopy = Some(proto::request::wire::Precopy {
+                        endpoint: self
+                            .storage
+                            .launch
+                            .as_ref()
+                            .and_then(|launch| launch.tcp.clone()),
+                        targets: source.precopy_targets.clone(),
+                        sources: opening.precopied,
+                    });
+                }
                 self.park();
             }
             Err(error) => {
@@ -664,7 +677,7 @@ impl EpochLoop {
         let promote_gen = self.storage.promote_gen;
         // A start readied before it parked is promoted once with what readying did; any later
         // promotion (a rollback's, of an engine a drain parked or aborted) does all of it again.
-        let readied = self.storage.readied.take().is_some();
+        let readied = std::mem::take(&mut self.storage.readied);
         let promoted = Instant::now();
         self.storage.promoted = Some(promoted);
         self.dispatch(FnJob::new(

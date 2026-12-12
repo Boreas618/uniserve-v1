@@ -213,6 +213,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "package",
         "package_digest",
         "abi_identity",
+        "precopy_targets",
     ] {
         config.field_attribute(
             format!(".hlse.request.Predecessor.{field}"),

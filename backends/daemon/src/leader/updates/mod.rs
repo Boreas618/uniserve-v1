@@ -491,6 +491,7 @@ pub(crate) fn predecessor_serving(
         abi_identity,
         warm_sampled,
         active_rows,
+        precopy_targets: Vec::new(),
     }
 }
 
@@ -1355,9 +1356,20 @@ impl Leader {
             acc.saturating_add(replica.active_rows())
         });
         let same_replica_count = target_count == replicas.len();
+        // Independent replicas have one scheduler each. An expert union has several
+        // schedulers in one engine. Only starting schedulers on the same storage
+        // server can share its source listing, which uses host-local session ids.
+        let mut targets = std::collections::BTreeMap::<&str, Vec<u32>>::new();
+        for (_, args) in &starting {
+            let parallel = &args.engine_config.parallel;
+            let ordinals = targets.entry(&parallel.engine_host).or_default();
+            let count =
+                u32::try_from(parallel.data_parallel_size.get()).map_err(|e| refused(e.into()))?;
+            ordinals.extend((0..count).map(|local| args.replica + local));
+        }
         let predecessors: Vec<proto::request::wire::Predecessor> = starting
             .iter()
-            .map(|(index, _)| {
+            .map(|(index, args)| {
                 let replica = replicas.get(*index);
                 let predecessor = replica.unwrap_or(&replicas[0]);
                 let served = predecessor.served();
@@ -1375,14 +1387,17 @@ impl Leader {
                 } else {
                     (any_sampled, total_active)
                 };
-                predecessor_serving(
+                let mut source = predecessor_serving(
                     epoch,
                     &predecessor.config(),
                     served_build,
                     abi_identity,
                     warm_sampled,
                     active_rows,
-                )
+                );
+                source.precopy_targets =
+                    targets[args.engine_config.parallel.engine_host.as_str()].clone();
+                source
             })
             .collect();
         let launches: Vec<_> = starting.into_iter().map(|(_, args)| args).collect();

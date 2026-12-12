@@ -849,7 +849,7 @@ impl Leader {
         let route = (trace != 0).then(|| enter(Stage::Route, trace));
         let (replica, target) = self
             .replicas
-            .route(&request, prefill_slot, decode_slot)
+            .route(&request, prefill_slot, decode_slot, None)
             .await?;
         drop(route);
         let submit = (trace != 0).then(|| enter(Stage::Submit, trace));
