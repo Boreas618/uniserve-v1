@@ -587,10 +587,10 @@ impl Scheduler {
     }
 
     /// The running requests that hold pages past `bound`: those that own places past it, and
-    /// those that map a cached block past it. A reclaim bound states the published blocks past
-    /// it ([`BoundMode::Reclaim`]), so a request maps one exactly when its table holds one of
-    /// their keys. Any other bound knows no block's place: while places no running request owns
-    /// lie past it, every request that held a place as the bound began may map them.
+    /// those that map a cached block past it. A yielding reclaim bound states the published
+    /// blocks past it ([`BoundMode::Reclaim`]), so a request maps one exactly when its table
+    /// holds one of their keys. Any other bound knows no block's place: while places no running
+    /// request owns lie past it, every request that held a place as the bound began may map them.
     fn holders(&self, bound: &Bound, running: &HashMap<OwnerId, RequestId>) -> BTreeSet<RequestId> {
         let mut holders: BTreeSet<RequestId> = self
             .allocator
@@ -1611,6 +1611,59 @@ mod tests {
         }
         sched.step();
         saw_release_or_detach
+    }
+
+    /// The host copies a reclaim tail needs are those of the published blocks in it that the
+    /// host lacks, a block a running request holds included; a block outside the tail asks for
+    /// none, whichever request holds it.
+    #[test]
+    fn tail_demand_counts_the_held_blocks_in_the_tail_and_no_other() {
+        let (mut sched, mut pool, submitted, stamped) = make_scheduler();
+        finish_initial_listing(&mut sched, &mut pool);
+
+        // Request 1 runs on after its prompt's first block was published: it holds the block.
+        let prompt: Vec<u32> = (1..=24).collect();
+        let held = run_and_commit_prefix(&mut sched, &mut pool, &submitted, &stamped, 1, prompt);
+        let id = sched
+            .blocks
+            .catalogue
+            .id_of(&held)
+            .expect("the block is published");
+        let class = sched
+            .blocks
+            .catalogue
+            .class_of(id)
+            .expect("the block has a class");
+        let tail = |keys: &[Key]| -> Arc<[storage::protocol::CachedBlock]> {
+            keys.iter()
+                .map(|&key| storage::protocol::CachedBlock {
+                    group: GroupId(0),
+                    class,
+                    key,
+                    hosted: false,
+                })
+                .collect()
+        };
+        let demand = |sched: &mut Scheduler, keys: &[Key]| -> u32 {
+            let (reply, replied) = crossbeam_channel::bounded(1);
+            sched.apply(Message::TailDemand(tail(keys), reply));
+            replied
+                .try_recv()
+                .expect("TailDemand is answered at once")
+                .iter()
+                .sum()
+        };
+
+        assert_eq!(
+            demand(&mut sched, &[held]),
+            1,
+            "the held block in the tail needs a copy"
+        );
+        assert_eq!(
+            demand(&mut sched, &[Key([0xA7; 32])]),
+            0,
+            "a tail without the held block needs no copy of it"
+        );
     }
 
     #[test]

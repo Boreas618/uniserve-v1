@@ -722,7 +722,7 @@ fn a_closed_switch_host_opens_again_for_the_next_switch() {
 }
 
 /// `Message::DetachHost` directly drops detached classes from `switch_hosted`, aborts queued
-/// host-tier stores for detached classes (falling back to GPU eviction), forgets detached host
+/// host-tier stores for detached classes (their blocks stay on the device), forgets detached host
 /// tier blocks via `Input::ForgetTier`, and replies immediately without speculative reloads.
 #[test]
 fn detach_host_drops_switch_classes_aborts_queued_stores_and_forgets_tier() {
@@ -812,10 +812,13 @@ fn detach_host_drops_switch_classes_aborts_queued_stores_and_forgets_tier() {
         })
         .flatten()
         .collect();
+    // A block the host did not keep stays cached on the device: the demotion reports the
+    // failure and the reclaim states the host shortfall instead of dropping the block.
     assert!(
-        evicted.contains(&gpu_b),
-        "aborted queued store for detached class 0 must fall back to Evict: {evicted:?}"
+        !evicted.contains(&gpu_b),
+        "aborted queued store for detached class 0 must keep the block on the device: {evicted:?}"
     );
+    assert!(sched.blocks.catalogue.id_of(&gpu_b).is_some());
     assert_eq!(sched.tier.switch_hosted, vec![1]);
     let remaining_tier: Vec<Key> = sched
         .serving
@@ -826,8 +829,8 @@ fn detach_host_drops_switch_classes_aborts_queued_stores_and_forgets_tier() {
     assert_eq!(remaining_tier, vec![tier_snapshot]);
 
     // Now the in-flight `gpu_a` store completes with `Completion::Stored` (racing `StoreEnd::Held`
-    // after detach): `stored()` MUST NOT resurrect `gpu_a` in `Contexts::tier_blocks`, MUST fall
-    // back to `Evict([gpu_a])` for the demote-unheld block, and MUST now deliver `detach_rx`.
+    // after detach): `stored()` MUST NOT resurrect `gpu_a` in `Contexts::tier_blocks`, MUST keep
+    // the demote-unheld block on the device, and MUST now deliver `detach_rx`.
     push_completion(
         &mut pool,
         store_a_id,
@@ -845,9 +848,10 @@ fn detach_host_drops_switch_classes_aborts_queued_stores_and_forgets_tier() {
         .flatten()
         .collect();
     assert!(
-        post_evicted.contains(&gpu_a),
-        "detached in-flight store must fall back to Evict instead of marking host-held: {post_evicted:?}"
+        !post_evicted.contains(&gpu_a),
+        "detached in-flight store must keep the block on the device: {post_evicted:?}"
     );
+    assert!(sched.blocks.catalogue.id_of(&gpu_a).is_some());
     let remaining_after: Vec<Key> = sched
         .serving
         .contexts()

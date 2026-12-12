@@ -260,7 +260,8 @@ impl Clock {
 pub enum BoundMode {
     /// Ordinary quota changes may wait for running requests to finish.
     Wait,
-    /// A generation change saves and preempts the requests that block it.
+    /// A release of a region's tail saves and preempts the requests that block it. It states no
+    /// block's place, so every request that may map a cached page past the bound gives way.
     Yield,
     /// A borrower may need the answer before it can return the loan.
     /// Only the second pass may save and preempt the remaining holders: `yields` then states
