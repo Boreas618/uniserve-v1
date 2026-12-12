@@ -3986,6 +3986,208 @@ fn streaming_follow_open_ended_range_streams_initial_and_subsequent_commits_unti
     fx.checked();
 }
 
+/// The lender's session of [`followed_across_block_sizes`].
+const LENDING: u32 = 2;
+/// The following session of [`followed_across_block_sizes`].
+const FOLLOWING: u32 = 3;
+
+/// A fixture with two more sessions over the serving session's KV arena, whose KV blocks cover
+/// `lent` request positions in the lending session ([`LENDING`]) and `followed` in the following
+/// one ([`FOLLOWING`]); both state the same tensors and encoding, so a copy between them moves
+/// bytes as they lie. The lending session's owner 1 holds `blocks` KV blocks its steps wrote,
+/// none committed, and the following session's owner 5 is attached. Returns the KV pages of
+/// owner 1's blocks, by block position.
+fn followed_across_block_sizes(lent: u32, followed: u32, blocks: u32) -> (Fixture, Vec<u32>) {
+    let mut fixture = Fixture::built(PART, PART, 8, 2);
+    let sized = |positions| {
+        let (mut classes, trajectory) = classes();
+        classes[usize::from(KV)].context = Some(Context::Appended { positions });
+        (classes, trajectory)
+    };
+    let regions = vec![vec![UNITS], Vec::new(), vec![5, 6], vec![5]];
+    // The lender's group addresses the prefill memory and its slot rows, the follower's the
+    // decode memory and its rows.
+    for (session, positions, (memory, rows), owner) in
+        [(LENDING, lent, (0, 1), 1), (FOLLOWING, followed, (1, 2), 5)]
+    {
+        fixture.pool.open(
+            session,
+            u64::from(session),
+            false,
+            sized(positions),
+            vec![(GroupId(0), group(memory, rows, regions.clone(), PART))],
+        );
+        let id = fixture.submit(
+            (session, 0),
+            Request::Attach {
+                owner: OwnerId(owner),
+                group: GroupId(0),
+            },
+        );
+        assert!(matches!(
+            fixture.response(id),
+            Some(Completion::Attached { .. })
+        ));
+    }
+
+    let stamp = fixture.pool.group_completed(LENDING, GroupId(0)).unwrap() + 1;
+    let id = fixture.submit(
+        (LENDING, 0),
+        Request::Grow {
+            group: GroupId(0),
+            stamp,
+            // A `Grow` states the request positions the context reaches.
+            items: vec![(OwnerId(1), vec![(KV, blocks * lent)])],
+        },
+    );
+    let pages = match fixture.response(id) {
+        Some(Completion::Place { blocks: placed, .. }) => {
+            let mut by_position: Vec<(u32, u32)> = placed
+                .iter()
+                .map(|block| (block.1, unit_of(&block.2[0])))
+                .collect();
+            by_position.sort_unstable();
+            by_position.into_iter().map(|(_, unit)| unit).collect()
+        }
+        other => panic!("grow responded {other:?}"),
+    };
+    fixture.pool.advance(LENDING, GroupId(0), stamp);
+    fixture.checked();
+    (fixture, pages)
+}
+
+/// The lending session's owner 1 commits its KV block at `at`.
+fn commit_lent(fixture: &mut Fixture, at: u32) {
+    let id = fixture.submit(
+        (LENDING, 0),
+        Request::Commit {
+            owner: OwnerId(1),
+            class: KV,
+            at,
+            key: key(200 + u8::try_from(at).unwrap()),
+            tokens: 64,
+            after: Vec::new(),
+        },
+    );
+    assert_eq!(fixture.response(id), Some(Completion::Committed));
+}
+
+/// The following session's owner 5 follows the lending session's owner 1 over its KV blocks
+/// `0 .. count`, as its own table numbers them.
+fn follow_lent(fixture: &mut Fixture, count: u32) -> RequestId {
+    fixture.submit(
+        (FOLLOWING, 0),
+        Request::Import {
+            owner: OwnerId(5),
+            tables: vec![(KV, 0, count)],
+            lender: lender(LENDING, 1),
+            follow: true,
+            transport: crate::storage::TransportCode(0),
+            trace: 0,
+        },
+    )
+}
+
+/// Per page of the follow batch `task` copies, the position it writes in the following owner's
+/// table and the lent blocks it reads, each as its position in the lender's table and its KV
+/// page.
+fn followed_reads(fixture: &Fixture, task: RequestId) -> Vec<(u32, Vec<(u32, u32)>)> {
+    let work = fixture
+        .pool
+        .import_work(((FOLLOWING, 0), task))
+        .expect("a follow batch runs");
+    assert!(work.follow);
+    work.pages
+        .iter()
+        .map(|(class, at, _, reads)| {
+            assert_eq!(*class, KV);
+            let read = reads
+                .iter()
+                .map(|(position, pages)| {
+                    assert_eq!(pages.len(), 1, "a KV block is one page");
+                    (*position, u32::try_from(pages[0].1 / PAGE).unwrap())
+                })
+                .collect();
+            (*at, read)
+        })
+        .collect()
+}
+
+/// A follower whose blocks are half the size of the lender's (the lender's blocks covering 64
+/// request positions, the follower's 32) copies each committed lent block into the two blocks
+/// that hold its positions: the lent block at position 0 fills the follower's blocks 0 and 1, the
+/// one at position 1 its blocks 2 and 3, and no follower block reads a lent block that holds none
+/// of its positions.
+#[test]
+fn a_follow_into_smaller_blocks_fills_both_halves_of_each_committed_lent_block() {
+    let (mut fixture, lent) = followed_across_block_sizes(64, 32, 2);
+    let task = follow_lent(&mut fixture, 4);
+    assert!(drain_started(&mut fixture.pool).is_empty());
+
+    commit_lent(&mut fixture, 0);
+    assert_eq!(drain_started(&mut fixture.pool), [((FOLLOWING, 0), task)]);
+    assert_eq!(
+        followed_reads(&fixture, task),
+        [(0, vec![(0, lent[0])]), (1, vec![(0, lent[0])])]
+    );
+    fixture.pool.ended(((FOLLOWING, 0), task), true);
+    fixture.checked();
+    assert!(matches!(
+        fixture.response(task),
+        Some(Completion::Followed { blocks, done: false, .. })
+            if blocks == vec![(KV, 0), (KV, 1)]
+    ));
+
+    commit_lent(&mut fixture, 1);
+    assert_eq!(drain_started(&mut fixture.pool), [((FOLLOWING, 0), task)]);
+    assert_eq!(
+        followed_reads(&fixture, task),
+        [(2, vec![(1, lent[1])]), (3, vec![(1, lent[1])])]
+    );
+    fixture.pool.ended(((FOLLOWING, 0), task), true);
+    fixture.checked();
+    assert!(matches!(
+        fixture.response(task),
+        Some(Completion::Followed { blocks, done: true, .. })
+            if blocks == vec![(KV, 2), (KV, 3)]
+    ));
+}
+
+/// A follower whose blocks are twice the size of the lender's (the lender's blocks covering 32
+/// request positions, the follower's 64) copies a block of its own only once both lent blocks
+/// that hold its positions are committed, and its copy reads both in position order: one
+/// committed lent block starts nothing.
+#[test]
+fn a_follow_into_larger_blocks_waits_for_every_lent_block_a_block_of_its_own_reads() {
+    let (mut fixture, lent) = followed_across_block_sizes(32, 64, 4);
+    let task = follow_lent(&mut fixture, 2);
+    assert!(drain_started(&mut fixture.pool).is_empty());
+
+    commit_lent(&mut fixture, 0);
+    assert!(drain_started(&mut fixture.pool).is_empty());
+    commit_lent(&mut fixture, 1);
+    assert_eq!(drain_started(&mut fixture.pool), [((FOLLOWING, 0), task)]);
+    assert_eq!(
+        followed_reads(&fixture, task),
+        [(0, vec![(0, lent[0]), (1, lent[1])])]
+    );
+    fixture.pool.ended(((FOLLOWING, 0), task), true);
+    fixture.checked();
+    assert!(matches!(
+        fixture.response(task),
+        Some(Completion::Followed { blocks, done: false, .. }) if blocks == vec![(KV, 0)]
+    ));
+
+    commit_lent(&mut fixture, 2);
+    assert!(drain_started(&mut fixture.pool).is_empty());
+    commit_lent(&mut fixture, 3);
+    assert_eq!(drain_started(&mut fixture.pool), [((FOLLOWING, 0), task)]);
+    assert_eq!(
+        followed_reads(&fixture, task),
+        [(1, vec![(2, lent[2]), (3, lent[3])])]
+    );
+}
+
 /// Zero-page same-host `Request::Import { tables: [], follow: false }` (for example after
 /// streaming follow already copied every block of a block-aligned prompt) must immediately return
 /// the standing lend (`give_back`), emit `Completion::Returned` to the lender, and reclaim the
