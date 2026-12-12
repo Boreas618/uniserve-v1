@@ -17,8 +17,7 @@
 (*    `NoUnboundedDetach`).                                                *)
 (* 4. `DualExpandPolicy` admission & event-driven pinned-donor backoff     *)
 (*    (`ExpandSingleSession`, `NoExpandDuringDrain`,                       *)
-(*    `NoConcurrentExpandOrBound`, `NoRwToRoStealWhileRoReclaimable`,      *)
-(*    `NoPinnedDonorSpin`).                                                *)
+(*    `NoConcurrentExpandOrBound`, `NoPinnedDonorSpin`).                   *)
 (*                                                                         *)
 (* Each defect class is switched on by name in `Hazards`.                  *)
 (***************************************************************************)
@@ -92,13 +91,11 @@ VARIABLES
     draining,       \* BOOLEAN: scheduler drain state
     resizing,       \* BOOLEAN: whether either side has an active Resize
     bounded,        \* BOOLEAN: whether either side has an active Bound
-    roReclaimable,  \* BOOLEAN: whether RO still has unheld cached / returning blocks
     donorPinned,    \* [Sides -> BOOLEAN]: event-driven pinned-donor bits
     expandFlight,   \* "none" or [target, donor, fromFree, units]
     expandedWhileShared,       \* TRUE if cross-frontier Expand admitted with sessions > 1
     expandedDuringDrain,       \* TRUE if Expand admitted while draining
     expandedWhileConcurrent,   \* TRUE if Expand admitted while resizing or bounded
-    stoleRwWhileRoReclaimable, \* TRUE if RwToRo Expand admitted while roReclaimable
     spunOnPinnedDonor,         \* TRUE if cross-frontier Expand admitted with donorPinned
 
     (* --- Non-vacuity witnesses --- *)
@@ -108,15 +105,15 @@ VARIABLES
 
 poolVars == <<roSlots, rwSlots, freeSlots, pending, slidBeforeObserved, droppedForeign,
               detachedWhileBorrowed, detachedBelowBound>>
-policyVars == <<sessions, draining, resizing, bounded, roReclaimable, donorPinned, expandFlight,
+policyVars == <<sessions, draining, resizing, bounded, donorPinned, expandFlight,
                 expandedWhileShared, expandedDuringDrain, expandedWhileConcurrent,
-                stoleRwWhileRoReclaimable, spunOnPinnedDonor>>
+                spunOnPinnedDonor>>
 witnessVars == <<everMigrated, everDetachedWithPeer, everExpandedFromDonor>>
 vars == <<roSlots, rwSlots, freeSlots, pending, slidBeforeObserved, droppedForeign,
           detachedWhileBorrowed, detachedBelowBound,
-          sessions, draining, resizing, bounded, roReclaimable, donorPinned, expandFlight,
+          sessions, draining, resizing, bounded, donorPinned, expandFlight,
           expandedWhileShared, expandedDuringDrain, expandedWhileConcurrent,
-          stoleRwWhileRoReclaimable, spunOnPinnedDonor,
+          spunOnPinnedDonor,
           everMigrated, everDetachedWithPeer, everExpandedFromDonor>>
 
 TotalHeld == Len(roSlots) + Len(rwSlots) + Len(freeSlots)
@@ -157,13 +154,11 @@ Init ==
     /\ draining = FALSE
     /\ resizing = FALSE
     /\ bounded = FALSE
-    /\ roReclaimable = FALSE
     /\ donorPinned = [s \in Sides |-> FALSE]
     /\ expandFlight = NoFlight
     /\ expandedWhileShared = FALSE
     /\ expandedDuringDrain = FALSE
     /\ expandedWhileConcurrent = FALSE
-    /\ stoleRwWhileRoReclaimable = FALSE
     /\ spunOnPinnedDonor = FALSE
     /\ everMigrated = FALSE
     /\ everDetachedWithPeer = FALSE
@@ -400,45 +395,36 @@ SetSessions(n) ==
     /\ expandFlight' = IF n > 1 /\ expandFlight.active /\ ~expandFlight.fromFree
                        THEN NoFlight ELSE expandFlight
     /\ UNCHANGED poolVars
-    /\ UNCHANGED <<draining, resizing, bounded, roReclaimable, donorPinned,
+    /\ UNCHANGED <<draining, resizing, bounded, donorPinned,
                    expandedWhileShared, expandedDuringDrain, expandedWhileConcurrent,
-                   stoleRwWhileRoReclaimable, spunOnPinnedDonor>>
+                   spunOnPinnedDonor>>
     /\ UNCHANGED witnessVars
 
 SetDraining(d) ==
     /\ d \in BOOLEAN /\ d # draining
     /\ draining' = d
     /\ UNCHANGED poolVars
-    /\ UNCHANGED <<sessions, resizing, bounded, roReclaimable, donorPinned, expandFlight,
+    /\ UNCHANGED <<sessions, resizing, bounded, donorPinned, expandFlight,
                    expandedWhileShared, expandedDuringDrain, expandedWhileConcurrent,
-                   stoleRwWhileRoReclaimable, spunOnPinnedDonor>>
+                   spunOnPinnedDonor>>
     /\ UNCHANGED witnessVars
 
 SetResizing(r) ==
     /\ r \in BOOLEAN /\ r # resizing
     /\ resizing' = r
     /\ UNCHANGED poolVars
-    /\ UNCHANGED <<sessions, draining, bounded, roReclaimable, donorPinned, expandFlight,
+    /\ UNCHANGED <<sessions, draining, bounded, donorPinned, expandFlight,
                    expandedWhileShared, expandedDuringDrain, expandedWhileConcurrent,
-                   stoleRwWhileRoReclaimable, spunOnPinnedDonor>>
+                   spunOnPinnedDonor>>
     /\ UNCHANGED witnessVars
 
 SetBounded(b) ==
     /\ b \in BOOLEAN /\ b # bounded
     /\ bounded' = b
     /\ UNCHANGED poolVars
-    /\ UNCHANGED <<sessions, draining, resizing, roReclaimable, donorPinned, expandFlight,
+    /\ UNCHANGED <<sessions, draining, resizing, donorPinned, expandFlight,
                    expandedWhileShared, expandedDuringDrain, expandedWhileConcurrent,
-                   stoleRwWhileRoReclaimable, spunOnPinnedDonor>>
-    /\ UNCHANGED witnessVars
-
-SetRoReclaimable(r) ==
-    /\ r \in BOOLEAN /\ r # roReclaimable
-    /\ roReclaimable' = r
-    /\ UNCHANGED poolVars
-    /\ UNCHANGED <<sessions, draining, resizing, bounded, donorPinned, expandFlight,
-                   expandedWhileShared, expandedDuringDrain, expandedWhileConcurrent,
-                   stoleRwWhileRoReclaimable, spunOnPinnedDonor>>
+                   spunOnPinnedDonor>>
     /\ UNCHANGED witnessVars
 
 (* Event-driven wake: pages/blocks freed on `side`, clearing `donorPinned[side]`. *)
@@ -447,12 +433,14 @@ DonorFreed(side) ==
     /\ donorPinned[side]
     /\ donorPinned' = [donorPinned EXCEPT ![side] = FALSE]
     /\ UNCHANGED poolVars
-    /\ UNCHANGED <<sessions, draining, resizing, bounded, roReclaimable, expandFlight,
+    /\ UNCHANGED <<sessions, draining, resizing, bounded, expandFlight,
                    expandedWhileShared, expandedDuringDrain, expandedWhileConcurrent,
-                   stoleRwWhileRoReclaimable, spunOnPinnedDonor>>
+                   spunOnPinnedDonor>>
     /\ UNCHANGED witnessVars
 
-(* Request an expansion of `target` by 1 unit (enforcing all 5 policy gates). *)
+(* Request an expansion of `target` by 1 unit (enforcing the four policy gates: drain, resize
+   or bound, single session and pinned donor). RO takes RW's surplus before it evicts cached
+   blocks, so no gate keeps RW from giving RO a segment while RO holds unheld blocks. *)
 RequestExpand(target) ==
     /\ target \in Sides
     /\ ~expandFlight.active
@@ -466,18 +454,15 @@ RequestExpand(target) ==
           /\ ~fromFree =>
                 /\ sessions <= 1 \/ H("ExpandWhileShared")
                 /\ ~donorPinned[donor] \/ H("SpinOnPinnedDonor")
-                /\ (target = "ro" => (~roReclaimable \/ H("RwToRoStealWhileRoReclaimable")))
           /\ expandFlight' = [active |-> TRUE, target |-> target, donor |-> donor,
                               fromFree |-> fromFree, units |-> 1]
           /\ expandedDuringDrain' = (expandedDuringDrain \/ draining)
           /\ expandedWhileConcurrent' = (expandedWhileConcurrent \/ resizing \/ bounded)
           /\ expandedWhileShared' = (expandedWhileShared \/ (~fromFree /\ sessions > 1))
-          /\ stoleRwWhileRoReclaimable' =
-                (stoleRwWhileRoReclaimable \/ (~fromFree /\ target = "ro" /\ roReclaimable))
           /\ spunOnPinnedDonor' = (spunOnPinnedDonor \/ (~fromFree /\ donorPinned[donor]))
           /\ everExpandedFromDonor' = (everExpandedFromDonor \/ ~fromFree)
     /\ UNCHANGED poolVars
-    /\ UNCHANGED <<sessions, draining, resizing, bounded, roReclaimable, donorPinned>>
+    /\ UNCHANGED <<sessions, draining, resizing, bounded, donorPinned>>
     /\ UNCHANGED <<everMigrated, everDetachedWithPeer>>
 
 (* Resized completion for the active `expandFlight`: `grew = TRUE` clears `donorPinned` on
@@ -497,9 +482,9 @@ ExpandResized(grew) ==
                THEN [donorPinned EXCEPT ![f.donor] = TRUE]
                ELSE donorPinned
     /\ UNCHANGED poolVars
-    /\ UNCHANGED <<sessions, draining, resizing, bounded, roReclaimable,
+    /\ UNCHANGED <<sessions, draining, resizing, bounded,
                    expandedWhileShared, expandedDuringDrain, expandedWhileConcurrent,
-                   stoleRwWhileRoReclaimable, spunOnPinnedDonor>>
+                   spunOnPinnedDonor>>
     /\ UNCHANGED witnessVars
 
 (* ========================================================================= *)
@@ -515,7 +500,7 @@ Next ==
     \/ CancelRetire
     \/ \E s \in Sides : DetachOwnedTail(s) \/ DetachWithPeerTail(s) \/ DetachParkedOwned(s) \/ RestoreOne(s) \/ Rehome(s)
     \/ \E n \in 1..MaxSessions : SetSessions(n)
-    \/ \E b \in BOOLEAN : SetDraining(b) \/ SetResizing(b) \/ SetBounded(b) \/ SetRoReclaimable(b)
+    \/ \E b \in BOOLEAN : SetDraining(b) \/ SetResizing(b) \/ SetBounded(b)
     \/ \E s \in Sides : DonorFreed(s) \/ RequestExpand(s)
     \/ \E g \in BOOLEAN : ExpandResized(g)
 
@@ -546,13 +531,11 @@ TypeOK ==
     /\ draining \in BOOLEAN
     /\ resizing \in BOOLEAN
     /\ bounded \in BOOLEAN
-    /\ roReclaimable \in BOOLEAN
     /\ donorPinned \in [Sides -> BOOLEAN]
     /\ expandFlight \in FlightRec
     /\ expandedWhileShared \in BOOLEAN
     /\ expandedDuringDrain \in BOOLEAN
     /\ expandedWhileConcurrent \in BOOLEAN
-    /\ stoleRwWhileRoReclaimable \in BOOLEAN
     /\ spunOnPinnedDonor \in BOOLEAN
     /\ everMigrated \in BOOLEAN
     /\ everDetachedWithPeer \in BOOLEAN
@@ -580,8 +563,6 @@ ExpandSingleSession ==
 NoExpandDuringDrain == ~expandedDuringDrain
 
 NoConcurrentExpandOrBound == ~expandedWhileConcurrent
-
-NoRwToRoStealWhileRoReclaimable == ~stoleRwWhileRoReclaimable
 
 NoPinnedDonorSpin == ~spunOnPinnedDonor
 

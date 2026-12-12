@@ -326,9 +326,10 @@ pub struct KvCacheConfig {
     /// The host memory, in GiB, the deployment's KV may take on each host, over the ranks
     /// there. With `host_tier`, the host KV cache's size, in place of `host_ratio` (as SGLang's
     /// `--hicache-size`), admitted as `host_ratio`'s size is. Without `host_tier`, the most the
-    /// temporary host regions of a switch's reclaim take together; unset, a switch keeps no
-    /// cache on the host, and a reclaim whose cache tail needs host copies is refused with the
-    /// host bytes it lacks. A change of it is an epoch's.
+    /// temporary host regions of a switch's reclaim take together, which a deployment package
+    /// that caches prefixes must therefore state (the daemon refuses one that does not); a
+    /// reclaim whose cache tail needs more host copies than it allows is refused with the host
+    /// bytes it lacks. A change of it is an epoch's.
     #[reload(epoch)]
     pub host_gib: Option<NonZeroU64>,
     /// Keep every page of the host KV cache in Mooncake, the KV storage,

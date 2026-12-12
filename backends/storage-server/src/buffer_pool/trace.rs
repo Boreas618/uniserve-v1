@@ -686,7 +686,7 @@ impl Trace {
             position,
             clock: (pool.now(), pool.now()),
         };
-        let image = super::serde_image::to_vec(pool).map_err(io::Error::other)?;
+        let image = super::serde_image::to_newest(pool).map_err(io::Error::other)?;
         trace.record(&Input::Image(image))?;
         // A pool told no time yet (a new one) states no clock to pair with the real time.
         if pool.now() > 0 {

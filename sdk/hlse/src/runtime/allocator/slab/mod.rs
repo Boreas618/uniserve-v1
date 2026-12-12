@@ -1688,6 +1688,49 @@ impl Allocator for Slabs {
             })
             .collect()
     }
+
+    /// An empty arena of the described bytes is cut into cells as [`Mirror`] cuts it
+    /// ([`cell_of`] of its declared pages and granularity), and a run of each size takes the
+    /// cells [`span_of`] states and holds the slots that fit them: the pages of a size fill
+    /// `enough.div_ceil(slots)` runs, and the arena holds them when the runs of all its sizes
+    /// take no more cells than it has. A size whose alignment does not divide the cell, or which
+    /// takes no run, is held nowhere, as `allocate` places it nowhere.
+    fn holds(&self, arenas: &[Arena], pages: &[Room]) -> bool {
+        // Per arena described: the cell, the cells it has, and the cells the runs asked take.
+        let mut taken: Vec<(u32, u64, u64, u64)> = Vec::new();
+        for asked in pages {
+            let size = aligned_size(asked.bytes, asked.align);
+            if size == 0 || asked.enough == 0 {
+                continue;
+            }
+            let at = match taken.iter().position(|&(arena, ..)| arena == asked.arena) {
+                Some(at) => at,
+                None => {
+                    let Some(arena) = arenas.iter().find(|arena| arena.index == asked.arena) else {
+                        return false;
+                    };
+                    let unit = cell_of(arena.pages.as_slice(), arena.granularity, arena.bytes);
+                    if unit == 0 {
+                        return false;
+                    }
+                    taken.push((asked.arena, unit, arena.bytes / unit, 0));
+                    taken.len() - 1
+                }
+            };
+            let unit = taken[at].1;
+            if !unit.is_multiple_of(asked.align.max(1)) {
+                return false;
+            }
+            let span = span_of(size, unit) as u64;
+            if span == 0 {
+                return false;
+            }
+            let slots = (span.saturating_mul(unit) / size).max(1);
+            let cells = asked.enough.div_ceil(slots).saturating_mul(span);
+            taken[at].3 = taken[at].3.saturating_add(cells);
+        }
+        taken.iter().all(|&(_, _, cells, used)| used <= cells)
+    }
 }
 
 impl Slabs {

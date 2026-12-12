@@ -346,11 +346,7 @@ impl Server {
                         .map(|loc| (loc, backing.record.bytes)),
                     Location::Host { .. } => None,
                 };
-                self.allocation_released(Allocation::Storage { storage: *storage });
-                let mapped = self.mapped_freed(*storage);
-                let deferred_to_transfer = self.transfers.client().is_some()
-                    && (mapped || backing.record.fabric.is_some());
-                if deferred_to_transfer {
+                if self.storage_freed(*storage, backing.record.fabric.is_some()) {
                     self.storage_released(*storage, device_release);
                 }
                 if let Some((loc, _)) = device_release {

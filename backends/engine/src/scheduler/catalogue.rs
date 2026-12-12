@@ -227,6 +227,12 @@ impl Blocks {
     }
 
     /// The context class recorded for block `id`, if still published.
+    /// When block `id` was published, for the record of an eviction that names which blocks it
+    /// took.
+    pub(super) fn published_at(&self, id: usize) -> Option<Instant> {
+        self.entries.get(&id).map(|entry| entry.published)
+    }
+
     pub(super) fn class_of(&self, id: usize) -> Option<u8> {
         self.entries.get(&id).map(|entry| entry.class)
     }

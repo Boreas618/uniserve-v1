@@ -520,6 +520,7 @@ impl Scheduler {
         // owner its arrival attached. The machine started no import for it either, so a lend it
         // named is returned as the lend of every request refused before the machine held it.
         if end == End::Refused {
+            self.exec.lacked.remove(&id);
             let home = self.requests.homes.remove(&id);
             let entry = self.remove_entry(id);
             if let Some(lend) = entry.as_ref().and_then(|entry| entry.input.lend.as_ref()) {

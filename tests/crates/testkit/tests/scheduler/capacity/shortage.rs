@@ -1437,3 +1437,211 @@ fn releasing_a_request_evicts_tail_blocks_before_prefix_root_block_zero() {
         harness.summary()
     );
 }
+
+/// A model whose recurrent state's page takes a cell of its own while its keys and values share
+/// one: two requests that each fit the arena alone but whose state pages do not fit together.
+/// When one request's step finds no cell for its state page while the appended blocks' run
+/// still holds vacant slots, the request that gives way stays preempted until a state page's
+/// cell is free again, rather than resume at once, fall short of the same page size and give
+/// way again: the running request commits every step meanwhile, both requests run to their
+/// end, and the preemptions stay few.
+#[test]
+fn a_request_preempted_for_a_full_page_size_resumes_only_once_that_size_has_room() {
+    let recurrent = [
+        (ContextDecl::append(), BLOCK),
+        (ContextDecl::overwrite(), BLOCK),
+    ];
+    // Pages of 64 KiB and 3 MiB: cells of 4 MiB, each holding one state page or 64 blocks.
+    // Ten slabs of 2 MiB are five cells: one request's live state, the checkpoints of its
+    // committed and in-flight steps and its blocks fill four of them, so two requests do
+    // not fit together.
+    let (kv, state) = (64 << 10, 3 << 20);
+    let mut harness = Deployment::tokens()
+        .cache(&recurrent)
+        .shapes(&[kv, state])
+        .kv_units(10)
+        .build();
+    let ids: Vec<_> = (1..=2u64)
+        .map(|id| {
+            let mut request = token(id, 8, 40);
+            request.prompt_token_ids = prompt(100 * id, 8);
+            harness.submit(request)
+        })
+        .collect();
+    harness.run_until(3000, |harness| {
+        ids.iter().all(|id| harness.terminal(*id).is_some())
+    });
+
+    for id in &ids {
+        assert!(
+            harness.finished_with(*id, FinishReason::MaxTokens),
+            "{}",
+            harness.summary()
+        );
+        assert_eq!(harness.tokens(*id).len(), 40);
+    }
+    let preempted = resumed(&mut harness);
+    assert!(
+        preempted <= ids.len(),
+        "{preempted} preemptions, {} shortages: {}",
+        shortages(&harness),
+        harness.summary()
+    );
+}
+
+/// A model whose recurrent state's page takes a cell of its own, on an arena of four cells: a
+/// request holds its live state, the checkpoint it keeps and one checkpoint per step in flight,
+/// one cell each, beside a cell of blocks, which the arena cannot place together even empty. The
+/// request is refused when it arrives, as one no cache can hold, rather than admitted and ended
+/// at its first shortage.
+#[test]
+fn a_request_whose_pages_no_empty_arena_places_is_refused_at_admission() {
+    let recurrent = [
+        (ContextDecl::append(), BLOCK),
+        (ContextDecl::overwrite(), BLOCK),
+    ];
+    let (kv, state) = (64 << 10, 3 << 20);
+    let mut harness = Deployment::tokens()
+        .cache(&recurrent)
+        .shapes(&[kv, state])
+        .kv_units(8)
+        .build();
+    let mut request = token(1, 8, 40);
+    request.prompt_token_ids = prompt(100, 8);
+    let id = harness.submit(request);
+    harness.run_until(100, |harness| harness.terminal(id).is_some());
+
+    assert!(
+        harness.rejected_for_capacity(id),
+        "{:?}",
+        harness.events(id)
+    );
+}
+
+/// Two requests of a model whose recurrent state's page takes a cell of its own, on an arena of
+/// five cells: either one's prompt fits there alone, but not both requests together, and
+/// neither one's record once it decoded far past the blocks one cell holds. Once one of them
+/// gives way, the other is the only request holding pages on its group, and when it outgrows
+/// the cache it ends at the cache's capacity, as a request alone does, instead of waiting for
+/// pages the preempted request does not hold; the preempted request then resumes and ends the
+/// same way. Neither waits without end.
+#[test]
+fn a_request_the_whole_cache_cannot_hold_ends_while_another_is_preempted() {
+    let recurrent = [
+        (ContextDecl::append(), BLOCK),
+        (ContextDecl::overwrite(), BLOCK),
+    ];
+    let (kv, state) = (1 << 20, 3 << 20);
+    let mut harness = Deployment::tokens()
+        .cache(&recurrent)
+        .shapes(&[kv, state])
+        .kv_units(10)
+        .build();
+    let ids: Vec<_> = (1..=2u64)
+        .map(|id| {
+            let mut request = token(id, 8, 40);
+            request.prompt_token_ids = prompt(100 * id, 8);
+            harness.submit(request)
+        })
+        .collect();
+    harness.run_until(3000, |harness| {
+        ids.iter().all(|id| harness.terminal(*id).is_some())
+    });
+
+    for &id in &ids {
+        assert!(
+            harness.finished_with(id, FinishReason::CacheCapacity),
+            "{:?}",
+            harness.terminal(id)
+        );
+    }
+}
+
+/// Decoding requests that together outgrow the cache: each fits alone, but their blocks fill
+/// the arena long before they end. A request that gives way stays preempted while the requests
+/// still running grow into the room its pages gave back, rather than resume into that room at
+/// once and give way again at the next block another request starts: every request runs to its
+/// end, and no request is preempted more than a few times.
+#[test]
+fn decoding_requests_that_outgrow_the_cache_do_not_trade_its_room_back_and_forth() {
+    let mut harness = Deployment::tokens().kv_units(40).build();
+    let ids: Vec<_> = (1..=8u64)
+        .map(|id| {
+            let mut request = token(id, 8, 56);
+            request.prompt_token_ids = prompt(100 * id, 8);
+            harness.submit(request)
+        })
+        .collect();
+    harness.run_until(20000, |harness| {
+        ids.iter().all(|id| harness.terminal(*id).is_some())
+    });
+
+    for id in &ids {
+        assert!(
+            harness.finished_with(*id, FinishReason::MaxTokens),
+            "{}",
+            harness.summary()
+        );
+    }
+    let preempted = resumed(&mut harness);
+    assert!(
+        preempted <= 2 * ids.len(),
+        "{preempted} preemptions, {} shortages: {}",
+        shortages(&harness),
+        harness.summary()
+    );
+}
+
+/// A dual arena (`[rw, ro]`) for a model whose recurrent state's page takes a cell of its own,
+/// with requests that publish nothing (`cache.write = false`), so every page they hold stays in
+/// `rw`, as a generation update's trial keeps its blocks there. Their blocks and live state
+/// pages outgrow `rw`'s five cells while `ro`'s twenty stand empty. A request that gives way for
+/// a state page stays preempted until `rw` holds a cell for it again, rather than resume on
+/// `ro`'s room, which no `Grow` of it places a page in, fall short of the same page at its first
+/// step and give way again: every request runs to its end, and the preemptions stay few.
+#[test]
+fn a_request_preempted_in_a_full_writable_arena_waits_for_its_room_rather_than_the_read_only_half()
+{
+    let recurrent = [
+        (ContextDecl::append(), BLOCK),
+        (ContextDecl::overwrite(), BLOCK),
+    ];
+    // Pages of 64 KiB and 3 MiB: cells of 4 MiB, each holding one state page or 64 blocks. Each
+    // request holds its live state page, a cell each, and 27 blocks: four of them fill `rw`'s
+    // five cells once their blocks pass the 64 one cell holds.
+    let (kv, state) = (64 << 10, 3 << 20);
+    let mut harness = Deployment::tokens()
+        .cache(&recurrent)
+        .shapes(&[kv, state])
+        .kv_units(10)
+        .dual_arena(40)
+        .kv_limit(50)
+        .build();
+    let ids: Vec<_> = (1..=4u64)
+        .map(|id| {
+            let mut request = token(id, 8, 100);
+            request.prompt_token_ids = prompt(100 * id, 8);
+            request.cache.write = false;
+            harness.submit(request)
+        })
+        .collect();
+    harness.run_until(5000, |harness| {
+        ids.iter().all(|id| harness.terminal(*id).is_some())
+    });
+
+    for id in &ids {
+        assert!(
+            harness.finished_with(*id, FinishReason::MaxTokens),
+            "{}",
+            harness.summary()
+        );
+        assert_eq!(harness.tokens(*id).len(), 100);
+    }
+    let preempted = resumed(&mut harness);
+    assert!(
+        preempted <= ids.len(),
+        "{preempted} preemptions, {} shortages: {}",
+        shortages(&harness),
+        harness.summary()
+    );
+}

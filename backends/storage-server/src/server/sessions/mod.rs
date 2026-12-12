@@ -957,14 +957,15 @@ impl Sessions {
             .collect()
     }
 
-    /// Starts carrying the pools to a handover's successor through `outbox`
-    /// ([`polling::Pools::snapshot`]).
+    /// Starts carrying the pools to a handover's successor through `outbox`, in image format
+    /// `format`, which the successor reads ([`polling::Pools::snapshot`]).
     ///
     /// # Errors
     ///
     /// Fails when a pool has no image or the pools' thread ended.
-    pub(crate) fn precopy(&self, outbox: Outbox) -> io::Result<()> {
-        self.thread.call(move |pools| pools.snapshot(outbox))?
+    pub(crate) fn precopy(&self, outbox: Outbox, format: u32) -> io::Result<()> {
+        self.thread
+            .call(move |pools| pools.snapshot(outbox, format))?
     }
 
     /// Gracefully drains all receiver-side cross-host follow helpers and aborts any in-flight

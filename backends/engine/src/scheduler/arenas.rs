@@ -524,6 +524,31 @@ impl Scheduler {
         Ok(())
     }
 
+    /// Whether the read-only half `ro` takes the segments it lacks from its pair's free pool or
+    /// from the writable half's surplus instead of evicting cached blocks: an expansion of `ro`
+    /// was emitted for `lack_bytes` now, or one is already in flight. `rw_reserve_bytes` is the
+    /// writable half's step reserve, which the policy keeps mapped with its held units and a
+    /// one-quantum hysteresis band. `false` when the policy refuses (the writable half has no
+    /// surplus, its tail is pinned, a session shares the pair, a bound or a drain is active),
+    /// and the caller evicts. The shift itself runs on the update thread, never on a step.
+    pub(in crate::scheduler) fn grow_immutable(
+        &mut self,
+        ro: u32,
+        lack_bytes: u64,
+        rw_reserve_bytes: u64,
+    ) -> bool {
+        let growing = |this: &Self| {
+            this.arenas
+                .expand
+                .active_flight(ro)
+                .is_some_and(|flight| flight.target == hlse_core::dual_pool::Subregion::Immutable)
+        };
+        if growing(self) {
+            return true;
+        }
+        self.request_arena_expansion(ro, lack_bytes, rw_reserve_bytes) || growing(self)
+    }
+
     /// Deterministic wake event: pages or cached blocks were freed/unheld in `arena`, clearing
     /// its pinned-donor bit inside [`DualExpandPolicy`] without wall-clock timers.
     pub(in crate::scheduler) fn expand_donor_freed(&mut self, arena: u32) {
@@ -673,15 +698,9 @@ impl Scheduler {
         &mut self,
         target: u32,
         missing_bytes: u64,
-        ro_has_reclaimable: bool,
         rw_reserve_bytes: u64,
     ) -> bool {
-        match self.try_request_arena_expansion(
-            target,
-            missing_bytes,
-            ro_has_reclaimable,
-            rw_reserve_bytes,
-        ) {
+        match self.try_request_arena_expansion(target, missing_bytes, rw_reserve_bytes) {
             Ok(emitted) => emitted,
             Err(error) => {
                 self.fail(error);
@@ -694,7 +713,6 @@ impl Scheduler {
         &mut self,
         target: u32,
         missing_bytes: u64,
-        ro_has_reclaimable: bool,
         rw_reserve_bytes: u64,
     ) -> Result<bool, Error> {
         // Mutual exclusion with active drain (`NoExpandDuringDrain`), enforced by `core::Serving`.
@@ -716,7 +734,6 @@ impl Scheduler {
         self.arenas.expand.take(ExpandInput::RequestExpand {
             target_arena: target,
             missing_units,
-            ro_has_reclaimable,
             rw_held_units,
             rw_reserve_units,
         });
