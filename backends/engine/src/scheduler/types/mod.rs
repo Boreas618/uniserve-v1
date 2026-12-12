@@ -272,6 +272,15 @@ impl Reservations {
         }
         Self(Some(by_class.into()))
     }
+
+    /// The reservation the stores of `class` take their units from, if any.
+    pub(crate) fn of(&self, class: u8) -> Option<u64> {
+        self.0
+            .as_deref()?
+            .iter()
+            .find(|(reserved, _)| *reserved == class)
+            .map(|&(_, reservation)| reservation)
+    }
 }
 
 /// The authority a scheduler has to make room for a bound.
@@ -285,29 +294,48 @@ pub enum BoundMode {
     /// A borrower may need the answer before it can return the loan.
     /// Only the second pass may save and preempt the remaining holders: `yields` then states
     /// the published blocks whose pages lie past the bound, as the pool resolved the region's
-    /// tail pages by address (`Message::TailPages`), and the reservations the stores that keep
-    /// them on the host take their units from (those the engine reserved for the same tail's
-    /// `Message::DemoteUnheld`). The scheduler places pages but does not know which page a
-    /// mapped cached block occupies, so these keys alone tell which running requests hold pages
-    /// past the bound and which of their blocks the host must keep before they give way; the
-    /// blocks below the bound stay on the device.
+    /// tail pages by address (`Message::TailPages`). The scheduler places pages but does not
+    /// know which page a mapped cached block occupies, so these keys alone tell which running
+    /// requests hold pages past the bound and which of their blocks the host must keep before
+    /// they give way; the blocks below the bound stay on the device. `reservations` are those
+    /// the engine made for the host copies of the tail ([`Message::TailDemand`]): every host
+    /// store the bound issues to keep a block of the tail takes its units from them, both the
+    /// yield's and, in a pass that does not yield, the store of a block that lost its last
+    /// holder while the bound waited.
     Reclaim {
-        yields: Option<(Arc<[Key]>, Reservations)>,
+        yields: Option<Arc<[Key]>>,
+        reservations: Reservations,
     },
 }
 
 impl BoundMode {
     pub(super) fn yields(&self) -> bool {
-        matches!(self, Self::Yield | Self::Reclaim { yields: Some(_) })
+        matches!(
+            self,
+            Self::Yield
+                | Self::Reclaim {
+                    yields: Some(_),
+                    ..
+                }
+        )
     }
 
     /// The published blocks past the bound whose holders give way, when the mode states them.
     pub(super) fn yielded_tail(&self) -> Option<&[Key]> {
         match self {
             Self::Reclaim {
-                yields: Some((tail, _)),
+                yields: Some(tail), ..
             } => Some(tail),
-            Self::Wait | Self::Yield | Self::Reclaim { yields: None } => None,
+            Self::Wait | Self::Yield | Self::Reclaim { yields: None, .. } => None,
+        }
+    }
+
+    /// The reservations the host stores of the bound take their units from: those a reclaim
+    /// states, else none (every store of the bound takes the unreserved free units).
+    pub(in crate::scheduler) fn reservations(&self) -> Option<&Reservations> {
+        match self {
+            Self::Reclaim { reservations, .. } => Some(reservations),
+            Self::Wait | Self::Yield => None,
         }
     }
 }
@@ -329,7 +357,8 @@ pub enum StoreLoss {
     /// The host tier of the block's class was detached while the store was in flight.
     Detached,
     /// The store never reached the pool: the block's class takes no more stores, or an earlier
-    /// store of the same group and class failed, so the rest of that bucket was dropped.
+    /// store of the same group and class under the same reservation failed, so the rest of that
+    /// reservation's queue was dropped.
     Dropped,
 }
 
@@ -357,7 +386,8 @@ impl fmt::Display for StoreLoss {
             Self::Dropped => write!(
                 formatter,
                 "its store was dropped before it reached the buffer pool: the class takes no \
-                 more stores, or an earlier store of the same group and class failed"
+                 more stores, or an earlier store of the same group and class under the same \
+                 reservation failed"
             ),
         }
     }

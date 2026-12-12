@@ -262,7 +262,10 @@ fn ask_bound_event_driven(
             region,
             kept,
             deadline,
-            BoundMode::Reclaim { yields: None },
+            BoundMode::Reclaim {
+                yields: None,
+                reservations: Reservations::default(),
+            },
             reply_tx,
         ))
         .is_err()
@@ -1536,7 +1539,7 @@ fn reclaim_claimed_regions(
             let yields = tail
                 .as_ref()
                 .is_some_and(|state| state.past_running > 0)
-                .then_some((blocks, Reservations::default()));
+                .then_some(blocks);
             for &(_, _, units) in &candidate.table[first..] {
                 promised =
                     promised.saturating_add(u64::from(units).saturating_mul(candidate.unit_bytes));
@@ -1547,7 +1550,10 @@ fn reclaim_claimed_regions(
                     candidate.number,
                     kept,
                     deadline,
-                    BoundMode::Reclaim { yields },
+                    BoundMode::Reclaim {
+                        yields,
+                        reservations: Reservations::default(),
+                    },
                     reply_tx,
                 ))
                 .map_err(|_| stopped(candidate.scheduler))?;
