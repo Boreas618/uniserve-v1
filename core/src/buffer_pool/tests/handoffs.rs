@@ -1093,6 +1093,7 @@ fn a_store_to_the_remote_store_is_responded_to_when_the_connector_has_put_the_ke
             group: PREFILL,
             keys: vec![key(7)],
             tier: Medium::Host,
+            reservation: None,
         },
     );
     fixture.finish(store, true);
@@ -1103,6 +1104,7 @@ fn a_store_to_the_remote_store_is_responded_to_when_the_connector_has_put_the_ke
             group: PREFILL,
             keys: vec![key(7), key(9)],
             tier: Medium::Remote,
+            reservation: None,
         },
     );
     assert_eq!(fixture.response(put), None);
@@ -1129,6 +1131,7 @@ fn a_store_to_the_remote_store_is_responded_to_when_the_connector_has_put_the_ke
         group: PREFILL,
         keys: vec![key(7)],
         tier: Medium::Remote,
+        reservation: None,
     };
     assert_eq!(
         fixture.ask(again),

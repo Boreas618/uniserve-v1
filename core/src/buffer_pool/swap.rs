@@ -700,7 +700,7 @@ impl BufferPool {
             if !items[ti].reused {
                 let encoding = self.topology.representation(client, items[ti].class);
                 let got = self.obtain(
-                    items[ti].region,
+                    (items[ti].region, None),
                     items[ti].class,
                     encoding,
                     1,

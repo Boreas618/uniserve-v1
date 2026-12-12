@@ -182,6 +182,7 @@ impl Request {
                 *self,
                 Self::Lend {.. }
                     | Self::Evict {.. }
+                    | Self::EvictHost {.. }
                     | Self::Load {.. }
                     | Self::Store {.. }
                     | Self::Save {.. }
@@ -202,6 +203,10 @@ impl Request {
                 record.push(8);
                 push_keys(record, keys.as_slice());
             }
+            Self::EvictHost { keys } => {
+                record.push(31);
+                push_keys(record, keys.as_slice());
+            }
             Self::Load { owner, class, at, keys } => {
                 let ghost base = record@;
                 record.push(10);
@@ -214,15 +219,35 @@ impl Request {
                         + seq![*class] + spec_u32_to_le_bytes(*at) + spec_encode_keys(keys@));
                 }
             }
-            Self::Store { group, keys, tier } => {
+            Self::Store { group, keys, tier, reservation } => {
                 let ghost base = record@;
-                record.push(11);
+                // A store naming a reservation is its own variant, which a server of a version
+                // without reservations refuses rather than reading as an unreserved store.
+                match reservation {
+                    None => record.push(11),
+                    Some(_) => record.push(30),
+                }
                 push_group(record, *group);
                 push_keys(record, keys.as_slice());
                 record.push(tier_byte(*tier));
+                let ghost body = record@;
+                if let Some(r) = reservation {
+                    push_u64_le(record, *r);
+                }
                 proof {
-                    assert(record@ =~= base + seq![11u8] + seq![group.0]
-                        + spec_encode_keys(keys@) + seq![spec_tier_byte(*tier)]);
+                    match *reservation {
+                        None => {
+                            assert(record@ =~= base + seq![11u8] + seq![group.0]
+                                + spec_encode_keys(keys@) + seq![spec_tier_byte(*tier)]);
+                        }
+                        Some(r) => {
+                            assert(body =~= base + seq![30u8] + seq![group.0]
+                                + spec_encode_keys(keys@) + seq![spec_tier_byte(*tier)]);
+                            assert(record@ =~= base + seq![30u8] + seq![group.0]
+                                + spec_encode_keys(keys@) + seq![spec_tier_byte(*tier)]
+                                + spec_u64_to_le_bytes(r));
+                        }
+                    }
                 }
             }
             Self::Save { owner, key, units } => {
@@ -474,6 +499,7 @@ impl Request {
             | Self::Clone {.. } => self.encode_part_a(id, record),
             Self::Lend {.. }
             | Self::Evict {.. }
+            | Self::EvictHost {.. }
             | Self::Load {.. }
             | Self::Store {.. }
             | Self::Save {.. }
@@ -748,23 +774,26 @@ impl Request {
         Ok(decoded)
     }
 
+    /// Decodes a store: variant 11 names no reservation, variant 30 names one after its tier.
     pub(super) fn decode_store(
         Ghost(id): Ghost<RequestId>,
+        tag: u8,
         reader: &mut Reader<'_>,
     ) -> (res: Result<DecodedRequest, WireError>)
         requires
             old(reader).wf(),
+            tag == 11 || tag == 30,
         ensures
             final(reader).wf(),
             final(reader).buf == old(reader).buf,
             match res {
                 Ok(decoded) => decoded.spec_wire_valid()
-                    && spec_u64_to_le_bytes(id.0) + seq![11u8] + old(reader).rem()
+                    && spec_u64_to_le_bytes(id.0) + seq![tag] + old(reader).rem()
                         =~= decoded.spec_encode(id) + final(reader).rem(),
                 Err(_) => true,
             },
     {
-        let ghost b0 = seq![11u8];
+        let ghost b0 = seq![tag];
         let ghost r0 = reader.rem();
         let group = reader.group()?;
         let ghost r1 = reader.rem();
@@ -786,16 +815,38 @@ impl Request {
         };
         let ghost r3 = reader.rem();
         let ghost b3 = b2 + seq![spec_tier_byte(tier)];
-        let decoded = DecodedRequest::Ready(Self::Store { group, keys, tier });
         proof {
             assert(tier_raw == spec_tier_byte(tier));
             lemma_seq_step(b2, seq![spec_tier_byte(tier)], r3, r2);
-            assert(b0 + r0 == b3 + r3);
-            assert(decoded.spec_encode(id) == spec_u64_to_le_bytes(id.0) + b3);
-            lemma_seq_step(spec_u64_to_le_bytes(id.0), b0, r0, b0 + r0);
-            lemma_seq_step(spec_u64_to_le_bytes(id.0), b3, r3, b3 + r3);
         }
-        Ok(decoded)
+        if tag == 11 {
+            let decoded = DecodedRequest::Ready(Self::Store { group, keys, tier, reservation: None });
+            proof {
+                assert(b0 + r0 == b3 + r3);
+                assert(decoded.spec_encode(id) == spec_u64_to_le_bytes(id.0) + b3);
+                lemma_seq_step(spec_u64_to_le_bytes(id.0), b0, r0, b0 + r0);
+                lemma_seq_step(spec_u64_to_le_bytes(id.0), b3, r3, b3 + r3);
+            }
+            Ok(decoded)
+        } else {
+            let reservation = reader.long()?;
+            let ghost r4 = reader.rem();
+            let ghost b4 = b3 + spec_u64_to_le_bytes(reservation);
+            let decoded = DecodedRequest::Ready(Self::Store {
+                group,
+                keys,
+                tier,
+                reservation: Some(reservation),
+            });
+            proof {
+                lemma_seq_step(b3, spec_u64_to_le_bytes(reservation), r4, r3);
+                assert(b0 + r0 == b4 + r4);
+                assert(decoded.spec_encode(id) == spec_u64_to_le_bytes(id.0) + b4);
+                lemma_seq_step(spec_u64_to_le_bytes(id.0), b0, r0, b0 + r0);
+                lemma_seq_step(spec_u64_to_le_bytes(id.0), b4, r4, b4 + r4);
+            }
+            Ok(decoded)
+        }
     }
 
     pub(super) fn decode_lend(
@@ -918,7 +969,7 @@ impl Request {
             })),
             9 => Err(wire_err("request variant 9 is of no version this build speaks")),
             10 => Self::decode_load(Ghost(id), reader),
-            11 => Self::decode_store(Ghost(id), reader),
+            11 => Self::decode_store(Ghost(id), 11, reader),
             12 => Self::decode_save(Ghost(id), reader),
             _ => Ok(DecodedRequest::Ready(Self::Restore {
                 owner: OwnerId(reader.long()?),
@@ -1410,11 +1461,15 @@ impl Request {
             Self::decode_tag_c(Ghost(id), tag, &mut reader)?
         } else if tag <= 29 {
             Self::decode_tag_d(Ghost(id), tag, &mut reader)?
+        } else if tag == 30 {
+            Self::decode_store(Ghost(id), 30, &mut reader)?
+        } else if tag == 31 {
+            DecodedRequest::Ready(Self::EvictHost { keys: reader.keys()? })
         } else {
             return Err(wire_err_u8(
                 "request variant ",
                 tag,
-                " is of no version this build speaks (21)",
+                " is of no version this build speaks (23)",
             ));
         };
         reader.end()?;

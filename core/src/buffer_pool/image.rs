@@ -59,7 +59,13 @@ use super::{
 /// Format 22 states each ledger's pending step-end `migrate` (`LedgerSnapshot::pending_migrate`),
 /// which a format-21 image leaves out: a pool restored from such an image asks no step-end
 /// `migrate` the imaged pool had pending.
-pub const FORMATS: crate::storage::Versions = crate::storage::Versions::new(21, 22);
+///
+/// Format 23 adds the reservations of host region units: each region's reservations
+/// (`Region::reserved`), the count of reservations issued (`Snapshot::issued`), the records of
+/// reserving, growing and ending, and the ring's reserved store and host eviction requests
+/// (variants 30 through 32). An image of an older format states no reservation, which is what a pool
+/// of that format held.
+pub const FORMATS: crate::storage::Versions = crate::storage::Versions::new(21, 23);
 
 verus! {
 
@@ -113,6 +119,11 @@ pub struct Snapshot {
     pub(crate) mapped: Vec<((ClientId, u8), u32)>,
     /// Deferred dual-arena publish retry entries `(key, item)` (`S9-008`).
     pub(crate) unpublished: Vec<(UnpublishedKey, UnpublishedItem)>,
+    /// The reservations of host region units the pool issued ([`Topology::issued`]). The last of
+    /// the image's fields, left out while none was issued; an image written in a format before
+    /// reservations states none (it can only once no region holds a reservation).
+    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default, skip_serializing_if = "crate::buffer_pool::image::is_zero"))]
+    pub(crate) issued: u64,
 }
 
 // -------------------------------------------------------------------------
@@ -1956,6 +1967,7 @@ impl BufferPool {
             dual_borrowed: raw_dual_borrowed,
             mapped: raw_mapped,
             unpublished: raw_unpublished,
+            issued: raw_issued,
         } = snapshot;
 
         if raw_regions.len() > 255 {
@@ -2301,6 +2313,7 @@ impl BufferPool {
                 classes,
                 sessions,
                 trial,
+                issued: raw_issued,
             },
             workload: super::workload::Workload {
                 owners,
@@ -2370,6 +2383,13 @@ impl BufferPool {
 }
 
 } // verus!
+
+/// Whether `value` is its type's zero: an image leaves such a trailing count out, which a reader
+/// of any format takes back as zero.
+#[cfg(all(not(verus_keep_ghost), feature = "serde"))]
+pub(crate) fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
 
 impl BufferPool {
     /// Captures the pool's whole state as a portable [`Snapshot`].
@@ -2771,6 +2791,8 @@ impl BufferPool {
                     free_units: r.free_units,
                     immutable_partner: r.immutable_partner,
                     target_units: r.target_units,
+                    reserved: r.reserved.clone(),
+                    reserved_units: r.reserved_units,
                 })
                 .collect(),
             spaces: self.topology.spaces.clone(),
@@ -2824,6 +2846,7 @@ impl BufferPool {
             dual_borrowed: self.topology.dual_borrowed.clone(),
             mapped,
             unpublished,
+            issued: self.topology.issued,
         })
     }
 
@@ -2849,6 +2872,10 @@ impl BufferPool {
 /// (`LedgerSnapshot::pending_migrate`).
 const PENDING_MIGRATE: u32 = 22;
 
+/// The first image format that states the reservations of host region units
+/// (`Region::reserved`, `Snapshot::issued`).
+const HOST_RESERVATIONS: u32 = 23;
+
 impl Snapshot {
     /// Makes this snapshot, which states the pool in the newest of [`FORMATS`], the snapshot of
     /// image format `format`, one of [`FORMATS`]: the fields an older format lacks are left out
@@ -2859,8 +2886,22 @@ impl Snapshot {
     /// Refuses, changing nothing, a state that `format` cannot state, which the pool leaves by
     /// itself: a ledger whose step-end `migrate` waits for the open question to close
     /// (`Arenas::pending_migrate`) in a format before 22. The snapshot of the pool once the
-    /// question closed, which asks that `migrate`, can be stated.
+    /// question closed, which asks that `migrate`, can be stated. In a format before 23, a
+    /// region that holds a reservation of its units (`Region::reserved`): a reservation ends with
+    /// the reclaim whose stores take it, or with its session or region, after which the pool can
+    /// be stated, its count of reservations issued left out.
     pub fn express(&mut self, format: u32) -> Result<(), String> {
+        if format < HOST_RESERVATIONS {
+            if self.regions.iter().any(|region| !region.reserved.is_empty()) {
+                return Err(format!(
+                    "a host region holds a reservation of its units, which an image of format \
+                     {format} cannot state"
+                ));
+            }
+            // With no reservation the regions' reserved units are none, and both fields are
+            // left out of the encoding; the count of reservations issued is left out with them.
+            self.issued = 0;
+        }
         if format < PENDING_MIGRATE {
             if self
                 .ledgers

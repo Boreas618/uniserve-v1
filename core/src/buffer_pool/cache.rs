@@ -1486,10 +1486,14 @@ impl BufferPool {
     }
 
     /// Allocates up to `count` new blocks of `size` units each from `region`, as long as its free
-    /// runs hold them: a region's blocks take its free units and evict nothing.
+    /// runs hold them: a region's blocks take its free units and evict nothing. With
+    /// `reservation` `Some((session, number))` the units come from that reservation alone
+    /// ([`Region::take_reserved`]); without one, from the free units no reservation holds.
+    ///
+    /// [`Region::take_reserved`]: super::region::Region::take_reserved
     pub(crate) fn obtain(
         &mut self,
-        region: u8,
+        (region, reservation): (u8, Option<(ClientId, u64)>),
         class: u8,
         encoding: Encoding,
         count: u32,
@@ -1567,7 +1571,7 @@ impl BufferPool {
                 0 <= n <= count,
             decreases count - n,
         {
-            match self.take_and_alloc_block(region, class, encoding, size, valid, 0) {
+            match self.take_and_alloc_block((region, reservation), class, encoding, size, valid, 0) {
                 Some(bid) => {
                     let ghost pre_b = blocks@;
                     blocks.push(bid);

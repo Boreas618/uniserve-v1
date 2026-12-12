@@ -89,7 +89,7 @@ use storage::runtime::{Open, Opened, OwnerId, RequestId};
 pub(in crate::server) use self::deployment::Boundary;
 use self::deployment::Deployment;
 use crate::buffer_pool::log::Held;
-use crate::buffer_pool::{BufferPool, ClientId, LentBlocks, QueueId, Revoke};
+use crate::buffer_pool::{BufferPool, ClientId, LentBlocks, QueueId, Reserved, Revoke};
 use crate::server::holders::Holders;
 use crate::timer::monotonic;
 
@@ -640,6 +640,35 @@ impl Pools {
             return Err(format!("deployment {deployment} has no open buffer pool"));
         };
         hosted.attach_host(deployment, client, attach)
+    }
+
+    /// Reserves `units` free units of host region `region` for open session `client` in
+    /// `deployment`'s pool, growing the region by at most `grow` units for it
+    /// ([`Hosted::reserve_host`]): the pool's answer and the region's active units after it.
+    pub(super) fn reserve_host(
+        &mut self,
+        deployment: &str,
+        client: ClientId,
+        region: &str,
+        (units, grow): (u32, u32),
+    ) -> Result<(Reserved, u32), String> {
+        let Some(hosted) = self.deployments.get_mut(deployment) else {
+            return Err(format!("deployment {deployment} has no open buffer pool"));
+        };
+        hosted.reserve_host(deployment, client, region, (units, grow))
+    }
+
+    /// Ends reservation `reservation` of open session `client` in `deployment`'s pool, returning
+    /// the units it still held.
+    pub(super) fn end_reservation(
+        &mut self,
+        deployment: &str,
+        client: ClientId,
+        reservation: u64,
+    ) -> Option<u32> {
+        self.deployments
+            .get_mut(deployment)
+            .and_then(|hosted| hosted.end_reservation(deployment, client, reservation))
     }
 
     /// Detaches host region `region` from open session `client` in `deployment`'s pool.

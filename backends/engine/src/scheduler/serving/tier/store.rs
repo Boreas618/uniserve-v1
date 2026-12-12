@@ -486,6 +486,7 @@ impl Scheduler {
                     group,
                     keys,
                     tier: runtime::Medium::Host,
+                    reservation: None,
                 });
             }
         }

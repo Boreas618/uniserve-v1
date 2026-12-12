@@ -398,6 +398,7 @@ pub fn stated_request(request: &Request, session: &str, of: &dyn Fn(ClientId) ->
             }
         }
         Request::Evict { keys: named } => format!("evict ks={}", keys(named)),
+        Request::EvictHost { keys: named } => format!("evict_host ks={}", keys(named)),
         Request::List => "list".into(),
         Request::SetTarget { .. } => "set_target".into(),
         Request::Load {
@@ -415,14 +416,17 @@ pub fn stated_request(request: &Request, session: &str, of: &dyn Fn(ClientId) ->
             group,
             keys: named,
             tier,
+            reservation,
         } => {
             let tier = match tier {
                 Medium::Device => "device",
                 Medium::Host => "host",
                 Medium::Remote => "remote",
             };
+            let reserved =
+                reservation.map_or(String::new(), |number| format!(" reservation={number}"));
             format!(
-                "store g={session}.g{} ks={} tier={tier}",
+                "store g={session}.g{} ks={} tier={tier}{reserved}",
                 group.0,
                 keys(named)
             )

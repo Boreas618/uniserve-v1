@@ -351,20 +351,23 @@ impl Versions {
     }
 }
 
-/// The versions of the buffer-pool runtime interface this build speaks: 21 through 22.
+/// The versions of the buffer-pool runtime interface this build speaks: 21 through 23.
 /// 21 replaces `Request::Import::push` with `follow: bool` and adds `Completion::Followed` for
 /// streaming block-by-block follow transfers. 22 adds the swap of a lent owner's blocks to host
-/// memory (`Request::SwapOut`, record 29); a session of version 21 sends none, and its records
-/// read alike in both.
+/// memory (`Request::SwapOut`, record 29). 23 adds a host store that names the reservation it
+/// takes its units from (`Request::Store::reservation`, record 30), the eviction of host copies
+/// the scheduler forgot (`Request::EvictHost`, record 31) and a swap that names the reservation
+/// of each class it stores (`Request::SwapOut::reservations`, record 32). A session of an older
+/// version sends none of a newer version's records, and its records read alike in every version.
 pub exec const VERSIONS: Versions
     ensures
         VERSIONS.wf(),
         VERSIONS.spec_oldest() == 21,
-        VERSIONS.spec_newest() == 22,
+        VERSIONS.spec_newest() == 23,
 {
     Versions {
         oldest: 21,
-        newest: 22,
+        newest: 23,
     }
 }
 
@@ -838,16 +841,29 @@ pub enum Request {
     Evict {
         keys: Vec<Key>,
     },
+    /// Drops the host copies of `keys` that nothing but the cache holds, in host regions no
+    /// session but the asking one names (`Completion::Evicted` with the keys whose copies left):
+    /// the scheduler forgot their blocks, so the units they take return to the region. A copy
+    /// in a region another session names stays until the region retires, as that session may
+    /// still load it.
+    EvictHost {
+        keys: Vec<Key>,
+    },
     Load {
         owner: OwnerId,
         class: u8,
         at: u32,
         keys: Vec<Key>,
     },
+    /// Stores the device copies of `keys` of group `group` in `tier`. A host store naming
+    /// `reservation` takes its units from that reservation of the session's
+    /// (`BufferPool::reserve_host`) and from nothing else; one naming none takes only the free
+    /// units no reservation holds.
     Store {
         group: GroupId,
         keys: Vec<Key>,
         tier: Medium,
+        reservation: Option<u64>,
     },
     Save {
         owner: OwnerId,

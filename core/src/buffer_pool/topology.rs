@@ -70,6 +70,9 @@ pub(crate) struct Topology {
     pub(crate) sessions: DenseMap<ClientId, u64>,
     /// Per epoch, whether it is on trial; an epoch whose update was rolled back is absent.
     pub(crate) trial: DenseMap<u64, bool>,
+    /// The reservations of host region units issued so far ([`Region::reserve`]): the next one
+    /// takes the number past it, so no two reservations of the pool's life share a number.
+    pub(crate) issued: u64,
 }
 
 impl Topology {
@@ -118,6 +121,7 @@ impl Topology {
             classes: DenseMap::new(),
             sessions: DenseMap::new(),
             trial: DenseMap::new(),
+            issued: 0,
         }
     }
 

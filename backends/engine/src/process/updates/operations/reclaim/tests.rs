@@ -1990,6 +1990,7 @@ fn multi_host_switch_host_plan_uses_member_order_and_peer_ranks_resolve_real_hos
         group: G0,
         keys: vec![storage::Key([0x55; 32])],
         tier: Medium::Host,
+        reservation: None,
     };
     let page = |arena, offset, bytes| Page {
         arena,

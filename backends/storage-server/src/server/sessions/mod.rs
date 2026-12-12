@@ -108,8 +108,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use storage::ServerSettings;
 use storage::protocol::{
-    Bandwidths, BufferPoolListing, ErrorKind, Event, Key, PageShape, PeerSecret, Priority,
-    RemoteTaskKind, Response, RetainedWeights, Segment, Span, UnitLayout, UnitRun,
+    Bandwidths, BufferPoolListing, ErrorKind, Event, HOST_RESERVATIONS, Key, PageShape, PeerSecret,
+    Priority, RemoteTaskKind, Response, RetainedWeights, Segment, Span, UnitLayout, UnitRun,
 };
 use storage::runtime::{Medium, Open, RequestId};
 
@@ -118,7 +118,7 @@ use super::succession::{EmptyWitness, MustBeEmpty, Outbox};
 use super::{Handling, StorageId, invalid, resource};
 use crate::ClientId;
 use crate::Secrets;
-use crate::buffer_pool::{ClientId as PoolSession, NamedPage, NamedRun, QueueId, Revoke};
+use crate::buffer_pool::{ClientId as PoolSession, NamedPage, NamedRun, QueueId, Reserved, Revoke};
 use crate::timer::Timer;
 use hosts::Here;
 use placement::{PartHost, Place, one_of_each, part_shape, unit_key};
@@ -189,6 +189,16 @@ pub(super) type Engine = (String, u64, u64);
 
 /// Result of detaching a host region: whether it is now retired, and any host parts released.
 pub(super) type DetachedHost = (bool, Vec<(StorageId, u64)>);
+
+/// How [`Sessions::reserve_host`] went on.
+pub(super) enum HostReservation {
+    /// The reservation stands: the response to the head.
+    Reserved(Handling),
+    /// The region holds fewer unreserved free units than asked: growing it by the `units` it
+    /// lacks adds `bytes` of host memory on this host, which the server admits before it asks
+    /// again with those units admitted.
+    Grows { units: u32, bytes: u64 },
+}
 
 /// The pages of a part of a host region a connector task moves, with the
 /// copy of the pool's task each page is of.
@@ -1408,13 +1418,14 @@ impl Sessions {
     }
 
     /// The session `pool` of the local head `id` of `epoch` of `deployment`, and `attach` as
-    /// its buffer pool takes it ([`Self::pool_attachment`]) with the units the other sessions
-    /// reserve in the region.
+    /// its buffer pool takes it from a connection of protocol `version`
+    /// ([`Self::pool_attachment`]), with the units the other sessions reserve in the region.
     fn attachment_of(
         &self,
         id: ClientId,
         (deployment, epoch): (&str, u64),
         attach: &::storage::runtime::HostAttachment,
+        version: u32,
     ) -> Result<(Engine, PoolSession, ::storage::runtime::HostAttachment, u32), (ErrorKind, String)>
     {
         let engine = self.session_head(id, deployment, epoch)?;
@@ -1426,24 +1437,36 @@ impl Sessions {
         else {
             return Err(invalid("the engine holds no open session"));
         };
-        let (payload, others) = self.pool_attachment(deployment, pool, attach)?;
+        let (payload, others) = self.pool_attachment(deployment, pool, attach, version)?;
         Ok((engine, pool, payload, others))
     }
 
-    /// `attach` as the buffer pool of `deployment` takes it from session `pool`, with the units
-    /// the other sessions reserve in the region. Every local head stores different blocks in the
-    /// same region, so a local head's request for its own units is stated over the other
-    /// sessions' reservations, within the region's address range; a repeated attach replaces
+    /// `attach` as the buffer pool of `deployment` takes it from session `pool` of a connection
+    /// of protocol `version`, with the units the other sessions reserve in the region.
+    ///
+    /// A head's attachment (one that states its parts) grows the region by nothing from version
+    /// 63 ([`HOST_RESERVATIONS`]): the units its stores take are those it reserves
+    /// ([`Self::reserve_host`]). Before version 63 every local head stores different blocks in
+    /// the same region, so a local head's request for its own units is stated over the other
+    /// sessions' reservations, within the region's address range, and a repeated attach replaces
     /// that session's demand. A remote part already carries the active prefix its head reported.
     fn pool_attachment(
         &self,
         deployment: &str,
         pool: PoolSession,
         attach: &::storage::runtime::HostAttachment,
+        version: u32,
     ) -> Result<(::storage::runtime::HostAttachment, u32), (ErrorKind, String)> {
         let mut payload = attach.clone();
         let key = (deployment.to_owned(), attach.region.name.clone());
         let mut others = 0u32;
+        if !attach.parts.is_empty() && version >= HOST_RESERVATIONS {
+            payload.region.units = 0;
+            if let Some(record) = self.persistent.host_regions.get(&key) {
+                payload.region.limit = record.limit;
+            }
+            return Ok((payload, others));
+        }
         if !attach.parts.is_empty()
             && let Some(record) = self.persistent.host_regions.get(&key)
         {
@@ -1465,32 +1488,38 @@ impl Sessions {
     }
 
     /// The host memory [`Request::AttachHost`] `attach` of the local head `id` of `epoch` of
-    /// `deployment` adds to the parts this host holds ([`Self::growth_bytes`]), which the server
-    /// admits before it attaches ([`Self::attach_host`]).
+    /// `deployment`, of a connection of protocol `version`, adds to the parts this host holds
+    /// ([`Self::growth_bytes`]), which the server admits before it attaches
+    /// ([`Self::attach_host`]).
     pub(super) fn attach_growth(
         &self,
         id: ClientId,
         (deployment, epoch): (&str, u64),
         attach: &::storage::runtime::HostAttachment,
+        version: u32,
     ) -> Result<u64, (ErrorKind, String)> {
-        let (_, _, payload, _) = self.attachment_of(id, (deployment, epoch), attach)?;
+        let (_, _, payload, _) = self.attachment_of(id, (deployment, epoch), attach, version)?;
         Ok(self.growth_bytes(deployment, &attach.region.name, payload.region.units))
     }
 
-    /// See [`Request::AttachHost`], from the local head `id` of `epoch` of `deployment`. The
-    /// caller has admitted the host memory the attachment's growth of the region's active
-    /// prefix promises ([`Self::attach_growth`]).
+    /// See [`Request::AttachHost`], from the local head `id` of `epoch` of `deployment`, whose
+    /// connection agreed on protocol `version` ([`Self::pool_attachment`]). The caller has
+    /// admitted the host memory the attachment's growth of the region's active prefix promises
+    /// ([`Self::attach_growth`]).
     pub(super) fn attach_host(
         &mut self,
         id: ClientId,
         (deployment, epoch): (&str, u64),
         attach: &::storage::runtime::HostAttachment,
+        version: u32,
     ) -> Result<Handling, (ErrorKind, String)> {
         let (engine, pool, payload, others) =
-            self.attachment_of(id, (deployment, epoch), attach)?;
+            self.attachment_of(id, (deployment, epoch), attach, version)?;
         let named = deployment.to_owned();
         let key = (deployment.to_owned(), attach.region.name.clone());
-        let local = !attach.parts.is_empty();
+        // Before version 63 a local head's units are its demand in the region, which the server
+        // records past the other heads' demands; from version 63 its reservations state them.
+        let local = !attach.parts.is_empty() && version < HOST_RESERVATIONS;
         let (region, units, pool_limit) = self
             .thread
             .call(move |pools| pools.attach_host(&named, pool, &payload))
@@ -1572,6 +1601,121 @@ impl Sessions {
             },
             Vec::new(),
         ))
+    }
+
+    /// See [`Request::ReserveHost`], from the local head `id` of `epoch` of `deployment`.
+    ///
+    /// The pool answers with the exact free units no reservation holds ([`Reserved`]). When they
+    /// are fewer than `units`, the region grows by exactly the units the reservation lacks, to at
+    /// most `limit` active units within its address range: with `admitted` `None` this returns
+    /// [`HostReservation::Grows`], those units and the host memory they add on this host, for the
+    /// server to admit ([`Server::admit_host`]); with `admitted` the units whose memory the server
+    /// admitted, the pool grows the region by the units it lacks, at most those, and reserves
+    /// them, in one turn. A reservation the limit or the range cannot hold, or whose lacking
+    /// units outgrew the admitted ones meanwhile, is answered with [`Response::HostShort`],
+    /// reserving and growing nothing.
+    ///
+    /// [`Server::admit_host`]: super::Server::admit_host
+    pub(super) fn reserve_host(
+        &mut self,
+        id: ClientId,
+        (deployment, epoch): (&str, u64),
+        (region, units, limit): (&str, u32, u32),
+        admitted: Option<u32>,
+    ) -> Result<HostReservation, (ErrorKind, String)> {
+        let engine = self.session_head(id, deployment, epoch)?;
+        let Some(session) = self.persistent.engines.get(&engine) else {
+            return Err(invalid("the engine holds no open session"));
+        };
+        if !session.host_regions.iter().any(|name| name == region) {
+            return Err(invalid(&format!(
+                "the session attached no host region {region} to reserve units of"
+            )));
+        }
+        let pool = session.pool;
+        let key = (deployment.to_owned(), region.to_owned());
+        let Some(record) = self.persistent.host_regions.get(&key) else {
+            return Err(invalid(&format!("no host region {region} is attached")));
+        };
+        // The bytes of one unit on this host: one part of each of its ranks here.
+        let unit_here: u64 = record.parts.values().map(|part| part.bytes).sum();
+        let (active, range) = (record.promised_units(), record.limit);
+        let in_range = range.min(limit).saturating_sub(active);
+        let grow = admitted.map_or(0, |units| in_range.min(units));
+        let (named, name) = (deployment.to_owned(), region.to_owned());
+        let (reserved, units_after) = self
+            .thread
+            .call(move |pools| pools.reserve_host(&named, pool, &name, (units, grow)))
+            .map_err(resource)?
+            .map_err(|refusal| invalid(&refusal))?;
+        if let Some(record) = self.persistent.host_regions.get_mut(&key) {
+            record.active = Some(units_after);
+        }
+        let unreserved = match reserved {
+            Reserved::Granted(reservation) => {
+                return Ok(HostReservation::Reserved(Handling::Response(
+                    Response::HostReserved {
+                        reservation,
+                        units: units_after,
+                    },
+                    Vec::new(),
+                )));
+            }
+            Reserved::Short(unreserved) => unreserved,
+        };
+        let lacking = units - unreserved;
+        if admitted.is_none() && lacking <= in_range {
+            return Ok(HostReservation::Grows {
+                units: lacking,
+                bytes: u64::from(lacking).saturating_mul(unit_here),
+            });
+        }
+        // The units past the growth the limit and the range allow, or the admitted units allow
+        // once the lacking units outgrew them.
+        let short = lacking.saturating_sub(if admitted.is_some() { grow } else { in_range });
+        tracing::info!(
+            deployment,
+            region,
+            units,
+            unreserved,
+            active,
+            range,
+            limit,
+            admitted,
+            lacking,
+            short,
+            "a reservation of host region units lacks units the region cannot grow by"
+        );
+        Ok(HostReservation::Reserved(Handling::Response(
+            Response::HostShort {
+                units: short,
+                bytes: 0,
+            },
+            Vec::new(),
+        )))
+    }
+
+    /// See [`Request::EndReservation`], from the local head `id` of `epoch` of `deployment`.
+    pub(super) fn end_reservation(
+        &mut self,
+        id: ClientId,
+        (deployment, epoch): (&str, u64),
+        reservation: u64,
+    ) -> Result<Handling, (ErrorKind, String)> {
+        let engine = self.session_head(id, deployment, epoch)?;
+        let Some(pool) = self
+            .persistent
+            .engines
+            .get(&engine)
+            .map(|session| session.pool)
+        else {
+            return Err(invalid("the engine holds no open session"));
+        };
+        let named = deployment.to_owned();
+        self.thread
+            .call(move |pools| pools.end_reservation(&named, pool, reservation))
+            .map_err(resource)?;
+        Ok(Handling::ok(Response::ReservationEnded))
     }
 
     /// See [`Request::DetachHost`], from the local head `id` of `epoch` of `deployment`.

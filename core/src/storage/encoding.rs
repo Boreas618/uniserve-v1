@@ -421,8 +421,16 @@ pub open spec fn spec_encode_request(id: RequestId, req: Request) -> Seq<u8> {
                 + spec_u32_to_le_bytes(at)
                 + spec_encode_keys(keys@)
         }
-        Request::Store { group, keys, tier } => {
-            seq![11u8] + seq![group.0] + spec_encode_keys(keys@) + seq![spec_tier_byte(tier)]
+        Request::Store { group, keys, tier, reservation } => match reservation {
+            None => seq![11u8] + seq![group.0] + spec_encode_keys(keys@) + seq![spec_tier_byte(tier)],
+            Some(r) => seq![30u8]
+                + seq![group.0]
+                + spec_encode_keys(keys@)
+                + seq![spec_tier_byte(tier)]
+                + spec_u64_to_le_bytes(r),
+        },
+        Request::EvictHost { keys } => {
+            seq![31u8] + spec_encode_keys(keys@)
         }
         Request::Save { owner, key, units } => {
             seq![12u8] + spec_u64_to_le_bytes(owner.0) + key.0@ + spec_u32_to_le_bytes(units)
@@ -610,7 +618,8 @@ pub open spec fn spec_request_wire_valid(req: Request) -> bool {
         Request::Lend { after, .. } => spec_valid_stamps(after@),
         Request::Evict { keys } => keys@.len() <= u32::MAX,
         Request::Load { keys, .. } => keys@.len() <= u32::MAX,
-        Request::Store { group, keys, tier } => {
+        Request::EvictHost { keys } => keys@.len() <= u32::MAX,
+        Request::Store { group, keys, tier, .. } => {
             &&& spec_valid_group(group)
             &&& keys@.len() <= u32::MAX
             &&& spec_valid_store_tier(tier)

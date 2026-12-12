@@ -77,7 +77,7 @@ use storage::ServerSettings;
 
 pub use hlse_core::buffer_pool::{
     Allocate, BufferPool, Class, ClientId, FORMATS, ImportWork, Input, LentBlocks, Memories,
-    Migrate, Move, NamedPage, Output, QueueId, Revoke, SpanEvent, Validity,
+    Migrate, Move, NamedPage, Output, QueueId, Reserved, Revoke, SpanEvent, Validity,
 };
 
 /// A run of units by the name of its region, its first unit and its count: how the ranks of this
