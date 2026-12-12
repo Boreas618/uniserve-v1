@@ -30,6 +30,16 @@ which the second host must mount at the same path. Its Transfer Server reads
 the prefill replica's pages through the NIXL package each host has installed
 (``docs/configuration.md``, ``storage_config``).
 
+The spanning case serves replicas of two tensor-parallel ranks each, one rank
+on each host, and changes epoch before it asks its prompts. Two ranks reduce
+in another order than one GPU does, which may break a near tie, so its
+responses are held to the undivided deployment's by the rule of vLLM's
+``check_logprobs_close`` (:func:`hlse_testing.chat.assert_logprobs_close`)
+instead of to equal tokens: the tokens are equal, or at their first difference
+each side's token is among the other side's five most likely tokens. The cases
+whose replicas are one GPU each compute as the undivided deployment does, and
+their tokens are equal.
+
 The switch case serves the one-host deployment while its prompts are asked
 one round after another: the deployment's module changes to one that
 registers the built-in schedule ``arrival``, which hands nothing off,
@@ -91,9 +101,14 @@ OPTIONS: dict[str, Any] = {
     **handoffs.GRAPHS,
 }
 
-# Each prompt's greedy tokens, each by its token id with no candidate ranked
+# Each prompt's greedy tokens, each by its token id beside the candidates its
+# request ranked, none unless it asked for them
 # (`hlse_testing.chat.ranked_tokens`).
 Decoded = list[list[tuple[str, set[str]]]]
+
+# Candidates each generated position reports for the comparison by vLLM's
+# rule.
+TOP_LOGPROBS = 5
 
 
 def _split(decode_host: str | None) -> dict[str, Any]:
@@ -195,8 +210,12 @@ def _halve_slots(server: Server) -> None:
     )
 
 
-def _decoded(base_url: str) -> Decoded:
-    """The tokens each prompt decodes to greedily, each by its token id."""
+def _decoded(base_url: str, top_logprobs: int | None = None) -> Decoded:
+    """The tokens each prompt decodes to greedily, each by its token id; with
+    `top_logprobs`, each beside that many of its position's most likely
+    tokens, by their token ids.
+    """  # noqa: D205
+    ranked = {} if top_logprobs is None else {"top_logprobs": top_logprobs}
     return [
         chat.ranked_tokens(
             chat.complete(
@@ -209,6 +228,7 @@ def _decoded(base_url: str) -> Decoded:
                     **chat.NO_THINKING,
                     logprobs=True,
                     return_tokens_as_token_ids=True,
+                    **ranked,
                 ),
             )
         )
@@ -221,6 +241,16 @@ def reference(module_deployments: Deployments) -> Decoded:
     """Each prompt's greedy tokens on an undivided deployment of one GPU."""
     with module_deployments.serve(OPTIONS, name="undivided") as server:
         return _decoded(server.base_url)
+
+
+@pytest.fixture(scope="module")
+def ranked_reference(module_deployments: Deployments) -> Decoded:
+    """Each prompt's greedy tokens on an undivided deployment of one GPU,
+    with the tokens ranked beside them: what a case whose replicas compute
+    in another reduction order is held to.
+    """  # noqa: D205
+    with module_deployments.serve(OPTIONS, name="undivided-ranked") as server:
+        return _decoded(server.base_url, TOP_LOGPROBS)
 
 
 def test_a_prefill_replica_hands_requests_off_to_a_decode_replica_on_one_host(
@@ -274,7 +304,7 @@ def test_replicas_over_two_hosts_import_from_the_segments_their_caches_grew(
     repository: Path,
     deployments: Deployments,
     peer_host: RemoteHost,
-    reference: Decoded,
+    ranked_reference: Decoded,
 ):
     """The epoch change of
     :func:`test_handoffs_import_from_the_segments_an_epoch_s_cache_grew`, of
@@ -284,6 +314,15 @@ def test_replicas_over_two_hosts_import_from_the_segments_their_caches_grew(
     change, so every handoff after the change imports its pages from both
     hosts' ranks: no import fails, and the responses are the undivided
     deployment's.
+
+    Each replica computes on two tensor-parallel ranks and the undivided
+    deployment on one GPU, so the responses agree by the rule of vLLM's
+    ``check_logprobs_close``
+    (:func:`hlse_testing.chat.assert_logprobs_close`): the tokens are equal,
+    or at their first difference each side's token is among the other side's
+    five most likely tokens, as a change in reduction order may break a near
+    tie. The sequences are not compared past that position, and two outputs
+    that agree on every position both reached have the same length.
     """  # noqa: D205
     with (
         deployments.serve(
@@ -294,11 +333,21 @@ def test_replicas_over_two_hosts_import_from_the_segments_their_caches_grew(
         deployments.follower(peer_host, server),
     ):
         _halve_slots(server)
-        decoded = _decoded(server.base_url)
+        decoded = _decoded(server.base_url, TOP_LOGPROBS)
         failed = handoffs.failed_imports(server, len(PROMPTS))
 
     assert failed == 0, "an import failed"
-    assert decoded == reference
+    pairs = zip(ranked_reference, decoded, strict=True)
+    for index, (expected, actual) in enumerate(pairs):
+        context = f"prompt {index}"
+        chat.assert_logprobs_close(expected, actual, context)
+        tokens = [token for token, _ in actual]
+        wanted = [token for token, _ in expected]
+        if tokens[: len(wanted)] == wanted[: len(tokens)]:
+            # No position differs, so neither output may stop before the other.
+            assert len(tokens) == len(wanted), (
+                f"{context}: {len(tokens)} tokens, one GPU {len(wanted)}"
+            )
 
 
 def test_requests_transfer_through_schedule_changes_and_an_epoch_change(
