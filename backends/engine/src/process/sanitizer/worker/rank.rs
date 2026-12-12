@@ -349,7 +349,7 @@ fn open_sanitizer_rank(
         stream.clone(),
         Arc::clone(kernels),
         region.lease(),
-        inputs,
+        (text.profiles.state(), inputs),
         text.profiles.input_peak_for(selected_buckets).max(1),
         2,
     )?;

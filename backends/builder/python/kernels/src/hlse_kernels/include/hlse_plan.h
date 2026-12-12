@@ -32,10 +32,16 @@ struct hlse_plan {
   /// caller allocates them and passes them in the call's workspace operand. Zero for a call
   /// that takes none.
   int64_t workspace_bytes;
+  /// The bytes of device state a launch of the call keeps from one launch to the next, which
+  /// the entry writes: the runner computing the call holds them zeroed for as long as it lives
+  /// and passes them in the call's state operand ([`crate::compute::state`]), and every launch
+  /// leaves the bytes it used zero again. Zero for a call that keeps none.
+  int64_t state_bytes;
 };
 
-static_assert(sizeof(hlse_plan) == 32, "the operator crate's layout of hlse_plan");
+static_assert(sizeof(hlse_plan) == 40, "the operator crate's layout of hlse_plan");
 static_assert(offsetof(hlse_plan, scratch) == 0, "the operator crate's layout of hlse_plan");
 static_assert(offsetof(hlse_plan, scratch_bytes) == 8, "the operator crate's layout of hlse_plan");
 static_assert(offsetof(hlse_plan, runs) == 16, "the operator crate's layout of hlse_plan");
 static_assert(offsetof(hlse_plan, workspace_bytes) == 24, "the operator crate's layout of hlse_plan");
+static_assert(offsetof(hlse_plan, state_bytes) == 32, "the operator crate's layout of hlse_plan");

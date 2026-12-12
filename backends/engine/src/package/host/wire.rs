@@ -827,6 +827,11 @@ impl ObjectWire {
                     ),
                 }))
             }
+            // A meta model launches nothing, so its calls keep no state: the unbound handle.
+            <dyn Module>::STATE => Ok(reply(match &self.target {
+                Target::Runtime(r) => lock(r).module_state(handles, handle),
+                Target::Meta(_) => Ok(0u32),
+            })),
             other => Ok(Err(hlse::interface::unknown(self.interface, other))),
         }
     }

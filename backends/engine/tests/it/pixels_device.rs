@@ -312,7 +312,7 @@ fn compare(case: &Case) -> TestResult<f32> {
             stream.clone(),
             generation,
             range,
-            INPUTS,
+            (0, INPUTS),
             profiled.graphs.input_peak(),
             2,
         )?,

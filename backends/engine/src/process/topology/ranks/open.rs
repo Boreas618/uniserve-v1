@@ -770,11 +770,12 @@ fn open_rank(
             region.narrow(start, held)?,
         );
         let calls = region.narrow(start + held, region.bytes() - held)?;
+        // A media call keeps no call state: its runner's region holds none.
         let graphs = Graphs::new_with_markers(
             stream.clone(),
             Arc::clone(kernels),
             calls,
-            0,
+            (0, 0),
             rank.peaks.inputs,
             2,
             markers.cloned(),
@@ -809,11 +810,13 @@ fn open_rank(
 
     // Steps 21-22: the serving runner in its region of the graph pool, with the launch tables of
     // the rank's one profile pass, which its captures are checked against.
+    // The region's start holds the device state the runner's native calls keep, as large as
+    // the rank's load planning walks stated (`Profiles::state`); `peaks.graph` counted it.
     let graphs = Graphs::new_with_markers(
         stream.clone(),
         Arc::clone(kernels),
         pool.region(RunnerId(0))?,
-        inputs,
+        (rank.profiles.state(), inputs),
         rank.peaks.inputs,
         2,
         markers.cloned(),

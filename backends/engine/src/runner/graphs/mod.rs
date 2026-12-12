@@ -53,8 +53,10 @@
 //!
 //! ## Memory
 //!
-//! A runner's region is one range of device memory: the block of its input tensors at fixed
-//! addresses, then the region of the context's allocator, which is emptied at the start of
+//! A runner's region is one range of device memory: the block of the device state its native
+//! calls keep from one launch to the next (`ops::compute::state`, zeroed once when the region is
+//! made and returned to zero by every launch that uses it), the block of its input tensors at
+//! fixed addresses, then the region of the context's allocator, which is emptied at the start of
 //! every forward. A forward of one bucket therefore receives the same addresses when it is
 //! captured, beside or not, and whenever it runs again, and a graph's output tensors are the
 //! ones its capture allocated. They are read after the replay and before the next forward on the
@@ -103,8 +105,8 @@ pub(crate) use self::barrier::LaunchBarrier;
 pub(crate) use self::update::input_bound;
 pub(crate) use self::update::{BucketIds, PlanningRegion, RetargetPlan, Retargeted};
 use self::update::{
-    Cuda, Prepared, State, addresses, backend, bracket, check_prepared_copies, first_uses,
-    needs_generation_capture, same_launches, shadowed, split_region,
+    Cuda, Prepared, Split, State, addresses, backend, bracket, check_prepared_copies, first_uses,
+    needs_generation_capture, same_launches, shadowed, split_region, zero_state,
 };
 pub use self::update::{Graph, Launches};
 
@@ -152,6 +154,11 @@ pub struct Profiles {
     pub(super) peak: u64,
     /// The furthest byte of the input buffer a profiled forward reached.
     pub(super) input_peak: u64,
+    /// The bytes of device state the runner's native calls keep from one launch to the next:
+    /// the most any planning walk of its buckets stated (`ops::plan::Planned::state`), which the
+    /// runner holds zeroed at its region's start for as long as it lives
+    /// ([`ops::compute::state`]). A meta profile run consults no plan entry and states none.
+    pub(super) state: u64,
 }
 
 impl Profiles {
@@ -159,8 +166,11 @@ impl Profiles {
     /// that bucket's peak, in place of its profiled forward's: a walk's forward allocates what a
     /// launch of it does, the workspaces its plan entries state included, which a meta forward
     /// cannot size. A bucket no walk planned (an eager one) keeps its profiled peak, and the
-    /// runner's peak is the furthest any bucket reached.
-    pub fn plan_peaks(&mut self, reached: &std::collections::HashMap<Bucket, u64>) {
+    /// runner's peak is the furthest any bucket reached. `state` is the most device state any
+    /// call of the walks stated (`ops::plan::Planned::state`), which the runner holds from here
+    /// on ([`Profiles::region_bytes`]).
+    pub fn plan_peaks(&mut self, reached: &std::collections::HashMap<Bucket, u64>, state: u64) {
+        self.state = self.state.max(state);
         for (bucket, bytes) in reached {
             self.buckets.entry(bucket.clone()).or_default().peak = Some(*bytes);
         }
@@ -190,12 +200,18 @@ impl Profiles {
         }
     }
 
+    /// The bytes of device state the runner's native calls keep ([`Profiles::plan_peaks`]),
+    /// which the block at its region's start holds.
+    pub fn state(&self) -> u64 {
+        self.state
+    }
+
     /// The bytes of the region a runner of `inputs` bytes of input tensors takes for these
-    /// profiles: the input tensors (rounded to alignment) and the furthest byte any bucket's
-    /// forward reached (`Graphs::peak`). Every region base is VMM granularity-aligned, so no extra
-    /// origin alignment margin is needed.
+    /// profiles: its calls' device state and the input tensors (each rounded to alignment), and
+    /// the furthest byte any bucket's forward reached (`Graphs::peak`). Every region base is VMM
+    /// granularity-aligned, so no extra origin alignment margin is needed.
     pub fn region_bytes(&self, inputs: u64) -> u64 {
-        inputs.next_multiple_of(ALIGNMENT) + self.peak
+        self.state.next_multiple_of(ALIGNMENT) + inputs.next_multiple_of(ALIGNMENT) + self.peak
     }
 
     /// Furthest byte of the allocator's region reached by any profiled bucket in `buckets`,
@@ -219,9 +235,12 @@ impl Profiles {
     }
 
     /// Exact device activation region bytes needed for `inputs` and `buckets` (matching
-    /// [`Graphs::peak`] and [`Profiles::region_bytes`], zero headroom).
+    /// [`Graphs::peak`] and [`Profiles::region_bytes`], zero headroom): the calls' device state,
+    /// the input tensors and the furthest byte the forwards of `buckets` reached.
     pub fn region_bytes_for(&self, inputs: u64, buckets: &[Bucket]) -> u64 {
-        inputs.next_multiple_of(ALIGNMENT) + self.peak_for(buckets)
+        self.state.next_multiple_of(ALIGNMENT)
+            + inputs.next_multiple_of(ALIGNMENT)
+            + self.peak_for(buckets)
     }
 
     /// Exact peak offline per-operator diagnostic scratch bytes recorded for any profiled bucket
@@ -321,6 +340,7 @@ impl Profiles {
     pub(super) fn adopt(&mut self, other: &Self) {
         self.peak = self.peak.max(other.peak);
         self.input_peak = self.input_peak.max(other.input_peak);
+        self.state = self.state.max(other.state);
         self.written_layouts
             .extend(other.written_layouts.iter().copied());
         for (bucket, incoming) in &other.buckets {
@@ -626,8 +646,10 @@ impl Graphs {
     /// Graphs that capture and replay on `stream` with `kernels`.
     ///
     /// `region` is the runner's region of device memory, at least [`Graphs::peak`] bytes of a
-    /// profile run of the same runner: its start holds the `inputs` bytes of the runner's input
-    /// tensors and the rest is the allocator's. `values` is the profile run's
+    /// profile run of the same runner: its start holds the `state` bytes of device state its
+    /// native calls keep ([`Profiles::state`]), which these graphs zero on `stream` before any
+    /// forward reads them, then the `inputs` bytes of the runner's input tensors, and the rest
+    /// is the allocator's. `values` is the profile run's
     /// [`Graphs::input_peak`], the bytes of host values one replay copies, and `slots` the slots
     /// its input buffer starts with, which takes one more whenever every slot is still read by a
     /// replay's copies in flight.
@@ -644,11 +666,19 @@ impl Graphs {
         stream: Stream,
         kernels: Arc<Generation>,
         region: Lease,
-        inputs: u64,
+        (state, inputs): (u64, u64),
         values: u64,
         slots: usize,
     ) -> Result<Self> {
-        Self::new_with_markers(stream, kernels, region, inputs, values, slots, None)
+        Self::new_with_markers(
+            stream,
+            kernels,
+            region,
+            (state, inputs),
+            values,
+            slots,
+            None,
+        )
     }
 
     /// Graphs that capture and replay on `stream` with `kernels`, wired to the slot's range
@@ -658,7 +688,7 @@ impl Graphs {
         stream: Stream,
         kernels: Arc<Generation>,
         region: Lease,
-        inputs: u64,
+        (state, inputs): (u64, u64),
         values: u64,
         slots: usize,
         markers: Option<Arc<crate::profiling::markers::Markers>>,
@@ -666,10 +696,11 @@ impl Graphs {
         let device = stream.device();
         let ordinal = usize::try_from(device.0)
             .map_err(|_| Error::Invalid(format!("{device} names no GPU ordinal")))?;
-        let (block, allocator) = split_region(&region, inputs)?;
+        let split = split_region(&region, state, inputs)?;
+        zero_state(split.state.as_ref(), &stream)?;
 
         let buffer = InputBuffer::pinned(device, inputs, values, slots)?;
-        let preparing = Context::meta(Some(addresses(&allocator)));
+        let preparing = Context::meta(Some(addresses(&split.allocator)));
         let stream_owner = markers.as_ref().map(|m| {
             Arc::new(update::StreamGuard::new(
                 Arc::clone(m),
@@ -677,8 +708,15 @@ impl Graphs {
                 stream.raw(),
             ))
         });
+        let launching = Context::new(
+            ordinal,
+            stream.clone(),
+            Arc::clone(&kernels),
+            split.allocator,
+        );
+        launching.set_call_state(split.state);
         let cuda = Self::build_cuda(
-            Context::new(ordinal, stream.clone(), Arc::clone(&kernels), allocator),
+            launching,
             stream.clone(),
             stream,
             region,
@@ -692,7 +730,7 @@ impl Graphs {
             preparing,
             inputs,
             slots,
-            input_block: RefCell::new(Some(block)),
+            input_block: RefCell::new(Some(split.inputs)),
             launch_barrier: RefCell::new(None),
             extra_launch_barriers: RefCell::new(Vec::new()),
             eager_staging: RefCell::new(VecDeque::new()),
@@ -733,7 +771,9 @@ impl Graphs {
         // Capture beside serving runs at least priority so live serving compute (`serving_priority`)
         // always wins GPU scheduling slots; graphs captured here still replay on `cuda.replays_on`.
         let stream = Stream::with_least_priority(cuda.stream.device())?;
-        let (block, allocator) = split_region(&cuda.region, self.inputs)?;
+        // The capture context lends the call state the launching context does
+        // (`Context::beside`), so the split's own lease of it goes unused.
+        let split = split_region(&cuda.region, self.state_bytes(), self.inputs)?;
         let graphs = Self {
             device: Some(Self::build_cuda(
                 cuda.launching.beside(stream.clone())?,
@@ -744,10 +784,10 @@ impl Graphs {
                 None,
             )),
             profile: Context::meta(None),
-            preparing: Context::meta(Some(addresses(&allocator))),
+            preparing: Context::meta(Some(addresses(&split.allocator))),
             inputs: self.inputs,
             slots: 1,
-            input_block: RefCell::new(Some(block)),
+            input_block: RefCell::new(Some(split.inputs)),
             launch_barrier: RefCell::new(None),
             extra_launch_barriers: RefCell::new(Vec::new()),
             eager_staging: RefCell::new(VecDeque::new()),
@@ -1021,7 +1061,11 @@ impl Graphs {
     /// them ([`Graphs::planning_peak`]); zero for graphs that plan nothing.
     ///
     /// `region` is these graphs' own when it is `None`: the two shapes' graphs replay on one
-    /// stream, in turn, so they address one region as two generations' graphs of a bucket do.
+    /// stream, in turn, so they address one region as two generations' graphs of a bucket do,
+    /// and they take the one block of call state at its start, which every launch leaves zero.
+    /// A region of the shape's own holds `state` bytes of call state at its start, zeroed on the
+    /// stream before any forward of the shape reads them; `state` is ignored for `None`, and a
+    /// call of the shape that keeps more state than its block holds is refused at its capture.
     /// The new graphs hold no graph: each bucket of the shape is captured for them under
     /// `kernels` and installed as a warm-up installs one ([`Graphs::install`]), and they serve once
     /// the runner switched to the shape ([`Graphs::take_over`]). Graphs that hold no device give
@@ -1036,18 +1080,28 @@ impl Graphs {
         kernels: Arc<Generation>,
         region: Option<Lease>,
         inputs: u64,
-        (values, planning): (u64, u64),
+        (values, planning, state): (u64, u64, u64),
     ) -> Result<Self> {
         let Some(cuda) = &self.device else {
             return self.measuring(kernels, inputs);
         };
 
+        let split = match region.as_ref() {
+            None => split_region(&cuda.region, self.state_bytes(), inputs)?,
+            Some(region) => {
+                let split = split_region(region, state, inputs)?;
+                // Nothing computes in a region of the shape's own yet: its state is zeroed
+                // before any of its forwards is issued on the stream.
+                zero_state(split.state.as_ref(), &cuda.stream)?;
+                split
+            }
+        };
         let region = region.unwrap_or_else(|| cuda.region.clone());
-        let (block, allocator) = split_region(&region, inputs)?;
         let buffer = InputBuffer::pinned(cuda.stream.device(), inputs, values, self.slots)?;
-        let preparing = Context::meta(Some(addresses(&allocator)));
-        let launching = cuda.launching.over(allocator)?;
+        let preparing = Context::meta(Some(addresses(&split.allocator)));
+        let launching = cuda.launching.over(split.allocator)?;
         launching.set_kernels(Arc::clone(&kernels));
+        launching.set_call_state(split.state);
 
         // The runner's planning region, held from the worker's start, is the standing update
         // room's: a shape whose planning walks it holds plans in it, so it allocates no
@@ -1086,7 +1140,7 @@ impl Graphs {
             preparing,
             inputs,
             slots: self.slots,
-            input_block: RefCell::new(Some(block)),
+            input_block: RefCell::new(Some(split.inputs)),
             launch_barrier: RefCell::new(self.launch_barrier.borrow().clone()),
             extra_launch_barriers: RefCell::new(self.extra_launch_barriers.borrow().clone()),
             // Graphs of a shape stage through a buffer of their own, made when they first
@@ -1167,6 +1221,10 @@ impl Graphs {
     pub fn measuring(&self, kernels: Arc<Generation>, inputs: u64) -> Result<Self> {
         let graphs = Self::meta(kernels, inputs);
         self.apply_splits(&graphs)?;
+        // A profile run consults no plan entry, so the shape it measures keeps the call state
+        // these graphs hold ([`Graphs::peak`] counts it): a call of the shape that keeps more is
+        // refused at its capture.
+        graphs.state.borrow_mut().profiles.state = self.state_bytes();
         Ok(graphs)
     }
 
@@ -1202,6 +1260,16 @@ impl Graphs {
     /// The base device address of the runner's region; zero for graphs that hold no device.
     pub(crate) fn region_base(&self) -> u64 {
         self.device.as_ref().map_or(0, |cuda| cuda.region.address())
+    }
+
+    /// The bytes of device state the runner's native calls keep from one launch to the next
+    /// ([`ops::compute::state`]): the block at the start of its region, or for graphs that hold
+    /// no device what their profiles state ([`Profiles::state`]).
+    pub(crate) fn state_bytes(&self) -> u64 {
+        match &self.device {
+            Some(cuda) => cuda.launching.call_state().map_or(0, |state| state.bytes()),
+            None => self.state.borrow().profiles.state,
+        }
     }
 
     /// Takes over from `from`, the graphs of the shape the runner served until now, what counts
@@ -1499,6 +1567,11 @@ impl Graphs {
         let mut profiles = self.state.borrow().profiles.clone();
         profiles.peak = profiles.peak.max(self.profile.peak());
         profiles.input_peak = profiles.input_peak.max(self.profile.input_peak());
+        // A workspace-sizing profile ([`Graphs::sizing`]) asks each native call's plan entry,
+        // which states the device state the call keeps as well as its workspace.
+        if let Some(planner) = self.profile.planner() {
+            profiles.state = profiles.state.max(planner.planned().state);
+        }
         profiles
     }
 
@@ -1562,7 +1635,8 @@ impl Graphs {
     ) -> Result<(Launches, u64)> {
         let context = match &self.device {
             Some(cuda) => {
-                let (_, allocator) = split_region(&cuda.region, self.inputs)?;
+                let allocator =
+                    split_region(&cuda.region, self.state_bytes(), self.inputs)?.allocator;
                 // A meta context's addresses are values no launch reads, so the measure counts
                 // from the region's first byte without an upper bound (capped below `u64::MAX` to
                 // avoid overflow when adding tensor offsets).
@@ -1602,7 +1676,8 @@ impl Graphs {
     pub fn holds(&self, peak: u64) -> Result<bool> {
         match &self.device {
             Some(cuda) => {
-                let (_, allocator) = split_region(&cuda.region, self.inputs)?;
+                let allocator =
+                    split_region(&cuda.region, self.state_bytes(), self.inputs)?.allocator;
                 Ok(peak <= allocator.bytes())
             }
             None => Ok(true),
@@ -2167,7 +2242,13 @@ impl Graphs {
         // unbounded: no entry reads an address of the walk (`ops::plan`), and the scratch its
         // runs write is the region, which grows to what the walk reached while it grows.
         let memory = region.lease();
-        let (block, allocator) = split_region(&memory, self.inputs)?;
+        // A walk launches nothing, so it lays out no call state: its calls' plan entries state
+        // the bytes ([`PlanCost::planned`]) and the runs they enqueue keep theirs in scratch.
+        let Split {
+            inputs: block,
+            allocator,
+            ..
+        } = split_region(&memory, 0, self.inputs)?;
         *self.input_block.borrow_mut() = Some(block);
         let scratch = Arc::new(update::WalkScratch {
             region: Arc::clone(&region),

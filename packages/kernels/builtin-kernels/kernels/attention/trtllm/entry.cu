@@ -11,10 +11,22 @@
 //
 // What this unit owns is the operator's side of the trade: the tier's
 // configuration (paged KV, causal, sliding-window or dense mask, persistent scheduler for the
-// prefill and static multi-CTA for the decode), the workspace carve-out between
-// the multi-CTA counter and the split-KV scratch, and the refusal of a call the
-// module does not serve. The call arrives packed by the module's positional
-// signature (`build.py`), laid out as `paged_attention.h` declares it.
+// prefill and static multi-CTA for the decode), the sizes of the multi-CTA counters (the
+// call's state) and of the split-KV scratch (its workspace), and the refusal of a call the
+// module does not serve.
+//
+// The two memories live differently. The scratch holds one launch's partial results and is a
+// forward's temporary. The counters count the CTAs of each split that arrived; a launch must
+// find them zero, and trtllm-gen's kernel returns each to zero once its split's last CTA
+// reduced, so a launch leaves them as it found them. They are therefore device state the
+// runner computing the call holds zeroed for as long as it lives (`compute::state`), and a
+// launch clears nothing: a memset node between the preceding kernel and this one would end the
+// programmatic dependent launch overlap the kernels are launched with (`enable_pdl`). A kernel
+// that faults midway leaves a sticky CUDA error, after which the engine process exits and the
+// counters are released with it; a call refused before its kernel runs touches no counter.
+//
+// The call arrives packed by the module's positional signature (`build.py`), laid out as
+// `paged_attention.h` declares it.
 //
 // The plan entry (`hlse_plan`, `hlse_planning.h`) does before any capture what a
 // call's first launch does on the host: it builds the device's runner for the
@@ -143,8 +155,8 @@ int32_t two_wave_sm_count(int32_t sm_count, int64_t base_ctas, int64_t effective
   return sm_count;
 }
 
-// The bytes the decode path's multi-CTA KV counter needs, rounded to whole
-// eight-slot groups as the kernel's semaphores expect.
+// The bytes the multi-CTA KV counters of a call need, one 32-bit counter a slot, rounded to
+// whole eight-slot groups as the kernel's semaphores expect: the call's state bytes.
 int64_t counter_bytes(int64_t batch, int64_t q_heads, int64_t sm_count) {
   const int64_t slots = std::max(batch * q_heads, sm_count);
   return ((slots + 7) / 8) * 8 * static_cast<int64_t>(sizeof(uint32_t));
@@ -223,16 +235,12 @@ struct Prepared {
   Data_type key_value_type{};
   Data_type output_type{};
   TllmGenFmhaRunnerParams params{};
-  // The bytes of the multi-CTA counter at the workspace's head; 0 for Context prefill and
-  // single-CTA short-window decode.
+  // The bytes of the multi-CTA counters the call keeps in its state (`counter_bytes`); 0 for
+  // Context prefill and single-CTA short-window decode, which keep none.
   int64_t counter = 0;
-  // Byte offset of the split-KV scratch within the workspace (`>= counter`).
-  int64_t scratch_offset = 0;
-  // Exact total workspace bytes required by this call (`0` when no multi-CTA KV split runs).
+  // The bytes of split-KV scratch the call takes as its workspace; 0 when no multi-CTA KV split
+  // runs.
   int64_t workspace_bytes = 0;
-  // Whether `hlse_launch` clears `[0, counter)` before launching (true whenever a transient
-  // per-call workspace supplies a multi-CTA arrival counter).
-  bool zero_counter = false;
   // Whether the call is a Generation call that FlashInfer's multi-wave KV split serves
   // (`latch_multi_wave`).
   bool multi_wave = false;
@@ -258,9 +266,7 @@ void configure_context_prefill(const hlse_paged_attention_call* call, bool windo
   params.cumSeqLensQPtr = const_cast<int32_t*>(call->cum_seq_lens_q);
   params.cumSeqLensKvPtr = nullptr;
   prepared->counter = 0;
-  prepared->scratch_offset = 0;
   prepared->workspace_bytes = 0;
-  prepared->zero_counter = false;
   prepared->multi_wave = false;
   prepared->split_kv_prefill = false;
 }
@@ -284,9 +290,9 @@ void latch_multi_wave() {
 // Checks the call and fills `prepared` with the runner's parameters over the call's operands;
 // returns 0, or 1 with `refusal` stating why the module does not serve the call.
 //
-// When `sizing_only` is true (`hlse_plan`), `call->workspace` may be null and
-// `call->workspace_bytes` may be zero: `prepared->workspace_bytes` is populated with the exact
-// workspace required by the launch.
+// When `sizing_only` is true (`hlse_plan`), `call->workspace` and `call->state` may be null and
+// their byte counts zero: `prepared->workspace_bytes` and `prepared->counter` are populated with
+// the exact workspace and state the launch takes.
 int32_t prepare(const hlse_paged_attention_call* call, void* stream, bool sizing_only,
                 Prepared* prepared, std::string* refusal) {
   auto refuse_call = [&](const std::string& message) {
@@ -329,8 +335,8 @@ int32_t prepare(const hlse_paged_attention_call* call, void* stream, bool sizing
       call->value == nullptr || call->page_table == nullptr || call->seq_lens == nullptr) {
     return refuse_call("paged_attention needs out, query, key, value, page_table and seq_lens");
   }
-  if (!sizing_only && call->workspace_bytes < 0) {
-    return refuse_call("paged_attention takes a non-negative workspace byte count");
+  if (!sizing_only && (call->workspace_bytes < 0 || call->state_bytes < 0)) {
+    return refuse_call("paged_attention takes non-negative workspace and state byte counts");
   }
   // A window's reach is the keys before a query's own it sees; -1 is none. A windowed module
   // holds the sliding-window kernels alone (`build.py`), which take the reach at run time.
@@ -359,8 +365,20 @@ int32_t prepare(const hlse_paged_attention_call* call, void* stream, bool sizing
     return refuse_call("paged_attention could not read the device's multiprocessor count");
   }
 
-  auto* arena = static_cast<char*>(call->workspace);
+  auto* scratch = static_cast<char*>(call->workspace);
+  auto* counters = static_cast<int32_t*>(call->state);
   const bool decode = call->phase == HLSE_PHASE_DECODE;
+  // Whether the call's state holds `counter` bytes of counters at a 16-byte aligned address.
+  auto holds_counters = [&](int64_t counter) {
+    return counters != nullptr && call->state_bytes >= counter &&
+           reinterpret_cast<std::uintptr_t>(counters) % 16 == 0;
+  };
+  auto refuse_counters = [&](int64_t counter) {
+    return refuse_call("paged_attention state is too small or unaligned: got " +
+                       std::to_string(counters == nullptr ? 0 : call->state_bytes) +
+                       " bytes, need " + std::to_string(counter) +
+                       " bytes of multi-CTA counters at a 16-byte aligned address");
+  };
 
   TllmGenFmhaRunnerParams& params = prepared->params;
   params.lseScale = 1.0f;
@@ -461,9 +479,7 @@ int32_t prepare(const hlse_paged_attention_call* call, void* stream, bool sizing
       params.multiCtasKvScratchPtr = nullptr;
       params.mMultiCtasKvScratchBytes = 0;
       prepared->counter = 0;
-      prepared->scratch_offset = 0;
       prepared->workspace_bytes = 0;
-      prepared->zero_counter = false;
     } else {
       const int64_t gqa = call->q_heads / call->kv_heads;
       const int64_t counter = counter_bytes(
@@ -474,31 +490,30 @@ int32_t prepare(const hlse_paged_attention_call* call, void* stream, bool sizing
       const int64_t scratch_bytes =
           multi_ctas_kv_scratch_bytes(params.mMultiProcessorCount, num_waves, step_q,
                                       call->head_dim);
-      const int64_t needed_bytes = counter + scratch_bytes;
 
       if (!sizing_only) {
-        if (call->workspace == nullptr || call->workspace_bytes < needed_bytes) {
+        if (call->workspace == nullptr || call->workspace_bytes < scratch_bytes) {
           return refuse_call("paged_attention workspace is too small: got " +
                              std::to_string(call->workspace == nullptr ? 0 : call->workspace_bytes) +
-                             " bytes, need " + std::to_string(needed_bytes) + " bytes");
+                             " bytes, need " + std::to_string(scratch_bytes) + " bytes");
         }
-        if (reinterpret_cast<std::uintptr_t>(arena) % 16 != 0) {
+        if (reinterpret_cast<std::uintptr_t>(scratch) % 16 != 0) {
           return refuse_call("the workspace must be 16-byte aligned");
+        }
+        if (!holds_counters(counter)) {
+          return refuse_counters(counter);
         }
       }
 
       prepared->counter = counter;
-      prepared->scratch_offset = counter;
-      prepared->workspace_bytes = needed_bytes;
-      prepared->zero_counter = counter > 0;
+      prepared->workspace_bytes = scratch_bytes;
       params.mTileScheduler = TileScheduler::Static;
       params.mMultiCtasKvMode = true;
-      params.multiCtasKvCounterPtr = reinterpret_cast<int32_t*>(arena);
-      params.multiCtasKvScratchPtr = arena != nullptr ? arena + counter : nullptr;
+      params.multiCtasKvCounterPtr = counters;
+      params.multiCtasKvScratchPtr = scratch;
       params.mMultiCtasKvScratchBytes =
-          multi_wave
-              ? static_cast<size_t>(sizing_only ? scratch_bytes : (call->workspace_bytes - counter))
-              : 0;
+          multi_wave ? static_cast<size_t>(sizing_only ? scratch_bytes : call->workspace_bytes)
+                     : 0;
     }
   } else {
     // Small-Q long-KV causal/windowed prefill (e.g., cache-hit suffix or chunked
@@ -519,7 +534,6 @@ int32_t prepare(const hlse_paged_attention_call* call, void* stream, bool sizing
     int32_t prefill_eff_sm = sm_count;
     int64_t prefill_counter = 0;
     int64_t prefill_scratch_bytes = 0;
-    int64_t prefill_needed_bytes = 0;
     if ((call->causal != 0 || windowed) && !short_window && call->cum_seq_lens_q != nullptr &&
         query_type == key_value_type && call->batch > 0 && call->tokens > 0 &&
         call->max_q_len > 0 && call->tokens <= kSmallQSplitKvMaxTokens &&
@@ -547,12 +561,16 @@ int32_t prepare(const hlse_paged_attention_call* call, void* stream, bool sizing
             multi_wave ? static_cast<int64_t>(TllmGenFmhaKernel::kMaxNumWavesForKvSplit) : 1;
         prefill_scratch_bytes =
             multi_ctas_kv_scratch_bytes(prefill_eff_sm, num_waves, step_q, call->head_dim);
-        prefill_needed_bytes = prefill_counter + prefill_scratch_bytes;
         if (sizing_only) {
           small_q_split_kv = true;
         } else if (call->workspace != nullptr &&
-                   (reinterpret_cast<std::uintptr_t>(arena) % 16 == 0) &&
-                   call->workspace_bytes >= prefill_needed_bytes) {
+                   (reinterpret_cast<std::uintptr_t>(scratch) % 16 == 0) &&
+                   call->workspace_bytes >= prefill_scratch_bytes) {
+          // The plan stated this split's counters, so a state that cannot hold them is a runner
+          // that did not plan the shape, refused rather than served by another kernel.
+          if (!holds_counters(prefill_counter)) {
+            return refuse_counters(prefill_counter);
+          }
           small_q_split_kv = true;
         }
       }
@@ -560,9 +578,7 @@ int32_t prepare(const hlse_paged_attention_call* call, void* stream, bool sizing
 
     if (small_q_split_kv) {
       prepared->counter = prefill_counter;
-      prepared->scratch_offset = prefill_counter;
-      prepared->workspace_bytes = prefill_needed_bytes;
-      prepared->zero_counter = prefill_counter > 0;
+      prepared->workspace_bytes = prefill_scratch_bytes;
       prepared->multi_wave = multi_wave;
       prepared->split_kv_prefill = true;
 
@@ -572,11 +588,11 @@ int32_t prepare(const hlse_paged_attention_call* call, void* stream, bool sizing
       params.mKernelType = FmhaKernelType::Generation;
       params.mTileScheduler = TileScheduler::Static;
       params.mMultiCtasKvMode = true;
-      params.multiCtasKvCounterPtr = reinterpret_cast<int32_t*>(arena);
-      params.multiCtasKvScratchPtr = arena != nullptr ? arena + prefill_counter : nullptr;
+      params.multiCtasKvCounterPtr = counters;
+      params.multiCtasKvScratchPtr = scratch;
       params.mMultiCtasKvScratchBytes =
           multi_wave ? static_cast<size_t>(sizing_only ? prefill_scratch_bytes
-                                                       : (call->workspace_bytes - prefill_counter))
+                                                       : call->workspace_bytes)
                      : 0;
       params.cumSeqLensQPtr = const_cast<int32_t*>(call->cum_seq_lens_q);
       params.cumSeqLensKvPtr = nullptr;
@@ -659,15 +675,8 @@ extern "C" int32_t hlse_launch(const hlse_paged_attention_call* call, void* stre
     if (prepared.multi_wave) {
       latch_multi_wave();
     }
-    if (prepared.zero_counter && prepared.counter > 0) {
-      const cudaError_t err = cudaMemsetAsync(prepared.params.multiCtasKvCounterPtr, 0,
-                                              static_cast<size_t>(prepared.counter),
-                                              prepared.params.stream);
-      if (err != cudaSuccess) {
-        return refuse_call(std::string("paged_attention could not clear multi-CTA counter: ") +
-                           cudaGetErrorString(err));
-      }
-    }
+    // The counters in the call's state read zero: the runner zeroed them once, and every launch
+    // before this one on its stream returned them to zero (the unit's header).
     runner.run(prepared.params);
     // An eager run outside capture loads this configuration's cubin on the current device, so
     // a later graph capture (such as a sanitizer shadow graph) may query `hlse_plan` for it
@@ -684,15 +693,16 @@ extern "C" int32_t hlse_launch(const hlse_paged_attention_call* call, void* stre
   return 0;
 }
 
-// Plans the call: reports the exact workspace bytes in `plan->workspace_bytes`, builds the
+// Plans the call: reports the exact workspace bytes in `plan->workspace_bytes` and the exact
+// state bytes (the multi-CTA counters) in `plan->state_bytes`, builds the
 // device's runner for the call's element types and reads the multiprocessor count (`prepare`),
 // refuses a configuration no kernel serves, latches the multi-wave KV split for a qualifying
 // decode before its run, and — when given scratch memory — runs the call's configuration once
 // per device, which loads the kernels its selection picks.
 //
-// A query (`plan->scratch_bytes <= 0`, from `compute::plan`) answers `plan->workspace_bytes`
-// without enqueuing any run; under an active stream capture it refuses a shape that no earlier
-// planning walk ran.
+// A query (`plan->scratch_bytes <= 0`, from `compute::plan`) answers `plan->workspace_bytes` and
+// `plan->state_bytes` without enqueuing any run; under an active stream capture it refuses a
+// shape that no earlier planning walk ran.
 //
 // The run reads and writes the plan's scratch alone, laid out front to back:
 //   query       span of the call's query rows through its strides, zeroed;
@@ -701,7 +711,8 @@ extern "C" int32_t hlse_launch(const hlse_paged_attention_call* call, void* stre
 //   page table  `batch * ceil(max_kv_len / page_size)` int32, zeroed: every page is the one page;
 //   seq_lens    `batch` int32, each `max_q_len` clamped to `[1, max_kv_len]`;
 //   cum_seq_lens_q (prefill) `batch + 1` int32, zeroed: no query rows to attend;
-//   workspace   the exact `prepared.workspace_bytes` (when > 0), its multi-CTA counter zeroed,
+//   counters    the exact `prepared.counter` bytes (when > 0), zeroed, as the runner's state is;
+//   workspace   the exact `prepared.workspace_bytes` (when > 0),
 // where `rows` is `tokens`, or for a decode the larger of it and `batch * max_q_len`.
 extern "C" int32_t hlse_plan(const hlse_paged_attention_call* call, struct hlse_plan* plan,
                              void* stream) {
@@ -717,9 +728,10 @@ extern "C" int32_t hlse_plan(const hlse_paged_attention_call* call, struct hlse_
   if (prepare(call, stream, /*sizing_only=*/true, &prepared, &refusal) != 0) {
     return refuse_call(refusal);
   }
-  // A call with no sequence, query row or key needs no workspace and loads no kernel.
+  // A call with no sequence, query row or key needs no workspace or state and loads no kernel.
   if (call->batch <= 0 || call->tokens <= 0 || call->max_q_len <= 0 || call->max_kv_len <= 0) {
     plan->workspace_bytes = 0;
+    plan->state_bytes = 0;
     return 0;
   }
 
@@ -758,6 +770,7 @@ extern "C" int32_t hlse_plan(const hlse_paged_attention_call* call, struct hlse_
   }
 
   plan->workspace_bytes = prepared.workspace_bytes;
+  plan->state_bytes = prepared.counter;
   if (prepared.multi_wave && !capturing) {
     latch_multi_wave();
   }
@@ -800,6 +813,9 @@ extern "C" int32_t hlse_plan(const hlse_paged_attention_call* call, struct hlse_
   void* page_table = scratch.take(table_bytes);
   void* seq_lens = scratch.take(static_cast<uint64_t>(call->batch) * sizeof(int32_t));
   void* cum_seq_lens_q = decode ? nullptr : scratch.take(cumulative_bytes);
+  auto* counters = prepared.counter > 0
+                       ? static_cast<int32_t*>(scratch.take(static_cast<uint64_t>(prepared.counter)))
+                       : nullptr;
   auto* workspace =
       prepared.workspace_bytes > 0
           ? static_cast<char*>(scratch.take(static_cast<uint64_t>(prepared.workspace_bytes)))
@@ -827,8 +843,8 @@ extern "C" int32_t hlse_plan(const hlse_paged_attention_call* call, struct hlse_
   if (zeroed && cum_seq_lens_q != nullptr) {
     zeroed = cudaMemsetAsync(cum_seq_lens_q, 0, cumulative_bytes, run_stream) == cudaSuccess;
   }
-  if (zeroed && prepared.counter > 0) {
-    zeroed = cudaMemsetAsync(workspace, 0, static_cast<size_t>(prepared.counter), run_stream) ==
+  if (zeroed && counters != nullptr) {
+    zeroed = cudaMemsetAsync(counters, 0, static_cast<size_t>(prepared.counter), run_stream) ==
              cudaSuccess;
   }
   if (!zeroed) {
@@ -844,13 +860,8 @@ extern "C" int32_t hlse_plan(const hlse_paged_attention_call* call, struct hlse_
   params.kvPageIdxPtr = static_cast<int32_t*>(page_table);
   params.seqLensKvPtr = static_cast<int32_t*>(seq_lens);
   params.mNumPagesInMemPool = 1;
-  if (prepared.workspace_bytes > 0) {
-    params.multiCtasKvCounterPtr = reinterpret_cast<int32_t*>(workspace);
-    params.multiCtasKvScratchPtr = workspace + prepared.scratch_offset;
-  } else {
-    params.multiCtasKvCounterPtr = nullptr;
-    params.multiCtasKvScratchPtr = nullptr;
-  }
+  params.multiCtasKvCounterPtr = counters;
+  params.multiCtasKvScratchPtr = workspace;
   if (!decode) {
     params.cumSeqLensQPtr = static_cast<int32_t*>(cum_seq_lens_q);
   }

@@ -256,6 +256,11 @@ pub trait Module: Send {
     /// takes, which its plan entry states for the call's shape (`compute::plan`); zero for a
     /// module that exports none. Runs nothing on the device.
     fn plan(&self, arguments: &[Argument]) -> Result<u64>;
+    /// The device state the module's native calls keep from one launch to the next
+    /// (`compute::state`): the handle of a `[bytes]` U8 tensor over the zeroed block the runner
+    /// computing the forward holds, lent writable, or 0 where the forward has none (a forward
+    /// over extents alone, a planning walk, a runner whose calls state none).
+    fn state(&self) -> Result<u32>;
 }
 
 /// Step execution and captured-graph replay (`Runner` host API).

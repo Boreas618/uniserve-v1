@@ -356,14 +356,14 @@ impl LoadedRank {
 
         let inputs = step::ModelRunner::input_bytes(&text.config, text.model.as_ref())?;
         let partitionings = self.model_runner.partitionings(&text.block_axes);
-        let reached = size_sanitizer_workspaces(
+        let (reached, state) = size_sanitizer_workspaces(
             &self.model_runner,
             (&text.model, &text.config, &text.cache),
             (device, &self.kernels),
             (text.group.as_ref(), &text.union),
             (text.has_content, &partitionings, inputs),
         )?;
-        text.profiles.plan_peaks(&reached);
+        text.profiles.plan_peaks(&reached, state);
         text.peaks.graph = text.profiles.region_bytes(inputs);
         Ok(())
     }
@@ -2279,7 +2279,8 @@ fn load_rank(
             (has_content, &partitionings, &profiles),
             None,
         )?;
-        profiles.plan_peaks(&pass.reached);
+        // The region holds the device state the walked calls keep, beside their peaks.
+        profiles.plan_peaks(&pass.reached, pass.planned.state);
         peaks.graph = profiles.region_bytes(pass.inputs).max(peaks.widest);
         // The standing planning region covers both the largest scratch any plan entry requested
         // (`ops::plan::NEED_SCRATCH`) and the furthest byte any captured bucket's forward reached
@@ -2578,6 +2579,7 @@ fn plan_load(
         planned.calls += cost.planned.calls;
         planned.runs += cost.planned.runs;
         planned.run_time += cost.planned.run_time;
+        planned.state = planned.state.max(cost.planned.state);
     }
     let region = graphs
         .planning_held()
@@ -2616,7 +2618,8 @@ fn plan_load(
 /// Walks every bucket of a sanitizer rank under a zero-GPU-allocation workspace-sizing context
 /// (`Graphs::sizing`) so `profiles.plan_peaks` records exact per-bucket peaks including native
 /// `hlse_plan` temporary workspaces (`Tensor::temporary`) without allocating GPU scratch or
-/// launching kernels.
+/// launching kernels, and the device state the calls keep (`Profiles::state`), which the
+/// sanitizer runner's region holds at its start.
 fn size_sanitizer_workspaces(
     model_runner: &ModelRunner,
     (model, config, cache): (
@@ -2631,7 +2634,10 @@ fn size_sanitizer_workspaces(
         &BTreeMap<String, crate::process::topology::ranks::Partitioning>,
         u64,
     ),
-) -> Result<std::collections::HashMap<crate::runner::buckets::Bucket, u64>> {
+) -> Result<(
+    std::collections::HashMap<crate::runner::buckets::Bucket, u64>,
+    u64,
+)> {
     let stream = Stream::with_sanitizer_priority(device)
         .with_context(|| format!("creating device {}'s sanitizer sizing stream", device.0))?;
     let graphs = Graphs::sizing(stream, Arc::clone(kernels), inputs);
@@ -2675,7 +2681,8 @@ fn size_sanitizer_workspaces(
     graphs.set_defer_profile_symmetric(false);
     let _ = graphs.take_deferred_profile_symmetric();
     result.context("sizing sanitizer replay workspaces")?;
-    Ok(graphs.profiles().bucket_peaks())
+    let profiles = graphs.profiles();
+    Ok((profiles.bucket_peaks(), profiles.state()))
 }
 
 /// Loads `model_runner`'s model over `weights`, in `experts`' order, under a launching context

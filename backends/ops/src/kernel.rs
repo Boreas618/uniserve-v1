@@ -1423,13 +1423,14 @@ impl Image {
     }
 
     /// The bytes of device workspace a launch of this native module's call in `arguments`
-    /// takes, which its plan entry states for the shape ([`crate::plan::workspace`]), on
-    /// `stream`'s device; zero for a cubin and a module that exports no plan entry.
+    /// takes and the bytes of device state it keeps, which its plan entry states for the shape
+    /// ([`crate::plan::workspace`]), on `stream`'s device; zero for a cubin and a module that
+    /// exports no plan entry.
     pub(crate) fn workspace(
         &self,
         arguments: &mut [crate::compute::Arg<'_>],
         stream: &platform::Stream,
-    ) -> Result<u64> {
+    ) -> Result<crate::plan::Stated> {
         // SAFETY: as in `plan`.
         self.with_call(arguments, |call, message| unsafe {
             crate::plan::workspace(self, call, message, stream)
