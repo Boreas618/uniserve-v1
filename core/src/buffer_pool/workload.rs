@@ -459,6 +459,7 @@ impl BufferPool {
         let prev = self.workload.groups.insert((client, group), found);
         let ghost pre_sync_regions = self.topology.regions@;
         sync_immutable_partners(&mut self.topology.regions, &self.workload.groups);
+        proof { super::swap::lemma_host_lent_meta(*old(self), *self); }
         proof {
             reveal(crate::collections::dense_insert_vals_spec);
             lemma_regions_partner_only_preserves(
@@ -751,6 +752,7 @@ impl BufferPool {
         let ghost pre_sync_regions = self.topology.regions@;
         if res.is_some() {
             sync_immutable_partners(&mut self.topology.regions, &self.workload.groups);
+        proof { super::swap::lemma_host_lent_meta(*old(self), *self); }
         }
         proof {
             reveal(crate::collections::dense_remove_vals_spec);
@@ -1982,6 +1984,7 @@ impl BufferPool {
                 at,
                 count,
             } => self.take_lent(queue, owner, (session, lent), (class, at, count)),
+            Request::SwapOut { owner } => self.swap_out(queue, id, owner),
             Request::Pin {
                 owner,
                 class,

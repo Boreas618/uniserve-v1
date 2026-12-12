@@ -2,10 +2,11 @@
 //!
 //! Defines [`SpecPoolState`] (grouped into [`SpecUnits`], [`SpecTopology`], [`SpecSessions`], and
 //! [`SpecInFlight`]), the inductive state invariant [`spec_inv`], [`spec_init`], and all state
-//! safety properties P1, P2, P3, P5, P6, P7, and P8 from `tools/verification/buffer-pool/README.md`,
-//! together with zero-escape Verus proofs of:
+//! safety properties P1, P2, P3, P5, P6, P7 and P8 from `tools/verification/buffer-pool/README.md`
+//! with P9 (host isolation, which this module states ahead of the design model), together with
+//! zero-escape Verus proofs of:
 //! - `spec_init(s) ==> spec_inv(s)` ([`lemma_spec_init_implies_inv`])
-//! - `spec_inv(s) ==> P1(s) && P2(s) && P3(s) && P5(s) && P6(s) && P7(s) && P8(s)`
+//! - `spec_inv(s) ==> P1(s) && P2(s) && P3(s) && P5(s) && P6(s) && P7(s) && P8(s) && P9(s)`
 //!   ([`lemma_spec_inv_implies_safety`]).
 //!
 //! Concrete-to-abstract safety projection theorems for [`super::BufferPool`] live in
@@ -132,6 +133,10 @@ pub struct SpecUnits {
     /// names it, except a paged block: its pages lie in its arena and are not units, so it is
     /// named by a unit of a run a crossing gave it, and lies in its arena.
     pub unit_region: Map<SpecUnit, u8>,
+    /// Units of blocks of runs that lie in host memory (a region of the host tier): host copies,
+    /// and the blocks a lent owner swapped out (`Request::SwapOut`). A paged block lies in its
+    /// device arena whatever runs a crossing gave it.
+    pub host: Set<SpecUnit>,
 }
 
 /// Abstract region/group memory topology and per-region capacity accounting (P6, P7).
@@ -175,6 +180,9 @@ pub struct SpecSessions {
     pub vis_h: Map<Key, Option<u64>>,
     /// Trial state per epoch (`trial[e]`).
     pub trial: Map<u64, SpecTrial>,
+    /// The owners whose lend stands (`lent`): each takes no request but its end, and an import
+    /// reads its blocks by position.
+    pub lent: Set<SpecOwner>,
 }
 
 /// Abstract asynchronous work holding units across deferred stamps, copies, and tasks (P8).
@@ -220,6 +228,11 @@ pub open spec fn spec_lies_in(s: SpecPoolState, region: u8, own: u8) -> u8 {
     } else {
         own
     }
+}
+
+/// Whether unit `u` lies in host memory: its block lies in a host region.
+pub open spec fn spec_on_host(s: SpecPoolState, u: SpecUnit) -> bool {
+    s.units.host.contains(u)
 }
 
 /// Whether a unit is cached (device or host).
@@ -345,8 +358,9 @@ pub open spec fn spec_p1_isolation(s: SpecPoolState) -> bool {
 }
 
 /// P2 (Integrity): A committed/cached block is valid & immutable (never private, unique key,
-/// pins always point to cached blocks valid in the memory the pinned block lies in); deferred
-/// work holds its units until due.
+/// pins always point to cached blocks valid in the memory the pinned block lies in: a device
+/// block in the device memory it lies in for the pinning group, a host block by being in host
+/// memory, where a lent owner alone pins it (P9)); deferred work holds its units until due.
 pub open spec fn spec_p2_integrity(s: SpecPoolState) -> bool {
     &&& forall|k1: Key, r1: u8, k2: Key, r2: u8|
         #![trigger s.sessions.cache[(k1, r1)], s.sessions.cache[(k2, r2)]]
@@ -386,13 +400,14 @@ pub open spec fn spec_p2_integrity(s: SpecPoolState) -> bool {
                 &&& s.sessions.ogroup.dom().contains(o)
                 &&& s.topology.group_memory.dom().contains(s.sessions.ogroup[o])
                 // The pinned block lies in `unit_region[u]`: a block of a region that lies in one
-                // memory is valid there, whichever group pins it.
+                // memory is valid there, whichever group pins it; a block in host memory is
+                // pinned by a lent owner, whose blocks an import reads and no step does.
                 &&& s.units.valid.dom().contains(u)
-                &&& s.units.valid[u].contains(spec_lies_in(
+                &&& (s.units.valid[u].contains(spec_lies_in(
                     s,
                     s.units.unit_region[u],
                     s.topology.group_memory[s.sessions.ogroup[o]],
-                ))
+                )) || (spec_on_host(s, u) && s.sessions.lent.contains(o)))
             }
             _ => true,
         }
@@ -400,6 +415,16 @@ pub open spec fn spec_p2_integrity(s: SpecPoolState) -> bool {
         #[trigger] s.in_flight.deferred.contains(d) ==> {
             forall|u: SpecUnit|
                 #[trigger] d.units.contains(u) ==> s.units.held.contains(u) && !s.units.free.contains(u)
+        }
+}
+
+/// P9 (Host isolation): only a lent owner's table names a block in host memory, so a block a
+/// swap moved to host memory (`Request::SwapOut`) is read by imports alone and never by a step.
+pub open spec fn spec_p9_host_isolation(s: SpecPoolState) -> bool {
+    forall|o: SpecOwner, c: u8, p: u32|
+        #[trigger] s.sessions.table.dom().contains((o, c, p)) ==> match s.sessions.table[(o, c, p)] {
+            SpecTableEntry::Private(u) | SpecTableEntry::Shared(u) => spec_on_host(s, u) ==> s.sessions.lent.contains(o),
+            SpecTableEntry::Empty => true,
         }
 }
 
@@ -477,6 +502,8 @@ pub open spec fn spec_p7_capacity_identity(s: SpecPoolState) -> bool {
 
 /// P8 (Copy validity / Location): Every copy/crossing/import reads a block valid in the
 /// source memory (or host parts) and writes an isolated private target (or unvalid fill memory).
+/// An import reads its lender's blocks wherever they lie, in device memory or, swapped out, in
+/// host memory: every unit it reads holds content.
 pub open spec fn spec_p8_copy_validity(s: SpecPoolState) -> bool {
     &&& forall|cp: SpecCopy| #[trigger] s.in_flight.copies.contains(cp) ==> {
         &&& s.units.held.contains(cp.read) && !s.units.free.contains(cp.read)
@@ -513,10 +540,17 @@ pub open spec fn spec_p8_copy_validity(s: SpecPoolState) -> bool {
         &&& forall|u: SpecUnit|
             #[trigger] t.units.contains(u) ==> s.units.held.contains(u) && !s.units.free.contains(u)
         &&& match t.kind {
-            SpecTaskKind::Import => forall|u: SpecUnit| #[trigger] t.writes.contains(u) ==> {
-                &&& t.units.contains(u)
-                &&& s.units.role.dom().contains(u)
-                &&& s.units.role[u] == SpecRole::TaskTarget(t.id)
+            SpecTaskKind::Import => {
+                &&& forall|u: SpecUnit| #[trigger] t.writes.contains(u) ==> {
+                    &&& t.units.contains(u)
+                    &&& s.units.role.dom().contains(u)
+                    &&& s.units.role[u] == SpecRole::TaskTarget(t.id)
+                }
+                &&& forall|u: SpecUnit|
+                    #[trigger] t.units.contains(u) && !t.writes.contains(u) ==> {
+                        &&& s.units.valid.dom().contains(u)
+                        &&& !s.units.valid[u].is_empty()
+                    }
             },
             SpecTaskKind::Prefetch => match t.host {
                 Some(h) => s.units.held.contains(h)
@@ -648,6 +682,8 @@ pub open spec fn spec_inv(s: SpecPoolState) -> bool {
     &&& spec_p7_capacity_identity(s)
     // Copy & task location/isolation (P8)
     &&& spec_p8_copy_validity(s)
+    // Host blocks are lent owners' alone (P9)
+    &&& spec_p9_host_isolation(s)
 }
 
 /// Initial state (`Init` of `KvCore.tla`): all initial region units are free, nothing held/cached.
@@ -700,7 +736,7 @@ pub proof fn lemma_spec_init_implies_inv(s: SpecPoolState)
     };
 }
 
-/// Theorem 2: `spec_inv(s) ==> P1 /\ P2 /\ P3 /\ P5 /\ P6 /\ P7 /\ P8`.
+/// Theorem 2: `spec_inv(s) ==> P1 /\ P2 /\ P3 /\ P5 /\ P6 /\ P7 /\ P8 /\ P9`.
 pub proof fn lemma_spec_inv_implies_safety(s: SpecPoolState)
     requires
         spec_inv(s),
@@ -712,6 +748,7 @@ pub proof fn lemma_spec_inv_implies_safety(s: SpecPoolState)
         spec_p6_exactness(s),
         spec_p7_capacity_identity(s),
         spec_p8_copy_validity(s),
+        spec_p9_host_isolation(s),
 {
     assert(spec_p1_isolation(s)) by {
         assert forall|u: SpecUnit| #[trigger] s.units.free.contains(u) implies {

@@ -1054,6 +1054,13 @@ impl BufferPool {
                         self.store.blocks@[bid].unwrap().region_spec()
                     },
                 ),
+                host: held.filter(|u: SpecUnit| {
+                    let bid = choose|bid: int|
+                        0 <= bid < self.store.blocks@.len()
+                            && (#[trigger] self.store.blocks@[bid]).is_some()
+                            && spec_runs_units(self.store.blocks@[bid].unwrap().runs@).contains(u);
+                    super::block_on_host(self.store.blocks@[bid].unwrap(), self.topology.regions@)
+                }),
             },
             topology: SpecTopology {
                 group_memory: Map::new(
@@ -1179,6 +1186,7 @@ impl BufferPool {
                     self.topology.trial.dom_spec(),
                     |e: u64| if self.topology.trial.map_view()[e] { SpecTrial::Yes } else { SpecTrial::No },
                 ),
+                lent: self.handoffs.lends.dom_spec(),
             },
             in_flight: SpecInFlight {
                 deferred: Set::<SpecDeferred>::empty(),
@@ -2601,6 +2609,48 @@ impl BufferPool {
                 let _ = self.lemma_table_block(o, c, p);
                 assert(self.workload.owners.map_view().dom().contains(o));
                 assert(self.workload.groups.map_view().dom().contains((o.0, self.workload.owners.map_view()[o].group)));
+            }
+        };
+    }
+
+    /// P9 (host isolation) holds of the projection of every pool satisfying [`BufferPool::inv`]:
+    /// a table entry whose unit lies in a host region names a block of that region
+    /// (`lemma_first_region`), which only a lent owner names ([`super::host_blocks_lent_wf`]).
+    /// Invoked by every [`crate::Machine::take`].
+    pub proof fn lemma_inv_refines_spec_host_isolation(&self)
+        requires
+            self.inv(),
+        ensures
+            spec::spec_p9_host_isolation(self.spec_view()),
+    {
+        let s = self.spec_view();
+        assert forall|o: SpecOwner, c: u8, p: u32| #[trigger] s.sessions.table.dom().contains((o, c, p))
+            implies match s.sessions.table[(o, c, p)] {
+                SpecTableEntry::Private(u) | SpecTableEntry::Shared(u) =>
+                    spec::spec_on_host(s, u) ==> s.sessions.lent.contains(o),
+                SpecTableEntry::Empty => true,
+            }
+        by {
+            let b = self.lemma_table_block(o, c, p);
+            let u = spec_block_first(self.store.blocks@, b);
+            if spec::spec_on_host(s, u) {
+                // The block whose units hold `u` is the table's block `b`, its first unit's.
+                self.lemma_block_first_unit_in_held(b);
+                let bid = choose|bid: int|
+                    0 <= bid < self.store.blocks@.len()
+                        && (#[trigger] self.store.blocks@[bid]).is_some()
+                        && spec_runs_units(self.store.blocks@[bid].unwrap().runs@).contains(u);
+                self.lemma_unit_block_unique(bid, b as int, u);
+                let blk = self.store.blocks@[b as int].unwrap();
+                assert(super::block_on_host(blk, self.topology.regions@));
+                assert(super::owner_names_host(
+                    self.workload.owners.map_view()[o],
+                    c as int,
+                    p,
+                    self.store.blocks@,
+                    self.topology.regions@,
+                ));
+                reveal(super::host_blocks_lent_wf);
             }
         };
     }

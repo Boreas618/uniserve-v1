@@ -24,12 +24,12 @@ use super::{
     deferred_item_wf, f_device_refs, f_entry_device_refs, f_entry_refs, f_owner_priv_refs,
     f_owner_refs, f_owner_shared_refs, f_owner_slot_refs, f_owner_table_priv_refs,
     f_owner_table_refs, f_owner_table_shared_refs, held_eq, keeps_outputs,
-    lemma_device_copy_unique, lemma_imported_sources_owner_same, lemma_imported_sources_owners,
-    lemma_owners_priv_valid_wf_remove, lemma_owners_priv_valid_wf_table,
-    lemma_pins_visible_owner_same, lemma_pins_visible_owners, lemma_slot_copies_wf_same_slot,
-    owner_pins, owner_shared_refs, owner_table_priv_refs, owner_table_refs,
-    owner_table_shared_refs, owner_tables_wf, roles_ok_fields, spec_visible_client, table_has_pos,
-    table_lookup_spec, table_sorted,
+    lemma_device_copy_unique, lemma_host_blocks_lent, lemma_imported_sources_owner_same,
+    lemma_imported_sources_owners, lemma_owners_priv_valid_wf_remove,
+    lemma_owners_priv_valid_wf_table, lemma_pins_visible_owner_same, lemma_pins_visible_owners,
+    lemma_slot_copies_wf_same_slot, owner_names_host, owner_pins, owner_shared_refs,
+    owner_table_priv_refs, owner_table_refs, owner_table_shared_refs, owner_tables_wf,
+    roles_ok_fields, spec_visible_client, table_has_pos, table_lookup_spec, table_sorted,
 };
 
 verus! {
@@ -217,6 +217,8 @@ impl BufferPool {
             table_lookup_spec(old(self).workload.owners.vals_spec()[lidx as int].tables@[class as int]@, pos)
                 == Some(held),
             !table_has_pos(old(self).workload.owners.vals_spec()[oidx as int].tables@[class as int]@, pos),
+            // Host isolation (P9): what a take moves lies on a device.
+            !old(self).on_host_spec(held.block_id_spec()),
             match held {
                 Held::Private(bid) => forall|gi: int, di: int|
                     0 <= gi < old(self).workload.groups.vals_spec().len()
@@ -588,6 +590,52 @@ impl BufferPool {
                 assert(table_lookup_spec(new_target.tables@[class as int]@, p)
                     == table_lookup_spec(pre_target.tables@[class as int]@, p));
             };
+
+            // The lender's table loses a position and the target's gains one naming a device
+            // block: every host block an owner names it named before.
+            assert forall|o: (ClientId, OwnerId), c: int, p: u32|
+                self.workload.owners.map_view().dom().contains(o)
+                    && #[trigger] owner_names_host(self.workload.owners.map_view()[o], c, p, self.store.blocks@, self.topology.regions@)
+                implies self.handoffs.lends.dom_spec().contains(o) || (
+                    pre_owners_map.dom().contains(o)
+                        && owner_names_host(pre_owners_map[o], c, p, self.store.blocks@, self.topology.regions@)
+                        && (self.handoffs.lends.dom_spec().contains(o) ==> self.handoffs.lends.dom_spec().contains(o))
+                )
+            by {
+                if o == lkey {
+                    if c == class as int {
+                        if p != pos {
+                            assert(table_lookup_spec(new_lender.tables@[class as int]@, p)
+                                == table_lookup_spec(pre_lender.tables@[class as int]@, p));
+                        }
+                    } else {
+                        assert(new_lender.tables@[c] == pre_lender.tables@[c]);
+                    }
+                } else if o == okey {
+                    if c == class as int {
+                        if p != pos {
+                            assert(table_lookup_spec(new_target.tables@[class as int]@, p)
+                                == table_lookup_spec(pre_target.tables@[class as int]@, p));
+                        } else {
+                            assert(table_lookup_spec(new_target.tables@[class as int]@, pos) == Some(held));
+                        }
+                    } else {
+                        assert(new_target.tables@[c] == pre_target.tables@[c]);
+                    }
+                } else {
+                    assert(self.workload.owners.map_view()[o] == pre_owners_map[o]);
+                }
+            };
+            lemma_host_blocks_lent(
+                pre_owners_map,
+                self.handoffs.lends.dom_spec(),
+                self.store.blocks@,
+                self.topology.regions@,
+                self.workload.owners.map_view(),
+                self.handoffs.lends.dom_spec(),
+                self.store.blocks@,
+                self.topology.regions@,
+            );
         }
     }
 
@@ -935,6 +983,7 @@ impl BufferPool {
                         self.workload.owners.vals_spec()[lidx as int].tables@[class as int]@,
                         p,
                     ) == Some(#[trigger] taken@[j])
+                    &&& !self.on_host_spec(taken@[j].block_id_spec())
                     &&& match taken@[j] {
                         Held::Private(bid) => forall|gi: int, di: int|
                             0 <= gi < self.workload.groups.vals_spec().len()
@@ -974,14 +1023,19 @@ impl BufferPool {
                 None => break,
             };
             let ok = match entry {
+                // A block a swap moved to host memory is read by no step: it is copied back by
+                // an import, never taken in place.
                 Held::Shared(bid) => {
-                    self.usable_block(client, group, class, bid) && !self.moved_elsewhere(queue, bid)
+                    self.usable_block(client, group, class, bid)
+                        && !self.moved_elsewhere(queue, bid)
+                        && !self.lies_on_host(bid)
                 }
                 Held::Private(bid) => {
                     self.store.committed(bid)
                         && self.private_usable(client, group, class, bid)
                         && (deferred_commits.is_empty() || deferred_commits.find(&bid).is_none())
                         && !self.moved_elsewhere(queue, bid)
+                        && !self.lies_on_host(bid)
                 }
             };
             if !ok {
@@ -1052,6 +1106,7 @@ impl BufferPool {
                         self.workload.owners.vals_spec()[oidx as int].tables@[class as int]@,
                         p,
                     )
+                    &&& !self.on_host_spec(taken@[j].block_id_spec())
                     &&& match taken@[j] {
                         Held::Private(bid) => forall|gi: int, di: int|
                             0 <= gi < self.workload.groups.vals_spec().len()

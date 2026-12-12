@@ -20,6 +20,14 @@
 //! hold (heads replicated over a group larger than their count) is read from the source whose
 //! links carry it soonest.
 //!
+//! A lender whose blocks were swapped out to a host region of this host's pool (a request a
+//! cross-layout switch handed over while the device was short of memory) is read from there: each
+//! of its ranks is its part of the region ([`host_rank`]), on no GPU, its pages laid out as its
+//! device arena states them, since a host block holds its device pages byte for byte. The
+//! manifest reads those parts over the host-to-GPU links the calibration measured, and the
+//! Transfer Server copies them as host region parts ([`Region::Part`]). A host block carries no
+//! E4M3 scale, so a scaled class's lend in a host region is refused.
+//!
 //! The import refuses what the manifest cannot bring by copies alone: a part whose encoding
 //! converts between the two sides, and a region no lender's rank holds. The second is a defect
 //! of the two layouts' statements, not an outcome of a running request's move: its refusal
@@ -51,6 +59,48 @@ pub(super) struct Blocks<'a> {
     pub(super) class: u8,
     pub(super) lent: BTreeMap<u32, &'a [NamedPage]>,
     pub(super) imported: BTreeMap<u32, &'a [NamedPage]>,
+}
+
+/// The field a lender's rank of a host region holds its part's units in ([`host_rank`]): one
+/// field, since a host block holds its device pages byte for byte.
+const HOST_FIELD: &str = "host-part";
+
+/// The key the copy manifest of a handoff names rank `rank`'s part of host region `region` of
+/// this host's pool by: a key no retained tensor has (the digest of its own tag), which the plan
+/// names as [`Region::Part`] once the manifest bound its copies ([`plan`]).
+pub(super) fn host_part_key(region: &str, rank: u32) -> storage::Key {
+    let mut digest = Digest::new(b"hlse.handoff.host-part");
+    digest.text(region);
+    digest.number(u64::from(rank));
+    storage::Key(digest.finish())
+}
+
+/// Rank `rank` of a lender whose blocks of `classes` lie in host region `region` of this host's
+/// pool, as the copy manifest of a handoff reads it: its units are its part of the region, `units`
+/// units of `part_bytes` bytes each from unit 0 (the offsets a lent block's pages name), on the
+/// host, on no GPU; its pages lay out as `classes` state them, the lender's own description of
+/// its device arena's pages, since a host block holds its device pages byte for byte in the order
+/// the class states them (`engine::storage::pool::host`).
+pub(super) fn host_rank(
+    region: &str,
+    rank: u32,
+    (units, part_bytes): (u32, u64),
+    classes: Vec<ArenaClass>,
+) -> Rank {
+    Rank {
+        endpoint: None,
+        runs: vec![storage::protocol::UnitRun {
+            field: HOST_FIELD.to_owned(),
+            key: host_part_key(region, rank),
+            location: Location::Host { numa_node: None },
+            first: 0,
+            count: units,
+            offset: 0,
+            bytes: part_bytes,
+        }],
+        layout: Some(storage::protocol::UnitLayout { paged: classes }),
+        host_part: Some(region.to_owned()),
+    }
 }
 
 /// The description rank `rank` states of arena class `class`; `None` for a rank that describes
@@ -320,9 +370,29 @@ fn plan_uncached(
         .filter_map(|rank| Some((rank.endpoint.as_deref()?, &rank.runs)))
         .flat_map(|(endpoint, runs)| runs.iter().map(move |run| (run.key, endpoint)))
         .collect();
+    // A lender's rank of a host region holds its units in its part of the region, which the
+    // manifest names by the rank's key ([`host_part_key`]) and the Transfer Server by the part.
+    let parts: HashMap<storage::Key, Region> = source
+        .iter()
+        .filter_map(|(&part, rank)| Some((part, rank, rank.host_part.as_ref()?)))
+        .flat_map(|(part, rank, region)| {
+            rank.runs.iter().map(move |run| {
+                let named = Region::Part {
+                    region: region.clone(),
+                    rank: part,
+                };
+                (run.key, named)
+            })
+        })
+        .collect();
     let mut placed = Vec::new();
     for span in manifest.bind(&request, &request.source).spans() {
         let (_, mut span) = span.map_err(|error| format!("a copy of the handoff: {error}"))?;
+        if let Region::Tensor { key, .. } = &span.source
+            && let Some(part) = parts.get(key)
+        {
+            span.source = part.clone();
+        }
         if let Region::Remote {
             transport: crossing,
             ..
@@ -1115,14 +1185,19 @@ fn epoch(
     for (&part, rank) in ranks {
         let field = rank.sole_field()?;
         let runs = RunIndex::new(&rank.runs);
-        let gpu = rank
-            .runs
-            .iter()
-            .find_map(|run| match run.location {
-                Location::Device { gpu } => Some(gpu),
-                Location::Host { .. } => None,
-            })
-            .ok_or_else(|| format!("rank {part} holds its arena on no GPU"))?;
+        let gpu = rank.runs.iter().find_map(|run| match run.location {
+            Location::Device { gpu } => Some(gpu),
+            Location::Host { .. } => None,
+        });
+        // Only a lender's rank of a host region holds its units on no GPU: the manifest reads it
+        // over the host's links into the importing GPUs.
+        let host = match side {
+            Side::Lent => rank.host_part.as_deref(),
+            Side::Imported => None,
+        };
+        if gpu.is_none() && host.is_none() {
+            return Err(format!("rank {part} holds its arena on no GPU"));
+        }
         let located = Located {
             field,
             runs: &runs,
@@ -1149,38 +1224,59 @@ fn epoch(
                     let mut pieces = Vec::with_capacity(held.len());
                     let mut page_scales = Vec::new();
                     for (position, pages) in held {
-                        let (_, at, bytes) = pages.get(index).ok_or_else(|| {
-                            format!(
-                                "a block of class {class} at {position} of {} pages, where rank \
-                                 {part} describes {}",
-                                pages.len(),
-                                description.pages.len()
-                            )
-                        })?;
-                        if *bytes != page.bytes {
-                            return Err(format!(
-                                "a page of {bytes} bytes, where rank {part} describes {}",
-                                page.bytes
-                            ));
-                        }
                         let length = layout.per_page * layout.entry_bytes;
-                        pieces.push(located.pieces(at + layout.offset, length)?);
-                        if layout.scaled {
-                            let plane = scales.ok_or_else(|| {
+                        let Some(region) = host else {
+                            let (_, at, bytes) = pages.get(index).ok_or_else(|| {
                                 format!(
-                                    "rank {part} states no scale plane of part {number} of \
-                                     class {class}"
+                                    "a block of class {class} at {position} of {} pages, where \
+                                     rank {part} describes {}",
+                                    pages.len(),
+                                    description.pages.len()
                                 )
                             })?;
-                            // The plane holds one F32 per index of its alignment: the page's
-                            // layer page at `at + plane.offset` is index `(at + offset) / align`.
-                            page_scales.push(Piece {
-                                key: plane.key,
-                                offset: 4 * ((at + plane.offset) / plane.align.max(1)),
-                                bytes: 4,
-                                binding: located.binding(plane.location),
-                            });
+                            if *bytes != page.bytes {
+                                return Err(format!(
+                                    "a page of {bytes} bytes, where rank {part} describes {}",
+                                    page.bytes
+                                ));
+                            }
+                            pieces.push(located.pieces(at + layout.offset, length)?);
+                            if layout.scaled {
+                                let plane = scales.ok_or_else(|| {
+                                    format!(
+                                        "rank {part} states no scale plane of part {number} of \
+                                         class {class}"
+                                    )
+                                })?;
+                                // The plane holds one F32 per index of its alignment: the
+                                // page's layer page at `at + plane.offset` is index
+                                // `(at + offset) / align`.
+                                page_scales.push(Piece {
+                                    key: plane.key,
+                                    offset: 4 * ((at + plane.offset) / plane.align.max(1)),
+                                    bytes: 4,
+                                    binding: located.binding(plane.location),
+                                });
+                            }
+                            continue;
+                        };
+                        // A host block holds its device pages' bytes and none of their E4M3
+                        // scales, which lie in scale planes of the device arena that a host copy
+                        // does not carry (the engine refuses to make a host copy of such a class).
+                        if layout.scaled {
+                            return Err(format!(
+                                "the lent block of class {class} at {position} lies in host \
+                                 region {region}, whose host copies carry no E4M3 scales: part \
+                                 {number} of its pages is scaled"
+                            ));
                         }
+                        let ranges = host_page(pages, description, index).map_err(|error| {
+                            format!(
+                                "the lent block of class {class} at {position} in host region \
+                                 {region}: {error}"
+                            )
+                        })?;
+                        pieces.push(located.pieces_within(&ranges, layout.offset, length)?);
                     }
                     // A rank's own part names its tensors by the rank and the group: only the
                     // rank of the same part of a group of as many ranks holds them.
@@ -1257,10 +1353,7 @@ fn epoch(
                 }
             }
         }
-        stated.push(ManifestRank {
-            gpu: Some(gpu),
-            storages,
-        });
+        stated.push(ManifestRank { gpu, storages });
     }
     Ok(Epoch { ranks: stated })
 }
@@ -1310,6 +1403,40 @@ fn appended(
         .map_err(|error| error.to_string())
 }
 
+/// Where page `index` of a lent block that lies in a host region lies in a rank's part of the
+/// region: the byte ranges that hold it, in the page's order. The pool names a host block by its
+/// runs of units (`pages`, each a first byte and a length in the rank's part), and the block holds
+/// its device pages back to back, in the order `class` states them, from its first byte: page
+/// `index` starts where the pages before it end. The bytes past the last page are the units'
+/// rounding, which no copy reads.
+fn host_page(
+    pages: &[NamedPage],
+    class: &ArenaClass,
+    index: usize,
+) -> Result<Vec<(u64, u64)>, String> {
+    let start: u64 = class.pages[..index].iter().map(|page| page.bytes).sum();
+    let length = class.pages[index].bytes;
+    let held: u64 = pages.iter().map(|(_, _, bytes)| bytes).sum();
+    let needed: u64 = class.pages.iter().map(|page| page.bytes).sum();
+    if held < needed {
+        return Err(format!(
+            "its units hold {held} bytes, where its pages take {needed}"
+        ));
+    }
+    let mut ranges = Vec::new();
+    // The block's byte at which the current run begins.
+    let mut base = 0;
+    for (_, first, bytes) in pages {
+        let from = start.max(base);
+        let to = (start + length).min(base + bytes);
+        if from < to {
+            ranges.push((first + (from - base), to - from));
+        }
+        base += bytes;
+    }
+    Ok(ranges)
+}
+
 /// Where one rank of a side holds its part of a region: the field its runs hold, its runs, and
 /// the host of its Storage Server (`None` for this one).
 struct Located<'a> {
@@ -1331,6 +1458,35 @@ impl Located<'_> {
             },
             _ => Binding::Local { at: location },
         }
+    }
+
+    /// The pieces of the `bytes` bytes from byte `start` of a page that lies in the rank's part
+    /// of the region as `ranges` (each a first byte and a length, in the page's order), each
+    /// piece in one run's storage.
+    fn pieces_within(
+        &self,
+        ranges: &[(u64, u64)],
+        start: u64,
+        bytes: u64,
+    ) -> Result<Vec<Piece>, String> {
+        let mut pieces = Vec::new();
+        // The page's byte at which the current range begins.
+        let mut base = 0;
+        for &(first, length) in ranges {
+            let from = start.max(base);
+            let to = (start + bytes).min(base + length);
+            if from < to {
+                pieces.extend(self.pieces(first + (from - base), to - from)?);
+            }
+            base += length;
+        }
+        if base < start + bytes {
+            return Err(format!(
+                "bytes {start} to {} of a page of {base} bytes",
+                start + bytes
+            ));
+        }
+        Ok(pieces)
     }
 
     /// The pieces of the `bytes` bytes from byte `start` of the rank's part of the region, each
@@ -1441,6 +1597,7 @@ mod tests {
             endpoint: endpoint.map(str::to_owned),
             runs: vec![run(0), run(1)],
             layout: Some(UnitLayout { paged }),
+            host_part: None,
         }
     }
 
@@ -2593,5 +2750,217 @@ mod tests {
         .expect("scaled ref");
         assert_eq!(scaled_plan.spans, scaled_ref.spans);
         assert_eq!((fallback_cache.misses(), fallback_cache.hits()), (0, 0));
+    }
+
+    /// The host region a swap-out moved a lender's blocks to, as these tests name it.
+    const SWITCH: &str = "switch";
+    /// One rank's bytes of a unit of [`SWITCH`]: a block's page of `2 * LAYER` bytes takes two
+    /// units, the last 512 bytes of which are the units' rounding.
+    const HOST_UNIT: u64 = 768;
+    /// The units [`SWITCH`] numbers.
+    const HOST_UNITS: u32 = 8;
+
+    /// The lender's ranks laid out as `classes`, their blocks swapped out to [`SWITCH`].
+    fn host_side(classes: &[ArenaClass]) -> BTreeMap<u32, Rank> {
+        classes
+            .iter()
+            .enumerate()
+            .map(|(part, class)| {
+                let part = part as u32;
+                let rank = host_rank(SWITCH, part, (HOST_UNITS, HOST_UNIT), vec![class.clone()]);
+                (part, rank)
+            })
+            .collect()
+    }
+
+    /// The Transfer Server's view of the importer's storages and the lender's parts of
+    /// [`SWITCH`]: a host part is one storage of the region's every unit.
+    fn host_memory(ranks: u32) -> Memory {
+        (0..ranks)
+            .map(|part| {
+                let bytes = (u64::from(HOST_UNITS) * HOST_UNIT) as usize;
+                (host_part_key(SWITCH, part), vec![0; bytes])
+            })
+            .collect()
+    }
+
+    /// Swaps out the lender's blocks as the engine's host copies do: block `b`'s device pages at
+    /// `device[b]` of a rank's part of the arena go byte for byte, in the class's page order,
+    /// into its runs of [`SWITCH`] units `host[b]` (each a first byte and a length in the rank's
+    /// part).
+    fn swap_out(
+        classes: &[ArenaClass],
+        (device, host): (&[Vec<u64>], &[Vec<NamedPage>]),
+        from: &Memory,
+        into: &mut Memory,
+    ) {
+        for (part, class) in classes.iter().enumerate() {
+            let part = part as u32;
+            for (pages, runs) in device.iter().zip(host) {
+                let mut bytes = Vec::new();
+                for (page, at) in class.pages.iter().zip(pages) {
+                    for byte in 0..page.bytes {
+                        let (key, offset) = address(1, part, at + byte);
+                        bytes.push(from[&key][offset]);
+                    }
+                }
+                let target = into.get_mut(&host_part_key(SWITCH, part)).unwrap();
+                let mut copied = 0;
+                for (_, first, length) in runs {
+                    let take = (*length as usize).min(bytes.len() - copied);
+                    let start = *first as usize;
+                    target[start..start + take].copy_from_slice(&bytes[copied..copied + take]);
+                    copied += take;
+                }
+                assert_eq!(copied, bytes.len(), "the host runs hold the block's pages");
+            }
+        }
+    }
+
+    /// The importing host's calibration of [`measured_links`] with the links its host memory
+    /// reaches each importing GPU by.
+    fn measured_with_host(ranks: u32) -> CopyCosts {
+        let mut measured = measured_links(ranks);
+        for part in 0..ranks {
+            measured.bandwidths.links.push(LinkBandwidth {
+                link: Link {
+                    source: LinkEnd::Host,
+                    destination: LinkEnd::Device { gpu: gpu(2, part) },
+                },
+                bytes_per_second: 400_000_000_000,
+            });
+        }
+        measured
+    }
+
+    /// Runs `spans` whose sources are the lender's parts of [`SWITCH`] and whose destinations
+    /// are the importer's storages, as the Transfer Server runs them, and returns how many spans
+    /// wrote each destination byte.
+    fn run_from_host(
+        spans: &[Span],
+        from: &Memory,
+        into: &mut Memory,
+    ) -> BTreeMap<(Key, u64), u32> {
+        let mut written = BTreeMap::new();
+        for span in spans {
+            let Region::Part { region, rank } = &span.source else {
+                panic!(
+                    "a swapped-out lend is read from its host parts, not {:?}",
+                    span.source
+                );
+            };
+            assert_eq!(region, SWITCH);
+            let Region::Tensor {
+                key: destination, ..
+            } = &span.destination
+            else {
+                panic!(
+                    "an import writes the importer's storage, not {:?}",
+                    span.destination
+                );
+            };
+            let source = &from[&host_part_key(region, *rank)];
+            for row in 0..span.rows {
+                let start = (span.source_offset + row * span.source_pitch) as usize;
+                let bytes = source[start..start + span.bytes as usize].to_vec();
+                let at = span.destination_offset + row * span.destination_pitch;
+                for (byte, value) in bytes.iter().enumerate() {
+                    let offset = at + byte as u64;
+                    into.get_mut(destination).unwrap()[offset as usize] = *value;
+                    *written.entry((*destination, offset)).or_insert(0) += 1;
+                }
+            }
+        }
+        written
+    }
+
+    /// A lender's blocks that a swap-out moved to a host region reshard into the importer's
+    /// layout from the host: one rank's blocks of 4 positions become two ranks' blocks of 2, read
+    /// from the lender's part of the region, a page across two of its block's runs read from
+    /// each, and every destination byte written exactly once with the destination's layout.
+    #[test]
+    fn swapped_out_blocks_reshard_from_their_host_parts() {
+        let from = attention_ranks(1, 4, false);
+        let to = attention_ranks(2, 2, false);
+        // The lender's two blocks of 4 positions, at device pages 0 and 1024 before the swap-out;
+        // the second lies in two runs of one unit, its page across both.
+        let lent = blocks(&[0, 1024]);
+        let host: Vec<Vec<NamedPage>> = vec![
+            vec![(SWITCH.to_owned(), 0, 2 * HOST_UNIT)],
+            vec![
+                (SWITCH.to_owned(), 3 * HOST_UNIT, HOST_UNIT),
+                (SWITCH.to_owned(), 6 * HOST_UNIT, HOST_UNIT),
+            ],
+        ];
+        // The request's 8 positions, four imported blocks of 2.
+        let imported = blocks(&[2048, 3072, 4096, 5120]);
+
+        let mut device = memory(1, 1);
+        write(&mut device, 1, &from, (&lent.0, &lent.1), u32::MAX);
+        let mut parts = host_memory(1);
+        swap_out(&from, (&lent.1, &host), &device, &mut parts);
+
+        let imported_pages = named(&imported.1, to[0].pages[0].bytes);
+        let blocks = Blocks {
+            class: 0,
+            lent: lent
+                .0
+                .iter()
+                .copied()
+                .zip(host.iter().map(Vec::as_slice))
+                .collect(),
+            imported: imported
+                .0
+                .iter()
+                .copied()
+                .zip(imported_pages.iter().map(Vec::as_slice))
+                .collect(),
+        };
+        let measured = measured_with_host(2);
+        let mut cache = TemplateCache::new();
+        let planned = super::plan_cached(
+            &host_side(&from),
+            &side(2, None, &to),
+            std::slice::from_ref(&blocks),
+            (8, Transport::Nixl),
+            &measured,
+            &mut cache,
+        )
+        .unwrap();
+
+        let mut copied = memory(2, 2);
+        let written = run_from_host(&planned.spans, &parts, &mut copied);
+        assert!(
+            written.values().all(|count| *count == 1),
+            "a byte is written twice"
+        );
+        let mut expected = memory(2, 2);
+        write(&mut expected, 2, &to, (&imported.0, &imported.1), 8);
+        assert_eq!(copied, expected, "the copies write the importer's layout");
+    }
+
+    /// A lender's E4M3 blocks in a host region are refused: a host copy holds a page's bytes and
+    /// none of its scales, which lie in the device arena's scale planes.
+    #[test]
+    fn swapped_out_e4m3_blocks_are_refused() {
+        let from = attention_ranks(1, 4, true);
+        let to = attention_ranks(1, 4, true);
+        let host = vec![(SWITCH.to_owned(), 0, 2 * HOST_UNIT)];
+        let imported = named(&[vec![2048]], to[0].pages[0].bytes);
+        let blocks = Blocks {
+            class: 0,
+            lent: [(0, host.as_slice())].into_iter().collect(),
+            imported: [(0, imported[0].as_slice())].into_iter().collect(),
+        };
+        let Err(refused) = super::plan(
+            &host_side(&from),
+            &side(2, None, &to),
+            &[blocks],
+            (4, Transport::Nixl),
+            &measured_with_host(1),
+        ) else {
+            panic!("a swapped-out E4M3 lend is planned");
+        };
+        assert!(refused.contains("carry no E4M3 scales"), "{refused}");
     }
 }

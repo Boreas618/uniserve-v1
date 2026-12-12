@@ -368,6 +368,7 @@ impl BufferPool {
             old(self).store.blocks@[bid as int].unwrap().has_storage_spec(),
         ensures
             final(self).inv(),
+            final(self).handoffs.lends == old(self).handoffs.lends,
             held_eq(final(self)._ghost_held@, held_dec(old(self)._ghost_held@, bid, 1)),
             final(self)._ghost_priv@ == old(self)._ghost_priv@,
             final(self)._ghost_commit@ == old(self)._ghost_commit@,
@@ -1178,14 +1179,30 @@ impl BufferPool {
             final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
+        let ghost pre_lends = self.handoffs.lends.dom_spec();
         let _ = self.handoffs.lends.insert((queue.0, owner), (deadline, queue.1));
+        proof {
+            // More lends keep every owner that names a host block lent.
+            lemma_host_blocks_lent(
+                self.workload.owners.map_view(),
+                pre_lends,
+                self.store.blocks@,
+                self.topology.regions@,
+                self.workload.owners.map_view(),
+                self.handoffs.lends.dom_spec(),
+                self.store.blocks@,
+                self.topology.regions@,
+            );
+        }
     }
 
-    /// Removes the lend of `client`'s owner `owner`; returns the queue pair that lent it, if
-    /// one did.
+    /// Removes the lend of `client`'s owner `owner`, which is gone already (a lend ends only with
+    /// its owner, so that no owner outlives its lend holding a host block); returns the queue pair
+    /// that lent it, if one did.
     pub(crate) fn lends_remove(&mut self, client: ClientId, owner: OwnerId) -> Option<QueueId>
         requires
             old(self).inv(),
+            !old(self).workload.owners.dom_spec().contains((client, owner)),
         ensures
             final(self).inv(),
             final(self)._ghost_held@ == old(self)._ghost_held@,
@@ -1201,15 +1218,31 @@ impl BufferPool {
             final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
-        match self.handoffs.lends.remove(&(client, owner)) {
+        let ghost pre_lends = self.handoffs.lends.dom_spec();
+        let res = match self.handoffs.lends.remove(&(client, owner)) {
             Some((_, queue)) => Some((client, queue)),
             None => None,
+        };
+        proof {
+            lemma_host_blocks_lent(
+                self.workload.owners.map_view(),
+                pre_lends,
+                self.store.blocks@,
+                self.topology.regions@,
+                self.workload.owners.map_view(),
+                self.handoffs.lends.dom_spec(),
+                self.store.blocks@,
+                self.topology.regions@,
+            );
         }
+        res
     }
 
+    /// Removes every lend of session `client`, whose owners are gone already.
     pub(crate) fn lends_remove_client(&mut self, client: ClientId)
         requires
             old(self).inv(),
+            forall|o: (ClientId, OwnerId)| #[trigger] old(self).workload.owners.dom_spec().contains(o) ==> o.0 != client,
         ensures
             final(self).inv(),
             final(self)._ghost_held@ == old(self)._ghost_held@,
@@ -1233,6 +1266,9 @@ impl BufferPool {
                 keeps_outputs(*old(self), *self),
                 kept.wf(),
                 0 <= i <= self.handoffs.lends.keys_spec().len(),
+                self.handoffs.lends == old(self).handoffs.lends,
+                forall|j: int| 0 <= j < i && (#[trigger] self.handoffs.lends.keys_spec()[j]).0 != client
+                    ==> kept.dom_spec().contains(self.handoffs.lends.keys_spec()[j]),
             decreases self.handoffs.lends.keys_spec().len() - i,
         {
             let k = *self.handoffs.lends.key_at(i);
@@ -1242,7 +1278,34 @@ impl BufferPool {
             }
             i = i + 1;
         }
+        let ghost pre_lends = self.handoffs.lends.dom_spec();
         self.handoffs.lends = kept;
+        proof {
+            // Every lend of another session stays, and no owner of `client` remains.
+            old(self).handoffs.lends.lemma_wf_lens();
+            assert forall|o: (ClientId, OwnerId)| self.workload.owners.map_view().dom().contains(o)
+                implies o.0 != client
+            by {
+                assert(old(self).workload.owners.dom_spec().contains(o));
+            };
+            assert forall|o: (ClientId, OwnerId)| pre_lends.contains(o) && o.0 != client
+                implies #[trigger] self.handoffs.lends.dom_spec().contains(o)
+            by {
+                let j = choose|j: int| 0 <= j < old(self).handoffs.lends.keys_spec().len()
+                    && old(self).handoffs.lends.keys_spec()[j] == o;
+                assert(old(self).handoffs.lends.keys_spec()[j].0 != client);
+            };
+            lemma_host_blocks_lent(
+                self.workload.owners.map_view(),
+                pre_lends,
+                self.store.blocks@,
+                self.topology.regions@,
+                self.workload.owners.map_view(),
+                self.handoffs.lends.dom_spec(),
+                self.store.blocks@,
+                self.topology.regions@,
+            );
+        }
     }
 
     pub(crate) fn borrows_insert(

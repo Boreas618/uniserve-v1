@@ -1962,7 +1962,6 @@ impl Scheduler {
                             session: self.handoff.session,
                             owner: owner.0,
                             tokens,
-                            stored: 0,
                             root,
                         };
                         entry.handoff.lent = Some((lent, cause));
