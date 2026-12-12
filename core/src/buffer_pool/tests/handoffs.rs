@@ -4520,6 +4520,56 @@ fn a_swapped_lend_is_imported_from_host_memory() {
     );
 }
 
+/// The design model's tables name device blocks alone, and a lend holds by place the host blocks
+/// a swap gave its owner: once a swap's copies landed, the pool states the swapped positions on
+/// the owner's `lent` line, each with the host unit it names, and no longer on its `owner` line.
+#[test]
+fn a_swapped_lend_states_its_host_blocks_on_its_lent_line() {
+    let mut fixture = Fixture::with_host_units(4);
+    fixture.attach(1, PREFILL);
+    fixture.allocate(1, 0, 2);
+    assert_eq!(
+        fixture.commit(1, 0, 7, Vec::new()),
+        Some(Completion::Committed)
+    );
+    let lend = Request::Lend {
+        owner: OwnerId(1),
+        lease: 1_000,
+        after: Vec::new(),
+    };
+    assert_eq!(fixture.ask(lend), Some(Completion::Done));
+    let swap = fixture.submit(QUEUE, Request::SwapOut { owner: OwnerId(1) });
+    assert!(matches!(
+        fixture.response(swap),
+        Some(Completion::Copy { .. })
+    ));
+    assert_eq!(fixture.finish(swap, true), Some(Completion::Done));
+
+    let mut names = crate::buffer_pool::model::SessionNames::default();
+    names.update(&fixture.pool.open_sessions());
+    let state = fixture.pool.replay_stated(&names, &[], 0);
+    let owner = state
+        .lines()
+        .find(|line| line.starts_with("owner ") && line.contains(" live "))
+        .expect("the lent owner is live");
+    let name = owner.split(' ').nth(1).unwrap();
+    assert!(
+        !owner.contains(" p0=") && !owner.contains(" p1="),
+        "{state}"
+    );
+    let lent = state
+        .lines()
+        .find(|line| line.starts_with(&format!("lent o={name}")))
+        .expect("the owner's lend stands");
+    for position in ["p0", "p1"] {
+        let place = lent
+            .split(' ')
+            .find_map(|word| word.strip_prefix(&format!("{position}=")))
+            .unwrap_or_else(|| panic!("{position} is stated on the lent line: {state}"));
+        assert!(place.starts_with(&format!("{HOST}:")), "{state}");
+    }
+}
+
 /// Two lent owners that share a cached block hold one host copy of it: the second swap mounts
 /// the copy the first one made and copies nothing.
 #[test]
