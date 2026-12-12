@@ -258,7 +258,9 @@ impl EpochLoop {
     ///
     /// The modules are built off the control thread, as a program's are, and kept by their
     /// digest, so the update that follows finds them built; this process hands the peers the
-    /// modules it built, so no peer host needs the target's source.
+    /// modules it built, so no peer builds them again. Every rank opens the model under the
+    /// target's kernel sources, read by digest from its own host: the daemon has every host of
+    /// the epoch hold the target's source and kernel sources before it asks.
     pub(in crate::process) fn read_added_weights(
         &mut self,
         front: usize,

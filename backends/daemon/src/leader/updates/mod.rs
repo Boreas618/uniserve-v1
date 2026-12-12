@@ -234,6 +234,48 @@ async fn take_program(
     }
 }
 
+/// Has every host of `client`'s world (its scheduler node's and each peer's) hold the source of
+/// `target`'s module and every kernel source of `target`'s packages, through `control`, as a
+/// launch's host does before the launch starts (`EngineControl::hold_source`); a host that
+/// holds them already keeps its copy. The hosts are asked at once, and the first refusal refuses
+/// the change, naming its host.
+///
+/// # Errors
+///
+/// A host's node refuses or does not answer the copy, or a copy's task panics.
+async fn hold_sources(
+    control: &Arc<EngineControl>,
+    client: &EngineClient,
+    target: &EngineConfig,
+) -> Result<(), UpdateError> {
+    let hosts: std::collections::BTreeSet<String> = client
+        .processes()
+        .into_iter()
+        .map(|process| process.host)
+        .collect();
+    let mut copies = tokio::task::JoinSet::new();
+    for host in hosts {
+        let control = Arc::clone(control);
+        let (package, builtins) = (target.package.clone(), target.builtins.clone());
+        copies.spawn_blocking(move || {
+            control
+                .hold_source(&host, (package.as_ref(), &builtins))
+                .with_context(|| {
+                    format!(
+                        "giving {host} the target's sources before asking which weights its \
+                         modules read"
+                    )
+                })
+        });
+    }
+    while let Some(copied) = copies.join_next().await {
+        copied
+            .map_err(|error| UpdateError::Failed(anyhow::anyhow!("a source copy failed: {error}")))?
+            .map_err(|error| UpdateError::Refused(format!("{error:#}")))?;
+    }
+    Ok(())
+}
+
 /// Replicates the sealed `.wasm` + `.slice` artifacts that the building replica just compiled on
 /// the leader host to every other host holding a replica or standby, over the daemon supervision
 /// link (never sharing the engine token-event link). Failures are logged and ignored so sibling
@@ -803,6 +845,13 @@ impl Leader {
     /// the meta device, reading no weight's bytes, and keeps the modules it built for the update
     /// that follows.
     ///
+    /// The engine builds the modules on its scheduler node from that host's copy of the target's
+    /// source, and every rank of every host of its world opens their model under the target's
+    /// kernel sources, read by digest from its own host: before the question, each host of the
+    /// engine's world holds the target's source and kernel sources ([`hold_sources`]). The
+    /// update has its hosts hold them again before it prepares or swaps anything (the updater's
+    /// `CopySource`), whatever this question copied.
+    ///
     /// An engine speaks the version its first hello agreed for its whole life, and one started
     /// while its daemon could still roll back to an earlier image agreed on that image's version
     /// (`crate::engine::VersionWindow`). Without the answer the daemon cannot know whether the
@@ -811,11 +860,13 @@ impl Leader {
     ///
     /// # Errors
     ///
-    /// No replica's engine serves, or an engine that speaks the question cannot answer it (it
-    /// fails, a peer of it fails, or it answers otherwise): the update is refused rather than
-    /// planned as a generation that may not fit beside the serving weights.
+    /// No replica's engine serves, a host of its world cannot be given the target's sources, or
+    /// an engine that speaks the question cannot answer it (it fails, a peer of it fails, or it
+    /// answers otherwise): the update is refused rather than planned as a generation that may not
+    /// fit beside the serving weights.
     async fn modules_need_epoch(&self, target: &EngineConfig) -> Result<bool, UpdateError> {
-        let client = self.replicas()[0].client().ok_or(UpdateError::NoEngine)?;
+        let replicas = self.replicas();
+        let client = replicas[0].client().ok_or(UpdateError::NoEngine)?;
         if let Some(version) = client.interface()
             && version < proto::ADDED_WEIGHTS
         {
@@ -826,6 +877,8 @@ impl Leader {
             );
             return Ok(true);
         }
+        let control = replicas[0].control().ok_or(UpdateError::NoEngine)?;
+        hold_sources(&control, &client, target).await?;
         let asked = EngineOp::ReadAddedWeights {
             builtins: target.builtins.clone(),
             package: target.package.clone(),
