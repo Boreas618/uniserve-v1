@@ -931,8 +931,8 @@ pub struct Tuning {
     pub prefix_caching: bool,
     /// Whether the schedulers offload pages to the host tier (`kv_cache_config.host_tier`).
     pub host_tier: bool,
-    /// Optional per-step byte cap for copies started alongside a forward batch
-    /// (`worker_config.copy_budget`). `None` derives dynamically from measured bandwidth.
+    /// Optional byte cap on the page moves one batch carries and the host-tier stores in flight
+    /// (`worker_config.copy_budget`). `None` is no cap.
     pub copy_budget: Option<u64>,
     /// Optional reporting interval for each process and scheduler (`worker_config.report_period`).
     pub report_period: Option<Duration>,

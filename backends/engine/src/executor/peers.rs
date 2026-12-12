@@ -27,8 +27,8 @@
 //! number the peer's ranks of the group have ended, which the scheduler node takes into the
 //! group's [`Watermark`] before it completes the submission, so the group's `completed` is the
 //! smallest over all of its ranks. A batch that failed on the peer after copies started with it
-//! returns their `Finish { ok: false }`, which the scheduler node's submission fails with as a
-//! local rank's would ([`Error::Copies`]).
+//! returns their starts, which the scheduler node's submission fails with as a local rank's
+//! would ([`Error::Copies`]).
 //!
 //! **The data plane.** A `Data` frame runs one operation of the data plane on the peer's ranks
 //! ([`DataOperation`]); the peer runs them one at a time in the order they arrived, on a thread

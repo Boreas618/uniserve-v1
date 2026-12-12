@@ -2815,7 +2815,6 @@ fn a_tail_whose_reservation_is_refused_demotes_and_preempts_nothing() {
         .unwrap();
         let released = saved.is_some();
         drop(saved);
-        drop(ctx);
 
         assert!(!released, "a tail the host cannot hold is not released");
         assert_eq!(

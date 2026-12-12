@@ -1247,9 +1247,9 @@ impl Route {
 
     /// Hands `batch` to every rank of its group under the group's next number: the ranks that
     /// run it run it, the others pass its number. The submission completes with the batch's
-    /// output and the `Finish` of each copy that ran with it, stamped by the group. A batch that
-    /// a rank of this node fails after copies started with it fails with their
-    /// `Finish { ok: false }` ([`Error::finished`]).
+    /// output and the start of each copy that started with it (`crate::worker`, "Copies"). A
+    /// batch that a rank of this node fails after copies started with it fails with their starts
+    /// ([`Error::finished`]).
     ///
     /// # Errors
     ///
@@ -1786,7 +1786,8 @@ impl Route {
     /// the submission completes with the requests, each with the group's stamp, the largest over
     /// its ranks of the number of the last job each had launched when it applied them. The
     /// requests are those the workers stamp: `Release`, `Detach`, `Commit`, `Transfer`,
-    /// `Replicate`, and the `Finish { ok: false }` that gives a copy up.
+    /// `Replicate`, and the `Finish` that ends a copy a batch started, which each rank applies
+    /// once the copy ended on its device, or that gives a copy up.
     ///
     /// # Errors
     ///
@@ -2488,7 +2489,8 @@ fn joined(mut parts: Vec<Submission>) -> Result<Submission> {
 }
 
 /// Whether the workers stamp `request`: it takes entries away from a device block table or
-/// marks one read-only, or it gives a copy up.
+/// marks one read-only, or it ends a copy: the end of a copy a batch started, which each rank
+/// applies once the copy ended on its device, or a copy given up (`crate::worker`, "Copies").
 fn stamped(request: &Request) -> bool {
     matches!(
         request,
@@ -2497,7 +2499,7 @@ fn stamped(request: &Request) -> bool {
             | Request::Commit { .. }
             | Request::Lend { .. }
             | Request::Replicate { .. }
-            | Request::Finish { ok: false, .. }
+            | Request::Finish { .. }
     )
 }
 

@@ -73,6 +73,9 @@ pub(super) enum ParkKey {
     Batch(u64),
     /// A [`Job::Stamp`] waiting for its state-ring settle event to pass on the device.
     Stamp(u64),
+    /// A [`Job::Copied`] waiting for the copy lander to publish the end of the block copies its
+    /// `Finish`es name.
+    Copies(u64),
 }
 
 /// The jobs of one worker, in submission order.
@@ -203,6 +206,7 @@ enum Activity {
     Map(RequestId, usize),
     Stamp(usize),
     FinishStamp(usize),
+    Copied(usize),
     AttachHostRegions(usize),
     DetachHostRegions(usize),
     Capture,
@@ -232,6 +236,7 @@ impl Activity {
             ),
             Job::Stamp { requests, .. } => Self::Stamp(requests.len()),
             Job::FinishStamp { requests, .. } => Self::FinishStamp(requests.len()),
+            Job::Copied { requests, .. } => Self::Copied(requests.len()),
             Job::AttachHostRegions { regions, .. } => Self::AttachHostRegions(regions.len()),
             Job::DetachHostRegions(regions) => Self::DetachHostRegions(regions.len()),
             Job::Capture { .. } => Self::Capture,
@@ -275,6 +280,9 @@ impl Activity {
             Self::Stamp(count) => format!("applying and stamping {count} requests"),
             Self::FinishStamp(count) => {
                 format!("finishing settle for {count} stamped requests")
+            }
+            Self::Copied(count) => {
+                format!("applying and stamping {count} requests once the copies they finish ended")
             }
             Self::AttachHostRegions(count) => {
                 format!("registering {count} temporary host regions on the block tables")
@@ -1056,7 +1064,6 @@ mod tests {
             queue.requeue(Entry {
                 job: Job::Settle {
                     sequence: Some(1),
-                    stamp: 1,
                     error: Box::new(Error::State("the batch failed")),
                     copies: Vec::new(),
                 },

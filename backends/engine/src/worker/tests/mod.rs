@@ -168,6 +168,60 @@ struct LoggingRunner {
     /// generation's own, which the runner serves from once it switched to the shape, the graphs
     /// it replaced kept for the trial.
     shapes: Option<crate::runner::Staged<Graphs>>,
+    /// The device's progress on the copies the runner issues, when the test holds it: their
+    /// pending work ends only once the test opens the gate; `None` for copies that end as issued.
+    copy_gate: Option<CopyGate>,
+}
+
+/// The device's progress on the copies a runner issued, which the test holds and then opens.
+///
+/// A copy's pending work ends once its leases returned, as a device copy's do once the device
+/// ran it: the pending work of a held copy holds a lease of memory whose backing returns only once
+/// the gate is open, so whoever observes the copies' end waits until then.
+#[derive(Clone, Default)]
+pub(super) struct CopyGate(Arc<(Mutex<bool>, std::sync::Condvar)>);
+
+impl CopyGate {
+    /// The device ran the copies.
+    pub(super) fn open(&self) {
+        let (opened, changed) = &*self.0;
+        *lock(opened) = true;
+        changed.notify_all();
+    }
+
+    /// A guard that opens the gate when it drops: a test that fails before it opened the gate
+    /// still lets its workers' copy landers end.
+    pub(super) fn opens_on_drop(&self) -> impl Drop {
+        struct Opens(CopyGate);
+        impl Drop for Opens {
+            fn drop(&mut self) {
+                self.0.open();
+            }
+        }
+        Opens(self.clone())
+    }
+
+    /// Pending work over a lease whose return waits until the gate is open.
+    fn pending(&self) -> platform::Event<platform::Pending, Result<()>> {
+        /// The backing of the lease, released once the gate is open.
+        struct Held(CopyGate);
+        impl Drop for Held {
+            fn drop(&mut self) {
+                let (opened, changed) = &*(self.0).0;
+                let mut open = lock(opened);
+                while !*open {
+                    open = changed.wait(open).unwrap();
+                }
+            }
+        }
+
+        static BYTE: u8 = 0;
+        let lender = platform::Lender::keeping(Held(self.clone()));
+        // SAFETY: the lease names one byte of a static, which nothing releases, and nothing
+        // reads or writes it through the lease: it only holds the backing until the gate opens.
+        let lease = unsafe { lender.lease_foreign(std::ptr::from_ref(&BYTE).cast_mut().cast(), 1) };
+        platform::Event::pending(Ok(()), vec![lease], Vec::new())
+    }
 }
 
 impl Drop for LoggingRunner {
@@ -213,6 +267,7 @@ impl LoggingRunner {
             cold_gate: None,
             report_cold: false,
             shapes: None,
+            copy_gate: None,
         };
         // A start profiles every runner of a rank before its worker captures the runner's
         // buckets (`process::ranks`), so the workers here are handed profiled runners too.
@@ -296,6 +351,7 @@ impl Runner for LoggingRunner {
             cold_gate: self.cold_gate.clone(),
             report_cold: self.report_cold,
             shapes: None,
+            copy_gate: None,
         }))
     }
 
@@ -348,7 +404,6 @@ impl Runner for LoggingRunner {
         &mut self,
         batch: &Arc<ScheduleOutput>,
         tables: &PageTable,
-        _copies: &mut Option<platform::Event<platform::Pending>>,
         resume: Waker,
     ) -> Result<bool> {
         let _ = tables;
@@ -505,8 +560,12 @@ impl Runner for LoggingRunner {
             })
             .collect();
         self.state(format!("copy {copies:?}"));
-        // The runner holds no device: its copies are issued on no stream.
-        platform::Event::pending(Ok(()), Vec::new(), Vec::new())
+        // The runner holds no device: its copies are issued on no stream, and end as issued
+        // unless the test holds the device's progress on them.
+        match &self.copy_gate {
+            Some(gate) => gate.pending(),
+            None => platform::Event::pending(Ok(()), Vec::new(), Vec::new()),
+        }
     }
 
     fn settle_slot(&mut self, slot: Option<u32>) -> Result<platform::Event<platform::Pending>> {
