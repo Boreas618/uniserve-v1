@@ -253,7 +253,7 @@ impl EpochLoop {
         self.storage.relist_predecessor = engine.transition.relist_predecessor.take();
         if let Some(head) = engine.execution.head.as_ref() {
             let control = self.jobs.control();
-            match operations::reclaim::ReclaimWatch::start(head, move |signal| {
+            match operations::reclaim::ReclaimWatch::start(head, move |background, signal| {
                 let _ = control.post(move |proc| match signal {
                     operations::reclaim::ReclaimSignal::Reclaim { gpu, bytes } => {
                         proc.on_reclaim(gpu, bytes);
@@ -304,7 +304,7 @@ impl EpochLoop {
             let notify = upstream.reclaim_notifier();
             let peer_binding = Arc::downgrade(&engine.execution.binding);
             let peer_head = peer_hosts.clone();
-            match operations::reclaim::ReclaimWatch::start(peer_hosts, move |signal| {
+            match operations::reclaim::ReclaimWatch::start(peer_hosts, move |background, signal| {
                 let peer_signal = match signal {
                     operations::reclaim::ReclaimSignal::Reclaim { gpu, bytes } => {
                         let freed = peer_binding
@@ -1082,7 +1082,7 @@ impl EpochLoop {
     /// The drain's end releases whatever a failed first release left, before `Drained`. An engine
     /// without schedulers (a peer) releases nothing here.
     pub(super) fn draining(
-        &mut self,
+        &mut self, background: &Background,
         epoch: u64,
         drain_gen: u64,
         replies: Result<Vec<Receiver<()>>>,

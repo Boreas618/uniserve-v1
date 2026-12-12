@@ -990,7 +990,7 @@ impl WeightBinding {
     /// # Errors
     ///
     /// As [`Self::reserve_here`], or a peer's failure.
-    pub(crate) fn reserve_serving(&self) -> Result<()> {
+    pub(crate) fn reserve_serving(&self, background: &Background) -> Result<()> {
         let responses = self.ask_peers(None, || DataOperation::ReserveServing)?;
         let here = self.reserve_here(background);
         both(here, expect_unit(responses)).map(drop)
@@ -1410,7 +1410,7 @@ impl WeightBinding {
             execute_instantiations_round_robin(
                 per_rank_plans,
                 crate::process::control::host::epoch_shutting_down,
-                |_rank_idx, item| item.execute(),
+                |_rank_idx, item| item.execute(background),
                 |rank_idx| {
                     let (number, device, before) = meta[rank_idx];
                     let took = platform::private::process_bytes(device).saturating_sub(before);

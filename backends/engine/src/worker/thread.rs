@@ -324,7 +324,7 @@ impl Thread {
                 number,
                 behind,
             },
-            background,
+            lent,
         )) = self.queue.next(background, Progress {
             applied: self.tables.position(),
             launched: self.numbered.launched(),
@@ -372,7 +372,7 @@ impl Thread {
                 job,
                 &submission,
                 started.saturating_duration_since(submitted),
-                background,
+                lent,
             );
             drop(range);
             let turn_wall_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -395,6 +395,10 @@ impl Thread {
                     .launches
                     .fetch_add(self.launches().saturating_sub(launched), Ordering::Relaxed);
             }
+
+            // What a step found it lacked and could not make itself, a current executable or a
+            // capture, the worker makes now, between two jobs, with its capability.
+            self.catch_up(background);
 
             match turn {
                 Ok(Turn::Continue(job)) => {
@@ -427,6 +431,43 @@ impl Thread {
         }
 
         self.retire(background);
+    }
+
+    /// The background work the runners' steps asked for, which a batch's turn cannot do: the
+    /// executables a step found stale (it ran its bucket eagerly instead) are instantiated again,
+    /// each planned and installed on this thread and instantiated with `background`, and a
+    /// runner whose step wanted a capture warms again ([`Runner::wants_warm`]). The checks
+    /// compare versions and call no driver; a failure leaves the step's eager path in place and
+    /// is reported, and the next batch that wants the work asks for it again.
+    fn catch_up(&mut self, background: &Background) {
+        for runner in &mut self.runners {
+            if runner.graphs().wants_instantiation() {
+                let renewed = runner.graphs().plan_instantiate().and_then(|plans| {
+                    let ready = plans
+                        .into_iter()
+                        .map(|plan| plan.execute(background))
+                        .collect::<crate::error::Result<Vec<_>>>()?;
+                    runner.graphs().install_instantiated(ready);
+                    Ok(())
+                });
+                if let Err(error) = renewed {
+                    tracing::warn!(
+                        device = ?self.device,
+                        %error,
+                        "the executables a step wanted were not instantiated: its buckets stay eager"
+                    );
+                }
+            }
+            if runner.wants_warm()
+                && let Err(error) = runner.warm(background)
+            {
+                tracing::warn!(
+                    device = ?self.device,
+                    %error,
+                    "the capture a step wanted was not made: its calls stay eager"
+                );
+            }
+        }
     }
 
     /// Ends the thread's state once its queue closed: the capture thread and the runners, with
@@ -1939,7 +1980,7 @@ impl Thread {
         // What a runner captures itself is captured first, on this thread, before any request.
         for runner in &mut self.runners {
             runner
-                .warm()
+                .warm(background)
                 .inspect_err(|error| self.readiness.fail(number, error.to_string()))?;
         }
 
@@ -2287,7 +2328,7 @@ impl Thread {
         // replacements use zero-recapture `Graph::with_functions` retargeting; remaining changed
         // buckets are captured again over the instances that profiled them.
         if let Some((model, Some(profiled))) = remodel {
-            if !runner.prepare_resource(number, crate::runner::PrepareSpec::Model(model))? {
+            if !runner.prepare_resource(background, number, crate::runner::PrepareSpec::Model(model))? {
                 return Err(Error::Invariant(format!(
                     "runner {index} was profiled with the generation's model and does not \
                      compute with it"
@@ -2382,7 +2423,7 @@ impl Thread {
 
         let region = reshape.map(|reshape| reshape.regions.get(index).cloned().unwrap_or_default());
         let shaped = match (reshape, region) {
-            (Some(reshape), Some(region)) => runner.prepare_resource(
+            (Some(reshape), Some(region)) => runner.prepare_resource(background, 
                 number,
                 crate::runner::PrepareSpec::Shape {
                     options: &reshape.options,
@@ -2454,7 +2495,7 @@ impl Thread {
             graphs.adopt_profiles(profiles);
         }
         // The shape's graphs hold the planning region its measure sized (`Graphs::over`).
-        let ((capture, planning), all_buckets) = runner.reshaped_capture_pair()?;
+        let ((capture, planning), all_buckets) = runner.reshaped_capture_pair(background)?;
         let (ordered, hot_count) =
             crate::runner::buckets::order_for_update(&all_buckets, &uses, rank, ranks, true);
         let examined = adopted_profiles.is_some();

@@ -1672,7 +1672,6 @@ fn load_rank(
                     .into_iter()
                     .chain(crate::runner::Forward::eager_buckets(&profiled))
                     .collect();
-                graphs.set_defer_profile_symmetric(true);
                 let profiled_result = buckets.iter().try_for_each(|bucket| {
                     graphs
                         .profile_with(bucket, crate::runner::Forward::packages(&profiled), || {
@@ -1680,7 +1679,6 @@ fn load_rank(
                         })
                         .map(|_| ())
                 });
-                graphs.set_defer_profile_symmetric(false);
                 let deferred = graphs.take_deferred_profile_symmetric();
                 profiled_result?;
                 (graphs.profiles(), deferred)
@@ -2325,7 +2323,7 @@ fn load_rank(
             .max();
         if let Some(captured_peak) = captured_peak {
             let standing = pass.inputs.next_multiple_of(ops::allocator::ALIGNMENT) + captured_peak;
-            pass.plan.region.grow_to(standing)?;
+            pass.plan.region.grow_to(background, standing)?;
         }
         pass.plan.region.settle();
         platform::reclaim::flush(background)?;
@@ -2365,7 +2363,7 @@ fn load_rank(
             .context("stating the media calls the rank captures")?;
         let stream = Stream::with_least_priority(device)
             .with_context(|| format!("creating device {}'s stream", device.0))?;
-        let plan = MediaRunner::plan_load(
+        let plan = MediaRunner::plan_load(background, 
             &model,
             (&computes, &captures),
             &partitionings,
@@ -2548,7 +2546,7 @@ fn plan_load(
     let stream = Stream::with_least_priority(device)
         .with_context(|| format!("creating device {}'s stream", device.0))?;
     let growing_region = region.is_none();
-    let graphs = Graphs::load_planning(stream, Arc::clone(kernels), inputs, profiles, region)?;
+    let graphs = Graphs::load_planning(background, stream, Arc::clone(kernels), inputs, profiles, region)?;
 
     let member = match union {
         Some((group, targets, place, multiprocessors)) => model_runner.union_member(
@@ -2620,7 +2618,7 @@ fn plan_load(
         check_slot_alive()?;
         let first = graphs.first_uses(bucket, None, kernels, &used)?;
         let cost = graphs
-            .plan(&runner, bucket, kernels)
+            .plan(background, &runner, bucket, kernels)
             .with_context(|| format!("planning bucket {bucket} at the rank's load"))?;
         // The walk's time holds the plan entries' host work and their runs; the runs' own
         // share is `run_ms`.
@@ -2655,7 +2653,7 @@ fn plan_load(
         let full_peak = graphs.planning_peak(&all_buckets);
         if full_peak > region.bytes() {
             region
-                .grow_to(full_peak)
+                .grow_to(background, full_peak)
                 .context("sizing the planning region to the full profiled peak")?;
         }
     }
@@ -2734,7 +2732,6 @@ fn size_sanitizer_workspaces(
         .into_iter()
         .chain(crate::runner::Forward::eager_buckets(&runner))
         .collect();
-    graphs.set_defer_profile_symmetric(true);
     let result = buckets.iter().try_for_each(|bucket| {
         graphs
             .profile_with(bucket, crate::runner::Forward::packages(&runner), || {
@@ -2742,7 +2739,6 @@ fn size_sanitizer_workspaces(
             })
             .map(|_| ())
     });
-    graphs.set_defer_profile_symmetric(false);
     let _ = graphs.take_deferred_profile_symmetric();
     result.context("sizing sanitizer replay workspaces")?;
     let profiles = graphs.profiles();
@@ -2973,9 +2969,7 @@ fn widest_peaks(
         .into_iter()
         .chain(crate::runner::Forward::eager_buckets(&runner))
         .collect();
-    graphs.set_defer_profile_symmetric(true);
     let profiled = graphs.profile_buckets(&runner, &buckets);
-    graphs.set_defer_profile_symmetric(false);
     let deferred = graphs.take_deferred_profile_symmetric();
     profiled?;
     Ok(Some((

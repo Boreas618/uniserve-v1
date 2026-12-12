@@ -480,7 +480,7 @@ pub(super) fn reclaim_gpu_with_deadline(
 }
 
 fn reclaim_gpu_inner(
-    schedulers: &[Sender<Message>],
+    background: &Background, schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
     switch_host: &Mutex<ReclaimState>,

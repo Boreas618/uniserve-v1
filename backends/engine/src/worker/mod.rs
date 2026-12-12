@@ -1098,7 +1098,7 @@ pub(crate) fn planning(runner: &dyn Runner) -> crate::error::Result<crate::runne
     let captured = runner.buckets();
     match captured.is_empty() {
         true => runner.graphs().beside(),
-        false => runner.graphs().planning(&captured),
+        false => runner.graphs().planning(background, &captured),
     }
 }
 
@@ -1715,7 +1715,7 @@ impl Worker {
             runners
                 .iter()
                 .map(|runner| {
-                    let Some(instances) = runner.instances(&asked)? else {
+                    let Some(instances) = runner.instances(background, &asked)? else {
                         return Ok(None);
                     };
                     let graphs = runner.graphs();

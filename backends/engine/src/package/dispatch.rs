@@ -36,6 +36,7 @@ use service::lock;
 
 use super::host::{self, Files, Replaced, Runtime};
 use super::{Loaded, LoadedState, refused};
+use platform::Background;
 
 thread_local! {
     /// The instances this thread is inside a call of a package's kernel of, the base having made
@@ -284,7 +285,7 @@ fn launch(
 /// `extents` state that it writes part of its tensors is compared on those parts alone, which
 /// its arguments' values name before the candidate runs.
 pub(super) fn compute(
-    loaded: &mut LoadedState,
+    background: &Background, loaded: &mut LoadedState,
     key: &str,
     arguments: &[Argument],
     (written, extents): (&[u32], Option<&dyn ops::Extents>),

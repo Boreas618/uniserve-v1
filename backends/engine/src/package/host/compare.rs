@@ -218,7 +218,7 @@ impl Compare {
     }
 
     pub(crate) fn lend_module(
-        &self,
+        &self, background: &Background,
         runtime: &mut Runtime,
         handles: &mut Handles<ObjectEntry>,
         (key, arguments): (&str, &[Argument]),

@@ -233,7 +233,7 @@ pub(super) fn return_peer_borrowed_segments(
 /// `DualPool::free_slots` (`peer_borrowed == 0 && parked_owned > 0`), without issuing
 /// `Message::Bound`, evicting cached prefix blocks, or unmapping any live VA slot.
 pub(super) fn release_parked_owned_tail(
-    ctx: &ReleaseContext<'_>,
+    background: &Background, ctx: &ReleaseContext<'_>,
     inbox: &Sender<Message>,
     candidate: &mut ReclaimCandidate,
     info: DualLayout,
