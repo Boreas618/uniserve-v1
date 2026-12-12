@@ -200,7 +200,17 @@ struct Shared {
 /// so it serves ranks on any host of the domain. Where the driver has no fabric, a
 /// file descriptor serves the ranks of one process, which is what a main process
 /// is. The ranks must all take the same kind, so each states what it could do.
-int32_t map_storage(Transport& transport, const HlseGroup* group, char* error) {
+///
+/// The rank's storage is cleared on `stream`, the caller's own, and only that
+/// stream is drained. The device's context is shared by every epoch of the
+/// process and by the sanitizer, any of which may be capturing a graph on a
+/// stream of its own: the driver refuses a synchronization of the whole context
+/// while a stream of it captures (`CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED`), and
+/// a call on the context's default stream invalidates that capture.
+int32_t map_storage(Transport& transport, const HlseGroup* group, CUstream stream, char* error) {
+  if (stream == nullptr) {
+    return refuse(error, "expert_exchange clears its storage on the caller's stream");
+  }
   const int ranks = transport.ranks;
   CUresult status = CUDA_SUCCESS;
 
@@ -304,13 +314,14 @@ int32_t map_storage(Transport& transport, const HlseGroup* group, char* error) {
 
   // A peer's first flag must land in zeroed storage, so no rank writes before
   // every rank cleared its own.
-  status = cuMemsetD8(reinterpret_cast<CUdeviceptr>(own_base(transport)), 0, transport.window);
+  status = cuMemsetD8Async(reinterpret_cast<CUdeviceptr>(own_base(transport)), 0,
+                           transport.window, stream);
   if (status != CUDA_SUCCESS) {
-    return driver_refusal(error, "cuMemsetD8", status);
+    return driver_refusal(error, "cuMemsetD8Async", status);
   }
-  status = cuCtxSynchronize();
+  status = cuStreamSynchronize(stream);
   if (status != CUDA_SUCCESS) {
-    return driver_refusal(error, "cuCtxSynchronize", status);
+    return driver_refusal(error, "cuStreamSynchronize", status);
   }
   if (group->barrier(group->handle) != 0) {
     return refuse(error, "expert_exchange's ranks did not meet after clearing their storage");
@@ -648,7 +659,6 @@ int32_t check_shape(hlse_exchange_lifecycle* call) {
 
 extern "C" int32_t hlse_expert_exchange_create(hlse_exchange_lifecycle* call,
                                                    void* stream) {
-  (void)stream;
   if (call == nullptr) {
     return 1;
   }
@@ -674,7 +684,8 @@ extern "C" int32_t hlse_expert_exchange_create(hlse_exchange_lifecycle* call,
   transport->device = call->device;
   transport->row = row;
   transport->layout = layout_of(call->ranks, call->max_tokens, row, call->top);
-  const int32_t mapped = map_storage(*transport, call->group, call->error);
+  const int32_t mapped =
+      map_storage(*transport, call->group, reinterpret_cast<CUstream>(stream), call->error);
   if (mapped != 0) {
     unmap_storage(*transport);
     if (transport->base != 0) {
@@ -748,7 +759,6 @@ extern "C" int32_t hlse_expert_exchange_suspend(hlse_exchange_lifecycle* call,
 
 extern "C" int32_t hlse_expert_exchange_restore(hlse_exchange_lifecycle* call,
                                                     void* stream) {
-  (void)stream;
   if (call == nullptr || call->transport == nullptr || call->group == nullptr) {
     return 1;
   }
@@ -756,7 +766,7 @@ extern "C" int32_t hlse_expert_exchange_restore(hlse_exchange_lifecycle* call,
   if (transport->mapped) {
     return 0;
   }
-  return map_storage(*transport, call->group, call->error);
+  return map_storage(*transport, call->group, reinterpret_cast<CUstream>(stream), call->error);
 }
 
 extern "C" int32_t hlse_expert_exchange_release(hlse_exchange_lifecycle* call,

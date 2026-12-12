@@ -750,6 +750,24 @@ impl StorageClient {
         Ok(())
     }
 
+    /// Takes the room the sanitizer's refused requests on `device` lacked under
+    /// `sanitizer_config.memory_limit` since the last call: the most bytes by which one of them
+    /// stood above the limit, from the requests' exact sizes, and zero when none was refused or
+    /// the device has no sanitizer accounting.
+    pub(crate) fn take_sanitizer_refused_excess(&self, device: DeviceId) -> u64 {
+        self.sanitizer_accounting(device)
+            .map_or(0, |accounting| accounting.take_refused_excess())
+    }
+
+    /// Records that the sanitizer's worker refused a request which would have brought its
+    /// storage on `device` to `wanted` bytes, so [`Self::take_sanitizer_refused_excess`] states
+    /// the room that request lacked.
+    pub(crate) fn note_sanitizer_refused(&self, device: DeviceId, wanted: u64) {
+        if let Some(accounting) = self.sanitizer_accounting(device) {
+            accounting.note_refused(wanted);
+        }
+    }
+
     /// Queries the authoritative `storage::StorageTag::Sanitizer` bytes currently reserved for this
     /// deployment on `device` in Storage Server's `DeviceStorage`.
     pub(crate) fn sanitizer_usage(&self, device: DeviceId) -> Result<u64> {

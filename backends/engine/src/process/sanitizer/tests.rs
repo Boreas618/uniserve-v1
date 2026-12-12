@@ -2600,6 +2600,101 @@ fn project_published_row_prefix_matches_narrowed_subset_and_detects_fault() {
     }
 }
 
+/// A session selects its replay content within what its required storage leaves of
+/// `sanitizer_config.memory_limit`. Whatever room is left for the candidate's own storage, the
+/// content selected takes no more than the bytes that remain, and content is selected exactly
+/// while those bytes hold the smallest real batch, whose size the session states when they do
+/// not.
+#[test]
+fn replay_content_fits_what_the_candidate_room_leaves_down_to_the_smallest_real_batch() {
+    use super::poison::build_compact_poison_layout;
+    use super::replay::smallest_content_bytes;
+
+    let layout = test_cache_layout(64, 64);
+    let shape = ReplayShape {
+        max_model_len: 2048,
+        max_prefill_chunk: 512,
+        vocabulary: 32,
+        ..test_shape(8)
+    };
+    let batch = ReplayBatch {
+        seq: 7,
+        rows: (1_u64..=4)
+            .map(|id| {
+                let prefix: Vec<u32> = (0..507_u32).map(|pos| (pos + id as u32) % 30 + 1).collect();
+                sample_row(
+                    id,
+                    &prefix,
+                    &[1, 2, 3, 4],
+                    &[5, 6, 7, 8],
+                    ReplayKind::Decode,
+                )
+            })
+            .collect(),
+    };
+    let batches = std::slice::from_ref(&batch);
+
+    // The exact arena bytes a selected batch takes at its smallest; the test's ranks hold
+    // nothing else for a batch.
+    let unit = crate::storage::pool::layout::MAX_ALIGN;
+    let content_bytes = |selected: &ReplayBatch| -> u64 {
+        let plan = CalibratedPlan::build(selected, &shape, 64).unwrap();
+        build_compact_poison_layout(&layout, &plan.full.pages)
+            .total_bytes
+            .div_ceil(unit)
+            * unit
+    };
+    let select = |avail_bytes: u64| {
+        select_fitting_batch(
+            batches,
+            &layout,
+            &shape,
+            BatchLimits {
+                max_replay_tokens: 8192,
+                max_rows_cap: None,
+                avail_bytes,
+                prefer_verbatim: false,
+            },
+            |_, _| 0,
+        )
+    };
+
+    let smallest = smallest_content_bytes(batches, &layout, &shape, |_, _| 0)
+        .expect("the batch has a replayable row");
+    let whole = content_bytes(&batch);
+    assert!(
+        smallest < whole,
+        "a narrowed form is smaller than the whole batch"
+    );
+
+    // With no room left for a candidate the whole real batch is replayed verbatim.
+    let unnarrowed = select(whole).expect("the whole batch fits its own bytes");
+    assert_eq!(unnarrowed.rows, batch.rows);
+
+    // Every arena unit of room left for the candidate narrows what remains for the content.
+    for room in (0..=whole).step_by(unit as usize) {
+        let left = whole - room;
+        match select(left) {
+            Some(selected) => {
+                assert!(left >= smallest, "content was selected within {left} bytes");
+                assert!(
+                    content_bytes(&selected) <= left,
+                    "the selected content takes more than the {left} bytes left"
+                );
+                assert!(selected.rows.iter().all(|row| row.total_tokens() > 0));
+            }
+            None => assert!(
+                left < smallest,
+                "{left} bytes hold the smallest real batch ({smallest} bytes) yet none was selected"
+            ),
+        }
+    }
+
+    // The smallest real batch is the boundary itself.
+    assert_eq!(content_bytes(&select(smallest).unwrap()), smallest);
+    assert!(select(smallest - 1).is_none());
+}
+
 #[test]
 fn select_fitting_batch_prefers_lighter_dense_batch_over_heavier_compact_batch() {
     use crate::runner::buckets::Bucket;

@@ -615,6 +615,18 @@ pub(super) struct SanitizerLedger {
     pub(super) delta: DeltaLedger,
     pub(super) driver_bytes: u64,
     pub(super) explicit_bytes: u64,
+    /// The most bytes by which a refused request stood above `memory_limit` since the value was
+    /// last taken ([`SanitizerAccounting::take_refused_excess`]): the room the refused request
+    /// lacked, stated from the request's exact size.
+    pub(super) refused_excess: u64,
+}
+
+impl SanitizerLedger {
+    /// Records that a request which would have brought the sanitizer's storage to `wanted` bytes
+    /// was refused under `limit`.
+    fn refuse(&mut self, wanted: u64, limit: u64) {
+        self.refused_excess = self.refused_excess.max(wanted.saturating_sub(limit));
+    }
 }
 
 /// Dedicated Storage Server connection for an isolated in-process sanitizer scope on one GPU,
@@ -662,6 +674,19 @@ impl SanitizerAccounting {
         ledger.explicit_bytes = 0;
     }
 
+    /// Takes the most bytes by which a request refused since the last call stood above
+    /// `memory_limit`, and zero when none was refused. The sanitizer narrows its replay content
+    /// by this room before it asks again.
+    pub(super) fn take_refused_excess(&self) -> u64 {
+        std::mem::take(&mut lock(&self.ledger).refused_excess)
+    }
+
+    /// Records a request of `wanted` bytes that the sanitizer's worker refused under
+    /// `memory_limit` before it reached this ledger.
+    pub(super) fn note_refused(&self, wanted: u64) {
+        lock(&self.ledger).refuse(wanted, self.memory_limit);
+    }
+
     fn reserve_rpc(&self, device: DeviceId, bytes: u64, limit: u64) -> platform::Result<()> {
         match self.client.reserve(
             self.gpu,
@@ -692,13 +717,14 @@ impl SanitizerAccounting {
         limit: u64,
     ) -> crate::error::Result<()> {
         let effective_limit = self.memory_limit.min(limit);
+        let mut ledger = lock(&self.ledger);
         if bytes > effective_limit {
+            ledger.refuse(bytes, effective_limit);
             return Err(crate::error::Error::Unsupported(format!(
                 "sanitizer reservation of {bytes} bytes on {device} exceeds \
                  sanitizer_config.memory_limit ({effective_limit} bytes)"
             )));
         }
-        let mut ledger = lock(&self.ledger);
         let tracked = ledger
             .delta
             .committed_bytes()
@@ -708,6 +734,7 @@ impl SanitizerAccounting {
         } else {
             let next = bytes.max(tracked);
             if next > effective_limit {
+                ledger.refuse(next, effective_limit);
                 return Err(crate::error::Error::Unsupported(format!(
                     "sanitizer reservation of {next} bytes on {device} (explicit {bytes}, \
                      tracked {tracked}) exceeds sanitizer_config.memory_limit \
@@ -764,6 +791,7 @@ impl StorageAccounting for SanitizerAccounting {
         // Storage Server admission queue: fail fast immediately while leaving `ledger.delta`
         // untouched so refused raises never drift committed bytes.
         if delta_bytes > 0 && total_sanitizer > self.memory_limit {
+            ledger.refuse(total_sanitizer, self.memory_limit);
             return Err(platform::Error::Quota(format!(
                 "the {} storage on {device} ({total_sanitizer} bytes: {next_private} private + \
                  {} driver, {} explicit) exceeds sanitizer.memory_limit ({} bytes)",
@@ -817,6 +845,7 @@ impl StorageAccounting for SanitizerAccounting {
         // Commit `driver_bytes` ONLY after `window_end` succeeds at the Storage Server.
         ledger.driver_bytes = bytes;
         if total_sanitizer > self.memory_limit {
+            ledger.refuse(total_sanitizer, self.memory_limit);
             return Err(platform::Error::Quota(format!(
                 "the {} storage on {device} ({total_sanitizer} bytes: {private} private + \
                  {bytes} driver, {} explicit) exceeds sanitizer.memory_limit ({} bytes)",

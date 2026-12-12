@@ -515,7 +515,7 @@ Pre-switch in-process full-SM sanitizer configuration ([admin](admin.md#the-sani
 | --- | --- | --- |
 | `enabled` | `true` | Whether pre-switch `Sanitizer` verification runs before preparing generations and promoting successor epochs |
 | `timeout` | `"5m"` | Wall-clock deadline for one sanitizer verification pass (waiting for `ReplayBuffer` traffic, replay, and judgement); positive |
-| `memory_limit` | `"2GiB"` | Hard per-GPU outside-quota device storage limit booked under `QuotaClass::DeviceRoomOnly` (`StorageTag::Sanitizer`); positive |
+| `memory_limit` | `"2GiB"` | Hard per-GPU outside-quota device storage limit booked under `QuotaClass::DeviceRoomOnly` (`StorageTag::Sanitizer`); positive. It holds the storage the sanitizer requires (what loading the Gen 0 reference leaves on the GPU and the candidate's own modules, derived storage and activation region) and the replay content, which is selected within what the required storage leaves |
 | `replay_tokens` | `8192` | Maximum total prompt and decode tokens selected from `ReplayBuffer` per pass; positive |
 | `tolerance` | `2.0` | Fixed multiplier applied to the matched-sample natural noise floor in `NumericGate`; finite positive |
 
