@@ -383,8 +383,9 @@ impl Thread {
     /// life instead, so nothing a use may still address is released.
     fn retire(&mut self) {
         // Close every current collective launch barrier (including any attached dynamically via
-        // shape/model updates) before tearing down runners and communicators.
-        self.close_launch_barriers();
+        // shape/model updates) and end the runners' meetings before tearing down runners and
+        // communicators.
+        self.release_waiting_peers();
         let device = self.device;
         let mut runners = std::mem::take(&mut self.runners);
         let groups = std::mem::take(&mut self.groups);
@@ -2814,7 +2815,7 @@ impl Thread {
                     .settle(Status::Failed(Arc::new(sticky.clone())))
                     .unwrap_or_default();
                 self.sticky = Some(sticky);
-                self.close_launch_barriers();
+                self.release_waiting_peers();
                 for wake in subscribers {
                     wake();
                 }
@@ -2837,12 +2838,17 @@ impl Thread {
         }
     }
 
-    /// Permanently closes every runner's collective launch barriers so peer ranks cannot hang
-    /// after a sticky error or worker shutdown.
-    fn close_launch_barriers(&self) {
+    /// Permanently closes every runner's collective launch barriers and ends the meetings its
+    /// eager forwards wait in (`ops::collective::Meeting`), so peer ranks cannot hang waiting
+    /// for this rank after a sticky error or worker shutdown.
+    fn release_waiting_peers(&self) {
         for runner in &self.runners {
-            for barrier in runner.graphs().all_launch_barriers() {
+            let graphs = runner.graphs();
+            for barrier in graphs.all_launch_barriers() {
                 barrier.close();
+            }
+            for meeting in graphs.meetings() {
+                meeting.end("a rank of the group stopped serving");
             }
         }
     }
@@ -2862,8 +2868,9 @@ impl Thread {
 
 impl Drop for Thread {
     fn drop(&mut self) {
-        // Dynamically closes every current runner's collective launch barriers on panic/unwind so
-        // peer ranks waiting on barriers added after startup (e.g. reshape/remodel) wake promptly.
-        self.close_launch_barriers();
+        // Dynamically closes every current runner's collective launch barriers and ends its
+        // meetings on panic/unwind so peer ranks waiting on barriers added after startup (e.g.
+        // reshape/remodel) or in a meeting wake promptly.
+        self.release_waiting_peers();
     }
 }

@@ -19,8 +19,8 @@ use tensor::Tensor;
 use tensor::backend::Recording;
 
 use crate::base::{
-    ALIGNMENT, Allocation, Allocator, Branch, CaptureSession, ExchangeTransport, ExpertLoad, Meet,
-    Profiler,
+    ALIGNMENT, Allocation, Allocator, Branch, CaptureSession, ExchangeTransport, ExpertLoad,
+    Meeting, Profiler,
 };
 use crate::comparison::Comparison;
 use crate::kernel::Image;
@@ -136,9 +136,9 @@ pub(crate) struct State {
     /// handle for this device and expert group, borrowed from execution, which keeps it alive
     /// for as long as it is set.
     pub(crate) exchange: Option<ExchangeTransport>,
-    /// What an eager forward calls before each exchange launch to meet the other ranks of the
-    /// expert group on the host ([`Context::set_exchange`]).
-    pub(crate) meet: Option<Meet>,
+    /// Where an eager forward meets the expert group's other ranks in this process before each
+    /// exchange launch ([`Context::set_exchange`]).
+    pub(crate) meet: Option<Arc<Meeting>>,
     /// What launches the range markers of the modules a forward enters.
     pub(crate) profiler: Option<Arc<dyn Profiler>>,
     /// The counters the forwards' routed layers add their routes into ([`ExpertLoad`]),
@@ -937,31 +937,36 @@ impl Context {
     /// this device and expert group, which an exchange launch runs over
     /// ([`crate::collective::expert_exchange`]), and `None` withdraws it.
     ///
-    /// `meet`, when given, is called on the forward's thread before each exchange launch of a
-    /// context that launches, and returns once every rank of the expert group has called it, as
-    /// a group's meeting does before its collectives ([`Group::with_meet`]): an exchange launch
-    /// waits on its device for the same launch of every rank, so execution gives a warm-up
-    /// forward a `meet` that keeps every rank out of the waiting launch until each has finished
-    /// the first uses before it, and gives none once every kernel is ready.
+    /// `meeting`, when given, is where the expert group's ranks in this process meet before each
+    /// exchange launch of a context that launches outside a capture, as a group's ranks meet
+    /// before its collectives ([`Group::with_meet`]): an exchange launch waits on its device for
+    /// the same launch of every rank, so no rank launches before each has reached the launch.
+    /// An expert group with no other rank in this process gives none.
     ///
     /// A meta context launches nothing and needs neither. The transport is borrowed: execution
     /// keeps it valid, as the handle's constructor requires, for as long as it is set here.
-    pub fn set_exchange(&self, transport: Option<ExchangeTransport>, meet: Option<Meet>) {
+    pub fn set_exchange(
+        &self,
+        transport: Option<ExchangeTransport>,
+        meeting: Option<Arc<Meeting>>,
+    ) {
         let mut state = self.state();
         state.exchange = transport;
-        state.meet = meet;
+        state.meet = meeting;
     }
 
-    /// Replaces the meeting of this context's exchange launches ([`Self::set_exchange`]) and
-    /// keeps its transport; returns whether the context holds a transport, the only case in
-    /// which a launch calls the meeting.
+    /// Every meeting an eager forward of this context waits in: that of each axis's group
+    /// ([`Group::with_meet`]) and that of its expert exchange ([`Self::set_exchange`]).
     ///
-    /// Execution gives a meeting to forwards that launch eagerly while some kernel before an
-    /// exchange may still be used for the first time, and withdraws it when they end.
-    pub fn set_exchange_meet(&self, meet: Option<Meet>) -> bool {
-        let mut state = self.state();
-        state.meet = meet;
-        state.exchange.is_some()
+    /// Execution ends them ([`Meeting::end`]) when this context's rank stops, so the other ranks
+    /// do not wait for it.
+    pub fn meetings(&self) -> Vec<Arc<Meeting>> {
+        let state = self.state();
+        let groups = state
+            .axes
+            .iter()
+            .filter_map(|(group, _, _)| group.as_ref()?.meeting().cloned());
+        groups.chain(state.meet.clone()).collect()
     }
 
     /// What launches the range markers of the modules a forward enters, or `None`.

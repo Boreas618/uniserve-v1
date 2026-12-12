@@ -46,6 +46,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use ops::collective::Meeting;
 use serde::{Deserialize, Serialize};
 use service::{Connection, Endpoint, Listener, lock, poll_fd, readable_fd, wait_until};
 
@@ -91,6 +92,23 @@ impl AbortSignal {
     }
 }
 
+/// The meeting of `ranks` ranks of this process before each device launch in which they wait
+/// for one another ([`Meeting`]), ended when the epoch of the calling thread is cancelled: a rank
+/// of an epoch that stops does not come, and the ranks waiting for it must not wait on.
+pub(crate) fn meeting(ranks: usize) -> Arc<Meeting> {
+    let meeting = Meeting::new(ranks);
+
+    if let Some(cancel) = current_cancel() {
+        let ended = Arc::downgrade(&meeting);
+        cancel.on_cancel(move || {
+            if let Some(meeting) = ended.upgrade() {
+                meeting.end("the epoch of the group's ranks was cancelled");
+            }
+        });
+    }
+    meeting
+}
+
 /// One member's connections to every other member of a group.
 pub(crate) struct HostGroup {
     /// This member's index in the group.
@@ -107,6 +125,9 @@ pub(crate) struct HostGroup {
     /// `round` or had an `expert_join(round)` claimed for delivery by another local union member.
     /// Shared across all local members of the group to prevent redundant `N*(N-1)` join broadcasts.
     peer_rounds: Arc<[AtomicU64]>,
+    /// Where the group's members in this process meet before each device launch in which they
+    /// wait for one another ([`HostGroup::meeting`]); shared by them.
+    meeting: Arc<Meeting>,
 }
 
 /// The [`Rendezvous::formation`] of the group an epoch's serving ranks form.
@@ -152,6 +173,7 @@ impl HostGroup {
 
         let abort = Arc::new(AbortSignal::new()?);
         let peer_rounds: Arc<[AtomicU64]> = (0..size).map(|_| AtomicU64::new(0)).collect();
+        let meeting = meeting(size);
         Ok(socket_pairs(size)?
             .into_iter()
             .enumerate()
@@ -161,6 +183,7 @@ impl HostGroup {
                 peers: Mutex::new(peers),
                 abort: Arc::clone(&abort),
                 peer_rounds: Arc::clone(&peer_rounds),
+                meeting: Arc::clone(&meeting),
             })
             .collect())
     }
@@ -250,6 +273,7 @@ impl HostGroup {
 
         let abort = Arc::new(AbortSignal::new()?);
         let peer_rounds: Arc<[AtomicU64]> = (0..size).map(|_| AtomicU64::new(0)).collect();
+        let meeting = meeting(held.len());
         Ok(groups
             .into_iter()
             .zip(held)
@@ -259,6 +283,7 @@ impl HostGroup {
                 peers: Mutex::new(peers),
                 abort: Arc::clone(&abort),
                 peer_rounds: Arc::clone(&peer_rounds),
+                meeting: Arc::clone(&meeting),
             })
             .collect())
     }
@@ -273,10 +298,20 @@ impl HostGroup {
         self.size
     }
 
+    /// Where the group's members in this process meet on the host before each device launch in
+    /// which they wait for one another, as the members of an expert union do before each launch
+    /// of their exchange (`ops::Context::set_exchange`); `None` for a group with one member in
+    /// this process, which meets no one.
+    pub(crate) fn meeting(&self) -> Option<Arc<Meeting>> {
+        (self.meeting.ranks() > 1).then(|| Arc::clone(&self.meeting))
+    }
+
     /// Aborts this host group's local members immediately, waking any sibling rank currently
-    /// blocked in a collective without affecting any other epoch slot or host group.
+    /// blocked in a collective or in the group's meeting without affecting any other epoch slot
+    /// or host group.
     pub(crate) fn abort(&self) {
         self.abort.trigger();
+        self.meeting.end("the host group of the ranks was aborted");
     }
 
     /// Returns whether [`HostGroup::abort`] has been triggered on this group.
@@ -1525,5 +1560,71 @@ mod tests {
             "abort wakeup took {:?}",
             began.elapsed()
         );
+    }
+
+    /// The members of a host group that this process holds share one meeting, in which a member
+    /// that reached a launch waits for every other one, and a group with one member here meets
+    /// no one.
+    #[test]
+    fn the_members_of_a_host_group_in_this_process_share_one_meeting() {
+        let alone = HostGroup::local(1).unwrap();
+        assert!(alone[0].meeting().is_none());
+
+        let members = HostGroup::local(2).unwrap();
+        let meetings: Vec<Arc<Meeting>> = members
+            .iter()
+            .map(|member| member.meeting().expect("two members meet"))
+            .collect();
+        assert!(Arc::ptr_eq(&meetings[0], &meetings[1]));
+        assert_eq!(meetings[0].ranks(), 2);
+
+        // One round: each member passes once both have arrived.
+        std::thread::scope(|scope| {
+            let other = scope.spawn(|| meetings[1].meet());
+            meetings[0].meet().expect("the round completes");
+            other.join().unwrap().expect("the round completes");
+        });
+    }
+
+    /// A rank that waits in a meeting for a rank of a cancelled epoch is released when the epoch
+    /// is cancelled, and so is a rank waiting for a member of an aborted host group: neither
+    /// waits for a rank that will not come.
+    #[test]
+    fn a_meeting_ends_when_its_epoch_is_cancelled_or_its_host_group_is_aborted() {
+        use crate::process::control::host::EpochContext;
+
+        // The meeting of an epoch's ranks, made on a thread of the epoch.
+        let cancel = Arc::new(CancelSignal::default());
+        let mut epoch = EpochContext::default();
+        epoch.cancel = Some(Arc::clone(&cancel));
+        let of_epoch = {
+            let _entered = epoch.enter();
+            meeting(2)
+        };
+
+        // The meeting of a host group no epoch cancels.
+        let members = HostGroup::local(2).unwrap();
+        let of_group = members[0].meeting().expect("two members meet");
+
+        std::thread::scope(|scope| {
+            let waits_for_epoch = scope.spawn(|| of_epoch.meet());
+            let waits_for_group = scope.spawn(|| of_group.meet());
+
+            // Whether an end finds its rank already waiting or not yet arrived, the rank fails.
+            cancel.trigger();
+            members[1].abort();
+
+            let cancelled = waits_for_epoch.join().unwrap().unwrap_err();
+            assert!(
+                cancelled.to_string().contains("was cancelled"),
+                "{cancelled}"
+            );
+            let aborted = waits_for_group.join().unwrap().unwrap_err();
+            assert!(aborted.to_string().contains("was aborted"), "{aborted}");
+        });
+
+        // A rank that arrives after the end fails at once.
+        assert!(of_epoch.meet().is_err());
+        assert!(of_group.meet().is_err());
     }
 }
