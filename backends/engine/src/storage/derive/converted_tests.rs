@@ -329,6 +329,80 @@ fn all_links(count: u8) -> Vec<LinkBandwidth> {
         .collect()
 }
 
+/// A predecessor may use an encoding this engine cannot read. The daemon must receive
+/// the failure even when the names of all the affected fields exceed a control frame.
+#[test]
+fn the_daemon_receives_a_large_weight_conversion_failure() {
+    use proto::request::wire::{EngineState, FromEngine, State, from_engine};
+    use service::{Connection, Message};
+
+    let directory = tempfile::tempdir().unwrap();
+    let checkpoint = checkpoint(directory.path());
+    let whole = stack(&checkpoint, 0, 64);
+    let half = stack(&checkpoint, 0, 32);
+    let count = 128;
+    let name = "w".repeat(FromEngine::MAX_BYTES / count / half.regions.len());
+    let rank = |device: u8, key: &WeightKey| {
+        let storages = (0..count)
+            .map(|index| {
+                let record =
+                    storage::key::device_weight(&storage::Key([index as u8; 32]), &gpu(device));
+                let mut weight = storage(key, record).unwrap();
+                for field in &mut weight.layout.fields {
+                    field.tensor = format!("{index}.{}.{name}", field.tensor);
+                    if let Encoding::Encoded { name, group, .. } = &mut field.encoding {
+                        *group = format!("{index}.{group}");
+                        if device == 0 {
+                            *name = "unknown".to_owned();
+                        }
+                    }
+                }
+                weight
+            })
+            .collect();
+        Rank {
+            gpu: Some(gpu(device)),
+            storages,
+        }
+    };
+    let request = Request {
+        source: Epoch {
+            ranks: vec![rank(0, &whole)],
+        },
+        target: Epoch {
+            ranks: vec![rank(1, &half)],
+        },
+        gpus: vec![gpu(1)],
+        bandwidths: storage::protocol::Bandwidths {
+            links: all_links(2),
+            ..Default::default()
+        },
+        task_ns: 0,
+    };
+    let manifest = Manifest::compute(&request).unwrap();
+    let Err(error) = crate::storage::derive::part((&request, &manifest), 0, count) else {
+        panic!("the source encoding cannot be converted");
+    };
+    let (mut engine, mut daemon) = Connection::pair().unwrap();
+    engine
+        .deliver(&FromEngine {
+            kind: Some(from_engine::Kind::State(State {
+                state: EngineState::Failed as i32,
+                error: error.to_string(),
+                ..Default::default()
+            })),
+        })
+        .unwrap();
+    let Some(from_engine::Kind::State(state)) = daemon.recv_next::<FromEngine>().unwrap().kind
+    else {
+        panic!("the daemon must receive the failed state");
+    };
+    assert_eq!(
+        state.error,
+        "the copy manifest covers 128 weights without a conversion. The first is on rank 0 in storage 0 with 2 fields"
+    );
+}
+
 /// Stages `weight.reads` from `images` (keyed by `(source_rank, source_storage)`) and runs
 /// `weight.runs.apply`, asserting byte-exact equality with `expected`.
 fn assert_converted_bytes(
