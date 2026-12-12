@@ -621,7 +621,7 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
             a.span
         };
         let pairs = if has_rope { a.cos.width() } else { 0 };
-        let (capability, _) = compute::properties()?.capability;
+        let capability = crate::triton::capability_major();
         let cache_dtype = keys.blocks.dtype();
         let unit_fp8 = trtllm_unit_fp8(
             self.tactic,
@@ -708,7 +708,7 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
                 && a.query_weight.strides() == [1]
                 && q_stride.is_multiple_of(4));
         let num_pages = keys.blocks.shape()[0].min(values.blocks.shape()[0]);
-        let fast_128 = capability >= 9
+        let fast_128 = capability.is_some_and(|major| major >= 9)
             && head_dim == 128
             && query_ok_128
             && a.key.dtype() == DType::Bf16
@@ -744,7 +744,7 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
             stated(a.queries, &values.queries),
         );
         let slots = owned(NAME, a.slots, &keys, placed, tokens)?;
-        let fast_bf16 = capability >= 9
+        let fast_bf16 = capability.is_some_and(|major| major >= 9)
             && has_query
             && has_rope
             && !a.interleaved
@@ -817,7 +817,7 @@ fn try_launch_rope_kv_write_chunk(
     tactic: AttentionTactic,
     a: &mut RopeKvWriteArgs<'_>,
     (chunk_start, chunk_len): (usize, usize),
-    (tokens, pairs, capability): (usize, usize, u32),
+    (tokens, pairs, capability): (usize, usize, Option<u32>),
 ) -> Result<bool> {
     const NAME: &str = "rope_kv_write";
 
@@ -999,8 +999,8 @@ impl Kernel<RopeKvWrite> for BuiltinRopeKvWrite {
         let has_rope = validate_rope_pair(NAME, a.cos, a.sin)?;
         let pairs = if has_rope { a.cos.width() } else { 0 };
         let kv_stride = a.kv.strides()[0];
-        let (capability, _) = compute::properties()?.capability;
-        let common_fast_128 = capability >= 9
+        let capability = crate::triton::capability_major();
+        let common_fast_128 = capability.is_some_and(|major| major >= 9)
             && head_dim == 128
             && a.kv.dtype() == DType::Bf16
             && matches!(a.key_weights.dtype(), DType::F32 | DType::Bf16)

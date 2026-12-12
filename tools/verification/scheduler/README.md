@@ -51,6 +51,13 @@ RUST_LOG=engine::scheduler::steps=debug cargo test -p testkit --test scheduler -
 .venv/bin/python tools/verification/scheduler/scripts/steps.py suite.out --work artifacts/verification/scheduler/steps
 ```
 
+The worker's half of A1 to A4: the engine's worker group of two ranks on two hosts, replayed against recorded completions, batches and stamped requests in every interleaving the recordings allow, with every obligation checked after every step (`backends/engine/tests/it/obligations.rs`). A build without optimization takes tens of minutes over its thousands of interleavings, so its cases exist only with the engine's `verification` feature, and the suite's `obligations` part builds them with optimization.
+
+```bash
+just verify-obligations    # tools/verification/scripts/runner.py suite scheduler obligations
+cargo test --release -p engine --features verification --test it -- obligations::
+```
+
 ## The properties
 
 | Property | States | Formulas |

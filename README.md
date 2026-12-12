@@ -168,11 +168,14 @@ Routes are served by the built-in WebAssembly protocol handlers (`packages/proto
 just lint                                               # cargo fmt, clippy -D warnings, ruff
 just test-rust                                          # Rust unit and integration tests
 just verify-enumeration                                 # Exhaustive updater enumeration against Updater.tla (optimized build)
+just verify-obligations                                 # Engine workers through every interleaving of their recordings against A1-A4 (optimized build)
 just test-python-fast                                   # CPU-only Python unit tests
 just test-python-kernels                                # GPU checks of the built-in kernel package
 just test-python-gpu                                    # GPU e2e suite (1 xdist worker per GPU)
 VERUS_THREADS=16 tools/verification/scripts/verus_core.sh  # In-place Verus verification of core/
 ```
+
+Release acceptance runs `just verify-obligations` together with `just test-rust`: the worker obligations replays are Rust tests of the engine, and `just test-rust` leaves them out only because a build without optimization takes tens of minutes over their interleavings.
 
 For benchmarking and reproducible quality evaluation, build `hlse-eval`:
 
