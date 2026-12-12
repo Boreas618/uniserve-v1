@@ -139,8 +139,8 @@ fn default_true() -> bool {
 pub struct ReplayFilter {
     /// Maximum total tokens summed across all returned batches (`sanitizer_config.replay_tokens`).
     pub max_total_tokens: usize,
-    /// Optional upper bound on any single row's total token length (bounded by `Sanitizer`
-    /// `memory_limit` / KV capacity).
+    /// Optional upper bound on any single row's total token length (the model's context
+    /// length and its follow-up tokens).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_row_tokens: Option<usize>,
     /// Maximum number of batches to return.

@@ -2100,14 +2100,14 @@ mod tests {
 
         // Failing rank 0 must preserve its exact `Error::Quota` variant verbatim.
         let r0_err = resolve_phase3_exchange::<()>(
-            Err(Error::Quota("sanitizer exceeds memory_limit".into())),
+            Err(Error::Quota("the sanitizer storage was refused".into())),
             &recv,
             ranks,
             num_granules,
         )
         .unwrap_err();
         assert!(
-            matches!(r0_err, Error::Quota(ref msg) if msg.contains("sanitizer exceeds memory_limit")),
+            matches!(r0_err, Error::Quota(ref msg) if msg.contains("the sanitizer storage was refused")),
             "expected preserved Error::Quota, got {r0_err:?}"
         );
 
