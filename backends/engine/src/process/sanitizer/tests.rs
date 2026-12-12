@@ -454,8 +454,9 @@ fn calibrated_plan_multi_row_and_single_row_warmup() {
     );
     assert_eq!(plan.full.scored_step_count(), 1 + FOLLOWUP_DECODE_STEPS);
 
-    // Three row indices take two bits: the last row is alone on the set side of the high bit.
-    let odd = CalibratedPlan::build(&sample_multi_row_batch(9, 3), &shape, 16).unwrap();
+    // Three row indices take two bits: the last row is alone on the set side of the high bit. (A
+    // deployment whose decode steps run three rows replays the three real rows as they are.)
+    let odd = CalibratedPlan::build(&sample_multi_row_batch(9, 3), &test_shape(3), 16).unwrap();
     assert_eq!(
         halves_of(&odd),
         vec![
@@ -465,11 +466,19 @@ fn calibrated_plan_multi_row_and_single_row_warmup() {
     );
 
     // Two row indices take one bit, so a two-row batch has a single bisection.
-    let pair = CalibratedPlan::build(&sample_multi_row_batch(10, 2), &shape, 16).unwrap();
+    let pair = CalibratedPlan::build(&sample_multi_row_batch(10, 2), &test_shape(2), 16).unwrap();
     assert_eq!(
         halves_of(&pair),
         vec![(BisectionKind::RowBit { bit: 0 }, vec![vec![1], vec![2]])]
     );
+
+    // Where decode steps run four rows or more, fewer real rows are placed again in four rows,
+    // the width the bound is designed for, and divided as a four-row batch is.
+    for real in 1..=3 {
+        let placed = CalibratedPlan::build(&sample_multi_row_batch(11, real), &shape, 16).unwrap();
+        assert_eq!((placed.real_rows(), placed.batch.rows.len()), (real, 4));
+        assert_eq!(halves_of(&placed), halves_of(&plan), "{real} real rows");
+    }
 
     // Verify `candidate_buckets` covers every bucket across all halved shrink sizes.
     let (all, max_slots) = candidate_buckets(&[batch], &shape, 16).unwrap();
@@ -478,7 +487,8 @@ fn calibrated_plan_multi_row_and_single_row_warmup() {
         assert!(all.contains(bucket));
     }
 
-    // Single-row B = 1 warmup: splits real prefill tokens T/2 + T/2 without synthetic fallback.
+    // Single-row B = 1 warmup on a deployment whose decode steps run one row: splits real prefill
+    // tokens T/2 + T/2 without synthetic fallback.
     let warmup = ReplayBatch {
         seq: 8,
         rows: vec![sample_row(
@@ -489,7 +499,7 @@ fn calibrated_plan_multi_row_and_single_row_warmup() {
             ReplayKind::Prefill,
         )],
     };
-    let single_plan = CalibratedPlan::build(&warmup, &shape, 16).expect("build B=1 plan");
+    let single_plan = CalibratedPlan::build(&warmup, &test_shape(1), 16).expect("build B=1 plan");
     assert_eq!(single_plan.full.slots, 1);
     assert_eq!(
         halves_of(&single_plan),
@@ -890,7 +900,10 @@ fn select_fitting_batch_takes_the_widest_form_within_the_replay_tokens() {
         limits(4 * per_row),
     )
     .expect("four rows fit four rows' tokens");
-    assert_eq!(four.rows, batch.rows[..4].to_vec());
+    // The four rows are a verbatim prefix of the order a plan replays the batch in.
+    assert_eq!(four.rows.len(), 4);
+    let whole = CalibratedPlan::build(&batch, &shape, page).unwrap();
+    assert!(is_verbatim_row_prefix(&four, &whole.batch));
 
     // A budget below one row's tokens selects nothing.
     assert!(select_fitting_batch(&[batch], &shape, page, limits(per_row - 1)).is_none());
@@ -931,11 +944,13 @@ fn select_fitting_batch_takes_the_widest_form_within_the_replay_tokens() {
 
 #[test]
 fn half_batches_preserve_original_poison_pool_slots_for_asymmetric_lengths() {
+    // A deployment whose decode steps run two rows replays the two real rows as they are, without
+    // placing them again to reach the design width.
     let shape = ReplayShape {
         max_model_len: 4096,
         prefill: std::borrow::Cow::Borrowed("prefill"),
         decode: std::borrow::Cow::Borrowed("decode"),
-        decode_rows: 4,
+        decode_rows: 2,
         drafts: 3,
         max_prefill_chunk: 512,
         vocabulary: 1024,
@@ -1833,25 +1848,29 @@ fn select_fitting_batch_trims_long_prefix_before_halving_row_count() {
     }
 
     // 2b. Under the exact same budget with `prefer_verbatim = true` (cross-epoch succession
-    //     comparing against a predecessor's published `GoldenRef`), narrowing to 2 verbatim rows
-    //     strictly beats trimming 4 rows so `is_verbatim_row_prefix` stays true and `NumericGate`
-    //     comparison is preserved instead of forcing `Uncompared("rebuilding GoldenRef")`. The
-    //     successor selects from the batch its predecessor published, which a plan lays out in
-    //     the canonical order of its rows.
+    //     comparing against a predecessor's published `GoldenRef`), a verbatim row prefix would
+    //     beat trimming, but a prefix of fewer than four real rows is still replayed in four
+    //     placed rows: two verbatim rows placed twice take as many tokens as all four, which the
+    //     budget does not hold. The succession therefore takes the four trimmed rows, as the first
+    //     calibration does. The successor selects from the batch its predecessor published, which
+    //     a plan lays out in the canonical order of its rows.
     let published = CalibratedPlan::build(&long_batch, &shape, 64)
         .unwrap()
         .batch;
-    let succession_verbatim = select_fitting_batch(
+    let succession = select_fitting_batch(
         std::slice::from_ref(&published),
         &shape,
         64,
         limits(tokens_4x256, true),
     )
-    .expect("verbatim 2-row prefix must fit under succession budget");
-    assert_eq!(succession_verbatim.rows.len(), 2);
+    .expect("the trimmed four rows fit the succession budget");
+    assert_eq!(succession.rows.len(), 4);
     assert!(
-        is_verbatim_row_prefix(&succession_verbatim, &published),
-        "succession selection must preserve verbatim row prefix over token trimming"
+        succession
+            .rows
+            .iter()
+            .all(|row| row.prefix_tokens.len() == 256),
+        "no verbatim prefix fits once placed at the design width, so the rows are trimmed"
     );
 
     // Every bucket required by the trimmed 4-row plan must be covered by `candidate_buckets`.
@@ -1997,6 +2016,7 @@ fn publish_calibration_never_emits_zero_baseline_and_reuses_existing_calibrated_
             eps_nat_max: cal.eps_nat_max,
             eps_nat_mean: cal.eps_nat_mean,
             calibration_requests: cal.requests,
+            calibration_placements: cal.placements,
             max_bound: (DEFAULT_SANITIZER_TOLERANCE * cal.eps_nat_max.max(EPS_MIN_NATS))
                 .min(CATASTROPHIC_JS_CAP),
             mean_bound: (DEFAULT_SANITIZER_TOLERANCE * cal.eps_nat_mean.max(EPS_MIN_NATS))
@@ -2446,8 +2466,9 @@ fn expert_union_replay_plan_and_candidate_buckets_stamp_exact_per_step_capacity(
         plan.full.buckets
     );
 
-    // Single-row prefill (`prefill_greedy/1 rows/48 tokens/48 expert rows`) matches the exact
-    // DEP4 shape that previously failed `forward_step` when un-stamped (`capacity == 0`).
+    // A single real prefill row of 48 tokens is placed four times to reach the design width, so
+    // its prefill step is `prefill_greedy/4 rows/192 tokens`, stamped with its exact 192 expert
+    // rows like every other step of an expert union (`capacity == 0` failed `forward_step`).
     let single_row = ReplayBatch {
         seq: 701,
         rows: vec![sample_row(
@@ -2464,10 +2485,10 @@ fn expert_union_replay_plan_and_candidate_buckets_stamp_exact_per_step_capacity(
     let expected_prefill = crate::runner::buckets::Bucket::step(
         "prefill",
         crate::batch::StepMode::PREFILL_GREEDY,
-        1,
-        48,
+        4,
+        192,
     )
-    .at_capacity(48);
+    .at_capacity(192);
     assert!(
         single_plan.full.buckets.contains(&expected_prefill),
         "expected {expected_prefill} in single-row DEP plan: {:?}",
@@ -2623,7 +2644,7 @@ fn reassemble_preserves_speculative_lengths_and_filters_diverged_multi_row_slots
             FOLLOWUP_DECODE_STEPS * shape.stride() as usize,
             "diverged slot must be excluded on all {FOLLOWUP_DECODE_STEPS} follow-up decode steps"
         );
-        let cal = tally.into_calibration(1, 1, 1);
+        let cal = tally.into_calibration(1, 1, 1, 1);
         assert!(
             cal.eps_nat_max < 1e-3,
             "diverged slot's shifted logits leaked into multi-row eps_nat_max: {}",
@@ -3409,7 +3430,7 @@ fn incomplete_replay_coverage_and_zero_row_calibration_are_refused() {
 
     // 4. Zero-row and incomplete calibrations MUST produce `NaN` (never `0.0` noise), survive
     //    `merge_calibration_baselines`, and be refused by `evaluate_gate`.
-    let zero_cal = GateTally::default().into_calibration(1, 1, 1);
+    let zero_cal = GateTally::default().into_calibration(1, 1, 1, 1);
     assert_eq!(zero_cal.rows, 0);
     assert!(zero_cal.eps_nat_max.is_nan());
     assert!(zero_cal.eps_nat_mean.is_nan());
@@ -4084,9 +4105,10 @@ fn self_calibration_takes_maximum_and_mean_over_every_row_of_every_batch_and_bis
     let mean = divergences.iter().sum::<f64>() / divergences.len() as f64;
 
     // One captured decode step and `D` follow-up steps score every row of a batch; each of the
-    // two bisections of a batch scores them once.
+    // two bisections of a batch scores them once. The three-row batch is placed in four rows,
+    // the width the bound is designed for.
     let scored_steps = 1 + FOLLOWUP_DECODE_STEPS;
-    assert_eq!(divergences.len(), 2 * scored_steps * (4 + 4 + 3));
+    assert_eq!(divergences.len(), 2 * scored_steps * (4 + 4 + 4));
 
     let pinned_full = run_replay_steps(&mut golden, &pinned.full, None).unwrap();
     let calibration =
@@ -4173,18 +4195,20 @@ fn calibration_batches_join_in_their_widest_form_the_pinned_ranks_hold() {
     assert!(is_verbatim_row_prefix(&unbounded[1].batch, &widest.batch));
 
     // The calibrated batches stay within the replay token budget together: once the pinned
-    // batch and sequences 2 and 3 are counted, sequence 5 has room for two of its rows only.
+    // batch and sequences 2 and 3 are counted, sequence 5 has room for two of its rows only, and
+    // fewer than four real rows are still replayed in four placed rows, so it stays out.
     let row_tokens = batches[0].rows[0].total_tokens();
     let budget = 14 * row_tokens;
     let bounded = calibration_batches(&batches, &pinned, &shape, page, budget, everything);
-    assert_eq!(chosen(&bounded), vec![(2, 4), (3, 4), (5, 2)]);
+    assert_eq!(chosen(&bounded), vec![(2, 4), (3, 4)]);
     let replayed: usize = std::iter::once(&pinned)
         .chain(&bounded)
         .map(|plan| plan.batch.total_tokens())
         .sum();
     assert!(replayed <= budget);
 
-    // A batch whose buckets the ranks' activation memory does not hold stays out.
+    // A batch whose buckets the ranks' activation memory does not hold stays out: memory that
+    // holds steps of two rows only holds no form, since every form replays four placed rows.
     let small_steps_only = |plan: &CalibratedPlan| plan.all_buckets.iter().all(|b| b.rows <= 2);
     let narrow = calibration_batches(
         &batches,
@@ -4194,7 +4218,7 @@ fn calibration_batches_join_in_their_widest_form_the_pinned_ranks_hold() {
         usize::MAX,
         small_steps_only,
     );
-    assert_eq!(chosen(&narrow), vec![(2, 2), (3, 2), (5, 2)]);
+    assert!(chosen(&narrow).is_empty());
 
     // A session started with its pinned batch alone calibrates that batch only.
     let only_pinned = calibration_batches(
@@ -4244,6 +4268,7 @@ fn published_calibration_states_its_sample_and_is_reused_with_it() {
         batches: 2,
         bisections: 4,
         requests: 4,
+        placements: 4,
         non_finite_rows: 0,
     };
 
@@ -4270,6 +4295,7 @@ fn published_calibration_states_its_sample_and_is_reused_with_it() {
         batches: 1,
         bisections: 2,
         requests: 2,
+        placements: 4,
         non_finite_rows: 0,
     };
     let merged = merge_calibration_baselines([published, successor]);
@@ -4300,6 +4326,7 @@ fn published_calibration_states_its_sample_and_is_reused_with_it() {
             batches: 0,
             bisections: 0,
             requests: 0,
+            placements: 0,
             non_finite_rows: 0,
         }
     );
@@ -4663,7 +4690,7 @@ fn arrival_orders(count: usize) -> Vec<Vec<usize>> {
 #[test]
 fn the_same_rows_are_judged_alike_whatever_order_they_arrived_in() {
     let shape = test_shape(16);
-    let layout = test_cache_layout(64, 4);
+    let page = 64;
     let rows = prompts_of_mixed_lengths();
 
     let mut golden = SimulatedModel::new(16);
@@ -4679,21 +4706,23 @@ fn the_same_rows_are_judged_alike_whatever_order_they_arrived_in() {
             seq: 40,
             rows: order.iter().map(|&index| rows[index].clone()).collect(),
         };
-        // A row cap below the batch narrows it, so which rows are kept is part of the verdict.
+        // A token budget below the batch's 122 tokens narrows it, so which rows are kept is part
+        // of the verdict.
         let selected = select_fitting_batch(
             std::slice::from_ref(&batch),
-            &layout,
             &shape,
+            page,
             BatchLimits {
-                max_replay_tokens: 8192,
-                max_rows_cap: Some(8),
-                avail_bytes: u64::MAX,
+                max_replay_tokens: 90,
                 prefer_verbatim: false,
             },
-            |_, _| 0,
         )
-        .expect("eight rows fit");
-        let plan = CalibratedPlan::build(&selected, &shape, layout.positions).unwrap();
+        .expect("a narrowed form fits");
+        assert!(
+            selected.rows.len() < rows.len(),
+            "the budget narrows the batch"
+        );
+        let plan = CalibratedPlan::build(&selected, &shape, page).unwrap();
         replayed.insert(batch_digest(&plan.batch));
 
         let (metrics, verdict, calibrated) = drive_candidate_verification(
@@ -4753,13 +4782,13 @@ impl ReplaySide for PositionRecorder {
 }
 
 /// A row's logits vary with its position in a step, so calibration replays every row of a batch
-/// of three or more rows at two different positions at least: the full batch and its halves
-/// together never pin a row to one place. (A two-row batch has one-row halves, so its first row
-/// has only one place to run in.)
+/// at two different positions at least: the full batch and its halves together never pin a row
+/// to one place. A batch of fewer real rows than the design width places them in that width
+/// first, so even a single real row runs at several positions.
 #[test]
 fn calibration_runs_every_row_at_two_positions_at_least() {
     let shape = test_shape(32);
-    for rows in 3..=17 {
+    for rows in 1..=17 {
         let plan = CalibratedPlan::build(&sample_multi_row_batch(50, rows), &shape, 16).unwrap();
         let mut golden = PositionRecorder {
             model: SimulatedModel::new(16),
@@ -4780,7 +4809,8 @@ fn calibration_runs_every_row_at_two_positions_at_least() {
             calibrated,
             "{rows} rows: a drifting candidate is calibrated against"
         );
-        assert_eq!(golden.positions.len(), rows, "{rows} rows");
+        // A batch of one or two real rows places them in the design width.
+        assert_eq!(golden.positions.len(), rows.max(4), "{rows} rows");
         for (row, positions) in &golden.positions {
             assert!(
                 positions.len() >= 2,
@@ -4788,4 +4818,61 @@ fn calibration_runs_every_row_at_two_positions_at_least() {
             );
         }
     }
+}
+
+/// A real batch of fewer rows than the natural-noise bound is designed for is calibrated at the
+/// design width: its real rows are placed again at other positions and beside other companions,
+/// so one real row calibrates exactly the bound that four real requests with its tokens do, and
+/// the baseline states one real request in four placed rows.
+#[test]
+fn a_single_real_row_is_calibrated_at_the_design_width() {
+    let shape = test_shape(8);
+    let row = sample_multi_row_batch(60, 1).rows.remove(0);
+    let single = ReplayBatch {
+        seq: 60,
+        rows: vec![row.clone()],
+    };
+    // Four real requests that happened to carry the same tokens.
+    let four = ReplayBatch {
+        seq: 61,
+        rows: (0..4)
+            .map(|request| ReplayRow {
+                request_id: 100 + request,
+                ..row.clone()
+            })
+            .collect(),
+    };
+
+    let mut golden = SimulatedModel::new(16);
+    golden.batch_jitter = 0.002;
+    golden.cross_talk = 0.03;
+    let mut calibrated = |batch: &ReplayBatch| {
+        let plan = CalibratedPlan::build(batch, &shape, 16).unwrap();
+        let full = run_replay_steps(&mut golden, &plan.full, None).unwrap();
+        let calibration = drive_calibration(&mut golden, full.as_ref(), &plan, &[]).unwrap();
+        (plan.real_rows(), calibration)
+    };
+
+    let (single_real, single_cal) = calibrated(&single);
+    let (four_real, four_cal) = calibrated(&four);
+    assert_eq!((single_real, four_real), (1, 4));
+    assert!(
+        single_cal.eps_nat_max > 0.0,
+        "the placements measured noise"
+    );
+    assert_eq!(
+        single_cal.eps_nat_max.to_bits(),
+        four_cal.eps_nat_max.to_bits()
+    );
+    assert_eq!(
+        single_cal.eps_nat_mean.to_bits(),
+        four_cal.eps_nat_mean.to_bits()
+    );
+    assert_eq!(single_cal.rows, four_cal.rows);
+    assert_eq!((single_cal.requests, single_cal.placements), (1, 4));
+    assert_eq!((four_cal.requests, four_cal.placements), (4, 4));
+
+    // Calibrating the same real row again measures the same bound.
+    let (_, again) = calibrated(&single);
+    assert_eq!(again, single_cal);
 }

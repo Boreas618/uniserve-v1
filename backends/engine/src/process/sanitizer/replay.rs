@@ -32,6 +32,7 @@ use anyhow::{Result, bail};
 use hlse::sampling::parameters::PARAMETER_COLUMNS;
 #[cfg(test)]
 pub(crate) use proto::replay::ReplayFilter;
+use proto::replay::TARGET_CALIBRATION_ROWS;
 pub(crate) use proto::replay::{ReplayBatch, ReplayKind, ReplayRow};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -832,6 +833,15 @@ impl CalibratedPlan {
     /// The plan replays the rows in their canonical order ([`into_canonical_order`]), and keeps
     /// the first `shape.decode_rows` of that order when the batch has more, so the plan and the
     /// [`Self::batch`] it publishes depend on the rows alone, not on the order of `batch.rows`.
+    ///
+    /// A batch of fewer real rows than the natural-noise bound is designed for
+    /// ([`TARGET_CALIBRATION_ROWS`]) places its rows again, cycling through them in canonical
+    /// order, until it is that wide (or as wide as the deployment's decode steps run): one real
+    /// row becomes four placements of it, two rows `A, B` become `A, B, A, B`. Each real row then
+    /// runs at several positions within a batch and beside different companions, in the full
+    /// batch and in the halves of its divisions, so the natural noise is measured over as many
+    /// placed rows as a batch of the design's width gives. [`Self::real_rows`] counts the real
+    /// rows apart from their placements.
     pub(crate) fn build(batch: &ReplayBatch, shape: &ReplayShape, page: u32) -> Result<Self> {
         if batch.rows.is_empty() {
             bail!("cannot build a calibrated sanitizer plan from an empty ReplayBatch");
@@ -840,6 +850,10 @@ impl CalibratedPlan {
         let mut rows = batch.rows.clone();
         into_canonical_order(&mut rows);
         rows.truncate(max_rows);
+        let width = TARGET_CALIBRATION_ROWS.min(max_rows);
+        if rows.len() < width {
+            rows = rows.iter().cycle().take(width).cloned().collect();
+        }
         let batch = ReplayBatch {
             seq: batch.seq,
             rows,
@@ -889,6 +903,17 @@ impl CalibratedPlan {
             bisections,
             all_buckets,
         })
+    }
+
+    /// The real rows (requests) this plan replays: the distinct rows of [`Self::batch`], so a row
+    /// placed several times to reach the design width ([`Self::build`]) counts once, while two
+    /// real requests count twice even when their tokens agree.
+    pub(crate) fn real_rows(&self) -> usize {
+        let rows = &self.batch.rows;
+        rows.iter()
+            .enumerate()
+            .filter(|&(index, row)| !rows[..index].contains(row))
+            .count()
     }
 
     /// Reassembles the scored logits rows produced by the halves of `bisection` (one of
@@ -1364,11 +1389,13 @@ pub(crate) fn calibration_batches(
                 seq: batch.seq,
                 rows,
             };
-            if form.total_tokens() > left {
-                return None;
-            }
+            // The plan replays the form's rows as it places them ([`CalibratedPlan::build`]), so
+            // the budget holds the placed rows' tokens.
             let plan = CalibratedPlan::build(&form, shape, page).ok()?;
-            (slots_cover(&pinned.full, &plan.full) && activations_cover(&plan)).then_some(plan)
+            (plan.batch.total_tokens() <= left
+                && slots_cover(&pinned.full, &plan.full)
+                && activations_cover(&plan))
+            .then_some(plan)
         });
 
         if let Some(plan) = widest {
@@ -1418,15 +1445,16 @@ pub(crate) fn select_fitting_batch(
         if rows.is_empty() || rows.len() > max_decode_rows {
             return false;
         }
-        let total_tokens: usize = rows.iter().map(ReplayRow::total_tokens).sum();
-        if total_tokens == 0 || total_tokens > max_replay_tokens {
-            return false;
-        }
         let form = ReplayBatch {
             seq,
             rows: rows.to_vec(),
         };
-        CalibratedPlan::build(&form, shape, page).is_ok()
+        // The plan replays the form's rows as it places them ([`CalibratedPlan::build`]), so the
+        // budget holds the placed rows' tokens.
+        CalibratedPlan::build(&form, shape, page).is_ok_and(|plan| {
+            let tokens = plan.batch.total_tokens();
+            tokens > 0 && tokens <= max_replay_tokens
+        })
     };
 
     // Track `(batch, trimmed)`:

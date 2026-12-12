@@ -1775,8 +1775,8 @@ fn max_propagating_nan(a: f64, b: f64) -> f64 {
 
 /// Merges [`CalibrationBaseline`] observations (of the hosts of one session, or of a predecessor
 /// epoch and its successor) by taking the conservative element-wise maximum of `eps_nat_max`,
-/// `eps_nat_mean`, and the sample counts `rows`, `batches`, `bisections` and `requests`, summing
-/// non-finite rows, and propagating `NaN`.
+/// `eps_nat_mean`, and the sample counts `rows`, `batches`, `bisections`, `requests` and
+/// `placements`, summing non-finite rows, and propagating `NaN`.
 pub(crate) fn merge_calibration_baselines(
     parts: impl IntoIterator<Item = CalibrationBaseline>,
 ) -> CalibrationBaseline {
@@ -1788,6 +1788,7 @@ pub(crate) fn merge_calibration_baselines(
         cal.batches = cal.batches.max(part.batches);
         cal.bisections = cal.bisections.max(part.bisections);
         cal.requests = cal.requests.max(part.requests);
+        cal.placements = cal.placements.max(part.placements);
         cal.non_finite_rows += part.non_finite_rows;
     }
     cal
@@ -1878,14 +1879,17 @@ pub(in crate::process::sanitizer) fn tally_against_predecessor(
 const CALIBRATION_FULL_PHASE: &str = "golden_calibration_full";
 
 /// Local sample and tally of one `GoldenRef` self-calibration: how many real batches and
-/// bisections were replayed, the real requests of the widest batch, and every scored
-/// row's divergence between a full batch and its halves on this host's ranks.
+/// bisections were replayed, the real requests of the widest batch and the rows it placed
+/// them in, and every scored row's divergence between a full batch and its halves on this host's ranks.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(in crate::process::sanitizer) struct CalibrationTally {
     pub(in crate::process::sanitizer) batches: usize,
     pub(in crate::process::sanitizer) bisections: usize,
-    /// Rows (real requests) of the widest batch replayed.
+    /// Real requests (distinct real rows) of the widest batch replayed.
     pub(in crate::process::sanitizer) requests: usize,
+    /// Rows the widest batch replayed its real requests in: as many as `requests`, or the
+    /// design width when a request was placed more than once ([`CalibratedPlan::build`]).
+    pub(in crate::process::sanitizer) placements: usize,
     pub(in crate::process::sanitizer) rows: GateTally,
 }
 
@@ -1895,13 +1899,18 @@ impl CalibrationTally {
         self.batches = self.batches.max(later.batches);
         self.bisections = self.bisections.max(later.bisections);
         self.requests = self.requests.max(later.requests);
+        self.placements = self.placements.max(later.placements);
         self.rows.merge(later.rows);
     }
 
     /// Reduces the tally into the [`CalibrationBaseline`] of its sample.
     pub(in crate::process::sanitizer) fn into_calibration(self) -> CalibrationBaseline {
-        self.rows
-            .into_calibration(self.batches, self.bisections, self.requests)
+        self.rows.into_calibration(
+            self.batches,
+            self.bisections,
+            self.requests,
+            self.placements,
+        )
     }
 }
 
@@ -1979,6 +1988,7 @@ fn calibrate_batch<E>(
     tracing::info!(
         batch_seq = plan.batch.seq,
         batch_rows = plan.batch.rows.len(),
+        real_rows = plan.real_rows(),
         batch_tokens = plan.batch.total_tokens(),
         bisections = plan.bisections.len(),
         scored_rows = batch_rows.js.len(),
@@ -1987,7 +1997,8 @@ fn calibrate_batch<E>(
     );
     tally.batches += 1;
     tally.bisections += plan.bisections.len();
-    tally.requests = tally.requests.max(plan.batch.rows.len());
+    tally.requests = tally.requests.max(plan.real_rows());
+    tally.placements = tally.placements.max(plan.batch.rows.len());
     tally.rows.merge(batch_rows);
     Ok(())
 }

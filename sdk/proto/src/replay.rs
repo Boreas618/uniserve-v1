@@ -23,19 +23,26 @@ const MIN_ROWS_PER_HALF: usize = 2;
 pub const TARGET_CALIBRATION_ROWS: usize = CALIBRATION_HALVES * MIN_ROWS_PER_HALF;
 
 /// How a verification's verdict and an update's report state the rows its natural-noise bound was
-/// calibrated on: `rows` is the number of real requests in the widest real batch the
-/// calibration split. Fewer than [`TARGET_CALIBRATION_ROWS`] rows make the bound a few-sample
-/// estimate, which the statement says.
-pub fn calibration_statement(rows: u64) -> String {
-    let noun = if rows == 1 { "row" } else { "rows" };
-    if rows < TARGET_CALIBRATION_ROWS as u64 {
+/// calibrated on. `rows` is the number of real requests in the widest real batch the calibration
+/// split, and `placements` the rows that batch was replayed in: the sanitizer places fewer real
+/// requests than [`TARGET_CALIBRATION_ROWS`] again, at other positions within the batch, until
+/// the batch is that wide when the deployment's decode steps hold that many rows. A batch replayed
+/// in fewer rows than that makes the bound a few-sample estimate, which the statement says.
+pub fn calibration_statement(rows: u64, placements: u64) -> String {
+    let requests = if rows == 1 { "request" } else { "requests" };
+    if placements < TARGET_CALIBRATION_ROWS as u64 {
         format!(
-            "calibration used only {rows} {noun} (real requests), fewer than the \
-             {TARGET_CALIBRATION_ROWS} rows the bound is designed for, so this bound is a \
+            "calibration used only {rows} real {requests} in {placements} batch rows, fewer than \
+             the {TARGET_CALIBRATION_ROWS} rows the bound is designed for, so this bound is a \
              few-sample estimate"
         )
+    } else if rows < placements {
+        format!(
+            "calibration used {rows} real {requests} placed in {placements} batch rows, the \
+             width the bound is designed for"
+        )
     } else {
-        format!("calibration used {rows} {noun} (real requests)")
+        format!("calibration used {rows} rows (real requests)")
     }
 }
 
@@ -203,15 +210,22 @@ mod tests {
 
     #[test]
     fn a_calibration_on_fewer_rows_than_the_bound_is_designed_for_states_it() {
-        let few = calibration_statement(1);
-        assert!(few.contains("only 1 row "), "{few}");
+        let few = calibration_statement(1, 1);
+        assert!(few.contains("only 1 real request in 1 batch rows"), "{few}");
         assert!(few.contains("fewer than the 4 rows"), "{few}");
 
-        let three = calibration_statement(3);
-        assert!(three.contains("only 3 rows"), "{three}");
+        let three = calibration_statement(3, 3);
+        assert!(three.contains("only 3 real requests"), "{three}");
         assert!(three.contains("few-sample estimate"), "{three}");
 
-        let enough = calibration_statement(TARGET_CALIBRATION_ROWS as u64);
+        let placed = calibration_statement(1, TARGET_CALIBRATION_ROWS as u64);
+        assert!(
+            placed.contains("1 real request placed in 4 batch rows"),
+            "{placed}"
+        );
+        assert!(!placed.contains("few-sample"), "{placed}");
+
+        let enough = calibration_statement(TARGET_CALIBRATION_ROWS as u64, 4);
         assert!(enough.contains("4 rows"), "{enough}");
         assert!(!enough.contains("fewer than"), "{enough}");
     }
