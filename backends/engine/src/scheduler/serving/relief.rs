@@ -518,6 +518,9 @@ impl Scheduler {
                 self.step_lack(index, (held, top), (writes, starts))
             }
         };
+        // The group owes these pages to the request until its next reservation is placed; no
+        // preempted request resumes into them meanwhile ([`Scheduler::readmit`]).
+        self.exec.lacked.insert(id, step.clone());
         // The step's pages plus the exact unplaced page demand of any other currently scheduled
         // batches on this group, and the room the allocator holds for them now and once its moves
         // ended, each counted up to them.
@@ -1790,6 +1793,19 @@ impl Scheduler {
         let Some(places) = self.needs_places(index, top, writes) else {
             return Ok(false);
         };
+        self.room_holds(&places)
+    }
+
+    /// Whether the free slots of the scheduler's arenas hold `places` (pages per size): checked
+    /// against the joint capacity of each arena and the allocator's slot-level room
+    /// (`Allocator::room_readonly`, counting the cells its compactions can empty, and, for the
+    /// writable half of a dual arena, the read-only half's room and the shared free pool's
+    /// segments), so a fragmented arena never claims room it cannot place. Read-only: the
+    /// allocator records nothing.
+    pub(in crate::scheduler) fn room_holds(
+        &self,
+        places: &Places,
+    ) -> Result<bool, super::super::Error> {
         for (arena, need) in places.bytes() {
             let (held, bytes) = self.joint_usage(arena)?;
             if need > bytes.saturating_sub(held) {
@@ -2045,6 +2061,14 @@ impl Scheduler {
     /// With nothing else running
     /// there, the first request named resumes whenever its record alone fits, so the rule
     /// trades no livelock for starvation.
+    ///
+    /// Positions alone do not show the room a resumed request takes: a page size can be full
+    /// while others have free slots (a recurrent state's page, which takes a whole cell, while
+    /// the appended blocks' runs still hold vacant slots). So a request resumes only when the
+    /// allocator places, now, every page size its first step asks for beside what its group
+    /// still owes ([`Scheduler::resume_fits`]): a request preempted for a page size that has no
+    /// room stays preempted until that size has room, rather than resume, fall short at once
+    /// and give way again.
     pub(in crate::scheduler) fn readmit(&mut self, named: Vec<RequestId>) {
         // Track blocked groups so a stalled/full group preserves per-group FIFO ordering without
         // head-of-line blocking preempted requests belonging to other groups with spare room.
@@ -2081,107 +2105,85 @@ impl Scheduler {
                     return;
                 }
             };
-            let mutable_ok = match self.mutable_room_for_resume(home, waiting_record) {
-                Ok(v) => v,
+            let first = match self.resume_fits(id, home) {
+                Ok(first) => first,
                 Err(error) => {
                     self.fail(error);
                     return;
                 }
             };
-            if spare < waiting_record || !mutable_ok {
+            let Some(first) = first.filter(|_| spare >= waiting_record) else {
                 blocked_groups.insert(home);
                 continue;
-            }
+            };
             tracing::info!(
                 request = id.0,
                 realtime_ms = crate::profiling::markers::realtime() / 1_000_000,
                 "the scheduler readmitted a preempted request"
             );
+            // The group owes the resumed request its first step's pages until that step's
+            // reservation is placed, so a request resumed after it in this decision or a later
+            // one is resumed only beside them.
+            self.exec.lacked.insert(id, first);
             self.take(Input::Resume { request: id });
             self.perform();
         }
     }
 
-    /// On a dual-arena group (`[rw, ro]`), ensures a preempted request does not resume alongside
-    /// already-active requests when `rw` (+ unmapped `free_pool`) lacks spare mutable blocks for
-    /// its first recomputation chunk beyond what active requests already promise in `rw`.
+    /// The pages request `id`'s first step after resuming asks for, when group `index`'s arenas
+    /// place them now beside the pages the group still owes; `None` when they do not. The group
+    /// owes the unplaced pages of its reservations in flight, loads and imports
+    /// ([`Scheduler::scheduled_grow_places`]) and, for each of its running requests whose last
+    /// step found no room or which resumed and has not had its first step placed, that step's
+    /// pages (`ExecutionState::lacked`). The first step's pages are those of the step the
+    /// request itself last found short, when it gave way while short, which is its exact
+    /// reservation as the shortage relief counts it ([`Scheduler::step_lack`]); otherwise the
+    /// most its first step can reserve: the blocks of each appended context through one prefill
+    /// chunk of its record, and each overwritten context's live page with the checkpoint a
+    /// writing step takes. The answer is the allocator's slot-level
+    /// room ([`Scheduler::room_holds`]), the room a shortage is decided by.
     ///
-    /// With no active request on `home`, always returns `true` so the first waiting request can
-    /// resume as soon as `spare_positions` allows, preventing starvation while eliminating multi-way
-    /// `rw` preemption thrashing when `ro` is pinned.
-    fn mutable_room_for_resume(
+    /// With no request running on the group and nothing owed there, any request resumes: no
+    /// other request's step can fall short against it, and its own shortage, if any, evicts the
+    /// cached blocks no request holds ([`Scheduler::relieve`]).
+    fn resume_fits(
         &self,
+        id: RequestId,
         index: usize,
-        record_positions: usize,
-    ) -> Result<bool, super::super::Error> {
-        let Some(group) = self.groups.get(index) else {
-            return Ok(true);
-        };
+    ) -> Result<Option<Places>, super::super::Error> {
         let preempted = self.serving.preempted();
-        let active: Vec<RequestId> = self
-            .requests
-            .homes
-            .iter()
-            .filter(|&(&req, &home)| home == index && !preempted.contains(&req))
-            .map(|(&req, _)| req)
-            .collect();
-        if active.is_empty() {
-            return Ok(true);
-        }
-        let block_size = self.arenas.block_size.max(1);
-        for &class in &self.arenas.contexts {
-            if self.arenas.overwritten.contains(&class) {
+        let mut wanted = self.scheduled_grow_places(index);
+        let mut running = false;
+        for (&request, &home) in &self.requests.homes {
+            if home != index || request == id || preempted.contains(&request) {
                 continue;
             }
-            let regs = group.regions(class);
-            if regs.len() != 2 {
-                continue;
-            }
-            let rw = self.arena(regs[0]);
-            let ro = self.arena(regs[1]);
-            let Some(places) = self.class_places(index, class) else {
-                continue;
-            };
-            let block_bytes = places.bytes().get(&rw).copied().unwrap_or(0);
-            if block_bytes == 0 {
-                continue;
-            }
-            let (rw_held, rw_size) = self.allocator.usage(rw);
-            let rw_blocks_total = usize::try_from(rw_size / block_bytes).unwrap_or(usize::MAX);
-            if rw_blocks_total == 0 {
-                return Ok(false);
-            }
-            let expandable = rw_size.saturating_add(self.free_pool_bytes(rw, ro)?);
-            let rw_free_blocks = usize::try_from(expandable.saturating_sub(rw_held) / block_bytes)
-                .unwrap_or(usize::MAX);
-
-            let mut promised_rw_blocks: usize = 0;
-            for &req in &active {
-                if let Some(view) = self.serving.view(req) {
-                    let reserved = view.computed.saturating_add(view.in_flight);
-                    let remaining = self.record_len(req).saturating_sub(reserved);
-                    if remaining > 0 {
-                        promised_rw_blocks = promised_rw_blocks
-                            .saturating_add(remaining.div_ceil(block_size).min(rw_blocks_total));
-                    }
-                }
-            }
-            for grow in self.exec.growing.values() {
-                if grow.group() as usize == index {
-                    let (base, top) = grow.positions();
-                    let blocks = top.div_ceil(block_size).saturating_sub(base / block_size);
-                    promised_rw_blocks = promised_rw_blocks.saturating_add(blocks);
-                }
-            }
-            let need_blocks = record_positions
-                .div_ceil(block_size)
-                .min(rw_blocks_total)
-                .max(1);
-            if rw_free_blocks.saturating_sub(promised_rw_blocks) < need_blocks {
-                return Ok(false);
+            running = true;
+            if let Some(owed) = self.exec.lacked.get(&request) {
+                wanted.add_all(owed, 1);
             }
         }
-        Ok(true)
+        let first = match self.exec.lacked.get(&id) {
+            Some(lacked) => lacked.clone(),
+            None => {
+                // The most a resumed request's first step reserves: its record computed again
+                // from position 0, within one step's prefill chunk (`Budget::chunk`, the
+                // positions a step's call takes at most), so it is at least what that step's
+                // reservation places whatever prefix it maps.
+                let writes = self
+                    .requests
+                    .get(&id)
+                    .is_none_or(|entry| entry.binding.writes);
+                let chunk = usize::try_from(self.policy.budget.chunk).unwrap_or(usize::MAX);
+                let top = self.waiting_record(id).min(chunk).max(1);
+                self.step_lack(index, (0, top), (writes, true))
+            }
+        };
+        if !running && wanted.is_empty() {
+            return Ok(Some(first));
+        }
+        wanted.add_all(&first, 1);
+        Ok(self.room_holds(&wanted)?.then_some(first))
     }
 
     /// The positions of request `request`'s record: its prompt and the tokens it generated.
