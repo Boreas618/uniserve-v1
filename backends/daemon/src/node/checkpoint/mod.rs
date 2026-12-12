@@ -796,13 +796,18 @@ pub(crate) async fn exec(
     let _accepting = connections.stop_accepting().await;
     // Pause in-flight compute streams at clean event boundaries while engines and sockets are
     // still live, then flush any outbound socket writes before freezing `Connections`.
-    let streams = active_streams.pause_all(&connections).await;
+    let streams = active_streams.pause_all().await;
     let resume_streams = streams.clone();
     let outcome = async {
         connections.flush_outbound().await;
         // Then the drivers of the running jobs, whose records go over with their streams, and
         // live `Checkpointable` policy soft states captured before engine controls freeze.
         let jobs = leader.jobs().save().await;
+        // The responses and job drivers cancelled what they did not hand over; their
+        // cancellations reach the engines before this process can exit, which runs no
+        // destructors.
+        let flushing = Arc::clone(&leader);
+        let _ = tokio::task::spawn_blocking(move || flushing.flush_engines()).await;
         let policy_states = leader.snapshot_live_policy_states(None).await;
         let _jobs_paused = JobsPaused::new(Arc::clone(&leader));
         let pause_ms = stopped.elapsed().as_secs_f64() * 1e3;

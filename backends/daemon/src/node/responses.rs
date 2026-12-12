@@ -14,7 +14,7 @@ use std::time::Duration;
 use tracing::warn;
 
 use super::checkpoint::StreamSnapshot;
-use super::choices::Choices;
+use super::choices::{ChoiceSnapshot, Choices};
 use crate::clock;
 use crate::connections::ConnectionManager;
 use crate::leader::Leader;
@@ -24,18 +24,11 @@ type PauseTx = tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<Option<
 pub(super) type PauseRx =
     tokio::sync::oneshot::Receiver<tokio::sync::oneshot::Sender<Option<StreamSnapshot>>>;
 
-/// How long an exec waits for each compute response to reach a clean event boundary and checkpoint
-/// itself; one that does not by then is stopped and ended with an error response.
-const PAUSE_GRACE: Duration = Duration::from_secs(2);
-
 /// Resumes in this image a response an exec that did not happen had checkpointed.
 pub(crate) type Resume = Arc<dyn Fn(&Arc<ActiveStreams>, StreamSnapshot) + Send + Sync>;
 
-/// One in-flight compute response: its connection, whether it streams (its head left with its
-/// request's commit), where an exec's pause reaches it, and its task.
+/// One in-flight compute response: where an exec's pause reaches it, and its task.
 struct ActiveStream {
-    conn_id: hlse_core::connections::ConnId,
-    streamed: bool,
     pause: PauseTx,
     task: tokio::task::JoinHandle<()>,
 }
@@ -147,17 +140,10 @@ impl ActiveStreams {
         }
     }
 
-    /// Starts the response `task` makes for `conn_id`, registered so that an exec's pause
-    /// reaches it; `streamed` says whether its head already left, and `permit` carries any
-    /// pre-acquired compute admission slot. Returns `false`, starting nothing (and releasing any
-    /// `permit`), once [`Self::pause_all`] froze the registry for an exec.
-    pub(super) fn spawn<F, Fut>(
-        self: &Arc<Self>,
-        conn_id: hlse_core::connections::ConnId,
-        streamed: bool,
-        permit: Option<StreamPermit>,
-        task: F,
-    ) -> bool
+    /// Starts the response `task` makes, registered so that an exec's pause reaches it; `permit`
+    /// carries any pre-acquired compute admission slot. Returns `false`, starting nothing (and
+    /// releasing any `permit`), once [`Self::pause_all`] froze the registry for an exec.
+    pub(super) fn spawn<F, Fut>(self: &Arc<Self>, permit: Option<StreamPermit>, task: F) -> bool
     where
         F: FnOnce(PauseRx, StreamPermit) -> Fut,
         Fut: std::future::Future<Output = ()> + Send + 'static,
@@ -191,15 +177,7 @@ impl ActiveStreams {
         // Spawned under the lock: the task's registration, which its end removes, is in place
         // before it can end.
         let task = tokio::spawn(future);
-        entries.insert(
-            id,
-            ActiveStream {
-                conn_id,
-                streamed,
-                pause,
-                task,
-            },
-        );
+        entries.insert(id, ActiveStream { pause, task });
         true
     }
 
@@ -211,56 +189,46 @@ impl ActiveStreams {
     /// Signals every active compute task to pause at its next clean event boundary, detach its
     /// engine streams without cancelling them, and return its serializable [`StreamSnapshot`].
     ///
-    /// Every response whose request bytes were committed is accounted for: it is checkpointed,
-    /// or it ended its own response, or, when it does not reach a boundary within
-    /// [`PAUSE_GRACE`], it is stopped before it writes again and ended here with an error
-    /// response (or, when its head already left, with the connection's close).
-    pub(crate) async fn pause_all(
-        self: &Arc<Self>,
-        conns: &Arc<ConnectionManager>,
-    ) -> Vec<StreamSnapshot> {
+    /// Every response whose request bytes were committed is accounted for: it is checkpointed, or
+    /// it ended its own response. The wait for each ends on an event of the response itself, with
+    /// no time bound of its own: a compute response reads the pause at every point it waits at
+    /// (for an engine to admit its request, for its next event, and while a step or a document is
+    /// formatted, whose events then go to the next image unformatted or as a continuation to
+    /// submit), and answers it at once.
+    ///
+    /// A few waits run to their end first, because what they carry lives in this process alone:
+    /// the formatting of a document that carries a media artifact, a job operation's answer and a
+    /// refusal, each of which ends with the engine's answer or with the engine's link, which ends
+    /// every operation waiting on it; and the submission of a media request with conditions (or
+    /// of a job's request), which ends once an engine admits it, so it waits while the operator
+    /// keeps admissions paused (`pause_generation`). The engine
+    /// answers: these operations run handler code on the engine's work pool, never on its
+    /// workers, so no device stall holds them; a deployment package's handler code runs under
+    /// its instance budget (instructions and a wall-clock deadline that interrupts the call),
+    /// the engine's own handlers are host code that returns, and the engine's control thread,
+    /// which dispatches them and writes their answers, never waits for a job. An engine process
+    /// that exits closes its links.
+    pub(crate) async fn pause_all(self: &Arc<Self>) -> Vec<StreamSnapshot> {
         let pending: Vec<ActiveStream> = service::lock(&self.entries)
             .take()
             .map(|entries| entries.into_values().collect())
             .unwrap_or_default();
         let paused = pending.into_iter().map(|stream| async move {
-            let ActiveStream {
-                conn_id,
-                streamed,
-                pause,
-                mut task,
-            } = stream;
-            let (reply_tx, mut reply_rx) = tokio::sync::oneshot::channel();
-            // A task that no longer listens for the pause has the grace to end by itself.
-            let listening = pause.send(reply_tx).is_ok();
-            let answered = tokio::time::timeout(PAUSE_GRACE, async {
-                if listening {
-                    (&mut reply_rx).await.ok()
-                } else {
-                    let _ = (&mut task).await;
-                    None
-                }
-            })
-            .await;
-            match answered {
-                Ok(Some(snapshot)) => snapshot,
-                // The task ended its response without checkpointing it.
-                Ok(None) if listening || task.is_finished() => None,
-                Ok(None) | Err(_) => {
-                    // Past the grace: the task stops at its next await, before it writes again,
-                    // unless it checkpointed itself meanwhile.
-                    task.abort();
-                    let ended = (&mut task).await.is_ok();
-                    match reply_rx.try_recv() {
-                        Ok(snapshot) => snapshot,
-                        Err(_) if ended => None,
-                        Err(_) => {
-                            end_unfinished(conns, conn_id, streamed);
-                            None
-                        }
-                    }
-                }
+            let ActiveStream { pause, task, .. } = stream;
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            if pause.send(reply_tx).is_err() {
+                // The task no longer listens for the pause: it is ending its response by itself.
+                let _ = task.await;
+                return None;
             }
+            // A task that ends without answering drops the reply's sender with its pause, having
+            // ended its response by itself.
+            let snapshot = reply_rx.await.ok().flatten();
+            // A task returns right after it answered; its end drops what it did not hand over,
+            // whose streams queue their cancellation then, before the exec flushes the engines'
+            // connections ([`crate::leader::Leader::flush_engines`]).
+            let _ = task.await;
+            snapshot
         });
         futures::future::join_all(paused)
             .await
@@ -344,7 +312,7 @@ async fn send_format(
     recorder: &Recorder,
     conns: &Arc<ConnectionManager>,
     conn_id: hlse_core::connections::ConnId,
-    op: crate::engine::client::EngineOp,
+    op: &crate::engine::client::EngineOp,
     trace: u64,
 ) -> Option<FormatResult> {
     send_format_with(leader, recorder, conns, conn_id, op, None, trace).await
@@ -358,7 +326,7 @@ async fn send_format_with(
     recorder: &Recorder,
     conns: &Arc<ConnectionManager>,
     conn_id: hlse_core::connections::ConnId,
-    op: crate::engine::client::EngineOp,
+    op: &crate::engine::client::EngineOp,
     body: Option<&[u8]>,
     trace: u64,
 ) -> Option<FormatResult> {
@@ -509,8 +477,21 @@ pub(super) async fn drive_subscription(
                 session,
                 events_json: rows,
             };
-            let Some(formatted) = send_format(&leader, &recorder, &conns, conn_id, op, 0).await
-            else {
+            // An exec's pause ends the subscription while a batch is formatted too.
+            let formatted = match formatting(
+                &mut pause_rx,
+                send_format(&leader, &recorder, &conns, conn_id, &op, 0),
+            )
+            .await
+            {
+                Formatting::Done(formatted) => formatted,
+                Formatting::Paused(reply) => {
+                    let _ = reply.send(None);
+                    conns.close_connection(conn_id);
+                    return;
+                }
+            };
+            let Some(formatted) = formatted else {
                 conns.close_connection(conn_id);
                 return;
             };
@@ -637,7 +618,9 @@ pub(super) async fn serve_job(
         return;
     }
     let body = body.as_ref().map(|media| media.bytes.bytes());
-    match send_format_with(&leader, &recorder, &conns, conn_id, op, body, 0).await {
+    // The answer is formatted to its end before an exec's pause is read again: the formatting
+    // ends with the engine's answer or with its link.
+    match send_format_with(&leader, &recorder, &conns, conn_id, &op, body, 0).await {
         Some(formatted) => {
             if creates {
                 recorder.requests().ended(formatted.failed);
@@ -732,20 +715,23 @@ pub(crate) async fn create_job(
         .submit_routed(request, target(task.prefill_slot), target(task.decode_slot))
         .await;
     let events = match submitted {
-        Ok((events, (replica, _))) => (events, replica as usize),
+        Ok((events, _)) => events,
         Err(error) => {
             let _ = records.cancel(&record.id, now);
             return Err(refused(503, "server_overloaded", error.to_string()));
         }
     };
 
-    // The driver reads the bounds as they stand when the job ends.
+    // The driver reads the serving replicas as they stand at an exec's save, and the bounds as
+    // they stand when the job ends.
+    let serving = Arc::clone(leader);
     let bounds = Arc::clone(leader);
     tokio::spawn(jobs::drive(
         records,
         record.id.clone(),
         events,
         cancel,
+        move || serving.replicas(),
         move || bounds.server_config().video_jobs,
     ));
     Ok(record)
@@ -778,7 +764,7 @@ pub(super) async fn drive_compute_request(
         leader,
         recorder,
         conns,
-        pause: pause_rx,
+        pause: mut pause_rx,
         permit,
     } = response;
 
@@ -823,8 +809,10 @@ pub(super) async fn drive_compute_request(
     // The trace id the engine's handler stamped on every choice's request: the response's, which
     // its `send`s name.
     let mut trace = 0;
-    let requests = std::iter::once(request).chain(further.into_iter().map(|choice| choice.request));
-    for (bytes, (prefill_target, decode_target)) in requests.zip(routes) {
+    let mut requests = std::iter::once(request)
+        .chain(further.into_iter().map(|choice| choice.request))
+        .zip(routes);
+    while let Some((bytes, (prefill_target, decode_target))) = requests.next() {
         let wire_request: wire::Request = match prost::Message::decode(&bytes[..]) {
             Ok(req) => req,
             Err(error) => {
@@ -846,24 +834,68 @@ pub(super) async fn drive_compute_request(
                 return;
             }
         };
+        // A request with conditions carries their containers, which live in this process alone:
+        // its submission runs to its end before an exec's pause is read, as a media document's
+        // formatting does, and ends with the engine's answer or with its link.
+        let crosses_unadmitted = request.conditions() == 0;
 
         trace = request.trace();
-        let submit = leader.submit_routed(request, prefill_target, decode_target);
-        let submitted = match head_deadline {
-            Some(deadline) => match tokio::time::timeout_at(deadline, submit).await {
-                Ok(result) => result,
-                Err(_) => {
-                    send_timeout_504(&conns);
+        let submit = async {
+            let submit = leader.submit_routed(request, prefill_target, decode_target);
+            match head_deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline, submit).await.ok(),
+                None => Some(submit.await),
+            }
+        };
+        // An exec's pause is answered while the request waits for an engine to admit it (at an
+        // engine's admission gate, or for a replica to serve): the submission is dropped, which
+        // cancels it on the engine that holds it, and the request crosses unadmitted with the
+        // ones after it, for the next image to submit from their records.
+        let submitted = if crosses_unadmitted {
+            tokio::select! {
+                biased;
+                Ok(reply) = &mut pause_rx => {
+                    let unadmitted = std::iter::once(bytes)
+                        .chain(requests.map(|(bytes, _)| bytes))
+                        .map(ChoiceSnapshot::unadmitted);
+                    let mut choices = Choices::new(streams);
+                    let snapshot = match choices.checkpoint(&leader.replicas()) {
+                        Ok(mut snapshots) => {
+                            snapshots.extend(unadmitted);
+                            Some(StreamSnapshot {
+                                conn_id,
+                                arrival: clock::unix_nanos(arrived),
+                                session,
+                                streamed,
+                                return_logprobs,
+                                buffered_events: Vec::new(),
+                                choices: snapshots,
+                            })
+                        }
+                        Err(error) => {
+                            warn!(conn_id, %error, "a response cannot be handed to the next image");
+                            choices.finish("error");
+                            end_unfinished(&conns, conn_id, streamed);
+                            recorder.requests().ended(true);
+                            None
+                        }
+                    };
+                    let _ = reply.send(snapshot);
                     return;
                 }
-            },
-            None => submit.await,
+                submitted = submit => submitted,
+            }
+        } else {
+            submit.await
+        };
+        let Some(submitted) = submitted else {
+            send_timeout_504(&conns);
+            return;
         };
         match submitted {
             Ok((events, served)) => {
-                let replica = prefill_target.map_or(0, |(r, _)| r as usize);
                 let request = record::Request::new(recorder.clone(), served, arrived, trace);
-                streams.push((Some(events), replica, Some(request)));
+                streams.push((Some(events), Some(request)));
             }
             Err(error) => {
                 // The choices submitted before it are cancelled as their streams drop.
@@ -917,38 +949,54 @@ pub(super) async fn refuse_compute(
             choice: 0,
         }],
     };
-    let _ = send_format(&leader, &recorder, &conns, conn_id, op, 0).await;
+    let _ = send_format(&leader, &recorder, &conns, conn_id, &op, 0).await;
     recorder.requests().ended(true);
     conns.response_ended(conn_id);
 }
 
-/// Resumes an in-flight compute response handed across daemon `exec` by taking over each of its
-/// choices' engine streams at the position the response consumed, and continuing formatting
-/// onto `stream.conn_id`.
-pub(super) async fn resume_compute_request(
-    response: Response,
-    stream: StreamSnapshot,
-    request_timeout: Option<Duration>,
-) {
-    use proto::request::{Request as EngineRequest, RequestId, wire};
+/// A compute response handed across a daemon `exec` whose choices' engine streams this image took
+/// over ([`take_over_compute_request`]), ready to go on formatting ([`resume_compute_request`]).
+pub(super) struct Adopted {
+    choices: Choices,
+    session: Vec<u8>,
+    streamed: bool,
+    return_logprobs: bool,
+    /// The events the previous image read and had not formatted yet.
+    buffered: Vec<proto::request::wire::TimedEvent>,
+    arrived: std::time::SystemTime,
+    trace: u64,
+}
 
-    let Response {
-        conn_id,
-        leader,
-        recorder,
-        conns,
-        pause: pause_rx,
-        permit,
-    } = response;
+/// Takes over each choice's engine stream of the compute response `stream` handed across a daemon
+/// `exec`, at the position the response consumed, on the replica the checkpoint placed it on.
+///
+/// The takeovers are sent before this returns. A choice taken over whose response cannot go on
+/// (a later choice failed, or the response is not started) is cancelled as its stream drops, so
+/// every stream handed to this image ends with a command of this image.
+///
+/// # Errors
+///
+/// Fails, naming the choice, when a choice cannot be taken over; the choices taken over before
+/// it are cancelled as their streams drop.
+pub(super) fn take_over_compute_request(
+    leader: &Arc<Leader>,
+    recorder: &Recorder,
+    stream: StreamSnapshot,
+) -> Result<Adopted, String> {
+    use proto::request::{Request as EngineRequest, RequestId, wire};
 
     let arrived = std::time::UNIX_EPOCH + Duration::from_nanos(stream.arrival);
 
     let mut streams = Vec::with_capacity(stream.choices.len());
+    // The first choice that could not be taken over. Every other choice is taken over all the
+    // same, so that each stream handed to this image ends with a command of this image: the
+    // streams taken over are cancelled as they drop when the response cannot go on.
+    let mut refused = None;
     // The trace id the response's requests carry, as their records state it.
     let mut trace = 0;
     for choice in stream.choices {
         if choice.ended {
-            streams.push((None, choice.replica, None));
+            streams.push((None, None));
             continue;
         }
         let record = choice.record.as_deref().and_then(|bytes| {
@@ -969,45 +1017,65 @@ pub(super) async fn resume_compute_request(
                 // The previous image checkpointed the request unrecorded; this one records it.
                 let at = (u32::try_from(choice.replica).unwrap_or(u32::MAX), None);
                 let request = record::Request::new(recorder.clone(), at, arrived, trace);
-                streams.push((Some(events), choice.replica, Some(request)));
+                streams.push((Some(events), Some(request)));
             }
             Err(error) => {
-                warn!(
-                    conn_id,
-                    engine_request = choice.engine_request,
-                    %error,
-                    "taking over in-flight compute stream after exec failed"
-                );
-                conns.close_connection(conn_id);
-                recorder.requests().ended(true);
-                return;
+                refused.get_or_insert_with(|| {
+                    format!(
+                        "engine request {} on replica {}: {error}",
+                        choice.engine_request, choice.replica
+                    )
+                });
             }
         }
     }
-    let buffered: Vec<wire::TimedEvent> = stream
+    if let Some(refused) = refused {
+        return Err(refused);
+    }
+    let buffered = stream
         .buffered_events
         .iter()
         .filter_map(|bytes| prost::Message::decode(&bytes[..]).ok())
         .collect();
+    Ok(Adopted {
+        choices: Choices::new(streams),
+        session: stream.session,
+        streamed: stream.streamed,
+        return_logprobs: stream.return_logprobs,
+        buffered,
+        arrived,
+        trace,
+    })
+}
+
+/// Goes on formatting a compute response handed across daemon `exec` whose choices' streams
+/// this image took over (`adopted`), onto `response.conn_id`.
+pub(super) async fn resume_compute_request(
+    response: Response,
+    adopted: Adopted,
+    request_timeout: Option<Duration>,
+) {
+    let Adopted {
+        choices,
+        session,
+        streamed,
+        return_logprobs,
+        buffered,
+        arrived,
+        trace,
+    } = adopted;
     // The previous image's deadline goes on: the time the request spent before the exec is
     // spent.
-    let head_deadline = (!stream.streamed)
+    let head_deadline = (!streamed)
         .then(|| response_head_deadline(arrived, request_timeout))
         .flatten();
 
     run_compute_loop(
-        Response {
-            conn_id,
-            leader,
-            recorder,
-            conns,
-            pause: pause_rx,
-            permit,
-        },
-        Choices::new(streams),
-        stream.session,
-        stream.streamed,
-        stream.return_logprobs,
+        response,
+        choices,
+        session,
+        streamed,
+        return_logprobs,
         buffered,
         head_deadline,
         arrived,
@@ -1030,7 +1098,7 @@ async fn run_compute_loop(
     mut session: Vec<u8>,
     streamed: bool,
     return_logprobs: bool,
-    mut buffered: Vec<proto::request::wire::TimedEvent>,
+    buffered: Vec<proto::request::wire::TimedEvent>,
     head_deadline: Option<tokio::time::Instant>,
     arrived: std::time::SystemTime,
     trace: u64,
@@ -1074,13 +1142,28 @@ async fn run_compute_loop(
         event: Some(ev.to_wire(RequestId(0)).0),
         choice,
     };
-    // The checkpoint of the response at an exec's pause: every choice's stream, its session, and
-    // the events read but not formatted yet.
+    // The checkpoint of the response at an exec's pause: every choice's stream on the replica
+    // that serves it now, its session, and the events read but not formatted yet; `None` for a
+    // response with neither an open choice nor an event left to format. A choice no handed-over
+    // replica serves cannot go on in the next image: the response ends here with an error rather
+    // than going on with another engine's request.
     let build_snapshot = |choices: &mut Choices,
                           session: Vec<u8>,
                           pending: Vec<wire::TimedEvent>|
      -> Option<StreamSnapshot> {
-        let snapshots = choices.checkpoint()?;
+        let snapshots = match choices.checkpoint(&leader.replicas()) {
+            Ok(snapshots) if pending.is_empty() && snapshots.iter().all(|choice| choice.ended) => {
+                return None;
+            }
+            Ok(snapshots) => snapshots,
+            Err(error) => {
+                warn!(conn_id, %error, "a response cannot be handed to the next image");
+                choices.finish("error");
+                end_unfinished(&conns, conn_id, streamed);
+                recorder.requests().ended(true);
+                return None;
+            }
+        };
         let buffered_events = pending.iter().map(prost::Message::encode_to_vec).collect();
         Some(StreamSnapshot {
             conn_id,
@@ -1099,13 +1182,9 @@ async fn run_compute_loop(
         // its head, which the response head's deadline governs until then.
         let keep_alive = Some(leader.server_config().stream_keep_alive).filter(|d| !d.is_zero());
         let mut wrote = false;
-        // The event an earlier image read and handed over unformatted, formatted first.
-        let mut lookahead: Option<(u32, u64, Event)> =
-            buffered.drain(..).next().and_then(|timed| {
-                let choice = timed.choice;
-                let (_, ev) = timed.event.and_then(|ev| Event::from_wire(ev, None).ok())?;
-                Some((choice, timed.at_ns, ev))
-            });
+        // The step an earlier image read and handed over unformatted, formatted first: the
+        // events of one step of one choice, as a batch below is.
+        let mut handed = buffered;
         loop {
             if !conns.is_live(conn_id) {
                 choices.cancel();
@@ -1113,17 +1192,12 @@ async fn run_compute_loop(
             }
             // Check whether a daemon `exec` requested a clean boundary before pulling more events.
             if let Ok(reply_tx) = pause_rx.try_recv() {
-                let pending = lookahead
-                    .take()
-                    .map(|(choice, at_ns, ev)| timed(choice, at_ns, ev))
-                    .into_iter()
-                    .collect();
+                let pending = std::mem::take(&mut handed);
                 let _ = reply_tx.send(build_snapshot(&mut choices, session, pending));
                 return;
             }
-            let (choice, at_ns, ev) = match lookahead.take() {
-                Some(next) => next,
-                None => match next_event(
+            let wire_events: Vec<wire::TimedEvent> = if handed.is_empty() {
+                match next_event(
                     &mut choices,
                     &mut pause_rx,
                     head_deadline,
@@ -1132,28 +1206,20 @@ async fn run_compute_loop(
                 )
                 .await
                 {
-                    NextEvent::Event(Some((choice, ev))) => (choice, clock::now_unix_nanos(), ev),
-                    NextEvent::Idle => {
-                        // No event to format: the engine formats the handler's keep-alive.
-                        let op = crate::engine::client::EngineOp::FormatEvents {
-                            session,
-                            events: Vec::new(),
-                        };
-                        let Some(formatted) =
-                            send_format(&leader, &recorder, &conns, conn_id, op, trace).await
-                        else {
-                            choices.cancel();
-                            conns.close_connection(conn_id);
-                            recorder.requests().ended(true);
-                            return;
-                        };
-                        session = formatted.session;
-                        if !formatted.live {
-                            choices.cancel();
-                            return;
+                    // A batch is the events of one step of one choice, as the engine produced
+                    // them together: its tokens with their scores, and a terminal that follows
+                    // them. The handler formats it as one event of the stream, and a stop string
+                    // or an acknowledgement concerns that choice.
+                    NextEvent::Event(Some((choice, ev))) => {
+                        let mut batch = vec![timed(choice, clock::now_unix_nanos(), ev)];
+                        while let Some(next_ev) = choices.same_step(choice) {
+                            batch.push(timed(choice, clock::now_unix_nanos(), next_ev));
                         }
-                        continue;
+                        batch
                     }
+                    // No event to format: the engine formats the handler's keep-alive, a step of
+                    // no events.
+                    NextEvent::Idle => Vec::new(),
                     NextEvent::Event(None) => return,
                     NextEvent::Cancelled => {
                         cancelled(&mut choices, &conns);
@@ -1168,26 +1234,34 @@ async fn run_compute_loop(
                         send_timeout_504(&conns);
                         return;
                     }
-                },
+                }
+            } else {
+                std::mem::take(&mut handed)
             };
-            // A batch is the events of one step of one choice, as the engine produced them
-            // together: its tokens with their scores, and a terminal that follows them. The
-            // handler formats it as one event of the stream, and a stop string or an
-            // acknowledgement concerns that choice.
-            let mut batch = vec![(at_ns, ev)];
-            while let Some(next_ev) = choices.same_step(choice) {
-                batch.push((clock::now_unix_nanos(), next_ev));
-            }
-            let wire_events: Vec<wire::TimedEvent> = batch
-                .into_iter()
-                .map(|(at_ns, ev)| timed(choice, at_ns, ev))
-                .collect();
             let op = crate::engine::client::EngineOp::FormatEvents {
                 session,
                 events: wire_events,
             };
-            let Some(formatted) = send_format(&leader, &recorder, &conns, conn_id, op, trace).await
-            else {
+            // An exec's pause is answered while the step is formatted too: the formatting's
+            // result is dropped unwritten, and the step goes to the next image as read but not
+            // formatted, with the session it was formatted under, which formats it again.
+            let formatted = match formatting(
+                &mut pause_rx,
+                send_format(&leader, &recorder, &conns, conn_id, &op, trace),
+            )
+            .await
+            {
+                Formatting::Done(formatted) => formatted,
+                Formatting::Paused(reply_tx) => {
+                    let crate::engine::client::EngineOp::FormatEvents { session, events } = op
+                    else {
+                        unreachable!("the step's operation is a formatting of its events");
+                    };
+                    let _ = reply_tx.send(build_snapshot(&mut choices, session, events));
+                    return;
+                }
+            };
+            let Some(formatted) = formatted else {
                 choices.cancel();
                 conns.close_connection(conn_id);
                 recorder.requests().ended(true);
@@ -1275,9 +1349,27 @@ async fn run_compute_loop(
             events: collected,
         };
         let body = artifact.as_ref().map(|media| media.bytes());
-        if let Some(formatted) =
-            send_format_with(&leader, &recorder, &conns, conn_id, op, body, trace).await
-        {
+        let format = send_format_with(&leader, &recorder, &conns, conn_id, &op, body, trace);
+        // An exec's pause is answered while the document is formatted too, its events going to
+        // the next image unformatted, unless they carry a media artifact: its bytes live in this
+        // process alone, so the response finishes here, and the pause waits for the formatting,
+        // which ends with the engine's answer or with its link.
+        let formatted = if artifact.is_some() {
+            format.await
+        } else {
+            match formatting(&mut pause_rx, format).await {
+                Formatting::Done(formatted) => formatted,
+                Formatting::Paused(reply_tx) => {
+                    let crate::engine::client::EngineOp::FormatEvents { session, events } = op
+                    else {
+                        unreachable!("the document's operation is a formatting of its events");
+                    };
+                    let _ = reply_tx.send(build_snapshot(&mut choices, session, events));
+                    return;
+                }
+            }
+        };
+        if let Some(formatted) = formatted {
             recorder.requests().ended(formatted.failed);
             if formatted.live {
                 conns.response_ended(conn_id);
@@ -1286,6 +1378,31 @@ async fn run_compute_loop(
             conns.close_connection(conn_id);
             recorder.requests().ended(true);
         }
+    }
+}
+
+/// What formatting a response's bytes ended with, or the exec's pause that came first
+/// ([`formatting`]).
+enum Formatting {
+    /// The formatting ended: what [`send_format`] returned.
+    Done(Option<FormatResult>),
+    /// An exec's pause asks for the response's checkpoint, which it receives on this sender;
+    /// the formatting was dropped, its bytes unwritten.
+    Paused(tokio::sync::oneshot::Sender<Option<StreamSnapshot>>),
+}
+
+/// Awaits `format`, unless an exec's pause (`pause`) comes first: the formatting is then
+/// dropped before it wrote anything (the bytes are written only after the engine's answer,
+/// `send_format_with`), and its events can go to the next image unformatted. A pause whose
+/// sender was dropped no longer asks for anything, and the formatting goes on.
+async fn formatting(
+    pause: &mut PauseRx,
+    format: impl std::future::Future<Output = Option<FormatResult>>,
+) -> Formatting {
+    tokio::select! {
+        biased;
+        Ok(reply) = &mut *pause => Formatting::Paused(reply),
+        formatted = format => Formatting::Done(formatted),
     }
 }
 
@@ -1364,7 +1481,6 @@ pub(super) fn response_head_deadline(
 mod tests {
     use std::time::Duration;
 
-    use tokio::io::AsyncReadExt as _;
     use tokio::net::UnixStream;
     use tokio_util::either::Either;
     use tokio_util::sync::CancellationToken;
@@ -1412,6 +1528,223 @@ mod tests {
         }
     }
 
+    /// The next frame the daemon sent on `engine`'s end of a request link that is not of the
+    /// daemon's own upkeep (a cache sync), read off the runtime's threads.
+    async fn next_frame(
+        engine: Arc<std::sync::Mutex<service::Connection>>,
+    ) -> proto::request::wire::ToEngine {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                loop {
+                    let (frame, _) = service::lock(&engine)
+                        .recv_next_with::<proto::request::wire::ToEngine>()
+                        .expect("the daemon's frame");
+                    if !matches!(
+                        frame.kind,
+                        Some(proto::request::wire::to_engine::Kind::CacheSync(_))
+                    ) {
+                        return frame;
+                    }
+                }
+            }),
+        )
+        .await
+        .expect("the daemon sends a frame")
+        .unwrap()
+    }
+
+    /// A text request that generates `tokens` tokens, as the request interface encodes it.
+    fn text_request(tokens: usize) -> Vec<u8> {
+        proto::request::Request::Generation(Box::new(proto::request::GenerationRequest {
+            trace: 0,
+            request_id: Default::default(),
+            prompt_token_ids: vec![1, 2, 3],
+            multimodal_inputs: Default::default(),
+            sampling: Default::default(),
+            max_und_tokens: tokens,
+            priority: 0,
+            cache: Default::default(),
+            generated_token_ids: Vec::new(),
+            adapter: 0,
+            transfer: false,
+            lend: None,
+            extras: Default::default(),
+        }))
+        .encode_wire()
+    }
+
+    /// A response whose request waits for an engine to admit it (the engine's admission gate
+    /// holds it) is handed to the next image at an exec's pause without waiting for the gate: the
+    /// request crosses as a continuation submitted from its record, and the engine that holds it
+    /// is told to cancel it on this image's connection before the exec goes on.
+    #[tokio::test]
+    async fn a_request_waiting_at_the_gate_crosses_unadmitted_and_is_cancelled_here() {
+        use proto::request::wire::{self, command, to_engine};
+
+        let shutdown = CancellationToken::new();
+        let conns = ConnectionManager::new(64 * 1024);
+        let streams = Arc::new(ActiveStreams::default());
+        let (conn_id, _client) = connection(&conns, &shutdown);
+        let (holding, engine) = crate::test_support::holding_client(1);
+        let engine = Arc::new(std::sync::Mutex::new(engine));
+        let leader = Arc::new(crate::test_support::leader_over(
+            crate::test_support::SERVED_MODEL.to_owned(),
+            vec![Arc::new(holding)],
+        ));
+        let record = text_request(4);
+        let task = wire::ComputeTask {
+            request: record.clone(),
+            session: b"session".to_vec(),
+            streamed: true,
+            ..Default::default()
+        };
+
+        let driving = Arc::clone(&leader);
+        let recorder = crate::test_support::recorder();
+        let response_conns = Arc::clone(&conns);
+        assert!(streams.spawn(None, move |pause, permit| {
+            let response = Response {
+                conn_id,
+                leader: driving,
+                recorder,
+                conns: response_conns,
+                pause,
+                permit,
+            };
+            // The handler routed the request to the engine's scheduler, as a schedule places it.
+            drive_compute_request(
+                response,
+                task,
+                vec![(Some((0, 0)), None)],
+                None,
+                std::time::SystemTime::now(),
+            )
+        }));
+        let submitted = next_frame(Arc::clone(&engine)).await;
+        let Some(to_engine::Kind::Submit(submit)) = submitted.kind else {
+            panic!("the engine was given no request: {submitted:?}");
+        };
+        let local = submit.requests[0].id;
+
+        let handed = streams.pause_all().await;
+        assert_eq!(handed.len(), 1);
+        let choices = &handed[0].choices;
+        assert_eq!(choices.len(), 1);
+        assert!(!choices[0].ended);
+        assert_eq!(choices[0].record.as_deref(), Some(record.as_slice()));
+        assert!(choices[0].continuity.migratable.is_some());
+
+        let flushing = Arc::clone(&leader);
+        tokio::task::spawn_blocking(move || flushing.flush_engines())
+            .await
+            .unwrap();
+        let cancelled = next_frame(Arc::clone(&engine)).await;
+        assert!(
+            matches!(
+                &cancelled.kind,
+                Some(to_engine::Kind::Command(wire::Command {
+                    request,
+                    kind: Some(command::Kind::Cancel(_)),
+                })) if *request == local
+            ),
+            "{cancelled:?}"
+        );
+
+        // The next image submits the request from its record and streams its tokens.
+        let (generating, _) = crate::test_support::scripted_client(2, |arrival| match arrival {
+            crate::test_support::Arrival::Submitted(_) => vec![
+                proto::request::Event::TextToken {
+                    id: 9,
+                    logprob: None,
+                },
+                proto::request::Event::Finished {
+                    reason: proto::request::FinishReason::MaxTokens,
+                    stop_reason: None,
+                    prompt_tokens: 3,
+                    completion_tokens: 1,
+                },
+            ],
+            crate::test_support::Arrival::TakenOver(_) => Vec::new(),
+        });
+        let successor = Arc::new(crate::test_support::leader_over(
+            crate::test_support::SERVED_MODEL.to_owned(),
+            vec![Arc::new(generating)],
+        ));
+        let mut adopted = take_over_compute_request(
+            &successor,
+            &crate::test_support::recorder(),
+            handed.into_iter().next().unwrap(),
+        )
+        .expect("the next image takes the response over");
+        let mut events = Vec::new();
+        while let Some((_, event)) =
+            tokio::time::timeout(Duration::from_secs(5), adopted.choices.recv())
+                .await
+                .expect("the continuation streams")
+        {
+            events.push(event);
+        }
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    proto::request::Event::TextToken { id: 9, .. },
+                    proto::request::Event::Finished { .. }
+                ]
+            ),
+            "{events:?}"
+        );
+        shutdown.cancel();
+    }
+
+    /// A response the next image cannot go on with (one of its choices names a replica the
+    /// deployment does not serve) leaves no stream of it running: each choice it could take over
+    /// is taken over and then cancelled on its engine.
+    #[tokio::test]
+    async fn a_response_the_successor_cannot_go_on_with_cancels_what_it_took_over() {
+        use crate::test_support::Arrival;
+        use proto::request::wire::command;
+
+        let (client, engine) = crate::test_support::scripted_client(1, |arrival| match arrival {
+            Arrival::TakenOver(_) => vec![proto::request::Event::TextToken {
+                id: 1,
+                logprob: None,
+            }],
+            Arrival::Submitted(_) => Vec::new(),
+        });
+        let leader = Arc::new(crate::test_support::leader_over(
+            crate::test_support::SERVED_MODEL.to_owned(),
+            vec![Arc::new(client)],
+        ));
+        let mut handed = snapshot(1);
+        let mut gone = handed.choices[0].clone();
+        gone.replica = 5;
+        handed.choices.push(gone);
+
+        let refused = take_over_compute_request(&leader, &crate::test_support::recorder(), handed);
+        assert!(refused.is_err());
+        let kinds: Vec<_> = (0..2)
+            .map(|_| {
+                engine
+                    .commands
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("the engine is commanded")
+                    .kind
+            })
+            .collect();
+        assert!(
+            matches!(
+                kinds.as_slice(),
+                [
+                    Some(command::Kind::Takeover(_)),
+                    Some(command::Kind::Cancel(_))
+                ]
+            ),
+            "{kinds:?}"
+        );
+    }
+
     /// A response that answers an exec's pause with its snapshot.
     async fn checkpointing(
         conn_id: hlse_core::connections::ConnId,
@@ -1439,50 +1772,6 @@ mod tests {
         (id, client)
     }
 
-    /// Every response whose request bytes were committed is accounted for at an exec's pause:
-    /// one that hands itself over is in the handover, and one that reaches no clean boundary
-    /// within the grace is stopped and ended with an error response, never left without one.
-    #[tokio::test]
-    async fn a_response_that_does_not_pause_is_ended_with_an_error() {
-        let shutdown = CancellationToken::new();
-        let conns = ConnectionManager::new(64 * 1024);
-        let streams = Arc::new(ActiveStreams::default());
-        let (slow, mut slow_client) = connection(&conns, &shutdown);
-        let (quick, _quick_client) = connection(&conns, &shutdown);
-
-        // Its response waits on something that never ends (a submission or a formatting
-        // call), never reaching a boundary at which it reads the pause.
-        assert!(
-            streams.spawn(slow, false, None, |pause, permit| async move {
-                let _held = (pause, permit);
-                std::future::pending::<()>().await;
-            })
-        );
-        assert!(streams.spawn(quick, true, None, move |pause, permit| {
-            checkpointing(quick, pause, permit)
-        }));
-        let handed = streams.pause_all(&conns).await;
-
-        assert_eq!(handed.len(), 1);
-        assert_eq!(handed[0].conn_id, quick);
-        let mut response = Vec::new();
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            slow_client.read_to_end(&mut response),
-        )
-        .await
-        .expect("the stopped response's connection closes")
-        .unwrap();
-        let response = String::from_utf8_lossy(&response);
-        assert!(
-            response.starts_with("HTTP/1.1 503 Service Unavailable"),
-            "{response}"
-        );
-        assert!(!conns.is_live(slow));
-        assert!(conns.is_live(quick));
-        shutdown.cancel();
-    }
-
     /// An exec that does not happen gives the responses it paused back: the registry takes
     /// responses again, and each one handed over goes on in this image.
     #[tokio::test]
@@ -1499,16 +1788,16 @@ mod tests {
             },
         )));
 
-        assert!(streams.spawn(id, true, None, move |pause, permit| {
+        assert!(streams.spawn(None, move |pause, permit| {
             checkpointing(id, pause, permit)
         }));
-        let handed = streams.pause_all(&conns).await;
+        let handed = streams.pause_all().await;
         assert_eq!(handed.len(), 1);
-        assert!(!streams.spawn(id, true, None, |_pause, _permit| async {}));
+        assert!(!streams.spawn(None, |_pause, _permit| async {}));
 
         streams.resume_paused(handed);
         assert_eq!(*service::lock(&resumed), vec![id]);
-        assert!(streams.spawn(id, true, None, |_pause, _permit| async {}));
+        assert!(streams.spawn(None, |_pause, _permit| async {}));
         shutdown.cancel();
     }
 
@@ -1517,16 +1806,13 @@ mod tests {
     /// must not re-acquire `self.entries` under the same lock or leak the in-flight permit.
     #[tokio::test]
     async fn spawn_racing_with_pause_all_releases_permit_without_deadlock() {
-        let shutdown = CancellationToken::new();
-        let conns = ConnectionManager::new(64 * 1024);
         let streams = Arc::new(ActiveStreams::default());
-        let (id, _client) = connection(&conns, &shutdown);
 
         let permit = streams.try_admit(1).expect("admit one compute slot");
         assert_eq!(streams.count(), 1);
 
         let racing_streams = Arc::clone(&streams);
-        let spawned = streams.spawn(id, false, Some(permit), move |_pause, held_permit| {
+        let spawned = streams.spawn(Some(permit), move |_pause, held_permit| {
             // Deterministically simulate `pause_all` freezing `entries` while `task` builds its
             // future outside the lock.
             service::lock(&racing_streams.entries).take();
@@ -1544,6 +1830,5 @@ mod tests {
             0,
             "dropped future must release its StreamPermit in-flight slot"
         );
-        shutdown.cancel();
     }
 }

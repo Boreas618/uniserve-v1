@@ -130,15 +130,16 @@ fn lend() -> Lend {
 }
 
 /// The events the next image of a daemon exec goes on with: `events` checkpointed as a
-/// response's choice crosses the exec, encoded and decoded as the checkpoint carries it
-/// (`node::choices::ChoiceSnapshot`), and taken over on `leader`'s replica `replica`.
-fn across_exec(
-    leader: &crate::leader::Leader,
-    replica: usize,
-    events: &mut RequestEvents,
-) -> RequestEvents {
+/// response's choice crosses the exec, on the replica of `leader` that serves it then
+/// ([`RequestEvents::placement`]), encoded and decoded as the checkpoint carries it
+/// (`node::choices::ChoiceSnapshot`), and taken over on that replica.
+fn across_exec(leader: &crate::leader::Leader, events: &mut RequestEvents) -> RequestEvents {
     use crate::node::choices::ChoiceSnapshot;
 
+    let replica = events
+        .placement(&leader.replicas())
+        .expect("a replica of the deployment serves the request")
+        .expect("an open request is placed");
     let snapshot = events
         .checkpoint(replica)
         .expect("an open request checkpoints");
@@ -1638,7 +1639,7 @@ async fn an_exec_after_a_handoff_step_continues_on_the_decode_replica() {
             }
         }
     }
-    let mut next = across_exec(&leader, 0, &mut events);
+    let mut next = across_exec(&leader, &mut events);
     drop(events);
 
     let end = read_to_end(&mut next, &mut tokens).await;
@@ -1650,6 +1651,187 @@ async fn an_exec_after_a_handoff_step_continues_on_the_decode_replica() {
     assert_eq!(continued.lend, Some(lend()));
     assert_eq!(continued.generated_token_ids, [u32::from(b'a')]);
     assert_eq!(continued.extras, expected_extras);
+}
+
+/// Whether `engine` was asked to take a request's stream over.
+fn asked_to_take_over(engine: &crate::test_support::ScriptedEngine) -> bool {
+    engine
+        .commands
+        .try_iter()
+        .any(|command| matches!(command.kind, Some(wire::command::Kind::Takeover(_))))
+}
+
+/// A request that moved to another replica's engine after its submission (a handoff to the
+/// decode replica here; an epoch change that moves every replica, or a rollback, alike) goes
+/// on there across a daemon exec. Each engine numbers its requests on its own, so the first
+/// engine serves a request of the same number as the one the second serves the moved request
+/// under: the takeover reaches the second engine, the client receives every token once and its
+/// own request's end, and the first engine's request is left alone.
+#[tokio::test]
+async fn an_exec_takes_a_request_over_on_the_replica_it_moved_to() {
+    let token = |letter: u8| Event::TextToken {
+        id: u32::from(letter),
+        logprob: None,
+    };
+    let (first, first_engine) =
+        crate::test_support::scripted_steps_client(1, move |arrival| match arrival {
+            // The other request, which this engine numbers as the second engine numbers the
+            // moved one: it streams on.
+            Arrival::Submitted(Request::Generation(request)) if request.max_und_tokens == 9 => {
+                vec![vec![scheduling()], vec![token(b'x')]]
+            }
+            Arrival::Submitted(_) => vec![
+                vec![scheduling()],
+                vec![
+                    token(b'a'),
+                    Event::Migratable {
+                        cause: MigrationCause::Handoff,
+                        denoised_steps: 0,
+                        stored_layout: Vec::new(),
+                        lend: Some(lend()),
+                    },
+                ],
+            ],
+            Arrival::TakenOver(_) => vec![vec![token(b'z'), finished(9)]],
+        });
+    let (second, _second_engine) =
+        crate::test_support::scripted_steps_client(1, move |arrival| match arrival {
+            Arrival::Submitted(_) => vec![vec![scheduling()], vec![token(b'b')]],
+            Arrival::TakenOver(_) => vec![vec![token(b'c'), finished(3)]],
+        });
+    let leader = crate::test_support::leader_over(
+        "sim-model".into(),
+        vec![Arc::new(first), Arc::new(second)],
+    );
+    let (_other, _) = leader
+        .submit_routed(
+            Request::Generation(Box::new(request(9))),
+            Some((0, 0)),
+            None,
+        )
+        .await
+        .unwrap();
+    let (mut events, _) = leader
+        .submit_routed(
+            Request::Generation(Box::new(request(3))),
+            Some((0, 0)),
+            Some((1, 0)),
+        )
+        .await
+        .unwrap();
+
+    // The client reads the first engine's token, then the second engine's after the handoff.
+    let mut tokens = Vec::new();
+    while tokens.len() < 2 {
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("the request goes on")
+            .expect("the request streams");
+        for event in std::iter::once(event).chain(std::iter::from_fn(|| events.same_step())) {
+            match event {
+                Event::TextToken { id, .. } => tokens.push(id),
+                event if event.is_terminal() => panic!("{event:?}"),
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(tokens, b"ab".map(u32::from));
+
+    let mut next = across_exec(&leader, &mut events);
+    drop(events);
+    let end = read_to_end(&mut next, &mut tokens).await;
+    assert!(
+        matches!(
+            end,
+            Event::Finished {
+                completion_tokens: 3,
+                ..
+            }
+        ),
+        "{end:?}"
+    );
+    assert_eq!(tokens, b"abc".map(u32::from));
+    assert!(!asked_to_take_over(&first_engine));
+}
+
+/// A takeover names a request by the identity its engine gave it, which names a request on that
+/// engine alone: a takeover placed on a replica the deployment does not serve fails by name, and
+/// no other engine is asked for the request.
+#[tokio::test]
+async fn a_takeover_on_a_replica_not_served_asks_no_other_engine() {
+    let (only, only_engine) = scripted_client(1, |_| vec![scheduling(), finished(1)]);
+    let leader = crate::test_support::leader_over("sim-model".into(), vec![Arc::new(only)]);
+
+    let refused = leader.take_over(
+        1,
+        RequestId(1),
+        0,
+        None,
+        &crate::leader::wal::Continuity::default(),
+    );
+    let Err(error) = refused else {
+        panic!("a takeover on replica 1 of one replica went on");
+    };
+    assert!(error.to_string().contains("replica 1"), "{error}");
+    assert!(!asked_to_take_over(&only_engine));
+}
+
+/// A replica's ordinal need not be its position among the serving replicas: an update that
+/// splits the new requests numbers its target replicas after the ones they replace, and they
+/// lead the serving replicas once the split ends. A request on the replica at position 1 whose
+/// ordinal is 0, beside one at position 0 whose ordinal is 1, is taken over on its own engine
+/// across an exec.
+#[tokio::test]
+async fn an_exec_places_a_request_by_position_whatever_the_replica_ordinal() {
+    let token = |letter: u8| Event::TextToken {
+        id: u32::from(letter),
+        logprob: None,
+    };
+    let (serving, _serving_engine) = scripted_client(1, move |arrival| match arrival {
+        Arrival::Submitted(_) => vec![scheduling(), token(b'a')],
+        Arrival::TakenOver(_) => vec![token(b'b'), finished(2)],
+    });
+    let (target, target_engine) = scripted_client(1, move |arrival| match arrival {
+        Arrival::Submitted(_) => vec![scheduling(), token(b'x')],
+        Arrival::TakenOver(_) => vec![token(b'z'), finished(2)],
+    });
+    let leader = crate::test_support::leader_over("sim-model".into(), vec![Arc::new(serving)]);
+    let first = Arc::clone(&leader.replicas()[0]);
+    let beside = leader.replicas.create_replica(
+        &first.config(),
+        Arc::new(target),
+        first.observer(),
+        leader.recorder.clone(),
+        1,
+    );
+    leader
+        .replicas
+        .replace_serving(vec![Arc::clone(&beside), Arc::clone(&first)]);
+    assert_eq!((beside.ordinal(), first.ordinal()), (1, 0));
+
+    let (mut events, _) = first
+        .submit(Request::Generation(Box::new(request(2))), None, None)
+        .await
+        .unwrap();
+    let mut tokens = Vec::new();
+    while tokens.is_empty() {
+        match tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("the request goes on")
+        {
+            Some(Event::TextToken { id, .. }) => tokens.push(id),
+            Some(event) if event.is_terminal() => panic!("{event:?}"),
+            Some(_) => {}
+            None => panic!("the request ended"),
+        }
+    }
+
+    let mut next = across_exec(&leader, &mut events);
+    drop(events);
+    let end = read_to_end(&mut next, &mut tokens).await;
+    assert!(matches!(end, Event::Finished { .. }), "{end:?}");
+    assert_eq!(tokens, b"ab".map(u32::from));
+    assert!(!asked_to_take_over(&target_engine));
 }
 
 #[tokio::test]
@@ -1690,7 +1872,7 @@ async fn an_exec_in_a_scoring_prefill_repeats_no_prompt_score() {
             None => panic!("the request ended in its prefill"),
         }
     }
-    let mut next = across_exec(&leader, 0, &mut events);
+    let mut next = across_exec(&leader, &mut events);
     drop(events);
 
     let sent = prompt.clone();
@@ -1778,7 +1960,7 @@ async fn an_exec_keeps_the_migrations_a_request_survived() {
     }
     assert_eq!(tokens, b"ab".map(u32::from));
 
-    let mut next = across_exec(&leader, 0, &mut events);
+    let mut next = across_exec(&leader, &mut events);
     drop(events);
     let end = read_to_end(&mut next, &mut tokens).await;
     match end {
@@ -1954,7 +2136,7 @@ async fn an_exec_preserves_recovery_cursor_and_trial_rollback_across_daemon_upgr
     ));
 
     // Hand over across daemon exec and drop the old stream.
-    let mut next = across_exec(&leader, 0, &mut events);
+    let mut next = across_exec(&leader, &mut events);
     drop(events);
 
     // The taken-over stream remains registered in the WAL with its exact pre-exec cursor.
