@@ -46,8 +46,8 @@ pub(super) enum PeerReturn {
     /// Either not a dual-arena region (`None`), or all peer-borrowed handles have been parked
     /// (`peer_borrowed == 0`).
     Ready(Option<DualLayout>),
-    /// Running requests on a retained borrowing peer (`kv_ro`) still hold borrowed handles past
-    /// the wait deadline; callers may defer into Pass 2 (where `kv_ro` compacts via
+    /// Running requests on a retained borrowing peer (`kv_ro`) still hold borrowed handles, and
+    /// the peer's bound was answered held; callers may defer into Pass 2 (where `kv_ro` compacts via
     /// `evacuate_tail`), but must NOT detach while `peer_borrowed > 0`.
     Held,
     /// Writable peer subregion (`kv_rw`) holds borrowed handles at or below its live
@@ -71,7 +71,6 @@ pub(super) enum PeerReturn {
 pub(super) fn return_peer_borrowed_segments(
     ctx: &ReleaseContext<'_>,
     candidate: &mut ReclaimCandidate,
-    deadline: Option<Instant>,
 ) -> Result<PeerReturn> {
     if ctx.is_cancelled() {
         return Ok(PeerReturn::Cancelled);
@@ -95,15 +94,9 @@ pub(super) fn return_peer_borrowed_segments(
                      peer_scheduler: usize,
                      peer_region: u8,
                      target_units: u32,
-                     bound_deadline: Option<Instant>,
+                     _deadline: Option<Instant>,
                      _yields: bool| {
-        ctx.ask_bound(
-            peer_inbox,
-            peer_scheduler,
-            peer_region,
-            target_units,
-            bound_deadline,
-        )
+        ctx.ask_bound(peer_inbox, peer_scheduler, peer_region, target_units)
     };
     let target = PeerReturnTarget {
         index: candidate.index,
@@ -122,7 +115,7 @@ pub(super) fn return_peer_borrowed_segments(
         allow_partial_park: true,
         is_cancelled: &is_cancelled,
         wait: TailWait::Bound {
-            deadline,
+            deadline: None,
             yields: false,
             demote: false,
             ask_bound: &ask_bound,
@@ -526,8 +519,9 @@ pub(super) fn offload_tail_unheld(
 /// resolves those pages to their blocks by address, has the scheduler count the host copies
 /// they need ([`crate::scheduler::Message::TailDemand`]), attaches that much switch-time host
 /// memory and demotes the unheld blocks; the held ones are stored by the yielding bound whose
-/// holders give way. Returns the additional host bytes needed, without copying any block, when
-/// the host cannot keep them all, and the blocks past `kept`.
+/// holders give way. Once the host keeps them, the drain's lends that hold pages past `kept`
+/// end ([`end_tail_lends`]). Returns the additional host bytes needed, without copying any
+/// block or ending any lend, when the host cannot keep them all, and the blocks past `kept`.
 fn save_tail(
     ctx: &ReleaseContext<'_>,
     inbox: &Sender<Message>,
@@ -560,13 +554,33 @@ fn save_tail(
     })?
     .remove(0);
     let missing = super::host::ensure_switch_host_attached(ctx, tail, &demand)?;
-    if missing != 0 || ctx.is_cancelled() || blocks.is_empty() {
+    if missing != 0 || ctx.is_cancelled() {
         return Ok((missing, keys));
     }
+    if !blocks.is_empty() {
+        demote_tail(ctx, inbox, candidate, kept, tail, &blocks)?;
+    }
+    if !ctx.is_cancelled() {
+        end_tail_lends(ctx, inbox, candidate, kept)?;
+    }
+    Ok((0, keys))
+}
 
+/// Stores on the host the published blocks past `kept` units of the candidate's region that no
+/// running request holds, a drain's lent requests' blocks included, and evicts them from the
+/// device; fails when the host could not keep one of them.
+fn demote_tail(
+    ctx: &ReleaseContext<'_>,
+    inbox: &Sender<Message>,
+    candidate: &ReclaimCandidate,
+    kept: u32,
+    tail: &crate::scheduler::TailState,
+    blocks: &Arc<[storage::protocol::CachedBlock]>,
+) -> Result<()> {
+    let region = candidate.number;
     let offload_started = Instant::now();
     let demoted = ask(std::slice::from_ref(inbox), |reply| {
-        Message::DemoteUnheld(region, Arc::clone(&blocks), reply)
+        Message::DemoteUnheld(region, Arc::clone(blocks), reply)
     })?
     .into_iter()
     .next()
@@ -596,5 +610,39 @@ fn save_tail(
             "demoted unheld cached KV blocks for switch reclaim"
         );
     }
-    Ok((0, keys))
+    Ok(())
+}
+
+/// Ends the drain's lends whose owners hold pages past `kept` units of the candidate's region
+/// (`Message::EndLends`), once [`save_tail`] kept their published blocks there on the host.
+///
+/// A lend holds its pages until the continuation imports them, while the continuation's engine
+/// may wait for exactly this memory to place them: a bound past which a lend holds pages is
+/// otherwise never reached, and the pass would answer that it freed nothing. The scheduler
+/// replies once the pool released the lent owners, so the bound asked next finds the pages
+/// gone; each continuation's import then fails and its request computes on the engine that
+/// serves it.
+fn end_tail_lends(
+    ctx: &ReleaseContext<'_>,
+    inbox: &Sender<Message>,
+    candidate: &ReclaimCandidate,
+    kept: u32,
+) -> Result<()> {
+    let region = candidate.number;
+    let ended = ask(std::slice::from_ref(inbox), |reply| {
+        Message::EndLends(region, kept, reply)
+    })?
+    .into_iter()
+    .next()
+    .unwrap_or_default();
+    if ended > 0 {
+        tracing::info!(
+            gpu = %platform::DeviceUuid(ctx.gpu),
+            region,
+            kept,
+            lends = ended,
+            "ended the drain's lends that held the reclaimed tail"
+        );
+    }
+    Ok(())
 }
