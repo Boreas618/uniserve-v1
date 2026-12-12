@@ -754,8 +754,9 @@ fn operate(
             gpu,
             steps,
             complete,
+            lends,
         } => {
-            hosts.release_plan(gpu, steps, complete)?;
+            hosts.release_plan(gpu, steps, complete, lends)?;
             OperatedReply::Unit
         }
         Operation::ReportCommandDone { gpu, command } => {

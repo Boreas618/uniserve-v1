@@ -272,6 +272,9 @@ pub enum Message {
     /// The switch's host region holds the units the handed request named by the key takes: its
     /// lent owner's pages are swapped out to the host ([`Scheduler::swap_out`]).
     SwapOut(storage::protocol::RequestKey),
+    /// The requests whose lends stand now, by their names across epochs
+    /// ([`Scheduler::standing_lends`]).
+    Lends(Sender<Vec<storage::protocol::RequestKey>>),
     /// Rechecks the selected blocks before releasing or copying them.
     DemoteUnheld(
         u8,
@@ -374,6 +377,7 @@ impl Message {
             Self::Unfence => "Unfence",
             Self::Hand(..) => "Hand",
             Self::SwapOut(..) => "SwapOut",
+            Self::Lends(..) => "Lends",
             Self::DemoteUnheld(..) => "DemoteUnheld",
             Self::AttachHost(..) => "AttachHost",
             Self::DetachHost(..) => "DetachHost",
@@ -1214,6 +1218,9 @@ impl Scheduler {
             Message::Unfence => self.unfence(),
             Message::Hand(key, reply) => self.hand(key, reply),
             Message::SwapOut(key) => self.swap_out(key),
+            Message::Lends(reply) => {
+                let _ = reply.send(self.standing_lends());
+            }
             Message::DemoteUnheld(region, blocks, reply) => {
                 self.demote_unheld(region, &blocks, reply);
             }

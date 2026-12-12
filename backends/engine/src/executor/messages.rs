@@ -583,6 +583,7 @@ pub(crate) enum DataOperation {
         gpu: [u8; 16],
         steps: Vec<storage::protocol::ReleaseStep>,
         complete: bool,
+        lends: Vec<storage::protocol::RequestKey>,
     },
     /// Reports the Storage Server's command `command` on `gpu` done to the peer's local Storage
     /// Server head connection (`Request::CommandDone`).
@@ -1577,6 +1578,10 @@ mod link_tests {
                     }],
                 }],
                 complete: false,
+                lends: vec![storage::protocol::RequestKey {
+                    origin: 3,
+                    request: 11,
+                }],
             },
             DataOperation::ReportCommandDone {
                 gpu: [7; 16],
