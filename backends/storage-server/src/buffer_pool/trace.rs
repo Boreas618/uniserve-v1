@@ -146,8 +146,8 @@ pub(crate) enum Input {
     /// The revocation of a connection's borrow of a session's owner's lend is answered.
     Revoked(u64, (ClientId, OwnerId)),
     /// The host region of this name, which no session names, is retired with inline eviction
-    /// budget `usize` ([`BufferPool::retire_region_budgeted`]): the host tiers outgrew their
-    /// share of the host's memory.
+    /// budget `usize` ([`BufferPool::retire_region_budgeted`]): new host storage did not fit
+    /// what the host admits.
     RetireRegion(String, usize),
     /// A temporary switch-time host region attached to open session `client`
     /// ([`BufferPool::attach_host`]).
