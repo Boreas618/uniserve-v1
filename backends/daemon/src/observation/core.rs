@@ -415,7 +415,6 @@ impl AtomicSeries {
                 state.snapshot().map(|(value, start)| Bucket {
                     start,
                     value: Value::Number(value),
-                    generation: 0,
                 })
             }
             SeriesStorage::Histogram { current, .. } => {
@@ -423,7 +422,6 @@ impl AtomicSeries {
                 Some(Bucket {
                     start: snap.start,
                     value: Value::Histogram(snap.histogram.clone()),
-                    generation: 0,
                 })
             }
         }
@@ -964,7 +962,6 @@ impl Core {
                         let bucket = Bucket {
                             start: now,
                             value: Value::Number(count as f64),
-                            generation: 0,
                         };
                         fold_retired_counter(
                             &mut next.retired_counters,
@@ -1503,7 +1500,6 @@ impl Core {
                         let bucket = Bucket {
                             start: now,
                             value: Value::Number(value),
-                            generation: 0,
                         };
                         visit(name, Instrument::Gauge, &labels, rev, &bucket, end_ns);
                     }
@@ -1513,7 +1509,6 @@ impl Core {
                             let bucket = Bucket {
                                 start: now,
                                 value: Value::Number(count as f64),
-                                generation: 0,
                             };
                             visit(name, Instrument::Counter, &labels, rev, &bucket, end_ns);
                         }
@@ -1757,23 +1752,13 @@ impl Core {
         }
     }
 
-    #[cfg(test)]
+    /// Reads the `stats` table as of time `now`, with every write up to now applied and every
+    /// series aged to it. `read` runs under the table's lock: several readings taken in one
+    /// call are of one state of the table.
     pub(super) fn read_stats<T>(&self, now: i64, read: impl FnOnce(&stats::Table) -> T) -> T {
         let mut table = self.stats.lock().unwrap_or_else(PoisonError::into_inner);
         self.drain_history_all(&mut table);
         table.prune(now);
-        read(&table)
-    }
-
-    pub(super) fn read_stats_named<T>(
-        &self,
-        names: Option<&[String]>,
-        now: i64,
-        read: impl FnOnce(&stats::Table) -> T,
-    ) -> T {
-        let mut table = self.stats.lock().unwrap_or_else(PoisonError::into_inner);
-        self.drain_history_all(&mut table);
-        table.prune_names(names, now);
         read(&table)
     }
 
@@ -1795,8 +1780,9 @@ impl Core {
     }
 
     /// Returns `(current_generation, dirty_metrics)` for fine buckets within `span` written
-    /// strictly after `since_generation`. Lock-free early exit only when every enqueued history op
-    /// has been drained and the table generation has not advanced past `since_generation`.
+    /// strictly after `since_generation` ([`stats::Table::dirty_recent`]). Lock-free early exit
+    /// only when every enqueued history op has been drained and the table generation has not
+    /// advanced past `since_generation`.
     pub(super) fn dirty_series_since(
         &self,
         span: Duration,
