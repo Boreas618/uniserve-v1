@@ -271,7 +271,9 @@ impl Arena {
             let initial_mapped = step_layout
                 .initial_chunks
                 .map_or(total_chunks, |n| n.min(total_chunks));
-            let state = Arc::new(StepChunkState::new(initial_mapped));
+            let state = Arc::new(StepChunkState::new(total_chunks, |chunk| {
+                chunk < initial_mapped
+            }));
             let chunk_lengths: Arc<[u64]> = step_layout.chunk_lengths.as_slice().into();
             Some(StepGrowHandle::new(
                 None,
@@ -282,10 +284,15 @@ impl Arena {
         } else {
             None
         };
-        let accessible_step = step_grow
-            .as_ref()
-            .map_or(step_layout.total_bytes, StepGrowHandle::mapped_bytes);
-        extent.set_step_end(step_va_start + accessible_step);
+        let step_end = step_grow.as_ref().map_or(
+            step_va_start + step_layout.total_bytes,
+            |handle: &StepGrowHandle| {
+                handle.mapped().last().map_or(step_va_start, |&chunk| {
+                    step_va_start + handle.chunk_lengths()[..=chunk].iter().sum::<u64>()
+                })
+            },
+        );
+        extent.set_step_end(step_end);
 
         Ok(Self {
             units,
@@ -454,7 +461,10 @@ impl Arena {
             Some((step_part_start, mapped_step_chunks))
                 if !step_layout.chunk_lengths.is_empty() =>
             {
-                let state = Arc::new(StepChunkState::new(mapped_step_chunks));
+                let total = step_layout.chunk_lengths.len();
+                let state = Arc::new(StepChunkState::new(total, |chunk| {
+                    mapped_step_chunks.contains(&chunk)
+                }));
                 let chunk_lengths: Arc<[u64]> = step_layout.chunk_lengths.as_slice().into();
                 Some(StepGrowHandle::new(
                     Some(Arc::clone(&storage)),
@@ -498,24 +508,53 @@ impl Arena {
     fn sync_extents(&self) {
         self.extent.set(self.unified_extent_bytes());
         self.extent.set_ro(self.immutable_held_bytes());
-        self.extent
-            .set_step_end(self.step_va_start() + self.step_accessible_bytes());
+        self.extent.set_step_end(self.step_bound_end());
     }
 
-    /// Accessible step-page bytes from `step_va_start`: mapped leading chunks when backed by
-    /// chunked step pages, or full `step_bytes` for unsplit / unchunked arenas.
-    fn step_accessible_bytes(&self) -> u64 {
-        self.step_grow
-            .as_ref()
-            .map_or(self.step_bytes, StepGrowHandle::mapped_bytes)
+    /// The exclusive end of the step pages a step may address: the end of the highest mapped
+    /// chunk when backed by chunked step pages, or of all `step_bytes` for unchunked arenas.
+    fn step_bound_end(&self) -> u64 {
+        let start = self.step_va_start();
+        match &self.step_grow {
+            Some(handle) => handle.mapped().last().map_or(start, |&chunk| {
+                start + handle.chunk_lengths()[..=chunk].iter().sum::<u64>()
+            }),
+            None => start + self.step_bytes,
+        }
     }
 
     /// Physical bytes currently mapped for `column = 1` step pages on the device (`0` on meta).
     pub(crate) fn step_mapped_bytes(&self) -> u64 {
         match &self.device {
             None => 0,
-            Some(_) => self.step_accessible_bytes(),
+            Some(_) => self
+                .step_grow
+                .as_ref()
+                .map_or(self.step_bytes, StepGrowHandle::mapped_bytes),
         }
+    }
+
+    /// Whether `[offset, offset + bytes)` lies in mapped step pages: inside one mapped chunk, or
+    /// inside the step pages of an arena that does not chunk them.
+    fn step_covers(&self, offset: u64, bytes: u64) -> bool {
+        match &self.step_grow {
+            Some(handle) => handle.covers(offset, bytes),
+            None => {
+                let start = self.step_va_start();
+                offset >= start
+                    && offset
+                        .checked_add(bytes)
+                        .is_some_and(|last| last <= start + self.step_bytes)
+            }
+        }
+    }
+
+    /// Whether step-page chunk `chunk` is mapped; every chunk of an arena that does not chunk its
+    /// step pages is. A lock-free read for the worker thread.
+    pub(crate) fn step_chunk_mapped(&self, chunk: usize) -> bool {
+        self.step_grow
+            .as_ref()
+            .is_none_or(|handle| handle.is_mapped(chunk))
     }
 
     /// Lock-free chunked step-page growth handle, if this arena maps step pages in chunks.
@@ -811,9 +850,7 @@ impl Arena {
     /// region.
     fn classify_range(&self, offset: u64, bytes: u64) -> Option<bool> {
         let last = offset.checked_add(bytes)?;
-        let step_start = self.step_va_start();
-        let step_end = step_start.checked_add(self.step_accessible_bytes())?;
-        if offset >= step_start && last <= step_end {
+        if self.step_covers(offset, bytes) {
             return Some(false);
         }
         let in_region = if self.is_dual() {
@@ -833,12 +870,11 @@ impl Arena {
     /// `[step_va_start, step_va_start + step_bytes)` — never `GuardPage` or a given-back segment.
     pub(crate) fn range(&self, offset: u64, bytes: u64) -> Result<Lease> {
         let device = self.device()?;
-        let step_start = self.step_va_start();
-        let step_end = step_start + self.step_accessible_bytes();
         let Some(in_region) = self.classify_range(offset, bytes) else {
             return Err(Error::Invalid(format!(
                 "{bytes} bytes from byte {offset} lie outside what the arena maps (step pages \
-                 [{step_start}, {step_end}))"
+                 from {} mapped by chunk)",
+                self.step_va_start()
             )));
         };
         let lease = if in_region {

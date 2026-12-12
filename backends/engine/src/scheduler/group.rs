@@ -10,6 +10,7 @@ use proto::request::GenerationFeatures;
 use storage::runtime::{self, GroupId};
 
 use crate::batch::Capacity;
+use crate::storage::pool::StepChunks;
 
 use super::types::{Error, ceilings};
 
@@ -24,12 +25,26 @@ pub(crate) struct WorkerGroup {
     pub layout: runtime::Group,
     /// The requests the serving machine holds on the group (its slots in use).
     pub held: u32,
-    /// Leading 1-based request slots backed by pre-mapped step pages: the units the engine last
-    /// stated for the group's `slots` region (`Message::Resize`, which states no more than the
-    /// ranks map step pages for), within what the region reached and `capacity.slots`. The
-    /// scheduler batches no request of a slot row past this bound, so worker threads never see
-    /// an unmapped step-page slot.
+    /// The rows of the group's `slots` region a new owner may be placed on: the units the engine
+    /// last stated for the region (`Message::Resize`, which states no more than the leading slots
+    /// whose step pages every rank maps), within what the region reached and `capacity.slots`.
+    /// The buffer pool places a new owner on any row of the region, so this bound is a leading
+    /// run of rows; which rows past it an owner attached earlier may use is
+    /// [`Self::step_chunks`]'s answer.
     pub mapped_slots: u32,
+    /// The step-page chunks every rank of the group maps, as the engine last stated them
+    /// (`Message::StepChunks`); `None` before the first statement, when a row is backed exactly
+    /// when it lies within [`Self::mapped_slots`]. Chunks are mapped and released one by one, so
+    /// an owner attached before the bound was stated (an epoch update's pre-copy holder) may be
+    /// batched on a row past the bound once the chunk of that row is mapped.
+    pub step_chunks: Option<StepChunks>,
+    /// The chunks of the group's step pages the scheduler asked the engine to map
+    /// (`Output::MapStepChunks`) that are not mapped yet: each chunk is asked once until a
+    /// statement shows it mapped.
+    pub asked_chunks: BTreeSet<u32>,
+    /// The chunks a drain reported vacant (`Output::VacantStepChunks`): each is reported once per
+    /// drain, and the set empties once the scheduler no longer drains.
+    pub vacated_chunks: BTreeSet<u32>,
     /// The rows the group's `slots` region holds past `mapped_slots`, as the pool last answered:
     /// rows whose owners keep the region from shrinking to the bound. They are owners attached
     /// before the bound was stated (an epoch update's pre-copy holders, attached before the
@@ -59,6 +74,9 @@ impl WorkerGroup {
             layout,
             held: 0,
             mapped_slots,
+            step_chunks: None,
+            asked_chunks: BTreeSet::new(),
+            vacated_chunks: BTreeSet::new(),
             unbacked_rows: 0,
             submitted: 0,
             in_flight: 0,
@@ -69,6 +87,34 @@ impl WorkerGroup {
     /// The number the session gives the group.
     pub(crate) fn id(&self) -> GroupId {
         self.layout.id
+    }
+
+    /// Whether every rank of the group maps the step pages of 1-based request slot `slot`, so a
+    /// batch may address its row: its chunk is mapped, or, before the engine stated the chunks,
+    /// the row lies within [`Self::mapped_slots`].
+    pub(crate) fn backs(&self, slot: u32) -> bool {
+        match &self.step_chunks {
+            Some(chunks) => chunks.backs(slot),
+            None => slot <= self.mapped_slots,
+        }
+    }
+
+    /// The chunk of 1-based request slot `slot` that the engine has to map before a batch may
+    /// address the row; `None` when the row is backed, or when the engine has not stated the
+    /// group's chunks yet, before which the scheduler knows no chunk to ask for.
+    pub(crate) fn unmapped_chunk(&self, slot: u32) -> Option<u32> {
+        let chunks = self.step_chunks.as_ref()?;
+        chunks
+            .chunk_of(slot)
+            .filter(|chunk| !chunks.mapped.contains(chunk))
+    }
+
+    /// Takes the engine's statement of the step-page chunks every rank of the group maps
+    /// (`Message::StepChunks`): a chunk asked for and now mapped is no longer outstanding.
+    pub(crate) fn set_step_chunks(&mut self, chunks: StepChunks) {
+        self.asked_chunks
+            .retain(|chunk| !chunks.mapped.contains(chunk));
+        self.step_chunks = Some(chunks);
     }
 
     /// The owners the group holds at once while another may be attached: its step-page-backed

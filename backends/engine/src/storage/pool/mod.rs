@@ -95,6 +95,7 @@ pub use self::per_page::PerPageLayout;
 use self::per_page::{PerPage, Taken};
 use self::publisher::Publisher;
 pub(crate) use self::segments::PlaneSegment;
+pub use self::step::StepChunks;
 pub use self::step::StepCounts;
 use self::step::StepPages;
 use self::sync::ApplyScratch;
@@ -703,33 +704,39 @@ impl KvStorage {
         self.arena.step_grow_handle()
     }
 
-    /// Number of leading 1-based request slots whose `column = 1` step pages are currently mapped
-    /// and zeroed (`u32::MAX` when this arena has no chunked step pages).
-    pub(crate) fn mapped_step_slots(&self) -> u32 {
-        match self.arena.step_grow_handle() {
-            Some(handle) => self.step.mapped_slots(handle.mapped_chunks()),
-            None => u32::MAX,
+    /// The step-page chunks this rank maps (unchunked when the arena keeps no chunked step
+    /// pages, every slot of which is backed).
+    pub(crate) fn step_chunks(&self) -> StepChunks {
+        let Some(handle) = self.arena.step_grow_handle() else {
+            return StepChunks::unchunked();
+        };
+        let slots_per_chunk = self.step.chunk_slots();
+        if slots_per_chunk == 0 {
+            return StepChunks::unchunked();
+        }
+        StepChunks {
+            slots_per_chunk,
+            total: handle.total_chunks() as u32,
+            mapped: handle
+                .mapped()
+                .into_iter()
+                .map(|chunk| chunk as u32)
+                .collect(),
         }
     }
 
-    /// Verifies that 1-based request slot `slot` already lies within the pre-mapped `column = 1`
-    /// step-page prefix, refusing unmapped slots immediately with zero VMM/driver/RPC work on the
-    /// inference worker hot path.
-    pub(crate) fn require_step_slots_mapped(&self, slot: u32) -> Result<()> {
-        let needed = self.step.chunks_for_slot(slot);
-        if needed == 0 {
-            return Ok(());
-        }
-        let Some(handle) = self.arena.step_grow_handle() else {
+    /// Verifies that the step-page chunk 1-based request slot `slot` keeps its spare pages in is
+    /// mapped, refusing a slot of an unmapped chunk at once with no driver call or request on
+    /// the inference worker thread.
+    pub(crate) fn require_step_slot_mapped(&self, slot: u32) -> Result<()> {
+        let Some(chunk) = self.step.chunk_of_slot(slot) else {
             return Ok(());
         };
-        let mapped_chunks = handle.mapped_chunks();
-        if mapped_chunks < needed {
-            let mapped_slots = self.step.mapped_slots(mapped_chunks);
+        if !self.arena.step_chunk_mapped(chunk) {
             return Err(Error::Invalid(format!(
-                "overwritten request slot {slot} requires {needed} pre-mapped step-page chunks, \
-                 but only {mapped_chunks} chunks ({mapped_slots} slots) are mapped; step pages \
-                 must be pre-mapped off the inference hot path before batch scheduling"
+                "overwritten request slot {slot} keeps its spare pages in step-page chunk {chunk}, \
+                 which is not mapped; the chunk is mapped off the inference threads before a row \
+                 of it is batched"
             )));
         }
         Ok(())

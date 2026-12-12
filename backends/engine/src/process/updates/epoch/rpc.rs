@@ -287,30 +287,30 @@ pub(in crate::process::updates) fn ask_resizes(
     };
 
     // Bound every group's `slots` region to the leading request slots whose `column = 1` step
-    // pages are pre-mapped off the hot path across all local and peer ranks: if a rollback or
-    // drain previously released all step pages (`mapped_step_slots == 0`), attempt one
-    // off-hotpath pre-map first; whatever fits becomes the authoritative slot ceiling so
-    // `BufferPool` and `Scheduler` never schedule a batch onto an unmapped step-page slot.
-    let mut mapped_by_region = Vec::with_capacity(slot_regions.len());
-    let mut needs_grow = false;
+    // pages every local and peer rank maps (`StepChunks::leading_slots`, `u32::MAX` for a group
+    // of no step pages), so the buffer pool never places a new owner on a row whose step pages
+    // are unmapped. When some group's first chunk is unmapped (the epoch gave it back to an
+    // update's other side, or found no room for it), the lowest chunks that fit in the live room
+    // are mapped first, off the hot path, and whatever then is mapped is the bound.
+    let mut chunks_by_region = Vec::with_capacity(slot_regions.len());
     for (_, _, _, groups) in &slot_regions {
-        let mapped = binding.mapped_step_slots(groups)?;
-        if mapped == 0 {
-            needs_grow = true;
-        }
-        mapped_by_region.push(mapped);
+        chunks_by_region.push(binding.step_chunks(groups)?);
     }
-    if needs_grow {
+    if chunks_by_region
+        .iter()
+        .any(|chunks| chunks.leading_slots() == 0)
+    {
         binding
             .grow_step_pages()
             .context("pre-mapping step pages before slot resize")?;
-        for (mapped, (_, _, _, groups)) in mapped_by_region.iter_mut().zip(&slot_regions) {
-            *mapped = binding.mapped_step_slots(groups)?;
+        for (chunks, (_, _, _, groups)) in chunks_by_region.iter_mut().zip(&slot_regions) {
+            *chunks = binding.step_chunks(groups)?;
         }
     }
-    for ((scheduler, number, active, _), mapped_slots) in
-        slot_regions.into_iter().zip(mapped_by_region)
+    for ((scheduler, number, active, groups), chunks) in
+        slot_regions.into_iter().zip(chunks_by_region)
     {
+        let mapped_slots = chunks.leading_slots();
         for (sched, region_num, units, _) in &mut targets {
             if *sched == scheduler && *region_num == number {
                 *units = (*units).min(mapped_slots);
@@ -318,6 +318,17 @@ pub(in crate::process::updates) fn ask_resizes(
                     wait_before_resume = true;
                 }
             }
+        }
+        // The bound above is the leading run of rows a new owner may take; the chunks the ranks
+        // map past it back the rows of owners attached earlier (an update's pre-copy holders),
+        // which the scheduler batches once their chunk is mapped.
+        let inbox = schedulers
+            .get(scheduler)
+            .ok_or_else(|| stopped(scheduler))?;
+        for &group in &groups {
+            inbox
+                .send(Message::StepChunks(group, chunks.clone()))
+                .map_err(|_| stopped(scheduler))?;
         }
     }
 

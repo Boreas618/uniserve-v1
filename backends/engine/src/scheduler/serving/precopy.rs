@@ -33,6 +33,29 @@ use super::super::{FollowRequest, Scheduler};
 /// Default stale-follower horizon when no lend lease duration is configured.
 pub(in crate::scheduler) const DEFAULT_FOLLOWER_TTL: Duration = Duration::from_secs(60);
 
+/// Whether a continuation's follower holder may be batched on its slot row
+/// ([`Scheduler::holder_backing`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HolderBacking {
+    /// No holder waits for step pages: there is none, or every rank of its group maps the step
+    /// pages of its row.
+    Backed,
+    /// The holder's `Attached` is not read yet, so it has no row to judge: the continuation waits
+    /// with it, and the step that reads the answer judges again.
+    Unplaced,
+    /// The step pages of the holder's row are not mapped on every rank of group `home`: the
+    /// continuation waits. `chunk` is the chunk to map, `None` while the engine has not stated
+    /// the group's chunks.
+    Unmapped { home: usize, chunk: Option<u32> },
+}
+
+impl HolderBacking {
+    /// Whether the continuation waits for its holder's step pages.
+    pub(super) fn waits(self) -> bool {
+        self != Self::Backed
+    }
+}
+
 enum PrecopyReply {
     /// Complete pre-copy once every listed owner's initial committed blocks have landed.
     Run(Sender<Vec<PrecopySource>>),
@@ -1152,31 +1175,53 @@ impl Scheduler {
         self.handoff.imports.get(&owner).map(|entry| entry.home)
     }
 
-    /// Whether the follower holder a continuation of `lend` would take holds a slot row past
-    /// its group's step-page-backed slots (`WorkerGroup::mapped_slots`): a batch of that row
-    /// would address step pages the ranks have not mapped. A holder whose `Attached` is not
-    /// read yet has no row to compare, and waits as one past the bound does: the step that
-    /// reads the answer asks again.
-    pub(super) fn holder_past_mapped_slots(&self, lend: &proto::request::Lend) -> bool {
+    /// Whether the step pages of the slot row of the follower holder a continuation of `lend`
+    /// would take are mapped on every rank of its group ([`WorkerGroup::backs`]): a batch of a
+    /// row whose chunk is unmapped would address step pages the ranks have not mapped.
+    pub(super) fn holder_backing(&self, lend: &proto::request::Lend) -> HolderBacking {
         let endpoint = self.normalized_endpoint(lend.endpoint.as_deref());
         let Some(owner) =
             self.handoff
                 .follower_owner_for(endpoint.as_deref(), lend.session, lend.owner)
         else {
-            return false;
+            return HolderBacking::Backed;
         };
-        let Some(group) = self
+        let Some((home, group)) = self
             .handoff
             .imports
             .get(&owner)
-            .and_then(|entry| self.groups.get(entry.home))
+            .and_then(|entry| self.groups.get(entry.home).map(|group| (entry.home, group)))
         else {
-            return false;
+            return HolderBacking::Backed;
         };
 
-        self.pair
-            .slot_of(owner)
-            .is_none_or(|slot| slot > group.mapped_slots)
+        let Some(slot) = self.pair.slot_of(owner) else {
+            return HolderBacking::Unplaced;
+        };
+        if group.backs(slot) {
+            return HolderBacking::Backed;
+        }
+        HolderBacking::Unmapped {
+            home,
+            chunk: group.unmapped_chunk(slot),
+        }
+    }
+
+    /// Asks the engine to map chunk `chunk` of the step pages of group `home`
+    /// (`Output::MapStepChunks`), once until a statement shows it mapped
+    /// ([`WorkerGroup::asked_chunks`]): the row of a continuation's holder lies in it.
+    pub(super) fn ask_step_chunk(&mut self, home: usize, chunk: u32) {
+        let Some(group) = self.groups.get_mut(home) else {
+            return;
+        };
+        if !group.asked_chunks.insert(chunk) {
+            return;
+        }
+        let group = group.id();
+        self.emit(crate::scheduler::Output::MapStepChunks {
+            group,
+            chunks: vec![chunk],
+        });
     }
 
     /// Takes the follower holder matching `lend` (same-host or cross-host) for an arriving
