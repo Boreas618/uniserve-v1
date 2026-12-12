@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use proto::request::{
-    ArtifactEvent, ArtifactMedia, CachePolicy, Event, FinishReason, GenerationFeatures,
+    ArtifactEvent, ArtifactMedia, CachePolicy, Elapsed, Event, FinishReason, GenerationFeatures,
     GenerationLimits, GenerationRequest, ImageEncoder, ImageEncoderInput, ImageInput,
     MAX_REQUEST_EXTRAS, MAX_REQUEST_EXTRAS_BYTES, MediaKind, MigrationCause, MultimodalInputs,
     PositionLogprobs, RejectionKind, Request, RequestId, SamplingParams, StopReason, TokenLogprob,
@@ -215,6 +215,15 @@ fn events_come_back_from_their_messages_unchanged() {
         Event::MediaProgress {
             phase: "denoising".to_owned(),
             completed_steps: 4,
+            elapsed: Some(Elapsed {
+                queued_s: 0.125,
+                phase_s: 0.75,
+            }),
+        },
+        Event::MediaProgress {
+            phase: "decoding".to_owned(),
+            completed_steps: 4,
+            elapsed: None,
         },
         Event::ArtifactUnavailable {
             message: "gone".to_owned(),

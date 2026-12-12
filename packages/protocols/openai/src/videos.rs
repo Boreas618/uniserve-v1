@@ -412,4 +412,84 @@ mod tests {
         let cancel_text = String::from_utf8(cancel_wire.bytes).unwrap();
         assert!(cancel_text.contains("\"deleted\":true"), "{cancel_text}");
     }
+
+    /// The head of the synchronous response to a request whose record is `job`.
+    fn sync_head(job: Job) -> String {
+        let wire = Videos.respond(
+            &Request::video("application/json", Vec::new()),
+            &[
+                Output::Job(Box::new(job)),
+                Output::Media {
+                    content_type: "video/mp4".to_owned(),
+                    length: 1024,
+                },
+            ],
+        );
+        String::from_utf8(wire.bytes).unwrap()
+    }
+
+    /// A synchronous response states the timing its job's record carries: the inference time
+    /// in seconds and as a `Server-Timing` metric in milliseconds, and the seconds of every
+    /// stage as one JSON object. A record that carries no timing states none.
+    #[test]
+    fn a_synchronous_response_states_the_timing_its_record_carries() {
+        let mut job = sample_job("vid_7");
+        job.inference_time_s = Some(9.5);
+        job.stage_durations = Some(
+            [
+                ("queued", 0.25),
+                ("preparing", 1.5),
+                ("denoising", 7.25),
+                ("decoding", 0.75),
+            ]
+            .into_iter()
+            .map(|(stage, seconds)| (stage.to_owned(), seconds))
+            .collect(),
+        );
+        let head = sync_head(job);
+        assert!(
+            head.contains("server-timing: generation;dur=9500.0\r\n"),
+            "{head}"
+        );
+        assert!(head.contains("x-inference-time-s: 9.500\r\n"), "{head}");
+        let stages = head
+            .lines()
+            .find_map(|line| line.strip_prefix("x-stage-durations: "))
+            .expect("the response states its stage durations");
+        assert_eq!(
+            serde_json::from_str::<Value>(stages).unwrap(),
+            json!({"queued": 0.25, "preparing": 1.5, "denoising": 7.25, "decoding": 0.75})
+        );
+
+        let mut untimed = sample_job("vid_8");
+        untimed.inference_time_s = None;
+        untimed.stage_durations = None;
+        let head = sync_head(untimed);
+        for header in ["server-timing", "x-inference-time-s", "x-stage-durations"] {
+            assert!(!head.contains(header), "{head}");
+        }
+    }
+
+    /// A job's document states the same timing: its inference time and its stage durations,
+    /// null while its record carries none.
+    #[test]
+    fn a_job_s_document_states_its_timing() {
+        let body = |job: Job| -> Value {
+            let wire = Videos.respond(&Request::retrieve("vid_9"), &[Output::Job(Box::new(job))]);
+            let text = String::from_utf8(wire.bytes).unwrap();
+            let (_, body) = text.split_once("\r\n\r\n").expect("a head and a body");
+            serde_json::from_str(body).unwrap()
+        };
+
+        let timed = body(sample_job("vid_9"));
+        assert_eq!(timed["inference_time_s"], json!(9.5));
+        assert_eq!(timed["stage_durations"], json!({"denoising": 7.2}));
+
+        let mut untimed = sample_job("vid_9");
+        untimed.inference_time_s = None;
+        untimed.stage_durations = None;
+        let untimed = body(untimed);
+        assert_eq!(untimed["inference_time_s"], Value::Null);
+        assert_eq!(untimed["stage_durations"], Value::Null);
+    }
 }

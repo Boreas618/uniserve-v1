@@ -95,10 +95,7 @@ def test_base_text_to_video_at_every_768p_size(
         assert "task" in named.json()["error"]["message"]
 
         for size in sizes:
-            # Each size states a prompt of its own: a request whose prompt's
-            # encoder output is committed already pins it and runs no
-            # encoding call, so it reports no `preparing` phase, and every
-            # request below is to report every phase.
+            # Each size states a prompt of its own.
             response = api.post(
                 "/v1/videos/sync",
                 json=media.t2va_request(
@@ -114,20 +111,27 @@ def test_base_text_to_video_at_every_768p_size(
             )
             (tmp_path / f"{size}.mp4").write_bytes(response.content)
 
-            # The server reports each generation phase it observed, from
-            # scheduling to completion; the phases tile the inference time.
+            # The server reports where the request's time went: the wait
+            # for its admission and each phase its calls ran in. The phases
+            # tile the inference time, which the response states in seconds
+            # and as a Server-Timing metric in milliseconds.
             stages = json.loads(response.headers["x-stage-durations"])
             assert set(stages) == {
-                "scheduled",
+                "queued",
                 "preparing",
                 "denoising",
                 "decoding",
-                "finalizing",
             }, size
             assert min(stages.values()) >= 0
             assert stages["denoising"] > stages["decoding"] > 0
             inference = float(response.headers["x-inference-time-s"])
-            assert abs(sum(stages.values()) - inference) <= 0.01, size
+            phases = sum(stages.values()) - stages["queued"]
+            assert abs(phases - inference) <= 0.01, size
+            metric, _, milliseconds = response.headers[
+                "server-timing"
+            ].partition(";dur=")
+            assert metric == "generation", size
+            assert abs(float(milliseconds) - inference * 1e3) <= 1.0, size
 
 
 @pytest.mark.gpus(4)

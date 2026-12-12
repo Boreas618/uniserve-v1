@@ -1175,6 +1175,7 @@ mod tests {
             Arc::new(Media::default()),
             Vec::new(),
             vec![0, 1],
+            sched.clock.now(),
         )));
         sched.requests.insert(id, entry);
 
