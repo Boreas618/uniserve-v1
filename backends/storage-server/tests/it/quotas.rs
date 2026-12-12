@@ -8078,3 +8078,101 @@ fn request_reclaim_releases_transfer_context_while_fabric_storage_remains_live()
         "live fabric storage must remain accounted after TransferContext release"
     );
 }
+
+/// A worker lowers an item while its own raise of that item waits for memory: an epoch that
+/// drains releases private storage beside the epoch that raises, on one connection. The raise
+/// stays the bytes it asked for above the worker's reservation, so the bytes the worker gave back
+/// admit it: it is answered without the predecessor giving anything back, and the worker ends
+/// with its lowered reservation plus the raise.
+#[test]
+fn a_workers_lowering_admits_its_own_waiting_raise() {
+    use ::storage::client::Wait;
+    use ::storage::protocol::{Event, Request, Response};
+
+    let server = with_stand_in();
+    let mut daemon = head(&server.socket);
+    let claim = daemon
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    daemon.publish(vec![1]).unwrap();
+    daemon
+        .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+
+    // The predecessor holds 100 bytes and the successor's worker 800 of the quota of 1000.
+    let mut predecessor_head = Client::connect(
+        &server.socket,
+        Role::Head {
+            deployment: "model".to_owned(),
+            epoch: 1,
+            generation: 1,
+            claim: Some(claim),
+        },
+    )
+    .unwrap();
+    let mut predecessor = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+    predecessor
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 100)])
+        .unwrap();
+    let mut successor = epoch_worker(&server.socket, scope("text", 0), 2, claim);
+    successor
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 800)])
+        .unwrap();
+
+    // The successor's worker raises its 800 bytes by 200, which is 100 more than the quota
+    // holds: the raise waits, and the predecessor is asked for the 100 bytes.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let quota = |bytes| Request::Quota {
+        gpu: GPU,
+        total: 2000,
+        limit: Some(1000),
+        outside_limit: None,
+        reservations: vec![(StorageTag::Private, bytes)],
+    };
+    let raise = successor.submit(&quota(1000), &[]).unwrap();
+    match predecessor_head
+        .wait_next_event(None, Some(deadline))
+        .unwrap()
+    {
+        Wait::Done((event, _)) => assert_eq!(
+            event,
+            Event::Reclaim {
+                gpu: GPU,
+                bytes: 100
+            }
+        ),
+        other => panic!("expected the predecessor to be asked for 100 bytes, got {other:?}"),
+    }
+
+    // The same worker lowers its reservation by 300 bytes while its raise waits. The lowering
+    // is answered at once, and the raise, now 200 bytes above 500, fits.
+    let lowering = successor.submit(&quota(500), &[]).unwrap();
+    assert!(matches!(
+        successor
+            .wait_response(lowering, None, Some(deadline))
+            .unwrap(),
+        Wait::Done((Response::Usage(_), _))
+    ));
+    assert!(
+        matches!(
+            successor
+                .wait_response(raise, None, Some(deadline))
+                .unwrap(),
+            Wait::Done((Response::Usage(_), _))
+        ),
+        "the worker's own lowering admits its waiting raise"
+    );
+
+    // The worker holds its lowered reservation plus the raise, and the predecessor, which gave
+    // nothing back, is told that nothing is asked of it any more.
+    let quota = quota_of(&mut daemon);
+    assert_eq!(reserved(&quota, StorageTag::Private, &[2]), 700);
+    assert_eq!(reserved(&quota, StorageTag::Private, &[1]), 100);
+    match predecessor_head
+        .wait_next_event(None, Some(deadline))
+        .unwrap()
+    {
+        Wait::Done((event, _)) => assert_eq!(event, Event::LiftReclaim { gpu: GPU }),
+        other => panic!("expected the demand on the predecessor to be lifted, got {other:?}"),
+    }
+}
