@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::os::fd::OwnedFd;
 use std::sync::{Arc, Weak};
 
+use platform::reclaim::Completion;
 use platform::{DeviceId, Protection};
 use service::lock;
 use storage::protocol::Sharing;
@@ -12,7 +13,7 @@ use storage::{Key, Location, Mode, Scope, StorageRecord};
 
 use super::{StorageClient, byte_tensor};
 use crate::error::{Error, Result};
-use crate::storage::allocation::Storage;
+use crate::storage::allocation::{Storage, await_returned};
 use crate::storage::exclusive::{ExclusiveConfig, ExclusiveStorage, SegmentedConfig};
 
 /// The storages of a cache's planes are the memory of a buffer pool region: they are taken
@@ -425,13 +426,22 @@ impl ExclusiveStorage for StorageClient {
         }
 
         let unmapped = std::time::Instant::now();
-        if !segments.is_empty() {
+        let returned = if segments.is_empty() {
+            Completion::done()
+        } else {
             // `Storage::release_segments` detaches every retiring segment from
             // `DeviceBufferRegistry` and drains all active in-process `LocalCopy` leases BEFORE
             // executing `cuMemUnmap`.
-            storage.release_segments(segments)?;
-        }
+            storage.release_segments(segments)?
+        };
         let unmapping = unmapped.elapsed();
+
+        // The Storage Server frees a part once its last retention ends and admits the requests
+        // waiting for those bytes: this process's handles of the parts are back at the driver
+        // before the retentions end.
+        let releasing = std::time::Instant::now();
+        await_returned([returned])?;
+        let release_ms = releasing.elapsed().as_millis() as u64;
 
         let retaining = std::time::Instant::now();
         // Release Storage Server retentions BEFORE forgetting keys in `local.taken` so a failed
@@ -454,6 +464,7 @@ impl ExclusiveStorage for StorageClient {
             planes = 1usize,
             lock_ms = locked.as_millis() as u64,
             unmap_ms = unmapping.as_millis() as u64,
+            release_ms,
             retain_ms,
             "the stages of a give-back of segments"
         );
@@ -484,12 +495,19 @@ impl ExclusiveStorage for StorageClient {
         }
 
         let mut unmapping = std::time::Duration::ZERO;
+        let mut returned = Vec::with_capacity(releases.len());
         for &(_, storage) in releases {
             let unmapped = std::time::Instant::now();
             // Detaches segment registrations and drains active `LocalCopy` leases BEFORE unmap.
-            storage.release_segments(segments)?;
+            returned.push(storage.release_segments(segments)?);
             unmapping += unmapped.elapsed();
         }
+
+        // As in `release_segments_with_keys`: the driver has every plane's handles back before
+        // the Storage Server hears that the retentions ended.
+        let releasing = std::time::Instant::now();
+        await_returned(returned)?;
+        let release_ms = releasing.elapsed().as_millis() as u64;
 
         let retaining = std::time::Instant::now();
         self.release_keys(&given, "giving back segments")?;
@@ -509,6 +527,7 @@ impl ExclusiveStorage for StorageClient {
             planes = releases.len(),
             lock_ms = locked.as_millis() as u64,
             unmap_ms = unmapping.as_millis() as u64,
+            release_ms,
             retain_ms,
             "the stages of a give-back of segments"
         );

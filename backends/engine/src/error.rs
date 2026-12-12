@@ -68,6 +68,11 @@ pub enum Error {
     /// A Storage Server or peer-relayed GPU quota refusal (`storage::protocol::ErrorKind::Quota`).
     #[error("{0}")]
     Quota(String),
+    /// A dual-arena subregion cannot give segments back now: its peer subregion still maps
+    /// handles the subregion owns (`hlse_core::dual_pool::DualPoolRule::BorrowedByPeer`).
+    /// Nothing was unmapped, and the same give-back is possible once the peer returned them.
+    #[error("{0}")]
+    PeerBorrowed(String),
     /// A library, module or value does not satisfy the interface it is used
     /// under: a missing descriptor, a kernel whose metadata contradicts its
     /// launch, a module path that names no file.
@@ -178,6 +183,22 @@ impl Error {
         }
     }
 
+    /// Whether this error is a give-back refused because the peer dual-arena subregion still
+    /// maps the handles asked back ([`Self::PeerBorrowed`]): the segments are in use now, which
+    /// is neither a failure of the give-back nor the absence of anything to give back. A refusal
+    /// of another host's rank keeps this class across the peer wire
+    /// (`MainProcessResponseError::peer_borrowed`).
+    pub(crate) fn is_peer_borrowed(&self) -> bool {
+        match self {
+            Self::PeerBorrowed(_) => true,
+            Self::InFlight { error, .. } | Self::Copies { error, .. } => error.is_peer_borrowed(),
+            Self::Shared(shared) => shared
+                .downcast_ref::<Error>()
+                .is_some_and(Error::is_peer_borrowed),
+            _ => false,
+        }
+    }
+
     /// Whether this error represents a typed Storage Server (`storage::protocol::ErrorKind::Quota`),
     /// platform (`platform::Error::Quota`), or peer-relayed (`Error::Quota`) GPU quota refusal.
     /// Never matches substrings of human-readable messages.
@@ -245,7 +266,7 @@ impl Error {
             | Self::Weights(_) => ErrorCode::FatalWorkerFailure,
             Self::Interface(_) => ErrorCode::InvalidDescriptor,
             Self::Invalid(_) => ErrorCode::InputError,
-            Self::Resource(_) | Self::Quota(_) => ErrorCode::ResourceError,
+            Self::Resource(_) | Self::Quota(_) | Self::PeerBorrowed(_) => ErrorCode::ResourceError,
             Self::Unsupported(_) => ErrorCode::UnsupportedCall,
             Self::Ops(error) => ops_error_code(error),
             Self::Media(error) => match error {
@@ -282,7 +303,11 @@ impl Error {
             | Self::Weights(_)
             | Self::Interface(_)
             | Self::Ops(_) => true,
-            Self::Invalid(_) | Self::Resource(_) | Self::Quota(_) | Self::Unsupported(_) => false,
+            Self::Invalid(_)
+            | Self::Resource(_)
+            | Self::Quota(_)
+            | Self::PeerBorrowed(_)
+            | Self::Unsupported(_) => false,
             Self::Media(error) => matches!(error, media::Error::Missing(_)),
             Self::PrepareAborted { .. } => false,
             Self::Peer { code, fatal, .. } => *fatal || code.fatal(),
@@ -429,9 +454,14 @@ impl From<crate::batch::ValidationError> for Error {
 }
 
 /// Returns `other` when it represents a fatal partial-unmap fault ([`Error::is_partial_unmap`])
-/// and `primary` does not; otherwise keeps `primary`.
+/// and `primary` does not, or when `primary` is only a give-back the peer subregion borrows
+/// from ([`Error::is_peer_borrowed`]) and `other` is a failure; otherwise keeps `primary`. A
+/// refusal that merely states segments as in use never hides another rank's failure.
 pub(crate) fn prefer_fatal(primary: Error, other: Error) -> Error {
-    if !primary.is_partial_unmap() && other.is_partial_unmap() {
+    let other_is_fatal = !primary.is_partial_unmap() && other.is_partial_unmap();
+    let other_is_the_failure = primary.is_peer_borrowed() && !other.is_peer_borrowed();
+
+    if other_is_fatal || other_is_the_failure {
         other
     } else {
         primary
@@ -469,6 +499,16 @@ pub(crate) fn has_partial_unmap(error: &anyhow::Error) -> bool {
             || cause
                 .downcast_ref::<platform::Error>()
                 .is_some_and(platform::Error::is_partial_unmap)
+    })
+}
+
+/// Whether `error`'s causal chain carries a give-back refused because the peer dual-arena
+/// subregion still maps the handles asked back ([`Error::is_peer_borrowed`]).
+pub(crate) fn has_peer_borrowed(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<Error>()
+            .is_some_and(Error::is_peer_borrowed)
     })
 }
 
@@ -838,5 +878,51 @@ mod tests {
             },
         );
         assert!(!non_quota_storage.is_quota());
+    }
+
+    #[test]
+    fn a_give_back_the_peer_subregion_borrows_from_is_told_apart_from_a_failed_one() {
+        let refusal = "DualPool refused Detach(Immutable, keep_owned=25): BorrowedByPeer";
+
+        let borrowed = Error::PeerBorrowed(refusal.to_owned());
+        assert!(borrowed.is_peer_borrowed());
+        assert!(!borrowed.is_partial_unmap());
+
+        let shared = Error::Shared(std::sync::Arc::new(Error::PeerBorrowed(refusal.to_owned())));
+        assert!(shared.is_peer_borrowed());
+
+        // The class is the variant: the same text in another error is a failure.
+        assert!(!Error::Invalid(refusal.to_owned()).is_peer_borrowed());
+        assert!(!Error::transport(refusal).is_peer_borrowed());
+
+        assert!(has_peer_borrowed(&anyhow::Error::new(Error::PeerBorrowed(
+            refusal.to_owned()
+        ))));
+        assert!(!has_peer_borrowed(&anyhow::Error::new(Error::Invalid(
+            refusal.to_owned()
+        ))));
+    }
+
+    #[test]
+    fn another_rank_s_failure_is_not_hidden_by_a_borrowed_give_back() {
+        let borrowed = || Error::PeerBorrowed("the peer subregion maps the tail".to_owned());
+        let failed = || Error::Invalid("the Storage Server refused the release".to_owned());
+
+        // Whichever rank answers first, the merged outcome is the failure.
+        let mut merged = None;
+        merge_error(&mut merged, borrowed());
+        merge_error(&mut merged, failed());
+        assert!(!merged.unwrap().is_peer_borrowed());
+
+        let mut merged = None;
+        merge_error(&mut merged, failed());
+        merge_error(&mut merged, borrowed());
+        assert!(!merged.unwrap().is_peer_borrowed());
+
+        // Ranks that all keep borrowed segments merge into the same class.
+        let mut merged = None;
+        merge_error(&mut merged, borrowed());
+        merge_error(&mut merged, borrowed());
+        assert!(merged.unwrap().is_peer_borrowed());
     }
 }

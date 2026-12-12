@@ -18,17 +18,23 @@
 //!    all eligible pinned candidates concurrently and awaits their replies alongside an
 //!    event-driven cancellation channel (`crossbeam_channel::Select`), releasing whichever region
 //!    clears first and cancelling the rest once `bytes` is met or `Event::LiftReclaim` arrives.
+//!
+//!    A pass ends in one of three ways, which its report keeps apart ([`Reclaimed`]): it freed
+//!    bytes, or what remains is held now by running requests or by handles the peer subregion
+//!    maps (`Request::Reclaimed { exhausted: false }`); nothing on the GPU can be given back
+//!    (`exhausted: true`); or the pass failed, which is an error and is reported as one
+//!    ([`report_reclaim_failed`], `Request::ReclaimFailed`), never as an exhausted epoch.
 //! 3. **Lift**: on `Event::LiftReclaim { gpu }`, cancels active bounds immediately via
-//!    `Message::LiftBound`, awaits unwinding reclaim workers on their condvar, detaches any
-//!    temporary switch-time host regions once solo, and regrows KV regions once no other epoch
-//!    shares `gpu`.
+//!    `Message::LiftBound`, awaits unwinding reclaim workers on their condvar, and regrows KV
+//!    regions once no other epoch shares `gpu`; the control thread then closes the temporary
+//!    switch-time host regions ([`close_switch_hosts`]).
 
 mod host;
 mod peer_return;
 mod state;
 mod watch;
 
-pub(crate) use host::detach_switch_hosts;
+pub(crate) use host::{close_switch_hosts, detach_switch_hosts};
 pub(crate) use state::ReclaimState;
 pub(crate) use watch::{ReclaimSignal, ReclaimWatch};
 
@@ -78,10 +84,10 @@ pub(crate) fn reclaim_queued_gpu(
 }
 
 /// Responds to `Event::LiftReclaim { gpu }` on the serial operations thread: awaits any unwinding
-/// cancelled reclaim workers, re-issues region resizes, detaches temporary switch-time host
-/// regions once no other epoch shares `gpu`, and returns `Ok(true)` when the control thread should
-/// enter the unified incremental growth state machine (or `Ok(false)` when stale, still
-/// reclaiming, or still sharing `gpu` with another epoch).
+/// cancelled reclaim workers, re-issues region resizes, and returns `Ok(true)` once no other
+/// epoch shares `gpu`: the control thread then closes the temporary switch-time host regions
+/// ([`close_switch_hosts`]) and enters the unified incremental growth state machine. Returns
+/// `Ok(false)` when stale, still reclaiming, or still sharing `gpu` with another epoch.
 pub(crate) fn lift_reclaim(
     schedulers: &[Sender<Message>],
     head: &StorageClient,
@@ -128,15 +134,44 @@ pub(crate) fn lift_reclaim(
         return Ok(false);
     }
 
-    if let Err(error) = host::detach_switch_hosts(schedulers, head, binding, switch_host) {
-        tracing::warn!(
-            gpu = %platform::DeviceUuid(gpu),
-            %error,
-            "detaching switch-time host regions after Event::LiftReclaim failed"
-        );
+    Ok(true)
+}
+
+/// What one reclaim pass ended with, as its report to the Storage Server states it. A pass
+/// that failed is an `Err` instead, reported by [`report_reclaim_failed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reclaimed {
+    /// The pass freed `bytes`. When that is less than was asked, down to nothing, what remains
+    /// is held now by running requests or by handles the peer subregion maps, and a later pass
+    /// can free it.
+    Freed { bytes: u64 },
+    /// Nothing on the GPU can be given back by this epoch.
+    Exhausted,
+}
+
+impl Reclaimed {
+    /// The bytes the pass freed.
+    pub(crate) fn bytes(self) -> u64 {
+        match self {
+            Self::Freed { bytes } => bytes,
+            Self::Exhausted => 0,
+        }
     }
 
-    Ok(true)
+    /// Whether the report states the epoch as exhausted on the GPU.
+    pub(crate) fn exhausted(self) -> bool {
+        self == Self::Exhausted
+    }
+}
+
+/// What the releases of one reclaim pass add up to beside the bytes they freed.
+#[derive(Default)]
+pub(super) struct ReleaseTally {
+    /// The other GPUs whose queued demand a release of shared segments also covered.
+    pub(super) credited_peers: BTreeSet<[u8; 16]>,
+    /// Whether a region's tail was left in place because its peer subregion maps handles of it
+    /// now: such a tail is in use, so the pass does not end exhausted because of it.
+    pub(super) borrowed: bool,
 }
 
 /// Parameters shared by every region-tail withdrawal/release inside one reclaim run.
@@ -263,6 +298,21 @@ pub(crate) fn report_reclaimed(
     head.reclaimed(gpu, exhausted)
 }
 
+/// Reports that the reclaim pass serving the demand on `gpu` failed with `reason`
+/// (`Request::ReclaimFailed`) to the host Storage Server that owns `gpu`, which refuses the
+/// requests waiting on this epoch with that reason instead of taking the epoch for exhausted.
+pub(crate) fn report_reclaim_failed(
+    head: &StorageClient,
+    binding: &WeightBinding,
+    gpu: [u8; 16],
+    reason: &str,
+) -> Result<()> {
+    if binding.report_peer_reclaim_failed(gpu, reason)? {
+        return Ok(());
+    }
+    head.reclaim_failed(gpu, reason)
+}
+
 /// Queries authoritative tail occupancy on the owning scheduler (`Message::InspectTail`).
 pub(super) fn inspect_candidate_tail(
     inbox: &Sender<Message>,
@@ -297,6 +347,21 @@ pub(super) struct ReclaimCandidate {
     immediately_free_bytes: u64,
     unpinned_tail_bytes: u64,
     releasable_bytes: u64,
+}
+
+impl ReclaimCandidate {
+    /// Leaves the region alone for the rest of the pass: its tail turned out not to be
+    /// reclaimable now, so the pass plans no further release from it. A candidate of one
+    /// segment has no tail to plan ([`tail_plan`]).
+    pub(super) fn leave(&mut self) {
+        self.table.truncate(1);
+    }
+
+    /// Whether the pass left the region alone ([`Self::leave`]). A candidate enters a pass with
+    /// more than one segment.
+    pub(super) fn left(&self) -> bool {
+        self.table.len() <= 1
+    }
 }
 
 /// Whether a candidate blocked by running requests or `NoStarveWriteArena` should keep
@@ -495,12 +560,32 @@ fn reclaim_gpu_inner(
         vec![gpu]
     };
 
-    let Some((freed_bytes, exhausted, credited_peers)) = outcome? else {
-        return Ok(());
+    let (reclaimed, credited_peers) = match outcome {
+        Ok(Some(ended)) => ended,
+        Ok(None) => return Ok(()),
+        Err(error) => {
+            // The pass served the demands of every GPU of its group. The caller reports the
+            // failure for `gpu`; the siblings hear of it here, so no request waiting on one of
+            // them is left without an answer. A partial unmap fails the engine instead.
+            if !crate::error::has_partial_unmap(&error) {
+                let reason = format!("{error:#}");
+                for peer_gpu in reported_peers.into_iter().filter(|&peer| peer != gpu) {
+                    if let Err(report) = report_reclaim_failed(head, binding, peer_gpu, &reason) {
+                        tracing::warn!(
+                            gpu = %platform::DeviceUuid(peer_gpu),
+                            error = %report,
+                            "reporting a failed coalesced reclaim for sibling GPU failed"
+                        );
+                    }
+                }
+            }
+            return Err(error);
+        }
     };
     if reported_peers.is_empty() {
         return Ok(());
     }
+    let exhausted = reclaimed.exhausted();
     let mut already_reported: BTreeSet<[u8; 16]> = BTreeSet::new();
     for peer_gpu in reported_peers {
         if let Err(error) = report_reclaimed(head, binding, peer_gpu, exhausted) {
@@ -531,7 +616,7 @@ fn reclaim_gpu_inner(
         gpu = %platform::DeviceUuid(gpu),
         reported_gpus = already_reported.len(),
         requested_bytes = bytes,
-        freed_bytes,
+        freed_bytes = reclaimed.bytes(),
         exhausted,
         "reported switch reclaim outcome to the Storage Server"
     );
@@ -546,11 +631,11 @@ type MatchingRegion = (
     Vec<[u8; 16]>,
 );
 
-/// Reclaim pass outcome: `(freed_bytes, exhausted, credited_peers)`.
-type ReclaimOutcome = (u64, bool, BTreeSet<[u8; 16]>);
+/// Reclaim pass outcome: what the pass ended with and the peer GPUs its releases credited.
+type ReclaimOutcome = (Reclaimed, BTreeSet<[u8; 16]>);
 
 /// Executes immediate unpinned tail harvest and concurrent non-preempting wait across pinned
-/// candidates for an already-claimed region group, returning `Some((freed_bytes, exhausted,
+/// candidates for an already-claimed region group, returning `Some((reclaimed,
 /// credited_peers))` to report or `None` when cancelled.
 fn reclaim_claimed_regions(
     schedulers: &[Sender<Message>],
@@ -575,18 +660,23 @@ fn reclaim_claimed_regions(
     // Step 0: harvest any parked free slabs already sitting in `SlabPool` on `gpu` back to the
     // CUDA VMM driver BEFORE touching active KV cache segments (zero eviction if parked slabs
     // already satisfy the Storage Server's reclaim demand).
-    let mut credited_peers: BTreeSet<[u8; 16]> = BTreeSet::new();
+    let mut tally = ReleaseTally::default();
     let pre_slab_gens = lock(switch_host).snapshot_gens(&[gpu]);
     let pre_slab_freed = binding.release_free_slabs_for_gpu(gpu, bytes);
     if pre_slab_freed > 0 {
         let cleared = lock(switch_host).credit_freed(&pre_slab_gens, pre_slab_freed);
         for peer_gpu in cleared {
             if peer_gpu != gpu {
-                credited_peers.insert(peer_gpu);
+                tally.credited_peers.insert(peer_gpu);
             }
         }
         if pre_slab_freed >= bytes {
-            return Ok((!is_cancelled()).then_some((pre_slab_freed, false, credited_peers)));
+            return Ok((!is_cancelled()).then_some((
+                Reclaimed::Freed {
+                    bytes: pre_slab_freed,
+                },
+                tally.credited_peers,
+            )));
         }
     }
 
@@ -666,11 +756,15 @@ fn reclaim_claimed_regions(
     }
 
     if candidates.is_empty() {
-        return Ok((!is_cancelled()).then_some((
-            pre_slab_freed,
-            pre_slab_freed == 0,
-            credited_peers,
-        )));
+        // No region of this epoch on the GPU has a tail to give back.
+        let reclaimed = if pre_slab_freed == 0 {
+            Reclaimed::Exhausted
+        } else {
+            Reclaimed::Freed {
+                bytes: pre_slab_freed,
+            }
+        };
+        return Ok((!is_cancelled()).then_some((reclaimed, tally.credited_peers)));
     }
 
     for candidate in &mut candidates {
@@ -847,7 +941,7 @@ fn reclaim_claimed_regions(
                 info,
                 region_shared,
                 remaining,
-                &mut credited_peers,
+                &mut tally,
             )?;
             freed_bytes = freed_bytes.saturating_add(parked_released);
             candidate.releasable_bytes = candidate.releasable_bytes.saturating_sub(parked_released);
@@ -928,7 +1022,7 @@ fn reclaim_claimed_regions(
                                     (release_from, bounded),
                                     dual_peer,
                                     "empty_tail",
-                                    &mut credited_peers,
+                                    &mut tally,
                                 )?;
                                 freed_bytes = freed_bytes.saturating_add(released);
                                 released_empty_tail = released > 0;
@@ -943,7 +1037,7 @@ fn reclaim_claimed_regions(
                                 (pos, bounded),
                                 dual_peer,
                                 "empty_tail",
-                                &mut credited_peers,
+                                &mut tally,
                             )?;
                             freed_bytes = freed_bytes.saturating_add(released);
                             released_empty_tail = released > 0;
@@ -953,6 +1047,16 @@ fn reclaim_claimed_regions(
                     }
                 }
             }
+        }
+
+        // A region whose empty tail the peer subregion maps is left as it is: the pass neither
+        // offloads nor bounds it further.
+        if candidate.left() {
+            if had_retained {
+                retained_unpinned_remaining = retained_unpinned_remaining.saturating_sub(1);
+                retained_releasable = retained_releasable.saturating_sub(1);
+            }
+            continue;
         }
 
         let remaining = bytes.saturating_sub(freed_bytes);
@@ -1062,7 +1166,7 @@ fn reclaim_claimed_regions(
                                         (release_from, bounded),
                                         dual_peer,
                                         "unpinned_tail",
-                                        &mut credited_peers,
+                                        &mut tally,
                                     )?;
                                     freed_bytes = freed_bytes.saturating_add(released);
                                 }
@@ -1076,7 +1180,7 @@ fn reclaim_claimed_regions(
                                     (pos, bounded),
                                     dual_peer,
                                     "unpinned_tail",
-                                    &mut credited_peers,
+                                    &mut tally,
                                 )?;
                                 freed_bytes = freed_bytes.saturating_add(released);
                             }
@@ -1095,7 +1199,7 @@ fn reclaim_claimed_regions(
                                         (partial, bounded),
                                         dual_peer,
                                         "unpinned_tail_partial",
-                                        &mut credited_peers,
+                                        &mut tally,
                                     )?;
                                     freed_bytes = freed_bytes.saturating_add(released);
                                 }
@@ -1187,7 +1291,7 @@ fn reclaim_claimed_regions(
                         (pos, bounded),
                         dual_peer,
                         "harvest_partial",
-                        &mut credited_peers,
+                        &mut tally,
                     )?;
                     freed_bytes = freed_bytes.saturating_add(released);
                 }
@@ -1199,6 +1303,7 @@ fn reclaim_claimed_regions(
                 }
                 let allows_wait = requests > 0
                     && bytes > freed_bytes
+                    && !candidate.left()
                     && hlse_core::buffer_pool::allows_switch_reclaim_bound(
                         candidate.retained,
                         retained_releasable > 0,
@@ -1226,7 +1331,7 @@ fn reclaim_claimed_regions(
                 (pos, bounded),
                 dual_peer,
                 "harvest",
-                &mut credited_peers,
+                &mut tally,
             )?;
             freed_bytes = freed_bytes.saturating_add(released);
         }
@@ -1318,7 +1423,7 @@ fn reclaim_claimed_regions(
                     info,
                     region_shared,
                     remaining,
-                    &mut credited_peers,
+                    &mut tally,
                 )?;
                 freed_bytes = freed_bytes.saturating_add(parked_released);
             }
@@ -1424,7 +1529,7 @@ fn reclaim_claimed_regions(
                                 (release_from, bounded),
                                 dual_peer,
                                 "wait",
-                                &mut credited_peers,
+                                &mut tally,
                             )?;
                             freed_bytes = freed_bytes.saturating_add(released);
                         }
@@ -1448,7 +1553,7 @@ fn reclaim_claimed_regions(
                                 (pos, bounded),
                                 dual_peer,
                                 "wait_partial",
-                                &mut credited_peers,
+                                &mut tally,
                             )?;
                             freed_bytes = freed_bytes.saturating_add(released);
                         }
@@ -1471,8 +1576,15 @@ fn reclaim_claimed_regions(
     if is_cancelled() {
         return Ok(None);
     }
-    let exhausted = freed_bytes == 0 && (!held_by_running || !any_unshared);
-    Ok(Some((freed_bytes, exhausted, credited_peers)))
+    // A pass that freed nothing ends exhausted only when nothing is merely held: no running
+    // request pins an unshared tail, and no tail was left because its peer subregion maps it.
+    let held_now = (held_by_running && any_unshared) || tally.borrowed;
+    let reclaimed = if freed_bytes == 0 && !held_now {
+        Reclaimed::Exhausted
+    } else {
+        Reclaimed::Freed { bytes: freed_bytes }
+    };
+    Ok(Some((reclaimed, tally.credited_peers)))
 }
 
 #[cfg(test)]

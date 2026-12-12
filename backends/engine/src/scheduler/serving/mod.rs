@@ -1381,8 +1381,16 @@ impl Scheduler {
                 .saturating_add(u64::from(host_tokens));
         }
         self.note_cache_blocks(&ids);
+        // The blocks the machine learns below are on the device again.
+        let on_device: Vec<Key> = loading
+            .blocks
+            .iter()
+            .take_while(|block| block.3 == Some(true))
+            .map(|block| block.2)
+            .collect();
         self.take(loading.load.loaded(ids));
         self.perform();
+        self.leave_closed_host(on_device);
         // The loads waiting behind this one may start now that it holds no room unfilled.
         self.start_loads();
         self.try_finish_detach_host();

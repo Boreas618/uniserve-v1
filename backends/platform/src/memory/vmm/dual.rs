@@ -2050,7 +2050,7 @@ impl<P: Send + 'static> DualMapping<P> {
         let (released, payloads) = self.take_release_segments_with_payloads(indices)?;
         let res = released.release();
         drop(payloads);
-        res
+        res.map(drop)
     }
 
     /// Unmaps every mapped segment in `indices` in one context entry using per-segment
@@ -2198,7 +2198,7 @@ impl<P: Send + 'static> DualMapping<P> {
         let (n, batch, payloads) = self.take_release_parked_with_payloads(count, front);
         let res = batch.release();
         drop(payloads);
-        res.map(|()| n)
+        res.map(|_| n)
     }
 
     /// Detaches up to `count` parked physical handles from the shared free pool (`front = false`
@@ -2226,7 +2226,7 @@ impl<P: Send + 'static> DualMapping<P> {
         let (released, batch, payloads) = self.take_release_parked_indices_with_payloads(indices);
         let res = batch.release();
         drop(payloads);
-        res.map(|()| released)
+        res.map(|_| released)
     }
 
     /// Detaches parked physical handles at the given indices in `self.parked` (deduplicated and

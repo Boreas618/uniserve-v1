@@ -226,6 +226,11 @@ impl Scheduler {
                 StoreEnd::Held => {
                     self.note_cache_key(hlse_core::key::Key(key.0));
                     self.take(store.stored());
+                    // A store issued before its class's host region closed ends in the region:
+                    // the close waits for this block to leave it as well.
+                    if self.tier.closed.contains(&class) {
+                        self.tier.closed_keys.insert(key);
+                    }
                 }
                 StoreEnd::Skipped => {}
                 StoreEnd::Failed => {
@@ -349,6 +354,7 @@ impl Scheduler {
         self.yield_kept();
         self.respond_to_drain();
         self.try_finish_detach_host();
+        self.try_finish_close_host();
     }
 
     /// Replies to the `Demote` or `DemoteUnheld` under way once every store it issued ended.
@@ -472,7 +478,7 @@ impl Scheduler {
     /// has not offered) is stored there, and the reply, the blocks stored, waits until those
     /// stores ended. A deployment without a host tier demotes nothing.
     pub(in crate::scheduler) fn demote(&mut self, reply: Sender<u32>) {
-        if self.tier.hosted.is_empty() && self.tier.switch_hosted.is_empty() {
+        if !self.tier.stores_any() {
             let _ = reply.send(0);
             return;
         }
@@ -531,7 +537,7 @@ impl Scheduler {
                     .any(|(&(group, class), queue)| {
                         !queue.is_empty()
                             && (demote.failed_buckets.contains(&(group, class))
-                                || !self.tier.has_host_class(class)
+                                || !self.tier.stores_class(class)
                                 || self.demote_wave_limit(group, class, 0) > 0)
                     })
         })
@@ -572,7 +578,7 @@ impl Scheduler {
                 .unwrap_or_default();
 
             for (group, class) in buckets {
-                let fallback_reclaim = !self.tier.has_host_class(class)
+                let fallback_reclaim = !self.tier.stores_class(class)
                     || self
                         .tier
                         .demoting_unheld
@@ -727,7 +733,7 @@ impl Scheduler {
         let mut pending: HashMap<Key, usize> = HashMap::new();
         let mut queued_demotes: BTreeMap<(GroupId, u8), VecDeque<QueuedDemote>> = BTreeMap::new();
         for candidate in live_unheld {
-            if !self.tier.has_host_class(candidate.class) {
+            if !self.tier.stores_class(candidate.class) {
                 continue;
             }
             if self.tier.storing.contains_key(&candidate.key) {

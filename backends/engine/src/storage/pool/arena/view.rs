@@ -56,7 +56,7 @@ impl Drop for Spare {
             self.tokens,
         );
         match storage.release_segments(&[self.index]) {
-            Ok(()) => tracing::info!(
+            Ok(_) => tracing::info!(
                 bytes = self.bytes,
                 "released step pages past the arena's from a spare segment"
             ),

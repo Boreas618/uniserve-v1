@@ -266,7 +266,9 @@ use crate::runtime::{Open, Opened};
 /// and requires importing engine heads to explicitly opt into same-PID [`Event::LocalCopy`]
 /// delegation ([`Request::SetLocalCopy`]) once their event watcher thread is live so plain
 /// `Role::Head` clients without an active event loop route cleanly through the Transfer Server.
-pub const VERSIONS: service::Versions = service::Versions::new(58, 58);
+/// In version 59 an engine head reports a reclaim pass that failed ([`Request::ReclaimFailed`])
+/// apart from one that found nothing to reclaim ([`Request::Reclaimed`]).
+pub const VERSIONS: service::Versions = service::Versions::new(59, 59);
 
 /// How long a server of another host may take to respond to a request it responds from what it holds
 /// (a hello, a borrow or return of a lend, a task's submission, a connector's
@@ -906,6 +908,11 @@ pub enum Request {
     /// [`Event::Reclaim`] demand on `gpu`. When `exhausted` is true, the engine has no further
     /// reclaimable blocks on `gpu` right now. Responded with [`Response::ReclaimNoted`].
     Reclaimed { gpu: [u8; 16], exhausted: bool },
+    /// From an engine head (version 59): the pass servicing an [`Event::Reclaim`] demand on
+    /// `gpu` failed with `reason`, so the head frees nothing more for that demand. The requests
+    /// waiting on the head's epoch alone are refused with `reason`. Responded with
+    /// [`Response::ReclaimNoted`].
+    ReclaimFailed { gpu: [u8; 16], reason: String },
     /// From a worker or the Transfer Server (version 51): after a driver OOM inside a device
     /// operation, request reclaiming at least `bytes` on `gpu` before retrying. Responded with
     /// [`Response::ReclaimSettled`].

@@ -565,6 +565,8 @@ pub(crate) fn operator(
                 MainProcessResponseError::fatal(message)
             } else if crate::error::has_quota(&error) {
                 MainProcessResponseError::quota(message)
+            } else if crate::error::has_peer_borrowed(&error) {
+                MainProcessResponseError::peer_borrowed(message)
             } else {
                 MainProcessResponseError::non_fatal(message)
             }
@@ -705,6 +707,10 @@ fn operate(
         }
         Operation::ReportReclaimed { gpu, exhausted } => {
             hosts.reclaimed(gpu, exhausted)?;
+            OperatedReply::Unit
+        }
+        Operation::ReportReclaimFailed { gpu, reason } => {
+            hosts.reclaim_failed(gpu, &reason)?;
             OperatedReply::Unit
         }
         Operation::Rank(operation) => OperatedReply::Rank(here(binding, &operation)?),

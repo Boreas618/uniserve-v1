@@ -1846,6 +1846,105 @@ fn partial_reclaim_renotifies_exact_remaining_shortfall() {
     let _target_worker = target_thread.join().unwrap();
 }
 
+/// An engine head whose reclaim pass failed is not taken for an exhausted epoch: the request
+/// that waited for its memory is refused with the cause of the failure, and a pass the head
+/// completes afterwards is answered as an exhausted one again.
+#[test]
+fn failed_reclaim_pass_refuses_the_waiting_request_with_its_cause() {
+    let server = with_stand_in();
+    let mut daemon = head(&server.socket);
+    let claim = daemon
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    daemon.publish(vec![1]).unwrap();
+    daemon
+        .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+
+    let mut pred_head = Client::connect(
+        &server.socket,
+        Role::Head {
+            deployment: "model".to_owned(),
+            epoch: 1,
+            generation: 1,
+            claim: Some(claim),
+        },
+    )
+    .unwrap();
+    let mut pred_worker = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+    pred_worker
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 900)])
+        .unwrap();
+
+    let await_reclaim = |pred_head: &mut Client| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        match pred_head.wait_next_event(None, Some(deadline)).unwrap() {
+            ::storage::client::Wait::Done((::storage::protocol::Event::Reclaim { gpu, .. }, _)) => {
+                assert_eq!(gpu, GPU);
+            }
+            ::storage::client::Wait::Done((::storage::protocol::Event::LiftReclaim { .. }, _)) => {
+                match pred_head.wait_next_event(None, Some(deadline)).unwrap() {
+                    ::storage::client::Wait::Done((
+                        ::storage::protocol::Event::Reclaim { gpu, .. },
+                        _,
+                    )) => assert_eq!(gpu, GPU),
+                    other => panic!("expected Event::Reclaim after the lift, got {other:?}"),
+                }
+            }
+            other => panic!("expected Event::Reclaim, got {other:?}"),
+        }
+    };
+
+    // The target's request needs 400 bytes of the predecessor's 900.
+    let waiting = std::thread::spawn({
+        let socket = server.socket.clone();
+        move || {
+            let mut target_worker = epoch_worker(&socket, scope("text", 0), 2, claim);
+            target_worker.reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 500)])
+        }
+    });
+    await_reclaim(&mut pred_head);
+    pred_head
+        .reclaim_failed(GPU, "the scheduler stopped")
+        .unwrap();
+    match waiting.join().unwrap() {
+        Err(Error::Server { kind, message }) => {
+            assert_eq!(kind, ErrorKind::Quota);
+            assert!(
+                message.contains("a reclaimable epoch's reclaim failed: the scheduler stopped"),
+                "unexpected refusal message: {message}"
+            );
+            assert!(
+                !message.contains("exhausted"),
+                "a failed pass must not be stated as an exhausted epoch: {message}"
+            );
+        }
+        other => panic!("expected the waiting request to be refused, got {other:?}"),
+    }
+
+    // A larger request raises the demand, so the head is asked again; this pass completes and
+    // finds nothing to give back.
+    let waiting = std::thread::spawn({
+        let socket = server.socket.clone();
+        move || {
+            let mut target_worker = epoch_worker(&socket, scope("text", 0), 2, claim);
+            target_worker.reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 600)])
+        }
+    });
+    await_reclaim(&mut pred_head);
+    pred_head.reclaimed(GPU, true).unwrap();
+    match waiting.join().unwrap() {
+        Err(Error::Server { kind, message }) => {
+            assert_eq!(kind, ErrorKind::Quota);
+            assert!(
+                message.contains("all reclaimable epochs exhausted"),
+                "unexpected refusal message: {message}"
+            );
+        }
+        other => panic!("expected the waiting request to be refused, got {other:?}"),
+    }
+}
+
 /// Regression test: when a partial free releases space via `note_freed_gpu` / `drain_freed_gpus`
 /// (e.g. a shared multi-GPU segment release via `Retain` or `Reserve`) while a pending admission
 /// still has positive shortfall, the re-notified `Event::Reclaim` must be serialized and flushed

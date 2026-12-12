@@ -539,6 +539,11 @@ pub(super) struct Coordinator {
     /// `Request::Released` resolves those waiters (or cleared if a fresh `Event::Reclaim` or
     /// `exhausted: false` report supersedes them).
     deferred_exhausted: BTreeMap<LocationId, Vec<ClientId>>,
+    /// The cause each engine head last reported for a failed reclaim pass on a GPU
+    /// (`Request::ReclaimFailed`), until the head reports a pass of its own on that GPU again or
+    /// disconnects. A pending request refused because its reclaim targets yield nothing is
+    /// refused with these causes instead of being told the epochs are exhausted.
+    reclaim_failures: BTreeMap<(LocationId, ClientId), String>,
 }
 
 impl Coordinator {
@@ -552,6 +557,7 @@ impl Coordinator {
             transfer_pinned_transient: None,
             in_flight_reclaim: BTreeMap::new(),
             deferred_exhausted: BTreeMap::new(),
+            reclaim_failures: BTreeMap::new(),
         })
     }
 
@@ -606,6 +612,7 @@ impl Coordinator {
                 .map(|(loc, dep, epoch, bytes)| ((loc, dep, epoch), bytes))
                 .collect(),
             deferred_exhausted: BTreeMap::new(),
+            reclaim_failures: BTreeMap::new(),
         })
     }
 
@@ -663,6 +670,19 @@ impl Coordinator {
                 self.deferred_exhausted.remove(&location);
             }
         }
+    }
+
+    /// The causes of the failed reclaim passes engine heads reported on `location`, joined for
+    /// a refusal's text; `None` when no head's last pass there failed.
+    fn failures_on(&self, location: LocationId) -> Option<String> {
+        let causes: Vec<&str> = self
+            .reclaim_failures
+            .iter()
+            .filter(|((failed, _), _)| *failed == location)
+            .map(|(_, cause)| cause.as_str())
+            .collect();
+
+        (!causes.is_empty()).then(|| causes.join("; "))
     }
 
     fn remove_deferred_exhausted_client(&mut self, proc_id: ClientId) {
@@ -785,6 +805,9 @@ impl Server {
             .map(|ov| ov.gpu)
             .collect();
         self.reclaim.remove_deferred_exhausted_client(proc_id);
+        self.reclaim
+            .reclaim_failures
+            .retain(|&(_, head), _| head != proc_id);
         self.reclaim
             .pending
             .retain(|_, entry| entry.client != proc_id);
@@ -1382,11 +1405,49 @@ impl Server {
         exhausted: bool,
     ) -> Result<Handling, (ErrorKind, String)> {
         let location = self.store.names.location_id(Location::Device { gpu })?;
+        // A pass the head completed supersedes the failure of an earlier one.
+        self.reclaim.reclaim_failures.remove(&(location, proc_id));
+        self.note_reclaim_pass(proc_id, location, exhausted)
+    }
+
+    /// Handles [`Request::ReclaimFailed`]: the head's pass on `gpu` failed with `reason`, so it
+    /// frees nothing more for the standing demand. The demand ends as it does for an exhausted
+    /// head, and `reason` is kept so that a request refused for want of that head's memory is
+    /// told the failure ([`Self::complete_refused_pending`]).
+    pub(super) fn reclaim_failed(
+        &mut self,
+        proc_id: ClientId,
+        gpu: [u8; 16],
+        reason: &str,
+    ) -> Result<Handling, (ErrorKind, String)> {
+        let location = self.store.names.location_id(Location::Device { gpu })?;
+        tracing::warn!(
+            proc_id,
+            gpu = %platform::DeviceUuid(gpu),
+            reason,
+            "an engine head's reclaim pass failed"
+        );
+        if self.head_handles_gpu(proc_id, location) {
+            self.reclaim
+                .reclaim_failures
+                .insert((location, proc_id), reason.to_owned());
+        }
+        self.note_reclaim_pass(proc_id, location, true)
+    }
+
+    /// Records the end of an engine head's reclaim pass on `location` in [`ReclaimQueue`]:
+    /// `exhausted` when the head frees nothing more for the standing demand.
+    fn note_reclaim_pass(
+        &mut self,
+        proc_id: ClientId,
+        location: LocationId,
+        exhausted: bool,
+    ) -> Result<Handling, (ErrorKind, String)> {
         self.absorb_overruns(location);
         if exhausted && !self.head_handles_gpu(proc_id, location) {
             tracing::debug!(
                 proc_id,
-                gpu = %platform::DeviceUuid(gpu),
+                ?location,
                 "ignoring reclaim exhausted report from engine head not resident on GPU"
             );
             return Ok(Handling::ok(Response::ReclaimNoted));
@@ -2837,6 +2898,15 @@ impl Server {
             ReclaimRefusal::RequesterGone => "requester gone",
             ReclaimRefusal::Invalid => "invalid reclaim request",
         };
+        // A target whose pass failed was not found exhausted: the refusal states the failure.
+        let failed_passes = match reason {
+            ReclaimRefusal::Exhausted => self
+                .reclaim
+                .failures_on(entry.waiter.location())
+                .map(|causes| format!("a reclaimable epoch's reclaim failed: {causes}")),
+            _ => None,
+        };
+        let reason_str = failed_passes.as_deref().unwrap_or(reason_str);
         let (owner_entry, failed_location) = match entry.waiter {
             Waiter::Sibling {
                 primary, location, ..

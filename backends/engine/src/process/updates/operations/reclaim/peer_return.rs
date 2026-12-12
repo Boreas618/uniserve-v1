@@ -8,7 +8,10 @@ use anyhow::Result;
 use crossbeam_channel::Sender;
 use service::lock;
 
-use super::{ReclaimCandidate, ReleaseContext, gpu_reclaim_info, tail_plan, unshared_tail_start};
+use super::{
+    ReclaimCandidate, ReleaseContext, ReleaseTally, gpu_reclaim_info, tail_plan,
+    unshared_tail_start,
+};
 use crate::process::topology::binding::WeightBinding;
 use crate::process::updates::epoch::{
     self, PeerReturnOptions, PeerReturnTarget, PeerTailReturn, TailWait, ask,
@@ -225,7 +228,7 @@ pub(super) fn release_parked_owned_tail(
     info: DualLayout,
     region_shared: &BTreeSet<storage::Segment>,
     remaining: u64,
-    credited_peers: &mut BTreeSet<[u8; 16]>,
+    tally: &mut ReleaseTally,
 ) -> Result<u64> {
     if info.peer_borrowed > 0 || info.parked_owned == 0 || remaining == 0 {
         return Ok(0);
@@ -255,7 +258,7 @@ pub(super) fn release_parked_owned_tail(
         (release_from, info.mapped),
         Some(info.peer_region),
         "parked_tail",
-        credited_peers,
+        tally,
     )
 }
 
@@ -264,6 +267,11 @@ pub(super) fn release_parked_owned_tail(
 /// (`NoUnboundedDetach`), re-checking live shared segments when `candidate.retained` is true,
 /// updating `candidate.table` in place, crediting peer GPUs, and returning the unshared physical
 /// bytes freed.
+///
+/// When the dual pool refuses the detach because the peer subregion maps handles of the tail
+/// (it borrowed them after this pass read the layout), nothing is unmapped and the tail is not
+/// reclaimable now: the refusal is recorded in `tally`, the pass leaves the region alone
+/// ([`ReclaimCandidate::leave`]) and goes on with the other regions, and `Ok(0)` is returned.
 pub(super) fn release_region_tail(
     ctx: &ReleaseContext<'_>,
     inbox: &Sender<Message>,
@@ -271,7 +279,7 @@ pub(super) fn release_region_tail(
     (release_from, bounded_mapped): (usize, u32),
     dual_peer: Option<u8>,
     phase: &'static str,
-    credited_peers: &mut BTreeSet<[u8; 16]>,
+    tally: &mut ReleaseTally,
 ) -> Result<u64> {
     if ctx.is_cancelled() {
         return Ok(0);
@@ -311,12 +319,30 @@ pub(super) fn release_region_tail(
         } else {
             from_u32
         };
-        ctx.binding.release_segments_bounded(
+        match ctx.binding.release_segments_bounded(
             &candidate.groups,
             candidate.number,
             keep_owned,
             bounded_mapped,
-        )?;
+        ) {
+            Ok(_) => {}
+            Err(error) if error.is_peer_borrowed() => {
+                tracing::info!(
+                    phase,
+                    gpu = %platform::DeviceUuid(ctx.gpu),
+                    region = candidate.number,
+                    from,
+                    bounded_mapped,
+                    %error,
+                    "the peer subregion maps handles of the KV tail: the reclaim leaves the \
+                     region for a later pass"
+                );
+                tally.borrowed = true;
+                candidate.leave();
+                return Ok(0);
+            }
+            Err(error) => return Err(error.into()),
+        }
         // Return any physical slabs parked back into `SlabPool`'s free list by releasing pooled
         // `kv_rw` / local segments straight to CUDA so cross-process `TransferServer` never OOMs.
         let _ = ctx.binding.release_free_slabs_for_gpu(ctx.gpu, u64::MAX);
@@ -347,7 +373,7 @@ pub(super) fn release_region_tail(
         let cleared = lock(ctx.switch_host).credit_freed(&pre_release_gens, released_bytes);
         for peer_gpu in cleared {
             if peer_gpu != ctx.gpu {
-                credited_peers.insert(peer_gpu);
+                tally.credited_peers.insert(peer_gpu);
             }
         }
         candidate.table.truncate(from);

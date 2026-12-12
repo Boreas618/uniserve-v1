@@ -336,6 +336,27 @@ impl StorageClient {
         }
     }
 
+    /// Reports that this head's reclaim pass for `gpu` failed with `reason` on its Storage
+    /// Server connection (`Request::ReclaimFailed`).
+    pub(crate) fn reclaim_failed(&self, gpu: [u8; 16], reason: &str) -> anyhow::Result<()> {
+        match self
+            .inner
+            .transport
+            .request(&Request::ReclaimFailed {
+                gpu,
+                reason: reason.to_owned(),
+            })
+            .context("reporting a failed GPU reclaim to the Storage Server")?
+            .0
+        {
+            Response::ReclaimNoted => Ok(()),
+            other => Err(
+                anyhow::Error::new(unexpected_response("reclaim_failed", &other))
+                    .context("reporting a failed GPU reclaim to the Storage Server"),
+            ),
+        }
+    }
+
     /// Reports reclaim progress or exhaustion for `gpu` on this head's Storage Server connection.
     pub(crate) fn reclaimed(&self, gpu: [u8; 16], exhausted: bool) -> anyhow::Result<()> {
         match self
