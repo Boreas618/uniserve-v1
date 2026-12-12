@@ -120,6 +120,24 @@ impl Leader {
         self.replicas.any_client()
     }
 
+    /// Why no engine will serve until the deployment's next package: each closed replica and the
+    /// reason its hold closed with (for example that no healthy free GPU can take it off a GPU
+    /// that requires a reset), joined by `; `. `None` while no replica is closed, as while a lost
+    /// engine is replaced.
+    pub(crate) fn closed_reason(&self) -> Option<String> {
+        let closed: Vec<String> = self
+            .replicas()
+            .iter()
+            .filter_map(|replica| match replica.hold.state() {
+                crate::engine::hold::HoldState::Closed(reason) => {
+                    Some(format!("replica {} is closed: {reason}", replica.ordinal()))
+                }
+                _ => None,
+            })
+            .collect();
+        (!closed.is_empty()).then(|| closed.join("; "))
+    }
+
     /// Waits for a currently serving replica and returns its live `EngineClient`.
     pub(crate) async fn wait_client(&self) -> Result<Arc<EngineClient>, SubmitError> {
         self.replicas.wait_client().await
