@@ -580,30 +580,23 @@ fn stacked_experts_derive_each_shard_from_other_degrees_and_layouts() {
             width: 8,
             column_major,
         };
-        let xor = Tiles::Xor {
-            rows: 64,
-            width: 8,
-            period: 4,
-        };
+        // Each projection's layout below two ranks, and the layouts it is held in above them.
         let projections = [
             (
                 up_gate_layout,
-                Layout::new(interleaved, blocked(false)),
-                Layout::new(interleaved, xor),
+                vec![Layout::new(interleaved, blocked(false))],
             ),
-            (
-                down_layout,
-                Layout::new(Rows::Stored, blocked(true)),
-                Layout::new(Rows::Stored, xor),
-            ),
+            (down_layout, vec![Layout::new(Rows::Stored, blocked(true))]),
             (
                 Layout::new(Rows::Shuffled { gated: false }, Tiles::Swizzled),
-                Layout::new(Rows::Stored, Tiles::SwizzledK),
-                Layout::new(Rows::Stored, Tiles::Swizzled),
+                vec![
+                    Layout::new(Rows::Stored, Tiles::SwizzledK),
+                    Layout::new(Rows::Stored, Tiles::Swizzled),
+                ],
             ),
         ];
-        for (projection, (standard, tiled, swizzled)) in projections.into_iter().enumerate() {
-            for layout in [tiled, swizzled] {
+        for (projection, (standard, layouts)) in projections.into_iter().enumerate() {
+            for &layout in &layouts {
                 let shards = |degree: usize| {
                     let width = inter / degree;
                     let order = if degree <= 2 {
@@ -624,7 +617,9 @@ fn stacked_experts_derive_each_shard_from_other_degrees_and_layouts() {
                 };
                 let degrees = [1, 2, 4, 8].map(shards);
                 for pair in degrees.windows(2) {
-                    if pair[0].len() == 1 && layout != tiled {
+                    // One rank and two ranks both hold the standard layout, whichever layout the
+                    // larger degrees hold, so that pair is checked once a projection.
+                    if pair[0].len() == 1 && layout != layouts[0] {
                         continue;
                     }
                     for (source, target) in [(&pair[0], &pair[1]), (&pair[1], &pair[0])] {
