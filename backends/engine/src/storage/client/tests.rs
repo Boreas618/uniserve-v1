@@ -376,6 +376,7 @@ fn device_accounting_pairs_window_owner_across_slot_registration() {
             active: AtomicBool::new(active),
             ledger: Mutex::new(DeltaLedger::default()),
             raising: Mutex::new(()),
+            scope: None,
         })
     };
 
@@ -526,6 +527,7 @@ fn slot_retirement_clears_window_connection_and_keeps_process_off_survivor_main(
             active: AtomicBool::new(true),
             ledger: Mutex::new(DeltaLedger::default()),
             raising: Mutex::new(()),
+            scope: None,
         })
     };
 
@@ -687,6 +689,7 @@ fn coresident_slot_handoff_never_double_or_triple_counts_process_or_private() {
             active: AtomicBool::new(false),
             ledger: Mutex::new(DeltaLedger::default()),
             raising: Mutex::new(()),
+            scope: None,
         })
     };
 
@@ -928,6 +931,7 @@ fn three_epoch_predecessor_tracking_subtracts_marginal_footprint_on_out_of_order
                 active: AtomicBool::new(false),
                 ledger: Mutex::new(DeltaLedger::default()),
                 raising: Mutex::new(()),
+                scope: None,
             })
         };
 
@@ -1108,6 +1112,7 @@ fn last_slot_exit_and_reregistration_never_double_counts_resident_private_alloca
             active: AtomicBool::new(false),
             ledger: Mutex::new(DeltaLedger::default()),
             raising: Mutex::new(()),
+            scope: None,
         })
     };
 
@@ -1220,41 +1225,44 @@ fn coresident_epochs_book_their_own_private_storage_and_an_older_raise_is_answer
         .claim(Claimant::Head, 2, vec![scope.clone()], Vec::new())
         .unwrap();
 
-    let connect_slot = |epoch: u64, claim: Claim| -> Arc<ServingAccounting> {
-        let role = Role::Worker {
-            scope: scope.clone(),
-            generation: epoch,
-            claim,
-            epoch,
-        };
-        let mut main = Client::connect(&server.socket, role.clone()).unwrap();
-        main.reserve(gpu, total, Some(limit), Vec::new()).unwrap();
-        let dedicated =
-            FullDuplex::from_client(Client::connect(&server.socket, role).unwrap(), false).unwrap();
-        let storage_client = Arc::new(
-            StorageClient::over(
-                main,
-                DEPLOYMENT.into(),
-                Some(scope.clone()),
+    let connect_slot =
+        |epoch: u64, claim: Claim, private: &PrivateScope| -> Arc<ServingAccounting> {
+            let role = Role::Worker {
+                scope: scope.clone(),
+                generation: epoch,
+                claim,
                 epoch,
-                None,
-                false,
-                StorageContext::default(),
-            )
-            .unwrap(),
-        );
-        lock(&storage_client.inner.local).gpus.insert(device.0, gpu);
-        Arc::new(ServingAccounting {
-            this: storage_client,
-            tag: StorageTag::Private,
-            gpu,
-            total,
-            client: dedicated,
-            active: AtomicBool::new(false),
-            ledger: Mutex::new(DeltaLedger::default()),
-            raising: Mutex::new(()),
-        })
-    };
+            };
+            let mut main = Client::connect(&server.socket, role.clone()).unwrap();
+            main.reserve(gpu, total, Some(limit), Vec::new()).unwrap();
+            let dedicated =
+                FullDuplex::from_client(Client::connect(&server.socket, role).unwrap(), false)
+                    .unwrap();
+            let storage_client = Arc::new(
+                StorageClient::over(
+                    main,
+                    DEPLOYMENT.into(),
+                    Some(scope.clone()),
+                    epoch,
+                    None,
+                    false,
+                    StorageContext::default(),
+                )
+                .unwrap(),
+            );
+            lock(&storage_client.inner.local).gpus.insert(device.0, gpu);
+            Arc::new(ServingAccounting {
+                this: storage_client,
+                tag: StorageTag::Private,
+                gpu,
+                total,
+                client: dedicated,
+                active: AtomicBool::new(false),
+                ledger: Mutex::new(DeltaLedger::default()),
+                raising: Mutex::new(()),
+                scope: Some(private.clone()),
+            })
+        };
 
     // The Private bytes the Storage Server books under `epoch` on the GPU.
     let private_of = |client: &StorageClient, epoch: u64| -> u64 {
@@ -1286,7 +1294,7 @@ fn coresident_epochs_book_their_own_private_storage_and_an_older_raise_is_answer
     let scope2 = PrivateScope::serving();
 
     // Epoch 1 registers and creates 2 GiB of private storage in its own scope.
-    let slot1 = connect_slot(1, claim1);
+    let slot1 = connect_slot(1, claim1, &scope1);
     let (guard1, priv1) = {
         let _entered = scope1.enter();
         let guard = hub.register_slot(1, Arc::clone(&slot1)).unwrap().unwrap();
@@ -1296,7 +1304,7 @@ fn coresident_epochs_book_their_own_private_storage_and_an_older_raise_is_answer
     };
 
     // Epoch 2 registers over it in the same process and creates 3 GiB in its own scope.
-    let slot2 = connect_slot(2, claim2);
+    let slot2 = connect_slot(2, claim2, &scope2);
     let (guard2, priv2) = {
         let _entered = scope2.enter();
         let guard = hub.register_slot(2, Arc::clone(&slot2)).unwrap().unwrap();
@@ -1332,6 +1340,14 @@ fn coresident_epochs_book_their_own_private_storage_and_an_older_raise_is_answer
     assert_eq!(private_of(&slot2.this, 2), 3 * GIB);
 
     drop(priv2);
+    platform::private::flush_releases();
+    assert_eq!(private_of(&slot2.this, 2), 0);
+
+    // Private storage created by a thread in no scope is booked under the newest epoch, with the
+    // epoch's own private storage.
+    let process_private = platform::private::reserve(device, GIB, NvmlPresence::Counted).unwrap();
+    assert_eq!(private_of(&slot2.this, 2), GIB);
+    drop(process_private);
     platform::private::flush_releases();
     assert_eq!(private_of(&slot2.this, 2), 0);
     drop(guard1);
