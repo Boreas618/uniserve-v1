@@ -156,7 +156,8 @@ fn compared(
     let region = Arc::new(DeviceAllocation::linear(background, id, 1 << 20).unwrap());
     // The diagnostic forward reads at most the comparison's region and the tensor back to the
     // host, through staging reserved before it runs.
-    platform::warm_pinned(background, id, region.len() + ROWS * WIDTH * 4).unwrap();
+    let _reserved =
+        platform::reserve_pinned(background, id, region.len() + ROWS * WIDTH * 4).unwrap();
     let comparison = Mutex::new(Comparison::new(region.lease()));
     let judge = Arc::new(HostDifference(stream.clone()));
     ops::comparison::lock(&comparison).begin(

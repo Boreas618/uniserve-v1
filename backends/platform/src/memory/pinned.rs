@@ -4,7 +4,7 @@
 //! context/memory lock and Linux `mm->mmap_lock`, and `cuMemFreeHost` implicitly synchronizes
 //! in-flight GPU work across contexts. Portable, device-mapped pinned slabs
 //! (`CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP`) are allocated per NUMA domain (pre-warmed
-//! at startup via [`warm_pinned`]) and retained for the lifetime of the process (released on
+//! by its holders via [`reserve_pinned`]) and retained for the lifetime of the process (released on
 //! [`crate::PrimaryContext::reset_all`]).
 //!
 //! Sub-allocations are 256-byte aligned and carved directly from each slab's coalescing free list;
@@ -221,9 +221,10 @@ fn allocate_cuda_slab(
 
 struct DomainPool {
     slabs: Vec<Arc<Slab>>,
-    /// Per-device warmup peak byte reservations declared by ranks sharing this NUMA domain.
-    warmed_by_device: BTreeMap<DeviceId, usize>,
-    /// Serializes `warm_pinned` slab allocation within this NUMA domain without holding the
+    /// The bytes the live [`PinnedReservation`]s of each device of this NUMA domain hold: the
+    /// domain's slabs hold at least their sum over every device.
+    reserved_by_device: BTreeMap<DeviceId, usize>,
+    /// Serializes `reserve_pinned` slab allocation within this NUMA domain without holding the
     /// global `DOMAINS` mutex across `cuMemHostAlloc`.
     warm_lock: Arc<Mutex<()>>,
 }
@@ -232,7 +233,7 @@ impl Default for DomainPool {
     fn default() -> Self {
         Self {
             slabs: Vec::new(),
-            warmed_by_device: BTreeMap::new(),
+            reserved_by_device: BTreeMap::new(),
             warm_lock: Arc::new(Mutex::new(())),
         }
     }
@@ -247,42 +248,38 @@ pub(crate) fn clear_domains() {
     drop(drained);
 }
 
-fn warm_pinned_in(
+/// Adds a reservation of `bytes` (rounded up to the slab alignment) for `device` to its NUMA
+/// domain `key` in `domains`, growing the domain's slabs through `allocate` when the sum of every
+/// device's reservations exceeds what they hold. Returns the aligned bytes the reservation holds,
+/// which [`release_in`] gives back.
+fn reserve_in(
     domains: &Mutex<BTreeMap<DomainKey, DomainPool>>,
     device: DeviceId,
     key: DomainKey,
     bytes: usize,
     allocate: impl FnOnce(DeviceId, DomainKey, usize) -> Result<Arc<Slab>>,
-) -> Result<()> {
+) -> Result<usize> {
     if bytes == 0 {
-        return Ok(());
+        return Ok(0);
     }
     let aligned = bytes
         .checked_next_multiple_of(SLAB_ALIGNMENT)
-        .ok_or_else(|| Error::invalid("pinned warm-up size overflows"))?;
+        .ok_or_else(|| Error::invalid("pinned reservation size overflows"))?;
     let warm_lock = Arc::clone(&lock(domains).entry(key).or_default().warm_lock);
     let _warm_guard = lock(&warm_lock);
 
-    let (deficit, target_for_device) = {
+    let deficit = {
         let guard = lock(domains);
         let pool = guard.get(&key);
         let current_total: usize = pool.map_or(0, |p| p.slabs.iter().map(|s| s.capacity).sum());
-        let prev_for_device = pool
-            .and_then(|p| p.warmed_by_device.get(&device).copied())
-            .unwrap_or(0);
-        let next_for_device = prev_for_device.max(aligned);
-        let other_devices_total: usize = pool.map_or(0, |p| {
-            p.warmed_by_device
-                .iter()
-                .filter(|&(&dev, _)| dev != device)
-                .map(|(_, &reserved)| reserved)
-                .fold(0usize, usize::saturating_add)
+        let reserved_total: usize = pool.map_or(0, |p| {
+            p.reserved_by_device
+                .values()
+                .fold(0usize, |sum, &reserved| sum.saturating_add(reserved))
         });
-        let required_total = other_devices_total.saturating_add(next_for_device);
-        (
-            required_total.saturating_sub(current_total),
-            next_for_device,
-        )
+        reserved_total
+            .saturating_add(aligned)
+            .saturating_sub(current_total)
     };
 
     let new_slab = if deficit > 0 {
@@ -297,21 +294,80 @@ fn warm_pinned_in(
     if let Some(slab) = new_slab {
         pool.slabs.push(slab);
     }
-    pool.warmed_by_device.insert(device, target_for_device);
-    Ok(())
+    let held = pool.reserved_by_device.entry(device).or_default();
+    *held = held.saturating_add(aligned);
+    Ok(aligned)
 }
 
-/// Pre-allocates contiguous page-locked host storage for `device`'s NUMA domain during startup so
-/// live serving [`PinnedBuffer::new`] allocations carve from the free list with zero
-/// `cuMemHostAlloc` calls.
+/// Gives back `aligned` bytes of `device`'s reservations in its NUMA domain `key`; the slabs stay,
+/// for the next reservation, and no driver call is made.
+fn release_in(
+    domains: &Mutex<BTreeMap<DomainKey, DomainPool>>,
+    device: DeviceId,
+    key: DomainKey,
+    aligned: usize,
+) {
+    if aligned == 0 {
+        return;
+    }
+    let mut guard = lock(domains);
+    if let Some(pool) = guard.get_mut(&key)
+        && let Some(held) = pool.reserved_by_device.get_mut(&device)
+    {
+        *held = held.saturating_sub(aligned);
+        if *held == 0 {
+            pool.reserved_by_device.remove(&device);
+        }
+    }
+}
+
+/// Page-locked host storage reserved for `device` in its NUMA domain's pool ([`reserve_pinned`]):
+/// while it lives, the pool holds its bytes beside every other live reservation of the domain, so
+/// [`PinnedBuffer::carve`] finds room for what its holder carves. Dropping it gives the bytes back
+/// to the pool without a driver call.
+#[derive(Debug)]
+pub struct PinnedReservation {
+    device: DeviceId,
+    key: DomainKey,
+    aligned: usize,
+}
+
+impl PinnedReservation {
+    /// The bytes the reservation holds, rounded up to the pool's alignment.
+    pub fn bytes(&self) -> usize {
+        self.aligned
+    }
+}
+
+impl Drop for PinnedReservation {
+    fn drop(&mut self) {
+        release_in(&DOMAINS, self.device, self.key, self.aligned);
+    }
+}
+
+/// Reserves `bytes` of page-locked host storage for `device` in its NUMA domain's pool, growing
+/// the pool (`cuMemHostAlloc`) when the live reservations of the domain need more than it holds.
 ///
-/// Tracks per-device reservations under a per-domain warmup lock so concurrent ranks sharing a
-/// NUMA domain sum their reservations without TOCTOU over-allocation or under-provisioning, and
-/// repeated calls for the same device are idempotent.
-pub fn warm_pinned(background: &Background, device: DeviceId, bytes: usize) -> Result<()> {
+/// Reservations add up: each holder (a rank's steps, a batch in flight, another epoch's rank on
+/// the same device) reserves what it carves, and the pool holds the sum, so no holder carves into
+/// another's room. A holder that carves only ([`PinnedBuffer::carve`]) never calls the driver.
+///
+/// # Errors
+///
+/// When the driver refuses the page-locked storage.
+pub fn reserve_pinned(
+    background: &Background,
+    device: DeviceId,
+    bytes: usize,
+) -> Result<PinnedReservation> {
     let key = domain_key(device);
-    warm_pinned_in(&DOMAINS, device, key, bytes, |device, key, bytes| {
+    let aligned = reserve_in(&DOMAINS, device, key, bytes, |device, key, bytes| {
         allocate_cuda_slab(background, device, key, bytes)
+    })?;
+    Ok(PinnedReservation {
+        device,
+        key,
+        aligned,
     })
 }
 
@@ -381,7 +437,7 @@ impl PinnedBuffer {
         Ok(Self::from_slab(slab, offset, aligned, bytes))
     }
 
-    /// Carves `bytes` from the slabs `device`'s NUMA domain already holds ([`warm_pinned`]),
+    /// Carves `bytes` from the slabs `device`'s NUMA domain already holds ([`reserve_pinned`]),
     /// without calling the driver, so any thread may: a thread that serves steps stages its host
     /// copies here. The owner of the staging reserves the pool beforehand for what it will carve.
     ///
@@ -555,7 +611,7 @@ mod tests {
     }
 
     #[test]
-    fn warm_pinned_serializes_concurrent_ranks_and_sums_per_device_capacity() {
+    fn reservations_of_concurrent_ranks_add_up_and_released_ones_are_reused() {
         use std::sync::Barrier;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -564,17 +620,21 @@ mod tests {
         let per_rank = MIN_BACKING_SLAB_BYTES / 2;
         let alloc_calls = AtomicUsize::new(0);
         let barrier = Barrier::new(4);
+        let capacity = |domains: &Mutex<BTreeMap<DomainKey, DomainPool>>| -> usize {
+            lock(domains)
+                .get(&key)
+                .map_or(0, |pool| pool.slabs.iter().map(|s| s.capacity).sum())
+        };
 
-        // 4 distinct GPUs on the same NUMA domain concurrently warming `MIN_BACKING_SLAB_BYTES / 2`
-        // each serialize under the domain warm lock: total required capacity is `4 * (MIN / 2) =
-        // 2 * MIN`, satisfied in exactly 2 backing slabs (never 4 TOCTOU slabs and never 1
-        // under-provisioned slab).
+        // 4 distinct GPUs on the same NUMA domain reserving `MIN_BACKING_SLAB_BYTES / 2` each at
+        // once serialize under the domain lock: the pool holds their sum, `2 * MIN`, in exactly 2
+        // backing slabs (never 4 slabs and never 1 under-provisioned slab).
         std::thread::scope(|scope| {
             let (domains_ref, alloc_ref, barrier_ref) = (&domains, &alloc_calls, &barrier);
             for dev in 0..4i32 {
                 scope.spawn(move || {
                     barrier_ref.wait();
-                    warm_pinned_in(domains_ref, DeviceId(dev), key, per_rank, |_, _, bytes| {
+                    reserve_in(domains_ref, DeviceId(dev), key, per_rank, |_, _, bytes| {
                         alloc_ref.fetch_add(1, Ordering::SeqCst);
                         Ok(mock_slab(bytes))
                     })
@@ -582,31 +642,24 @@ mod tests {
                 });
             }
         });
-
-        let total_cap: usize = lock(&domains)
-            .get(&key)
-            .unwrap()
-            .slabs
-            .iter()
-            .map(|s| s.capacity)
-            .sum();
-        assert_eq!(total_cap, 4 * per_rank);
+        assert_eq!(capacity(&domains), 4 * per_rank);
         assert_eq!(alloc_calls.load(Ordering::SeqCst), 2);
 
-        // Concurrent re-warming of the same 4 devices on hot reload is idempotent (0 extra slabs).
-        std::thread::scope(|scope| {
-            let (domains_ref, alloc_ref, barrier_ref) = (&domains, &alloc_calls, &barrier);
-            for dev in 0..4i32 {
-                scope.spawn(move || {
-                    barrier_ref.wait();
-                    warm_pinned_in(domains_ref, DeviceId(dev), key, per_rank, |_, _, bytes| {
-                        alloc_ref.fetch_add(1, Ordering::SeqCst);
-                        Ok(mock_slab(bytes))
-                    })
-                    .unwrap();
-                });
-            }
-        });
-        assert_eq!(alloc_calls.load(Ordering::SeqCst), 2);
+        // A second holder on a device that holds a reservation adds to it rather than sharing it.
+        let second = reserve_in(&domains, DeviceId(0), key, per_rank, |_, _, bytes| {
+            alloc_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(mock_slab(bytes))
+        })
+        .unwrap();
+        assert_eq!(alloc_calls.load(Ordering::SeqCst), 3);
+        assert!(capacity(&domains) >= 5 * per_rank);
+
+        // Released bytes stay in the pool: reserving them again calls no allocator.
+        release_in(&domains, DeviceId(0), key, second);
+        reserve_in(&domains, DeviceId(1), key, per_rank, |_, _, _| {
+            unreachable!("the released reservation's bytes are in the pool")
+        })
+        .unwrap();
+        assert_eq!(alloc_calls.load(Ordering::SeqCst), 3);
     }
 }

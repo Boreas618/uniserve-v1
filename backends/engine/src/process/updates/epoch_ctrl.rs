@@ -1022,7 +1022,7 @@ impl EpochLoop {
                 };
                 (replies, idle_replies, parked_result)
             },
-            move |(replies, idle_replies, background| {
+            move |(replies, idle_replies, parked_result), proc: &mut EpochLoop, background| {
                 match parked_result {
                     Ok(parked_freed) => {
                         for (devices, bytes) in parked_freed {
@@ -1125,7 +1125,7 @@ impl EpochLoop {
             Lane::Detached("work"),
             // A resume drops the senders without acknowledging. A stopped scheduler
             // reports its failure through its outputs. Neither event confirms idle.
-            move |background, background| replies.into_iter().all(|reply| matches!(epoch::receive(reply), Ok(Some(())))),
+            move |_| replies.into_iter().all(|reply| matches!(epoch::receive(reply), Ok(Some(())))),
             move |confirmed, proc: &mut EpochLoop, background| {
                 if !proc.draining_now(drain_gen) {
                     return;
@@ -1149,7 +1149,7 @@ impl EpochLoop {
                 // already dispatched finishes before the first resumed step.
                 proc.dispatch(FnJob::new(
                     Lane::Serial,
-                    move |background, background| (!cancel.is_cancelled()).then(|| binding.release_step_pages(background)),
+                    move |background| (!cancel.is_cancelled()).then(|| binding.release_step_pages(background)),
                     move |released, proc: &mut EpochLoop| {
                         match released {
                             Some(Ok((devices, bytes))) if bytes > 0 && proc.draining_now(drain_gen) => {

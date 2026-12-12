@@ -1854,13 +1854,8 @@ fn load_rank(
     }
 
     if matches!(backing, Backing::Serving { .. }) {
-        if peaks.inputs > 0 {
-            let warm_bytes = usize::try_from(peaks.inputs)
-                .unwrap_or(usize::MAX)
-                .saturating_mul(2);
-            platform::warm_pinned(background, device, warm_bytes)
-                .context("warming page-locked host staging slab for rank inputs")?;
-        }
+        // The page-locked staging a rank's steps carve is reserved by its worker once the runners
+        // captured their graphs, which state what a step carves ([`crate::runner::Runner::host_staging`]).
         let group_digest = groups_guard
             .group
             .as_ref()
