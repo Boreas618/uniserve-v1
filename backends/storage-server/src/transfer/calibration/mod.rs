@@ -103,8 +103,8 @@ pub struct Calibration {
     ///
     /// This and the next two default to none: the calibration a previous image's Transfer Server
     /// copied by crosses the daemon's exec in the server's state (`crate::server::exec`), and one
-    /// of an earlier format states none of them. A record file is told stale by its format before
-    /// it is read whole ([`Calibration::current`]), so no record of an earlier format is read so.
+    /// of an earlier format states none of them. A record is usable only if its entire contents
+    /// decode and pass [`Calibration::check`], even if the format number still matches.
     #[serde(default)]
     pub platform: Option<Platform>,
     /// The rate of each host-link pool (`storage::hardware::host_link_pools`), every link of the
@@ -206,8 +206,7 @@ impl Calibration {
     ///
     /// # Errors
     ///
-    /// Fails when the record cannot be read or is no JSON document, the step fails, or the
-    /// record does not hold together ([`Calibration::read`]).
+    /// Returns an error if the file cannot be read, its sampling parameters cannot be recovered or measurement fails.
     pub fn current(
         path: &Path,
         program: &crate::Program,
@@ -215,15 +214,13 @@ impl Calibration {
         required: &[RemotePath],
     ) -> Result<Self, crate::Error> {
         match Self::state(path, required)? {
-            Record::Current => Self::read(path),
+            Record::Current(calibration) => Ok(calibration),
+            Record::Invalid(error) => Err(error),
             Record::Absent => Err(crate::Error::Calibration(format!(
                 "{} cannot be read: it does not exist",
                 path.display()
             ))),
-            Record::Stale(_) => {
-                Self::remeasure(path, program, chunk, required)?;
-                Self::read(path)
-            }
+            Record::Stale(_) => Self::remeasure(path, program, chunk, required),
         }
     }
 
@@ -259,8 +256,8 @@ impl Calibration {
     ///
     /// # Errors
     ///
-    /// Fails when the record cannot be read or is no calibration, or the step fails, naming
-    /// the record and the step's status: a server never copies by a cost it did not measure.
+    /// Returns an error on a filesystem failure or when no valid measurement can be obtained.
+    /// The server measures again if the automatic cache cannot be decoded.
     pub fn host(
         path: Option<&Path>,
         program: &crate::Program,
@@ -282,20 +279,24 @@ impl Calibration {
             let flags = Self::flags(!gpus, None, required);
             return Self::bounded(&output, program, chunk, &flags);
         };
-        if let Record::Current = Self::state(path, required)? {
+        if let Record::Current(calibration) = Self::state(path, required)? {
             tracing::info!(
                 path = %path.display(),
                 "the Transfer Server copies by the host's own transfer calibration"
             );
-            return Self::read(path);
+            return Ok(calibration);
         }
 
         // Servers starting together record the host once and never time each other's copies:
         // one that waited for the lock finds the record the other wrote.
         let _lock = Self::lock(path)?;
         let stale = match Self::state(path, required)? {
-            Record::Current => return Self::read(path),
+            Record::Current(calibration) => return Ok(calibration),
             Record::Stale(stale) => Some(stale),
+            Record::Invalid(error) => {
+                tracing::warn!(%error, "the host's cached calibration has no usable measurement settings");
+                None
+            }
             Record::Absent => None,
         };
         tracing::warn!(
@@ -376,8 +377,8 @@ impl Calibration {
     ///
     /// # Errors
     ///
-    /// Fails when a current record cannot be read or does not hold together, or the probe of a
-    /// path the deployment copies over fails: a server never copies by a cost it did not measure.
+    /// Returns an error on a filesystem failure or when measuring additional transfer paths fails.
+    /// On an incompatible record, a live successor keeps its predecessor's measured calibration.
     pub fn resumed(
         record: Option<&Path>,
         program: &crate::Program,
@@ -386,20 +387,16 @@ impl Calibration {
         running: Self,
         gpus: bool,
     ) -> Result<Self, crate::Error> {
-        let current = match record {
-            Some(path) => matches!(Self::state(path, &[])?, Record::Current),
-            None => false,
-        };
-        let mut chosen = match record.filter(|_| current) {
-            Some(path) => {
+        let current = record.map(|path| Self::state(path, &[])).transpose()?;
+        let mut chosen = match current {
+            Some(Record::Current(calibration)) => {
                 tracing::info!(
-                    path = %path.display(),
                     "after the exec, the Transfer Server copies by the current transfer \
                      calibration record"
                 );
-                Self::read(path)?
+                calibration
             }
-            None => {
+            _ => {
                 tracing::info!(
                     "after the exec, the Transfer Server copies by the calibration its previous \
                      image copied by; a stale or absent record is measured at the next start"
@@ -615,14 +612,15 @@ impl Calibration {
         program: &crate::Program,
         chunk: Duration,
         required: &[RemotePath],
-    ) -> Result<(), crate::Error> {
+    ) -> Result<Self, crate::Error> {
         let failed = |reason: String| {
             crate::Error::Calibration(format!("measuring {} failed: {reason}", path.display()))
         };
         let _lock = Self::lock(path)?;
         // Another server may have measured the host while this one waited for the lock.
         let stale = match Self::state(path, required)? {
-            Record::Current => return Ok(()),
+            Record::Current(calibration) => return Ok(calibration),
+            Record::Invalid(error) => return Err(error),
             Record::Stale(stale) => stale,
             Record::Absent => return Err(failed("it does not exist".into())),
         };
@@ -647,7 +645,7 @@ impl Calibration {
         if !status.success() {
             return Err(failed(format!("the calibration step ended {status}")));
         }
-        Ok(())
+        Self::read(path)
     }
 
     /// Runs `program`'s calibration step with `entry` and waits for it to end.
@@ -804,9 +802,8 @@ impl Calibration {
         calibration
     }
 
-    /// Whether the record at `path` is current, stale (and what it states of how it was
-    /// measured), or absent. A record of the current format that times none of a path of
-    /// `required` is stale: it lacks a path its server copies over.
+    /// Endpoint types can change within a format version. Use a record only after validating
+    /// the full calibration and checking that it covers every required remote path.
     fn state(path: &Path, required: &[RemotePath]) -> Result<Record, crate::Error> {
         let document = match std::fs::read(path) {
             Ok(document) => document,
@@ -820,15 +817,31 @@ impl Calibration {
                 )));
             }
         };
-        let stale: Stale = serde_json::from_slice(&document).map_err(|error| {
-            crate::Error::Calibration(format!("{} is no calibration: {error}", path.display()))
-        })?;
-        let times_required = required.iter().all(|path| stale.paths.contains(path));
-        Ok(if stale.format == Some(FORMAT) && times_required {
-            Record::Current
-        } else {
-            Record::Stale(stale)
-        })
+        if let Ok(calibration) = serde_json::from_slice::<Self>(&document)
+            && calibration.check().is_ok()
+            && required
+                .iter()
+                .all(|path| calibration.remote.iter().any(|cost| cost.path == *path))
+        {
+            return Ok(Record::Current(calibration));
+        }
+
+        // Sampling parameters can survive a change in the endpoint or bandwidth representation.
+        match serde_json::from_slice::<Stale>(&document) {
+            Ok(stale) if stale.method.sample_bytes > 0 && stale.method.samples > 0 => {
+                Ok(Record::Stale(stale))
+            }
+            result => {
+                let reason = match result {
+                    Ok(_) => "the method times no copy".to_owned(),
+                    Err(error) => error.to_string(),
+                };
+                Ok(Record::Invalid(crate::Error::Calibration(format!(
+                    "{} has no usable measurement settings: {reason}",
+                    path.display()
+                ))))
+            }
+        }
     }
 
     /// Writes this calibration atomically as JSON to `path` after verifying it holds together
@@ -1110,8 +1123,9 @@ impl Calibration {
 
 /// A record at a path, as the server finds it when it starts.
 enum Record {
-    Current,
+    Current(Calibration),
     Stale(Stale),
+    Invalid(crate::Error),
     Absent,
 }
 
@@ -1703,6 +1717,23 @@ mod tests {
             "an exec replaced the stale record"
         );
         assert!(step.runs().is_empty(), "an exec ran the calibration step");
+    }
+
+    #[test]
+    fn an_unreadable_cache_keeps_live_rates_until_the_next_host_start() {
+        let step = Step::new(&quiet::Verdict::Recorded { copy_ms: 1 });
+        let record = step.directory.path().join("transfer-calibration.json");
+        std::fs::write(&record, b"{").unwrap();
+
+        assert_eq!(step.resumed(&record, previous(), &[], true), previous());
+        assert_eq!(std::fs::read(&record).unwrap(), b"{");
+        assert!(
+            Calibration::current(&record, &step.program, Duration::from_millis(1), &[]).is_err()
+        );
+        assert_eq!(std::fs::read(&record).unwrap(), b"{");
+
+        assert_eq!(step.host(&record), calibration());
+        assert_eq!(Calibration::read(&record).unwrap(), calibration());
     }
 
     /// The bounded measurement a busy start copied by goes on across the exec: the exec records

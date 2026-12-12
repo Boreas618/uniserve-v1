@@ -323,6 +323,40 @@ fn a_calibration_of_an_earlier_format_is_measured_again() {
 }
 
 #[test]
+fn a_server_remeasures_an_unreadable_pool_before_serving_transfers() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("transfer.json");
+    let mut settings = ::storage::Settings::default();
+    settings.server.transfer_calibration = Some(path.clone());
+
+    // An older record uses the same format number but names the host bandwidth pool differently.
+    let mut measured = calibration(Paths::HOST);
+    measured.method.sample_bytes = 1 << 20;
+    measured.method.samples = 2;
+    let mut cached = serde_json::to_value(&measured).unwrap();
+    cached["pools"] = serde_json::json!([{
+        "pool": { "kind": { "kind": "grace", "numa_node": 0 }, "links": [] },
+        "bytes_per_second": 1000
+    }]);
+    std::fs::write(&path, cached.to_string()).unwrap();
+
+    let children = storage_server::Children::of(
+        crate::server::helper(),
+        crate::server::NODE,
+        &settings,
+        None,
+        None,
+    )
+    .unwrap();
+    let server = Running::with_children(Some(children));
+    transfer_pid(&server.socket, None);
+    let recorded = Calibration::read(&path).unwrap();
+    assert_eq!(recorded.method.samples, measured.method.samples);
+    assert_eq!(recorded.method.sample_bytes, measured.method.sample_bytes);
+    assert!(recorded.pools.is_empty());
+}
+
+#[test]
 fn a_transfer_copies_host_regions_and_ends_complete() {
     let server = serving(Gpus::Hidden);
     let mut head = head(&server.socket);
