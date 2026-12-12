@@ -131,19 +131,21 @@ fn attach_and_allocate_in_one_call(route: &Route) {
 /// under it, and a batch submitted after the call sees the blocks on every rank.
 #[test]
 fn completions_mapped_in_one_call_are_applied_in_order_and_seen_by_a_later_batch() {
-    let log = Log::default();
-    let (route, _, _) = group(ranks(2, &log), Vec::new());
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let log = Log::default();
+        let (route, _, _) = group(background, ranks(2, &log), Vec::new());
 
-    attach_and_allocate_in_one_call(&route);
-    output_of(&route.submit(reading(1, 2)).unwrap());
+        attach_and_allocate_in_one_call(&route);
+        output_of(&route.submit(reading(1, 2)).unwrap());
 
-    let mut executed = entries(&log);
-    executed.sort();
-    let seen = "execute 1 at generation 1 reading slot 2 at [(0, (0, 7, 1)), (1, (0, 9, 1))]";
-    assert_eq!(
-        executed,
-        [format!("rank-0: {seen}"), format!("rank-1: {seen}")]
-    );
+        let mut executed = entries(&log);
+        executed.sort();
+        let seen = "execute 1 at generation 1 reading slot 2 at [(0, (0, 7, 1)), (1, (0, 9, 1))]";
+        assert_eq!(
+            executed,
+            [format!("rank-0: {seen}"), format!("rank-1: {seen}")]
+        );
+    })
 }
 
 #[test]

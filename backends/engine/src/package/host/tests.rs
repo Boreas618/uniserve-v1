@@ -807,8 +807,14 @@ fn a_profile_run_states_the_read_backs_of_the_package_hosts_comparisons() {
     let units = |bytes: usize| (bytes as u64).next_multiple_of(256);
     let slots = units(tokens * std::mem::size_of::<i64>());
     let pages = units(rows * std::mem::size_of::<i64>());
-    assert_eq!(graphs.comparison_staging(&[plane.clone()]), slots);
-    assert_eq!(graphs.comparison_staging(&[state.clone()]), pages);
+    assert_eq!(
+        graphs.comparison_staging(std::slice::from_ref(&plane)),
+        slots
+    );
+    assert_eq!(
+        graphs.comparison_staging(std::slice::from_ref(&state)),
+        pages
+    );
     assert_eq!(graphs.comparison_staging(&[plane, state]), pages.max(slots));
 }
 
