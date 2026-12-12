@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -571,6 +571,7 @@ impl Deployment {
                 .collect(),
             ring_bytes: self.ring_bytes,
             parked: None,
+            by_hand: HashSet::new(),
         };
         // The buffer pool asks the queue pair's allocator at its first turn, the scheduler answers
         // at its first step, and the pool takes the answer at its second turn: every case starts

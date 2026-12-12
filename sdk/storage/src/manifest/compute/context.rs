@@ -4,10 +4,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 
 use super::super::layout::{Encoding, Field, Logical, Segment};
+use super::super::pages::Pages;
 use super::super::region::IndexRange;
 use super::super::sources::{Load, Pair, Rates};
 use super::super::{Binding, Costs, Error, Gpu, Names, Request, Result, Side};
 use super::placement::{Overlaps, shared_elements};
+use super::runs::{Run, for_each_region_run};
 use crate::Key;
 use crate::transfer::LinkEnd;
 
@@ -170,6 +172,13 @@ pub(super) enum Block {
     /// The bytes (relative to the field's offset) of an encoded field,
     /// copied as they are from a source of the same encoding and region.
     Bytes(Range<u64>),
+    /// The pages `pages` (local page indices) of an E4M3 page field, each of
+    /// which one page of the source holds whole: the page's held values copied
+    /// as their E4M3 bytes from that source page, and that source page's
+    /// scale copied into the page's ([`super::super::pages`]). A page is the
+    /// unit a block is cut at, so its values and its scale come from one
+    /// source.
+    Pages(Range<u64>),
 }
 
 pub(super) struct Context<'r> {
@@ -436,6 +445,59 @@ impl<'r> Context<'r> {
                 field.tensor
             ))),
         }
+    }
+
+    /// Visits the runs that bring target pages `pages` of the E4M3 page field `target` from the
+    /// E4M3 page field `source` ([`Block::Pages`]), page by page: the runs of the page's held
+    /// values from the one source page that holds them all, then the four bytes of that source
+    /// page's scale into the page's scale. Each run's offsets are bytes of the two fields'
+    /// storages.
+    ///
+    /// # Errors
+    ///
+    /// A field not stored in E4M3 pages, or a target page that no one page of the source holds
+    /// whole (the planning chose `source` for pages it does not hold so).
+    pub(super) fn page_runs(
+        &self,
+        (target, source): (FieldRef, FieldRef),
+        pages: Range<u64>,
+        mut emit: impl FnMut(Run) -> Result<()>,
+    ) -> Result<()> {
+        let paged = |side: Side, at: FieldRef| -> Result<Pages<'r>> {
+            let field = self.field(side, at);
+            Pages::stored(field)?.ok_or_else(|| {
+                Error::Manifest(format!(
+                    "field {} is not stored in E4M3 pages",
+                    field.tensor
+                ))
+            })
+        };
+        let (into, from) = (paged(Side::Target, target)?, paged(Side::Source, source)?);
+        // The stored values of both fields, one E4M3 byte an element, laid out as their
+        // canonical forms.
+        let values = |pages: &Pages<'r>| -> View<'r> {
+            View {
+                offset: pages.values_at(),
+                strides: &pages.canonical().strides,
+                element: 1,
+                logical: &pages.canonical().logical,
+            }
+        };
+        let (into_values, from_values) = (values(&into), values(&from));
+        for page in pages {
+            let boxes = into.boxes(page);
+            let held = from.page_holding(&boxes).ok_or_else(|| {
+                Error::Manifest(format!(
+                    "page {page} of {} lies in no one page of its source",
+                    self.field(Side::Target, target).tensor
+                ))
+            })?;
+            for logical in &boxes {
+                for_each_region_run(logical, &from_values, &into_values, &mut emit)?;
+            }
+            emit(((from.scale(held), into.scale(page)), 4, 1, (0, 0)))?;
+        }
+        Ok(())
     }
 
     /// Target rank `rank`'s costs on each of the request's GPUs, in their order: the bytes of
