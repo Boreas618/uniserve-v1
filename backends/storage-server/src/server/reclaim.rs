@@ -740,6 +740,43 @@ impl Coordinator {
         self.freed_gpus.insert(location);
     }
 
+    /// Lowers the totals that `owner`'s suspended reservations on `location` state by the bytes
+    /// `owner` lowered of the same items, `lowered`, since they were asked.
+    ///
+    /// A suspended reservation states each item's total over what its owner held when it asked.
+    /// A worker's connection is multiplexed, so the worker lowers an item while its raise of
+    /// that item waits: a draining epoch releases private storage beside the epoch that raises,
+    /// in one process. The raise remains the bytes it asked for above the owner's reservation;
+    /// with its total left as stated it would ask again for the bytes the owner just gave back,
+    /// and no release of the owner could admit it.
+    pub(super) fn lower_pending_reservations(
+        &mut self,
+        owner: WindowOwner,
+        location: LocationId,
+        lowered: &[(StorageTag, u64)],
+    ) {
+        for payload in self.pending.values_mut() {
+            let Waiter::Quota {
+                owner: asked_by,
+                location: asked_on,
+                tags,
+                ..
+            } = &mut payload.waiter
+            else {
+                continue;
+            };
+            if *asked_by != owner || *asked_on != location {
+                continue;
+            }
+
+            for (tag, total) in tags.iter_mut() {
+                if let Some(&(_, bytes)) = lowered.iter().find(|(item, _)| item == tag) {
+                    *total = total.saturating_sub(bytes);
+                }
+            }
+        }
+    }
+
     pub(super) fn clear_freed_gpu(&mut self, location: LocationId) {
         self.freed_gpus.remove(&location);
     }
@@ -2648,7 +2685,12 @@ impl Server {
         }
     }
 
-    fn current_booked(&self, owner: WindowOwner, location: LocationId, item: ItemId) -> u64 {
+    pub(super) fn current_booked(
+        &self,
+        owner: WindowOwner,
+        location: LocationId,
+        item: ItemId,
+    ) -> u64 {
         match owner {
             WindowOwner::Proc(proc_id) => self
                 .store
