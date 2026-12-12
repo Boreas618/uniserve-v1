@@ -246,6 +246,11 @@ impl BufferPool {
             final(self).store.blocks@ == old(self).store.blocks@,
             final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
     {
+        // The topology is unchanged here, so its well-formedness carries over as one fact, and the
+        // owners' private-validity invariant carries over by `lemma_owners_priv_valid_wf_table`:
+        // hidden, their quantifiers stay out of this proof's context.
+        hide(super::topology::Topology::wf);
+        hide(owners_priv_valid_wf);
         let ghost pre_owners = self.workload.owners.vals_spec();
         let ghost pre_owners_map = self.workload.owners.map_view();
         let ghost pre_owner = pre_owners[oidx as int];

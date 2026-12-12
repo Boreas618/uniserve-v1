@@ -27,11 +27,30 @@ use super::util::{sat_add_u64, sat_sub_u32, take_quota_from_high};
 
 verus! {
 
+/// The most memory spaces a pool numbers at once: a region and a dual-arena borrow name their
+/// space by a byte. A space's number is reused once the space is retired
+/// ([`BufferPool::retire_spaces`]), so the count bounds the spaces in use, not the spaces a
+/// long-lived pool ever names.
+pub(crate) const SPACES: usize = 256;
+
+/// Every space number fits the byte that names it, and every number has its name, its free quota
+/// and its segment table: the three space tables have `spaces` entries, at most [`SPACES`].
+/// Opaque, so the proofs that keep the tables' lengths carry it by equal lengths alone; a proof
+/// that changes a length reveals it.
+#[verifier::opaque]
+pub(crate) open spec fn spaces_numbered(spaces: nat, quota: nat, segments: nat) -> bool {
+    &&& spaces <= SPACES
+    &&& quota == spaces
+    &&& segments == spaces
+}
+
 /// Regions, memory spaces, free quotas, segment tables, open sessions, trial epochs, and per-session
 /// classes owned by [`BufferPool`].
 pub(crate) struct Topology {
     pub(crate) regions: Vec<Region>,
-    /// The names of the memory spaces the sessions stated, by number.
+    /// The names of the memory spaces the sessions stated, by number; an empty name is a number
+    /// no space holds (retired, or never named). `quota` and `segments` have one entry per
+    /// number, so the three tables always have the same length.
     pub(crate) spaces: Vec<String>,
     /// The memories the sessions stated, by their bit in a block's validity; at most 64.
     pub(crate) memories: Vec<(String, Option<u32>)>,
@@ -57,6 +76,7 @@ impl Topology {
     /// Structural invariant of regions, memory spaces, quotas, sessions, classes, and trial map.
     pub(crate) open spec fn wf(&self) -> bool {
         &&& self.regions@.len() <= 255
+        &&& spaces_numbered(self.spaces@.len(), self.quota@.len(), self.segments@.len())
         &&& self.memories@.len() <= Memories::CAPACITY
         &&& forall|i: int| 0 <= i < self.regions@.len() ==>
             (#[trigger] self.regions@[i]).wf(i as u8)
@@ -84,6 +104,9 @@ impl Topology {
             res.sessions.vals_spec() =~= Seq::empty(),
             res.trial.dom_spec() =~= Set::empty(),
     {
+        proof {
+            reveal(spaces_numbered);
+        }
         Self {
             regions: Vec::new(),
             spaces: Vec::new(),
@@ -583,13 +606,13 @@ impl BufferPool {
                 self.topology.dual_borrowed.set(p, (reg, lender_space, sat_add_u64(off, take), len - take));
             }
             if take <= u64::MAX - off {
-                self.ensure_quota_space(lender_space);
+                self.ensure_space(lender_space);
                 self.grant_in_space(lender_space as usize, off, take);
             }
             rem_borrow = rem_borrow - take;
             borrowed_returned = borrowed_returned + take;
         }
-        self.ensure_quota_space(space);
+        self.ensure_space(space);
         let mut rem_own = total_left - borrowed_returned;
         let mut i: usize = 0;
         while i < left.len() && rem_own > 0

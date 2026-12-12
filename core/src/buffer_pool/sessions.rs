@@ -16,6 +16,9 @@ use crate::storage::{GROUPS, GroupId, Location, Medium, Open, OwnerId, Segment, 
 use super::region::Region;
 #[cfg(verus_keep_ghost)]
 use super::region::{lemma_full_outside_covers_span, runs_wf};
+use super::topology::SPACES;
+#[cfg(verus_keep_ghost)]
+use super::util::ranges_wf;
 use super::util::{
     checked_add_u32, clone_class, contains_u8, div_ceil_u64, insert_range, medium_eq,
     memory_desc_eq, push_u64, remove_range, sat_add_u32, sat_sub_u32, sat_sub_usize, segment_eq,
@@ -162,12 +165,14 @@ impl BufferPool {
         if bytes > u64::MAX - offset {
             return;
         }
-        self.ensure_quota_space(space);
+        self.ensure_space(space);
         self.grant_in_space(space as usize, offset, bytes);
     }
 
-    /// Ensures `self.topology.quota.len() > space as usize`, preserving `inv()`.
-    pub(crate) fn ensure_quota_space(&mut self, space: u8)
+    /// Ensures `space` is a number of the pool's space tables, preserving `inv()`: numbers past the
+    /// tables' end enter them with no name, no free quota and no segment, so the name, quota and
+    /// segment tables keep one entry per number. Entries already present are unchanged.
+    pub(crate) fn ensure_space(&mut self, space: u8)
         requires
             old(self).inv(),
         ensures
@@ -179,7 +184,22 @@ impl BufferPool {
             final(self)._ghost_priv@ == old(self)._ghost_priv@,
             final(self)._ghost_commit@ == old(self)._ghost_commit@,
             super::keeps_outputs(*old(self), *final(self)),
+            (space as usize) < final(self).topology.spaces@.len(),
             (space as usize) < final(self).topology.quota@.len(),
+            (space as usize) < final(self).topology.segments@.len(),
+            final(self).topology.spaces@.len() >= old(self).topology.spaces@.len(),
+            final(self).topology.spaces@.subrange(0, old(self).topology.spaces@.len() as int)
+                == old(self).topology.spaces@,
+            final(self).topology.quota@.subrange(0, old(self).topology.quota@.len() as int)
+                == old(self).topology.quota@,
+            final(self).topology.segments@.subrange(0, old(self).topology.segments@.len() as int)
+                == old(self).topology.segments@,
+            (space as usize) < old(self).topology.spaces@.len() ==> {
+                &&& final(self).topology.spaces@ == old(self).topology.spaces@
+                &&& final(self).topology.quota@ == old(self).topology.quota@
+                &&& final(self).topology.segments@ == old(self).topology.segments@
+            },
+            final(self).topology.dual_borrowed@ == old(self).topology.dual_borrowed@,
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@ == old(self).topology.regions@,
             final(self).store.blocks@ == old(self).store.blocks@,
@@ -191,7 +211,10 @@ impl BufferPool {
             final(self).handoffs.borrows == old(self).handoffs.borrows,
             final(self).paging.placing == old(self).paging.placing,
     {
-        while self.topology.quota.len() <= space as usize
+        proof {
+            reveal(super::topology::spaces_numbered);
+        }
+        while self.topology.spaces.len() <= space as usize
             invariant
                 self.topology.sessions == old(self).topology.sessions,
                 self.handoffs.imports == old(self).handoffs.imports,
@@ -211,10 +234,45 @@ impl BufferPool {
                 self.workload.copies == old(self).workload.copies,
                 self.handoffs.borrows == old(self).handoffs.borrows,
                 self.paging.placing == old(self).paging.placing,
-            decreases (space as int) + 1 - self.topology.quota@.len(),
+                self.topology.dual_borrowed@ == old(self).topology.dual_borrowed@,
+                old(self).topology.quota@.len() == old(self).topology.spaces@.len(),
+                old(self).topology.segments@.len() == old(self).topology.spaces@.len(),
+                self.topology.spaces@.len() >= old(self).topology.spaces@.len(),
+                self.topology.spaces@.subrange(0, old(self).topology.spaces@.len() as int)
+                    == old(self).topology.spaces@,
+                self.topology.quota@.subrange(0, old(self).topology.quota@.len() as int)
+                    == old(self).topology.quota@,
+                self.topology.segments@.subrange(0, old(self).topology.segments@.len() as int)
+                    == old(self).topology.segments@,
+                (space as usize) < old(self).topology.spaces@.len() ==> {
+                    &&& self.topology.spaces@ == old(self).topology.spaces@
+                    &&& self.topology.quota@ == old(self).topology.quota@
+                    &&& self.topology.segments@ == old(self).topology.segments@
+                },
+            decreases (space as int) + 1 - self.topology.spaces@.len(),
         {
-            let empty: Vec<(u64, u64)> = Vec::new();
-            self.topology.quota.push(empty);
+            reveal(super::topology::spaces_numbered);
+            // `inv()` bounds the tables' length by `SPACES` = 256 and `space` is a byte, so a
+            // number past the end is below 256 and the pushed tables stay within the bound.
+            let ghost spaces_before = self.topology.spaces@;
+            let ghost quota_before = self.topology.quota@;
+            let ghost segments_before = self.topology.segments@;
+            proof {
+                // The tables are equally long now and were at the start, so each prefix the
+                // invariant keeps lies within its table.
+                assert(quota_before.len() == spaces_before.len());
+                assert(segments_before.len() == spaces_before.len());
+            }
+            self.topology.spaces.push(String::new());
+            self.topology.quota.push(Vec::new());
+            self.topology.segments.push(Vec::new());
+            proof {
+                let n = old(self).topology.spaces@.len() as int;
+                assert(self.topology.spaces@.subrange(0, n) =~= spaces_before.subrange(0, n));
+                assert(self.topology.quota@.subrange(0, n) =~= quota_before.subrange(0, n));
+                assert(self.topology.segments@.subrange(0, n) =~= segments_before.subrange(0, n));
+                assert(ranges_wf(self.topology.quota@[self.topology.quota@.len() - 1]@));
+            }
         }
     }
 
@@ -485,20 +543,7 @@ impl BufferPool {
         if let Some((offset, bytes)) = Self::segment_bytes(numbering, first, units) {
             self.grant(space, offset, bytes);
         }
-        while self.topology.segments.len() <= space as usize
-            invariant
-                self.topology.sessions == old(self).topology.sessions,
-                self.inv(),
-                held_eq(self._ghost_held@, old(self)._ghost_held@),
-                held_eq(self._ghost_priv@, old(self)._ghost_priv@),
-                held_eq(self._ghost_commit@, old(self)._ghost_commit@),
-                super::keeps_outputs(*old(self), *self),
-                self.workload.now == old(self).workload.now,
-                self.topology.regions@.len() == old(self).topology.regions@.len(),
-            decreases (space as int) + 1 - self.topology.segments@.len(),
-        {
-            self.topology.segments.push(Vec::new());
-        }
+        self.ensure_space(space);
 
         // The table in the order of first units: the entries before the run's first unit, the
         // run, then the entries after it.
@@ -2337,7 +2382,28 @@ impl BufferPool {
                 found_num
             }
             None => {
-                let space = self.space(region, false, region.limit);
+                // A number with no name holds no space, so the region must name its space.
+                if region.space.as_str().len() == 0 {
+                    let mut msg = "region ".to_owned();
+                    msg.push_str(region.name.as_str());
+                    msg.push_str(" names no memory space");
+                    return Err(msg);
+                }
+                let space = match self.space_number(region.space.as_str()) {
+                    Some(space) => space,
+                    None => match self.enter_space(region.space.as_str()) {
+                        Some(space) => {
+                            self.grant_fresh_space(space, region, false, region.limit);
+                            space
+                        },
+                        None => {
+                            let mut msg = "a deployment's buffer pool numbers at most ".to_owned();
+                            push_u64(&mut msg, SPACES as u64);
+                            msg.push_str(" memory spaces at once");
+                            return Err(msg);
+                        },
+                    },
+                };
                 self.open_region_with(
                     region.name.as_str(),
                     Medium::Host,
@@ -2632,6 +2698,15 @@ impl BufferPool {
             return Err(msg);
         }
 
+        // Give the numbers of the spaces nothing names any more to the spaces this layout states
+        // for the first time, before any region of the layout is reopened or opened. `fits` counted
+        // the numbers this takes, so numbering refuses nothing it admitted.
+        self.retire_spaces(open);
+        let spaces = match self.number_spaces(open) {
+            Ok(spaces) => spaces,
+            Err(msg) => return Err(msg),
+        };
+
         // Reopen any closed region named again by this layout before allocating fresh numbers.
         let mut ri: usize = 0;
         while ri < open.regions.len()
@@ -2669,6 +2744,7 @@ impl BufferPool {
                 self.topology.regions@.len() >= old(self).topology.regions@.len(),
                 0 <= rj <= open.regions@.len(),
                 numbers@.len() == rj,
+                spaces@.len() == open.regions@.len(),
             decreases open.regions@.len() - rj,
         {
             let stated = &open.regions[rj];
@@ -2682,10 +2758,10 @@ impl BufferPool {
             } else {
                 stated.limit
             };
-            let space = match known {
-                Some(num) => self.topology.regions[num as usize].space,
-                None => self.space(stated, grant_full, eff_limit),
-            };
+            let (space, fresh) = spaces[rj];
+            if fresh {
+                self.grant_fresh_space(space, stated, grant_full, eff_limit);
+            }
             let limit = if grant_full && known.is_none() {
                 eff_limit
             } else {
@@ -3002,10 +3078,418 @@ impl BufferPool {
         None
     }
 
-    /// The number of the memory space a region of a layout states. When `grant_full` is true for
-    /// an unsegmented device region (the epoch-private `MutableArena` of a dual-arena pair), the
-    /// space's quota covers `[reserved, eff_limit)` while the region still opens at `stated.units`.
-    fn space(&mut self, stated: &crate::storage::Region, grant_full: bool, eff_limit: u32) -> (sp: u8)
+    /// Whether a region of the pool (open or closed) or a dual-arena borrow names space number
+    /// `space`: a region's units and the bytes it maps lie in its space, and a borrow returns its
+    /// bytes to its lender space ([`Self::close_region_and_return_quota`]).
+    fn space_referenced(&self, space: usize) -> (res: bool)
+        requires
+            self.inv(),
+        ensures
+            !res ==> (forall|r: int| 0 <= r < self.topology.regions@.len()
+                ==> (#[trigger] self.topology.regions@[r]).space as int != space as int),
+            !res ==> (forall|k: int| 0 <= k < self.topology.dual_borrowed@.len()
+                ==> (#[trigger] self.topology.dual_borrowed@[k]).1 as int != space as int),
+    {
+        let mut r: usize = 0;
+        while r < self.topology.regions.len()
+            invariant
+                self.inv(),
+                0 <= r <= self.topology.regions@.len(),
+                forall|q: int| 0 <= q < r
+                    ==> (#[trigger] self.topology.regions@[q]).space as int != space as int,
+            decreases self.topology.regions@.len() - r,
+        {
+            if self.topology.regions[r].space as usize == space {
+                return true;
+            }
+            r = r + 1;
+        }
+        let mut k: usize = 0;
+        while k < self.topology.dual_borrowed.len()
+            invariant
+                self.inv(),
+                0 <= k <= self.topology.dual_borrowed@.len(),
+                forall|q: int| 0 <= q < self.topology.regions@.len()
+                    ==> (#[trigger] self.topology.regions@[q]).space as int != space as int,
+                forall|q: int| 0 <= q < k
+                    ==> (#[trigger] self.topology.dual_borrowed@[q]).1 as int != space as int,
+            decreases self.topology.dual_borrowed@.len() - k,
+        {
+            if self.topology.dual_borrowed[k].1 as usize == space {
+                return true;
+            }
+            k = k + 1;
+        }
+        false
+    }
+
+    /// Whether number `space` holds no space and may be given to a new one: it has no name, no
+    /// free quota and no segment, and no region or borrow names it.
+    fn space_free(&self, space: usize) -> (res: bool)
+        requires
+            self.inv(),
+        ensures
+            res ==> space < self.topology.spaces@.len(),
+    {
+        proof {
+            reveal(super::topology::spaces_numbered);
+        }
+        space < self.topology.spaces.len()
+            && self.topology.spaces[space].as_str().len() == 0
+            && self.topology.quota[space].len() == 0
+            && self.topology.segments[space].len() == 0
+            && !self.space_referenced(space)
+    }
+
+    /// The number of the space named `name`. A number with no name holds no space, so an empty
+    /// name names none.
+    fn space_number(&self, name: &str) -> (res: Option<u8>)
+        requires
+            self.inv(),
+        ensures
+            match res {
+                Some(s) => (s as int) < self.topology.spaces@.len(),
+                None => true,
+            },
+    {
+        if name.len() == 0 {
+            return None;
+        }
+        proof {
+            reveal(super::topology::spaces_numbered);
+        }
+        let mut i: usize = 0;
+        while i < self.topology.spaces.len()
+            invariant
+                self.inv(),
+                0 <= i <= self.topology.spaces@.len(),
+            decreases self.topology.spaces@.len() - i,
+        {
+            if str_eq(self.topology.spaces[i].as_str(), name) {
+                // `inv()` bounds the tables by `SPACES` = 256, so the number fits its byte.
+                return Some(i as u8);
+            }
+            i = i + 1;
+        }
+        None
+    }
+
+    /// Whether `open` states a region of the space named `name`.
+    fn states_space(open: &Open, name: &str) -> bool {
+        let mut k: usize = 0;
+        while k < open.regions.len()
+            invariant
+                0 <= k <= open.regions@.len(),
+            decreases open.regions@.len() - k,
+        {
+            if str_eq(open.regions[k].space.as_str(), name) {
+                return true;
+            }
+            k = k + 1;
+        }
+        false
+    }
+
+    /// Whether the space numbered `space` can be retired before `open` is admitted: it has a
+    /// name `open` does not state, an empty segment table, and no region or borrow names it.
+    /// Such a space holds no unit of any region, no byte a region maps and no byte a borrow
+    /// returns, and no segment states memory in it.
+    fn space_retirable(&self, space: usize, open: &Open) -> (res: bool)
+        requires
+            self.inv(),
+        ensures
+            res ==> space < self.topology.spaces@.len()
+                && self.topology.segments@[space as int]@.len() == 0,
+            res ==> (forall|r: int| 0 <= r < self.topology.regions@.len()
+                ==> (#[trigger] self.topology.regions@[r]).space as int != space as int),
+            res ==> (forall|k: int| 0 <= k < self.topology.dual_borrowed@.len()
+                ==> (#[trigger] self.topology.dual_borrowed@[k]).1 as int != space as int),
+    {
+        proof {
+            reveal(super::topology::spaces_numbered);
+        }
+        space < self.topology.spaces.len()
+            && self.topology.spaces[space].as_str().len() > 0
+            && self.topology.segments[space].len() == 0
+            && !Self::states_space(open, self.topology.spaces[space].as_str())
+            && !self.space_referenced(space)
+    }
+
+    /// Retires every space no region, borrow or segment holds and `open` does not state: its
+    /// name and its free quota leave the pool and its number is free for a new space
+    /// ([`Self::space_free`]). A region's space is retired only once the region's number is
+    /// given to another region, so a closed region that a later layout reopens finds its space.
+    ///
+    /// Nothing a region, a mapping or a borrow holds is dropped: a retired space had no region
+    /// and no borrow naming it and an empty segment table, and the region and borrow tables are
+    /// unchanged.
+    pub(crate) fn retire_spaces(&mut self, open: &Open)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).topology.sessions == old(self).topology.sessions,
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            held_eq(final(self)._ghost_priv@, old(self)._ghost_priv@),
+            held_eq(final(self)._ghost_commit@, old(self)._ghost_commit@),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).topology.dual_borrowed@ == old(self).topology.dual_borrowed@,
+            final(self).topology.segments@ == old(self).topology.segments@,
+            final(self).topology.spaces@.len() == old(self).topology.spaces@.len(),
+            forall|s: int| 0 <= s < old(self).topology.spaces@.len()
+                && #[trigger] final(self).topology.spaces@[s] != old(self).topology.spaces@[s]
+                ==> {
+                    &&& old(self).topology.segments@[s]@.len() == 0
+                    &&& final(self).topology.quota@[s]@.len() == 0
+                    &&& (forall|r: int| 0 <= r < old(self).topology.regions@.len()
+                        ==> (#[trigger] old(self).topology.regions@[r]).space as int != s)
+                    &&& (forall|k: int| 0 <= k < old(self).topology.dual_borrowed@.len()
+                        ==> (#[trigger] old(self).topology.dual_borrowed@[k]).1 as int != s)
+                },
+    {
+        let mut s: usize = 0;
+        while s < self.topology.spaces.len()
+            invariant
+                self.inv(),
+                self.topology.sessions == old(self).topology.sessions,
+                held_eq(self._ghost_held@, old(self)._ghost_held@),
+                held_eq(self._ghost_priv@, old(self)._ghost_priv@),
+                held_eq(self._ghost_commit@, old(self)._ghost_commit@),
+                super::keeps_outputs(*old(self), *self),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@ == old(self).topology.regions@,
+                self.topology.dual_borrowed@ == old(self).topology.dual_borrowed@,
+                self.topology.segments@ == old(self).topology.segments@,
+                self.topology.spaces@.len() == old(self).topology.spaces@.len(),
+                0 <= s <= self.topology.spaces@.len(),
+                forall|t: int| 0 <= t < old(self).topology.spaces@.len()
+                    && #[trigger] self.topology.spaces@[t] != old(self).topology.spaces@[t]
+                    ==> {
+                        &&& t < s
+                        &&& old(self).topology.segments@[t]@.len() == 0
+                        &&& self.topology.quota@[t]@.len() == 0
+                        &&& (forall|r: int| 0 <= r < old(self).topology.regions@.len()
+                            ==> (#[trigger] old(self).topology.regions@[r]).space as int != t)
+                        &&& (forall|k: int| 0 <= k < old(self).topology.dual_borrowed@.len()
+                            ==> (#[trigger] old(self).topology.dual_borrowed@[k]).1 as int != t)
+                    },
+                forall|t: int| s <= t < self.topology.spaces@.len()
+                    ==> #[trigger] self.topology.quota@[t] == old(self).topology.quota@[t],
+            decreases self.topology.spaces@.len() - s,
+        {
+            if self.space_retirable(s, open) {
+                proof {
+                    reveal(super::topology::spaces_numbered);
+                }
+                self.topology.spaces.set(s, String::new());
+                let mut emptied: Vec<(u64, u64)> = Vec::new();
+                self.topology.quota.set_and_swap(s, &mut emptied);
+                proof {
+                    assert(self.topology.quota@[s as int]@.len() == 0);
+                }
+            }
+            s = s + 1;
+        }
+    }
+
+    /// The number of spaces `open` states for the first time: the distinct space names of its
+    /// regions the pool holds no region of and no space of.
+    fn new_spaces(&self, open: &Open) -> (res: usize)
+        requires
+            self.inv(),
+        ensures
+            res <= open.regions@.len(),
+    {
+        let mut count: usize = 0;
+        let mut k: usize = 0;
+        while k < open.regions.len()
+            invariant
+                self.inv(),
+                0 <= k <= open.regions@.len(),
+                count <= k,
+            decreases open.regions@.len() - k,
+        {
+            let stated = &open.regions[k];
+            let mut earlier = false;
+            let mut j: usize = 0;
+            while j < k
+                invariant
+                    self.inv(),
+                    0 <= j <= k,
+                    k < open.regions@.len(),
+                decreases k - j,
+            {
+                if self.region_number(open.regions[j].name.as_str()).is_none()
+                    && str_eq(open.regions[j].space.as_str(), stated.space.as_str())
+                {
+                    earlier = true;
+                }
+                j = j + 1;
+            }
+            if !earlier
+                && self.region_number(stated.name.as_str()).is_none()
+                && self.space_number(stated.space.as_str()).is_none()
+            {
+                count = count + 1;
+            }
+            k = k + 1;
+        }
+        count
+    }
+
+    /// The numbers a new space can take once `open`'s retirements are made: the numbers that
+    /// hold no space, the retirable spaces ([`Self::space_retirable`]) and the numbers past the
+    /// tables' end.
+    fn space_numbers_left(&self, open: &Open) -> (res: usize)
+        requires
+            self.inv(),
+    {
+        proof {
+            reveal(super::topology::spaces_numbered);
+        }
+        let mut left: usize = SPACES - self.topology.spaces.len();
+        let mut s: usize = 0;
+        while s < self.topology.spaces.len()
+            invariant
+                self.inv(),
+                0 <= s <= self.topology.spaces@.len(),
+                left <= SPACES - self.topology.spaces@.len() + s,
+            decreases self.topology.spaces@.len() - s,
+        {
+            if self.space_free(s) || self.space_retirable(s, open) {
+                left = left + 1;
+            }
+            s = s + 1;
+        }
+        left
+    }
+
+    /// Numbers the memory space of each region of `open`, index for index: a region the pool
+    /// holds keeps its space; any other region takes the space of its stated name, which a
+    /// space new to the pool enters at a free number (the lowest number holding no space, else
+    /// the number past the tables' end). Each pair is `(space, fresh)`, `fresh` for the first
+    /// region of a space that entered here, whose initial quota the admission grants
+    /// ([`Self::grant_fresh_space`]).
+    ///
+    /// # Errors
+    ///
+    /// No number is left for a new space; [`Self::fits`] refuses such a layout before this runs.
+    fn number_spaces(&mut self, open: &Open) -> (res: Result<Vec<(u8, bool)>, String>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).topology.sessions == old(self).topology.sessions,
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            held_eq(final(self)._ghost_priv@, old(self)._ghost_priv@),
+            held_eq(final(self)._ghost_commit@, old(self)._ghost_commit@),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            match res {
+                Ok(spaces) => spaces@.len() == open.regions@.len(),
+                Err(_) => true,
+            },
+    {
+        let mut spaces: Vec<(u8, bool)> = Vec::with_capacity(open.regions.len());
+        let mut k: usize = 0;
+        while k < open.regions.len()
+            invariant
+                self.inv(),
+                self.topology.sessions == old(self).topology.sessions,
+                held_eq(self._ghost_held@, old(self)._ghost_held@),
+                held_eq(self._ghost_priv@, old(self)._ghost_priv@),
+                held_eq(self._ghost_commit@, old(self)._ghost_commit@),
+                super::keeps_outputs(*old(self), *self),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@ == old(self).topology.regions@,
+                0 <= k <= open.regions@.len(),
+                spaces@.len() == k,
+            decreases open.regions@.len() - k,
+        {
+            let stated = &open.regions[k];
+            let numbered = match self.region_number(stated.name.as_str()) {
+                Some(num) => (self.topology.regions[num as usize].space, false),
+                None => match self.space_number(stated.space.as_str()) {
+                    Some(space) => (space, false),
+                    None => match self.enter_space(stated.space.as_str()) {
+                        Some(space) => (space, true),
+                        None => {
+                            let mut msg = "a deployment's buffer pool numbers at most ".to_owned();
+                            push_u64(&mut msg, SPACES as u64);
+                            msg.push_str(" memory spaces at once");
+                            return Err(msg);
+                        },
+                    },
+                },
+            };
+            spaces.push(numbered);
+            k = k + 1;
+        }
+        Ok(spaces)
+    }
+
+    /// Enters a space named `name` at the lowest number holding no space, else at the number past
+    /// the tables' end; `None` when every number holds a space.
+    fn enter_space(&mut self, name: &str) -> (res: Option<u8>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).topology.sessions == old(self).topology.sessions,
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            held_eq(final(self)._ghost_priv@, old(self)._ghost_priv@),
+            held_eq(final(self)._ghost_commit@, old(self)._ghost_commit@),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            match res {
+                Some(s) => (s as int) < final(self).topology.spaces@.len(),
+                None => true,
+            },
+    {
+        proof {
+            reveal(super::topology::spaces_numbered);
+        }
+        let mut s: usize = 0;
+        while s < self.topology.spaces.len()
+            invariant
+                self.inv(),
+                0 <= s <= self.topology.spaces@.len(),
+                self.topology.regions@ == old(self).topology.regions@,
+                self.topology.sessions == old(self).topology.sessions,
+                *self == *old(self),
+            decreases self.topology.spaces@.len() - s,
+        {
+            if self.space_free(s) {
+                self.topology.spaces.set(s, name.to_owned());
+                return Some(s as u8);
+            }
+            s = s + 1;
+        }
+        if self.topology.spaces.len() >= SPACES {
+            return None;
+        }
+        let space = self.topology.spaces.len() as u8;
+        self.ensure_space(space);
+        self.topology.spaces.set(space as usize, name.to_owned());
+        Some(space)
+    }
+
+    /// Grants a space that entered the pool for `stated` ([`Self::number_spaces`]) its initial
+    /// free quota: none for a region that states segments, whose grants add their memory; else
+    /// `[reserved, end)` of its units, `end` being the whole numbering of a host region or of an
+    /// epoch-private dual mutable arena (`grant_full`, up to `eff_limit`), and `reserved +
+    /// units` of any other device region.
+    fn grant_fresh_space(
+        &mut self,
+        space: u8,
+        stated: &crate::storage::Region,
+        grant_full: bool,
+        eff_limit: u32,
+    )
         requires
             old(self).inv(),
         ensures
@@ -3018,28 +3502,8 @@ impl BufferPool {
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
     {
-        let mut i: usize = 0;
-        while i < self.topology.spaces.len()
-            invariant
-                self.topology.sessions == old(self).topology.sessions,
-                self.inv(),
-                held_eq(self._ghost_held@, old(self)._ghost_held@),
-                held_eq(self._ghost_priv@, old(self)._ghost_priv@),
-                held_eq(self._ghost_commit@, old(self)._ghost_commit@),
-                super::keeps_outputs(*old(self), *self),
-                0 <= i <= self.topology.spaces@.len(),
-            decreases self.topology.spaces@.len() - i,
-        {
-            if str_eq(self.topology.spaces[i].as_str(), stated.space.as_str()) {
-                return i as u8;
-            }
-            i = i + 1;
-        }
-        self.topology.spaces.push(stated.space.as_str().to_owned());
-        let space = (self.topology.spaces.len() - 1) as u8;
-        self.ensure_quota_space(space);
         if stated.segments.len() > 0 {
-            return space;
+            return;
         }
         let end = if medium_eq(stated.tier, Medium::Host) || grant_full {
             eff_limit
@@ -3056,7 +3520,6 @@ impl BufferPool {
                 }
             }
         }
-        space
     }
 
     /// Numbers a memory name into `self.topology.memories`, reusing an unused bit when possible.
@@ -4082,6 +4545,14 @@ impl BufferPool {
             }
             names.push(region.name.as_str().to_owned());
 
+            // A number with no name holds no space, so every region names its space.
+            if region.space.as_str().len() == 0 {
+                let mut msg = "region ".to_owned();
+                msg.push_str(region.name.as_str());
+                msg.push_str(" names no memory space");
+                return Err(msg);
+            }
+
             if region.part_bytes == 0
                 || region.unit_bytes % region.part_bytes != 0
                 || (region.unit_bytes / region.part_bytes) > u32::MAX as u64
@@ -4180,6 +4651,15 @@ impl BufferPool {
             let mut msg = "a deployment's buffer pool numbers at most ".to_owned();
             push_u64(&mut msg, REGIONS as u64);
             msg.push_str(" regions");
+            return Err(msg);
+        }
+        // The spaces the layout states for the first time take the numbers that hold no space
+        // once the spaces nothing names any more are retired (`admit`'s `retire_spaces` and
+        // `number_spaces`); a number is a byte, so a pool holds at most `SPACES` spaces at once.
+        if self.new_spaces(open) > self.space_numbers_left(open) {
+            let mut msg = "a deployment's buffer pool numbers at most ".to_owned();
+            push_u64(&mut msg, SPACES as u64);
+            msg.push_str(" memory spaces at once, and the layout states more new ones than are left");
             return Err(msg);
         }
 

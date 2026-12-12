@@ -7461,3 +7461,127 @@ fn unnamed_retained_withdraw_converges_on_borrow_release_and_cancels_on_session_
         assert!(pool.check().is_ok());
     }
 }
+
+/// The layout of engine epoch `epoch` over one process: its KV units (region 0), its group's
+/// slot rows (1), a product buffer (2) and a host KV region (3). The device regions are the
+/// epoch's own, named with their spaces by the epoch as an engine names each epoch's mutable
+/// arena and slot rows; the host region is every epoch's.
+fn epoch_layout(epoch: u64) -> crate::storage::Open {
+    let mut layout = processes_layout(vec![stated(0, "process a", 1, vec![vec![0], vec![2]])]);
+    layout.epoch = epoch;
+    // The regions the group names: the second process's slot rows and products are dropped.
+    layout.regions.remove(4);
+    layout.regions.remove(2);
+    layout.classes[0].host = Some((3, 1));
+    for region in &mut layout.regions {
+        if matches!(region.tier, Medium::Device) {
+            region.name = format!("{} {epoch}", region.name);
+            region.space = region.name.clone();
+        }
+    }
+    layout
+}
+
+/// A segmented read-only arena every epoch shares, granted its segments from unit 0 as an
+/// engine grants a successor's, added to `layout`; returns the region's index in the layout.
+fn with_shared_arena(layout: &mut crate::storage::Open) -> usize {
+    let mut shared = layout.regions[0].clone();
+    shared.name = "kv-ro".into();
+    shared.space = "kv-ro".into();
+    shared.reserved = 0;
+    shared.units = 0;
+    shared.limit = 1_000;
+    layout.regions.push(shared);
+    layout.regions.len() - 1
+}
+
+/// A long-lived pool admits epochs without end, each stating spaces of its own: a space no
+/// region, borrow or segment holds any more leaves its number to a new one, so every epoch is
+/// admitted, the spaces never share memory, and the shared arena's grants from its next unit are
+/// admitted all along.
+#[test]
+fn epochs_without_end_are_admitted_and_their_spaces_never_share_memory() {
+    let mut pool = BufferPool::new((1_000, 1_000));
+    let mut first = epoch_layout(0);
+    let shared = with_shared_arena(&mut first);
+    let opened = pool
+        .admit(SERVING, &first)
+        .expect("the first epoch is admitted");
+    let ro = opened[shared].0;
+
+    // More epochs than a byte numbers spaces, each with five device spaces of its own.
+    for epoch in 1..=300_u32 {
+        let client = SERVING + epoch;
+        pool.admit(client, &epoch_layout(u64::from(epoch)))
+            .unwrap_or_else(|refusal| panic!("epoch {epoch} is refused: {refusal}"));
+        pool.grant_segments(
+            ro,
+            epoch - 1,
+            &[(
+                Segment {
+                    epoch: u64::from(epoch),
+                    ordinal: 0,
+                },
+                1,
+            )],
+        )
+        .unwrap_or_else(|refusal| {
+            panic!("the shared arena's grant in epoch {epoch} is refused: {refusal}")
+        });
+        pool.check()
+            .unwrap_or_else(|inconsistency| panic!("after epoch {epoch}: {inconsistency}"));
+        pool.end(client);
+        pool.check()
+            .unwrap_or_else(|inconsistency| panic!("after epoch {epoch} ended: {inconsistency}"));
+    }
+    assert_eq!(pool.segments_of(ro).len(), 300);
+}
+
+/// Spaces a segment still holds keep their numbers; once every number holds a space, a layout
+/// that states another new space is refused with the reason, and the pool is unchanged by it.
+#[test]
+fn a_layout_is_refused_once_every_space_number_holds_a_space() {
+    let mut pool = BufferPool::new((1_000, 1_000));
+    let mut refusal = None;
+    for epoch in 1..=300_u32 {
+        let client = SERVING + epoch;
+        // An epoch whose only device region states a segmented space of its own, which keeps
+        // its segment, and so its space, after the epoch ends.
+        let mut layout = epoch_layout(u64::from(epoch));
+        let kept = with_shared_arena(&mut layout);
+        layout.regions[kept].name = format!("kv-ro {epoch}");
+        layout.regions[kept].space = format!("kv-ro {epoch}");
+        match pool.admit(client, &layout) {
+            Ok(opened) => {
+                pool.grant_segments(
+                    opened[kept].0,
+                    0,
+                    &[(
+                        Segment {
+                            epoch: u64::from(epoch),
+                            ordinal: 0,
+                        },
+                        1,
+                    )],
+                )
+                .unwrap_or_else(|refusal| {
+                    panic!("the grant in epoch {epoch} is refused: {refusal}")
+                });
+                pool.end(client);
+            }
+            Err(reason) => {
+                refusal = Some((epoch, reason));
+                break;
+            }
+        }
+        pool.check()
+            .unwrap_or_else(|inconsistency| panic!("after epoch {epoch}: {inconsistency}"));
+    }
+    let (epoch, reason) = refusal.expect("a layout is refused before every number is spent");
+    assert!(
+        reason.contains("256 memory spaces at once"),
+        "epoch {epoch}: {reason}"
+    );
+    pool.check()
+        .expect("the refused layout leaves the pool consistent");
+}
