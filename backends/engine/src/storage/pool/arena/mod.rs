@@ -62,11 +62,10 @@ mod split;
 mod tests;
 mod view;
 
-use platform::Background;
 use std::sync::{Arc, Mutex};
 
 use hlse_core::dual_pool::Subregion;
-use platform::{DeviceId, DeviceRange, Lease, ReadWrite, Stream};
+use platform::{Background, DeviceId, DeviceRange, Lease, ReadWrite, Stream};
 use proto::config::WriteProtection;
 use storage::runtime::Page;
 

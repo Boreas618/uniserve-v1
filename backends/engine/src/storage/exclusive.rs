@@ -15,10 +15,9 @@
 //! given back and created again while every address stays valid: the value and state planes of a
 //! KV cache, which a sleep gives back and a wake restores.
 
-use platform::Background;
 use std::sync::Arc;
 
-use platform::{DeviceId, SegmentKind};
+use platform::{Background, DeviceId, SegmentKind};
 use serde::{Deserialize, Serialize};
 use storage::Key;
 

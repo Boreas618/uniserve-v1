@@ -35,11 +35,10 @@
 //! the launches that read the stack copy each layer into its slot ahead of its use
 //! ([`ops::offload`]).
 
-use platform::Background;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use platform::DeviceId;
+use platform::{Background, DeviceId};
 use storage::protocol::Sharing;
 use storage::{Key, Location, Mode};
 use weights::{Shape, Tensor, WeightKey};

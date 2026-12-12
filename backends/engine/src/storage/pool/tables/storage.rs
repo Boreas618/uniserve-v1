@@ -12,15 +12,14 @@
 //! - Steady-state per-step updates reuse pre-allocated scratch buffers with zero `cuMemMap`, zero
 //!   `stream.synchronize()`, and zero per-step heap allocations.
 
-use platform::Background;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{Ordering, fence};
 
 use platform::{
-    Access, CopyBatch, Device, DeviceId, DualMapping, Event, Function, LaunchConfig, Lease,
-    Library, Pending, PinnedBuffer, SegmentKind, Stream,
+    Access, Background, CopyBatch, Device, DeviceId, DualMapping, Event, Function, LaunchConfig,
+    Lease, Library, Pending, PinnedBuffer, SegmentKind, Stream,
 };
 use storage::runtime::Page;
 use tensor::{DType, Tensor};

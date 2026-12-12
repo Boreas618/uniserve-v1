@@ -1,11 +1,10 @@
 //! Storage Server control-plane RPCs: tensor lookup/allocation/publication, quota and
 //! reservation enforcement, retention bookkeeping, and transfer sessions.
 
-use platform::Background;
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::fd::OwnedFd;
 
-use platform::DeviceId;
+use platform::{Background, DeviceId};
 use service::lock;
 use storage::protocol::{
     ErrorKind, Priority, Request, Response, Rounds, Sharing, Span, TaskStatus, TensorListing,
