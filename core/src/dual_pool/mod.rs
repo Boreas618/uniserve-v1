@@ -5,6 +5,7 @@
 //! map/park/migrate/detach/restore decision is gated here and verified in place by Verus.
 
 pub mod expand;
+mod relocate;
 
 pub use expand::{
     DualExpandPolicy, DualPairState, ExpandFlight, ExpandInput, ExpandOutput, ExpandRule,
@@ -43,6 +44,10 @@ pub enum RetireKind {
     Migrate(MigrateDir),
     /// Unmap physical handles from `Subregion` and park them into `free_slots`.
     Park(Subregion),
+    /// Unmap the old addresses of the handles a relocation of `Subregion` moved to lower slots
+    /// ([`DualPoolInput::Relocate`]): each such handle is mapped at both its old and its new
+    /// slot until every launch that may read its pages at the old address has returned.
+    Relocate(Subregion),
 }
 
 /// Executable structural equality on [`Subregion`] with an explicit Verus postcondition.
@@ -78,11 +83,16 @@ pub fn owner_column(owner: Subregion) -> (col: u8)
 
 /// Whether completing `kind` requires in-flight `Publisher` copies touching `immut_rw` / `src_rw`
 /// to have finished (`E_published` observed).
+///
+/// A relocation's old addresses need no publish drain: a page with a queued or in-flight
+/// `Publisher` copy is pinned in the buffer pool's ledger and is not moved, so no publish copy
+/// reads a page at the old address of a relocated handle.
 pub open spec fn spec_needs_publish_drain(kind: RetireKind) -> bool {
     match kind {
         RetireKind::Migrate(_) => true,
         RetireKind::Park(Subregion::Immutable) => true,
         RetireKind::Park(Subregion::Mutable) => false,
+        RetireKind::Relocate(_) => false,
     }
 }
 
@@ -95,6 +105,7 @@ pub fn needs_publish_drain(kind: RetireKind) -> (needs: bool)
         RetireKind::Migrate(_) => true,
         RetireKind::Park(Subregion::Immutable) => true,
         RetireKind::Park(Subregion::Mutable) => false,
+        RetireKind::Relocate(_) => false,
     }
 }
 
@@ -104,6 +115,7 @@ pub open spec fn spec_retire_source(kind: RetireKind) -> Subregion {
         RetireKind::Migrate(MigrateDir::RoToRw) => Subregion::Immutable,
         RetireKind::Migrate(MigrateDir::RwToRo) => Subregion::Mutable,
         RetireKind::Park(sub) => sub,
+        RetireKind::Relocate(sub) => sub,
     }
 }
 
@@ -116,6 +128,7 @@ pub fn retire_source(kind: RetireKind) -> (sub: Subregion)
         RetireKind::Migrate(MigrateDir::RoToRw) => Subregion::Immutable,
         RetireKind::Migrate(MigrateDir::RwToRo) => Subregion::Mutable,
         RetireKind::Park(sub) => sub,
+        RetireKind::Relocate(sub) => sub,
     }
 }
 
@@ -177,6 +190,9 @@ pub enum DualPoolRule {
     /// Detaching down to `keep_owned` would unmap mapped slots below `bounded_mapped` (live pages
     /// that the scheduler has not bounded/evicted).
     UnboundedMappedSlot,
+    /// A relocation's aliases are completed, never cancelled: the buffer pool's ledger may already
+    /// have repointed pages to the new addresses, so the old addresses only ever go away.
+    Relocating,
 }
 
 /// Input accepted by [`DualPool`].
@@ -221,6 +237,13 @@ pub enum DualPoolInput {
     /// Restore `subregion`-owned physical handles back into `subregion` (direct-mapped if no
     /// borrowed peer handles occupy `subregion`'s slots, otherwise parked into `free_slots`).
     Restore { subregion: Subregion, handles: Vec<SlotHandle> },
+    /// Returns every peer-owned handle `subregion` maps (its borrowed handles) without unmapping
+    /// its own handles: the borrowed handles are parked, and each own handle at or above the new
+    /// slot count is mapped, in addition, at the slot a borrowed handle left below it (a hole), so
+    /// the pages on it keep their bytes and change only their address. `drained` states that the
+    /// caller observed that the borrowed slots hold no page and that no launch reads them. The old
+    /// addresses stay mapped (aliases) until [`RetireKind::Relocate`] completes.
+    Relocate { subregion: Subregion, drained: bool },
 }
 
 /// Linear VMM command or refusal emitted by [`DualPool`].
@@ -258,6 +281,14 @@ pub enum DualPoolOutput {
     /// Restored `count` `subregion`-owned handles: mapped directly at `dst_start` when
     /// `direct_mapped == true`, or appended to `free_slots` when `false`.
     Restored { subregion: Subregion, direct_mapped: bool, dst_start: usize, count: usize },
+    /// A relocation of `subregion`: unmap and park the borrowed handles at the VA part indices
+    /// `parked` (ascending), then map each handle at VA part `src` also at VA part `dst` for every
+    /// `(src, dst)` of `aliases` (ascending in both). Every index is absolute (`MutableArena`
+    /// parts start at `guard_index + 1`).
+    Relocated { subregion: Subregion, parked: Vec<usize>, aliases: Vec<(usize, usize)> },
+    /// A relocation of `subregion` completed: unmap the old addresses, the VA part indices
+    /// `slots` (the alias sources, ascending), whose handles stay mapped at their new slots.
+    Unaliased { subregion: Subregion, slots: Vec<usize> },
     /// Input refused without mutating state.
     Refused { rule: DualPoolRule },
 }
@@ -470,6 +501,20 @@ proof fn lemma_count_true_set_true(s: Seq<bool>, idx: int)
     assert(spec_count_true(one_true) == 1nat);
 }
 
+/// Well-formed relocation aliases of a subregion with `len` mapped slots inside a VA window of
+/// `capacity` slots: each `(src, dst)` maps the handle at slot `dst` (below `len`) also at its old
+/// slot `src` (at or past `len`, inside the window), both strictly ascending, so no two aliases
+/// share a slot.
+pub open spec fn spec_aliases_wf(aliases: Seq<(usize, usize)>, len: int, capacity: int) -> bool {
+    &&& forall|a: int|
+        0 <= a < aliases.len() ==> {
+            &&& len <= (#[trigger] aliases[a]).0 < capacity
+            &&& aliases[a].1 < len
+        }
+    &&& forall|a: int, c: int|
+        0 <= a < c < aliases.len() ==> aliases[a].0 < aliases[c].0 && aliases[a].1 < aliases[c].1
+}
+
 /// Rank-local single-pool dual-arena physical segment and `GuardPage` state machine.
 #[derive(Clone)]
 pub struct DualPool {
@@ -480,6 +525,11 @@ pub struct DualPool {
     rw_slots: Vec<SlotHandle>,
     free_slots: Vec<SlotHandle>,
     pending: Option<RetireState>,
+    /// While a relocation's old addresses are still mapped ([`RetireKind::Relocate`]): each
+    /// `(src, dst)` pair of slot indices within the relocating subregion, where the handle now at
+    /// slot `dst` is also mapped at its old slot `src` (at or past the subregion's slot count).
+    /// Empty otherwise.
+    aliases: Vec<(usize, usize)>,
     outputs: FifoQueue<DualPoolOutput>,
 }
 
@@ -499,17 +549,34 @@ impl DualPool {
         &&& seqs_disjoint_ids(self.ro_slots@, self.free_slots@)
         &&& seqs_disjoint_ids(self.rw_slots@, self.free_slots@)
         &&& match self.pending {
-            None => true,
+            None => self.aliases@.len() == 0,
             Some(p) => {
                 let src_len = match spec_retire_source(p.kind) {
                     Subregion::Immutable => self.ro_slots@.len(),
                     Subregion::Mutable => self.rw_slots@.len(),
                 };
-                &&& p.count > 0
-                &&& p.count <= src_len
-                &&& p.new_extent_units == src_len - p.count
+                match p.kind {
+                    RetireKind::Relocate(_) => {
+                        &&& p.count > 0
+                        &&& p.count == self.aliases@.len()
+                        &&& p.new_extent_units == src_len
+                        &&& p.publish_drained
+                        &&& spec_aliases_wf(self.aliases@, src_len as int, self.capacity as int)
+                    }
+                    _ => {
+                        &&& p.count > 0
+                        &&& p.count <= src_len
+                        &&& p.new_extent_units == src_len - p.count
+                        &&& self.aliases@.len() == 0
+                    }
+                }
             }
         }
+    }
+
+    /// The relocation aliases as `(src, dst)` slot indices within the relocating subregion.
+    pub closed spec fn spec_aliases(&self) -> Seq<(usize, usize)> {
+        self.aliases@
     }
 
     pub closed spec fn spec_capacity(&self) -> usize {
@@ -581,6 +648,7 @@ impl DualPool {
             rw_slots: Vec::new(),
             free_slots: Vec::new(),
             pending: None,
+            aliases: Vec::new(),
             outputs: FifoQueue::new(),
         }
     }
@@ -683,6 +751,37 @@ impl DualPool {
             s@ == self.spec_free_slots(),
     {
         self.free_slots.as_slice()
+    }
+
+    /// The aliases of a relocation whose old addresses are still mapped, as `(src, dst)` slot
+    /// indices within the relocating subregion ([`RetireKind::Relocate`]); empty otherwise.
+    pub fn aliases(&self) -> (s: &[(usize, usize)])
+        requires
+            self.inv(),
+        ensures
+            s@ == self.spec_aliases(),
+    {
+        self.aliases.as_slice()
+    }
+
+    /// The VA part index of slot `slot` of `subregion`: `ImmutableArena` parts start at `0`,
+    /// `MutableArena` parts right after the `GuardPage`.
+    pub open spec fn spec_part(&self, subregion: Subregion, slot: int) -> int {
+        match subregion {
+            Subregion::Immutable => slot,
+            Subregion::Mutable => self.spec_capacity() + 1 + slot,
+        }
+    }
+
+    /// Executable counterpart of [`Self::spec_peer`].
+    pub fn peer_of(subregion: Subregion) -> (peer: Subregion)
+        ensures
+            peer == Self::spec_peer(subregion),
+    {
+        match subregion {
+            Subregion::Immutable => Subregion::Mutable,
+            Subregion::Mutable => Subregion::Immutable,
+        }
     }
 
     fn count_owned_vec(slots: &Vec<SlotHandle>, owner: Subregion) -> (n: usize)
@@ -845,6 +944,55 @@ impl DualPool {
         i
     }
 
+    /// Specification of [`Self::relocation_plan`]: `(borrowed_slots, aliases)` matches the
+    /// subregion-local parked indices and alias pairs of [`relocate::spec_plan`].
+    pub closed spec fn spec_relocation_plan(
+        self,
+        subregion: Subregion,
+        borrowed_slots: Seq<usize>,
+        aliases: Seq<(usize, usize)>,
+    ) -> bool {
+        exists|kept: Seq<SlotHandle>, parked: Seq<SlotHandle>, aliases_at: Seq<(usize, usize)>|
+            relocate::spec_plan(
+                self.spec_slots_of(subregion),
+                subregion,
+                0,
+                kept,
+                parked,
+                borrowed_slots,
+                aliases,
+                aliases_at,
+            )
+    }
+
+    /// Verified read-only relocation plan for `subregion`: returns `(borrowed_slots, aliases)` in
+    /// subregion-local slot coordinates — the exact parked slot indices and `(src_slot, dst_slot)`
+    /// alias pairs that [`DualPoolInput::Relocate`] establishes.
+    pub fn relocation_plan(&self, subregion: Subregion) -> (res: (Vec<usize>, Vec<(usize, usize)>))
+        requires
+            self.inv(),
+        ensures
+            self.spec_relocation_plan(subregion, res.0@, res.1@),
+    {
+        let (_kept, _parked, parked_at, aliases, _aliases_at) = match subregion {
+            Subregion::Immutable => relocate::plan(&self.ro_slots, subregion, 0),
+            Subregion::Mutable => relocate::plan(&self.rw_slots, subregion, 0),
+        };
+        proof {
+            assert(relocate::spec_plan(
+                self.spec_slots_of(subregion),
+                subregion,
+                0,
+                _kept@,
+                _parked@,
+                parked_at@,
+                aliases@,
+                _aliases_at@,
+            ));
+        }
+        (parked_at, aliases)
+    }
+
     /// Contiguous `subregion`-owned handles sitting directly below `borrowed_tail` peer-owned tail
     /// handles in `subregion`'s mapped slots.
     fn owned_tail_below_borrowed(&self, subregion: Subregion, borrowed_tail: usize) -> (n: usize)
@@ -1000,6 +1148,7 @@ impl DualPool {
             final(self).rw_slots == old(self).rw_slots,
             final(self).free_slots == old(self).free_slots,
             final(self).pending == old(self).pending,
+            final(self).aliases == old(self).aliases,
             final(self).spec_outputs() == old(self).spec_outputs().push(DualPoolOutput::Refused { rule }),
     {
         self.outputs.push_back(DualPoolOutput::Refused { rule });
@@ -1645,7 +1794,17 @@ impl DualPool {
             final(self).spec_rw_slots() == old(self).spec_rw_slots(),
             final(self).spec_free_slots() == old(self).spec_free_slots(),
             final(self).spec_outputs().len() == old(self).spec_outputs().len() + 1,
+            // A relocation's retirement begins only by `Relocate`, which maps the aliases it
+            // retires.
+            kind is Relocate ==> {
+                &&& final(self).spec_pending() == old(self).spec_pending()
+                &&& final(self).spec_outputs()
+                    == old(self).spec_outputs().push(DualPoolOutput::Refused {
+                        rule: DualPoolRule::Relocating,
+                    })
+            },
             (old(self).spec_pending() is None
+                && !(kind is Relocate)
                 && count > 0
                 && count <= old(self).spec_slots_of(spec_retire_source(kind)).len()) ==> {
                 let source = spec_retire_source(kind);
@@ -1664,6 +1823,9 @@ impl DualPool {
                     })
             },
     {
+        if let RetireKind::Relocate(_) = kind {
+            return self.refuse(DualPoolRule::Relocating);
+        }
         if self.pending.is_some() {
             return self.refuse(DualPoolRule::ActiveRetire);
         }
@@ -1752,21 +1914,37 @@ impl DualPool {
             final(self).spec_ro_slots() == old(self).spec_ro_slots(),
             final(self).spec_rw_slots() == old(self).spec_rw_slots(),
             final(self).spec_free_slots() == old(self).spec_free_slots(),
-            final(self).spec_pending() is None,
             match old(self).spec_pending() {
-                None => final(self).spec_outputs()
+                None => final(self).spec_pending() is None
+                    && final(self).spec_outputs()
                     == old(self).spec_outputs().push(DualPoolOutput::Refused {
                         rule: DualPoolRule::NoActiveRetire,
                     }),
-                Some(_) => final(self).spec_outputs()
+                // A relocation's aliases are completed, never cancelled.
+                Some(p) if p.kind is Relocate => final(self).spec_pending()
+                    == old(self).spec_pending()
+                    && final(self).spec_aliases() == old(self).spec_aliases()
+                    && final(self).spec_outputs()
+                    == old(self).spec_outputs().push(DualPoolOutput::Refused {
+                        rule: DualPoolRule::Relocating,
+                    }),
+                Some(_) => final(self).spec_pending() is None
+                    && final(self).spec_outputs()
                     == old(self).spec_outputs().push(DualPoolOutput::RestoreExtent {
                         ro_units: old(self).spec_ro_slots().len() as usize,
                         rw_units: old(self).spec_rw_slots().len() as usize,
                     }),
             },
     {
-        if self.pending.is_none() {
-            return self.refuse(DualPoolRule::NoActiveRetire);
+        match self.pending {
+            None => {
+                return self.refuse(DualPoolRule::NoActiveRetire);
+            }
+            Some(p) => {
+                if let RetireKind::Relocate(_) = p.kind {
+                    return self.refuse(DualPoolRule::Relocating);
+                }
+            }
         }
         self.pending = None;
         self.outputs.push_back(DualPoolOutput::RestoreExtent {
@@ -1793,6 +1971,7 @@ impl DualPool {
                             rule: DualPoolRule::UnobservedDrain,
                         })
                 }
+                Some(p) if p.kind is Relocate => Self::spec_unaliased(*old(self), *final(self)),
                 _ => true,
             },
     {
@@ -1802,6 +1981,9 @@ impl DualPool {
         };
         if !p.lease_drained || (needs_publish_drain(p.kind) && !p.publish_drained) {
             return self.refuse(DualPoolRule::UnobservedDrain);
+        }
+        if let RetireKind::Relocate(subregion) = p.kind {
+            return self.complete_relocate(subregion);
         }
         let count = p.count;
         self.pending = None;
@@ -1904,6 +2086,8 @@ impl DualPool {
                     push_front: false,
                 });
             }
+            // Completed by `complete_relocate` above.
+            RetireKind::Relocate(_) => {}
         }
     }
 
@@ -2776,6 +2960,394 @@ impl DualPool {
             count,
         });
     }
+
+    /// The step a `Relocate { subregion, drained }` input takes from `pre` to `post`.
+    ///
+    /// It is refused, changing nothing but the outputs, while a retirement is pending, when the
+    /// caller did not observe the borrowed slots drained, or when `subregion` borrows nothing.
+    /// Otherwise, with `n` slots of which `n - l` borrowed: the subregion keeps `l` slots, all its
+    /// own handles, an own handle below `l` where it was; every borrowed handle is parked; each
+    /// alias `(src, dst)` maps the own handle at old slot `src` (at or past `l`) also at the hole
+    /// `dst` (below `l`) a borrowed handle left, every hole is filled by one, and the relocation's
+    /// retirement of the old addresses is pending exactly while an alias exists. Each owner keeps
+    /// every handle it owns.
+    pub open spec fn spec_relocate_step(
+        pre: Self,
+        post: Self,
+        subregion: Subregion,
+        drained: bool,
+    ) -> bool {
+        let peer = Self::spec_peer(subregion);
+        let slots = pre.spec_slots_of(subregion);
+        let n = slots.len() as int;
+        let l = spec_count_owned(slots, subregion) as int;
+        &&& post.spec_outputs().len() == pre.spec_outputs().len() + 1
+        &&& post.spec_total_owned(Subregion::Immutable) == pre.spec_total_owned(
+            Subregion::Immutable,
+        )
+        &&& post.spec_total_owned(Subregion::Mutable) == pre.spec_total_owned(Subregion::Mutable)
+        &&& post.spec_slots_of(peer) == pre.spec_slots_of(peer)
+        &&& if pre.spec_pending() is Some || !drained || pre.spec_peer_borrowed(peer) == 0 {
+            let rule = if pre.spec_pending() is Some {
+                DualPoolRule::ActiveRetire
+            } else if !drained {
+                DualPoolRule::UnobservedDrain
+            } else {
+                DualPoolRule::ZeroCount
+            };
+            &&& post.spec_ro_slots() == pre.spec_ro_slots()
+            &&& post.spec_rw_slots() == pre.spec_rw_slots()
+            &&& post.spec_free_slots() == pre.spec_free_slots()
+            &&& post.spec_pending() == pre.spec_pending()
+            &&& post.spec_aliases() == pre.spec_aliases()
+            &&& post.spec_outputs() == pre.spec_outputs().push(DualPoolOutput::Refused { rule })
+        } else {
+            let kept = post.spec_slots_of(subregion);
+            let aliases = post.spec_aliases();
+            &&& kept.len() == l
+            &&& forall|i: int| 0 <= i < l ==> (#[trigger] kept[i]).owner == subregion
+            &&& forall|i: int|
+                0 <= i < l && slots[i].owner == subregion ==> (#[trigger] kept[i]) == slots[i]
+            &&& post.spec_peer_borrowed(peer) == 0
+            &&& post.spec_free_slots().len() == pre.spec_free_slots().len() + (n - l)
+            &&& post.spec_parked_owned(peer) == pre.spec_parked_owned(peer) + (n - l)
+            &&& post.spec_parked_owned(subregion) == pre.spec_parked_owned(subregion)
+            &&& match subregion {
+                Subregion::Mutable => post.spec_free_slots().subrange(
+                    0,
+                    pre.spec_free_slots().len() as int,
+                ) == pre.spec_free_slots(),
+                Subregion::Immutable => post.spec_free_slots().subrange(
+                    n - l,
+                    post.spec_free_slots().len() as int,
+                ) == pre.spec_free_slots(),
+            }
+            &&& spec_aliases_wf(aliases, l, n)
+            &&& forall|a: int|
+                0 <= a < aliases.len() ==> {
+                    &&& slots[(#[trigger] aliases[a]).0 as int].owner == subregion
+                    &&& slots[aliases[a].1 as int].owner == peer
+                    &&& kept[aliases[a].1 as int] == slots[aliases[a].0 as int]
+                }
+            &&& forall|i: int|
+                0 <= i < l && slots[i].owner != subregion ==> exists|a: int|
+                    0 <= a < aliases.len() && (#[trigger] aliases[a]).1 == i
+            &&& if aliases.len() == 0 {
+                post.spec_pending() is None
+            } else {
+                post.spec_pending() == Some(
+                    RetireState {
+                        kind: RetireKind::Relocate(subregion),
+                        count: aliases.len() as usize,
+                        new_extent_units: l as usize,
+                        lease_drained: false,
+                        publish_drained: true,
+                    },
+                )
+            }
+            &&& post.spec_outputs().subrange(0, pre.spec_outputs().len() as int)
+                == pre.spec_outputs()
+            &&& match post.spec_outputs().last() {
+                DualPoolOutput::Relocated { subregion: relocated, parked, aliases: at } => {
+                    &&& relocated == subregion
+                    &&& parked@.len() == n - l
+                    &&& forall|j: int|
+                        0 <= j < parked@.len() ==> {
+                            let x = (#[trigger] parked@[j]) as int - pre.spec_part(subregion, 0);
+                            &&& 0 <= x < n
+                            &&& slots[x].owner == peer
+                        }
+                    &&& forall|j: int, k: int|
+                        0 <= j < k < parked@.len() ==> parked@[j] < parked@[k]
+                    &&& at@.len() == aliases.len()
+                    &&& forall|a: int|
+                        0 <= a < at@.len() ==> {
+                            &&& (#[trigger] at@[a]).0 as int == pre.spec_part(
+                                subregion,
+                                aliases[a].0 as int,
+                            )
+                            &&& at@[a].1 as int == pre.spec_part(subregion, aliases[a].1 as int)
+                        }
+                },
+                _ => false,
+            }
+        }
+    }
+
+    /// The step a `CompleteRetire` of a pending relocation takes from `pre` to `post`: the
+    /// aliases go, every slot stays, and the output names the old addresses to unmap.
+    pub open spec fn spec_unaliased(pre: Self, post: Self) -> bool {
+        let sub = match pre.spec_pending() {
+            Some(p) => spec_retire_source(p.kind),
+            None => Subregion::Immutable,
+        };
+        &&& post.spec_ro_slots() == pre.spec_ro_slots()
+        &&& post.spec_rw_slots() == pre.spec_rw_slots()
+        &&& post.spec_free_slots() == pre.spec_free_slots()
+        &&& post.spec_pending() is None
+        &&& post.spec_aliases().len() == 0
+        &&& post.spec_outputs().len() == pre.spec_outputs().len() + 1
+        &&& post.spec_outputs().subrange(0, pre.spec_outputs().len() as int) == pre.spec_outputs()
+        &&& match post.spec_outputs().last() {
+            DualPoolOutput::Unaliased { subregion, slots } => {
+                &&& subregion == sub
+                &&& slots@.len() == pre.spec_aliases().len()
+                &&& forall|a: int|
+                    0 <= a < slots@.len() ==> (#[trigger] slots@[a]) as int == pre.spec_part(
+                        sub,
+                        pre.spec_aliases()[a].0 as int,
+                    )
+            },
+            _ => false,
+        }
+    }
+
+    /// Phase 2 of a relocation: the old addresses of its aliases are unmapped
+    /// ([`DualPoolOutput::Unaliased`]); every handle stays at its new slot.
+    fn complete_relocate(&mut self, subregion: Subregion)
+        requires
+            old(self).inv(),
+            old(self).spec_pending() is Some,
+            old(self).spec_pending()->Some_0.kind == RetireKind::Relocate(subregion),
+        ensures
+            final(self).inv(),
+            Self::spec_unaliased(*old(self), *final(self)),
+    {
+        let base = match subregion {
+            Subregion::Immutable => 0,
+            Subregion::Mutable => self.rw_start_index(),
+        };
+        let ghost capacity = self.capacity;
+        let aliases = &self.aliases;
+        let mut slots: Vec<usize> = Vec::new();
+        let mut a: usize = 0;
+        while a < aliases.len()
+            invariant
+                capacity <= usize::MAX / 2 - 2,
+                base == old(self).spec_part(subregion, 0),
+                capacity == old(self).spec_capacity(),
+                aliases@ == old(self).spec_aliases(),
+                forall|q: int| 0 <= q < aliases@.len() ==> (#[trigger] aliases@[q]).0 < capacity,
+                0 <= a <= aliases@.len(),
+                slots@.len() == a,
+                forall|q: int|
+                    0 <= q < a ==> (#[trigger] slots@[q]) as int == old(self).spec_part(
+                        subregion,
+                        aliases@[q].0 as int,
+                    ),
+            decreases aliases@.len() - a,
+        {
+            slots.push(base + aliases[a].0);
+            a = a + 1;
+        }
+        self.pending = None;
+        self.aliases = Vec::new();
+        self.outputs.push_back(DualPoolOutput::Unaliased { subregion, slots });
+        proof {
+            assert(self.spec_outputs().subrange(0, old(self).spec_outputs().len() as int)
+                =~= old(self).spec_outputs());
+        }
+    }
+
+    /// Phase 1 of a relocation of `subregion` ([`DualPoolInput::Relocate`]): parks its borrowed
+    /// handles and maps each own handle at or past its new slot count also at the hole a borrowed
+    /// handle left below it ([`relocate::plan`]), so its pages change only their address. Refused
+    /// while a retirement is pending (no slot moves under another), when the borrowed slots were
+    /// not observed drained, or when nothing is borrowed.
+    fn relocate(&mut self, subregion: Subregion, drained: bool)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            Self::spec_relocate_step(*old(self), *final(self), subregion, drained),
+    {
+        if self.pending.is_some() {
+            return self.refuse(DualPoolRule::ActiveRetire);
+        }
+        if !drained {
+            return self.refuse(DualPoolRule::UnobservedDrain);
+        }
+        let peer = Self::peer_of(subregion);
+        if self.borrowed_by_peer(peer) == 0 {
+            return self.refuse(DualPoolRule::ZeroCount);
+        }
+
+        let base = match subregion {
+            Subregion::Immutable => 0,
+            Subregion::Mutable => self.rw_start_index(),
+        };
+        let ghost slots = old(self).spec_slots_of(subregion);
+        let ghost peer_slots = old(self).spec_slots_of(peer);
+        let ghost old_free = old(self).spec_free_slots();
+        let (kept, parked, parked_at, aliases, aliases_at) = match subregion {
+            Subregion::Immutable => relocate::plan(&self.ro_slots, subregion, base),
+            Subregion::Mutable => relocate::plan(&self.rw_slots, subregion, base),
+        };
+        let free = match subregion {
+            Subregion::Immutable => relocate::concat(&parked, &self.free_slots),
+            Subregion::Mutable => relocate::concat(&self.free_slots, &parked),
+        };
+        let l = kept.len();
+        let count = aliases.len();
+        let ghost plan = (kept@, parked@, parked_at@, aliases@, aliases_at@);
+        proof {
+            assert(base as int == old(self).spec_part(subregion, 0));
+            assert(plan.0.len() == l && plan.3.len() == count);
+        }
+
+        match subregion {
+            Subregion::Immutable => {
+                self.ro_slots = kept;
+            }
+            Subregion::Mutable => {
+                self.rw_slots = kept;
+            }
+        }
+        self.free_slots = free;
+        self.aliases = aliases;
+        if count > 0 {
+            self.pending = Some(
+                RetireState {
+                    kind: RetireKind::Relocate(subregion),
+                    count,
+                    new_extent_units: l,
+                    lease_drained: false,
+                    publish_drained: true,
+                },
+            );
+        }
+        let relocated = DualPoolOutput::Relocated {
+            subregion,
+            parked: parked_at,
+            aliases: aliases_at,
+        };
+        let ghost out = relocated;
+        self.outputs.push_back(relocated);
+        proof {
+            Self::lemma_relocated(*old(self), *self, subregion, plan, out);
+        }
+    }
+
+    /// The state a relocation's phase 1 leaves keeps the invariant and is the step
+    /// [`Self::spec_relocate_step`] states.
+    proof fn lemma_relocated(
+        pre: Self,
+        post: Self,
+        subregion: Subregion,
+        plan: (
+            Seq<SlotHandle>,
+            Seq<SlotHandle>,
+            Seq<usize>,
+            Seq<(usize, usize)>,
+            Seq<(usize, usize)>,
+        ),
+        out: DualPoolOutput,
+    )
+        requires
+            pre.inv(),
+            pre.spec_pending() is None,
+            pre.spec_peer_borrowed(Self::spec_peer(subregion)) > 0,
+            relocate::spec_plan(
+                pre.spec_slots_of(subregion),
+                subregion,
+                pre.spec_part(subregion, 0),
+                plan.0,
+                plan.1,
+                plan.2,
+                plan.3,
+                plan.4,
+            ),
+            plan.0.len() <= usize::MAX,
+            plan.3.len() <= usize::MAX,
+            post.capacity == pre.capacity,
+            post.outputs.wf(),
+            post.spec_slots_of(subregion) == plan.0,
+            post.spec_slots_of(Self::spec_peer(subregion)) == pre.spec_slots_of(
+                Self::spec_peer(subregion),
+            ),
+            post.spec_free_slots() == match subregion {
+                Subregion::Immutable => plan.1 + pre.spec_free_slots(),
+                Subregion::Mutable => pre.spec_free_slots() + plan.1,
+            },
+            post.aliases@ == plan.3,
+            post.pending == if plan.3.len() > 0 {
+                Some(
+                    RetireState {
+                        kind: RetireKind::Relocate(subregion),
+                        count: plan.3.len() as usize,
+                        new_extent_units: plan.0.len() as usize,
+                        lease_drained: false,
+                        publish_drained: true,
+                    },
+                )
+            } else {
+                None
+            },
+            match out {
+                DualPoolOutput::Relocated { subregion: relocated, parked, aliases } => {
+                    &&& relocated == subregion
+                    &&& parked@ == plan.2
+                    &&& aliases@ == plan.4
+                },
+                _ => false,
+            },
+            post.spec_outputs() == pre.spec_outputs().push(out),
+        ensures
+            post.inv(),
+            Self::spec_relocate_step(pre, post, subregion, true),
+    {
+        let (kept, parked, parked_at, aliases, aliases_at) = plan;
+        let peer = Self::spec_peer(subregion);
+        let slots = pre.spec_slots_of(subregion);
+        let peer_slots = pre.spec_slots_of(peer);
+        let old_free = pre.spec_free_slots();
+        let b = parked.len();
+        assert(peer != subregion);
+        assert(Self::spec_peer(peer) == subregion);
+
+        // The parked handles and the kept slots are handles of `slots`, which shares no id with
+        // the peer's slots or the free ones.
+        assert(seqs_disjoint_ids(slots, old_free));
+        if subregion == Subregion::Immutable {
+            assert(seqs_disjoint_ids(slots, peer_slots));
+        } else {
+            relocate::lemma_disjoint_sym(peer_slots, slots);
+        }
+        relocate::lemma_disjoint_from_subset(parked, slots, old_free);
+        relocate::lemma_disjoint_from_subset(parked, slots, peer_slots);
+        relocate::lemma_disjoint_from_subset(kept, slots, old_free);
+        relocate::lemma_disjoint_from_subset(kept, slots, peer_slots);
+        relocate::lemma_disjoint_sym(kept, parked);
+        if subregion == Subregion::Immutable {
+            relocate::lemma_concat_unique(parked, old_free);
+            relocate::lemma_disjoint_concat(kept, parked, old_free);
+            relocate::lemma_disjoint_concat(peer_slots, parked, old_free);
+        } else {
+            relocate::lemma_disjoint_sym(parked, old_free);
+            relocate::lemma_concat_unique(old_free, parked);
+            relocate::lemma_disjoint_concat(kept, old_free, parked);
+            relocate::lemma_disjoint_concat(peer_slots, old_free, parked);
+        }
+
+        // Each owner keeps every handle: the kept slots are all own handles, the parked ones
+        // all borrowed, and the free ones gain exactly the parked ones.
+        relocate::lemma_count_owned_all(kept, subregion);
+        relocate::lemma_count_owned_all(parked, peer);
+        lemma_count_owned_concat(parked, old_free, subregion);
+        lemma_count_owned_concat(parked, old_free, peer);
+        lemma_count_owned_concat(old_free, parked, subregion);
+        lemma_count_owned_concat(old_free, parked, peer);
+        assert(spec_count_owned(slots, peer) == b);
+        assert(pre.ro_slots@.len() + pre.rw_slots@.len() + old_free.len() <= pre.capacity);
+        if subregion == Subregion::Mutable {
+            assert(post.spec_free_slots().subrange(0, old_free.len() as int) =~= old_free);
+        } else {
+            assert(post.spec_free_slots().subrange(b as int, post.spec_free_slots().len() as int)
+                =~= old_free);
+        }
+        assert(post.spec_outputs().subrange(0, pre.spec_outputs().len() as int)
+            =~= pre.spec_outputs());
+    }
 }
 
 impl Machine for DualPool {
@@ -2846,7 +3418,14 @@ impl Machine for DualPool {
                 &&& post.spec_rw_slots() == pre.spec_rw_slots()
                 &&& post.spec_free_slots() == pre.spec_free_slots()
                 &&& post.spec_outputs().len() == pre.spec_outputs().len() + 1
+                &&& (kind is Relocate ==> {
+                    &&& post.spec_pending() == pre.spec_pending()
+                    &&& post.spec_outputs() == pre.spec_outputs().push(DualPoolOutput::Refused {
+                        rule: DualPoolRule::Relocating,
+                    })
+                })
                 &&& ((pre.spec_pending() is None
+                    && !(kind is Relocate)
                     && count > 0
                     && count <= pre.spec_slots_of(spec_retire_source(kind)).len()) ==> {
                     let source = spec_retire_source(kind);
@@ -2905,19 +3484,27 @@ impl Machine for DualPool {
                         rule: DualPoolRule::UnobservedDrain,
                     })
                 }
+                Some(p) if p.kind is Relocate => Self::spec_unaliased(pre, post),
                 _ => true,
             },
             DualPoolInput::CancelRetire => {
                 &&& post.spec_ro_slots() == pre.spec_ro_slots()
                 &&& post.spec_rw_slots() == pre.spec_rw_slots()
                 &&& post.spec_free_slots() == pre.spec_free_slots()
-                &&& post.spec_pending() is None
                 &&& match pre.spec_pending() {
-                    None => post.spec_outputs()
+                    None => post.spec_pending() is None
+                        && post.spec_outputs()
                         == pre.spec_outputs().push(DualPoolOutput::Refused {
                             rule: DualPoolRule::NoActiveRetire,
                         }),
-                    Some(_) => post.spec_outputs()
+                    Some(p) if p.kind is Relocate => post.spec_pending() == pre.spec_pending()
+                        && post.spec_aliases() == pre.spec_aliases()
+                        && post.spec_outputs()
+                        == pre.spec_outputs().push(DualPoolOutput::Refused {
+                            rule: DualPoolRule::Relocating,
+                        }),
+                    Some(_) => post.spec_pending() is None
+                        && post.spec_outputs()
                         == pre.spec_outputs().push(DualPoolOutput::RestoreExtent {
                             ro_units: pre.spec_ro_slots().len() as usize,
                             rw_units: pre.spec_rw_slots().len() as usize,
@@ -2972,6 +3559,12 @@ impl Machine for DualPool {
                         == pre.spec_total_owned(peer) - pre.spec_peer_borrowed(peer)
                 })
             }
+            DualPoolInput::Relocate { subregion, drained } => Self::spec_relocate_step(
+                pre,
+                post,
+                subregion,
+                drained,
+            ),
             DualPoolInput::Restore { .. } => {
                 &&& post.spec_outputs().len() == pre.spec_outputs().len() + 1
                 &&& (pre.spec_pending() is Some ==> {
@@ -3012,6 +3605,7 @@ impl Machine for DualPool {
             ),
             DualPoolInput::Rehome { target } => self.rehome(target),
             DualPoolInput::Restore { subregion, handles } => self.restore(subregion, handles),
+            DualPoolInput::Relocate { subregion, drained } => self.relocate(subregion, drained),
         }
     }
 
@@ -3695,6 +4289,211 @@ mod tests {
         );
         assert_eq!(pool.borrowed_by_peer(Subregion::Immutable), 1);
         assert_eq!(pool.peer_borrowed_floor(Subregion::Immutable), 3);
+    }
+
+    /// A pool of capacity 12 whose `MutableArena` maps `[RW(100), RW(101), RO(3), RW(103),
+    /// RO(2), RW(105)]` (two borrowed `ImmutableArena` handles buried under own handles) and
+    /// whose `ImmutableArena` maps `[RO(0), RO(1)]`.
+    fn pool_with_buried_borrows() -> DualPool {
+        let mut pool = DualPool::new(12);
+        for id in 0..4u64 {
+            pool.take(DualPoolInput::SeedMapped {
+                subregion: Subregion::Immutable,
+                handle: ro_handle(id),
+            });
+        }
+        let mapped = |pool: &mut DualPool, id: u64| {
+            pool.take(DualPoolInput::SeedMapped {
+                subregion: Subregion::Mutable,
+                handle: rw_handle(id),
+            });
+        };
+        let borrow = |pool: &mut DualPool| {
+            pool.take(DualPoolInput::BeginRetire {
+                kind: RetireKind::Migrate(MigrateDir::RoToRw),
+                count: 1,
+            });
+            pool.take(DualPoolInput::ObserveLeaseDrain);
+            pool.take(DualPoolInput::ObservePublishDrain);
+            pool.take(DualPoolInput::CompleteRetire);
+        };
+        mapped(&mut pool, 100);
+        mapped(&mut pool, 101);
+        borrow(&mut pool);
+        mapped(&mut pool, 103);
+        borrow(&mut pool);
+        mapped(&mut pool, 105);
+        let _ = drain(&mut pool);
+        let ids: Vec<u64> = pool.rw_slots().iter().map(|h| h.handle_id).collect();
+        assert_eq!(ids, vec![100, 101, 3, 103, 2, 105]);
+        pool
+    }
+
+    #[test]
+    fn relocate_fills_holes_with_own_handles_and_keeps_aliases_until_their_launches_return() {
+        let mut pool = pool_with_buried_borrows();
+        let rw_start = pool.rw_start_index();
+        assert_eq!(pool.peer_borrowed_floor(Subregion::Immutable), 2);
+
+        // Not observed drained: nothing moves.
+        pool.take(DualPoolInput::Relocate {
+            subregion: Subregion::Mutable,
+            drained: false,
+        });
+        assert_eq!(
+            drain(&mut pool),
+            vec![DualPoolOutput::Refused {
+                rule: DualPoolRule::UnobservedDrain
+            }]
+        );
+
+        // The own handle above the new top (RW(105) at slot 5) fills the hole at slot 2; RW(103)
+        // stays at slot 3; both borrowed handles are parked at the back of `free_slots`.
+        pool.take(DualPoolInput::Relocate {
+            subregion: Subregion::Mutable,
+            drained: true,
+        });
+        assert_eq!(
+            drain(&mut pool),
+            vec![DualPoolOutput::Relocated {
+                subregion: Subregion::Mutable,
+                parked: vec![rw_start + 2, rw_start + 4],
+                aliases: vec![(rw_start + 5, rw_start + 2)],
+            }]
+        );
+        let ids: Vec<u64> = pool.rw_slots().iter().map(|h| h.handle_id).collect();
+        assert_eq!(ids, vec![100, 101, 105, 103]);
+        let free: Vec<u64> = pool.free_slots().iter().map(|h| h.handle_id).collect();
+        assert_eq!(free, vec![3, 2]);
+        assert_eq!(pool.borrowed_by_peer(Subregion::Immutable), 0);
+        assert_eq!(pool.owned_count(Subregion::Immutable), 4);
+        assert_eq!(pool.owned_count(Subregion::Mutable), 4);
+        assert_eq!(pool.aliases(), &[(5, 2)]);
+        assert_eq!(
+            pool.pending(),
+            Some(RetireState {
+                kind: RetireKind::Relocate(Subregion::Mutable),
+                count: 1,
+                new_extent_units: 4,
+                lease_drained: false,
+                publish_drained: true,
+            })
+        );
+
+        // While the old address of RW(105) is mapped, no handle maps over it, and the relocation
+        // is not cancelled.
+        pool.take(DualPoolInput::MapFree {
+            target: Subregion::Mutable,
+            count: 1,
+        });
+        pool.take(DualPoolInput::CancelRetire);
+        pool.take(DualPoolInput::CompleteRetire);
+        assert_eq!(
+            drain(&mut pool),
+            vec![
+                DualPoolOutput::Refused {
+                    rule: DualPoolRule::ActiveRetire
+                },
+                DualPoolOutput::Refused {
+                    rule: DualPoolRule::Relocating
+                },
+                DualPoolOutput::Refused {
+                    rule: DualPoolRule::UnobservedDrain
+                },
+            ]
+        );
+
+        // Once the launches issued before the extent shrank returned, the old address goes.
+        pool.take(DualPoolInput::ObserveLeaseDrain);
+        pool.take(DualPoolInput::CompleteRetire);
+        assert_eq!(
+            drain(&mut pool),
+            vec![DualPoolOutput::Unaliased {
+                subregion: Subregion::Mutable,
+                slots: vec![rw_start + 5],
+            }]
+        );
+        assert_eq!(pool.pending(), None);
+        assert!(pool.aliases().is_empty());
+
+        // The read-only half now releases segments: nothing it owns is borrowed.
+        pool.take(DualPoolInput::Detach {
+            subregion: Subregion::Immutable,
+            keep_owned: 2,
+            bounded_mapped: 0,
+            lease_drained: true,
+            publish_drained: true,
+        });
+        let outputs = drain(&mut pool);
+        assert!(
+            matches!(outputs.as_slice(), [DualPoolOutput::Detached { .. }]),
+            "{outputs:?}"
+        );
+        assert_eq!(pool.owned_count(Subregion::Immutable), 2);
+    }
+
+    #[test]
+    fn relocate_with_borrows_only_on_top_parks_them_without_aliases() {
+        let mut pool = DualPool::new(8);
+        for id in 0..2u64 {
+            pool.take(DualPoolInput::SeedMapped {
+                subregion: Subregion::Immutable,
+                handle: ro_handle(id),
+            });
+        }
+        for id in 100..102u64 {
+            pool.take(DualPoolInput::SeedMapped {
+                subregion: Subregion::Mutable,
+                handle: rw_handle(id),
+            });
+        }
+        let _ = drain(&mut pool);
+        pool.take(DualPoolInput::Relocate {
+            subregion: Subregion::Mutable,
+            drained: true,
+        });
+        pool.take(DualPoolInput::BeginRetire {
+            kind: RetireKind::Migrate(MigrateDir::RoToRw),
+            count: 1,
+        });
+        pool.take(DualPoolInput::ObserveLeaseDrain);
+        pool.take(DualPoolInput::ObservePublishDrain);
+        pool.take(DualPoolInput::CompleteRetire);
+        let rw_start = pool.rw_start_index();
+        assert_eq!(
+            drain(&mut pool)[0],
+            DualPoolOutput::Refused {
+                rule: DualPoolRule::ZeroCount
+            }
+        );
+
+        pool.take(DualPoolInput::Relocate {
+            subregion: Subregion::Mutable,
+            drained: true,
+        });
+        assert_eq!(
+            drain(&mut pool),
+            vec![DualPoolOutput::Relocated {
+                subregion: Subregion::Mutable,
+                parked: vec![rw_start + 2],
+                aliases: vec![],
+            }]
+        );
+        assert_eq!(pool.pending(), None);
+        assert_eq!(pool.rw_held(), 2);
+        assert_eq!(pool.borrowed_by_peer(Subregion::Immutable), 0);
+
+        // A relocation's retirement begins only by `Relocate`.
+        pool.take(DualPoolInput::BeginRetire {
+            kind: RetireKind::Relocate(Subregion::Mutable),
+            count: 1,
+        });
+        assert_eq!(
+            drain(&mut pool),
+            vec![DualPoolOutput::Refused {
+                rule: DualPoolRule::Relocating
+            }]
+        );
     }
 
     #[test]
