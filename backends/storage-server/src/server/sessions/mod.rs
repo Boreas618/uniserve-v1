@@ -1920,13 +1920,20 @@ impl Sessions {
     }
 
     /// Applies one notice to the session state and returns any local child-process work the main
-    /// loop must perform; an import's copies are planned by this host's `calibration`.
+    /// loop must perform; an import's copies are planned by this host's `calibration`, and
+    /// `port` is the port this server listens on for other hosts, by which a lender of another
+    /// host names this host's ranks.
     pub(super) fn prepare_notice(
         &mut self,
         Pending(notice): Pending,
         connector_connected: bool,
         calibration: &CopyCosts,
+        port: Option<u16>,
     ) -> Option<Dispatch> {
+        let here = |left: Option<std::net::IpAddr>| {
+            left.zip(port)
+                .map(|(left, port)| hosts::named_here(left, port))
+        };
         let notice = match notice {
             SessionNotice::Pool(notice) => notice,
             SessionNotice::Helper(HelperNotice::PartsLost { number, parts }) => {
@@ -1969,9 +1976,16 @@ impl Sessions {
             Notice::Borrowed {
                 number,
                 endpoint,
+                left,
                 work,
                 lent,
-            } => self.borrowed(number, &endpoint, &work, lent, calibration),
+            } => self.borrowed(
+                number,
+                (&endpoint, here(left).as_deref()),
+                &work,
+                lent,
+                calibration,
+            ),
             Notice::Returned { number, returned } => {
                 self.returned(number, returned);
                 None
@@ -2046,9 +2060,10 @@ impl Sessions {
                 deployment,
                 task,
                 endpoint,
+                left,
                 lent,
             } => {
-                self.follow_remote_started(deployment, task, endpoint, lent);
+                self.follow_remote_started(deployment, task, (endpoint, here(left)), lent);
                 None
             }
             Notice::FollowRemoteBatch {

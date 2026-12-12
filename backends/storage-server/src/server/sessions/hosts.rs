@@ -310,6 +310,20 @@ fn answer(
     }
 }
 
+/// The address `client`'s connection to another host's Storage Server leaves this host from.
+pub(super) fn left_from(client: &Client) -> Result<std::net::IpAddr> {
+    let socket = std::net::TcpStream::from(client.as_fd().try_clone_to_owned()?);
+    Ok(socket.local_addr()?.ip())
+}
+
+/// The endpoint another host names this host's Storage Server by: the address a connection to
+/// that host leaves this host from (`left`) and the port this server listens on (`port`). This
+/// host states its own storage to that host under this endpoint ([`reached`]), and recognises
+/// its own storage in what that host states back by it (a lender's ranks on this host).
+pub(super) fn named_here(left: std::net::IpAddr, port: u16) -> String {
+    std::net::SocketAddr::new(left, port).to_string()
+}
+
 /// `spans` as the host that runs them reaches them: each end its [`Here`] names, storage of this
 /// host, as a region of another host at the address `client`'s connection leaves this host from
 /// and the port this server listens on (`port`).
@@ -318,8 +332,7 @@ fn reached(client: &Client, spans: Vec<(Span, Here)>, port: Option<u16>) -> Resu
         let port = port.ok_or_else(|| {
             Error::Protocol("this host's Storage Server accepts no other host".into())
         })?;
-        let socket = std::net::TcpStream::from(client.as_fd().try_clone_to_owned()?);
-        Some(std::net::SocketAddr::new(socket.local_addr()?.ip(), port).to_string())
+        Some(named_here(left_from(client)?, port))
     } else {
         None
     };
