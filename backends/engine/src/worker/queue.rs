@@ -41,6 +41,10 @@
 //!   stopped making progress like one the worker stopped inside ([`Queue::in_flight`]).
 //! - **The close.** A closed queue takes no job, and the jobs it still held end as cancelled, so
 //!   a thread waiting on one of them is woken.
+//! - **Background.** The queue hands the worker a [`Background`] with every job that is not a
+//!   batch's turn, and with no batch's turn. A wait for the device to pass what the rank issued
+//!   requires one ([`Background`]), so a batch's turn, whose functions take none and cannot make
+//!   one, cannot wait for the device beyond its own work.
 //!
 //! A batch is refused where it is submitted when no runner of the worker serves its phase: a
 //! job in the queue is one the worker can perform.
@@ -58,6 +62,15 @@ use super::Job;
 use crate::worker::completion::{Fault, Status, Submission, SubmissionId, SubmissionState};
 use crate::worker::{Error, Result};
 use service::lock;
+
+/// The capability of the worker's background work: what a function that waits for the device to
+/// pass everything the rank issued requires of its caller (module documentation, "Background").
+///
+/// It is zero-sized and only [`Queue::next`] makes one, for a job that is not a batch's turn
+/// ([`Job::Execute`], [`Job::Resume`], [`Job::Pass`]). The functions a batch's turn runs
+/// (`Thread::execute`, `Thread::ended`, the copies it starts, the moves it carries, a runner's
+/// `start` and `execute`) take none, so the serving path cannot call such a function.
+pub(crate) struct Background(());
 
 /// Disjoint key identifying a parked job waiting for off-thread completion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,6 +153,21 @@ pub(super) struct Entry {
     pub(super) behind: Behind,
 }
 
+impl Entry {
+    /// Ends the job unperformed in a queue that closes: as cancelled, or for the settlement of a
+    /// failed job ([`Job::Settle`]) with that job's failure, which no turn will settle.
+    fn cancel(self) {
+        let status = match self.job {
+            Job::Settle { error, .. } => {
+                let fault: Arc<Fault> = Arc::new(*error);
+                Status::Failed(fault)
+            }
+            _ => Status::Cancelled,
+        };
+        self.submission.finish(status);
+    }
+}
+
 /// What a job runs behind in the other lane (module documentation, "Two lanes"). A job's
 /// remainder, held aside or put back after a turn, keeps what its first turn ran behind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,6 +222,7 @@ enum Activity {
     Rollback(u64),
     SanitizerSlot(u64),
     Control(String),
+    Settle(Option<u64>, usize),
     Note(String),
 }
 
@@ -223,6 +252,9 @@ impl Activity {
             Job::Rollback(number) => Self::Rollback(*number),
             Job::SanitizerSlot(ticket) => Self::SanitizerSlot(ticket.token),
             Job::Control { label, .. } => Self::Control(label.clone()),
+            Job::Settle {
+                sequence, copies, ..
+            } => Self::Settle(*sequence, copies.len()),
         }
     }
 
@@ -276,6 +308,12 @@ impl Activity {
             Self::Rollback(number) => format!("rolling back generation {number}"),
             Self::SanitizerSlot(token) => format!("executing sanitizer slot {token}"),
             Self::Control(label) | Self::Note(label) => label.clone(),
+            Self::Settle(Some(sequence), copies) => {
+                format!("settling the failure of job {sequence} and its {copies} copies")
+            }
+            Self::Settle(None, copies) => {
+                format!("settling the failure of an unnumbered job and its {copies} copies")
+            }
         };
         if waiting {
             format!("{base}, waiting for the work it started to end")
@@ -352,8 +390,10 @@ impl State {
 
         if ready(&self.tables) {
             let entry = self.tables.pop_front()?;
-            // A remainder's first turn was counted when it was taken.
-            if entry.job.waits().is_none() {
+            // A table job is counted with its first turn: a remainder it left was counted when the
+            // job was taken, and a remainder of a step that settles in this lane (`Job::Settle`)
+            // runs behind tables and was never submitted as a table job.
+            if matches!(entry.behind, Behind::Steps { .. }) && entry.job.waits().is_none() {
                 self.tables_taken += 1;
             }
             return Some(entry);
@@ -485,9 +525,10 @@ impl Queue {
     }
 
     /// Takes the next job the worker, having come as far as `progress`, can perform (module
-    /// documentation, "Two lanes"), which is in flight from here on; blocks while the queue
-    /// holds none. `None` once the queue is closed.
-    pub(super) fn next(&self, progress: Progress) -> Option<Entry> {
+    /// documentation, "Two lanes"), which is in flight from here on, with a [`Background`] unless
+    /// the job is a batch's turn; blocks while the queue holds none. `None` once the queue is
+    /// closed.
+    pub(super) fn next(&self, progress: Progress) -> Option<(Entry, Option<Background>)> {
         let mut state = lock(&self.state);
 
         loop {
@@ -496,7 +537,12 @@ impl Queue {
             {
                 state.in_flight = Some(InFlight::from_job(&entry.job));
                 self.sync_oldest(&state);
-                return Some(entry);
+                let batch = matches!(
+                    entry.job,
+                    Job::Execute { .. } | Job::Resume { .. } | Job::Pass { .. }
+                );
+                let background = (!batch).then_some(Background(()));
+                return Some((entry, background));
             }
             if state.closed {
                 return None;
@@ -530,7 +576,7 @@ impl Queue {
                 self.sync_oldest(&state);
                 drop(state);
                 drop(prev);
-                entry.submission.finish(Status::Cancelled);
+                entry.cancel();
                 return;
             }
 
@@ -652,9 +698,13 @@ impl Queue {
         let status = match result {
             Ok(returned) => Status::Success(returned),
             Err(error) => {
+                // A settlement completes the failure of the job it settles, which already states
+                // the work it failed in (`Job::Settle`).
                 let error = match in_flight {
-                    Some(in_flight) => Error::in_flight(in_flight.describe(), error),
-                    None => error,
+                    Some(in_flight) if !matches!(in_flight.activity, Activity::Settle(..)) => {
+                        Error::in_flight(in_flight.describe(), error)
+                    }
+                    _ => error,
                 };
                 let fault: Arc<Fault> = Arc::new(error);
                 Status::Failed(fault)
@@ -769,7 +819,7 @@ impl Queue {
             if matches!(entry.job, Job::Execute { .. } | Job::Resume { .. }) {
                 cancelled_execute = true;
             }
-            entry.submission.finish(Status::Cancelled);
+            entry.cancel();
         }
         CloseReport {
             in_flight,
@@ -982,6 +1032,40 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_batchs_settlement_takes_no_table_jobs_place_before_a_control() {
+        let queue = Queue::new(vec!["decode".to_owned()]);
+        let _ = queue.submit(batch_job(1, 0)).unwrap();
+        let (failed, background) = queue.next(progress(0, 0)).expect("the batch is taken");
+        assert!(
+            background.is_none(),
+            "a batch's turn holds no background capability"
+        );
+
+        // The batch failed: its settlement goes to the lane of table jobs before the map and
+        // the control operation that runs behind the map are submitted.
+        queue.requeue(Entry {
+            job: Job::Settle {
+                sequence: Some(1),
+                stamp: 1,
+                error: Box::new(Error::State("the batch failed")),
+                copies: Vec::new(),
+            },
+            ..failed
+        });
+        let _ = queue.submit(map_job(1)).unwrap();
+        let _ = queue.submit(control_job()).unwrap();
+
+        let (settle, background) = queue.next(progress(0, 1)).expect("the settlement is taken");
+        assert!(matches!(settle.job, Job::Settle { .. }));
+        assert!(
+            background.is_some(),
+            "a settlement holds the background capability"
+        );
+        assert_eq!(taken(&queue, progress(0, 1)), "M1");
+        assert_eq!(taken(&queue, progress(1, 1)), "C");
+    }
+
+    #[test]
     fn begin_close_cancels_pending_and_holds_idle_worker_until_finish_close() {
         let queue = Arc::new(Queue::new(vec!["decode".to_owned()]));
         let pending = queue.submit(decode_job()).expect("submit before close");
@@ -1002,7 +1086,7 @@ mod tests {
         let (exited_tx, exited_rx) = crossbeam_channel::bounded::<bool>(1);
         let q = Arc::clone(&queue);
         let worker = std::thread::spawn(move || {
-            let next = q.next(Progress::default());
+            let next = q.next(Progress::default()).map(|(entry, _)| entry);
             let _ = exited_tx.send(next.is_none());
         });
 
@@ -1023,7 +1107,7 @@ mod tests {
     fn begin_close_atomically_reports_in_flight_job() {
         let queue = Queue::new(vec!["decode".to_owned()]);
         let submission = queue.submit(decode_job()).expect("submit");
-        let entry = queue.next(Progress::default()).expect("worker takes job");
+        let (entry, _) = queue.next(Progress::default()).expect("worker takes job");
 
         let report = queue.begin_close();
         assert_eq!(
