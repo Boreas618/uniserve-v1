@@ -1,7 +1,7 @@
 //! Scheduler drain, shrink, and lifecycle unit tests.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -9624,4 +9624,70 @@ fn batch_failure_fatal_stops_serving_before_dispatching_queued_while_non_fatal_f
         saw_carrier_fatal,
         "fatal carrier batch failure must emit Output::Failed(Error::Batch)"
     );
+}
+
+/// A page the pool keeps after its owner detached is a cached block's: the allocator attributes
+/// it to no owner, so no bound or reclaim counts it as a running request's.
+#[test]
+fn a_detached_owner_holds_no_page_the_pool_keeps() {
+    let DualSchedulerFixture {
+        mut sched,
+        mut pool,
+        stamped,
+        ..
+    } = make_transfer_scheduler();
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    let id = proto::request::RequestId(301);
+    sched.apply(Message::AddRequest(
+        gen_req(id.0, 16, false),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    let _ = pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 8);
+    let owner = sched
+        .requests
+        .get(&id)
+        .and_then(|entry| entry.owner)
+        .map(|(owner, _)| owner)
+        .expect("a running request has an owner");
+    // The arena of the request's context.
+    let arena = sched.arena(sched.groups[0].regions(0)[0]);
+
+    // The pool asks the allocator to place one page of the request's context, as it does for a
+    // step that grows it (`Completion::Upcall`).
+    push_completion(
+        &mut pool,
+        RequestId(0),
+        Completion::Upcall {
+            question: 1,
+            migrate: false,
+            arena: Some(arena),
+            demands: vec![storage::runtime::Demand {
+                owner,
+                context: 0,
+                position: 16,
+                arena,
+                bytes: PAGE,
+                align: PAGE,
+                optional: false,
+                copy_of: None,
+            }],
+            held: None,
+        },
+    );
+    sched.step();
+    assert!(
+        drain_requests(&mut pool).into_iter().any(|(_, request)| matches!(
+            request,
+            Request::Reply { question: 1, ref offsets, .. } if offsets.first().copied().flatten().is_some()
+        )),
+        "the allocator places the request's page"
+    );
+    assert_eq!(sched.allocator.past(arena, 0), (1, BTreeSet::from([owner])));
+
+    // The request ends and its owner detaches; the pool keeps the page as a cached block's.
+    sched.apply(Message::Cancel(id, proto::request::FinishReason::Cancelled));
+    let _ = pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 8);
+    assert_eq!(sched.allocator.past(arena, 0), (1, BTreeSet::new()));
 }
