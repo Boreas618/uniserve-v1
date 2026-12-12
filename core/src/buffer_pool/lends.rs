@@ -122,6 +122,10 @@ pub struct ImportWork {
     pub pages: Vec<(u8, u32, Vec<NamedPage>, Vec<LentRead>)>,
     /// For a lender of this pool, the memory its group addresses.
     pub lender_memory: Option<String>,
+    /// For a lend transferred to the importing session ([`BufferPool::transfer_lend`]), the
+    /// lender's epoch, which its session stated when the lend was transferred: the importer reads
+    /// the lender's facts from here, its session and epoch may be gone.
+    pub lender_epoch: Option<u64>,
     /// Whether the import reads a standing lend, which ends once its task ended; `false` for
     /// one that reads a running owner's shared blocks, whose owner is lent by nobody.
     pub lent: bool,
@@ -200,6 +204,24 @@ pub(crate) struct Transfer {
     /// Per held block, in the borrow's order: its class and position in the lender's tables, and
     /// whether it is shareable (an immutable committed block an import may deduplicate).
     pub(crate) positions: Vec<(u8, u32, bool)>,
+    /// What an import of the lend reads of the lender, as the lender stated it when the lend was
+    /// transferred: its session may close and its epoch retire before the import runs.
+    pub(crate) lender: TransferredLender,
+}
+
+/// The lender's facts an import of a transferred lend reads in place of the lender's session
+/// ([`BufferPool::transfer_lend`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
+pub(crate) struct TransferredLender {
+    /// The lender's epoch.
+    pub(crate) epoch: u64,
+    /// The memory the lent owner's group addressed, by name.
+    pub(crate) memory: String,
+    /// Per class of the lender's session: the request positions one of its blocks covers
+    /// ([`crate::storage::Class::positions`], at least one) and the representation its blocks
+    /// hold ([`super::topology::Topology::representation`]).
+    pub(crate) classes: Vec<(u32, super::types::Encoding)>,
 }
 
 /// Outcome of launching one import batch ([`BufferPool::launch_import_batch`]).
@@ -265,6 +287,12 @@ pub(crate) open spec fn transfers_wf(
     &&& forall|i: int, j: int|
         0 <= i < transfers.len() && 0 <= j < transfers.len() && i != j
             ==> (#[trigger] transfers[i]).0 != (#[trigger] transfers[j]).0
+    &&& forall|i: int| 0 <= i < transfers.len() ==> transfer_classes_wf(#[trigger] transfers[i].1)
+}
+
+/// Every class a transfer records covers at least one request position per block.
+pub(crate) open spec fn transfer_classes_wf(transfer: Transfer) -> bool {
+    forall|c: int| 0 <= c < transfer.lender.classes@.len() ==> (#[trigger] transfer.lender.classes@[c]).0 >= 1
 }
 
 /// [`transfers_wf`] of the pool's transfer list, borrow table and open sessions, as the pool's
@@ -385,11 +413,17 @@ pub(crate) proof fn lemma_transfers_wf_push(
         borrows.contains(transfer_key(record)),
         sessions.contains(record.1.to),
         forall|i: int| 0 <= i < transfers.len() ==> (#[trigger] transfers[i]).0 != record.0,
+        transfer_classes_wf(record.1),
     ensures
         transfers_wf(transfers.push(record), borrows, sessions),
 {
     reveal(transfers_wf);
     let after = transfers.push(record);
+    assert forall|i: int| 0 <= i < after.len() implies transfer_classes_wf(#[trigger] after[i].1) by {
+        if i < transfers.len() {
+            assert(after[i] == transfers[i]);
+        }
+    };
     assert forall|i: int| 0 <= i < after.len() implies borrows.contains(#[trigger] transfer_key(after[i])) by {
         if i < transfers.len() {
             assert(after[i] == transfers[i]);
@@ -444,6 +478,10 @@ pub(crate) proof fn lemma_transfers_wf_remove(
         let k = if i < index { i } else { i + 1 };
         assert(after[i] == transfers[k]);
     };
+    assert forall|i: int| 0 <= i < after.len() implies transfer_classes_wf(#[trigger] after[i].1) by {
+        let k = if i < index { i } else { i + 1 };
+        assert(after[i] == transfers[k]);
+    };
     assert forall|i: int, j: int|
         0 <= i < after.len() && 0 <= j < after.len() && i != j
         implies (#[trigger] after[i]).0 != (#[trigger] after[j]).0
@@ -469,6 +507,7 @@ pub(crate) proof fn lemma_transfers_wf_at(
         borrows.contains(transfer_key(transfers[index])),
         sessions.contains(transfers[index].1.to),
         forall|i: int| 0 <= i < transfers.len() && i != index ==> (#[trigger] transfers[i]).0 != transfers[index].0,
+        transfer_classes_wf(transfers[index].1),
 {
     reveal(transfers_wf);
 }
@@ -2262,8 +2301,13 @@ impl BufferPool {
         {
             return false;
         }
-        let blocks = match self.lent_blocks(client, owner) {
-            Some((_, blocks)) => blocks,
+        let (memory, blocks) = match self.lent_blocks(client, owner) {
+            Some(pair) => pair,
+            None => return false,
+        };
+        // What an import of the lend reads of the lender, stated now, while its session stands.
+        let lender = match self.lender_facts(client, memory) {
+            Some(facts) => facts,
             None => return false,
         };
         let mut positions: Vec<(u8, u32, bool)> = Vec::with_capacity(blocks.len());
@@ -2293,7 +2337,7 @@ impl BufferPool {
         // lender no record names and an open importing session ([`transfers_wf`]); the last two
         // are read again now that the lend ended.
         if self.topology.sessions.contains_key(&to) && self.transfer_index((client, owner)).is_none() {
-            self.transfers_insert((client, owner), Transfer { to, positions });
+            self.transfers_insert((client, owner), Transfer { to, positions, lender });
             return true;
         }
         // No record can name the borrow of a lender no record names: it is released, and the
@@ -2305,6 +2349,187 @@ impl BufferPool {
             let _ = self.release_borrow((holder, client, owner));
         }
         false
+    }
+
+    /// The facts of session `client` an import of its lend reads ([`TransferredLender`]): its
+    /// epoch, the name of memory `memory`, which the lent owner's group addresses, and each of its
+    /// classes' block positions and representation. `None` when the session is not open or the
+    /// memory not numbered.
+    fn lender_facts(&self, client: ClientId, memory: u8) -> (res: Option<TransferredLender>)
+        requires
+            self.inv(),
+        ensures
+            match res {
+                Some(facts) => forall|c: int| 0 <= c < facts.classes@.len() ==> (#[trigger] facts.classes@[c]).0 >= 1,
+                None => true,
+            },
+    {
+        let epoch = match self.epoch(client) {
+            Some(epoch) => epoch,
+            None => return None,
+        };
+        if (memory as usize) >= self.topology.memories.len() {
+            return None;
+        }
+        let name = self.topology.memories[memory as usize].0.as_str().to_owned();
+        let count = match self.topology.classes_find(client) {
+            Some(idx) => self.topology.classes.val_at(idx).0.len(),
+            None => 0,
+        };
+        let mut classes: Vec<(u32, super::types::Encoding)> = Vec::with_capacity(count);
+        let mut c: usize = 0;
+        while c < count && c < 256
+            invariant
+                self.inv(),
+                0 <= c,
+                classes@.len() == c,
+                forall|j: int| 0 <= j < classes@.len() ==> (#[trigger] classes@[j]).0 >= 1,
+            decreases count - c,
+        {
+            let positions = self.block_positions(client, c as u8);
+            let representation = self.topology.representation(client, c as u8);
+            classes.push((positions, representation));
+            c = c + 1;
+        }
+        Some(TransferredLender { epoch, memory: name, classes })
+    }
+
+    /// The record of the lend of `lender` transferred to the importing session `client`, if one
+    /// stands and the lender is of this pool.
+    fn transfer_of(&self, client: ClientId, lender: &Lender) -> (res: Option<usize>)
+        requires
+            self.inv(),
+        ensures
+            match res {
+                Some(index) => {
+                    &&& index < self.handoffs.transfers@.len()
+                    &&& transfer_classes_wf(self.handoffs.transfers@[index as int].1)
+                },
+                None => true,
+            },
+    {
+        if lender.endpoint.is_some() {
+            return None;
+        }
+        let index = match self.transfer_index((lender.session, lender.owner)) {
+            Some(index) => index,
+            None => return None,
+        };
+        if self.handoffs.transfers[index].1.to != client {
+            return None;
+        }
+        proof {
+            lemma_transfers_held(self.handoffs.transfers, self.handoffs.borrows, self.topology.sessions);
+            lemma_transfers_wf_at(
+                self.handoffs.transfers@,
+                self.handoffs.borrows.dom_spec(),
+                self.topology.sessions.dom_spec(),
+                index as int,
+            );
+        }
+        Some(index)
+    }
+
+    /// The request positions one block of class `class` of `lender` covers, as the lender states
+    /// it: by the record of its lend transferred to the importing session `client`, whose lender's
+    /// session may be gone, and by its session otherwise ([`Self::block_positions`]).
+    fn lender_positions(&self, client: ClientId, lender: &Lender, class: u8) -> (n: u32)
+        requires
+            self.inv(),
+        ensures
+            n >= 1,
+    {
+        if let Some(index) = self.transfer_of(client, lender) {
+            let classes = &self.handoffs.transfers[index].1.lender.classes;
+            if (class as usize) < classes.len() {
+                return classes[class as usize].0;
+            }
+        }
+        self.block_positions(lender.session, class)
+    }
+
+    /// The representation the blocks of class `class` of `lender` hold, as the lender states it:
+    /// by the record of its lend transferred to the importing session `client`, and by its
+    /// session otherwise ([`super::topology::Topology::representation`]).
+    fn lender_representation(&self, client: ClientId, lender: &Lender, class: u8) -> ([u8; 32], [u8; 32])
+        requires
+            self.inv(),
+    {
+        if let Some(index) = self.transfer_of(client, lender) {
+            let classes = &self.handoffs.transfers[index].1.lender.classes;
+            if (class as usize) < classes.len() {
+                return classes[class as usize].1;
+            }
+        }
+        self.topology.representation(lender.session, class)
+    }
+
+    /// Whether the lend of `client`'s `owner` stands transferred to its importing session.
+    pub fn has_transfer(&self, client: ClientId, owner: OwnerId) -> bool {
+        self.transfer_index((client, owner)).is_some()
+    }
+
+    /// The name of the memory the group of the lent owner `owner` of `client` addresses; `None`
+    /// when no such lend stands.
+    pub fn lend_memory(&self, client: ClientId, owner: OwnerId) -> Option<String>
+        requires
+            self.inv(),
+    {
+        let memory = match self.lent_blocks(client, owner) {
+            Some((memory, _)) => memory,
+            None => return None,
+        };
+        if (memory as usize) < self.topology.memories.len() {
+            Some(self.topology.memories[memory as usize].0.as_str().to_owned())
+        } else {
+            None
+        }
+    }
+
+    /// The host regions, by name, and classes of the blocks of the lend of `client`'s `owner` that
+    /// lie in host memory, each pair once; none when no such lend stands.
+    pub fn lent_host_classes(&self, client: ClientId, owner: OwnerId) -> Vec<(String, u8)>
+        requires
+            self.inv(),
+    {
+        let mut found: Vec<(String, u8)> = Vec::new();
+        let blocks = match self.lent_blocks(client, owner) {
+            Some((_, blocks)) => blocks,
+            None => return found,
+        };
+        let mut i: usize = 0;
+        while i < blocks.len()
+            invariant
+                self.inv(),
+                0 <= i <= blocks@.len(),
+            decreases blocks@.len() - i,
+        {
+            let (class, _, block_id, _) = blocks[i];
+            if self.lies_on_host(block_id) {
+                let region = match &self.store.blocks[block_id] {
+                    Some(block) if block.runs.len() > 0 => block.runs[0].region(),
+                    _ => 0,
+                };
+                let name = self.region_name(region).to_owned();
+                let mut seen = false;
+                let mut k: usize = 0;
+                while k < found.len()
+                    invariant
+                        0 <= k <= found@.len(),
+                    decreases found@.len() - k,
+                {
+                    if found[k].1 == class && str_eq(found[k].0.as_str(), name.as_str()) {
+                        seen = true;
+                    }
+                    k = k + 1;
+                }
+                if !seen {
+                    found.push((name, class));
+                }
+            }
+            i = i + 1;
+        }
+        found
     }
 
     /// The blocks of the lend of `client`'s `owner` transferred to the session `to`, by class and
@@ -3798,7 +4023,7 @@ impl BufferPool {
             {
                 let (class, at, count, _, _) = wanted[wi];
                 let own = self.block_positions(client, class);
-                let lends = self.block_positions(lender.session, class);
+                let lends = self.lender_positions(client, &lender, class);
                 let end = end_of(ends.as_slice(), class);
                 let mut offset: u32 = 0;
                 while offset < count
@@ -3843,7 +4068,7 @@ impl BufferPool {
         ) {
             BatchLaunch::Reused(_, runs) => {
                 if !live && lender_local {
-                    let _ = self.give_back(lender_session, lender_owner);
+                    let _ = self.return_lend(lender_session, lender_owner);
                 }
                 Ok(Some(Completion::Imported { pages: runs }))
             }
@@ -4067,10 +4292,10 @@ impl BufferPool {
             // A deduplicated source is one lent block standing for one importing block, which
             // holds only when both sides' blocks cover as many positions.
             let cross_repr = if lender.endpoint.is_none() && lender.session != client
-                && self.block_positions(client, class) == self.block_positions(lender.session, class)
+                && self.block_positions(client, class) == self.lender_positions(client, &lender, class)
             {
                 let wanted_repr = self.topology.representation(client, class);
-                let lender_repr = self.topology.representation(lender.session, class);
+                let lender_repr = self.lender_representation(client, &lender, class);
                 !bytes32_eq(&wanted_repr.0, &lender_repr.0)
                     || !bytes32_eq(&wanted_repr.1, &lender_repr.1)
             } else {
@@ -4433,7 +4658,7 @@ impl BufferPool {
             // its own server, which pairs the blocks, so its copies name no lent block here.
             let own = self.block_positions(client, class);
             let lends = if lender.endpoint.is_none() {
-                self.block_positions(lender.session, class)
+                self.lender_positions(client, &lender, class)
             } else {
                 own
             };
@@ -4732,6 +4957,16 @@ impl BufferPool {
         } else {
             None
         };
+        // A lend transferred to the importer has no lent owner any more: the record states the
+        // lender's memory and epoch, which its session may no longer state.
+        let transferred = self.transfer_of(client, &importing.lender);
+        let (lender_memory, lender_epoch) = match transferred {
+            Some(index) => {
+                let facts = &self.handoffs.transfers[index].1.lender;
+                (Some(facts.memory.clone()), Some(facts.epoch))
+            }
+            None => (lender_memory, None),
+        };
         let mut pages: Vec<(u8, u32, Vec<NamedPage>, Vec<LentRead>)> = Vec::new();
         if let Some(cidx) = self.workload.copies_find(task) {
             let copies = self.workload.copies.val_at(cidx);
@@ -4749,7 +4984,7 @@ impl BufferPool {
                     let mut reads: Vec<LentRead> = Vec::new();
                     if copies[ci].reads.len() > 0 {
                         let own = self.block_positions(client, class);
-                        let lends = self.block_positions(importing.lender.session, class);
+                        let lends = self.lender_positions(client, &importing.lender, class);
                         let first = crate::storage::covering(at, own, lends).0;
                         let mut r: usize = 0;
                         while r < copies[ci].reads.len()
@@ -4778,6 +5013,7 @@ impl BufferPool {
             memory,
             pages,
             lender_memory,
+            lender_epoch,
             lent: !importing.live,
         })
     }
