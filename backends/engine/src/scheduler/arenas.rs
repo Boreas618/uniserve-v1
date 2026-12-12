@@ -65,6 +65,10 @@ pub(super) struct ArenaState {
     /// hit quota exhaustion while `ro_sessions > 1`; cleared deterministically on any
     /// `SetSessions`, `SetPoolCapacity`, `Resized`, or `DonorFreed` event so no spin loop occurs.
     pub(super) rw_quota_grow_exhausted: HashSet<u32>,
+    /// The rule the expansion policy last refused an expansion of each dual arena by, until an
+    /// expansion of it is emitted: a refusal is recorded when its rule changes, so the record of a
+    /// writable half short of pages names what keeps it from growing without one line per step.
+    pub(super) expand_refused: HashMap<u32, ExpandRule>,
     /// Each `SetTarget` the pool has not answered, in submission FIFO order.
     pub(super) resizing: Vec<PendingTarget>,
     /// Bounds the scheduler waits for its regions to reach (`Message::Bound`), one per arena.
@@ -227,6 +231,7 @@ impl ArenaState {
             rw_quota_grow_in_flight: HashMap::new(),
             rw_quota_flight_seq: 0,
             rw_quota_grow_exhausted: HashSet::new(),
+            expand_refused: HashMap::new(),
             resizing: Vec::new(),
             bounds: Vec::new(),
         })
@@ -446,6 +451,9 @@ impl Scheduler {
                 if let Some((free, version)) = free_units {
                     self.sync_free_pool(target, free, version)?;
                 }
+                if donor_pinned {
+                    self.record_pinned_donor(arena);
+                }
                 let _ = self.arenas.expand_take_dual(ExpandInput::CancelInFlight {
                     arena,
                     flight_id: id,
@@ -541,6 +549,35 @@ impl Scheduler {
             return true;
         }
         self.request_arena_expansion(ro, lack_bytes, rw_reserve_bytes) || growing(self)
+    }
+
+    /// Records why the read-only half could not give the flight on `arena`'s pair the segments it
+    /// asked for (`CancelExpand` with the donor pinned): the pages past the room left after the
+    /// flight, how many of them the pool fixed (another queue pair's tables name them, as during
+    /// a generation's trial) and how many lie outside the allocator's runs, neither of which a
+    /// move relocates. Read only on this refusal, never on a step.
+    fn record_pinned_donor(&self, arena: u32) {
+        let Some(flight) = self.arenas.expand.active_flight(arena) else {
+            return;
+        };
+        if flight.from_free || flight.donor != hlse_core::dual_pool::Subregion::Immutable {
+            return;
+        }
+        let Some((_, ro)) = self.dual_pair(arena) else {
+            return;
+        };
+        let asked = u64::from(flight.units).saturating_mul(self.part(ro));
+        let bound = self.allocator.bytes(ro).saturating_sub(asked);
+        let (pages, fixed, outside) = self.allocator.census_past(ro, bound);
+        tracing::info!(
+            arena = ro,
+            bound,
+            reach = self.allocator.reach(ro).0,
+            pages,
+            fixed,
+            outside,
+            "the read-only tail an expansion of the writable half asked for is held"
+        );
     }
 
     /// Deterministic wake event: pages or cached blocks were freed/unheld in `arena`, clearing
@@ -766,8 +803,24 @@ impl Scheduler {
                         "RequestExpand rejected for arena {target}: {rule:?}"
                     )));
                 }
-                ExpandOutput::Refused { .. } => {}
+                // An expansion or a resize in flight answers the demand already.
+                ExpandOutput::Refused {
+                    rule: ExpandRule::InFlight | ExpandRule::Resizing,
+                } => {}
+                ExpandOutput::Refused { rule } => {
+                    if self.arenas.expand_refused.insert(target, rule) != Some(rule) {
+                        tracing::info!(
+                            arena = target,
+                            missing_units,
+                            ?rule,
+                            "the expansion policy refused to grow a dual arena"
+                        );
+                    }
+                }
             }
+        }
+        if emitted {
+            self.arenas.expand_refused.remove(&target);
         }
         if !emitted
             && refused_shared_session

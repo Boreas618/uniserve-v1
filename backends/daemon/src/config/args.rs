@@ -81,14 +81,30 @@ pub fn parse(text: &str) -> anyhow::Result<(Config, Stated)> {
     parse_table(tree)
 }
 
+/// Options a package may no longer state, each with what takes its place: a package that states
+/// one is refused with that statement rather than read as an unknown option.
+const REMOVED_OPTIONS: [(&str, &str); 1] = [(
+    "sanitizer_config.memory_limit",
+    "the sanitizer reserves exactly the device memory each verification needs, and the Storage \
+     Server admits it against the GPU's room",
+)];
+
 /// The configuration the table of options `tree` states, with the paths it states.
 ///
 /// # Errors
 ///
-/// Fails when `tree` names an unknown option or a value its option does not take; the message
-/// names the option's path.
+/// Fails when `tree` names an unknown or a removed option ([`REMOVED_OPTIONS`]) or a value its
+/// option does not take; the message names the option's path.
 pub fn parse_table(tree: Table) -> anyhow::Result<(Config, Stated)> {
     let stated = Stated::of(&tree);
+    if let Some((path, instead)) = REMOVED_OPTIONS
+        .iter()
+        .find(|(path, _)| stated.contains(path))
+    {
+        return Err(anyhow!(
+            "the option `{path}` was removed: {instead}; remove it from the package"
+        ));
+    }
     let config: Config = deserialize_options(tree)?;
     Ok((config, stated))
 }
@@ -333,8 +349,9 @@ mod tests {
         );
     }
 
-    /// The sanitizer configuration validates positive timeout, memory_limit, replay_tokens, and
-    /// finite positive tolerance, rejecting invalid bounds and unknown fields.
+    /// The sanitizer configuration validates positive timeout and replay_tokens and finite
+    /// positive tolerance, rejecting invalid bounds, unknown fields and the removed
+    /// `memory_limit`.
     #[test]
     fn sanitizer_config_validates_bounds_and_takes_a_step() {
         for (text, named) in [
@@ -342,7 +359,10 @@ mod tests {
             ("[sanitizer_config]\ntolerance = 0.0\n", "tolerance"),
             ("[sanitizer_config]\ntolerance = nan\n", "tolerance"),
             ("[sanitizer_config]\ntimeout = \"0s\"\n", "timeout"),
-            ("[sanitizer_config]\nmemory_limit = \"0\"\n", "memory_limit"),
+            (
+                "[sanitizer_config]\nmemory_limit = \"3GiB\"\n",
+                "`sanitizer_config.memory_limit` was removed",
+            ),
             ("[sanitizer_config]\nreplay_tokens = 0\n", "replay_tokens"),
             (
                 "[sanitizer_config]\nunknown_field = true\n",
@@ -353,8 +373,8 @@ mod tests {
             assert!(format!("{error:#}").contains(named), "{text}: {error:#}");
         }
         let (config, engine) = lowered(&package(
-            "[sanitizer_config]\nenabled = false\ntimeout = \"2m\"\nmemory_limit = \"3GiB\"\n\
-             replay_tokens = 4096\ntolerance = 2.5\n",
+            "[sanitizer_config]\nenabled = false\ntimeout = \"2m\"\nreplay_tokens = 4096\n\
+             tolerance = 2.5\n",
         ))
         .unwrap();
         assert!(!engine.sanitizer.enabled);
@@ -362,7 +382,6 @@ mod tests {
             engine.sanitizer.timeout,
             std::time::Duration::from_secs(120)
         );
-        assert_eq!(engine.sanitizer.memory_limit, 3 << 30);
         assert_eq!(engine.sanitizer.replay_tokens.get(), 4096);
         assert_eq!(engine.sanitizer.tolerance, 2.5);
 

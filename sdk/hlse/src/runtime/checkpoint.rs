@@ -175,14 +175,6 @@ impl std::fmt::Display for Layout {
                 tiled = format!("blocked{order}{rows}x{columns}x{width}");
                 tiled.as_str()
             }
-            Tiles::Xor {
-                rows,
-                width,
-                period,
-            } => {
-                tiled = format!("xor{rows}x{width}x{period}");
-                tiled.as_str()
-            }
         };
         match rows {
             "" => formatter.write_str(tiles)?,
@@ -247,11 +239,6 @@ impl std::str::FromStr for Layout {
                     columns: second,
                     width: third,
                     column_major: kind == "blockedc",
-                },
-                "xor" => Tiles::Xor {
-                    rows,
-                    width: second,
-                    period: third,
                 },
                 _ => return None,
             };
@@ -627,11 +614,6 @@ mod tests {
                 columns: 32,
                 width: 8,
                 column_major: true,
-            },
-            Tiles::Xor {
-                rows: 64,
-                width: 16,
-                period: 4,
             },
         ];
         let paddings = [

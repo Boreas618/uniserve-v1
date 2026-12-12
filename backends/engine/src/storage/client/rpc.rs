@@ -758,21 +758,18 @@ impl StorageClient {
         Ok(self.of_deployment(gpu, quotas))
     }
 
-    /// Reserves `bytes` for the colocated sanitizer outside the deployment's quota on `device`.
+    /// Reserves `bytes` for the colocated sanitizer outside the deployment's quota on `device`,
+    /// against the GPU's room alone: the Storage Server reclaims from older epochs of the
+    /// deployment when the room is short, and refuses, stating what the GPU lacks, when nothing
+    /// held there can give the bytes back.
     ///
     /// When this client registered a [`super::accounting::SanitizerAccounting`] backend on
     /// `device`, routes directly through that backend's single Storage Server connection
     /// (`WindowOwner`) so private VMM deltas, `MeasuredWindow` settlements, and explicit
     /// `reserve_sanitizer` updates share one `ClientId` and one serialized ledger.
-    pub(crate) fn reserve_sanitizer(&self, device: DeviceId, bytes: u64, limit: u64) -> Result<()> {
+    pub(crate) fn reserve_sanitizer(&self, device: DeviceId, bytes: u64) -> Result<()> {
         if let Some(accounting) = self.sanitizer_accounting(device) {
-            return accounting.reserve_explicit(device, bytes, limit);
-        }
-        if bytes > limit {
-            return Err(Error::Unsupported(format!(
-                "sanitizer reservation of {bytes} bytes on {device} exceeds \
-                 sanitizer_config.memory_limit ({limit} bytes)"
-            )));
+            return accounting.reserve_explicit(device, bytes);
         }
         let total = device.total_memory()?;
         let gpu = self.gpu(device)?;
@@ -782,7 +779,8 @@ impl StorageClient {
                 gpu,
                 total,
                 None,
-                Some(limit),
+                // No outside-quota cap: the GPU's room alone bounds the sanitizer.
+                Some(0),
                 vec![(StorageTag::Sanitizer, bytes)],
             )
             .map_err(|error| match error {
@@ -790,31 +788,12 @@ impl StorageClient {
                     kind: ErrorKind::Quota,
                     message,
                 } => Error::Unsupported(format!(
-                    "sanitizer reservation of {bytes} bytes on {device} exceeds \
-                     sanitizer_config.memory_limit ({limit} bytes) or whole-GPU calibrated room: \
+                    "the sanitizer's reservation of {bytes} bytes on {device} was refused: \
                      {message}"
                 )),
                 error => storage_error("reserving sanitizer outside-quota storage", error),
             })?;
         Ok(())
-    }
-
-    /// Takes the room the sanitizer's refused requests on `device` lacked under
-    /// `sanitizer_config.memory_limit` since the last call: the most bytes by which one of them
-    /// stood above the limit, from the requests' exact sizes, and zero when none was refused or
-    /// the device has no sanitizer accounting.
-    pub(crate) fn take_sanitizer_refused_excess(&self, device: DeviceId) -> u64 {
-        self.sanitizer_accounting(device)
-            .map_or(0, |accounting| accounting.take_refused_excess())
-    }
-
-    /// Records that the sanitizer's worker refused a request which would have brought its
-    /// storage on `device` to `wanted` bytes, so [`Self::take_sanitizer_refused_excess`] states
-    /// the room that request lacked.
-    pub(crate) fn note_sanitizer_refused(&self, device: DeviceId, wanted: u64) {
-        if let Some(accounting) = self.sanitizer_accounting(device) {
-            accounting.note_refused(wanted);
-        }
     }
 
     /// Queries the authoritative `storage::StorageTag::Sanitizer` bytes currently reserved for this

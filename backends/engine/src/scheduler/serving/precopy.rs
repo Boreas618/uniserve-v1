@@ -6,11 +6,15 @@
 //!    while the schedule predicts decode on another group of the same scheduler, a local holder
 //!    follows the prefill owner into the predicted decode group.
 //! 3. **Config-switch pre-copy (`Message::Precopy` / `Message::PrecopyDemand`)**: lists the
-//!    predecessor's running owners **once** (`Request::Owners`), mounts seeded shared prefix
-//!    blocks via zero-copy `Request::Pin`, and submits a single `Request::Import { follow: true }`
-//!    per unseeded owner — replying ready once the initially-listed committed blocks land (while
-//!    leaving the open follow to stream any newer commits until the predecessor's `Lend`, with no
-//!    repeated `Owners` polling loop or stagnation heuristics).
+//!    predecessor's running owners (`Request::Owners`), mounts seeded shared prefix blocks via
+//!    zero-copy `Request::Pin`, and submits a single `Request::Import { follow: true }` per
+//!    unseeded owner — replying ready once the listed committed blocks the predecessor still
+//!    holds land (while leaving the open follow to stream any newer commits until the
+//!    predecessor's `Lend`). A position the predecessor releases before its follow read it (a
+//!    preempted request gives every position back) is waited for by no one: the pool ends the
+//!    follow of an owner that withdraws a position it had not read, and a second listing, taken
+//!    once every follow started, confirms what each owner still holds. Nothing is polled and no
+//!    stagnation heuristic is used.
 //!
 //! All three paths share one `ImportPhase::Following` state machine in `HandoffState::imports`,
 //! one adoption path ([`Scheduler::adopt`]), one shortage-abandonment path
@@ -43,9 +47,12 @@ enum PrecopyReply {
 
 /// Active epoch-update pre-copy (`Message::Precopy` / `Message::PrecopyDemand`).
 ///
-/// Lists `Request::Owners` exactly once (`Listing`), then launches zero-copy `Pin` + single
-/// streaming `Request::Import { follow: true }` per unseeded owner (`Following`) and replies once
-/// every holder has caught up to the initially-listed committed blocks (or ended on shortage/error).
+/// Lists `Request::Owners` (`Listing`), then launches zero-copy `Pin` + single streaming
+/// `Request::Import { follow: true }` per unseeded owner (`Following`) and replies once every
+/// holder has caught up to the listed committed blocks its owner still holds (or ended on
+/// shortage/error). When a holder still waits once every follow started, the owners are listed
+/// once more (`Confirming`) and each holder's target is narrowed to what that listing shows its
+/// owner holds (`Confirmed`).
 pub(in crate::scheduler) struct Precopy {
     reply: PrecopyReply,
     began: Instant,
@@ -53,12 +60,20 @@ pub(in crate::scheduler) struct Precopy {
 }
 
 enum Phase {
-    /// Waiting for the single `Completion::Owners` listing.
+    /// Waiting for the first `Completion::Owners` listing.
     Listing,
     /// Waiting for every `FollowOrigin::Precopy` holder to finish its zero-copy pins and cover
     /// its initial `precopy_target` (or terminate via `Followed { done: true }` / `Shortage` /
     /// `Failed` / `Refused`).
     Following,
+    /// Every holder's follow started and one still waited: waiting for the second listing, which
+    /// the pool answers after every follow import submitted before it. The pre-copy is ready
+    /// without the answer once its holders caught up meanwhile.
+    Confirming,
+    /// Every holder's target holds only positions the second listing showed its owner holding.
+    /// A position the owner releases later ends the owner's follows in the pool, so a holder
+    /// waits only on copies the pool runs.
+    Confirmed,
 }
 
 impl Scheduler {
@@ -422,6 +437,7 @@ impl Scheduler {
     /// that have not yet finished pre-copying.
     pub(in crate::scheduler) fn abort_precopy(&mut self) {
         if let Some(precopy) = self.handoff.precopy.take() {
+            self.note_listing_unanswered(&precopy.phase);
             self.release_waiting_precopy_holders();
             match precopy.reply {
                 PrecopyReply::Run(tx) => {
@@ -790,26 +806,35 @@ impl Scheduler {
         }
     }
 
-    /// The pool's answer to the single `Owners` listing: computes demand or launches streaming
-    /// follow holders once without any polling loop.
+    /// The pool's answer to an `Owners` listing: the first computes demand or launches streaming
+    /// follow holders; the second confirms each holder's target ([`Self::confirm_targets`]).
     pub(super) fn owners_answered(&mut self, completion: Completion) {
+        if self.handoff.stale_listings > 0 {
+            self.handoff.stale_listings -= 1;
+            return;
+        }
         let Some(mut precopy) = self.handoff.precopy.take() else {
             return;
         };
-        let runs = match completion {
-            Completion::Owners { mut runs } => {
-                let targets = &self.policy.precopy_targets;
-                if !targets.is_empty() {
-                    runs.retain(|&(session, owner, ..)| {
-                        let source = PrecopySource {
-                            session,
-                            owner: owner.0,
-                        };
-                        source.target(targets) == Some(self.policy.ordinal)
-                    });
+        if matches!(precopy.phase, Phase::Confirming) {
+            let listed = match completion {
+                Completion::Owners { runs } => Some(self.assigned_runs(runs)),
+                other => {
+                    tracing::warn!(
+                        ?other,
+                        "the buffer pool refused the confirming listing of running owners"
+                    );
+                    None
                 }
-                runs
-            }
+            };
+            self.confirm_targets(listed.as_deref());
+            precopy.phase = Phase::Confirmed;
+            self.handoff.precopy = Some(precopy);
+            self.finish_precopy_if_ready();
+            return;
+        }
+        let runs = match completion {
+            Completion::Owners { runs } => self.assigned_runs(runs),
             other => {
                 tracing::warn!(
                     ?other,
@@ -1099,24 +1124,107 @@ impl Scheduler {
         }
     }
 
+    /// Counts the listing a pre-copy in `phase` submitted and still awaits, as the pre-copy
+    /// ends, among the stale listings whose answers are dropped (`HandoffState::stale_listings`).
+    fn note_listing_unanswered(&mut self, phase: &Phase) {
+        if matches!(phase, Phase::Listing | Phase::Confirming) {
+            self.handoff.stale_listings += 1;
+        }
+    }
+
+    /// The listed runs of the running owners this scheduler pre-copies: with several targets
+    /// beside one predecessor, each source is assigned to one of them
+    /// ([`PrecopySource::target`]).
+    fn assigned_runs(&self, mut runs: Vec<OwnerRun>) -> Vec<OwnerRun> {
+        let targets = &self.policy.precopy_targets;
+        if !targets.is_empty() {
+            runs.retain(|&(session, owner, ..)| {
+                let source = PrecopySource {
+                    session,
+                    owner: owner.0,
+                };
+                source.target(targets) == Some(self.policy.ordinal)
+            });
+        }
+        runs
+    }
+
+    /// Narrows each pre-copy holder's target to the positions the confirming listing `listed`
+    /// shows its owner still holding, or to nothing when the pool refused the listing. The
+    /// listing is answered after every follow import submitted before it, so a position missing
+    /// from it was released before its follow could read it: it comes back only when its owner
+    /// computes it anew, which is no copy of this pool's to wait for. What the holder already
+    /// holds stays, and the continuation that adopts it imports the rest.
+    fn confirm_targets(&mut self, listed: Option<&[OwnerRun]>) {
+        let mut held_by_owner: HashMap<(u32, u64), BlockRanges> = HashMap::new();
+        for &(session, owner, class, at, count) in listed.unwrap_or_default() {
+            held_by_owner
+                .entry((session, owner.0))
+                .or_default()
+                .insert_range(class, at, count);
+        }
+        let empty = BlockRanges::default();
+        for entry in self.handoff.imports.values_mut() {
+            let Some((session, lent)) = entry.lender else {
+                continue;
+            };
+            let ImportPhase::Following {
+                origin: FollowOrigin::Precopy,
+                precopy_target,
+                ..
+            } = &mut entry.phase
+            else {
+                continue;
+            };
+            let held = held_by_owner.get(&(session, lent.0)).unwrap_or(&empty);
+            *precopy_target = precopy_target.intersection(held);
+        }
+    }
+
     /// Completes `Message::Precopy` as soon as every `FollowOrigin::Precopy` holder has finished
-    /// its zero-copy pins, drained any short-pin fallback, and covered its initial
-    /// `precopy_target` (or its follow terminated).
+    /// its zero-copy pins, drained any short-pin fallback, and covered its `precopy_target` (or
+    /// its follow terminated). When a holder still waits once every holder's follow started, the
+    /// running owners are listed once more to confirm the targets (`Phase::Confirming`).
     pub(super) fn finish_precopy_if_ready(&mut self) {
-        let ready = matches!(
-            self.handoff.precopy.as_ref().map(|p| &p.phase),
-            Some(Phase::Following)
-        ) && self
+        let following = match self.handoff.precopy.as_ref().map(|p| &p.phase) {
+            None | Some(Phase::Listing) => return,
+            Some(Phase::Following) => true,
+            Some(Phase::Confirming | Phase::Confirmed) => false,
+        };
+        let waiting = self
             .handoff
             .imports
             .values()
-            .all(|entry| !entry.is_precopy_waiting());
-        if !ready {
+            .any(PendingImport::is_precopy_waiting);
+        if waiting {
+            // Every follow started: its pins settled and its queued ranges were submitted. The
+            // pool answers a listing submitted now after those imports, so the listing shows
+            // exactly which listed positions the owners still hold for the follows to read.
+            let started = self.handoff.imports.values().all(|entry| {
+                !entry.is_precopy()
+                    || matches!(
+                        &entry.phase,
+                        ImportPhase::Following {
+                            pinning_pending: 0,
+                            pending_follow,
+                            ..
+                        } if pending_follow.is_empty()
+                    )
+            });
+            if following && started {
+                if let Some(precopy) = self.handoff.precopy.as_mut() {
+                    precopy.phase = Phase::Confirming;
+                }
+                self.pair.submit(runtime::Request::Owners);
+            }
             return;
         }
+        // No holder waits: the pre-copy is ready whether or not a confirming listing is still
+        // to be answered, and that answer is then dropped ([`Self::owners_answered`]).
         let Some(precopy) = self.handoff.precopy.take() else {
             return;
         };
+        self.note_listing_unanswered(&precopy.phase);
         self.clear_seeded_owners();
         let elapsed_ms = self
             .clock

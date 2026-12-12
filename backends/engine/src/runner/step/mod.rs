@@ -180,6 +180,7 @@ use crate::batch::{BatchOutput, ScheduleOutput, Shape as BatchShape, TimingCount
 use hlse::progress::{KeptEntries, KeptEntriesArgs};
 use hlse::sampling::parameters::{PARAMETER_COLUMNS, TEMPERATURE};
 use ops::ForwardBatch;
+use platform::private::PrivateReservation;
 use platform::{Completed, Event, Stream};
 use service::span::{self, Stage};
 use tensor::{DType, Shape, Tensor};
@@ -1022,7 +1023,9 @@ impl ModelRunner {
     /// input layout, its ban masks, its samplers and the content staging, each of the serving
     /// shape's that the options leave as they are shared. Background work (`background`): on the
     /// `device`, what differs is allocated on the runner's stream; otherwise it is made of meta
-    /// tensors, for a measurement, and step pages of its own are laid out, not mapped.
+    /// tensors, for a measurement, and step pages of its own are laid out, not mapped. `pages` is
+    /// the storage booked on the device for the step pages a shape on the device holds of its own
+    /// ([`ModelRunner::shape_state`]), `None` for a measurement.
     ///
     /// `model` is the serving model, or the model a generation of other options loads. Every
     /// shape computes over the runner's views of the recurrent state and its slots' progress.
@@ -1036,6 +1039,7 @@ impl ModelRunner {
         options: &GraphOptions,
         model: &Arc<crate::package::PackageModel>,
         (background, device): (&platform::Background, bool),
+        pages: Option<PrivateReservation>,
         graphs: impl FnOnce(u64) -> Result<Graphs>,
     ) -> Result<Form> {
         let mut config = StepConfig {
@@ -1124,7 +1128,7 @@ impl ModelRunner {
         // The recurrent state the shape steps through, its own step pages mapped on the device
         // when it needs more than the arena laid out; last, so nothing after it can refuse the
         // shape while it holds them.
-        let state = self.shape_state(background, &config, device)?;
+        let state = self.shape_state(background, &config, device, pages)?;
 
         let policy = Policy::new(
             (model.builtins(), model.module().as_ref()),
@@ -1153,7 +1157,11 @@ impl ModelRunner {
     /// draft distributions the serving slots keep none of, a content staging buffer
     /// larger than the serving one, and the constants of its recurrent state with the step pages
     /// it holds of its own when it steps through more than the arena laid out.
-    fn shape_bytes(&self, shape: &Form) -> Result<u64> {
+    ///
+    /// Returns those bytes and what the device's quota books for the private allocations among
+    /// them beside the step pages: each is one private allocation, which at most maps a segment
+    /// of its own (`platform::private::segment_bytes`); none on a runner of no device.
+    fn shape_bytes(&self, shape: &Form) -> Result<(u64, u64)> {
         let vocabulary = self.active.model.vocabulary();
         let rows = shape.layout.logits() as u32;
         let bans = if rows == self.active.layout.logits() as u32 {
@@ -1173,10 +1181,25 @@ impl ModelRunner {
             }
             _ => 0,
         };
+        let pages = shape.state.as_ref().map_or(0, State::pages);
+        let constants = shape.state.as_ref().map_or(0, State::bytes) - pages;
 
-        let state = shape.state.as_ref().map_or(0, State::bytes);
-
-        Ok(bans + future + content + state)
+        // The allocations `Runner::shape` makes on a device: `Slots::with_rows`,
+        // `Slots::with_future`, `ContentState::with_tokens` and the state's constants.
+        let allocations = [bans, future, content, constants];
+        let private = match &self.stream {
+            Some(stream) => allocations
+                .iter()
+                .filter(|&&bytes| bytes > 0)
+                .map(|&bytes| {
+                    let bytes = usize::try_from(bytes)
+                        .map_err(|_| Error::Invalid("a shape's storage past memory".into()))?;
+                    Ok(platform::private::segment_bytes(stream.device(), bytes)?)
+                })
+                .sum::<Result<u64>>()?,
+            None => 0,
+        };
+        Ok((allocations.iter().sum::<u64>() + pages, private))
     }
 
     /// Whether the writer of each of `cache`'s appended contexts keeps a verification's drafts in

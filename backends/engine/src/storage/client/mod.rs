@@ -392,11 +392,11 @@ impl StorageClient {
     }
 
     /// Registers the active isolated [`platform::private::PrivateScope`]'s sanitizer accounting
-    /// backend on `device`, enforcing `memory_limit` before any raising Storage Server reservation.
+    /// backend on `device`, which books every allocation and measured growth at its exact size
+    /// against the GPU's room.
     pub(crate) fn register_sanitizer_device(
         self: &Arc<Self>,
         device: DeviceId,
-        memory_limit: u64,
     ) -> Result<Option<AccountingGuard>> {
         let Some((socket, role)) = self.inner.window_launch.clone() else {
             return Ok(None);
@@ -408,12 +408,7 @@ impl StorageClient {
             let dedicated = Client::connect(&socket, role)
                 .and_then(|c| FullDuplex::from_client(c, false))
                 .map_err(|error| platform::Error::InvalidArgument(error.to_string()))?;
-            let backend = Arc::new(SanitizerAccounting::new(
-                gpu,
-                total,
-                memory_limit,
-                dedicated,
-            ));
+            let backend = Arc::new(SanitizerAccounting::new(gpu, total, dedicated));
             installed = Some(Arc::clone(&backend));
             Ok(backend as Arc<dyn StorageAccounting>)
         })?;

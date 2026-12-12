@@ -275,7 +275,8 @@ pub(crate) enum MainProcessRequest {
     CancelStart { reason: String },
     /// Explicitly cancels an in-flight generation preparation on the peer (`PeerModules`), handled
     /// out-of-band on the peer link thread so it wakes both a blocked `peer-operations` waiter
-    /// (`AwaitModules` / `AwaitPrepare`) and the peer's preparation thread immediately.
+    /// (`AwaitModules` / `AwaitRoom` / `AwaitPrepare`) and the peer's preparation thread
+    /// immediately.
     CancelPrepare { generation: u64, reason: String },
     /// Requests orderly worker shutdown.
     Close,
@@ -555,6 +556,16 @@ pub(crate) enum DataOperation {
     /// Loads the modules previously staged by [`Self::AwaitModules`] for generation `generation`
     /// into the peer's devices; invoked only while the scheduler node holds a batch boundary.
     LoadModules { generation: u64 },
+    /// Responds once the peer measured generation `generation`'s shapes with the bytes each of
+    /// its GPUs needs room for in the deployment's quota: what those shapes map of their own,
+    /// their regions and step pages ([`OperatedReply::Room`]); none for a peer whose runners
+    /// keep their shapes. A peer releases no KV segment of its own, so the scheduler node makes
+    /// that room from the epoch's KV cache and tells the peer with [`Self::RoomMade`], before
+    /// which the peer raises no quota for its shapes.
+    AwaitRoom { generation: u64 },
+    /// Tells the peer that every GPU it named in [`Self::AwaitRoom`] for generation `generation`
+    /// has the room it asked for, so its preparation raises the quota for its shapes.
+    RoomMade { generation: u64 },
     /// Responds once the peer finished off-boundary preparation staging for generation
     /// `generation` (`bool`: whether the peer needs to run worker preparation inside the
     /// scheduler node's quiescent batch boundary).
@@ -703,11 +714,14 @@ pub(crate) struct AdapterReport {
 pub(crate) enum OperatedReply {
     /// Acknowledgement for operations that return no payload (`SetFractions`, `SetDualRwDemand`,
     /// `SuspendGraphs`, `RestoreGraphs`, `ReserveServing`, `SettleProcess`,
-    /// `InstantiateGraphs`, `LoadModules`, `PrepareWorkers`, `Reclaim`,
+    /// `InstantiateGraphs`, `LoadModules`, `RoomMade`, `PrepareWorkers`, `Reclaim`,
     /// `StartSanitizerMember`, `EndSanitizerMember`, `ReportReclaimed`, `ReportReclaimFailed`).
     Unit,
     /// Boolean reply (`AwaitModules`, `AwaitPrepare`).
     Bool(bool),
+    /// The bytes each GPU of the peer, by UUID, needs room for (`AwaitRoom`); a GPU that needs
+    /// none is not named.
+    Room(BTreeMap<[u8; 16], u64>),
     /// Unsigned count reply (`GrowStepPages`, `MappedStepSlots`).
     Count(u32),
     /// Freed CUDA device ordinals and bytes per device (`ReleaseStepPages`).
@@ -760,6 +774,7 @@ impl OperatedReply {
         match self {
             Self::Unit => "unit",
             Self::Bool(_) => "bool",
+            Self::Room(_) => "room",
             Self::Count(_) => "count",
             Self::StepReleased { .. } => "step_released",
             Self::Devices(_) => "devices",
@@ -1534,6 +1549,8 @@ mod link_tests {
                     None,
                 )),
             },
+            DataOperation::AwaitRoom { generation: 3 },
+            DataOperation::RoomMade { generation: 3 },
             DataOperation::ReclaimGpuInfo { gpu: [7; 16] },
             DataOperation::AttachHost {
                 attachments: Vec::new(),
@@ -1718,6 +1735,9 @@ mod link_tests {
             },
             MainProcessResponse::Operated {
                 reply: OperatedReply::Bool(true),
+            },
+            MainProcessResponse::Operated {
+                reply: OperatedReply::Room(std::collections::BTreeMap::from([([7; 16], 4 << 20)])),
             },
             MainProcessResponse::Operated {
                 reply: OperatedReply::ReclaimGpuInfo(ReclaimGpuInfo {

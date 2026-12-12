@@ -2124,3 +2124,19 @@ fn epoch_update_holds_sanitizers_before_spawn_and_releases_on_abandon_or_rollbac
     }
     assert_eq!(deployment.status()["phase"], "abandoned");
 }
+
+/// An epoch update's status states the rows (real requests) its target's sanitizer
+/// calibrated the bounds it admitted the target under on, and the placements its batch
+/// replayed, as the target's `Parked` report states them.
+#[test]
+fn an_epoch_updates_status_states_the_rows_its_targets_bounds_were_calibrated_on() {
+    let mut deployment = Deployment::new(Refusals::default());
+    deployment
+        .engines
+        .arm_spawned(|engine| engine.state_calibration(Some(1), Some(4)));
+    let update = deployment.epoch(1, LONG);
+    deployment.apply(update);
+    assert_eq!(deployment.status()["phase"], "trial");
+    assert_eq!(deployment.status()["calibration_rows"], 1);
+    assert_eq!(deployment.status()["calibration_placements"], 4);
+}

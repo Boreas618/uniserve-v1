@@ -4988,3 +4988,122 @@ async fn detached_long_output_wal_log_truncates_to_referenced_bound_and_matches_
         "checkpoint detached WalTokenLog must truncate 8192-token tail to exact max_end={expected_cap}"
     );
 }
+
+/// An epoch switch's race at the drain boundary: the deployment routes a request to the engine
+/// that serves, and that engine begins its drain before it reads the request, since the drain
+/// command and the request travel on different connections. The engine hands the request back
+/// unadmitted: it states `Draining` on the request's link and then ends the request, with no
+/// acceptance, as a drain's migration that stored nothing. The request runs on the engine the
+/// switch made serve, which is given it as it was submitted, and the client receives the
+/// request's whole output and no refusal.
+#[tokio::test]
+async fn a_request_that_reaches_its_engine_after_the_drain_began_completes_on_the_next() {
+    use crate::test_support::holding_client;
+
+    let (draining, link) = holding_client(1);
+    let (leader, hold) = deployment(Arc::new(draining));
+    let leader = Arc::new(leader);
+
+    // The deployment's schedule routes the request to epoch 1's scheduler, which serves.
+    let submitting = {
+        let leader = Arc::clone(&leader);
+        tokio::spawn(async move {
+            leader
+                .submit_routed(
+                    Request::Generation(Box::new(request(3))),
+                    Some((0, 0)),
+                    None,
+                )
+                .await
+        })
+    };
+    let (submit, mut link) = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || {
+            let mut link = link;
+            loop {
+                let (frame, _) = link
+                    .recv_next_with::<wire::ToEngine>()
+                    .expect("the daemon's frame");
+                if let Some(wire::to_engine::Kind::Submit(submit)) = frame.kind {
+                    return (submit, link);
+                }
+            }
+        }),
+    )
+    .await
+    .expect("the daemon submits the request to the engine that serves")
+    .unwrap();
+
+    // The switch: epoch 2 serves and the replica's hold directs requests to it, and epoch 1,
+    // whose drain began before it read the request, hands the request back.
+    let (next, next_engine) = scripted_client(2, |arrival| match arrival {
+        Arrival::Submitted(Request::Generation(request)) => {
+            let mut events = vec![scheduling()];
+            events.extend((0..request.max_und_tokens).map(|token| Event::TextToken {
+                id: u32::from(b'a') + token as u32,
+                logprob: None,
+            }));
+            events.push(finished(request.max_und_tokens));
+            events
+        }
+        _ => Vec::new(),
+    });
+    hold.set_target(HoldTarget::Engine(Arc::new(next)));
+    let draining_state = wire::State {
+        state: wire::EngineState::Draining as i32,
+        info: None,
+        error: String::new(),
+        stage: String::new(),
+        fault: None,
+    };
+    let (handed_back, _) =
+        migratable(MigrationCause::Drain, 0, &[]).to_wire(RequestId(submit.requests[0].id));
+    for kind in [
+        wire::from_engine::Kind::State(draining_state),
+        wire::from_engine::Kind::Event(handed_back),
+    ] {
+        link.deliver(&wire::FromEngine { kind: Some(kind) })
+            .expect("the engine's frame");
+    }
+
+    let (mut events, _) = submitting.await.unwrap().expect("the request is submitted");
+    let mut received = Vec::new();
+    while let Some(event) = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .expect("the request goes on")
+    {
+        received.push(event);
+    }
+    let tokens: Vec<u32> = received
+        .iter()
+        .filter_map(|event| match event {
+            Event::TextToken { id, .. } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        tokens,
+        [u32::from(b'a'), u32::from(b'b'), u32::from(b'c')],
+        "{received:?}"
+    );
+    assert!(
+        matches!(
+            received.last(),
+            Some(Event::Finished {
+                completion_tokens: 3,
+                ..
+            })
+        ),
+        "{received:?}"
+    );
+
+    // Epoch 2 was given the request as the client submitted it: nothing generated, nothing
+    // carried from epoch 1.
+    let resubmitted = submitted(&next_engine);
+    assert_eq!(resubmitted.prompt_token_ids, [1, 2, 3, 4]);
+    assert_eq!(resubmitted.max_und_tokens, 3);
+    assert!(resubmitted.generated_token_ids.is_empty());
+    assert!(resubmitted.cache.resume.is_none());
+    assert!(resubmitted.lend.is_none());
+}

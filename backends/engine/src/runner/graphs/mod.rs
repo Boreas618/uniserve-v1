@@ -1063,6 +1063,11 @@ impl Graphs {
         self.inputs.next_multiple_of(ALIGNMENT) + reached
     }
 
+    /// The GPU these graphs issue on; `None` for graphs that hold no device.
+    pub(crate) fn gpu(&self) -> Option<platform::DeviceId> {
+        self.device.as_ref().map(|cuda| cuda.stream.device())
+    }
+
     /// The bytes of the planning region these graphs hold ([`Graphs::planning`]); zero while
     /// they hold none, and for graphs that hold no device.
     pub(crate) fn planning_bytes(&self) -> u64 {

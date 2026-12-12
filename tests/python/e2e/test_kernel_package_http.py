@@ -1193,7 +1193,9 @@ def test_speculation_turns_on_and_off_in_place_under_requests(
     inside the serving engine, whose verifications continue from four tokens a
     row. Its shape holds a slot future of its own and spare pages of its own,
     made beside the serving shape and handed each slot's next token at the
-    switch. It commits, and the package then states no drafts again, a
+    switch. The deployment's KV cache fills its quota on the single GPU, so the
+    generation first makes room for those pages in the epoch's own KV cache.
+    It commits, and the package then states no drafts again, a
     generation that commits as well, copying each slot's state from the ring
     page that holds it into its live block at the switch, and releases those
     pages. No request fails, requests keep completing after each commit, and a

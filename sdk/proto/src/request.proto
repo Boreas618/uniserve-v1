@@ -350,8 +350,10 @@ enum EngineState {
   ENGINE_STATE_PARKED = 2;
   // Admits and executes requests.
   ENGINE_STATE_SERVING = 3;
-  // Admits nothing more; its requests in flight end as migratable at their
-  // step boundaries. Parked once the last one ended.
+  // Admits nothing more: a request sent to it ends at once as migratable
+  // (`MIGRATION_CAUSE_DRAIN`, nothing stored) for the engine that serves now,
+  // and its requests in flight end as migratable at their step boundaries.
+  // Parked once the last one ended.
   ENGINE_STATE_DRAINING = 4;
   // Closed its ranks on a shutdown and exits.
   ENGINE_STATE_STOPPED = 5;
@@ -813,9 +815,9 @@ message Tune {
 
 // Pre-switch colocated sanitizer configuration (`proto::config::SanitizerConfig`).
 message SanitizerConfig {
+  reserved 3;
   bool enabled = 1;
   uint64 timeout_ms = 2;
-  uint64 memory_limit = 3;
   uint64 replay_tokens = 4;
   double tolerance = 5;
 }
@@ -2116,7 +2118,8 @@ message Migratable {
 }
 
 enum MigrationCause {
-  // The engine drains for a hot update.
+  // The engine drains for a hot update, or was sent the request after its
+  // drain began and hands it back unadmitted.
   MIGRATION_CAUSE_DRAIN = 0;
   // The workers that held the request were lost.
   MIGRATION_CAUSE_LOSS = 1;

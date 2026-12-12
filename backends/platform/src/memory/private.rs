@@ -447,9 +447,10 @@ impl Drop for PrivateScopeInner {
 /// pool, while still coordinating device-wide NVML counters and measurement windows. A
 /// reservation remembers the scope it was booked in, so it is released there from any thread.
 ///
-/// - An isolated scope ([`PrivateScope::new`], for example an in-process sanitizer session bounded
-///   by `sanitizer.memory_limit`) also measures its driver memory apart from live serving and
-///   books it with its private storage under [`StorageTag::Sanitizer`].
+/// - An isolated scope ([`PrivateScope::new`], for example an in-process sanitizer session, whose
+///   storage is booked outside its deployment's quota at its exact size) also measures its driver
+///   memory apart from live serving and books it with its private storage under
+///   [`StorageTag::Sanitizer`].
 /// - A serving scope ([`PrivateScope::serving`], one per epoch of a resident engine process) books
 ///   only its private storage apart: its measurement windows settle the process's driver memory
 ///   ([`StorageTag::Process`]) exactly as the default scope's do.
@@ -1050,6 +1051,115 @@ impl PrivateReservation {
     pub const fn device(&self) -> DeviceId {
         self.device
     }
+
+    /// Moves `bytes` of this reservation into a reservation of their own, on the same device and
+    /// scope: the Storage Server's ledger and the scope's committed bytes are unchanged, and each
+    /// part gives its own bytes back when it drops. `None` when this reservation holds fewer.
+    /// Only a reservation none of whose pages are live yet is split, so the live bytes the parts
+    /// state stay what the driver maps.
+    fn split(&mut self, bytes: u64) -> Option<PrivateReservation> {
+        if bytes > self.bytes || self.nvml_live_bytes.load(Ordering::Acquire) > 0 {
+            return None;
+        }
+        self.bytes -= bytes;
+        Some(PrivateReservation {
+            device: self.device,
+            device_entry: Arc::clone(&self.device_entry),
+            scope: Arc::clone(&self.scope),
+            bytes,
+            nvml: self.nvml,
+            nvml_live_bytes: AtomicU64::new(0),
+            released: bytes == 0,
+        })
+    }
+}
+
+thread_local! {
+    /// The booking the private segments the calling thread maps take their bytes from
+    /// ([`draw_from`]); `None` outside one.
+    static BOOKING: RefCell<Option<PrivateReservation>> = const { RefCell::new(None) };
+}
+
+/// The bytes the quota books for a private allocation of `bytes` on `device` that no mapped
+/// segment holds: the granularity-aligned segment of its own [`allocate`] maps for it. A caller
+/// that books this much for each allocation before it makes them ([`draw_from`]) books what
+/// they can take at most; an allocation a mapped segment holds takes none of it.
+///
+/// # Errors
+///
+/// The driver's refusal to name the device's granularity, or a length past the address space.
+pub fn segment_bytes(device: DeviceId, bytes: usize) -> Result<u64> {
+    let granularity = local_granularity(device)?;
+    let aligned = bytes
+        .max(1)
+        .checked_next_multiple_of(ALIGNMENT)
+        .and_then(|aligned| {
+            aligned
+                .max(granularity)
+                .checked_next_multiple_of(granularity)
+        })
+        .ok_or_else(|| Error::invalid("private segment size overflow"))?;
+    Ok(aligned as u64)
+}
+
+/// Has every private segment the calling thread maps on `booked`'s device, while the returned
+/// guard lives, take its bytes from `booked`, booked in the quota before, instead of raising the
+/// quota when it is mapped. A caller that holds what others wait on (a worker held at a batch
+/// boundary, which the device's reclaim waits for) allocates there without a raise the quota
+/// could hold. A segment the booking no longer holds is refused ([`allocate`]); the bytes no
+/// segment took are given back when the guard drops.
+///
+/// # Errors
+///
+/// A booking already drawn from on the calling thread.
+pub fn draw_from(booked: PrivateReservation) -> Result<Booking> {
+    BOOKING.with(|booking| {
+        let mut booking = booking.borrow_mut();
+        if booking.is_some() {
+            return Err(Error::invalid(
+                "the thread draws its private segments from one booking at a time",
+            ));
+        }
+        *booking = Some(booked);
+        Ok(Booking {
+            _thread: std::marker::PhantomData,
+        })
+    })
+}
+
+/// The calling thread's drawing from a booking ([`draw_from`]); dropping it gives back what no
+/// segment took. Bound to the thread that drew.
+#[must_use = "the booking is drawn from while the guard lives"]
+pub struct Booking {
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+impl Drop for Booking {
+    fn drop(&mut self) {
+        drop(BOOKING.with(|booking| booking.borrow_mut().take()));
+    }
+}
+
+/// The reservation of a private segment of `bytes` on `device` taken from the calling thread's
+/// booking ([`draw_from`]); `None` when the thread draws from no booking of `device`.
+///
+/// # Errors
+///
+/// A booking of `device` that holds fewer than `bytes`.
+fn booked_segment(device: DeviceId, bytes: u64) -> Result<Option<PrivateReservation>> {
+    BOOKING.with(|booking| {
+        let mut booking = booking.borrow_mut();
+        let Some(booked) = booking.as_mut().filter(|booked| booked.device == device) else {
+            return Ok(None);
+        };
+        let left = booked.bytes;
+        booked.split(bytes).map(Some).ok_or_else(|| {
+            Error::invalid(format!(
+                "a private segment of {bytes} bytes on {device} past the {left} bytes left of the \
+                 booking it draws from"
+            ))
+        })
+    })
 }
 
 impl Drop for PrivateReservation {
@@ -1332,7 +1442,12 @@ pub fn allocate(
         .checked_next_multiple_of(granularity)
         .ok_or_else(|| Error::invalid("private segment size overflow"))?;
 
-    let reservation = reserve(device, seg_bytes as u64, NvmlPresence::Counted)?;
+    // A thread that draws from a booking takes the segment's bytes from it: they were booked in
+    // the quota before, and mapping the segment raises nothing.
+    let reservation = match booked_segment(device, seg_bytes as u64)? {
+        Some(booked) => booked,
+        None => reserve(device, seg_bytes as u64, NvmlPresence::Counted)?,
+    };
     let (base, range) = {
         let _window = lock_device_window(background, device);
         let context = PrimaryContext::retain(device)?;
@@ -1472,12 +1587,35 @@ fn snapshot_driver_for_test(device: DeviceId, raw_driver: u64) -> DriverSnapshot
     }
 }
 
+/// The backend through which a [`MeasuredWindow`] of `scope` settles on the device of
+/// `device_entry`.
+///
+/// An isolated scope measures its driver memory apart from the serving process and settles it
+/// through its own backend ([`StorageTag::Sanitizer`]). The driver memory measured in every other
+/// scope belongs to the serving process as a whole ([`StorageTag::Process`]), which no serving
+/// scope owns, so those windows settle through the backend of the process default scope. A serving
+/// scope's own backend ends with its epoch while the epoch's threads still run: they release the
+/// epoch's driver memory and settle the figure of the process for the epochs that survive it, and a
+/// window resolved from that scope would settle none of it at the Storage Server.
+fn window_backend(
+    scope: &ScopeEntry,
+    device_entry: &DeviceEntry,
+) -> Option<Arc<dyn StorageAccounting>> {
+    let owner = if scope.isolated {
+        scope
+    } else {
+        device_entry.default_scope.as_ref()
+    };
+    lock(&owner.accounting).backend.clone()
+}
+
 /// Exclusive per-GPU measurement window serializing driver-internal allocations inside this process
 /// and across processes via [`StorageAccounting`].
 ///
 /// Dropping without calling [`Self::settle`] or [`Self::settle_total`] still flushes deferred
 /// releases, re-measures NVML, and invokes [`StorageAccounting::end_window`] so the Storage
-/// Server's cross-process window is never leaked on early error returns.
+/// Server's cross-process window is never leaked on early error returns. The window settles
+/// through the backend [`window_backend`] names for the calling thread's active scope.
 pub struct MeasuredWindow<'a> {
     /// The capability of the thread that measures, with which an unsettled window settles
     /// as it drops.
@@ -1517,7 +1655,7 @@ impl<'a> MeasuredWindow<'a> {
         let local = lock_device_window(background, device);
         let _ = crate::reclaim::flush(background);
         flush_releases(background);
-        let backend = lock(&scope.accounting).backend.clone();
+        let backend = window_backend(&scope, &local.entry);
         if let Some(ref backend) = backend {
             backend.begin_window(device)?;
         }
@@ -1577,7 +1715,7 @@ impl<'a> MeasuredWindow<'a> {
         let local = lock_device_window(background, device);
         let _ = crate::reclaim::flush(background);
         flush_releases(background);
-        let backend = lock(&scope.accounting).backend.clone();
+        let backend = window_backend(&scope, &local.entry);
         if let Some(ref backend) = backend {
             backend.begin_window(device)?;
         }
@@ -2018,6 +2156,66 @@ mod tests {
                 responses.remove(0)
             })
         }
+    }
+
+    /// A booking made before a thread holds what others wait on is the quota of every private
+    /// segment the thread maps while it draws from it: the segments state nothing to the Storage
+    /// Server, a segment past what is left of the booking is refused rather than raising the
+    /// quota, and what no segment took is given back when the drawing ends. Each segment gives
+    /// its own bytes back when it is released.
+    #[test]
+    fn segments_drawn_from_a_booking_raise_no_quota_and_give_back_what_they_did_not_take() {
+        const MIB: u64 = 1 << 20;
+        crate::background::run(crate::Admission::Immediate, |background| {
+            let test_scope = TestDeviceScope::new();
+            let _entered = test_scope.enter();
+            let dev = DeviceId(0);
+            let backend = Arc::new(MockAccounting::new(16 * MIB, Vec::new()));
+            let _reg = register(dev, Arc::clone(&backend) as Arc<dyn StorageAccounting>).unwrap();
+            let raises = || {
+                flush_releases(background);
+                backend
+                    .deltas
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(_, delta)| *delta > 0)
+                    .count()
+            };
+
+            // Booked while nothing waits: one raise of 10 MiB.
+            let booked = reserve(dev, 10 * MIB, NvmlPresence::Counted).unwrap();
+            assert_eq!((raises(), backend.booked()), (1, 10 * MIB));
+
+            let drawn = draw_from(booked).unwrap();
+            let first = booked_segment(dev, 4 * MIB).unwrap().unwrap();
+            let second = booked_segment(dev, 4 * MIB).unwrap().unwrap();
+            assert_eq!((first.bytes(), second.bytes()), (4 * MIB, 4 * MIB));
+            // Another device maps its segments as ever.
+            assert!(booked_segment(DeviceId(1), 4 * MIB).unwrap().is_none());
+
+            // 2 MiB are left: a segment of 4 MiB is refused and raises nothing.
+            let refused = booked_segment(dev, 4 * MIB).unwrap_err();
+            assert!(refused.to_string().contains("past the"), "{refused}");
+            assert_eq!((raises(), backend.booked()), (1, 10 * MIB));
+            assert_eq!(reserved_bytes(dev), 10 * MIB);
+
+            // A thread draws from one booking at a time; the second is given back.
+            let again = reserve(dev, MIB, NvmlPresence::Counted).unwrap();
+            assert!(draw_from(again).is_err());
+            flush_releases(background);
+            assert_eq!(backend.booked(), 10 * MIB);
+
+            // The 2 MiB no segment took are given back as the drawing ends; the segments keep theirs.
+            drop(drawn);
+            flush_releases(background);
+            assert_eq!((backend.booked(), reserved_bytes(dev)), (8 * MIB, 8 * MIB));
+            assert!(booked_segment(dev, 4 * MIB).unwrap().is_none());
+
+            drop((first, second));
+            flush_releases(background);
+            assert_eq!((backend.booked(), reserved_bytes(dev)), (0, 0));
+        })
     }
 
     #[test]

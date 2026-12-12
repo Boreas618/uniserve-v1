@@ -1314,7 +1314,6 @@ mod tests {
         target.sanitizer = SanitizerConfig {
             enabled: false,
             timeout: Duration::from_secs(90),
-            memory_limit: 1 << 30,
             replay_tokens: positive(2048),
             tolerance: 3.25,
         };

@@ -76,9 +76,6 @@ impl SanitizerMember {
                 rendezvous: start.rendezvous.clone(),
             },
             batches: start.batches.clone(),
-            memory_limit: start.memory_limit,
-            // The session's hosts agree on the leader's value before they size the content.
-            candidate_room: 0,
             replay_tokens: start.replay_tokens,
             pre_resolved_env: crate::modules::kernels::resolved_environment(),
         }

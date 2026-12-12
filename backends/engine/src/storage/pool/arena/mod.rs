@@ -27,7 +27,14 @@
 //! pages past the arena's, it holds a [`Spare`]: storage of this process alone mapped at the
 //! start of a free spare segment, of the bytes the shape's pages take. The storage is freed when
 //! the last holder drops it, once nothing addresses it. Nothing retains a spare at the Storage
-//! Server, and no other epoch maps one. An epoch that opens with the wider shape lays its step
+//! Server, and no other epoch maps one.
+//!
+//! The bytes of a spare count in the device's quota from before it is mapped: whoever prepares
+//! the shape books them ([`platform::private::reserve`]) while the rank still serves, and
+//! [`Arena::spare`] maps storage over that reservation. A raise of the quota that finds no room
+//! waits until the holders of the device give memory back, this rank's own region among them,
+//! which a rank held at a batch boundary cannot do; so the mapping itself states nothing to the
+//! Storage Server. An epoch that opens with the wider shape lays its step
 //! pages out for it at its open. There are two spare segments so that the serving shape's pages
 //! and those of the shape a generation prepares beside it can coexist.
 //!
@@ -65,6 +72,7 @@ mod view;
 use std::sync::{Arc, Mutex};
 
 use hlse_core::dual_pool::Subregion;
+use platform::private::PrivateReservation;
 use platform::{Background, DeviceId, DeviceRange, Lease, ReadWrite, Stream};
 use proto::config::WriteProtection;
 use storage::runtime::Page;
@@ -921,20 +929,24 @@ impl Arena {
 
     /// Maps `bytes` of storage of this process at the start of a free spare segment (module
     /// documentation, "Spare segments"), for the step pages of a shape past the arena's own,
-    /// and returns it: the storage is unmapped and freed when the value drops. Unless `map`, or
-    /// on an arena of no device, it maps nothing and states where such pages would lie past the
-    /// arena's view: what a shape measured over meta tensors addresses, which reads no byte.
+    /// and returns it: the storage is unmapped and freed when the value drops. The storage is
+    /// `reserved`, the bytes ([`Self::spare_bytes`]) the shape's preparation booked on the
+    /// arena's device, so mapping them never waits for memory. Unless `map`, or on an arena of
+    /// no device, it maps nothing and states where such pages would lie past the arena's view:
+    /// what a shape measured over meta tensors addresses, which reads no byte.
     ///
     /// # Errors
     ///
     /// [`Error::Unsupported`] for an arena that reserved no spare segment or whose spare
-    /// segments are held, or for more bytes than a spare segment reserves; the driver's
-    /// refusal of the storage, such as a device out of memory.
+    /// segments are held, or for more bytes than a spare segment reserves;
+    /// [`Error::Invariant`] for pages mapped with no storage reserved for them or with other
+    /// bytes than they take; the driver's refusal of the storage.
     pub(crate) fn spare(
         &self,
         background: &Background,
         bytes: u64,
         map: bool,
+        reserved: Option<PrivateReservation>,
         tokens: u32,
     ) -> Result<Spare> {
         let bytes = self.spare_bytes(background, bytes)?;
@@ -974,9 +986,20 @@ impl Arena {
                      spare segment reserves"
                 )));
             }
-            let length = usize::try_from(bytes)
-                .map_err(|_| Error::Invalid("step pages larger than memory".into()))?;
-            device.storage.create_within(background, index, length)?;
+            let reserved = reserved.ok_or_else(|| {
+                Error::Invariant(format!(
+                    "step pages of {bytes} bytes past the arena's are mapped with no storage \
+                     reserved for them"
+                ))
+            })?;
+            if reserved.bytes() != bytes {
+                return Err(Error::Invariant(format!(
+                    "step pages of {bytes} bytes past the arena's are mapped over {} reserved \
+                     bytes",
+                    reserved.bytes()
+                )));
+            }
+            device.storage.create_within(background, index, reserved)?;
             platform::trace::spare(
                 true,
                 device.device.0,

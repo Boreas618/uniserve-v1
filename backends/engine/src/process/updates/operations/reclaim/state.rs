@@ -361,9 +361,9 @@ impl ReclaimState {
         self.lift_epoch.get(&gpu).copied().unwrap_or(0)
     }
 
-    /// Marks `gpu` active for a direct (non-queued) `reclaim_gpu` invocation in tests and returns
-    /// the starting `lift_epoch` used to detect concurrent lifts or rollbacks.
-    #[cfg(test)]
+    /// Marks `gpu` active for a direct pass that no Storage Server demand queued (the epoch's own
+    /// pass for its generation, `reclaim_own`, and `reclaim_gpu` in tests) and returns the
+    /// starting `lift_epoch` used to detect concurrent lifts or rollbacks.
     pub(super) fn enter_direct_reclaim(&mut self, gpu: [u8; 16]) -> u64 {
         self.active_gpus.insert(gpu);
         self.lift_epoch(gpu)

@@ -199,6 +199,8 @@ fn an_update_report_crosses_the_checkpoint() {
         trial: None,
         transfers: None,
         opens: 2,
+        calibration_rows: Some(3),
+        calibration_placements: Some(4),
     };
     let encoded = service::msgpack::encode(&report).expect("the report encodes");
     let decoded: UpdateReport = service::msgpack::decode(&encoded).expect("the report decodes");

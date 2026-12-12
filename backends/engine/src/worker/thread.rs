@@ -2748,16 +2748,30 @@ impl Thread {
 
         let region = reshape.map(|reshape| reshape.regions.get(index).cloned().unwrap_or_default());
         let shaped = match (reshape, region) {
-            (Some(reshape), Some(region)) => runner.prepare_resource(
-                background,
-                number,
-                crate::runner::PrepareSpec::Shape {
-                    options: &reshape.options,
-                    model: reshape.model.as_ref(),
-                    kernels: Arc::clone(next),
-                    region,
-                },
-            )?,
+            (Some(reshape), Some(region)) => {
+                // The storage booked for the shape's own step pages and for its other private
+                // allocations passes to the runner, which maps it or gives it back.
+                let pages = reshape
+                    .pages
+                    .get(index)
+                    .and_then(|booked| service::lock(booked).take());
+                let private = reshape
+                    .private
+                    .get(index)
+                    .and_then(|booked| service::lock(booked).take());
+                runner.prepare_resource(
+                    background,
+                    number,
+                    crate::runner::PrepareSpec::Shape {
+                        options: &reshape.options,
+                        model: reshape.model.as_ref(),
+                        kernels: Arc::clone(next),
+                        region,
+                        pages,
+                        private,
+                    },
+                )?
+            }
             _ => false,
         };
         if !shaped {

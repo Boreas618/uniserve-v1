@@ -5556,6 +5556,137 @@ impl BufferPool {
         }
     }
 
+    /// Whether releasing positions `[at, at + count)` of class `class` of owner `owner` of
+    /// `client` withdraws a committed block that a streaming follow of the owner has not read
+    /// yet ([`Self::followed_unread`]). Once released, such a position becomes readable again
+    /// only when the owner computes and commits it anew, which a preempted owner does only after
+    /// it is admitted again: a follower left waiting for it would wait on the owner's
+    /// readmission, which may need the very memory the follower holds, rather than on a copy
+    /// this pool runs. The request dispatch therefore ends the owner's follows after such a
+    /// release ([`Self::close_follows_for`]); a follower keeps what it already read and imports
+    /// the rest when the owner lends.
+    fn withdraws_followed(
+        &self,
+        client: ClientId,
+        owner: OwnerId,
+        class: u8,
+        at: u32,
+        count: u32,
+    ) -> bool
+        requires
+            self.inv(),
+    {
+        if self.handoffs.follows.len() == 0 && self.handoffs.peer_follows.len() == 0 {
+            return false;
+        }
+        let oidx = match self.workload.owners_find(client, owner) {
+            Some(idx) => idx,
+            None => return false,
+        };
+        let tables = &self.workload.owners.val_at(oidx).tables;
+        if (class as usize) >= tables.len() {
+            return false;
+        }
+        let table = &tables[class as usize];
+
+        // Positions are compared in `u64` so that a range ending at the last `u32` position
+        // does not overflow.
+        let end = at as u64 + count as u64;
+        let mut k: usize = 0;
+        while k < table.len()
+            invariant
+                self.inv(),
+                0 <= k <= table@.len(),
+            decreases table@.len() - k,
+        {
+            let (pos, held) = table[k];
+            if pos as u64 >= at as u64
+                && (pos as u64) < end
+                && self.shareable(held)
+                && self.followed_unread(client, owner, class, pos)
+            {
+                return true;
+            }
+            k = k + 1;
+        }
+        false
+    }
+
+    /// Whether a streaming follow of owner `owner` of `client` has yet to read the owner's
+    /// committed position `pos` of class `class`: a same-host follow whose remaining ranges hold
+    /// the position, or a cross-host follow this pool has not announced it to.
+    fn followed_unread(&self, client: ClientId, owner: OwnerId, class: u8, pos: u32) -> bool
+        requires
+            self.inv(),
+    {
+        let mut i: usize = 0;
+        while i < self.handoffs.follows.len()
+            invariant
+                self.inv(),
+                0 <= i <= self.handoffs.follows.keys_spec().len(),
+            decreases self.handoffs.follows.keys_spec().len() - i,
+        {
+            let fl = self.handoffs.follows.val_at(i);
+            if fl.lender.endpoint.is_none()
+                && fl.lender.session == client
+                && fl.lender.owner.0 == owner.0
+                && in_ranges(fl.remaining.as_slice(), class, pos)
+            {
+                return true;
+            }
+            i = i + 1;
+        }
+        let mut p: usize = 0;
+        while p < self.handoffs.peer_follows.len()
+            invariant
+                self.inv(),
+                0 <= p <= self.handoffs.peer_follows.keys_spec().len(),
+            decreases self.handoffs.peer_follows.keys_spec().len() - p,
+        {
+            let key = *self.handoffs.peer_follows.key_at(p);
+            if key.1 == client
+                && key.2.0 == owner.0
+                && !contains_pos(self.handoffs.peer_follows.val_at(p).sent.as_slice(), class, pos)
+            {
+                return true;
+            }
+            p = p + 1;
+        }
+        false
+    }
+
+    /// Releases positions `[at, at + count)` of class `class` of owner `owner` ([`Self::release`])
+    /// and ends the owner's streaming follows when the release withdrew a committed block one of
+    /// them had not read yet ([`Self::withdraws_followed`]). Every follow of the owner ends then,
+    /// so a follower never waits for a position only the owner's recomputation brings back.
+    pub(crate) fn release_followed(
+        &mut self,
+        queue: QueueId,
+        owner: OwnerId,
+        class: u8,
+        at: u32,
+        count: u32,
+        after: &Stamps,
+    ) -> Taken
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+    {
+        let withdraws = self.withdraws_followed(queue.0, owner, class, at, count);
+        let released = self.release(queue, owner, class, at, count, after);
+        if withdraws && released.is_ok() {
+            self.close_follows_for(queue.0, owner);
+        }
+        released
+    }
+
     /// Marks every same-host follow watching lender `(client, owner)` as closing (completing
     /// idle ones immediately with `Followed { done: true }`) and ends every cross-host
     /// `PeerFollow` watching `(client, owner)` with `Output::FollowEnded` (keeping borrows alive
