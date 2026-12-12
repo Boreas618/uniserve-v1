@@ -135,12 +135,45 @@ pub open spec fn seq_extends<T>(pre: Seq<T>, post: Seq<T>) -> bool {
     &&& forall|i: int| 0 <= i < pre.len() ==> #[trigger] post[i] == pre[i]
 }
 
+/// Prefix extension is transitive.
+pub proof fn lemma_seq_extends_trans<T>(a: Seq<T>, b: Seq<T>, c: Seq<T>)
+    requires
+        seq_extends(a, b),
+        seq_extends(b, c),
+    ensures
+        seq_extends(a, c),
+{
+    assert forall|i: int| 0 <= i < a.len() implies #[trigger] c[i] == a[i] by {
+        assert(b[i] == a[i]);
+        assert(c[i] == b[i]);
+    };
+}
+
 /// Pointwise equality of `ghost_held`, `ghost_priv`, and `ghost_commit` between `pre` and `post`.
 pub open(crate) spec fn keeps_held(pre: BufferPool, post: BufferPool) -> bool {
     &&& held_eq(post._ghost_held@, pre._ghost_held@)
     &&& held_eq(post._ghost_priv@, pre._ghost_priv@)
     &&& held_eq(post._ghost_commit@, pre._ghost_commit@)
     &&& post._ghost_closing@ == pre._ghost_closing@
+}
+
+/// `keeps_held` is transitive across sequential steps.
+pub(crate) proof fn lemma_keeps_held_trans(a: BufferPool, b: BufferPool, c: BufferPool)
+    requires
+        keeps_held(a, b),
+        keeps_held(b, c),
+    ensures
+        keeps_held(a, c),
+{
+    assert forall|bid: BlockId| #[trigger] held_at(c._ghost_held@, bid) == held_at(a._ghost_held@, bid) by {
+        assert(held_at(b._ghost_held@, bid) == held_at(a._ghost_held@, bid));
+    };
+    assert forall|bid: BlockId| #[trigger] held_at(c._ghost_priv@, bid) == held_at(a._ghost_priv@, bid) by {
+        assert(held_at(b._ghost_priv@, bid) == held_at(a._ghost_priv@, bid));
+    };
+    assert forall|bid: BlockId| #[trigger] held_at(c._ghost_commit@, bid) == held_at(a._ghost_commit@, bid) by {
+        assert(held_at(b._ghost_commit@, bid) == held_at(a._ghost_commit@, bid));
+    };
 }
 
 /// Preserves block liveness, non-empty validity, backing storage, and private-owner placement
@@ -172,6 +205,33 @@ pub open(crate) spec fn keeps_pending_commits(pre: BufferPool, post: BufferPool)
 pub open(crate) spec fn keeps_outputs(pre: BufferPool, post: BufferPool) -> bool {
     &&& super::outbox::Outbox::keeps(pre.outbox, post.outbox)
     &&& post._ghost_closing@ == pre._ghost_closing@
+}
+
+/// `keeps_outputs` is transitive across sequential steps.
+pub(crate) proof fn lemma_keeps_outputs_trans(a: BufferPool, b: BufferPool, c: BufferPool)
+    requires
+        keeps_outputs(a, b),
+        keeps_outputs(b, c),
+    ensures
+        keeps_outputs(a, c),
+{
+    lemma_seq_extends_trans(
+        a.outbox.completions.view(),
+        b.outbox.completions.view(),
+        c.outbox.completions.view(),
+    );
+    lemma_seq_extends_trans(
+        a.outbox.started.view(),
+        b.outbox.started.view(),
+        c.outbox.started.view(),
+    );
+    lemma_seq_extends_trans(
+        a.outbox.stopped.view(),
+        b.outbox.stopped.view(),
+        c.outbox.stopped.view(),
+    );
+    lemma_seq_extends_trans(a.outbox.spans.view(), b.outbox.spans.view(), c.outbox.spans.view());
+    lemma_seq_extends_trans(a.outbox.asked.view(), b.outbox.asked.view(), c.outbox.asked.view());
 }
 
 /// The completions in `queue` of every session but `client`, in order.
@@ -231,6 +291,39 @@ pub open(crate) spec fn keeps_outputs_of_others(
     client: ClientId,
 ) -> bool {
     super::outbox::Outbox::keeps_of_others(pre.outbox, post.outbox, client)
+}
+
+/// Composing a session close (`keeps_outputs_of_others`) with a subsequent step that preserves
+/// all outputs (`keeps_outputs`) still preserves every other session's outputs.
+pub(crate) proof fn lemma_keeps_outputs_of_others_trans(
+    a: BufferPool,
+    b: BufferPool,
+    c: BufferPool,
+    client: ClientId,
+)
+    requires
+        keeps_outputs_of_others(a, b, client),
+        keeps_outputs(b, c),
+    ensures
+        keeps_outputs_of_others(a, c, client),
+{
+    lemma_seq_extends_trans(
+        completions_of_others(a.outbox.completions.view(), client),
+        b.outbox.completions.view(),
+        c.outbox.completions.view(),
+    );
+    lemma_seq_extends_trans(
+        a.outbox.started.view(),
+        b.outbox.started.view(),
+        c.outbox.started.view(),
+    );
+    lemma_seq_extends_trans(
+        a.outbox.stopped.view(),
+        b.outbox.stopped.view(),
+        c.outbox.stopped.view(),
+    );
+    lemma_seq_extends_trans(a.outbox.spans.view(), b.outbox.spans.view(), c.outbox.spans.view());
+    lemma_seq_extends_trans(a.outbox.asked.view(), b.outbox.asked.view(), c.outbox.asked.view());
 }
 
 /// Dropping a session's completions from a queue keeps the order of the others: a queue that

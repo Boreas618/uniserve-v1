@@ -414,6 +414,32 @@ pub(crate) struct Paging {
     /// entire `unpublished` map (`#1433` A2). Stale keys removed from `unpublished` are lazily
     /// skipped on pop. Rebuilt from `unpublished` on snapshot restore (`FORMATS` stays 17).
     pub(crate) unpublished_queues: DenseMap<u32, FifoQueue<UnpublishedKey>>,
+    /// The ends of moves carried out whose block a copy of the pool still reads, in the order
+    /// they came ([`BufferPool::answered`]): each move stays in flight, its old place the block's
+    /// page, until no copy reads the block, and its ledger takes the end then
+    /// ([`BufferPool::answer_held_ends`]).
+    pub(crate) held_ends: Vec<HeldEnd>,
+}
+
+/// The end of a move whose workers carried it out while a copy of the pool read the moved block.
+///
+/// A copy reads the pages its block stated when the copy was planned: for a block that moved
+/// meanwhile, the move's old place. Taking the end would make the new place the block's page and
+/// retire the old one under the stamps of the batches that read it, which no copy is among, so
+/// the old place could be placed again and cleared while the copy still reads it. The pool holds
+/// the end instead, and its ledger takes it once no copy reads the block: the old place is then
+/// retired under the same stamps, which those batches reached already.
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
+pub(crate) struct HeldEnd {
+    /// The ledger the move is in flight in (for a publish across ledgers, the read-only one).
+    pub(crate) ledger: LedgerId,
+    /// The queue pair whose workers ended the move.
+    pub(crate) owner: QueueId,
+    /// The move's number in its ledger.
+    pub(crate) id: u64,
+    /// The stamps of the last batches launched with the page's old place.
+    pub(crate) after: Vec<arena::Stamp>,
 }
 
 impl Paging {
@@ -453,6 +479,7 @@ impl Paging {
             next_set: 0,
             unpublished: DenseMap::new(),
             unpublished_queues: DenseMap::new(),
+            held_ends: Vec::new(),
         };
         proof {
             reveal(super::dirty_ledgers_wf);
@@ -6971,8 +6998,91 @@ impl BufferPool {
         Some(out)
     }
 
+    /// Whether block `block` is live in `blocks` and its pages are page set `set`.
+    pub(crate) open spec fn block_has_set(
+        blocks: Seq<Option<super::Block>>,
+        block: BlockId,
+        set: BlockId,
+    ) -> bool {
+        (block as int) < blocks.len()
+            && match blocks[block as int] {
+                Some(read) => match read.paged {
+                    Some(paged) => paged.set == set,
+                    None => false,
+                },
+                None => false,
+            }
+    }
+
+    /// Whether any block read by one copy (`reads`) has page set `set`.
+    pub(crate) open spec fn copy_reads_set(
+        blocks: Seq<Option<super::Block>>,
+        reads: Seq<BlockId>,
+        set: BlockId,
+    ) -> bool {
+        exists|r: int| 0 <= r < reads.len() && Self::block_has_set(blocks, #[trigger] reads[r], set)
+    }
+
+    /// Whether any copy of one task (`copies`) reads a block with page set `set`.
+    pub(crate) open spec fn task_copies_read_set(
+        blocks: Seq<Option<super::Block>>,
+        copies: Seq<super::types::Copy>,
+        set: BlockId,
+    ) -> bool {
+        exists|c: int|
+            0 <= c < copies.len()
+                && Self::copy_reads_set(blocks, (#[trigger] copies[c]).reads@, set)
+    }
+
+    /// Whether any live copy of the pool reads a block whose pages are page set `set`.
+    pub(crate) open spec fn spec_reads_set(&self, set: BlockId) -> bool {
+        exists|t: int|
+            0 <= t < self.workload.copies.keys_spec().len()
+                && Self::task_copies_read_set(
+                    self.store.blocks@,
+                    (#[trigger] self.workload.copies.vals_spec()[t])@,
+                    set,
+                )
+    }
+
+    /// Whether a live copy of the pool reads the block of the in-flight move numbered `id` in
+    /// `ledger`.
+    pub(crate) open spec fn spec_reads_moving(&self, ledger: LedgerId, id: u64) -> bool {
+        self.paging.ledgers.dom_spec().contains(ledger)
+            && match self.paging.ledgers.map_view()[ledger].spec_flight_set(id) {
+                Some(set) => self.spec_reads_set(set),
+                None => false,
+            }
+    }
+
+    /// Whether `answer` is the successful end of a move whose block a live copy of `self` reads.
+    pub open(in crate::buffer_pool::pages) spec fn spec_holds_move_end(
+        &self,
+        answer: Reply,
+    ) -> bool {
+        match answer.input {
+            arena::Input::Finished(end) => {
+                end.spec_ok() && self.spec_reads_moving(answer.ledger, end.spec_id())
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `pre` and `post` have identical arena ledgers and block tables.
+    pub open(in crate::buffer_pool::pages) spec fn spec_ledgers_and_blocks_unchanged(
+        pre: BufferPool,
+        post: BufferPool,
+    ) -> bool {
+        post.paging.ledgers == pre.paging.ledgers && post.store.blocks@ == pre.store.blocks@
+    }
+
     /// The end of an allocator's question or of a move, made by consuming its token: given to
     /// the ledger of the queue pair whose allocator was asked.
+    ///
+    /// The end of a move its workers carried out while a copy of the pool reads the moved block
+    /// is held instead ([`HeldEnd`]): the copy reads the block's old place, which the end would
+    /// retire, so the move stays in flight and the old place the block's page until no copy reads
+    /// the block ([`Self::answer_held_ends`]).
     pub fn answered(&mut self, answer: Reply)
         requires
             old(self).inv(),
@@ -6982,7 +7092,26 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
+            old(self).spec_holds_move_end(answer)
+                ==> BufferPool::spec_ledgers_and_blocks_unchanged(*old(self), *final(self)),
     {
+        let held = match &answer.input {
+            arena::Input::Finished(end) => end.ok() && self.reads_moving(answer.ledger, end.id()),
+            _ => false,
+        };
+        if held {
+            if let arena::Input::Finished(end) = answer.input {
+                let id = end.id();
+                self.paging.held_ends.push(HeldEnd {
+                    ledger: answer.ledger,
+                    owner: answer.owner,
+                    id,
+                    after: end.into_after(),
+                });
+            }
+            return;
+        }
+
         let effects = self.ledger_take(answer.ledger, answer.input);
         self.apply(effects);
         if answer.vacated.len() > 0 {
@@ -6991,6 +7120,171 @@ impl BufferPool {
             self.ask(freed);
         }
         self.settle();
+    }
+
+    /// Gives each held end of a move whose block no copy of the pool reads any more to its
+    /// ledger, in the order the ends came, as the ledger would have taken it when the move's
+    /// workers ended it ([`Self::answered`]); an end whose block a copy still reads stays held.
+    /// Called once an input may have ended copies.
+    pub(crate) fn answer_held_ends(&mut self)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            super::keeps_held(*old(self), *final(self)),
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now_spec() == old(self).now_spec(),
+            final(self).num_regions_spec() == old(self).num_regions_spec(),
+    {
+        if self.paging.held_ends.len() == 0 {
+            return;
+        }
+        let mut held: Vec<HeldEnd> = Vec::new();
+        core::mem::swap(&mut held, &mut self.paging.held_ends);
+        // Reverse once and pop from the back so held ends are processed in FIFO arrival order in
+        // O(n) total work rather than shifting the vector on each step.
+        super::util::vec_reverse(&mut held);
+        while held.len() > 0
+            invariant
+                self.inv(),
+                super::keeps_held(*old(self), *self),
+                keeps_outputs(*old(self), *self),
+                self.now_spec() == old(self).now_spec(),
+                self.num_regions_spec() == old(self).num_regions_spec(),
+            decreases held@.len(),
+        {
+            let Some(end) = held.pop() else {
+                break;
+            };
+            // A ledger that closed, or ended the move unfinished as its lessee's session closed,
+            // keeps no flight of that number: the move's end was stated already.
+            let flying = match self.paging.ledgers.get(&end.ledger) {
+                Some(arenas) => arenas.flight_set(end.id).is_some(),
+                None => false,
+            };
+            if flying {
+                let ghost mid = *self;
+                self.answered(Reply {
+                    ledger: end.ledger,
+                    owner: end.owner,
+                    input: arena::Input::Finished(arena::Finished::carried(end.id, end.after)),
+                    vacated: Vec::new(),
+                });
+                proof {
+                    super::invariants::lemma_keeps_held_trans(*old(self), mid, *self);
+                    super::invariants::lemma_keeps_outputs_trans(*old(self), mid, *self);
+                }
+            }
+        }
+    }
+
+    /// Whether a copy of the pool reads the block of the move numbered `id` in the ledger of
+    /// `ledger`, while that move is in flight.
+    fn reads_moving(&self, ledger: LedgerId, id: u64) -> (yes: bool)
+        requires
+            self.inv(),
+        ensures
+            yes == self.spec_reads_moving(ledger, id),
+    {
+        let set = match self.paging.ledgers.get(&ledger) {
+            Some(arenas) => match arenas.flight_set(id) {
+                Some(set) => set,
+                None => return false,
+            },
+            None => return false,
+        };
+        self.reads_set(set)
+    }
+
+    /// Whether a copy of the pool reads a block whose pages are page set `set`: the copies
+    /// read the pages their blocks stated when they were planned.
+    fn reads_set(&self, set: BlockId) -> (yes: bool)
+        requires
+            self.inv(),
+        ensures
+            yes == self.spec_reads_set(set),
+    {
+        let mut t: usize = 0;
+        while t < self.workload.copies.len()
+            invariant
+                self.inv(),
+                0 <= t <= self.workload.copies.keys_spec().len(),
+                forall|k: int|
+                    0 <= k < t ==> !Self::task_copies_read_set(
+                        self.store.blocks@,
+                        (#[trigger] self.workload.copies.vals_spec()[k])@,
+                        set,
+                    ),
+            decreases self.workload.copies.keys_spec().len() - t,
+        {
+            let copies = self.workload.copies.val_at(t);
+            let mut c: usize = 0;
+            while c < copies.len()
+                invariant
+                    self.inv(),
+                    0 <= t < self.workload.copies.keys_spec().len(),
+                    *copies == self.workload.copies.vals_spec()[t as int],
+                    0 <= c <= copies@.len(),
+                    forall|k: int|
+                        0 <= k < c ==> !Self::copy_reads_set(
+                            self.store.blocks@,
+                            (#[trigger] copies@[k]).reads@,
+                            set,
+                        ),
+                decreases copies@.len() - c,
+            {
+                let reads = &copies[c].reads;
+                let mut r: usize = 0;
+                while r < reads.len()
+                    invariant
+                        self.inv(),
+                        0 <= t < self.workload.copies.keys_spec().len(),
+                        *copies == self.workload.copies.vals_spec()[t as int],
+                        0 <= c < copies@.len(),
+                        *reads == copies@[c as int].reads,
+                        0 <= r <= reads@.len(),
+                        forall|k: int|
+                            0 <= k < r ==> !Self::block_has_set(
+                                self.store.blocks@,
+                                #[trigger] reads@[k],
+                                set,
+                            ),
+                    decreases reads@.len() - r,
+                {
+                    let block = reads[r];
+                    if block < self.store.blocks.len() {
+                        if let Some(read) = &self.store.blocks[block] {
+                            if let Some(paged) = &read.paged {
+                                if paged.set == set {
+                                    proof {
+                                        assert(Self::block_has_set(
+                                            self.store.blocks@,
+                                            reads@[r as int],
+                                            set,
+                                        ));
+                                        assert(Self::copy_reads_set(
+                                            self.store.blocks@,
+                                            copies@[c as int].reads@,
+                                            set,
+                                        ));
+                                        assert(Self::task_copies_read_set(
+                                            self.store.blocks@,
+                                            self.workload.copies.vals_spec()[t as int]@,
+                                            set,
+                                        ));
+                                    }
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                    r = r + 1;
+                }
+                c = c + 1;
+            }
+            t = t + 1;
+        }
+        false
     }
 
     /// `Instance`: a new allocator instance answers the queue pair from now on, forwarded to
@@ -7937,6 +8231,14 @@ impl BufferPool {
                     arena::Output::Migrate(question) => {
                         outstanding.push(Output::Migrate(question.with_arena(tag_arena)));
                     }
+                    // A move whose end the pool holds for its block's copies was ended by its
+                    // workers already, and its token was consumed then: none goes back.
+                    arena::Output::Move(inner)
+                        if self
+                            .paging
+                            .held_ends
+                            .iter()
+                            .any(|held| held.ledger == *name && held.id == inner.id()) => {}
                     // A move made before the lease passed is carried out by the workers of the
                     // lessee that named it, which the image states: its token goes back to them.
                     arena::Output::Move(inner) => outstanding.push(Output::Move(inner)),

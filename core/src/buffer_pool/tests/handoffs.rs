@@ -5556,3 +5556,426 @@ fn listed_owners_state_committed_runs_in_the_asking_session_s_blocks() {
         [(1, OwnerId(1), 0, 0, 2)]
     );
 }
+
+/// State of a prefill/decode pool immediately before the prefill workers end a move whose
+/// block a decode import is copying from its old place.
+struct MoveUnderImport {
+    pool: BufferPool,
+    free: BTreeMap<u32, BTreeSet<u64>>,
+    importer_queue: QueueId,
+    copy: RequestId,
+    old: Page,
+}
+
+impl MoveUnderImport {
+    /// Answers every allocator question from the free pages, moves nothing on batch-end
+    /// migrations, returns freed pages to the free set, and collects any moves and freed pages.
+    fn answer(&mut self) -> (Vec<crate::buffer_pool::Move>, Vec<Page>) {
+        use crate::machine::Machine;
+
+        let mut moves = Vec::new();
+        let mut freed = Vec::new();
+        while let Some(output) = self.pool.next_asked() {
+            match output {
+                PoolOutput::Allocate(question) => {
+                    let arena = question.demands()[0].1.arena;
+                    let pages = self.free.entry(arena).or_default();
+                    let offsets = question
+                        .demands()
+                        .iter()
+                        .map(|_| pages.pop_first())
+                        .collect();
+                    Machine::take(&mut self.pool, question.answer(offsets));
+                }
+                PoolOutput::Migrate(question) => {
+                    Machine::take(&mut self.pool, question.answer(Vec::new()));
+                }
+                PoolOutput::Move(token) => moves.push(token),
+                PoolOutput::Freed { pages, .. } => {
+                    for page in pages {
+                        self.free.entry(page.arena).or_default().insert(page.offset);
+                        freed.push(page);
+                    }
+                }
+                _ => {}
+            }
+        }
+        (moves, freed)
+    }
+
+    /// Ends the decode import copy and returns any moves and freed pages emitted in response.
+    fn end_import(&mut self) -> (Vec<crate::buffer_pool::Move>, Vec<Page>) {
+        use crate::machine::Machine;
+
+        Machine::take(
+            &mut self.pool,
+            PoolInput::Ended {
+                queue: self.importer_queue,
+                request: self.copy,
+                ok: true,
+            },
+        );
+        self.answer()
+    }
+}
+
+/// Builds a two-session pool with a lent block being moved by its prefill allocator while a
+/// decode session imports that block from its old place, stopping right before the prefill
+/// workers report the move finished.
+fn setup_move_under_import() -> (MoveUnderImport, crate::buffer_pool::Move) {
+    use crate::buffer_pool::ClientId;
+    use crate::machine::Machine;
+    use crate::storage::{Location, Open, Region as OpenRegion, TransportCode, VERSIONS};
+
+    let mut state = MoveUnderImport {
+        pool: BufferPool::new((1_000_000, 1_000_000)),
+        free: BTreeMap::new(),
+        importer_queue: (2, 0),
+        copy: RequestId(0),
+        old: Page {
+            arena: 0,
+            offset: 0,
+            bytes: 0,
+        },
+    };
+    let mut seq = 0u64;
+
+    // Each session has a KV arena of its own (one page a block) and a slot region.
+    let open_session = |state: &mut MoveUnderImport, client: ClientId| {
+        let region =
+            |name: String, unit_bytes: u64, reserved: u32, units: u32, limit: u32| OpenRegion {
+                space: format!("{name}-space"),
+                name,
+                tier: Medium::Device,
+                unit_bytes,
+                part_bytes: unit_bytes,
+                reserved,
+                units,
+                limit,
+                segments: Vec::new(),
+                memory: String::new(),
+            };
+        let open = Open {
+            oldest: VERSIONS.oldest(),
+            newest: Some(VERSIONS.newest()),
+            epoch: u64::from(client),
+            trial: false,
+            regions: vec![
+                region(format!("kv-{client}"), PAGE, 0, 12, 12),
+                region(format!("slots-{client}"), 8, 1, 8, 9),
+            ],
+            classes: vec![Class {
+                units: 1,
+                host: None,
+                tensors: [0u8; 32],
+                encoding: [1u8; 32],
+                context: Some(Context::Appended { positions: 1 }),
+                pages: vec![(PAGE, PAGE)],
+            }],
+            trajectory: 0,
+            groups: vec![crate::storage::Group {
+                id: GroupId(0),
+                memory: format!("m{client}"),
+                slots: 1,
+                regions: vec![vec![0]],
+                receives: Vec::new(),
+                parts: vec![vec![("host".to_owned(), 0)]],
+            }],
+            schedulers: vec![vec![GroupId(0)]],
+        };
+        let kv = state
+            .pool
+            .admit(client, &open)
+            .expect("the session is admitted")[0]
+            .0;
+        state
+            .free
+            .insert(u32::from(kv), (1..=11u64).map(|page| page * PAGE).collect());
+        kv
+    };
+
+    let ask = |state: &mut MoveUnderImport,
+               seq: &mut u64,
+               queue: QueueId,
+               request: Request|
+     -> (RequestId, Option<Completion>) {
+        *seq += 1;
+        let id = RequestId(*seq);
+        state.pool.take(queue, id, request);
+        let _ = state.answer();
+        let mut found = None;
+        while let Some((at, number, completion)) = state.pool.next_completion() {
+            if at == queue && number == id {
+                found = Some(completion);
+            }
+        }
+        (id, found)
+    };
+
+    let kv1 = open_session(&mut state, 1);
+    let _kv2 = open_session(&mut state, 2);
+    let lender_queue: QueueId = (1, 0);
+    let importer_queue = state.importer_queue;
+
+    // The prefill session's owner 1 places and commits its first block, and lends it.
+    let attach = |owner: u64| Request::Attach {
+        owner: OwnerId(owner),
+        group: GroupId(0),
+    };
+    let (_, attached) = ask(&mut state, &mut seq, lender_queue, attach(1));
+    assert!(matches!(attached, Some(Completion::Attached { .. })));
+    let grow = Request::Grow {
+        group: GroupId(0),
+        stamp: 1,
+        items: vec![(OwnerId(1), vec![(KV, 1)])],
+    };
+    let (_, placed) = ask(&mut state, &mut seq, lender_queue, grow);
+    let Some(Completion::Place { blocks, .. }) = placed else {
+        panic!("the step's page is placed: {placed:?}")
+    };
+    let old = blocks[0].2[0];
+    assert_eq!(old.arena, u32::from(kv1));
+    state.old = old;
+    let commit = Request::Commit {
+        owner: OwnerId(1),
+        class: KV,
+        at: 0,
+        key: key(7),
+        tokens: 1,
+        after: Vec::new(),
+    };
+    let (_, committed) = ask(&mut state, &mut seq, lender_queue, commit);
+    assert_eq!(committed, Some(Completion::Committed));
+    let lend = Request::Lend {
+        owner: OwnerId(1),
+        lease: 100_000,
+        after: Vec::new(),
+    };
+    let (_, lent) = ask(&mut state, &mut seq, lender_queue, lend);
+    assert_eq!(lent, Some(Completion::Done));
+
+    // The prefill group's batch 1 ends, and its allocator moves the block's page.
+    state.pool.advance(1, GroupId(0), 1);
+    let Some(PoolOutput::Migrate(question)) = state.pool.next_asked() else {
+        panic!("a batch's end asks the lessee for its moves")
+    };
+    let new = state.free.get_mut(&old.arena).unwrap().pop_first().unwrap();
+    let new = Page { offset: new, ..old };
+    Machine::take(
+        &mut state.pool,
+        question.answer(vec![(old, Location::Page(new))]),
+    );
+    let (mut moves, freed) = state.answer();
+    assert!(freed.is_empty());
+    let token = moves.pop().expect("the ledger accepts the move");
+    assert!(moves.is_empty());
+    assert_eq!((token.page(), token.to()), (old, Location::Page(new)));
+
+    // The decode session imports the lent block while the page moves: the import's copy reads the
+    // place the block states, the old one.
+    let (_, attached) = ask(&mut state, &mut seq, importer_queue, attach(2));
+    assert!(matches!(attached, Some(Completion::Attached { .. })));
+    let import = Request::Import {
+        owner: OwnerId(2),
+        tables: vec![(KV, 0, 1)],
+        lender: lender(1, 1),
+        follow: false,
+        transport: TransportCode(0),
+        trace: 0,
+    };
+    let (copy, started) = ask(&mut state, &mut seq, importer_queue, import);
+    assert_eq!(started, None);
+    assert_eq!(state.pool.next_started(), Some((importer_queue, copy)));
+    let work = state.pool.import_work((importer_queue, copy)).unwrap();
+    let region = state.pool.region_name(kv1).to_owned();
+    assert_eq!(work.pages.len(), 1);
+    assert_eq!(work.pages[0].3, vec![(region, old.offset, PAGE)]);
+    state.copy = copy;
+
+    (state, token)
+}
+
+/// An import reads the pages its lent blocks stated when it was planned. A move of a lent block
+/// that its workers end while the import still copies would make the new place the block's page
+/// and retire the old one under the stamps of the batches that read it, none of which is the
+/// import's copy: the old place would return to the allocator, which could place it again and
+/// have it cleared while the copy reads it. The pool holds such an end until the import ends:
+/// the old place stays the block's page and is not freed meanwhile, the move's token is not
+/// handed out again, and the old place returns to the allocator once the import ended.
+#[test]
+fn a_move_that_ends_while_an_import_reads_its_block_frees_the_old_place_after_the_import() {
+    use crate::machine::Machine;
+
+    let (mut state, token) = setup_move_under_import();
+
+    // The prefill workers end the move, their batch 1, which ended, the last to read the old
+    // place. The import still copies from the old place: it is not freed, and the move's token
+    // is not handed out again.
+    Machine::take(&mut state.pool, token.finished(true, vec![(GroupId(0), 1)]));
+    let (moves, freed) = state.answer();
+    assert!(moves.is_empty());
+    assert!(
+        !freed.contains(&state.old),
+        "the old place was freed while the import read it"
+    );
+    assert!(
+        !state
+            .pool
+            .outstanding()
+            .iter()
+            .any(|output| matches!(output, PoolOutput::Move(_))),
+        "a held end's move gave its token out again"
+    );
+
+    // The import ends, and the old place returns to the allocator with the move's end.
+    let (moves, freed) = state.end_import();
+    assert!(moves.is_empty());
+    assert!(
+        freed.contains(&state.old),
+        "the old place is freed once the import ended: {freed:?}"
+    );
+}
+
+/// A snapshot taken while a move's end is held restores that held end: the restored pool does
+/// not hand out the move's token again, keeps the old place until the import ends, and frees
+/// the old place once the import ends.
+#[test]
+fn a_snapshot_restores_a_held_move_end_and_frees_the_old_place_after_the_import() {
+    use crate::machine::Machine;
+
+    let (mut state, token) = setup_move_under_import();
+    Machine::take(&mut state.pool, token.finished(true, vec![(GroupId(0), 1)]));
+    let (moves, freed) = state.answer();
+    assert!(moves.is_empty());
+    assert!(!freed.contains(&state.old));
+
+    let snapshot = state
+        .pool
+        .snapshot()
+        .expect("pool snapshots cleanly while a move end is held");
+    let mut restored = MoveUnderImport {
+        pool: BufferPool::from_snapshot(snapshot)
+            .expect("snapshot with a held move end restores cleanly"),
+        ..state
+    };
+
+    assert!(
+        !restored
+            .pool
+            .outstanding()
+            .iter()
+            .any(|output| matches!(output, PoolOutput::Move(_))),
+        "the restored pool must not re-issue the token of a held move end"
+    );
+
+    let (moves, freed) = restored.end_import();
+    assert!(moves.is_empty());
+    assert!(
+        freed.contains(&restored.old),
+        "the restored pool frees the old place once the import ends: {freed:?}"
+    );
+}
+
+/// An image format older than the held-ends format cannot state a held move end: `express(22)`
+/// refuses without modifying the snapshot while the move end is held, and succeeds once the
+/// import ends and the held end has been given to its ledger.
+#[test]
+fn a_snapshot_with_a_held_move_end_refuses_format_22_until_the_import_ends() {
+    use crate::machine::Machine;
+
+    let (mut state, token) = setup_move_under_import();
+    Machine::take(&mut state.pool, token.finished(true, vec![(GroupId(0), 1)]));
+    let _ = state.answer();
+
+    let mut held_snapshot = state
+        .pool
+        .snapshot()
+        .expect("pool snapshots cleanly while a move end is held");
+    let before = crate::buffer_pool::image::HELD_ENDS - 1;
+    assert!(
+        held_snapshot.express(before).is_err(),
+        "format {before} must refuse a snapshot with a held move end"
+    );
+    assert!(
+        held_snapshot.express(22).is_err(),
+        "format 22 must refuse a snapshot with a held move end"
+    );
+    // Refusal must leave the snapshot unchanged so it still carries `issued` and `held_ends`.
+    assert!(held_snapshot.issued.is_some());
+    assert!(held_snapshot.held_ends.is_some());
+    let mut restored = MoveUnderImport {
+        pool: BufferPool::from_snapshot(held_snapshot)
+            .expect("refused snapshot remains valid and unchanged"),
+        free: state.free.clone(),
+        importer_queue: state.importer_queue,
+        copy: state.copy,
+        old: state.old,
+    };
+    assert!(
+        !restored
+            .pool
+            .outstanding()
+            .iter()
+            .any(|output| matches!(output, PoolOutput::Move(_))),
+        "refused snapshot still holds the move end"
+    );
+    let (_, restored_freed) = restored.end_import();
+    assert!(restored_freed.contains(&restored.old));
+
+    // Once the import ends on the original pool, no move end is held and older formats succeed.
+    let (_, freed) = state.end_import();
+    assert!(freed.contains(&state.old));
+    let mut format_24 = state
+        .pool
+        .snapshot()
+        .expect("pool snapshots cleanly after the held move end drains");
+    format_24
+        .express(before)
+        .expect("format 24 accepts the snapshot once no move end is held");
+    assert!(format_24.held_ends.is_none());
+    assert!(format_24.issued.is_some());
+    BufferPool::from_snapshot(format_24).expect("expressed format-24 snapshot restores cleanly");
+
+    let mut format_22 = state
+        .pool
+        .snapshot()
+        .expect("pool snapshots cleanly after the held move end drains");
+    format_22
+        .express(22)
+        .expect("format 22 accepts the snapshot once no move end is held");
+    assert!(format_22.held_ends.is_none());
+    assert!(format_22.issued.is_none());
+    BufferPool::from_snapshot(format_22).expect("expressed format-22 snapshot restores cleanly");
+}
+
+/// Restoring an image that holds back two ends of the same move (same ledger and move number)
+/// must be rejected.
+#[test]
+fn from_snapshot_refuses_two_held_ends_of_one_move() {
+    use crate::machine::Machine;
+
+    let (mut state, token) = setup_move_under_import();
+    Machine::take(&mut state.pool, token.finished(true, vec![(GroupId(0), 1)]));
+    let _ = state.answer();
+
+    let mut snapshot = state
+        .pool
+        .snapshot()
+        .expect("pool snapshots cleanly while a move end is held");
+    let list = snapshot
+        .held_ends
+        .as_mut()
+        .expect("newest snapshot carries held_ends");
+    assert_eq!(list.len(), 1);
+    let duplicate = list[0].clone();
+    list.push(duplicate);
+
+    let err = match BufferPool::from_snapshot(snapshot) {
+        Ok(_) => panic!("duplicate held move ends for one ledger and move id must be rejected"),
+        Err(msg) => msg,
+    };
+    assert!(
+        err.contains("two ends of one move"),
+        "expected duplicate held-end rejection, got: {err}"
+    );
+}
