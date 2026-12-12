@@ -530,10 +530,12 @@ impl Scheduler {
     /// from the writable half's surplus instead of evicting cached blocks: an expansion of `ro`
     /// was emitted for `lack_bytes` now, or one is already in flight. `rw_reserve_bytes` is the
     /// writable half's step reserve, which the policy keeps mapped with its held units and a
-    /// one-quantum hysteresis band. `false` when a running request waits for room in the
-    /// writable half ([`Scheduler::writable_awaited`]) or the policy refuses (the writable half has
-    /// no surplus, its tail is pinned, a session shares the pair, a bound or a drain is active),
-    /// and the caller evicts. The shift itself runs on the update thread, never on a step.
+    /// one-quantum hysteresis band. `false` when the writable half has demand the segments may be
+    /// needed for ([`Scheduler::writable_unmet`]: a request waiting for its room or to be
+    /// readmitted, or running requests' next blocks it would no longer place) or the policy
+    /// refuses (the writable half has no surplus, its tail is pinned, a session shares the pair,
+    /// a bound or a drain is active), and the caller evicts. The shift itself runs on the update
+    /// thread, never on a step.
     pub(in crate::scheduler) fn grow_immutable(
         &mut self,
         ro: u32,
@@ -549,12 +551,21 @@ impl Scheduler {
         if growing(self) {
             return true;
         }
-        // A segment shifted back to the writable half for a request that fell short stays there
-        // until the request placed its pages, so the two shifts never chase each other.
-        if self
-            .dual_pair(ro)
-            .is_some_and(|(rw, _)| self.writable_awaited(rw))
-        {
+        // The writable half gives a segment only when it has no demand the segment may be
+        // needed for: a segment shifted back to it for requests that fell short or were
+        // preempted stays there until they placed their pages, so the two shifts never chase
+        // each other.
+        let Some((rw, _)) = self.dual_pair(ro) else {
+            return false;
+        };
+        let segment_bytes = match self.arenas.part_bytes_of(rw) {
+            Ok(bytes) => bytes.max(1),
+            Err(error) => {
+                self.fail(error);
+                return false;
+            }
+        };
+        if self.writable_unmet(rw, segment_bytes, lack_bytes.div_ceil(segment_bytes).max(1)) {
             return false;
         }
         self.request_arena_expansion(ro, lack_bytes, rw_reserve_bytes) || growing(self)
