@@ -228,7 +228,7 @@ impl Compare {
             Some((tensors, extents)) => parts(&tensors, Some(&*extents))?,
             None => Vec::new(),
         };
-        self.lend_compare(runtime, handles, (written, clobbered), &parts)
+        self.lend_compare(background, runtime, handles, (written, clobbered), &parts)
     }
 
     pub(crate) fn restore_compare(

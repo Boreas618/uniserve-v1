@@ -992,7 +992,7 @@ impl WeightBinding {
     /// As [`Self::reserve_here`], or a peer's failure.
     pub(crate) fn reserve_serving(&self) -> Result<()> {
         let responses = self.ask_peers(None, || DataOperation::ReserveServing)?;
-        let here = self.reserve_here();
+        let here = self.reserve_here(background);
         both(here, expect_unit(responses)).map(drop)
     }
 

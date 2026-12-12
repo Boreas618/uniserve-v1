@@ -295,7 +295,7 @@ pub(super) fn compute(
         true => host::compare_parts(written, extents).and_then(|parts| {
             let mut host = lock(&loaded.host);
             let handles = loaded.registry.objects_mut().handles_mut();
-            compare.lend_compare(&mut host, handles, (written, &[]), &parts)
+            compare.lend_compare(background, &mut host, handles, (written, &[]), &parts)
         }),
         false => Ok(()),
     };

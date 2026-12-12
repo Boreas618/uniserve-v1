@@ -521,7 +521,9 @@ impl ModelRunner {
                 .map(|&device| {
                     let source = &source;
                     let variants = &variants;
-                    slot_ctx.spawn_scoped(scope, move || {
+                    let slot_ctx = slot_ctx.clone();
+                    background.spawn_scoped(std::thread::Builder::new(), scope, move |background| {
+                        let _ctx = slot_ctx.enter();
                         let images = compiler.images(background, device, source, variants)?;
                         let kernels = crate::profiling::markers::Kernels {
                             stamp: Arc::clone(&images[0]),
@@ -535,6 +537,7 @@ impl ModelRunner {
                 .into_iter()
                 .map(|handle| {
                     handle
+                        .map_err(|error| anyhow::anyhow!("starting a range markers load: {error}"))?
                         .join()
                         .map_err(|_| anyhow::anyhow!("loading range markers panicked"))?
                 })

@@ -76,7 +76,7 @@ pub(super) fn start_peer(
         // What attaches to the graphs precedes opening ranks and spawning workers, as on the
         // scheduler node.
         let (probing, markers) = if launch.engine_config.device.device != DeviceKind::Meta {
-            let (probing, markers) = instrument(
+            let (probing, markers) = instrument(background, 
                 launch,
                 model_runner,
                 crate::modules::kernels::compiler(),

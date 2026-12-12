@@ -1102,9 +1102,9 @@ impl EpochLoop {
             }
         };
         if let Some(idle) = idle_replies.filter(|waiters| !waiters.is_empty()) {
-            self.await_drain(epoch, drain_gen, DrainPoint::Idle, idle);
+            self.await_drain(background, epoch, drain_gen, DrainPoint::Idle, idle);
         }
-        self.await_drain(epoch, drain_gen, DrainPoint::Finished, replies);
+        self.await_drain(background, epoch, drain_gen, DrainPoint::Finished, replies);
     }
 
     fn draining_now(&self, generation: u64) -> bool {

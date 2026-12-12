@@ -93,9 +93,9 @@ impl EpochLoop {
             "a command of the process interface"
         );
         match kind {
-            command::Kind::Prepare(prepare) => self.prepare(prepare),
+            command::Kind::Prepare(prepare) => self.prepare(background, prepare),
             command::Kind::Switch(switch) => self.switch(switch.generation, switch.update),
-            command::Kind::Commit(commit) => self.commit(commit.update),
+            command::Kind::Commit(commit) => self.commit(background, commit.update),
             command::Kind::Rollback(rollback) => {
                 let reason = if rollback.reason.is_empty() {
                     "the daemon rolled the update back".to_owned()
@@ -116,13 +116,13 @@ impl EpochLoop {
                 }
                 match lifecycle::rollback(self.lifecycle, &mut self.generations.update, &reason) {
                     Ok((generation, executed)) => {
-                        self.roll_back(generation, executed, rollback.untrusted, reason);
+                        self.roll_back(background, generation, executed, rollback.untrusted, reason);
                     }
                     // A refusal answers the command's own update.
                     Err(report) => self.report(lifecycle::tagged(report, rollback.update)),
                 }
             }
-            command::Kind::Drain(drain) => self.drain(drain),
+            command::Kind::Drain(drain) => self.drain(background, drain),
             command::Kind::Promote(promote) => {
                 self.requests.recompute = promote.recompute;
                 let serving = lifecycle::serving(self.launch.engine, self.generations.generation);
@@ -190,7 +190,7 @@ impl EpochLoop {
                     next = prepare.update,
                     "a newer update's prepare commits the trial an ended update left"
                 );
-                self.commit(self.generations.updating);
+                self.commit(background, self.generations.updating);
             }
             None => {}
         }
@@ -348,8 +348,8 @@ impl EpochLoop {
         };
         self.dispatch(FnJob::new(
             Lane::Detached("work"),
-            move |_| prepare_generation(inputs),
-            move |result, proc: &mut EpochLoop| proc.prepared(generation, updating, result),
+            move |_| prepare_generation(background, inputs),
+            move |result, proc: &mut EpochLoop| proc.prepared(background, generation, updating, result),
         ));
     }
 
@@ -359,7 +359,7 @@ impl EpochLoop {
     fn load_modules(
         &mut self,
         generation: u64,
-        job: Box<dyn FnOnce() -> Result<()> + Send>,
+        job: Box<dyn FnOnce(&Background) -> Result<()> + Send>,
         reply: Sender<Result<()>>,
     ) {
         if let Some(reason) = self.lifecycle.boundary_refusal() {
@@ -376,13 +376,11 @@ impl EpochLoop {
             let _ = reply.send(Err(anyhow::anyhow!("the engine has not started")));
             return;
         };
+        // The load runs on the operations thread, whose capability its module loads use, at one
+        // batch boundary of every scheduler (none to pause when the engine has none).
         let schedulers = engine.inboxes();
-        if schedulers.is_empty() {
-            let _ = reply.send(job());
-            return;
-        }
-        self.dispatch(SilentJob::serial(move |_| {
-            let result = epoch::at_boundary(&schedulers, job);
+        self.dispatch(SilentJob::serial(move |background| {
+            let result = epoch::at_boundary(&schedulers, || job(background));
             let _ = reply.send(result);
         }));
     }
@@ -727,7 +725,7 @@ impl EpochLoop {
         } = prepared;
         self.generations.trial_sources = sources;
         if engine.peers.upstream.is_some() {
-            return self.switched(generation, (shaped, numerics), Ok(None));
+            return self.switched(background, generation, (shaped, numerics), Ok(None));
         }
         let kept_numerics = engine.schedulers.numerics;
         let schedulers = engine.inboxes();
@@ -766,7 +764,7 @@ impl EpochLoop {
                 )
             },
             move |result, proc: &mut EpochLoop| {
-                proc.switched(generation, (shaped.map(|s| *s), numerics), result);
+                proc.switched(background, generation, (shaped.map(|s| *s), numerics), result);
             },
         ));
     }
@@ -898,7 +896,7 @@ impl EpochLoop {
                     let reason = format!(
                         "generation {generation}'s buckets did not switch before its commit: {error:#}"
                     );
-                    let rolled = generation::rollback(
+                    let rolled = generation::rollback(background, 
                         &schedulers,
                         route.as_deref(),
                         (&workers, &binding),
@@ -950,7 +948,7 @@ impl EpochLoop {
             lifecycle::fault_on_trial(self.lifecycle, &mut self.generations.update)
         {
             let reason = format!("generation {generation}'s buckets did not switch: {reason}");
-            self.roll_back(generation, true, true, reason);
+            self.roll_back(background, generation, true, true, reason);
         }
     }
 
@@ -1012,7 +1010,7 @@ impl EpochLoop {
             return;
         }
         if let Some(prepare) = self.generations.waiting_prepare.take() {
-            self.prepare(prepare);
+            self.prepare(background, prepare);
         }
     }
 
@@ -1074,7 +1072,7 @@ impl EpochLoop {
         self.dispatch(FnJob::new(
             Lane::Serial,
             move |_| {
-                let rolled = generation::rollback(
+                let rolled = generation::rollback(background, 
                     &schedulers,
                     route.as_deref(),
                     (&workers, &binding),

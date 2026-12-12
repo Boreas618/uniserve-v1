@@ -362,7 +362,7 @@ impl ReclaimWatch {
     /// overlap without host-side head-of-line stalls or lock inversion.
     pub(crate) fn start(
         head: &StorageClient,
-        deliver: impl Fn(ReclaimSignal) + Send + 'static,
+        deliver: impl Fn(&platform::Background, ReclaimSignal) + Send + 'static,
     ) -> Result<Self> {
         head.enable_events();
         let slot_ctx = crate::process::control::host::EpochContext::current();
@@ -398,17 +398,21 @@ impl ReclaimWatch {
 
         let watch_copy_tx = local_copy_tx.clone();
         let watch_head = head.clone();
-        let thread = std::thread::Builder::new()
-            .name("head-reclaim-watch".into())
-            .spawn(move || {
+        // The watcher hands each signal its capability of background work: a reclaim releases
+        // free slabs and waits for the release thread, in the epoch's admission.
+        let admission = slot_ctx.admission();
+        let thread = platform::background::spawn(
+            std::thread::Builder::new().name("head-reclaim-watch".into()),
+            admission,
+            move |background| {
                 let _ctx = slot_ctx.enter();
                 while let Some(event) = watch_head.recv_event() {
                     match event {
                         Event::Reclaim { gpu, bytes } => {
-                            deliver(ReclaimSignal::Reclaim { gpu, bytes });
+                            deliver(background, ReclaimSignal::Reclaim { gpu, bytes });
                         }
                         Event::LiftReclaim { gpu } => {
-                            deliver(ReclaimSignal::LiftReclaim { gpu });
+                            deliver(background, ReclaimSignal::LiftReclaim { gpu });
                         }
                         Event::LocalCopy { number, spans } => {
                             let _ = watch_copy_tx.send((number, spans));
@@ -416,8 +420,9 @@ impl ReclaimWatch {
                         _ => {}
                     }
                 }
-            })
-            .context("spawning head reclaim watcher thread")?;
+            },
+        )
+        .context("spawning head reclaim watcher thread")?;
 
         let mut watch = Self {
             head: head.clone(),

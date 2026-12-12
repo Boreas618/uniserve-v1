@@ -892,7 +892,7 @@ pub(crate) fn start(
         let nvtx_ranges = Arc::new(AtomicBool::new(launch.engine_config.profiling.nvtx_ranges));
         let kernel_records = Arc::new(crate::profiling::kernel_records::KernelRecords::new());
         if let Some(channel) = upstream {
-            return start_peer(
+            return start_peer(background, 
                 launch,
                 startup,
                 (&model_runner, ranks),
@@ -936,7 +936,7 @@ pub(crate) fn start(
         // captures and instantiates, so instrument before opening ranks and spawning workers.
         let (probing, markers) = if !meta {
             let (probing, markers) =
-                instrument(launch, &model_runner, compiler.as_deref(), &store, &egress)?;
+                instrument(background, launch, &model_runner, compiler.as_deref(), &store, &egress)?;
             (Some(probing), markers)
         } else {
             (None, None)

@@ -480,7 +480,7 @@ impl Capturer {
                             let Ok(pjob) = priority_rx.recv() else {
                                 break;
                             };
-                            handle_priority(
+                            handle_priority(background, 
                                 pjob,
                                 device,
                                 (&mut instances, &mut trial_instances),
@@ -499,7 +499,7 @@ impl Capturer {
                     crossbeam_channel::select! {
                         recv(priority_rx) -> msg => {
                             let Ok(pjob) = msg else { break; };
-                            handle_priority(
+                            handle_priority(background, 
                                 pjob,
                                 device,
                                 (&mut instances, &mut trial_instances),
@@ -709,7 +709,7 @@ fn drain_priority(
     pending_drains: &mut Vec<(u64, std::sync::mpsc::SyncSender<()>)>,
 ) {
     while let Ok(pjob) = priority_rx.try_recv() {
-        handle_priority(
+        handle_priority(background, 
             pjob,
             device,
             (instances, trial_instances),
