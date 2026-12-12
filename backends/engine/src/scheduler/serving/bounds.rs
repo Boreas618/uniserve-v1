@@ -401,12 +401,11 @@ impl Scheduler {
     ) {
         self.allocator.bound(arena, Some(bytes));
         let mapping = self.running_owners().into_values().collect();
-        let held_at_start =
-            if !yields && (!self.tier.hosted.is_empty() || !self.tier.switch_hosted.is_empty()) {
-                self.held_hosted_keys_on_arena(arena)
-            } else {
-                HashSet::default()
-            };
+        let held_at_start = if !yields && self.tier.stores_any() {
+            self.held_hosted_keys_on_arena(arena)
+        } else {
+            HashSet::default()
+        };
         self.arenas.bounds.push(Bound {
             arena,
             bytes,
@@ -448,7 +447,7 @@ impl Scheduler {
         let mut eligible_ctxs: Vec<(usize, usize)> = Vec::new();
         for (group_idx, group) in self.groups.iter().enumerate() {
             for (ctx, &class) in self.arenas.contexts.iter().enumerate() {
-                if (!self.tier.hosted.contains(&class) && !self.tier.switch_hosted.contains(&class))
+                if !self.tier.stores_class(class)
                     || !group
                         .regions(class)
                         .iter()
@@ -523,7 +522,7 @@ impl Scheduler {
             // Only cached blocks no request maps lie past the bound: the shrink evicts them.
             return;
         }
-        if self.tier.hosted.is_empty() && self.tier.switch_hosted.is_empty() {
+        if !self.tier.stores_any() {
             self.unkept(arena, holders.len());
             return;
         }
@@ -787,7 +786,7 @@ impl Scheduler {
                     continue;
                 }
                 if !self.arenas.bounds[index].held_at_start.is_empty() {
-                    if self.tier.hosted.is_empty() && self.tier.switch_hosted.is_empty() {
+                    if !self.tier.stores_any() {
                         self.arenas.bounds[index].held_at_start.clear();
                         self.arenas.bounds[index].dirty_unheld.clear();
                     } else if self.offload_unheld_bound_blocks(arena) {

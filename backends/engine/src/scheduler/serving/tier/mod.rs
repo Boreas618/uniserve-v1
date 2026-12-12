@@ -80,6 +80,17 @@ pub(in crate::scheduler) struct TierState {
     pub(in crate::scheduler) hosted: Vec<u8>,
     /// Context classes temporarily attached to a switch-time host region when `host_tier = false`.
     pub(in crate::scheduler) switch_hosted: Vec<u8>,
+    /// The classes of `switch_hosted` whose host region takes no more stores
+    /// (`Message::CloseHost`): the switch that attached it ended while it still held blocks.
+    /// A hit loads such a block back, and the block leaves the host tier once the device holds
+    /// it again, so the cache the scheduler serves from is the steady state's.
+    pub(in crate::scheduler) closed: Vec<u8>,
+    /// The keys of the blocks the closed classes' host regions still hold. A
+    /// `Message::CloseHost` is answered once none is left.
+    pub(in crate::scheduler) closed_keys: HashSet<Key>,
+    /// The `Message::CloseHost` replies not yet sent: `true` once the closed regions hold no
+    /// block of this scheduler, `false` when the regions are stored to again or detached first.
+    pub(in crate::scheduler) pending_closes: Vec<Sender<bool>>,
     /// Calibrated host-link transfer rate (`bytes/s`) for load-phase lower-bound logging.
     pub(in crate::scheduler) host_link_bytes_per_second: Option<u64>,
     /// Keys the write policy offered to the host tier, each once.
@@ -130,6 +141,9 @@ impl TierState {
         Self {
             hosted,
             switch_hosted: Vec::new(),
+            closed: Vec::new(),
+            closed_keys: HashSet::new(),
+            pending_closes: Vec::new(),
             host_link_bytes_per_second: None,
             offered: HashSet::new(),
             unfilled_loaded: HashSet::new(),
@@ -157,8 +171,26 @@ impl TierState {
         self.hosted.contains(&class) || self.switch_hosted.contains(&class)
     }
 
+    /// Whether a block of `class` may be stored to a host tier now: the session's permanent
+    /// tier, or a switch-time host region that is not closed. Loads ask
+    /// [`Self::has_host_class`] instead, which a closed region still answers.
+    pub(in crate::scheduler) fn stores_class(&self, class: u8) -> bool {
+        self.hosted.contains(&class)
+            || (self.switch_hosted.contains(&class) && !self.closed.contains(&class))
+    }
+
+    /// Whether any class may be stored to a host tier now ([`Self::stores_class`]).
+    pub(in crate::scheduler) fn stores_any(&self) -> bool {
+        !self.hosted.is_empty()
+            || self
+                .switch_hosted
+                .iter()
+                .any(|class| !self.closed.contains(class))
+    }
+
     /// Attaches switch-time host offload/load for `classes` and records an optional calibrated
-    /// host-link transfer rate (`bytes/s`).
+    /// host-link transfer rate (`bytes/s`). An attach during a switch reclaim opens every closed
+    /// region to stores again, which answers the closes waiting on them with `false`.
     pub(in crate::scheduler) fn attach_switch_host(&mut self, classes: Vec<u8>, bps: Option<u64>) {
         for class in classes {
             if !self.hosted.contains(&class) && !self.switch_hosted.contains(&class) {
@@ -167,6 +199,20 @@ impl TierState {
         }
         if bps.is_some() {
             self.host_link_bytes_per_second = bps;
+        }
+        self.closed.clear();
+        self.end_closes();
+    }
+
+    /// Answers the pending closes with `false` once no class is closed any more: the regions
+    /// were opened to stores again or detached, so their blocks are not the closes' to wait for.
+    fn end_closes(&mut self) {
+        if !self.closed.is_empty() {
+            return;
+        }
+        self.closed_keys.clear();
+        for reply in self.pending_closes.drain(..) {
+            let _ = reply.send(false);
         }
     }
 }
@@ -328,54 +374,15 @@ impl Scheduler {
         } else {
             self.tier.switch_hosted.retain(|c| !classes.contains(c));
         }
+        let TierState {
+            closed,
+            switch_hosted,
+            ..
+        } = &mut self.tier;
+        closed.retain(|class| switch_hosted.contains(class));
+        self.tier.end_closes();
 
-        // Abort any unsubmitted queued stores for classes that no longer have an attached host
-        // tier so pending eviction-demotions fall back immediately instead of targeting a detached
-        // host region.
-        let detached_buckets: Vec<(GroupId, u8)> = self
-            .tier
-            .pending_stores
-            .keys()
-            .copied()
-            .filter(|(_, class)| !self.tier.has_host_class(*class))
-            .collect();
-        let mut aborted_stores = Vec::new();
-        for bucket in detached_buckets {
-            if let Some(queue) = self.tier.pending_stores.remove(&bucket) {
-                aborted_stores.extend(queue);
-            }
-        }
-        if !aborted_stores.is_empty() {
-            self.stored(
-                aborted_stores
-                    .into_iter()
-                    .map(|key| (key, StoreEnd::Failed)),
-            );
-        }
-
-        // Fast-circuit any queued `DemoteUnheld` blocks for classes that no longer have an
-        // attached host tier directly into `Input::Reclaim` so the caller can reclaim GPU pages
-        // without waiting on a detached host region.
-        let mut detached_demote = false;
-        let hosted = &self.tier.hosted;
-        let switch_hosted = &self.tier.switch_hosted;
-        for demote in self.tier.demoting_unheld.values_mut() {
-            let detached_keys: Vec<(GroupId, u8)> = demote
-                .queued_demotes
-                .keys()
-                .copied()
-                .filter(|(_, class)| !hosted.contains(class) && !switch_hosted.contains(class))
-                .collect();
-            for bucket in detached_keys {
-                demote.failed_buckets.insert(bucket);
-                detached_demote = true;
-            }
-        }
-        if detached_demote {
-            self.advance_demote_unheld();
-            self.flush_evicts();
-            self.reply_to_demote();
-        }
+        self.abort_unstorable();
 
         // Abort any paused `loading.short` entries for detached classes so they cannot stall
         // detach waiting for future device room or submit `Request::Load` after detach.
@@ -419,6 +426,150 @@ impl Scheduler {
         self.forget_detached_tier_blocks();
         self.tier.pending_detaches.push((classes, reply));
         self.try_finish_detach_host();
+    }
+
+    /// `Message::CloseHost`: the switch that attached the switch-time host regions ended. Every
+    /// class of them takes no more stores from now on ([`TierState::stores_class`]); the stores
+    /// and unheld demotions still queued for them fall back to reclaiming device pages, as for
+    /// a class without a host tier. The blocks the regions hold stay loadable: a request that
+    /// hits one loads it back ([`Self::leave_closed_host`]). `reply` is answered `true` once the
+    /// regions hold no block of this scheduler and no store into them is in flight, so the
+    /// caller may detach them, or `false` when they are opened again or detached first.
+    pub(in crate::scheduler) fn close_host(&mut self, reply: Sender<bool>) {
+        self.tier.closed = self.tier.switch_hosted.clone();
+        if self.tier.closed.is_empty() {
+            // Nothing is attached: there is no region for the caller to detach on this reply.
+            let _ = reply.send(false);
+            return;
+        }
+
+        self.abort_unstorable();
+
+        // The closed regions' blocks: one a device still holds too needs its host copy no
+        // longer and leaves the host tier now; the others wait in the regions for a hit.
+        let contexts = self.serving.contexts();
+        let (on_device, host_only): (Vec<Key>, Vec<Key>) = contexts
+            .tier_blocks()
+            .filter(|(_, shared)| {
+                self.arenas
+                    .contexts
+                    .get(shared.ctx)
+                    .is_some_and(|class| self.tier.closed.contains(class))
+            })
+            .map(|(digest, _)| Key(digest.0))
+            .partition(|key| {
+                let digest = hlse_core::key::Key(key.0);
+                (0..self.groups.len()).any(|group| {
+                    contexts
+                        .shared_entry(group, &digest)
+                        .is_some_and(|shared| shared.id.is_some())
+                })
+            });
+        self.tier.closed_keys = on_device.iter().chain(&host_only).copied().collect();
+
+        self.tier.pending_closes.push(reply);
+        self.leave_closed_host(on_device);
+        self.try_finish_close_host();
+    }
+
+    /// The blocks `keys` are on the device again (a load ended): those a closed host region
+    /// held leave the host tier, so a later eviction of them is the steady state's, and the
+    /// closes waiting for the regions to empty are answered once the last one left.
+    pub(in crate::scheduler) fn leave_closed_host(&mut self, keys: impl IntoIterator<Item = Key>) {
+        if self.tier.closed.is_empty() {
+            return;
+        }
+        let digests: Vec<hlse_core::key::Key> = keys
+            .into_iter()
+            .filter(|key| self.tier.closed_keys.remove(key))
+            .map(|key| {
+                self.tier.offered.remove(&key);
+                hlse_core::key::Key(key.0)
+            })
+            .collect();
+        if digests.is_empty() {
+            return;
+        }
+
+        self.take(Input::ForgetTier { digests });
+        self.perform();
+        self.try_finish_close_host();
+    }
+
+    /// Answers the pending closes with `true` once the closed host regions hold no block of
+    /// this scheduler and no store into a closed class is still in flight (one that ends held
+    /// adds its block to the regions, [`Self::stored`]).
+    pub(in crate::scheduler) fn try_finish_close_host(&mut self) {
+        if self.tier.pending_closes.is_empty() || !self.tier.closed_keys.is_empty() {
+            return;
+        }
+        let storing_closed = self.tier.storing.values().any(|store| {
+            self.blocks
+                .catalogue
+                .class_of(store.block())
+                .is_some_and(|class| self.tier.closed.contains(&class))
+        });
+        if storing_closed {
+            return;
+        }
+        for reply in self.tier.pending_closes.drain(..) {
+            let _ = reply.send(true);
+        }
+    }
+
+    /// Aborts what is queued for classes that take no store ([`TierState::stores_class`]): the
+    /// stores not yet submitted end as failed, so pending eviction-demotions fall back at once,
+    /// and the unheld demotions queued for them reclaim their blocks' device pages directly.
+    fn abort_unstorable(&mut self) {
+        let detached_buckets: Vec<(GroupId, u8)> = self
+            .tier
+            .pending_stores
+            .keys()
+            .copied()
+            .filter(|(_, class)| !self.tier.stores_class(*class))
+            .collect();
+        let mut aborted_stores = Vec::new();
+        for bucket in detached_buckets {
+            if let Some(queue) = self.tier.pending_stores.remove(&bucket) {
+                aborted_stores.extend(queue);
+            }
+        }
+        if !aborted_stores.is_empty() {
+            self.stored(
+                aborted_stores
+                    .into_iter()
+                    .map(|key| (key, StoreEnd::Failed)),
+            );
+        }
+
+        // Fast-circuit any queued `DemoteUnheld` blocks for classes that take no store directly
+        // into `Input::Reclaim` so the caller can reclaim GPU pages without waiting on a host
+        // region that is detached or closed.
+        let mut detached_demote = false;
+        let tier = &self.tier;
+        let unstorable: Vec<(u8, (GroupId, u8))> = tier
+            .demoting_unheld
+            .iter()
+            .flat_map(|(&region, demote)| {
+                demote
+                    .queued_demotes
+                    .keys()
+                    .copied()
+                    .filter(|(_, class)| !tier.stores_class(*class))
+                    .map(move |bucket| (region, bucket))
+            })
+            .collect();
+        for (region, bucket) in unstorable {
+            if let Some(demote) = self.tier.demoting_unheld.get_mut(&region) {
+                demote.failed_buckets.insert(bucket);
+                detached_demote = true;
+            }
+        }
+        if detached_demote {
+            self.advance_demote_unheld();
+            self.flush_evicts();
+            self.reply_to_demote();
+        }
     }
 
     /// Whether any host-tier `Store` or `Load` targeting a detached class matching `filter`
@@ -469,6 +620,12 @@ impl Scheduler {
             self.tier.unfilled_loaded.remove(&key);
         }
         if !digests.is_empty() {
+            tracing::info!(
+                scheduler = self.policy.index,
+                forgotten = digests.len(),
+                "the host tier of these blocks' classes is detached: the scheduler forgets the \
+                 blocks only the host held"
+            );
             self.take(Input::ForgetTier { digests });
             self.perform();
         }

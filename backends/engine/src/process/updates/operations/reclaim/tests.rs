@@ -1748,7 +1748,8 @@ fn build_switch_host_plans_sizes_exact_unheld_tail_and_respects_budget_and_host_
 /// `Message::DetachHost`, fans `DataOperation::DetachHost` out to peers, detaches the region on
 /// the `StorageServer`, and clears `switch_host.has_attached_hosts()` with zero leaks.
 #[test]
-fn reclaim_with_host_tier_false_attaches_switch_host_offloads_unheld_tail_and_detaches_on_lift() {
+fn reclaim_with_host_tier_false_attaches_switch_host_offloads_unheld_tail_and_detaches_once_emptied()
+ {
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1947,6 +1948,8 @@ fn reclaim_with_host_tier_false_attaches_switch_host_offloads_unheld_tail_and_de
 
     let sched_events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
     let sched_events_bg = Arc::clone(&sched_events);
+    // The scheduler's unanswered `CloseHost`: the test answers it once "the last block left".
+    let (close_seen_tx, close_seen_rx) = crossbeam_channel::bounded(1);
     let (sched_tx, sched_rx) = crossbeam_channel::unbounded();
     let sched_thread = std::thread::spawn(move || {
         use storage::Interest;
@@ -2023,6 +2026,10 @@ fn reclaim_with_host_tier_false_attaches_switch_host_offloads_unheld_tail_and_de
                     lock(&sched_events_bg).push("detach_host");
                     let _ = reply.send(());
                 }
+                Message::CloseHost(reply) => {
+                    lock(&sched_events_bg).push("close_host");
+                    let _ = close_seen_tx.send(reply);
+                }
                 Message::Resize(_, units, reply) => {
                     let _ = reply.send(units);
                 }
@@ -2057,8 +2064,8 @@ fn reclaim_with_host_tier_false_attaches_switch_host_offloads_unheld_tail_and_de
         "scheduler must receive AttachHost before DemoteUnheld and Bound"
     );
 
-    // Once solo (`has_other_epoch = false`), `lift_reclaim` cleanly detaches the temporary host
-    // region on scheduler, peer, and StorageServer, clearing `has_attached_hosts()`.
+    // Once solo (`has_other_epoch = false`), `lift_reclaim` signals growth and leaves the
+    // temporary host region attached: the blocks offloaded to it are still the epoch's.
     has_other_epoch.store(false, Ordering::Release);
     let (lift_gen, _, _) = lock(&switch_host).clear_pending_with_regions(gpu);
     let should_grow = lift_reclaim(
@@ -2069,20 +2076,58 @@ fn reclaim_with_host_tier_false_attaches_switch_host_offloads_unheld_tail_and_de
         gpu,
         lift_gen,
     )
-    .expect("lift_reclaim detaches temporary host cleanly");
+    .expect("lift_reclaim succeeds once solo");
     assert!(
         should_grow,
-        "solo lift_reclaim must signal unified growth state machine after detaching host"
+        "solo lift_reclaim must signal unified growth state machine"
     );
+    assert!(
+        lock(&switch_host).has_attached_hosts(),
+        "lifting the reclaim must not detach a host region that may still hold blocks"
+    );
+
+    // The switch ended: the region is closed to stores and stays attached while the scheduler
+    // still holds blocks in it. It is detached on scheduler, peer, and StorageServer only once
+    // the scheduler answers that the last block left.
+    std::thread::scope(|scope| {
+        let closing = scope.spawn(|| {
+            close_switch_hosts(
+                std::slice::from_ref(&sched_tx),
+                &head,
+                &binding,
+                &switch_host,
+                &config,
+            )
+        });
+
+        let close_reply: Sender<bool> = close_seen_rx.recv().expect("the scheduler is closed");
+        assert!(
+            lock(&switch_host).has_attached_hosts(),
+            "a closed host region stays attached while it holds blocks"
+        );
+        assert!(lock(&peer_detached).is_empty());
+
+        close_reply.send(true).unwrap();
+        closing
+            .join()
+            .unwrap()
+            .expect("the emptied host region detaches cleanly");
+    });
 
     assert!(
         !lock(&switch_host).has_attached_hosts(),
-        "lift_reclaim must clear all temporary switch-time host records once solo"
+        "the emptied host region's records must be cleared"
     );
     assert_eq!(*lock(&peer_detached), attached_names);
     assert_eq!(
         *lock(&sched_events),
-        vec!["attach_host", "demote_unheld", "bound", "detach_host"]
+        vec![
+            "attach_host",
+            "demote_unheld",
+            "bound",
+            "close_host",
+            "detach_host"
+        ]
     );
 
     drop(sched_tx);
