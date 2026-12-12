@@ -169,24 +169,31 @@ impl ChatEngine {
         self.processors.open(modules)
     }
 
-    /// The chat engine of the deployment `config` states: its checkpoint and the base release
-    /// it continues, whether it serves video, its context length and its chat options
+    /// The chat engine of the deployment `config` states: the checkpoint its model reads
+    /// (`ranks::read_checkpoint`, with the base release it continues and the weight adapter fused
+    /// into it), whether it serves video, its context length and its chat options
     /// ([`Self::load`]). Every engine loads it before it starts serving, its tokenizer read once.
+    ///
+    /// # Errors
+    ///
+    /// A checkpoint that does not open, or a weight adapter its fusion refuses (one whose
+    /// directory holds no contract of the student it is).
     pub(in crate::process) fn of(
         config: &proto::config::EngineConfig,
         store: std::sync::Arc<crate::stats::Store>,
         egress: std::sync::Arc<dyn registry::Egress>,
-    ) -> Self {
+    ) -> anyhow::Result<Self> {
         let model = &config.model;
-        Self::load_with_store(
-            Path::new(&model.model),
+        let checkpoint = crate::process::topology::ranks::read_checkpoint(config)?;
+        Ok(Self::load_with_store(
+            &checkpoint,
             model.base.as_deref().map(Path::new),
             crate::process::ingress::video::serves(config),
             model.max_model_len,
             &config.chat,
             store,
             egress,
-        )
+        ))
     }
 
     /// Loads the tokenizer, generation defaults and multimodal image processor of the checkpoint
@@ -208,7 +215,7 @@ impl ChatEngine {
         chat: &hlse::processor::ChatOptions,
     ) -> Self {
         Self::load_with_store(
-            checkpoint_dir,
+            &weights::Checkpoint::config_only(checkpoint_dir),
             base,
             video,
             configured_max_model_len,
@@ -218,8 +225,11 @@ impl ChatEngine {
         )
     }
 
+    /// Loads the chat engine of `checkpoint`, the checkpoint the deployment's model reads: the
+    /// tokenizer, generation defaults and configuration of its own directory, and its model
+    /// packages' processors, which read its files as the model does ([`Processors::new`]).
     fn load_with_store(
-        checkpoint_dir: &Path,
+        checkpoint: &weights::Checkpoint,
         base: Option<&Path>,
         video: bool,
         configured_max_model_len: u32,
@@ -227,6 +237,7 @@ impl ChatEngine {
         store: std::sync::Arc<crate::stats::Store>,
         egress: std::sync::Arc<dyn registry::Egress>,
     ) -> Self {
+        let checkpoint_dir = checkpoint.root();
         let config_text = read_optional(checkpoint_dir, CONFIG);
         let tokenizer_config_text = read_optional(checkpoint_dir, TOKENIZER_CONFIG);
         let generation_config = read_optional(checkpoint_dir, GENERATION_CONFIG)
@@ -274,7 +285,7 @@ impl ChatEngine {
         Self {
             tokenizer,
             tokenizer_error,
-            processors: Processors::with_store(checkpoint_dir, base, video, chat, store, egress),
+            processors: Processors::with_store(checkpoint, base, video, chat, store, egress),
             generation_config,
             max_model_len,
             max_token_id,

@@ -628,7 +628,7 @@ impl EpochLoop {
             egress,
             work_threads,
             query_threads,
-        );
+        )?;
         let telemetry =
             telemetry::Telemetry::new(store, watchdog_timeout, report_period, join_timeout)?;
         let (start_cancel_tx, start_cancel_rx) = crossbeam_channel::bounded(0);

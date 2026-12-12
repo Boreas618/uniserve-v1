@@ -867,8 +867,10 @@ pub(crate) fn drafter_identity(
 /// `speculative.model_dir` states as a checkpoint of its own composed as its `drafter` component
 /// and the weight adapter `model.lora_path` states fused into it ([`adapted`]); its configuration
 /// alone under `load_format = "dummy"`, which reads no weight to fuse an adapter into. A rank
-/// opens its model over it, and the schedulers ask theirs what each request computes next, so
-/// both read the adapter's files (its student's contract) beside the checkpoint's.
+/// opens its model over it, the schedulers ask theirs what each request computes next, and the
+/// request processors (`package::processor::Processors`) lower requests and state the
+/// deployment's capabilities over it, so all three read the adapter's files (its student's
+/// contract) beside the checkpoint's.
 ///
 /// # Errors
 ///
@@ -911,8 +913,8 @@ pub(crate) fn read_checkpoint(config: &proto::config::EngineConfig) -> Result<we
 /// # Errors
 ///
 /// A model that declares no adapter format, an adapter that does not open or whose directory holds
-/// no file beside its container (the student's contract), a checkpoint that states a file of the
-/// adapter's directory, no stage or several the deployment reads that hold what the adapter edits,
+/// no contract of the student it is (`AdapterFormat::contract`), a checkpoint that states a file
+/// of the adapter's directory, no stage or several the deployment reads that hold what the adapter edits,
 /// or a fusion the stage refuses (a delta of other extents, an assignment of a tensor it holds).
 fn adapted(
     checkpoint: weights::Checkpoint,
@@ -944,13 +946,20 @@ fn adapted_with_format(
 ) -> Result<weights::Checkpoint> {
     let adapter = weights::Adapter::open(&weights::Source::Local(directory.to_path_buf()), format)?;
 
+    // An adapter states the student it is (its contract, in the file its format names) beside
+    // its container; without one the model would find no contract over the release and run the
+    // student's weights on the release's own schedule.
+    if !directory.join(&format.contract).is_file() {
+        bail!(
+            "the adapter's directory holds no {}, the contract of the student it is",
+            format.contract
+        );
+    }
+
     // The files the adapter's directory presents over the checkpoint's root: its container is
-    // read as the adapter, every other visible file in place of the checkpoint's own. An
-    // adapter states the student it is (its contract) beside its container; without one the
-    // model would read the release's own schedule for the student's weights.
+    // read as the adapter, every other visible file in place of the checkpoint's own.
     let listed =
         std::fs::read_dir(directory).with_context(|| format!("listing {}", directory.display()))?;
-    let mut presented = 0_usize;
     for entry in listed {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -966,13 +975,6 @@ fn adapted_with_format(
                  the student it is: an adapter is fused into a release, not into an export"
             );
         }
-        presented += 1;
-    }
-    if presented == 0 {
-        bail!(
-            "the adapter's directory holds only {}, and no contract of the student it is",
-            format.file
-        );
     }
 
     if !checkpoint.is_pipeline() {
@@ -1213,6 +1215,7 @@ mod tests {
         AdapterFormat {
             format: "test-lora-v1".to_owned(),
             file: "adapter_model.safetensors".to_owned(),
+            contract: "contract.json".to_owned(),
             rules: vec![
                 rule(".lora_A.weight", "weight", AdapterRole::Down),
                 rule(".lora_B.weight", "weight", AdapterRole::Up),
@@ -1323,6 +1326,27 @@ mod tests {
         assert!(
             adapted_with_format(opened, adapter.path(), &format, &config).is_err(),
             "an adapter of other extents is refused at load"
+        );
+    }
+
+    /// An adapter directory that holds its container and another file but not the contract its
+    /// format names is refused: the model would otherwise run the student's weights on the
+    /// release's own schedule.
+    #[test]
+    fn an_adapter_without_the_contract_of_its_student_is_refused() {
+        let format = test_adapter_format();
+        let (model, adapter) = checkpoint_and_adapter(3);
+        std::fs::remove_file(adapter.path().join(&format.contract)).unwrap();
+        std::fs::write(adapter.path().join("provenance.json"), "{}").unwrap();
+        let config = deployment(model.path(), adapter.path());
+        let opened = weights::Checkpoint::open(model.path()).unwrap();
+
+        let Err(refused) = adapted_with_format(opened, adapter.path(), &format, &config) else {
+            panic!("an adapter without its contract is refused");
+        };
+        assert!(
+            refused.to_string().contains("contract.json"),
+            "the refusal names the missing contract: {refused}"
         );
     }
 }
