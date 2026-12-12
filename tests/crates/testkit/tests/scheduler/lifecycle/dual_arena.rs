@@ -4,8 +4,9 @@ use std::time::Duration;
 
 use crossbeam_channel::bounded;
 use engine::scheduler::{Bounded, Message, Output};
+use hlse_core::contexts::ContextDecl;
 use proto::request::{Event, FinishReason, MigrationCause, RequestId};
-use storage::runtime::{Completion, Request};
+use storage::runtime::{Completion, Location, Request};
 
 use crate::harness::{BLOCK, Deployment, Harness, KV_UNIT, sharing, token};
 
@@ -638,6 +639,126 @@ fn dual_arena_immutable_publish_takes_rw_surplus_without_starving_running_reques
         pool_units,
         "the shifts map no segment beyond the pool"
     );
+}
+
+/// A running request's published blocks that left its sliding window are cached blocks no
+/// request holds, though the request that published them still runs. The read-only half gives
+/// its tail to the writable half as the update thread shrinks a donor: it asks the tail's state
+/// (`Message::InspectTail`) and resizes the half down to the units no running request's page
+/// reaches past (`Message::Resize`). That tail state does not count the request's unheld blocks
+/// as its pages, the resize evicts them, and the request decodes on to its last token with the
+/// blocks of its window kept.
+#[test]
+fn a_running_request_s_blocks_past_its_window_leave_the_read_only_tail_to_a_shrink() {
+    // The window spans two blocks; the request holds the published blocks that overlap it, at
+    // most one block more.
+    const WINDOW: usize = 2 * BLOCK as usize;
+    const HELD: usize = WINDOW / BLOCK as usize + 1;
+    // Each block is one page of one unit; the read-only half holds eight blocks, so the request
+    // fills it and then recycles it, its least recently used unheld blocks first.
+    const RO_UNITS: u32 = 8;
+    const TARGET_UNITS: u32 = RO_UNITS / 2;
+    const TOKENS: usize = 120;
+    let mut harness = Deployment::tokens()
+        .cache(&[(ContextDecl::windowed(WINDOW), BLOCK)])
+        .kv_units(16)
+        .dual_arena(RO_UNITS)
+        .kv_limit(16 + RO_UNITS)
+        .build();
+    let rw = harness.region("kv-0");
+    let ro = harness.region("kv-0-ro");
+    harness.apply(Message::PoolCapacity(rw, 16 + RO_UNITS, 1));
+
+    let id = harness.submit(token(1, 8, TOKENS));
+    let mut seen_outputs = harness.outputs().len();
+    let mut shrunk = None;
+    for _ in 0..2000 {
+        harness.step();
+        // The writable half gives the read-only half no segment, as when running requests pin
+        // its tail: the update thread cancels every such expansion with the donor pinned, and
+        // the read-only half recycles its own cached blocks.
+        let flights: Vec<_> = harness.outputs()[seen_outputs..]
+            .iter()
+            .filter_map(|out| match out {
+                Output::ExpandArena {
+                    target, flight_id, ..
+                } if *target == ro => Some(*flight_id),
+                _ => None,
+            })
+            .collect();
+        seen_outputs = harness.outputs().len();
+        for flight_id in flights {
+            harness.apply(Message::CancelExpand {
+                target: ro,
+                flight_id,
+                free_units: None,
+                donor_pinned: true,
+            });
+        }
+        if harness.terminal(id).is_some() {
+            break;
+        }
+        if shrunk.is_some() {
+            continue;
+        }
+
+        // The pages of the request's latest publishes, those its window may still hold, each
+        // the destination of a publish's move from the writable half.
+        let published: Vec<u64> = harness
+            .pool
+            .completions()
+            .iter()
+            .filter_map(|(_, _, completion)| match completion {
+                Completion::Move {
+                    page,
+                    to: Location::Page(dst),
+                    ..
+                } if page.arena == u32::from(rw) && dst.arena == u32::from(ro) => {
+                    Some(dst.offset + dst.bytes)
+                }
+                _ => None,
+            })
+            .collect();
+        let held_reach = published.iter().rev().take(HELD).max().copied();
+        let recycled = published.len() > RO_UNITS as usize + HELD;
+        if !recycled || held_reach.is_none_or(|reach| reach > u64::from(TARGET_UNITS) * KV_UNIT) {
+            continue;
+        }
+
+        // Every block past the target is one the request published and no longer holds.
+        let (inspect_tx, inspect_rx) = bounded(1);
+        harness.apply(Message::InspectTail(ro, TARGET_UNITS, inspect_tx));
+        harness.run_until(20, |_| !inspect_rx.is_empty());
+        let tail = inspect_rx.try_recv().expect("InspectTail replied");
+        assert!(
+            tail.running_reach <= TARGET_UNITS,
+            "blocks the running request no longer holds count as its pages: {tail:?}"
+        );
+        let (resize_tx, resize_rx) = bounded(1);
+        harness.apply(Message::Resize(ro, TARGET_UNITS, resize_tx));
+        harness.run_until(20, |_| !resize_rx.is_empty());
+        let reached = resize_rx.try_recv().expect("Resize replied");
+        // The segments the read-only half gave up move to the writable half.
+        let (grow_tx, grow_rx) = bounded(1);
+        harness.apply(Message::Resize(rw, 16 + RO_UNITS - reached, grow_tx));
+        harness.run_until(20, |_| !grow_rx.is_empty());
+        let _ = grow_rx.try_recv();
+        shrunk = Some(reached);
+    }
+
+    let reached = shrunk.expect("the request recycled the read-only half below the target");
+    assert!(
+        reached <= TARGET_UNITS,
+        "the read-only half kept unheld blocks past the target: {reached}"
+    );
+    assert!(
+        harness.finished_with(id, FinishReason::MaxTokens),
+        "{:?}\n{}",
+        harness.terminal(id),
+        harness.summary()
+    );
+    assert_eq!(harness.tokens(id).len(), TOKENS);
+    assert_eq!(harness.failure(), None);
 }
 
 /// When `rw` hits a shortage and `ExpandArena { target: rw, donor: ro }` returns unchanged
