@@ -634,7 +634,7 @@ impl ModelRunner {
             weights,
             experts,
             drafts,
-            |modules, architecture, placement, loader, bracketed, format, drafts| {
+            |modules, architecture, placement, loader, bracketed, drafts| {
                 crate::package::load_with_format(
                     background,
                     modules,
@@ -642,7 +642,6 @@ impl ModelRunner {
                     placement,
                     loader,
                     bracketed,
-                    format,
                     drafts,
                 )
             },
@@ -664,7 +663,7 @@ impl ModelRunner {
             weights,
             experts,
             drafts,
-            |modules, architecture, placement, loader, bracketed, format, drafts| {
+            |modules, architecture, placement, loader, bracketed, drafts| {
                 crate::package::open_with_format(
                     background,
                     modules,
@@ -672,7 +671,6 @@ impl ModelRunner {
                     placement,
                     loader,
                     bracketed,
-                    format,
                     drafts,
                 )
             },
@@ -692,7 +690,6 @@ impl ModelRunner {
             crate::package::Placement<'_>,
             &weights::CheckpointLoader<'_>,
             &[String],
-            &str,
             (u32, &hlse::progress::Acceptance),
         ) -> weights::Result<T>,
     ) -> Result<T> {
@@ -745,7 +742,12 @@ impl ModelRunner {
         Ok(open(
             (&built, module.as_ref()),
             &architecture,
-            (&opened, mesh, (&self.member.blocks, &unread), experts),
+            (
+                (&opened, load_format),
+                mesh,
+                (&self.member.blocks, &unread),
+                experts,
+            ),
             &loader,
             &crate::probes::Probing::module_functions_for(
                 builtins,
@@ -753,7 +755,6 @@ impl ModelRunner {
                 &Arc::new(crate::stats::Store::new()),
                 &(Arc::new(registry::Unreachable) as Arc<dyn registry::Egress>),
             ),
-            load_format,
             (drafts, &acceptance),
         )?)
     }
