@@ -29,6 +29,7 @@ use ::storage::protocol::{
 use hlse_core::device_storage::{Done, Move};
 
 use super::ledger::{Answer, Backing, Input, refused};
+use super::succession::MustBeEmpty;
 use super::{Handling, Server, invalid};
 use crate::ClientId;
 
@@ -64,12 +65,19 @@ struct Moving {
     freeing: Vec<u64>,
 }
 
-impl Moves {
-    /// Whether no move is under way.
-    pub(super) fn is_empty(&self) -> bool {
-        self.active.is_empty() && self.allocating.is_empty()
+impl MustBeEmpty for Moves {
+    fn is_empty(&self) -> bool {
+        let Self {
+            next: _,
+            active,
+            allocating,
+            copying,
+        } = self;
+        active.is_empty() && allocating.is_empty() && copying.is_empty()
     }
+}
 
+impl Moves {
     /// Whether a weight move awaits the Transfer Server's allocation of `storage`.
     pub(super) fn has_allocating(&self, storage: u64) -> bool {
         self.allocating.contains_key(&storage)
@@ -121,7 +129,7 @@ impl Server {
         if !to_host && let Some(dep_id) = self.store.names.find_deployment(deployment) {
             let mut seen = std::collections::BTreeSet::new();
             let mut gpu_demands = Vec::new();
-            for ((_, loc), tensor) in self.store.ledger.list_tensors() {
+            for ((_, loc), tensor) in self.store.ledger().list_tensors() {
                 if *loc < super::ledger::GPUS {
                     continue;
                 }
@@ -135,7 +143,7 @@ impl Server {
                 if !seen.insert(tensor.storage) {
                     continue;
                 }
-                if let Some(storage) = self.store.ledger.storage(tensor.storage)
+                if let Some(storage) = self.store.ledger().storage(tensor.storage)
                     && let Some(origin) = storage.origin
                     && origin < super::ledger::GPUS
                 {
@@ -146,7 +154,7 @@ impl Server {
                 if self.transfers.awaiting_measurement() {
                     return Ok(Handling::Wait);
                 }
-                if self.transfers.client.is_none() {
+                if self.transfers.client().is_none() {
                     return Err(super::transfers::unavailable());
                 }
                 let per_gpu_bytes = self.align_gpu_demands(gpu_demands)?;
@@ -210,13 +218,13 @@ impl Server {
         // or exec is still coming up, roll back the ledger's move records and wait for it to
         // connect rather than refusing the move. A host that cannot hold every host copy of an
         // offload takes none. Either way every copy fails, and nothing moves.
-        if self.transfers.client.is_none() && self.transfers.starting() {
+        if self.transfers.client().is_none() && self.transfers.starting() {
             for copy in copies {
                 self.report(copy.failed());
             }
             return Ok(Handling::Wait);
         }
-        let refusal = if self.transfers.client.is_none() {
+        let refusal = if self.transfers.client().is_none() {
             Some(super::transfers::unavailable())
         } else if to_host {
             self.admit_host(copies.iter().map(Move::bytes).sum()).err()
@@ -286,7 +294,7 @@ impl Server {
                 }
             }
             Location::Device { gpu } => {
-                let Some(transfer_server) = self.transfers.client else {
+                let Some(transfer_server) = self.transfers.client() else {
                     self.end_copy(tag, copy, None, Some(super::transfers::unavailable().1));
                     return;
                 };
@@ -410,7 +418,7 @@ impl Server {
             .is_some_and(|moving| moving.to_host);
         if failure.is_none()
             && to_host
-            && let Some(backing) = self.store.storages.get(&copy.target())
+            && let Some(backing) = self.store.storage(&copy.target())
             && let Err(error) = crate::memory::seal_read_only(&backing.descriptor)
         {
             failure = Some(format!("sealing the host copy read-only: {error}"));
@@ -436,7 +444,7 @@ impl Server {
         moving.pending -= 1;
         // The source an offload's copy left, freed by the ledger just now, is the move's to wait
         // for, not the Transfer Server's report this end came in.
-        if let Some(freeing) = &mut self.transfers.freeing {
+        if let Some(freeing) = &mut self.transfers.in_flight.freeing {
             moving.freeing.append(freeing);
         }
         match (answer, failure) {

@@ -588,13 +588,25 @@ impl Process {
     /// running one ([`Self::pid`], [`Self::pidfd`]). Kills and reaps the spawned child if
     /// setting up the channel or sending the launch fails.
     pub(super) fn start_due(&mut self, program: &Program) -> Option<Connection> {
+        self.start_due_with(program, |_| {})
+    }
+
+    /// Like [`Self::start_due`], running `prepare` on the [`Launch`] payload immediately before
+    /// spawning the new process (strictly after any previous child process has been reaped via its
+    /// `pidfd`).
+    pub(super) fn start_due_with(
+        &mut self,
+        program: &Program,
+        prepare: impl FnOnce(&mut Launch),
+    ) -> Option<Connection> {
         if !self.allow_restart {
             return None;
         }
-        let launch = self.launch.as_ref()?;
         if self.running.is_some() || !self.restart.fired() {
             return None;
         }
+        let launch = self.launch.as_mut()?;
+        prepare(launch);
         let child = launch.child();
         let started = UnixStream::pair().and_then(|(ours, theirs)| {
             let process = program.spawn(&child_entry(theirs.as_raw_fd()), &[theirs.as_fd()])?;
@@ -805,7 +817,7 @@ pub(crate) mod tests {
         service::shell::testing::install("child::tests::supervisor_shell")
     }
 
-    fn test_launch() -> Launch {
+    pub(crate) fn test_launch() -> Launch {
         Launch::Connector {
             node: "node".to_owned(),
             settings: ::storage::connector::Settings {

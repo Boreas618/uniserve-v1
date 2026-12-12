@@ -26,10 +26,10 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, Result};
 use crate::protocol::{
     Claim, Claimant, ClientMessage, Event, Extent, Hello, Key, KvProgram, Lent, Link, Listing,
-    Location, Mode, PeerSecret, Priority, ProgramRecord, ProgramStart, Quota, RESPONSE, Refusal,
-    Registration, Request, Response, RetainedWeights, Role, Rounds, Scope, Segment, ServerMessage,
-    Span, StorageRecord, StorageTag, TaskStatus, TensorRecord, Tensors, Throttle, UnitLayout,
-    UnitRun, Usage, VERSIONS, Welcome,
+    Location, Mode, PeerReader, PeerSecret, Priority, ProgramRecord, ProgramStart, Quota, RESPONSE,
+    Refusal, Registration, RemoteTaskKind, Request, Response, RetainedWeights, Role, Rounds, Scope,
+    Segment, ServerMessage, Span, StorageRecord, StorageTag, TaskStatus, TensorRecord, Tensors,
+    Throttle, UnitLayout, UnitRun, Usage, VERSIONS, Welcome,
 };
 use crate::queue::QueueDescriptors;
 use crate::runtime::{Open, Opened};
@@ -97,7 +97,55 @@ impl Client {
             match std::net::TcpStream::connect_timeout(&candidate, RESPONSE) {
                 Ok(stream) => {
                     let _ = service::keep_alive(&stream, service::Liveness::DEAD_PEER);
-                    return Self::open(Connection::new(stream)?, role, Some(secret));
+                    return Self::open_with(Connection::new(stream)?, role, Some(secret), None);
+                }
+                Err(error) => refused = Some(error),
+            }
+        }
+        Err(Error::Io(refused.unwrap_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{address} names no address"),
+            )
+        })))
+    }
+
+    /// Connect to another host's server like [`Self::connect_remote`], returning `Interrupted`
+    /// promptly if `interrupt` becomes readable (or reaches EOF) during TCP connect or handshake.
+    ///
+    /// # Errors
+    ///
+    /// Fails with `io::ErrorKind::Interrupted` when `interrupt` fires, `TimedOut` when `timeout`
+    /// elapses, or the underlying connect/handshake error.
+    pub fn connect_remote_interruptible(
+        address: &str,
+        role: Role,
+        secret: &PeerSecret,
+        interrupt: BorrowedFd<'_>,
+        timeout: Duration,
+    ) -> Result<Self> {
+        let deadline = Instant::now() + timeout;
+        let mut refused = None;
+        for candidate in address.to_socket_addrs()? {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(Error::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "connecting to another host timed out",
+                )));
+            }
+            match connect_tcp_interruptible(candidate, interrupt, remaining) {
+                Ok(stream) => {
+                    let _ = service::keep_alive(&stream, service::Liveness::DEAD_PEER);
+                    return Self::open_with(
+                        Connection::new(stream)?,
+                        role,
+                        Some(secret),
+                        Some((interrupt, deadline)),
+                    );
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                    return Err(Error::Io(error));
                 }
                 Err(error) => refused = Some(error),
             }
@@ -120,16 +168,28 @@ impl Client {
     ///
     /// [`Error::Version`] when the server speaks no version of this client's
     /// window, [`Error::Refused`] when it refuses the hello otherwise.
-    fn open(mut connection: Connection, role: Role, secret: Option<&PeerSecret>) -> Result<Self> {
+    fn open(connection: Connection, role: Role, secret: Option<&PeerSecret>) -> Result<Self> {
+        Self::open_with(connection, role, secret, None)
+    }
+
+    fn open_with(
+        mut connection: Connection,
+        role: Role,
+        secret: Option<&PeerSecret>,
+        interrupt: Option<(BorrowedFd<'_>, Instant)>,
+    ) -> Result<Self> {
         let remote = secret.is_some();
         let hello = Hello::new(VERSIONS, role);
         connection.send(&ClientMessage::Hello(hello.clone()))?;
-        let deadline = remote.then(|| Instant::now() + RESPONSE);
-        let mut answered = receive(&mut connection, deadline)?.0;
+        let (interrupt_fd, deadline) = match interrupt {
+            Some((fd, deadline)) => (Some(fd), Some(deadline)),
+            None => (None, remote.then(|| Instant::now() + RESPONSE)),
+        };
+        let mut answered = receive_interruptible(&mut connection, interrupt_fd, deadline)?.0;
         if let (ServerMessage::Challenge { nonce }, Some(secret)) = (&answered, secret) {
             let proof = hello.proof(secret, nonce)?;
             connection.send(&ClientMessage::Proof(proof))?;
-            answered = receive(&mut connection, deadline)?.0;
+            answered = receive_interruptible(&mut connection, interrupt_fd, deadline)?.0;
         }
         let welcome = match answered {
             ServerMessage::Welcome(Welcome::Refused {
@@ -742,6 +802,7 @@ impl Client {
             spans,
             priority,
             update,
+            token: None,
         };
         match self.request(&request, &[])?.0 {
             Response::Submitted { task } => Ok(task),
@@ -792,10 +853,23 @@ impl Client {
         ranges: Vec<Extent>,
         transport: hlse::kv::Transport,
     ) -> Result<(u64, Vec<u8>, Vec<Registration>)> {
+        self.expose_as(deployment, ranges, transport, None)
+    }
+
+    /// See [`Request::Expose`], stamping the caller's optional [`PeerReader`] lineage so revoked
+    /// fabric exposures settle across reconnects and Transfer Server restarts.
+    pub fn expose_as(
+        &mut self,
+        deployment: String,
+        ranges: Vec<Extent>,
+        transport: hlse::kv::Transport,
+        reader: Option<PeerReader>,
+    ) -> Result<(u64, Vec<u8>, Vec<Registration>)> {
         let request = Request::Expose {
             deployment,
             ranges,
             transport,
+            reader,
         };
         match self.request(&request, &[])?.0 {
             Response::Exposed {
@@ -818,9 +892,39 @@ impl Client {
 
     /// See [`Request::Unexpose`]: end a READ exposure and release its staging places.
     pub fn unexpose(&mut self, exposure: u64) -> Result<()> {
-        match self.request(&Request::Unexpose { exposure }, &[])?.0 {
+        self.unexpose_as(exposure, None)
+    }
+
+    /// See [`Request::Unexpose`], stamping the caller's optional [`PeerReader`] lineage.
+    pub fn unexpose_as(&mut self, exposure: u64, reader: Option<PeerReader>) -> Result<()> {
+        match self
+            .request(&Request::Unexpose { exposure, reader }, &[])?
+            .0
+        {
             Response::Unexposed => Ok(()),
             other => Err(unexpected("unexpose", &other)),
+        }
+    }
+
+    /// See [`Request::ConfirmStopped`]: query whether a remote copy has provably stopped on this
+    /// peer, returning `Ok(Wait::Done(stopped))`, `Ok(Wait::Interrupted)`, or `Ok(Wait::TimedOut)`.
+    pub fn confirm_stopped(
+        &mut self,
+        kind: RemoteTaskKind,
+        task: Option<u64>,
+        token: Option<[u8; 16]>,
+        interrupt: Option<BorrowedFd<'_>>,
+        deadline: Option<Instant>,
+    ) -> Result<Wait<bool>> {
+        let id = self.submit(&Request::ConfirmStopped { kind, task, token }, &[])?;
+        match self.wait_response(id, interrupt, deadline)? {
+            Wait::Done((Response::TaskStopped { stopped }, _)) => Ok(Wait::Done(stopped)),
+            Wait::Done((Response::Error { kind, message }, _)) => {
+                Err(Error::Server { kind, message })
+            }
+            Wait::Done((other, _)) => Err(unexpected("confirm_stopped", &other)),
+            Wait::Interrupted => Ok(Wait::Interrupted),
+            Wait::TimedOut => Ok(Wait::TimedOut),
         }
     }
 
@@ -1108,11 +1212,24 @@ impl Client {
         pages: Vec<(Key, u32)>,
         upload: bool,
     ) -> Result<u64> {
+        self.pages_with_token(region, part, pages, upload, None)
+    }
+
+    /// See [`Request::Pages`], tagging the submission with an optional stop-evidence `token`.
+    pub fn pages_with_token(
+        &mut self,
+        region: String,
+        part: u32,
+        pages: Vec<(Key, u32)>,
+        upload: bool,
+        token: Option<[u8; 16]>,
+    ) -> Result<u64> {
         let request = Request::Pages {
             region,
             part,
             pages,
             upload,
+            token,
         };
         match self.request(&request, &[])?.0 {
             Response::Submitted { task } => Ok(task),
@@ -1545,6 +1662,72 @@ pub enum Wait<T> {
     TimedOut,
 }
 
+/// Connects a TCP stream to `addr` non-blockingly so `interrupt` aborts even a blackholed SYN
+/// within milliseconds.
+fn connect_tcp_interruptible(
+    addr: std::net::SocketAddr,
+    interrupt: BorrowedFd<'_>,
+    timeout: Duration,
+) -> io::Result<std::net::TcpStream> {
+    use rustix::event::{PollFd, PollFlags, poll};
+    use rustix::net::{
+        AddressFamily, SocketFlags, SocketType, connect, socket_with, sockopt::socket_error,
+    };
+    use rustix::time::Timespec;
+
+    let family = match addr {
+        std::net::SocketAddr::V4(_) => AddressFamily::INET,
+        std::net::SocketAddr::V6(_) => AddressFamily::INET6,
+    };
+    let fd = socket_with(
+        family,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+        None,
+    )?;
+    match connect(&fd, &addr) {
+        Ok(()) => {}
+        Err(rustix::io::Errno::INPROGRESS) => {
+            let deadline = Instant::now() + timeout;
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "connecting to another host timed out",
+                    ));
+                }
+                let spec = Timespec::try_from(remaining).unwrap_or_default();
+                let mut fds = [
+                    PollFd::new(&fd, PollFlags::OUT),
+                    PollFd::from_borrowed_fd(interrupt, PollFlags::IN),
+                ];
+                match poll(&mut fds, Some(&spec)) {
+                    Ok(_) => {}
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Err(error) => return Err(error.into()),
+                }
+                if !fds[1].revents().is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "remote connect interrupted",
+                    ));
+                }
+                if !fds[0].revents().is_empty() {
+                    if let Err(error) = socket_error(&fd)? {
+                        return Err(error.into());
+                    }
+                    break;
+                }
+            }
+        }
+        Err(error) => return Err(error.into()),
+    }
+    let stream = std::net::TcpStream::from(fd);
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
 /// The next message from the server, waiting until `deadline` (unbounded for `None`).
 ///
 /// # Errors
@@ -1566,4 +1749,35 @@ fn receive(
                 "the storage server of another host did not respond within the protocol's bound",
             ))
         })
+}
+
+/// Like [`receive`], additionally waking promptly with `Interrupted` when `interrupt` fires.
+fn receive_interruptible(
+    connection: &mut Connection,
+    interrupt: Option<BorrowedFd<'_>>,
+    deadline: Option<Instant>,
+) -> Result<(ServerMessage, Vec<OwnedFd>)> {
+    let Some(interrupt) = interrupt else {
+        return receive(connection, deadline);
+    };
+    loop {
+        if let Some(frame) = connection.try_recv_with::<ServerMessage>()? {
+            return Ok(frame);
+        }
+        let remaining = deadline.map_or(Duration::MAX, |deadline| {
+            deadline.saturating_duration_since(Instant::now())
+        });
+        if remaining.is_zero() {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the storage server of another host did not respond within the protocol's bound",
+            )));
+        }
+        if connection.wait_or(interrupt, remaining)? {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "remote handshake interrupted",
+            )));
+        }
+    }
 }

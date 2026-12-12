@@ -4,8 +4,8 @@
 use std::os::fd::OwnedFd;
 
 use ::storage::protocol::{
-    Allocation, Claim, ErrorKind, Event, Key, Location, Priority, Response, StorageRecord,
-    TaskStatus,
+    Allocation, Claim, ErrorKind, Event, Key, Location, Priority, RemoteTaskKind, Response,
+    StorageRecord, TaskStatus,
 };
 use hlse_core::device_storage::Refusal as LedgerRefusal;
 
@@ -118,7 +118,7 @@ impl Server {
         rank: u32,
     ) -> Option<(StorageId, u64)> {
         let storage = self.sessions.part_storage_id(deployment, region, rank)?;
-        let entry = self.store.storages.get(&storage)?;
+        let entry = self.store.storage(&storage)?;
         Some((storage, entry.record.bytes))
     }
 
@@ -133,7 +133,7 @@ impl Server {
     ) {
         let finished = end.is_some();
         match (owner, end) {
-            (transfers::Owner::Client(client), Some(status)) => {
+            (transfers::Owner::Client { id: client, .. }, Some(status)) => {
                 let ended = Event::TaskEnded {
                     task,
                     bytes,
@@ -141,7 +141,7 @@ impl Server {
                 };
                 self.connections.push_event(client, ended, Vec::new());
             }
-            (transfers::Owner::Client(client), None) => {
+            (transfers::Owner::Client { id: client, .. }, None) => {
                 self.connections.push_event(
                     client,
                     Event::TaskProgress { task, bytes },
@@ -186,7 +186,7 @@ impl Server {
         failed: TaskStatus,
     ) {
         match owner {
-            transfers::Owner::Client(client) => {
+            transfers::Owner::Client { id: client, .. } => {
                 self.connections.push_event(
                     client,
                     Event::TaskEnded {
@@ -276,7 +276,7 @@ impl Server {
             .sessions
             .part_storages()
             .iter()
-            .filter_map(|storage| self.store.storages.get(storage))
+            .filter_map(|storage| self.store.storage(storage))
             .map(|storage| {
                 rustix::fs::fstat(&storage.descriptor)
                     .map_or(0, |stat| (stat.st_blocks as u64).saturating_mul(512))
@@ -297,7 +297,6 @@ impl Server {
     pub(super) fn release_host_parts(&mut self, parts: Vec<(StorageId, u64)>) {
         for (storage, pool) in parts {
             if let Some(backing) = self.store.remove_backing(&storage) {
-                self.store.note_change();
                 self.close_host_fd_async(backing.descriptor);
             }
             self.allocation_released(Allocation::Storage { storage });
@@ -340,11 +339,10 @@ impl Server {
                         .map(|loc| (loc, backing.record.bytes)),
                     Location::Host { .. } => None,
                 };
-                self.store.note_change();
                 self.allocation_released(Allocation::Storage { storage: *storage });
                 let mapped = self.mapped_freed(*storage);
-                let deferred_to_transfer =
-                    self.transfers.client.is_some() && (mapped || backing.record.fabric.is_some());
+                let deferred_to_transfer = self.transfers.client().is_some()
+                    && (mapped || backing.record.fabric.is_some());
                 if deferred_to_transfer {
                     self.storage_released(*storage, device_release);
                 }
@@ -405,7 +403,17 @@ impl Server {
         (region, part): (&str, u32),
         pages: &[(Key, u32)],
         upload: bool,
+        token: Option<[u8; 16]>,
     ) -> Result<Handling, (ErrorKind, String)> {
+        if let Some(tok) = token
+            && self.connections.clients[&id]
+                .cancelled_tokens
+                .contains(&tok)
+        {
+            return Err(invalid(
+                "a remote pages submission token already confirmed stopped cannot start",
+            ));
+        }
         if !self.kv_storage.is_connected() {
             return Err((
                 ErrorKind::Unavailable,
@@ -421,8 +429,42 @@ impl Server {
             pool,
             pages: pages.to_vec(),
             upload,
+            deployment: Some(deployment.to_owned()),
+            token,
         });
         Ok(Handling::Response(Response::Submitted { task }, Vec::new()))
+    }
+
+    /// See [`::storage::protocol::Request::ConfirmStopped`]: queries whether a remote transfer or
+    /// connector pages task of `deployment` identified by `(task, token)` has provably stopped on
+    /// this host.
+    pub(super) fn confirm_stopped(
+        &mut self,
+        deployment: &str,
+        kind: RemoteTaskKind,
+        task: Option<u64>,
+        token: Option<[u8; 16]>,
+    ) -> Result<Handling, (ErrorKind, String)> {
+        let stopped = match kind {
+            RemoteTaskKind::Transfer => self.confirm_stopped_transfer(deployment, task, token),
+            RemoteTaskKind::Pages => self.kv_storage.confirm_stopped(deployment, task, token),
+        };
+        // A task number proves that the peer already accepted the submission. Without
+        // one, a delayed request can still be in an authenticated head's input queue.
+        // The sender submits once, so connections established later cannot carry it.
+        if stopped
+            && task.is_none()
+            && let Some(token) = token
+        {
+            for client in self.connections.clients.values_mut() {
+                if client.pid == 0
+                    && matches!(&client.role, Some(storage::protocol::Role::Head { deployment: name, .. }) if name == deployment)
+                {
+                    client.cancelled_tokens.insert(token);
+                }
+            }
+        }
+        Ok(Handling::ok(Response::TaskStopped { stopped }))
     }
 
     /// Runs all notices waiting from the buffer pool's thread and its remote helpers.
@@ -445,6 +487,9 @@ impl Server {
             .prepare_notice(notice, connector_connected, calibration)
         {
             None => {}
+            Some(sessions::Dispatch::ReclaimSegments(deployment)) => {
+                self.reclaim_segments(&deployment);
+            }
             Some(sessions::Dispatch::CancelTransfer(number)) => {
                 self.cancel_pool_transfer(number);
             }
@@ -473,6 +518,8 @@ impl Server {
                         pool,
                         pages,
                         upload,
+                        deployment: None,
+                        token: None,
                     });
                 }
             }
@@ -488,7 +535,7 @@ impl Server {
                     if let Some((dst_head, lender_head)) = local_heads
                         && self.can_delegate_local_copy(dst_head, lender_head, &spans)
                     {
-                        self.transfers.local_copies.insert(
+                        self.transfers.in_flight.local_copies.insert(
                             number,
                             PendingLocalCopy {
                                 head: dst_head,
@@ -528,7 +575,7 @@ impl Server {
                         return;
                     }
                     if self.transfers.starting() {
-                        self.transfers.pending_pool_transfers.push(
+                        self.transfers.in_flight.pending_pool_transfers.push(
                             transfers::PendingPoolTransfer {
                                 session,
                                 number,
@@ -553,7 +600,7 @@ impl Server {
         if self.transfers.starting() {
             return;
         }
-        let pending = std::mem::take(&mut self.transfers.pending_pool_transfers);
+        let pending = std::mem::take(&mut self.transfers.in_flight.pending_pool_transfers);
         for transfer in pending {
             self.finish_pool_transfer(
                 transfer.session,
@@ -563,7 +610,7 @@ impl Server {
                 transfer.remote,
             );
         }
-        let fallbacks = std::mem::take(&mut self.transfers.fallback_local_copies);
+        let fallbacks = std::mem::take(&mut self.transfers.in_flight.fallback_local_copies);
         for (session, number, spans) in fallbacks {
             if let Err((_, message)) = self.submit_for(
                 transfers::Owner::Pool { number },
@@ -638,22 +685,27 @@ impl Server {
         ok: bool,
         fallback: bool,
     ) -> Result<Handling, (ErrorKind, String)> {
-        let Some(pending) = self.transfers.local_copies.remove(&number) else {
+        let Some(pending) = self.transfers.in_flight.local_copies.remove(&number) else {
             return Err(invalid(&format!(
                 "local_copy_done named unknown or already completed task {number}"
             )));
         };
         if pending.head != id {
-            self.transfers.local_copies.insert(number, pending);
+            self.transfers
+                .in_flight
+                .local_copies
+                .insert(number, pending);
             return Err(invalid(&format!(
                 "local_copy_done for task {number} was sent by another client"
             )));
         }
         if fallback {
             if self.transfers.starting() {
-                self.transfers
-                    .fallback_local_copies
-                    .push((pending.session, number, pending.spans));
+                self.transfers.in_flight.fallback_local_copies.push((
+                    pending.session,
+                    number,
+                    pending.spans,
+                ));
             } else if let Err((_, message)) = self.submit_for(
                 transfers::Owner::Pool { number },
                 &pending.session.0,
@@ -680,12 +732,13 @@ impl Server {
     pub(super) fn fail_local_copies_for(&mut self, id: ClientId) {
         let lost: Vec<u64> = self
             .transfers
+            .in_flight
             .local_copies
             .iter()
             .filter_map(|(&number, pending)| (pending.head == id).then_some(number))
             .collect();
         for number in lost {
-            self.transfers.local_copies.remove(&number);
+            self.transfers.in_flight.local_copies.remove(&number);
             self.sessions.end_pool_task(number, false);
         }
     }
@@ -740,7 +793,7 @@ impl Server {
         failure: Option<&str>,
         descriptor: Option<OwnedFd>,
     ) {
-        if self.transfers.allocating.contains_key(&storage) {
+        if self.transfers.in_flight.allocating.contains_key(&storage) {
             self.worker_allocated(storage, allocated, failure, descriptor);
         } else if self.moves.has_allocating(storage) {
             self.target_allocated(storage, allocated, failure, descriptor);

@@ -268,6 +268,11 @@ use crate::runtime::{Open, Opened};
 /// `Role::Head` clients without an active event loop route cleanly through the Transfer Server.
 /// In version 59 an engine head reports a reclaim pass that failed ([`Request::ReclaimFailed`])
 /// apart from one that found nothing to reclaim ([`Request::Reclaimed`]).
+/// Version 59 also adds explicit peer stop-evidence verification
+/// ([`Request::ConfirmStopped`], [`Response::TaskStopped`]), optional 128-bit submission tokens on
+/// [`Request::Submit`] and [`Request::Pages`] for end-to-end fencing across mid-submit disconnects,
+/// and optional [`PeerReader`] identities on [`Request::Expose`] and [`Request::Unexpose`] so
+/// revoked fabric exposures settle across peer reconnects and Transfer Server restarts.
 pub const VERSIONS: service::Versions = service::Versions::new(59, 59);
 
 /// How long a server of another host may take to respond to a request it responds from what it holds
@@ -550,6 +555,11 @@ pub enum Request {
         /// deployment's head chooses; the tasks of an update that aborts
         /// are cancelled together.
         update: u64,
+        /// Optional client-generated submission token used by [`Request::ConfirmStopped`] to
+        /// identify and fence a remote transfer even when the connection broke before
+        /// [`Response::Submitted`] arrived.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<[u8; 16]>,
     },
     /// Hold the transfer contexts of these local GPUs across successive
     /// tasks. The Transfer Server starts each GPU's context as the session
@@ -627,12 +637,21 @@ pub enum Request {
         deployment: String,
         ranges: Vec<Extent>,
         transport: hlse::kv::Transport,
+        /// Optional peer Transfer Server lineage (`(storage_server_id, transfer_generation)`) so
+        /// revoked fabric exposures settle if the peer reconnects or restarts its Transfer Server.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reader: Option<PeerReader>,
     },
     /// From another host's Transfer Server: the READ operations of the peer's exposure `exposure`
     /// ended, so this host's Transfer Server lets its places go. An exposure the server does not
     /// hold for the caller (it ended with its Transfer Server, the caller's previous connection or
     /// a revocation) gets its response alike.
-    Unexpose { exposure: u64 },
+    Unexpose {
+        exposure: u64,
+        /// Optional peer Transfer Server lineage matching [`Request::Expose::reader`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reader: Option<PeerReader>,
+    },
     /// From the Transfer Server: the ranges of the server's [`Event::Register`] `request` are
     /// placed in the peer's staging, registered with its agent of the event's transport (its
     /// NIXL agent, or its Transfer Engine, whose `metadata` is its segment name): each range's
@@ -860,6 +879,10 @@ pub enum Request {
         part: u32,
         pages: Vec<(Key, u32)>,
         upload: bool,
+        /// Optional client-generated submission token used by [`Request::ConfirmStopped`] to
+        /// identify and fence a remote connector task across disconnects.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<[u8; 16]>,
     },
     /// From a head: run `program` as its deployment's KV program on this
     /// server from now on, or none. The module must be a KV program
@@ -940,6 +963,40 @@ pub enum Request {
     /// `false` so their imports route through the Transfer Server without hanging. Responded with
     /// [`Response::LocalCopyNoted`].
     SetLocalCopy { enabled: bool },
+    /// From a head of the deployment (version 59): ask whether a remote copy (`kind`, `task`,
+    /// `token`) whose connection dropped or reported `TaskStatus::Lost` has provably stopped on
+    /// this host. If still active, the server cancels a Transfer task and returns
+    /// `Response::TaskStopped { stopped: false }`; if lingering on a Transfer Server or connector
+    /// process that has not yet exited, it returns `stopped: false`. Once neither active nor
+    /// lingering, the server returns `Response::TaskStopped { stopped: true }`. If the caller
+    /// has not received a task number, the server also fences its token on each authenticated
+    /// connection that could still deliver the original submission.
+    ConfirmStopped {
+        kind: RemoteTaskKind,
+        task: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<[u8; 16]>,
+    },
+}
+
+/// Which kind of remote copy [`Request::ConfirmStopped`] queries on a peer Storage Server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteTaskKind {
+    /// A remote transfer task submitted via [`Request::Submit`].
+    Transfer,
+    /// A remote connector pages task submitted via [`Request::Pages`].
+    Pages,
+}
+
+/// Monotonic identity of a peer host's Transfer Server process: its owning Storage Server's
+/// persistent 128-bit identity (preserved across live switchover) paired with its strictly
+/// increasing Transfer Server child generation (incremented only after the previous Transfer
+/// Server's `pidfd` has exited).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PeerReader {
+    pub server: [u8; 16],
+    pub generation: u64,
 }
 
 /// A deployment's KV program as its head sets it on a Storage Server
@@ -1179,6 +1236,12 @@ pub enum Response {
     },
     /// A [`Request::LocalCopyDone`] completion report was recorded (version 57).
     LocalCopyNoted,
+    /// Explicit peer stop-evidence answer to [`Request::ConfirmStopped`] (version 59): `stopped`
+    /// is `true` only when the queried remote copy is neither active nor lingering on this host
+    /// and any associated submission token has been fenced.
+    TaskStopped {
+        stopped: bool,
+    },
     Error {
         kind: ErrorKind,
         message: String,

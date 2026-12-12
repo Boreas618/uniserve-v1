@@ -3,8 +3,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ::storage::protocol::{Allocation, ErrorKind, FabricExport, Registration, Response};
+use ::storage::protocol::{
+    Allocation, ErrorKind, FabricExport, PeerReader, Registration, Response,
+};
 
+use super::succession::{EmptyWitness, MustBeEmpty};
 use crate::ClientId;
 use crate::buffer_pool::Revoke;
 
@@ -42,17 +45,18 @@ pub(in crate::server) struct Exposure {
     pub(super) deployment: String,
     pub(super) ranges: Vec<Bytes>,
     pub(super) fabric: Vec<Option<FabricExport>>,
+    pub(super) reader: Option<PeerReader>,
 }
 
 /// An exposure registered and not ended: its reader, its deployment, the bytes of its ranges,
-/// and whether it handed a fabric handle out, which its reader copies over the NVLink fabric with
-/// its own copy engines.
+/// whether it handed a fabric handle out, and its reader lineage (if supplied).
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct Live {
     peer: ClientId,
     deployment: String,
     ranges: Vec<Bytes>,
     fabric: bool,
+    reader: Option<PeerReader>,
 }
 
 /// The revocation of a borrow whose connection closed: what the pool asked, the bytes of the
@@ -85,11 +89,14 @@ impl Revocation {
     }
 }
 
-/// An exposure a revocation waits for: its reader, whether it handed a fabric handle out, and,
-/// once the Transfer Server that registered it lost its connection, that process.
+/// An exposure a revocation waits for: its reader connection, optional Transfer Server lineage,
+/// whether it handed a fabric handle out, whether the original peer TCP connection already closed,
+/// and, once the local Transfer Server that registered it lost its connection, that process.
 struct Awaited {
     peer: ClientId,
+    reader: Option<PeerReader>,
     fabric: bool,
+    peer_disconnected: bool,
     process: Option<u32>,
 }
 
@@ -105,60 +112,104 @@ pub(super) enum RegisteredOutcome {
     },
 }
 
-/// All RDMA exposure registrations, peer staging, and borrow revocations.
-///
-/// Only quiescent fields (`next_registration`, `live`, `staged`) serialize across a switchover
-/// boundary; in-flight maps are guaranteed empty by [`Exposures::quiescent`].
-#[derive(serde::Serialize, serde::Deserialize)]
-pub(super) struct Exposures {
-    /// Peers' exposures waiting for the Transfer Server's registrations, by
-    /// the number of their `Event::Register`.
-    #[serde(skip)]
-    pending: BTreeMap<u64, Exposure>,
+/// Persistent RDMA exposure state serialized whole-struct across live switchover.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(in crate::server) struct ExposuresState {
     next_registration: u64,
-    /// Exposures registered and not ended, by that number.
+    /// Exposures registered and not ended, by registration number.
     live: BTreeMap<u64, Live>,
-    /// The peer connections whose exposures the Transfer Server placed in their staging since it
+    /// Peer connections whose exposures the Transfer Server placed in their staging since it
     /// connected: each one's staging is released when its connection closes.
     staged: BTreeSet<ClientId>,
-    /// The exposures of a Transfer Server that lost its connection, with its process, which
-    /// may hold their registrations until it exits.
-    #[serde(skip)]
+}
+
+impl Default for ExposuresState {
+    fn default() -> Self {
+        Self {
+            next_registration: 1,
+            live: BTreeMap::new(),
+            staged: BTreeSet::new(),
+        }
+    }
+}
+
+/// Transient in-flight exposure work that must be empty at a switchover boundary (`MustBeEmpty`).
+#[derive(Default)]
+pub(in crate::server) struct ExposuresInFlight {
+    /// Peers' exposures waiting for the Transfer Server's registrations, by `Event::Register` id.
+    pending: BTreeMap<u64, Exposure>,
+    /// Exposures of a Transfer Server that lost its connection, with its PID.
     dying: BTreeMap<u64, (Live, u32)>,
-    /// The revocations of borrows whose connections closed, until nothing reads their blocks.
-    #[serde(skip)]
+    /// Revocations of borrows whose connections closed, until nothing reads their blocks.
     revocations: Vec<Revocation>,
 }
 
-impl Exposures {
-    /// Whether no exposure waits for the Transfer Server's registration, none of a lost Transfer
-    /// Server waits for its process, and no revocation waits for its readers.
-    pub(super) fn quiescent(&self) -> bool {
-        self.pending.is_empty() && self.dying.is_empty() && self.revocations.is_empty()
+impl MustBeEmpty for ExposuresInFlight {
+    fn is_empty(&self) -> bool {
+        let Self {
+            pending,
+            dying,
+            revocations,
+        } = self;
+        pending.is_empty() && dying.is_empty() && revocations.is_empty()
     }
+}
 
-    /// Clones the quiescent state (`next_registration`, `live`, `staged`) for a switchover
-    /// boundary without altering this instance.
-    pub(super) fn clone_quiescent(&self) -> Self {
-        Self {
-            next_registration: self.next_registration,
-            live: self.live.clone(),
-            staged: self.staged.clone(),
-            ..Self::new()
-        }
-    }
+/// All RDMA exposure registrations, peer staging, and borrow revocations.
+pub(super) struct Exposures {
+    persistent: ExposuresState,
+    in_flight: ExposuresInFlight,
 }
 
 impl Exposures {
     pub(super) fn new() -> Self {
         Self {
-            pending: BTreeMap::new(),
-            next_registration: 1,
-            live: BTreeMap::new(),
-            staged: BTreeSet::new(),
-            dying: BTreeMap::new(),
-            revocations: Vec::new(),
+            persistent: ExposuresState::default(),
+            in_flight: ExposuresInFlight::default(),
         }
+    }
+
+    /// Restores [`Exposures`] from a whole-struct [`ExposuresState`] boundary snapshot.
+    pub(super) fn restore(persistent: ExposuresState) -> Self {
+        Self {
+            persistent,
+            in_flight: ExposuresInFlight::default(),
+        }
+    }
+
+    /// Proves that all in-flight exposure registrations, dying exposures, and revocations are
+    /// empty at a switchover boundary.
+    pub(super) fn prove_empty(&self) -> Option<EmptyWitness<ExposuresInFlight>> {
+        self.in_flight.prove_empty()
+    }
+
+    /// Snapshots persistent exposure state once [`ExposuresInFlight`] is proved empty.
+    pub(super) fn checkpoint_state(
+        &self,
+        _empty: &EmptyWitness<ExposuresInFlight>,
+    ) -> ExposuresState {
+        let Self {
+            persistent,
+            in_flight: _,
+        } = self;
+        persistent.clone()
+    }
+
+    /// Returns `(exposure_id, allocations)` for every currently live exposure so `Transfers` can
+    /// re-derive `exposure_gpus` accurately on restore.
+    pub(super) fn live_allocations(&self) -> Vec<(u64, Vec<Allocation>)> {
+        self.persistent
+            .live
+            .iter()
+            .map(|(&number, live)| {
+                let allocations = live
+                    .ranges
+                    .iter()
+                    .map(|(alloc, ..)| alloc.clone())
+                    .collect();
+                (number, allocations)
+            })
+            .collect()
     }
 
     /// The bytes the exposures of the peer connection `peer` take of its staging: those the
@@ -167,11 +218,13 @@ impl Exposures {
         let length =
             |ranges: &[Bytes]| -> u64 { ranges.iter().map(|(_, start, end)| end - start).sum() };
         let placing = self
+            .in_flight
             .pending
             .values()
             .filter(|exposure| exposure.client == peer)
             .map(|exposure| length(&exposure.ranges));
         let live = self
+            .persistent
             .live
             .values()
             .filter(|live| live.peer == peer)
@@ -182,7 +235,8 @@ impl Exposures {
     /// Whether a revocation of `deployment` holds a byte of `ranges`: a new reader of the
     /// lent blocks is refused while their borrow is revoked.
     pub(super) fn revoking(&self, deployment: &str, ranges: &[Bytes]) -> bool {
-        self.revocations
+        self.in_flight
+            .revocations
             .iter()
             .any(|revocation| revocation.deployment == deployment && revocation.reaches(ranges))
     }
@@ -190,11 +244,33 @@ impl Exposures {
     /// Allocates a registration number, marks `exposure.client` staged, and records the pending
     /// exposure.
     pub(super) fn begin(&mut self, exposure: Exposure) -> u64 {
-        let number = self.next_registration;
-        self.next_registration += 1;
-        self.staged.insert(exposure.client);
-        self.pending.insert(number, exposure);
+        let number = self.persistent.next_registration;
+        self.persistent.next_registration += 1;
+        self.persistent.staged.insert(exposure.client);
+        self.in_flight.pending.insert(number, exposure);
         number
+    }
+
+    /// Records that a proven peer Transfer Server of `deployment` is now running at
+    /// `reader.generation`: any revoked exposure from an older generation of the same
+    /// `reader.server` is provably stopped because a Storage Server never spawns generation `G+1`
+    /// until generation `G` has exited and been reaped via kernel `pidfd`. Returns whether any
+    /// revocation entry was settled.
+    pub(super) fn note_reader_generation(&mut self, deployment: &str, reader: PeerReader) -> bool {
+        let mut changed = false;
+        for revocation in &mut self.in_flight.revocations {
+            if revocation.deployment != deployment {
+                continue;
+            }
+            let before = revocation.exposures.len();
+            revocation.exposures.retain(|_, awaited| {
+                !awaited.reader.is_some_and(|old| {
+                    old.server == reader.server && old.generation < reader.generation
+                })
+            });
+            changed |= revocation.exposures.len() != before;
+        }
+        changed
     }
 
     /// Handles the Transfer Server's registration report for exposure `number`.
@@ -206,10 +282,11 @@ impl Exposures {
         failure: Option<&str>,
     ) -> RegisteredOutcome {
         let revoked = self
+            .in_flight
             .revocations
             .iter()
             .any(|revocation| revocation.exposures.contains_key(&number));
-        let Some(exposure) = self.pending.remove(&number) else {
+        let Some(exposure) = self.in_flight.pending.remove(&number) else {
             // The peer disconnected meanwhile: nobody reads what was registered for it.
             return if failure.is_none() {
                 RegisteredOutcome::Deregister
@@ -258,13 +335,14 @@ impl Exposures {
                 });
                 match regions {
                     Some(regions) => {
-                        self.live.insert(
+                        self.persistent.live.insert(
                             number,
                             Live {
                                 peer: exposure.client,
                                 deployment: exposure.deployment.clone(),
                                 ranges: exposure.ranges.clone(),
                                 fabric: exposure.fabric.iter().any(Option::is_some),
+                                reader: exposure.reader,
                             },
                         );
                         (
@@ -297,24 +375,35 @@ impl Exposures {
     }
 
     /// Handles a peer's `Request::Unexpose` for `exposure`, returning whether to deregister it.
-    pub(super) fn unexpose(&mut self, peer: ClientId, exposure: u64) -> bool {
+    pub(super) fn unexpose(
+        &mut self,
+        peer: ClientId,
+        deployment: &str,
+        exposure: u64,
+        reader: Option<PeerReader>,
+    ) -> bool {
+        if let Some(reader) = reader {
+            self.note_reader_generation(deployment, reader);
+        }
         let mut deregister = false;
         if self
+            .persistent
             .live
             .get(&exposure)
             .is_some_and(|live| live.peer == peer)
-            && self.live.remove(&exposure).is_some()
+            && self.persistent.live.remove(&exposure).is_some()
         {
             deregister = true;
         }
         if self
+            .in_flight
             .dying
             .get(&exposure)
             .is_some_and(|(live, _)| live.peer == peer)
         {
-            self.dying.remove(&exposure);
+            self.in_flight.dying.remove(&exposure);
         }
-        self.exposure_ended(exposure, Some(peer));
+        self.exposure_ended(exposure, Some((peer, deployment, reader)));
         deregister
     }
 
@@ -324,15 +413,26 @@ impl Exposures {
     }
 
     /// Exposure `number` can no longer be read: its registrations are undone (`reader` `None`),
-    /// which ends it for every revocation unless it handed a fabric handle out, or its reader
-    /// `reader` ended it, which ends it for every revocation.
-    fn exposure_ended(&mut self, number: u64, reader: Option<ClientId>) {
-        for revocation in &mut self.revocations {
+    /// which ends it for every revocation unless it handed a fabric handle out, or an
+    /// authenticated peer of `deployment` explicitly ended it via `Request::Unexpose` (matching
+    /// either the original peer connection, the same `PeerReader` lineage across reconnect, or an
+    /// already-disconnected peer connection whose Transfer Server reconnected to finish cleanup).
+    fn exposure_ended(
+        &mut self,
+        number: u64,
+        reader: Option<(ClientId, &str, Option<PeerReader>)>,
+    ) {
+        for revocation in &mut self.in_flight.revocations {
             let ended = revocation
                 .exposures
                 .get(&number)
                 .is_some_and(|awaited| match reader {
-                    Some(peer) => awaited.peer == peer,
+                    Some((peer, deployment, peer_reader)) => {
+                        revocation.deployment == deployment
+                            && (awaited.peer == peer
+                                || (awaited.reader.is_some() && awaited.reader == peer_reader)
+                                || awaited.peer_disconnected)
+                    }
                     None => !awaited.fabric,
                 });
             if ended {
@@ -355,31 +455,38 @@ impl Exposures {
             |of: &str, ranges: &[Bytes]| reached(&deployment, &bytes, unplaced, of, ranges);
         let mut exposures = BTreeMap::new();
         let live: Vec<u64> = self
+            .persistent
             .live
             .iter()
             .filter(|(_, live)| matches(&live.deployment, &live.ranges))
             .map(|(&number, _)| number)
             .collect();
-        for (&number, exposure) in &self.pending {
+        for (&number, exposure) in &self.in_flight.pending {
             if matches(&exposure.deployment, &exposure.ranges) {
-                let fabric = exposure.fabric.iter().any(Option::is_some);
+                // Pending exposures have never sent `Response::Exposed`, so no fabric handle has
+                // been handed out to the peer: deregistering (or registration failure) proves no
+                // remote reader can ever import it (`fabric: false`).
                 exposures.insert(
                     number,
                     Awaited {
                         peer: exposure.client,
-                        fabric,
+                        reader: exposure.reader,
+                        fabric: false,
+                        peer_disconnected: false,
                         process: None,
                     },
                 );
             }
         }
-        for (&number, (live, pid)) in &self.dying {
+        for (&number, (live, pid)) in &self.in_flight.dying {
             if matches(&live.deployment, &live.ranges) {
                 exposures.insert(
                     number,
                     Awaited {
                         peer: live.peer,
+                        reader: live.reader,
                         fabric: live.fabric,
+                        peer_disconnected: false,
                         process: Some(*pid),
                     },
                 );
@@ -387,13 +494,15 @@ impl Exposures {
         }
         let mut to_deregister = Vec::with_capacity(live.len());
         for number in live {
-            if let Some(live) = self.live.remove(&number) {
+            if let Some(live) = self.persistent.live.remove(&number) {
                 to_deregister.push(number);
                 exposures.insert(
                     number,
                     Awaited {
                         peer: live.peer,
+                        reader: live.reader,
                         fabric: live.fabric,
+                        peer_disconnected: false,
                         process: None,
                     },
                 );
@@ -408,7 +517,7 @@ impl Exposures {
             tasks = tasks.len(),
             "a borrow's connection closed: revoking what may still read its blocks"
         );
-        self.revocations.push(Revocation {
+        self.in_flight.revocations.push(Revocation {
             deployment,
             asked,
             bytes,
@@ -421,10 +530,10 @@ impl Exposures {
 
     /// Removes and returns every revocation that nothing waits on any more.
     pub(super) fn take_settled(&mut self) -> Vec<(String, Revoke)> {
-        let (done, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.revocations)
+        let (done, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.in_flight.revocations)
             .into_iter()
             .partition(Revocation::done);
-        self.revocations = waiting;
+        self.in_flight.revocations = waiting;
         done.into_iter()
             .map(|revocation| {
                 let (session, owner) = revocation.asked.lend();
@@ -441,7 +550,7 @@ impl Exposures {
 
     /// Marks `task` ended across all pending revocations.
     pub(super) fn task_ended(&mut self, task: u64) {
-        for revocation in &mut self.revocations {
+        for revocation in &mut self.in_flight.revocations {
             revocation.tasks.remove(&task);
         }
     }
@@ -451,18 +560,29 @@ impl Exposures {
     pub(super) fn client_gone(&mut self, id: ClientId) -> (Vec<u64>, bool) {
         // A peer that left waits for no exposure, and reads none any more:
         // the registrations its exposures held go. A revocation that waits for one waits for
-        // its deregistration still, since the peer's host may read it until then.
-        self.pending.retain(|_, exposure| exposure.client != id);
+        // its deregistration (or explicit reconnected `Unexpose` / generation advance for fabric
+        // handles), since the peer's host may still read it until then.
+        self.in_flight
+            .pending
+            .retain(|_, exposure| exposure.client != id);
+        for revocation in &mut self.in_flight.revocations {
+            for awaited in revocation.exposures.values_mut() {
+                if awaited.peer == id {
+                    awaited.peer_disconnected = true;
+                }
+            }
+        }
         let ended: Vec<u64> = self
+            .persistent
             .live
             .iter()
             .filter(|(_, live)| live.peer == id)
             .map(|(number, _)| *number)
             .collect();
         for number in &ended {
-            self.live.remove(number);
+            self.persistent.live.remove(number);
         }
-        let had_staging = self.staged.remove(&id);
+        let had_staging = self.persistent.staged.remove(&id);
         (ended, had_staging)
     }
 
@@ -473,16 +593,16 @@ impl Exposures {
         // Its agent ends with it: the exposures it held end once it exited, the regions it
         // was registering are refused, and the next one registers them when a peer asks
         // again. A revocation that waits for one of them waits for that exit.
-        for (number, live) in std::mem::take(&mut self.live) {
-            self.dying.insert(number, (live, pid));
+        for (number, live) in std::mem::take(&mut self.persistent.live) {
+            self.in_flight.dying.insert(number, (live, pid));
         }
-        self.staged.clear();
-        for revocation in &mut self.revocations {
+        self.persistent.staged.clear();
+        for revocation in &mut self.in_flight.revocations {
             for awaited in revocation.exposures.values_mut() {
                 awaited.process.get_or_insert(pid);
             }
         }
-        for (_, exposure) in std::mem::take(&mut self.pending) {
+        for (_, exposure) in std::mem::take(&mut self.in_flight.pending) {
             refused.push((
                 exposure.client,
                 exposure.request,
@@ -503,9 +623,9 @@ impl Exposures {
         lingering: &[u64],
         exited: impl Fn(u32) -> bool,
     ) -> bool {
-        self.dying.retain(|_, (_, pid)| !exited(*pid));
+        self.in_flight.dying.retain(|_, (_, pid)| !exited(*pid));
         let mut changed = !ended.is_empty() || !lingering.is_empty();
-        for revocation in &mut self.revocations {
+        for revocation in &mut self.in_flight.revocations {
             for task in ended.iter().chain(lingering) {
                 revocation.tasks.remove(task);
             }
@@ -521,14 +641,264 @@ impl Exposures {
     /// Removes and returns live exposure numbers touching `allocation` so they are deregistered.
     pub(super) fn allocation_released(&mut self, allocation: &Allocation) -> Vec<u64> {
         let exposed: Vec<u64> = self
+            .persistent
             .live
             .iter()
             .filter(|(_, live)| live.ranges.iter().any(|(of, ..)| of == allocation))
             .map(|(&number, _)| number)
             .collect();
         for number in &exposed {
-            self.live.remove(number);
+            self.persistent.live.remove(number);
         }
         exposed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::storage::protocol::FabricHandle;
+    use ::storage::runtime::{
+        Class, Context, Group, GroupId, Medium, Open, OwnerId, Region, Request as PoolRequest,
+        RequestId, VERSIONS,
+    };
+
+    fn dummy_range() -> Vec<Bytes> {
+        vec![(Allocation::Storage { storage: 1 }, 0, 4096)]
+    }
+
+    /// Produces a genuine [`Revoke`] token from a real [`crate::buffer_pool::BufferPool`] borrow
+    /// whose peer disconnected.
+    fn real_revoke() -> Revoke {
+        let mut pool = crate::buffer_pool::BufferPool::new((u64::MAX, u64::MAX));
+        let open = Open {
+            oldest: VERSIONS.oldest(),
+            newest: Some(VERSIONS.newest()),
+            epoch: 1,
+            trial: false,
+            regions: vec![
+                Region {
+                    space: "kv".into(),
+                    name: "kv".into(),
+                    tier: Medium::Device,
+                    unit_bytes: 64,
+                    part_bytes: 64,
+                    reserved: 0,
+                    units: 4,
+                    limit: 4,
+                    segments: Vec::new(),
+                    memory: "gpu".into(),
+                },
+                Region {
+                    space: "rows".into(),
+                    name: "rows".into(),
+                    tier: Medium::Device,
+                    unit_bytes: 8,
+                    part_bytes: 8,
+                    reserved: 1,
+                    units: 2,
+                    limit: 3,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+            ],
+            classes: vec![Class {
+                units: 1,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: Some(Context::Appended { positions: 1 }),
+                pages: vec![(64, 64)],
+            }],
+            trajectory: 0,
+            groups: vec![Group {
+                id: GroupId(0),
+                memory: "gpu".into(),
+                slots: 1,
+                regions: vec![vec![0]],
+                receives: Vec::new(),
+                parts: Vec::new(),
+            }],
+            schedulers: vec![vec![GroupId(0)]],
+        };
+        let client = 1;
+        pool.admit(client, &open).unwrap();
+        let queue = (client, 0);
+        pool.take(
+            queue,
+            RequestId(1),
+            PoolRequest::Attach {
+                owner: OwnerId(7),
+                group: GroupId(0),
+            },
+        );
+        pool.take(
+            queue,
+            RequestId(2),
+            PoolRequest::Lend {
+                owner: OwnerId(7),
+                lease: 1_000_000,
+                after: Vec::new(),
+            },
+        );
+        assert!(pool.borrow(10, client, OwnerId(7)).is_some());
+        let mut asked = pool.borrower_gone(10);
+        assert_eq!(asked.len(), 1);
+        asked.remove(0)
+    }
+
+    fn reg() -> Registration {
+        Registration {
+            key: 1,
+            address: 0x1000,
+            bytes: 4096,
+            end: ::storage::protocol::LinkEnd::Host,
+            fabric: None,
+        }
+    }
+
+    /// A pending fabric exposure never sent `Response::Exposed`, so revoking it and failing or
+    /// deregistering it settles the revocation instead of hanging forever.
+    #[test]
+    fn revoked_pending_fabric_exposure_settles_on_deregister() {
+        let mut exposures = Exposures::new();
+        let num = exposures.begin(Exposure {
+            client: 10,
+            request: 1,
+            deployment: "dep".into(),
+            ranges: dummy_range(),
+            fabric: vec![Some(FabricExport {
+                handle: FabricHandle([1; 64]),
+                bytes: 4096,
+                offset: 0,
+            })],
+            reader: None,
+        });
+        let to_deregister = exposures.revoke(
+            "dep".into(),
+            real_revoke(),
+            dummy_range(),
+            false,
+            BTreeSet::new(),
+        );
+        assert!(to_deregister.is_empty());
+        assert!(exposures.take_settled().is_empty());
+
+        let outcome = exposures.registered(num, b"meta", &[reg()], None);
+        assert!(matches!(
+            outcome,
+            RegisteredOutcome::Reply {
+                deregister: true,
+                ..
+            }
+        ));
+        exposures.deregistered(num);
+        assert_eq!(exposures.take_settled().len(), 1);
+        assert!(exposures.prove_empty().is_some());
+    }
+
+    /// A live fabric exposure whose peer disconnects and reconnects on a new TCP connection settles
+    /// when that peer delivers `Request::Unexpose` carrying its `PeerReader` lineage.
+    #[test]
+    fn revoked_fabric_exposure_settles_on_reconnected_unexpose() {
+        let mut exposures = Exposures::new();
+        let reader = PeerReader {
+            server: [0xAB; 16],
+            generation: 3,
+        };
+        let num = exposures.begin(Exposure {
+            client: 10,
+            request: 1,
+            deployment: "dep".into(),
+            ranges: dummy_range(),
+            fabric: vec![Some(FabricExport {
+                handle: FabricHandle([2; 64]),
+                bytes: 4096,
+                offset: 0,
+            })],
+            reader: Some(reader),
+        });
+        assert!(matches!(
+            exposures.registered(num, b"meta", &[reg()], None),
+            RegisteredOutcome::Reply {
+                deregister: false,
+                ..
+            }
+        ));
+        let to_deregister = exposures.revoke(
+            "dep".into(),
+            real_revoke(),
+            dummy_range(),
+            false,
+            BTreeSet::new(),
+        );
+        assert_eq!(to_deregister, vec![num]);
+        // Deregistering local staging alone must NOT settle a fabric exposure (A5/R9).
+        exposures.deregistered(num);
+        assert!(exposures.take_settled().is_empty());
+
+        // Original TCP connection disconnects; revocation still waits.
+        let _ = exposures.client_gone(10);
+        assert!(exposures.take_settled().is_empty());
+
+        // Same peer reconnects as a brand-new `ClientId(99)` and delivers `Unexpose`.
+        assert!(!exposures.unexpose(99, "dep", num, Some(reader)));
+        assert_eq!(exposures.take_settled().len(), 1);
+        assert!(exposures.prove_empty().is_some());
+    }
+
+    /// When a remote Transfer Server crashes and restarts (advancing `PeerReader::generation`),
+    /// any revoked fabric exposure held by the dead generation settles on the next `Expose` or
+    /// `Unexpose` from the new generation (never for an unrelated server or deployment).
+    #[test]
+    fn revoked_fabric_exposure_settles_when_reader_generation_advances() {
+        let mut exposures = Exposures::new();
+        let old_reader = PeerReader {
+            server: [0xCD; 16],
+            generation: 1,
+        };
+        let num = exposures.begin(Exposure {
+            client: 10,
+            request: 1,
+            deployment: "dep".into(),
+            ranges: dummy_range(),
+            fabric: vec![Some(FabricExport {
+                handle: FabricHandle([3; 64]),
+                bytes: 4096,
+                offset: 0,
+            })],
+            reader: Some(old_reader),
+        });
+        let _ = exposures.registered(num, b"meta", &[reg()], None);
+        let _ = exposures.revoke(
+            "dep".into(),
+            real_revoke(),
+            dummy_range(),
+            false,
+            BTreeSet::new(),
+        );
+        exposures.deregistered(num);
+
+        // Unrelated server or same generation must not settle.
+        assert!(!exposures.note_reader_generation(
+            "dep",
+            PeerReader {
+                server: [0xEE; 16],
+                generation: 9,
+            }
+        ));
+        assert!(!exposures.note_reader_generation("dep", old_reader));
+        assert!(exposures.take_settled().is_empty());
+
+        // Generation 2 from the same server proves generation 1 exited via kernel pidfd.
+        assert!(exposures.note_reader_generation(
+            "dep",
+            PeerReader {
+                server: [0xCD; 16],
+                generation: 2,
+            }
+        ));
+        assert_eq!(exposures.take_settled().len(), 1);
+        assert!(exposures.prove_empty().is_some());
     }
 }

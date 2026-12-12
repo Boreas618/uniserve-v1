@@ -31,6 +31,7 @@ use hlse_core::device_storage::{Close, Kill};
 use platform::{DeviceUuid, Nvml};
 use rustix::event::{PollFd, PollFlags, poll};
 
+use super::succession::MustBeEmpty;
 use crate::timer::Timer;
 
 /// Linux 6.9+ flag for `pidfd_send_signal(2)` (`<linux/pidfd.h>`): signal the target's entire
@@ -123,6 +124,19 @@ pub(super) struct ShootDowns {
     nvml: Option<Nvml>,
 }
 
+impl MustBeEmpty for ShootDowns {
+    fn is_empty(&self) -> bool {
+        let Self {
+            deadline: _,
+            timer: _,
+            fences,
+            follows,
+            nvml: _,
+        } = self;
+        fences.is_empty() && follows.is_empty()
+    }
+}
+
 impl ShootDowns {
     /// No shoot-down, each to come allowed `deadline` to leave its GPUs.
     ///
@@ -181,12 +195,6 @@ impl ShootDowns {
             .collect();
         self.follows.push(Follow { close, processes });
         self.rearm();
-    }
-
-    /// Whether no fence and no follow is under way: every output of the ledger's they carry out
-    /// was answered, which an exec waits for.
-    pub(super) fn is_empty(&self) -> bool {
-        self.fences.is_empty() && self.follows.is_empty()
     }
 
     fn watched(&self) -> impl Iterator<Item = &Watched> {

@@ -36,7 +36,7 @@ use storage::protocol::{
     ArenaClass, Bandwidths, LinkBandwidth, LinkClass, LinkEnd, PoolKind, Region, Span,
 };
 
-use super::Calibration;
+use super::CopyCosts;
 use super::placement::{self, Rank, RunIndex};
 use crate::buffer_pool::NamedPage;
 
@@ -221,7 +221,7 @@ pub(super) fn plan(
     destination: &BTreeMap<u32, Rank>,
     blocks: &[Blocks<'_>],
     (top, transport): (u32, Transport),
-    calibration: Calibration<'_>,
+    calibration: &CopyCosts,
 ) -> Result<Plan, String> {
     plan_uncached(source, destination, blocks, (top, transport), calibration)
 }
@@ -235,7 +235,7 @@ pub(super) fn plan_cached(
     destination: &BTreeMap<u32, Rank>,
     blocks: &[Blocks<'_>],
     (top, transport): (u32, Transport),
-    calibration: Calibration<'_>,
+    calibration: &CopyCosts,
     cache: &mut TemplateCache,
 ) -> Result<Plan, String> {
     if let Some(plan) = try_plan_cached(
@@ -256,11 +256,10 @@ fn plan_uncached(
     destination: &BTreeMap<u32, Rank>,
     blocks: &[Blocks<'_>],
     (top, transport): (u32, Transport),
-    Calibration {
-        bandwidths,
-        task_ns,
-    }: Calibration<'_>,
+    costs: &CopyCosts,
 ) -> Result<Plan, String> {
+    let bandwidths = &costs.bandwidths;
+    let task_ns = costs.task_ns.unwrap_or_default();
     let source_epoch = epoch(source, blocks, Side::Lent, top)?;
     let target_epoch = epoch(destination, blocks, Side::Imported, top)?;
     let gpus = target_epoch
@@ -458,13 +457,9 @@ fn hash_arena_class(digest: &mut Digest, class: &ArenaClass) {
     }
 }
 
-fn hash_calibration(
-    digest: &mut Digest,
-    Calibration {
-        bandwidths,
-        task_ns,
-    }: Calibration<'_>,
-) {
+fn hash_calibration(digest: &mut Digest, costs: &CopyCosts) {
+    let bandwidths = &costs.bandwidths;
+    let task_ns = costs.task_ns.unwrap_or_default();
     digest.number(bandwidths.links.len() as u64);
     for link in &bandwidths.links {
         hash_link_end(digest, &link.link.source);
@@ -527,7 +522,7 @@ fn template_key(
     src_descs: &[&ArenaClass],
     dst_views: &[RankView<'_>],
     dst_descs: &[&ArenaClass],
-    calibration: Calibration<'_>,
+    calibration: &CopyCosts,
 ) -> [u8; 32] {
     let mut digest = Digest::new(b"hlse-arena-import-template-v1");
     digest.number(u64::from(class));
@@ -630,11 +625,10 @@ fn build_class_template(
     src: SideClasses<'_>,
     dst: SideClasses<'_>,
     blocks: &[Blocks<'_>],
-    Calibration {
-        bandwidths,
-        task_ns,
-    }: Calibration<'_>,
+    costs: &CopyCosts,
 ) -> Result<Option<ClassTemplate>, String> {
+    let bandwidths = &costs.bandwidths;
+    let task_ns = costs.task_ns.unwrap_or_default();
     let source = src.ranks;
     let destination = dst.ranks;
     let source_epoch = build_probe_epoch(src.views, src.descs, 0, Side::Lent)?;
@@ -836,7 +830,7 @@ fn try_plan_cached(
     destination: &BTreeMap<u32, Rank>,
     blocks: &[Blocks<'_>],
     (top, transport): (u32, Transport),
-    calibration: Calibration<'_>,
+    calibration: &CopyCosts,
     cache: &mut TemplateCache,
 ) -> Result<Option<Plan>, String> {
     if top != u32::MAX || blocks.is_empty() || source.is_empty() || destination.is_empty() {
@@ -999,7 +993,7 @@ fn try_plan_cached(
     let bound = if total_moved == 0 {
         0.0
     } else {
-        calibration.task_ns as f64 / 1e9 + total_transfer_secs
+        calibration.task_ns.unwrap_or_default() as f64 / 1e9 + total_transfer_secs
     };
     Ok(Some(Plan {
         spans: placement::merge(placed),
@@ -1751,50 +1745,38 @@ mod tests {
 
     /// The importing host's calibration: every link of its GPUs among themselves (a copy within
     /// a GPU over the link from it to itself), and READs from another host into each.
-    struct Measured {
-        bandwidths: Bandwidths,
-    }
-
-    impl Measured {
-        fn of(ranks: u32) -> Self {
-            let gpus: Vec<Gpu> = (0..ranks).map(|part| gpu(2, part)).collect();
-            let links = gpus
-                .iter()
-                .flat_map(|source| {
-                    gpus.iter().map(move |destination| LinkBandwidth {
-                        link: Link {
-                            source: LinkEnd::Device { gpu: *source },
-                            destination: LinkEnd::Device { gpu: *destination },
-                        },
-                        bytes_per_second: if source == destination {
-                            2_000_000_000_000
-                        } else {
-                            600_000_000_000
-                        },
-                    })
+    fn measured_links(ranks: u32) -> CopyCosts {
+        let gpus: Vec<Gpu> = (0..ranks).map(|part| gpu(2, part)).collect();
+        let links = gpus
+            .iter()
+            .flat_map(|source| {
+                gpus.iter().map(move |destination| LinkBandwidth {
+                    link: Link {
+                        source: LinkEnd::Device { gpu: *source },
+                        destination: LinkEnd::Device { gpu: *destination },
+                    },
+                    bytes_per_second: if source == destination {
+                        2_000_000_000_000
+                    } else {
+                        600_000_000_000
+                    },
                 })
-                .collect();
-            let reads = gpus
-                .iter()
-                .map(|gpu| ReadBandwidth {
-                    destination: LinkEnd::Device { gpu: *gpu },
-                    bytes_per_second: 40_000_000_000,
-                })
-                .collect();
-            Self {
-                bandwidths: Bandwidths {
-                    links,
-                    reads,
-                    ..Bandwidths::default()
-                },
-            }
-        }
-
-        fn calibration(&self) -> Calibration<'_> {
-            Calibration {
-                bandwidths: &self.bandwidths,
-                task_ns: 10_000,
-            }
+            })
+            .collect();
+        let reads = gpus
+            .iter()
+            .map(|gpu| ReadBandwidth {
+                destination: LinkEnd::Device { gpu: *gpu },
+                bytes_per_second: 40_000_000_000,
+            })
+            .collect();
+        CopyCosts {
+            bandwidths: Bandwidths {
+                links,
+                reads,
+                ..Bandwidths::default()
+            },
+            task_ns: Some(10_000),
         }
     }
 
@@ -1834,13 +1816,13 @@ mod tests {
                 .map(|(position, pages)| (*position, pages.as_slice()))
                 .collect(),
         };
-        let measured = Measured::of(to.len() as u32);
+        let measured = measured_links(to.len() as u32);
         super::plan(
             &side(1, Some("lender:1"), from),
             &side(2, None, to),
             &[blocks],
             (top, Transport::Nixl),
-            measured.calibration(),
+            &measured,
         )
     }
 
@@ -2171,14 +2153,14 @@ mod tests {
                 .zip(imported_pages.iter().map(Vec::as_slice))
                 .collect(),
         };
-        let mut measured = Measured::of(1);
+        let mut measured = measured_links(1);
         measured.bandwidths.reads.clear();
         let Err(refused) = super::plan(
             &side(1, Some("lender:1"), &attention_ranks(1, 4, false)),
             &side(2, None, &attention_ranks(1, 4, false)),
             &[blocks],
             (8, Transport::Nixl),
-            measured.calibration(),
+            &measured,
         ) else {
             panic!("an unreachable lender is planned");
         };
@@ -2209,7 +2191,7 @@ mod tests {
             .map(|(part, class)| (part as u32, rank(2, part as u32, None, vec![class.clone()])))
             .collect();
         // Importer: 4 ranks — parts 0..2 local on this host (GPUs `(2, 0..2)`), parts 2..4 remote
-        // on `peer:1` (GPUs `(3, 2..4)`, absent from this host's `Measured::of(2)` calibration).
+        // on `peer:1` (GPUs `(3, 2..4)`, absent from this host's `measured_links(2)` calibration).
         let imported_classes = attention_ranks(4, 4, false);
         let destination: BTreeMap<u32, Rank> = imported_classes
             .iter()
@@ -2228,13 +2210,13 @@ mod tests {
         // With only this host's calibration (even though host 2 has local reads), the remote
         // destination GPUs `(3, 2)` and `(3, 3)` are unmeasured and MUST be refused rather than
         // synthesized from the minimum local read rate.
-        let mut measured = Measured::of(2);
+        let mut measured = measured_links(2);
         let Err(refused) = super::plan(
             &source,
             &destination,
             std::slice::from_ref(&blocks),
             (8, Transport::Nixl),
-            measured.calibration(),
+            &measured,
         ) else {
             panic!("unmeasured remote importing GPUs must be refused without fabricated fallback");
         };
@@ -2253,7 +2235,7 @@ mod tests {
             &destination,
             std::slice::from_ref(&blocks),
             (8, Transport::Nixl),
-            measured.calibration(),
+            &measured,
         )
         .expect("local lender must reach remote importing ranks once peer reads are measured");
         assert!(
@@ -2352,13 +2334,13 @@ mod tests {
             };
             let src_ranks = side(1, Some("lender:1"), from);
             let dst_ranks = side(2, None, to);
-            let measured = Measured::of(to.len() as u32);
+            let measured = measured_links(to.len() as u32);
             let uncached = super::plan(
                 &src_ranks,
                 &dst_ranks,
                 std::slice::from_ref(&blocks),
                 (u32::MAX, Transport::Nixl),
-                measured.calibration(),
+                &measured,
             )
             .expect("uncached plan");
             let cached = super::plan_cached(
@@ -2366,7 +2348,7 @@ mod tests {
                 &dst_ranks,
                 std::slice::from_ref(&blocks),
                 (u32::MAX, Transport::Nixl),
-                measured.calibration(),
+                &measured,
                 cache,
             )
             .expect("cached plan");
@@ -2537,7 +2519,7 @@ mod tests {
                 (p as u32, rank(host_tag, p as u32, ep, vec![c]))
             })
             .collect();
-        let mut measured = Measured::of(2);
+        let mut measured = measured_links(2);
         for p in 2..4u32 {
             measured.bandwidths.reads.push(ReadBandwidth {
                 destination: LinkEnd::Device { gpu: gpu(3, p) },
@@ -2549,7 +2531,7 @@ mod tests {
             &mixed_dst,
             std::slice::from_ref(&remote_blocks),
             (u32::MAX, Transport::Nixl),
-            measured.calibration(),
+            &measured,
         )
         .expect("uncached remote target");
         let cached_remote = super::plan_cached(
@@ -2557,7 +2539,7 @@ mod tests {
             &mixed_dst,
             std::slice::from_ref(&remote_blocks),
             (u32::MAX, Transport::Nixl),
-            measured.calibration(),
+            &measured,
             &mut cache,
         )
         .expect("cached remote target");
@@ -2575,7 +2557,7 @@ mod tests {
             &partial_dst,
             std::slice::from_ref(&remote_blocks),
             (5, Transport::Nixl),
-            measured.calibration(),
+            &measured,
             &mut fallback_cache,
         )
         .expect("partial top fallback");
@@ -2584,7 +2566,7 @@ mod tests {
             &partial_dst,
             std::slice::from_ref(&remote_blocks),
             (5, Transport::Nixl),
-            measured.calibration(),
+            &measured,
         )
         .expect("partial top ref");
         assert_eq!(partial_plan.spans, partial_ref.spans);
@@ -2597,7 +2579,7 @@ mod tests {
             &scaled_dst,
             std::slice::from_ref(&remote_blocks),
             (u32::MAX, Transport::Nixl),
-            measured.calibration(),
+            &measured,
             &mut fallback_cache,
         )
         .expect("scaled fallback");
@@ -2606,7 +2588,7 @@ mod tests {
             &scaled_dst,
             std::slice::from_ref(&remote_blocks),
             (u32::MAX, Transport::Nixl),
-            measured.calibration(),
+            &measured,
         )
         .expect("scaled ref");
         assert_eq!(scaled_plan.spans, scaled_ref.spans);

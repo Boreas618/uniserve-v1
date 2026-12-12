@@ -28,17 +28,21 @@
 //!
 //! [`Request::Pages`]: storage::protocol::Request::Pages
 
+use std::collections::BTreeMap;
 use std::io;
 use std::os::fd::{AsFd as _, OwnedFd};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use hlse::kv::Transport;
 use storage::client::Wait;
-use storage::protocol::{Priority, Region, Request, Response, Role, Span, TaskStatus};
+use storage::protocol::{
+    Priority, Region, RemoteTaskKind, Request, Response, Role, Span, TaskStatus,
+};
 use storage::{Client, Error, Result};
 
-use super::Pages;
-use super::polling::{Notice, Notifier};
+use super::polling::{HelperNotice, Notice, Notifier};
+use super::{LostRemotePart, Pages, PoolTask};
 use crate::Secrets;
 
 /// Which end of a span that runs on another host is storage of this host, which that host
@@ -52,15 +56,52 @@ pub(super) enum Here {
     Source(Transport),
 }
 
+/// Generates a 128-bit unpredictable submission token using the kernel CSPRNG.
+fn random_token() -> [u8; 16] {
+    let mut token = [0_u8; 16];
+    let mut filled = 0;
+    while filled < token.len() {
+        match rustix::rand::getrandom(&mut token[filled..], rustix::rand::GetRandomFlags::empty()) {
+            Ok(0) | Err(rustix::io::Errno::INTR) => continue,
+            Ok(count) => filled += count,
+            Err(_) => {
+                static FALLBACK: AtomicU64 = AtomicU64::new(1);
+                let seq = FALLBACK.fetch_add(1, Ordering::Relaxed);
+                let pid = u64::from(std::process::id());
+                let now = crate::timer::monotonic();
+                token[..8].copy_from_slice(&(now ^ (pid << 32)).to_le_bytes());
+                token[8..].copy_from_slice(&seq.to_le_bytes());
+                break;
+            }
+        }
+    }
+    token
+}
+
+/// Returns whether the stop pipe `stop` has already been written to or closed.
+fn stop_signalled(stop: &OwnedFd) -> bool {
+    let mut fds = [rustix::event::PollFd::new(
+        stop,
+        rustix::event::PollFlags::IN,
+    )];
+    let zero = rustix::time::Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    matches!(rustix::event::poll(&mut fds, Some(&zero)), Ok(n) if n > 0)
+        && !fds[0].revents().is_empty()
+}
+
 /// What a helper heard of a part of a pool task that runs on another host.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Heard<T> {
     /// The other host reported the part's end, or the part never started there (that host could
     /// not be asked, or refused it): what it did.
     Ended(T),
-    /// The connection to the other host failed while the part may run there: nothing more is
-    /// heard of it, and that host may still copy it.
-    Lost,
+    /// The connection to the other host failed while the part may run there (or the peer reported
+    /// `TaskStatus::Lost`): nothing more is heard of it, and that host may still copy it until
+    /// `Request::ConfirmStopped` proves it stopped.
+    Lost(LostRemotePart),
 }
 
 /// How the main loop stops a helper that waits for another host's task: the write end of a pipe
@@ -110,7 +151,7 @@ pub(super) fn transfer_at(
     std::thread::Builder::new()
         .name("remote-transfer".into())
         .spawn(move || {
-            let notice = match transfer(
+            match transfer(
                 &endpoint,
                 (session, &secrets),
                 spans,
@@ -118,10 +159,12 @@ pub(super) fn transfer_at(
                 port,
                 (&cancel, limit),
             ) {
-                Heard::Ended(ok) => Notice::TaskEnded { number, ok },
-                Heard::Lost => Notice::PartsLost { number, parts: 1 },
-            };
-            notifier.send(notice);
+                Heard::Ended(ok) => notifier.send(Notice::TaskEnded { number, ok }),
+                Heard::Lost(part) => notifier.send_helper(HelperNotice::PartsLost {
+                    number,
+                    parts: vec![part],
+                }),
+            }
         })?;
     Ok(())
 }
@@ -164,10 +207,12 @@ fn transfer(
             return Heard::Ended(false);
         }
     };
+    let token = random_token();
     let submission = Request::Submit {
         spans,
         priority,
         update: 0,
+        token: Some(token),
     };
     let answered = client
         .submit(&submission, &[])
@@ -186,7 +231,13 @@ fn transfer(
         // The submission may have reached that host, which then runs the task.
         Err(error) => {
             tracing::warn!(endpoint, %error, "the connection to another host failed while it took a transfer; the transfer's blocks stay held");
-            return Heard::Lost;
+            return Heard::Lost(LostRemotePart {
+                endpoint: endpoint.to_owned(),
+                epoch,
+                kind: RemoteTaskKind::Transfer,
+                task: None,
+                token,
+            });
         }
     };
     match ended(&mut client, endpoint, task, (cancel, stopped), limit) {
@@ -198,12 +249,24 @@ fn transfer(
                 message,
                 "another host's Transfer Server did not see a transfer's copies end; the transfer's blocks stay held"
             );
-            Heard::Lost
+            Heard::Lost(LostRemotePart {
+                endpoint: endpoint.to_owned(),
+                epoch,
+                kind: RemoteTaskKind::Transfer,
+                task: Some(task),
+                token,
+            })
         }
         Ok(TaskStatus::Cancelled | TaskStatus::Failed { .. }) => Heard::Ended(false),
         Err(error) => {
             tracing::warn!(endpoint, task, %error, "the connection to another host failed before a transfer's end; the transfer's blocks stay held");
-            Heard::Lost
+            Heard::Lost(LostRemotePart {
+                endpoint: endpoint.to_owned(),
+                epoch,
+                kind: RemoteTaskKind::Transfer,
+                task: Some(task),
+                token,
+            })
         }
     }
 }
@@ -361,16 +424,16 @@ pub(super) fn pages_at(
         .name("remote-pages".into())
         .spawn(move || {
             let heard = pages_there(&endpoint, (session, &secrets), upload, &parts);
-            let mut lost = 0;
+            let mut lost = Vec::new();
             let mut moved_parts = Vec::with_capacity(parts.len());
             for ((.., (_, keys)), heard) in parts.into_iter().zip(heard) {
                 match heard {
                     Heard::Ended(moved) => moved_parts.push((keys, moved)),
-                    Heard::Lost => lost += 1,
+                    Heard::Lost(part) => lost.push(part),
                 }
             }
-            if lost > 0 {
-                notifier.send(Notice::PartsLost {
+            if !lost.is_empty() {
+                notifier.send_helper(HelperNotice::PartsLost {
                     number,
                     parts: lost,
                 });
@@ -419,12 +482,13 @@ fn pages_there(
 
     // Per part, what was heard of it so far; `None` while its connector's task runs.
     let mut heard: Vec<Option<Heard<Vec<bool>>>> = Vec::with_capacity(parts.len());
-    // The connector's tasks that run, each with the index of its part.
-    let mut running: Vec<(u64, usize)> = Vec::new();
+    // The connector's tasks that run, each with its part index and submission token.
+    let mut running: Vec<(u64, usize, [u8; 16])> = Vec::new();
     for (index, (region, part, (pages, _))) in parts.iter().enumerate() {
-        match client.pages(region.clone(), *part, pages.clone(), upload) {
+        let token = random_token();
+        match client.pages_with_token(region.clone(), *part, pages.clone(), upload, Some(token)) {
             Ok(task) => {
-                running.push((task, index));
+                running.push((task, index, token));
                 heard.push(None);
             }
             Err(error @ Error::Server { .. }) => {
@@ -434,17 +498,23 @@ fn pages_there(
             // The request may have reached that host, whose connector then moves the pages.
             Err(error) => {
                 tracing::warn!(endpoint, region, part, %error, "the connection to another host failed while it took pages; their blocks stay held");
-                heard.push(Some(Heard::Lost));
+                heard.push(Some(Heard::Lost(LostRemotePart {
+                    endpoint: endpoint.to_owned(),
+                    epoch,
+                    kind: RemoteTaskKind::Pages,
+                    task: None,
+                    token,
+                })));
             }
         }
     }
 
     while !running.is_empty() {
-        let tasks: Vec<u64> = running.iter().map(|(task, _)| *task).collect();
+        let tasks: Vec<u64> = running.iter().map(|(task, ..)| *task).collect();
         match client.wait_pages(&tasks, None, None) {
             Ok(Wait::Done((task, moved))) => {
-                if let Some(at) = running.iter().position(|(asked, _)| *asked == task) {
-                    let (_, index) = running.swap_remove(at);
+                if let Some(at) = running.iter().position(|(asked, ..)| *asked == task) {
+                    let (_, index, _) = running.swap_remove(at);
                     heard[index] = Some(Heard::Ended(moved));
                 }
             }
@@ -456,11 +526,119 @@ fn pages_there(
             }
         }
     }
-    // The parts whose tasks still run are lost with the connection.
+    // Every remaining in-flight part whose connection broke before completion is lost with its
+    // peer-assigned task id and submission token so quarantine probes can verify stop proof.
+    for (task, index, token) in running {
+        heard[index] = Some(Heard::Lost(LostRemotePart {
+            endpoint: endpoint.to_owned(),
+            epoch,
+            kind: RemoteTaskKind::Pages,
+            task: Some(task),
+            token,
+        }));
+    }
     heard
         .into_iter()
-        .map(|heard| heard.unwrap_or(Heard::Lost))
+        .map(|heard| heard.unwrap_or_else(|| Heard::Ended(Vec::new())))
         .collect()
+}
+
+/// Probes peers off the main loop via [`Request::ConfirmStopped`] for every lost remote part of
+/// quarantined task `(deployment, task)`, aborting promptly when `stop` fires (switchover or
+/// shutdown), and reports all tokens explicitly confirmed stopped via
+/// [`HelperNotice::QuarantineProbed`].
+///
+/// # Errors
+///
+/// Fails when the helper thread cannot be spawned.
+pub(super) fn probe_stopped_at(
+    (notifier, secrets): (Notifier, Secrets),
+    (deployment, task): (String, PoolTask),
+    parts: Vec<LostRemotePart>,
+    stop: OwnedFd,
+    timeout: Duration,
+) -> io::Result<()> {
+    std::thread::Builder::new()
+        .name("quarantine-probe".into())
+        .spawn(move || {
+            let confirmed = probe_stopped(&deployment, &secrets, &parts, &stop, timeout);
+            notifier.send_helper(HelperNotice::QuarantineProbed {
+                deployment,
+                task,
+                confirmed,
+            });
+        })?;
+    Ok(())
+}
+
+/// Connects to each peer hosting lost parts in `parts` (at most once per `(endpoint, epoch)`) and
+/// collects every submission token for which the peer explicitly returned
+/// `Response::TaskStopped { stopped: true }`. Unreachable peers, timeouts, errors, or `stopped:
+/// false` never confirm a token (preserving A5/R9 safety).
+fn probe_stopped(
+    deployment: &str,
+    secrets: &Secrets,
+    parts: &[LostRemotePart],
+    stop: &OwnedFd,
+    timeout: Duration,
+) -> Vec<[u8; 16]> {
+    let Some(secret) = secrets.get(deployment) else {
+        return Vec::new();
+    };
+    let mut grouped: BTreeMap<(&str, u64), Vec<&LostRemotePart>> = BTreeMap::new();
+    for part in parts {
+        grouped
+            .entry((part.endpoint.as_str(), part.epoch))
+            .or_default()
+            .push(part);
+    }
+    let mut confirmed = Vec::new();
+    for ((endpoint, epoch), group) in grouped {
+        if stop_signalled(stop) {
+            break;
+        }
+        let role = Role::Head {
+            deployment: deployment.to_owned(),
+            epoch,
+            generation: 0,
+            claim: None,
+        };
+        let mut client = match Client::connect_remote_interruptible(
+            endpoint,
+            role,
+            &secret,
+            stop.as_fd(),
+            timeout,
+        ) {
+            Ok(client) => client,
+            Err(Error::Io(error)) if error.kind() == io::ErrorKind::Interrupted => break,
+            Err(error) => {
+                tracing::debug!(
+                    deployment,
+                    endpoint,
+                    %error,
+                    "quarantine stop-proof probe could not reach peer; keeping blocks held"
+                );
+                continue;
+            }
+        };
+        for part in group {
+            let deadline = Instant::now() + timeout;
+            match client.confirm_stopped(
+                part.kind,
+                part.task,
+                Some(part.token),
+                Some(stop.as_fd()),
+                Some(deadline),
+            ) {
+                Ok(Wait::Done(true)) => confirmed.push(part.token),
+                Ok(Wait::Done(false)) => {}
+                Ok(Wait::Interrupted) => return confirmed,
+                Ok(Wait::TimedOut) | Err(_) => break,
+            }
+        }
+    }
+    confirmed
 }
 
 #[cfg(test)]
@@ -639,7 +817,17 @@ mod tests {
             None,
             (&cancel_fd, Duration::from_millis(100)),
         );
-        assert_eq!(heard, Heard::Lost);
+        assert!(
+            matches!(
+                heard,
+                Heard::Lost(ref lost)
+                    if lost.endpoint == endpoint
+                        && lost.epoch == 1
+                        && lost.kind == RemoteTaskKind::Transfer
+                        && lost.task == Some(9)
+            ),
+            "expected Lost transfer part for task 9, got {heard:?}"
+        );
         peer.join().unwrap();
     }
 
@@ -738,7 +926,17 @@ mod tests {
             None,
             (&cancel_fd, Duration::from_secs(600)),
         );
-        assert_eq!(heard, Heard::Lost);
+        assert!(
+            matches!(
+                heard,
+                Heard::Lost(ref lost)
+                    if lost.endpoint == endpoint
+                        && lost.epoch == 1
+                        && lost.kind == RemoteTaskKind::Transfer
+                        && lost.task == Some(8)
+            ),
+            "expected Lost transfer part for task 8, got {heard:?}"
+        );
         peer.join().unwrap();
     }
 
@@ -884,7 +1082,112 @@ mod tests {
             true,
             &[part(0)],
         );
-        assert_eq!(heard, [Heard::Lost]);
+        assert!(
+            matches!(
+                heard.as_slice(),
+                [Heard::Lost(lost)]
+                    if lost.endpoint == endpoint
+                        && lost.epoch == 1
+                        && lost.kind == RemoteTaskKind::Pages
+                        && lost.task == Some(4)
+            ),
+            "expected Lost pages part for task 4, got {heard:?}"
+        );
         peer.join().unwrap();
+    }
+
+    /// `probe_stopped` confirms only tokens whose peer explicitly replies `TaskStopped { stopped:
+    /// true }`, leaves `stopped: false` unconfirmed, and aborts immediately when `stop` fires.
+    #[test]
+    fn probe_stopped_confirms_only_explicit_stopped_and_aborts_on_stop() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+        let tok_running = [0x11; 16];
+        let tok_stopped = [0x22; 16];
+
+        let peer = std::thread::spawn(move || {
+            let mut connection = accept(&listener);
+            let (id1, req1) = request(&mut connection);
+            assert!(matches!(
+                req1,
+                Request::ConfirmStopped {
+                    kind: RemoteTaskKind::Transfer,
+                    task: Some(10),
+                    token: Some(t),
+                } if t == tok_running
+            ));
+            respond(
+                &mut connection,
+                id1,
+                Response::TaskStopped { stopped: false },
+            );
+
+            let (id2, req2) = request(&mut connection);
+            assert!(matches!(
+                req2,
+                Request::ConfirmStopped {
+                    kind: RemoteTaskKind::Pages,
+                    task: None,
+                    token: Some(t),
+                } if t == tok_stopped
+            ));
+            respond(
+                &mut connection,
+                id2,
+                Response::TaskStopped { stopped: true },
+            );
+        });
+
+        let (_stop, stop_fd) = Stop::new().unwrap();
+        let parts = vec![
+            LostRemotePart {
+                endpoint: endpoint.clone(),
+                epoch: 1,
+                kind: RemoteTaskKind::Transfer,
+                task: Some(10),
+                token: tok_running,
+            },
+            LostRemotePart {
+                endpoint: endpoint.clone(),
+                epoch: 1,
+                kind: RemoteTaskKind::Pages,
+                task: None,
+                token: tok_stopped,
+            },
+        ];
+        let confirmed = probe_stopped("test", &secrets(), &parts, &stop_fd, Duration::from_secs(5));
+        assert_eq!(confirmed, vec![tok_stopped]);
+        peer.join().unwrap();
+
+        // Interrupting while a peer accepts but never sends a Challenge aborts promptly.
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let silent_ep = silent.local_addr().unwrap().to_string();
+        let (accepted_tx, accepted_rx) = mpsc::channel();
+        let silent_peer = std::thread::spawn(move || {
+            let (_stream, _) = silent.accept().unwrap();
+            let _ = accepted_tx.send(());
+            std::thread::sleep(Duration::from_millis(200));
+        });
+        let (stop, stop_fd) = Stop::new().unwrap();
+        let parts = vec![LostRemotePart {
+            endpoint: silent_ep,
+            epoch: 1,
+            kind: RemoteTaskKind::Transfer,
+            task: Some(99),
+            token: [0x33; 16],
+        }];
+        let started = Instant::now();
+        let prober = std::thread::spawn(move || {
+            probe_stopped("test", &secrets(), &parts, &stop_fd, Duration::from_secs(5))
+        });
+        accepted_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        stop.stop();
+        let confirmed = prober.join().unwrap();
+        assert!(confirmed.is_empty());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stop must abort an in-flight probe well before timeout"
+        );
+        silent_peer.join().unwrap();
     }
 }

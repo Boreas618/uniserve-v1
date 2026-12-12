@@ -178,7 +178,7 @@ impl Server {
                 tracing::info!(pid, "the Mooncake connector connected");
             }
             Some(Child::TransferServer) => {
-                self.transfers.client = Some(id);
+                self.transfers.persistent.client = Some(id);
                 self.transfers.process.connected();
                 tracing::info!(pid, "the Transfer Server connected");
                 // Its own connections to other hosts prove the deployments' secrets.
@@ -334,9 +334,10 @@ impl Server {
         let started = std::time::Instant::now();
         // The storages this request frees are collected apart from those of a request whose
         // handling serves this one's queue (a device allocation's end serves the worker's).
-        let outer = self.transfers.freeing.replace(Vec::new());
+        let outer = self.transfers.in_flight.freeing.replace(Vec::new());
         let result = self.handle((id, request_id), &mut request, descriptors);
-        let freeing = std::mem::replace(&mut self.transfers.freeing, outer).unwrap_or_default();
+        let freeing =
+            std::mem::replace(&mut self.transfers.in_flight.freeing, outer).unwrap_or_default();
         let handled = started.elapsed();
         if self.trace.on() {
             let status = self.trace.status(&result);
@@ -347,7 +348,7 @@ impl Server {
             // responded once that storage left its GPU. The Transfer Server's own reports
             // are never held: its report of the release would queue behind them.
             Ok(Handling::Response(reply, storages))
-                if !freeing.is_empty() && self.transfers.client != Some(id) =>
+                if !freeing.is_empty() && self.transfers.client() != Some(id) =>
             {
                 self.respond_once_released((id, request_id), (reply, storages), freeing);
                 self.send_events();
@@ -695,7 +696,11 @@ impl Server {
                 part,
                 pages,
                 upload,
-            } => self.pages_for(id, deployment, (region, *part), pages, *upload),
+                token,
+            } => self.pages_for(id, deployment, (region, *part), pages, *upload, *token),
+            Request::ConfirmStopped { kind, task, token } => {
+                self.confirm_stopped(deployment, *kind, *task, *token)
+            }
             Request::Claim {
                 claimant,
                 scopes,
@@ -988,11 +993,17 @@ impl Server {
                 deployment,
                 ranges,
                 transport,
+                reader,
             } => {
                 Self::peer_of(role, deployment)?;
-                self.expose(id, request_id, deployment, ranges, *transport)
+                self.expose(id, request_id, deployment, ranges, *transport, *reader)
             }
-            Request::Unexpose { exposure } => Ok(self.unexpose(id, *exposure)),
+            Request::Unexpose { exposure, reader } => {
+                let Role::Peer { deployment } = role else {
+                    return Err(invalid("not a peer"));
+                };
+                Ok(self.unexpose(id, deployment, *exposure, *reader))
+            }
             Request::Borrow {
                 deployment,
                 session,

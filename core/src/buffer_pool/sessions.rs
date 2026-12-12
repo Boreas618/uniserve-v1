@@ -251,12 +251,17 @@ impl BufferPool {
         self.topology.quota.set_and_swap(idx, &mut ranges);
     }
 
+    pub closed spec fn keeps_segment_tables(&self, after: &Self) -> bool {
+        self.topology.segments@ == after.topology.segments@
+    }
+
     /// Takes a range out of a memory space's free ranges.
     pub fn withdraw(&mut self, space: u8, offset: u64, bytes: u64) -> (ok: bool)
         requires
             old(self).inv(),
         ensures
             final(self).inv(),
+            old(self).keeps_segment_tables(final(self)),
             super::keeps_held(*old(self), *final(self)),
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now_spec() == old(self).now_spec(),
@@ -1330,38 +1335,23 @@ impl BufferPool {
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
     {
-        let mut seg_first: Option<u32> = None;
-        if let Some((space, _, _)) = self.numbering(region) {
-            if (space as usize) < self.topology.segments.len() {
-                let table = &self.topology.segments[space as usize];
-                let mut i: usize = 0;
-                while i < table.len()
-                    invariant
-                        0 <= i <= table@.len(),
-                    decreases table@.len() - i,
-                {
-                    if segment_eq(table[i].0, segment) {
-                        seg_first = Some(table[i].1);
-                        break;
-                    }
-                    i = i + 1;
-                }
-            }
-        }
+        // Check the tail before shrinking an idle region so a rejected middle segment leaves its capacity intact.
+        let (_, first, _) = match self.segment_tail(region, segment) {
+            Ok(tail) => tail,
+            Err(msg) => return Err(msg),
+        };
         if by_epoch.is_none() {
-            if let Some(first) = seg_first {
-                let still = self.named_by_sessions();
-                if !contains_u8(still.as_slice(), region)
-                    && (region as usize) < self.topology.regions.len()
-                    && medium_eq(self.topology.regions[region as usize].tier, Medium::Device)
-                    && self.topology.regions[region as usize].units() > 0
+            let still = self.named_by_sessions();
+            if !contains_u8(still.as_slice(), region)
+                && (region as usize) < self.topology.regions.len()
+                && medium_eq(self.topology.regions[region as usize].tier, Medium::Device)
+                && self.topology.regions[region as usize].units() > 0
+            {
+                self.shrink_unnamed_for_withdraw(region, first);
+                if (region as usize) < self.topology.regions.len()
+                    && self.topology.regions[region as usize].units() == 0
                 {
-                    self.shrink_unnamed_for_withdraw(region, first);
-                    if (region as usize) < self.topology.regions.len()
-                        && self.topology.regions[region as usize].units() == 0
-                    {
-                        self.close_region(region);
-                    }
+                    self.close_region(region);
                 }
             }
         }
@@ -1379,7 +1369,7 @@ impl BufferPool {
                     self.close_region(region);
                 }
             }
-            if let (Some(epoch), Some(first)) = (by_epoch, seg_first) {
+            if let Some(epoch) = by_epoch {
                 if (region as usize) < self.topology.regions.len() {
                     let reserved = self.topology.regions[region as usize].span().0;
                     let kept = sat_sub_u32(first, reserved);
@@ -1499,16 +1489,20 @@ impl BufferPool {
         (table, peer_cap, sessions)
     }
 
-    /// Withdraws a segment from the memory space of `region`.
-    pub fn withdraw_segment(&mut self, region: u8, segment: Segment) -> (res: Result<(), String>)
+    /// Only the last segment can leave. Already mapped units keep their addresses and numbers.
+    fn segment_tail(&self, region: u8, segment: Segment) -> (res: Result<(Numbering, u32, u32), String>)
         requires
-            old(self).inv(),
+            self.inv(),
         ensures
-            final(self).inv(),
-            super::keeps_held(*old(self), *final(self)),
-            super::keeps_outputs(*old(self), *final(self)),
-            final(self).now_spec() == old(self).now_spec(),
-            final(self).num_regions_spec() == old(self).num_regions_spec(),
+            match res {
+                Ok((numbering, first, units)) => {
+                    let space = numbering.0 as int;
+                    &&& space < self.topology.segments@.len()
+                    &&& self.topology.segments@[space]@.len() > 0
+                    &&& self.topology.segments@[space]@.last() == (segment, first, units)
+                },
+                Err(_) => true,
+            },
     {
         let numbering = match self.numbering(region) {
             Some(n) => n,
@@ -1519,47 +1513,152 @@ impl BufferPool {
             }
         };
         let space = numbering.0 as usize;
-        let name = format_segment_name(segment);
-        let mut at: Option<usize> = None;
         if space < self.topology.segments.len() {
             let table = &self.topology.segments[space];
-            let mut i: usize = 0;
-            while i < table.len()
-                invariant
-                    0 <= i <= table@.len(),
-                decreases table@.len() - i,
-            {
-                if segment_eq(table[i].0, segment) {
-                    at = Some(i);
-                    break;
+            if !table.is_empty() {
+                let (tail, first, units) = table[table.len() - 1];
+                if segment_eq(tail, segment) {
+                    return Ok((numbering, first, units));
                 }
-                i = i + 1;
             }
         }
-        let pos = match at {
-            Some(p) if space < self.topology.segments.len() && p < self.topology.segments[space].len() => p,
-            _ => {
-                let mut msg = name;
-                msg.push_str(" is not in the table");
-                return Err(msg);
-            }
+        let mut msg = format_segment_name(segment);
+        msg.push_str(" is not the last segment in the table");
+        Err(msg)
+    }
+
+    /// Success removes one entry from the named table and preserves its prefix and every other table.
+    pub closed spec fn removed_tail(&self, after: &Self, segment: Segment) -> bool {
+        exists|i: int|
+            0 <= i < self.topology.segments@.len()
+            && self.topology.segments@[i]@.len() > 0
+            && self.topology.segments@[i]@.last().0 == segment
+            && after.topology.segments@.len() == self.topology.segments@.len()
+            && #[trigger] after.topology.segments@[i]@ == self.topology.segments@[i]@.drop_last()
+            && (forall|j: int| 0 <= j < self.topology.segments@.len() && j != i
+                ==> after.topology.segments@[j] == self.topology.segments@[j])
+    }
+
+    /// Withdraw the tail in the region's address space. Preserve the table if any of its units are occupied.
+    pub fn withdraw_segment(&mut self, region: u8, segment: Segment) -> (res: Result<(), String>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            super::keeps_held(*old(self), *final(self)),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).now_spec() == old(self).now_spec(),
+            final(self).num_regions_spec() == old(self).num_regions_spec(),
+            res.is_ok() ==> old(self).removed_tail(final(self), segment),
+            res.is_err() ==> old(self).keeps_segment_tables(final(self)),
+    {
+        let (numbering, first, units) = match self.segment_tail(region, segment) {
+            Ok(tail) => tail,
+            Err(msg) => return Err(msg),
         };
-        let (_, first, units) = self.topology.segments[space][pos];
         if let Some((offset, bytes)) = Self::segment_bytes(numbering, first, units) {
             if !self.withdraw(numbering.0, offset, bytes) {
                 let mut msg = "a unit of ".to_owned();
-                msg.push_str(name.as_str());
+                msg.push_str(format_segment_name(segment).as_str());
                 msg.push_str(" is in a region");
                 return Err(msg);
             }
         }
-        if space < self.topology.segments.len() && pos < self.topology.segments[space].len() {
-            let mut segs: Segments = Vec::new();
-            self.topology.segments.set_and_swap(space, &mut segs);
-            let _ = segs.remove(pos);
-            self.topology.segments.set_and_swap(space, &mut segs);
+        let space = numbering.0 as usize;
+        let mut segs: Segments = Vec::new();
+        self.topology.segments.set_and_swap(space, &mut segs);
+        let _ = segs.pop();
+        self.topology.segments.set_and_swap(space, &mut segs);
+        proof {
+            assert(self.topology.segments@[space as int]@ ==
+                old(self).topology.segments@[space as int]@.drop_last());
         }
         Ok(())
+    }
+
+    /// Once the tail's units have returned, the holder can recheck ownership of the segment.
+    /// A withdrawal request ceases to apply when the tail is replaced.
+    pub fn tail_free(&self, region: u8, segment: Segment) -> bool
+        requires
+            self.inv(),
+    {
+        let Ok((numbering, first, units)) = self.segment_tail(region, segment) else {
+            return false;
+        };
+        let Some((offset, bytes)) = Self::segment_bytes(numbering, first, units) else {
+            return true;
+        };
+        let idx = numbering.0 as usize;
+        idx < self.topology.quota.len() && (bytes == 0
+            || super::util::covering_range(&self.topology.quota[idx], offset, bytes).is_some())
+    }
+
+    /// On failed reclamation, count blocks with any physical page overlapping the tail by region.
+    /// Include regions with units that have been granted but not yet assigned to blocks.
+    pub fn tail_occupants(&self, region: u8, segment: Segment) -> Vec<(u8, usize)>
+        requires
+            self.inv(),
+    {
+        let mut owners = Vec::new();
+        let Ok((numbering, first, units)) = self.segment_tail(region, segment) else {
+            return owners;
+        };
+        let Some((start, bytes)) = Self::segment_bytes(numbering, first, units) else {
+            return owners;
+        };
+        let end = start + bytes;
+        let mut r: usize = 0;
+        while r < self.topology.regions.len() && r <= u8::MAX as usize
+            invariant
+                self.inv(),
+                0 <= r <= self.topology.regions@.len(),
+            decreases self.topology.regions@.len() - r,
+        {
+            let owner = &self.topology.regions[r];
+            if owner.space == numbering.0 && owner.unit_bytes > 0 {
+                let from = start / owner.unit_bytes;
+                let to = div_ceil_u64(end, owner.unit_bytes);
+                if from < u32::MAX as u64 && !owner.outside_holds(
+                    from as u32, if to > u32::MAX as u64 { u32::MAX } else { to as u32 },
+                ) {
+                    let lo = super::util::sat_mul_u64(from, owner.part_bytes);
+                    let hi = super::util::sat_mul_u64(to, owner.part_bytes);
+                    let mut count: usize = 0;
+                    let mut id: usize = 0;
+                    while id < self.store.blocks.len()
+                        invariant
+                            self.inv(),
+                            count <= id <= self.store.blocks@.len(),
+                        decreases self.store.blocks@.len() - id,
+                    {
+                        let pages = self.block_stated(id);
+                        let mut p: usize = 0;
+                        while p < pages.len()
+                            invariant_except_break
+                                count <= id,
+                            invariant
+                                id < self.store.blocks@.len(),
+                                id < usize::MAX,
+                                0 <= p <= pages@.len(),
+                            ensures count <= id + 1,
+                            decreases pages@.len() - p,
+                        {
+                            let page = pages[p];
+                            if page.arena as usize == r && page.offset < hi
+                                && lo < super::util::sat_add_u64(page.offset, page.bytes) {
+                                count = count + 1;
+                                break;
+                            }
+                            p = p + 1;
+                        }
+                        id = id + 1;
+                    }
+                    owners.push((r as u8, count));
+                }
+            }
+            r = r + 1;
+        }
+        owners
     }
 
     /// The segment table of the memory space of a region.

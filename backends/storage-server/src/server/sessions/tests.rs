@@ -113,13 +113,13 @@ fn an_unnamed_host_region_keeps_its_parts_while_the_tiers_fit_their_share() {
         Vec::<u64>::new()
     );
     assert_eq!(
-        sessions.unnamed,
+        sessions.persistent.unnamed_host_regions,
         vec![(DEPLOYMENT.to_owned(), "host a".to_owned())]
     );
 
     // A later session of the first layout names the region again and finds its parts.
     open(&mut sessions, 3, "host a");
-    assert!(sessions.unnamed.is_empty());
+    assert!(sessions.persistent.unnamed_host_regions.is_empty());
     assert_eq!(
         sessions
             .check_host_part(DEPLOYMENT, ("host a", 0), PART)
@@ -147,7 +147,7 @@ fn the_tiers_beyond_their_share_retire_the_oldest_unnamed_region_and_keep_a_name
     let room = 2 * (3 * REGION - 1);
     assert_eq!(storages(sessions.fit_host_tiers(0, room)), vec![10, 11]);
     assert_eq!(
-        sessions.unnamed,
+        sessions.persistent.unnamed_host_regions,
         vec![(DEPLOYMENT.to_owned(), "host b".to_owned())]
     );
 
@@ -234,6 +234,15 @@ fn reclaiming_withdraws_only_entries_whose_storage_this_host_sees() {
     // only the local deployment's first segment, for epoch 2: the local engine's second segment
     // ended without its withdrawal.
     sessions.reclaim(remote, held_by(2, 1, &[]));
+    // The last segment is live. Dropping its predecessor would leave a table starting at unit four.
+    sessions.reclaim(local, held_by(2, 2, &[1]));
+    let super::Handling::Response(super::Response::Segments { segments, .. }, _) =
+        sessions.segments(2, (local, 1), region).unwrap()
+    else {
+        panic!("reading the local region should return its segment table");
+    };
+    assert_eq!(segments, [(segment(0), 0, 4), (segment(1), 4, 4)]);
+
     sessions.reclaim(local, held_by(2, 2, &[0]));
 
     for ordinal in [1, 0] {
@@ -241,16 +250,12 @@ fn reclaiming_withdraws_only_entries_whose_storage_this_host_sees() {
             .withdraw(1, (remote, 1), region, segment(ordinal))
             .unwrap();
     }
-    let refusal = sessions
-        .withdraw(2, (local, 1), region, segment(1))
-        .err()
-        .map(|(_, message)| message);
-    assert!(
-        refusal
-            .as_deref()
-            .is_some_and(|message| message.ends_with("segment 1/1 is not in the table")),
-        "the orphan stayed: {refusal:?}"
-    );
+    let super::Handling::Response(super::Response::Segments { segments, .. }, _) =
+        sessions.segments(2, (local, 1), region).unwrap()
+    else {
+        panic!("reading the local region should return its segment table");
+    };
+    assert_eq!(segments, [(segment(0), 0, 4)]);
     sessions
         .withdraw(2, (local, 1), region, segment(0))
         .unwrap();
