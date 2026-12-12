@@ -9,7 +9,7 @@ use storage::runtime::{self, Completion, GroupId};
 
 use super::{DemoteUnheld, QueuedDemote};
 use crate::scheduler::serving::StoreEnd;
-use crate::scheduler::{Scheduler, WorkerGroup, types};
+use crate::scheduler::{KeepFailure, Scheduler, StoreLoss, WorkerGroup, types};
 
 impl Scheduler {
     /// Follows the host tier's stores: the pool answers a `Store` with the copy its workers carry
@@ -102,7 +102,7 @@ impl Scheduler {
                     let skipped: Vec<(Key, StoreEnd)> = keys
                         .iter()
                         .filter(|key| !copied_set.contains(key))
-                        .map(|key| (*key, StoreEnd::Skipped))
+                        .map(|key| (*key, StoreEnd::Lost(StoreLoss::Skipped)))
                         .collect();
                     self.stored(skipped);
                 }
@@ -126,15 +126,16 @@ impl Scheduler {
                     let end = if held_set.contains(key) {
                         StoreEnd::Held
                     } else {
-                        StoreEnd::Skipped
+                        StoreEnd::Lost(StoreLoss::Skipped)
                     };
                     (*key, end)
                 }));
             }
             // A refusal, a host region short of room, or any other answer ends the store
-            // without a copy.
-            (Some(runtime::Request::Store { keys, .. }), _) => {
-                self.stored(keys.iter().map(|key| (*key, StoreEnd::Failed)));
+            // without a copy; the answer is what each key's loss states.
+            (Some(runtime::Request::Store { keys, .. }), answer) => {
+                let loss = StoreLoss::Answered(answer.clone());
+                self.stored(keys.iter().map(|key| (*key, StoreEnd::Lost(loss.clone()))));
             }
             (Some(runtime::Request::Finish { copy, .. }), completion) => {
                 // The answer to a store's `Finish` names no key: the copy's are those of its
@@ -144,9 +145,9 @@ impl Scheduler {
                     let end = if matches!(completion, Completion::Stored { .. }) {
                         StoreEnd::Held
                     } else {
-                        StoreEnd::Failed
+                        StoreEnd::Lost(StoreLoss::Copied(completion.clone()))
                     };
-                    self.stored(keys.into_iter().map(|key| (key, end)));
+                    self.stored(keys.into_iter().map(|key| (key, end.clone())));
                 }
             }
             _ => {}
@@ -198,7 +199,7 @@ impl Scheduler {
             // If this class's host tier was detached while the store was in flight, never record
             // the completed copy in `Contexts::tier_blocks` (the host region is being torn down).
             let effective_end = if end == StoreEnd::Held && !self.tier.has_host_class(class) {
-                StoreEnd::Failed
+                StoreEnd::Lost(StoreLoss::Detached)
             } else {
                 end
             };
@@ -222,7 +223,7 @@ impl Scheduler {
             } else {
                 self.class_block_bytes(class)
             };
-            match effective_end {
+            match &effective_end {
                 StoreEnd::Held => {
                     self.note_cache_key(hlse_core::key::Key(key.0));
                     self.take(store.stored());
@@ -232,15 +233,15 @@ impl Scheduler {
                         self.tier.closed_keys.insert(key);
                     }
                 }
-                StoreEnd::Skipped => {}
-                StoreEnd::Failed => {
+                StoreEnd::Lost(StoreLoss::Skipped) => {}
+                StoreEnd::Lost(_) => {
                     self.tier.offered.remove(&key);
                 }
             }
             let mut handled_blocks: HashSet<usize> = HashSet::new();
             if was_eviction_demote {
                 handled_blocks.insert(block);
-                match effective_end {
+                match &effective_end {
                     StoreEnd::Held if !demotes => {
                         // An async write-through store was already in flight when device eviction
                         // pressure picked this block; now that the host holds it, synchronously
@@ -248,7 +249,7 @@ impl Scheduler {
                         self.take(Input::Demote { block });
                     }
                     StoreEnd::Held => {}
-                    StoreEnd::Skipped | StoreEnd::Failed => {
+                    StoreEnd::Lost(_) => {
                         // Host tier skipped, was detached, is full, or refused the store; fall
                         // back to direct GPU reclaim so device eviction pressure always makes
                         // forward progress.
@@ -257,7 +258,7 @@ impl Scheduler {
                 }
             }
             for (region, target_block) in demote_unheld_targets {
-                match effective_end {
+                match &effective_end {
                     StoreEnd::Held => {
                         if let Some(demote) = self.tier.demoting_unheld.get_mut(&region) {
                             demote.blocks += 1;
@@ -280,9 +281,12 @@ impl Scheduler {
                             });
                         }
                     }
-                    StoreEnd::Skipped | StoreEnd::Failed => {
+                    StoreEnd::Lost(loss) => {
                         if let Some(demote) = self.tier.demoting_unheld.get_mut(&region) {
-                            demote.failed = true;
+                            demote.unkept.get_or_insert_with(|| KeepFailure::Store {
+                                key,
+                                loss: loss.clone(),
+                            });
                         }
                     }
                 }
@@ -296,25 +300,41 @@ impl Scheduler {
             {
                 *demoted += 1;
             }
-            if effective_end == StoreEnd::Failed
+            if effective_end.failed()
                 && (store_block_demoted_unheld || was_eviction_demote)
                 && let Some(group) = bucket_group
             {
                 failed_buckets.insert((group, class));
             }
-            offload_drained |= self.bounds_stored(&key, effective_end != StoreEnd::Held);
+            let loss = match &effective_end {
+                StoreEnd::Held => None,
+                StoreEnd::Lost(loss) => Some(KeepFailure::Store {
+                    key,
+                    loss: loss.clone(),
+                }),
+            };
+            offload_drained |= self.bounds_stored(&key, loss);
 
             // A failed host bucket cannot accept the rest of this demotion.
             // Leave its queued device blocks intact and finish unrelated buckets.
             if queue.is_empty() && !failed_buckets.is_empty() {
                 for bucket in std::mem::take(&mut failed_buckets) {
                     for demote in self.tier.demoting_unheld.values_mut() {
-                        if demote.queued_demotes.remove(&bucket).is_some() {
-                            demote.failed = true;
+                        if let Some(dropped) = demote.queued_demotes.remove(&bucket)
+                            && let Some(first) = dropped.front()
+                        {
+                            demote.unkept.get_or_insert(KeepFailure::Store {
+                                key: first.key,
+                                loss: StoreLoss::Dropped,
+                            });
                         }
                     }
                     if let Some(pending) = self.tier.pending_stores.remove(&bucket) {
-                        queue.extend(pending.into_iter().map(|k| (k, StoreEnd::Failed)));
+                        queue.extend(
+                            pending
+                                .into_iter()
+                                .map(|k| (k, StoreEnd::Lost(StoreLoss::Dropped))),
+                        );
                     }
                 }
             }
@@ -378,7 +398,7 @@ impl Scheduler {
         for region in finished_regions {
             if let Some(demote) = self.tier.demoting_unheld.remove(&region) {
                 let _ = demote.reply.send(types::DemotedUnheld {
-                    failed: demote.failed,
+                    unkept: demote.unkept,
                     blocks: demote.blocks,
                     bytes: demote.bytes,
                     by_class: demote.by_class,
@@ -576,7 +596,7 @@ impl Scheduler {
             for (group, class) in buckets {
                 if !self.tier.stores_class(class) {
                     if let Some(demote) = self.tier.demoting_unheld.get_mut(&region) {
-                        demote.failed = true;
+                        demote.unkept.get_or_insert(KeepFailure::NoHostTier);
                         demote.queued_demotes.remove(&(group, class));
                     }
                     continue;
@@ -679,7 +699,7 @@ impl Scheduler {
         }
         if let Some(earlier) = self.tier.demoting_unheld.remove(&region) {
             let _ = earlier.reply.send(types::DemotedUnheld {
-                failed: true,
+                unkept: Some(earlier.unkept.unwrap_or(KeepFailure::Superseded)),
                 blocks: earlier.blocks,
                 bytes: earlier.bytes,
                 by_class: earlier.by_class,
@@ -708,7 +728,7 @@ impl Scheduler {
                 pending,
                 queued_reclaims: VecDeque::from(reclaims),
                 queued_demotes,
-                failed: false,
+                unkept: None,
                 blocks: 0,
                 bytes: 0,
                 by_class: Vec::new(),
@@ -742,11 +762,12 @@ impl Scheduler {
 
     /// Joins stores already in flight and issues every remaining required
     /// store, including blocks whose earlier write-through offer was skipped.
-    /// A refused store leaves the request on the device.
+    /// Returns the keys the stores keep, or the first key the machine issued no store for, which
+    /// leaves the request on the device.
     pub(in crate::scheduler) fn store_for_yield(
         &mut self,
         blocks: HashMap<Key, (usize, u8)>,
-    ) -> Option<HashSet<Key>> {
+    ) -> Result<HashSet<Key>, Key> {
         for (&key, &(block, _)) in &blocks {
             if !self.tier.storing.contains_key(&key) {
                 self.tier.offered.insert(key);
@@ -755,9 +776,12 @@ impl Scheduler {
         }
         self.perform();
         self.flush_stores();
-        blocks
+        if let Some(&key) = blocks
             .keys()
-            .all(|key| self.tier.storing.contains_key(key))
-            .then(|| blocks.into_keys().collect())
+            .find(|key| !self.tier.storing.contains_key(key))
+        {
+            return Err(key);
+        }
+        Ok(blocks.into_keys().collect())
     }
 }

@@ -9,10 +9,10 @@ use hlse_core::serving::{Catalogue, Input, Load, Store};
 use storage::Key;
 use storage::runtime::{self, Completion, GroupId, OwnerId};
 
-use crate::scheduler::Scheduler;
 use crate::scheduler::catalogue::FastBuildHasher;
 use crate::scheduler::serving::{Loading, StoreEnd};
 use crate::scheduler::types::DemotedUnheld;
+use crate::scheduler::{KeepFailure, Scheduler, StoreLoss};
 
 mod load;
 mod store;
@@ -64,8 +64,9 @@ pub(in crate::scheduler) struct DemoteUnheld {
     /// Remaining live unheld full blocks queued per `(group, class)` for incremental
     /// `Input::Demote` waves bounded by `copy_budget` and `Pair::max_store_keys()`.
     pub(super) queued_demotes: BTreeMap<(GroupId, u8), VecDeque<QueuedDemote>>,
-    /// A live device block was not saved. The caller must not shrink this region.
-    pub(super) failed: bool,
+    /// Why a live device block was not saved, the first cause met; with one the caller must not
+    /// shrink this region.
+    pub(super) unkept: Option<KeepFailure>,
     pub(super) blocks: u32,
     pub(super) bytes: u64,
     pub(super) by_class: Vec<u32>,
@@ -536,7 +537,7 @@ impl Scheduler {
             self.stored(
                 aborted_stores
                     .into_iter()
-                    .map(|key| (key, StoreEnd::Failed)),
+                    .map(|key| (key, StoreEnd::Lost(StoreLoss::Dropped))),
             );
         }
 
