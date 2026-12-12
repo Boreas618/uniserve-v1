@@ -2116,7 +2116,8 @@ impl Scheduler {
     /// group owes the unplaced pages of its reservations in flight, loads and imports
     /// ([`Scheduler::scheduled_grow_places`]); for each running request, the pages of its record
     /// and its next position it has not reserved yet (all of them for a request being admitted
-    /// or resumed, a block for a decoding request whose next position starts one); and the pages
+    /// or resumed, a block for a decoding request whose next position starts one), its
+    /// overwritten contexts' pages among them until a placement gave it its live pages; and the pages
     /// of each running request's step that last found no room and has not been placed since
     /// (`ExecutionState::lacked`). Counting each running request's next position keeps the room a
     /// preempted request's own pages gave back from being handed straight back to it while the
@@ -2168,12 +2169,39 @@ impl Scheduler {
                 .map_or(0, |view| view.computed.saturating_add(view.in_flight));
             let through = self.record_len(request).max(reserved) + 1;
             let writes = writes_of(request);
-            if let (Some(whole), Some(held)) = (
+            let (Some(whole), Some(reserved_places), Some(overwritten)) = (
                 self.needs_places(index, through, writes),
                 self.needs_places(index, reserved, writes),
-            ) {
-                wanted.add_all(&whole.beyond(&held), 1);
-            }
+                self.needs_places(index, 0, writes),
+            ) else {
+                continue;
+            };
+            // The overwritten contexts' pages count as held once a placement gave the request
+            // its live pages (its strays name each at position 0) or while its `Grow` that
+            // places them waits for the pool, whose unplaced pages the group already owes
+            // ([`Scheduler::scheduled_grow_places`]). A request admitted or resumed earlier in
+            // this decision or a previous one, whose first step is still to be reserved, holds
+            // none of them: a preemption gives back every live page and checkpoint, and its
+            // first `Grow` places them anew. Counting them held would leave the room they take
+            // to the next request resumed beside it, and both would fall short at their first
+            // steps.
+            let places_overwritten = self.requests.get(&request).is_some_and(|entry| {
+                self.arenas
+                    .overwritten
+                    .iter()
+                    .all(|&class| entry.binding.strays.contains(&(class, 0)))
+                    || entry
+                        .owner
+                        .is_some_and(|(owner, _)| self.exec.growing.contains_key(&owner))
+            });
+            // `needs_places` at no position counts only the overwritten contexts' pages, so
+            // what lies beyond them is the appended contexts' blocks through `reserved`.
+            let held = if places_overwritten {
+                reserved_places
+            } else {
+                reserved_places.beyond(&overwritten)
+            };
+            wanted.add_all(&whole.beyond(&held), 1);
         }
         if !running && wanted.is_empty() {
             return Ok(Some(true));
