@@ -4,7 +4,7 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-use hlse_core::dual_pool::{DualPoolInput, DualPoolOutput, Subregion};
+use hlse_core::dual_pool::{DualPoolInput, DualPoolOutput, DualPoolRule, Subregion};
 use hlse_core::machine::Machine;
 
 use super::split::{
@@ -14,6 +14,17 @@ use super::split::{
 use super::{Arena, first_unit_of};
 use crate::error::{Error, Result};
 use crate::storage::exclusive::CacheSegment;
+
+/// The error of a `Detach` the dual pool refused with `rule`. A refusal because the peer
+/// subregion still maps the subregion's handles is typed ([`Error::PeerBorrowed`]): the pool
+/// answers it under the cache's lock, so it is the authoritative statement that the segments
+/// are in use now, whatever a caller read of the layout before.
+fn detach_refused(rule: DualPoolRule, message: String) -> Error {
+    match rule {
+        DualPoolRule::BorrowedByPeer => Error::PeerBorrowed(message),
+        _ => Error::Invalid(message),
+    }
+}
 
 impl Arena {
     /// Phase 1 (under brief `Mutex<KvStorage>`): read-only pre-checks EVERY requested subregion
@@ -80,10 +91,13 @@ impl Arena {
                         release_parked_indices.len() + release_mapped_count,
                     ),
                     Some(DualPoolOutput::Refused { rule }) => {
-                        return Err(Error::Invalid(format!(
-                            "DualPool refused Detach({sub:?}, keep_owned={first}, \
-                             bounded_mapped={bounded_mapped}): {rule:?}"
-                        )));
+                        return Err(detach_refused(
+                            rule,
+                            format!(
+                                "DualPool refused Detach({sub:?}, keep_owned={first}, \
+                                 bounded_mapped={bounded_mapped}): {rule:?}"
+                            ),
+                        ));
                     }
                     other => {
                         return Err(Error::Invariant(format!(
@@ -245,12 +259,15 @@ impl Arena {
                         release_mapped_count,
                     ),
                     Some(DualPoolOutput::Refused { rule }) => {
-                        return Err(Error::Invalid(format!(
-                            "DualPool refused Detach({sub:?}, keep_owned={}, \
-                             bounded_mapped={}, lease_drained={lease_drained}, \
-                             publish_drained={publish_drained}): {rule:?}",
-                            entry.first, entry.bounded_mapped
-                        )));
+                        return Err(detach_refused(
+                            rule,
+                            format!(
+                                "DualPool refused Detach({sub:?}, keep_owned={}, \
+                                 bounded_mapped={}, lease_drained={lease_drained}, \
+                                 publish_drained={publish_drained}): {rule:?}",
+                                entry.first, entry.bounded_mapped
+                            ),
+                        ));
                     }
                     other => {
                         return Err(Error::Invariant(format!(
@@ -392,10 +409,13 @@ impl Arena {
                 dual.pre_detach = Some((dual.pool.clone(), post_pool, dual.meta.clone()));
                 Ok(())
             }
-            Some(DualPoolOutput::Refused { rule }) => Err(Error::Invalid(format!(
-                "DualPool refused Detach({sub:?}, keep_owned={}, bounded_mapped={}): {rule:?}",
-                entry.first, entry.bounded_mapped
-            ))),
+            Some(DualPoolOutput::Refused { rule }) => Err(detach_refused(
+                rule,
+                format!(
+                    "DualPool refused Detach({sub:?}, keep_owned={}, bounded_mapped={}): {rule:?}",
+                    entry.first, entry.bounded_mapped
+                ),
+            )),
             other => Err(Error::Invariant(format!(
                 "unexpected DualPool output for Detach snapshot: {other:?}"
             ))),
@@ -451,11 +471,14 @@ impl Arena {
             match dual.pool.next() {
                 Some(DualPoolOutput::Detached { .. }) => {}
                 Some(DualPoolOutput::Refused { rule }) => {
-                    return Err(Error::Invalid(format!(
-                        "DualPool refused Detach commit ({sub:?}, keep_owned={}, \
-                         bounded_mapped={}): {rule:?}",
-                        entry.first, entry.bounded_mapped
-                    )));
+                    return Err(detach_refused(
+                        rule,
+                        format!(
+                            "DualPool refused Detach commit ({sub:?}, keep_owned={}, \
+                             bounded_mapped={}): {rule:?}",
+                            entry.first, entry.bounded_mapped
+                        ),
+                    ));
                 }
                 other => {
                     return Err(Error::Invariant(format!(

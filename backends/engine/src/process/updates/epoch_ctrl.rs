@@ -74,13 +74,24 @@ impl EpochLoop {
                 if let Err(error) = &result
                     && !crate::error::has_partial_unmap(error)
                 {
-                    tracing::warn!(
+                    // A failed pass says nothing about what the epoch could still give back, so
+                    // it is reported as a failure with its cause, never as an exhausted epoch.
+                    let reason = format!("{error:#}");
+                    tracing::error!(
                         gpu = %platform::DeviceUuid(gpu),
                         bytes,
-                        %error,
+                        %reason,
                         "handling Storage Server GPU reclaim failed"
                     );
-                    let _ = operations::reclaim::report_reclaimed(&head, &binding, gpu, true);
+                    if let Err(report) =
+                        operations::reclaim::report_reclaim_failed(&head, &binding, gpu, &reason)
+                    {
+                        tracing::warn!(
+                            gpu = %platform::DeviceUuid(gpu),
+                            error = %report,
+                            "reporting the failed GPU reclaim to the Storage Server failed"
+                        );
+                    }
                 }
                 result
             },

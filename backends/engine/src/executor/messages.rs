@@ -522,6 +522,9 @@ pub(crate) enum DataOperation {
     /// Reports switch reclaim progress or exhaustion for `gpu` to the peer's local Storage Server
     /// head connection (`Request::Reclaimed`).
     ReportReclaimed { gpu: [u8; 16], exhausted: bool },
+    /// Reports that the switch reclaim pass for `gpu` failed with `reason` to the peer's local
+    /// Storage Server head connection (`Request::ReclaimFailed`).
+    ReportReclaimFailed { gpu: [u8; 16], reason: String },
     /// Runs an operation the daemon commands on every rank beside the batches. Responds to the
     /// peer's ranks' [`RankReports`].
     Rank(RankOperation),
@@ -624,7 +627,7 @@ pub(crate) enum OperatedReply {
     /// Acknowledgement for operations that return no payload (`SetFractions`, `SetDualRwDemand`,
     /// `SuspendGraphs`, `RestoreGraphs`, `ReserveServing`, `SettleProcess`,
     /// `InstantiateGraphs`, `LoadModules`, `PrepareWorkers`, `Reclaim`,
-    /// `StartSanitizerMember`, `EndSanitizerMember`, `ReportReclaimed`).
+    /// `StartSanitizerMember`, `EndSanitizerMember`, `ReportReclaimed`, `ReportReclaimFailed`).
     Unit,
     /// Boolean reply (`AwaitModules`, `AwaitPrepare`).
     Bool(bool),
@@ -1332,6 +1335,10 @@ mod link_tests {
             DataOperation::ReportReclaimed {
                 gpu: [7; 16],
                 exhausted: false,
+            },
+            DataOperation::ReportReclaimFailed {
+                gpu: [7; 16],
+                reason: "the scheduler stopped".to_owned(),
             },
             DataOperation::Rank(RankOperation::LoadAdapter {
                 slot: 1,

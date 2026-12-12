@@ -707,6 +707,10 @@ fn operate(
             hosts.reclaimed(gpu, exhausted)?;
             OperatedReply::Unit
         }
+        Operation::ReportReclaimFailed { gpu, reason } => {
+            hosts.reclaim_failed(gpu, &reason)?;
+            OperatedReply::Unit
+        }
         Operation::Rank(operation) => OperatedReply::Rank(here(binding, &operation)?),
         _ => unreachable!("handled by WeightBinding::run_data_operation"),
     };
