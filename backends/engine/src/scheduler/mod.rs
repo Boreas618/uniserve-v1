@@ -269,6 +269,14 @@ pub enum Message {
     /// scheduler, so they may be detached, or `false` when they are stored to again or detached
     /// first.
     CloseHost(Sender<bool>),
+    /// Frees up to `u32` units of the switch host region of context class `u8`, whose free
+    /// units a reclaim's reservation found short (`Response::HostShort`): the scheduler forgets
+    /// host-tier blocks of the class that no device holds a copy of and no load reads, those an
+    /// earlier switch left before those the switch under way stored, and the pool drops their
+    /// host copies ([`Scheduler::evict_host`]). One block takes one unit. The reply, sent once
+    /// the pool answered every eviction, is the number of host copies the pool dropped: the
+    /// units the region regained.
+    EvictHost(u8, u32, Sender<u32>),
     /// Cancels an active `Message::Bound` on the named region (or every region for `None`).
     LiftBound(Option<u8>),
     /// Extracts deduplicated hot shared prefixes from active running requests on this predecessor
@@ -354,6 +362,7 @@ impl Message {
             Self::AttachHost(..) => "AttachHost",
             Self::DetachHost(..) => "DetachHost",
             Self::CloseHost(..) => "CloseHost",
+            Self::EvictHost(..) => "EvictHost",
             Self::LiftBound(..) => "LiftBound",
             Self::PinSharedPrefixes(..) => "PinSharedPrefixes",
             Self::UnpinSharedPrefixes(..) => "UnpinSharedPrefixes",
@@ -1192,6 +1201,7 @@ impl Scheduler {
             }
             Message::DetachHost(classes, reply) => self.detach_host(classes, reply),
             Message::CloseHost(reply) => self.close_host(reply),
+            Message::EvictHost(class, units, reply) => self.evict_host(class, units, reply),
             Message::LiftBound(region) => self.end_bounds(region.map(u32::from)),
             Message::SetTransfer {
                 handoff,

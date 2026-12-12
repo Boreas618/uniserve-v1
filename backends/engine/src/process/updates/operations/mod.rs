@@ -410,6 +410,10 @@ pub(crate) fn shrink_for_limits(
                      a release of its tail keeps, and the host tier cannot keep their KV while they \
                      give way: {failure}"
                 ),
+                Some(Bounded::Short { needs }) => bail!(
+                    "the host reservations of region {number}'s tail hold fewer units than the \
+                     requests past the {kept} units a release keeps need per class: {needs:?}"
+                ),
             }
         } else {
             dual_info.map_or(u32::try_from(first).unwrap_or(u32::MAX), |info| info.mapped)

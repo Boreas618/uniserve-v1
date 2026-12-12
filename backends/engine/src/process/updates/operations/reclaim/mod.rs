@@ -1089,7 +1089,9 @@ fn reclaim_claimed_regions(
                             released_empty_tail = released > 0;
                         }
                         Some(Bounded::Ended(_)) => return Ok(None),
-                        Some(Bounded::Held { .. } | Bounded::Unkept { .. }) => {}
+                        Some(
+                            Bounded::Held { .. } | Bounded::Unkept { .. } | Bounded::Short { .. },
+                        ) => {}
                     }
                 }
             }
@@ -1262,7 +1264,7 @@ fn reclaim_claimed_regions(
                                 }
                             }
                             Some(Bounded::Ended(_)) => return Ok(None),
-                            Some(Bounded::Unkept { .. }) => {}
+                            Some(Bounded::Unkept { .. } | Bounded::Short { .. }) => {}
                         }
                         if freed_bytes >= bytes {
                             break;
@@ -1400,7 +1402,7 @@ fn reclaim_claimed_regions(
                 continue;
             }
             Some(Bounded::Ended(_)) => return Ok(None),
-            Some(Bounded::Unkept { .. }) => None,
+            Some(Bounded::Unkept { .. } | Bounded::Short { .. }) => None,
         };
         if let Some((pos, bounded)) = release_plan {
             let released = release_region_tail(
@@ -1427,8 +1429,8 @@ fn reclaim_claimed_regions(
     // before giving up the pages that block this switch.
     if !is_cancelled() && freed_bytes < bytes && !pinned.is_empty() {
         /// A yielding bound under way: its candidate, the first segment and units it keeps, the
-        /// peer of a dual region, its reply, and the reservations its stores take, which end
-        /// once the bound replied or was lifted.
+        /// peer of a dual region, its reply, the reservations its stores take, which end once the
+        /// bound replied or was lifted, and the published blocks past it whose holders give way.
         type BoundEntry<'r> = (
             ReclaimCandidate,
             usize,
@@ -1436,6 +1438,7 @@ fn reclaim_claimed_regions(
             Option<u8>,
             crossbeam_channel::Receiver<Bounded>,
             host::HostReservations<'r>,
+            Option<std::sync::Arc<[storage::Key]>>,
         );
 
         /// RAII guard lifting `Message::Bound` for every still-waiting candidate on any exit path
@@ -1575,15 +1578,21 @@ fn reclaim_claimed_regions(
                     kept,
                     deadline,
                     BoundMode::Reclaim {
-                        yields,
+                        yields: yields.clone(),
                         reservations: reservations.reservations(),
                     },
                     reply_tx,
                 ))
                 .map_err(|_| stopped(candidate.scheduler))?;
-            waiting
-                .entries
-                .push((candidate, first, kept, dual_peer, reply_rx, reservations));
+            waiting.entries.push((
+                candidate,
+                first,
+                kept,
+                dual_peer,
+                reply_rx,
+                reservations,
+                yields,
+            ));
         }
 
         if !waiting.entries.is_empty() && freed_bytes < bytes {
@@ -1601,7 +1610,7 @@ fn reclaim_claimed_regions(
                 let chosen = {
                     let mut select = Select::new();
                     let cancel_idx = select.recv(&cancel_rx);
-                    for (_, _, _, _, rx, _) in &waiting.entries {
+                    for (_, _, _, _, rx, _, _) in &waiting.entries {
                         select.recv(rx);
                     }
                     let oper = select.select();
@@ -1619,8 +1628,10 @@ fn reclaim_claimed_regions(
                     cancelled = true;
                     break;
                 };
-                // The bound replied: its stores ended, and its reservations end with this entry.
-                let (mut candidate, first, kept, dual_peer, _, _) = waiting.entries.remove(pos);
+                // The bound replied: its stores ended, and its reservations end with this entry,
+                // unless it found them short and is bound again with renewed ones.
+                let (mut candidate, first, kept, dual_peer, _, mut reservations, yields) =
+                    waiting.entries.remove(pos);
                 let inbox = schedulers
                     .get(candidate.scheduler)
                     .ok_or_else(|| stopped(candidate.scheduler))?;
@@ -1679,6 +1690,51 @@ fn reclaim_claimed_regions(
                              region {}: {failure}",
                             candidate.number
                         );
+                    }
+                    Some(Bounded::Short { needs }) => {
+                        // The bound preempted nothing and stored nothing: its stores need more
+                        // units than the tail's reservations hold. Reserve exactly what they need
+                        // and bound again, or leave the tail with the host bytes it lacks.
+                        match host::renew_switch_host(&release_ctx, &mut reservations, &needs)? {
+                            Ok(()) => {
+                                let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+                                inbox
+                                    .send(Message::Bound(
+                                        candidate.number,
+                                        kept,
+                                        deadline,
+                                        BoundMode::Reclaim {
+                                            yields: yields.clone(),
+                                            reservations: reservations.reservations(),
+                                        },
+                                        reply_tx,
+                                    ))
+                                    .map_err(|_| stopped(candidate.scheduler))?;
+                                waiting.entries.push((
+                                    candidate,
+                                    first,
+                                    kept,
+                                    dual_peer,
+                                    reply_rx,
+                                    reservations,
+                                    yields,
+                                ));
+                            }
+                            Err(missing) => {
+                                tracing::info!(
+                                    gpu = %platform::DeviceUuid(release_ctx.gpu),
+                                    region = candidate.number,
+                                    ?needs,
+                                    missing,
+                                    "the host cannot hold the units a yielding bound's stores need"
+                                );
+                                tally.host_shortfall = Some(
+                                    tally
+                                        .host_shortfall
+                                        .map_or(missing, |prior| prior.min(missing)),
+                                );
+                            }
+                        }
                     }
                 }
             }
