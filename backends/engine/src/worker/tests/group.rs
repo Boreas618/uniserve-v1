@@ -91,14 +91,9 @@ fn attach_and_allocate(route: &Route) {
     map(route, 2, 2, grow, place);
 }
 
-/// Completions mapped in one call are applied in the call's order, each as the group's next
-/// table job: the `Attached` that gives the slot comes before the `Place` that enters blocks
-/// under it, and a batch submitted after the call sees the blocks on every rank.
-#[test]
-fn completions_mapped_in_one_call_are_applied_in_order_and_seen_by_a_later_batch() {
-    let log = Log::default();
-    let (route, _, _) = group(ranks(2, &log), Vec::new());
-
+/// As [`attach_and_allocate`], with both completions handed in one call: the `Attached` that
+/// gives slot 2, then the `Place` that enters the owner's blocks under it.
+fn attach_and_allocate_in_one_call(route: &Route) {
     let attach = Request::Attach {
         owner: OwnerId(1),
         group: GROUP,
@@ -125,6 +120,17 @@ fn completions_mapped_in_one_call_are_applied_in_order_and_seen_by_a_later_batch
             )
             .unwrap(),
     );
+}
+
+/// Completions mapped in one call are applied in the call's order, each as the group's next
+/// table job: the `Attached` that gives the slot comes before the `Place` that enters blocks
+/// under it, and a batch submitted after the call sees the blocks on every rank.
+#[test]
+fn completions_mapped_in_one_call_are_applied_in_order_and_seen_by_a_later_batch() {
+    let log = Log::default();
+    let (route, _, _) = group(ranks(2, &log), Vec::new());
+
+    attach_and_allocate_in_one_call(&route);
     output_of(&route.submit(reading(1, 2)).unwrap());
 
     let mut executed = entries(&log);
@@ -840,9 +846,9 @@ fn a_group_s_ranks_on_another_host_take_its_jobs_and_state_what_they_ended() {
     )
     .unwrap();
 
-    // The completions and the batch reach the peer's rank in order, and the batch's output and
-    // the peer's ended sequence come back.
-    attach_and_allocate(&node);
+    // The completions, handed in one call and so in one frame, and the batch reach the peer's
+    // rank in order, and the batch's output and the peer's ended sequence come back.
+    attach_and_allocate_in_one_call(&node);
     let output = output_of(&node.submit(reading(1, 2)).unwrap());
     assert_eq!(output.calls[0].tokens, [1]);
     assert_eq!(

@@ -48,6 +48,73 @@ use crate::storage::weights::WeightsUpdated;
 use crate::worker::capture::Key;
 use crate::worker::completion::{ColdInstallAck, ColdInstallAction};
 
+/// One completion of a [`MainProcessRequest::Map`] in its records: the slot
+/// it is entered under and the records the storage protocol encodes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct EncodedMapping {
+    /// The slot under which the request's entries are kept in the group
+    /// (`u32::MAX` for a completion that names no owner).
+    pub slot: u32,
+    /// The request's record (`storage::runtime::Request::encode`), under
+    /// the request's number; `None` for a completion that responds to no
+    /// request (`Move`, `Freed`).
+    pub request: Option<Vec<u8>>,
+    /// The completion's record (`storage::runtime::Completion::encode`),
+    /// under the number of the request it responds.
+    pub completion: Vec<u8>,
+}
+
+impl EncodedMapping {
+    /// The records of `mapping`.
+    fn new(mapping: &crate::scheduler::Mapping) -> Self {
+        let request = mapping.request.as_ref().map(|request| {
+            let mut encoded = Vec::new();
+            request.encode(mapping.id, &mut encoded);
+            encoded
+        });
+        let mut completion = Vec::new();
+        mapping.completion.encode(mapping.id, &mut completion);
+
+        Self {
+            slot: mapping.slot,
+            request,
+            completion,
+        }
+    }
+
+    /// The mapping these records state.
+    ///
+    /// # Errors
+    ///
+    /// When a record does not decode, or the request's number is not the one
+    /// the completion responds.
+    pub(crate) fn decode(&self) -> crate::worker::Result<crate::scheduler::Mapping> {
+        let read =
+            |error| crate::worker::Error::transport_source("reading the records of a map", error);
+        let (responded, completion) = Completion::decode(&self.completion).map_err(read)?;
+        let request = match &self.request {
+            Some(record) => {
+                let (id, request) = Request::decode(record).map_err(read)?;
+                if responded != id {
+                    return Err(crate::worker::Error::transport(format!(
+                        "a map carries request {} with the completion of request {}",
+                        id.0, responded.0
+                    )));
+                }
+                Some(request)
+            }
+            None => None,
+        };
+
+        Ok(crate::scheduler::Mapping {
+            slot: self.slot,
+            id: responded,
+            request,
+            completion,
+        })
+    }
+}
+
 /// Unsolicited Storage Server reclaim signal relayed from a peer host's local head connection to
 /// the scheduler node over the peer link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,19 +191,16 @@ pub(crate) enum MainProcessRequest {
         ok: bool,
         reason: Option<String>,
     },
-    /// Maps a completion of the buffer pool, with the request it responds, into
-    /// the device block tables of the process's ranks of `group`, under
-    /// `slot`. Responds with an empty [`MainProcessResponse::Result`].
+    /// Maps completions of the buffer pool, in order, each with the request it
+    /// responds, into the device block tables of the process's ranks of `group`:
+    /// the process's route numbers them as the group's consecutive table jobs,
+    /// as the scheduler node's route numbered them. One frame carries every
+    /// mapping of one [`crate::scheduler::Executor::map`] call, so a step's many
+    /// moves cost the link one frame and one response. Responds with an empty
+    /// [`MainProcessResponse::Result`].
     Map {
         group: GroupId,
-        /// The slot under which the request's entries are kept in the group.
-        slot: u32,
-        /// The request's record (`storage::runtime::Request::encode`), under
-        /// the request's number; `None` for a completion that responds to no
-        /// request (`Move`, `Freed`).
-        request: Option<Vec<u8>>,
-        /// The completion's record (`storage::runtime::Completion::encode`).
-        completion: Vec<u8>,
+        mappings: Vec<EncodedMapping>,
     },
     /// Applies requests to the device block tables of the process's ranks of
     /// `group` and stamps them. Responds with a [`MainProcessResponse::Result`]
@@ -278,29 +342,12 @@ impl MainProcessRequest {
         Self::SanitizerSlotPrepared { token, ok, reason }
     }
 
-    /// Constructs the request that maps `completion`, the response to
-    /// `request` numbered `id`, into the device block tables of `group` under
-    /// `slot`.
-    pub(crate) fn map(
-        group: GroupId,
-        slot: u32,
-        id: RequestId,
-        request: Option<&Request>,
-        completion: &Completion,
-    ) -> Self {
-        let request = request.map(|request| {
-            let mut encoded = Vec::new();
-            request.encode(id, &mut encoded);
-            encoded
-        });
-        let mut response = Vec::new();
-        completion.encode(id, &mut response);
-
+    /// Constructs the request that maps `mappings`, in order, into the device
+    /// block tables of `group`.
+    pub(crate) fn map(group: GroupId, mappings: &[crate::scheduler::Mapping]) -> Self {
         Self::Map {
             group,
-            slot,
-            request,
-            completion: response,
+            mappings: mappings.iter().map(EncodedMapping::new).collect(),
         }
     }
 
@@ -1561,17 +1608,20 @@ mod link_tests {
             ),
             MainProcessRequest::map(
                 GroupId(2),
-                3,
-                storage::runtime::RequestId(30),
-                Some(&grow),
-                &place,
-            ),
-            MainProcessRequest::map(
-                GroupId(2),
-                u32::MAX,
-                storage::runtime::RequestId(0),
-                None,
-                &moved,
+                &[
+                    crate::scheduler::Mapping {
+                        slot: 3,
+                        id: storage::runtime::RequestId(30),
+                        request: Some(grow.clone()),
+                        completion: place.clone(),
+                    },
+                    crate::scheduler::Mapping {
+                        slot: u32::MAX,
+                        id: storage::runtime::RequestId(0),
+                        request: None,
+                        completion: moved.clone(),
+                    },
+                ],
             ),
             MainProcessRequest::stamp(GroupId(2), &stamped()),
             MainProcessRequest::Switch { generation: 2 },
