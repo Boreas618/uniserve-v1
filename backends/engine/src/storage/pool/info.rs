@@ -49,13 +49,6 @@ impl SegmentReach {
     }
 }
 
-/// A handle a dual-arena subregion lends its peer: the epoch and ordinal of its segment, and the
-/// peer's slot that maps it.
-pub(crate) type LentHandle = (u64, u32, u32);
-
-/// The handles a dual-arena subregion lends its peer, with the peer's region number.
-pub(crate) type LentHandles = (u8, Vec<LentHandle>);
-
 /// Authoritative dual-arena [`hlse_core::dual_pool::DualPool`] layout snapshot for one subregion
 /// (`Immutable` or `Mutable`) used by switch reclaim, shrink, and sleep so callers always bound
 /// mapped coordinates and return peer-borrowed handles before detaching.

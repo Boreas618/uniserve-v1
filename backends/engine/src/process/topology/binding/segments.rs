@@ -48,10 +48,6 @@ fn no_inverse(what: &str) -> Error {
     ))
 }
 
-/// The segments of a dual-arena region's own handles its peer subregion maps, with the peer's
-/// region number: `(peer, [(segment, peer slot)])` ([`WeightBinding::lent_segments`]).
-pub(crate) type LentSegments = (u8, Vec<(storage::Segment, u32)>);
-
 impl WeightBinding {
     /// The ranks' side of a release from segment `first` on (module documentation): every rank
     /// of the worker groups `groups`, which state the device region `region` (the buffer pool's
@@ -1911,51 +1907,6 @@ impl WeightBinding {
         });
         let (here, peers) = both(here, peers)?;
         mesh::agree_on("dual-arena reclaim state", here, peers)
-    }
-
-    /// The segments of dual-arena region `region`'s own handles that its peer subregion maps, by
-    /// this process's ranks of `groups`: `(peer region, [(segment, peer slot)])`, lowest slot
-    /// first; `None` when the region is no dual arena's. The ranks of a group keep their dual
-    /// pools in lockstep ([`Self::dual_layout`] agrees on them over every host), so the ranks here
-    /// state every rank's.
-    ///
-    /// # Errors
-    ///
-    /// When this process's ranks disagree.
-    pub(crate) fn lent_segments(
-        &self,
-        groups: &[GroupId],
-        region: u8,
-    ) -> Result<Option<LentSegments>> {
-        let mut expected: Option<crate::storage::pool::info::LentHandles> = None;
-        for rank in &self.ranks {
-            if !rank.of(groups) {
-                continue;
-            }
-            let Some(cache) = rank.cache.as_ref() else {
-                continue;
-            };
-            let Some(lent) = lock(cache).lent_segments(region) else {
-                continue;
-            };
-            match &expected {
-                Some(previous) if *previous != lent => {
-                    return Err(Error::Invariant(format!(
-                        "ranks disagree on the segments of region {region} the peer subregion \
-                         maps: {previous:?} vs {lent:?}"
-                    )));
-                }
-                Some(_) => {}
-                None => expected = Some(lent),
-            }
-        }
-        Ok(expected.map(|(peer, lent)| {
-            let lent = lent
-                .into_iter()
-                .map(|(epoch, ordinal, slot)| (storage::Segment { epoch, ordinal }, slot))
-                .collect();
-            (peer, lent)
-        }))
     }
 
     fn dual_reclaim_info_here(&self, groups: &[GroupId], region: u8) -> Result<Option<DualLayout>> {
