@@ -90,6 +90,12 @@ pub(super) struct SanitizerSpec {
     /// Hard per-GPU byte cap enforced via the exact outside-quota ledger
     /// (`sanitizer_config.memory_limit`).
     pub(super) memory_limit: u64,
+    /// Bytes of `memory_limit` the replay content leaves free on every GPU for the candidate's
+    /// own storage (its modules, its model's derived storage, its activation region): the room
+    /// an earlier attempt of this verification measured the candidate to need
+    /// (`worker::Failure::room`), zero on the first attempt and for a session that verifies no
+    /// candidate.
+    pub(super) candidate_room: u64,
     /// Effective token budget (`sanitizer_config.replay_tokens`).
     pub(super) replay_tokens: usize,
     /// Pre-resolved `(Environment, Toolchain)` fallback when the process compiler is absent.
@@ -588,6 +594,7 @@ impl Sanitizer {
             role: Role::Alone,
             batches,
             memory_limit: settings.memory_limit,
+            candidate_room: 0,
             replay_tokens: settings.replay_tokens.get(),
             pre_resolved_env: crate::modules::kernels::resolved_environment(),
         }
@@ -887,68 +894,115 @@ impl Sanitizer {
             });
         }
 
-        let spec = self.build_spec(&settings, batches);
         let timeout = settings.timeout;
-        let worker = match self.launch_and_ready(spec, timeout, Some(generation)) {
-            Ok(worker) => worker,
-            Err(error) => {
-                self.complete_run(false, false, false);
-                return Err(error);
+
+        // One attempt of the verification, in a session of its own: the outcome, or the room the
+        // candidate's build lacked beside the session's replay content.
+        enum Attempt {
+            Verified(Box<VerifyOutcome>),
+            NoRoom { reason: String, room: u64 },
+        }
+
+        // The candidate's own storage is taken from the same `memory_limit` as the replay
+        // content, and is known only once the candidate is built. A build that is refused for
+        // room states the room it needs (`worker::Failure::room`); the verification then runs
+        // again in a session whose replay content leaves that room free. The stated room is the
+        // candidate's storage up to the refused request, so each attempt states more than the
+        // one before and the replay content strictly narrows; the attempts end when the
+        // candidate fits, or when the session finds no real batch within what is left and
+        // states the parts in bytes.
+        let mut candidate_room = 0_u64;
+        let result = loop {
+            let mut spec = self.build_spec(&settings, batches.clone());
+            spec.candidate_room = candidate_room;
+            let worker = match self.launch_and_ready(spec, timeout, Some(generation)) {
+                Ok(worker) => worker,
+                Err(error) => {
+                    self.complete_run(false, false, false);
+                    return Err(error);
+                }
+            };
+
+            let attempt = (|| -> Result<Attempt> {
+                let request = SanitizerRequest::Verify {
+                    generation,
+                    stated: Box::new(stated.clone()),
+                    golden: Box::new(self.golden.clone()),
+                    tolerance: settings.tolerance,
+                };
+                worker.send(request).with_context(|| {
+                    format!("asking sanitizer to verify generation {generation}")
+                })?;
+
+                let first = worker.recv(timeout).map_err(|error| {
+                    anyhow!(
+                        "sanitizer did not compile and load generation {generation}: {error:#}{}",
+                        worker.diagnosis(&error)
+                    )
+                })?;
+                let last = match first {
+                    WorkerEvent::Executing => worker.recv(timeout).map_err(|error| {
+                        anyhow!(
+                            "sanitizer replay of generation {generation} did not end: {error:#}{}",
+                            worker.diagnosis(&error)
+                        )
+                    })?,
+                    other => other,
+                };
+                match last {
+                    WorkerEvent::Verified(outcome) => Ok(Attempt::Verified(outcome)),
+                    WorkerEvent::Failed {
+                        reason,
+                        poisoned: true,
+                        ..
+                    } => Err(anyhow!(
+                        "sanitizer faulted on generation {generation}: {reason}"
+                    )),
+                    WorkerEvent::Failed {
+                        reason,
+                        poisoned: false,
+                        cancelled: true,
+                        ..
+                    } => Err(anyhow!(
+                        "sanitizer verification of generation {generation} cancelled: {reason}"
+                    )),
+                    WorkerEvent::Failed {
+                        reason,
+                        poisoned: false,
+                        cancelled: false,
+                        room,
+                    } if room > 0 => Ok(Attempt::NoRoom { reason, room }),
+                    WorkerEvent::Failed {
+                        reason,
+                        poisoned: false,
+                        cancelled: false,
+                        ..
+                    } => Err(Refused(reason).into()),
+                    other => bail!("sanitizer answered verification with {other:?}"),
+                }
+            })();
+            self.teardown_worker(worker, !matches!(attempt, Ok(Attempt::Verified(_))));
+
+            match attempt {
+                Ok(Attempt::Verified(outcome)) => break Ok(*outcome),
+                Ok(Attempt::NoRoom { reason, room }) if room > candidate_room => {
+                    tracing::info!(
+                        generation,
+                        room,
+                        earlier_room = candidate_room,
+                        reason,
+                        "the candidate's own storage found no room beside the sanitizer's replay \
+                         content; verifying again over replay content narrowed by that room"
+                    );
+                    candidate_room = room;
+                }
+                // A build that lacks no more room than its session already left free is not
+                // helped by narrowing the content further: the refusal stands.
+                Ok(Attempt::NoRoom { reason, .. }) => break Err(Refused(reason).into()),
+                Err(error) => break Err(error),
             }
         };
 
-        let result = (|| -> Result<VerifyOutcome> {
-            let request = SanitizerRequest::Verify {
-                generation,
-                stated: Box::new(stated),
-                golden: Box::new(self.golden.clone()),
-                tolerance: settings.tolerance,
-            };
-            worker
-                .send(request)
-                .with_context(|| format!("asking sanitizer to verify generation {generation}"))?;
-
-            let first = worker.recv(timeout).map_err(|error| {
-                anyhow!(
-                    "sanitizer did not compile and load generation {generation}: {error:#}{}",
-                    worker.diagnosis(&error)
-                )
-            })?;
-            let last = match first {
-                WorkerEvent::Executing => worker.recv(timeout).map_err(|error| {
-                    anyhow!(
-                        "sanitizer replay of generation {generation} did not end: {error:#}{}",
-                        worker.diagnosis(&error)
-                    )
-                })?,
-                other => other,
-            };
-            match last {
-                WorkerEvent::Verified(outcome) => Ok(*outcome),
-                WorkerEvent::Failed {
-                    reason,
-                    poisoned: true,
-                    ..
-                } => Err(anyhow!(
-                    "sanitizer faulted on generation {generation}: {reason}"
-                )),
-                WorkerEvent::Failed {
-                    reason,
-                    poisoned: false,
-                    cancelled: true,
-                } => Err(anyhow!(
-                    "sanitizer verification of generation {generation} cancelled: {reason}"
-                )),
-                WorkerEvent::Failed {
-                    reason,
-                    poisoned: false,
-                    cancelled: false,
-                } => Err(Refused(reason).into()),
-                other => bail!("sanitizer answered verification with {other:?}"),
-            }
-        })();
-
-        self.teardown_worker(worker, result.is_err());
         let admitted = matches!(&result, Ok(out) if matches!(out.verdict, Verdict::Admitted));
         if admitted && stated_opt_digest != [0; 32] {
             service::lock(&self.verified_option_digests).insert(stated_opt_digest);
