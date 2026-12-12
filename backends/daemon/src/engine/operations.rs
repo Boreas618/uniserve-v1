@@ -108,6 +108,9 @@ impl EngineClient {
                 failure,
             } => self.format_job(session, jobs, media, failure).await,
             EngineOp::Series(metrics) => self.series(metrics).await,
+            EngineOp::ReadAddedWeights { builtins, package } => {
+                self.read_added_weights(builtins, package).await
+            }
             EngineOp::TuneControllers {
                 options,
                 trial,
@@ -485,6 +488,51 @@ impl EngineClient {
                 })
             }
             other => Err(unexpected("tune_controllers", other)),
+        }
+    }
+
+    /// The weights the model of `builtins` and `package` reads that the engine's serving ranks do
+    /// not hold ([`EngineOp::ReadAddedWeights`]).
+    async fn read_added_weights(
+        &self,
+        builtins: proto::config::Package,
+        package: Option<proto::config::Package>,
+    ) -> Result<EngineReply, String> {
+        if let Some(version) = self.interface()
+            && version < proto::ADDED_WEIGHTS
+        {
+            return Err(format!(
+                "the engine speaks version {version} of the engine interface, which cannot tell \
+                 the weights another module reads (version {} or later)",
+                proto::ADDED_WEIGHTS
+            ));
+        }
+        let (directory, digest, kernels) = match package {
+            Some(package) => {
+                let kernels = package.wire_kernels();
+                (Some(package.directory), package.digest, kernels)
+            }
+            None => (None, String::new(), Vec::new()),
+        };
+        let builtins_kernels = builtins.wire_kernels();
+        match self
+            .ask(move |id| {
+                wire::engine_command::Kind::ReadAddedWeights(wire::ReadAddedWeights {
+                    id,
+                    directory,
+                    digest,
+                    kernels,
+                    builtins: builtins.directory,
+                    builtins_digest: builtins.digest,
+                    builtins_kernels,
+                })
+            })
+            .await?
+        {
+            Some(wire::operated::Reports::AddedWeights(added)) => {
+                Ok(EngineReply::AddedWeights(added))
+            }
+            other => Err(unexpected("read_added_weights", other)),
         }
     }
 

@@ -492,6 +492,15 @@ pub(crate) enum DataOperation {
     /// Responds to the names of the weights every rank serves, in rank order and each rank's load
     /// order: what the identity of the deployment's weights is the digest of.
     ServingOrder,
+    /// Installs the modules the scheduler node `built` of the built-in packages `builtins` and the
+    /// deployment's `package`, and responds to the weights the model they compute reads on the
+    /// peer's ranks that those ranks do not serve
+    /// (`WeightBinding::added_weights`, [`OperatedReply::AddedWeights`]).
+    AddedWeights {
+        builtins: proto::config::Package,
+        package: Option<proto::config::Package>,
+        built: Box<(crate::modules::Built, Option<crate::modules::Built>)>,
+    },
     /// Responds once the peer finished compiling and reading generation `generation`'s modules
     /// from disk (`bool`: whether any device of the peer needs a pre-prepare CUDA driver load at
     /// a boundary before off-boundary shape model loading).
@@ -678,6 +687,9 @@ pub(crate) enum OperatedReply {
     WeightsUpdated(Vec<WeightsUpdated>),
     /// Per-rank served weight load order (`ServingOrder`).
     ServingOrder(Vec<(u8, bool, Vec<String>)>),
+    /// The weights a model of other modules reads on the peer's ranks that they do not serve
+    /// (`AddedWeights`).
+    AddedWeights(crate::process::topology::binding::AddedWeights),
     /// Dual-arena pool unit capacities `(ro_units, rw_units, free_units, seg_units)` across ranks.
     DualPool(Option<(u32, u32, u32, u32)>),
     /// Result of `MapFreeSegments`: resulting pool capacities plus the exact count of parked
@@ -712,6 +724,7 @@ impl OperatedReply {
             Self::PreviousFractions(_) => "previous_fractions",
             Self::WeightsUpdated(_) => "weights_updated",
             Self::ServingOrder(_) => "serving_order",
+            Self::AddedWeights(_) => "added_weights",
             Self::DualPool(_) => "dual_pool",
             Self::MappedFree { .. } => "mapped_free",
             Self::ReclaimGpuInfo(_) => "reclaim_gpu_info",
@@ -1459,6 +1472,21 @@ mod link_tests {
             DataOperation::InstantiateGraphs,
             DataOperation::CommitExperts { order },
             DataOperation::ServingOrder,
+            DataOperation::AddedWeights {
+                builtins: proto::config::Package {
+                    directory: "/srv/hlse/packages/builtins".to_owned(),
+                    digest: "b".repeat(64),
+                    kernels: proto::config::Kernels::new(),
+                },
+                package: None,
+                built: Box::new((
+                    crate::modules::Built {
+                        wasm: vec![0, 97, 115, 109],
+                        slice: Some("s".repeat(64)),
+                    },
+                    None,
+                )),
+            },
             DataOperation::ReclaimGpuInfo { gpu: [7; 16] },
             DataOperation::AttachHost {
                 attachments: Vec::new(),

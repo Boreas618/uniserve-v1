@@ -684,7 +684,49 @@ message EngineCommand {
     // so requests never stampede onto one replica or double-count their own slot;
     // responded with `RoutedBatch`.
     RouteBatch route_batch = 45;
+    // Ask which weights a model computed by other modules reads that the
+    // serving epoch's ranks do not hold, on every host of the engine
+    // (`ReadAddedWeights`); responded with `AddedWeights`. Sent on a
+    // connection whose agreed version is `proto::ADDED_WEIGHTS` or later.
+    ReadAddedWeights read_added_weights = 46;
   }
+}
+
+// Ask the serving engine which weights the model of the given modules reads
+// that its ranks do not hold: the model loaded over the serving checkpoint,
+// expert order and drafts, computed by the deployment's package and the
+// built-in packages stated here instead of the serving ones. The engine builds
+// the modules (or installs those another engine built), opens the model on
+// the meta device on every rank of every host, which reads no weight's bytes,
+// and compares the weights it reads with the ones each rank serves. The
+// daemon plans an update of such modules as an epoch.
+message ReadAddedWeights {
+  uint64 id = 1;
+  // The deployment's package; absent for a deployment the built-in packages serve alone.
+  optional string directory = 2;
+  // Digest of the deployment's package's source; empty when `directory` is absent.
+  string digest = 3;
+  // The kernel sources of the deployment's package's path packages
+  // (`proto::config::Package::kernels`).
+  repeated hlse.common.KernelSource kernels = 4;
+  // The built-in packages: their root crate's directory, the digest of their source and the
+  // kernel sources of their path packages (`proto::config::EngineConfig::builtins`).
+  string builtins = 5;
+  string builtins_digest = 6;
+  repeated hlse.common.KernelSource builtins_kernels = 7;
+}
+
+// The weights a model of other modules reads that the serving ranks do not
+// hold (`ReadAddedWeights`), over every rank of every host.
+message AddedWeights {
+  // The weights, each counted on every rank that reads it.
+  uint64 weights = 1;
+  // The device bytes those weights take, summed over the ranks, as each rank's
+  // weight store allocates them.
+  uint64 bytes = 2;
+  // The first such weight's checkpoint tensor (or the class that computes it)
+  // and its layout; absent when `weights` is zero.
+  optional string first = 3;
 }
 
 // Updates `transfer` on active generation requests owned by this engine after a
@@ -1303,6 +1345,9 @@ message Operated {
     FetchMedia fetch_media = 20;
     // Sequential held-request routing outcomes for `RouteBatch`.
     RoutedBatch routed_batch = 21;
+    // The weights a model of other modules reads that the serving ranks do not hold, for
+    // `ReadAddedWeights`.
+    AddedWeights added_weights = 22;
   }
 }
 

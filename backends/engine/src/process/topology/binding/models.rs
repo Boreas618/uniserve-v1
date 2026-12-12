@@ -28,7 +28,9 @@ use crate::runner::model::Model;
 use service::lock;
 use weights::WeightKey;
 
+use super::mesh::collect_replies;
 use super::{Target, WeightBinding};
+use crate::executor::messages::{DataOperation, OperatedReply};
 use crate::runner::GraphOptions;
 use crate::worker::{Error, Result, Worker};
 use weights::MetaWeights;
@@ -38,6 +40,48 @@ use weights::MetaWeights;
 /// ([`crate::storage::weights::WeightStore::added_bytes`]), and every kernel launch recorded during
 /// `Model::open` under the generation's kernel sources ([`WeightBinding::meta_models`]).
 pub(crate) type MetaModel = (Model, u64, std::collections::BTreeSet<ops::LaunchRecord>);
+
+/// The weights a model of other modules reads that the ranks do not serve
+/// ([`WeightBinding::added_weights`]): what a change of the modules adds to the epoch's weights.
+/// Modules that read none compute over the serving weights, so a kernel generation can take
+/// them; modules that read any change the weights the epoch serves (another checkpoint mapping,
+/// another layout of a weight, another derived table), which a new epoch loads beside the serving
+/// one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct AddedWeights {
+    /// The weights, each counted on every rank that reads it.
+    pub(crate) weights: u64,
+    /// The device bytes those weights take, summed over the ranks, as each rank's store
+    /// allocates them ([`crate::storage::weights::WeightStore::added_bytes`]).
+    pub(crate) bytes: u64,
+    /// The first such weight's checkpoint tensor (or the class that computes it) and its layout,
+    /// which names the change in a report; `None` when there is none.
+    pub(crate) first: Option<String>,
+}
+
+impl AddedWeights {
+    /// These weights with `other`'s, of other ranks, after them.
+    fn join(mut self, other: Self) -> Self {
+        self.weights = self.weights.saturating_add(other.weights);
+        self.bytes = self.bytes.saturating_add(other.bytes);
+        if self.first.is_none() {
+            self.first = other.first;
+        }
+        self
+    }
+}
+
+/// How a report names `key`: its first checkpoint tensor, or the class that computed it, with
+/// the layout of its retained bytes. The key's full form names every tensor and file it holds,
+/// which for a stacked weight runs to hundreds of kilobytes.
+fn weight_name(key: &WeightKey) -> String {
+    let source = match (key.tensors.first(), key.provenance.as_ref()) {
+        (Some(tensor), _) => tensor.clone(),
+        (None, Some(provenance)) => format!("a table computed by {}", provenance.producer),
+        (None, None) => "a table without a source".to_owned(),
+    };
+    format!("{source} in layout {}", key.layout)
+}
 
 /// A candidate model one rank loaded for a kernel generation: its weights in its load's order,
 /// and those of them the rank's serving model does not read, which the load published.
@@ -456,6 +500,149 @@ impl WeightBinding {
             Some(held) => self.release_models(held),
             None => Ok(()),
         }
+    }
+
+    /// The weights the model computed by the built-in packages `builtins` and the deployment's
+    /// `package` reads, on every rank of the epoch, that the rank does not serve: this process's
+    /// ranks ([`Self::added_here`]) and every peer's, which installs the modules `built` this
+    /// process built of the packages and answers for its own ranks. The model is the serving
+    /// one in all but its modules (the checkpoint, the experts' order, the drafts, the acceptance
+    /// rule and the drafter the ranks serve), so what it adds is what the modules change of the
+    /// epoch's weights.
+    ///
+    /// # Errors
+    ///
+    /// A module this process cannot read the device slice of, a rank whose model the modules do
+    /// not load, or a peer that fails or cannot be reached: the answer is the whole epoch's or
+    /// none.
+    pub(crate) fn added_weights(
+        &self,
+        modules: (&proto::config::Package, Option<&proto::config::Package>),
+        built: &(crate::modules::Built, Option<crate::modules::Built>),
+    ) -> Result<AddedWeights> {
+        // The peers are asked first, so they open their ranks' models while this process opens
+        // its own.
+        let responses = self.ask_peers(None, || DataOperation::AddedWeights {
+            builtins: modules.0.clone(),
+            package: modules.1.cloned(),
+            built: Box::new(built.clone()),
+        })?;
+        let here = self.added_here(modules);
+        let peers = collect_replies(responses, |reply| match reply {
+            OperatedReply::AddedWeights(added) => Ok(added),
+            other => Err(other),
+        });
+        Ok(peers?.into_iter().fold(here?, AddedWeights::join))
+    }
+
+    /// [`Self::added_weights`] on this process's ranks alone, the modules' device slices read from
+    /// this process's modules of them, which it built or installed.
+    ///
+    /// Modules whose device slices are the serving modules' compute the serving model
+    /// (`crate::modules::computes_alike`), whose load reads exactly the weights the ranks serve:
+    /// nothing is opened for them. Otherwise every rank opens the model over meta weights, which
+    /// reads no weight's bytes ([`MetaWeights`]), each on a thread of its own, and states the
+    /// weights the load reaches that the rank does not serve. A table the model writes after its
+    /// load is its own load's and no weight of the epoch, so it is not counted.
+    pub(super) fn added_here(
+        &self,
+        (builtins, package): (&proto::config::Package, Option<&proto::config::Package>),
+    ) -> Result<AddedWeights> {
+        let serving = self.target();
+        if crate::modules::computes_alike(
+            (&serving.builtins, serving.package.as_ref()),
+            (builtins, package),
+        )? {
+            return Ok(AddedWeights::default());
+        }
+        let target = Target {
+            builtins: builtins.clone(),
+            package: package.cloned(),
+            ..serving
+        };
+
+        let target = &target;
+        let slot_ctx = crate::process::control::host::EpochContext::current();
+        let ranks: Vec<Result<AddedWeights>> = std::thread::scope(|scope| {
+            let opening: Vec<_> = self
+                .ranks
+                .iter()
+                .filter(|rank| rank.worker.upgrade().is_some())
+                .map(|rank| {
+                    let slot_ctx = slot_ctx.clone();
+                    scope.spawn(move || {
+                        let _ctx = slot_ctx.enter();
+                        Self::added_by(rank, target)
+                    })
+                })
+                .collect();
+            opening
+                .into_iter()
+                .map(|open| {
+                    open.join().unwrap_or_else(|_| {
+                        Err(Error::State(
+                            "a rank's meta open of the modules' model panicked",
+                        ))
+                    })
+                })
+                .collect()
+        });
+        ranks
+            .into_iter()
+            .try_fold(AddedWeights::default(), |added, rank| Ok(added.join(rank?)))
+    }
+
+    /// The weights `rank`'s model of `target` reads that the rank does not serve
+    /// ([`Self::added_here`]).
+    fn added_by(rank: &super::BoundRank, target: &Target) -> Result<AddedWeights> {
+        let serving: HashSet<WeightKey> = lock(&rank.serving)
+            .iter()
+            .filter(|(_, writable)| !*writable)
+            .map(|(key, _)| key.clone())
+            .collect();
+
+        // The model opens under the target's kernel sources: a module may name kernel files the
+        // serving generation does not hold, which its open resolves even on the meta device.
+        // The generation is the rank's serving one with those sources, as a kernel generation's
+        // preparation keys its open.
+        let serving_kernels =
+            rank.worker()?
+                .call("reading the generation the rank serves", |runners| {
+                    runners
+                        .first()
+                        .map(|runner| runner.graphs().kernels())
+                        .ok_or(Error::State("the rank holds no runner"))
+                })?;
+        let sources = crate::modules::sources(
+            &target.builtins,
+            target.package.as_ref(),
+            Some(serving_kernels.sources()),
+        )?;
+        let kernels = serving_kernels
+            .next(serving_kernels.number())
+            .with_sources(Arc::new(sources));
+        let context = ops::Context::meta(None);
+        context.set_kernels(Arc::new(kernels));
+
+        let meta = MetaWeights::new();
+        {
+            let _entered = context.enter();
+            rank.model.model(target, &meta).map_err(Error::Invalid)?;
+        }
+
+        // A key the load reaches twice (two modules sharing a weight) is one weight.
+        let mut seen = HashSet::new();
+        let added: Vec<(WeightKey, bool, u64)> = meta
+            .into_loads()
+            .into_iter()
+            .filter(|(key, writable, _)| !*writable && !serving.contains(key))
+            .filter(|(key, _, _)| seen.insert(key.clone()))
+            .collect();
+        Ok(AddedWeights {
+            weights: added.len() as u64,
+            bytes: rank.weights.added_bytes(&added),
+            first: added.first().map(|(key, _, _)| weight_name(key)),
+        })
     }
 
     /// Ends the retention of every weight `drafting`'s loads added, rank by rank.

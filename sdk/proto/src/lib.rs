@@ -86,7 +86,7 @@ pub mod process {
 /// The engine's other interfaces have windows of their own, each agreed at that interface's
 /// hello: the Storage Server's protocol (`storage::protocol::VERSIONS`) at the Storage Server,
 /// the buffer pool's runtime interface (`storage::runtime::VERSIONS`) when a session opens.
-pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(EPOCH_SLOTS, LIVE_TRANSFER);
+pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(EPOCH_SLOTS, ADDED_WEIGHTS);
 
 /// The version of the engine interface in which each node's supervisor keeps one resident
 /// `hlse engine` host process per build and multiplexes same-build epochs inside it over a local
@@ -102,6 +102,15 @@ pub const EPOCH_SLOTS: u32 = 44;
 /// `request::wire::SetTransfer` (`EngineCommand::set_transfer`). An engine whose request link
 /// agreed on an earlier version is sent neither `Route::held` nor `SetTransfer`.
 pub const LIVE_TRANSFER: u32 = 45;
+
+/// The version of the engine interface in which the leader daemon asks the serving engine, before
+/// it plans an update whose modules change, which weights the model of the target's modules reads
+/// that the serving ranks do not hold (`request::wire::ReadAddedWeights`,
+/// `request::wire::AddedWeights`): modules that read other weights change the epoch's weights,
+/// and the update is planned as an epoch. An engine whose request link agreed on an earlier
+/// version is not asked: the daemon cannot tell whether the modules keep the epoch's weights, and
+/// plans the update as an epoch, which is right for any change.
+pub const ADDED_WEIGHTS: u32 = 46;
 
 /// The version of the engine interface a peer of the window `spoken` agrees on with a peer
 /// whose hello states `oldest` and `newest` ([`process::Hello`], [`request::wire::Hello`]): the
