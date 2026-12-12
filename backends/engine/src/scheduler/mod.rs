@@ -248,6 +248,11 @@ pub enum Message {
         std::sync::Arc<[storage::protocol::CachedBlock]>,
         Sender<Vec<u32>>,
     ),
+    /// Ends the drain's standing lends whose owners hold pages past `units` of device region
+    /// `u8` (by number), once the caller kept their published blocks there on the host; replies
+    /// with the number of lends ended once the pool answered every one of their `Detach`es
+    /// ([`Scheduler::end_tail_lends`]).
+    EndLends(u8, u32, Sender<usize>),
     /// Rechecks the selected blocks before releasing or copying them.
     DemoteUnheld(
         u8,
@@ -345,6 +350,7 @@ impl Message {
             Self::InspectTail(..) => "InspectTail",
             Self::TailPages(..) => "TailPages",
             Self::TailDemand(..) => "TailDemand",
+            Self::EndLends(..) => "EndLends",
             Self::DemoteUnheld(..) => "DemoteUnheld",
             Self::AttachHost(..) => "AttachHost",
             Self::DetachHost(..) => "DetachHost",
@@ -1178,6 +1184,7 @@ impl Scheduler {
             Message::TailDemand(blocks, reply) => {
                 let _ = reply.send(self.tail_host_demand(&blocks));
             }
+            Message::EndLends(region, units, reply) => self.end_tail_lends(region, units, reply),
             Message::DemoteUnheld(region, blocks, reply) => {
                 self.demote_unheld(region, &blocks, reply);
             }

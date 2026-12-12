@@ -3249,6 +3249,122 @@ fn lending_drain_declaratively_gives_back_tail_and_finishes_on_return() {
     panic!("shrinking lending drain did not complete after lent owners returned");
 }
 
+/// A reclaim bound past which a drain's lend holds pages is reached only once that lend ends:
+/// `Message::EndLends` detaches exactly the lent owners whose pages lie past the bound, answers
+/// with their count once the pool answered every `Detach`, and the drain stops waiting for
+/// those lends, so it completes once the lends within the bound return.
+#[test]
+fn end_lends_detaches_only_the_lends_past_the_bound_and_the_drain_stops_waiting_for_them() {
+    let (mut sched, mut pool, _submitted, _mapped) = make_scheduler();
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+    sched.take(Input::Drain {
+        deadline: Some(0),
+        lend: true,
+        fallback: None,
+        wave_limit: Some(usize::MAX),
+    });
+    sched.perform();
+    let lent_low = OwnerId(42);
+    let lent_high = OwnerId(43);
+    let mut drain = Drain::new(MigrationCause::Drain, None, None, false, true, reply_tx);
+    drain.lent.insert(lent_low, proto::request::RequestId(777));
+    drain.lent.insert(lent_high, proto::request::RequestId(778));
+    sched.lifecycle.draining = Some(drain);
+
+    // The two lent owners keep one page each of the two-unit `kv` arena: the bound at one unit
+    // leaves exactly one of them past it.
+    let demand = |owner| runtime::Demand {
+        owner,
+        context: 0,
+        position: 1,
+        arena: 0,
+        bytes: PAGE,
+        align: PAGE,
+        optional: false,
+        copy_of: None,
+    };
+    let answers = sched
+        .allocator
+        .answer(
+            (1, false),
+            Some(0),
+            &[demand(lent_low), demand(lent_high)],
+            Some(Vec::new()),
+            |_| None,
+            |_| 0,
+        )
+        .expect("the allocator places both pages");
+    let offsets = match answers.as_slice() {
+        [Request::Reply { offsets, .. }, ..] => offsets.clone(),
+        other => panic!("one reply of offsets: {other:?}"),
+    };
+    let (past, within) = match offsets.as_slice() {
+        [Some(0), Some(PAGE)] => (lent_high, lent_low),
+        [Some(PAGE), Some(0)] => (lent_low, lent_high),
+        other => panic!("both pages placed in the two units: {other:?}"),
+    };
+    sched.step();
+    let _ = drain_requests(&mut pool);
+
+    // A bound at two units has no lend past it: answered at once, nothing detached.
+    let (none_tx, none_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::EndLends(0, 2, none_tx));
+    assert_eq!(none_rx.try_recv(), Ok(0));
+    sched.step();
+    assert!(
+        !drain_requests(&mut pool)
+            .iter()
+            .any(|(_, req)| matches!(req, Request::Detach { .. })),
+        "no lend lies past a bound that holds every page"
+    );
+
+    // A bound at one unit: only the lend past it is detached, and the answer waits for the pool.
+    let (ended_tx, ended_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::EndLends(0, 1, ended_tx));
+    sched.step();
+    let detaches: Vec<(RequestId, OwnerId)> = drain_requests(&mut pool)
+        .into_iter()
+        .filter_map(|(id, req)| match req {
+            Request::Detach { owner, .. } => Some((id, owner)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        detaches.iter().map(|&(_, owner)| owner).collect::<Vec<_>>(),
+        vec![past],
+        "exactly the lend whose page lies past the bound ends"
+    );
+    assert!(
+        ended_rx.try_recv().is_err(),
+        "answered only once the pool released the owner"
+    );
+
+    push_completion(&mut pool, detaches[0].0, Completion::Done);
+    sched.step();
+    assert_eq!(ended_rx.try_recv(), Ok(1));
+    assert!(
+        reply_rx.try_recv().is_err(),
+        "the lend within the bound still stands"
+    );
+
+    // The drain waits for no ended lend: the return of the one within the bound completes it.
+    push_completion(
+        &mut pool,
+        RequestId(0),
+        Completion::Returned { owner: within },
+    );
+    for _ in 0..4 {
+        sched.step();
+        let _ = drain_requests(&mut pool);
+        if reply_rx.try_recv().is_ok() {
+            return;
+        }
+    }
+    panic!("the drain still waits for a lend that ended");
+}
+
 /// Regression for P0-3 (`adopt_in_place` cross-layout `Request::Take` skip): when the Storage
 /// Server reports `RegionSessions(kv_ro, 1)` for a foreign-session lend (`lend.session !=
 /// self.session`), no other session shares `kv_ro` so `adopt_in_place` skips `Request::Take`

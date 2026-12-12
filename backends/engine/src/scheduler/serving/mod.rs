@@ -1567,10 +1567,13 @@ impl Scheduler {
     /// before its `completed` word passed them finds the row still taken.
     pub(super) fn detached(&mut self, owner: OwnerId, after: &[(GroupId, u64)]) {
         // A standing lend this scheduler ended by detaching the lent owner
-        // ([`Scheduler::end_own_lend`]): the pool freed the row it kept for the lend.
+        // ([`Scheduler::end_own_lend`]): the pool freed the row it kept for the lend, and the
+        // drain and any `Message::EndLends` stop waiting for it. A `Detach` the pool refused
+        // named an owner whose lend its importer had returned already, which `Returned` told.
         if self.handoff.standing.remove(&owner).is_some() {
             self.slot_row_freed();
         }
+        self.lend_ended(owner);
         let home = self.exec.detaching.remove(&owner);
         self.handoff.in_place.remove(&owner);
         self.handoff.adoptions_done.remove(&owner);
@@ -2335,30 +2338,12 @@ impl Scheduler {
             // completion queue, which the loop reads in order: the allocator answers that
             // question knowing them.
             Completion::Fixed { pages, fixed } => self.allocator.fixed(&pages, fixed),
-            // A drain's lend ended: advance `core::Serving`'s rolling-wave lending drain, give
-            // back any newly unpinned tail segments, and check whether the drain can now enter
-            // its final shrink to zero.
+            // A lend ended at its importer's return.
             Completion::Returned { owner } => {
                 // The lent owner's slot row is free at the pool.
                 self.handoff.standing.remove(&owner);
                 self.slot_row_freed();
-                let returned_request = self.lifecycle.draining.as_mut().and_then(|drain| {
-                    let req = drain.lent.remove(&owner);
-                    if req.is_some() {
-                        // Dropping a lent owner may drop published shared blocks in `ro` from
-                        // `refs == 2` to `refs == 1` (cache-only, no `Completion::Freed`), so
-                        // re-enable the one-shot declarative target pass.
-                        drain.lent_evicted.clear();
-                        drain.lent_shrunk = false;
-                    }
-                    req
-                });
-                if let Some(request) = returned_request {
-                    self.take(hlse_core::serving::Input::LendReturned { request });
-                    self.perform();
-                    self.respond_to_drain();
-                    self.give_back();
-                }
+                self.lend_ended(owner);
                 Ok(Vec::new())
             }
             _ => Ok(Vec::new()),

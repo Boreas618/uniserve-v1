@@ -350,7 +350,6 @@ fn peer_modules_stage_load_cancel_and_close_cleanly() {
 fn switch_reclaim_withdraws_tail_segments_and_lifts_reclaim_cleanly() {
     let node = Node::start();
     let gpu = [0x42_u8; 16];
-    let config = testkit::serving::launch().engine_config;
     let switch_host = Mutex::new(super::reclaim::ReclaimState::default());
 
     // Initially the KV region has 4 segments (64 units of 4096 bytes each).
@@ -364,7 +363,6 @@ fn switch_reclaim_withdraws_tail_segments_and_lifts_reclaim_cleanly() {
         &node.head,
         &node.binding,
         &switch_host,
-        &config,
         gpu,
         reclaim_bytes,
     )
@@ -465,7 +463,7 @@ pub(super) fn two_region_dual_open(epoch: u64) -> Open {
 }
 
 #[test]
-fn two_pass_reclaim_harvests_empty_sibling_without_waiting_and_shares_wait_budget() {
+fn two_pass_reclaim_harvests_empty_sibling_first_and_never_bounds_pinned_writable_arena() {
     use std::time::{Duration, Instant};
 
     let server = StorageServer::start();
@@ -524,18 +522,12 @@ fn two_pass_reclaim_harvests_empty_sibling_without_waiting_and_shares_wait_budge
                     };
                     let _ = reply.send(state);
                 }
-                Message::Bound(region, kept, deadline, _, reply) => {
+                Message::Bound(region, kept, _, _, reply) => {
                     if region == rw_num {
                         rw_calls_bg.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                     if region == ro0_num {
                         pinned_calls_bg.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let now = Instant::now();
-                        if let Some(deadline) = deadline
-                            && deadline > now
-                        {
-                            std::thread::sleep(deadline - now);
-                        }
                         let _ = reply.send(crate::scheduler::Bounded::Held {
                             units: KV_UNITS - 1,
                             reach: KV_UNITS - 1,
@@ -581,14 +573,13 @@ fn two_pass_reclaim_harvests_empty_sibling_without_waiting_and_shares_wait_budge
 
     let switch_host = Mutex::new(super::reclaim::ReclaimState::default());
     let started = Instant::now();
-    super::reclaim::reclaim_gpu_with_deadline(
+    super::reclaim::reclaim_gpu(
         std::slice::from_ref(&tx),
         &head,
         &binding,
         &switch_host,
         gpu,
         u64::from(2 * SEGMENT_UNITS) * UNIT_BYTES,
-        Some(Duration::from_secs(30)),
     )
     .unwrap();
     let elapsed = started.elapsed();
@@ -626,9 +617,9 @@ fn two_pass_reclaim_harvests_empty_sibling_without_waiting_and_shares_wait_budge
     );
 
     // Part 2: Both retained `kv ro` regions and writable `kv rw` are pinned (`past_running = 2`,
-    // `reach = 63`). Pass 2 must split ONE shared 300 ms wait budget across ONLY the two retained
-    // `kv ro` regions (never `2 * 300 ms = 600 ms`) and NEVER issue a starving `Bound` to `kv rw`
-    // (`NoReclaimRwBeforeRoReleasable` + `NoStarveWriteArena`).
+    // `reach = 63`). Pass 2 must bound ONLY the two retained `kv ro` regions and NEVER issue a
+    // starving `Bound` to `kv rw` (`NoReclaimRwBeforeRoReleasable` + `NoStarveWriteArena`). Each
+    // bound is answered as held by its running requests, which ends the pass without a wait.
     let (tx2, rx2) = crossbeam_channel::unbounded::<Message>();
     let ro_bound_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let ro_bound_count_bg = Arc::clone(&ro_bound_count);
@@ -649,17 +640,11 @@ fn two_pass_reclaim_harvests_empty_sibling_without_waiting_and_shares_wait_budge
                         offsets: Vec::new(),
                     });
                 }
-                Message::Bound(region, _, deadline, _, reply) => {
+                Message::Bound(region, _, _, _, reply) => {
                     if region == rw_num {
                         rw_bound_count2_bg.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     } else {
                         ro_bound_count_bg.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    let now = Instant::now();
-                    if let Some(deadline) = deadline
-                        && deadline > now
-                    {
-                        std::thread::sleep(deadline - now);
                     }
                     let _ = reply.send(crate::scheduler::Bounded::Held {
                         units: KV_UNITS - 1,
@@ -672,36 +657,168 @@ fn two_pass_reclaim_harvests_empty_sibling_without_waiting_and_shares_wait_budge
         }
     });
 
-    let started2 = Instant::now();
-    super::reclaim::reclaim_gpu_with_deadline(
+    super::reclaim::reclaim_gpu(
         std::slice::from_ref(&tx2),
         &head,
         &binding,
         &switch_host,
         gpu,
         // The first retained region can return at most KV_UNITS minus its
-        // floor. This demand requires a second region under the same deadline.
+        // floor. This demand requires a second region.
         u64::from(KV_UNITS) * UNIT_BYTES,
-        Some(Duration::from_millis(300)),
     )
     .unwrap();
-    let elapsed2 = started2.elapsed();
     drop(tx2);
     handler2.join().unwrap();
 
     assert_eq!(
         ro_bound_count.load(std::sync::atomic::Ordering::Relaxed),
         2,
-        "both pinned retained kv ro regions must receive a Pass 2 slice of the shared wait budget"
+        "both pinned retained kv ro regions must receive a Pass 2 bound"
     );
     assert_eq!(
         rw_bound_count2.load(std::sync::atomic::Ordering::Relaxed),
         0,
         "writable kv rw must never receive a blocking Pass 2 Bound while pinned (`NoStarveWriteArena`)"
     );
+}
+
+/// A draining epoch's lends that hold the pages past a reclaim bound do not leave by
+/// themselves: their continuations' imports may wait for exactly this memory. A pass ends those
+/// lends once the host keeps their blocks (`Message::EndLends`) before it bounds the tail, so
+/// the bound is reached and the tail released, instead of the bound being answered held and the
+/// pass reporting that it freed nothing.
+#[test]
+fn reclaim_ends_the_lends_that_hold_a_tail_before_bounding_it() {
+    use std::time::Duration;
+
+    let server = StorageServer::start();
+    let client = head(&server, 1);
+    let mut pairs = client.open(two_region_dual_open(1)).unwrap();
+    let mut pair = pairs.remove(0);
+    let (_, opened) = client.session().unwrap();
+    let ro_num = opened.regions[1].0;
+    let head = client;
+    let config = testkit::serving::launch().engine_config;
+    let binding = WeightBinding::new(Vec::new(), Target::of(&config, BTreeMap::new()), Vec::new());
+    let gpu = [0x66_u8; 16];
+
+    // Every unit of the retained `kv ro` region is held, by pages no running request owns: the
+    // drain's lent owners keep them until the lends end, and the pool's shrink stops short of
+    // them until then.
+    let (tx, rx) = crossbeam_channel::unbounded::<Message>();
+    let log = Arc::new(Mutex::new(Vec::<(&'static str, u8, u32)>::new()));
+    let log_bg = Arc::clone(&log);
+    let handler = std::thread::spawn(move || {
+        let mut lends_ended = false;
+        let mut next_id = 1_u64;
+        let mut record = Vec::new();
+        while let Ok(msg) = rx.recv() {
+            match msg {
+                Message::InspectTail(region, _, reply) => {
+                    let lent = region == ro_num && !lends_ended;
+                    let _ = reply.send(crate::scheduler::TailState {
+                        reach: if lent { KV_UNITS - 1 } else { 0 },
+                        running_reach: 0,
+                        past_unowned: usize::from(lent),
+                        past_running: 0,
+                        hosted_by_class: Vec::new(),
+                        resident_by_class: Vec::new(),
+                        pending_demand: 0,
+                    });
+                }
+                // The lent pages are the owners' own: the pool resolves no published block
+                // there, so the host has nothing to keep before the lends end.
+                Message::TailPages(region, units, reply) => {
+                    let _ = reply.send(storage::protocol::TailPages {
+                        arena: u32::from(region),
+                        groups: Vec::new(),
+                        offsets: vec![u64::from(units) * UNIT_BYTES],
+                    });
+                }
+                Message::TailDemand(_, reply) => {
+                    let _ = reply.send(Vec::new());
+                }
+                Message::EndLends(region, units, reply) => {
+                    log_bg.lock().unwrap().push(("end_lends", region, units));
+                    lends_ended |= region == ro_num;
+                    let _ = reply.send(usize::from(region == ro_num));
+                }
+                Message::Bound(region, kept, _, _, reply) => {
+                    log_bg.lock().unwrap().push(("bound", region, kept));
+                    if region == ro_num && !lends_ended {
+                        let _ = reply.send(crate::scheduler::Bounded::Held {
+                            units: KV_UNITS - 1,
+                            reach: KV_UNITS - 1,
+                            requests: 0,
+                        });
+                        continue;
+                    }
+                    record.clear();
+                    runtime::Request::SetTarget {
+                        arena: u32::from(region),
+                        bytes: u64::from(kept) * UNIT_BYTES,
+                    }
+                    .encode(runtime::RequestId(next_id), &mut record);
+                    next_id += 1;
+                    assert!(pair.submit(&record).unwrap());
+                    let reached = loop {
+                        let seen = pair.signals();
+                        record.clear();
+                        if pair.next_completion(&mut record).unwrap() {
+                            let (_, completion) = runtime::Completion::decode(&record).unwrap();
+                            if let runtime::Completion::Resized { bytes } = completion {
+                                break u32::try_from(bytes / UNIT_BYTES).unwrap();
+                            }
+                        } else {
+                            assert!(
+                                pair.wait(
+                                    storage::Interest::RECORDS,
+                                    seen,
+                                    Some(Duration::from_secs(5)),
+                                )
+                                .unwrap()
+                            );
+                        }
+                    };
+                    let _ = reply.send(crate::scheduler::Bounded::Reached(reached));
+                }
+                _ => {}
+            }
+        }
+        pair
+    });
+
+    let switch_host = Mutex::new(super::reclaim::ReclaimState::default());
+    super::reclaim::reclaim_gpu(
+        std::slice::from_ref(&tx),
+        &head,
+        &binding,
+        &switch_host,
+        gpu,
+        u64::from(2 * SEGMENT_UNITS) * UNIT_BYTES,
+    )
+    .unwrap();
+    drop(tx);
+    let _pair = handler.join().unwrap();
+
+    let log = log.lock().unwrap().clone();
+    let first_end = log
+        .iter()
+        .position(|&(what, region, _)| what == "end_lends" && region == ro_num)
+        .expect("the pass ends the lends that hold the retained tail");
+    let first_bound = log
+        .iter()
+        .position(|&(what, region, _)| what == "bound" && region == ro_num)
+        .expect("the pass bounds the retained tail");
     assert!(
-        elapsed2 >= Duration::from_millis(250) && elapsed2 < Duration::from_millis(520),
-        "Pass 2 must respect ONE shared 300 ms wait budget across both retained regions (took {elapsed2:?})"
+        first_end < first_bound,
+        "the lends end before the tail is bounded: {log:?}"
+    );
+    assert_eq!(
+        head.session().unwrap().1.segments[1].len(),
+        2,
+        "the two tail segments the lends held are released"
     );
 }
 
@@ -1314,14 +1431,13 @@ fn reclaim_returns_peer_borrowed_handles_before_detaching_kv_ro_and_passes_bound
     // Reclaim #1 (1 segment = 16 units): must return `kv_rw`'s 2 borrowed RO handles via
     // `Bound(kv_rw)` + `ParkDualSegments(kv_rw, 2)`, then release 1 parked handle (segment 3) with
     // `bounded_mapped = 2` and ZERO `Bound(kv_ro)` / ZERO mapped unmap!
-    super::reclaim::reclaim_gpu_with_deadline(
+    super::reclaim::reclaim_gpu(
         std::slice::from_ref(&tx),
         &head,
         &binding,
         &switch_host,
         gpu,
         u64::from(SEGMENT_UNITS) * UNIT_BYTES,
-        Some(Duration::from_secs(5)),
     )
     .unwrap();
     {
@@ -1356,14 +1472,13 @@ fn reclaim_returns_peer_borrowed_handles_before_detaching_kv_ro_and_passes_bound
     // Reclaim #2 (2 segments = 32 units): harvests the 1 remaining parked handle first (zero
     // eviction), then bounds `kv_ro` down to 1 mapped segment (`15` unreserved units) and detaches
     // `ro_slots[1..2]` with `bounded_mapped = 1`!
-    super::reclaim::reclaim_gpu_with_deadline(
+    super::reclaim::reclaim_gpu(
         std::slice::from_ref(&tx),
         &head,
         &binding,
         &switch_host,
         gpu,
         u64::from(2 * SEGMENT_UNITS) * UNIT_BYTES,
-        Some(Duration::from_secs(5)),
     )
     .unwrap();
     {
@@ -1622,16 +1737,7 @@ fn reclaim_ignores_foreign_gpu_without_reporting_exhausted_while_reporting_owned
 
     // 1. Invoking reclaim on this `gpu_owned`-only engine for `gpu_foreign` must be a clean no-op:
     //    `target_foreign` stays queued and no `ReclaimGpuInfo`/`ReportReclaimed` is issued.
-    super::reclaim::reclaim_gpu_with_deadline(
-        &[],
-        &head,
-        &binding,
-        &switch_host,
-        gpu_foreign,
-        200,
-        Some(Duration::from_secs(1)),
-    )
-    .unwrap();
+    super::reclaim::reclaim_gpu(&[], &head, &binding, &switch_host, gpu_foreign, 200).unwrap();
     assert!(
         !target_foreign.is_finished(),
         "foreign GPU reclaim must not report exhausted or abort sibling epoch-2 admission"
@@ -1662,16 +1768,7 @@ fn reclaim_ignores_foreign_gpu_without_reporting_exhausted_while_reporting_owned
         )
     });
     std::thread::sleep(Duration::from_millis(50));
-    super::reclaim::reclaim_gpu_with_deadline(
-        &[],
-        &head,
-        &binding,
-        &switch_host,
-        gpu_owned,
-        200,
-        Some(Duration::from_secs(1)),
-    )
-    .unwrap();
+    super::reclaim::reclaim_gpu(&[], &head, &binding, &switch_host, gpu_owned, 200).unwrap();
 
     // Release foreign_worker so `target_foreign` finishes cleanly and confirm `peer_thread` saw
     // `ReclaimGpuInfo(gpu_owned)` and `ReportReclaimed(gpu_owned, true)` and never `gpu_foreign`.
@@ -1958,14 +2055,13 @@ fn reclaim_defers_without_bounding_writable_peer_when_running_reach_covers_borro
 
     let switch_host = Mutex::new(super::reclaim::ReclaimState::default());
     let started = Instant::now();
-    super::reclaim::reclaim_gpu_with_deadline(
+    super::reclaim::reclaim_gpu(
         std::slice::from_ref(&tx),
         &head,
         &binding,
         &switch_host,
         gpu,
         u64::from(2 * SEGMENT_UNITS) * UNIT_BYTES,
-        Some(Duration::from_secs(10)),
     )
     .unwrap();
     let elapsed = started.elapsed();
@@ -2416,14 +2512,13 @@ fn reclaim_clears_buried_peer_borrowed_handles_in_one_pass_and_restores_writable
     });
 
     let switch_host = Mutex::new(super::reclaim::ReclaimState::default());
-    super::reclaim::reclaim_gpu_with_deadline(
+    super::reclaim::reclaim_gpu(
         std::slice::from_ref(&tx),
         &head,
         &binding,
         &switch_host,
         gpu,
         u64::from(2 * SEGMENT_UNITS) * UNIT_BYTES,
-        Some(Duration::from_secs(5)),
     )
     .unwrap();
 
@@ -2872,14 +2967,13 @@ fn switch_reclaim_rehomes_live_borrowed_handles_under_single_session_without_sta
     });
 
     let switch_host = Mutex::new(super::reclaim::ReclaimState::default());
-    super::reclaim::reclaim_gpu_with_deadline(
+    super::reclaim::reclaim_gpu(
         std::slice::from_ref(&tx),
         &head,
         &binding,
         &switch_host,
         gpu,
         u64::from(SEGMENT_UNITS) * UNIT_BYTES,
-        Some(Duration::from_secs(5)),
     )
     .unwrap();
 
