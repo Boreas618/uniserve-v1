@@ -1278,16 +1278,18 @@ impl Scheduler {
     /// commit publishes ([`Scheduler::checkpoint`]).
     pub(super) fn import(&mut self, import: hlse_core::serving::Import) {
         let id = import.request();
+        // The request ended before its import reached the pool (a cancellation while its lent
+        // blocks were taken in place): the import is given up, and its lend answered.
         if self.serving.view(id).is_none() {
-            if let Some(owner) = self
+            let owner = self
                 .requests
                 .get(&id)
                 .and_then(|entry| entry.owner)
-                .map(|(owner, _)| owner)
-            {
-                self.release_adopted(owner);
+                .map(|(owner, _)| owner);
+            match owner {
+                Some(owner) => self.give_up_import(owner, import),
+                None => self.take(import.failed()),
             }
-            self.take(import.failed());
             return;
         }
         let Some(entry) = self.requests.get(&id) else {
@@ -1717,6 +1719,46 @@ impl Scheduler {
                 },
             );
         }
+    }
+
+    /// Gives up the import `token` of a request that ended before the import reached the pool,
+    /// on the owner `owner` it took its lent blocks with. The lend the request names stands
+    /// until this scheduler answers it, so the request's owner, which it keeps until the machine
+    /// forgets it, returns the lend, and the import fails in the machine once the pool answered
+    /// ([`Self::return_failed_handoff`]). An owner that is the request's no more holds only
+    /// what it took: that is released, and the import fails at once.
+    pub(super) fn give_up_import(&mut self, owner: OwnerId, token: hlse_core::serving::Import) {
+        let named = self.requests.get(&token.request()).and_then(|entry| {
+            let (held, _) = entry.owner?;
+            let lend = entry.input.lend.clone()?;
+            (held == owner).then_some((lend, entry.input.trace))
+        });
+        let Some((lend, trace)) = named else {
+            self.release_adopted(owner);
+            self.take(token.failed());
+            return;
+        };
+
+        let request = runtime::Request::Import {
+            owner,
+            tables: Vec::new(),
+            lender: self.runtime_lender(&lend),
+            follow: false,
+            transport: self
+                .handoff
+                .transports
+                .first()
+                .copied()
+                .unwrap_or(runtime::TransportCode(0)),
+            trace,
+        };
+        self.return_failed_handoff(
+            owner,
+            token.group() as usize,
+            Some((lend.session, OwnerId(lend.owner))),
+            token,
+            request,
+        );
     }
 
     /// Returns a lender's standing lend through a zero-page `Request::Import { tables: Vec::new(),
