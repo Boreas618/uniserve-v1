@@ -510,10 +510,6 @@ impl Sessions {
             self.end_pool_task(number, true);
             return Ok(());
         }
-        let memory = work
-            .lender_memory
-            .as_deref()
-            .ok_or_else(|| local_missing_lender(work.lent, "the lender's owner is gone"))?;
         let pages: Vec<ImportPage> = work
             .pages
             .iter()
@@ -524,36 +520,15 @@ impl Sessions {
                 destination: destination.clone(),
             })
             .collect();
-        let lender_epoch = self
-            .session_epoch(&session.0, work.lender.session)
-            .ok_or_else(|| local_missing_lender(work.lent, "the lender's session is gone"))?;
-        let mut source: Sources = BTreeMap::new();
-        // The classes of the lent blocks a swap-out left in each host region of this host's
-        // pool: their source is the lender's parts of that region, not its device arena.
-        let mut hosted: BTreeMap<String, BTreeSet<u8>> = BTreeMap::new();
-        for page in &pages {
-            let region = region_of(page.read_pages()).map_err(LocalImportError::Refused)?;
-            let host_region = (session.0.clone(), region.clone());
-            if self.persistent.host_regions.contains_key(&host_region) {
-                hosted.entry(region).or_default().insert(page.class);
-                continue;
-            }
-            if source.contains_key(&region) {
-                continue;
-            }
-            let ranks = self
-                .ranks(&session.0, Some(lender_epoch), &region, memory)
-                .into_iter()
-                .map(|(part, placed)| (part, placed.clone()))
-                .collect();
-            source.insert(region, ranks);
-        }
-        for (region, classes) in hosted {
-            let ranks = self
-                .host_lender_ranks(&session.0, (lender_epoch, memory), &region, &classes)
-                .map_err(LocalImportError::Refused)?;
-            source.insert(region, ranks);
-        }
+        let transferred = self.persistent.transferred.get(&(
+            session.0.clone(),
+            work.lender.session,
+            work.lender.owner.0,
+        ));
+        let source = match transferred {
+            Some(lend) => transferred_sources(&lend.regions, &pages)?,
+            None => self.lender_sources(session, work, &pages)?,
+        };
         let regions = self
             .prepare_plan_regions(session, work, &source, pages)
             .map_err(LocalImportError::Refused)?;
@@ -597,13 +572,59 @@ impl Sessions {
         Ok(())
     }
 
+    /// The lender's ranks of each region the import's `pages` read, from the places its epoch
+    /// holds on this host: a device arena's ranks as the epoch placed them in the memory its
+    /// group addresses, and a host region's as its parts ([`Self::host_lender_ranks`]).
+    fn lender_sources(
+        &self,
+        session: &Session,
+        work: &ImportWork,
+        pages: &[ImportPage],
+    ) -> std::result::Result<Sources, LocalImportError> {
+        let memory = work
+            .lender_memory
+            .as_deref()
+            .ok_or_else(|| local_missing_lender(work.lent, "the lender's owner is gone"))?;
+        let lender_epoch = self
+            .session_epoch(&session.0, work.lender.session)
+            .ok_or_else(|| local_missing_lender(work.lent, "the lender's session is gone"))?;
+        let mut source: Sources = BTreeMap::new();
+        // The classes of the lent blocks a swap-out left in each host region of this host's
+        // pool: their source is the lender's parts of that region, not its device arena.
+        let mut hosted: BTreeMap<String, BTreeSet<u8>> = BTreeMap::new();
+        for page in pages {
+            let region = region_of(page.read_pages()).map_err(LocalImportError::Refused)?;
+            let host_region = (session.0.clone(), region.clone());
+            if self.persistent.host_regions.contains_key(&host_region) {
+                hosted.entry(region).or_default().insert(page.class);
+                continue;
+            }
+            if source.contains_key(&region) {
+                continue;
+            }
+            let ranks = self
+                .ranks(&session.0, Some(lender_epoch), &region, memory)
+                .into_iter()
+                .map(|(part, placed)| (part, placed.clone()))
+                .collect();
+            source.insert(region, ranks);
+        }
+        for (region, classes) in hosted {
+            let ranks = self
+                .host_lender_ranks(&session.0, (lender_epoch, memory), &region, &classes)
+                .map_err(LocalImportError::Refused)?;
+            source.insert(region, ranks);
+        }
+        Ok(source)
+    }
+
     /// The lender's ranks of host region `region` of `deployment`, which holds its blocks of
     /// `classes` that a swap-out moved off its device: rank `p` is its part `p` of the region
     /// ([`arena::host_rank`]), every unit the region numbers, its pages laid out as the lender's
     /// rank `p` of epoch `epoch` describes those classes in its device arena of `memory` (a host
     /// part's index is the index of the rank that copies through it). Fails when the region is
     /// not this host's, or a rank of the lender describes no page of one of `classes`.
-    fn host_lender_ranks(
+    pub(super) fn host_lender_ranks(
         &self,
         deployment: &str,
         (epoch, memory): (u64, &str),
@@ -1237,6 +1258,11 @@ impl Sessions {
             self.persistent
                 .peer_follow_borrows
                 .remove(&(id, named.clone(), session, owner));
+        if !is_follow {
+            self.persistent
+                .transferred
+                .remove(&(named.clone(), session, owner));
+        }
         self.thread.send(move |pools| {
             pools.release_borrows(&named, id, (session, OwnerId(owner)));
             if !is_follow {
@@ -1248,6 +1274,31 @@ impl Sessions {
             Vec::new(),
         ))
     }
+}
+
+/// The lender's ranks of each region the import's `pages` read, for a transferred lend: those
+/// recorded at its transfer (`regions`, [`super::TransferredLend`]), the lender's epoch having
+/// retired since. A transferred lend lies in host memory as a whole, so a page read from a region
+/// the record does not describe is refused.
+fn transferred_sources(
+    regions: &BTreeMap<String, BTreeMap<u32, Rank>>,
+    pages: &[ImportPage],
+) -> std::result::Result<Sources, LocalImportError> {
+    let mut source: Sources = BTreeMap::new();
+    for page in pages {
+        let region = region_of(page.read_pages()).map_err(LocalImportError::Refused)?;
+        if source.contains_key(&region) {
+            continue;
+        }
+        let ranks = regions.get(&region).ok_or_else(|| {
+            LocalImportError::Refused(format!(
+                "the transferred lend's blocks in region {region} were described by no rank of \
+                 its lender at its transfer"
+            ))
+        })?;
+        source.insert(region, ranks.clone());
+    }
+    Ok(source)
 }
 
 /// Where each rank of a lent owner's group holds its part of each region, as this host reaches
@@ -2173,5 +2224,34 @@ mod tests {
         drop(peer_transfer);
         peer_control.stop();
         assert!(!peer_thread.join().unwrap().0);
+    }
+
+    /// A transferred lend's import reads the regions its transfer recorded, by part, and refuses
+    /// a page of a region the record does not describe: the lender's epoch, which placed it,
+    /// retired.
+    #[test]
+    fn a_transferred_lend_is_read_from_its_recorded_ranks() {
+        let part = arena::host_rank("switch", 0, (8, 512), Vec::new());
+        let regions: BTreeMap<String, BTreeMap<u32, Rank>> = [(
+            "switch".to_owned(),
+            [(0, part.clone())].into_iter().collect(),
+        )]
+        .into_iter()
+        .collect();
+        let page = |region: &str| ImportPage {
+            class: 0,
+            position: 0,
+            reads: vec![(0, vec![(region.to_owned(), 0, 512)])],
+            destination: vec![("arena".to_owned(), 0, 512)],
+        };
+
+        let source = transferred_sources(&regions, &[page("switch")]).unwrap();
+        assert_eq!(source["switch"][&0], part);
+
+        let refused = transferred_sources(&regions, &[page("arena 1")]).unwrap_err();
+        assert!(
+            matches!(&refused, LocalImportError::Refused(reason) if reason.contains("arena 1")),
+            "{refused:?}"
+        );
     }
 }
