@@ -2,6 +2,7 @@
 //! tail demotion into configured permanent host tiers.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::Result;
@@ -444,6 +445,16 @@ pub(super) fn partial_release_from(
     }
 }
 
+/// The plan a bound of a region's tail follows once the host keeps the tail's blocks: the
+/// first segment it releases, the units it keeps, and the published blocks whose pages lie past
+/// those units, which a yielding bound hands to the scheduler
+/// ([`crate::scheduler::BoundMode::Reclaim`]).
+pub(super) struct SavedTail {
+    pub(super) first: usize,
+    pub(super) kept: u32,
+    pub(super) blocks: Arc<[storage::Key]>,
+}
+
 /// A bound may only cover complete segments whose blocks can be preserved.
 /// If the whole suffix cannot fit, the last segment is the smallest possible
 /// release. Its shortfall is the extra capacity required to make any progress.
@@ -454,28 +465,41 @@ pub(super) fn offload_tail_unheld(
     plan: (usize, u32),
     state: Option<&crate::scheduler::TailState>,
     tally: &mut ReleaseTally,
-) -> Result<Option<(usize, u32)>> {
+) -> Result<Option<SavedTail>> {
     let Some(tail) = state else {
-        return Ok(Some(plan));
+        return Ok(Some(SavedTail {
+            first: plan.0,
+            kept: plan.1,
+            blocks: Arc::from([]),
+        }));
     };
-    let mut missing = save_tail(ctx, inbox, candidate, plan.1, tail)?;
+    let (mut missing, blocks) = save_tail(ctx, inbox, candidate, plan.1, tail)?;
     if ctx.is_cancelled() {
         return Ok(None);
     }
     if missing == 0 {
-        return Ok(Some(plan));
+        return Ok(Some(SavedTail {
+            first: plan.0,
+            kept: plan.1,
+            blocks,
+        }));
     }
     let last = candidate.table.len() - 1;
     if plan.0 < last {
         let kept = candidate.table[last].1.saturating_sub(candidate.reserved);
         let tail = super::inspect_candidate_tail(inbox, candidate, kept)?
             .ok_or_else(|| anyhow::anyhow!("the scheduler did not report its last segment"))?;
-        missing = save_tail(ctx, inbox, candidate, kept, &tail)?;
+        let (last_missing, blocks) = save_tail(ctx, inbox, candidate, kept, &tail)?;
+        missing = last_missing;
         if ctx.is_cancelled() {
             return Ok(None);
         }
         if missing == 0 {
-            return Ok(Some((last, kept)));
+            return Ok(Some(SavedTail {
+                first: last,
+                kept,
+                blocks,
+            }));
         }
     }
     tally.host_shortfall = Some(
@@ -486,54 +510,51 @@ pub(super) fn offload_tail_unheld(
     Ok(None)
 }
 
-/// Returns the additional host bytes needed without copying any block
-/// when the whole selected tail cannot be saved.
+/// Keeps on the host the published blocks whose pages lie past `kept` units of the region:
+/// resolves those pages to their blocks by address, has the scheduler count the host copies
+/// they need ([`crate::scheduler::Message::TailDemand`]), attaches that much switch-time host
+/// memory and demotes the unheld blocks; the held ones are stored by the yielding bound whose
+/// holders give way. Returns the additional host bytes needed, without copying any block, when
+/// the host cannot keep them all, and the blocks past `kept`.
 fn save_tail(
     ctx: &ReleaseContext<'_>,
     inbox: &Sender<Message>,
     candidate: &ReclaimCandidate,
     kept: u32,
     tail: &crate::scheduler::TailState,
-) -> Result<u64> {
+) -> Result<(u64, Arc<[storage::Key]>)> {
     let region = candidate.number;
     if ctx.is_cancelled()
         || tail.reach <= kept
         || (tail.past_unowned == 0 && tail.past_running == 0)
     {
-        return Ok(0);
+        return Ok((0, Arc::from([])));
     }
 
     // The scheduler owns physical placement while the pool owns cache
     // identities. Join them here so the scheduler never blocks on RPC.
-    let mut demand = tail.clone();
-    let mut blocks: std::sync::Arc<[storage::protocol::CachedBlock]> = Default::default();
-    if tail.past_unowned != 0 {
-        let pages = ask(std::slice::from_ref(inbox), |reply| {
-            Message::TailPages(region, kept, reply)
-        })?
-        .remove(0);
-        if !pages.offsets.is_empty() {
-            blocks = ctx.head.cached_blocks(&candidate.name, pages)?.into();
-            let required = ask(std::slice::from_ref(inbox), |reply| {
-                Message::TailDemand(std::sync::Arc::clone(&blocks), reply)
-            })?
-            .remove(0);
-            for (class, count) in required.into_iter().enumerate() {
-                if class >= demand.tail_by_class.len() {
-                    demand.tail_by_class.resize(class + 1, 0);
-                }
-                demand.tail_by_class[class] = demand.tail_by_class[class].saturating_add(count);
-            }
-        }
+    let pages = ask(std::slice::from_ref(inbox), |reply| {
+        Message::TailPages(region, kept, reply)
+    })?
+    .remove(0);
+    if pages.offsets.is_empty() {
+        return Ok((0, Arc::from([])));
     }
-    let missing = super::host::ensure_switch_host_attached(ctx, &demand)?;
+    let blocks: Arc<[storage::protocol::CachedBlock]> =
+        ctx.head.cached_blocks(&candidate.name, pages)?.into();
+    let keys: Arc<[storage::Key]> = blocks.iter().map(|block| block.key).collect();
+    let demand = ask(std::slice::from_ref(inbox), |reply| {
+        Message::TailDemand(Arc::clone(&blocks), reply)
+    })?
+    .remove(0);
+    let missing = super::host::ensure_switch_host_attached(ctx, tail, &demand)?;
     if missing != 0 || ctx.is_cancelled() || blocks.is_empty() {
-        return Ok(missing);
+        return Ok((missing, keys));
     }
 
     let offload_started = Instant::now();
     let demoted = ask(std::slice::from_ref(inbox), |reply| {
-        Message::DemoteUnheld(region, std::sync::Arc::clone(&blocks), reply)
+        Message::DemoteUnheld(region, Arc::clone(&blocks), reply)
     })?
     .into_iter()
     .next()
@@ -563,5 +584,5 @@ fn save_tail(
             "demoted unheld cached KV blocks for switch reclaim"
         );
     }
-    Ok(0)
+    Ok((0, keys))
 }

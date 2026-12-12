@@ -549,7 +549,7 @@ fn a_drain_s_reply_waits_until_the_importer_returns_its_lend() {
         region,
         0,
         None,
-        BoundMode::Reclaim { yields: false },
+        BoundMode::Reclaim { yields: None },
         reply,
     ));
     harness.run_until(20, |_| !held.is_empty());

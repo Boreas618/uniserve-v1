@@ -410,7 +410,7 @@ fn ask_bound_unblocks_and_sends_lift_bound_when_cancelled_mid_wait() {
             .expect("expected Message::Bound");
         assert!(matches!(
             first,
-            Message::Bound(1, 200, _, BoundMode::Reclaim { yields: false }, _)
+            Message::Bound(1, 200, _, BoundMode::Reclaim { yields: None }, _)
         ));
         // Target epoch fails and rolls back while `ask_bound` is blocked waiting on the reply.
         assert!(lock(&switch_host_cancel).clear_all_pending());
@@ -863,7 +863,6 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
                             running_reach,
                             past_unowned: 0,
                             past_running,
-                            tail_by_class: Vec::new(),
                             hosted_by_class: Vec::new(),
                             resident_by_class: Vec::new(),
                             pending_demand: 0,
@@ -1311,7 +1310,6 @@ fn stage2_select_error_lifts_remaining_bound_siblings_and_unregisters_cancel_wai
                         running_reach: reach,
                         past_unowned: 0,
                         past_running: usize::from(reach > kept),
-                        tail_by_class: Vec::new(),
                         hosted_by_class: Vec::new(),
                         resident_by_class: Vec::new(),
                         pending_demand: 0,
@@ -1344,7 +1342,6 @@ fn stage2_select_error_lifts_remaining_bound_siblings_and_unregisters_cancel_wai
                         running_reach: reach,
                         past_unowned: 0,
                         past_running: usize::from(reach > kept),
-                        tail_by_class: Vec::new(),
                         hosted_by_class: Vec::new(),
                         resident_by_class: Vec::new(),
                         pending_demand: 0,
@@ -1661,7 +1658,6 @@ fn reclaim_harvests_unshared_ro_tail_when_rw_at_floor_and_prefix_pinned() {
                         running_reach: reach,
                         past_unowned: 0,
                         past_running: usize::from(reach > kept),
-                        tail_by_class: Vec::new(),
                         hosted_by_class: Vec::new(),
                         resident_by_class: Vec::new(),
                         pending_demand: 0,
@@ -2241,7 +2237,6 @@ fn ensure_switch_host_attached_propagates_effective_limit_and_places_remote_peer
         running_reach: 16,
         past_unowned: 4,
         past_running: 0,
-        tail_by_class: vec![4],
         hosted_by_class: vec![0],
         resident_by_class: vec![8],
         pending_demand: 0,
@@ -2250,7 +2245,7 @@ fn ensure_switch_host_attached_propagates_effective_limit_and_places_remote_peer
     // 1. First verify an invalid empty peer endpoint is genuinely submitted to
     //    `head.place_remote(...)`, rejected by real `StorageServer`, and cleanly rolled back.
     return_bad_endpoint.store(true, Ordering::Release);
-    let err = ensure_switch_host_attached(&ctx, &tail).unwrap_err();
+    let err = ensure_switch_host_attached(&ctx, &tail, &[4]).unwrap_err();
     assert!(
         err.to_string().contains("temporary host part"),
         "expected head.place_remote failure on invalid empty peer endpoint, got: {err:#}"
@@ -2263,7 +2258,7 @@ fn ensure_switch_host_attached_propagates_effective_limit_and_places_remote_peer
     //    MUST match `actual_units` (4), and `head.place_remote` MUST succeed cleanly.
     lock(&seen_specs).clear();
     return_bad_endpoint.store(false, Ordering::Release);
-    ensure_switch_host_attached(&ctx, &tail).expect("multi-host switch attach succeeds");
+    ensure_switch_host_attached(&ctx, &tail, &[4]).expect("multi-host switch attach succeeds");
 
     let specs = lock(&seen_specs).clone();
     assert_eq!(specs.len(), 1);
@@ -2513,12 +2508,12 @@ fn ensure_switch_host_attached_partial_failure_rollback_preserves_earlier_live_c
         running_reach: 16,
         past_unowned: 4,
         past_running: 0,
-        tail_by_class: vec![4, 0],
         hosted_by_class: vec![0, 0],
         resident_by_class: vec![8, 8],
         pending_demand: 0,
     };
-    ensure_switch_host_attached(&ctx, &tail_wave1).expect("wave 1 class 0 attach succeeds");
+    ensure_switch_host_attached(&ctx, &tail_wave1, &[4, 0])
+        .expect("wave 1 class 0 attach succeeds");
     let attached_after_wave1 = lock(&switch_host).attached_hosts();
     assert_eq!(attached_after_wave1.len(), 1);
     assert_eq!(attached_after_wave1[0].class, 0);
@@ -2534,12 +2529,11 @@ fn ensure_switch_host_attached_partial_failure_rollback_preserves_earlier_live_c
         running_reach: 16,
         past_unowned: 4,
         past_running: 0,
-        tail_by_class: vec![0, 3],
         hosted_by_class: vec![4, 0],
         resident_by_class: vec![8, 8],
         pending_demand: 0,
     };
-    let err = ensure_switch_host_attached(&ctx, &tail_wave2).unwrap_err();
+    let err = ensure_switch_host_attached(&ctx, &tail_wave2, &[0, 3]).unwrap_err();
     assert!(
         err.to_string()
             .contains("injected peer host-part attach failure")
@@ -2553,7 +2547,7 @@ fn ensure_switch_host_attached_partial_failure_rollback_preserves_earlier_live_c
     // class 1 alone, never touching live class 0.
     fail_attach.store(false, Ordering::Release);
     return_bad_endpoint.store(true, Ordering::Release);
-    let err = ensure_switch_host_attached(&ctx, &tail_wave2).unwrap_err();
+    let err = ensure_switch_host_attached(&ctx, &tail_wave2, &[0, 3]).unwrap_err();
     assert!(err.to_string().contains("temporary host part"));
     assert_eq!(*lock(&sched_attached), vec![vec![0]]);
     assert!(lock(&sched_detached).is_empty());

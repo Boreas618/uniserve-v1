@@ -242,7 +242,8 @@ pub enum Message {
     InspectTail(u8, u32, Sender<TailState>),
     /// Identifies physical pages that extend beyond a proposed segment boundary.
     TailPages(u8, u32, Sender<storage::protocol::TailPages>),
-    /// Counts the complete, recoverable blocks that require host storage.
+    /// Counts, per context class, the host copies the published blocks past a reclaim bound
+    /// need before the bound's pages can be given back ([`Scheduler::tail_host_demand`]).
     TailDemand(
         std::sync::Arc<[storage::protocol::CachedBlock]>,
         Sender<Vec<u32>>,
@@ -1167,16 +1168,7 @@ impl Scheduler {
                 });
             }
             Message::TailDemand(blocks, reply) => {
-                let (_, live) = self.region_unheld_tail_candidates(&blocks);
-                let mut counts = Vec::new();
-                for candidate in live {
-                    let class = usize::from(candidate.class);
-                    if class >= counts.len() {
-                        counts.resize(class + 1, 0u32);
-                    }
-                    counts[class] = counts[class].saturating_add(1);
-                }
-                let _ = reply.send(counts);
+                let _ = reply.send(self.tail_host_demand(&blocks));
             }
             Message::DemoteUnheld(region, blocks, reply) => {
                 self.demote_unheld(region, &blocks, reply);

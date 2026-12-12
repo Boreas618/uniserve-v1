@@ -47,7 +47,7 @@ use proto::config::EngineConfig;
 use service::lock;
 
 use self::peer_return::{
-    PeerReturn, offload_tail_unheld, partial_release_from, release_parked_owned_tail,
+    PeerReturn, SavedTail, offload_tail_unheld, partial_release_from, release_parked_owned_tail,
     release_region_tail, return_peer_borrowed_segments,
 };
 use self::state::{GroupClaim, wait_workers_idle};
@@ -256,7 +256,7 @@ fn ask_bound_event_driven(
             region,
             kept,
             deadline,
-            BoundMode::Reclaim { yields: false },
+            BoundMode::Reclaim { yields: None },
             reply_tx,
         ))
         .is_err()
@@ -1163,7 +1163,11 @@ fn reclaim_claimed_regions(
                         unpinned_kept_bytes,
                     ) {
                         let state = inspect_candidate_tail(inbox, &candidate, unpinned_kept)?;
-                        let Some((pos, unpinned_kept)) = offload_tail_unheld(
+                        let Some(SavedTail {
+                            first: pos,
+                            kept: unpinned_kept,
+                            ..
+                        }) = offload_tail_unheld(
                             &release_ctx,
                             inbox,
                             &candidate,
@@ -1293,7 +1297,7 @@ fn reclaim_claimed_regions(
             continue;
         }
 
-        let Some((first, kept)) = offload_tail_unheld(
+        let Some(SavedTail { first, kept, .. }) = offload_tail_unheld(
             &release_ctx,
             inbox,
             &candidate,
@@ -1503,7 +1507,11 @@ fn reclaim_claimed_regions(
                 }
                 continue;
             }
-            let Some((first, kept)) = offload_tail_unheld(
+            let Some(SavedTail {
+                first,
+                kept,
+                blocks,
+            }) = offload_tail_unheld(
                 &release_ctx,
                 inbox,
                 &candidate,
@@ -1514,7 +1522,12 @@ fn reclaim_claimed_regions(
             else {
                 continue;
             };
-            let yields = tail.as_ref().is_some_and(|state| state.past_running > 0);
+            // The running requests that hold the blocks past the bound give way once the host
+            // keeps them; the scheduler learns which they are from the blocks themselves.
+            let yields = tail
+                .as_ref()
+                .is_some_and(|state| state.past_running > 0)
+                .then_some(blocks);
             for &(_, _, units) in &candidate.table[first..] {
                 promised =
                     promised.saturating_add(u64::from(units).saturating_mul(candidate.unit_bytes));

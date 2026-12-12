@@ -253,10 +253,11 @@ pub(super) fn build_switch_host_plans(
 pub(super) fn ensure_switch_host_attached(
     ctx: &ReleaseContext<'_>,
     tail: &TailState,
+    tail_by_class: &[u32],
 ) -> Result<u64> {
     if ctx.config.kv_cache.host_tier
         || !ctx.config.kv_cache.prefix_caching
-        || tail.tail_by_class.iter().all(|&count| count == 0)
+        || tail_by_class.iter().all(|&count| count == 0)
         || ctx.is_cancelled()
     {
         return Ok(0);
@@ -271,14 +272,13 @@ pub(super) fn ensure_switch_host_attached(
     let (open, _) = epoch::session(ctx.head)?;
     let attached = lock(ctx.switch_host).attached_hosts();
     let cache_layout = ctx.binding.cache_layout();
-    let available = platform::host::available_memory().unwrap_or(0);
-    let budget = host_budget(ctx.config, available);
+    let budget = switch_host_budget(ctx.config, &attached);
     let plans = match build_switch_host_plans(
         ctx.config,
         cache_layout.as_deref(),
         &open,
         (
-            &tail.tail_by_class,
+            tail_by_class,
             &tail.hosted_by_class,
             &tail.resident_by_class,
         ),
@@ -395,15 +395,38 @@ pub(super) fn ensure_switch_host_attached(
     Ok(0)
 }
 
-/// The host memory switch-time host regions may take when `available` bytes of host memory
-/// are free: the measured-memory budget of `ranks::layout::layout` when `host_gib` is unset, so
-/// two overlapping epochs stay within half of host DRAM, or the explicit `kv_cache.host_gib`
-/// ceiling bounded by `available`.
+/// The host memory switch-time host regions may take together when `available` bytes of host
+/// memory are free: the measured-memory budget of `ranks::layout::layout` when `host_gib` is
+/// unset, so two overlapping epochs stay within half of host DRAM, or the explicit
+/// `kv_cache.host_gib` ceiling bounded by `available`.
 fn host_budget(config: &EngineConfig, available: u64) -> u64 {
     match config.kv_cache.host_gib {
         Some(gib) => gib.get().saturating_mul(1 << 30).min(available),
         None => crate::process::topology::ranks::auto_host_budget(available),
     }
+}
+
+/// The host bytes the attached switch-time host regions hold: the units each was granted for
+/// this scheduler's stores, at the region's unit size.
+fn attached_host_bytes(attached: &[AttachedSwitchHost]) -> u64 {
+    attached
+        .iter()
+        .map(|host| u64::from(host.active_units).saturating_mul(host.unit_bytes))
+        .fold(0, u64::saturating_add)
+}
+
+/// The budget the attached regions and every later attachment of the same switch share
+/// ([`host_budget`]), taken over the host memory that would be free without the attached
+/// regions' own bytes. The regions' stored blocks are no longer free host memory, and the
+/// planner charges their bytes against the budget once again ([`build_switch_host_plans`]);
+/// a budget taken over the memory available now would count them twice, and every attachment
+/// after the first would find the budget spent before a block of its own was stored.
+fn switch_host_budget(config: &EngineConfig, attached: &[AttachedSwitchHost]) -> u64 {
+    let available = platform::host::available_memory().unwrap_or(0);
+    host_budget(
+        config,
+        available.saturating_add(attached_host_bytes(attached)),
+    )
 }
 
 /// Ends the switch for the attached switch-time host regions of an epoch that keeps serving.
@@ -433,14 +456,8 @@ pub(crate) fn close_switch_hosts(
         if attached.is_empty() {
             return Ok(());
         }
-        let held_bytes: u64 = attached
-            .iter()
-            .map(|host| u64::from(host.active_units).saturating_mul(host.unit_bytes))
-            .fold(0, u64::saturating_add);
-        // The regions' own bytes are no longer free, so the budget is taken over what would be
-        // free without them, as it was when they were attached.
-        let available = platform::host::available_memory().unwrap_or(0);
-        let budget = host_budget(config, available.saturating_add(held_bytes));
+        let held_bytes = attached_host_bytes(&attached);
+        let budget = switch_host_budget(config, &attached);
 
         if held_bytes > budget {
             tracing::warn!(
