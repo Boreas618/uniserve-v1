@@ -118,7 +118,7 @@ witnesses = [
 checks = [{ kind = "verus", label = "Verus core/src/updater/" }]
 
 [suite.parts.trace]
-checks = [{ kind = "cmd", label = "rust->tlc convergence", argv = ["{PYTHON}", "./steps.py", "enumeration", "{PREP_DIR}"], passthrough = true, prepare_glob_missing = { env_var = "CONVERGENCE_TRANSITIONS", default_dir = "{TLC_LOGS}/enumeration", glob = "*.jsonl", command = ["cargo", "test", "--manifest-path", "{ROOT}/Cargo.toml", "-p", "daemon", "--lib", "--", "updates::enumeration"] } }]
+checks = [{ kind = "cmd", label = "rust->tlc convergence", argv = ["{PYTHON}", "./steps.py", "enumeration", "{PREP_DIR}"], passthrough = true, prepare_glob_missing = { env_var = "CONVERGENCE_TRANSITIONS", default_dir = "{TLC_LOGS}/enumeration", glob = "*.jsonl", command = ["cargo", "test", "--release", "--manifest-path", "{ROOT}/Cargo.toml", "-p", "daemon", "--features", "verification", "--lib", "--", "updates::enumeration"] } }]
 
 [suite.parts.bidirectional]
 checks = [{ kind = "cmd", label = "tlc->rust convergence", argv = ["{PYTHON}", "./tlc_drive.py"], passthrough = true }]
