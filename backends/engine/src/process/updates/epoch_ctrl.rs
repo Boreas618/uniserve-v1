@@ -43,6 +43,14 @@ pub(super) struct SuccessionRefusal {
     pub(super) sticky_fault: bool,
 }
 
+/// An idle scheduler can give back step pages even while its lent KV blocks
+/// are still in use. Only the final acknowledgement permits parking the epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DrainPoint {
+    Idle,
+    Finished,
+}
+
 impl EpochLoop {
     /// Handles an unsolicited Storage Server `Event::Reclaim { gpu, bytes }` on a detached
     /// reclaim worker without blocking the control thread or `Lane::Serial`.
@@ -1054,7 +1062,7 @@ impl EpochLoop {
         replies: Result<Vec<Receiver<()>>>,
         idle_replies: Option<Vec<Receiver<()>>>,
     ) {
-        if self.storage.drain_gen != drain_gen {
+        if !self.draining_now(drain_gen) {
             return;
         }
         let replies = match replies {
@@ -1067,115 +1075,78 @@ impl EpochLoop {
                 );
             }
         };
+        if let Some(idle) = idle_replies.filter(|waiters| !waiters.is_empty()) {
+            self.await_drain(epoch, drain_gen, DrainPoint::Idle, idle);
+        }
+        self.await_drain(epoch, drain_gen, DrainPoint::Finished, replies);
+    }
+
+    fn draining_now(&self, generation: u64) -> bool {
+        self.storage.drain_gen == generation
+            && self.lifecycle == Lifecycle::Draining
+            && !self.cancel.is_cancelled()
+    }
+
+    fn await_drain(
+        &mut self,
+        epoch: u64,
+        drain_gen: u64,
+        point: DrainPoint,
+        replies: Vec<Receiver<()>>,
+    ) {
         let has_schedulers = !replies.is_empty();
-        if let Some(idle_replies) = idle_replies.filter(|waiters| !waiters.is_empty()) {
-            self.dispatch(FnJob::new(
-                Lane::Detached("work"),
-                move || {
-                    let mut all_idle = true;
-                    for reply in idle_replies {
-                        if reply.recv().is_err() {
-                            all_idle = false;
-                        }
-                    }
-                    all_idle
-                },
-                move |all_idle, proc: &mut EpochLoop| {
-                    if !all_idle
-                        || proc.storage.drain_gen != drain_gen
-                        || proc.lifecycle != Lifecycle::Draining
-                    {
-                        return;
-                    }
-                    let Some(engine) = proc.engine.as_ref() else {
-                        return;
-                    };
-                    let binding = Arc::clone(&engine.execution.binding);
-                    proc.dispatch(FnJob::new(
-                        Lane::Serial,
-                        move || binding.release_step_pages(),
-                        move |released, proc: &mut EpochLoop| match released {
-                            Ok((devices, bytes)) if bytes > 0 => {
+        self.dispatch(FnJob::new(
+            Lane::Detached("work"),
+            // A resume drops the senders without acknowledging. A stopped scheduler
+            // reports its failure through its outputs. Neither event confirms idle.
+            move || replies.into_iter().all(|reply| matches!(epoch::receive(reply), Ok(Some(())))),
+            move |confirmed, proc: &mut EpochLoop| {
+                if !proc.draining_now(drain_gen) {
+                    return;
+                }
+                if point == DrainPoint::Finished {
+                    proc.outputs_sent();
+                }
+                if !confirmed || !proc.draining_now(drain_gen) {
+                    return;
+                }
+                if !has_schedulers {
+                    proc.drained(epoch, drain_gen);
+                    return;
+                }
+                let Some(engine) = proc.engine.as_ref() else {
+                    return;
+                };
+                let binding = Arc::clone(&engine.execution.binding);
+                let cancel = Arc::clone(&proc.cancel);
+                // A rollback queues Resume on this same serial lane, so any release
+                // already dispatched finishes before the first resumed step.
+                proc.dispatch(FnJob::new(
+                    Lane::Serial,
+                    move || (!cancel.is_cancelled()).then(|| binding.release_step_pages()),
+                    move |released, proc: &mut EpochLoop| {
+                        match released {
+                            Some(Ok((devices, bytes))) if bytes > 0 && proc.draining_now(drain_gen) => {
                                 tracing::info!(
                                     epoch,
                                     drain_gen,
+                                    ?point,
                                     bytes,
                                     realtime_ms = crate::profiling::markers::realtime() / 1_000_000,
-                                    "released idle step pages once draining schedulers reached \
-                                     running=0 in_flight=0"
+                                    "released idle step pages during drain"
                                 );
-                                proc.report_shrunk(devices, bytes);
-                            }
-                            Ok(_) => {}
-                            Err(error) if error.is_partial_unmap() => {
-                                let reason = format!(
-                                    "partial VMM unmap divergence releasing idle step pages \
-                                     during drain: {error:#}"
-                                );
-                                tracing::error!(epoch, drain_gen, %reason);
-                                proc.fail(
-                                    reason.clone(),
-                                    lifecycle::fault(
-                                        proto::process::FaultKind::Release,
-                                        reason,
-                                        None,
-                                    ),
-                                );
-                            }
-                            Err(error) => {
-                                tracing::warn!(
-                                    epoch,
-                                    drain_gen,
-                                    error = %format!("{error:#}"),
-                                    "releasing idle step pages during drain failed"
-                                );
-                            }
-                        },
-                    ));
-                },
-            ));
-        }
-        self.dispatch(FnJob::new(
-            Lane::Detached("work"),
-            move || {
-                // A scheduler that stopped drops its reply; its `Failed` output says why.
-                for reply in replies {
-                    let _ = reply.recv();
-                }
-            },
-            move |(), proc: &mut EpochLoop| {
-                if proc.storage.drain_gen != drain_gen {
-                    return;
-                }
-                proc.outputs_sent();
-                let binding = if has_schedulers && proc.lifecycle == Lifecycle::Draining {
-                    proc.engine
-                        .as_ref()
-                        .map(|engine| Arc::clone(&engine.execution.binding))
-                } else {
-                    None
-                };
-                proc.dispatch(FnJob::new(
-                    Lane::Serial,
-                    move || binding.map(|binding| binding.release_step_pages()),
-                    move |released, proc: &mut EpochLoop| {
-                        match released {
-                            Some(Ok((devices, bytes))) if bytes > 0 => {
                                 proc.report_shrunk(devices, bytes);
                             }
                             Some(Err(error)) if error.is_partial_unmap() => {
+                                // The mappings have diverged even if a rollback raced
+                                // with the release. No subsequent step is safe.
                                 let reason = format!(
-                                    "partial VMM unmap divergence releasing remaining idle step \
-                                     pages before Drained: {error:#}"
+                                    "partial VMM unmap divergence releasing idle step pages during drain: {error:#}"
                                 );
-                                tracing::error!(epoch, drain_gen, %reason);
+                                tracing::error!(epoch, drain_gen, ?point, %reason);
                                 proc.fail(
                                     reason.clone(),
-                                    lifecycle::fault(
-                                        proto::process::FaultKind::Release,
-                                        reason,
-                                        None,
-                                    ),
+                                    lifecycle::fault(proto::process::FaultKind::Release, reason, None),
                                 );
                                 return;
                             }
@@ -1183,13 +1154,16 @@ impl EpochLoop {
                                 tracing::warn!(
                                     epoch,
                                     drain_gen,
+                                    ?point,
                                     error = %format!("{error:#}"),
-                                    "releasing remaining idle step pages before Drained failed"
+                                    "releasing idle step pages during drain failed"
                                 );
                             }
                             _ => {}
                         }
-                        proc.drained(epoch, drain_gen);
+                        if point == DrainPoint::Finished {
+                            proc.drained(epoch, drain_gen);
+                        }
                     },
                 ));
             },
@@ -1197,7 +1171,7 @@ impl EpochLoop {
     }
 
     pub(super) fn drained(&mut self, epoch: u64, drain_gen: u64) {
-        if self.storage.drain_gen != drain_gen || self.lifecycle != Lifecycle::Draining {
+        if !self.draining_now(drain_gen) {
             return;
         }
         if lock(&self.storage.switch_host).has_attached_hosts()
@@ -1961,6 +1935,41 @@ mod tests {
             }
         }
         kinds
+    }
+
+    #[test]
+    fn shutdown_abandons_both_drain_waits_without_releasing_active_pages() {
+        let released = Arc::new(AtomicUsize::new(0));
+        let (mut main, mut daemon, _draining, close) = serving_over_a_peer(&released);
+        main.lifecycle = Lifecycle::Draining;
+        // The scheduler is still busy. The engine must drop both reply receivers
+        // on shutdown even if the scheduler stays connected without answering.
+        // One scheduler never acknowledges. A second scheduler must be able
+        // to observe shutdown without unblocking the first scheduler's wait.
+        let (_busy_idle, waiting_idle) = crossbeam_channel::bounded(0);
+        let (_busy_done, waiting_done) = crossbeam_channel::bounded(0);
+        let (idle, idle_reply) = crossbeam_channel::bounded(0);
+        let (drained, drain_reply) = crossbeam_channel::bounded(0);
+        main.draining(
+            1,
+            main.storage.drain_gen,
+            Ok(vec![waiting_done, drain_reply]),
+            Some(vec![waiting_idle, idle_reply]),
+        );
+        main.request_orderly();
+        for sender in [idle, drained] {
+            assert_eq!(
+                sender.send_timeout((), LONG),
+                Err(crossbeam_channel::SendTimeoutError::Disconnected(()))
+            );
+        }
+        assert_eq!(released.load(Ordering::Acquire), 0);
+        assert!(!reports(&mut daemon).iter().any(|kind| matches!(
+            kind,
+            proto::process::report::Kind::Shrunk(_) | proto::process::report::Kind::Drained(_)
+        )));
+        drop(main);
+        close();
     }
 
     /// The request slots' step pages follow the requests, whatever the drain does with them: a
