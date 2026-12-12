@@ -1418,20 +1418,79 @@ def gemm_f32(x, weight):
     return torch.mm(x, weight.t(), out_dtype=torch.float32)
 
 
-def splits_of(rows: int) -> int:
-    if rows <= 4:
-        return 33
-    return 8 if rows <= 64 else 4
+#: The co-resident blocks a multiprocessor holds of the sparse attention
+#: kernel (`__launch_bounds__(128, 4)`, `attention.cuh`).
+ATTENTION_BLOCKS_PER_SM = 4
+#: The radix selector's bins, the score vectors a part may hold, and the parts
+#: a row's selection runs in (`radix_parts` of `src/kernels/qsa/mod.rs`).
+RADIX_BINS, RADIX_MAX_VECTORS = 4096, 4
+RADIX_MIN_PARTS, RADIX_MAX_PARTS = 2, 16
 
 
-def radix_parts(columns: int, chunk: int) -> int:
-    if columns <= 16_384:
-        return 4
-    if columns <= 32_768:
-        return 8 if chunk <= 8 else 4 if chunk <= 32 else 2
-    if columns <= 65_536:
-        return 16 if chunk <= 8 else 8 if chunk <= 16 else 4
+#: The 64-row output tiles of a hyper-connection's down projection
+#: (`GATE_RANK + STREAMS` rows).
+HYPER_DOWN_TILES = -(-(GATE_RANK + STREAMS) // 64)
+
+
+def hyper_splits(rows: int, multiprocessors: int) -> int:
+    """The K splits of a hyper-connection's down product, as the package plans.
+
+    Ten for at most 16 rows, 16 for at most 32, and above that 20 while the
+    20-split grid fits two blocks a multiprocessor, else 16
+    (`hc_k_splits` of `src/kernels/qsa/mod.rs`).
+    """
+    if rows <= 16:
+        return 10
+    if rows <= 32:
+        return 16
+    if HYPER_DOWN_TILES * 20 * -(-rows // 64) <= 2 * multiprocessors:
+        return 20
     return 16
+
+
+def splits_of(rows: int, multiprocessors: int) -> int:
+    """The attention's splits of a token's selection, as the package plans.
+
+    One 64-position tile a split for four rows; eight splits while every
+    row's eight fit one co-resident wave of the attention kernel, else four.
+    """
+    if rows <= 4:
+        return -(-SELECTION // 64)
+    if rows * 8 <= ATTENTION_BLOCKS_PER_SM * multiprocessors:
+        return 8
+    return 4
+
+
+def _power_of_two_at_least(value: int) -> int:
+    return 1 << max(value - 1, 0).bit_length()
+
+
+def radix_parts(columns: int, chunk: int, multiprocessors: int) -> int:
+    """The radix selector's parts of a row of `columns`, as the package plans.
+
+    At least the parts that hold a row in four vectors of bins, at most the
+    parts of one vector each, within the power of two of the
+    multiprocessors each of the `chunk` rows a launch selects may use.
+    """
+
+    def clamp(value: int, low: int, high: int) -> int:
+        return min(max(value, low), high)
+
+    least = clamp(
+        _power_of_two_at_least(-(-columns // (RADIX_MAX_VECTORS * RADIX_BINS))),
+        RADIX_MIN_PARTS,
+        RADIX_MAX_PARTS,
+    )
+    single = clamp(
+        _power_of_two_at_least(-(-columns // RADIX_BINS)),
+        least,
+        RADIX_MAX_PARTS,
+    )
+    budget = clamp(
+        multiprocessors // max(chunk, 1), RADIX_MIN_PARTS, RADIX_MAX_PARTS
+    )
+    wave = 1 << (budget.bit_length() - 1)
+    return max(min(wave, single), least)
 
 
 def run(
@@ -1505,7 +1564,12 @@ def run(
         if rows != 4:
             # The module's split-K down projection writes each split's FP32
             # partial products ([rows, splits * DOWN_ROWS]) and reduces them.
-            splits = 10 if rows <= 16 else 20 if 64 < rows <= 128 else 16
+            splits = hyper_splits(
+                rows,
+                torch.cuda.get_device_properties(
+                    rank.rank
+                ).multi_processor_count,
+            )
             partial = torch.empty(
                 rows, splits * DOWN_ROWS, dtype=torch.float32, device=dev
             )
@@ -1630,7 +1694,7 @@ def run(
         )
         chosen = torch.empty(rows, SELECTION, dtype=torch.int32, device=dev)
         # Host-planned sharding, top-k selector mode, radix parts, and attention
-        # splits matching `packages/kernels/fused-layers/src/qsa.rs`.
+        # splits as the package plans them (`src/kernels/qsa/layer.rs`).
         multiprocessors = torch.cuda.get_device_properties(
             rank.rank
         ).multi_processor_count
@@ -1651,8 +1715,12 @@ def run(
             select_mode = 2
         else:
             select_mode = 3
-        parts = radix_parts(columns, select_chunk) if select_mode == 2 else 0
-        splits = splits_of(rows)
+        parts = (
+            radix_parts(columns, select_chunk, multiprocessors)
+            if select_mode == 2
+            else 0
+        )
+        splits = splits_of(rows, multiprocessors)
         partial = torch.empty(
             rows, HEADS, splits, HEAD, dtype=torch.float32, device=dev
         )
