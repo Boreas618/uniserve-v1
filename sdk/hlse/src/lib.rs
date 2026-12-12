@@ -415,6 +415,9 @@ mod boundary {
         /// row per weight row, as a block-scaled tensor-core product reads its weight's scales
         /// (cuBLASLt's `VEC32_UE8M0` operand, the step `expand_swizzle_w_scale` takes per call).
         Expanded { block: u32 },
+        /// Split the rows into two halves and take adjacent groups alternately from the second and first.
+        /// The row count in each half must be a multiple of `block`.
+        Interleaved { block: u32 },
     }
 
     /// How the elements of a matrix's rows are stored, in its row order.
@@ -434,6 +437,19 @@ mod boundary {
         /// `c mod 4 + (c / 4) · 512 + (r mod 32) · 16 + ((r mod 128) / 32) · 4 + (r / 128) · 128 ·
         /// padded columns`. Its extents are the padded ones ([`Layout::extents`]).
         Swizzled,
+        /// Use the same within-tile permutation as `Swizzled` and store tiles in column order.
+        SwizzledK,
+        /// Partition the matrix into rectangular tiles and split each tile into strips of `width` columns.
+        /// Store each strip in row order. Edge tiles occupy only the space their elements require.
+        Blocked {
+            rows: u32,
+            columns: u32,
+            width: u32,
+            column_major: bool,
+        },
+        /// Store column tiles within each row tile. Each row contains two vectors of `width` elements.
+        /// Swap the vectors every `period` rows to change the bank mapping between adjacent row groups.
+        Xor { rows: u32, width: u32, period: u32 },
     }
 
     /// The multiples a matrix's rows and columns are extended to with zeros, after its rows are
@@ -511,7 +527,7 @@ mod boundary {
                     *rows *= block as usize;
                 }
                 (*rows, *columns) = self.padding.whole((*rows, *columns));
-                if self.tiles == Tiles::Swizzled {
+                if matches!(self.tiles, Tiles::Swizzled | Tiles::SwizzledK) {
                     *rows = rows.div_ceil(128) * 128;
                     *columns = columns.div_ceil(4) * 4;
                 }

@@ -120,14 +120,14 @@ operator! {
     ///   `[tokens, 4]`, BF16.
     ///
     /// The weights are the rank's, packed at the model's open ([`PackDenseTiles`],
-    /// [`PackStreamGates`], [`PackExperts`]): each hyper-connection's norm gains `[4 · 2560]`,
+    /// [`PackStreamGates`], [`ExpertScales`]): each hyper-connection's norm gains `[4 · 2560]`,
     /// down projection `[336, 4 · 2560]`, up projection `[4 · 2560, 320]` and its tiles; the
     /// attention block's projection `[projection_rows, 2560]` (this rank's heads' `[query |
     /// gate]` rows, its key/value head's key and value rows, the replicated index projection) and
     /// its tiles, the query, key, index query and index key norm gains, the output projection
     /// `[2560, heads · 256]` and its tiles; the MoE block's gate matrix `[gate_rows, 2560]` and
-    /// its tiles, the shared expert's down projection `[2560, columns]`, and the experts' packed
-    /// products and scales ([`SparseShape`] of the axis).
+    /// its tiles, the shared expert's down projection `[2560, columns]`, and the experts' NVFP4
+    /// values and scales ([`SparseShape`] of the axis).
     SparseLayer, SparseLayerArgs = "sparse_layer" {
         hidden: read,
         block_output: read,
@@ -151,9 +151,10 @@ operator! {
         gate: read,
         gate_tiles: read,
         shared_down: read,
-        first_tiles: read,
-        first_stream: read,
-        second_tiles: read,
+        up_gate: read,
+        up_gate_scales: read,
+        down: read,
+        down_scales: read,
         first_scales: read,
         second_scales: read,
         entry: read,
@@ -251,39 +252,14 @@ operator! {
 }
 
 operator! {
-    /// A rank's NVFP4 routed experts packed at the model's open into the layer's expert tiles, by
-    /// the module of the layer's [`SparseShape`] of `ranks`, whose `columns` the stacks hold
-    /// (`padded` below is `columns` rounded up to a multiple of 64, as the stacks' layouts pad
-    /// them with zeros).
-    ///
-    /// - `first` `[512, 2 · padded, 1280]` U8 in [`super::Nvfp4FusedMoe::UP_GATE`] and
-    ///   `first_scales` `[512, 2 · padded, 160]` E4M3 in
-    ///   [`super::Nvfp4FusedMoe::UP_GATE_SCALES`], borrowed from the layer's already-loaded
-    ///   routed stacks; `first_global` `[2, 512]` F32 their up then gate weight scales;
-    /// - `second` `[512, 2560, padded / 2]` U8 in [`super::Nvfp4FusedMoe::DOWN`],
-    ///   `second_scales` `[512, 2560, padded / 16]` E4M3 in
-    ///   [`super::Nvfp4FusedMoe::DOWN_SCALES`], `second_global` `[512]` F32: the second product
-    ///   over this rank's columns;
-    /// - `input_scale` and `intermediate_scale` `[1]` F32: the global scales of the block's
-    ///   input and of the activation between the products (the largest of the experts').
-    ///
-    /// Outputs: `first_tiles` and `first_stream` (the first product's two tile layouts),
-    /// `second_tiles`, and the dequantization scales `first_out_scales` `[514]` (each expert's
-    /// weight scale times the input scale, then the intermediate and the input scale) and
-    /// `second_out_scales` `[512]` (each expert's weight scale times the intermediate scale).
-    PackExperts, PackExpertsArgs = "pack_experts" {
-        first: read,
-        first_scales: read,
+    /// Prefill and decode share the same matrices. Only the output scales are computed at load time.
+    /// The last two elements of the first output hold the intermediate and input scales respectively.
+    ExpertScales, ExpertScalesArgs = "expert_scales" {
         first_global: read,
-        second: read,
-        second_scales: read,
         second_global: read,
         input_scale: read,
         intermediate_scale: read,
         ranks: integer,
-        first_tiles: output,
-        first_stream: output,
-        second_tiles: output,
         first_out_scales: output,
         second_out_scales: output,
     }

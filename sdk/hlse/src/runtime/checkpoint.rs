@@ -154,11 +154,35 @@ impl std::fmt::Display for Layout {
                 expanded = format!("expanded{block}");
                 expanded.as_str()
             }
+            Rows::Interleaved { block } => {
+                expanded = format!("interleaved{block}");
+                expanded.as_str()
+            }
         };
+        let tiled;
         let tiles = match self.tiles {
             Tiles::RowMajor => "row_major",
             Tiles::BlockMajorK => "block_k",
             Tiles::Swizzled => "swizzled_128x4",
+            Tiles::SwizzledK => "swizzled_k_128x4",
+            Tiles::Blocked {
+                rows,
+                columns,
+                width,
+                column_major,
+            } => {
+                let order = if column_major { "c" } else { "r" };
+                tiled = format!("blocked{order}{rows}x{columns}x{width}");
+                tiled.as_str()
+            }
+            Tiles::Xor {
+                rows,
+                width,
+                period,
+            } => {
+                tiled = format!("xor{rows}x{width}x{period}");
+                tiled.as_str()
+            }
         };
         match rows {
             "" => formatter.write_str(tiles)?,
@@ -194,6 +218,7 @@ impl std::str::FromStr for Layout {
             ("row_major", Tiles::RowMajor),
             ("block_k", Tiles::BlockMajorK),
             ("swizzled_128x4", Tiles::Swizzled),
+            ("swizzled_k_128x4", Tiles::SwizzledK),
         ]
         .into_iter()
         .find_map(|(suffix, tiles)| {
@@ -206,11 +231,45 @@ impl std::str::FromStr for Layout {
                     .map(|head| (head, tiles))
             }
         })
+        .or_else(|| {
+            let (prefix, suffix) = base.rsplit_once('_').unwrap_or(("", base));
+            let (kind, dimensions) = suffix.split_at(suffix.find(|c: char| c.is_ascii_digit())?);
+            let mut parts = dimensions
+                .split('x')
+                .map(|n| n.parse::<u32>().ok().filter(|&n| n != 0));
+            let (rows, second, third) = (parts.next()??, parts.next()??, parts.next()??);
+            if parts.next().is_some() {
+                return None;
+            }
+            let tiles = match kind {
+                "blockedr" | "blockedc" => Tiles::Blocked {
+                    rows,
+                    columns: second,
+                    width: third,
+                    column_major: kind == "blockedc",
+                },
+                "xor" => Tiles::Xor {
+                    rows,
+                    width: second,
+                    period: third,
+                },
+                _ => return None,
+            };
+            Some((prefix, tiles))
+        })
         .ok_or_else(invalid)?;
         let rows = match prefix {
             "" => Rows::Stored,
             "up_gate" => Rows::Shuffled { gated: true },
             "down" => Rows::Shuffled { gated: false },
+            order if order.starts_with("interleaved") => {
+                let block = order
+                    .strip_prefix("interleaved")
+                    .and_then(|value| value.parse::<u32>().ok())
+                    .filter(|&n| n != 0)
+                    .ok_or_else(invalid)?;
+                Rows::Interleaved { block }
+            }
             other => {
                 let block = other
                     .strip_prefix("expanded")
@@ -549,9 +608,32 @@ mod tests {
             Rows::Stored,
             Rows::Shuffled { gated: false },
             Rows::Shuffled { gated: true },
+            Rows::Interleaved { block: 8 },
             Rows::Expanded { block: 32 },
         ];
-        let tiles = [Tiles::RowMajor, Tiles::BlockMajorK, Tiles::Swizzled];
+        let tiles = [
+            Tiles::RowMajor,
+            Tiles::BlockMajorK,
+            Tiles::Swizzled,
+            Tiles::SwizzledK,
+            Tiles::Blocked {
+                rows: 64,
+                columns: 32,
+                width: 8,
+                column_major: false,
+            },
+            Tiles::Blocked {
+                rows: 64,
+                columns: 32,
+                width: 8,
+                column_major: true,
+            },
+            Tiles::Xor {
+                rows: 64,
+                width: 16,
+                period: 4,
+            },
+        ];
         let paddings = [
             Padding::NONE,
             Padding {
