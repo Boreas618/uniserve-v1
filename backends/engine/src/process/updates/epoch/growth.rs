@@ -45,11 +45,11 @@ pub(crate) fn grow_round(
     // region"` overlap while another session drains or shrinks never freezes `BufferPool::mapped`
     // for the rest of the engine's lifetime.
     blocked_grants.clear();
-    // Pre-map any trailing chunked step pages that fit in live GPU room strictly off worker
-    // threads BEFORE `grow_regions` resizes `group.slots` up to `mapped_step_slots`, and before
-    // the KV planes take that room: the memory a draining epoch's step-page release freed backs
-    // the request slots of the epoch that takes its requests over, so every request that moved
-    // has a slot before the cache grows.
+    // Pre-map the unmapped step-page chunks that fit in live GPU room strictly off worker
+    // threads BEFORE `grow_regions` resizes `group.slots` up to the leading slots they back
+    // (`StepChunks::leading_slots`), and before the KV planes take that room: the memory the
+    // leaving epoch's step-chunk releases freed backs the request slots of the epoch that takes
+    // its requests over, so every request that moved has a slot before the cache grows.
     let step_mapped = binding.grow_step_pages()? as usize;
     sync_dual_rw_demand(schedulers, head, binding)?;
     let created = create_fitting_with_blocked(head, binding, None, Some(round), blocked_grants)?;
@@ -432,8 +432,8 @@ pub(crate) fn settle_warm(
         .context("importing deferred shared predecessor KV segments")?;
     sync_mapped_tables(head, binding)?;
     create_fitting(head, binding, arena, None)?;
-    // Pre-map all trailing chunked step pages that fit in live GPU room off worker threads
-    // (`ask_resizes` then bounds `group.slots` to `mapped_step_slots`).
+    // Pre-map the unmapped step-page chunks that fit in live GPU room off worker threads
+    // (`ask_resizes` then bounds `group.slots` to the leading slots they back).
     binding
         .grow_step_pages()
         .context("pre-mapping chunked VMM step pages for warm serving")?;

@@ -18,6 +18,7 @@ use super::*;
 use crate::batch::capacity::CapturedShapes;
 use crate::batch::{BatchExtent, BatchOutput, Generations, Shape, StepMode, TimingCounters};
 use crate::scheduler::types::tests::{built_in, capacity, tuned};
+use crate::storage::pool::StepChunks;
 
 const PAGE: u64 = 4096;
 
@@ -4355,83 +4356,6 @@ fn shortage_rollback_pages_deallocates_and_forwards_freed_to_executor() {
     );
 }
 
-/// `Message::AwaitDrainIdle` must remain pending while an in-flight batch is running, fire
-/// immediately once `running == 0 && in_flight == 0` EVEN WHILE lent KV owners remain held in
-/// `drain.lent` (before `Drain`'s final reply arrives), and close without replying if `Resume`
-/// cancels the drain before it becomes idle.
-#[test]
-fn await_drain_idle_fires_before_lent_return_and_cancels_on_resume() {
-    // Part 1: fires immediately once `in_flight == 0` even while a lent owner remains outstanding.
-    let (mut sched, mut pool, _, _) = make_scheduler();
-    finish_initial_listing(&mut sched, &mut pool, Vec::new());
-
-    // Simulate one in-flight batch at drain start.
-    sched.groups[0].in_flight = 1;
-    let (drain_tx, drain_rx) = crossbeam_channel::bounded(1);
-    let (idle_tx, idle_rx) = crossbeam_channel::bounded(1);
-    sched.apply(Message::Drain(
-        MigrationCause::Drain,
-        Some(Instant::now()),
-        true,
-        true,
-        drain_tx,
-    ));
-    sched.apply(Message::AwaitDrainIdle(idle_tx));
-
-    // Attach a standing lent owner (`drain.lent` non-empty) while `in_flight == 1`.
-    sched
-        .lifecycle
-        .draining
-        .as_mut()
-        .expect("drain active")
-        .lent
-        .insert(OwnerId(99), proto::request::RequestId(42));
-    sched.step();
-    assert!(
-        idle_rx.try_recv().is_err(),
-        "AwaitDrainIdle must wait while a batch is still in flight"
-    );
-    assert!(
-        drain_rx.try_recv().is_err(),
-        "Drain reply must wait while in_flight > 0 and lent owner stands"
-    );
-
-    // Batch completes (`in_flight` drops to 0) while `drain.lent` STILL holds OwnerId(99).
-    sched.groups[0].in_flight = 0;
-    sched.step();
-    assert!(
-        idle_rx.try_recv().is_ok(),
-        "AwaitDrainIdle must fire as soon as running == 0 && in_flight == 0, even with lent KV blocks"
-    );
-    assert!(
-        drain_rx.try_recv().is_err(),
-        "Drain reply must still wait until lent KV owner returns"
-    );
-
-    // Part 2: `Resume` cancelling an active drain drops `idle_reply` without firing `Ok(())`.
-    let (mut sched2, mut pool2, _, _) = make_scheduler();
-    finish_initial_listing(&mut sched2, &mut pool2, Vec::new());
-    sched2.groups[0].in_flight = 1;
-    let (drain_tx2, _drain_rx2) = crossbeam_channel::bounded(1);
-    let (idle_tx2, idle_rx2) = crossbeam_channel::bounded(1);
-    sched2.apply(Message::Drain(
-        MigrationCause::Drain,
-        Some(Instant::now()),
-        true,
-        true,
-        drain_tx2,
-    ));
-    sched2.apply(Message::AwaitDrainIdle(idle_tx2));
-    sched2.apply(Message::Resume);
-    assert!(
-        matches!(
-            idle_rx2.try_recv(),
-            Err(crossbeam_channel::TryRecvError::Disconnected)
-        ),
-        "Resume must cancel AwaitDrainIdle without firing"
-    );
-}
-
 /// Helper that drives pool `Attach`/`Take`/`Grow` requests for active requests in a dual-arena
 /// scheduler until a batch is submitted or `rounds` elapse, returning any `Request::Lend` owner
 /// ids observed along the way.
@@ -7419,8 +7343,8 @@ fn a_refused_demand_fails_the_update_with_its_shortfall_and_returns_the_lend() {
 }
 
 /// Rollback `Message::Resume` during a stuck drain (including with `kv_cache_config.lease == None`)
-/// must immediately cancel `lifecycle.draining`, drop `drain.reply` and `drain.idle_reply` so
-/// detached waiters unblock, uncordon `Serving`, and resume accepting new requests.
+/// must immediately cancel `lifecycle.draining`, drop `drain.reply` so the detached waiter
+/// unblocks, uncordon `Serving`, and resume accepting new requests.
 #[test]
 fn resume_cancels_stuck_drain_immediately_and_resumes_serving() {
     let (mut sched, mut pool, _out_rx) = make_dual_scheduler(8, 8);
@@ -7432,10 +7356,9 @@ fn resume_cancels_stuck_drain_immediately_and_resumes_serving() {
     finish_initial_listing(&mut sched, &mut pool, Vec::new());
     let _ = drain_requests(&mut pool);
 
-    // Start a lending drain with a standing lent owner keeping the drain open, plus an active
-    // `AwaitDrainIdle` waiter still pending (because an in-flight batch is simulated on group 0).
+    // Start a lending drain with a standing lent owner keeping the drain open while an
+    // in-flight batch is simulated on group 0.
     let (drain_tx, drain_rx) = crossbeam_channel::bounded(1);
-    let (idle_tx, idle_rx) = crossbeam_channel::bounded(1);
     let mut drain = Drain::new(
         MigrationCause::Drain,
         Some(sched.clock.now()),
@@ -7449,7 +7372,6 @@ fn resume_cancels_stuck_drain_immediately_and_resumes_serving() {
         .insert(OwnerId(99), proto::request::RequestId(501));
     sched.lifecycle.draining = Some(drain);
     sched.groups[0].in_flight = 1;
-    sched.apply(Message::AwaitDrainIdle(idle_tx));
     sched.take(hlse_core::serving::Input::Drain {
         deadline: None,
         lend: true,
@@ -7457,28 +7379,20 @@ fn resume_cancels_stuck_drain_immediately_and_resumes_serving() {
         wave_limit: Some(usize::MAX),
     });
     sched.perform();
-    // Neither waiter may have fired yet while the drain is stuck.
+    // The drain's reply may not have fired yet while the drain is stuck.
     assert!(matches!(
         drain_rx.try_recv(),
         Err(crossbeam_channel::TryRecvError::Empty)
     ));
-    assert!(matches!(
-        idle_rx.try_recv(),
-        Err(crossbeam_channel::TryRecvError::Empty)
-    ));
 
     // Rollback `Message::Resume` arrives while the drain is still stuck:
-    // immediately cancels the drain, drops both waiters (disconnected, not parked), and uncordons.
+    // immediately cancels the drain, drops its reply (disconnected, not parked), and uncordons.
     sched.groups[0].in_flight = 0;
     sched.apply(Message::Resume);
     assert!(sched.lifecycle.draining.is_none());
     assert!(!sched.lifecycle.paused);
     assert!(matches!(
         drain_rx.try_recv(),
-        Err(crossbeam_channel::TryRecvError::Disconnected)
-    ));
-    assert!(matches!(
-        idle_rx.try_recv(),
         Err(crossbeam_channel::TryRecvError::Disconnected)
     ));
 
@@ -9444,6 +9358,104 @@ fn continuations_past_the_step_page_backed_slots_wait_until_the_engine_maps_them
     );
 }
 
+/// The step-page chunks asked for in `outputs` (`Output::MapStepChunks`), in order.
+fn asked_step_chunks(outputs: &Receiver<Output>) -> Vec<(GroupId, Vec<u32>)> {
+    outputs
+        .try_iter()
+        .filter_map(|output| match output {
+            Output::MapStepChunks { group, chunks } => Some((group, chunks)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A continuation whose holder's row lies in a step-page chunk the ranks do not map waits with
+/// its holder, and the engine is asked once to map exactly that chunk, however many steps pass
+/// and however many holders' rows lie in it. Once the engine states the chunk mapped, the
+/// continuations of those rows are admitted, though the rows lie past the leading slots the
+/// `slots` region gives new owners.
+#[test]
+fn a_continuation_on_an_unmapped_step_chunk_asks_for_that_chunk_once_and_enters_once_it_is_mapped()
+{
+    let (mut sched, mut pool, outputs, stamped) = make_slot_region_scheduler(8);
+    let root = sched.lend_root(0);
+    let holders = attach_precopy_holders(&mut sched, &mut pool, &[44, 45, 46, 47]);
+    let group = sched.groups[0].id();
+
+    // The promotion: the ranks map the first of four chunks of two request slots each, so the
+    // region gives new owners two rows, and the holders of rows 3 and 4 lie in chunk 1.
+    assert_eq!(state_slot_rows(&mut sched, &mut pool, &stamped, 2, 4), 4);
+    let mut chunks = StepChunks {
+        slots_per_chunk: 2,
+        total: 4,
+        mapped: [0].into_iter().collect(),
+    };
+    sched.apply(Message::StepChunks(group, chunks.clone()));
+    let _ = asked_step_chunks(&outputs);
+
+    for (index, holder) in holders.iter().enumerate() {
+        let lend = proto::request::Lend {
+            endpoint: None,
+            session: 1,
+            owner: holder.lent,
+            tokens: 34,
+            root: Some(root),
+        };
+        sched.apply(Message::AddRequest(
+            slot_test_request(100 + index as u64, vec![index as u32 + 2; 34], Some(lend)),
+            std::num::NonZeroU32::new(16).unwrap(),
+            Vec::new(),
+        ));
+    }
+    sched.step();
+    for holder in &holders {
+        push_completion(
+            &mut pool,
+            holder.follow,
+            Completion::Followed {
+                blocks: Vec::new(),
+                pages: Vec::new(),
+                done: true,
+            },
+        );
+    }
+
+    let mut seen = Admissions::default();
+    pump_admissions(&mut sched, &mut pool, &stamped, &mut seen, 20);
+    let backed: Vec<OwnerId> = holders
+        .iter()
+        .filter(|holder| holder.row <= 2)
+        .map(|holder| holder.owner)
+        .collect();
+    seen.imported.sort_unstable_by_key(|owner| owner.0);
+    assert_eq!(
+        seen.imported, backed,
+        "only the continuations whose holders' rows lie in a mapped chunk enter"
+    );
+    assert_eq!(
+        asked_step_chunks(&outputs),
+        vec![(group, vec![1])],
+        "the chunk of the waiting holders' rows is asked for once"
+    );
+
+    // The engine mapped chunk 1 alone and states it; the region's bound for new owners stays at
+    // two rows.
+    chunks.mapped.insert(1);
+    sched.apply(Message::StepChunks(group, chunks));
+    pump_admissions(&mut sched, &mut pool, &stamped, &mut seen, 20);
+    let mut every: Vec<OwnerId> = holders.iter().map(|holder| holder.owner).collect();
+    every.sort_unstable_by_key(|owner| owner.0);
+    seen.imported.sort_unstable_by_key(|owner| owner.0);
+    assert_eq!(
+        seen.imported, every,
+        "every continuation takes its holder once the chunk of its row is mapped"
+    );
+    assert!(
+        asked_step_chunks(&outputs).is_empty(),
+        "no chunk is asked for once every holder's row is backed"
+    );
+}
+
 /// While a group's `slots` region holds rows past its step-page-backed slots, a row that comes
 /// free could be the pool's next for a new owner. The scheduler has the region give the free
 /// rows up as each owner past the bound leaves, and attaches a new owner only once the pool
@@ -9945,4 +9957,132 @@ fn segment_holders_name_the_owner_of_each_segment() {
         holders[1].holders.is_empty(),
         "no page lies past the request's page"
     );
+}
+
+/// The holders of each mapped step-page chunk of a group, as `Message::SlotHolders` answers.
+fn slot_holders(sched: &mut Scheduler, group: GroupId) -> Vec<crate::scheduler::ChunkHolders> {
+    let (reply, replies) = crossbeam_channel::bounded(1);
+    sched.apply(Message::SlotHolders(group, reply));
+    replies.try_recv().expect("answered at once")
+}
+
+/// A draining scheduler lists each mapped step-page chunk with the requests whose owners are
+/// attached on a row of the chunk's slots; every other mapped chunk is listed without holders, an
+/// unmapped chunk is not listed, and a scheduler that still admits lists no chunk. It reports a
+/// mapped chunk no request holds once (`Output::VacantStepChunks`).
+#[test]
+fn slot_holders_name_the_requests_on_each_mapped_chunk() {
+    let (mut sched, mut pool, outputs, stamped) = make_slot_region_scheduler(8);
+    let root = sched.lend_root(0);
+    let holders = attach_precopy_holders(&mut sched, &mut pool, &[44, 45, 46, 47]);
+    let group = sched.groups[0].id();
+
+    // Chunks of two request slots each; the first three of four are mapped, so every holder's
+    // row (1 to 4) is backed and its continuation takes it.
+    assert_eq!(state_slot_rows(&mut sched, &mut pool, &stamped, 8, 8), 8);
+    sched.apply(Message::StepChunks(
+        group,
+        StepChunks {
+            slots_per_chunk: 2,
+            total: 4,
+            mapped: std::collections::BTreeSet::from([0, 1, 2]),
+        },
+    ));
+    let mut keys = Vec::new();
+    for (index, holder) in holders.iter().enumerate() {
+        let lend = proto::request::Lend {
+            endpoint: None,
+            session: 1,
+            owner: holder.lent,
+            tokens: 34,
+            root: Some(root),
+        };
+        let key = storage::protocol::RequestKey {
+            origin: 7,
+            request: 500 + index as u64,
+        };
+        keys.push((holder.row, key));
+        let mut request =
+            slot_test_request(100 + index as u64, vec![index as u32 + 2; 34], Some(lend));
+        if let proto::request::Request::Generation(generation) = &mut request {
+            generation.cache.resume = Some(proto::request::CacheResume {
+                epoch: key.origin,
+                request_id: key.request,
+                num_computed_tokens: 0,
+            });
+        }
+        sched.apply(Message::AddRequest(
+            request,
+            std::num::NonZeroU32::new(16).unwrap(),
+            Vec::new(),
+        ));
+    }
+    sched.step();
+    for holder in &holders {
+        push_completion(
+            &mut pool,
+            holder.follow,
+            Completion::Followed {
+                blocks: Vec::new(),
+                pages: Vec::new(),
+                done: true,
+            },
+        );
+    }
+    let mut seen = Admissions::default();
+    pump_admissions(&mut sched, &mut pool, &stamped, &mut seen, 20);
+    assert_eq!(
+        seen.imported.len(),
+        holders.len(),
+        "every continuation took its holder"
+    );
+
+    // A scheduler that admits answers no chunk: a new request may still take a row of any.
+    assert!(slot_holders(&mut sched, group).is_empty());
+
+    let (drain_tx, _drain_rx) = crossbeam_channel::bounded(1);
+    sched.lifecycle.draining = Some(Drain::new(
+        MigrationCause::Drain,
+        Some(sched.clock.now()),
+        None,
+        true,
+        true,
+        drain_tx,
+    ));
+    let held = slot_holders(&mut sched, group);
+    let on_rows = |rows: std::ops::RangeInclusive<u32>| {
+        let mut found: Vec<storage::protocol::RequestKey> = keys
+            .iter()
+            .filter(|(row, _)| rows.contains(row))
+            .map(|&(_, key)| key)
+            .collect();
+        found.sort_unstable();
+        found
+    };
+    assert_eq!(
+        held.iter().map(|chunk| chunk.chunk).collect::<Vec<_>>(),
+        vec![0, 1, 2],
+        "every mapped chunk is listed and the unmapped one is not"
+    );
+    assert_eq!(held[0].holders, on_rows(1..=2));
+    assert_eq!(held[1].holders, on_rows(3..=4));
+    assert!(
+        held[2].holders.is_empty(),
+        "no owner is attached on rows 5 and 6"
+    );
+    assert!(held.iter().all(|chunk| !chunk.foreign));
+
+    // The draining scheduler reports the chunk no request holds, once, so the engine releases
+    // it at once; the held chunks stay until their requests leave.
+    let _ = outputs.try_iter().count();
+    sched.report_vacant_chunks();
+    sched.report_vacant_chunks();
+    let vacant: Vec<(GroupId, Vec<u32>)> = outputs
+        .try_iter()
+        .filter_map(|output| match output {
+            Output::VacantStepChunks { group, chunks } => Some((group, chunks)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(vacant, vec![(group, vec![2])]);
 }

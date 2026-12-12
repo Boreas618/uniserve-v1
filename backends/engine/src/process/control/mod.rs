@@ -1037,6 +1037,12 @@ impl EpochLoop {
             }
             Output::NumericalFault(batch, requests) => self.numerical_fault(batch, requests),
             Output::Shrunk(region, units) => self.shrunk(region, units),
+            Output::MapStepChunks { group, chunks } => {
+                self.map_step_chunks(scheduler, group, chunks);
+            }
+            Output::VacantStepChunks { group, chunks } => {
+                self.release_vacant_chunks(scheduler, group, chunks);
+            }
             Output::ExpandArena {
                 target,
                 donor,
@@ -1074,6 +1080,132 @@ impl EpochLoop {
                 );
             }
         }
+    }
+
+    /// Handles a scheduler's `Output::MapStepChunks { group, chunks }`: maps the step-page chunks
+    /// on every rank of the group and states to the scheduler the chunks the group maps then
+    /// (`Message::StepChunks`), whether the mapping succeeded or not, so the continuations it
+    /// holds are judged against what the ranks map.
+    ///
+    /// Each chunk is an exact demand of its bytes, which the Storage Server may hold until the
+    /// deployment's leaving epoch gave them back, so the mapping runs on a thread of its own: it
+    /// waits off the scheduler's and the workers' step loops and holds back no job of the
+    /// operations thread.
+    fn map_step_chunks(
+        &mut self,
+        scheduler: usize,
+        group: storage::runtime::GroupId,
+        chunks: Vec<u32>,
+    ) {
+        let Some(engine) = self.engine.as_ref() else {
+            return;
+        };
+        let Some(inbox) = engine
+            .schedulers
+            .threads
+            .get(scheduler)
+            .map(|thread| thread.inbox.clone())
+        else {
+            return;
+        };
+        let binding = Arc::clone(&engine.execution.binding);
+        self.dispatch(SilentJob::on(
+            Lane::Detached("map-step-chunks"),
+            move || {
+                let groups = [group];
+                if let Err(error) = binding.map_step_chunks(&groups, &chunks) {
+                    tracing::warn!(
+                        scheduler,
+                        group = group.0,
+                        ?chunks,
+                        error = %format!("{error:#}"),
+                        "mapping the step-page chunks a continuation's holder needs failed"
+                    );
+                }
+                match binding.step_chunks(&groups) {
+                    Ok(mapped) => {
+                        let _ = inbox.send(crate::scheduler::Message::StepChunks(group, mapped));
+                    }
+                    Err(error) => tracing::warn!(
+                        scheduler,
+                        group = group.0,
+                        error = %format!("{error:#}"),
+                        "reading the step-page chunks of a group failed"
+                    ),
+                }
+            },
+        ));
+    }
+
+    /// Handles a draining scheduler's `Output::VacantStepChunks { group, chunks }`: releases the
+    /// step-page chunks no request holds any more on every rank of the group, off the scheduler's
+    /// and the workers' step loops, then reports the freed bytes to the daemon, which has the
+    /// update's other side grow into them (`Shrunk`), and states the chunks the group still maps
+    /// to the scheduler (`Message::StepChunks`). A release whose unmapping diverged between ranks
+    /// fails the epoch: no later step of it is safe.
+    fn release_vacant_chunks(
+        &mut self,
+        scheduler: usize,
+        group: storage::runtime::GroupId,
+        chunks: Vec<u32>,
+    ) {
+        let Some(engine) = self.engine.as_ref() else {
+            return;
+        };
+        let Some(inbox) = engine
+            .schedulers
+            .threads
+            .get(scheduler)
+            .map(|thread| thread.inbox.clone())
+        else {
+            return;
+        };
+        let binding = Arc::clone(&engine.execution.binding);
+        let cancel = Arc::clone(&self.cancel);
+        self.dispatch(FnJob::new(
+            Lane::Detached("release-step-chunks"),
+            move || {
+                if cancel.is_cancelled() {
+                    return None;
+                }
+                let groups = [group];
+                let released = binding.release_step_chunks(&groups, &chunks);
+                if let Ok(mapped) = binding.step_chunks(&groups) {
+                    let _ = inbox.send(crate::scheduler::Message::StepChunks(group, mapped));
+                }
+                Some((released, chunks))
+            },
+            move |released, proc: &mut EpochLoop| match released {
+                Some((Ok((devices, bytes)), chunks)) => {
+                    tracing::info!(
+                        scheduler,
+                        group = group.0,
+                        ?chunks,
+                        bytes,
+                        "released the step-page chunks the last request of their slots left"
+                    );
+                    proc.report_shrunk(devices, bytes);
+                }
+                Some((Err(error), _)) if error.is_partial_unmap() => {
+                    let reason = format!(
+                        "partial VMM unmap divergence releasing vacant step-page chunks: {error:#}"
+                    );
+                    tracing::error!(scheduler, group = group.0, %reason);
+                    proc.fail(
+                        reason.clone(),
+                        lifecycle::fault(proto::process::FaultKind::Release, reason, None),
+                    );
+                }
+                Some((Err(error), chunks)) => tracing::warn!(
+                    scheduler,
+                    group = group.0,
+                    ?chunks,
+                    error = %format!("{error:#}"),
+                    "releasing vacant step-page chunks failed"
+                ),
+                None => {}
+            },
+        ));
     }
 
     /// Populates `buf` with each scheduler's output receiver in order, reusing `buf`'s allocation.

@@ -186,9 +186,11 @@ struct Held {
     /// The arena's storage, which a lease keeps; `None` for an arena of no device, whose
     /// launches address nothing.
     storage: Option<Weak<Storage>>,
-    /// Exclusive arena byte offset up to which step-page chunks are currently mapped and zeroed.
-    /// Read lock-free by `ModelRunner::bounds` (`Column::Bound`) on every step so `prepare_inputs`
-    /// hardware-bounds-checks every spare page against live mapped VMM backing.
+    /// Exclusive arena byte offset of the end of the highest step-page chunk that is mapped and
+    /// zeroed. Read lock-free by `ModelRunner::bounds` (`Column::Bound`) on every step, so
+    /// `prepare_inputs` bounds every spare page by it on the device. Chunks map and release on
+    /// their own, so a chunk below it may be unmapped: the host refuses a row of such a chunk
+    /// before it stages it (`KvStorage::require_step_slot_mapped`).
     step_end: AtomicU64,
     /// Explicit epoch [`CancelSignal`] checked by lease-drain waits so draining never depends on
     /// thread-local context state.
@@ -201,6 +203,10 @@ struct Ledger {
     ro_bytes: u64,
     live: BTreeMap<u64, usize>,
     ro_live: BTreeMap<u64, usize>,
+    /// The number the next lease takes, in the order the leases are taken.
+    next_launch: u64,
+    /// The numbers of the leases not yet returned.
+    launches: std::collections::BTreeSet<u64>,
     waiters: EventWaiters,
 }
 
@@ -209,6 +215,8 @@ struct Launched {
     held: Arc<Held>,
     end: u64,
     ro_end: u64,
+    /// The lease's number in the order the leases were taken ([`Extent::launch_mark`]).
+    launch: u64,
     /// Keeps the arena's storage mapped while the launch may run; `None` for an arena of no
     /// device.
     _storage: Option<Arc<Storage>>,
@@ -233,6 +241,7 @@ impl Drop for Launched {
                 ledger.ro_live.remove(&self.ro_end);
             }
         }
+        ledger.launches.remove(&self.launch);
         ledger.waiters.wake_all();
         drop(ledger);
         self.held.returned.notify_all();
@@ -254,6 +263,8 @@ impl Extent {
                 ro_bytes: bytes,
                 live: BTreeMap::new(),
                 ro_live: BTreeMap::new(),
+                next_launch: 0,
+                launches: std::collections::BTreeSet::new(),
                 waiters: EventWaiters::default(),
             }),
             returned: Condvar::new(),
@@ -287,23 +298,36 @@ impl Extent {
         self.0.step_end.load(Ordering::Acquire)
     }
 
-    /// Advances or initializes the mapped step-page exclusive byte end.
+    /// States the exclusive end of the highest mapped step-page chunk.
     pub(crate) fn set_step_end(&self, step_end: u64) {
         self.0.step_end.store(step_end, Ordering::Release);
     }
 
-    /// Atomically hides mapped step-page backing (`step_end = hidden_end`) under the `ledger`
-    /// mutex (the same lock serialized with [`Self::lease`]) iff zero live launch leases currently
-    /// exist. Returns `false` without modifying `step_end` whenever any launch lease is still
-    /// active, so concurrent readers of [`Self::step_end`] never observe a transient zero bound.
-    pub(crate) fn try_clear_step_end_if_idle(&self, hidden_end: u64) -> bool {
-        let ledger = self.ledger();
-        let live: usize = ledger.live.values().sum();
-        if live != 0 {
-            return false;
-        }
-        self.0.step_end.store(hidden_end, Ordering::SeqCst);
-        true
+    /// The number the next launch lease takes: every lease taken before this call has a lower
+    /// one ([`Self::wait_launched_before`]).
+    pub(crate) fn launch_mark(&self) -> u64 {
+        self.ledger().next_launch
+    }
+
+    /// Waits until every launch lease taken before `mark` ([`Self::launch_mark`]) was returned,
+    /// whatever the leases taken since, aborting if this extent's bound [`CancelSignal`] fires.
+    /// A release of step pages that no step issued from now on addresses waits for the steps
+    /// issued before it alone, so a worker that keeps launching never holds it back.
+    pub(crate) fn wait_launched_before(&self, mark: u64) -> Result<()> {
+        wait_state_or_cancel(
+            &self.0.ledger,
+            &self.0.returned,
+            self.0.cancel.as_deref(),
+            |ledger| &mut ledger.waiters,
+            |ledger| ledger.launches.range(..mark).next().is_none(),
+            |ledger| {
+                let reaching = ledger.launches.range(..mark).count();
+                Error::Invalid(format!(
+                    "epoch cancelled while {reaching} launches issued before a step-page release \
+                     still lease the arena"
+                ))
+            },
+        )
     }
 
     /// A launch's lease of the region's held extent as it is now, `[0, bytes)` of the arena:
@@ -336,12 +360,16 @@ impl Extent {
         };
         *ledger.live.entry(end).or_default() += 1;
         *ledger.ro_live.entry(ro_end).or_default() += 1;
+        let launch = ledger.next_launch;
+        ledger.next_launch += 1;
+        ledger.launches.insert(launch);
         drop(ledger);
         let segmented = storage.as_ref().is_some_and(|s| s.is_segmented());
         let launched = Launched {
             held: Arc::clone(&self.0),
             end,
             ro_end,
+            launch,
             _storage: storage,
         };
         // SAFETY: the share keeps the storage, and with it the reservation, alive; the units of
@@ -398,30 +426,6 @@ impl Extent {
                 Error::Invalid(format!(
                     "epoch cancelled while {reaching} launches in flight still lease the arena \
                      past byte {from}: its segments from there are not given back"
-                ))
-            },
-        )
-    }
-
-    /// Waits until every live launch lease on this arena has returned (including leases whose KV
-    /// extent was `0`), aborting immediately if this extent's bound [`CancelSignal`] fires.
-    pub(crate) fn wait_all_returned(&self) -> Result<()> {
-        self.wait_all_returned_or_cancel(self.0.cancel.as_deref())
-    }
-
-    /// Waits until every live launch lease on this arena has returned, or until `cancel` fires.
-    pub(crate) fn wait_all_returned_or_cancel(&self, cancel: Option<&CancelSignal>) -> Result<()> {
-        wait_state_or_cancel(
-            &self.0.ledger,
-            &self.0.returned,
-            cancel,
-            |ledger| &mut ledger.waiters,
-            |ledger| ledger.live.values().all(|&count| count == 0),
-            |ledger| {
-                let live: usize = ledger.live.values().sum();
-                Error::Invalid(format!(
-                    "epoch cancelled while {live} launches in flight still lease the arena: step \
-                     pages are not released"
                 ))
             },
         )
