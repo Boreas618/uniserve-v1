@@ -57,7 +57,7 @@ pub(crate) fn runner_options(
         ),
         drafter: options.drafter.as_ref().map(std::path::PathBuf::from),
         package: options.package.clone(),
-        builtins: options.builtins.clone(),
+        builtins: Arc::clone(&options.builtins),
     })
 }
 
