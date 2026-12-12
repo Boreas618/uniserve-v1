@@ -881,7 +881,9 @@ impl Slots {
         let per_slot = (2 * vocabulary + context + (width - 1) + width + 4) * word;
         let new_slots = self.rows.min(self.slots) as usize;
         let bans = self.rows as usize * ban_words(self.vocabulary) as usize * word;
-        (new_slots * per_slot + bans).max(ALIGNMENT as usize)
+        (new_slots * per_slot + bans)
+            .max(ALIGNMENT as usize)
+            .next_multiple_of(ALIGNMENT as usize)
     }
 
     /// Begins a step's writes into a staging turn no copy in flight reads.
