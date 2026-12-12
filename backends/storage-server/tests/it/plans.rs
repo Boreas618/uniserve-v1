@@ -142,8 +142,7 @@ fn a_successor_is_granted_the_objects_its_leaving_predecessor_is_told_to_release
 #[test]
 fn a_chunk_no_request_holds_is_released_while_a_request_holds_the_tail_before_it() {
     let server = with_stand_in();
-    let (claim, _daemon, mut pred_head, mut pred_worker) =
-        leaving_predecessor(&server, THIS_BUILD);
+    let (claim, _daemon, mut pred_head, mut pred_worker) = leaving_predecessor(&server, THIS_BUILD);
     let successor = successor_allocates(&server, claim);
 
     assert!(matches!(
@@ -153,7 +152,12 @@ fn a_chunk_no_request_holds_is_released_while_a_request_holds_the_tail_before_it
     // Request 41 holds the region's tail segment, which comes first in the plan; the step-page
     // chunk behind it releases without waiting for the request to be handed over.
     pred_head
-        .release_plan(GPU, vec![object(7, 200, &[41]), chunk(9, 200)], true, Vec::new())
+        .release_plan(
+            GPU,
+            vec![object(7, 200, &[41]), chunk(9, 200)],
+            true,
+            Vec::new(),
+        )
         .unwrap();
     let command = match next_event(&mut pred_head) {
         Event::Release {
@@ -327,6 +331,137 @@ fn a_predecessor_leaves_until_it_retires_after_its_successor_is_published() {
         .release_plan(GPU, vec![object(7, 50, &[])], true, Vec::new())
         .unwrap();
     assert!(successor.join().unwrap().is_err());
+}
+
+#[test]
+fn in_flight_release_or_describe_does_not_emit_duplicate_describe_release() {
+    let server = with_stand_in();
+    let (claim, _daemon, mut pred_head, mut pred_worker) = leaving_predecessor(&server, THIS_BUILD);
+    let mut worker1 = epoch_worker(&server.socket, scope("text", 0), 2, claim);
+    let mut worker2 = epoch_worker(&server.socket, scope("text", 0), 2, claim);
+    let mut worker3 = epoch_worker(&server.socket, scope("text", 0), 2, claim);
+
+    // First allocation: 300 bytes (needs 200). Keep `worker1` alive so its segment stays held.
+    let first = std::thread::spawn(move || {
+        let bytes = worker1
+            .allocate(
+                Location::Device { gpu: GPU },
+                300,
+                Some(Segment {
+                    epoch: 2,
+                    ordinal: 0,
+                }),
+            )
+            .map(|(_, record, _)| record.bytes);
+        (worker1, bytes)
+    });
+    match next_event(&mut pred_head) {
+        Event::DescribeRelease { gpu, need } => assert_eq!((gpu, need), (GPU, 200)),
+        other => panic!("expected initial DescribeRelease, got {other:?}"),
+    }
+
+    // Answer with one unheld object of 200 bytes (incomplete): Release(object 7) is issued.
+    pred_head
+        .release_plan(GPU, vec![object(7, 200, &[])], false, Vec::new())
+        .unwrap();
+    let command1 = match next_event(&mut pred_head) {
+        Event::Release {
+            command, objects, ..
+        } => {
+            assert_eq!(objects, vec![7]);
+            command
+        }
+        other => panic!("expected Release of object 7, got {other:?}"),
+    };
+
+    // While Release(command1) is in flight, a second allocation arrives: no DescribeRelease may
+    // be emitted until CommandDone(command1) finishes, so the engine cannot race the release.
+    let second = std::thread::spawn(move || {
+        let bytes = worker2
+            .allocate(
+                Location::Device { gpu: GPU },
+                250,
+                Some(Segment {
+                    epoch: 2,
+                    ordinal: 1,
+                }),
+            )
+            .map(|(_, record, _)| record.bytes);
+        (worker2, bytes)
+    });
+    match pred_head
+        .wait_next_event(None, Some(Instant::now() + Duration::from_millis(100)))
+        .unwrap()
+    {
+        Wait::TimedOut => {}
+        other => panic!(
+            "no DescribeRelease may be sent while a Release command is still in flight, got {other:?}"
+        ),
+    }
+
+    // Complete Release(command1): first succeeds, and now exactly one extension DescribeRelease
+    // is emitted for the residual 250 bytes.
+    pred_worker
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 700)])
+        .unwrap();
+    pred_head.command_done(GPU, command1).unwrap();
+    let (_worker1, first_bytes) = first.join().unwrap();
+    assert_eq!(first_bytes.unwrap(), 300);
+
+    match next_event(&mut pred_head) {
+        Event::DescribeRelease { gpu, need } => assert_eq!((gpu, need), (GPU, 250)),
+        other => {
+            panic!("expected extension DescribeRelease after Release completed, got {other:?}")
+        }
+    }
+
+    // While that extension DescribeRelease is in flight, a third allocation raises the demand:
+    // still no duplicate DescribeRelease may be sent.
+    let third = std::thread::spawn(move || {
+        let bytes = worker3
+            .allocate(
+                Location::Device { gpu: GPU },
+                100,
+                Some(Segment {
+                    epoch: 2,
+                    ordinal: 2,
+                }),
+            )
+            .map(|(_, record, _)| record.bytes);
+        (worker3, bytes)
+    });
+    match pred_head
+        .wait_next_event(None, Some(Instant::now() + Duration::from_millis(100)))
+        .unwrap()
+    {
+        Wait::TimedOut => {}
+        other => panic!(
+            "no duplicate DescribeRelease may be sent while an extension DescribeRelease is in flight, got {other:?}"
+        ),
+    }
+
+    // Declare the extension covering both remaining allocations (350 bytes): Release(object 6)
+    // runs cleanly without any bogus extension rejection.
+    pred_head
+        .release_plan(GPU, vec![object(6, 350, &[])], true, Vec::new())
+        .unwrap();
+    let command2 = match next_event(&mut pred_head) {
+        Event::Release {
+            command, objects, ..
+        } => {
+            assert_eq!(objects, vec![6]);
+            command
+        }
+        other => panic!("expected Release of object 6, got {other:?}"),
+    };
+    pred_worker
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 350)])
+        .unwrap();
+    pred_head.command_done(GPU, command2).unwrap();
+    let (_worker2, second_bytes) = second.join().unwrap();
+    let (_worker3, third_bytes) = third.join().unwrap();
+    assert_eq!(second_bytes.unwrap(), 250);
+    assert_eq!(third_bytes.unwrap(), 100);
 }
 
 /// This build's window, which agrees on the release plans version.

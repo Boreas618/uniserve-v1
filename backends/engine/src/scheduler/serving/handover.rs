@@ -278,12 +278,12 @@ impl Scheduler {
     }
 
     /// `Message::ReleaseHanded`: the switch ended while this epoch keeps serving (the update
-    /// rolled back or the other epoch left). Lifts any remaining fence, sends the held terminals
-    /// of handed requests so their continuations return here, cancels any hand over that has not
-    /// yet lent, and stops holding the terminal of any hand over currently lending.
+    /// rolled back or the other epoch left). Lifts any remaining fence, cancels any hand over
+    /// that has not yet lent (releasing its held model questions), stops holding terminals for
+    /// in-flight hand overs, and sends every held terminal whose `SwapOut` copy is not currently
+    /// in flight.
     pub(in crate::scheduler) fn end_handover_switch(&mut self) {
         self.unfence();
-        self.release_handed();
         let stopping: Vec<RequestId> = self
             .handoff
             .handing
@@ -292,11 +292,13 @@ impl Scheduler {
             .map(|(&id, _)| id)
             .collect();
         for id in stopping {
+            self.release_held(id);
             self.finish_hand(id, Handed::Done);
         }
         for handing in self.handoff.handing.values_mut() {
             handing.hold_terminal = false;
         }
+        self.release_handed();
     }
 
     /// `Message::Hand`: hands the request named `key` over to the deployment's other epoch.
@@ -515,18 +517,25 @@ impl Scheduler {
         key: RequestKey,
         reservations: Result<Reservations, String>,
     ) {
-        let Some((id, owner)) = self
+        let Some((id, owner, hold_terminal)) = self
             .handoff
             .handing
             .iter()
             .find(|(_, handing)| handing.key == key)
             .and_then(|(&id, handing)| match handing.phase {
-                HandPhase::Lent { owner } => Some((id, owner)),
+                HandPhase::Lent { owner } => Some((id, owner, handing.hold_terminal)),
                 _ => None,
             })
         else {
             return;
         };
+        if !hold_terminal {
+            // The switch ended while host reservation ran and the terminal was already released
+            // back to this epoch: skip starting a late SwapOut that would race the returning
+            // continuation's import.
+            self.finish_hand(id, Handed::Done);
+            return;
+        }
         let reservations = match reservations {
             Ok(reservations) => reservations,
             Err(reason) => {
@@ -698,18 +707,36 @@ impl Scheduler {
     }
 
     /// Sends the held terminals of the requests handed over: the drain began, or the update
-    /// ended. The daemon routes each continuation to the engine that serves from now on.
+    /// ended. Any request whose `SwapOut` copy is still in flight stays held until `SwapOut`
+    /// completes (`finish_hand`), so a returning continuation never races the copy with
+    /// `Refused { cause: Copy }`.
     pub(in crate::scheduler) fn release_handed(&mut self) {
-        let held: BTreeMap<RequestId, Event> = std::mem::take(&mut self.handoff.held_terminals)
-            .into_iter()
+        let swapping: BTreeSet<RequestId> = self
+            .handoff
+            .handing
+            .iter()
+            .filter(|(_, handing)| matches!(handing.phase, HandPhase::SwappingOut { .. }))
+            .map(|(&id, _)| id)
             .collect();
-        for (id, terminal) in held {
+        let mut released = BTreeMap::new();
+        let mut kept = HashMap::new();
+        for (id, terminal) in std::mem::take(&mut self.handoff.held_terminals) {
+            if swapping.contains(&id) {
+                kept.insert(id, terminal);
+            } else {
+                released.insert(id, terminal);
+            }
+        }
+        self.handoff.held_terminals = kept;
+        for (id, terminal) in released {
             self.send_unheld(id, terminal);
         }
     }
 
     /// Answers the hand over of request `id` (its driver and every coalesced waiter) and forgets
-    /// it. A request that failed to hand over and still runs takes its held questions back.
+    /// it. A request that failed to hand over and still runs takes its held questions back; a
+    /// request whose terminal waited for an in-flight `SwapOut` after the switch ended releases
+    /// it now.
     fn finish_hand(&mut self, id: RequestId, outcome: Handed) {
         let Some(handing) = self.handoff.handing.remove(&id) else {
             return;
@@ -717,6 +744,11 @@ impl Scheduler {
         if let Handed::Failed(reason) = &outcome {
             tracing::warn!(request = id.0, %reason, "handing a request over failed");
             self.release_held(id);
+        }
+        if (!handing.hold_terminal || self.lifecycle.draining.is_some())
+            && let Some(terminal) = self.handoff.held_terminals.remove(&id)
+        {
+            self.send_unheld(id, terminal);
         }
         for waiter in handing.waiters {
             let _ = waiter.send(outcome.clone());

@@ -39,6 +39,10 @@ struct Plan {
     book: HandoverBook,
     /// Whether an `Event::DescribeRelease` was sent and its plan has not arrived.
     asked: bool,
+    /// Number of `Event::Release` commands in flight on this GPU whose `CommandDone` has not
+    /// arrived yet: `Event::DescribeRelease` waits for them so the engine's detached handler
+    /// cannot race the release and re-declare objects already popped from `book.steps`.
+    releasing: usize,
     /// The bytes of the standing demand the plan answers.
     need: u64,
     /// The requests the leaving epoch lent on the GPU that no object of its plan names as a
@@ -120,9 +124,12 @@ impl Server {
         let key = (gpu, deployment, epoch);
         let plan = self.reclaim.plans.plans.entry(key).or_default();
         plan.need = bytes;
+        if plan.asked || plan.releasing > 0 {
+            return;
+        }
         if plan.book.is_declared() {
             self.answer_plan(head, key, gpu_uuid);
-        } else if !plan.asked {
+        } else {
             plan.asked = true;
             self.connections.push_event(
                 head,
@@ -145,6 +152,9 @@ impl Server {
         let Some(plan) = self.reclaim.plans.plans.get_mut(&key) else {
             return;
         };
+        if plan.asked || plan.releasing > 0 {
+            return;
+        }
         if plan.book.waiting() == 0 {
             plan.book.demand();
         }
@@ -170,6 +180,7 @@ impl Server {
                     let _ = self.note_plan_progress(head, gpu, false);
                     return;
                 }
+                plan.releasing += 1;
                 let command = self.command(key, None, false);
                 self.connections.push_event(
                     head,
@@ -416,7 +427,10 @@ impl Server {
                 Some(request) => {
                     plan.book.handed(request);
                 }
-                None => plan.book.released(),
+                None => {
+                    plan.releasing = plan.releasing.saturating_sub(1);
+                    plan.book.released();
+                }
             }
         }
         // A request handed over through the host lies there as a whole: its lend is transferred
