@@ -3366,11 +3366,11 @@ fn isomorphic_fingerprints_skip_identical_updates_and_never_skip_divergent_or_ze
 }
 
 #[test]
-fn pre_published_sanitizer_hold_returns_immediately_and_reserve_outside_fast_fails_over_limit() {
+fn hold_of_a_published_epoch_returns_immediately_and_reserve_outside_fast_fails_over_limit() {
     let launch = testkit::serving::launch();
     let storage = StorageLaunch {
-        socket: "/tmp/unused-prepub-test.sock".to_owned(),
-        deployment: "prepub-test".to_owned(),
+        socket: "/tmp/unused-published-hold-test.sock".to_owned(),
+        deployment: "published-hold-test".to_owned(),
         claim: [0; 16],
         tcp: None,
         peers: Vec::new(),
@@ -3383,13 +3383,13 @@ fn pre_published_sanitizer_hold_returns_immediately_and_reserve_outside_fast_fai
     sanitizer.mark_published_for_test();
     assert!(sanitizer.has_published());
 
-    // Once steady-state pre-publish completed, `hold()` skips GPU publishing and completes in < 5ms.
+    // An earlier update of the epoch published the reference: `hold()` computes nothing.
     let batch = sample_multi_row_batch(7, 2);
     let began = Instant::now();
     sanitizer.hold(vec![batch]);
     assert!(
         began.elapsed() < Duration::from_millis(50),
-        "hold() after steady-state GoldenRef pre-publish must return immediately, took {:?}",
+        "hold() of an epoch that published its GoldenRef must return immediately, took {:?}",
         began.elapsed()
     );
     sanitizer.release_hold();
@@ -4159,12 +4159,10 @@ fn cross_epoch_isomorphic_skip_rejects_every_weight_numerical_config_package_and
     ));
 }
 
-/// Verifies P1-2: `hold()` NEVER stalls for `timeout` when `pre_publish()` runs concurrently with
-/// an active `verify()` holding `run_lock` (both when `pre_publish()` spawns before `acquire_run`
-/// and hits `run_lock.try_lock()`, and when `hold()` runs while an active `Verify` holds
-/// `run_lock` and `pre_publishing` is in flight).
+/// `hold()` cancels an active `verify()` that holds `run_lock` and returns promptly: it never
+/// stalls for `sanitizer_config.timeout` behind the run it cancels.
 #[test]
-fn hold_never_stalls_behind_pre_publish_blocked_on_active_run_lock() {
+fn hold_cancels_an_active_verify_and_returns_without_waiting_for_the_timeout() {
     use std::sync::mpsc;
 
     use hlse_core::sanitizer::RunKind;
@@ -4184,19 +4182,13 @@ fn hold_never_stalls_behind_pre_publish_blocked_on_active_run_lock() {
         standby_storage: StandbyStorage::Auto,
     };
     let sanitizer = Sanitizer::spawn(launch, storage, default_graph_options(), None);
-    let batch = sample_multi_row_batch(900, 2);
 
     let verify_cancel = Arc::new(CancelSignal::default());
-    let (locked_tx, locked_rx) = mpsc::channel();
-    let (proceed_tx, proceed_rx) = mpsc::channel();
     let (active_tx, active_rx) = mpsc::channel();
     let verify_san = Arc::clone(&sanitizer);
     let verify_cancel_bg = Arc::clone(&verify_cancel);
     let verify_thread = std::thread::spawn(move || {
         let _run_guard = service::lock(&verify_san.run_lock);
-        locked_tx.send(()).unwrap();
-        // Hold `run_lock` while `pre_publish` spawns before `acquire_run` sets `child_live`.
-        proceed_rx.recv().unwrap();
         verify_san.acquire_run(RunKind::Verify, 1).unwrap();
         {
             let mut state = service::lock(&verify_san.core);
@@ -4213,59 +4205,14 @@ fn hold_never_stalls_behind_pre_publish_blocked_on_active_run_lock() {
         verify_cancel_bg.is_cancelled()
     });
 
-    locked_rx.recv().unwrap();
-    // 1. Trigger `pre_publish` while `run_lock` is held and `child_live == false`: background
-    //    `pre_publish` MUST exit immediately on `run_lock.try_lock()` and clear `pre_publishing`
-    //    without blocking behind `verify_thread`!
-    let prepub_began = Instant::now();
-    sanitizer.pre_publish(vec![batch]);
-    {
-        let state = service::lock(&sanitizer.core);
-        let (waited, _) = sanitizer
-            .changed
-            .wait_timeout_while(state, Duration::from_secs(2), |s| s.pre_publishing)
-            .unwrap();
-        assert!(
-            !waited.pre_publishing,
-            "pre_publish must clear pre_publishing immediately when run_lock is busy"
-        );
-    }
-    assert!(
-        prepub_began.elapsed() < Duration::from_millis(500),
-        "pre_publish blocked on run_lock for {:?}",
-        prepub_began.elapsed()
-    );
-
-    // 2. Now let `verify_thread` enter active `Verify`, then simulate `hold()` racing with an
-    //    in-flight `pre_publishing` flag that clears only once `verify_thread` is cancelled:
-    //    `hold()` MUST trigger `verify_cancel` BEFORE awaiting `pre_publishing` and return fast.
-    proceed_tx.send(()).unwrap();
     active_rx.recv().unwrap();
-
-    let clear_san = Arc::clone(&sanitizer);
-    let clear_cancel = Arc::clone(&verify_cancel);
-    {
-        service::lock(&sanitizer.core).pre_publishing = true;
-    }
-    let clear_thread = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !clear_cancel.is_cancelled() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        service::lock(&clear_san.core).pre_publishing = false;
-        clear_san.changed.notify_all();
-    });
 
     let began = Instant::now();
     sanitizer.hold(Vec::new());
     let elapsed = began.elapsed();
     let was_cancelled = verify_thread.join().unwrap();
-    clear_thread.join().unwrap();
 
-    assert!(
-        was_cancelled,
-        "hold() must cancel active Verify BEFORE awaiting pre_publishing"
-    );
+    assert!(was_cancelled, "hold() must cancel the active Verify");
     assert!(
         elapsed < Duration::from_millis(500),
         "hold() must return promptly instead of stalling on 30s timeout, took {elapsed:?}"
@@ -4861,8 +4808,8 @@ fn published_calibration_states_its_sample_and_is_reused_with_it() {
 }
 
 /// Abandoning the handle, as an epoch ending on a sticky device fault does, cancels the active
-/// run and admits no further one, and returns without waiting for the run or the pre-publisher
-/// to unwind: their threads may wait for a device kernel that never completes.
+/// run and admits no further one, and returns without waiting for the run to unwind: its thread
+/// may wait for a device kernel that never completes.
 #[test]
 fn abandon_cancels_the_active_run_and_returns_without_waiting_for_it() {
     let mut launch = testkit::serving::launch();
@@ -4880,9 +4827,8 @@ fn abandon_cancels_the_active_run_and_returns_without_waiting_for_it() {
     };
     let sanitizer = Sanitizer::spawn(launch, storage, default_graph_options(), None);
 
-    // A run and a pre-publisher that do not unwind.
+    // A run that does not unwind.
     let run_cancel = sanitizer.begin_unfinished_run_for_test(1);
-    service::lock(&sanitizer.core).pre_publishing = true;
 
     let began = Instant::now();
     sanitizer.abandon();
@@ -4902,7 +4848,6 @@ fn abandon_cancels_the_active_run_and_returns_without_waiting_for_it() {
 
     // Let the handle's drop, which closes it, find nothing to wait for.
     sanitizer.complete_run(false, false, false);
-    service::lock(&sanitizer.core).pre_publishing = false;
 }
 
 /// A verification that waits for a generation to finish resolving ends when the sanitizer

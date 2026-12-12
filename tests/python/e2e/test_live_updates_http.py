@@ -530,8 +530,13 @@ def test_a_serving_deployment_responds_to_its_admin_api(
         limits = _apply(server, {"scheduler_config": {"max_batch": 4}})
         assert limits["effect"] == "step", limits
         before_update = len(stream.deltas)
+        # The deployment served requests and took step changes only: its
+        # sanitizer ran no session. The epoch update is the first to verify,
+        # and computes the serving epoch's reference while it prepares.
+        assert updates.sanitizer_samples(server) == 0
         report = _change_epoch(server, CHANGE)
         print(f"epoch switch: {report['switch_ms']} ms")
+        assert updates.sanitizer_samples(server) > 0
         _assert_counts_from_one(stream, 100)
         assert len(stream.deltas) > before_update, (
             "the stream ended before the update"

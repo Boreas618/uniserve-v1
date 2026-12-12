@@ -41,7 +41,7 @@ from typing import Any
 
 import httpx
 import pytest
-from hlse_testing import admin, chat, packages
+from hlse_testing import admin, chat, packages, updates
 from hlse_testing.assets import CHECKPOINTS
 from hlse_testing.deployments import Deployments
 from hlse_testing.servers import Server
@@ -319,7 +319,11 @@ def test_a_probe_is_a_package_attached_and_detached_by_an_update(
                 ),
             )
 
-            # 2. `latency` and `agreement` attached by an update.
+            # 2. `latency` and `agreement` attached by an update, the first
+            # of the deployment: its sanitizer ran no session while it only
+            # served, and verifies the candidate generation, with the
+            # reference it is judged against, while the update prepares.
+            assert updates.sanitizer_samples(server) == 0
             probe = forward_time(tmp_path, repository)
             attached = compose(
                 server,
@@ -330,6 +334,7 @@ def test_a_probe_is_a_package_attached_and_detached_by_an_update(
                 extra={"forward-time": probe},
             )
             record = admin.revision(attached)
+            assert updates.sanitizer_samples(server) > 0
             lines = [
                 line
                 for line in attached.output.splitlines()
