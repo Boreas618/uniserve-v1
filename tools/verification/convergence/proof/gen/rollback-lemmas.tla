@@ -1659,13 +1659,33 @@ LEMMA UndeliveredR ==
       BY <1>a, <2>1 DEF SafeOut
     <2>3. {"phase", "form", "program", "nodes", "back"} \subseteq UFields \ {"untrusted"}
       BY DEF UFields
+    \* Marking the update untrusted keeps what the rollback's premises read.
+    <2> DEFINE x == FailsUntrusted(w)
+    <2>4. /\ WorldR(x, b) /\ x.d.active = w.d.active /\ x.out = w.out
+          /\ U(x).phase = u.phase /\ U(x).form = u.form /\ U(x).program = u.program /\ U(x).nodes = u.nodes
+      BY <2>3, FailsUntrustedR
+    <2>5. GenOn(x.d) = GenOn(w.d) /\ (x.d.active => U(x).phase \in {"switching", "trial"})
+      BY <2>4 DEF GenOn, U
+    <2>6. GenOn(x.d) => i \in DOMAIN U(x).nodes /\ SafeOut(U(x).nodes[i].launch, x.out)
+      BY <2>2, <2>4, <2>5
     <2> QED
-      BY <2>2, <2>3, FailsUntrustedR, RollBackR DEF GenOn, GenForm, U
+      BY <2>4, <2>5, <2>6, RollBackR
+  \* A target the command did not reach is of an epoch update, which counts no engine back.
   <1>2. i # 0 /\ at.target /\ u.phase \in {"switching", "trial"} => WorldR(RollBack(FailsUntrusted(w), i), b)
-    <2>1. {"phase", "form", "program"} \subseteq UFields \ {"untrusted"}
+    <2> SUFFICES ASSUME at.target, u.phase \in {"switching", "trial"}
+                 PROVE  WorldR(RollBack(FailsUntrusted(w), i), b)
+      OBVIOUS
+    <2> DEFINE x == FailsUntrusted(w)
+    <2>1. {"phase", "form"} \subseteq UFields \ {"untrusted"}
       BY DEF UFields
+    <2>2. WorldR(x, b) /\ U(x).phase = u.phase /\ U(x).form = u.form
+      BY <2>1, FailsUntrustedR
+    <2>3. u.form = "epoch"
+      BY <1>b
+    <2>4. ~GenOn(x.d) /\ (x.d.active => U(x).phase \in {"switching", "trial"})
+      BY <2>2, <2>3 DEF GenOn, U
     <2> QED
-      BY <1>b, <2>1, FailsUntrustedR, RollBackR DEF GenOn, GenForm, U
+      BY <2>2, <2>4, RollBackR
   <1>2a. u.phase = "preparing" => WorldR(Abandon(AbandonsUntrusted(w)), b)
     <2>1. "phase" \in UFields \ {"untrusted"}
       BY DEF UFields
