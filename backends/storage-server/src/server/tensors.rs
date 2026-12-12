@@ -314,6 +314,7 @@ impl Server {
             WindowOwner::Proc(proc_id) => self.proc_caller(proc_id),
             WindowOwner::TransferServer => super::reclaim::Caller::Host,
         };
+        self.check_private_credit(owner, location, items)?;
         let current_limit = match owner {
             WindowOwner::Proc(proc_id) => self.store.ledger().proc(proc_id).and_then(|st| {
                 self.store
@@ -478,6 +479,45 @@ impl Server {
         None
     }
 
+    /// Refuses a statement of `items` by a process whose epoch released bytes that are booked to
+    /// its successor, unless what the statement adds fits beside them
+    /// ([`Self::check_credit`]). A statement replaces the named slots together, so it adds the
+    /// net increase of its slots inside the quota over what the process holds of them.
+    fn check_private_credit(
+        &self,
+        owner: WindowOwner,
+        location: hlse_core::device_storage::LocationId,
+        items: &[(StorageTag, u64)],
+    ) -> Result<(), (ErrorKind, String)> {
+        let WindowOwner::Proc(id) = owner else {
+            return Ok(());
+        };
+        let Some(process) = self.store.ledger().proc(id) else {
+            return Ok(());
+        };
+        let mut change = 0i128;
+        for &(tag, bytes) in items {
+            if tag.in_quota()
+                && let Some(slot) = tag.slot_id()
+            {
+                let current = process
+                    .reservations
+                    .iter()
+                    .find(|(key, _)| *key == (location, slot))
+                    .map_or(0, |(_, value)| *value);
+                change += i128::from(bytes) - i128::from(current);
+            }
+        }
+        if change > 0 {
+            self.check_credit(
+                self.proc_caller(id),
+                location,
+                u64::try_from(change).unwrap_or(u64::MAX),
+            )?;
+        }
+        Ok(())
+    }
+
     /// Computes the exact positive raise in bytes (`0` if non-increasing) and whether any raised
     /// tag counts inside the deployment's quota.
     pub(super) fn reservation_raise_delta(
@@ -541,6 +581,8 @@ impl Server {
             .location_id(Location::Device { gpu })
             .map_err(ReserveError::Immediate)?;
         let what = format!("reserving on GPU {}", ::storage::protocol::gpu_name(&gpu));
+        self.check_private_credit(owner, location, items)
+            .map_err(ReserveError::Immediate)?;
         let dep_id = match owner {
             WindowOwner::Proc(proc_id) => self
                 .store
@@ -796,6 +838,7 @@ impl Server {
             let location_id = self.store.names.location_id(location)?;
             let owner = hlse_core::device_storage::WindowOwner::Proc(id);
             let caller = self.proc_caller(id);
+            self.check_credit(caller, location_id, physical_bytes)?;
             // Opportunistic KV cache segment growth from a serving predecessor (or single-epoch
             // steady state, where no older reclaimable engine epoch exists) must never suspend on
             // `ReclaimQueue`: if a reclaim, overrun, or measurement window is active on the GPU,
@@ -895,6 +938,7 @@ impl Server {
     ) -> Result<Handling, (ErrorKind, String)> {
         let what = format!("allocating {bytes} bytes of storage");
         let location_id = self.store.names.location_id(location)?;
+        self.check_credit(self.proc_caller(id), location_id, bytes)?;
         let allocate = match self.take(Input::Allocate {
             proc_id: id,
             location: location_id,
@@ -1009,6 +1053,7 @@ impl Server {
             let location_id = self.store.names.location_id(location)?;
             let owner = hlse_core::device_storage::WindowOwner::Proc(id);
             let caller = self.proc_caller(id);
+            self.check_credit(caller, location_id, physical_total)?;
             // Apply the exact same anti-deadlock guard as single-segment `Allocate { segment:
             // Some(_) }` when a batch allocates KV cache segments (such as `kv_rw`): a serving
             // predecessor or single-epoch steady-state worker never suspends in `ReclaimQueue`
@@ -1122,6 +1167,7 @@ impl Server {
             sizes.len()
         );
         let location_id = self.store.names.location_id(location)?;
+        self.check_credit(self.proc_caller(id), location_id, total_bytes)?;
         let allocate = match self.take(Input::AllocateBatch {
             proc_id: id,
             location: location_id,
