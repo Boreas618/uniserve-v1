@@ -747,6 +747,12 @@ pub(crate) struct MainProcessResponseError {
     /// parsing.
     #[serde(default)]
     pub quota: bool,
+    /// Whether the failure is a give-back the rank's dual pool refused because the peer
+    /// subregion still maps the handles asked back (`Error::PeerBorrowed`): nothing was
+    /// unmapped, and the segments are in use now. Preserved across the peer wire so the head
+    /// tells it apart from a failed give-back without message parsing.
+    #[serde(default)]
+    pub peer_borrowed: bool,
     /// Optional worker phase that failed.
     pub phase: Option<String>,
     /// Call kind of the failed batch (for example `prefill`), or the forward
@@ -764,8 +770,19 @@ impl MainProcessResponseError {
             code: None,
             fatal: false,
             quota: false,
+            peer_borrowed: false,
             phase: None,
             route: None,
+        }
+    }
+
+    /// Constructs the refusal of a give-back whose handles the rank's peer subregion still
+    /// maps, carrying `peer_borrowed = true` so the receiving head leaves the region for a
+    /// later pass instead of failing the operation.
+    pub(crate) fn peer_borrowed(message: impl Into<String>) -> Self {
+        Self {
+            peer_borrowed: true,
+            ..Self::non_fatal(message)
         }
     }
 
@@ -777,6 +794,7 @@ impl MainProcessResponseError {
             code: None,
             fatal: false,
             quota: true,
+            peer_borrowed: false,
             phase: None,
             route: None,
         }
@@ -790,6 +808,7 @@ impl MainProcessResponseError {
             code: None,
             fatal: true,
             quota: false,
+            peer_borrowed: false,
             phase: None,
             route: None,
         }
@@ -1557,6 +1576,7 @@ mod link_tests {
                     code: Some(ErrorCode::ComputeError),
                     fatal: false,
                     quota: false,
+                    peer_borrowed: false,
                     phase: Some("execute".into()),
                     route: Some("und.decode".into()),
                 },
@@ -1565,6 +1585,11 @@ mod link_tests {
             },
             MainProcessResponse::failed_error(
                 MainProcessResponseError::quota("GPU room temporarily held by reclaim"),
+                &[],
+                0,
+            ),
+            MainProcessResponse::failed_error(
+                MainProcessResponseError::peer_borrowed("the peer subregion maps the tail"),
                 &[],
                 0,
             ),
