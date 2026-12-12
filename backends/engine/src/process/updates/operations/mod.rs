@@ -118,16 +118,18 @@ pub(crate) fn wake(
 /// of the deployment holds room for that storage, and the epoch's KV cache fills its quota.
 ///
 /// Each device's shortfall is read from the Storage Server's ledger (its [`Room`]) and given
-/// back by the epoch's own pass ([`reclaim::reclaim_own`]): the tail past every running
-/// request's pages, its cached blocks that no request holds stored to the host first, while the
-/// schedulers serve. A region spanning several devices gives back on each of them, so a later
-/// device may already have its room. Running requests keep their pages.
+/// back by the epoch's own pass ([`reclaim::reclaim_own`]) while the schedulers serve: the tail
+/// past every running request's pages, its cached blocks that no request holds stored to the
+/// host first, and then the tail running requests hold, whose requests give way to the host
+/// until the update ends, through the same event-driven wait a Storage Server demand uses. A
+/// region spanning several devices gives back on each of them, so a later device may already
+/// have its room.
 ///
 /// # Errors
 ///
-/// The exact bytes a device still lacks once the epoch gave back all it could, which running
-/// requests hold; the additional host bytes the smallest releasable tail's blocks need when the
-/// host cannot keep them; a failed release.
+/// The exact bytes a device still lacks once the epoch gave back all it could (`missing - freed`);
+/// the additional host bytes the smallest releasable tail's blocks need when the host cannot keep
+/// them; a failed release.
 pub(crate) fn make_own_room(
     schedulers: &[Sender<Message>],
     head: &StorageClient,
@@ -151,19 +153,15 @@ pub(crate) fn make_own_room(
             head,
             binding,
             (switch_host, config),
-            gpu,
-            missing,
+            (gpu, missing),
         )?;
-        let Some(room) = room_on(head, binding, gpu)? else {
-            continue;
-        };
-        let missing = room.shortfall(needed);
-        if missing > 0 {
+        let freed = reclaimed.bytes();
+        let shortfall = missing.saturating_sub(freed);
+        if shortfall > 0 {
             bail!(
-                "the epoch's KV cache gave back {} bytes of device {}, which still lacks {missing} \
-                 of the {needed} bytes the generation maps there: running requests hold the rest \
-                 of its tail",
-                reclaimed.bytes(),
+                "the epoch's KV cache gave back {freed} bytes of device {}, which still lacks \
+                 {shortfall} of the {needed} bytes the generation maps there: the requests \
+                 holding the rest of its tail did not give way",
                 platform::DeviceUuid(gpu)
             );
         }

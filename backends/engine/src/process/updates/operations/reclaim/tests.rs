@@ -913,8 +913,7 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
                 &head,
                 &binding,
                 (&switch_host, &config),
-                gpu,
-                bytes,
+                (gpu, bytes),
             )
             .expect("the epoch's own pass succeeds");
             *lock(&own_result) = Some(reclaimed);
@@ -1098,9 +1097,10 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
     );
 
     // Case 6: case 3's tails, given back for the epoch's own generation (`reclaim_own`). Running
-    // requests pin the only releasable `kv_ro` segment, and a generation's storage never makes
-    // them give way: the pass binds no tail they hold, waits for nothing, reports nothing to the
-    // Storage Server and ends exhausted, which the generation refuses with as its shortfall.
+    // requests pin the only releasable `kv_ro` segment, so the pass makes them give way as a
+    // Storage Server demand's pass does (a yielding bound on `kv_ro`, never on `kv_rw`), reports
+    // nothing to the Storage Server, which asked for nothing, and, as these requests never let
+    // the tail go, ends exhausted, which the generation refuses with as its shortfall.
     let (flags6, rw_k6, ro_b6, rw_rem6) = run_case(
         4,
         2,
@@ -1119,7 +1119,10 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
         rw_k6.is_empty(),
         "no kv_rw bound below its running requests"
     );
-    assert_eq!(ro_b6, 0, "no running request of kv_ro gives way");
+    assert!(
+        ro_b6 >= 1,
+        "the running requests of kv_ro are asked to give way"
+    );
     assert_eq!(rw_rem6, 4);
 }
 

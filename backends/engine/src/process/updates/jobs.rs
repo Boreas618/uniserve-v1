@@ -138,16 +138,15 @@ pub(super) fn prepare_generation(inputs: PrepareInputs) -> Result<(Prepared, Vec
     // NCCL collective is in flight on any rank during `cuLibraryLoadData` /
     // `cuKernelGetFunction`. Routing through the control thread serializes the boundary with
     // `Drain` and refuses to pause if the engine began draining or discarded the update.
-    // Gives back the epoch's own KV cache tail that no request holds until each device has
-    // room for what the generation maps there, the peers' devices among them
-    // (`generation::make_room`), on the operations thread, where the epoch's segments change,
-    // while the schedulers serve. Only the scheduler node calls it: a peer asks the scheduler
-    // node for its room.
+    // Gives back the epoch's own KV cache tail, its running requests giving way to the host
+    // where they hold it, until each device has room for what the generation maps there, the
+    // peers' devices among them (`generation::make_room`), on the operations thread, where the
+    // epoch's segments change, while the schedulers serve. Only the scheduler node calls it: a
+    // peer asks the scheduler node for its room. A process of one device makes its room so
+    // too: its KV cache fills its quota as any process's does, and only the boundary's module
+    // loads, which wait on no other device, skip the control thread when it serves alone.
     let room_control = control.clone();
     let room = move |devices: std::collections::BTreeMap<[u8; 16], u64>| -> Result<()> {
-        if alone {
-            return Ok(());
-        }
         let (reply, replied) = crossbeam_channel::bounded(1);
         if !room_control.post(move |proc| proc.own_room(devices, reply)) {
             bail!("the control thread ended before making room for the generation");
