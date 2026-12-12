@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use crossbeam_channel::bounded;
 use engine::scheduler::{Bounded, Message, Output};
-use proto::request::{Event, FinishReason, MigrationCause};
+use proto::request::{Event, FinishReason, MigrationCause, RequestId};
 use storage::runtime::{Completion, Request};
 
 use crate::harness::{BLOCK, Deployment, Harness, KV_UNIT, sharing, token};
@@ -510,46 +510,24 @@ fn detach_host_clears_tier_state_without_vanished_livelock_and_allows_second_swi
     assert!(harness.detach_host_region("switch-host-2"));
 }
 
-/// When `free_pool == 0` and `ro` is full of unheld cached blocks, a burst of concurrent publishes
-/// into `ro` may take `rw`'s surplus (`Output::ExpandArena { target: ro, donor: rw }`) and a
-/// request short in `rw` gets segments back (`Output::ExpandArena { target: rw, donor: ro }`), both
-/// carried out by the test as the update thread does: the cached blocks no request holds give way
-/// to the running requests, and every burst request finishes rather than ending at the cache's
-/// capacity.
-#[test]
-fn dual_arena_immutable_publish_takes_rw_surplus_without_starving_running_requests() {
-    let pool_units = 64u32;
-    let mut rw_mapped = 32u32;
-    let mut ro_mapped = 32u32;
-    let mut harness = Deployment::tokens()
-        .kv_units(rw_mapped)
-        .dual_arena(ro_mapped)
-        .kv_limit(pool_units)
-        .build();
-    let rw = harness.region("kv-0");
-    let ro = harness.region("kv-0-ro");
-    harness.apply(Message::PoolCapacity(rw, pool_units, 1));
+/// The mapped units of a dual pair `[rw, ro]` sharing a fully mapped pool, and the shifts carried
+/// out between them in each direction.
+struct Frontier {
+    rw: u8,
+    ro: u8,
+    rw_mapped: u32,
+    ro_mapped: u32,
+    rw_to_ro: usize,
+    ro_to_rw: usize,
+    seen: usize,
+}
 
-    // Fill `ro` completely with unheld cached blocks via distinct sequential prompts.
-    for seq in 1u64..=10 {
-        let id = harness.submit(token(seq, 16, 4));
-        harness.settle(200);
-        assert!(harness.finished_with(id, FinishReason::MaxTokens));
-        harness.run(12);
-    }
-
-    // Burst concurrent distinct prompts so publishes into the full `ro` ask for room while the
-    // burst's requests decode in `rw`.
-    let mut seen_outputs = harness.outputs().len();
-    let burst: Vec<_> = (20u64..=27)
-        .map(|seq| harness.submit(token(seq, 16, 8)))
-        .collect();
-    let mut rw_to_ro = 0usize;
-    let mut ro_to_rw = 0usize;
-    for _ in 0..600 {
-        harness.step();
-        let all_outputs = harness.outputs();
-        let pending: Vec<(u8, u8, u32)> = all_outputs[seen_outputs..]
+impl Frontier {
+    /// Carries out every `Output::ExpandArena` emitted since the last call as the update thread
+    /// does once the pool is fully mapped: the donor shrinks its tail (`Message::Resize`, which
+    /// evicts the unheld blocks there), then the target grows by what the donor gave.
+    fn shift(&mut self, harness: &mut Harness) {
+        let pending: Vec<(u8, u8, u32)> = harness.outputs()[self.seen..]
             .iter()
             .filter_map(|out| match out {
                 Output::ExpandArena {
@@ -561,51 +539,105 @@ fn dual_arena_immutable_publish_takes_rw_surplus_without_starving_running_reques
                 _ => None,
             })
             .collect();
-        seen_outputs = all_outputs.len();
+        self.seen = harness.outputs().len();
         for (target, donor, units) in pending {
-            if target == ro && donor == rw {
-                // The update thread's cross-frontier shift: `rw` gives `units` to `ro`.
-                rw_to_ro += 1;
-                let shift = units.min(rw_mapped.saturating_sub(1));
-                rw_mapped -= shift;
-                ro_mapped += shift;
-                let (tx_rw, rx_rw) = bounded(1);
-                harness.apply(Message::Resize(rw, rw_mapped, tx_rw));
-                let (tx_ro, rx_ro) = bounded(1);
-                harness.apply(Message::Resize(ro, ro_mapped, tx_ro));
-                harness.run_until(20, |_| !rx_rw.is_empty() && !rx_ro.is_empty());
-                let _ = rx_rw.try_recv();
-                let _ = rx_ro.try_recv();
-            } else if target == rw && donor == ro {
-                // The update thread's give-back: `ro` shrinks its tail (evicting the unheld
-                // blocks there) and `rw` grows by what it gave.
-                ro_to_rw += 1;
-                let shift = units.min(ro_mapped.saturating_sub(1));
-                ro_mapped -= shift;
-                rw_mapped += shift;
-                let (tx_ro, rx_ro) = bounded(1);
-                harness.apply(Message::Resize(ro, ro_mapped, tx_ro));
-                harness.run_until(20, |_| !rx_ro.is_empty());
-                let _ = rx_ro.try_recv();
-                let (tx_rw, rx_rw) = bounded(1);
-                harness.apply(Message::Resize(rw, rw_mapped, tx_rw));
-                harness.run_until(20, |_| !rx_rw.is_empty());
-                let _ = rx_rw.try_recv();
+            let (donor_units, target_units) = if target == self.ro && donor == self.rw {
+                self.rw_to_ro += 1;
+                (&mut self.rw_mapped, &mut self.ro_mapped)
+            } else if target == self.rw && donor == self.ro {
+                self.ro_to_rw += 1;
+                (&mut self.ro_mapped, &mut self.rw_mapped)
+            } else {
+                continue;
+            };
+            let give = units.min(donor_units.saturating_sub(1));
+            *donor_units -= give;
+            *target_units += give;
+            let (donor_now, target_now) = (*donor_units, *target_units);
+            for (region, units) in [(donor, donor_now), (target, target_now)] {
+                let (tx, rx) = bounded(1);
+                harness.apply(Message::Resize(region, units, tx));
+                harness.run_until(20, |_| !rx.is_empty());
+                let _ = rx.try_recv();
             }
         }
-        if burst.iter().all(|&id| harness.terminal(id).is_some()) {
-            break;
+    }
+
+    /// Steps `harness` until `ids` all ended, at most `steps` steps, carrying out the shifts the
+    /// scheduler asks for after each step.
+    fn serve(&mut self, harness: &mut Harness, ids: &[RequestId], steps: u64) {
+        for _ in 0..steps {
+            harness.step();
+            self.shift(harness);
+            if ids.iter().all(|&id| harness.terminal(id).is_some()) && harness.held() == 0 {
+                break;
+            }
         }
     }
+}
+
+/// When `free_pool == 0` and `ro` is full of unheld cached blocks, a burst of concurrent publishes
+/// into `ro` may take `rw`'s surplus (`Output::ExpandArena { target: ro, donor: rw }`) and a
+/// request short in `rw` gets segments back (`Output::ExpandArena { target: rw, donor: ro }`), both
+/// carried out by the test as the update thread does: the cached blocks no request holds give way
+/// to the running requests, and every burst request finishes rather than ending at the cache's
+/// capacity.
+#[test]
+fn dual_arena_immutable_publish_takes_rw_surplus_without_starving_running_requests() {
+    let pool_units = 64u32;
+    let mut harness = Deployment::tokens()
+        .kv_units(32)
+        .dual_arena(32)
+        .kv_limit(pool_units)
+        .build();
+    let rw = harness.region("kv-0");
+    let ro = harness.region("kv-0-ro");
+    harness.apply(Message::PoolCapacity(rw, pool_units, 1));
+    let mut frontier = Frontier {
+        rw,
+        ro,
+        rw_mapped: 32,
+        ro_mapped: 32,
+        rw_to_ro: 0,
+        ro_to_rw: 0,
+        seen: harness.outputs().len(),
+    };
+
+    // Fill `ro` completely with unheld cached blocks via distinct sequential prompts.
+    for seq in 1u64..=10 {
+        let id = harness.submit(token(seq, 16, 4));
+        frontier.serve(&mut harness, &[id], 200);
+        assert!(
+            harness.finished_with(id, FinishReason::MaxTokens),
+            "fill req {id:?}: {:?}",
+            harness.terminal(id)
+        );
+        harness.run(12);
+        frontier.shift(&mut harness);
+    }
+
+    // Burst concurrent distinct prompts so publishes into the full `ro` ask for room while the
+    // burst's requests decode in `rw`.
+    let burst: Vec<_> = (20u64..=27)
+        .map(|seq| harness.submit(token(seq, 16, 8)))
+        .collect();
+    frontier.serve(&mut harness, &burst, 600);
     for &id in &burst {
         assert!(
             harness.finished_with(id, FinishReason::MaxTokens),
-            "burst req {id:?}: {:?} (rw={rw_mapped}, ro={ro_mapped}, rw->ro shifts={rw_to_ro}, \
-             ro->rw shifts={ro_to_rw})",
-            harness.terminal(id)
+            "burst req {id:?}: {:?} (rw={}, ro={}, rw->ro shifts={}, ro->rw shifts={})",
+            harness.terminal(id),
+            frontier.rw_mapped,
+            frontier.ro_mapped,
+            frontier.rw_to_ro,
+            frontier.ro_to_rw
         );
     }
-    assert_eq!(rw_mapped + ro_mapped, pool_units, "the shifts map no segment beyond the pool");
+    assert_eq!(
+        frontier.rw_mapped + frontier.ro_mapped,
+        pool_units,
+        "the shifts map no segment beyond the pool"
+    );
 }
 
 /// When `rw` hits a shortage and `ExpandArena { target: rw, donor: ro }` returns unchanged
