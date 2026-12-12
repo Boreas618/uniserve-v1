@@ -1,6 +1,6 @@
 //! The worker thread loop and job execution state.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -38,6 +38,12 @@ struct PreparedRunner {
     instances: Option<capture::Pair>,
     hot_sent: usize,
     hot_retargets: usize,
+}
+
+/// What a batch's time on the device depends on, as far as the rank sees it: the runner that
+/// serves it, and the tokens and requests it holds.
+fn step_shape(runner: usize, batch: &ScheduleOutput) -> (usize, usize, usize) {
+    (runner, batch.columns.tokens(), batch.requests.len())
 }
 
 /// Computes the rank-sharded representative native-plan tiers (`plan_tier_buckets`) for runner
@@ -116,6 +122,12 @@ pub(super) struct Thread {
     stamp_lander: Option<crate::runner::Lander<StampLanding>>,
     /// Monotonic key assigned to parked [`Job::FinishStamp`] jobs.
     next_stamp: u64,
+    /// The rank's statement of the steps it has in flight, by which background driver calls of
+    /// the process enter in the slack between its launches ([`platform::step_slack`]).
+    launcher: platform::step_slack::Launcher,
+    /// By runner, tokens and requests of a batch: the time from the launch of the last such
+    /// batch to the landing of its outputs, which predicts when the next such batch ends.
+    step_times: HashMap<(usize, usize, usize), Duration>,
 }
 
 /// The moves carried out with one batch: their `Moved`, and the pending work over their copies'
@@ -207,6 +219,8 @@ impl Thread {
             nvtx_ranges,
             stamp_lander: None,
             next_stamp: 0,
+            launcher: platform::step_slack::Launcher::new(),
+            step_times: HashMap::new(),
         }
     }
 
@@ -631,12 +645,22 @@ impl Thread {
                 copies,
                 queued,
                 guard: _guard,
+                step,
             } => {
+                // The runner's lander observed the step's end before it resumed this job: the
+                // rank launches its next step now.
+                drop(step);
+
                 let index = self.runner_of(&batch.function)?;
                 let output = self.runners[index].execute(&batch, &self.tables);
-                Ok(ControlFlow::Break(
-                    self.ended(&batch, sequence, output, copies, queued)?,
-                ))
+                let ended = self.ended(&batch, sequence, output, copies, queued)?;
+
+                let launch_to_landing = Duration::from_micros(ended.value.0.timing.device_us);
+                if !launch_to_landing.is_zero() {
+                    self.step_times
+                        .insert(step_shape(index, &batch), launch_to_landing);
+                }
+                Ok(ControlFlow::Break(ended))
             }
             Job::Pass { wait, sequence } => {
                 if let Some(gate) = wait {
@@ -1052,15 +1076,26 @@ impl Thread {
                 queue.resume(ParkKey::Batch(sequence));
             });
 
+            let launching = Instant::now();
             match self.runners[index].start(&batch, &self.tables, &mut copies.copied, resume) {
                 Ok(false) => {}
                 Ok(true) => {
+                    // The step is in flight: the device is predicted to end it as long after its
+                    // launch as it ended the last batch of this shape, and the rank launches
+                    // nothing more of this pipeline slot until then.
+                    let end = self
+                        .step_times
+                        .get(&step_shape(index, &batch))
+                        .map(|&launch_to_landing| launching + launch_to_landing);
+                    let step = self.launcher.issue(end);
+
                     return Ok(ControlFlow::Continue(Job::Resume {
                         batch,
                         sequence,
                         copies,
                         queued,
                         guard,
+                        step,
                     }));
                 }
                 Err(error) => return Err(self.failed(error, Some(sequence), copies.copies)),
