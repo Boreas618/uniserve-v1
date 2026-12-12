@@ -332,6 +332,7 @@ impl Server {
             return StepQueue::Stopped;
         };
         let started = std::time::Instant::now();
+        let cpu_started = ::service::thread_cpu_us();
         // The storages this request frees are collected apart from those of a request whose
         // handling serves this one's queue (a device allocation's end serves the worker's).
         let outer = self.transfers.in_flight.freeing.replace(Vec::new());
@@ -339,6 +340,25 @@ impl Server {
         let freeing =
             std::mem::replace(&mut self.transfers.in_flight.freeing, outer).unwrap_or_default();
         let handled = started.elapsed();
+        // A slow turn of the server names the request that held it and the client that sent it,
+        // which the turn's own report cannot.
+        let handled_us = u64::try_from(handled.as_micros()).unwrap_or(u64::MAX);
+        if handled_us >= ::service::loop_stall_threshold_us() {
+            let role = self
+                .connections
+                .clients
+                .get(&id)
+                .and_then(|client| client.role.as_ref())
+                .map(|role| format!("{role:?}"))
+                .unwrap_or_default();
+            ::service::warn_slow_loop(
+                "storage-server",
+                <&'static str>::from(&request),
+                handled_us,
+                ::service::thread_cpu_us().saturating_sub(cpu_started),
+                format_args!("client={id} role={role}"),
+            );
+        }
         if self.trace.on() {
             let status = self.trace.status(&result);
             self.trace_request(id, &request, status);

@@ -77,6 +77,54 @@ pub(super) struct Held {
     until: std::time::Instant,
 }
 
+/// Runs `work`, one step of a service round, and reports it when it held the service thread past
+/// the slow-loop threshold ([`::service::loop_stall_threshold_us`]), naming the step `op` and what
+/// it served (`detail`). A round serves every engine, client and member of the node one after the
+/// other, so a slow step delays every hello, claim and spawn behind it.
+pub(super) fn step<T>(
+    op: &'static str,
+    detail: impl FnOnce() -> String,
+    work: impl FnOnce() -> T,
+) -> T {
+    let wall = std::time::Instant::now();
+    let cpu = ::service::thread_cpu_us();
+    let done = work();
+    let wall_us = u64::try_from(wall.elapsed().as_micros()).unwrap_or(u64::MAX);
+    if wall_us >= ::service::loop_stall_threshold_us() {
+        ::service::warn_slow_loop(
+            "daemon",
+            op,
+            wall_us,
+            ::service::thread_cpu_us().saturating_sub(cpu),
+            detail(),
+        );
+    }
+    done
+}
+
+/// The name of `request`'s kind, for [`step`]'s reports.
+fn request_name(request: &Request) -> &'static str {
+    match &request.kind {
+        Some(request::Kind::Spawn(_)) => "spawn",
+        Some(request::Kind::Stop(_)) => "stop",
+        Some(request::Kind::Reserve(_)) => "reserve",
+        Some(request::Kind::Claim(_)) => "claim",
+        Some(request::Kind::Usage(_)) => "usage",
+        Some(request::Kind::KeepWeights(_)) => "keep_weights",
+        Some(request::Kind::ThrottleTransfers(_)) => "throttle_transfers",
+        Some(request::Kind::Nodes(_)) => "nodes",
+        Some(request::Kind::PublishEpochs(_)) => "publish_epochs",
+        Some(request::Kind::ConfigureStorage(_)) => "configure_storage",
+        Some(request::Kind::Spans(_)) => "spans",
+        Some(request::Kind::CopySource(_)) => "copy_source",
+        Some(request::Kind::Describe(_)) => "describe",
+        Some(request::Kind::ExpirePending(_)) => "expire_pending",
+        Some(request::Kind::Gpus(_)) => "gpus",
+        Some(request::Kind::GiveUpEpochs(_)) => "give_up_epochs",
+        None => "empty",
+    }
+}
+
 /// Whether `request` is a step of starting a world on the node it names: the copy of the module's
 /// source, a reserved socket and a process's start, which a node that has not joined yet is
 /// waited for ([`Held`]). A claim comes from an engine that runs on its node, or follows the
@@ -115,10 +163,10 @@ impl LeaderService {
             }
         }
         // Planned leader switchover commands from the leader node orchestration.
-        self.serve_switchover_ops();
+        step("switchover", String::new, || self.serve_switchover_ops());
         // The requests that awaited a node that joined now go to it; those whose wait ended are
         // refused.
-        self.serve_held();
+        step("held", String::new, || self.serve_held());
 
         // The daemon's commands down to an engine: each goes to its engine's process link, and
         // a connection that cannot be written closes below.
@@ -145,7 +193,12 @@ impl LeaderService {
         // node's supervisor and claims or by a member's daemon, and the reply goes back the way
         // it came, waking the updater, which does not wait for it.
         while let Ok((request, waiter)) = self.updater.requests.try_recv() {
-            match self.route(storage::Claimant::Head, Asker::Updater, &request) {
+            let routed = step(
+                request_name(&request),
+                || "asker=updater".to_owned(),
+                || self.route(storage::Claimant::Head, Asker::Updater, &request),
+            );
+            match routed {
                 Some(reply) => {
                     let _ = waiter.send(reply);
                     let _ = self.updater.wake.send(());
@@ -165,16 +218,23 @@ impl LeaderService {
             }
         }
         for connection in closed {
-            self.close(connection);
+            step(
+                "close",
+                || format!("connection={connection}"),
+                || {
+                    self.close(connection);
+                },
+            );
         }
 
-        self.serve_started();
-        self.serve_members();
-        self.settle_expired();
+        step("started", String::new, || self.serve_started());
+        step("members", String::new, || self.serve_members());
+        step("expired", String::new, || self.settle_expired());
 
         // This node's exits, then the stops they ended: a stop's asker reads each exit before the
         // stop's reply.
-        for (asker, exit) in self.local.exits() {
+        let exits = step("exits", String::new, || self.local.exits());
+        for (asker, exit) in exits {
             report_exit(
                 asker,
                 exit,
@@ -237,7 +297,12 @@ impl LeaderService {
             if peer.role == Role::Greeting {
                 match peer.connection.try_recv::<Hello>() {
                     Ok(Some(hello)) => {
-                        if !self.greet(connection, &hello) {
+                        let greeted = step(
+                            "greet",
+                            || format!("connection={connection}"),
+                            || self.greet(connection, &hello),
+                        );
+                        if !greeted {
                             return false;
                         }
                         continue;
@@ -252,7 +317,11 @@ impl LeaderService {
                     kind: Some(upstream::Kind::Request(request)),
                 })) => {
                     let asker = Asker::Connection(connection);
-                    let reply = self.route(role.owner(), asker, &request);
+                    let reply = step(
+                        request_name(&request),
+                        || format!("connection={connection} role={role:?}"),
+                        || self.route(role.owner(), asker, &request),
+                    );
                     self.follow_spawn(asker, &request, reply.as_ref());
                     if let Some(reply) = reply
                         && let Some(peer) = self.peers.get_mut(&connection)

@@ -1364,7 +1364,9 @@ pub(crate) fn run_leader(mut service: LeaderService, stop: &mut Stop) -> anyhow:
         // What this node supervises now, for the daemon's process table: the
         // loop turns on events, so a reader of the table sees the processes
         // that started and ended.
-        publish(&service.local, &service.updater.processes);
+        leader::step("publish", String::new, || {
+            publish(&service.local, &service.updater.processes);
+        });
         *::service::lock(&service.updater.spoken) = Spoken {
             engine: service
                 .peers
