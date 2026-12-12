@@ -592,7 +592,7 @@ Every chat processor reads these options as it opens; a template file is read on
 | `template` | The checkpoint's | The chat template, exactly as written: `{ file = "/path/chat.jinja" }` or `{ inline = "..." }` |
 | `template_kwargs` | Unset | Keyword arguments bound into every render, beneath a request's own `chat_template_kwargs` |
 | `template_content_format` | `"auto"` | How message content renders: `string` or `openai`; `auto` detects it from the template |
-| `reasoning_parser` | `"auto"` | `auto` splits `reasoning_content` from `content` in the model's format; `none` streams reasoning delimiters as content |
+| `reasoning_parser` | `"auto"` | `auto` splits the model's reasoning from `content` in its format: a chat completion's message, and each streamed delta, carries it in `reasoning`; `none` streams reasoning delimiters as content |
 
 A chat family that takes images (Qwen3.6-35B-A3B) serves `image_url` parts given as base64 `data:` URIs through the vision tower its checkpoint declares; each image takes cache tokens that count against `max_model_len` and `max_num_batched_tokens`. Other families refuse an image part with `unsupported multimodal content: image_url`.
 
