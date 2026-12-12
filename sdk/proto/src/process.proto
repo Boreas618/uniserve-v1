@@ -1013,6 +1013,13 @@ message Prepared {
   // no sandbox verified the generation, or the candidate matched its reference
   // exactly.
   optional uint64 calibration_rows = 6;
+  // The rows that batch replayed once its real rows were placed to the width
+  // the calibration is designed for: a real row placed at several positions
+  // of the batch counts once for each position. Set exactly when
+  // `calibration_rows` is set, by an engine of a build that places rows; unset
+  // beside a set `calibration_rows` from an engine of an earlier build, which
+  // replayed each real row once, so its placements are its rows.
+  optional uint64 calibration_placements = 7;
 }
 
 message PrepareFailed {
@@ -1085,6 +1092,12 @@ message Parked {
   // on (`proto::replay::calibration_statement`). Unset when it calibrated
   // none, and from a peer.
   optional uint64 calibration_rows = 6;
+  // The rows that batch replayed once its real rows were placed to the width
+  // the calibration is designed for, as `Prepared.calibration_placements`
+  // states them: set exactly when `calibration_rows` is set, by an engine of a
+  // build that places rows, and unset from an engine of an earlier build,
+  // whose placements are its rows.
+  optional uint64 calibration_placements = 7;
 }
 
 // A serving engine's readiness.

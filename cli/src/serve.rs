@@ -278,12 +278,15 @@ fn print_record(record: &Record) {
             change.effect.name()
         );
     }
-    // How many real requests the sanitizer's bounds rested on, and whether that is
-    // fewer than the bound is designed for.
-    if let Some(rows) = record.calibration_rows {
+    // How many real requests the sanitizer's bounds rested on, how many batch rows their
+    // placement to the calibration's width replayed, and whether those rows are fewer than the
+    // bound is designed for.
+    if let Some((rows, placements)) =
+        proto::admin::calibration_sample(record.calibration_rows, record.calibration_placements)
+    {
         println!(
             "hlse: the sanitizer admitted the change: {}",
-            proto::replay::calibration_statement(rows, rows)
+            proto::replay::calibration_statement(rows, placements)
         );
     }
     if let Some(reason) = &record.reason {

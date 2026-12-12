@@ -780,9 +780,11 @@ fn an_updates_status_sums_the_model_opens_its_engines_prepared_with() {
     assert_eq!(deployment.status()["opens"], 0);
 }
 
-/// An update's status states the fewest rows (real requests) any of its engines'
-/// sanitizers calibrated the update's bounds on, the weakest calibration among them, and a later
-/// update whose engines calibrated none states none.
+/// An update's status states the calibration sample with the fewest rows (real requests) any of
+/// its engines' sanitizers calibrated the update's bounds on, the weakest calibration among them,
+/// with the placements that engine's batch replayed; an engine of an earlier build that states
+/// rows without placements replayed each row once; and a later update whose engines calibrated
+/// none states none.
 #[test]
 fn an_updates_status_states_the_fewest_rows_its_bounds_were_calibrated_on() {
     let mut deployment = Deployment::new(Refusals::default());
@@ -790,30 +792,45 @@ fn an_updates_status_states_the_fewest_rows_its_bounds_were_calibrated_on() {
     deployment
         .engines
         .engine(PREVIOUS)
-        .state_calibration_rows(Some(4));
+        .state_calibration(Some(4), Some(4));
     deployment
         .engines
         .engine(SECOND)
-        .state_calibration_rows(Some(2));
+        .state_calibration(Some(2), Some(4));
     deployment.apply(update);
     assert_eq!(deployment.status()["phase"], "trial");
     assert_eq!(deployment.status()["calibration_rows"], 2);
+    assert_eq!(deployment.status()["calibration_placements"], 4);
     assert!(deployment.updater.commit().is_some());
     deployment.run();
     assert_eq!(deployment.status()["calibration_rows"], 2);
+    assert_eq!(deployment.status()["calibration_placements"], 4);
 
     deployment
         .engines
         .engine(PREVIOUS)
-        .state_calibration_rows(None);
+        .state_calibration(Some(3), None);
     deployment
         .engines
         .engine(SECOND)
-        .state_calibration_rows(None);
+        .state_calibration(None, None);
     let update = deployment.generation(2, 1, LONG);
     deployment.apply(update);
     assert_eq!(deployment.status()["phase"], "trial");
+    assert_eq!(deployment.status()["calibration_rows"], 3);
+    assert_eq!(deployment.status()["calibration_placements"], 3);
+    assert!(deployment.updater.commit().is_some());
+    deployment.run();
+
+    deployment
+        .engines
+        .engine(PREVIOUS)
+        .state_calibration(None, None);
+    let update = deployment.generation(3, 1, LONG);
+    deployment.apply(update);
+    assert_eq!(deployment.status()["phase"], "trial");
     assert!(deployment.status().get("calibration_rows").is_none());
+    assert!(deployment.status().get("calibration_placements").is_none());
 }
 
 /// A fault on trial rolls the update back: the engine that went back by

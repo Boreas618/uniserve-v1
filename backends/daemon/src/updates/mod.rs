@@ -281,11 +281,12 @@ struct State {
     /// opened a model to prepare it, summed over their `Prepared` reports
     /// ([`UpdateReport::opens`]).
     opens: (u64, u64),
-    /// The update whose engines' sanitizers stated the rows they calibrated its bounds on, and
-    /// the fewest any of them stated ([`UpdateReport::calibration_rows`]): a generation update's
-    /// engines state them in their `Prepared` reports, an epoch update's targets in their
-    /// `Parked` reports.
-    calibration: (u64, Option<u64>),
+    /// The update whose engines' sanitizers stated the sample they calibrated its bounds on, and
+    /// the sample with the fewest rows any of them stated, as `(rows, placements)`
+    /// ([`UpdateReport::calibration_rows`], [`UpdateReport::calibration_placements`]): a
+    /// generation update's engines state them in their `Prepared` reports, an epoch update's
+    /// targets in their `Parked` reports.
+    calibration: (u64, Option<(u64, u64)>),
     /// Engines that received a committed generation update's `Commit` and have not yet reported
     /// `Committed` or exited: `(update_number, {(host, launch)})`.
     releasing_commit: Option<(u64, std::collections::BTreeSet<(String, u64)>)>,
@@ -315,23 +316,21 @@ impl State {
     /// preparations stated.
     fn completed(&self, report: UpdateReport) -> UpdateReport {
         let (opened, opens) = self.opens;
-        let (calibrated, calibration_rows) = self.calibration;
+        let (calibrated, sample) = self.calibration;
+        let sample = sample.filter(|_| calibrated == report.update);
         UpdateReport {
             trial: self.trial.as_ref().map(Trial::report),
             transfers: self.transfers.as_ref().map(|steps| *service::lock(steps)),
             opens: if opened == report.update { opens } else { 0 },
-            calibration_rows: if calibrated == report.update {
-                calibration_rows
-            } else {
-                None
-            },
+            calibration_rows: sample.map(|(rows, _)| rows),
+            calibration_placements: sample.map(|(_, placements)| placements),
             ..report
         }
     }
 
     /// Takes what the engines' reports among `events` state of the preparation of the update
     /// they belong to: the opens of a model an engine's `Prepared` report states for the update
-    /// it names ([`Self::opens`]), and the rows the sanitizer calibrated the update's bounds on
+    /// it names ([`Self::opens`]), and the sample the sanitizer calibrated the update's bounds on
     /// that a `Prepared` report, or an epoch update's target's `Parked` report, states
     /// ([`Self::calibration`]). A `Parked` report belongs to the update in flight, whose target
     /// the engine is.
@@ -346,13 +345,21 @@ impl State {
                         self.opens = (prepared.update, 0);
                     }
                     self.opens.1 += prepared.opens;
-                    self.note_calibration(prepared.update, prepared.calibration_rows);
+                    self.note_calibration(
+                        prepared.update,
+                        proto::admin::calibration_sample(
+                            prepared.calibration_rows,
+                            prepared.calibration_placements,
+                        ),
+                    );
                 }
                 Some(proto::process::report::Kind::Parked(parked)) => {
-                    if let (Some((update, _)), Some(rows)) =
-                        (self.core.in_flight(), parked.calibration_rows)
-                    {
-                        self.note_calibration(update, Some(rows));
+                    let sample = proto::admin::calibration_sample(
+                        parked.calibration_rows,
+                        parked.calibration_placements,
+                    );
+                    if let (Some((update, _)), Some(sample)) = (self.core.in_flight(), sample) {
+                        self.note_calibration(update, Some(sample));
                     }
                 }
                 _ => {}
@@ -361,14 +368,19 @@ impl State {
     }
 
     /// Notes that an engine of `update` stated its sanitizer calibrated the update's bounds on
-    /// `rows` real requests: the update's report states the fewest any engine stated,
-    /// the weakest calibration among them.
-    fn note_calibration(&mut self, update: u64, rows: Option<u64>) {
+    /// `sample`, `(rows, placements)`: the update's report states the sample with the fewest real
+    /// rows any engine stated, the weakest calibration among them, and among samples of as few
+    /// rows the one with the fewest placements.
+    fn note_calibration(&mut self, update: u64, sample: Option<(u64, u64)>) {
         if self.calibration.0 != update {
             self.calibration = (update, None);
         }
-        if let Some(rows) = rows {
-            self.calibration.1 = Some(self.calibration.1.map_or(rows, |fewest| fewest.min(rows)));
+        if let Some(sample) = sample {
+            self.calibration.1 = Some(
+                self.calibration
+                    .1
+                    .map_or(sample, |weakest| weakest.min(sample)),
+            );
         }
     }
 

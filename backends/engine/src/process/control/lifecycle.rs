@@ -71,6 +71,8 @@
 use proto::process::{Report, report};
 use proto::request::wire::EngineState;
 
+use crate::process::updates::CalibrationSample;
+
 /// Where an engine is in its life.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Lifecycle {
@@ -526,14 +528,14 @@ pub(crate) fn serving(launch_generation: u64, generation: u64) -> Report {
 /// regions another epoch created segments of (`shares_regions`; `None` for a peer, which opens
 /// none), with the key of every module the process loaded, which the daemon adds to the
 /// revision's record, and how its shadow sandbox compared an epoch update's target with its
-/// predecessor: what it could not compare (`uncompared`, each with the reason) and the rows
-/// (real requests) it calibrated the bounds it admitted the target under on
-/// (`calibration_rows`, `None` when it calibrated none).
+/// predecessor: what it could not compare (`uncompared`, each with the reason) and the sample
+/// it calibrated the bounds it admitted the target under on (`calibration`, `None` when it
+/// calibrated none).
 pub(crate) fn parked(
     launch_generation: u64,
     generation: u64,
     shares_regions: Option<bool>,
-    (uncompared, calibration_rows): (Vec<String>, Option<u64>),
+    (uncompared, calibration): (Vec<String>, Option<CalibrationSample>),
 ) -> Report {
     report(report::Kind::Parked(proto::process::Parked {
         launch_generation,
@@ -541,7 +543,8 @@ pub(crate) fn parked(
         shares_regions,
         module_keys: crate::modules::kernels::loaded_keys(),
         uncompared,
-        calibration_rows,
+        calibration_rows: calibration.map(|sample| sample.rows),
+        calibration_placements: calibration.map(|sample| sample.placements),
     }))
 }
 

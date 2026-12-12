@@ -193,6 +193,11 @@ pub struct Record {
     /// absent for a change no sanitizer calibrated a bound for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calibration_rows: Option<u64>,
+    /// The rows the batch those real rows came from replayed once they were placed to the width
+    /// the calibration is designed for, each real row counted once per position it was placed at
+    /// (`proto::replay::calibration_statement`); present exactly when `calibration_rows` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration_placements: Option<u64>,
     /// The options it changed.
     pub changes: Vec<Diff>,
 }
@@ -475,6 +480,7 @@ impl Revisions {
             reason: None,
             seconds: None,
             calibration_rows: None,
+            calibration_placements: None,
             changes: changes
                 .iter()
                 .map(|change| Diff {
@@ -609,8 +615,9 @@ impl Revisions {
     /// their changes are recorded as in the same write: [`Effect::Program`] for a change the
     /// serving engines swapped at a step boundary, their modules differing in host code alone;
     /// [`Effect::Epoch`] for one whose modules read weights the serving epoch did not hold.
-    /// `calibration_rows` is the rows the sanitizer calibrated the bounds it admitted the change
-    /// under on ([`Record::calibration_rows`]). The revisions beyond the newest few stay until
+    /// `calibration` is the sample the sanitizer calibrated the bounds it admitted the change
+    /// under on, `(rows, placements)` ([`Record::calibration_rows`],
+    /// [`Record::calibration_placements`]). The revisions beyond the newest few stay until
     /// [`Self::prune`].
     ///
     /// # Errors
@@ -620,14 +627,14 @@ impl Revisions {
         &self,
         number: u64,
         seconds: f64,
-        (modules, calibration_rows): (Option<Effect>, Option<u64>),
+        (modules, calibration): (Option<Effect>, Option<(u64, u64)>),
     ) -> anyhow::Result<()> {
-        self.record_converged(number, seconds, (modules, calibration_rows))?;
+        self.record_converged(number, seconds, (modules, calibration))?;
         self.make_current(number)
     }
 
     /// Records in revision `number`'s record that it converged after `seconds`, by this image,
-    /// its module changes as `modules` when stated and the rows its bounds were calibrated on
+    /// its module changes as `modules` when stated and the sample its bounds were calibrated on
     /// ([`Self::converged`]); returns the record written.
     ///
     /// # Errors
@@ -637,7 +644,7 @@ impl Revisions {
         &self,
         number: u64,
         seconds: f64,
-        (modules, calibration_rows): (Option<Effect>, Option<u64>),
+        (modules, calibration): (Option<Effect>, Option<(u64, u64)>),
     ) -> anyhow::Result<Record> {
         let mut record = self.record(number)?;
         if let Some(effect) = modules {
@@ -647,7 +654,8 @@ impl Revisions {
         record.hlse = super::hlse_version();
         record.result = Status::Converged;
         record.seconds = Some(seconds);
-        record.calibration_rows = calibration_rows;
+        record.calibration_rows = calibration.map(|(rows, _)| rows);
+        record.calibration_placements = calibration.map(|(_, placements)| placements);
         self.write_record(&record)?;
         Ok(record)
     }
@@ -1281,12 +1289,14 @@ mod tests {
         );
 
         revisions
-            .converged(two, 0.05, (Some(Effect::Program), Some(2)))
+            .converged(two, 0.05, (Some(Effect::Program), Some((2, 4))))
             .unwrap();
         let record = revisions.record(two).unwrap();
         assert_eq!(record.effect, Some(Effect::Program));
-        // The rows the sanitizer calibrated the change's bounds on stay in its record.
+        // The sample the sanitizer calibrated the change's bounds on stays in its record: two
+        // real rows, placed four times to fill the calibration's width.
         assert_eq!(record.calibration_rows, Some(2));
+        assert_eq!(record.calibration_placements, Some(4));
         let changed: Vec<(&str, Effect)> = record
             .changes
             .iter()

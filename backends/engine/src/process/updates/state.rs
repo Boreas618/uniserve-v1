@@ -196,10 +196,9 @@ pub(in crate::process) struct SanitizerState {
     pub(in crate::process) handle: Option<Arc<sanitizer::Sanitizer>>,
     /// Reasons an epoch update's target could not be compared with its predecessor.
     pub(in crate::process) succession_uncompared: Vec<String>,
-    /// The rows (real requests) the sanitizer calibrated the bounds it admitted an
-    /// epoch update's target under on, which its `Parked` report states; `None` when it
-    /// calibrated none.
-    pub(in crate::process) succession_calibration_rows: Option<u64>,
+    /// The sample the sanitizer calibrated the bounds it admitted an epoch update's target under
+    /// on, which its `Parked` report states; `None` when it calibrated none.
+    pub(in crate::process) succession_calibration: Option<super::CalibrationSample>,
 }
 
 impl SanitizerState {
