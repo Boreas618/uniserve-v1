@@ -699,7 +699,7 @@ fn end_mix(record: &Timeline, at: f64) {
 }
 
 /// Mutable coordination state shared across timeline tasks under one mutex.
-struct Bookkeeping {
+struct SharedState {
     pending: usize,
     last_end: f64,
     done: BTreeSet<String>,
@@ -717,7 +717,7 @@ struct Bookkeeping {
 /// What the timeline's tasks share: one mutex over mutable state and one
 /// monotonic revision channel whose receivers never miss a transition.
 struct State {
-    inner: Mutex<Bookkeeping>,
+    inner: Mutex<SharedState>,
     updates: watch::Sender<u64>,
 }
 
@@ -725,7 +725,7 @@ impl State {
     fn new(pending: usize) -> Self {
         let (updates, _) = watch::channel(0);
         Self {
-            inner: Mutex::new(Bookkeeping {
+            inner: Mutex::new(SharedState {
                 pending,
                 last_end: 0.0,
                 done: BTreeSet::new(),

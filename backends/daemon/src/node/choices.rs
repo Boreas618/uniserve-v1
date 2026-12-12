@@ -253,7 +253,7 @@ mod tests {
     use proto::request::{FinishReason, GenerationRequest, MigrationCause, Request};
 
     use super::*;
-    use crate::engine::hold::{HoldTarget, RequestHold};
+    use crate::engine::hold::{AdmissionGate, GateTarget};
     use crate::leader::wal::Migrator;
     use crate::test_support::{Arrival, scripted_client};
 
@@ -332,8 +332,8 @@ mod tests {
     /// terminal event, and the response's events end once every choice ended.
     #[tokio::test]
     async fn every_choice_delivers_its_events_until_each_ends() {
-        let hold = Arc::new(RequestHold::new());
-        hold.set_target(HoldTarget::Engine(generating()));
+        let hold = Arc::new(AdmissionGate::new());
+        hold.set_target(GateTarget::Engine(generating()));
         let migrator = Migrator::new(Arc::clone(&hold), 0, None);
 
         let mut streams = Vec::new();
@@ -369,8 +369,8 @@ mod tests {
         use crate::observation::record::Recorder;
         use crate::observation::{Kind, Retention, Store, System};
 
-        let hold = Arc::new(RequestHold::new());
-        hold.set_target(HoldTarget::Engine(generating()));
+        let hold = Arc::new(AdmissionGate::new());
+        hold.set_target(GateTarget::Engine(generating()));
         let migrator = Migrator::new(Arc::clone(&hold), 0, None);
         let recorder = Recorder::new(
             Store::new(Arc::new(System), Retention::default()).unwrap(),
@@ -468,7 +468,7 @@ mod tests {
     /// other choices go on as they were.
     #[tokio::test]
     async fn a_migrating_choice_continues_beside_the_others() {
-        let hold = Arc::new(RequestHold::new());
+        let hold = Arc::new(AdmissionGate::new());
         let (draining, _) = scripted_client(1, |arrival| match arrival {
             Arrival::Submitted(Request::Generation(request)) if request.max_und_tokens == 4 => {
                 vec![
@@ -508,11 +508,11 @@ mod tests {
         // next engine never lets go of a link (`EngineClient::detach`) whose answers, such as
         // the drain's migratable ends, are still on their way.
         let draining = Arc::new(draining);
-        hold.set_target(HoldTarget::Engine(Arc::clone(&draining)));
+        hold.set_target(GateTarget::Engine(Arc::clone(&draining)));
         let migrator = Migrator::new(Arc::clone(&hold), 0, None);
         let (migrating, _) = migrator.submit(request(4), None, None).await.unwrap();
         let (staying, _) = migrator.submit(request(2), None, None).await.unwrap();
-        hold.set_target(HoldTarget::Engine(generating()));
+        hold.set_target(GateTarget::Engine(generating()));
 
         let mut choices = Choices::new(vec![(Some(migrating), None), (Some(staying), None)]);
         let (tokens, ends) = read(&mut choices, 2).await;

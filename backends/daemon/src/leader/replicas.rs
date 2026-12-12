@@ -18,14 +18,14 @@ use super::replica::{Adapter, AdapterSelection, Replica, Slot};
 use super::wal::{ActiveRouteItem, Router, Target, Wal};
 use crate::config::Config;
 use crate::engine::client::{EngineClient, EngineOp, EngineReply, EngineState, SubmitError};
-use crate::engine::hold::{HoldChanges, RequestHold};
+use crate::engine::hold::{AdmissionGate, GateChanges};
 use crate::epoch::Epochs;
 use crate::observation::record::Recorder;
 use crate::updates::UpdateError;
 use crate::updates::observe::Observer;
 
 /// Keeps deployment updates and replica recovery out of a daemon handoff.
-pub(crate) struct Quiescence<'a> {
+pub(crate) struct QuiesceGuard<'a> {
     _deployment: tokio::sync::MutexGuard<'a, ()>,
     _replicas: Vec<tokio::sync::OwnedMutexGuard<()>>,
 }
@@ -52,7 +52,7 @@ impl Drop for Waiting<'_> {
 /// and engine lifecycle state.
 pub(crate) struct StatusChanges {
     replicas: watch::Receiver<Vec<Arc<Replica>>>,
-    holds: Vec<HoldChanges>,
+    holds: Vec<GateChanges>,
     engines: Vec<watch::Receiver<EngineState>>,
 }
 
@@ -138,7 +138,7 @@ fn target(candidates: &[Candidate], (prefill, decode): (usize, usize)) -> (Arc<R
 struct DecidedTransfer {
     replica: Arc<Replica>,
     wal_id: proto::request::RequestId,
-    hold: Arc<RequestHold>,
+    hold: Arc<AdmissionGate>,
     engine_request: proto::request::RequestId,
     /// Full `(replica, scheduler)` destination chosen once by `Schedule::pick`.
     dest: (u32, u32),
@@ -151,7 +151,7 @@ struct DecidedTransfer {
 struct InFlightHandoff {
     source_ordinal: usize,
     wal_id: proto::request::RequestId,
-    hold: Arc<RequestHold>,
+    hold: Arc<AdmissionGate>,
     engine_request: proto::request::RequestId,
 }
 
@@ -217,7 +217,7 @@ struct TransferBatch {
 struct PendingTransferConfirm {
     source_ordinal: usize,
     wal_id: proto::request::RequestId,
-    hold: Arc<RequestHold>,
+    hold: Arc<AdmissionGate>,
     engine_request: proto::request::RequestId,
     handoff: bool,
     dest: (u32, u32),
@@ -768,13 +768,13 @@ impl Replicas {
     }
 
     /// Quiesces the deployment and every replica so an exec handoff can proceed safely.
-    pub(super) async fn quiesce(&self) -> Quiescence<'_> {
+    pub(super) async fn quiesce(&self) -> QuiesceGuard<'_> {
         let deployment = self.replacing.lock().await;
         let mut replicas = Vec::new();
         for replica in self.list() {
             replicas.push(replica.lock_replacing().await);
         }
-        Quiescence {
+        QuiesceGuard {
             _deployment: deployment,
             _replicas: replicas,
         }
@@ -1011,7 +1011,7 @@ impl Replicas {
         if candidates.is_empty() {
             return;
         }
-        let replica_holds: Vec<Arc<RequestHold>> = candidates
+        let replica_holds: Vec<Arc<AdmissionGate>> = candidates
             .iter()
             .map(|candidate| candidate.replica.next_target(0).hold)
             .collect();
@@ -1020,7 +1020,7 @@ impl Replicas {
         struct EligibleItem {
             replica: Arc<Replica>,
             wal_id: proto::request::RequestId,
-            hold: Arc<RequestHold>,
+            hold: Arc<AdmissionGate>,
             current_coords: (u32, u32),
             engine_request: proto::request::RequestId,
             is_active_decode: bool,
@@ -1647,8 +1647,8 @@ fn wire_slots_of(candidates: &[Candidate]) -> Vec<proto::request::wire::ReplicaS
 
 fn resolve_candidate(
     candidates: &[Candidate],
-    replica_holds: &[Arc<RequestHold>],
-    hold: &Arc<RequestHold>,
+    replica_holds: &[Arc<AdmissionGate>],
+    hold: &Arc<AdmissionGate>,
     scheduler: Option<u32>,
 ) -> Option<usize> {
     if let Some(scheduler) = scheduler {
