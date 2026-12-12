@@ -143,6 +143,155 @@ struct StepSyncState {
     withdrawable: Option<(Arc<SanitizerSlotRegistry>, u64)>,
 }
 
+/// The host rendezvous of a replay's local expert-union ranks before each exchange launch of an
+/// eager step (`ops::Context::set_exchange`'s `meet`).
+///
+/// An exchange launch waits on its device for the same launch of every rank of the union, and
+/// the first use of a kernel takes a lock of the whole process and waits for its device to
+/// drain. A replay's eager step is where its kernels are first used, and the ranks of a union
+/// do not reach their exchange after the same work: a rank that holds only experts launches its
+/// exchange at once, while an attention rank first runs its attention and its products. Without
+/// a meeting the expert rank's device waits in the exchange, its thread waits for that device,
+/// and the attention rank's first use of a kernel waits for the process lock: neither ends.
+/// With it no rank launches an exchange before every rank has finished the first uses that
+/// precede its own, as a serving runner's warm-up forward is held.
+///
+/// Every rank of the union launches the same exchanges in the same order, so one round of the
+/// meeting is one exchange launch of every rank. A rank that fails, or a cancelled replay,
+/// aborts the meeting: the ranks waiting in it fail instead of waiting for a rank that will not
+/// come.
+pub(super) struct ExchangeMeeting {
+    parties: usize,
+    state: Mutex<ExchangeMeetingState>,
+    arrived: Condvar,
+}
+
+#[derive(Default)]
+struct ExchangeMeetingState {
+    /// The ranks waiting in the current round.
+    waiting: usize,
+    /// The rounds every rank has met in.
+    rounds: u64,
+    aborted: Option<String>,
+}
+
+impl ExchangeMeeting {
+    pub(super) fn new(parties: usize) -> Arc<Self> {
+        Arc::new(Self {
+            parties,
+            state: Mutex::default(),
+            arrived: Condvar::new(),
+        })
+    }
+
+    /// Returns once every rank of the meeting has called this for the current round.
+    ///
+    /// # Errors
+    ///
+    /// Why the meeting was aborted.
+    pub(super) fn meet(&self) -> std::result::Result<(), String> {
+        let mut state = service::lock(&self.state);
+        if let Some(reason) = &state.aborted {
+            return Err(reason.clone());
+        }
+
+        state.waiting += 1;
+        if state.waiting == self.parties {
+            state.waiting = 0;
+            state.rounds += 1;
+            self.arrived.notify_all();
+            return Ok(());
+        }
+
+        let round = state.rounds;
+        while state.rounds == round && state.aborted.is_none() {
+            state = self
+                .arrived
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        match (state.rounds > round, &state.aborted) {
+            (true, _) => Ok(()),
+            (false, Some(reason)) => Err(reason.clone()),
+            (false, None) => Err("the expert exchange's meeting ended".to_owned()),
+        }
+    }
+
+    /// Fails the ranks waiting in the meeting and every later call with `reason`.
+    pub(super) fn abort(&self, reason: &str) {
+        let mut state = service::lock(&self.state);
+        state.aborted.get_or_insert_with(|| reason.to_owned());
+        self.arrived.notify_all();
+    }
+}
+
+/// Withdraws a replay's [`ExchangeMeeting`] from its runners when the replay ends, however it
+/// ends: a later replay meets under a meeting of its own.
+struct ExchangeMeetingGuard {
+    runners: Vec<Arc<Mutex<step::ModelRunner>>>,
+}
+
+impl Drop for ExchangeMeetingGuard {
+    fn drop(&mut self) {
+        for runner in &self.runners {
+            let runner = service::lock(runner);
+            Forward::graphs(&*runner).set_exchange_meet(None);
+        }
+    }
+}
+
+/// Gives the runners of a replay that exchange over an expert union one [`ExchangeMeeting`]
+/// (none when fewer than two of this host's ranks exchange), aborted when `cancel` fires.
+/// The meeting stays theirs until the returned guard drops.
+fn meet_at_exchanges(
+    runners: Vec<Arc<Mutex<step::ModelRunner>>>,
+    cancel: &Arc<CancelSignal>,
+) -> (Option<Arc<ExchangeMeeting>>, ExchangeMeetingGuard) {
+    // A runner states whether it exchanges as the meeting is set, so set a placeholder first
+    // and count; the real meeting needs the count.
+    let exchanging: Vec<Arc<Mutex<step::ModelRunner>>> = runners
+        .into_iter()
+        .filter(|runner| {
+            let runner = service::lock(runner);
+            Forward::graphs(&*runner).set_exchange_meet(None)
+        })
+        .collect();
+    if exchanging.len() < 2 {
+        return (
+            None,
+            ExchangeMeetingGuard {
+                runners: Vec::new(),
+            },
+        );
+    }
+
+    let meeting = ExchangeMeeting::new(exchanging.len());
+    for runner in &exchanging {
+        let meeting = Arc::clone(&meeting);
+        let meet: ops::collective::Meet = Arc::new(move || {
+            meeting.meet().map_err(|problem| ops::Error::Collective {
+                collective: "expert_exchange",
+                problem,
+            })
+        });
+        let runner = service::lock(runner);
+        Forward::graphs(&*runner).set_exchange_meet(Some(meet));
+    }
+
+    let on_cancel = Arc::downgrade(&meeting);
+    cancel.on_cancel(move || {
+        if let Some(meeting) = on_cancel.upgrade() {
+            meeting.abort("sanitizer replay cancelled");
+        }
+    });
+    (
+        Some(meeting),
+        ExchangeMeetingGuard {
+            runners: exchanging,
+        },
+    )
+}
+
 /// Local multi-rank rendezvous ensuring all local sanitizer TP/EP ranks dispatch each GPU step
 /// atomically — hardware-fenced through the overlapping serving workers via `Job::SanitizerSlot`
 /// whenever a live serving route shares a GPU with the sanitizer, whatever the topology (a
@@ -872,6 +1021,22 @@ pub(super) fn run_replay_suites_with_forced(
     let graphed_buckets = capture_shadow_buckets(ranks, candidates.as_deref_mut(), plan, peers)?;
     let cancel = peers.cancel_signal();
     let sync = StepSync::new(ranks.len(), Arc::clone(cancel));
+
+    // The runner each rank's steps run on: its candidate's replacement, or its own.
+    let step_runners: Vec<Arc<Mutex<step::ModelRunner>>> = ranks
+        .iter()
+        .enumerate()
+        .map(|(index, rank)| {
+            let replacement = candidates
+                .as_deref()
+                .and_then(|candidates| candidates.get(index))
+                .and_then(|candidate| candidate.replacement.as_ref())
+                .map(|(_, runner, _, _)| Arc::clone(runner));
+            replacement.unwrap_or_else(|| Arc::clone(&rank.runner))
+        })
+        .collect();
+    let (meeting, _meeting_guard) = meet_at_exchanges(step_runners, cancel);
+    let meeting = meeting.as_ref();
     let mut candidate_iter = candidates.map(|slice| slice.iter_mut());
 
     std::thread::scope(|scope| {
@@ -899,8 +1064,14 @@ pub(super) fn run_replay_suites_with_forced(
                             (&sync, &cancel, graphed_buckets, peers),
                         ),
                     );
-                    if outcome.is_ok() {
-                        sync_guard.finish();
+                    match &outcome {
+                        Ok(_) => sync_guard.finish(),
+                        // The other ranks may wait in an exchange's meeting for this one.
+                        Err(_) => {
+                            if let Some(meeting) = meeting {
+                                meeting.abort("a sanitizer rank of the expert union failed");
+                            }
+                        }
                     }
                     outcome
                 })
