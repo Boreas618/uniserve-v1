@@ -93,6 +93,9 @@ pub(crate) fn release(
     region: u8,
     units: u32,
 ) -> Result<(Released, u64)> {
+    // The release reads the region's table and dual layout and changes both from what it read,
+    // with no wait on running requests: it holds the structural lock throughout.
+    let mut held = binding.restructuring();
     let (index, unsegmented, reserved, part_bytes, groups, mut table) = {
         let (open, opened) = session(head)?;
         let index = index_of(&opened, region)?;
@@ -189,7 +192,9 @@ pub(crate) fn release(
                         is_cancelled: &|| false,
                         wait: TailWait::Immediate,
                     };
-                    match return_peer_borrowed_tail(schedulers, head, binding, &target, options)? {
+                    match return_peer_borrowed_tail(
+                        schedulers, head, binding, &mut held, &target, options,
+                    )? {
                         PeerTailReturn::Ready { layout, .. }
                         | PeerTailReturn::Held { layout, .. }
                         | PeerTailReturn::Rehomed { layout, .. } => {
@@ -433,6 +438,10 @@ pub(crate) fn ready_promotion(
     epoch: u64,
 ) -> Result<Opening> {
     let mut opening = Opening::default();
+    // Readying grows and resizes the target's dual arenas from the layouts it reads; the pre-copy
+    // waits only on copies of the predecessor's pages, never on this engine's reclaim, so the
+    // structural lock is held throughout.
+    let _held = binding.restructuring();
 
     let began = Instant::now();
     binding
@@ -996,6 +1005,9 @@ pub(crate) fn promote(
         return Ok(opening);
     };
 
+    // The resizes and the growth read the dual arenas' agreed state; the structural lock is let go
+    // before the wait for the regions to reach their sizes, which lasts until requests free pages.
+    let held = binding.restructuring();
     if !readied {
         let began = Instant::now();
         binding
@@ -1027,6 +1039,7 @@ pub(crate) fn promote(
             .context("stating the promoted engine's growth outstanding")?;
         opening.growth_ms = elapsed_ms(began);
     }
+    drop(held);
 
     // When a shared KV region currently holds active units past what this engine's ranks actually
     // map (`wait_before_resume`), settle the shrink `Resize` (and its `evict_past` +

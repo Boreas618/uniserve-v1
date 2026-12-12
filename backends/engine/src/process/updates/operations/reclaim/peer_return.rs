@@ -75,6 +75,9 @@ pub(super) fn return_peer_borrowed_segments(
     if ctx.is_cancelled() {
         return Ok(PeerReturn::Cancelled);
     }
+    // The layout read here and the parks made from it run under the structural lock; the bound
+    // on the peer's scheduler runs without it ([`epoch::return_peer_borrowed_tail`]).
+    let mut held = ctx.binding.restructuring();
     let Some(info) = ctx
         .binding
         .dual_layout(&candidate.groups, candidate.number)?
@@ -124,8 +127,14 @@ pub(super) fn return_peer_borrowed_segments(
             ask_bound: &ask_bound,
         },
     };
-    let outcome =
-        epoch::return_peer_borrowed_tail(ctx.schedulers, ctx.head, ctx.binding, &target, options)?;
+    let outcome = epoch::return_peer_borrowed_tail(
+        ctx.schedulers,
+        ctx.head,
+        ctx.binding,
+        &mut held,
+        &target,
+        options,
+    )?;
     let wait_ms = wait_started.elapsed().as_secs_f64() * 1e3;
 
     match outcome {
@@ -284,6 +293,9 @@ pub(super) fn release_region_tail(
     if ctx.is_cancelled() {
         return Ok(0);
     }
+    // The withdrawal, the layout read and the release made from it run under the structural lock,
+    // so no other structural operation changes the arena between them on some hosts only.
+    let _held = ctx.binding.restructuring();
     let release_from = if candidate.retained {
         let live_shared = gpu_reclaim_info(ctx.head, ctx.binding, ctx.gpu)?.shared_cache_segments;
         unshared_tail_start(&candidate.table, &live_shared).max(release_from)
