@@ -9634,6 +9634,7 @@ fn a_detached_owner_holds_no_page_the_pool_keeps() {
         mut sched,
         mut pool,
         stamped,
+        submitted,
         ..
     } = make_transfer_scheduler();
     finish_initial_listing(&mut sched, &mut pool, Vec::new());
@@ -9686,8 +9687,13 @@ fn a_detached_owner_holds_no_page_the_pool_keeps() {
     );
     assert_eq!(sched.allocator.past(arena, 0), (1, BTreeSet::from([owner])));
 
-    // The request ends and its owner detaches; the pool keeps the page as a cached block's.
+    // The request ends: its batch in flight returns and its owner detaches; the pool keeps the
+    // page as a cached block's.
     sched.apply(Message::Cancel(id, proto::request::FinishReason::Cancelled));
+    let batches: Vec<_> = submitted.lock().unwrap().drain(..).collect();
+    for batch in batches {
+        sched.apply(complete_batch_with_token(batch, 16, 42));
+    }
     let _ = pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 8);
     assert_eq!(sched.allocator.past(arena, 0), (1, BTreeSet::new()));
 }
