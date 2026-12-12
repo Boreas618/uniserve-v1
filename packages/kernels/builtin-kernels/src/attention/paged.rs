@@ -328,10 +328,13 @@ fn launch_trtllm(
     let num_pages = keys.blocks.shape()[0];
     let codes = [dtype, keys.blocks.dtype(), out.dtype()].map(native_dtype_code);
 
-    // Query the module's plan entry (`hlse_plan`) for the exact transient workspace bytes this
-    // shape requires, then allocate it as a forward temporary (`Tensor::temporary`) so its bytes
-    // are accounted in the planning peak rather than reserved as a fixed static cache constant.
-    // On a meta pass (`!compute::loads_modules()`) no module loads and no workspace is allocated.
+    // The call takes two memories (`entry.cu`). Its split-KV scratch, whose exact bytes the
+    // module's plan entry (`hlse_plan`) states for the shape, is a forward temporary
+    // (`Tensor::temporary`), counted in the walk's peak. Its multi-CTA counters must read zero
+    // at every launch and are returned to zero by the kernel, so they are the runner's device
+    // state (`compute::state`), held zeroed for as long as the runner lives: no launch clears
+    // them. On a meta pass (`!compute::loads_modules()`) no module loads, no workspace is
+    // allocated and the runner lends no state.
     let mut args = vec![
         Arg::Write(out),
         Arg::Read(query),
@@ -341,8 +344,9 @@ fn launch_trtllm(
         Arg::from(0),
     ];
     let workspace_at = args.len();
+    args.extend([Arg::from(0), Arg::from(0)]);
+    let state_at = workspace_at + 1;
     args.extend([
-        Arg::from(0),
         Arg::Read(&keys.tables),
         Arg::Read(coords.lengths),
         offsets,
@@ -367,7 +371,9 @@ fn launch_trtllm(
         Arg::from(1),
     ]);
     let workspace_bytes_at = args.len();
+    let state_bytes_at = workspace_bytes_at + 1;
     args.extend([
+        Arg::from(0),
         Arg::from(0),
         Arg::from(codes[0]),
         Arg::from(codes[1]),
@@ -382,8 +388,19 @@ fn launch_trtllm(
     };
     let mut workspace =
         (workspace_bytes > 0).then(|| Tensor::temporary(&[workspace_bytes], DType::U8));
+    let mut state = compute::state(&module)?;
+    let state_bytes = state
+        .as_ref()
+        .map_or(0, |state| state.shape().iter().product());
     args[workspace_at] = Arg::write_bound(workspace.as_mut());
     args[workspace_bytes_at] = Arg::from(workspace_bytes);
+    // The counters' values after the call (zero again) are no part of its result: the call
+    // clobbers them, and a comparison of two kernels compares no state.
+    args[state_at] = match state.as_mut() {
+        Some(state) => Arg::Clobber(state),
+        None => Arg::from(0),
+    };
+    args[state_bytes_at] = Arg::from(state_bytes);
 
     compute::launch(&module, Grid::linear(1), &mut args)
 }
@@ -828,13 +845,22 @@ mod tests {
         pages_numbers: Vec<u64>,
         loads_modules: bool,
         planned_workspace: u64,
+        /// The bytes of the runner's call state the host lends (`compute::state`); `None` for a
+        /// forward that has none.
+        state_bytes: Option<usize>,
+        state_handle: Rc<RefCell<Option<u32>>>,
         plan_calls: Rc<RefCell<Vec<Vec<Argument>>>>,
         launches: Rc<RefCell<Vec<Vec<Argument>>>>,
         temporaries: Rc<RefCell<Vec<TempAlloc>>>,
     }
 
     impl MockTrtllm {
-        fn new(loads_modules: bool, planned_workspace: u64, span: usize) -> Self {
+        fn new(
+            loads_modules: bool,
+            planned_workspace: u64,
+            state_bytes: Option<usize>,
+            span: usize,
+        ) -> Self {
             let mut mock = Self {
                 next_handle: 10,
                 tensors: BTreeMap::new(),
@@ -842,6 +868,8 @@ mod tests {
                 pages_numbers: vec![64, span as u64],
                 loads_modules,
                 planned_workspace,
+                state_bytes,
+                state_handle: Rc::new(RefCell::new(None)),
                 plan_calls: Rc::new(RefCell::new(Vec::new())),
                 launches: Rc::new(RefCell::new(Vec::new())),
                 temporaries: Rc::new(RefCell::new(Vec::new())),
@@ -930,6 +958,17 @@ mod tests {
                         self.plan_calls.borrow_mut().push(args);
                         output(&self.planned_workspace)
                     }
+                    Some("state") => {
+                        let handle = match self.state_bytes {
+                            Some(bytes) => {
+                                let id = self.insert_raw(&[bytes], DType::U8);
+                                *self.state_handle.borrow_mut() = Some(id);
+                                id
+                            }
+                            None => 0,
+                        };
+                        output(&handle)
+                    }
                     Some("launch") => {
                         let (_grid, args): ([u64; 3], Vec<Argument>) = abi::decode(input)?;
                         self.launches.borrow_mut().push(args);
@@ -952,13 +991,18 @@ mod tests {
     #[test]
     fn trtllm_staged_attention_sizes_workspace_from_kernel_plan() {
         const WORKSPACE_ARG: usize = 6;
-        const WORKSPACE_BYTES_ARG: usize = 29;
+        const STATE_ARG: usize = 7;
+        const WORKSPACE_BYTES_ARG: usize = 30;
+        const STATE_BYTES_ARG: usize = 31;
 
         // Case 1: live/planning forward (`loads_modules = true`) queries `Module::plan` and
-        // allocates the exact reported byte count as a U8 `Tensor::temporary`.
+        // allocates the exact reported byte count as a U8 `Tensor::temporary`, and passes the
+        // runner's call state (`compute::state`) whole as the counters it clobbers.
         {
             const PLANNED: u64 = 2_462_720;
-            let mut mock = MockTrtllm::new(true, PLANNED, 1);
+            const STATE: usize = 4_736;
+            let mut mock = MockTrtllm::new(true, PLANNED, Some(STATE), 1);
+            let state_handle = Rc::clone(&mock.state_handle);
             let plan_calls = Rc::clone(&mock.plan_calls);
             let launches = Rc::clone(&mock.launches);
             let temporaries = Rc::clone(&mock.temporaries);
@@ -993,6 +1037,8 @@ mod tests {
             assert_eq!(plans.len(), 1);
             assert_eq!(plans[0][WORKSPACE_ARG], Argument::Integer(0));
             assert_eq!(plans[0][WORKSPACE_BYTES_ARG], Argument::Integer(0));
+            assert_eq!(plans[0][STATE_ARG], Argument::Integer(0));
+            assert_eq!(plans[0][STATE_BYTES_ARG], Argument::Integer(0));
 
             let temps = temporaries.borrow();
             assert_eq!(temps.len(), 1);
@@ -1006,12 +1052,20 @@ mod tests {
                 launches[0][WORKSPACE_BYTES_ARG],
                 Argument::Integer(i128::from(PLANNED))
             );
+            let state = state_handle
+                .borrow()
+                .expect("the host lent the runner's state");
+            assert_eq!(launches[0][STATE_ARG], Argument::Clobber(state));
+            assert_eq!(
+                launches[0][STATE_BYTES_ARG],
+                Argument::Integer(STATE as i128)
+            );
         }
 
         // Case 2: plan reports 0 bytes (e.g. context prefill or short-window decode) ->
         // no temporary workspace is allocated and launch receives null/0.
         {
-            let mut mock = MockTrtllm::new(true, 0, 1);
+            let mut mock = MockTrtllm::new(true, 0, Some(64), 1);
             let plan_calls = Rc::clone(&mock.plan_calls);
             let launches = Rc::clone(&mock.launches);
             let temporaries = Rc::clone(&mock.temporaries);
@@ -1052,7 +1106,7 @@ mod tests {
 
         // Case 3: meta pass (`loads_modules = false`) skips `Module::plan` and allocates nothing.
         {
-            let mut mock = MockTrtllm::new(false, 999_999, 1);
+            let mut mock = MockTrtllm::new(false, 999_999, None, 1);
             let plan_calls = Rc::clone(&mock.plan_calls);
             let launches = Rc::clone(&mock.launches);
             let temporaries = Rc::clone(&mock.temporaries);
@@ -1089,6 +1143,9 @@ mod tests {
             assert_eq!(launches.len(), 1);
             assert_eq!(launches[0][WORKSPACE_ARG], Argument::Integer(0));
             assert_eq!(launches[0][WORKSPACE_BYTES_ARG], Argument::Integer(0));
+            // A meta forward launches nothing, and the base lends it no state.
+            assert_eq!(launches[0][STATE_ARG], Argument::Integer(0));
+            assert_eq!(launches[0][STATE_BYTES_ARG], Argument::Integer(0));
         }
     }
 }

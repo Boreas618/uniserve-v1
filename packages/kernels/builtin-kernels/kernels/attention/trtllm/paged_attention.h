@@ -42,8 +42,11 @@ struct hlse_paged_attention_call {
   const void *key_scale;
   /// Per-page f32 value scales; null for an unquantized cache.
   const void *value_scale;
-  /// The kernel's transient workspace.
+  /// The kernel's transient workspace: the split-KV scratch, a forward's temporary.
   void *workspace;
+  /// The multi-CTA KV counters, which every launch finds zero and leaves zero: device state the
+  /// runner computing the call holds zeroed for as long as it lives (`compute::state`).
+  void *state;
   /// `[batch, max_pages]` i32.
   const int32_t *page_table;
   /// `[batch]` i32.
@@ -91,6 +94,8 @@ struct hlse_paged_attention_call {
   int64_t causal;
   /// Bytes of the workspace.
   int64_t workspace_bytes;
+  /// Bytes of the state.
+  int64_t state_bytes;
   /// `hlse_dtype` of the queries.
   int64_t dtype_query;
   /// `hlse_dtype` of the cached keys and values.
@@ -103,8 +108,9 @@ struct hlse_paged_attention_call {
   char error[HLSE_MESSAGE];
 };
 
-static_assert(sizeof(hlse_paged_attention_call) == 784, "the packed layout of hlse_paged_attention_call");
-static_assert(offsetof(hlse_paged_attention_call, batch) == 80, "the packed layout of hlse_paged_attention_call");
-static_assert(offsetof(hlse_paged_attention_call, scale) == 208, "the packed layout of hlse_paged_attention_call");
-static_assert(offsetof(hlse_paged_attention_call, phase) == 264, "the packed layout of hlse_paged_attention_call");
-static_assert(offsetof(hlse_paged_attention_call, error) == 272, "the packed layout of hlse_paged_attention_call");
+static_assert(sizeof(hlse_paged_attention_call) == 800, "the packed layout of hlse_paged_attention_call");
+static_assert(offsetof(hlse_paged_attention_call, batch) == 88, "the packed layout of hlse_paged_attention_call");
+static_assert(offsetof(hlse_paged_attention_call, scale) == 216, "the packed layout of hlse_paged_attention_call");
+static_assert(offsetof(hlse_paged_attention_call, state_bytes) == 248, "the packed layout of hlse_paged_attention_call");
+static_assert(offsetof(hlse_paged_attention_call, phase) == 280, "the packed layout of hlse_paged_attention_call");
+static_assert(offsetof(hlse_paged_attention_call, error) == 288, "the packed layout of hlse_paged_attention_call");

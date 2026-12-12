@@ -35,7 +35,7 @@ pub mod compute {
     pub(crate) use crate::dispatch::module_named;
     pub use crate::dispatch::{
         Arg, Module, StagedModule, device, finish, launch, load, load_staged, loads_modules,
-        module_message, request, stage, start, workspace,
+        module_message, request, stage, start, state, workspace,
     };
     pub use crate::sources::{
         ImageLookup, KernelCatalog, KernelHandle, Sources, StagedArtifact, Text, catalog, pin_keys,

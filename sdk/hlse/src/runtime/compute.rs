@@ -402,6 +402,29 @@ pub fn plan(module: &Module, arguments: &mut [Arg<'_>]) -> Result<Planned> {
     })
 }
 
+/// The device state a compiled native module's calls keep from one launch to the next, which a
+/// call takes in its state operand: a `[bytes]` U8 tensor over a zeroed block the runner
+/// computing the forward holds for as long as it lives, as large as the most any call of its
+/// planned buckets stated through its plan entry. Unlike a [`Tensor::temporary`], whose bytes
+/// another call of the step reuses, the block keeps its values between launches; each launch
+/// leaves the bytes it used zero again, and the runner's launches are ordered on its stream, so
+/// they take it in turn. A call that keeps state is therefore launched on the forward's stream
+/// ([`launch`]), never started beside it ([`start`]).
+///
+/// `None` where the forward launches nothing (a forward over extents alone, a planning walk), and
+/// where the runner holds no state; a launch entry refuses a call whose state operand holds fewer
+/// bytes than the call keeps.
+///
+/// # Errors
+///
+/// The base's refusal.
+pub fn state(module: &Module) -> Result<Option<Tensor>> {
+    Ok(match base::state(module.id)? {
+        0 => None,
+        handle => Some(Tensor::from_handle(handle)),
+    })
+}
+
 /// Starts a compiled kernel over `grid` beside the forward, which goes on at once, as a
 /// `torch.cuda.Stream` side stream joined by an event: the base runs it on a stream of the
 /// forward's own after everything the forward issued so far, and [`Started::wait`] orders the

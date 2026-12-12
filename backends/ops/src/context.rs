@@ -144,6 +144,12 @@ pub(crate) struct State {
     /// The counters the forwards' routed layers add their routes into ([`ExpertLoad`]),
     /// borrowed from execution, which keeps their memory for as long as they are set.
     pub(crate) load: Option<ExpertLoad>,
+    /// The device state the native calls of the forwards keep from one launch to the next
+    /// ([`crate::compute::state`], `crate::plan`): a zeroed block the runner computing under the
+    /// context holds for as long as it lives, set by its owner ([`Context::set_call_state`]).
+    /// The forwards' launches are ordered on the context's stream, so their calls take it in
+    /// turn. `None` for a context whose runner holds none, and for every meta context.
+    pub(crate) call_state: Option<Lease>,
 
     /// The launch table being recorded, as `(operator, key, module path, bytes, fingerprint)` in
     /// launch order, or `None` while none is ([`Context::record_launches`]).
@@ -381,7 +387,7 @@ impl Context {
     }
 
     /// A launching context beside this one, for a capture on another thread: the same GPU,
-    /// kernels, axes, expert exchange and expert load, each group's collectives issued through a
+    /// kernels, axes, expert exchange, expert load and call state, each group's collectives issued through a
     /// group beside it ([`Group::beside`]), on `stream`, and an allocator of its own over this
     /// context's region, which hands out the addresses this one's does for the same forward. It
     /// holds no profiler, meeting or input buffer: whoever captures under it sets those it needs.
@@ -409,13 +415,14 @@ impl Context {
         // Snapshot axis handles briefly under `self.state()`, then drop the lock BEFORE calling
         // `group.beside()` (which locks `group.communicator()` and creates a CUDA stream) so we
         // never hold `state` across communicator locks or driver calls.
-        let (kernels, axes, exchange, load) = {
+        let (kernels, axes, exchange, load, call_state) = {
             let held = self.state();
             (
                 held.kernels.clone(),
                 held.axes.clone(),
                 held.exchange,
                 held.load.clone(),
+                held.call_state.clone(),
             )
         };
 
@@ -435,6 +442,9 @@ impl Context {
         state.axes = beside;
         state.exchange = exchange;
         state.load = load;
+        // A forward captured beside this context replays on this one's stream, so it names the
+        // call state this context's forwards take.
+        state.call_state = call_state;
 
         Ok(Self {
             device: Some((ordinal, stream)),
@@ -455,7 +465,9 @@ impl Context {
     /// allocations are laid out otherwise (a kernel generation that captures its graphs for other
     /// buckets, candidates or drafts): its forwards and this one's issue on one stream through
     /// the same communicators, so the runner runs them in turn, never at once. It holds no
-    /// profiler or input buffer, and setting one on either context leaves the other's as it is.
+    /// profiler, input buffer or call state: the owner of `region` sets the call state its
+    /// forwards take ([`Context::set_call_state`]), and setting one on either context leaves the
+    /// other's as it is.
     ///
     /// The context's tensors, and the graphs captured under it, hold `region`'s lease.
     ///
@@ -1100,6 +1112,7 @@ impl State {
             meet: None,
             profiler: None,
             load: None,
+            call_state: None,
             launches: None,
             written_layouts: std::collections::HashSet::new(),
             folding: Vec::new(),
@@ -1524,6 +1537,20 @@ impl Context {
     /// The expert load this context lends, as [`Context::set_expert_load`] set it.
     pub fn expert_load(&self) -> Option<ExpertLoad> {
         self.state().load.clone()
+    }
+
+    /// The device state the native calls of this context's forwards keep from one launch to the
+    /// next ([`crate::compute::state`]): `state`, a block of the runner computing under the
+    /// context, zeroed before any launch reads it and held for as long as the runner lives; or
+    /// `None` for a runner that holds none. A context beside this one, made afterwards, lends the
+    /// same block ([`Context::beside`]): a forward captured there replays here.
+    pub fn set_call_state(&self, state: Option<Lease>) {
+        self.state().call_state = state;
+    }
+
+    /// The call state this context lends, as [`Context::set_call_state`] set it.
+    pub fn call_state(&self) -> Option<Lease> {
+        self.state().call_state.clone()
     }
 }
 
