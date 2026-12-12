@@ -152,13 +152,14 @@ impl Scheduler {
             for lend in drain.deferred_lends {
                 self.take(lend.refused());
             }
-            // Return every standing drain lend explicitly (`give_back` via zero-page self-import)
-            // so cancelling a drain on rollback never leaks GPU KV pages or leaves `handoffs.lends`
-            // entries standing when `kv_cache_config.lease` is unset (`u64::MAX`).
+            // Every standing lend of the cancelled drain ends here, by the lender's `Detach`
+            // of its owner: no GPU KV page, slot row or `handoffs.lends` entry stands when
+            // `kv_cache_config.lease` is unset (`u64::MAX`), and the continuations that come
+            // back find their rows free.
             let mut lent_owners: Vec<OwnerId> = drain.lent.into_keys().collect();
             lent_owners.sort_unstable();
             for owner in lent_owners {
-                self.return_own_lend(owner);
+                self.end_own_lend(owner);
             }
         }
         self.expand_take(ExpandInput::SetDraining { draining: false });

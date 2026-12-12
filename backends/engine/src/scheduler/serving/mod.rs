@@ -1478,8 +1478,6 @@ impl Scheduler {
         if let Some((owner, _)) = entry.owner {
             self.cancel_intra_group_follow(owner);
         }
-        // An owner a lend took is the lend's: the pool releases it once its importer returns
-        // it or its lease passes.
         match entry.owner {
             Some((owner, _)) if entry.handoff.lent.is_none() => {
                 self.exec.clear_owner_inflight(owner);
@@ -1494,6 +1492,9 @@ impl Scheduler {
                     None => self.unhold(home),
                 }
             }
+            // An owner a lend took is the lend's: the pool keeps it, and its slot row, until
+            // the lend ends. The request leaves its group here; the row stays counted with the
+            // standing lend ([`HandoffState::standing`]).
             _ => self.unhold(home),
         }
         if dropped_transfer {
@@ -1537,15 +1538,21 @@ impl Scheduler {
                     );
                 }
             }
-            // The row is free at the pool: one past the step-page-backed slots leaves the
-            // region before another owner is attached.
-            self.trim_slot_rows();
-            if self.handoff.has_waiting_move_slots() {
-                self.flush_waiting_move_slots();
-            }
-            if !self.handoff.pending_returns.is_empty() {
-                self.flush_pending_returns();
-            }
+            self.slot_row_freed();
+        }
+    }
+
+    /// A slot row came free at the pool: an owner was detached, or a standing lend ended. A
+    /// row past the step-page-backed slots leaves the region before another owner is attached,
+    /// and the moves and returns that waited for a row go on. Waiting requests are admitted by
+    /// the step that reads the completion.
+    pub(in crate::scheduler::serving) fn slot_row_freed(&mut self) {
+        self.trim_slot_rows();
+        if self.handoff.has_waiting_move_slots() {
+            self.flush_waiting_move_slots();
+        }
+        if !self.handoff.pending_returns.is_empty() {
+            self.flush_pending_returns();
         }
     }
 
@@ -1556,6 +1563,11 @@ impl Scheduler {
     /// once each of those batches returned ([`Scheduler::retire`]): an `Attach` the pool takes
     /// before its `completed` word passed them finds the row still taken.
     pub(super) fn detached(&mut self, owner: OwnerId, after: &[(GroupId, u64)]) {
+        // A standing lend this scheduler ended by detaching the lent owner
+        // ([`Scheduler::end_own_lend`]): the pool freed the row it kept for the lend.
+        if self.handoff.standing.remove(&owner).is_some() {
+            self.slot_row_freed();
+        }
         let home = self.exec.detaching.remove(&owner);
         self.handoff.in_place.remove(&owner);
         self.handoff.adoptions_done.remove(&owner);
@@ -1916,6 +1928,13 @@ impl Scheduler {
                             root,
                         };
                         entry.handoff.lent = Some((lent, cause));
+                        // The pool keeps the lent owner's slot row until the lend ends (its
+                        // importer returns it, its lease passes, or this scheduler detaches the
+                        // owner): the row counts on its group until then, so that no owner is
+                        // attached to a row the pool has not freed.
+                        if let Some(&home) = self.requests.homes.get(&id) {
+                            self.handoff.standing.insert(*owner, home);
+                        }
                     }
                     tracing::info!(
                         request = id.0,
@@ -1926,8 +1945,8 @@ impl Scheduler {
                     );
                     // A drain's reply waits until the pool tells that this lend ended. If a
                     // rollback `Resume` already cancelled the drain while this `Request::Lend` was
-                    // in flight, immediately return it so its pages and `handoffs.lends` entry
-                    // never leak under `kv_cache_config.lease == None`.
+                    // in flight, the lend ends at once, so that its pages and its slot row never
+                    // stand under `kv_cache_config.lease == None`.
                     let cancelled_drain_lend = if lend.drains() {
                         if let Some(drain) = self.lifecycle.draining.as_mut() {
                             drain.lent.insert(*owner, id);
@@ -1940,7 +1959,7 @@ impl Scheduler {
                     };
                     self.pair.lent(*owner);
                     if cancelled_drain_lend {
-                        self.return_own_lend(*owner);
+                        self.end_own_lend(*owner);
                     }
                     self.take(lend.taken());
                     self.perform();
@@ -2042,7 +2061,7 @@ impl Scheduler {
                                     self.take(token.returned());
                                     self.perform();
                                 }
-                                AfterReturn::Detach => {
+                                AfterReturn::Detach(_) => {
                                     self.exec.detaching.insert(*owner, pending.home);
                                     self.pair.submit(runtime::Request::Detach {
                                         owner: *owner,
@@ -2280,7 +2299,8 @@ impl Scheduler {
             // its final shrink to zero.
             Completion::Returned { owner } => {
                 // The lent owner's slot row is free at the pool.
-                self.trim_slot_rows();
+                self.handoff.standing.remove(&owner);
+                self.slot_row_freed();
                 let returned_request = self.lifecycle.draining.as_mut().and_then(|drain| {
                     let req = drain.lent.remove(&owner);
                     if req.is_some() {
@@ -2426,10 +2446,13 @@ impl Scheduler {
                     self.unhold(home);
                     self.advance_prefix_seed_after_attach_failure();
                 }
+                // The return is owed until the pool answered its import: it goes out again
+                // with the next row that comes free.
                 ImportPhase::Returning {
-                    then: AfterReturn::Detach,
+                    then: AfterReturn::Detach(lend),
                 } => {
                     self.unhold(home);
+                    self.handoff.pending_returns.push_front(lend);
                 }
                 // The request's owner was refused with its return on the way: the request ends
                 // refused, and the machine forgets it once the return is answered for it.

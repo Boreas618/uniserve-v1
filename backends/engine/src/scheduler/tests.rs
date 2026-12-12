@@ -7459,9 +7459,9 @@ fn resume_returns_standing_drain_lends_and_guards_settled_shortage() {
     finish_initial_listing(&mut sched, &mut pool, Vec::new());
     let _ = drain_requests(&mut pool);
 
-    // 1. P0-2 Path A: Drain with standing lent owner 9001 cancelled by `Message::Resume` must
-    //    attach a fresh transient (`moving == false`) owner and submit zero-page `Request::Import`
-    //    to `give_back` owner 9001 (never reusing `moving == true` owner 9001 itself).
+    // 1. A drain with the standing lent owner 9001, cancelled by `Message::Resume`, ends the lend
+    //    by the lender's `Detach` of that owner, and attaches no owner for it: the lend's end
+    //    takes no slot row.
     let (reply_tx, _reply_rx) = crossbeam_channel::bounded(1);
     sched.apply(Message::Drain(
         proto::request::MigrationCause::Drain,
@@ -7480,29 +7480,18 @@ fn resume_returns_standing_drain_lends_and_guards_settled_shortage() {
     sched.apply(Message::Resume);
     sched.step();
     let reqs = drain_requests(&mut pool);
-    let transient = reqs
-        .iter()
-        .find_map(|(_, req)| match req {
-            Request::Attach { owner, .. } if *owner != OwnerId(9001) => Some(*owner),
-            _ => None,
-        })
-        .expect("Resume must attach a fresh transient owner for give_back");
     assert!(
         reqs.iter().any(|(_, req)| matches!(
             req,
-            Request::Import {
-                owner,
-                tables,
-                lender,
-                follow: false,
-                ..
-            } if *owner == transient
-                && tables.is_empty()
-                && lender.endpoint.is_none()
-                && lender.session == 55
-                && lender.owner == OwnerId(9001)
+            Request::Detach { owner, .. } if *owner == OwnerId(9001)
         )),
-        "Resume cancelling a drain must return standing drain.lent via fresh transient owner: {reqs:?}"
+        "Resume cancelling a drain must end its standing lend by detaching the lent owner: {reqs:?}"
+    );
+    assert!(
+        !reqs
+            .iter()
+            .any(|(_, req)| matches!(req, Request::Attach { .. })),
+        "the end of a standing lend must take no slot row: {reqs:?}"
     );
 
     // 2. P0-3a & P0-3b: Cross-epoch handoff needing 3 pages while 2 pages are held (4 total, 2

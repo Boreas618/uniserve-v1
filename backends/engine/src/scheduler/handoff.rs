@@ -261,8 +261,9 @@ pub(in crate::scheduler) enum AfterReturn {
     /// asks the model for its next step, on the owner it keeps.
     Resume(hlse_core::serving::Return),
     /// The import's owner was attached for the return alone, on behalf of a request that holds
-    /// no owner: it is detached, which frees its slot row.
-    Detach,
+    /// no owner: it is detached, which frees its slot row. The lend is kept until the pool
+    /// answered: a return whose owner the pool did not attach is owed still.
+    Detach(proto::request::Lend),
 }
 
 impl AfterReturn {
@@ -271,7 +272,7 @@ impl AfterReturn {
         match self {
             Self::Fail(token) => Some(token.request()),
             Self::Resume(token) => Some(token.request()),
-            Self::Detach => None,
+            Self::Detach(_) => None,
         }
     }
 }
@@ -632,6 +633,12 @@ pub(super) struct HandoffState {
     /// cross-layout prefix seeding, in-place adoption, cross-replica handoffs, and intra-engine
     /// group moves.
     pub(super) imports: HashMap<OwnerId, PendingImport>,
+    /// The owners this scheduler lent whose lends still stand (a drain's lends and P/D lends),
+    /// each with the index of the group whose slot row the pool keeps for it until the lend ends:
+    /// its importer returns it, its lease passes, or this scheduler detaches the owner. These
+    /// rows count in [`Scheduler::group_slot_demand`], so no owner is attached to a row the pool
+    /// has not freed.
+    pub(super) standing: HashMap<OwnerId, usize>,
     /// Standing lends from pre-attach rejected/cancelled requests waiting for a free worker-group
     /// slot so a transient zero-page `Attach` + `Import { tables: [] }` + `Detach` can return them
     /// without ever overbooking `group.slots`.
@@ -667,6 +674,7 @@ impl HandoffState {
             migrations: HashMap::new(),
             lending: HashMap::new(),
             imports: HashMap::new(),
+            standing: HashMap::new(),
             pending_returns: std::collections::VecDeque::new(),
             holders_until: None,
             adopted: HashMap::new(),
@@ -767,13 +775,28 @@ impl HandoffState {
 }
 
 impl Scheduler {
-    /// Total slot rows currently held (`groups[index].held`) plus any in-flight intra-engine
+    /// The slot rows of group `index` the pool keeps for owners this scheduler lent, until
+    /// their lends end ([`HandoffState::standing`]).
+    pub(in crate::scheduler) fn lent_rows(&self, index: usize) -> u32 {
+        let rows = self
+            .handoff
+            .standing
+            .values()
+            .filter(|&&home| home == index)
+            .count();
+        u32::try_from(rows).unwrap_or(u32::MAX)
+    }
+
+    /// Total slot rows currently held (`groups[index].held`), the rows the pool keeps for this
+    /// scheduler's standing lends ([`Scheduler::lent_rows`]), plus any in-flight intra-engine
     /// migrations (`MoveStage::Lending` or `MoveStage::WaitingSlot`) committed to attach onto
     /// `index` once their `Request::Lend` completes and a slot opens (excluding `Lending`
     /// migrations that already have an attached intra-group follower holder on `index` counted in
     /// `groups[index].held`).
     pub(in crate::scheduler) fn group_slot_demand(&self, index: usize) -> u32 {
-        let held = self.groups[index].held;
+        let held = self.groups[index]
+            .held
+            .saturating_add(self.lent_rows(index));
         let pending_unfollowed = self
             .handoff
             .imports

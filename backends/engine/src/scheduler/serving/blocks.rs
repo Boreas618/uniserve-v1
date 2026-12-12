@@ -1634,28 +1634,26 @@ impl Scheduler {
         }
     }
 
-    /// Explicitly returns a standing lend on THIS scheduler's own session by reusing
-    /// [`Self::return_unattached_lend`] with a fresh transient (`moving == false`) owner so
-    /// `BufferPool::import` passes `settled(client, owner)` and executes `give_back` to release
-    /// both `handoffs.lends` and the lent owner's GPU KV pages under `kv_cache_config.lease == None`.
-    pub(in crate::scheduler) fn return_own_lend(&mut self, lent_owner: OwnerId) {
-        self.return_unattached_lend(&proto::request::Lend {
-            endpoint: None,
-            session: self.handoff.session,
-            owner: lent_owner.0,
-            tokens: 0,
-            stored: 0,
-            root: None,
+    /// Ends a standing lend of this scheduler's own session that no continuation is to take:
+    /// the lend of a drain that `Scheduler::resume()` cancelled. The lender detaches the lent
+    /// owner, and the pool ends the lend with it, releasing the owner's pages and its slot row
+    /// under `kv_cache_config.lease == None` too. The `Detach` needs no slot row of its own: at
+    /// a rollback under full load every row of the group is a lent owner's, and the rows come
+    /// free only as these lends end. The row counts on its group until the pool answered
+    /// ([`Scheduler::detached`], [`HandoffState::standing`]).
+    pub(in crate::scheduler) fn end_own_lend(&mut self, lent_owner: OwnerId) {
+        self.pair.submit(runtime::Request::Detach {
+            owner: lent_owner,
+            after: Vec::new(),
         });
     }
 
-    /// Explicitly returns a standing lend carried by a request that was rejected or cancelled
-    /// before ever attaching a borrower owner (`admit.rs::arrive`, `exceeds_capacity`, schedule
-    /// rejection, waiting `cancel`, or `end_waiting`), or a standing drain lend cancelled by
-    /// `Scheduler::resume()`. Queues the lend and drains via [`Self::flush_pending_returns`]
-    /// whenever a worker group has an open slot (`group_slot_demand < open_slots`), ensuring zero
-    /// slot overbooking and zero leaked lends (same-host `give_back` or cross-host
-    /// `Request::Return`).
+    /// Explicitly returns a standing lend of another session carried by a request that was
+    /// rejected or cancelled before ever attaching a borrower owner (`admit.rs::arrive`,
+    /// `exceeds_capacity`, schedule rejection, waiting `cancel`, or `end_waiting`). Queues the
+    /// lend and drains via [`Self::flush_pending_returns`] whenever a worker group has an open
+    /// slot (`group_slot_demand < open_slots`), ensuring zero slot overbooking and zero leaked
+    /// lends (same-host `give_back` or cross-host `Request::Return`).
     pub(in crate::scheduler) fn return_unattached_lend(&mut self, lend: &proto::request::Lend) {
         self.handoff.pending_returns.push_back(lend.clone());
         self.flush_pending_returns();
@@ -1663,10 +1661,10 @@ impl Scheduler {
 
     /// Launches transient zero-page `Attach` + `Import { tables: [] }` + `Detach` return cycles
     /// for queued lends while any worker group has an open slot beyond `group_slot_demand`. A
-    /// return waits as every attach does while its group's region holds rows past the backed
-    /// slots: a promotion for a rollback leaves the standing lends' rows in a region otherwise
-    /// cut to the slots the ranks could map again, where the transient owner would find no free
-    /// row, and the returns go out once the engine mapped the step pages and stated them.
+    /// return waits as every attach does: while its group's region holds rows past the backed
+    /// slots, and while every row is taken, the rows of this scheduler's own standing lends
+    /// included, which the pool frees only as those lends end. A transient owner the pool
+    /// attached nowhere would have its return refused.
     pub(in crate::scheduler) fn flush_pending_returns(&mut self) {
         while let Some(home) = (0..self.groups.len())
             .find(|&idx| self.group_slot_demand(idx) < self.groups[idx].open_slots())
@@ -1701,7 +1699,7 @@ impl Scheduler {
                     lender: Some((lend.session, OwnerId(lend.owner))),
                     held: BlockRanges::default(),
                     phase: ImportPhase::Returning {
-                        then: AfterReturn::Detach,
+                        then: AfterReturn::Detach(lend),
                     },
                 },
             );
@@ -2808,7 +2806,8 @@ impl Scheduler {
             return;
         };
 
-        if adopted_follower.is_none() && self.groups[to].held >= self.groups[to].open_slots() {
+        let taken = self.groups[to].held.saturating_add(self.lent_rows(to));
+        if adopted_follower.is_none() && taken >= self.groups[to].open_slots() {
             if let ImportPhase::Moving { stage, .. } = &mut moving_entry.phase {
                 *stage = MoveStage::WaitingSlot { began };
             }
@@ -2913,10 +2912,11 @@ impl Scheduler {
         }
         waiting.sort_unstable_by_key(|&(began, owner, _)| (began, owner.0));
         for (began, from, to) in waiting {
+            let lent = self.lent_rows(to);
             if self
                 .groups
                 .get(to)
-                .is_none_or(|group| group.held >= group.open_slots())
+                .is_none_or(|group| group.held.saturating_add(lent) >= group.open_slots())
             {
                 continue;
             }
