@@ -2051,6 +2051,40 @@ fn an_image_of_format_24_states_the_pools_block_numbers_and_free_list() {
     assert_eq!(older.blocks.len(), live.len());
 }
 
+/// A pool restored from its image of format 24 goes on as the pool the image was made of: it
+/// holds its blocks under the same numbers and the same free block list, the blocks it makes next
+/// take the numbers the pool's free list gives, and it answers the same requests alike.
+#[test]
+fn a_pool_restored_from_its_image_makes_its_next_blocks_as_the_pool_did() {
+    let mut fixture = Fixture::new();
+    fixture.attach(1, PREFILL);
+    fixture.allocate(1, 0, 3);
+    // The owner gives its first two blocks up while no batch reads them: their numbers are free.
+    fixture.release(1, 0, 2, Vec::new());
+    fixture.carry_out();
+    let (restored, _) = BufferPool::resume(fixture.pool.snapshot_in(24).unwrap()).unwrap();
+    let mut twin = Fixture {
+        pool: restored,
+        number: fixture.number,
+        pending: Vec::new(),
+        free_pages: fixture.free_pages.clone(),
+        groups: fixture.groups.clone(),
+        follow_outputs: Vec::new(),
+    };
+    let numbers = |fixture: &Fixture| -> Vec<usize> {
+        (0..fixture.pool.store.blocks.len())
+            .filter(|&number| fixture.pool.store.blocks[number].is_some())
+            .collect()
+    };
+    assert_eq!(numbers(&twin), numbers(&fixture));
+    assert_eq!(twin.pool.store.free_blocks, fixture.pool.store.free_blocks);
+
+    let made = fixture.allocate(1, 3, 1);
+    assert_eq!(twin.allocate(1, 3, 1), made);
+    assert_eq!(numbers(&twin), numbers(&fixture));
+    assert_eq!(twin.pool.store.free_blocks, fixture.pool.store.free_blocks);
+}
+
 #[test]
 fn set_target_short_shrink_never_silently_shrinks_active_lessee_and_allows_tail_allocation() {
     let mut fixture = Fixture::new();
