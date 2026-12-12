@@ -139,14 +139,29 @@ pub(super) fn verify(
         admitted: matches!(outcome.verdict, sanitizer::Verdict::Admitted),
         uncompared: Vec::new(),
         opens: outcome.opens,
-        calibration_rows: calibration_rows(metrics),
+        calibration: calibration_sample(metrics),
     })
 }
 
-/// The rows (real requests) the bounds of a verdict with `metrics` were calibrated on,
-/// as a `Prepared` or `Parked` report states them; `None` when no calibration ran.
-pub(crate) fn calibration_rows(metrics: &sanitizer::GateMetrics) -> Option<u64> {
-    (metrics.calibration_requests > 0).then_some(metrics.calibration_requests as u64)
+/// The sample the bounds of a verdict with `metrics` were calibrated on, as a `Prepared` or
+/// `Parked` report states it (`calibration_rows`, `calibration_placements`); `None` when no
+/// calibration ran.
+pub(crate) fn calibration_sample(metrics: &sanitizer::GateMetrics) -> Option<CalibrationSample> {
+    (metrics.calibration_requests > 0).then_some(CalibrationSample {
+        rows: metrics.calibration_requests as u64,
+        placements: metrics.calibration_placements as u64,
+    })
+}
+
+/// The sample the sanitizer calibrated the bounds it admitted a candidate under on
+/// (`proto::replay::calibration_statement`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CalibrationSample {
+    /// The distinct real rows (real requests) of the widest batch the calibration split.
+    pub(crate) rows: u64,
+    /// The rows that batch replayed once its real rows were placed to the width the
+    /// calibration is designed for: a real row placed at several positions counts once for each.
+    pub(crate) placements: u64,
 }
 
 /// The clause a refusal appends to state the rows its bounds were calibrated on
@@ -202,9 +217,9 @@ pub(super) struct Verification {
     /// How many times the sanitizer opened a model to verify the generation
     /// ([`sanitizer::VerifyOutcome::opens`]).
     pub(super) opens: u64,
-    /// The rows (real requests) the sanitizer calibrated the bounds it admitted the
-    /// generation under on ([`calibration_rows`]); `None` when it calibrated none.
-    pub(super) calibration_rows: Option<u64>,
+    /// The sample the sanitizer calibrated the bounds it admitted the generation under on
+    /// ([`calibration_sample`]); `None` when it calibrated none.
+    pub(super) calibration: Option<CalibrationSample>,
 }
 
 /// Formats a cross-epoch sanitizer refusal identically for both overlapped (`start::start`) and

@@ -557,8 +557,7 @@ impl EpochLoop {
                 sticky_fault: metrics.poison_tampered_bytes > 0,
             }),
             sanitizer::Verdict::Admitted => {
-                self.sanitizer.succession_calibration_rows =
-                    super::verify::calibration_rows(&metrics);
+                self.sanitizer.succession_calibration = super::verify::calibration_sample(&metrics);
                 Ok(())
             }
         }
@@ -656,12 +655,12 @@ impl EpochLoop {
             .as_ref()
             .and_then(|engine| engine.transition.shares_regions);
         let uncompared = std::mem::take(&mut self.sanitizer.succession_uncompared);
-        let calibration_rows = self.sanitizer.succession_calibration_rows.take();
+        let calibration = self.sanitizer.succession_calibration.take();
         self.report(lifecycle::parked(
             self.launch.engine,
             self.generations.generation,
             shares,
-            (uncompared, calibration_rows),
+            (uncompared, calibration),
         ));
     }
 

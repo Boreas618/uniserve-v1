@@ -92,6 +92,29 @@ pub struct UpdateReport {
     /// when no engine calibrated a bound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calibration_rows: Option<u64>,
+    /// The rows the batch of the engine that states [`Self::calibration_rows`] replayed once its
+    /// real rows were placed to the width the calibration is designed for, each real row counted
+    /// once per position it was placed at (`crate::replay::calibration_statement`); present
+    /// exactly when `calibration_rows` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration_placements: Option<u64>,
+}
+
+impl UpdateReport {
+    /// The sample the engines' shadow sandboxes calibrated the update's bounds on,
+    /// `(rows, placements)` ([`calibration_sample`]); `None` when no engine calibrated a bound.
+    pub fn calibration(&self) -> Option<(u64, u64)> {
+        calibration_sample(self.calibration_rows, self.calibration_placements)
+    }
+}
+
+/// The calibration sample, `(rows, placements)`, that a statement of `calibration_rows` and
+/// `calibration_placements` names: an engine's `Prepared` or `Parked` report, an
+/// [`UpdateReport`], a revision's record. `None` when it states no rows. A statement of rows
+/// without placements comes from a build that replayed each real row of its batch once, so its
+/// placements are its rows.
+pub fn calibration_sample(rows: Option<u64>, placements: Option<u64>) -> Option<(u64, u64)> {
+    rows.map(|rows| (rows, placements.unwrap_or(rows)))
 }
 
 /// Average step time and throughput of one epoch over a span.

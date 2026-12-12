@@ -485,6 +485,7 @@ pub(crate) fn snapshot_to_report(
         transfers: None,
         opens: 0,
         calibration_rows: None,
+        calibration_placements: None,
     }
 }
 

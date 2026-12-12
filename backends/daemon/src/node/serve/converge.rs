@@ -12,9 +12,11 @@ pub(super) struct Followed {
     /// How many times its engines opened a model to prepare its generation
     /// (`proto::admin::UpdateReport::opens`).
     pub(super) opens: u64,
-    /// The rows its engines' sanitizers calibrated the bounds they admitted it under on
-    /// (`proto::admin::UpdateReport::calibration_rows`), which its revision's record states.
-    pub(super) calibration_rows: Option<u64>,
+    /// The sample its engines' sanitizers calibrated the bounds they admitted it under on,
+    /// `(rows, placements)` (`proto::admin::UpdateReport::calibration_rows`,
+    /// `proto::admin::UpdateReport::calibration_placements`), which its revision's record
+    /// states.
+    pub(super) calibration: Option<(u64, u64)>,
 }
 
 impl Node {
@@ -542,7 +544,7 @@ impl Node {
                         }),
                         switched,
                         opens: status.as_ref().map_or(0, |update| update.opens),
-                        calibration_rows: status.and_then(|update| update.calibration_rows),
+                        calibration: status.and_then(|update| update.calibration()),
                     };
                     // The change converges only once the update ended: its committed phase
                     // still runs the cleanup that retires what it replaced (a generation
