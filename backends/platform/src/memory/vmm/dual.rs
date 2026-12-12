@@ -13,6 +13,7 @@ use super::handle::{
 use super::physical::PhysicalAllocation;
 use super::range::{VirtualRange, create_local_allocation, grant_devices};
 use super::release::{ReleasedItem, ReleasedSegments, defer_backing};
+use crate::Background;
 use crate::driver::{Driver, driver};
 use crate::regions::{Region, RegionAccess, region_access};
 use crate::{
@@ -128,12 +129,17 @@ fn validate_slab_spans(
 
 /// Maps `spans` (`(raw_handle, len)`) contiguously starting at `base_addr` with `offset = 0`
 /// (satisfying CUDA VMM's `offset == 0` contract). Unwinds any already-mapped prefix on failure.
-fn map_contiguous_spans(driver: &Driver, base_addr: u64, spans: &[(u64, usize)]) -> Result<()> {
+fn map_contiguous_spans(
+    background: &Background,
+    driver: &Driver,
+    base_addr: u64,
+    spans: &[(u64, usize)],
+) -> Result<()> {
     let mut mapped_bytes = 0usize;
     for &(raw, len) in spans {
         let addr = base_addr + mapped_bytes as u64;
         let map_res = {
-            let _gate = crate::driver_gate::enter_driver_op("cuMemMap");
+            let _gate = crate::driver_gate::enter_driver_op(background, "cuMemMap");
             driver.check(
                 // SAFETY: `[addr, addr + len)` lies inside the reserved unmapped range; `offset == 0`.
                 unsafe { driver.mem_map(addr, len, 0, raw, 0) },
@@ -142,7 +148,7 @@ fn map_contiguous_spans(driver: &Driver, base_addr: u64, spans: &[(u64, usize)])
         };
         if let Err(error) = map_res {
             if mapped_bytes > 0 {
-                let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
+                let _gate = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
                 // SAFETY: unwind the fresh prefix mapped above before returning the error.
                 let _ = unsafe { driver.mem_unmap(base_addr, mapped_bytes) };
             }
@@ -1717,8 +1723,8 @@ pub struct DualMapping<P: Send + 'static = ()> {
 
 impl DualMapping<()> {
     /// The minimum allocation granularity of segments in a [`DualMapping`] on `device`.
-    pub fn granularity(device: DeviceId) -> Result<usize> {
-        PhysicalAllocation::granularity(device)
+    pub fn granularity(background: &Background, device: DeviceId) -> Result<usize> {
+        PhysicalAllocation::granularity(background, device)
     }
 
     /// Reserves a contiguous kernel-facing VA range partitioned according to `segments` and,
@@ -1730,11 +1736,12 @@ impl DualMapping<()> {
     /// Fails when `segments` is empty, any segment length is not a positive multiple of the
     /// device's descriptor granularity, sizes overflow, or the driver refuses the reservation.
     pub fn reserve(
+        background: &Background,
         device: DeviceId,
         segments: &[(usize, SegmentKind)],
         access: &[DeviceId],
     ) -> Result<Self> {
-        Self::reserve_carrying(device, segments, access)
+        Self::reserve_carrying(background, device, segments, access)
     }
 }
 
@@ -1743,6 +1750,7 @@ impl<P: Send + 'static> DualMapping<P> {
     /// caller-owned payload `P` on each physical segment across map, move, park, remap, and
     /// release transitions.
     pub fn reserve_carrying(
+        background: &Background,
         device: DeviceId,
         segments: &[(usize, SegmentKind)],
         access: &[DeviceId],
@@ -1757,13 +1765,13 @@ impl<P: Send + 'static> DualMapping<P> {
         let _guard = context.enter()?;
 
         let mut kernel_range = VirtualRange::new(context.clone());
-        kernel_range.reserve_untracked(kernel_bytes, granularity)?;
+        kernel_range.reserve_untracked(background, kernel_bytes, granularity)?;
         let kernel_address = kernel_range.address();
 
         let (rw_range, rw_address) = match rw_bytes {
             Some(bytes) => {
                 let mut range = VirtualRange::new(context);
-                range.reserve_untracked(bytes, granularity)?;
+                range.reserve_untracked(background, bytes, granularity)?;
                 let addr = range.address();
                 (Some(range), Some(addr))
             }
@@ -1922,13 +1930,14 @@ impl<P: Send + 'static> DualMapping<P> {
     /// step fails.
     pub fn map_allocation_segments(
         &mut self,
+        background: &Background,
         entries: &[(usize, Vec<Arc<PhysicalAllocation>>)],
     ) -> Result<()> {
         let with_payloads: Vec<(usize, Vec<Arc<PhysicalAllocation>>, Option<P>)> = entries
             .iter()
             .map(|(idx, allocs)| (*idx, allocs.clone(), None))
             .collect();
-        self.map_allocation_segments_with(with_payloads)
+        self.map_allocation_segments_with(background, with_payloads)
             .map_err(|(error, _)| error)
     }
 
@@ -1937,6 +1946,7 @@ impl<P: Send + 'static> DualMapping<P> {
     /// so callers can drop payloads outside any mapping mutex.
     pub fn map_allocation_segments_with(
         &mut self,
+        background: &Background,
         entries: Vec<(usize, Vec<Arc<PhysicalAllocation>>, Option<P>)>,
     ) -> std::result::Result<(), (Error, Vec<Option<P>>)> {
         if entries.is_empty() {
@@ -1954,7 +1964,7 @@ impl<P: Send + 'static> DualMapping<P> {
             Ok(plan) => plan,
             Err(error) => return Err((error, payloads)),
         };
-        match plan.execute_map_allocations(slabs, payloads) {
+        match plan.execute_map_allocations(background, slabs, payloads) {
             Ok(batch) => {
                 self.table.commit_mapped(batch);
                 Ok(())
@@ -1971,27 +1981,32 @@ impl<P: Send + 'static> DualMapping<P> {
     ///
     /// Fails when `index` is out of range, is a [`SegmentKind::Guard`] hole, is already mapped,
     /// or the driver refuses.
-    pub fn create_segment(&mut self, index: usize) -> Result<OwnedFd> {
+    pub fn create_segment(&mut self, background: &Background, index: usize) -> Result<OwnedFd> {
         let plan = self.table.prepare_map_slots(&[(index, None)])?;
-        let (batch, descriptor) = plan.execute_create_exportable()?;
+        let (batch, descriptor) = plan.execute_create_exportable(background)?;
         self.table.commit_mapped(batch);
         Ok(descriptor)
     }
 
     /// Creates process-local (non-exported) physical storage for segment `index` and maps it.
     /// Consumes no POSIX file descriptor.
-    pub fn create_segment_local(&mut self, index: usize) -> Result<()> {
+    pub fn create_segment_local(&mut self, background: &Background, index: usize) -> Result<()> {
         let plan = self.table.prepare_map_slots(&[(index, None)])?;
-        let batch = plan.execute_create_local()?;
+        let batch = plan.execute_create_local(background)?;
         self.table.commit_mapped(batch);
         Ok(())
     }
 
     /// Creates `bytes` of process-local physical storage at the start of segment `index` (leaving
     /// `[bytes, reserved)` unmapped).
-    pub fn create_segment_within(&mut self, index: usize, bytes: usize) -> Result<()> {
+    pub fn create_segment_within(
+        &mut self,
+        background: &Background,
+        index: usize,
+        bytes: usize,
+    ) -> Result<()> {
         let plan = self.table.prepare_map_slots(&[(index, Some(bytes))])?;
-        let batch = plan.execute_create_local()?;
+        let batch = plan.execute_create_local(background)?;
         self.table.commit_mapped(batch);
         Ok(())
     }
@@ -2001,6 +2016,7 @@ impl<P: Send + 'static> DualMapping<P> {
     /// reservation back on failure so the caller drops it outside the mutex.
     pub fn create_segment_local_reserved(
         &mut self,
+        background: &Background,
         index: usize,
         bytes: Option<usize>,
         reservation: crate::private::PrivateReservation,
@@ -2009,7 +2025,7 @@ impl<P: Send + 'static> DualMapping<P> {
             Ok(plan) => plan,
             Err(error) => return Err((error, reservation)),
         };
-        match plan.execute_create_local_reserved(reservation) {
+        match plan.execute_create_local_reserved(background, reservation) {
             Ok(batch) => {
                 self.table.commit_mapped(batch);
                 Ok(())
@@ -2024,7 +2040,11 @@ impl<P: Send + 'static> DualMapping<P> {
     ///
     /// Transactionally imports every descriptor before mapping any segment and unwinds all partial
     /// mappings if any map or grant step fails.
-    pub fn import_segments(&mut self, imports: &[(usize, &OwnedFd)]) -> Result<()> {
+    pub fn import_segments(
+        &mut self,
+        background: &Background,
+        imports: &[(usize, &OwnedFd)],
+    ) -> Result<()> {
         if imports.is_empty() {
             return Ok(());
         }
@@ -2032,22 +2052,22 @@ impl<P: Send + 'static> DualMapping<P> {
             imports.iter().map(|&(idx, _)| (idx, None)).collect();
         let descriptors: Vec<&OwnedFd> = imports.iter().map(|&(_, fd)| fd).collect();
         let plan = self.table.prepare_map_slots(&slots)?;
-        let batch = plan.execute_import(&descriptors)?;
+        let batch = plan.execute_import(background, &descriptors)?;
         self.table.commit_mapped(batch);
         Ok(())
     }
 
     /// Unmaps segment `index` from `kernel_range` (and `rw_range` if [`SegmentKind::DualReadOnly`])
     /// and synchronously releases its physical handle if unshared.
-    pub fn release_segment(&mut self, index: usize) -> Result<()> {
-        self.release_segments(&[index])
+    pub fn release_segment(&mut self, background: &Background, index: usize) -> Result<()> {
+        self.release_segments(background, &[index])
     }
 
     /// Unmaps every mapped segment in `indices` in one context entry using per-segment
     /// `cuMemUnmap` calls per alias and releases their physical handles synchronously. Unmapped or
     /// [`SegmentKind::Guard`] segments in `indices` are no-ops once bounds are checked.
-    pub fn release_segments(&mut self, indices: &[usize]) -> Result<()> {
-        let (released, payloads) = self.take_release_segments_with_payloads(indices)?;
+    pub fn release_segments(&mut self, background: &Background, indices: &[usize]) -> Result<()> {
+        let (released, payloads) = self.take_release_segments_with_payloads(background, indices)?;
         let res = released.release();
         drop(payloads);
         res.map(drop)
@@ -2056,8 +2076,13 @@ impl<P: Send + 'static> DualMapping<P> {
     /// Unmaps every mapped segment in `indices` in one context entry using per-segment
     /// `cuMemUnmap` calls per alias and returns their detached physical handles in a
     /// [`ReleasedSegments`] batch so callers can run `cuMemRelease` outside the mapping mutex.
-    pub fn take_release_segments(&mut self, indices: &[usize]) -> Result<ReleasedSegments> {
-        let (released, _payloads) = self.take_release_segments_with_payloads(indices)?;
+    pub fn take_release_segments(
+        &mut self,
+        background: &Background,
+        indices: &[usize],
+    ) -> Result<ReleasedSegments> {
+        let (released, _payloads) =
+            self.take_release_segments_with_payloads(background, indices)?;
         Ok(released)
     }
 
@@ -2065,10 +2090,11 @@ impl<P: Send + 'static> DualMapping<P> {
     /// run `ReleasedSegments::release()` first and drop payloads second outside any mutex.
     pub fn take_release_segments_with_payloads(
         &mut self,
+        background: &Background,
         indices: &[usize],
     ) -> Result<(ReleasedSegments, Vec<P>)> {
         let plan = self.table.prepare_unmap_release(indices)?;
-        let outcome = plan.execute();
+        let outcome = plan.execute(background);
         Ok(self.table.commit_unmap_release(outcome))
     }
 
@@ -2082,11 +2108,12 @@ impl<P: Send + 'static> DualMapping<P> {
     /// dropped.
     pub fn move_segments_range(
         &mut self,
+        background: &Background,
         src_start: usize,
         dst_start: usize,
         count: usize,
     ) -> Result<()> {
-        let commit = self.move_segments_range_commit(src_start, dst_start, count);
+        let commit = self.move_segments_range_commit(background, src_start, dst_start, count);
         let _ = commit.orphaned.release();
         drop(commit.detached_payloads);
         commit.result
@@ -2097,6 +2124,7 @@ impl<P: Send + 'static> DualMapping<P> {
     /// outside the mapping mutex.
     pub fn move_segments_range_commit(
         &mut self,
+        background: &Background,
         src_start: usize,
         dst_start: usize,
         count: usize,
@@ -2117,7 +2145,7 @@ impl<P: Send + 'static> DualMapping<P> {
                 };
             }
         };
-        let outcome = plan.execute();
+        let outcome = plan.execute(background);
         self.table.commit_move_range(outcome)
     }
 
@@ -2125,8 +2153,8 @@ impl<P: Send + 'static> DualMapping<P> {
     /// of identical byte length without freeing or reallocating physical GPU memory.
     ///
     /// The caller has drained all device accesses to `from` before calling.
-    pub fn move_segment(&mut self, from: usize, to: usize) -> Result<()> {
-        self.move_segments_range(from, to, 1)
+    pub fn move_segment(&mut self, background: &Background, from: usize, to: usize) -> Result<()> {
+        self.move_segments_range(background, from, to, 1)
     }
 
     /// Unmaps `count` contiguous mapped segments `[start, start + count)` in one context entry
@@ -2137,12 +2165,13 @@ impl<P: Send + 'static> DualMapping<P> {
     /// `reverse = false` pushes in ascending slot order (`start` up to `start + count - 1`).
     pub fn park_range(
         &mut self,
+        background: &Background,
         start: usize,
         count: usize,
         front: bool,
         reverse: bool,
     ) -> Result<()> {
-        let commit = self.park_range_commit(start, count, front, reverse);
+        let commit = self.park_range_commit(background, start, count, front, reverse);
         let _ = commit.orphaned.release();
         drop(commit.detached_payloads);
         commit.result
@@ -2153,6 +2182,7 @@ impl<P: Send + 'static> DualMapping<P> {
     /// the mapping mutex.
     pub fn park_range_commit(
         &mut self,
+        background: &Background,
         start: usize,
         count: usize,
         front: bool,
@@ -2174,7 +2204,7 @@ impl<P: Send + 'static> DualMapping<P> {
                 };
             }
         };
-        let outcome = plan.execute();
+        let outcome = plan.execute(background);
         self.table.commit_unmap_park(outcome, front, reverse)
     }
 
@@ -2186,9 +2216,14 @@ impl<P: Send + 'static> DualMapping<P> {
     ///
     /// On any mapping or access-grant failure, every selected handle and its caller payload are
     /// restored to their exact pre-call position in `self.parked`.
-    pub fn map_parked_indices(&mut self, start: usize, parked_indices: &[usize]) -> Result<()> {
+    pub fn map_parked_indices(
+        &mut self,
+        background: &Background,
+        start: usize,
+        parked_indices: &[usize],
+    ) -> Result<()> {
         let plan = self.table.prepare_map_parked(start, parked_indices)?;
-        let outcome = plan.execute();
+        let outcome = plan.execute(background);
         self.table.commit_map_parked(outcome)
     }
 
@@ -2385,17 +2420,21 @@ struct AppliedUnmap<P> {
 type MapTargetsResult<P> = std::result::Result<Vec<StagedMap<P>>, (Error, Vec<PendingMap<P>>)>;
 
 fn map_targets_in_context<P>(
+    background: &Background,
     device: DeviceId,
     kernel_address: u64,
     rw_address: Option<u64>,
     access: &[DeviceId],
-    driver: &Driver,
     targets: &[DualSlotTarget],
     entries: Vec<PendingMap<P>>,
 ) -> MapTargetsResult<P> {
     if entries.is_empty() {
         return Ok(Vec::new());
     }
+    let driver = match crate::driver::driver() {
+        Ok(driver) => driver,
+        Err(error) => return Err((error, entries)),
+    };
     let total = entries.len();
     let mut resolved_spans = Vec::with_capacity(total);
     for entry in &entries {
@@ -2459,7 +2498,7 @@ fn map_targets_in_context<P>(
             None => None,
         };
 
-        if let Err(error) = map_contiguous_spans(driver, kernel_addr, &spans) {
+        if let Err(error) = map_contiguous_spans(background, driver, kernel_addr, &spans) {
             if let Some(region) = rw_region {
                 let _ = region.release_owned();
             }
@@ -2468,10 +2507,10 @@ fn map_targets_in_context<P>(
             break;
         }
         if let Some((_, rw_addr)) = rw_target
-            && let Err(error) = map_contiguous_spans(driver, rw_addr, &spans)
+            && let Err(error) = map_contiguous_spans(background, driver, rw_addr, &spans)
         {
             {
-                let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
+                let _gate = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
                 // SAFETY: unwind kernel mapping made immediately above.
                 let _ = unsafe { driver.mem_unmap(kernel_addr, bytes) };
             }
@@ -2506,12 +2545,12 @@ fn map_targets_in_context<P>(
         let mut restored: Vec<Option<PendingMap<P>>> = (0..total).map(|_| None).collect();
         for item in staged {
             if let Some((_, rw_addr)) = item.rw_target {
-                let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
+                let _gate = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
                 // SAFETY: `rw_addr` was freshly mapped inside this call and never exposed.
                 let _ = unsafe { driver.mem_unmap(rw_addr, item.bytes) };
             }
             {
-                let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
+                let _gate = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
                 // SAFETY: `kernel_addr` was freshly mapped inside this call and never exposed.
                 let _ = unsafe { driver.mem_unmap(item.kernel_addr, item.bytes) };
             }
@@ -2556,6 +2595,7 @@ fn map_targets_in_context<P>(
             continue;
         }
         if let Err(error) = grant_devices(
+            background,
             kernel_address + item.kernel_offset as u64,
             item.bytes,
             access,
@@ -2568,6 +2608,7 @@ fn map_targets_in_context<P>(
         rw_mapped.sort_unstable_by_key(|&(offset, _)| offset);
         for (offset, bytes) in rw_mapped {
             if let Err(error) = grant_devices(
+                background,
                 rw_base + offset as u64,
                 bytes,
                 &[device],
@@ -2586,21 +2627,23 @@ fn map_targets_in_context<P>(
 /// `collective_submit` preempts between segments rather than waiting behind a monolithic
 /// multi-GiB unmap.
 fn execute_unmap_spans(
+    background: &Background,
     driver: &Driver,
     count: usize,
     rw_spans: Vec<(u64, usize, usize)>,
     kernel_spans: Vec<(u64, usize, usize)>,
 ) -> (Result<()>, Vec<bool>, Vec<bool>) {
-    execute_unmap_spans_with(count, rw_spans, kernel_spans, |addr, bytes| {
+    execute_unmap_spans_with(background, count, rw_spans, kernel_spans, |addr, bytes| {
         // SAFETY: `[addr, addr + bytes)` is one mapped segment owned by this mapping.
         driver.check(unsafe { driver.mem_unmap(addr, bytes) }, "cuMemUnmap")
     })
 }
 
 /// Runs `unmap` once per non-empty segment in ascending address order (first `rw_spans`, then
-/// `kernel_spans`) with a dedicated `driver_gate::enter_driver_op("cuMemUnmap")` guard around
+/// `kernel_spans`) with a dedicated `driver_gate::enter_driver_op(background, "cuMemUnmap")` guard around
 /// every segment.
 fn execute_unmap_spans_with(
+    background: &Background,
     count: usize,
     mut rw_spans: Vec<(u64, usize, usize)>,
     mut kernel_spans: Vec<(u64, usize, usize)>,
@@ -2614,7 +2657,7 @@ fn execute_unmap_spans_with(
     rw_spans.sort_unstable_by_key(|&(addr, _, _)| addr);
     for (rw_addr, bytes, pos) in rw_spans {
         let res = {
-            let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
+            let _gate = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
             unmap(rw_addr, bytes)
         };
         if res.is_ok() {
@@ -2627,7 +2670,7 @@ fn execute_unmap_spans_with(
     kernel_spans.sort_unstable_by_key(|&(addr, _, _)| addr);
     for (kernel_addr, bytes, pos) in kernel_spans {
         let res = {
-            let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
+            let _gate = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
             unmap(kernel_addr, bytes)
         };
         if res.is_ok() {
@@ -2641,20 +2684,23 @@ fn execute_unmap_spans_with(
 
 impl DualMapReservation {
     /// Creates exportable physical storage for the single reserved slot and maps it.
-    fn execute_create_exportable<P>(self) -> Result<(DualMappedBatch<P>, OwnedFd)> {
+    fn execute_create_exportable<P>(
+        self,
+        background: &Background,
+    ) -> Result<(DualMappedBatch<P>, OwnedFd)> {
         let Some(&slot) = self.slots.first() else {
             return Err(Error::invalid("create_segment requires one reserved slot"));
         };
-        let (created, descriptor) = PhysicalAllocation::create(self.device, slot.bytes)?;
+        let (created, descriptor) =
+            PhysicalAllocation::create(background, self.device, slot.bytes)?;
         let context = PrimaryContext::retain(self.device)?;
         let _guard = context.enter()?;
-        let driver = driver()?;
         match map_targets_in_context::<P>(
+            background,
             self.device,
             self.kernel_address,
             self.rw_address,
             &self.access,
-            driver,
             &self.slots,
             vec![PendingMap {
                 index: slot.index,
@@ -2671,7 +2717,7 @@ impl DualMapReservation {
 
     /// Creates process-local (non-exported) physical storage for the single reserved slot (honoring
     /// its requested partial/full `bytes`), booking `PrivateReservation` internally.
-    fn execute_create_local<P>(self) -> Result<DualMappedBatch<P>> {
+    fn execute_create_local<P>(self, background: &Background) -> Result<DualMappedBatch<P>> {
         let Some(&slot) = self.slots.first() else {
             return Err(Error::invalid(
                 "create_segment_local requires one reserved slot",
@@ -2691,7 +2737,7 @@ impl DualMapReservation {
             slot.bytes as u64,
             crate::private::NvmlPresence::Counted,
         )?;
-        self.execute_create_local_reserved(reservation)
+        self.execute_create_local_reserved(background, reservation)
             .map_err(|(error, reservation)| {
                 drop(reservation);
                 error
@@ -2702,6 +2748,7 @@ impl DualMapReservation {
     /// returning the reservation untouched on error so the caller can drop it outside any lock.
     fn execute_create_local_reserved<P>(
         self,
+        background: &Background,
         reservation: crate::private::PrivateReservation,
     ) -> std::result::Result<DualMappedBatch<P>, (Error, crate::private::PrivateReservation)> {
         let Some(&slot) = self.slots.first() else {
@@ -2725,7 +2772,7 @@ impl DualMapReservation {
                 reservation,
             ));
         }
-        let _window = crate::private::lock_device_window(self.device);
+        let _window = crate::private::lock_device_window(background, self.device);
         let context = match PrimaryContext::retain(self.device) {
             Ok(context) => context,
             Err(error) => return Err((error, reservation)),
@@ -2734,21 +2781,17 @@ impl DualMapReservation {
             Ok(guard) => guard,
             Err(error) => return Err((error, reservation)),
         };
-        let driver = match driver() {
-            Ok(driver) => driver,
-            Err(error) => return Err((error, reservation)),
-        };
-        let handle = match create_local_allocation(self.device, slot.bytes) {
+        let handle = match create_local_allocation(background, self.device, slot.bytes) {
             Ok(handle) => handle,
             Err(error) => return Err((error, reservation)),
         };
         reservation.mark_nvml_live();
         match map_targets_in_context::<P>(
+            background,
             self.device,
             self.kernel_address,
             self.rw_address,
             &self.access,
-            driver,
             &self.slots,
             vec![PendingMap {
                 index: slot.index,
@@ -2776,6 +2819,7 @@ impl DualMapReservation {
     /// reserved slot, returning every caller `Option<P>` untouched on failure.
     fn execute_map_allocations<P>(
         self,
+        background: &Background,
         slabs: Vec<Vec<Arc<PhysicalAllocation>>>,
         payloads: Vec<Option<P>>,
     ) -> std::result::Result<DualMappedBatch<P>, (Error, Vec<Option<P>>)> {
@@ -2810,10 +2854,6 @@ impl DualMapReservation {
             Ok(guard) => guard,
             Err(error) => return Err((error, payloads)),
         };
-        let driver = match driver() {
-            Ok(driver) => driver,
-            Err(error) => return Err((error, payloads)),
-        };
         let pending = self
             .slots
             .iter()
@@ -2828,11 +2868,11 @@ impl DualMapReservation {
             })
             .collect();
         match map_targets_in_context(
+            background,
             self.device,
             self.kernel_address,
             self.rw_address,
             &self.access,
-            driver,
             &self.slots,
             pending,
         ) {
@@ -2845,7 +2885,11 @@ impl DualMapReservation {
     }
 
     /// Imports POSIX descriptors and maps them onto each reserved slot.
-    fn execute_import<P>(self, descriptors: &[&OwnedFd]) -> Result<DualMappedBatch<P>> {
+    fn execute_import<P>(
+        self,
+        background: &Background,
+        descriptors: &[&OwnedFd],
+    ) -> Result<DualMappedBatch<P>> {
         if self.slots.is_empty() {
             return Ok(DualMappedBatch { staged: Vec::new() });
         }
@@ -2858,9 +2902,8 @@ impl DualMapReservation {
         }
         let context = PrimaryContext::retain(self.device)?;
         let _guard = context.enter()?;
-        let driver = driver()?;
         let workers = default_import_workers(descriptors.len());
-        let imported = import_descriptors(self.device, descriptors, workers)?;
+        let imported = import_descriptors(background, self.device, descriptors, workers)?;
         let pending = self
             .slots
             .iter()
@@ -2874,11 +2917,11 @@ impl DualMapReservation {
             })
             .collect();
         match map_targets_in_context(
+            background,
             self.device,
             self.kernel_address,
             self.rw_address,
             &self.access,
-            driver,
             &self.slots,
             pending,
         ) {
@@ -2902,7 +2945,7 @@ impl DualUnmapPlan {
     }
 
     /// Executes per-segment `cuMemUnmap` calls for every alias in this plan.
-    fn execute(self) -> DualUnmapOutcome {
+    fn execute(self, background: &Background) -> DualUnmapOutcome {
         let count = self.authorized.len();
         if count == 0 {
             return DualUnmapOutcome {
@@ -2958,7 +3001,7 @@ impl DualUnmapPlan {
             }
         };
         let (unmap_result, rw_unmapped, kernel_unmapped) =
-            execute_unmap_spans(driver, count, self.rw_spans, self.kernel_spans);
+            execute_unmap_spans(background, driver, count, self.rw_spans, self.kernel_spans);
         DualUnmapOutcome {
             authorized: self.authorized,
             needs_rw: self.needs_rw,
@@ -2976,7 +3019,7 @@ impl<P> DualMovePlan<P> {
     /// rollback remap onto source on destination failure. Detached handles and caller payloads are
     /// returned in `orphaned` / `detached_payloads` rather than released in place so callers drop
     /// payloads strictly after `orphaned.release()` and outside any mutex.
-    fn execute(mut self) -> DualMoveOutcome<P> {
+    fn execute(mut self, background: &Background) -> DualMoveOutcome<P> {
         if self.sources.is_empty() {
             return DualMoveOutcome {
                 kind: DualMoveOutcomeKind::Noop,
@@ -3027,7 +3070,7 @@ impl<P> DualMovePlan<P> {
             }
         }
         let (mut unmap_result, rw_unmapped, kernel_unmapped) =
-            execute_unmap_spans(driver, count, rw_spans, kernel_spans);
+            execute_unmap_spans(background, driver, count, rw_spans, kernel_spans);
 
         // Release `PermissionMap` regions and emit trace events strictly for aliases that unmapped.
         for (pos, src) in self.sources.iter_mut().enumerate() {
@@ -3109,11 +3152,11 @@ impl<P> DualMovePlan<P> {
             .collect();
 
         match map_targets_in_context(
+            background,
             self.device,
             self.kernel_address,
             self.rw_address,
             &self.access,
-            driver,
             &self.destinations,
             dst_pending,
         ) {
@@ -3139,11 +3182,11 @@ impl<P> DualMovePlan<P> {
                     })
                     .collect();
                 let (remapped_src, orphaned, detached_payloads) = match map_targets_in_context(
+                    background,
                     self.device,
                     self.kernel_address,
                     self.rw_address,
                     &self.access,
-                    driver,
                     &src_targets,
                     src_pending,
                 ) {
@@ -3187,7 +3230,7 @@ impl<P> DualMovePlan<P> {
 impl<P> DualMapParkedPlan<P> {
     /// Maps the extracted parked physical handles (with caller payloads) onto their destination
     /// slots, unwinding cleanly on failure.
-    fn execute(self) -> DualMapParkedOutcome<P> {
+    fn execute(self, background: &Background) -> DualMapParkedOutcome<P> {
         if self.selected.is_empty() {
             return DualMapParkedOutcome {
                 kind: DualMapParkedOutcomeKind::Mapped(DualMappedBatch { staged: Vec::new() }),
@@ -3215,17 +3258,6 @@ impl<P> DualMapParkedPlan<P> {
                 };
             }
         };
-        let driver = match driver() {
-            Ok(driver) => driver,
-            Err(error) => {
-                return DualMapParkedOutcome {
-                    kind: DualMapParkedOutcomeKind::Failed {
-                        restored: self.selected,
-                        error,
-                    },
-                };
-            }
-        };
 
         let mut orig_indices = Vec::with_capacity(self.selected.len());
         let mut pending = Vec::with_capacity(self.selected.len());
@@ -3243,11 +3275,11 @@ impl<P> DualMapParkedPlan<P> {
         }
 
         match map_targets_in_context(
+            background,
             self.reservation.device,
             self.reservation.kernel_address,
             self.reservation.rw_address,
             &self.reservation.access,
-            driver,
             &self.reservation.slots,
             pending,
         ) {
@@ -4075,127 +4107,138 @@ mod tests {
 
     #[test]
     fn execute_unmap_spans_runs_per_segment_without_coalescing_and_tracks_partial_errors() {
-        use std::sync::{Arc, Barrier};
+        crate::background::run(crate::Admission::Immediate, |background| {
+            use std::sync::{Arc, Barrier};
 
-        // Contiguous `rw` and `kernel` spans passed out of order plus zero-byte spans must never
-        // be coalesced into monolithic multi-segment `cuMemUnmap` calls: each physical segment
-        // executes individually in ascending address order under its own `driver_gate` guard.
-        let rw_spans = vec![
-            (0x3000, 0x1000, 2),
-            (0x1000, 0x1000, 0),
-            (0x4000, 0, 3),
-            (0x2000, 0x1000, 1),
-        ];
-        let kernel_spans = vec![
-            (0x1_3000, 0x1000, 3),
-            (0x1_1000, 0x1000, 1),
-            (0x1_2000, 0x1000, 2),
-            (0x1_0000, 0x1000, 0),
-        ];
-        let mut observed = Vec::new();
-        let (result, rw_unmapped, kernel_unmapped) =
-            execute_unmap_spans_with(4, rw_spans, kernel_spans, |addr, bytes| {
-                observed.push((addr, bytes));
-                if addr == 0x1_2000 {
-                    Err(Error::invalid("injected segment unmap error"))
-                } else {
-                    Ok(())
-                }
+            // Contiguous `rw` and `kernel` spans passed out of order plus zero-byte spans must never
+            // be coalesced into monolithic multi-segment `cuMemUnmap` calls: each physical segment
+            // executes individually in ascending address order under its own `driver_gate` guard.
+            let rw_spans = vec![
+                (0x3000, 0x1000, 2),
+                (0x1000, 0x1000, 0),
+                (0x4000, 0, 3),
+                (0x2000, 0x1000, 1),
+            ];
+            let kernel_spans = vec![
+                (0x1_3000, 0x1000, 3),
+                (0x1_1000, 0x1000, 1),
+                (0x1_2000, 0x1000, 2),
+                (0x1_0000, 0x1000, 0),
+            ];
+            let mut observed = Vec::new();
+            let (result, rw_unmapped, kernel_unmapped) =
+                execute_unmap_spans_with(background, 4, rw_spans, kernel_spans, |addr, bytes| {
+                    observed.push((addr, bytes));
+                    if addr == 0x1_2000 {
+                        Err(Error::invalid("injected segment unmap error"))
+                    } else {
+                        Ok(())
+                    }
+                });
+
+            assert!(result.is_err());
+            assert_eq!(
+                observed,
+                vec![
+                    (0x1000, 0x1000),
+                    (0x2000, 0x1000),
+                    (0x3000, 0x1000),
+                    (0x1_0000, 0x1000),
+                    (0x1_1000, 0x1000),
+                    (0x1_2000, 0x1000),
+                    (0x1_3000, 0x1000),
+                ]
+            );
+            assert_eq!(rw_unmapped, vec![true, true, true, false]);
+            assert_eq!(kernel_unmapped, vec![true, true, false, true]);
+
+            // Verify a per-segment unmap holds `driver_gate` Side B while executing (blocking
+            // concurrent Side-A `collective_submit` until the segment exits) and releases it on exit.
+            // Complete every barrier handshake and thread join BEFORE asserting so a failure can never
+            // leave a helper thread holding `driver_gate`.
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::{Condvar, Mutex};
+
+            let enter_seg = Arc::new(Barrier::new(2));
+            let leave_seg = Arc::new(Barrier::new(2));
+            let enter_bg = Arc::clone(&enter_seg);
+            let leave_bg = Arc::clone(&leave_seg);
+            let unmapper = crate::background::spawn_immediate(move |background| {
+                execute_unmap_spans_with(
+                    background,
+                    1,
+                    vec![(0x1000, 0x1000, 0)],
+                    Vec::new(),
+                    |_addr, _bytes| {
+                        enter_bg.wait();
+                        leave_bg.wait();
+                        Ok(())
+                    },
+                )
             });
 
-        assert!(result.is_err());
-        assert_eq!(
-            observed,
-            vec![
-                (0x1000, 0x1000),
-                (0x2000, 0x1000),
-                (0x3000, 0x1000),
-                (0x1_0000, 0x1000),
-                (0x1_1000, 0x1000),
-                (0x1_2000, 0x1000),
-                (0x1_3000, 0x1000),
-            ]
-        );
-        assert_eq!(rw_unmapped, vec![true, true, true, false]);
-        assert_eq!(kernel_unmapped, vec![true, true, false, true]);
-
-        // Verify a per-segment unmap holds `driver_gate` Side B while executing (blocking
-        // concurrent Side-A `collective_submit` until the segment exits) and releases it on exit.
-        // Complete every barrier handshake and thread join BEFORE asserting so a failure can never
-        // leave a helper thread holding `driver_gate`.
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::{Condvar, Mutex};
-
-        let enter_seg = Arc::new(Barrier::new(2));
-        let leave_seg = Arc::new(Barrier::new(2));
-        let enter_bg = Arc::clone(&enter_seg);
-        let leave_bg = Arc::clone(&leave_seg);
-        let unmapper = std::thread::spawn(move || {
-            execute_unmap_spans_with(1, vec![(0x1000, 0x1000, 0)], Vec::new(), |_addr, _bytes| {
-                enter_bg.wait();
-                leave_bg.wait();
-                Ok(())
-            })
-        });
-
-        enter_seg.wait();
-        let started = Arc::new((Mutex::new(false), Condvar::new()));
-        let side_a_entered = Arc::new(AtomicBool::new(false));
-        let s_bg = Arc::clone(&started);
-        let a_bg = Arc::clone(&side_a_entered);
-        let side_a = std::thread::spawn(move || {
+            enter_seg.wait();
+            let started = Arc::new((Mutex::new(false), Condvar::new()));
+            let side_a_entered = Arc::new(AtomicBool::new(false));
+            let s_bg = Arc::clone(&started);
+            let a_bg = Arc::clone(&side_a_entered);
+            let side_a = std::thread::spawn(move || {
+                {
+                    let mut ready = s_bg.0.lock().unwrap();
+                    *ready = true;
+                    s_bg.1.notify_all();
+                }
+                let _hold = crate::driver_gate::GroupHold::enter(
+                    crate::driver_gate::GroupMode::GraphSubmit,
+                );
+                a_bg.store(true, Ordering::Release);
+            });
             {
-                let mut ready = s_bg.0.lock().unwrap();
-                *ready = true;
-                s_bg.1.notify_all();
+                let mut ready = started.0.lock().unwrap();
+                while !*ready {
+                    ready = started.1.wait(ready).unwrap();
+                }
             }
-            let _hold =
-                crate::driver_gate::GroupHold::enter(crate::driver_gate::GroupMode::GraphSubmit);
-            a_bg.store(true, Ordering::Release);
-        });
-        {
-            let mut ready = started.0.lock().unwrap();
-            while !*ready {
-                ready = started.1.wait(ready).unwrap();
-            }
-        }
-        let entered_while_unmapping = side_a_entered.load(Ordering::Acquire);
-        leave_seg.wait();
-        let (res, rw, kern) = unmapper
-            .join()
-            .expect("per-segment unmap thread must not panic");
-        side_a
-            .join()
-            .expect("Side-A collective_submit thread must not panic");
-        assert!(res.is_ok());
-        assert_eq!(rw, vec![true]);
-        assert_eq!(kern, vec![false]);
-        assert!(!entered_while_unmapping);
-        assert!(side_a_entered.load(Ordering::Acquire));
+            let entered_while_unmapping = side_a_entered.load(Ordering::Acquire);
+            leave_seg.wait();
+            let (res, rw, kern) = unmapper
+                .join()
+                .expect("per-segment unmap thread must not panic");
+            side_a
+                .join()
+                .expect("Side-A collective_submit thread must not panic");
+            assert!(res.is_ok());
+            assert_eq!(rw, vec![true]);
+            assert_eq!(kern, vec![false]);
+            assert!(!entered_while_unmapping);
+            assert!(side_a_entered.load(Ordering::Acquire));
 
-        // Concurrent 32-round stress: contiguous multi-segment unmaps and foreground Side-A
-        // `collective_submit` interleave cleanly with zero deadlock.
-        let start = Arc::new(Barrier::new(2));
-        let start_bg = Arc::clone(&start);
-        let stress_bg = std::thread::spawn(move || {
-            start_bg.wait();
+            // Concurrent 32-round stress: contiguous multi-segment unmaps and foreground Side-A
+            // `collective_submit` interleave cleanly with zero deadlock.
+            let start = Arc::new(Barrier::new(2));
+            let start_bg = Arc::clone(&start);
+            let stress_bg = crate::background::spawn_immediate(move |background| {
+                start_bg.wait();
+                for _ in 0..32 {
+                    let spans: Vec<(u64, usize, usize)> = (0..8)
+                        .map(|i| (0x10_0000 + (i as u64) * 0x1000, 0x1000, i))
+                        .collect();
+                    let (res, _, kern) =
+                        execute_unmap_spans_with(background, 8, Vec::new(), spans, |_, _| Ok(()));
+                    assert!(res.is_ok());
+                    assert!(kern.iter().all(|&done| done));
+                }
+            });
+            start.wait();
             for _ in 0..32 {
-                let spans: Vec<(u64, usize, usize)> = (0..8)
-                    .map(|i| (0x10_0000 + (i as u64) * 0x1000, 0x1000, i))
-                    .collect();
-                let (res, _, kern) = execute_unmap_spans_with(8, Vec::new(), spans, |_, _| Ok(()));
-                assert!(res.is_ok());
-                assert!(kern.iter().all(|&done| done));
+                let _hold = crate::driver_gate::GroupHold::enter(
+                    crate::driver_gate::GroupMode::GraphSubmit,
+                );
             }
-        });
-        start.wait();
-        for _ in 0..32 {
-            let _hold =
-                crate::driver_gate::GroupHold::enter(crate::driver_gate::GroupMode::GraphSubmit);
-        }
-        stress_bg
-            .join()
-            .expect("concurrent VMM unmap stress must succeed");
+            stress_bg
+                .join()
+                .expect("concurrent VMM unmap stress must succeed");
+        })
     }
 
     /// Regression for `#2211` P0-1:
@@ -4208,294 +4251,296 @@ mod tests {
     ///    are quarantined so zero still-mapped physical slabs ever return to `SlabPool`.
     #[test]
     fn dual_drop_defers_payloads_after_async_unmap_and_quarantines_on_leaked_range() {
-        use std::any::Any;
-        use std::sync::Mutex;
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        crate::background::run(crate::Admission::Immediate, |background| {
+            use std::any::Any;
+            use std::sync::Mutex;
+            use std::sync::atomic::{AtomicUsize, Ordering};
 
-        struct DropProbe {
-            label: &'static str,
-            events: Arc<Mutex<Vec<&'static str>>>,
-            drops: Arc<AtomicUsize>,
-            /// Simulates a `SlabLease` holding a second `Arc` reference alongside
-            /// `SegmentBacking::Owned` while `defer_backing` runs.
-            _shared_handle: Option<Arc<OwnedAllocationHandle>>,
-        }
-
-        impl Drop for DropProbe {
-            fn drop(&mut self) {
-                self.drops.fetch_add(1, Ordering::AcqRel);
-                self.events.lock().unwrap().push(self.label);
+            struct DropProbe {
+                label: &'static str,
+                events: Arc<Mutex<Vec<&'static str>>>,
+                drops: Arc<AtomicUsize>,
+                /// Simulates a `SlabLease` holding a second `Arc` reference alongside
+                /// `SegmentBacking::Owned` while `defer_backing` runs.
+                _shared_handle: Option<Arc<OwnedAllocationHandle>>,
             }
-        }
 
-        struct MockRangeTarget {
-            label: &'static str,
-            events: Arc<Mutex<Vec<&'static str>>>,
-            unmaps: Vec<(u64, usize)>,
-            adopted_raw_handles: Vec<u64>,
-            observed_backing_refcounts: Vec<usize>,
-            deferred_backings: usize,
-            payloads: Vec<Box<dyn Any + Send>>,
-            disarmed: bool,
-        }
-
-        impl MockRangeTarget {
-            fn new(label: &'static str, events: Arc<Mutex<Vec<&'static str>>>) -> Self {
-                Self {
-                    label,
-                    events,
-                    unmaps: Vec::new(),
-                    adopted_raw_handles: Vec::new(),
-                    observed_backing_refcounts: Vec::new(),
-                    deferred_backings: 0,
-                    payloads: Vec::new(),
-                    disarmed: false,
+            impl Drop for DropProbe {
+                fn drop(&mut self) {
+                    self.drops.fetch_add(1, Ordering::AcqRel);
+                    self.events.lock().unwrap().push(self.label);
                 }
             }
-        }
 
-        impl RangeDropTarget for MockRangeTarget {
-            fn defer_unmap(&mut self, addr: u64, len: usize) {
-                self.unmaps.push((addr, len));
+            struct MockRangeTarget {
+                label: &'static str,
+                events: Arc<Mutex<Vec<&'static str>>>,
+                unmaps: Vec<(u64, usize)>,
+                adopted_raw_handles: Vec<u64>,
+                observed_backing_refcounts: Vec<usize>,
+                deferred_backings: usize,
+                payloads: Vec<Box<dyn Any + Send>>,
+                disarmed: bool,
             }
 
-            fn defer_backing(
-                &mut self,
-                backing: SegmentBacking,
-                _reservation: Option<crate::private::PrivateReservation>,
-            ) {
-                self.deferred_backings += 1;
-                if let SegmentBacking::Owned(handle) = backing {
-                    self.observed_backing_refcounts
-                        .push(Arc::strong_count(&handle));
-                    if let Some(unique) = Arc::into_inner(handle) {
-                        // Disarm sentinel raw handle so no real `cuMemRelease` runs on CPU.
-                        self.adopted_raw_handles.push(unique.into_raw());
+            impl MockRangeTarget {
+                fn new(label: &'static str, events: Arc<Mutex<Vec<&'static str>>>) -> Self {
+                    Self {
+                        label,
+                        events,
+                        unmaps: Vec::new(),
+                        adopted_raw_handles: Vec::new(),
+                        observed_backing_refcounts: Vec::new(),
+                        deferred_backings: 0,
+                        payloads: Vec::new(),
+                        disarmed: false,
                     }
                 }
             }
 
-            fn defer_payload<T: Send + 'static>(&mut self, payload: T) {
-                self.payloads.push(Box::new(payload));
-            }
-
-            fn disarm(&mut self) {
-                self.disarmed = true;
-                self.unmaps.clear();
-                let payloads = std::mem::take(&mut self.payloads);
-                if !payloads.is_empty() {
-                    reclaim::quarantine(payloads);
+            impl RangeDropTarget for MockRangeTarget {
+                fn defer_unmap(&mut self, addr: u64, len: usize) {
+                    self.unmaps.push((addr, len));
                 }
-            }
-        }
 
-        impl Drop for MockRangeTarget {
-            fn drop(&mut self) {
-                if self.disarmed {
-                    return;
-                }
-                let label = self.label;
-                let events = Arc::clone(&self.events);
-                let had_unmaps = !self.unmaps.is_empty();
-                let payloads = std::mem::take(&mut self.payloads);
-                reclaim::defer(move || {
-                    if had_unmaps {
-                        events.lock().unwrap().push(label);
+                fn defer_backing(
+                    &mut self,
+                    backing: SegmentBacking,
+                    _reservation: Option<crate::private::PrivateReservation>,
+                ) {
+                    self.deferred_backings += 1;
+                    if let SegmentBacking::Owned(handle) = backing {
+                        self.observed_backing_refcounts
+                            .push(Arc::strong_count(&handle));
+                        if let Some(unique) = Arc::into_inner(handle) {
+                            // Disarm sentinel raw handle so no real `cuMemRelease` runs on CPU.
+                            self.adopted_raw_handles.push(unique.into_raw());
+                        }
                     }
-                    drop(payloads);
-                    Ok(())
-                });
+                }
+
+                fn defer_payload<T: Send + 'static>(&mut self, payload: T) {
+                    self.payloads.push(Box::new(payload));
+                }
+
+                fn disarm(&mut self) {
+                    self.disarmed = true;
+                    self.unmaps.clear();
+                    let payloads = std::mem::take(&mut self.payloads);
+                    if !payloads.is_empty() {
+                        reclaim::quarantine(payloads);
+                    }
+                }
             }
-        }
 
-        let make_probe_table = |device: DeviceId,
-                                kernel_base: u64,
-                                rw_base: u64,
-                                events: &Arc<Mutex<Vec<&'static str>>>,
-                                drops: &Arc<AtomicUsize>| {
-            let g = 2usize << 20;
-            let (plans, _, _) = compute_dual_layout(
-                &[
-                    (g, SegmentKind::DualReadOnly),
-                    (g, SegmentKind::DualReadOnly),
-                ],
-                g,
-            )
-            .unwrap();
-            let mut table = DualSlotTable::<DropProbe>::new(
-                device,
-                kernel_base,
-                Some(rw_base),
-                Arc::from([device]),
-                plans,
-            )
-            .unwrap();
-            let mut shared_handles = Vec::new();
-            for i in 0..2 {
-                // SAFETY: sentinel raw handle is disarmed before drop (`into_raw`) or quarantined.
-                let shared =
-                    Arc::new(unsafe { OwnedAllocationHandle::from_raw(0x7000 + i as u64) });
-                shared_handles.push(Arc::clone(&shared));
-                let seg = &mut table.segments[i];
-                let k_addr = kernel_base + seg.kernel_offset as u64;
-                let r_addr = rw_base + seg.rw_offset.unwrap() as u64;
-                seg.kernel_mapped = true;
-                seg.rw_mapped = true;
-                seg.backing = Some(SegmentBacking::Owned(Arc::clone(&shared)));
-                seg.kernel_region =
-                    Some(Region::map(device, k_addr, g, RegionAccess::ReadOnly).unwrap());
-                seg.rw_region =
-                    Some(Region::map(device, r_addr, g, RegionAccess::ReadWrite).unwrap());
-                seg.payload = Some(DropProbe {
-                    label: "payload_drop",
-                    events: Arc::clone(events),
-                    drops: Arc::clone(drops),
-                    _shared_handle: Some(shared),
-                });
+            impl Drop for MockRangeTarget {
+                fn drop(&mut self) {
+                    if self.disarmed {
+                        return;
+                    }
+                    let label = self.label;
+                    let events = Arc::clone(&self.events);
+                    let had_unmaps = !self.unmaps.is_empty();
+                    let payloads = std::mem::take(&mut self.payloads);
+                    reclaim::defer(move |_background| {
+                        if had_unmaps {
+                            events.lock().unwrap().push(label);
+                        }
+                        drop(payloads);
+                        Ok(())
+                    });
+                }
             }
-            // Add one parked segment carrying a payload as well.
-            // SAFETY: sentinel raw handle is disarmed via `into_raw` or quarantined before drop.
-            let parked_shared = Arc::new(unsafe { OwnedAllocationHandle::from_raw(0x7009) });
-            shared_handles.push(Arc::clone(&parked_shared));
-            table.parked.push_back(ParkedSegment {
-                bytes: g,
-                backing: SegmentBacking::Owned(Arc::clone(&parked_shared)),
-                reservation: None,
-                payload: Some(DropProbe {
-                    label: "payload_drop",
-                    events: Arc::clone(events),
-                    drops: Arc::clone(drops),
-                    _shared_handle: Some(parked_shared),
-                }),
-            });
-            (table, shared_handles)
-        };
 
-        let test_scope = crate::context::TestDeviceScope::new();
-        let _entered = test_scope.enter();
+            let make_probe_table = |device: DeviceId,
+                                    kernel_base: u64,
+                                    rw_base: u64,
+                                    events: &Arc<Mutex<Vec<&'static str>>>,
+                                    drops: &Arc<AtomicUsize>| {
+                let g = 2usize << 20;
+                let (plans, _, _) = compute_dual_layout(
+                    &[
+                        (g, SegmentKind::DualReadOnly),
+                        (g, SegmentKind::DualReadOnly),
+                    ],
+                    g,
+                )
+                .unwrap();
+                let mut table = DualSlotTable::<DropProbe>::new(
+                    device,
+                    kernel_base,
+                    Some(rw_base),
+                    Arc::from([device]),
+                    plans,
+                )
+                .unwrap();
+                let mut shared_handles = Vec::new();
+                for i in 0..2 {
+                    // SAFETY: sentinel raw handle is disarmed before drop (`into_raw`) or quarantined.
+                    let shared =
+                        Arc::new(unsafe { OwnedAllocationHandle::from_raw(0x7000 + i as u64) });
+                    shared_handles.push(Arc::clone(&shared));
+                    let seg = &mut table.segments[i];
+                    let k_addr = kernel_base + seg.kernel_offset as u64;
+                    let r_addr = rw_base + seg.rw_offset.unwrap() as u64;
+                    seg.kernel_mapped = true;
+                    seg.rw_mapped = true;
+                    seg.backing = Some(SegmentBacking::Owned(Arc::clone(&shared)));
+                    seg.kernel_region =
+                        Some(Region::map(device, k_addr, g, RegionAccess::ReadOnly).unwrap());
+                    seg.rw_region =
+                        Some(Region::map(device, r_addr, g, RegionAccess::ReadWrite).unwrap());
+                    seg.payload = Some(DropProbe {
+                        label: "payload_drop",
+                        events: Arc::clone(events),
+                        drops: Arc::clone(drops),
+                        _shared_handle: Some(shared),
+                    });
+                }
+                // Add one parked segment carrying a payload as well.
+                // SAFETY: sentinel raw handle is disarmed via `into_raw` or quarantined before drop.
+                let parked_shared = Arc::new(unsafe { OwnedAllocationHandle::from_raw(0x7009) });
+                shared_handles.push(Arc::clone(&parked_shared));
+                table.parked.push_back(ParkedSegment {
+                    bytes: g,
+                    backing: SegmentBacking::Owned(Arc::clone(&parked_shared)),
+                    reservation: None,
+                    payload: Some(DropProbe {
+                        label: "payload_drop",
+                        events: Arc::clone(events),
+                        drops: Arc::clone(drops),
+                        _shared_handle: Some(parked_shared),
+                    }),
+                });
+                (table, shared_handles)
+            };
 
-        // Case 1 (Mechanism A): normal drop keeps every `DropProbe` alive across `defer_backing`
-        // (refcount == 3: `backing` + `DropProbe` + `external_refs`, proving `plan.payloads` did
-        // not drop before `defer_backing`) and drops payloads on single-threaded FIFO
-        // `cuda-reclaim` strictly after `rw_unmap` and `kernel_unmap`.
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let drops = Arc::new(AtomicUsize::new(0));
-        let (mut table, external_refs) =
-            make_probe_table(DeviceId(0), 0x10_0000_0000, 0x20_0000_0000, &events, &drops);
-        let mut mock_rw = MockRangeTarget::new("rw_unmap", Arc::clone(&events));
-        let mut mock_kernel = MockRangeTarget::new("kernel_unmap", Arc::clone(&events));
-        let plan = table.drain_for_drop();
-        assert_eq!(plan.payloads.len(), 3);
-        dispatch_dual_drop_plan(plan, Some(&mut mock_rw), &mut mock_kernel);
-        assert!(
-            mock_kernel.adopted_raw_handles.is_empty(),
-            "pooled handles must not be adopted for cuMemRelease while payloads are alive"
-        );
-        assert_eq!(
-            mock_kernel.observed_backing_refcounts,
-            vec![3, 3, 3],
-            "plan.payloads must remain alive throughout defer_backing"
-        );
-        assert_eq!(mock_kernel.deferred_backings, 3);
-        assert_eq!(mock_kernel.payloads.len(), 1);
-        assert_eq!(
-            drops.load(Ordering::Acquire),
-            0,
-            "DualMapping::drop must NOT drop caller payloads synchronously before async unmap"
-        );
-        // Drop `mock_rw` first, then `mock_kernel` (exact field drop order of `DualMapping<P>`).
-        drop(mock_rw);
-        drop(mock_kernel);
-        reclaim::flush().expect("reclaimer flush succeeds");
-        assert_eq!(drops.load(Ordering::Acquire), 3);
-        assert_eq!(
-            *events.lock().unwrap(),
-            vec![
-                "rw_unmap",
-                "kernel_unmap",
-                "payload_drop",
-                "payload_drop",
-                "payload_drop",
-            ]
-        );
-        for handle in external_refs {
-            let _ = Arc::into_inner(handle).unwrap().into_raw();
-        }
+            let test_scope = crate::context::TestDeviceScope::new();
+            let _entered = test_scope.enter();
 
-        // Case 2 (Mechanism B — rw_range leaked): making segment 0's `rw_region` fail
-        // `release_owned` triggers `rw_range.disarm()` -> ALL 3 payloads (including authorized
-        // segment 1 and parked segment) MUST be quarantined (0 drops even after `reclaim::flush()`).
-        let events_rw = Arc::new(Mutex::new(Vec::new()));
-        let drops_rw = Arc::new(AtomicUsize::new(0));
-        let (mut table_rw, ext_rw) = make_probe_table(
-            DeviceId(1),
-            0x30_0000_0000,
-            0x40_0000_0000,
-            &events_rw,
-            &drops_rw,
-        );
-        table_rw.segments[0]
-            .rw_region
-            .take()
-            .unwrap()
-            .release_owned()
-            .unwrap();
-        table_rw.segments[0].rw_region = Some(Region::unknown_for_test(DeviceId(1)));
-        let mut mock_rw = MockRangeTarget::new("rw_unmap", Arc::clone(&events_rw));
-        let mut mock_kernel = MockRangeTarget::new("kernel_unmap", Arc::clone(&events_rw));
-        let plan_rw = table_rw.drain_for_drop();
-        assert!(plan_rw.rw_leaked && !plan_rw.kernel_leaked);
-        dispatch_dual_drop_plan(plan_rw, Some(&mut mock_rw), &mut mock_kernel);
-        assert!(mock_rw.disarmed);
-        assert!(!mock_kernel.disarmed);
-        assert_eq!(mock_kernel.deferred_backings, 0);
-        assert!(mock_kernel.payloads.is_empty());
-        drop(mock_rw);
-        drop(mock_kernel);
-        reclaim::flush().expect("reclaimer flush succeeds");
-        assert_eq!(
-            drops_rw.load(Ordering::Acquire),
-            0,
-            "leaked rw_range must quarantine ALL segment & parked payloads to prevent SlabPool aliasing"
-        );
-        // External refs stay quarantined alongside the leaked backings (never calling CUDA).
-        reclaim::quarantine(ext_rw);
+            // Case 1 (Mechanism A): normal drop keeps every `DropProbe` alive across `defer_backing`
+            // (refcount == 3: `backing` + `DropProbe` + `external_refs`, proving `plan.payloads` did
+            // not drop before `defer_backing`) and drops payloads on single-threaded FIFO
+            // `cuda-reclaim` strictly after `rw_unmap` and `kernel_unmap`.
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let drops = Arc::new(AtomicUsize::new(0));
+            let (mut table, external_refs) =
+                make_probe_table(DeviceId(0), 0x10_0000_0000, 0x20_0000_0000, &events, &drops);
+            let mut mock_rw = MockRangeTarget::new("rw_unmap", Arc::clone(&events));
+            let mut mock_kernel = MockRangeTarget::new("kernel_unmap", Arc::clone(&events));
+            let plan = table.drain_for_drop();
+            assert_eq!(plan.payloads.len(), 3);
+            dispatch_dual_drop_plan(plan, Some(&mut mock_rw), &mut mock_kernel);
+            assert!(
+                mock_kernel.adopted_raw_handles.is_empty(),
+                "pooled handles must not be adopted for cuMemRelease while payloads are alive"
+            );
+            assert_eq!(
+                mock_kernel.observed_backing_refcounts,
+                vec![3, 3, 3],
+                "plan.payloads must remain alive throughout defer_backing"
+            );
+            assert_eq!(mock_kernel.deferred_backings, 3);
+            assert_eq!(mock_kernel.payloads.len(), 1);
+            assert_eq!(
+                drops.load(Ordering::Acquire),
+                0,
+                "DualMapping::drop must NOT drop caller payloads synchronously before async unmap"
+            );
+            // Drop `mock_rw` first, then `mock_kernel` (exact field drop order of `DualMapping<P>`).
+            drop(mock_rw);
+            drop(mock_kernel);
+            reclaim::flush(background).expect("reclaimer flush succeeds");
+            assert_eq!(drops.load(Ordering::Acquire), 3);
+            assert_eq!(
+                *events.lock().unwrap(),
+                vec![
+                    "rw_unmap",
+                    "kernel_unmap",
+                    "payload_drop",
+                    "payload_drop",
+                    "payload_drop",
+                ]
+            );
+            for handle in external_refs {
+                let _ = Arc::into_inner(handle).unwrap().into_raw();
+            }
 
-        // Case 3 (Mechanism B — kernel_range leaked): making segment 0's `kernel_region` fail
-        // `release_owned` disarms `kernel_range` and quarantines ALL 3 payloads (0 drops).
-        let events_k = Arc::new(Mutex::new(Vec::new()));
-        let drops_k = Arc::new(AtomicUsize::new(0));
-        let (mut table_k, ext_k) = make_probe_table(
-            DeviceId(2),
-            0x50_0000_0000,
-            0x60_0000_0000,
-            &events_k,
-            &drops_k,
-        );
-        table_k.segments[0]
-            .kernel_region
-            .take()
-            .unwrap()
-            .release_owned()
-            .unwrap();
-        table_k.segments[0].kernel_region = Some(Region::unknown_for_test(DeviceId(2)));
-        let mut mock_rw = MockRangeTarget::new("rw_unmap", Arc::clone(&events_k));
-        let mut mock_kernel = MockRangeTarget::new("kernel_unmap", Arc::clone(&events_k));
-        let plan_k = table_k.drain_for_drop();
-        assert!(!plan_k.rw_leaked && plan_k.kernel_leaked);
-        dispatch_dual_drop_plan(plan_k, Some(&mut mock_rw), &mut mock_kernel);
-        assert!(!mock_rw.disarmed);
-        assert!(mock_kernel.disarmed);
-        assert_eq!(mock_kernel.deferred_backings, 0);
-        assert!(mock_kernel.payloads.is_empty());
-        drop(mock_rw);
-        drop(mock_kernel);
-        reclaim::flush().expect("reclaimer flush succeeds");
-        assert_eq!(
-            drops_k.load(Ordering::Acquire),
-            0,
-            "leaked kernel_range must quarantine ALL segment & parked payloads"
-        );
-        reclaim::quarantine(ext_k);
+            // Case 2 (Mechanism B — rw_range leaked): making segment 0's `rw_region` fail
+            // `release_owned` triggers `rw_range.disarm()` -> ALL 3 payloads (including authorized
+            // segment 1 and parked segment) MUST be quarantined (0 drops even after `reclaim::flush()`).
+            let events_rw = Arc::new(Mutex::new(Vec::new()));
+            let drops_rw = Arc::new(AtomicUsize::new(0));
+            let (mut table_rw, ext_rw) = make_probe_table(
+                DeviceId(1),
+                0x30_0000_0000,
+                0x40_0000_0000,
+                &events_rw,
+                &drops_rw,
+            );
+            table_rw.segments[0]
+                .rw_region
+                .take()
+                .unwrap()
+                .release_owned()
+                .unwrap();
+            table_rw.segments[0].rw_region = Some(Region::unknown_for_test(DeviceId(1)));
+            let mut mock_rw = MockRangeTarget::new("rw_unmap", Arc::clone(&events_rw));
+            let mut mock_kernel = MockRangeTarget::new("kernel_unmap", Arc::clone(&events_rw));
+            let plan_rw = table_rw.drain_for_drop();
+            assert!(plan_rw.rw_leaked && !plan_rw.kernel_leaked);
+            dispatch_dual_drop_plan(plan_rw, Some(&mut mock_rw), &mut mock_kernel);
+            assert!(mock_rw.disarmed);
+            assert!(!mock_kernel.disarmed);
+            assert_eq!(mock_kernel.deferred_backings, 0);
+            assert!(mock_kernel.payloads.is_empty());
+            drop(mock_rw);
+            drop(mock_kernel);
+            reclaim::flush(background).expect("reclaimer flush succeeds");
+            assert_eq!(
+                drops_rw.load(Ordering::Acquire),
+                0,
+                "leaked rw_range must quarantine ALL segment & parked payloads to prevent SlabPool aliasing"
+            );
+            // External refs stay quarantined alongside the leaked backings (never calling CUDA).
+            reclaim::quarantine(ext_rw);
+
+            // Case 3 (Mechanism B — kernel_range leaked): making segment 0's `kernel_region` fail
+            // `release_owned` disarms `kernel_range` and quarantines ALL 3 payloads (0 drops).
+            let events_k = Arc::new(Mutex::new(Vec::new()));
+            let drops_k = Arc::new(AtomicUsize::new(0));
+            let (mut table_k, ext_k) = make_probe_table(
+                DeviceId(2),
+                0x50_0000_0000,
+                0x60_0000_0000,
+                &events_k,
+                &drops_k,
+            );
+            table_k.segments[0]
+                .kernel_region
+                .take()
+                .unwrap()
+                .release_owned()
+                .unwrap();
+            table_k.segments[0].kernel_region = Some(Region::unknown_for_test(DeviceId(2)));
+            let mut mock_rw = MockRangeTarget::new("rw_unmap", Arc::clone(&events_k));
+            let mut mock_kernel = MockRangeTarget::new("kernel_unmap", Arc::clone(&events_k));
+            let plan_k = table_k.drain_for_drop();
+            assert!(!plan_k.rw_leaked && plan_k.kernel_leaked);
+            dispatch_dual_drop_plan(plan_k, Some(&mut mock_rw), &mut mock_kernel);
+            assert!(!mock_rw.disarmed);
+            assert!(mock_kernel.disarmed);
+            assert_eq!(mock_kernel.deferred_backings, 0);
+            assert!(mock_kernel.payloads.is_empty());
+            drop(mock_rw);
+            drop(mock_kernel);
+            reclaim::flush(background).expect("reclaimer flush succeeds");
+            assert_eq!(
+                drops_k.load(Ordering::Acquire),
+                0,
+                "leaked kernel_range must quarantine ALL segment & parked payloads"
+            );
+            reclaim::quarantine(ext_k);
+        })
     }
 }

@@ -13,6 +13,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, Weak};
 
+use crate::Background;
 use crate::memory::vmm::PhysicalAllocation;
 use crate::{DeviceId, Error, Result, lock};
 
@@ -129,18 +130,23 @@ enum SlabBackend {
 }
 
 impl SlabBackend {
-    fn allocate_slab(&self, device: DeviceId, bytes: usize) -> Result<PhysicalSlab> {
+    fn allocate_slab(
+        &self,
+        background: &Background,
+        device: DeviceId,
+        bytes: usize,
+    ) -> Result<PhysicalSlab> {
         match self {
             Self::Cuda => Ok(PhysicalSlab::cuda(PhysicalAllocation::create_private(
-                device, bytes,
+                background, device, bytes,
             )?)),
             Self::Simulated { .. } => Ok(PhysicalSlab::simulated(device, bytes)),
         }
     }
 
-    fn granularity(&self, device: DeviceId) -> Result<usize> {
+    fn granularity(&self, background: &Background, device: DeviceId) -> Result<usize> {
         match self {
-            Self::Cuda => PhysicalAllocation::granularity(device),
+            Self::Cuda => PhysicalAllocation::granularity(background, device),
             Self::Simulated { granularity, .. } => Ok(*granularity),
         }
     }
@@ -442,11 +448,15 @@ impl SlabPool {
         }
     }
 
-    fn resolve_device_params(&self, device: DeviceId) -> Result<(usize, usize)> {
+    fn resolve_device_params(
+        &self,
+        background: &Background,
+        device: DeviceId,
+    ) -> Result<(usize, usize)> {
         if let Some(&params) = lock(&self.pool).device_params.get(&device) {
             return Ok(params);
         }
-        let granularity = self.backend.granularity(device)?;
+        let granularity = self.backend.granularity(background, device)?;
         if granularity == 0 {
             return Err(Error::invalid(format!(
                 "{device} reported zero VMM granularity"
@@ -462,12 +472,22 @@ impl SlabPool {
             .or_insert((granularity, default_slab_bytes)))
     }
 
-    fn allocate_fresh(&self, device: DeviceId, slab_bytes: usize) -> Result<PhysicalSlab> {
-        self.backend.allocate_slab(device, slab_bytes)
+    fn allocate_fresh(
+        &self,
+        background: &Background,
+        device: DeviceId,
+        slab_bytes: usize,
+    ) -> Result<PhysicalSlab> {
+        self.backend.allocate_slab(background, device, slab_bytes)
     }
 
-    fn validate_bucket_size(&self, device: DeviceId, slab_bytes: usize) -> Result<(usize, usize)> {
-        let (granularity, default_slab_bytes) = self.resolve_device_params(device)?;
+    fn validate_bucket_size(
+        &self,
+        background: &Background,
+        device: DeviceId,
+        slab_bytes: usize,
+    ) -> Result<(usize, usize)> {
+        let (granularity, default_slab_bytes) = self.resolve_device_params(background, device)?;
         if slab_bytes == 0 || !slab_bytes.is_multiple_of(granularity) {
             return Err(Error::invalid(format!(
                 "slab size {slab_bytes} is not a positive multiple of the {granularity}-byte \
@@ -479,6 +499,7 @@ impl SlabPool {
 
     fn preallocate_sized(
         &self,
+        background: &Background,
         device: DeviceId,
         slab_bytes: usize,
         target_slabs: usize,
@@ -486,7 +507,8 @@ impl SlabPool {
         if target_slabs == 0 {
             return Ok(0);
         }
-        let (granularity, default_slab_bytes) = self.validate_bucket_size(device, slab_bytes)?;
+        let (granularity, default_slab_bytes) =
+            self.validate_bucket_size(background, device, slab_bytes)?;
         // Reserve the deficit under `pool` so concurrent `preallocate_sized` calls targeting the
         // same `(device, slab_bytes)` never double-allocate while still performing driver calls
         // outside the mutex.
@@ -539,7 +561,7 @@ impl SlabPool {
         // cold-start driver calls.
         let mut created = Vec::with_capacity(to_create);
         for _ in 0..to_create {
-            created.push(self.allocate_fresh(device, slab_bytes)?);
+            created.push(self.allocate_fresh(background, device, slab_bytes)?);
         }
 
         let count = created.len();
@@ -575,24 +597,30 @@ impl SlabPool {
     }
 
     /// Default adaptive coarse slab size in bytes configured for `device`.
-    pub fn slab_bytes(&self, device: DeviceId) -> Result<usize> {
-        Ok(self.resolve_device_params(device)?.1)
+    pub fn slab_bytes(&self, background: &Background, device: DeviceId) -> Result<usize> {
+        Ok(self.resolve_device_params(background, device)?.1)
     }
 
     /// Pre-allocates enough default-sized coarse slabs on `device` to cover at least
     /// `target_bytes`, returning how many new slabs were created.
-    pub fn preallocate(&self, device: DeviceId, target_bytes: usize) -> Result<usize> {
+    pub fn preallocate(
+        &self,
+        background: &Background,
+        device: DeviceId,
+        target_bytes: usize,
+    ) -> Result<usize> {
         if target_bytes == 0 {
             return Ok(0);
         }
-        let slab_bytes = self.slab_bytes(device)?;
+        let slab_bytes = self.slab_bytes(background, device)?;
         let target_slabs = target_bytes.div_ceil(slab_bytes);
-        self.preallocate_sized(device, slab_bytes, target_slabs)
+        self.preallocate_sized(background, device, slab_bytes, target_slabs)
     }
 
     /// Acquires exactly `count` default-sized coarse slabs on `device` for `epoch`.
     pub fn acquire_slabs(
         &self,
+        background: &Background,
         epoch: EpochId,
         device: DeviceId,
         count: usize,
@@ -607,8 +635,8 @@ impl SlabPool {
                 pool: Arc::downgrade(&self.pool),
             });
         }
-        let slab_bytes = self.slab_bytes(device)?;
-        self.acquire_sized(epoch, device, slab_bytes, count)
+        let slab_bytes = self.slab_bytes(background, device)?;
+        self.acquire_sized(background, epoch, device, slab_bytes, count)
     }
 
     /// Acquires exactly `count` slabs of exact granularity-aligned size `slab_bytes` on `device`
@@ -616,6 +644,7 @@ impl SlabPool {
     /// segment size with zero `cuMemCreate`/`cuMemRelease` on reuse).
     pub fn acquire_sized(
         &self,
+        background: &Background,
         epoch: EpochId,
         device: DeviceId,
         slab_bytes: usize,
@@ -631,7 +660,8 @@ impl SlabPool {
                 pool: Arc::downgrade(&self.pool),
             });
         }
-        let (granularity, default_slab_bytes) = self.validate_bucket_size(device, slab_bytes)?;
+        let (granularity, default_slab_bytes) =
+            self.validate_bucket_size(background, device, slab_bytes)?;
 
         // Phase 1: satisfy as much as possible from the matching size bucket's free list with zero
         // driver calls.
@@ -669,7 +699,7 @@ impl SlabPool {
             };
             let mut fresh = Vec::with_capacity(missing);
             for _ in 0..missing {
-                fresh.push(self.allocate_fresh(device, slab_bytes)?);
+                fresh.push(self.allocate_fresh(background, device, slab_bytes)?);
             }
             let fresh_count = fresh.len();
             let fresh_bytes: u64 = fresh.iter().map(|slab| slab.bytes() as u64).sum();
@@ -831,62 +861,72 @@ mod tests {
 
     #[test]
     fn release_free_reclaims_largest_buckets_first_and_preserves_live_leases() {
-        let pool = SlabPool::simulated(GRAN, 64 << 30, Some(4 * GRAN));
+        crate::background::run(crate::Admission::Immediate, |background| {
+            let pool = SlabPool::simulated(GRAN, 64 << 30, Some(4 * GRAN));
 
-        // Populate two distinct size buckets on DEV0 and one bucket on DEV1.
-        let small = pool.acquire_sized(EpochId(1), DEV0, GRAN, 2).unwrap();
-        let large = pool.acquire_sized(EpochId(1), DEV0, 4 * GRAN, 2).unwrap();
-        let active = pool.acquire_sized(EpochId(2), DEV0, 4 * GRAN, 1).unwrap();
-        let other_dev = pool.acquire_sized(EpochId(1), DEV1, 4 * GRAN, 1).unwrap();
+            // Populate two distinct size buckets on DEV0 and one bucket on DEV1.
+            let small = pool
+                .acquire_sized(background, EpochId(1), DEV0, GRAN, 2)
+                .unwrap();
+            let large = pool
+                .acquire_sized(background, EpochId(1), DEV0, 4 * GRAN, 2)
+                .unwrap();
+            let active = pool
+                .acquire_sized(background, EpochId(2), DEV0, 4 * GRAN, 1)
+                .unwrap();
+            let other_dev = pool
+                .acquire_sized(background, EpochId(1), DEV1, 4 * GRAN, 1)
+                .unwrap();
 
-        // Return epoch 1's slabs to the free lists while keeping epoch 2's lease active.
-        drop(small);
-        drop(large);
-        drop(other_dev);
+            // Return epoch 1's slabs to the free lists while keeping epoch 2's lease active.
+            drop(small);
+            drop(large);
+            drop(other_dev);
 
-        let before = pool.stats(DEV0);
-        assert_eq!(before.total_slabs, 5);
-        assert_eq!(before.free_slabs, 4);
-        assert_eq!(before.leased_slabs, 1);
-        assert_eq!(before.free_bytes, (2 * GRAN + 8 * GRAN) as u64);
-        assert_eq!(before.driver_releases, 0);
+            let before = pool.stats(DEV0);
+            assert_eq!(before.total_slabs, 5);
+            assert_eq!(before.free_slabs, 4);
+            assert_eq!(before.leased_slabs, 1);
+            assert_eq!(before.free_bytes, (2 * GRAN + 8 * GRAN) as u64);
+            assert_eq!(before.driver_releases, 0);
 
-        // Zero target is a no-op.
-        assert_eq!(pool.release_free(DEV0, 0), 0);
-        assert_eq!(pool.stats(DEV0).driver_releases, 0);
+            // Zero target is a no-op.
+            assert_eq!(pool.release_free(DEV0, 0), 0);
+            assert_eq!(pool.stats(DEV0).driver_releases, 0);
 
-        // Request 5 * GRAN: must drain the two 4 * GRAN slabs first (8 * GRAN >= 5 * GRAN),
-        // leaving both 1 * GRAN slabs warm and DEV1 completely untouched.
-        let freed = pool.release_free(DEV0, (5 * GRAN) as u64);
-        assert_eq!(freed, (8 * GRAN) as u64);
+            // Request 5 * GRAN: must drain the two 4 * GRAN slabs first (8 * GRAN >= 5 * GRAN),
+            // leaving both 1 * GRAN slabs warm and DEV1 completely untouched.
+            let freed = pool.release_free(DEV0, (5 * GRAN) as u64);
+            assert_eq!(freed, (8 * GRAN) as u64);
 
-        let mid = pool.stats(DEV0);
-        assert_eq!(mid.total_slabs, 3);
-        assert_eq!(mid.free_slabs, 2);
-        assert_eq!(mid.leased_slabs, 1);
-        assert_eq!(mid.free_bytes, (2 * GRAN) as u64);
-        assert_eq!(mid.leased_bytes, (4 * GRAN) as u64);
-        assert_eq!(mid.driver_releases, 2);
-        assert_eq!(pool.stats(DEV1).free_slabs, 1);
+            let mid = pool.stats(DEV0);
+            assert_eq!(mid.total_slabs, 3);
+            assert_eq!(mid.free_slabs, 2);
+            assert_eq!(mid.leased_slabs, 1);
+            assert_eq!(mid.free_bytes, (2 * GRAN) as u64);
+            assert_eq!(mid.leased_bytes, (4 * GRAN) as u64);
+            assert_eq!(mid.driver_releases, 2);
+            assert_eq!(pool.stats(DEV1).free_slabs, 1);
 
-        // Because `generation` was preserved, dropping the active lease recycles its slab back
-        // into the free list rather than releasing it to the driver.
-        drop(active);
-        let after_return = pool.stats(DEV0);
-        assert_eq!(after_return.leased_slabs, 0);
-        assert_eq!(after_return.free_slabs, 3);
-        assert_eq!(after_return.free_bytes, (6 * GRAN) as u64);
-        assert_eq!(after_return.driver_releases, 2);
+            // Because `generation` was preserved, dropping the active lease recycles its slab back
+            // into the free list rather than releasing it to the driver.
+            drop(active);
+            let after_return = pool.stats(DEV0);
+            assert_eq!(after_return.leased_slabs, 0);
+            assert_eq!(after_return.free_slabs, 3);
+            assert_eq!(after_return.free_bytes, (6 * GRAN) as u64);
+            assert_eq!(after_return.driver_releases, 2);
 
-        // `release_all_free` drains all remaining parked slabs on DEV0 without affecting DEV1.
-        let freed_rest = pool.release_all_free(DEV0);
-        assert_eq!(freed_rest, (6 * GRAN) as u64);
-        let final_dev0 = pool.stats(DEV0);
-        assert_eq!(final_dev0.total_slabs, 0);
-        assert_eq!(final_dev0.free_slabs, 0);
-        assert_eq!(final_dev0.total_physical_bytes, 0);
-        assert_eq!(final_dev0.driver_releases, 5);
-        assert_eq!(pool.stats(DEV1).free_slabs, 1);
-        assert_eq!(pool.stats(DEV1).driver_releases, 0);
+            // `release_all_free` drains all remaining parked slabs on DEV0 without affecting DEV1.
+            let freed_rest = pool.release_all_free(DEV0);
+            assert_eq!(freed_rest, (6 * GRAN) as u64);
+            let final_dev0 = pool.stats(DEV0);
+            assert_eq!(final_dev0.total_slabs, 0);
+            assert_eq!(final_dev0.free_slabs, 0);
+            assert_eq!(final_dev0.total_physical_bytes, 0);
+            assert_eq!(final_dev0.driver_releases, 5);
+            assert_eq!(pool.stats(DEV1).free_slabs, 1);
+            assert_eq!(pool.stats(DEV1).driver_releases, 0);
+        })
     }
 }

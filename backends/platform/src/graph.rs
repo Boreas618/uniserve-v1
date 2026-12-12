@@ -22,7 +22,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::driver::{self, Handle};
 use crate::sys::cuda as sys;
-use crate::{DeviceGuard, DeviceId, Error, Function, PrimaryContext, Result, Stream, reclaim};
+use crate::{
+    Background, DeviceGuard, DeviceId, Error, Function, PrimaryContext, Result, Stream, reclaim,
+};
 
 /// Process-wide leaf serializer for heavy CUDA graph driver operations
 /// (`cuGraphInstantiateWithFlags`, `cuGraphExecUpdate_v2`, `cuGraphClone`, node retargeting,
@@ -50,12 +52,13 @@ struct GraphDriverOpGuard {
 }
 
 #[track_caller]
-fn enter_graph_driver_op(tag: &'static str) -> GraphDriverOpGuard {
+fn enter_graph_driver_op(background: &Background, tag: &'static str) -> GraphDriverOpGuard {
     // The wait for the slack of online steps comes before `GRAPH_DRIVER_LOCK`: a background
     // instantiation that waits for it keeps no other thread's graph call out meanwhile.
-    let site = crate::driver_gate::await_step_slack();
-    let (lock, rank) = crate::driver_gate::enter_graph_driver(|| crate::lock(&GRAPH_DRIVER_LOCK));
-    let gate = crate::driver_gate::enter_driver_op_admitted(tag, site);
+    let site = crate::driver_gate::await_step_slack(background);
+    let (lock, rank) =
+        crate::driver_gate::enter_graph_driver(background, || crate::lock(&GRAPH_DRIVER_LOCK));
+    let gate = crate::driver_gate::enter_driver_op_admitted(background, tag, site);
     GraphDriverOpGuard {
         _gate: gate,
         _lock: lock,
@@ -103,12 +106,12 @@ impl Drop for Core {
         let (raw, context) = (self.raw as usize, self.context.clone());
         // The executable graphs' own releases are queued before this one, so
         // the template is destroyed after every executable of it.
-        reclaim::defer(move || {
+        reclaim::defer(move |background| {
             if reclaim::discarding() {
                 return Ok(());
             }
             driver::in_context(context.raw(), |driver| {
-                let _gate = enter_graph_driver_op("cuGraphDestroy");
+                let _gate = enter_graph_driver_op(background, "cuGraphDestroy");
                 driver.check(
                     // SAFETY: the graph is owned and destroyed once.
                     unsafe { driver.graph_destroy(raw as Handle) },
@@ -140,12 +143,12 @@ impl Graph {
     /// Instantiates an executable graph from this template. The template has
     /// to stay alive for the executable's node parameters to be updatable,
     /// which the returned value guarantees by holding it.
-    pub fn instantiate(&self) -> Result<GraphExec> {
+    pub fn instantiate(&self, background: &Background) -> Result<GraphExec> {
         let driver = driver::driver()?;
         let _context = self.core.context.enter()?;
         let mut raw = std::ptr::null_mut();
         {
-            let _gate = enter_graph_driver_op("cuGraphInstantiateWithFlags");
+            let _gate = enter_graph_driver_op(background, "cuGraphInstantiateWithFlags");
             driver.check(
                 // SAFETY: the template graph is live; the driver writes one
                 // executable handle to the local `raw`.
@@ -160,8 +163,8 @@ impl Graph {
     }
 
     /// The number of nodes in the graph.
-    pub fn node_count(&self) -> Result<usize> {
-        let nodes = self.nodes()?;
+    pub fn node_count(&self, background: &Background) -> Result<usize> {
+        let nodes = self.nodes(background)?;
         Ok(nodes.len())
     }
 
@@ -171,8 +174,8 @@ impl Graph {
     /// one.** Do not map an operation onto a range of indices here: a graph
     /// captured from two launches may list them in either order, and the order
     /// can differ between the capture that made it and a later read.
-    pub fn nodes(&self) -> Result<Vec<GraphNode>> {
-        let handles = self.node_handles()?;
+    pub fn nodes(&self, background: &Background) -> Result<Vec<GraphNode>> {
+        let handles = self.node_handles(background)?;
         Ok(handles
             .into_iter()
             .map(|raw| GraphNode {
@@ -198,12 +201,16 @@ impl Graph {
     ///
     /// The driver's refusal of the copy, of a node's parameters, or of a function of another
     /// context than the template's.
-    pub fn with_functions(&self, functions: &[(&Function, Retarget<'_>)]) -> Result<(Self, usize)> {
+    pub fn with_functions(
+        &self,
+        background: &Background,
+        functions: &[(&Function, Retarget<'_>)],
+    ) -> Result<(Self, usize)> {
         let driver = driver::driver()?;
         let _context = self.core.context.enter()?;
         let mut raw = std::ptr::null_mut();
         {
-            let _gate = enter_graph_driver_op("cuGraphClone");
+            let _gate = enter_graph_driver_op(background, "cuGraphClone");
             driver.check(
                 // SAFETY: the template is live; the driver writes the copy's handle to `raw`.
                 unsafe { driver.graph_clone(&mut raw, self.core.raw) },
@@ -219,13 +226,13 @@ impl Graph {
             }),
         };
 
-        let nodes = self.node_handles()?;
+        let nodes = self.node_handles(background)?;
         let mut replaced = 0;
         for node in nodes {
             // Release `driver_gate` and `GRAPH_DRIVER_LOCK` after each template node so
             // multi-hundred-node retargets let foreground serving collectives interleave at
             // single-node granularity.
-            let _gate = enter_graph_driver_op("Graph::with_functions");
+            let _gate = enter_graph_driver_op(background, "Graph::with_functions");
             let mut kind = 0;
             driver.check(
                 // SAFETY: the node belongs to this live template.
@@ -272,12 +279,12 @@ impl Graph {
     }
 
     /// The graph's node handles, in the driver's order.
-    fn node_handles(&self) -> Result<Vec<Handle>> {
+    fn node_handles(&self, background: &Background) -> Result<Vec<Handle>> {
         let driver = driver::driver()?;
         let _context = self.core.context.enter()?;
         let mut count = 0usize;
         {
-            let _gate = enter_graph_driver_op("cuGraphGetNodes");
+            let _gate = enter_graph_driver_op(background, "cuGraphGetNodes");
             driver.check(
                 // SAFETY: a null node array asks only for the count.
                 unsafe {
@@ -291,7 +298,7 @@ impl Graph {
         }
         let mut nodes = vec![std::ptr::null_mut(); count];
         {
-            let _gate = enter_graph_driver_op("cuGraphGetNodes");
+            let _gate = enter_graph_driver_op(background, "cuGraphGetNodes");
             driver.check(
                 // SAFETY: the array holds `count` handles, which the driver fills.
                 unsafe { (driver.graph_get_nodes)(self.core.raw, nodes.as_mut_ptr(), &mut count) },
@@ -334,12 +341,12 @@ impl GraphNode {
     /// What work the node does (`cuGraphNodeGetType`): the capture of an
     /// operation may add other nodes than kernels, such as a copy of a constant
     /// or the empty node that joins dependencies.
-    pub fn kind(&self) -> Result<GraphNodeKind> {
+    pub fn kind(&self, background: &Background) -> Result<GraphNodeKind> {
         let driver = driver::driver()?;
         let _context = self.core.context.enter()?;
         let mut kind = 0;
         {
-            let _gate = enter_graph_driver_op("cuGraphNodeGetType");
+            let _gate = enter_graph_driver_op(background, "cuGraphNodeGetType");
             driver.check(
                 // SAFETY: the node belongs to a graph that is live.
                 unsafe { (driver.graph_node_get_type)(self.raw, &mut kind) },
@@ -422,7 +429,7 @@ impl GraphExec {
     /// # Errors
     ///
     /// The driver's refusal, with the update's result code when it states one.
-    pub fn update(&self, graph: &Graph) -> Result<()> {
+    pub fn update(&self, background: &Background, graph: &Graph) -> Result<()> {
         let driver = driver::driver()?;
         let _context = self.core.context.enter()?;
         let mut info = driver::ExecUpdateInfo {
@@ -431,7 +438,7 @@ impl GraphExec {
             error_from_node: std::ptr::null_mut(),
         };
         let checked = {
-            let _gate = enter_graph_driver_op("cuGraphExecUpdate_v2");
+            let _gate = enter_graph_driver_op(background, "cuGraphExecUpdate_v2");
             driver.check(
                 // SAFETY: both handles are live while their values are; the driver writes the
                 // result into the local `info`.
@@ -457,12 +464,12 @@ impl Drop for GraphExec {
         let (core, raw) = (Arc::clone(&self.core), self.raw as usize);
         // Queued before the template's own release, which the `core` clone
         // keeps from happening first.
-        reclaim::defer(move || {
+        reclaim::defer(move |background| {
             if reclaim::discarding() {
                 return Ok(());
             }
             let result = driver::in_context(core.context.raw(), |driver| {
-                let _gate = enter_graph_driver_op("cuGraphExecDestroy");
+                let _gate = enter_graph_driver_op(background, "cuGraphExecDestroy");
                 driver.check(
                     // SAFETY: the executable is owned and destroyed once.
                     unsafe { driver.graph_exec_destroy(raw as Handle) },
@@ -523,7 +530,7 @@ impl CaptureMode {
 
 impl Capture {
     /// Begins capturing `stream` in `mode`.
-    pub fn begin(stream: &Stream, mode: CaptureMode) -> Result<Self> {
+    pub fn begin(background: &Background, stream: &Stream, mode: CaptureMode) -> Result<Self> {
         if stream.is_green_context() {
             return Err(Error::invalid(
                 "CUDA graph capture is prohibited on background Green Context streams \
@@ -532,13 +539,14 @@ impl Capture {
         }
         let context = PrimaryContext::retain(stream.device())?;
         let guard = context.enter()?;
-        let capture_gate = crate::driver_gate::enter_capture();
+        let capture_gate = crate::driver_gate::enter_capture(background);
         let driver = driver::driver()?;
         // RAII guard ensures `stream` is never left stuck in capture mode if
         // `capture_info` fails or reports a non-active capture status.
         struct EndOnError<'a> {
             driver: &'static driver::Driver,
             stream: &'a Stream,
+            context: PrimaryContext,
             active: bool,
         }
         impl Drop for EndOnError<'_> {
@@ -554,9 +562,8 @@ impl Capture {
                         .stream_end_capture(self.stream.handle(), &mut raw)
                 };
                 if status == sys::CUDA_SUCCESS && !raw.is_null() {
-                    let _gate = enter_graph_driver_op("cuGraphDestroy");
-                    // SAFETY: `cuStreamEndCapture` transferred ownership of `raw` to us on unwind.
-                    let _ = unsafe { self.driver.graph_destroy(raw) };
+                    // `cuStreamEndCapture` transferred ownership of `raw` to us on unwind.
+                    destroy_later(raw, self.context.clone());
                 }
             }
         }
@@ -570,6 +577,7 @@ impl Capture {
         let mut rollback = EndOnError {
             driver,
             stream,
+            context: context.clone(),
             active: true,
         };
 
@@ -640,13 +648,33 @@ impl Drop for Capture {
                 if raw == self.core.raw {
                     self.core.owned.store(true, Ordering::Release);
                 } else {
-                    let _gate = enter_graph_driver_op("cuGraphDestroy");
-                    // SAFETY: `raw` is a newly returned owned graph handle distinct from `self.core`.
-                    let _ = unsafe { driver.graph_destroy(raw) };
+                    // `raw` is a newly returned owned graph handle distinct from `self.core`.
+                    destroy_later(raw, self.core.context.clone());
                 }
             }
         }
     }
+}
+
+/// Destroys `raw`, a graph a capture ended with that nothing owns, on the release thread: a
+/// capture's guard drops on its capturing thread, which `cuGraphDestroy` must not hold the
+/// driver's resource lock on ([`crate::Background`]).
+fn destroy_later(raw: Handle, context: PrimaryContext) {
+    let raw = raw as usize;
+    reclaim::defer(move |background| {
+        if reclaim::discarding() {
+            return Ok(());
+        }
+        driver::in_context(context.raw(), |driver| {
+            let _gate = enter_graph_driver_op(background, "cuGraphDestroy");
+            driver.check(
+                // SAFETY: the capture's end transferred the graph to this call, which destroys
+                // it once.
+                unsafe { driver.graph_destroy(raw as Handle) },
+                "cuGraphDestroy",
+            )
+        })
+    });
 }
 
 /// Snapshot of a capturing stream's status, template graph, frontier nodes, and dependency edges.
@@ -991,93 +1019,97 @@ mod tests {
 
     #[test]
     fn graph_driver_op_serializes_concurrent_ranks_and_defers_to_collective_submit() {
-        const RANKS: usize = 4;
-        const ROUNDS: usize = 32;
+        crate::background::run(crate::Admission::Immediate, |background| {
+            const RANKS: usize = 4;
+            const ROUNDS: usize = 32;
 
-        // 1. Multi-rank serialization under distinct per-device measurement windows:
-        //    proves `lock_device_window(device) < GRAPH_DRIVER_LOCK < driver_gate` is acyclic and
-        //    never stacks `active_b > 1` on `driver_gate` when 4 local ranks instantiate together.
-        let active = Arc::new(AtomicUsize::new(0));
-        let peak = Arc::new(AtomicUsize::new(0));
-        let start = Arc::new(Barrier::new(RANKS + 1));
+            // 1. Multi-rank serialization under distinct per-device measurement windows:
+            //    proves `lock_device_window(device) < GRAPH_DRIVER_LOCK < driver_gate` is acyclic and
+            //    never stacks `active_b > 1` on `driver_gate` when 4 local ranks instantiate together.
+            let active = Arc::new(AtomicUsize::new(0));
+            let peak = Arc::new(AtomicUsize::new(0));
+            let start = Arc::new(Barrier::new(RANKS + 1));
 
-        let test_scope = crate::context::TestDeviceScope::new();
-        std::thread::scope(|scope| {
-            let mut workers = Vec::with_capacity(RANKS);
-            for ordinal in 0..RANKS {
-                let active = Arc::clone(&active);
-                let peak = Arc::clone(&peak);
-                let start = Arc::clone(&start);
-                let worker_scope = test_scope.clone();
-                workers.push(scope.spawn(move || {
-                    let _entered = worker_scope.enter();
-                    let device = DeviceId(ordinal as i32);
+            let test_scope = crate::context::TestDeviceScope::new();
+            std::thread::scope(|scope| {
+                let mut workers = Vec::with_capacity(RANKS);
+                for ordinal in 0..RANKS {
+                    let active = Arc::clone(&active);
+                    let peak = Arc::clone(&peak);
+                    let start = Arc::clone(&start);
+                    let worker_scope = test_scope.clone();
+                    workers.push(background.spawn_scoped(scope, move |background| {
+                        let _entered = worker_scope.enter();
+                        let device = DeviceId(ordinal as i32);
+                        start.wait();
+                        for _ in 0..ROUNDS {
+                            let _window =
+                                crate::memory::private::lock_device_window(background, device);
+                            let _op =
+                                enter_graph_driver_op(background, "cuGraphInstantiateWithFlags");
+                            let now = active.fetch_add(1, Ordering::AcqRel) + 1;
+                            peak.fetch_max(now, Ordering::AcqRel);
+                            active.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }));
+                }
+
+                // Concurrent foreground Side-A `GroupHold(GraphSubmit)` interleaved across the same rounds.
+                let serving = scope.spawn(move || {
                     start.wait();
                     for _ in 0..ROUNDS {
-                        let _window = crate::memory::private::lock_device_window(device);
-                        let _op = enter_graph_driver_op("cuGraphInstantiateWithFlags");
-                        let now = active.fetch_add(1, Ordering::AcqRel) + 1;
-                        peak.fetch_max(now, Ordering::AcqRel);
-                        active.fetch_sub(1, Ordering::AcqRel);
+                        let _hold = crate::driver_gate::GroupHold::enter(
+                            crate::driver_gate::GroupMode::GraphSubmit,
+                        );
                     }
-                }));
-            }
+                });
 
-            // Concurrent foreground Side-A `GroupHold(GraphSubmit)` interleaved across the same rounds.
-            let serving = scope.spawn(move || {
-                start.wait();
-                for _ in 0..ROUNDS {
-                    let _hold = crate::driver_gate::GroupHold::enter(
-                        crate::driver_gate::GroupMode::GraphSubmit,
-                    );
+                for worker in workers {
+                    worker.join().expect("rank graph worker must not panic");
                 }
+                serving
+                    .join()
+                    .expect("serving collective thread must not panic");
+            });
+            assert_eq!(peak.load(Ordering::Acquire), 1);
+
+            // 2. Foreground Side-A priority: while a live `GroupHold(GraphSubmit)` holds Side A, an
+            //    incoming `enter_graph_driver_op` must wait cleanly without starving a second Side-A
+            //    `graph_launch` entry, then proceed immediately once Side A exits.
+            let state = Arc::new((Mutex::new(false), Condvar::new()));
+            let graph_entered = Arc::new(AtomicBool::new(false));
+
+            let submit_hold =
+                crate::driver_gate::GroupHold::acquire(crate::driver_gate::GroupMode::GraphSubmit);
+            let bg_state = Arc::clone(&state);
+            let bg_entered = Arc::clone(&graph_entered);
+            let bg = crate::background::spawn_immediate(move |background| {
+                {
+                    let mut ready = bg_state.0.lock().unwrap();
+                    *ready = true;
+                    bg_state.1.notify_all();
+                }
+                let _op = enter_graph_driver_op(background, "cuGraphInstantiateWithFlags");
+                bg_entered.store(true, Ordering::Release);
             });
 
-            for worker in workers {
-                worker.join().expect("rank graph worker must not panic");
-            }
-            serving
-                .join()
-                .expect("serving collective thread must not panic");
-        });
-        assert_eq!(peak.load(Ordering::Acquire), 1);
-
-        // 2. Foreground Side-A priority: while a live `GroupHold(GraphSubmit)` holds Side A, an
-        //    incoming `enter_graph_driver_op` must wait cleanly without starving a second Side-A
-        //    `graph_launch` entry, then proceed immediately once Side A exits.
-        let state = Arc::new((Mutex::new(false), Condvar::new()));
-        let graph_entered = Arc::new(AtomicBool::new(false));
-
-        let submit_hold =
-            crate::driver_gate::GroupHold::acquire(crate::driver_gate::GroupMode::GraphSubmit);
-        let bg_state = Arc::clone(&state);
-        let bg_entered = Arc::clone(&graph_entered);
-        let bg = std::thread::spawn(move || {
             {
-                let mut ready = bg_state.0.lock().unwrap();
-                *ready = true;
-                bg_state.1.notify_all();
+                let mut ready = state.0.lock().unwrap();
+                while !*ready {
+                    ready = state.1.wait(ready).unwrap();
+                }
             }
-            let _op = enter_graph_driver_op("cuGraphInstantiateWithFlags");
-            bg_entered.store(true, Ordering::Release);
-        });
+            // A second concurrent Side-A graph launch must not block while `GroupHold` is held,
+            // and the background graph op must not have entered yet.
+            let _nested_launch = crate::driver_gate::enter_graph_launch();
+            let entered_while_side_a_held = graph_entered.load(Ordering::Acquire);
+            drop(_nested_launch);
+            drop(submit_hold);
 
-        {
-            let mut ready = state.0.lock().unwrap();
-            while !*ready {
-                ready = state.1.wait(ready).unwrap();
-            }
-        }
-        // A second concurrent Side-A graph launch must not block while `GroupHold` is held,
-        // and the background graph op must not have entered yet.
-        let _nested_launch = crate::driver_gate::enter_graph_launch();
-        let entered_while_side_a_held = graph_entered.load(Ordering::Acquire);
-        drop(_nested_launch);
-        drop(submit_hold);
-
-        bg.join()
-            .expect("background graph op must finish after Side A exits");
-        assert!(!entered_while_side_a_held);
-        assert!(graph_entered.load(Ordering::Acquire));
+            bg.join()
+                .expect("background graph op must finish after Side A exits");
+            assert!(!entered_while_side_a_held);
+            assert!(graph_entered.load(Ordering::Acquire));
+        })
     }
 }

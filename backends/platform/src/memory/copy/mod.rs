@@ -16,6 +16,7 @@
 mod pitched;
 mod sm;
 
+use crate::Background;
 use crate::driver::driver;
 use crate::memory::lease::{Access, CopyDst, Event, Keeper, Lease, Memory, Recording};
 use crate::sys::cuda as sys;
@@ -164,6 +165,7 @@ const PAGEABLE_ASYNC_STAGE_BYTES: usize = 64 * 1024;
 /// [`Error::InvalidArgument`] when the lengths differ; [`Error::Capturing`] on a capturing stream;
 /// the driver's refusal.
 pub fn copy_from_host<A: Access>(
+    background: &Background,
     to: &Lease<A>,
     from: &[u8],
     stream: &Stream,
@@ -184,7 +186,7 @@ pub fn copy_from_host<A: Access>(
         // Stage through a pinned buffer from the pinned slab pool (O(1) alloc/free, zero runtime
         // `cuMemHostAlloc`/`cuMemFreeHost`) so the H2D transfer stays purely asynchronous on
         // `stream` without synchronizing or busy-spinning inside `cuMemcpyAsync`.
-        let mut staged = crate::PinnedBuffer::new(stream.device(), from.len())?;
+        let mut staged = crate::PinnedBuffer::new(background, stream.device(), from.len())?;
         // SAFETY: `staged` is freshly carved and not yet visible to any GPU stream.
         unsafe { staged.as_mut_slice() }.copy_from_slice(from);
         let staged = std::sync::Arc::new(staged);
@@ -205,7 +207,12 @@ pub fn copy_from_host<A: Access>(
 ///
 /// [`Error::InvalidArgument`] when the lengths differ; [`Error::Capturing`] on a capturing stream;
 /// the driver's refusal, or a device fault reported for the work the stream held.
-pub fn copy_to_host(to: &mut [u8], from: &Lease, stream: &Stream) -> Result<()> {
+pub fn copy_to_host(
+    background: &Background,
+    to: &mut [u8],
+    from: &Lease,
+    stream: &Stream,
+) -> Result<()> {
     require_same_length(to.len() as u64, from.bytes())?;
     stream.require_eager(ENTRY_CALL)?;
     if to.is_empty() {
@@ -216,7 +223,7 @@ pub fn copy_to_host(to: &mut [u8], from: &Lease, stream: &Stream) -> Result<()> 
     // Bounce through a pinned buffer from the pinned slab pool and wait via an OS-blocking stream
     // point (`CU_EVENT_BLOCKING_SYNC`) so D2H readback never busy-spins inside synchronous
     // pageable `cuMemcpyAsync`.
-    let staged = crate::PinnedBuffer::new(stream.device(), to.len())?;
+    let staged = crate::PinnedBuffer::new(background, stream.device(), to.len())?;
     // SAFETY: `staged` is live and exclusively owned until the blocking point below completes.
     unsafe { memcpy_async(staged.address(), from.address(), to.len(), stream) }?;
     Point::record_blocking(stream)?.wait()?;

@@ -944,13 +944,14 @@ pub(crate) mod tests {
 
         /// Capture `count` fills of `storage` on `stream` into a graph.
         fn captured(
+            background: &crate::Background,
             storage: &DeviceAllocation,
             stream: &Stream,
             count: usize,
         ) -> Result<GraphExec> {
-            let capture = Capture::begin(stream, CaptureMode::Relaxed)?;
+            let capture = Capture::begin(background, stream, CaptureMode::Relaxed)?;
             fill(storage, stream, count)?;
-            capture.end()?.instantiate()
+            capture.end()?.instantiate(background)
         }
 
         /// The records of a few operations, far fewer than a buffer holds, reach the stream's
@@ -959,85 +960,89 @@ pub(crate) mod tests {
         #[test]
         #[ignore = "[hw:gpu1] requires a CUDA device"]
         fn completed_operations_are_delivered_without_a_forced_flush() -> Result<()> {
-            let _serial = lock(&crate::cupti::tests::SERIAL);
-            let device = DeviceId(0);
-            let stream = Stream::with_least_priority(device)?;
-            let storage = DeviceAllocation::linear(device, FILL_BYTES)?;
-            let activity = StreamActivity::start([("device", &stream)], false)?;
-            let _ = take();
+            crate::background::run(crate::Admission::Immediate, |background| {
+                let _serial = lock(&crate::cupti::tests::SERIAL);
+                let device = DeviceId(0);
+                let stream = Stream::with_least_priority(device)?;
+                let storage = DeviceAllocation::linear(background, device, FILL_BYTES)?;
+                let activity = StreamActivity::start([("device", &stream)], false)?;
+                let _ = take();
 
-            fills(&storage, &stream, 4)?;
-            stream.synchronize()?;
-            let deadline = std::time::Instant::now() + 20 * FLUSH_PERIOD;
-            let mut busy_us = 0;
-            while busy_us == 0 && std::time::Instant::now() < deadline {
-                std::thread::sleep(FLUSH_PERIOD);
-                busy_us += take()
-                    .streams
-                    .iter()
-                    .filter(|stream| stream.name == "device")
-                    .map(|stream| stream.busy_us)
-                    .sum::<u64>();
-            }
-            assert!(
-                busy_us > 0,
-                "no record arrived within {:?}",
-                20 * FLUSH_PERIOD
-            );
-            drop(activity);
-            Ok(())
+                fills(&storage, &stream, 4)?;
+                stream.synchronize(background)?;
+                let deadline = std::time::Instant::now() + 20 * FLUSH_PERIOD;
+                let mut busy_us = 0;
+                while busy_us == 0 && std::time::Instant::now() < deadline {
+                    std::thread::sleep(FLUSH_PERIOD);
+                    busy_us += take()
+                        .streams
+                        .iter()
+                        .filter(|stream| stream.name == "device")
+                        .map(|stream| stream.busy_us)
+                        .sum::<u64>();
+                }
+                assert!(
+                    busy_us > 0,
+                    "no record arrived within {:?}",
+                    20 * FLUSH_PERIOD
+                );
+                drop(activity);
+                Ok(())
+            })
         }
 
         #[test]
         #[ignore = "[hw:gpu1] requires a CUDA device"]
         fn a_stream_counts_its_operations_once_and_its_idle_time_as_gap() -> Result<()> {
-            let _serial = lock(&crate::cupti::tests::SERIAL);
-            let device = DeviceId(0);
-            let stream = Stream::with_least_priority(device)?;
-            let other = Stream::with_least_priority(device)?;
-            let storage = DeviceAllocation::linear(device, FILL_BYTES)?;
-            let graph = captured(&storage, &stream, 16)?;
-            let activity = StreamActivity::start([("device", &stream)], false)?;
+            crate::background::run(crate::Admission::Immediate, |background| {
+                let _serial = lock(&crate::cupti::tests::SERIAL);
+                let device = DeviceId(0);
+                let stream = Stream::with_least_priority(device)?;
+                let other = Stream::with_least_priority(device)?;
+                let storage = DeviceAllocation::linear(background, device, FILL_BYTES)?;
+                let graph = captured(background, &storage, &stream, 16)?;
+                let activity = StreamActivity::start([("device", &stream)], false)?;
 
-            let first = fills(&storage, &stream, 16)?;
-            stream.synchronize()?;
-            // The stream stands idle while another stream, one that is not
-            // registered, works: it waits on the other stream's last event,
-            // so its idle time is the other's fills, timed on the device.
-            let idle = fills(&storage, &other, 16)?;
-            stream.wait_event(&idle[1])?;
-            // The graph, instantiated before the recording started, is
-            // recorded by its nodes.
-            let flags = EventFlags {
-                timing: true,
-                ..EventFlags::default()
-            };
-            let launched = [CudaEvent::new(flags), CudaEvent::new(flags)];
-            launched[0].record(&stream)?;
-            graph.launch(&stream)?;
-            launched[1].record(&stream)?;
-            stream.synchronize()?;
-            other.synchronize()?;
+                let first = fills(&storage, &stream, 16)?;
+                stream.synchronize(background)?;
+                // The stream stands idle while another stream, one that is not
+                // registered, works: it waits on the other stream's last event,
+                // so its idle time is the other's fills, timed on the device.
+                let idle = fills(&storage, &other, 16)?;
+                stream.wait_event(&idle[1])?;
+                // The graph, instantiated before the recording started, is
+                // recorded by its nodes.
+                let flags = EventFlags {
+                    timing: true,
+                    ..EventFlags::default()
+                };
+                let launched = [CudaEvent::new(flags), CudaEvent::new(flags)];
+                launched[0].record(&stream)?;
+                graph.launch(&stream)?;
+                launched[1].record(&stream)?;
+                stream.synchronize(background)?;
+                other.synchronize(background)?;
 
-            let spanned = elapsed_us(&first)? + elapsed_us(&launched)?;
-            let idle_us = elapsed_us(&idle)?;
-            let stream_time = super::taken("device");
-            // The events span the operations and the host's launch latency
-            // before the first of each; the gap adds the host's issue of the
-            // other stream's work after the first synchronization.
-            assert!(
-                (spanned * 9 / 10..=spanned + 50).contains(&stream_time.busy_us),
-                "busy {} us, events {spanned} us",
-                stream_time.busy_us
-            );
-            assert!(
-                (idle_us * 9 / 10..idle_us + 20_000).contains(&stream_time.gap_us),
-                "gap {} us, the other stream's fills {idle_us} us",
-                stream_time.gap_us
-            );
-            assert_eq!((stream_time.late_us, take().dropped_records), (0, 0));
-            drop(activity);
-            Ok(())
+                let spanned = elapsed_us(&first)? + elapsed_us(&launched)?;
+                let idle_us = elapsed_us(&idle)?;
+                let stream_time = super::taken("device");
+                // The events span the operations and the host's launch latency
+                // before the first of each; the gap adds the host's issue of the
+                // other stream's work after the first synchronization.
+                assert!(
+                    (spanned * 9 / 10..=spanned + 50).contains(&stream_time.busy_us),
+                    "busy {} us, events {spanned} us",
+                    stream_time.busy_us
+                );
+                assert!(
+                    (idle_us * 9 / 10..idle_us + 20_000).contains(&stream_time.gap_us),
+                    "gap {} us, the other stream's fills {idle_us} us",
+                    stream_time.gap_us
+                );
+                assert_eq!((stream_time.late_us, take().dropped_records), (0, 0));
+                drop(activity);
+                Ok(())
+            })
         }
     }
 }

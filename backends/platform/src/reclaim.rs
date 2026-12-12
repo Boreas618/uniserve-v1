@@ -44,10 +44,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use crate::driver::driver;
+use crate::step_slack::StepSlack;
 use crate::sys::cuda as sys;
-use crate::{DeviceId, Error, Result, lock};
+use crate::{Admission, Background, DeviceId, Error, Result, lock};
 
-type Release = Box<dyn FnOnce() -> Result<()> + Send>;
+/// A release: the driver calls it makes run with the release thread's capability.
+type Release = Box<dyn FnOnce(&Background) -> Result<()> + Send>;
 
 /// Shared lease container split across one or more per-device waiter lanes: drops the held leases
 /// once every device's recorded points complete, or moves them into [`QUARANTINE`] immediately if
@@ -96,8 +98,8 @@ impl QueuedRelease {
     /// Runs the release and delivers its outcome to the [`Completion`] that observes it. The
     /// failure of a release nobody observes (none was asked for, or the observer dropped its
     /// completion) goes to `record`, so [`flush`] still reports it.
-    fn run(self, record: &(impl Fn(Error) + ?Sized)) {
-        let outcome = (self.release)();
+    fn run(self, background: &Background, record: &(impl Fn(Error) + ?Sized)) {
+        let outcome = (self.release)(background);
 
         let unobserved = match self.done {
             Some(done) => match done.send(outcome) {
@@ -141,7 +143,7 @@ impl Completion {
     /// The release's failure (what it was to free stays allocated until the process exits), or
     /// [`Error::ReclaimThreadExited`] when the release will never run: the release thread could
     /// not be reached, or the process is discarding its releases to exit.
-    pub fn wait(self) -> Result<()> {
+    pub fn wait(self, _background: &Background) -> Result<()> {
         match self.0 {
             Some(ended) => ended.recv().map_err(|_| Error::ReclaimThreadExited)?,
             None => Ok(()),
@@ -317,21 +319,21 @@ impl ReclaimerWorker {
         let rel_discarding = Arc::clone(&discarding_flag);
         let rel_record = Arc::clone(&record_failure);
         let rel_init = Arc::clone(&init_thread);
-        let release_handle = thread::Builder::new()
-            .name(name.into())
-            .spawn(move || {
+        // Nothing a release frees is awaited by a step: every driver call of the release thread
+        // enters in the slack of the online steps in flight.
+        let release_handle = crate::background::spawn(
+            thread::Builder::new().name(name.into()),
+            Admission::Slack(StepSlack::new()),
+            move |background| {
                 ON_RECLAIMER.set(true);
                 rel_init();
-                // Nothing a release frees is awaited by a step: every driver call of this thread
-                // enters in the slack of the online steps in flight.
-                let _slack = crate::step_slack::StepSlack::new().enter();
                 while let Ok(message) = release_receiver.recv() {
                     match message {
                         ReleaseMessage::Release(queued) => {
                             // A release skipped at process exit is dropped unrun, which ends
                             // its completion with `ReclaimThreadExited`.
                             if !rel_discarding() {
-                                queued.run(&*rel_record);
+                                queued.run(background, &*rel_record);
                             }
                         }
                         ReleaseMessage::Flush(done) => {
@@ -340,8 +342,9 @@ impl ReclaimerWorker {
                         ReleaseMessage::Shutdown => break,
                     }
                 }
-            })
-            .ok()?;
+            },
+        )
+        .ok()?;
 
         Some(Self {
             name: name.to_owned(),
@@ -638,7 +641,7 @@ pub fn relaxed<T>(work: impl FnOnce() -> T) -> T {
 ///
 /// A release frees what no lease is held of any more: the last share of its
 /// owner dropped, and each use returned its lease only once observed ended.
-pub fn defer(release: impl FnOnce() -> Result<()> + Send + 'static) {
+pub fn defer(release: impl FnOnce(&Background) -> Result<()> + Send + 'static) {
     queue(QueuedRelease::unobserved(Box::new(release)));
 }
 
@@ -649,7 +652,9 @@ pub fn defer(release: impl FnOnce() -> Result<()> + Send + 'static) {
 /// thread that serves inference steps: the wait lasts until the driver took the storage back,
 /// behind every release queued earlier. An observed release's failure is the observer's to
 /// handle and is not recorded for [`flush`].
-pub fn defer_observed(release: impl FnOnce() -> Result<()> + Send + 'static) -> Completion {
+pub fn defer_observed(
+    release: impl FnOnce(&Background) -> Result<()> + Send + 'static,
+) -> Completion {
     let (done, ended) = mpsc::sync_channel(1);
 
     queue(QueuedRelease {
@@ -667,7 +672,10 @@ fn queue(queued: QueuedRelease) {
         return;
     }
     if ON_RECLAIMER.get() {
-        queued.run(&|error| record_in(&FAILURES, error));
+        // The release thread runs a release that a release of its own deferred inside that
+        // one, with the capability the thread's releases run with.
+        let background = Background::new(Admission::Slack(StepSlack::new()));
+        queued.run(&background, &|error| record_in(&FAILURES, error));
         return;
     }
     match worker_for_enqueue() {
@@ -767,7 +775,7 @@ pub(crate) fn discard() -> Result<()> {
 /// thread has exited or panicked, or [`Error::Reclaim`] if any deferred
 /// release failed since the previous flush (the failed storage remains
 /// allocated until process exit).
-pub fn flush() -> Result<()> {
+pub fn flush(_background: &Background) -> Result<()> {
     let barrier = match current_worker() {
         Some(worker) => worker.flush_barrier(),
         None => Ok(()),
@@ -788,17 +796,19 @@ mod tests {
     /// other run by the time a flush waited for the first.
     #[test]
     fn a_flush_covers_the_releases_a_release_defers() {
-        let ran = Arc::new(AtomicUsize::new(0));
-        let inner = Arc::clone(&ran);
-        defer(move || {
-            defer(move || {
-                inner.fetch_add(1, Ordering::AcqRel);
+        crate::background::run(crate::Admission::Immediate, |background| {
+            let ran = Arc::new(AtomicUsize::new(0));
+            let inner = Arc::clone(&ran);
+            defer(move |_background| {
+                defer(move |_background| {
+                    inner.fetch_add(1, Ordering::AcqRel);
+                    Ok(())
+                });
                 Ok(())
             });
-            Ok(())
-        });
-        flush().unwrap();
-        assert_eq!(ran.load(Ordering::Acquire), 1);
+            flush(background).unwrap();
+            assert_eq!(ran.load(Ordering::Acquire), 1);
+        })
     }
 
     /// Queues `release` on `worker` as a release nobody observes.
@@ -809,7 +819,7 @@ mod tests {
     /// Queues `release` on `worker` as an observed release and returns its completion.
     fn observe(
         worker: &ReclaimerWorker,
-        release: impl FnOnce() -> Result<()> + Send + 'static,
+        release: impl FnOnce(&Background) -> Result<()> + Send + 'static,
     ) -> Completion {
         let (done, ended) = mpsc::sync_channel(1);
         worker.enqueue(QueuedRelease {
@@ -821,37 +831,39 @@ mod tests {
 
     #[test]
     fn a_completion_ends_once_its_release_ran_and_carries_its_outcome() {
-        let failures = Arc::new(Mutex::new((0usize, None)));
-        let failures_cb = Arc::clone(&failures);
-        let worker = ReclaimerWorker::spawn(
-            "test-reclaim-observed",
-            || false,
-            move |err| record_in(&failures_cb, err),
-            || {},
-        )
-        .unwrap();
+        crate::background::run(crate::Admission::Immediate, |background| {
+            let failures = Arc::new(Mutex::new((0usize, None)));
+            let failures_cb = Arc::clone(&failures);
+            let worker = ReclaimerWorker::spawn(
+                "test-reclaim-observed",
+                || false,
+                move |err| record_in(&failures_cb, err),
+                || {},
+            )
+            .unwrap();
 
-        let ran = Arc::new(AtomicUsize::new(0));
-        let ran_cb = Arc::clone(&ran);
-        let completion = observe(&worker, move || {
-            ran_cb.fetch_add(1, Ordering::AcqRel);
-            Ok(())
-        });
-        completion.wait().unwrap();
-        assert_eq!(
-            ran.load(Ordering::Acquire),
-            1,
-            "the wait must not return before the release ran"
-        );
+            let ran = Arc::new(AtomicUsize::new(0));
+            let ran_cb = Arc::clone(&ran);
+            let completion = observe(&worker, move |_background| {
+                ran_cb.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            });
+            completion.wait(background).unwrap();
+            assert_eq!(
+                ran.load(Ordering::Acquire),
+                1,
+                "the wait must not return before the release ran"
+            );
 
-        // The observer receives its release's failure; a flush does not report it again.
-        let failed = observe(&worker, || Err(Error::invalid("boom")));
-        assert!(failed.wait().is_err());
-        worker.flush_barrier().unwrap();
-        assert!(take_failures(&failures).is_ok());
+            // The observer receives its release's failure; a flush does not report it again.
+            let failed = observe(&worker, |_background| Err(Error::invalid("boom")));
+            assert!(failed.wait(background).is_err());
+            worker.flush_barrier().unwrap();
+            assert!(take_failures(&failures).is_ok());
 
-        assert!(Completion::done().wait().is_ok());
-        worker.shutdown_and_join().unwrap();
+            assert!(Completion::done().wait(background).is_ok());
+            worker.shutdown_and_join().unwrap();
+        })
     }
 
     #[test]
@@ -871,7 +883,7 @@ mod tests {
         let (unblock_tx, unblock_rx) = mpsc::sync_channel::<()>(1);
         enqueue_release(
             &worker,
-            Box::new(move || {
+            Box::new(move |_background: &Background| {
                 let _ = entered_tx.send(());
                 let _ = unblock_rx.recv();
                 Ok(())
@@ -879,7 +891,7 @@ mod tests {
         );
         entered_rx.recv().unwrap();
 
-        drop(observe(&worker, || Err(Error::invalid("boom"))));
+        drop(observe(&worker, |_background| Err(Error::invalid("boom"))));
         unblock_tx.send(()).unwrap();
         worker.flush_barrier().unwrap();
 
@@ -892,19 +904,25 @@ mod tests {
 
     #[test]
     fn a_completion_of_a_release_that_cannot_run_ends_with_an_error() {
-        let worker =
-            ReclaimerWorker::spawn("test-reclaim-observed-dead", || false, |_| {}, || {}).unwrap();
-        worker.shutdown_and_join().unwrap();
+        crate::background::run(crate::Admission::Immediate, |background| {
+            let worker =
+                ReclaimerWorker::spawn("test-reclaim-observed-dead", || false, |_| {}, || {})
+                    .unwrap();
+            worker.shutdown_and_join().unwrap();
 
-        let ran = Arc::new(AtomicUsize::new(0));
-        let ran_cb = Arc::clone(&ran);
-        let completion = observe(&worker, move || {
-            ran_cb.fetch_add(1, Ordering::AcqRel);
-            Ok(())
-        });
+            let ran = Arc::new(AtomicUsize::new(0));
+            let ran_cb = Arc::clone(&ran);
+            let completion = observe(&worker, move |_background| {
+                ran_cb.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            });
 
-        assert!(matches!(completion.wait(), Err(Error::ReclaimThreadExited)));
-        assert_eq!(ran.load(Ordering::Acquire), 0);
+            assert!(matches!(
+                completion.wait(background),
+                Err(Error::ReclaimThreadExited)
+            ));
+            assert_eq!(ran.load(Ordering::Acquire), 0);
+        })
     }
 
     #[test]
@@ -923,7 +941,7 @@ mod tests {
         let ran_cb = Arc::clone(&ran);
         enqueue_release(
             &worker,
-            Box::new(move || {
+            Box::new(move |_background: &Background| {
                 ran_cb.fetch_add(1, Ordering::AcqRel);
                 Ok(())
             }),
@@ -932,7 +950,10 @@ mod tests {
         assert_eq!(ran.load(Ordering::Acquire), 1);
         assert!(take_failures(&failures).is_ok());
 
-        enqueue_release(&worker, Box::new(|| Err(Error::invalid("boom"))));
+        enqueue_release(
+            &worker,
+            Box::new(|_background: &Background| Err(Error::invalid("boom"))),
+        );
         worker.flush_barrier().unwrap();
         assert!(matches!(
             take_failures(&failures),
@@ -1051,7 +1072,7 @@ mod tests {
         let (unblock_release_tx, unblock_release_rx) = mpsc::sync_channel(1);
         enqueue_release(
             &worker,
-            Box::new(move || {
+            Box::new(move |_background: &Background| {
                 let _ = release_entered_tx.send(());
                 let _ = unblock_release_rx.recv();
                 Ok(())
@@ -1078,133 +1099,137 @@ mod tests {
 
     #[test]
     fn release_sentinel_progresses_immediately_while_park_lane_is_blocked() {
-        let (park_entered_tx, park_entered_rx) = mpsc::sync_channel(1);
-        let (unblock_park_tx, unblock_park_rx) = mpsc::sync_channel(1);
-        let (park_sender, park_receiver) = mpsc::channel::<ParkMessage>();
-        let park_handle = thread::spawn(move || {
-            while let Ok(msg) = park_receiver.recv() {
-                match msg {
-                    ParkMessage::Park(_) => {
-                        let _ = park_entered_tx.send(());
-                        let _ = unblock_park_rx.recv();
+        crate::background::run(crate::Admission::Immediate, |_background| {
+            let (park_entered_tx, park_entered_rx) = mpsc::sync_channel(1);
+            let (unblock_park_tx, unblock_park_rx) = mpsc::sync_channel(1);
+            let (park_sender, park_receiver) = mpsc::channel::<ParkMessage>();
+            let park_handle = thread::spawn(move || {
+                while let Ok(msg) = park_receiver.recv() {
+                    match msg {
+                        ParkMessage::Park(_) => {
+                            let _ = park_entered_tx.send(());
+                            let _ = unblock_park_rx.recv();
+                        }
+                        ParkMessage::Flush(done) => {
+                            let _ = done.send(());
+                        }
+                        ParkMessage::Shutdown => break,
                     }
-                    ParkMessage::Flush(done) => {
-                        let _ = done.send(());
-                    }
-                    ParkMessage::Shutdown => break,
                 }
-            }
-        });
+            });
 
-        let (release_sender, release_receiver) = mpsc::channel::<ReleaseMessage>();
-        let release_handle = thread::spawn(move || {
-            ON_RECLAIMER.set(true);
-            while let Ok(msg) = release_receiver.recv() {
-                match msg {
-                    ReleaseMessage::Release(queued) => {
-                        queued.run(&|_| {});
+            let (release_sender, release_receiver) = mpsc::channel::<ReleaseMessage>();
+            let release_handle = crate::background::spawn_immediate(move |background| {
+                ON_RECLAIMER.set(true);
+                while let Ok(msg) = release_receiver.recv() {
+                    match msg {
+                        ReleaseMessage::Release(queued) => {
+                            queued.run(background, &|_| {});
+                        }
+                        ReleaseMessage::Flush(done) => {
+                            let _ = done.send(());
+                        }
+                        ReleaseMessage::Shutdown => break,
                     }
-                    ReleaseMessage::Flush(done) => {
-                        let _ = done.send(());
-                    }
-                    ReleaseMessage::Shutdown => break,
                 }
-            }
-        });
+            });
 
-        let mut lanes = HashMap::new();
-        lanes.insert(
-            DeviceId(0),
-            DeviceParkLane {
-                sender: park_sender.clone(),
-                handle: Some(park_handle),
-            },
-        );
-        let worker = ReclaimerWorker {
-            name: "test-park-blocked-release-free".to_owned(),
-            discarding_flag: Arc::new(|| false),
-            record_failure: Arc::new(|_| {}),
-            init_thread: Arc::new(|| {}),
-            shutting_down: AtomicBool::new(false),
-            park_lanes: Mutex::new(lanes),
-            release_sender,
-            release_handle: Mutex::new(Some(release_handle)),
-        };
-
-        // Block device 0's park lane as if `cuEventSynchronize` is waiting on an unfulfilled
-        // stream wait (`Event<Recording>` dropped behind `wait_value32`).
-        park_sender
-            .send(ParkMessage::Park(ParkedWork {
-                points: Vec::new(),
-                held: SharedHeld::new(Box::new(())),
-            }))
-            .unwrap();
-        park_entered_rx.recv().unwrap();
-
-        // Deferred releases on `cuda-reclaim` must still complete immediately with zero
-        // head-of-line blocking behind the parked device wait.
-        for _ in 0..4 {
-            let (done_tx, done_rx) = mpsc::sync_channel(1);
-            enqueue_release(
-                &worker,
-                Box::new(move || {
-                    let _ = done_tx.send(());
-                    Ok(())
-                }),
+            let mut lanes = HashMap::new();
+            lanes.insert(
+                DeviceId(0),
+                DeviceParkLane {
+                    sender: park_sender.clone(),
+                    handle: Some(park_handle),
+                },
             );
-            done_rx
-                .recv_timeout(Duration::from_secs(2))
-                .expect("release sentinel must not head-of-line block behind parked device wait");
-        }
+            let worker = ReclaimerWorker {
+                name: "test-park-blocked-release-free".to_owned(),
+                discarding_flag: Arc::new(|| false),
+                record_failure: Arc::new(|_| {}),
+                init_thread: Arc::new(|| {}),
+                shutting_down: AtomicBool::new(false),
+                park_lanes: Mutex::new(lanes),
+                release_sender,
+                release_handle: Mutex::new(Some(release_handle)),
+            };
 
-        unblock_park_tx.send(()).unwrap();
-        worker.flush_barrier().unwrap();
-        worker.shutdown_and_join().unwrap();
+            // Block device 0's park lane as if `cuEventSynchronize` is waiting on an unfulfilled
+            // stream wait (`Event<Recording>` dropped behind `wait_value32`).
+            park_sender
+                .send(ParkMessage::Park(ParkedWork {
+                    points: Vec::new(),
+                    held: SharedHeld::new(Box::new(())),
+                }))
+                .unwrap();
+            park_entered_rx.recv().unwrap();
+
+            // Deferred releases on `cuda-reclaim` must still complete immediately with zero
+            // head-of-line blocking behind the parked device wait.
+            for _ in 0..4 {
+                let (done_tx, done_rx) = mpsc::sync_channel(1);
+                enqueue_release(
+                    &worker,
+                    Box::new(move |_background: &Background| {
+                        let _ = done_tx.send(());
+                        Ok(())
+                    }),
+                );
+                done_rx.recv_timeout(Duration::from_secs(2)).expect(
+                    "release sentinel must not head-of-line block behind parked device wait",
+                );
+            }
+
+            unblock_park_tx.send(()).unwrap();
+            worker.flush_barrier().unwrap();
+            worker.shutdown_and_join().unwrap();
+        })
     }
 
     #[test]
     fn flush_covers_releases_deferred_by_parked_drop() {
-        struct DeferOnDrop {
-            park_saw_on_reclaimer: Arc<AtomicBool>,
-            release_saw_on_reclaimer: Arc<AtomicBool>,
-            ran: Arc<AtomicUsize>,
-        }
-        impl Drop for DeferOnDrop {
-            fn drop(&mut self) {
-                self.park_saw_on_reclaimer
-                    .store(ON_RECLAIMER.get(), Ordering::Release);
-                let ran = Arc::clone(&self.ran);
-                let release_flag = Arc::clone(&self.release_saw_on_reclaimer);
-                defer(move || {
-                    release_flag.store(ON_RECLAIMER.get(), Ordering::Release);
-                    ran.fetch_add(1, Ordering::AcqRel);
-                    Ok(())
-                });
+        crate::background::run(crate::Admission::Immediate, |background| {
+            struct DeferOnDrop {
+                park_saw_on_reclaimer: Arc<AtomicBool>,
+                release_saw_on_reclaimer: Arc<AtomicBool>,
+                ran: Arc<AtomicUsize>,
             }
-        }
+            impl Drop for DeferOnDrop {
+                fn drop(&mut self) {
+                    self.park_saw_on_reclaimer
+                        .store(ON_RECLAIMER.get(), Ordering::Release);
+                    let ran = Arc::clone(&self.ran);
+                    let release_flag = Arc::clone(&self.release_saw_on_reclaimer);
+                    defer(move |_background| {
+                        release_flag.store(ON_RECLAIMER.get(), Ordering::Release);
+                        ran.fetch_add(1, Ordering::AcqRel);
+                        Ok(())
+                    });
+                }
+            }
 
-        let park_saw_on_reclaimer = Arc::new(AtomicBool::new(true));
-        let release_saw_on_reclaimer = Arc::new(AtomicBool::new(false));
-        let ran = Arc::new(AtomicUsize::new(0));
-        park(
-            Vec::new(),
-            DeferOnDrop {
-                park_saw_on_reclaimer: Arc::clone(&park_saw_on_reclaimer),
-                release_saw_on_reclaimer: Arc::clone(&release_saw_on_reclaimer),
-                ran: Arc::clone(&ran),
-            },
-        );
+            let park_saw_on_reclaimer = Arc::new(AtomicBool::new(true));
+            let release_saw_on_reclaimer = Arc::new(AtomicBool::new(false));
+            let ran = Arc::new(AtomicUsize::new(0));
+            park(
+                Vec::new(),
+                DeferOnDrop {
+                    park_saw_on_reclaimer: Arc::clone(&park_saw_on_reclaimer),
+                    release_saw_on_reclaimer: Arc::clone(&release_saw_on_reclaimer),
+                    ran: Arc::clone(&ran),
+                },
+            );
 
-        flush().unwrap();
-        assert_eq!(ran.load(Ordering::Acquire), 1);
-        assert!(
-            !park_saw_on_reclaimer.load(Ordering::Acquire),
-            "parked drop must not run with ON_RECLAIMER=true"
-        );
-        assert!(
-            release_saw_on_reclaimer.load(Ordering::Acquire),
-            "deferred release triggered by parked drop must execute on cuda-reclaim"
-        );
+            flush(background).unwrap();
+            assert_eq!(ran.load(Ordering::Acquire), 1);
+            assert!(
+                !park_saw_on_reclaimer.load(Ordering::Acquire),
+                "parked drop must not run with ON_RECLAIMER=true"
+            );
+            assert!(
+                release_saw_on_reclaimer.load(Ordering::Acquire),
+                "deferred release triggered by parked drop must execute on cuda-reclaim"
+            );
+        })
     }
 
     #[test]
@@ -1226,7 +1251,7 @@ mod tests {
 
         enqueue_release(
             &worker,
-            Box::new(move || {
+            Box::new(move |_background: &Background| {
                 let _ = entered_tx.send(());
                 let _ = release_rx.recv();
                 Ok(())
@@ -1237,7 +1262,7 @@ mod tests {
 
         enqueue_release(
             &worker,
-            Box::new(move || {
+            Box::new(move |_background: &Background| {
                 skipped_cb.fetch_add(1, Ordering::AcqRel);
                 Ok(())
             }),
@@ -1267,7 +1292,7 @@ mod tests {
         let ran_cb = Arc::clone(&ran);
         enqueue_release(
             &worker,
-            Box::new(move || {
+            Box::new(move |_background: &Background| {
                 ran_cb.fetch_add(1, Ordering::AcqRel);
                 Ok(())
             }),

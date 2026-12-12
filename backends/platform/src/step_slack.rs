@@ -18,7 +18,8 @@
 //!
 //! # The rule
 //!
-//! A call of a thread inside a [`StepSlack`] scope enters when one of these holds:
+//! A driver call of a thread whose [`crate::Background`] yields to online steps
+//! ([`crate::Admission::Slack`]) enters when one of these holds:
 //!
 //! 1. no other launcher has a step in flight that it is still predicted to be computing;
 //! 2. its predicted duration ends before the predicted next launch of every such launcher, and
@@ -38,7 +39,7 @@
 //! only it can issue. A launch delayed by a call that already entered waits for that call alone,
 //! which is `driver_gate`'s own guarantee.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::panic::Location;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -174,8 +175,6 @@ static NEXT_LAUNCHER: AtomicU64 = AtomicU64::new(1);
 static NEXT_STEP: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
-    /// The scope the calling thread's driver calls are admitted under.
-    static SCOPE: RefCell<Option<StepSlack>> = const { RefCell::new(None) };
     /// The launcher whose steps the calling thread issues.
     static OWN: Cell<Option<u64>> = const { Cell::new(None) };
 }
@@ -272,33 +271,27 @@ impl Drop for Step {
     }
 }
 
-/// The scope of threads whose driver calls run in the slack of online steps.
+/// Whether the driver calls of the threads whose [`crate::Background`] names it yield to online
+/// steps ([`crate::Admission::Slack`]).
 ///
-/// Every thread that entered a clone of one scope follows it: after [`Self::stop`] their calls
-/// enter as any other thread's.
+/// The threads of an epoch that prepares beside a serving predecessor share one: once the epoch
+/// serves, [`Self::stop`] lets their calls enter as any other thread's.
 #[derive(Clone, Debug)]
 pub struct StepSlack {
     yields: Arc<AtomicBool>,
 }
 
 impl StepSlack {
-    /// A scope whose threads' calls yield to online steps.
+    /// Step slack whose threads' calls yield to online steps.
     pub fn new() -> Self {
         Self {
             yields: Arc::new(AtomicBool::new(true)),
         }
     }
 
-    /// The scope's threads launch online steps themselves from now on: their calls no longer
-    /// wait here.
+    /// The threads launch online steps themselves from now on: their calls no longer wait here.
     pub fn stop(&self) {
         self.yields.store(false, Ordering::Release);
-    }
-
-    /// Binds the scope to the calling thread until the guard drops.
-    pub fn enter(&self) -> SlackGuard {
-        let previous = SCOPE.with(|scope| scope.replace(Some(self.clone())));
-        SlackGuard { previous }
     }
 }
 
@@ -308,19 +301,7 @@ impl Default for StepSlack {
     }
 }
 
-/// Restores the calling thread's previous [`StepSlack`] scope on drop.
-pub struct SlackGuard {
-    previous: Option<StepSlack>,
-}
-
-impl Drop for SlackGuard {
-    fn drop(&mut self) {
-        let previous = self.previous.take();
-        SCOPE.with(|scope| scope.replace(previous));
-    }
-}
-
-/// A call admitted under a scope, timed from its entry into the gate.
+/// A call admitted under a step slack, timed from its entry into the gate.
 pub(crate) struct Admitted {
     site: Site,
     entered: Instant,
@@ -336,17 +317,11 @@ impl Admitted {
     }
 }
 
-/// Holds a driver call of `caller` back until the module's rule admits it, when the calling
-/// thread is inside a [`StepSlack`] scope that yields. Returns the site to time the call by, or
-/// `None` for a thread outside such a scope, which reads one thread-local and takes no lock.
-pub(crate) fn admit(caller: &'static Location<'static>) -> Option<Site> {
-    let yields = SCOPE.with(|scope| {
-        scope
-            .borrow()
-            .as_ref()
-            .is_some_and(|scope| scope.yields.load(Ordering::Acquire))
-    });
-    if !yields {
+/// Holds a driver call of `caller` back until the module's rule admits it, when `slack` yields.
+/// Returns the site to time the call by, or `None` for a call that does not yield, which takes
+/// no lock.
+pub(crate) fn admit(slack: Option<&StepSlack>, caller: &'static Location<'static>) -> Option<Site> {
+    if !slack.is_some_and(|slack| slack.yields.load(Ordering::Acquire)) {
         return None;
     }
 
@@ -392,6 +367,7 @@ mod tests {
     use std::thread;
 
     use super::*;
+    use crate::background::{self, Admission, Background};
     use crate::driver_gate::{GroupHold, GroupMode, enter_driver_op};
 
     /// What a wait may overrun by on a loaded test host.
@@ -414,24 +390,28 @@ mod tests {
         })
     }
 
-    /// One driver call inside a scope, held for `hold`, from the call site of its caller; returns
-    /// the instant it entered the gate.
+    /// Runs `work` on a thread whose capability yields to online steps.
+    fn yielding<T: Send>(work: impl FnOnce(&Background) -> T + Send) -> T {
+        background::run(Admission::Slack(StepSlack::new()), work)
+    }
+
+    /// One driver call of a thread that holds `background`, held for `hold`, from the call site of
+    /// its caller; returns the instant it entered the gate.
     #[track_caller]
-    fn scoped_call(hold: Duration) -> Instant {
-        let _scope = StepSlack::new().enter();
-        let _gate = enter_driver_op("test_scoped_call");
+    fn call(background: &Background, hold: Duration) -> Instant {
+        let _gate = enter_driver_op(background, "test_slack_call");
         let entered = Instant::now();
         thread::sleep(hold);
         entered
     }
 
     #[test]
-    fn a_scoped_call_enters_at_once_while_no_step_is_in_flight() {
+    fn a_yielding_call_enters_at_once_while_no_step_is_in_flight() {
         let _serial = serial();
         let _launcher = Launcher::new();
 
         let arrived = Instant::now();
-        let entered = scoped_call(Duration::ZERO);
+        let entered = yielding(|background| call(background, Duration::ZERO));
 
         assert!(entered.duration_since(arrived) < MARGIN);
     }
@@ -445,9 +425,14 @@ mod tests {
         // The call site was never measured, so its call fits no slack: it stays out while the
         // step is computed.
         let (entered_tx, entered_rx) = mpsc::channel();
-        thread::spawn(move || {
-            let _ = entered_tx.send(scoped_call(Duration::ZERO));
-        });
+        let caller = background::spawn(
+            thread::Builder::new(),
+            Admission::Slack(StepSlack::new()),
+            move |background| {
+                let _ = entered_tx.send(call(background, Duration::ZERO));
+            },
+        )
+        .expect("the calling thread starts");
         assert!(entered_rx.recv_timeout(Duration::from_millis(300)).is_err());
 
         // The step ends and the launcher issues the next one: the call saw the launcher open its
@@ -458,6 +443,7 @@ mod tests {
         let entered = entered_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("the call enters behind the launch");
+        caller.join().expect("the calling thread ends");
 
         assert!(entered.duration_since(issued) < MARGIN);
     }
@@ -472,7 +458,7 @@ mod tests {
         let _first = issue(&launcher, Instant::now() + Duration::from_millis(200));
         let _second = issue(&launcher, last_end);
 
-        let entered = scoped_call(Duration::ZERO);
+        let entered = yielding(|background| call(background, Duration::ZERO));
 
         assert!(entered >= last_end);
         assert!(entered.duration_since(last_end) < MARGIN);
@@ -483,36 +469,44 @@ mod tests {
         let _serial = serial();
         let launcher = Launcher::new();
         let hold = Duration::from_millis(100);
-        // One call site, whose calls take `hold`.
-        let call = || scoped_call(hold);
 
-        // The call site's duration is measured by a call that nothing holds back.
-        call();
+        yielding(|background| {
+            // One call site, whose calls take `hold`.
+            let measured = || call(background, hold);
 
-        // A next launch far enough away admits the measured call at once.
-        let step = issue(&launcher, Instant::now() + Duration::from_secs(2));
-        let arrived = Instant::now();
-        let entered = call();
-        assert!(entered.duration_since(arrived) < MARGIN);
-        drop(step);
+            // The call site's duration is measured by a call that nothing holds back.
+            measured();
 
-        // A next launch nearer than the call's measured duration keeps it out until the step is
-        // predicted to have ended.
-        let end = Instant::now() + hold / 2;
-        let _step = issue(&launcher, end);
-        let entered = call();
-        assert!(entered >= end);
+            // A next launch far enough away admits the measured call at once.
+            let step = issue(&launcher, Instant::now() + Duration::from_secs(2));
+            let arrived = Instant::now();
+            let entered = measured();
+            assert!(entered.duration_since(arrived) < MARGIN);
+            drop(step);
+
+            // A next launch nearer than the call's measured duration keeps it out until the step
+            // is predicted to have ended.
+            let end = Instant::now() + hold / 2;
+            let _step = issue(&launcher, end);
+            let entered = measured();
+            assert!(entered >= end);
+        });
     }
 
     #[test]
     fn a_launch_waits_for_the_call_that_entered_and_for_no_call_behind_it() {
         let _serial = serial();
         let hold = Duration::from_millis(400);
+        let spawn_yielding = |work: fn(&Background) -> Instant| {
+            background::spawn(
+                thread::Builder::new(),
+                Admission::Slack(StepSlack::new()),
+                move |background| (work(background), Instant::now()),
+            )
+            .expect("the calling thread starts")
+        };
 
-        let first = thread::spawn(move || {
-            let entered = scoped_call(hold);
-            (entered, Instant::now())
-        });
+        let first = spawn_yielding(|background| call(background, Duration::from_millis(400)));
         thread::sleep(Duration::from_millis(100));
 
         // The launch arrives while the first call holds the gate.
@@ -527,11 +521,11 @@ mod tests {
         thread::sleep(Duration::from_millis(100));
 
         // A second call arrives behind the waiting launch.
-        let second = thread::spawn(|| scoped_call(Duration::ZERO));
+        let second = spawn_yielding(|background| call(background, Duration::ZERO));
 
         let (_, first_left) = first.join().expect("the first call ends");
         let (arrived, launched) = launch.join().expect("the launch ends");
-        let second_entered = second.join().expect("the second call ends");
+        let (second_entered, _) = second.join().expect("the second call ends");
 
         // The launch was delayed by no more than the call that had entered took, and the call
         // that arrived behind it did not delay it further.
@@ -548,26 +542,43 @@ mod tests {
 
         // This thread issues a step of its own launcher, and calls the driver while the step is
         // in flight.
-        let launcher = Launcher::new();
-        let _own = launcher.issue(Some(Instant::now() + Duration::from_secs(2)));
-        let arrived = Instant::now();
-        let entered = scoped_call(Duration::ZERO);
+        yielding(|background| {
+            let launcher = Launcher::new();
+            let _own = launcher.issue(Some(Instant::now() + Duration::from_secs(2)));
+            let arrived = Instant::now();
+            let entered = call(background, Duration::ZERO);
 
-        assert!(entered.duration_since(arrived) < MARGIN);
+            assert!(entered.duration_since(arrived) < MARGIN);
+        });
     }
 
     #[test]
-    fn a_stopped_scope_no_longer_holds_its_threads_calls_back() {
+    fn a_stopped_slack_no_longer_holds_its_threads_calls_back() {
         let _serial = serial();
         let launcher = Launcher::new();
         let _step = issue(&launcher, Instant::now() + Duration::from_secs(2));
 
-        let scope = StepSlack::new();
-        let _entered = scope.enter();
-        scope.stop();
+        let slack = StepSlack::new();
+        slack.stop();
         let arrived = Instant::now();
-        let _gate = enter_driver_op("test_stopped_scope");
+        background::run(Admission::Slack(slack), |background| {
+            let _gate = enter_driver_op(background, "test_stopped_slack");
+        });
 
         assert!(arrived.elapsed() < MARGIN);
+    }
+
+    #[test]
+    fn an_immediate_call_never_waits_for_steps_in_flight() {
+        let _serial = serial();
+        let launcher = Launcher::new();
+        let _step = issue(&launcher, Instant::now() + Duration::from_secs(2));
+
+        let arrived = Instant::now();
+        let entered = background::run(Admission::Immediate, |background| {
+            call(background, Duration::ZERO)
+        });
+
+        assert!(entered.duration_since(arrived) < MARGIN);
     }
 }

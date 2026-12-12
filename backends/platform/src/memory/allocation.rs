@@ -5,6 +5,7 @@ use std::os::fd::{AsFd as _, OwnedFd};
 use std::ptr::NonNull;
 
 use super::vmm::{Protection, VirtualRange, import_descriptor};
+use crate::Background;
 use crate::driver::{driver, in_context};
 use crate::regions::{Region, RegionAccess, region_access};
 use crate::sys::cuda as sys;
@@ -119,12 +120,12 @@ impl Drop for LinearMemory {
             return;
         }
         let (context, address) = (self.context.clone(), self.address);
-        reclaim::defer(move || {
+        reclaim::defer(move |background| {
             if reclaim::discarding() {
                 return Ok(());
             }
             in_context(context.raw(), |driver| {
-                let _gate = crate::driver_gate::enter_driver_op("cuMemFree_v2");
+                let _gate = crate::driver_gate::enter_driver_op(background, "cuMemFree_v2");
                 // SAFETY: the allocation is owned and freed once.
                 driver.check(unsafe { driver.mem_free(address) }, "cuMemFree_v2")
             })
@@ -141,7 +142,7 @@ fn require_bytes(bytes: usize) -> Result<()> {
 
 impl DeviceAllocation {
     /// Allocates `bytes` of linear device storage (`cuMemAlloc`, 256-byte aligned).
-    pub fn linear(device: DeviceId, bytes: usize) -> Result<Self> {
+    pub fn linear(background: &Background, device: DeviceId, bytes: usize) -> Result<Self> {
         require_bytes(bytes)?;
         let context = PrimaryContext::retain(device)?;
         let _guard = context.enter()?;
@@ -149,7 +150,7 @@ impl DeviceAllocation {
 
         let mut address = 0;
         {
-            let _gate = crate::driver_gate::enter_driver_op("cuMemAlloc_v2");
+            let _gate = crate::driver_gate::enter_driver_op(background, "cuMemAlloc_v2");
             driver.check(
                 // SAFETY: the driver writes the base of a new allocation to the local
                 // `address`, in the context the guard made current.
@@ -181,26 +182,37 @@ impl DeviceAllocation {
     /// Allocates exportable device storage of at least `bytes`, rounded up to
     /// [`DeviceAllocation::granularity`], with read-write access for `device`
     /// and every device in `access` (other local GPUs that address it).
-    pub fn exportable(device: DeviceId, bytes: usize, access: &[DeviceId]) -> Result<Self> {
-        Self::create_exportable(device, bytes, access, false)
+    pub fn exportable(
+        background: &Background,
+        device: DeviceId,
+        bytes: usize,
+        access: &[DeviceId],
+    ) -> Result<Self> {
+        Self::create_exportable(background, device, bytes, access, false)
     }
 
     /// Allocates exportable device storage, as [`DeviceAllocation::exportable`],
     /// that also exports a POSIX descriptor ([`Self::export_descriptor`]),
     /// which a Storage Server holds to retain the storage after this process
     /// releases it.
-    pub fn retainable(device: DeviceId, bytes: usize, access: &[DeviceId]) -> Result<Self> {
-        Self::create_exportable(device, bytes, access, true)
+    pub fn retainable(
+        background: &Background,
+        device: DeviceId,
+        bytes: usize,
+        access: &[DeviceId],
+    ) -> Result<Self> {
+        Self::create_exportable(background, device, bytes, access, true)
     }
 
     fn create_exportable(
+        background: &Background,
         device: DeviceId,
         bytes: usize,
         access: &[DeviceId],
         retainable: bool,
     ) -> Result<Self> {
         require_bytes(bytes)?;
-        let handle_type = HandleType::probe(device)?;
+        let handle_type = HandleType::probe(background, device)?;
         let granularity = handle_type.granularity(device)?;
         let rounded = bytes
             .checked_next_multiple_of(granularity)
@@ -221,7 +233,7 @@ impl DeviceAllocation {
                 crate::private::NvmlPresence::Counted,
             )?)
         };
-        let _window = (!retainable).then(|| crate::private::lock_device_window(device));
+        let _window = (!retainable).then(|| crate::private::lock_device_window(background, device));
 
         let context = PrimaryContext::retain(device)?;
         let _guard = context.enter()?;
@@ -231,14 +243,14 @@ impl DeviceAllocation {
             handle_types |= sys::CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
         }
         let properties = sys::CUmemAllocationProp::device(device.handle()?, handle_types);
-        let handle = range.create(rounded, &properties)?;
+        let handle = range.create(background, rounded, &properties)?;
         if let Some(reservation) = private_reservation.take() {
             reservation.mark_nvml_live();
             range.defer_private_reservation(reservation);
         }
-        range.reserve(rounded, granularity)?;
-        range.map(0, rounded, handle)?;
-        range.grant(&devices, Protection::ReadWrite)?;
+        range.reserve(background, rounded, granularity)?;
+        range.map(background, 0, rounded, handle)?;
+        range.grant(background, &devices, Protection::ReadWrite)?;
 
         if retainable {
             // Storage Server records account these physical pages. NVML also
@@ -263,8 +275,8 @@ impl DeviceAllocation {
     }
 
     /// The size and alignment unit of exportable allocations on `device`.
-    pub fn granularity(device: DeviceId) -> Result<usize> {
-        HandleType::probe(device)?.granularity(device)
+    pub fn granularity(background: &Background, device: DeviceId) -> Result<usize> {
+        HandleType::probe(background, device)?.granularity(device)
     }
 
     pub fn device(&self) -> DeviceId {
@@ -296,26 +308,29 @@ impl DeviceAllocation {
 
     /// Exports the whole physical allocation for another process. `None` for
     /// linear storage, which cannot be shared in place.
-    pub fn export(&self) -> Result<Option<ShareableHandle>> {
+    pub fn export(&self, background: &Background) -> Result<Option<ShareableHandle>> {
         match &self.kind {
             Kind::Linear { .. } => Ok(None),
             Kind::Exportable {
                 handle,
                 handle_type,
                 ..
-            } => ShareableHandle::export(*handle, *handle_type).map(Some),
+            } => ShareableHandle::export(background, *handle, *handle_type).map(Some),
         }
     }
 
     /// Exports the physical allocation as a POSIX descriptor for a Storage
     /// Server to retain. `None` for an allocation that is not retainable.
-    pub fn export_descriptor(&self) -> Result<Option<std::os::fd::OwnedFd>> {
+    pub fn export_descriptor(
+        &self,
+        background: &Background,
+    ) -> Result<Option<std::os::fd::OwnedFd>> {
         match &self.kind {
             Kind::Exportable {
                 handle,
                 retainable: true,
                 ..
-            } => match ShareableHandle::export(*handle, HandleType::Descriptor)? {
+            } => match ShareableHandle::export(background, *handle, HandleType::Descriptor)? {
                 ShareableHandle::Descriptor(descriptor) => Ok(Some(descriptor)),
                 ShareableHandle::Fabric(_) => Err(Error::invalid(
                     "a descriptor export returned a fabric handle",
@@ -328,7 +343,12 @@ impl DeviceAllocation {
     /// Change the allocation's access in place, at an unchanged address, once the
     /// permission map authorizes the rebind under `quiet`. Fails for linear storage,
     /// whose access is fixed.
-    pub fn protect(&self, quiet: &Quiet, protection: Protection) -> Result<()> {
+    pub fn protect(
+        &self,
+        background: &Background,
+        quiet: &Quiet,
+        protection: Protection,
+    ) -> Result<()> {
         match &self.kind {
             Kind::Linear { .. } => {
                 Err(Error::invalid("the access of linear storage cannot change"))
@@ -336,7 +356,7 @@ impl DeviceAllocation {
             Kind::Exportable { access, range, .. } => {
                 let context = PrimaryContext::retain(self.device)?;
                 let _guard = context.enter()?;
-                range.rebind_access(quiet, access, protection)
+                range.rebind_access(background, quiet, access, protection)
             }
         }
     }
@@ -356,14 +376,18 @@ impl DeviceAllocation {
 /// Registration and unregistration both pass through [`crate::driver_gate::enter_driver_op`] so
 /// host-memory pinning never races active collective submissions.
 ///
-/// Unregistration is synchronous, on the dropping thread, because the owner
-/// unmaps the storage right after: a deferred unregister could run after the
-/// mapping disappeared; a failed unregistration is not reported. The owner
-/// drains all device copies that use the range first.
+/// The registration holds what keeps the range mapped (its `mapping`, for example the shared
+/// mapping's owner) and drops it only after the range was unregistered. So dropping a
+/// registration queues the unregistration to the release thread ([`crate::reclaim`]), where it
+/// holds the driver's resource lock off every thread that serves steps, and the range stays mapped
+/// until then whatever its owner does meanwhile. A failed unregistration is recorded for
+/// [`crate::reclaim::flush`]. The owner drains all device copies that use the range first.
 pub struct HostRegistration {
     context: PrimaryContext,
     pointer: NonNull<u8>,
     bytes: usize,
+    /// What keeps `[pointer, pointer + bytes)` mapped, dropped after the unregistration.
+    mapping: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
 
 // SAFETY: the registration only stores the address to unregister; it grants
@@ -377,11 +401,18 @@ impl HostRegistration {
     /// Registers `[pointer, pointer + bytes)` in `device`'s primary context.
     ///
     /// # Safety
-    /// The range must be mapped and stay mapped until the registration is
-    /// dropped.
-    pub unsafe fn new(device: DeviceId, pointer: *mut u8, bytes: usize) -> Result<Self> {
+    /// The range must lie inside storage that `mapping` keeps mapped for as long as `mapping`
+    /// lives.
+    pub unsafe fn new(
+        background: &Background,
+        device: DeviceId,
+        mapping: impl Send + Sync + 'static,
+        pointer: *mut u8,
+        bytes: usize,
+    ) -> Result<Self> {
+        let flags = sys::CU_MEMHOSTREGISTER_PORTABLE;
         // SAFETY: forwarded from the caller.
-        unsafe { Self::register(device, pointer, bytes, sys::CU_MEMHOSTREGISTER_PORTABLE) }
+        unsafe { Self::register(background, device, Box::new(mapping), pointer, bytes, flags) }
     }
 
     /// Registers `[pointer, pointer + bytes)` in `device`'s primary context
@@ -397,10 +428,16 @@ impl HostRegistration {
     ///
     /// # Safety
     /// As for [`HostRegistration::new`].
-    pub unsafe fn read_only(device: DeviceId, pointer: *mut u8, bytes: usize) -> Result<Self> {
+    pub unsafe fn read_only(
+        background: &Background,
+        device: DeviceId,
+        mapping: impl Send + Sync + 'static,
+        pointer: *mut u8,
+        bytes: usize,
+    ) -> Result<Self> {
         let flags = sys::CU_MEMHOSTREGISTER_PORTABLE | sys::CU_MEMHOSTREGISTER_READ_ONLY;
         // SAFETY: forwarded from the caller.
-        unsafe { Self::register(device, pointer, bytes, flags) }
+        unsafe { Self::register(background, device, Box::new(mapping), pointer, bytes, flags) }
     }
 
     /// Whether `device` registers host storage for reads alone
@@ -412,7 +449,9 @@ impl HostRegistration {
     /// # Safety
     /// As for [`HostRegistration::new`].
     unsafe fn register(
+        background: &Background,
         device: DeviceId,
+        mapping: Box<dyn std::any::Any + Send + Sync>,
         pointer: *mut u8,
         bytes: usize,
         flags: u32,
@@ -428,7 +467,7 @@ impl HostRegistration {
         prefault_host_range(pointer.as_ptr(), bytes, read_only);
 
         {
-            let _gate = crate::driver_gate::enter_driver_op("cuMemHostRegister_v2");
+            let _gate = crate::driver_gate::enter_driver_op(background, "cuMemHostRegister_v2");
             driver.check(
                 // SAFETY: the caller guarantees `[pointer, pointer + bytes)` is mapped and stays
                 // mapped until unregistered. Pinning the whole range in one `cuMemHostRegister_v2`
@@ -442,6 +481,7 @@ impl HostRegistration {
             context,
             pointer,
             bytes,
+            mapping: Some(mapping),
         })
     }
 
@@ -462,17 +502,23 @@ impl HostRegistration {
 
 impl Drop for HostRegistration {
     fn drop(&mut self) {
+        let mapping = self.mapping.take();
         if reclaim::discarding() {
             return;
         }
-        let pointer = self.pointer.as_ptr();
-        let _ = in_context(self.context.raw(), |driver| {
-            let _gate = crate::driver_gate::enter_driver_op("cuMemHostUnregister");
-            // SAFETY: `pointer` was registered by this owner and is still mapped.
-            driver.check(
-                unsafe { driver.mem_host_unregister(pointer.cast()) },
-                "cuMemHostUnregister",
-            )
+        let (context, pointer) = (self.context.clone(), self.pointer.as_ptr() as usize);
+        reclaim::defer(move |background| {
+            let unregistered = in_context(context.raw(), |driver| {
+                let _gate = crate::driver_gate::enter_driver_op(background, "cuMemHostUnregister");
+                // SAFETY: `pointer` was registered by this owner, and `mapping` keeps it mapped
+                // until after this call.
+                driver.check(
+                    unsafe { driver.mem_host_unregister(pointer as *mut c_void) },
+                    "cuMemHostUnregister",
+                )
+            });
+            drop(mapping);
+            unregistered
         });
     }
 }
@@ -506,15 +552,20 @@ impl PeerMapping {
     /// # Errors
     ///
     /// The driver's first refusal; every step runs whatever an earlier one reported.
-    pub fn release(self) -> Result<()> {
-        self.range.release()
+    pub fn release(self, background: &Background) -> Result<()> {
+        self.range.release(background)
     }
 
     /// Maps one exported allocation of `bytes` (the exporter's allocation
     /// size, a multiple of the granularity) with read-write access for
     /// `device`.
-    pub fn import(device: DeviceId, handle: &ShareableHandle, bytes: usize) -> Result<Self> {
-        Self::peers(device, std::slice::from_ref(handle), bytes)
+    pub fn import(
+        background: &Background,
+        device: DeviceId,
+        handle: &ShareableHandle,
+        bytes: usize,
+    ) -> Result<Self> {
+        Self::peers(background, device, std::slice::from_ref(handle), bytes)
     }
 
     /// Maps each exported allocation, `bytes_each` long, back to back in
@@ -523,7 +574,12 @@ impl PeerMapping {
     /// The exporters keep their allocations importable until every peer has
     /// mapped them (a fabric export stays importable only while its source
     /// allocation exists).
-    pub fn peers(device: DeviceId, handles: &[ShareableHandle], bytes_each: usize) -> Result<Self> {
+    pub fn peers(
+        background: &Background,
+        device: DeviceId,
+        handles: &[ShareableHandle],
+        bytes_each: usize,
+    ) -> Result<Self> {
         let Some(first) = handles.first() else {
             return Err(Error::invalid("a peer mapping needs at least one handle"));
         };
@@ -550,14 +606,14 @@ impl PeerMapping {
         let mut range = VirtualRange::new(context.clone());
         let imported = handles
             .iter()
-            .map(|handle| Ok(range.adopt_owned(handle.import()?)))
+            .map(|handle| Ok(range.adopt_owned(handle.import(background)?)))
             .collect::<Result<Vec<_>>>()?;
 
-        range.reserve(total, granularity)?;
+        range.reserve(background, total, granularity)?;
         for (index, handle) in imported.into_iter().enumerate() {
-            range.map(index * bytes_each, bytes_each, handle)?;
+            range.map(background, index * bytes_each, bytes_each, handle)?;
         }
-        range.grant(&[device], Protection::ReadWrite)?;
+        range.grant(background, &[device], Protection::ReadWrite)?;
 
         Ok(Self {
             device,
@@ -580,6 +636,7 @@ impl PeerMapping {
     /// allocation is its creator's, which imports only while the creator
     /// holds its creating handle ([`crate::PhysicalAllocation`]).
     pub fn import_retained(
+        background: &Background,
         device: DeviceId,
         descriptor: &OwnedFd,
         bytes: usize,
@@ -598,10 +655,10 @@ impl PeerMapping {
         let context = PrimaryContext::retain(device)?;
         let _guard = context.enter()?;
         let mut range = VirtualRange::new(context.clone());
-        let imported = range.adopt_owned(import_descriptor(descriptor.as_fd())?);
-        range.reserve_access(bytes, granularity, region_access(protection))?;
-        range.map(0, bytes, imported)?;
-        range.grant(&devices, protection)?;
+        let imported = range.adopt_owned(import_descriptor(background, descriptor.as_fd())?);
+        range.reserve_access(background, bytes, granularity, region_access(protection))?;
+        range.map(background, 0, bytes, imported)?;
+        range.grant(background, &devices, protection)?;
 
         Ok(Self {
             device,
@@ -615,10 +672,16 @@ impl PeerMapping {
     /// Change the mapping's access in place, at an unchanged address, once the
     /// permission map authorizes the rebind under `quiet`, so that pointers into it
     /// (captured graphs among them) stay valid.
-    pub fn protect(&self, quiet: &Quiet, protection: Protection) -> Result<()> {
+    pub fn protect(
+        &self,
+        background: &Background,
+        quiet: &Quiet,
+        protection: Protection,
+    ) -> Result<()> {
         let context = PrimaryContext::retain(self.device)?;
         let _guard = context.enter()?;
-        self.range.rebind_access(quiet, &self.access, protection)
+        self.range
+            .rebind_access(background, quiet, &self.access, protection)
     }
 
     /// Replace this mapping's backing with another mapping's physical pages.
@@ -638,6 +701,7 @@ impl PeerMapping {
     /// the storage the Storage Server shares.
     pub fn remap_from(
         &mut self,
+        background: &Background,
         source: &Self,
         protection: Protection,
         quiet: &Quiet,
@@ -650,6 +714,7 @@ impl PeerMapping {
         let context = PrimaryContext::retain(self.device)?;
         let _guard = context.enter()?;
         self.range.remap_from(
+            background,
             &source.range,
             source.address,
             &self.access,
@@ -660,7 +725,7 @@ impl PeerMapping {
 
     /// Maps whole exportable allocations of one device contiguously, without
     /// copying, so that `parts[i]` starts at the sum of the preceding lengths.
-    pub fn alias(parts: &[&DeviceAllocation]) -> Result<Self> {
+    pub fn alias(background: &Background, parts: &[&DeviceAllocation]) -> Result<Self> {
         let Some(first) = parts.first() else {
             return Err(Error::invalid("an alias needs at least one allocation"));
         };
@@ -690,7 +755,8 @@ impl PeerMapping {
         for part in parts {
             let mut handle = 0;
             {
-                let _op = crate::driver_gate::enter_driver_op("cuMemRetainAllocationHandle");
+                let _op =
+                    crate::driver_gate::enter_driver_op(background, "cuMemRetainAllocationHandle");
                 driver.check(
                     // SAFETY: the part's base address is a live VMM mapping; the
                     // driver writes one new reference to its physical allocation.
@@ -707,13 +773,13 @@ impl PeerMapping {
             handles.push((handle, part.len()));
         }
 
-        range.reserve(total, granularity)?;
+        range.reserve(background, total, granularity)?;
         let mut offset = 0;
         for (handle, bytes) in handles {
-            range.map(offset, bytes, handle)?;
+            range.map(background, offset, bytes, handle)?;
             offset += bytes;
         }
-        range.grant(&[device], Protection::ReadWrite)?;
+        range.grant(background, &[device], Protection::ReadWrite)?;
 
         Ok(Self {
             device,
