@@ -3835,7 +3835,7 @@ fn cross_host_streaming_follow_single_borrow_pushes_batches_and_releases_once() 
         Input::FollowBatch {
             queue: QUEUE,
             request: follow_id,
-            positions: vec![(KV, 0)],
+            positions: vec![(KV, 0, 1)],
         },
     );
     recv_fx.carry_out();
@@ -3995,8 +3995,8 @@ const FOLLOWING: u32 = 3;
 /// `lent` request positions in the lending session ([`LENDING`]) and `followed` in the following
 /// one ([`FOLLOWING`]); both state the same tensors and encoding, so a copy between them moves
 /// bytes as they lie. The lending session's owner 1 holds `blocks` KV blocks its steps wrote,
-/// none committed, and the following session's owner 5 is attached. Returns the KV pages of
-/// owner 1's blocks, by block position.
+/// none committed (none at all for zero), and the following session's owner 5 is attached.
+/// Returns the KV pages of owner 1's blocks, by block position.
 fn followed_across_block_sizes(lent: u32, followed: u32, blocks: u32) -> (Fixture, Vec<u32>) {
     let mut fixture = Fixture::built(PART, PART, 8, 2);
     let sized = |positions| {
@@ -4030,6 +4030,9 @@ fn followed_across_block_sizes(lent: u32, followed: u32, blocks: u32) -> (Fixtur
         ));
     }
 
+    if blocks == 0 {
+        return (fixture, Vec::new());
+    }
     let stamp = fixture.pool.group_completed(LENDING, GroupId(0)).unwrap() + 1;
     let id = fixture.submit(
         (LENDING, 0),
@@ -4186,6 +4189,103 @@ fn a_follow_into_larger_blocks_waits_for_every_lent_block_a_block_of_its_own_rea
         followed_reads(&fixture, task),
         [(1, vec![(2, lent[2]), (3, lent[3])])]
     );
+}
+
+/// The following session's owner 5 follows owner 1 of the session of the same number at another
+/// host over its KV blocks `0 .. count`, as its own table numbers them.
+fn follow_remote(fixture: &mut Fixture, count: u32) -> RequestId {
+    let task = fixture.submit(
+        (FOLLOWING, 0),
+        Request::Import {
+            owner: OwnerId(5),
+            tables: vec![(KV, 0, count)],
+            lender: Lender {
+                endpoint: Some("prefill-host:9000".into()),
+                session: LENDING,
+                owner: OwnerId(1),
+            },
+            follow: true,
+            transport: crate::storage::TransportCode(0),
+            trace: 0,
+        },
+    );
+    fixture.follow_outputs.clear();
+    task
+}
+
+/// The lender of another host announces its committed KV blocks `positions` to follow `task`,
+/// each covering `lent` request positions.
+fn announce(fixture: &mut Fixture, task: RequestId, positions: &[u32], lent: u32) {
+    crate::machine::Machine::take(
+        &mut fixture.pool,
+        PoolInput::FollowBatch {
+            queue: (FOLLOWING, 0),
+            request: task,
+            positions: positions.iter().map(|&at| (KV, at, lent)).collect(),
+        },
+    );
+    fixture.checked();
+}
+
+/// The positions of the following owner's table that the follow batch `task` writes.
+fn followed_positions(fixture: &Fixture, task: RequestId) -> Vec<u32> {
+    let work = fixture
+        .pool
+        .import_work(((FOLLOWING, 0), task))
+        .expect("a follow batch runs");
+    assert!(work.follow);
+    work.pages.iter().map(|page| page.1).collect()
+}
+
+/// A follow from a lender of another host whose blocks are twice the follower's (64 request
+/// positions to the follower's 32) copies, for each announced lent block, the two blocks of its
+/// own that hold the block's positions.
+#[test]
+fn a_cross_host_follow_into_smaller_blocks_fills_both_halves_of_each_announced_block() {
+    let (mut fixture, _) = followed_across_block_sizes(64, 32, 0);
+    let task = follow_remote(&mut fixture, 4);
+
+    announce(&mut fixture, task, &[0], 64);
+    assert_eq!(drain_started(&mut fixture.pool), [((FOLLOWING, 0), task)]);
+    assert_eq!(followed_positions(&fixture, task), [0, 1]);
+    fixture.pool.ended(((FOLLOWING, 0), task), true);
+    fixture.checked();
+    assert!(matches!(
+        fixture.response(task),
+        Some(Completion::Followed { blocks, done: false, .. })
+            if blocks == vec![(KV, 0), (KV, 1)]
+    ));
+
+    announce(&mut fixture, task, &[1], 64);
+    assert_eq!(drain_started(&mut fixture.pool), [((FOLLOWING, 0), task)]);
+    assert_eq!(followed_positions(&fixture, task), [2, 3]);
+}
+
+/// A follow from a lender of another host whose blocks are half the follower's (32 request
+/// positions to the follower's 64) copies a block of its own only once both lent blocks that
+/// hold its positions are announced, in whichever batches they arrive.
+#[test]
+fn a_cross_host_follow_into_larger_blocks_waits_for_every_lent_block_a_block_of_its_own_reads() {
+    let (mut fixture, _) = followed_across_block_sizes(32, 64, 0);
+    let task = follow_remote(&mut fixture, 2);
+
+    announce(&mut fixture, task, &[0], 32);
+    assert!(drain_started(&mut fixture.pool).is_empty());
+    announce(&mut fixture, task, &[1, 2], 32);
+    assert_eq!(drain_started(&mut fixture.pool), [((FOLLOWING, 0), task)]);
+    assert_eq!(followed_positions(&fixture, task), [0]);
+    fixture.pool.ended(((FOLLOWING, 0), task), true);
+    fixture.checked();
+    assert!(matches!(
+        fixture.response(task),
+        Some(Completion::Followed { blocks, done: false, .. }) if blocks == vec![(KV, 0)]
+    ));
+
+    // The lent block at position 2 was announced with position 1 and is still read by the
+    // follower's block 1, which position 3 completes.
+    announce(&mut fixture, task, &[3], 32);
+    assert_eq!(drain_started(&mut fixture.pool), [((FOLLOWING, 0), task)]);
+    assert_eq!(followed_positions(&fixture, task), [1]);
 }
 
 /// Zero-page same-host `Request::Import { tables: [], follow: false }` (for example after
