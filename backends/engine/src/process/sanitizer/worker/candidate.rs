@@ -143,6 +143,11 @@ pub(super) struct StagedCandidate {
 
 pub(super) struct Build {
     pub(super) candidates: Vec<Candidate>,
+    /// `true` when the candidate has the exact same numerical model options (`same_model_options`)
+    /// and compiled Wasm module sections (`same_modules`) as pinned Gen 0 `GoldenRef`, even if
+    /// non-semantic manifest formatting (such as `[package.metadata.evoserve]` in `Cargo.toml`)
+    /// changed the raw `Package::digest`.
+    pub(super) same_golden_modules: bool,
 }
 
 type RankCompared = std::result::Result<(usize, f64, Option<String>), String>;
