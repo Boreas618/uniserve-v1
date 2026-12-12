@@ -17,14 +17,15 @@ observation store (``/admin/query``) and the deployment's log:
 - **Replacement and rollback.** One replica served by ``hierarchical`` by
   role with ``arrival`` at both child paths. Under the loop, the deployment's
   module mounts ``shortest-first`` at ``schedule/prefill`` instead, an edit of
-  host code alone: a program, which mounts the new schedule over the serving
-  one at the next step and commits at once, handing it the serving one's
-  soft state. Then a change that adds the kernel package
-  ``two-pass-rms-norm`` and changes the schedule again is a generation, which
-  mounts its schedule at its switch and stands a trial; the command is
-  interrupted on trial, which rolls the generation back: the schedule on
-  trial is unmounted and the one it covered serves again. No request of the
-  loop fails across either, and the loop goes on completing requests.
+  host code alone: a program, whose schedule the scheduler switches to at the
+  next step, handing it the serving one's soft state, and which commits at
+  once, releasing the schedule it replaced. Then a change that adds the
+  kernel package ``two-pass-rms-norm`` and changes the schedule again is a
+  generation, whose schedule the scheduler switches to while it keeps the
+  program's, and which stands a trial; the command is interrupted on trial,
+  which rolls the generation back: the kept schedule, the program's, serves
+  again. No request of the loop fails across either, and the loop goes on
+  completing requests.
 
 Each case records what it observed as the junit property ``observed``.
 """
@@ -87,18 +88,12 @@ REPLICAS = ("0", "1")
 #: the command.
 HELD_TRIAL = "10m"
 
-#: The engine's lines for the schedule's mount point, as its log writes them.
-MOUNTED = re.compile(
-    r"the schedule's mount point mounts the switched schedule over the "
-    r"serving one.*side=(?P<side>\d+).*covered=(?P<covered>\d+)"
-)
-RELEASED = re.compile(
-    r"a commit releases the schedule the trial kept from its mount point"
-    r".*side=(?P<side>\d+).*released=(?P<released>\d+)"
-)
-REVEALED = re.compile(
-    r"a rollback unmounts the schedule on trial and reveals the one it "
-    r"covered.*side=(?P<side>\d+).*unmounted=(?P<unmounted>\d+)"
+#: The scheduler's lines for the end of a schedule's trial, as its log
+#: writes them: a commit releases the schedule the switch kept, and a
+#: rollback makes the kept schedule serve again.
+TRIAL_ENDS = re.compile(
+    r"(?P<commit>a commit releases the schedule the trial kept)"
+    r"|(?P<rollback>a rollback restores the schedule kept before the trial)"
 )
 
 #: The escape sequences of a colored log.
@@ -169,11 +164,13 @@ def per_replica(server: Server, name: str) -> dict[str, float]:
     }
 
 
-def logged(server: Server, line: re.Pattern[str]) -> list[dict[str, str]]:
-    """Every match of `line` in the deployment's log, in log order."""
+def trial_ends(server: Server) -> list[str]:
+    """The ends of the scheduler's schedule trials in the deployment's log,
+    in log order: ``commit`` or ``rollback`` each (:data:`TRIAL_ENDS`).
+    """  # noqa: D205
     assert server.log_path is not None
     text = ESCAPES.sub("", Path(server.log_path).read_text(errors="replace"))
-    return [match.groupdict() for match in line.finditer(text)]
+    return [match.lastgroup or "" for match in TRIAL_ENDS.finditer(text)]
 
 
 @pytest.mark.gpus(2)
@@ -354,9 +351,7 @@ def test_a_mounted_schedule_is_replaced_and_rolled_back_under_load(
             _expect_served(loop, loop.completed + len(PROMPTS))
         finally:
             loop.stop(timeout=chat.COMPLETION_S)
-        mounted = logged(server, MOUNTED)
-        released = logged(server, RELEASED)
-        revealed = logged(server, REVEALED)
+        ends = trial_ends(server)
 
     record_property(
         "observed",
@@ -366,9 +361,7 @@ def test_a_mounted_schedule_is_replaced_and_rolled_back_under_load(
                 "failures": loop.failures,
                 "replaced": replaced["effect"],
                 "rolled_back": rolled_back,
-                "mounted": mounted,
-                "released": released,
-                "revealed": revealed,
+                "trial_ends": ends,
             }
         ),
     )
@@ -377,15 +370,7 @@ def test_a_mounted_schedule_is_replaced_and_rolled_back_under_load(
     assert rolled_back["change"] == "generation", rolled_back
     assert rolled_back["phase"] == "rolled_back", rolled_back
     assert rolled_back["code"] != 0, rolled_back
-    # The program mounted its schedule over the serving one and released it;
-    # the generation mounted its own over the program's, and the rollback
-    # unmounted it, revealing the program's.
-    assert len(mounted) == 2, mounted
-    program, generation = mounted
-    assert released == [
-        {"side": program["side"], "released": program["covered"]}
-    ], released
-    assert generation["covered"] == program["side"], generation
-    assert revealed == [
-        {"side": program["side"], "unmounted": generation["side"]}
-    ], revealed
+    # The program's commit released the schedule its switch replaced; the
+    # generation's switch kept the program's, and the rollback made it serve
+    # again.
+    assert ends == ["commit", "rollback"], ends
