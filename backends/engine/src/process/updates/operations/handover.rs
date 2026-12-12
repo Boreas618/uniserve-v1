@@ -572,6 +572,24 @@ fn release_tail(parts: &Parts<'_>, gpu: [u8; 16], region: &Region, from: usize) 
     let bounded_mapped = epoch::bounded_mapped_segments(&region.table, region.reserved, reached);
 
     let _held = parts.binding.restructuring();
+    // What the release starts from: the units the bound reached, and, for a dual arena, how many
+    // of this half's handles the other half maps, which a withdrawal of their segments meets.
+    let before = parts.binding.dual_layout(&region.groups, region.number)?;
+    tracing::info!(
+        gpu = %platform::DeviceUuid(gpu),
+        region = region.number,
+        from,
+        segments = region.table.len(),
+        kept,
+        reached,
+        bounded_mapped,
+        peer_borrowed = before.map(|layout| layout.peer_borrowed),
+        peer_borrowed_floor = before.map(|layout| layout.peer_borrowed_floor),
+        borrowed_tail = before.map(|layout| layout.borrowed_tail),
+        mapped = before.map(|layout| layout.mapped),
+        owned = before.map(|layout| layout.owned),
+        "a planned KV tail is withdrawn and released"
+    );
     let (released_from, withdrawn) =
         epoch::withdraw_from_reclaim(parts.head, region.index, from, region.retained);
     let first = u32::try_from(released_from).unwrap_or(u32::MAX);
