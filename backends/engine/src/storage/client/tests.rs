@@ -1356,6 +1356,151 @@ fn coresident_epochs_book_their_own_private_storage_and_an_older_raise_is_answer
     drop(slot2);
 }
 
+/// When the newest of two epochs that share one OS process retires and the older one survives, as
+/// a rollback ends its target, the process's driver memory (`StorageTag::Process`) stays booked at
+/// the Storage Server, now under the surviving epoch. The retiring epoch's own thread retires it
+/// inside the epoch's serving private scope, whose accounting ends with the epoch, so the
+/// survivor's booking must not depend on the scope the retiring thread runs in.
+#[test]
+fn the_process_driver_memory_stays_booked_when_the_newest_coresident_epoch_retires() {
+    use platform::private::{MeasuredWindow, PrivateScope};
+    use storage::Claimant;
+    use testkit::serving::{DEPLOYMENT, StorageServer};
+
+    const GIB: u64 = 1 << 30;
+    // The process's driver memory the newest epoch settles before it retires.
+    const PROCESS: u64 = 3 * GIB;
+
+    let server = StorageServer::start();
+    let gpu = [0x9D_u8; 16];
+    let total = 32 * GIB;
+    let limit = 24 * GIB;
+    let scope = Scope {
+        deployment: DEPLOYMENT.into(),
+        group: "model".into(),
+        rank: 0,
+    };
+    // High synthetic device ordinal isolated from other tests and any real CUDA device.
+    let device = DeviceId(924);
+
+    let mut head = Client::connect(
+        &server.socket,
+        Role::Head {
+            deployment: DEPLOYMENT.into(),
+            epoch: 1,
+            generation: 1,
+            claim: None,
+        },
+    )
+    .unwrap();
+    let claim1 = head
+        .claim(Claimant::Head, 1, vec![scope.clone()], Vec::new())
+        .unwrap();
+    let claim2 = head
+        .claim(Claimant::Head, 2, vec![scope.clone()], Vec::new())
+        .unwrap();
+
+    let connect_slot =
+        |epoch: u64, claim: Claim, private: &PrivateScope| -> Arc<ServingAccounting> {
+            let role = Role::Worker {
+                scope: scope.clone(),
+                generation: epoch,
+                claim,
+                epoch,
+            };
+            let mut main = Client::connect(&server.socket, role.clone()).unwrap();
+            main.reserve(gpu, total, Some(limit), Vec::new()).unwrap();
+            let dedicated =
+                FullDuplex::from_client(Client::connect(&server.socket, role).unwrap(), false)
+                    .unwrap();
+            let storage_client = Arc::new(
+                StorageClient::over(
+                    main,
+                    DEPLOYMENT.into(),
+                    Some(scope.clone()),
+                    epoch,
+                    None,
+                    false,
+                    StorageContext::default(),
+                )
+                .unwrap(),
+            );
+            lock(&storage_client.inner.local).gpus.insert(device.0, gpu);
+            Arc::new(ServingAccounting {
+                this: storage_client,
+                tag: StorageTag::Private,
+                gpu,
+                total,
+                client: dedicated,
+                active: AtomicBool::new(false),
+                ledger: Mutex::new(DeltaLedger::default()),
+                raising: Mutex::new(()),
+                scope: Some(private.clone()),
+            })
+        };
+
+    // The Process bytes the Storage Server books under `epoch` on the GPU.
+    let process_of = |client: &StorageClient, epoch: u64| -> u64 {
+        let quota = client
+            .usage_raw(vec![gpu])
+            .unwrap()
+            .quotas
+            .into_iter()
+            .next()
+            .unwrap();
+        quota
+            .reservations
+            .iter()
+            .filter(|item| item.tag == StorageTag::Process && item.epochs == [epoch])
+            .map(|item| item.bytes)
+            .sum()
+    };
+
+    let hub = Arc::new(DeviceAccounting {
+        device,
+        slots: Mutex::new(Vec::new()),
+        window_holder: Mutex::new(None),
+        platform_guard: Mutex::new(None),
+        ledger: Mutex::new(DeltaLedger::default()),
+        raising: Mutex::new(()),
+        predecessor: Mutex::new(PredecessorTracking::default()),
+    });
+    let scope1 = PrivateScope::serving();
+    let scope2 = PrivateScope::serving();
+
+    let slot1 = connect_slot(1, claim1, &scope1);
+    let guard1 = {
+        let _entered = scope1.enter();
+        hub.register_slot(1, Arc::clone(&slot1)).unwrap().unwrap()
+    };
+    let slot2 = connect_slot(2, claim2, &scope2);
+    let guard2 = {
+        let _entered = scope2.enter();
+        let guard = hub.register_slot(2, Arc::clone(&slot2)).unwrap().unwrap();
+        // The newest epoch's thread settles the process's driver memory, which the newest epoch
+        // books for the whole process.
+        MeasuredWindow::enter(device, platform::private::StorageTag::Process, PROCESS)
+            .unwrap()
+            .settle_total(PROCESS)
+            .unwrap();
+        guard
+    };
+    assert_eq!(process_of(&slot1.this, 2), PROCESS);
+    assert_eq!(process_of(&slot1.this, 1), 0);
+
+    // The newest epoch retires on its own thread, inside its serving private scope.
+    {
+        let _entered = scope2.enter();
+        drop(guard2);
+    }
+    assert_eq!(process_of(&slot1.this, 2), 0);
+    assert_eq!(process_of(&slot1.this, 1), PROCESS);
+
+    drop(slot2);
+    drop(guard1);
+    drop(slot1);
+}
+
 /// Verifies that a single [`StorageClient`] connection runs concurrent RPCs and unsolicited
 /// server events (`Event::Reclaim`, `Event::LocalCopy`) in full duplex without lock
 /// inversion or head-of-line blocking: while RPC #1 (`Request::List`) is held unanswered on

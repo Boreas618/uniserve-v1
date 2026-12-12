@@ -1459,12 +1459,35 @@ fn snapshot_driver_for_test(device: DeviceId, raw_driver: u64) -> DriverSnapshot
     }
 }
 
+/// The backend through which a [`MeasuredWindow`] of `scope` settles on the device of
+/// `device_entry`.
+///
+/// An isolated scope measures its driver memory apart from the serving process and settles it
+/// through its own backend ([`StorageTag::Sanitizer`]). The driver memory measured in every other
+/// scope belongs to the serving process as a whole ([`StorageTag::Process`]), which no serving
+/// scope owns, so those windows settle through the backend of the process default scope. A serving
+/// scope's own backend ends with its epoch while the epoch's threads still run: they release the
+/// epoch's driver memory and settle the figure of the process for the epochs that survive it, and a
+/// window resolved from that scope would settle none of it at the Storage Server.
+fn window_backend(
+    scope: &ScopeEntry,
+    device_entry: &DeviceEntry,
+) -> Option<Arc<dyn StorageAccounting>> {
+    let owner = if scope.isolated {
+        scope
+    } else {
+        device_entry.default_scope.as_ref()
+    };
+    lock(&owner.accounting).backend.clone()
+}
+
 /// Exclusive per-GPU measurement window serializing driver-internal allocations inside this process
 /// and across processes via [`StorageAccounting`].
 ///
 /// Dropping without calling [`Self::settle`] or [`Self::settle_total`] still flushes deferred
 /// releases, re-measures NVML, and invokes [`StorageAccounting::end_window`] so the Storage
-/// Server's cross-process window is never leaked on early error returns.
+/// Server's cross-process window is never leaked on early error returns. The window settles
+/// through the backend [`window_backend`] names for the calling thread's active scope.
 pub struct MeasuredWindow {
     device: DeviceId,
     scope: Arc<ScopeEntry>,
@@ -1496,7 +1519,7 @@ impl MeasuredWindow {
         let local = lock_device_window(device);
         let _ = crate::reclaim::flush();
         flush_releases();
-        let backend = lock(&scope.accounting).backend.clone();
+        let backend = window_backend(&scope, &local.entry);
         if let Some(ref backend) = backend {
             backend.begin_window(device)?;
         }
@@ -1554,7 +1577,7 @@ impl MeasuredWindow {
         let local = lock_device_window(device);
         let _ = crate::reclaim::flush();
         flush_releases();
-        let backend = lock(&scope.accounting).backend.clone();
+        let backend = window_backend(&scope, &local.entry);
         if let Some(ref backend) = backend {
             backend.begin_window(device)?;
         }
