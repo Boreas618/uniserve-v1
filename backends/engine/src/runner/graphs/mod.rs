@@ -1221,10 +1221,6 @@ impl Graphs {
     pub fn measuring(&self, kernels: Arc<Generation>, inputs: u64) -> Result<Self> {
         let graphs = Self::meta(kernels, inputs);
         self.apply_splits(&graphs)?;
-        // A profile run consults no plan entry, so the shape it measures keeps the call state
-        // these graphs hold ([`Graphs::peak`] counts it): a call of the shape that keeps more is
-        // refused at its capture.
-        graphs.state.borrow_mut().profiles.state = self.state_bytes();
         Ok(graphs)
     }
 
@@ -1264,11 +1260,12 @@ impl Graphs {
 
     /// The bytes of device state the runner's native calls keep from one launch to the next
     /// ([`ops::compute::state`]): the block at the start of its region, or for graphs that hold
-    /// no device what their profiles state ([`Profiles::state`]).
+    /// no device what their profiles state ([`Graphs::profiles`]), which a workspace-sizing
+    /// profile run measures ([`Graphs::measuring_workspaces`]) and a meta one states as none.
     pub(crate) fn state_bytes(&self) -> u64 {
         match &self.device {
             Some(cuda) => cuda.launching.call_state().map_or(0, |state| state.bytes()),
-            None => self.state.borrow().profiles.state,
+            None => self.profiles().state,
         }
     }
 
@@ -2227,14 +2224,74 @@ impl Graphs {
         bucket: &Bucket,
         kernels: &Arc<Generation>,
     ) -> Result<PlanCost> {
+        let region = match &self.device {
+            Some(cuda) => cuda.planning.borrow().clone().ok_or(Error::State(
+                "the graphs are not planning graphs and hold no memory to plan in",
+            ))?,
+            None => return Ok(PlanCost::default()),
+        };
+        self.walk(runner, bucket, kernels, &region, || {
+            runner.forward(bucket).map(drop)
+        })
+    }
+
+    /// Plans `bucket`'s sanitizer probe step under `kernels` before its capture
+    /// ([`Graphs::capture_shadow_bucket`]): the step's forward (`ModelRunner::shadow_forward`) is
+    /// walked as [`Graphs::plan`] walks a serving bucket, so the capture finds the host work of
+    /// every native call's first launch of its shape done, and no call refuses a shape it never
+    /// planned (a trtllm-gen attention whose sanitizer shape no serving bucket has) or loads a
+    /// kernel inside the capture. These graphs are the sanitizer's own and hold no planning region
+    /// of the standing update room: the first such walk makes one in the sanitizer's private
+    /// scope (`platform::private`, booked in its ledger), growing to the exact scratch any plan
+    /// entry asks for, which later walks of these graphs share. Graphs that hold no device plan
+    /// nothing.
+    ///
+    /// # Errors
+    ///
+    /// When the planning region cannot be allocated, or the forward or a plan entry fails.
+    pub(crate) fn plan_shadow_bucket(
+        &self,
+        runner: &dyn Forward,
+        bucket: &Bucket,
+        kernels: &Arc<Generation>,
+        forward: impl FnOnce() -> Result<()>,
+    ) -> Result<PlanCost> {
         let Some(cuda) = &self.device else {
             return Ok(PlanCost::default());
         };
-        let began = std::time::Instant::now();
+        let region = {
+            let mut held = cuda.planning.borrow_mut();
+            match held.as_ref() {
+                Some(region) => Arc::clone(region),
+                None => {
+                    let bytes = self.inputs.next_multiple_of(ALIGNMENT).max(ALIGNMENT);
+                    let region = Arc::new(update::PlanningRegion::growing(
+                        cuda.stream.device(),
+                        usize::try_from(bytes).map_err(|_| {
+                            Error::Invalid("a region past the address space".into())
+                        })?,
+                    )?);
+                    *held = Some(Arc::clone(&region));
+                    region
+                }
+            }
+        };
+        self.walk(runner, bucket, kernels, &region, forward)
+    }
 
-        let region = cuda.planning.borrow().clone().ok_or(Error::State(
-            "the graphs are not planning graphs and hold no memory to plan in",
-        ))?;
+    /// One planning walk of `bucket` under `kernels` in `region` ([`Graphs::plan`]): `forward`
+    /// computes the bucket's forward under the walk's planning context. The input tensors these
+    /// graphs held before the walk are theirs again after it.
+    fn walk(
+        &self,
+        runner: &dyn Forward,
+        bucket: &Bucket,
+        kernels: &Arc<Generation>,
+        region: &Arc<update::PlanningRegion>,
+        forward: impl FnOnce() -> Result<()>,
+    ) -> Result<PlanCost> {
+        let cuda = self.cuda()?;
+        let began = std::time::Instant::now();
         // The region is this walk's until the device passed the runs it wrote there, which each
         // entry that ran something waits for (`ops::plan::Planner`).
         let _turn = service::lock(&region.turn);
@@ -2249,9 +2306,11 @@ impl Graphs {
             allocator,
             ..
         } = split_region(&memory, 0, self.inputs)?;
-        *self.input_block.borrow_mut() = Some(block);
+        // A planning instance holds no input tensors outside a walk; the sanitizer's graphs hold
+        // their runner's, which their captures read once the walk ends.
+        let held = self.input_block.borrow_mut().replace(block);
         let scratch = Arc::new(update::WalkScratch {
-            region: Arc::clone(&region),
+            region: Arc::clone(region),
         });
 
         // The forward computes its host values from the columns of an idle step, lent as a meta
@@ -2263,15 +2322,11 @@ impl Graphs {
         planning.set_kernels(Arc::clone(kernels));
         let lent = self.lend_values(&planning, slot);
 
-        let walked = lent.and_then(|()| {
-            computing(Some(&planning), runner.packages(), || {
-                runner.forward(bucket)
-            })
-        });
+        let walked = lent.and_then(|()| computing(Some(&planning), runner.packages(), forward));
         let released = self.with_buffer(|buffer| buffer.release(slot, &cuda.stream));
         // The input tensors lie in the region as it stood: a region grown since is the one the
         // next walk takes.
-        *self.input_block.borrow_mut() = None;
+        *self.input_block.borrow_mut() = held;
         walked?;
         released?;
 
@@ -2525,7 +2580,8 @@ impl Graphs {
     /// Captures and instantiates a sanitizer CUDA graph for `(bucket, kernels.number())` on this
     /// runner's least-priority primary-context stream using `fill` (typically idle inputs) and
     /// `capture_fn` (`ModelRunner::shadow_forward`), caching the executable for repeated
-    /// [`Self::run_shadow_graphed`] replays.
+    /// [`Self::run_shadow_graphed`] replays. The caller planned the bucket first
+    /// ([`Self::plan_shadow_bucket`]), as a serving bucket is planned before its capture.
     ///
     /// # Errors
     ///
