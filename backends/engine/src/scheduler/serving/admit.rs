@@ -553,12 +553,36 @@ impl Scheduler {
             .map_err(|error| format!("invalid generation resource requirements: {error}"))
     }
 
-    /// The waiting requests the schedule rejects end now; then, unless they contend for the
-    /// slots ([`Scheduler::contended`]), the waiting requests reach the machine in their order
-    /// while a group has a slot ([`Scheduler::enter`]). Contending requests wait for the step's
-    /// decision, which lends them to the schedule and admits those its answer names, in its order
-    /// ([`Scheduler::enter_named`]).
+    /// Admits the waiting requests ([`Scheduler::admit_waiting`]), one admission at a time. A
+    /// request that enters runs the machine's outputs before it returns, and those may ask for
+    /// admission themselves (an import with no room abandons the group's followers, whose slots
+    /// then take waiting requests). Such a call made while an admission is under way admits
+    /// nothing: it is owed, and the admission under way passes over the waiting queue again once
+    /// its pass ended. So no pass runs inside another's, and each pass reads a queue only its own
+    /// entries change.
     pub(in crate::scheduler) fn admit(&mut self) {
+        if self.requests.admitting {
+            self.requests.admission_owed = true;
+            return;
+        }
+
+        self.requests.admitting = true;
+        loop {
+            self.requests.admission_owed = false;
+            self.admit_waiting();
+            if !self.requests.admission_owed {
+                break;
+            }
+        }
+        self.requests.admitting = false;
+    }
+
+    /// One pass over the waiting requests. Those the schedule rejects end now; then, unless they
+    /// contend for the slots ([`Scheduler::contended`]), the waiting requests reach the machine
+    /// in their order while a group has a slot ([`Scheduler::enter`]). Contending requests wait
+    /// for the step's decision, which lends them to the schedule and admits those its answer
+    /// names, in its order ([`Scheduler::enter_named`]).
+    fn admit_waiting(&mut self) {
         if self.requests.waiting.is_empty()
             || self.lifecycle.paused
             || self.lifecycle.draining.is_some()
@@ -742,7 +766,12 @@ impl Scheduler {
     /// cannot enter there: no slot-acquiring request named later on a group takes the slot or the
     /// room an earlier one waits for there, while ready holder-adopting continuations (which need
     /// no additional slot) and other groups' admissions go on.
+    ///
+    /// The named requests' admission is one admission, as a pass of [`Scheduler::admit`] is: an
+    /// admission asked for while they enter is owed, and runs once the last of them was offered.
     pub(in crate::scheduler) fn enter_named(&mut self, named: Vec<(RequestId, usize)>) {
+        let nested = std::mem::replace(&mut self.requests.admitting, true);
+
         let mut blocked: HashSet<usize> = HashSet::new();
         for (id, group) in named {
             if !self.requests.waiting.contains(&id) {
@@ -758,6 +787,12 @@ impl Scheduler {
             if self.enter(id, Some(group)) == Entering::Waits {
                 blocked.insert(group);
             }
+        }
+
+        // An admission that was under way when the named requests entered keeps what is owed.
+        self.requests.admitting = nested;
+        if !nested && std::mem::take(&mut self.requests.admission_owed) {
+            self.admit();
         }
     }
 
@@ -802,16 +837,18 @@ impl Scheduler {
         })
     }
 
-    /// Takes request `id` out of the waiting queue, where it is most often the first.
-    fn unqueue(&mut self, id: RequestId) {
-        if let Some(position) = self
+    /// Takes request `id` out of the waiting queue, where it is most often the first. Returns
+    /// whether it waited.
+    fn unqueue(&mut self, id: RequestId) -> bool {
+        let position = self
             .requests
             .waiting
             .iter()
-            .position(|waiting| *waiting == id)
-        {
+            .position(|waiting| *waiting == id);
+        if let Some(position) = position {
             self.requests.waiting.remove(position);
         }
+        position.is_some()
     }
 
     /// Rejects waiting request `id` as invalid (`EXCEEDS_CAPACITY`) before any event of its
@@ -926,7 +963,14 @@ impl Scheduler {
         let Some(home) = home else {
             return Entering::Waits;
         };
-        self.unqueue(id);
+        // The request's place in the waiting queue is the record that the machine does not hold
+        // it: its arrival goes to the machine with that place and with nothing else. The machine
+        // refuses the arrival of a request it holds, and the scheduler ends a refused arrival as
+        // one the machine never held ([`Scheduler::end`]), so an arrival stated for a request
+        // that no longer waits would end the request here while the machine kept it.
+        if !self.unqueue(id) {
+            return Entering::Ended;
+        }
         // A lend of a scheduler whose keys or class representations have another root (other
         // weights, another layout/encoding/TP degree, or other kernels) holds KV this scheduler's
         // kernels did not compute: KV computed by another build or representation never serves
@@ -1620,7 +1664,8 @@ impl Scheduler {
 enum Entering {
     /// It reached the machine on its home.
     Entered,
-    /// It left the queue without reaching the machine: rejected, or no longer held.
+    /// Nothing reached the machine: it left the queue rejected or no longer held, or it had
+    /// left the queue already.
     Ended,
     /// It waits: no group it may call home has a slot (or the room) for it now, or the first
     /// listing of the pool's catalogue is still owed.

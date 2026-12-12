@@ -1342,3 +1342,105 @@ fn failed_lent_drain_import_does_not_credit_prefix_cache_hits() {
     assert_eq!(recomputed, u64::from(lend.tokens));
     assert_eq!(failed_imports, 1);
 }
+
+/// An epoch update's target admits each continuation once, however many are admitted together.
+/// The target follows a request its predecessor still runs with a pre-copy holder no continuation
+/// takes, one continuation's import is under way, and three more continuations wait for one
+/// admission while the arena has room for one more import. The second import is short, the
+/// target gives the holder up for it, and every continuation still imports what its predecessor
+/// lent, generates to its length and is never refused.
+#[test]
+fn continuations_admitted_together_while_an_import_is_short_each_finish() {
+    const PROMPT: u32 = 3 * BLOCK + 1;
+    const TOKENS: usize = 3;
+
+    let mut src = Deployment::tokens()
+        .replica("src")
+        .devices("host")
+        .encoding([1; 32])
+        .kv_units(64)
+        .no_lease()
+        .build();
+    let continuations: Vec<proto::request::GenerationRequest> = (1..=4)
+        .map(|id| {
+            let mut request = token(id, PROMPT, TOKENS);
+            request.transfer = true;
+            let lent = src.submit(request.clone());
+            src.run_until(80, |src| src.terminal(lent).is_some());
+            let Some(Event::Migratable {
+                lend: Some(lend), ..
+            }) = src.terminal(lent)
+            else {
+                panic!("the predecessor did not lend {id}: {:?}", src.events(lent));
+            };
+            request.transfer = false;
+            request.generated_token_ids = src.tokens(lent);
+            request.lend = Some(lend);
+            request
+        })
+        .collect();
+    // A request the predecessor still runs: the target's pre-copy follows it.
+    let running = src.submit(token(9, 2 * BLOCK, 1000));
+    src.run_until(40, |src| src.tokens(running).len() >= 2);
+
+    // The target's arena holds the followed blocks and two continuations' imports, not three.
+    let mut dst = src.beside(
+        Deployment::tokens()
+            .replica("dst")
+            .devices("host")
+            .encoding([2; 32])
+            .kv_units(12)
+            .kv_limit(64)
+            .no_lease(),
+    );
+    let kv = dst.region("kv-dst-0");
+    dst.apply(Message::RegionSessions(kv, 1));
+    let (caught_up, catching_up) = crossbeam_channel::bounded(1);
+    dst.apply(Message::Precopy(caught_up));
+    assert!(
+        replied_within(&mut dst, &catching_up, 40),
+        "the pre-copy did not catch up: {}",
+        dst.summary()
+    );
+    assert!(
+        dst.taken()
+            .iter()
+            .any(|request| matches!(request, Request::Import { follow: true, .. })),
+        "the pre-copy follows the predecessor's running request: {}",
+        dst.summary()
+    );
+
+    // The first continuation's import is under way, and stays so.
+    dst.pool
+        .withhold(|request, _| matches!(request, Request::Import { follow: false, .. }));
+    let mut continuations = continuations.into_iter();
+    let mut ids = vec![dst.submit(continuations.next().expect("four continuations"))];
+    dst.run_until(40, |dst| {
+        dst.taken()
+            .iter()
+            .any(|request| matches!(request, Request::Import { follow: false, .. }))
+    });
+
+    // The other three reach one admission: they arrive while the scheduler is paused, which
+    // admits nothing, and their prompts' chains are hashed beside it before it resumes.
+    let (paused, _pausing) = crossbeam_channel::bounded(1);
+    dst.apply(Message::Pause(paused));
+    dst.step();
+    ids.extend(continuations.map(|continuation| dst.submit(continuation)));
+    std::thread::sleep(Duration::from_millis(50));
+    dst.apply(Message::Resume);
+    dst.run(4);
+
+    dst.pool.release();
+    dst.run_until(600, |dst| ids.iter().all(|id| dst.terminal(*id).is_some()));
+    for id in ids {
+        assert!(
+            dst.finished_with(id, FinishReason::MaxTokens),
+            "continuation {} did not generate to its length: {:?}\n{}",
+            id.0,
+            dst.events(id),
+            dst.summary()
+        );
+    }
+    assert_eq!(dst.failure(), None);
+}

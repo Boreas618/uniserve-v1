@@ -1038,13 +1038,50 @@ impl Executor for FakeExecutor {
 
 /// Whether `given` (a request and the completion passed for it) is the pool's response
 /// `responded` to it, or a part of it: a `Place` of some of its blocks (for the request or the
-/// item of it the `Place` answers), or a `Pin` of a run of its
-/// keys with the blocks pinned for them.
+/// item of it the `Place` answers), a `Pin` of a run of its keys with the blocks pinned for
+/// them, or the blocks one batch of a streaming follow landed, which the queue pair passes as
+/// an import of exactly those blocks.
 fn part_of(given: (&Request, &Completion), responded: (&Request, &Completion)) -> bool {
     if given == responded {
         return true;
     }
     match (given, responded) {
+        (
+            (
+                Request::Import {
+                    owner,
+                    tables,
+                    lender,
+                    follow: false,
+                    ..
+                },
+                Completion::Imported { pages },
+            ),
+            (
+                Request::Import {
+                    owner: of,
+                    lender: from,
+                    follow: true,
+                    ..
+                },
+                Completion::Followed {
+                    blocks,
+                    pages: landed,
+                    ..
+                },
+            ),
+        ) => {
+            owner == of
+                && lender == from
+                && pages == landed
+                && tables.len() == blocks.len()
+                && tables
+                    .iter()
+                    .zip(blocks)
+                    .all(|(&(class, at, count), &(of_class, position))| {
+                        (class, at, count) == (of_class, position, 1)
+                    })
+        }
         (
             (
                 request,
