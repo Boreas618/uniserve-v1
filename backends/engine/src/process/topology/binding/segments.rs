@@ -23,6 +23,31 @@ pub(crate) struct DualPoolSnapshot {
     pub(crate) version: u64,
 }
 
+/// What this process's ranks state of one dual-arena region before a structural operation
+/// ([`WeightBinding::dual_view_here`]); every host states the same while the structural lock is
+/// held ([`WeightBinding::restructuring`]), so an undo on any host is derived from it.
+#[derive(Clone, Copy)]
+struct DualView {
+    /// The pool's `(ro_units, rw_units, free_units, seg_units)`.
+    pool: (u32, u32, u32, u32),
+    /// The region number of the opposite subregion.
+    peer_region: u8,
+    /// Whether the region is the `Mutable` subregion (`kv_rw`).
+    mutable: bool,
+    /// The live `kv_rw` segment demand floor.
+    demand: u32,
+}
+
+/// The failure of an undo whose inverse this process cannot derive (`what` names the operation):
+/// the hosts where the operation succeeded stay changed, which [`PeerMesh::run_with_undo`] reports
+/// as fatal.
+fn no_inverse(what: &str) -> Error {
+    Error::Invariant(format!(
+        "{what} succeeded on some hosts and failed on another, and this process knows no inverse \
+         of it"
+    ))
+}
+
 impl WeightBinding {
     /// The ranks' side of a release from segment `first` on (module documentation): every rank
     /// of the worker groups `groups`, which state the device region `region` (the buffer pool's
@@ -48,6 +73,13 @@ impl WeightBinding {
 
     /// Releases tail segments of `region` from `first` on while asserting to [`hlse_core::DualPool`]
     /// that the scheduler has already bounded `region` down to `bounded_mapped` mapped segments.
+    ///
+    /// A release holds on every host or on none. When a host fails it (a rank's worker job or
+    /// device call fails there and its ranks keep their segments), the hosts where it succeeded
+    /// create again the segments past those every rank owned before it, which nothing held since
+    /// the scheduler bounded the region below them; their dual layout is then checked against the
+    /// failed host's. A give-back that fails, or layouts that still differ, are fatal
+    /// ([`Error::is_partial_unmap`]): the engine fails rather than serve with hosts that differ.
     pub(crate) fn release_segments_bounded(
         &self,
         groups: &[GroupId],
@@ -55,31 +87,77 @@ impl WeightBinding {
         first: u32,
         bounded_mapped: u32,
     ) -> Result<Released> {
-        let responses = self.ask_peers(Some(groups), || DataOperation::ReleaseSegments {
-            groups: groups.to_vec(),
-            region,
-            from: first,
-            bounded_mapped: Some(bounded_mapped),
-        })?;
-        let peers: Vec<u32> = responses.iter().map(|(rank, _)| *rank).collect();
-        let here = self
-            .release_of(Some(groups), Some(region), first, bounded_mapped)
-            .map(|tables| {
-                // A rank whose planes are split gave segments back.
-                tables
-                    .iter()
-                    .zip(self.devices_of(groups))
-                    .filter_map(|(table, device)| table.as_ref().and(device))
-                    .collect::<Vec<u32>>()
-            });
-        let peers_devices = collect_replies(responses, |reply| match reply {
-            OperatedReply::Devices(devices) => Ok(devices),
-            other => Err(other),
-        });
-        let (here, theirs) = both(here, peers_devices)?;
+        // A rank whose planes are split gave segments back.
+        let devices_here = |tables: Vec<Option<CacheTable>>| -> Vec<u32> {
+            tables
+                .iter()
+                .zip(self.devices_of(groups))
+                .filter_map(|(table, device)| table.as_ref().and(device))
+                .collect()
+        };
+        if self.mesh.is_empty() {
+            let here = self.release_of(Some(groups), Some(region), first, bounded_mapped)?;
+            return Ok(vec![(None, devices_here(here))]);
+        }
+
+        let before = self.held_before(groups, region)?;
+        let released = self.mesh.run_with_undo(
+            Some(groups),
+            (
+                || DataOperation::ReleaseSegments {
+                    groups: groups.to_vec(),
+                    region,
+                    from: first,
+                    bounded_mapped: Some(bounded_mapped),
+                },
+                |reply| match reply {
+                    OperatedReply::Devices(devices) => Ok(devices),
+                    other => Err(other),
+                },
+            ),
+            || {
+                self.release_of(Some(groups), Some(region), first, bounded_mapped)
+                    .map(devices_here)
+            },
+            |_, _| Ok(()),
+            (
+                |_| {
+                    let Some((owned, _)) = before else {
+                        return Ok(());
+                    };
+                    self.create_of(Some(groups), region, Some(owned)).map(drop)
+                },
+                |_| {
+                    Ok(before
+                        .map(|(owned, _)| DataOperation::CreateSegments {
+                            groups: groups.to_vec(),
+                            region,
+                            to: Some(owned),
+                        })
+                        .into_iter()
+                        .collect())
+                },
+            ),
+        );
+        let (here, theirs) = match released {
+            Ok(released) => released,
+            Err(error) if error.is_partial_unmap() => return Err(error),
+            Err(error) => {
+                // A create gives back owned segments, but where it maps them and where it parks
+                // them follows the pool's plan, not the released layout: the hosts must state the
+                // same layout again, or they differ for good.
+                if let Err(differ) = self.dual_layout(groups, region) {
+                    return Err(Error::Fatal(format!(
+                        "the hosts' dual arenas differ after giving back a release of region \
+                         {region} that failed on a host ({error}): {differ}"
+                    )));
+                }
+                return Err(error);
+            }
+        };
 
         let mut released = vec![(None, here)];
-        released.extend(peers.into_iter().map(Some).zip(theirs));
+        released.extend(self.mesh.ranks_of(groups).into_iter().map(Some).zip(theirs));
         Ok(released)
     }
 
@@ -432,7 +510,7 @@ impl WeightBinding {
             return Ok(tables);
         }
 
-        let before = self.created_from(groups, region)?;
+        let before = self.held_before(groups, region)?;
         let (mut tables, peers) = self.mesh.run_with_undo(
             Some(groups),
             (
@@ -461,12 +539,15 @@ impl WeightBinding {
                         .map(drop)
                 },
                 |_| {
-                    before.map(|(owned, mapped)| DataOperation::ReleaseSegments {
-                        groups: groups.to_vec(),
-                        region,
-                        from: owned,
-                        bounded_mapped: Some(mapped),
-                    })
+                    Ok(before
+                        .map(|(owned, mapped)| DataOperation::ReleaseSegments {
+                            groups: groups.to_vec(),
+                            region,
+                            from: owned,
+                            bounded_mapped: Some(mapped),
+                        })
+                        .into_iter()
+                        .collect())
                 },
             ),
         )?;
@@ -474,9 +555,10 @@ impl WeightBinding {
         Ok(tables)
     }
 
-    /// The segments of `region` the ranks of `groups` own and map before a create, as
-    /// `(owned, mapped)`: what a give-back after a create refused elsewhere returns them to
-    /// ([`Self::create_segments`]). A dual-arena subregion counts its owned segments apart from
+    /// The segments of `region` the ranks of `groups` own and map before a create, a release or an
+    /// import, as `(owned, mapped)`: what undoing the operation on the hosts where it succeeded,
+    /// after it failed on another, returns them to ([`Self::create_segments`],
+    /// [`Self::release_segments_bounded`], [`Self::import_segments`]). A dual-arena subregion counts its owned segments apart from
     /// its mapped ones, which every host states alike ([`Self::dual_layout`]). A single arena owns
     /// and maps the segments it holds; its ranks may hold different counts, and the give-back
     /// returns them to the fewest any of them holds, past which the head granted nothing
@@ -484,16 +566,16 @@ impl WeightBinding {
     ///
     /// Read from this process's ranks when it holds ranks of `groups`, which costs no round trip,
     /// and otherwise from the peers' when more than one peer holds them. `None` when a single host
-    /// holds every rank of `groups`, which needs no give-back, or when no rank splits its memory
-    /// of the region.
-    fn created_from(&self, groups: &[GroupId], region: u8) -> Result<Option<(u32, u32)>> {
+    /// holds every rank of `groups`, which needs no undo, or when no rank splits its memory of the
+    /// region, which none of these operations changes.
+    fn held_before(&self, groups: &[GroupId], region: u8) -> Result<Option<(u32, u32)>> {
+        if !self.spans_hosts(groups) {
+            return Ok(None);
+        }
         let local = self
             .ranks
             .iter()
             .any(|rank| rank.of(groups) && rank.cache.is_some());
-        if !local && self.mesh.links_of(groups) < 2 {
-            return Ok(None);
-        }
 
         let layout = if local {
             self.dual_reclaim_info_here(groups, region)?
@@ -514,6 +596,34 @@ impl WeightBinding {
             .map(|table| table.held)
             .min()
             .map(|fewest| (fewest, fewest)))
+    }
+
+    /// Whether the ranks of `groups` lie on more than one host: this process's and its peers'. A
+    /// structural operation on them can then succeed on one host and fail on another, which its
+    /// undo repairs.
+    fn spans_hosts(&self, groups: &[GroupId]) -> bool {
+        let here = usize::from(self.ranks.iter().any(|rank| rank.of(groups)));
+        here + self.mesh.ranks_of(groups).len() > 1
+    }
+
+    /// What this process's ranks of `groups` state of dual-arena region `region` before a
+    /// structural operation, from which its undo on the hosts where it succeeded is derived
+    /// ([`DualView`]); `None` when no rank here maps the region in dual-arena mode.
+    fn dual_view_here(&self, groups: &[GroupId], region: u8) -> Option<DualView> {
+        self.ranks
+            .iter()
+            .filter(|rank| rank.of(groups))
+            .filter_map(|rank| rank.cache.as_ref())
+            .find_map(|cache| {
+                let cache = lock(cache);
+                let subregion = cache.arena_subregion(region)??;
+                Some(DualView {
+                    pool: cache.dual_pool_units()?,
+                    peer_region: cache.dual_layout(region)?.peer_region,
+                    mutable: subregion == hlse_core::dual_pool::Subregion::Mutable,
+                    demand: cache.dual_rw_demand()?,
+                })
+            })
     }
 
     /// [`Self::create_segments`] on the ranks of `groups`, or on every rank for `None`.
@@ -699,19 +809,59 @@ impl WeightBinding {
     /// Zero-copy imports existing shared predecessor segments of device region `region` up to
     /// segment `to` on every rank of `groups` (here and on peers) without allocating new physical
     /// memory or zeroing live prefix-cache pages.
+    ///
+    /// An import holds on every host or on none: when a host fails it, the hosts where it
+    /// succeeded give back the imported segments past those every rank owned and mapped before
+    /// it; a give-back that fails is fatal ([`Error::is_partial_unmap`]).
     pub(crate) fn import_segments(
         &self,
         groups: &[GroupId],
         region: u8,
         to: u32,
     ) -> Result<Vec<Option<CacheTable>>> {
-        let responses = self.ask_peers(Some(groups), || DataOperation::ImportSegments {
-            groups: groups.to_vec(),
-            region,
-            to,
-        })?;
-        let here = self.import_of(Some(groups), region, to);
-        joined_tables(here, responses)
+        if self.mesh.is_empty() {
+            return self.import_of(Some(groups), region, to);
+        }
+
+        let before = self.held_before(groups, region)?;
+        let (mut tables, peers) = self.mesh.run_with_undo(
+            Some(groups),
+            (
+                || DataOperation::ImportSegments {
+                    groups: groups.to_vec(),
+                    region,
+                    to,
+                },
+                |reply| match reply {
+                    OperatedReply::Tables(tables) => Ok(tables),
+                    other => Err(other),
+                },
+            ),
+            || self.import_of(Some(groups), region, to),
+            |_, _| Ok(()),
+            (
+                |_| {
+                    let Some((owned, mapped)) = before else {
+                        return Ok(());
+                    };
+                    self.release_of(Some(groups), Some(region), owned, mapped)
+                        .map(drop)
+                },
+                |_| {
+                    Ok(before
+                        .map(|(owned, mapped)| DataOperation::ReleaseSegments {
+                            groups: groups.to_vec(),
+                            region,
+                            from: owned,
+                            bounded_mapped: Some(mapped),
+                        })
+                        .into_iter()
+                        .collect())
+                },
+            ),
+        )?;
+        tables.extend(peers.into_iter().flatten());
+        Ok(tables)
     }
 
     /// [`Self::import_segments`] on the ranks of `groups` in this process.
@@ -1218,21 +1368,79 @@ impl WeightBinding {
 
     /// Cold-start working-buffer pre-mapping for any parked free-pool handles across every rank of
     /// `groups` (here and on peers).
+    ///
+    /// The pre-mapping holds on every host or on none: when a host fails it or the hosts' pools
+    /// disagree after it, the hosts where it succeeded park again the segments it mapped into each
+    /// subregion, counted from the pool before and after it.
     pub(crate) fn premap_dual_buffers(
         &self,
         groups: &[GroupId],
         region: u8,
     ) -> Result<Option<(u32, u32, u32, u32)>> {
-        let responses = self.ask_peers(Some(groups), || DataOperation::PremapDualBuffers {
-            groups: groups.to_vec(),
-            region,
-        })?;
-        let here = self.premap_dual_buffers_here(groups, region);
-        let peers = collect_replies(responses, |reply| match reply {
-            OperatedReply::DualPool(pool) => Ok(pool),
-            other => Err(other),
-        });
-        let (here, peers) = both(here, peers)?;
+        if self.mesh.is_empty() {
+            return self.premap_dual_buffers_here(groups, region);
+        }
+
+        let spans = self.spans_hosts(groups);
+        let view = self.dual_view_here(groups, region);
+        // The parks that undo a pre-mapping that left the pool at `after`: one per subregion it
+        // mapped segments into, by the subregion's region number.
+        let undo = |after: &Option<(u32, u32, u32, u32)>| -> Result<Vec<(u8, u32)>> {
+            let Some(after) = after else {
+                return Ok(Vec::new());
+            };
+            if !spans {
+                return Ok(Vec::new());
+            }
+            let view = view.ok_or_else(|| no_inverse("a dual-arena pre-mapping"))?;
+            let (ro_region, rw_region) = if view.mutable {
+                (view.peer_region, region)
+            } else {
+                (region, view.peer_region)
+            };
+            let seg_units = after.3.max(1);
+            let mapped = |now: u32, then: u32| now.saturating_sub(then) / seg_units;
+            Ok([
+                (rw_region, mapped(after.1, view.pool.1)),
+                (ro_region, mapped(after.0, view.pool.0)),
+            ]
+            .into_iter()
+            .filter(|&(_, count)| count > 0)
+            .collect())
+        };
+        let (here, peers) = self.mesh.run_with_undo(
+            Some(groups),
+            (
+                || DataOperation::PremapDualBuffers {
+                    groups: groups.to_vec(),
+                    region,
+                },
+                |reply| match reply {
+                    OperatedReply::DualPool(pool) => Ok(pool),
+                    other => Err(other),
+                },
+            ),
+            || self.premap_dual_buffers_here(groups, region),
+            |here, peers| mesh::agree_on("dual-arena pool state", *here, peers.to_vec()).map(drop),
+            (
+                |here| {
+                    for (park_region, count) in undo(here)? {
+                        self.park_dual_segments_here(groups, park_region, count)?;
+                    }
+                    Ok(())
+                },
+                |peer| {
+                    Ok(undo(peer)?
+                        .into_iter()
+                        .map(|(park_region, count)| DataOperation::ParkDualSegments {
+                            groups: groups.to_vec(),
+                            region: park_region,
+                            count,
+                        })
+                        .collect())
+                },
+            ),
+        )?;
         mesh::agree_on("dual-arena pool state", here, peers)
     }
 
@@ -1344,13 +1552,16 @@ impl WeightBinding {
                     }
                 },
                 |peer: &Option<MappedDualPool>| {
-                    peer.and_then(|(_, mapped)| {
-                        (mapped > 0).then(|| DataOperation::ParkDualSegments {
-                            groups: groups.to_vec(),
-                            region,
-                            count: mapped,
+                    Ok(peer
+                        .and_then(|(_, mapped)| {
+                            (mapped > 0).then(|| DataOperation::ParkDualSegments {
+                                groups: groups.to_vec(),
+                                region,
+                                count: mapped,
+                            })
                         })
-                    })
+                        .into_iter()
+                        .collect())
                 },
             ),
         )?;
@@ -1419,23 +1630,69 @@ impl WeightBinding {
     /// across every rank of `groups` (here and on peers) completely off the worker step loop:
     /// shrinks retiring extent -> awaits GPU events and [`Extent`] lease condvar outside the cache
     /// lock -> executes one batched `move_segments_range` -> updates `Place`.
+    ///
+    /// A migration holds on every host or on none: when a host fails it or the hosts' pools
+    /// disagree after it, the hosts where it succeeded migrate the segments it moved back into the
+    /// other subregion, counted from the `Immutable` units before and after it.
     pub(crate) fn migrate_dual_segments(
         &self,
         groups: &[GroupId],
         target_region: u8,
         count: u32,
     ) -> Result<Option<(u32, u32, u32, u32)>> {
-        let responses = self.ask_peers(Some(groups), || DataOperation::MigrateDualSegments {
-            groups: groups.to_vec(),
-            target_region,
-            count,
-        })?;
-        let here = self.migrate_dual_segments_here(groups, target_region, count);
-        let peers = collect_replies(responses, |reply| match reply {
-            OperatedReply::DualPool(pool) => Ok(pool),
-            other => Err(other),
-        });
-        let (here, peers) = both(here, peers)?;
+        if self.mesh.is_empty() {
+            return self.migrate_dual_segments_here(groups, target_region, count);
+        }
+
+        let spans = self.spans_hosts(groups);
+        let view = self.dual_view_here(groups, target_region);
+        // The migration back that undoes one that left the pool at `after`: into the donor
+        // region, of the segments the `Immutable` subregion gained or lost.
+        let undo = |after: &Option<(u32, u32, u32, u32)>| -> Result<Option<(u8, u32)>> {
+            let Some(after) = after else {
+                return Ok(None);
+            };
+            if !spans {
+                return Ok(None);
+            }
+            let view = view.ok_or_else(|| no_inverse("a dual-arena migration"))?;
+            let moved = after.0.abs_diff(view.pool.0) / after.3.max(1);
+            Ok((moved > 0).then_some((view.peer_region, moved)))
+        };
+        let (here, peers) = self.mesh.run_with_undo(
+            Some(groups),
+            (
+                || DataOperation::MigrateDualSegments {
+                    groups: groups.to_vec(),
+                    target_region,
+                    count,
+                },
+                |reply| match reply {
+                    OperatedReply::DualPool(pool) => Ok(pool),
+                    other => Err(other),
+                },
+            ),
+            || self.migrate_dual_segments_here(groups, target_region, count),
+            |here, peers| mesh::agree_on("dual-arena pool state", *here, peers.to_vec()).map(drop),
+            (
+                |here| {
+                    if let Some((donor, moved)) = undo(here)? {
+                        self.migrate_dual_segments_here(groups, donor, moved)?;
+                    }
+                    Ok(())
+                },
+                |peer| {
+                    Ok(undo(peer)?
+                        .map(|(donor, moved)| DataOperation::MigrateDualSegments {
+                            groups: groups.to_vec(),
+                            target_region: donor,
+                            count: moved,
+                        })
+                        .into_iter()
+                        .collect())
+                },
+            ),
+        )?;
         mesh::agree_on("dual-arena pool state", here, peers)
     }
 
@@ -1554,11 +1811,15 @@ impl WeightBinding {
                     }
                 },
                 |peer| {
-                    peer.is_some().then(|| DataOperation::UnparkDualSegments {
-                        groups: groups.to_vec(),
-                        region,
-                        count,
-                    })
+                    Ok(peer
+                        .is_some()
+                        .then(|| DataOperation::UnparkDualSegments {
+                            groups: groups.to_vec(),
+                            region,
+                            count,
+                        })
+                        .into_iter()
+                        .collect())
                 },
             ),
         )?;
@@ -1641,21 +1902,43 @@ impl WeightBinding {
     /// `region`'s subregion across every rank of `groups` (here and on peers) via
     /// [`hlse_core::DualPoolInput::Rehome`], driving `peer_borrowed(peer)` to `0` without moving
     /// any slot or VMM mapping.
+    ///
+    /// The dual pool has no inverse of a rehome, so a rehome that succeeds on some hosts and
+    /// fails on another cannot be undone: the failure is then fatal ([`Error::is_partial_unmap`]).
+    /// The pool accepts or refuses a rehome from the state the hosts agree on, so such a split
+    /// comes only from a host that cannot be reached.
     pub(crate) fn rehome_dual_segments(
         &self,
         groups: &[GroupId],
         region: u8,
     ) -> Result<Option<(u32, u32, u32, u32)>> {
-        let responses = self.ask_peers(Some(groups), || DataOperation::RehomeDualSegments {
-            groups: groups.to_vec(),
-            region,
-        })?;
-        let here = self.rehome_dual_segments_here(groups, region);
-        let peers = collect_replies(responses, |reply| match reply {
-            OperatedReply::DualPool(pool) => Ok(pool),
-            other => Err(other),
-        });
-        let (here, peers) = both(here, peers)?;
+        if self.mesh.is_empty() {
+            return self.rehome_dual_segments_here(groups, region);
+        }
+
+        let spans = self.spans_hosts(groups);
+        let undo = |after: &Option<(u32, u32, u32, u32)>| -> Result<()> {
+            match after {
+                Some(_) if spans => Err(no_inverse("a dual-arena rehome")),
+                _ => Ok(()),
+            }
+        };
+        let (here, peers) = self.mesh.run_with_undo(
+            Some(groups),
+            (
+                || DataOperation::RehomeDualSegments {
+                    groups: groups.to_vec(),
+                    region,
+                },
+                |reply| match reply {
+                    OperatedReply::DualPool(pool) => Ok(pool),
+                    other => Err(other),
+                },
+            ),
+            || self.rehome_dual_segments_here(groups, region),
+            |here, peers| mesh::agree_on("dual-arena pool state", *here, peers.to_vec()).map(drop),
+            (|here| undo(here), |peer| undo(peer).map(|()| Vec::new())),
+        )?;
         mesh::agree_on("dual-arena pool state", here, peers)
     }
 
@@ -1678,23 +1961,63 @@ impl WeightBinding {
     /// Updates the scheduler-observed live `MutableArena` (`kv_rw`) segment demand floor across
     /// every rank of `groups` (here and on peers) so demand-driven `epoch::grow` allocates
     /// directly into `kv_rw` before filling `kv_ro`.
+    ///
+    /// The floor holds on every host or on none: when a host cannot be told it, the hosts that
+    /// were told return to the floor this process's ranks held before.
     pub(crate) fn set_dual_rw_demand(
         &self,
         groups: &[GroupId],
         region: u8,
         demand_segments: u32,
     ) -> Result<()> {
-        let responses = self.ask_peers(Some(groups), || DataOperation::SetDualRwDemand {
-            groups: groups.to_vec(),
-            region,
-            demand_segments,
-        })?;
-        let here = self.set_dual_rw_demand_here(groups, region, demand_segments);
-        let peers = collect_replies(responses, |reply| match reply {
-            OperatedReply::Unit => Ok(()),
-            other => Err(other),
-        });
-        let ((), _) = both(here, peers)?;
+        if self.mesh.is_empty() {
+            return self.set_dual_rw_demand_here(groups, region, demand_segments);
+        }
+
+        // `None` when one host holds every rank, which needs no undo; `Some(None)` when this
+        // process holds no rank to read the floor from.
+        let before = self
+            .spans_hosts(groups)
+            .then(|| self.dual_view_here(groups, region).map(|view| view.demand));
+        let previous = || -> Result<Option<u32>> {
+            match before {
+                None => Ok(None),
+                Some(None) => Err(no_inverse("a dual-arena demand floor")),
+                Some(Some(previous)) => Ok(Some(previous)),
+            }
+        };
+        self.mesh.run_with_undo(
+            Some(groups),
+            (
+                || DataOperation::SetDualRwDemand {
+                    groups: groups.to_vec(),
+                    region,
+                    demand_segments,
+                },
+                |reply| match reply {
+                    OperatedReply::Unit => Ok(()),
+                    other => Err(other),
+                },
+            ),
+            || self.set_dual_rw_demand_here(groups, region, demand_segments),
+            |_, _| Ok(()),
+            (
+                |_| match previous()? {
+                    Some(previous) => self.set_dual_rw_demand_here(groups, region, previous),
+                    None => Ok(()),
+                },
+                |_| {
+                    Ok(previous()?
+                        .map(|previous| DataOperation::SetDualRwDemand {
+                            groups: groups.to_vec(),
+                            region,
+                            demand_segments: previous,
+                        })
+                        .into_iter()
+                        .collect())
+                },
+            ),
+        )?;
         Ok(())
     }
 
@@ -2094,9 +2417,12 @@ impl WeightBinding {
                     Ok(())
                 },
                 |_| {
-                    (!rollback.is_empty()).then(|| DataOperation::DetachHost {
-                        names: rollback.clone(),
-                    })
+                    Ok((!rollback.is_empty())
+                        .then(|| DataOperation::DetachHost {
+                            names: rollback.clone(),
+                        })
+                        .into_iter()
+                        .collect())
                 },
             ),
         )?;

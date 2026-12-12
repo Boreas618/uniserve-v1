@@ -41,12 +41,14 @@ impl PeerMesh {
         self.remotes.is_empty()
     }
 
-    /// How many peer links hold a rank of `groups`.
-    pub(super) fn links_of(&self, groups: &[GroupId]) -> usize {
+    /// The first rank of each peer link that holds a rank of `groups`, in link order: the peers an
+    /// operation on `groups` reaches, in the order their replies are listed.
+    pub(super) fn ranks_of(&self, groups: &[GroupId]) -> Vec<u32> {
         self.remotes
             .iter()
             .filter(|(held, _)| held.iter().any(|group| groups.contains(group)))
-            .count()
+            .map(|(_, remote)| remote.rank())
+            .collect()
     }
 
     /// Sends `operation` to every peer link that holds a rank of `groups`, or to every link for
@@ -69,8 +71,9 @@ impl PeerMesh {
     /// Runs `peer_op.0` on every peer matching `groups` concurrently with `local` on this process.
     ///
     /// If sending to any peer fails, `local` fails, any peer returns an error, or `validate` fails,
-    /// invokes `undo.0` (when `local` succeeded) and sends `undo.1` to every peer that succeeded,
-    /// awaiting all undo replies before returning the primary failure.
+    /// invokes `undo.0` (when `local` succeeded) and runs the operations `undo.1` names, in their
+    /// order, on every peer that succeeded, awaiting all undo replies before returning the primary
+    /// failure. `undo.1` fails when the caller knows no inverse of what the peer did.
     ///
     /// An undo that fails leaves the hosts different from one another, which no later operation
     /// can reconcile: the failure returned is then fatal ([`Error::is_partial_unmap`]), and the
@@ -86,7 +89,7 @@ impl PeerMesh {
         validate: impl FnOnce(&T, &[P]) -> Result<()>,
         (undo_local, undo_peer): (
             impl FnOnce(&T) -> Result<()>,
-            impl Fn(&P) -> Option<DataOperation>,
+            impl Fn(&P) -> Result<Vec<DataOperation>>,
         ),
     ) -> Result<(T, Vec<P>)> {
         let mut sent: Vec<(Arc<Remote>, PendingResponse)> = Vec::new();
@@ -165,11 +168,30 @@ impl PeerMesh {
             return Err(primary);
         }
 
-        let mut undo_responses: Vec<(u32, PendingResponse)> = Vec::new();
+        // Each peer's undo operations run in their order: the `k`-th of every peer is sent before
+        // any is waited for, and a peer whose undo failed is sent none of its later ones.
+        let mut undos: Vec<(Arc<Remote>, std::vec::IntoIter<DataOperation>)> = Vec::new();
         for (remote, val) in &peer_ok {
-            if let Some(undo_op) = undo_peer(val) {
+            match undo_peer(val) {
+                Ok(ops) => undos.push((Arc::clone(remote), ops.into_iter())),
+                Err(error) => {
+                    tracing::warn!(
+                        rank = remote.rank(),
+                        %error,
+                        "no rollback of a peer's part after split failure is known"
+                    );
+                    primary = crate::error::prefer_fatal(primary, diverged(error));
+                }
+            }
+        }
+        loop {
+            let mut round: Vec<(usize, PendingResponse)> = Vec::new();
+            for (index, (remote, ops)) in undos.iter_mut().enumerate() {
+                let Some(undo_op) = ops.next() else {
+                    continue;
+                };
                 match remote.operate(undo_op) {
-                    Ok(pending) => undo_responses.push((remote.rank(), pending)),
+                    Ok(pending) => round.push((index, pending)),
                     Err(error) => {
                         tracing::warn!(
                             rank = remote.rank(),
@@ -177,7 +199,23 @@ impl PeerMesh {
                             "sending rollback operation to peer after split failure failed"
                         );
                         primary = crate::error::prefer_fatal(primary, diverged(error));
+                        ops.by_ref().for_each(drop);
                     }
+                }
+            }
+            if round.is_empty() {
+                break;
+            }
+            for (index, pending) in round {
+                let (remote, ops) = &mut undos[index];
+                if let Err(error) = operated(remote.rank(), &pending) {
+                    tracing::warn!(
+                        rank = remote.rank(),
+                        %error,
+                        "peer rollback after split failure failed"
+                    );
+                    primary = crate::error::prefer_fatal(primary, diverged(error));
+                    ops.by_ref().for_each(drop);
                 }
             }
         }
@@ -189,16 +227,6 @@ impl PeerMesh {
                 "local rollback after split peer operation failure failed"
             );
             primary = crate::error::prefer_fatal(primary, diverged(error));
-        }
-        for (rank, pending) in undo_responses {
-            if let Err(error) = operated(rank, &pending) {
-                tracing::warn!(
-                    rank,
-                    %error,
-                    "peer rollback after split failure failed"
-                );
-                primary = crate::error::prefer_fatal(primary, diverged(error));
-            }
         }
         Err(primary)
     }
