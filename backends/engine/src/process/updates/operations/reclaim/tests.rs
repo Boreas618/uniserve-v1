@@ -1879,6 +1879,10 @@ fn reserve_switch_host_propagates_effective_limit_and_places_remote_peer_parts()
                 Message::AttachHost(_, _, reply) | Message::DetachHost(_, reply) => {
                     let _ = reply.send(());
                 }
+                // The scheduler holds no host copy it may give up: it frees nothing.
+                Message::EvictHost(_, _, reply) => {
+                    let _ = reply.send(0);
+                }
                 _ => {}
             }
         }
@@ -2272,10 +2276,12 @@ fn reserve_switch_host_partial_failure_rollback_preserves_earlier_live_class() {
 }
 
 /// A reclaim keeps nothing of a tail on the host before the host holds the units it needs: when
-/// the reservation of a tail's host units is refused (here a deployment that states no host KV
-/// budget), no block of the tail is demoted and no running request past the bound is asked to
-/// give way, and the pass records the exact host bytes the tail lacks. A refused update so leaves
-/// every request it would have preempted running.
+/// the reservation of a tail's host units is short (here a deployment that states no host KV
+/// budget), the reclaim asks the scheduler to give up the class's host copies no request holds
+/// and no device keeps, exactly the units lacking; with none given up, no block of the tail is
+/// demoted, no running request past the bound is asked to give way, and the pass records the
+/// exact host bytes the tail lacks. A refused update so leaves every request it would have
+/// preempted running.
 #[test]
 fn a_tail_whose_reservation_is_refused_demotes_and_preempts_nothing() {
     use storage::runtime::{self, Class, GroupId, Medium, Open, Region};
@@ -2362,7 +2368,7 @@ fn a_tail_whose_reservation_is_refused_demotes_and_preempts_nothing() {
     // The scheduler: the tail's pages resolve to blocks that need four host copies, two running
     // requests hold pages past the bound, and every demotion or bound it is sent is recorded.
     let (sched_tx, sched_rx) = crossbeam_channel::unbounded::<Message>();
-    let sent: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+    let sent: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let sent_bg = Arc::clone(&sent);
     let sched_thread = std::thread::spawn(move || {
         while let Ok(message) = sched_rx.recv() {
@@ -2377,8 +2383,13 @@ fn a_tail_whose_reservation_is_refused_demotes_and_preempts_nothing() {
                 Message::TailDemand(_, reply) => {
                     let _ = reply.send(vec![TAIL_BLOCKS]);
                 }
-                Message::DemoteUnheld(_, _, _, _) => lock(&sent_bg).push("demote"),
-                Message::Bound(..) => lock(&sent_bg).push("bound"),
+                Message::DemoteUnheld(_, _, _, _) => lock(&sent_bg).push("demote".to_owned()),
+                Message::Bound(..) => lock(&sent_bg).push("bound".to_owned()),
+                // The scheduler holds no host copy it may give up: it frees nothing.
+                Message::EvictHost(class, units, reply) => {
+                    lock(&sent_bg).push(format!("evict host class {class} units {units}"));
+                    let _ = reply.send(0);
+                }
                 Message::AttachHost(_, _, reply) | Message::DetachHost(_, reply) => {
                     let _ = reply.send(());
                 }
@@ -2453,10 +2464,162 @@ fn a_tail_whose_reservation_is_refused_demotes_and_preempts_nothing() {
     );
     drop(sched_tx);
     sched_thread.join().unwrap();
-    assert!(
-        lock(&sent).is_empty(),
-        "nothing is demoted and no request gives way before the reservation stands: {:?}",
-        lock(&sent)
+    assert_eq!(
+        *lock(&sent),
+        vec![format!("evict host class 0 units {TAIL_BLOCKS}")],
+        "the reclaim first asks the scheduler to give up the host copies it may, then demotes \
+         nothing and has no request give way, as the reservation does not stand"
     );
     assert!(!lock(&switch_host).has_attached_hosts());
+}
+
+/// A yielding bound that found the tail's reservations short of the units its stores need
+/// ([`crate::scheduler::Bounded::Short`]) is bound again under a fresh reservation of exactly
+/// those units, which replaces its class's; the replaced reservation ends with the others, so
+/// once they ended every unit they held serves the next reclaim without growing the region.
+#[test]
+fn a_short_yield_renews_its_class_reservation_with_the_units_its_stores_need() {
+    use storage::runtime::{self, Class, GroupId, Medium, Open, Region};
+    use testkit::serving::{DEPLOYMENT, StorageServer};
+
+    use crate::process::topology::binding::{Target, WeightBinding};
+
+    const UNIT_BYTES: u64 = 4096;
+    const G0: GroupId = GroupId(0);
+
+    let server = StorageServer::start();
+    let head = StorageClient::connect_head(
+        &server.socket,
+        DEPLOYMENT,
+        1,
+        1,
+        server.claim(1),
+        crate::storage::client::StorageContext::default(),
+    )
+    .unwrap();
+    let segment = |ordinal| storage::Segment { epoch: 1, ordinal };
+    let open = Open {
+        oldest: runtime::VERSIONS.oldest(),
+        newest: Some(runtime::VERSIONS.newest()),
+        epoch: 1,
+        trial: false,
+        regions: vec![
+            Region {
+                name: "kv".to_owned(),
+                tier: Medium::Device,
+                space: "kv".to_owned(),
+                unit_bytes: UNIT_BYTES,
+                part_bytes: UNIT_BYTES,
+                reserved: 0,
+                units: 32,
+                limit: 32,
+                segments: vec![(segment(0), 0, 32)],
+                memory: String::new(),
+            },
+            Region {
+                name: "slots".to_owned(),
+                tier: Medium::Device,
+                space: "slots".to_owned(),
+                unit_bytes: 256,
+                part_bytes: 256,
+                reserved: 1,
+                units: 4,
+                limit: 5,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+        ],
+        classes: vec![Class {
+            units: 1,
+            host: None,
+            tensors: [1; 32],
+            encoding: [2; 32],
+            context: Some(storage::runtime::Context::Appended { positions: 16 }),
+            pages: vec![(UNIT_BYTES, UNIT_BYTES)],
+        }],
+        trajectory: 0,
+        groups: vec![runtime::Group {
+            id: G0,
+            memory: "localhost/0".to_owned(),
+            slots: 1,
+            regions: vec![vec![0]],
+            receives: Vec::new(),
+            parts: Vec::new(),
+        }],
+        schedulers: vec![vec![G0]],
+    };
+    let _pairs = head.open(open).unwrap();
+
+    let mut config = testkit::serving::launch().engine_config;
+    config.parallel.worker_groups.clear();
+    config.kv_cache.host_tier = false;
+    config.kv_cache.prefix_caching = true;
+    config.kv_cache.host_gib = Some(std::num::NonZeroU64::MIN);
+    let binding = WeightBinding::new(Vec::new(), Target::of(&config, BTreeMap::new()), Vec::new());
+
+    // The scheduler takes the regions' classes to stores and holds no host copy to give up.
+    let (sched_tx, sched_rx) = crossbeam_channel::unbounded::<Message>();
+    let sched_thread = std::thread::spawn(move || {
+        while let Ok(message) = sched_rx.recv() {
+            match message {
+                Message::AttachHost(_, _, reply) | Message::DetachHost(_, reply) => {
+                    let _ = reply.send(());
+                }
+                Message::EvictHost(_, _, reply) => {
+                    let _ = reply.send(0);
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let gpu = [0x5a; 16];
+    let switch_host = Mutex::new(ReclaimState::default());
+    let start_lift_epoch = lock(&switch_host).enter_direct_reclaim(gpu);
+    let shared_segments = BTreeSet::new();
+    let empty_shared = BTreeSet::new();
+    let ctx = ReleaseContext {
+        schedulers: std::slice::from_ref(&sched_tx),
+        head: &head,
+        binding: &binding,
+        switch_host: &switch_host,
+        config: &config,
+        gpu,
+        start_lift_epoch,
+        active_group: None,
+        host_link_bps: None,
+        shared_segments: &shared_segments,
+        empty_shared: &empty_shared,
+    };
+    let mut reservations = super::host::reserve_switch_host(&ctx, &[2])
+        .unwrap()
+        .expect("two units of the budget are reservable");
+    let first = reservations.held();
+    assert_eq!(first.len(), 1);
+    assert_eq!((first[0].0, first[0].2), (0, 2));
+
+    super::host::renew_switch_host(&ctx, &mut reservations, &[(0, 5)])
+        .unwrap()
+        .expect("five units of the budget are reservable");
+    let renewed = reservations.held();
+    assert_eq!(renewed.len(), 1);
+    assert_eq!((renewed[0].0, renewed[0].2), (0, 5));
+    assert_ne!(
+        renewed[0].1, first[0].1,
+        "the renewal is a reservation of its own"
+    );
+    assert_eq!(lock(&switch_host).attached_hosts()[0].active_units, 7);
+
+    drop(reservations);
+    let again = super::host::reserve_switch_host(&ctx, &[7])
+        .unwrap()
+        .expect("the seven units both reservations held are free again");
+    assert_eq!(
+        lock(&switch_host).attached_hosts()[0].active_units,
+        7,
+        "the units of the ended reservations serve the next without growth"
+    );
+    drop(again);
+    drop(sched_tx);
+    sched_thread.join().unwrap();
 }

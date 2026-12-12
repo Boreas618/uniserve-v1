@@ -1070,7 +1070,9 @@ fn reclaim_claimed_regions(
                             released_empty_tail = released > 0;
                         }
                         Some(Bounded::Ended(_)) => return Ok(None),
-                        Some(Bounded::Held { .. } | Bounded::Unkept { .. }) => {}
+                        Some(
+                            Bounded::Held { .. } | Bounded::Unkept { .. } | Bounded::Short { .. },
+                        ) => {}
                     }
                 }
             }
@@ -1244,7 +1246,7 @@ fn reclaim_claimed_regions(
                                 }
                             }
                             Some(Bounded::Ended(_)) => return Ok(None),
-                            Some(Bounded::Unkept { .. }) => {}
+                            Some(Bounded::Unkept { .. } | Bounded::Short { .. }) => {}
                         }
                         if freed_bytes >= bytes {
                             break;
@@ -1356,7 +1358,7 @@ fn reclaim_claimed_regions(
                 continue;
             }
             Some(Bounded::Ended(_)) => return Ok(None),
-            Some(Bounded::Unkept { .. }) => None,
+            Some(Bounded::Unkept { .. } | Bounded::Short { .. }) => None,
         };
         if let Some((pos, bounded)) = release_plan {
             let released = release_region_tail(
