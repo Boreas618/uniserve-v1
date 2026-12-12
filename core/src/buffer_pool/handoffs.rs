@@ -234,6 +234,7 @@ impl Handoffs {
         }
     }
 
+    /// The dense index of the lend of `client`'s `owner`; `None` exactly when no such lend stands.
     pub(crate) fn lends_find(&self, client: ClientId, owner: OwnerId) -> (res: Option<usize>)
         requires
             self.lends.wf(),
@@ -242,8 +243,15 @@ impl Handoffs {
                 Some(idx) => idx < self.lends.keys_spec().len(),
                 None => true,
             },
+            res.is_some() == self.lends.dom_spec().contains((client, owner)),
     {
-        self.lends.find(&(client, owner))
+        let res = self.lends.find(&(client, owner));
+        proof {
+            if let Some(idx) = res {
+                self.lends.lemma_map_view_at(idx as int);
+            }
+        }
+        res
     }
 
     /// Number of active session-scoped import deduplication entries across all open sessions.
@@ -598,6 +606,7 @@ impl BufferPool {
             final(self).topology.sessions == old(self).topology.sessions,
             final(self).handoffs.imports == old(self).handoffs.imports,
             final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).handoffs.lends == old(self).handoffs.lends,
             final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
@@ -825,6 +834,7 @@ impl BufferPool {
             final(self).workload.owners == old(self).workload.owners,
             final(self).workload.copies == old(self).workload.copies,
             final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).handoffs.lends == old(self).handoffs.lends,
             final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
@@ -1348,6 +1358,7 @@ impl BufferPool {
             final(self).store.holds == old(self).store.holds,
             final(self).paging.placing == old(self).paging.placing,
             final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).handoffs.lends == old(self).handoffs.lends,
     {
         let ghost pre_borrows = self.handoffs.borrows.vals_spec();
         let ghost pre_gh = self._ghost_held@;

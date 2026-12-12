@@ -366,6 +366,7 @@ impl BufferPool {
             super::keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).workload.owners == old(self).workload.owners,
             super::reclaim_frame(*old(self), *final(self)),
     {
         let _ = self.sweep_slice(0, usize::MAX);

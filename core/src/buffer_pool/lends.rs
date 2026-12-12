@@ -835,6 +835,7 @@ impl BufferPool {
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
             super::reclaim_frame(*old(self), *final(self)),
     {
         let client = queue.0;
@@ -851,7 +852,8 @@ impl BufferPool {
     /// The lend of the owner `owner` of `client` ends: the owner is released as a `Detach`
     /// releases it, every stamp it waited for being reached, and the queue pair that lent it is
     /// told so ([`Completion::Returned`], under request number 0). What still reads its blocks
-    /// keeps them (R9). Returns whether such a lend stood.
+    /// keeps them (R9). Returns whether such a lend stood; when it did, the lent owner no longer
+    /// stands: nothing after its release (sweeping, settling, completing) attaches an owner.
     pub fn give_back(&mut self, client: ClientId, owner: OwnerId) -> (changed: bool)
         requires
             old(self).inv(),
@@ -863,6 +865,8 @@ impl BufferPool {
             final(self).num_regions_spec() == old(self).num_regions_spec(),
             super::borrows_preserved(*old(self), *final(self)),
             super::live_copies_preserved(*old(self), *final(self)),
+            changed == old(self).lend_stands(client, owner),
+            changed ==> !final(self).owner_stands(client, owner),
     {
         // The lend ends with its owner: the owner goes first, so that no owner outlives its lend
         // holding a host block ([`super::host_blocks_lent_wf`]).
@@ -951,6 +955,7 @@ impl BufferPool {
             }
         }
         let _ = self.lends_remove(client, owner);
+        let ghost released_owners = self.workload.owners.dom_spec();
         self.sweep();
         let ghost after_sweep = *self;
         proof {
@@ -965,6 +970,10 @@ impl BufferPool {
             super::lemma_reclaim_frame_preserves(after_settle, *self);
             super::lemma_borrows_preserved_trans(*old(self), after_settle, *self);
             super::lemma_live_copies_preserved_trans(*old(self), after_settle, *self);
+            // Sweeping, settling and completing name the owners the release left: the lent owner
+            // does not come back.
+            assert(!released_owners.contains((client, owner)));
+            assert(self.workload.owners.dom_spec() == released_owners);
         }
         true
     }
@@ -1658,6 +1667,7 @@ impl BufferPool {
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
+            final(self).handoffs.lends == old(self).handoffs.lends,
             res.is_some() ==> final(self).handoffs.borrows.dom_spec().contains((peer, client, owner)),
     {
         if peer >= REVOKING {
@@ -1709,6 +1719,7 @@ impl BufferPool {
                 super::keeps_outputs(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
+                self.handoffs.lends == old(self).handoffs.lends,
                 self._ghost_priv@ == old(self)._ghost_priv@,
                 self._ghost_commit@ == old(self)._ghost_commit@,
                 forall|b: BlockId| #[trigger] held_at(old(self)._ghost_priv@, b) <= held_at(old(self)._ghost_held@, b)
@@ -1791,6 +1802,7 @@ impl BufferPool {
                     super::keeps_outputs(*old(self), *self),
                     self.workload.now == old(self).workload.now,
                     self.topology.regions@.len() == old(self).topology.regions@.len(),
+                    self.handoffs.lends == old(self).handoffs.lends,
                     self._ghost_priv@ == old(self)._ghost_priv@,
                     self._ghost_commit@ == old(self)._ghost_commit@,
                     self.handoffs.borrows.dom_spec().contains((peer, client, owner)),
@@ -1918,6 +1930,16 @@ impl BufferPool {
         owners
     }
 
+    /// Whether the lend of `client`'s `owner` stands: an import may read the owner's blocks.
+    pub open(crate) spec fn lend_stands(&self, client: ClientId, owner: OwnerId) -> bool {
+        self.handoffs.lends.dom_spec().contains((client, owner))
+    }
+
+    /// Whether `client`'s owner `owner` stands: its session holds the blocks its tables name.
+    pub open(crate) spec fn owner_stands(&self, client: ClientId, owner: OwnerId) -> bool {
+        self.workload.owners.dom_spec().contains((client, owner))
+    }
+
     /// Whether the lend of `client`'s `owner` stands transferred to the session `to`: the newest
     /// transfer record names the lender and `to`, and the borrow of `to` that the record names
     /// holds the lend's blocks.
@@ -1952,6 +1974,8 @@ impl BufferPool {
     /// the importing session, and the borrow it names holds the blocks (the postcondition);
     /// [`Self::end_transfer`] removes the record and releases that borrow together, and no other
     /// handler releases a borrow of a session ([`TRANSFERRED`]), whose holder no connection is.
+    /// The lender no longer holds the blocks: its lent owner no longer stands (the postcondition),
+    /// for holding the blocks leaves the lend standing and ending the lend releases its owner.
     pub fn transfer_lend(&mut self, client: ClientId, owner: OwnerId, to: ClientId) -> (moved: bool)
         requires
             old(self).inv(),
@@ -1962,6 +1986,7 @@ impl BufferPool {
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
             moved ==> final(self).transfer_stands(client, owner, to),
+            moved ==> !final(self).owner_stands(client, owner),
     {
         if to == client || !self.topology.sessions.contains_key(&to) {
             return false;
@@ -2753,6 +2778,7 @@ impl BufferPool {
             super::keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
             super::reclaim_frame(*old(self), *final(self)),
     {
         let mut blocks: Vec<(u8, u32)> = Vec::new();
@@ -2766,6 +2792,7 @@ impl BufferPool {
                 self._ghost_commit@ == old(self)._ghost_commit@,
                 super::keeps_outputs(*old(self), *self),
                 super::reclaim_frame(*old(self), *self),
+                self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
                 0 <= si <= slots@.len(),
@@ -3248,6 +3275,7 @@ impl BufferPool {
             super::keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
             super::borrows_preserved(*old(self), *final(self)),
             super::live_copies_preserved(*old(self), *final(self)),
     {
@@ -3311,6 +3339,7 @@ impl BufferPool {
                 super::keeps_outputs(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
+                self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
                 wanted@.len() > 0 ==> memory.0 != 0,
                 miss_runs@.len() > 0 ==> memory.0 != 0,
                 0 <= swi <= wanted@.len(),
@@ -3354,6 +3383,7 @@ impl BufferPool {
                     super::keeps_outputs(*old(self), *self),
                     self.workload.now == old(self).workload.now,
                     self.topology.regions@.len() == old(self).topology.regions@.len(),
+                    self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
                     swi < wanted@.len(),
                     wanted@.len() > 0 ==> memory.0 != 0,
                     miss_runs@.len() > 0 ==> memory.0 != 0,
@@ -3463,6 +3493,7 @@ impl BufferPool {
                 super::keeps_outputs(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
+                self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
                 0 <= wi <= miss_runs@.len(),
                 taken@.len() == wi,
                 forall|x: int| 0 <= x < wi ==> (#[trigger] taken@[x])@.len() <= miss_runs@[x].2 as nat,
@@ -3560,6 +3591,7 @@ impl BufferPool {
                 super::keeps_outputs(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
+                self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
                 taken@.len() == miss_runs@.len(),
                 0 <= wp <= miss_runs@.len(),
                 forall|x: int| 0 <= x < taken@.len() ==> (#[trigger] taken@[x])@.len() <= miss_runs@[x].2 as nat,
@@ -3653,6 +3685,7 @@ impl BufferPool {
                 super::keeps_outputs(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
+                self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
                 taken@.len() == miss_runs@.len(),
                 0 <= wi2 <= miss_runs@.len(),
                 forall|x: int| 0 <= x < taken@.len() ==> (#[trigger] taken@[x])@.len() <= miss_runs@[x].2 as nat,
@@ -3703,6 +3736,7 @@ impl BufferPool {
                     super::keeps_outputs(*old(self), *self),
                     self.workload.now == old(self).workload.now,
                     self.topology.regions@.len() == old(self).topology.regions@.len(),
+                    self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
                     taken@.len() == miss_runs@.len(),
                     wi2 < miss_runs@.len(),
                     blk_list_len == taken@[wi2 as int]@.len(),
@@ -5405,6 +5439,7 @@ impl BufferPool {
             super::keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
             super::borrows_preserved(*old(self), *final(self)),
             super::live_copies_preserved(*old(self), *final(self)),
     {
@@ -5538,6 +5573,7 @@ impl BufferPool {
                 held_eq(self._ghost_commit@, old(self)._ghost_commit@),
                 super::keeps_outputs(*old(self), *self),
                 super::reclaim_frame(*old(self), *self),
+                self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
                 !self.workload.copies.dom_spec().contains(task),
@@ -5683,6 +5719,7 @@ impl BufferPool {
             super::keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
             super::borrows_preserved(*old(self), *final(self)),
             super::live_copies_preserved(*old(self), *final(self)),
     {
@@ -5720,6 +5757,7 @@ impl BufferPool {
                 super::keeps_outputs(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
+                self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
                 super::borrows_preserved(*old(self), *self),
                 super::live_copies_preserved(*old(self), *self),
                 0 <= ti <= tasks@.len(),
@@ -5756,6 +5794,7 @@ impl BufferPool {
                 super::keeps_outputs(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
+                self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
                 super::borrows_preserved(*old(self), *self),
                 super::live_copies_preserved(*old(self), *self),
                 0 <= pj <= peers@.len(),
@@ -6574,6 +6613,7 @@ impl BufferPool {
             super::keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).workload.owners == old(self).workload.owners,
             super::borrows_preserved(*old(self), *final(self)),
             super::live_copies_preserved(*old(self), *final(self)),
     {
@@ -6688,6 +6728,7 @@ impl BufferPool {
                 self.handoffs.borrows.dom_spec().contains(key),
                 self.handoffs.borrows == old(self).handoffs.borrows,
                 self.workload.groups == old(self).workload.groups,
+                self.workload.owners == old(self).workload.owners,
                 self.workload.copies == old(self).workload.copies,
                 self.paging.placing == old(self).paging.placing,
                 super::keeps_outputs(*old(self), *self),
