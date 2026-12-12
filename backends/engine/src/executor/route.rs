@@ -1733,9 +1733,9 @@ impl Route {
     /// the call takes consecutive positions; every table job passed to the group after it, and
     /// every batch passed after it whose rows run on a mapping's slot, sees that mapping's
     /// entries (module documentation, "Table positions"). A worker of this node takes all of them
-    /// as one job, so a step's many moves cost one hand-off per rank; a peer is sent one frame
-    /// per mapping, which its own route numbers in the same order. The submission fails when a
-    /// rank's tables refuse a pair.
+    /// as one job and a peer is sent all of them in one frame, which its own route numbers in the
+    /// same order, so a step's many moves cost one hand-off per rank and one frame per peer. The
+    /// submission fails when a rank's tables refuse a pair.
     ///
     /// # Errors
     ///
@@ -1753,26 +1753,17 @@ impl Route {
             return Err(Error::Invalid("a map of no completion".to_owned()));
         };
 
-        let mut parts =
-            Vec::with_capacity(route.workers.len() + route.remotes.len() * mappings.len());
+        let mut parts = Vec::with_capacity(route.workers.len() + route.remotes.len());
         for (index, remote) in route.remotes.iter().enumerate() {
-            for mapping in &mappings {
-                let frame = MainProcessRequest::map(
-                    group,
-                    mapping.slot,
-                    mapping.id,
-                    mapping.request.as_ref(),
-                    &mapping.completion,
-                );
-                let reporting = (&route.watermark, route.workers.len() + index);
-                match remote.send(frame, Some(reporting)) {
-                    Ok(part) => parts.push(part),
-                    Err(error) => {
-                        if !parts.is_empty() {
-                            order.mark_faulted(&error);
-                        }
-                        return Err(error);
+            let frame = MainProcessRequest::map(group, &mappings);
+            let reporting = (&route.watermark, route.workers.len() + index);
+            match remote.send(frame, Some(reporting)) {
+                Ok(part) => parts.push(part),
+                Err(error) => {
+                    if !parts.is_empty() {
+                        order.mark_faulted(&error);
                     }
+                    return Err(error);
                 }
             }
         }
