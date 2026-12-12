@@ -113,34 +113,11 @@ impl PoisonLayout {
 /// Every context class (appended KV and overwritten recurrent state) receives:
 /// - a leading bystander poison block before its first active block;
 /// - interleaved active blocks across slots with bystander poison blocks between slots (every
-///   active slot flanked by poison blocks when fitting `avail_bytes`, otherwise compact
-///   leading + mid-batch + trailing poison guards while preserving >= 2 guard blocks per class);
+///   active slot flanked by poison blocks);
 /// - a trailing bystander poison block after its last active block.
 ///
 /// Every alignment gap between placed pages is also tracked as a verified poison range.
-pub(crate) fn build_poison_layout(
-    layout: &CacheLayout,
-    pages: &[u32],
-    avail_bytes: Option<u64>,
-) -> PoisonLayout {
-    // First attempt dense per-slot bystander guards (maximum OOB + batch cross-talk sensitivity).
-    let dense = build_with_density(layout, pages, true);
-    if avail_bytes.is_none_or(|limit| dense.total_bytes <= limit) {
-        return dense;
-    }
-    // Fall back to compact guards (leading + mid-batch + trailing per class) when a large
-    // recurrent-state model would exceed `memory_limit` with per-slot overwritten guards.
-    build_compact_poison_layout(layout, pages)
-}
-
-/// Builds the minimum-footprint compact [`PoisonLayout`] (leading + mid-batch + trailing bystander
-/// guards per context class) used to compare candidate replay batches monotonically without a
-/// dense-vs-compact cliff inversion.
-pub(crate) fn build_compact_poison_layout(layout: &CacheLayout, pages: &[u32]) -> PoisonLayout {
-    build_with_density(layout, pages, false)
-}
-
-fn build_with_density(layout: &CacheLayout, pages: &[u32], guard_every_slot: bool) -> PoisonLayout {
+pub(crate) fn build_poison_layout(layout: &CacheLayout, pages: &[u32]) -> PoisonLayout {
     let mut end = 0_u64;
     let mut active_blocks = Vec::new();
     let mut active_raw: Vec<ByteRange> = Vec::new();
@@ -199,8 +176,6 @@ fn build_with_density(layout: &CacheLayout, pages: &[u32], guard_every_slot: boo
         }
     };
 
-    let mid_slot = (pages.len() / 2).max(1) as u32;
-
     // Appended KV classes: leading guard -> interleaved slot blocks + bystander guards -> trailing
     // guard.
     for (class, _) in layout.appended() {
@@ -228,16 +203,14 @@ fn build_with_density(layout: &CacheLayout, pages: &[u32], guard_every_slot: boo
                     }
                     active_blocks.push((slot, class, position, placed));
 
-                    // Place bystander guard after every active block in dense mode, or at the
-                    // batch midpoint in compact mode.
-                    if guard_every_slot || (pages.len() >= 2 && slot == mid_slot && position == 0) {
-                        place_bystander_block(
-                            &mut end,
-                            &mut bystander_ranges,
-                            &shape,
-                            format!("appended class {class} slot {slot} pos {position} guard"),
-                        );
-                    }
+                    // A bystander guard after every active block: maximum out-of-bounds and batch
+                    // cross-talk sensitivity.
+                    place_bystander_block(
+                        &mut end,
+                        &mut bystander_ranges,
+                        &shape,
+                        format!("appended class {class} slot {slot} pos {position} guard"),
+                    );
                 }
             }
         }
@@ -274,14 +247,12 @@ fn build_with_density(layout: &CacheLayout, pages: &[u32], guard_every_slot: boo
             }
             active_blocks.push((slot, class, 0, placed));
 
-            if guard_every_slot || (pages.len() >= 2 && slot == mid_slot) {
-                place_bystander_block(
-                    &mut end,
-                    &mut bystander_ranges,
-                    &shape,
-                    format!("overwritten class {class} slot {slot} guard"),
-                );
-            }
+            place_bystander_block(
+                &mut end,
+                &mut bystander_ranges,
+                &shape,
+                format!("overwritten class {class} slot {slot} guard"),
+            );
         }
 
         place_bystander_block(

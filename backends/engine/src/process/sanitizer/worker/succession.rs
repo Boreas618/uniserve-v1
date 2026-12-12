@@ -81,7 +81,6 @@ impl Session {
                 poisoned: false,
                 agreed: true,
                 cancelled: false,
-                room: 0,
             }),
         }
     }
@@ -290,7 +289,6 @@ impl Session {
                 rank.device,
                 self.offloaded,
                 "after_golden_calibration",
-                self.memory_limit,
             )
             .map_err(|error| Failure::clean(format!("{error:#}")))?;
         }
@@ -398,12 +396,12 @@ impl Session {
                     let compat = match self.identity.uncompared(&read_pub.identity, predecessor) {
                         None => Ok(()),
                         Some(reason) => {
-                            // When checkpoint and weight format match, and a tighter successor
-                            // layout (e.g. `TP4 -> TP2` or `TP4 -> TP8` under `memory_limit = 2GiB`)
-                            // narrowed only the row count to a verbatim prefix `0..k` of the
-                            // predecessor's batch, project the predecessor's scored logits and
-                            // teacher-forcing outputs onto those exact `k` rows instead of
-                            // skipping cross-epoch `NumericGate` verification.
+                            // When checkpoint and weight format match, and a successor layout
+                            // whose replay shapes serve fewer decode rows narrowed only the row
+                            // count to a verbatim prefix `0..k` of the predecessor's batch, project
+                            // the predecessor's scored logits and teacher-forcing outputs onto
+                            // those exact `k` rows instead of skipping cross-epoch `NumericGate`
+                            // verification.
                             if self.identity.same_weights(&read_pub.identity)
                                 && is_verbatim_row_prefix(&self.plan.batch, &read_pub.batch)
                                 && let Some(projected) = project_published_row_prefix(
@@ -415,8 +413,8 @@ impl Session {
                                 )
                             {
                                 narrowed_note = Some(format!(
-                                    "narrowed replay batch from {} to {} verbatim rows within \
-                                     sanitizer_config.memory_limit",
+                                    "narrowed replay batch from {} to {} verbatim rows the \
+                                     target's replay shapes serve",
                                     read_pub.batch.rows.len(),
                                     self.plan.batch.rows.len()
                                 ));
@@ -534,7 +532,6 @@ impl Session {
                     poisoned: false,
                     agreed: true,
                     cancelled: false,
-                    room: 0,
                 });
             }
         };
