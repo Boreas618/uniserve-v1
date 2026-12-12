@@ -64,12 +64,13 @@ use platform::Background;
 /// different segments, or the first rank's failure.
 #[cfg(test)]
 pub(crate) fn open_ranks(
+    background: &Background,
     ranks: &mut [LoadedRank],
     layout: &Open,
     opened: &Opened,
 ) -> Result<Vec<(String, Segments)>> {
     let store = Arc::new(crate::stats::Store::new());
-    open_ranks_with(ranks, layout, opened, None, &store)
+    open_ranks_with(background, ranks, layout, opened, None, &store)
 }
 
 /// [`open_ranks`] with explicit epoch-owned range `markers` and metric `store`.
@@ -1808,95 +1809,102 @@ mod tests {
 
     #[test]
     fn run_rank_opens_aborts_blocked_union_siblings_on_error_and_panic_and_surfaces_root_cause() {
-        use std::sync::Barrier;
-        use std::time::{Duration, Instant};
+        // `run_rank_opens` opens each rank on a thread of its own that holds a capability of its
+        // own, admitted as the caller's is.
+        platform::background::run(platform::Admission::Immediate, |background| {
+            use std::sync::Barrier;
+            use std::time::{Duration, Instant};
 
-        // Case 1: Ranks 0 and 1 enter `HostGroup::all_gather_bytes` (matching `alltoall` 72-byte
-        // handle exchange) while rank 2 fails with a quota error. Both blocked siblings must
-        // unblock within milliseconds and the returned error must report rank 2's root cause.
-        let groups: Vec<Arc<crate::parallel::HostGroup>> = crate::parallel::HostGroup::local(4)
-            .unwrap()
-            .into_iter()
-            .map(Arc::new)
-            .collect();
-        let entered = Arc::new(Barrier::new(4));
-        let began = Instant::now();
-        let err = run_rank_opens(
-            (0u32..4).map(|r| (r, Arc::clone(&groups[r as usize]))),
-            &groups,
-            |&r| r,
-            |rank, group, abort| {
-                if rank < 2 {
+            // Case 1: Ranks 0 and 1 enter `HostGroup::all_gather_bytes` (matching `alltoall`
+            // 72-byte handle exchange) while rank 2 fails with a quota error. Both blocked siblings
+            // must unblock within milliseconds and the returned error must report rank 2's root
+            // cause.
+            let groups: Vec<Arc<crate::parallel::HostGroup>> = crate::parallel::HostGroup::local(4)
+                .unwrap()
+                .into_iter()
+                .map(Arc::new)
+                .collect();
+            let entered = Arc::new(Barrier::new(4));
+            let began = Instant::now();
+            let err = run_rank_opens(
+                background,
+                (0u32..4).map(|r| (r, Arc::clone(&groups[r as usize]))),
+                &groups,
+                |&r| r,
+                |_, rank, group, abort| {
+                    if rank < 2 {
+                        entered.wait();
+                        group
+                            .all_gather_bytes(&[rank as u8; 72])
+                            .map_err(anyhow::Error::from)?;
+                        Ok(rank)
+                    } else if rank == 2 {
+                        entered.wait();
+                        bail!("quota deficit 2188902400 bytes")
+                    } else {
+                        entered.wait();
+                        if abort.load(Ordering::Acquire) {
+                            bail!("{SIBLING_ABORT_MSG}");
+                        }
+                        group
+                            .all_gather_bytes(&[rank as u8; 72])
+                            .map_err(anyhow::Error::from)?;
+                        Ok(rank)
+                    }
+                },
+            )
+            .expect_err("partial rank failure must fail open");
+            assert!(
+                began.elapsed() < Duration::from_secs(1),
+                "abort took {:?}",
+                began.elapsed()
+            );
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("rank 2: quota deficit 2188902400 bytes"),
+                "root cause must not be masked by secondary sibling abort: {msg}"
+            );
+            assert!(
+                !msg.contains("host group aborted"),
+                "secondary sibling abort must not clutter root cause: {msg}"
+            );
+
+            // Case 2: A panic on one rank must also trigger `OpenAbortGuard` and wake blocked
+            // siblings immediately instead of hanging `std::thread::scope`.
+            let groups: Vec<Arc<crate::parallel::HostGroup>> = crate::parallel::HostGroup::local(3)
+                .unwrap()
+                .into_iter()
+                .map(Arc::new)
+                .collect();
+            let entered = Arc::new(Barrier::new(3));
+            let began = Instant::now();
+            let panic_err = run_rank_opens(
+                background,
+                (0u32..3).map(|r| (r, Arc::clone(&groups[r as usize]))),
+                &groups,
+                |&r| r,
+                |_, rank, group, _| {
                     entered.wait();
-                    group
-                        .all_gather_bytes(&[rank as u8; 72])
-                        .map_err(anyhow::Error::from)?;
-                    Ok(rank)
-                } else if rank == 2 {
-                    entered.wait();
-                    bail!("quota deficit 2188902400 bytes")
-                } else {
-                    entered.wait();
-                    if abort.load(Ordering::Acquire) {
-                        bail!("{SIBLING_ABORT_MSG}");
+                    if rank == 2 {
+                        panic!("simulated rank open panic");
                     }
                     group
                         .all_gather_bytes(&[rank as u8; 72])
                         .map_err(anyhow::Error::from)?;
                     Ok(rank)
-                }
-            },
-        )
-        .expect_err("partial rank failure must fail open");
-        assert!(
-            began.elapsed() < Duration::from_secs(1),
-            "abort took {:?}",
-            began.elapsed()
-        );
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("rank 2: quota deficit 2188902400 bytes"),
-            "root cause must not be masked by secondary sibling abort: {msg}"
-        );
-        assert!(
-            !msg.contains("host group aborted"),
-            "secondary sibling abort must not clutter root cause: {msg}"
-        );
-
-        // Case 2: A panic on one rank must also trigger `OpenAbortGuard` and wake blocked
-        // siblings immediately instead of hanging `std::thread::scope`.
-        let groups: Vec<Arc<crate::parallel::HostGroup>> = crate::parallel::HostGroup::local(3)
-            .unwrap()
-            .into_iter()
-            .map(Arc::new)
-            .collect();
-        let entered = Arc::new(Barrier::new(3));
-        let began = Instant::now();
-        let panic_err = run_rank_opens(
-            (0u32..3).map(|r| (r, Arc::clone(&groups[r as usize]))),
-            &groups,
-            |&r| r,
-            |rank, group, _| {
-                entered.wait();
-                if rank == 2 {
-                    panic!("simulated rank open panic");
-                }
-                group
-                    .all_gather_bytes(&[rank as u8; 72])
-                    .map_err(anyhow::Error::from)?;
-                Ok(rank)
-            },
-        )
-        .expect_err("rank panic must fail open");
-        assert!(
-            began.elapsed() < Duration::from_secs(1),
-            "panic abort took {:?}",
-            began.elapsed()
-        );
-        assert!(
-            format!("{panic_err:#}").contains("panicked"),
-            "{panic_err:#}"
-        );
+                },
+            )
+            .expect_err("rank panic must fail open");
+            assert!(
+                began.elapsed() < Duration::from_secs(1),
+                "panic abort took {:?}",
+                began.elapsed()
+            );
+            assert!(
+                format!("{panic_err:#}").contains("panicked"),
+                "{panic_err:#}"
+            );
+        });
     }
 
     #[test]
