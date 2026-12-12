@@ -551,6 +551,16 @@ pub(crate) fn retention_json(retention: Option<&core::Retention>) -> Value {
     core::model::retention_json::<JsonVal>(retention).0
 }
 
+/// The retirement in flight (`retirement`); `None` is the model's `NoRetirement`.
+pub(crate) fn retirement_json(retirement: Option<&core::RetireClaims>) -> Value {
+    core::model::retirement_json::<JsonVal>(retirement).0
+}
+
+/// The serving layout a retirement claims on, as the model's `retire` input states it.
+pub(crate) fn retire_json(nodes: &[core::Node], hosts: &[String]) -> Value {
+    core::model::retire_json::<JsonVal>(nodes, hosts).0
+}
+
 /// What the model's `out` states of `output`: each command and each effect, with its ticket,
 /// the adoption of an engine a recovery started, and a retention's end; `None` for the records
 /// and notices the backend keeps, and for the routed epoch, which the supervision states as it
@@ -565,10 +575,18 @@ pub(crate) fn done_json(input: &core::Input) -> Value {
     core::model::done_json::<JsonVal>(input).0
 }
 
-/// The epochs and unavailable marks an adoption takes, as the model's `adopt` input states them.
+/// The epochs, unavailable marks and storage awaiting retirement an adoption takes, as the
+/// model's `adopt` input states them.
 pub(crate) fn adopt_json(
     records: &[(u64, core::EpochRecord)],
     marks: &[core::UnavailableMark],
+    retire: &[u64],
+    held: &[(u64, u64)],
 ) -> Value {
-    core::model::adopt_json::<JsonVal>(records, marks).0
+    core::model::adopt_json::<JsonVal>(records, marks, retire, held).0
+}
+
+/// The storage held for engines not proven ended, as the model's set `held` states it.
+pub(crate) fn held_json(held: &[(u64, u64)]) -> Value {
+    core::model::held_json::<JsonVal>(held).0
 }

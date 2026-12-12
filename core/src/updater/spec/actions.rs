@@ -85,6 +85,14 @@ pub open spec fn spec_adopt(pre: SpecState, post: SpecState) -> bool {
     &&& post.commit_decided == pre.commit_decided
 }
 
+/// 4c. Retire the epochs awaiting retirement on the serving layout while no update is in flight
+/// (`Updater.tla` `RetireQueued`).
+pub open spec fn spec_retire(pre: SpecState, post: SpecState) -> bool {
+    &&& spec_updater_retire(pre.daemon, post.daemon)
+    &&& spec_env_unchanged(pre, post)
+    &&& post.commit_decided == pre.commit_decided
+}
+
 /// 5. Arm trial threshold observation (`Updater.tla` `begin_trial`).
 pub open spec fn spec_begin_trial(pre: SpecState, post: SpecState) -> bool {
     &&& spec_updater_begin_trial(pre.daemon, post.daemon)
@@ -680,6 +688,7 @@ pub open spec fn spec_next(pre: SpecState, post: SpecState) -> bool {
     ||| spec_start_recovery(pre, post)
     ||| spec_recovery_step(pre, post)
     ||| spec_adopt(pre, post)
+    ||| spec_retire(pre, post)
     ||| spec_prepare(pre, post)
     ||| spec_switch(pre, post)
     ||| spec_begin_trial(pre, post)
