@@ -61,9 +61,19 @@ use crate::buffer_pool::NamedPage;
 /// by `u32`, so no field holds more entries than positions.
 const ENTRIES: u64 = 1 << 32;
 
+/// The lender's ranks by the region they place their units of. A lent block's pages name the
+/// region they lie in ([`NamedPage`]), and the plan reads each block from the ranks of that
+/// region: one importing block may read lent blocks of two regions, as a request's committed
+/// blocks lie in one region and its tail in another, when the importer's blocks each hold more
+/// positions than the lender's.
+pub(super) type Lender = BTreeMap<String, BTreeMap<u32, Rank>>;
+
 /// The blocks an import copies of one class: the lender's and the importer's pages of each
-/// block, by the block's position in the class's table, each block's pages in the order the
-/// class numbers them.
+/// block, by the block's position in its own side's table, each block's pages in the order the
+/// class numbers them. The two sides' blocks need not pair by position: each side's appended
+/// blocks hold the request positions their table positions and their class's positions a block
+/// state, and the plan copies by those positions, so the lent blocks are those holding the
+/// positions the imported blocks hold, whatever either side's block size.
 pub(super) struct Blocks<'a> {
     pub(super) class: u8,
     pub(super) lent: BTreeMap<u32, &'a [NamedPage]>,
@@ -212,7 +222,7 @@ struct RankView<'a> {
 /// Builds the full link bandwidth table for a migration manifest, adding calibrated remote-source
 /// and remote-target links beyond local `bandwidths.links`.
 fn build_links(
-    source: &BTreeMap<u32, Rank>,
+    source: &[&BTreeMap<u32, Rank>],
     source_epoch: &Epoch,
     destination: &BTreeMap<u32, Rank>,
     target_epoch: &Epoch,
@@ -221,8 +231,10 @@ fn build_links(
 ) -> Vec<LinkBandwidth> {
     // The lender's GPUs of another host, which this host's calibration states no link from
     // until a copy timed one: they are reached at the READ rate it timed into each importing GPU.
+    // The source epoch states the ranks of `source` in its order, each map's in theirs.
     let remote_sources: Vec<Gpu> = source
-        .values()
+        .iter()
+        .flat_map(|ranks| ranks.values())
         .zip(&source_epoch.ranks)
         .filter(|(rank, _)| rank.endpoint.is_some())
         .filter_map(|(_, stated)| stated.gpu)
@@ -260,12 +272,15 @@ fn build_links(
     links
 }
 
-/// The copy plan of `blocks` from the lender's ranks `source` into the importer's ranks
-/// `destination` ([`Plan`]): its spans, by part, each end of another host reached over
-/// `transport`, every rank of both sides describing each block's class, planned by this host's `calibration`. `top` is the
-/// request position past the last one the import brings: each side's appended blocks hold, as
-/// storages of the manifest, exactly the entries of the positions below it, so a last page's
-/// padding is neither read nor written.
+/// The copy plan of `blocks` from the lender's ranks `source`, by the region each lent block lies
+/// in, into the importer's ranks `destination` ([`Plan`]): its spans, by part, each end of
+/// another host reached over `transport`, every rank of both sides describing each block's
+/// class, planned by this host's `calibration`. `top` is the request position past the last one
+/// the import brings: each side's appended blocks hold, as storages of the manifest, the entries
+/// of the positions below it, so a last page's padding is neither read nor written. An importing
+/// block also holds no position past the last one the lent blocks of its class hold: the
+/// importer's last block may reach past the lender's when its blocks hold more positions, and
+/// those positions are past the request's end.
 ///
 /// # Errors
 ///
@@ -277,7 +292,7 @@ fn build_links(
 /// converts between the two sides.
 #[cfg(test)]
 pub(super) fn plan(
-    source: &BTreeMap<u32, Rank>,
+    source: &Lender,
     destination: &BTreeMap<u32, Rank>,
     blocks: &[Blocks<'_>],
     (top, transport): (u32, Transport),
@@ -287,32 +302,63 @@ pub(super) fn plan(
 }
 
 /// [`plan`] accelerated by a verified 1-block [`TemplateCache`] for full-block unscaled imports
-/// (`top == u32::MAX`, matching block sizes, disjoint source/target storage keys), falling back
-/// cleanly to [`plan_uncached`] for partial-top, re-paged, E4M3-scaled, or overlapping-storage
-/// imports.
+/// from one region (`top == u32::MAX`, matching block sizes, disjoint source/target storage
+/// keys), falling back cleanly to [`plan_uncached`] for partial-top, re-paged, E4M3-scaled,
+/// several-region or overlapping-storage imports.
 pub(super) fn plan_cached(
-    source: &BTreeMap<u32, Rank>,
+    source: &Lender,
     destination: &BTreeMap<u32, Rank>,
     blocks: &[Blocks<'_>],
     (top, transport): (u32, Transport),
     calibration: &CopyCosts,
     cache: &mut TemplateCache,
 ) -> Result<Plan, String> {
-    if let Some(plan) = try_plan_cached(
-        source,
-        destination,
-        blocks,
-        (top, transport),
-        calibration,
-        cache,
-    )? {
+    if let Some(ranks) = sole_region(source)
+        && let Some(plan) = try_plan_cached(
+            ranks,
+            destination,
+            blocks,
+            (top, transport),
+            calibration,
+            cache,
+        )?
+    {
         return Ok(plan);
     }
     plan_uncached(source, destination, blocks, (top, transport), calibration)
 }
 
+/// The lender's ranks when its lent blocks lie in one region.
+fn sole_region(source: &Lender) -> Option<&BTreeMap<u32, Rank>> {
+    let mut regions = source.values();
+    let first = regions.next()?;
+    regions.next().is_none().then_some(first)
+}
+
+/// Past the last request position the lent blocks of each class of `blocks` hold, by class: the
+/// lender's last block's end, its position in the table times the positions a block of the class
+/// holds as the lender's ranks describe it. An overwritten class (no positions a block) has none.
+fn lent_ends(source: &Lender, blocks: &[Blocks<'_>]) -> BTreeMap<u8, u32> {
+    let mut ends = BTreeMap::new();
+    for class_blocks in blocks {
+        let positions = source
+            .values()
+            .flat_map(BTreeMap::values)
+            .find_map(|rank| described(rank, class_blocks.class))
+            .map_or(0, |class| class.positions);
+        let Some(&last) = class_blocks.lent.keys().next_back() else {
+            continue;
+        };
+        if positions > 0 {
+            let end = (u64::from(last) + 1).saturating_mul(positions);
+            ends.insert(class_blocks.class, u32::try_from(end).unwrap_or(u32::MAX));
+        }
+    }
+    ends
+}
+
 fn plan_uncached(
-    source: &BTreeMap<u32, Rank>,
+    source: &Lender,
     destination: &BTreeMap<u32, Rank>,
     blocks: &[Blocks<'_>],
     (top, transport): (u32, Transport),
@@ -320,8 +366,32 @@ fn plan_uncached(
 ) -> Result<Plan, String> {
     let bandwidths = &costs.bandwidths;
     let task_ns = costs.task_ns.unwrap_or_default();
-    let source_epoch = epoch(source, blocks, Side::Lent, top)?;
-    let target_epoch = epoch(destination, blocks, Side::Imported, top)?;
+    // Each region's ranks read the lent blocks that lie in it.
+    let regions: Vec<&BTreeMap<u32, Rank>> = source.values().collect();
+    let mut source_epoch = Epoch { ranks: Vec::new() };
+    for (region, ranks) in source {
+        let lying: Vec<Blocks<'_>> = blocks
+            .iter()
+            .map(|class_blocks| Blocks {
+                class: class_blocks.class,
+                lent: class_blocks
+                    .lent
+                    .iter()
+                    .filter(|(_, pages)| pages.first().is_some_and(|page| page.0 == *region))
+                    .map(|(&position, &pages)| (position, pages))
+                    .collect(),
+                imported: BTreeMap::new(),
+            })
+            .filter(|class_blocks| !class_blocks.lent.is_empty())
+            .collect();
+        source_epoch
+            .ranks
+            .extend(epoch(ranks, &lying, Side::Lent, |_| top)?.ranks);
+    }
+    let ends = lent_ends(source, blocks);
+    let target_epoch = epoch(destination, blocks, Side::Imported, |class| {
+        ends.get(&class).map_or(top, |&end| top.min(end))
+    })?;
     let gpus = target_epoch
         .ranks
         .iter()
@@ -332,7 +402,7 @@ fn plan_uncached(
         .collect::<Result<Vec<Gpu>, _>>()?;
 
     let links = build_links(
-        source,
+        &regions,
         &source_epoch,
         destination,
         &target_epoch,
@@ -362,13 +432,13 @@ fn plan_uncached(
             missing.tensor,
             missing.rank,
             missing.reason,
-            layouts(source, destination, blocks)
+            layouts(&regions, destination, blocks)
         ));
     }
     if let Some(converted) = conversion(&request, &manifest) {
         return Err(format!(
             "the import converts {converted}, which copies alone do not bring; {}",
-            layouts(source, destination, blocks)
+            layouts(&regions, destination, blocks)
         ));
     }
 
@@ -380,8 +450,9 @@ fn plan_uncached(
         .collect();
     // A lender's rank of a host region holds its units in its part of the region, which the
     // manifest names by the rank's key ([`host_part_key`]) and the Transfer Server by the part.
-    let parts: HashMap<storage::Key, Region> = source
+    let parts: HashMap<storage::Key, Region> = regions
         .iter()
+        .flat_map(|ranks| ranks.iter())
         .filter_map(|(&part, rank)| Some((part, rank, rank.host_part.as_ref()?)))
         .flat_map(|(part, rank, region)| {
             rank.runs.iter().map(move |run| {
@@ -713,7 +784,7 @@ fn build_class_template(
     let target_epoch = build_probe_epoch(dst.views, dst.descs, 1, Side::Imported)?;
     let gpus: Vec<Gpu> = dst.views.iter().map(|view| view.gpu).collect();
     let links = build_links(
-        source,
+        &[source],
         &source_epoch,
         destination,
         &target_epoch,
@@ -743,13 +814,13 @@ fn build_class_template(
             missing.tensor,
             missing.rank,
             missing.reason,
-            layouts(source, destination, blocks)
+            layouts(&[source], destination, blocks)
         ));
     }
     if let Some(converted) = conversion(&request, &manifest) {
         return Err(format!(
             "the import converts {converted}, which copies alone do not bring; {}",
-            layouts(source, destination, blocks)
+            layouts(&[source], destination, blocks)
         ));
     }
     if !manifest.mappings.is_empty() || !manifest.stagings.is_empty() {
@@ -1182,12 +1253,16 @@ fn conversion<'a>(request: &'a Request, manifest: &'a Manifest) -> Option<String
 
 /// Both sides' layouts of the classes of `blocks`, as a refusal states them: per side, its
 /// ranks, and per class the positions a block holds, a page's bytes and each part's logical
-/// tensors with the entries a page holds, its entry bytes and whether E4M3 scales it.
+/// tensors with the entries a page holds, its entry bytes and whether E4M3 scales it. The
+/// lender's are those of its ranks of the first of the regions `source` its lent blocks lie in,
+/// which every region's ranks describe alike.
 fn layouts(
-    source: &BTreeMap<u32, Rank>,
+    source: &[&BTreeMap<u32, Rank>],
     destination: &BTreeMap<u32, Rank>,
     blocks: &[Blocks<'_>],
 ) -> String {
+    let none = BTreeMap::new();
+    let source = source.first().copied().unwrap_or(&none);
     let side = |ranks: &BTreeMap<u32, Rank>| {
         let classes: Vec<String> = blocks
             .iter()
@@ -1263,12 +1338,13 @@ enum Side {
 
 /// The ranks of one side as the source or target epoch of the handoff's copy manifest: per
 /// rank, in part order, its GPU and a storage for each part of each page of each class's
-/// blocks, an appended class's holding the entries of the request's positions below `top`.
+/// blocks, an appended class's holding the entries of the request's positions below `top` of
+/// the class.
 fn epoch(
     ranks: &BTreeMap<u32, Rank>,
     blocks: &[Blocks<'_>],
     side: Side,
-    top: u32,
+    top: impl Fn(u8) -> u32,
 ) -> Result<Epoch, String> {
     let mut stated = Vec::with_capacity(ranks.len());
     for (&part, rank) in ranks {
@@ -1384,6 +1460,7 @@ fn epoch(
                         false => String::new(),
                     };
                     if description.appended() {
+                        let top = top(class);
                         let positions = (description.positions, top);
                         let mut keys = held.keys().copied().enumerate();
                         let Some((mut run_idx, mut run_first)) = keys.next() else {
@@ -1967,6 +2044,40 @@ mod tests {
         }
     }
 
+    /// What the importer laid out as `to` holds after an import cuts E4M3 pages that one rank lent
+    /// in blocks of `lent_positions` positions ([`write`]) into its blocks `imported`, of the
+    /// request positions below `top`: its E4M3 values of those positions as its own layout holds
+    /// them, and in each of its pages' places in its scale planes the scale of the lender's page
+    /// that holds the page's positions.
+    fn cut_from(lent_positions: u64, to: &[ArenaClass], imported: Placed<'_>, top: u32) -> Memory {
+        let mut expected = memory(2, to.len() as u32);
+        write(&mut expected, 2, to, imported, top);
+        for (part, class) in to.iter().enumerate() {
+            for (position, at) in imported.0.iter().zip(imported.1) {
+                let lender_page = u64::from(*position) * class.positions / lent_positions;
+                for (number, held) in class.pages[0].parts.iter().enumerate() {
+                    let plane = class
+                        .scales
+                        .iter()
+                        .find(|plane| plane.part as usize == number)
+                        .unwrap();
+                    let offset = (4 * ((at[0] + plane.offset) / plane.align)) as usize;
+                    let scales = expected
+                        .get_mut(&plane_key(2, part as u32, plane.part % 2))
+                        .unwrap();
+                    for byte in 0..4 {
+                        scales[offset + byte] = content(
+                            &held.fields[0].tensor,
+                            &[lender_page, u64::from(u32::MAX)],
+                            byte as u64,
+                        );
+                    }
+                }
+            }
+        }
+        expected
+    }
+
     /// Runs `spans` as the Transfer Server runs them: row by row at the pitches.
     fn run(spans: &[Span], from: &Memory, into: &mut Memory) {
         let key = |region: &Region| match region {
@@ -1986,6 +2097,11 @@ mod tests {
                     .copy_from_slice(&bytes);
             }
         }
+    }
+
+    /// The lender's ranks `ranks`, every lent block of which lies in `region`.
+    fn lender(region: &str, ranks: &BTreeMap<u32, Rank>) -> Lender {
+        [(region.to_owned(), ranks.clone())].into()
     }
 
     fn side(side: u8, endpoint: Option<&str>, classes: &[ArenaClass]) -> BTreeMap<u32, Rank> {
@@ -2094,7 +2210,7 @@ mod tests {
         };
         let measured = measured_links(to.len() as u32);
         super::plan(
-            &side(1, Some("lender:1"), from),
+            &lender("kv", &side(1, Some("lender:1"), from)),
             &side(2, None, to),
             &[blocks],
             (top, Transport::Nixl),
@@ -2432,7 +2548,10 @@ mod tests {
         let mut measured = measured_links(1);
         measured.bandwidths.reads.clear();
         let Err(refused) = super::plan(
-            &side(1, Some("lender:1"), &attention_ranks(1, 4, false)),
+            &lender(
+                "kv",
+                &side(1, Some("lender:1"), &attention_ranks(1, 4, false)),
+            ),
             &side(2, None, &attention_ranks(1, 4, false)),
             &[blocks],
             (8, Transport::Nixl),
@@ -2488,7 +2607,7 @@ mod tests {
         // synthesized from the minimum local read rate.
         let mut measured = measured_links(2);
         let Err(refused) = super::plan(
-            &source,
+            &lender("kv", &source),
             &destination,
             std::slice::from_ref(&blocks),
             (8, Transport::Nixl),
@@ -2507,7 +2626,7 @@ mod tests {
             });
         }
         let planned = super::plan(
-            &source,
+            &lender("kv", &source),
             &destination,
             std::slice::from_ref(&blocks),
             (8, Transport::Nixl),
@@ -2598,36 +2717,9 @@ mod tests {
             let mut copied = memory(2, ranks);
             run(&placed, &source, &mut copied);
 
-            // The importer's E4M3 values of the positions below `top` as its own layout holds
-            // them, and in each of its pages' places in its scale planes the scale of the
-            // lender's page that holds the page's positions.
-            let mut expected = memory(2, ranks);
-            write(&mut expected, 2, &to, (&imported.0, &imported.1), top);
-            for (part, class) in to.iter().enumerate() {
-                for (position, at) in imported.0.iter().zip(&imported.1) {
-                    let lender_page = u64::from(*position) * positions / 4;
-                    for (number, held) in class.pages[0].parts.iter().enumerate() {
-                        let plane = class
-                            .scales
-                            .iter()
-                            .find(|plane| plane.part as usize == number)
-                            .unwrap();
-                        let offset = (4 * ((at[0] + plane.offset) / plane.align)) as usize;
-                        let scales = expected
-                            .get_mut(&plane_key(2, part as u32, plane.part % 2))
-                            .unwrap();
-                        for byte in 0..4 {
-                            scales[offset + byte] = content(
-                                &held.fields[0].tensor,
-                                &[lender_page, u64::from(u32::MAX)],
-                                byte as u64,
-                            );
-                        }
-                    }
-                }
-            }
             assert_eq!(
-                copied, expected,
+                copied,
+                cut_from(4, &to, (&imported.0, &imported.1), top),
                 "{layout}: the copies write the lender's E4M3 bytes and scales"
             );
 
@@ -2700,7 +2792,7 @@ mod tests {
             let dst_ranks = side(2, None, to);
             let measured = measured_links(to.len() as u32);
             let uncached = super::plan(
-                &src_ranks,
+                &lender("kv", &src_ranks),
                 &dst_ranks,
                 std::slice::from_ref(&blocks),
                 (u32::MAX, Transport::Nixl),
@@ -2708,7 +2800,7 @@ mod tests {
             )
             .expect("uncached plan");
             let cached = super::plan_cached(
-                &src_ranks,
+                &lender("kv", &src_ranks),
                 &dst_ranks,
                 std::slice::from_ref(&blocks),
                 (u32::MAX, Transport::Nixl),
@@ -2891,7 +2983,7 @@ mod tests {
             });
         }
         let uncached_remote = super::plan(
-            &local_src,
+            &lender("kv", &local_src),
             &mixed_dst,
             std::slice::from_ref(&remote_blocks),
             (u32::MAX, Transport::Nixl),
@@ -2899,7 +2991,7 @@ mod tests {
         )
         .expect("uncached remote target");
         let cached_remote = super::plan_cached(
-            &local_src,
+            &lender("kv", &local_src),
             &mixed_dst,
             std::slice::from_ref(&remote_blocks),
             (u32::MAX, Transport::Nixl),
@@ -2917,7 +3009,7 @@ mod tests {
         let partial_src = side(1, Some("lender:1"), &attention_ranks(1, 4, false));
         let partial_dst = side(2, None, &attention_ranks(2, 4, false));
         let partial_plan = super::plan_cached(
-            &partial_src,
+            &lender("kv", &partial_src),
             &partial_dst,
             std::slice::from_ref(&remote_blocks),
             (5, Transport::Nixl),
@@ -2926,7 +3018,7 @@ mod tests {
         )
         .expect("partial top fallback");
         let partial_ref = super::plan(
-            &partial_src,
+            &lender("kv", &partial_src),
             &partial_dst,
             std::slice::from_ref(&remote_blocks),
             (5, Transport::Nixl),
@@ -2939,7 +3031,7 @@ mod tests {
         let scaled_src = side(1, Some("lender:1"), &attention_ranks(2, 4, true));
         let scaled_dst = side(2, None, &attention_ranks(2, 4, true));
         let scaled_plan = super::plan_cached(
-            &scaled_src,
+            &lender("kv", &scaled_src),
             &scaled_dst,
             std::slice::from_ref(&remote_blocks),
             (u32::MAX, Transport::Nixl),
@@ -2948,7 +3040,7 @@ mod tests {
         )
         .expect("scaled fallback");
         let scaled_ref = super::plan(
-            &scaled_src,
+            &lender("kv", &scaled_src),
             &scaled_dst,
             std::slice::from_ref(&remote_blocks),
             (u32::MAX, Transport::Nixl),
@@ -3145,7 +3237,7 @@ mod tests {
         let measured = measured_with_host(2);
         let mut cache = TemplateCache::new();
         let planned = super::plan_cached(
-            &host_side(&from),
+            &lender(SWITCH, &host_side(&from)),
             &side(2, None, &to),
             std::slice::from_ref(&blocks),
             (8, Transport::Nixl),
@@ -3218,14 +3310,14 @@ mod tests {
             };
             let measured = measured_with_host(ranks);
             let by_device = super::plan(
-                &side(1, Some("lender:1"), &from),
+                &lender("kv", &side(1, Some("lender:1"), &from)),
                 &side(2, None, &to),
                 &[from_device],
                 (8, Transport::Nixl),
                 &measured,
             );
             let by_host = super::plan(
-                &host_side(&from),
+                &lender(SWITCH, &host_side(&from)),
                 &side(2, None, &to),
                 &[from_host],
                 (8, Transport::Nixl),
@@ -3265,5 +3357,298 @@ mod tests {
             );
         }
         assert!(planned_layouts >= 1, "the same pages are planned");
+    }
+
+    /// E4M3 blocks of four positions that a swap-out moved from one lending rank to a host region
+    /// split into the pages of two tensor-parallel ranks, of blocks of two positions, or both, by
+    /// copies alone, the last page each side holds partial: the copies read the host copy's E4M3
+    /// bytes and each lender page's scale after them, every importing page holds the lender's
+    /// bytes of its positions and heads and that lender page's scale, and every destination byte
+    /// is written once. Swapped-out pages of two ranks' blocks of two positions gathered into one
+    /// rank's blocks of four would quantize the values of several pages under one scale anew:
+    /// that import is refused, the refusal saying so.
+    #[test]
+    fn swapped_out_e4m3_blocks_split_into_more_ranks_and_smaller_blocks() {
+        let top = 7;
+        let from = attention_ranks(1, 4, true);
+        let lent = blocks(&[0, 1024]);
+        // The second block's host copy lies in two runs of one unit.
+        let host: Vec<Vec<NamedPage>> = vec![
+            vec![(SWITCH.to_owned(), 0, 2 * HOST_UNIT)],
+            vec![
+                (SWITCH.to_owned(), 3 * HOST_UNIT, HOST_UNIT),
+                (SWITCH.to_owned(), 6 * HOST_UNIT, HOST_UNIT),
+            ],
+        ];
+        let mut device = memory(1, 1);
+        write(&mut device, 1, &from, (&lent.0, &lent.1), u32::MAX);
+        let mut parts = host_memory(1);
+        swap_out(&from, (&lent.1, &host), &device, &mut parts);
+
+        for (ranks, positions) in [(2, 4), (1, 2), (2, 2)] {
+            let layout = format!("TP{ranks} blocks of {positions}");
+            let to = attention_ranks(ranks, positions, true);
+            let offsets: Vec<u64> = (0..8 / positions)
+                .map(|block| 2048 + block * 1024)
+                .collect();
+            let imported = blocks(&offsets);
+            let imported_pages = named(&imported.1, to[0].pages[0].bytes);
+            let from_host = Blocks {
+                class: 0,
+                lent: (0..2).zip(host.iter().map(Vec::as_slice)).collect(),
+                imported: imported
+                    .0
+                    .iter()
+                    .copied()
+                    .zip(imported_pages.iter().map(Vec::as_slice))
+                    .collect(),
+            };
+            let planned = super::plan(
+                &lender(SWITCH, &host_side(&from)),
+                &side(2, None, &to),
+                &[from_host],
+                (top, Transport::Nixl),
+                &measured_with_host(ranks),
+            )
+            .unwrap_or_else(|refused| panic!("{layout}: {refused}"));
+
+            let mut copied = memory(2, ranks);
+            let written = run_from_host(&planned.spans, &parts, &mut copied);
+            assert!(
+                written.values().all(|count| *count == 1),
+                "{layout}: a byte is written twice"
+            );
+            assert_eq!(
+                copied,
+                cut_from(4, &to, (&imported.0, &imported.1), top),
+                "{layout}: the host's copies write the lender's E4M3 bytes and scales"
+            );
+        }
+
+        // Two ranks' four blocks of two positions, each block's host copy in two units.
+        let small = attention_ranks(2, 2, true);
+        let small_host: Vec<Vec<NamedPage>> = (0..4)
+            .map(|block| vec![(SWITCH.to_owned(), 2 * block * HOST_UNIT, 2 * HOST_UNIT)])
+            .collect();
+        let into = blocks(&[2048, 3072]);
+        let into_pages = named(&into.1, from[0].pages[0].bytes);
+        let gathered = Blocks {
+            class: 0,
+            lent: (0..4).zip(small_host.iter().map(Vec::as_slice)).collect(),
+            imported: into
+                .0
+                .iter()
+                .copied()
+                .zip(into_pages.iter().map(Vec::as_slice))
+                .collect(),
+        };
+        let Err(refused) = super::plan(
+            &lender(SWITCH, &host_side(&small)),
+            &side(2, None, &from),
+            &[gathered],
+            (top, Transport::Nixl),
+            &measured_with_host(1),
+        ) else {
+            panic!("swapped-out blocks of two ranks gathered into one rank's blocks are planned");
+        };
+        assert!(
+            refused.contains("several of the lender's pages"),
+            "{refused}"
+        );
+    }
+
+    /// The blocks of class 0 an import copies, paired as the Storage Server pairs them
+    /// (`imports::covering_reads`): every importing block of `imported` (by position, in blocks
+    /// of `own` positions) with each lent block of `lent` (in blocks of `lender` positions) that
+    /// holds one of its positions.
+    fn paired<'a>(
+        lent: &'a BTreeMap<u32, Vec<NamedPage>>,
+        imported: &'a BTreeMap<u32, Vec<NamedPage>>,
+        (own, lender): (u32, u32),
+    ) -> Blocks<'a> {
+        let last = *lent.keys().next_back().unwrap();
+        let mut reads = BTreeMap::new();
+        for &at in imported.keys() {
+            let read = super::super::imports::covering_reads((0, at), (own, lender), last, |p| {
+                lent.get(&p).cloned()
+            })
+            .unwrap();
+            for (position, _) in read {
+                reads.insert(position, lent[&position].as_slice());
+            }
+        }
+        Blocks {
+            class: 0,
+            lent: reads,
+            imported: imported
+                .iter()
+                .map(|(position, pages)| (*position, pages.as_slice()))
+                .collect(),
+        }
+    }
+
+    /// Pages of `bytes` named in `region` at `offsets`, by block position from 0.
+    fn in_region(region: &str, offsets: &[u64], bytes: u64) -> BTreeMap<u32, Vec<NamedPage>> {
+        (0..)
+            .zip(offsets)
+            .map(|(position, offset)| (position, vec![(region.to_owned(), *offset, bytes)]))
+            .collect()
+    }
+
+    /// An import between layouts of other block sizes pairs each importing block with the lent
+    /// blocks that hold its positions, and brings every position the lender holds, bit for bit,
+    /// whichever side's blocks are larger: blocks of 4 positions into blocks of 2 (a lent block
+    /// read by two importing blocks), and blocks of 2 into blocks of 4 (an importing block reading
+    /// two lent blocks), alone and with the heads resharded, the importer's last block reaching
+    /// past the lender's last when the lender's blocks hold an odd count of the importer's.
+    /// E4M3 pages cut into smaller ones copy the lender page's scale; E4M3 pages that would
+    /// gather two lender pages under one scale are refused.
+    #[test]
+    fn blocks_pair_by_the_positions_they_hold_whatever_their_sizes() {
+        let measured = |ranks: usize| measured_links(ranks as u32);
+        // (lender ranks, positions, blocks), (importer ranks, positions), E4M3.
+        let cases = [
+            ((1, 4, 2), (1, 2), false),
+            ((2, 4, 2), (1, 2), false),
+            ((1, 2, 3), (1, 4), false),
+            ((1, 2, 4), (2, 4), false),
+            ((1, 4, 2), (1, 2), true),
+            ((1, 4, 2), (2, 2), true),
+        ];
+        for ((from_ranks, from_positions, count), (to_ranks, to_positions), scaled) in cases {
+            let layout = format!(
+                "TP{from_ranks} blocks of {from_positions} into TP{to_ranks} blocks of \
+                 {to_positions}{}",
+                if scaled { ", E4M3" } else { "" }
+            );
+            let from = attention_ranks(from_ranks, from_positions, scaled);
+            let to = attention_ranks(to_ranks, to_positions, scaled);
+            let held = (count * from_positions) as u32;
+            let lent_offsets: Vec<u64> = (0..count).map(|block| block * 1024).collect();
+            let lent = in_region("kv", &lent_offsets, from[0].pages[0].bytes);
+            let imported_count = u64::from(held).div_ceil(to_positions);
+            let imported_offsets: Vec<u64> = (0..imported_count)
+                .map(|block| 4096 + block * 1024)
+                .collect();
+            let imported = in_region("kv", &imported_offsets, to[0].pages[0].bytes);
+            let blocks = paired(
+                &lent,
+                &imported,
+                (to_positions as u32, from_positions as u32),
+            );
+
+            let mut source = memory(1, from_ranks);
+            let lent_positions: Vec<u32> = lent.keys().copied().collect();
+            let lent_pages: Vec<Vec<u64>> = lent_offsets.iter().map(|at| vec![*at]).collect();
+            write(
+                &mut source,
+                1,
+                &from,
+                (&lent_positions, &lent_pages),
+                u32::MAX,
+            );
+            let planned = super::plan(
+                &lender("kv", &side(1, Some("lender:1"), &from)),
+                &side(2, None, &to),
+                &[blocks],
+                (u32::MAX, Transport::Nixl),
+                &measured(to.len()),
+            );
+            let positions: Vec<u32> = imported.keys().copied().collect();
+            let pages: Vec<Vec<u64>> = imported_offsets.iter().map(|at| vec![*at]).collect();
+            let expected = if scaled {
+                cut_from(from_positions, &to, (&positions, &pages), held)
+            } else {
+                let mut expected = memory(2, to_ranks);
+                write(&mut expected, 2, &to, (&positions, &pages), held);
+                expected
+            };
+            let planned = planned.unwrap_or_else(|refused| panic!("{layout}: {refused}"));
+            let mut copied = memory(2, to_ranks);
+            run(&planned.spans, &source, &mut copied);
+            assert_eq!(
+                copied, expected,
+                "{layout}: the importer holds the lender's positions"
+            );
+        }
+
+        // E4M3 blocks of 2 positions gathered into blocks of 4 would put two lender pages'
+        // values under one scale.
+        let from = attention_ranks(1, 2, true);
+        let to = attention_ranks(1, 4, true);
+        let lent = in_region("kv", &[0, 1024, 2048, 3072], from[0].pages[0].bytes);
+        let imported = in_region("kv", &[4096, 5120], to[0].pages[0].bytes);
+        let Err(refused) = super::plan(
+            &lender("kv", &side(1, Some("lender:1"), &from)),
+            &side(2, None, &to),
+            &[paired(&lent, &imported, (4, 2))],
+            (u32::MAX, Transport::Nixl),
+            &measured(1),
+        ) else {
+            panic!("E4M3 pages gathered from two lender pages are planned");
+        };
+        assert!(
+            refused.contains("several of the lender's pages"),
+            "{refused}"
+        );
+    }
+
+    /// An importing block whose positions lie in lent blocks of two of the lender's regions (its
+    /// committed blocks in one, its tail in another) reads each from the ranks of its region:
+    /// blocks of 2 positions, three in one region and the fourth in another, become blocks of 4,
+    /// the second of which reads one lent block of each region.
+    #[test]
+    fn an_importing_block_reads_lent_blocks_of_two_regions() {
+        let from = attention_ranks(1, 2, false);
+        let to = attention_ranks(1, 4, false);
+        let bytes = from[0].pages[0].bytes;
+        let mut lent = in_region("committed", &[0, 1024, 2048], bytes);
+        lent.insert(3, vec![("tail".to_owned(), 0, bytes)]);
+        let imported = in_region("kv", &[4096, 5120], to[0].pages[0].bytes);
+        let blocks = paired(&lent, &imported, (4, 2));
+        assert_eq!(
+            blocks.lent.len(),
+            4,
+            "the importing blocks read every lent block"
+        );
+
+        // The committed region's units are the lender's side-1 storages, the tail's side 3's.
+        let mut source = memory(1, 1);
+        source.extend(memory(3, 1));
+        write(
+            &mut source,
+            1,
+            &from,
+            (&[0, 1, 2], &[vec![0], vec![1024], vec![2048]]),
+            u32::MAX,
+        );
+        write(&mut source, 3, &from, (&[3], &[vec![0]]), u32::MAX);
+        let regions: Lender = [
+            ("committed".to_owned(), side(1, Some("lender:1"), &from)),
+            ("tail".to_owned(), side(3, Some("lender:1"), &from)),
+        ]
+        .into();
+        let planned = super::plan(
+            &regions,
+            &side(2, None, &to),
+            &[blocks],
+            (u32::MAX, Transport::Nixl),
+            &measured_links(1),
+        )
+        .unwrap();
+        let mut copied = memory(2, 1);
+        run(&planned.spans, &source, &mut copied);
+        let mut expected = memory(2, 1);
+        write(
+            &mut expected,
+            2,
+            &to,
+            (&[0, 1], &[vec![4096], vec![5120]]),
+            8,
+        );
+        assert_eq!(
+            copied, expected,
+            "the importer holds both regions' positions"
+        );
     }
 }
