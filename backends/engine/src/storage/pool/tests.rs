@@ -559,11 +559,14 @@ fn dual_arena_meta_layout_translates_ro_and_rw_and_enforces_trial_publish_barrie
     assert!(cache.move_pages(&[(rw_page, ro_page)], None).is_ok());
 }
 
-/// In a hybrid arena with one E4M3 appended class (class 0) and one non-E4M3 overwritten state
-/// class (class 1), `KvStorage::copy` refuses host copies ONLY for the E4M3 class's host
-/// region and allows host copies for the unscaled class's host region.
+/// A host copy of a block holds it whole. In an arena whose attention class stores its keys and
+/// values in E4M3 (two layers' pages of 16384 bytes, a block of 32768) and whose recurrent state
+/// keeps BF16, a copy of an attention block to its host region writes a unit of the block's bytes
+/// and its four scales padded to 256 bytes: a unit of the block's bytes alone is refused, and a
+/// unit of both goes on to the host tier, which this arena does not map. The state's host copy
+/// is its block's bytes.
 #[test]
-fn hybrid_e4m3_arena_only_refuses_host_copy_for_scaled_class_region() {
+fn a_host_copy_of_an_e4m3_block_holds_its_pages_and_scales() {
     let mut cache = windowed_arena(4);
     // `windowed_arena` has class 0 (E4M3 full), class 1 (E4M3 window), class 2 (BF16 state).
     cache
@@ -574,37 +577,43 @@ fn hybrid_e4m3_arena_only_refuses_host_copy_for_scaled_class_region() {
         })
         .unwrap();
 
-    let dev_page = Page {
+    let block = Page {
         arena: 0,
         offset: 0,
-        bytes: 4096,
+        bytes: 32768,
     };
-    let e4m3_host = Page {
-        arena: 10,
+    let unit = |region, bytes| Page {
+        arena: region,
         offset: 0,
-        bytes: 4096,
-    };
-    let unscaled_host = Page {
-        arena: 12,
-        offset: 0,
-        bytes: 4096,
+        bytes,
     };
 
-    let e4m3_err = cache
-        .copy(&[(dev_page, e4m3_host)], None)
-        .expect_err("E4M3 host region must be refused as unsupported");
+    let pages_only = cache
+        .copy(&[(block, unit(10, 32768))], None)
+        .expect_err("a unit of the block's bytes alone holds no scale");
     assert!(
-        matches!(e4m3_err, crate::error::Error::Unsupported(_)),
-        "expected Unsupported for E4M3 class host copy, got {e4m3_err:?}"
+        matches!(pages_only, crate::error::Error::Invalid(_)),
+        "a host unit without the block's scales is refused, got {pages_only:?}"
+    );
+    let loaded = cache
+        .copy(&[(unit(10, 32768 + 256), block)], None)
+        .expect_err("the arena maps no host tier");
+    assert!(
+        matches!(loaded, crate::error::Error::State(_)),
+        "a unit of the block's pages and scales reaches the host tier, got {loaded:?}"
     );
 
-    let unscaled_err = cache
-        .copy(&[(dev_page, unscaled_host)], None)
-        .expect_err("unmapped host tier should reach State check, not E4M3 Unsupported");
+    let state = Page {
+        arena: 0,
+        offset: 0,
+        bytes: 512,
+    };
+    let unscaled = cache
+        .copy(&[(state, unit(12, 512))], None)
+        .expect_err("the arena maps no host tier");
     assert!(
-        matches!(unscaled_err, crate::error::Error::State(_)),
-        "expected State (no host tier mapped) rather than E4M3 Unsupported, got \
-         {unscaled_err:?}"
+        matches!(unscaled, crate::error::Error::State(_)),
+        "the state's host copy is its block's bytes, got {unscaled:?}"
     );
 }
 

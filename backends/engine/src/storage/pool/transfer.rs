@@ -1,7 +1,9 @@
 //! KV data-plane page moves, recurrent-state restores, host-tier mapping, and device-host block
 //! transfers.
 
-use platform::{CopyBatch, Event, Lease, Pending, ReadWrite, SmCopyBatch, Stream};
+use platform::{
+    CopyBatch, Event, Lease, Pending, Pitched, PitchedBatch, ReadWrite, SmCopyBatch, Stream,
+};
 use storage::runtime::Page;
 
 use super::KvStorage;
@@ -213,20 +215,26 @@ impl KvStorage {
         Ok(())
     }
 
-    /// Issues `copies`, each from a page to a page of as many bytes, between the arena's region
-    /// and the host tier or inside the region, on the host tier's copy stream (or `stream` for
-    /// copies inside the arena), and returns the copies behind their points, which the batch's
-    /// end waits for. A copy writes
-    /// only its destination, which no table entry names until the copy is reported done, and
-    /// reads a source the buffer pool holds until then: nothing orders it against the forwards of
-    /// the batch.
+    /// Issues `copies`, each from a page to a page, between the arena's region and the host tier
+    /// or inside the region, on the host tier's copy stream (or `stream` for copies inside the
+    /// arena), and returns the copies behind their points, which the batch's end waits for. A
+    /// copy writes only its destination, which no table entry names until the copy is reported
+    /// done, and reads a source the buffer pool holds until then: nothing orders it against the
+    /// forwards of the batch.
+    ///
+    /// A copy between a block of the arena and a unit of its class's host region copies the
+    /// block whole ([`layout::Class::host_bytes`]): its bytes, and the scale of each layer's page
+    /// of each field the class stores in E4M3, between the field's scale plane and the unit's
+    /// scales after the block's bytes, one pitched copy per field. Every other copy is between
+    /// pages of as many bytes.
     ///
     /// # Errors
     ///
     /// An arena whose regions are not stated; a copy between regions that are no memory of the
-    /// arena, or of pages of other bytes; a host copy on an arena that maps no host tier, or of an
-    /// arena that stores a field in E4M3, whose scales a page's bytes do not carry; a stream
-    /// stated for an arena that holds no device, or the reverse; the driver's refusal.
+    /// arena; a copy between a block and a host unit whose bytes are not the class's block and
+    /// host copy, or between other pages of other bytes; a host copy on an arena that maps no
+    /// host tier; a stream stated for an arena that holds no device, or the reverse; the driver's
+    /// refusal.
     pub(crate) fn copy(
         &mut self,
         copies: &[(Page, Page)],
@@ -246,22 +254,11 @@ impl KvStorage {
         let arena_rw = u32::from(regions.arena);
         let arena_ro = regions.arena_ro.map(u32::from);
         let is_device = |arena: u32| arena == arena_rw || arena_ro == Some(arena);
-        let region_is_scaled = |arena: u32| -> bool {
-            let Ok(region_num) = u8::try_from(arena) else {
-                return false;
-            };
-            regions
-                .host
-                .iter()
-                .enumerate()
-                .filter(|(_, host_region)| **host_region == Some(region_num))
-                .any(|(class, _)| {
-                    matches!(
-                        self.config.layout.classes.get(class),
-                        Some(layout::Class::Appended(appended))
-                            if appended.parts.iter().any(layout::Part::scaled)
-                    )
-                })
+        // The class whose blocks a host region holds copies of: each class copies through a
+        // region of its own.
+        let hosted_class = |arena: u32| -> Option<usize> {
+            let region = u8::try_from(arena).ok()?;
+            regions.host.iter().position(|held| *held == Some(region))
         };
 
         enum CopyDst {
@@ -269,43 +266,115 @@ impl KvStorage {
             Write(Lease<ReadWrite>),
         }
 
-        // Every copy as `(destination, source, inside the arena)`.
-        let mut issued = Vec::with_capacity(copies.len());
-        for (from, to) in copies {
-            if from.bytes != to.bytes {
-                return Err(Error::Invalid(format!(
-                    "a copy of {} bytes into {}",
-                    from.bytes, to.bytes
-                )));
+        let place_src = |page: &Page| -> Result<Lease> {
+            if is_device(page.arena) {
+                let unified = self.arena.translate_page(page, Some(arena_rw), arena_ro)?;
+                return self.arena.range(unified, page.bytes);
             }
-            let place_src = |page: &Page| -> Result<Lease> {
-                if is_device(page.arena) {
-                    let unified = self.arena.translate_page(page, Some(arena_rw), arena_ro)?;
-                    return self.arena.range(unified, page.bytes);
+            let host = self.host.as_ref().ok_or(Error::State(
+                "the arena maps no host tier to copy host pages through",
+            ))?;
+            host.address(page)
+        };
+        let place_dst = |page: &Page| -> Result<CopyDst> {
+            if self.arena.is_dual() && arena_ro == Some(page.arena) {
+                let unified = self.arena.translate_page(page, Some(arena_rw), arena_ro)?;
+                return Ok(CopyDst::Write(
+                    self.arena.write_lease_at(unified, page.bytes)?,
+                ));
+            }
+            Ok(CopyDst::Lease(place_src(page)?))
+        };
+
+        // Every copy of bytes as `(destination, source, inside the arena)`, and the copies of the
+        // scales of blocks that move between the arena and the host tier.
+        let mut issued = Vec::with_capacity(copies.len());
+        let mut scales = PitchedBatch::new();
+        for (from, to) in copies {
+            let inside = is_device(from.arena) && is_device(to.arena);
+            // A block of the arena and a unit of its class's host region, when the copy moves
+            // one between them.
+            let block = match (is_device(from.arena), is_device(to.arena)) {
+                (true, false) => hosted_class(to.arena).map(|class| (class, from, to, true)),
+                (false, true) => hosted_class(from.arena).map(|class| (class, to, from, false)),
+                _ => None,
+            };
+            let scaled = block.and_then(|(class, device, host, stored)| {
+                match self.config.layout.classes.get(class)? {
+                    layout::Class::Appended(appended) if appended.scaled().next().is_some() => {
+                        Some((class, appended, device, host, stored))
+                    }
+                    _ => None,
                 }
-                if region_is_scaled(page.arena) {
-                    return Err(Error::Unsupported(format!(
-                        "a host copy of region {} whose class stores a field in E4M3, whose \
-                         scales a page's bytes do not carry",
-                        page.arena
+            });
+
+            let Some((class, appended, device, host, stored)) = scaled else {
+                if from.bytes != to.bytes {
+                    return Err(Error::Invalid(format!(
+                        "a copy of {} bytes into {}",
+                        from.bytes, to.bytes
                     )));
                 }
-                let host = self.host.as_ref().ok_or(Error::State(
-                    "the arena maps no host tier to copy host pages through",
-                ))?;
-                host.address(page)
+                issued.push((place_dst(to)?, place_src(from)?, inside));
+                continue;
             };
-            let place_dst = |page: &Page| -> Result<CopyDst> {
-                if self.arena.is_dual() && arena_ro == Some(page.arena) {
-                    let unified = self.arena.translate_page(page, Some(arena_rw), arena_ro)?;
-                    return Ok(CopyDst::Write(
-                        self.arena.write_lease_at(unified, page.bytes)?,
-                    ));
-                }
-                Ok(CopyDst::Lease(place_src(page)?))
+
+            // A block whose fields stored in E4M3 keep their scales beside its pages: its bytes
+            // go to the front of the unit, its scales after them.
+            let host_bytes = self.config.layout.classes[class].host_bytes();
+            if device.bytes != appended.block_bytes() || host.bytes != host_bytes {
+                return Err(Error::Invalid(format!(
+                    "a copy between a block of {} bytes and a host unit of {} bytes of class {class}, \
+                     whose blocks take {} bytes and their host copies {host_bytes}",
+                    device.bytes,
+                    host.bytes,
+                    appended.block_bytes()
+                )));
+            }
+            let pages = Page {
+                bytes: device.bytes,
+                ..*host
             };
-            let inside = is_device(from.arena) && is_device(to.arena);
-            issued.push((place_dst(to)?, place_src(from)?, inside));
+            let (pages_to, pages_from) = match stored {
+                true => (&pages, device),
+                false => (device, &pages),
+            };
+            issued.push((place_dst(pages_to)?, place_src(pages_from)?, false));
+
+            // Each scaled field's scales, one F32 row per layer, between its plane and the unit.
+            let unified = self
+                .arena
+                .translate_page(device, Some(arena_rw), arena_ro)?;
+            let per_page = self.per_page(u8::try_from(class).unwrap_or(u8::MAX))?;
+            for rows in appended.scale_rows(unified) {
+                let (first, stride) = rows.plane;
+                let Some(plane) = per_page.scale_rows(rows.part, (first, stride, rows.rows))?
+                else {
+                    continue;
+                };
+                let (at, pitch) = rows.host;
+                let unit = place_src(&Page {
+                    arena: host.arena,
+                    offset: host.offset + at,
+                    bytes: (rows.rows - 1) * pitch + 4,
+                })?;
+                let (plane_pitch, unit_pitch) = (4 * stride as usize, pitch as usize);
+                let ((destination, destination_pitch), (source, source_pitch)) = match stored {
+                    true => ((unit, unit_pitch), (plane, plane_pitch)),
+                    false => ((plane, plane_pitch), (unit, unit_pitch)),
+                };
+                scales.push(Pitched {
+                    destination,
+                    destination_pitch,
+                    destination_layer: 1,
+                    source,
+                    source_pitch,
+                    source_layer: 1,
+                    width: 4,
+                    height: rows.rows as usize,
+                    depth: 1,
+                })?;
+            }
         }
         let Some(stream) = stream else {
             return Ok(Vec::new());
@@ -328,7 +397,9 @@ impl KvStorage {
                     }
                 }
             }
-            if batch.is_empty() {
+            // The scales of the blocks between the arena and the host tier go with their bytes.
+            let scaled = !inside && !scales.is_empty();
+            if batch.is_empty() && !scaled {
                 continue;
             }
             for (from, to) in copies {
@@ -357,7 +428,10 @@ impl KvStorage {
                     started.record(on)?;
                 }
                 // The destinations are written by these copies alone until they are reported.
-                let submitted = batch.submit(on)?;
+                let mut submitted = batch.submit(on)?;
+                if scaled {
+                    submitted.join(scales.submit(on)?)?;
+                }
                 if let Some((started, ended)) = timed {
                     ended.record(on)?;
                     crate::profiling::copies::record(started, ended);
