@@ -274,6 +274,10 @@ mod boundary {
         pub since: Instant,
         /// Whether the update is preparing or on trial.
         pub phase: TrialPhase,
+        /// Inference requests that ended since the trial began. This is zero during preparation.
+        pub requests_ended: u64,
+        /// Failed inference requests since the trial began, included in `requests_ended`.
+        pub requests_failed: u64,
     }
 
     /// One lifecycle event of the deployment, as Kubernetes' `Event` records one of an object: what

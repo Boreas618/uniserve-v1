@@ -199,7 +199,7 @@ fn main() {
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `failure_rate` | `None` | The share of the inference requests ending during the trial, in (0, 1], past which failures roll the trial back |
+| `failure_rate` | `None` | The trial rolls back when the share of failed inference requests exceeds this threshold in (0, 1]. The controller uses the same cumulative counts as the trial status. It includes every request ending after the trial began, even within the first partial second. |
 | `step_time_regression` | `None` | How much longer than the previous side's average step before the switch the target's may take over the last `window`, as a positive fraction (`0.2` for 20%) |
 | `throughput_regression` | `None` | How much lower than the previous side's token throughput before the switch the target's may fall over the last `window`, as a positive fraction |
 | `window` | `None` | The span the regressions average over; required, and nonzero, with either regression |
