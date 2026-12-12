@@ -31,7 +31,7 @@ use super::lends::{Follow, Import, PeerFollow};
 use super::machine::Output;
 #[cfg(verus_keep_ghost)]
 use super::machine::SpanEvent;
-use super::pages::{Continuation, PageTable, Placing, UnpublishedItem, UnpublishedKey};
+use super::pages::{Continuation, HeldEnd, PageTable, Placing, UnpublishedItem, UnpublishedKey};
 use super::region::{Region, Run, runs_overlap};
 #[cfg(verus_keep_ghost)]
 use super::table_sorted;
@@ -69,7 +69,11 @@ use super::{
 /// Format 24 states the copies of a lent owner's swap to host memory (`Request::SwapOut`, whose
 /// copies write a [`super::Target::Swap`]), which no older format can state: a pool whose swap
 /// copies run writes no image of an older format until they landed.
-pub const FORMATS: crate::storage::Versions = crate::storage::Versions::new(21, 24);
+///
+/// Format 25 states the move ends the pool holds back while a live copy reads the moved block
+/// (`Snapshot::held_ends`, [`HeldEnd`]): an image of an older format states none, which it can
+/// only once no end is held (`Snapshot::express`).
+pub const FORMATS: crate::storage::Versions = crate::storage::Versions::new(21, 25);
 
 verus! {
 
@@ -123,11 +127,17 @@ pub struct Snapshot {
     pub(crate) mapped: Vec<((ClientId, u8), u32)>,
     /// Deferred dual-arena publish retry entries `(key, item)` (`S9-008`).
     pub(crate) unpublished: Vec<(UnpublishedKey, UnpublishedItem)>,
-    /// The reservations of host region units the pool issued ([`Topology::issued`]). The last of
-    /// the image's fields, left out while none was issued; an image written in a format before
-    /// reservations states none (it can only once no region holds a reservation).
-    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default, skip_serializing_if = "crate::buffer_pool::image::is_zero"))]
-    pub(crate) issued: u64,
+    /// The reservations of host region units the pool issued ([`Topology::issued`]); `None` in
+    /// an image of a format before [`HOST_RESERVATIONS`], which leaves the field out (it can only
+    /// once no region holds a reservation).
+    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default, skip_serializing_if = "Option::is_none"))]
+    pub(crate) issued: Option<u64>,
+    /// The successful move ends the pool holds back while a live copy reads the moved block, in
+    /// the order they arrived ([`HeldEnd`]). `None` in an image of a format before
+    /// [`HELD_ENDS`], which leaves the field out of its encoding: the image is MessagePack by
+    /// position, so the field is the last one and is left out only as a whole.
+    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default, skip_serializing_if = "Option::is_none"))]
+    pub(crate) held_ends: Option<Vec<HeldEnd>>,
 }
 
 // -------------------------------------------------------------------------
@@ -209,6 +219,15 @@ pub(crate) ghost struct PoolState {
     pub(crate) dual_borrowed: Seq<(u8, u8, u64, u64)>,
     pub(crate) mapped: Map<(ClientId, u8), u32>,
     pub(crate) unpublished: Map<UnpublishedKey, UnpublishedItem>,
+    pub(crate) held_ends: Seq<HeldEnd>,
+}
+
+/// The move ends an image's optional list states: none when the image's format has no such list.
+pub(crate) open spec fn held_ends_state(held_ends: Option<Vec<HeldEnd>>) -> Seq<HeldEnd> {
+    match held_ends {
+        Some(list) => list@,
+        None => Seq::empty(),
+    }
 }
 
 /// The map a list of pairs states: a later pair of a key replaces an earlier one.
@@ -351,6 +370,7 @@ impl Snapshot {
             dual_borrowed: self.dual_borrowed@,
             mapped: pairs_map(self.mapped@),
             unpublished: pairs_map(self.unpublished@),
+            held_ends: held_ends_state(self.held_ends),
         }
     }
 }
@@ -397,6 +417,7 @@ impl BufferPool {
             dual_borrowed: self.topology.dual_borrowed@,
             mapped: self.topology.mapped.map_view(),
             unpublished: self.paging.unpublished.map_view(),
+            held_ends: self.paging.held_ends@,
         }
     }
 
@@ -447,6 +468,7 @@ impl BufferPool {
         &&& self.topology.dual_borrowed == other.topology.dual_borrowed
         &&& self.topology.mapped == other.topology.mapped
         &&& self.paging.unpublished == other.paging.unpublished
+        &&& self.paging.held_ends == other.paging.held_ends
     }
 }
 
@@ -1721,6 +1743,61 @@ fn check_unpublished(
     Ok(())
 }
 
+/// Whether two held move ends name the same move: the same ledger and the same move number.
+pub(crate) open spec fn same_move(a: HeldEnd, b: HeldEnd) -> bool {
+    a.ledger == b.ledger && a.id == b.id
+}
+
+/// No two held move ends of `held_ends` name the same move: a move ends once, by consuming its
+/// token, so a pool holds back at most one end of each move.
+pub(crate) open spec fn held_ends_distinct(held_ends: Seq<HeldEnd>) -> bool {
+    forall|i: int, j: int|
+        #![trigger held_ends[i], held_ends[j]]
+        0 <= i < j < held_ends.len() ==> !same_move(held_ends[i], held_ends[j])
+}
+
+/// Refuses held move ends two of which name the same move ([`held_ends_distinct`]). A held end
+/// whose ledger or move is gone, or whose block no live copy reads any more, is a state a pool
+/// holds between two inputs and resolves at its next release of held ends, so it is accepted.
+fn check_held_ends(held_ends: &Option<Vec<HeldEnd>>) -> (res: Result<(), String>)
+    ensures
+        res.is_ok() ==> held_ends_distinct(held_ends_state(*held_ends)),
+{
+    let list = match held_ends {
+        Some(list) => list,
+        None => return Ok(()),
+    };
+    let mut j: usize = 0;
+    while j < list.len()
+        invariant
+            0 <= j <= list@.len(),
+            *held_ends == Some(*list),
+            forall|a: int, b: int|
+                #![trigger list@[a], list@[b]]
+                0 <= a < b < j ==> !same_move(list@[a], list@[b]),
+        decreases list@.len() - j,
+    {
+        // The ends before `j` are distinct; `j` is compared with each of them.
+        let mut i: usize = 0;
+        while i < j
+            invariant
+                0 <= i <= j < list@.len(),
+                forall|a: int| 0 <= a < i ==> !same_move(#[trigger] list@[a], list@[j as int]),
+            decreases j - i,
+        {
+            let (earlier, later) = (&list[i], &list[j]);
+            if earlier.ledger.0.0 == later.ledger.0.0 && earlier.ledger.0.1 == later.ledger.0.1
+                && earlier.ledger.1 == later.ledger.1 && earlier.id == later.id
+            {
+                return Err("the snapshot holds back two ends of one move".to_owned());
+            }
+            i = i + 1;
+        }
+        j = j + 1;
+    }
+    Ok(())
+}
+
 // -------------------------------------------------------------------------
 // Copy fill-disjointness validation
 // -------------------------------------------------------------------------
@@ -1985,6 +2062,7 @@ impl BufferPool {
             mapped: raw_mapped,
             unpublished: raw_unpublished,
             issued: raw_issued,
+            held_ends: raw_held_ends,
         } = snapshot;
 
         if raw_regions.len() > 255 {
@@ -2132,6 +2210,7 @@ impl BufferPool {
         check_placing(&raw_placing, num_blocks)?;
         check_places(&raw_places, num_blocks)?;
         check_unpublished(&raw_unpublished, num_blocks)?;
+        check_held_ends(&raw_held_ends)?;
 
         let classes = pairs_into_map(raw_classes);
         let cache = pairs_into_map(raw_cache);
@@ -2209,6 +2288,20 @@ impl BufferPool {
         let mapped = pairs_into_map(raw_mapped);
         let unpublished = pairs_into_map(raw_unpublished);
         let unpublished_queues = super::pages::Paging::build_unpublished_queues(&unpublished);
+        // An image of a format before `HOST_RESERVATIONS` states no reservations issued.
+        let issued: u64 = match raw_issued {
+            Some(issued) => issued,
+            None => 0,
+        };
+        // An image of a format before `HELD_ENDS` states no held move end.
+        let ghost raw_held_state = held_ends_state(raw_held_ends);
+        let held_ends = match raw_held_ends {
+            Some(list) => list,
+            None => Vec::new(),
+        };
+        proof {
+            assert(held_ends@ =~= raw_held_state);
+        }
 
         let completions = vec_into_queue(raw_completions);
         let started = vec_into_queue(raw_started);
@@ -2330,7 +2423,7 @@ impl BufferPool {
                 classes,
                 sessions,
                 trial,
-                issued: raw_issued,
+                issued,
             },
             workload: super::workload::Workload {
                 owners,
@@ -2362,6 +2455,7 @@ impl BufferPool {
                 next_set: raw_next_set,
                 unpublished,
                 unpublished_queues,
+                held_ends,
             },
             outbox: super::outbox::Outbox {
                 completions,
@@ -2757,6 +2851,19 @@ impl BufferPool {
         let mapped: Vec<((ClientId, u8), u32)> =
             self.topology.mapped.iter().map(|(&k, &v)| (k, v)).collect();
 
+        // A held end names its move by ledger and number, not by block, so it is stated as is.
+        let held_ends: Vec<HeldEnd> = self
+            .paging
+            .held_ends
+            .iter()
+            .map(|held| HeldEnd {
+                ledger: held.ledger,
+                owner: held.owner,
+                id: held.id,
+                after: held.after.clone(),
+            })
+            .collect();
+
         let mut unpublished: Vec<(UnpublishedKey, UnpublishedItem)> =
             Vec::with_capacity(self.paging.unpublished.len());
         for (&(bid, page_index, arena), item) in self.paging.unpublished.iter() {
@@ -2845,7 +2952,8 @@ impl BufferPool {
             dual_borrowed: self.topology.dual_borrowed.clone(),
             mapped,
             unpublished,
-            issued: self.topology.issued,
+            issued: Some(self.topology.issued),
+            held_ends: Some(held_ends),
         })
     }
 
@@ -2879,6 +2987,10 @@ pub(crate) const HOST_RESERVATIONS: u32 = 23;
 /// ([`super::Target::Swap`]).
 pub(crate) const SWAP_COPIES: u32 = 24;
 
+/// The first image format that states the move ends held back while a live copy reads the moved
+/// block (`Snapshot::held_ends`).
+pub(crate) const HELD_ENDS: u32 = 25;
+
 impl Snapshot {
     /// Makes this snapshot, which states the pool in the newest of [`FORMATS`], the snapshot of
     /// image format `format`, one of [`FORMATS`]: the fields an older format lacks are left out
@@ -2894,8 +3006,24 @@ impl Snapshot {
     /// the reclaim whose stores take it, or with its session or region, after which the pool can
     /// be stated, its count of reservations issued left out. In a format before 24, a swap's
     /// copies to host memory that run ([`super::Target::Swap`]): the snapshot of the pool once
-    /// they landed, whose positions then name their host blocks, can be stated.
+    /// they landed, whose positions then name their host blocks, can be stated. In a format
+    /// before 25, a move end held back while a live copy reads the moved block
+    /// (`Snapshot::held_ends`): the pool gives the end to its ledger once the copies that read
+    /// the block ended, after which the pool can be stated.
     pub fn express(&mut self, format: u32) -> Result<(), String> {
+        // Every state `format` cannot state is refused before any field is left out, so a refused
+        // snapshot is the snapshot it was.
+        if format < HELD_ENDS
+            && self
+                .held_ends
+                .as_ref()
+                .is_some_and(|held_ends| !held_ends.is_empty())
+        {
+            return Err(format!(
+                "a move's end waits for the copies that read its block, which an image of \
+                 format {format} cannot state"
+            ));
+        }
         if format < SWAP_COPIES
             && self.copies.iter().any(|(_, copies)| {
                 copies
@@ -2908,32 +3036,37 @@ impl Snapshot {
                  cannot state"
             ));
         }
-        if format < HOST_RESERVATIONS {
-            if self
+        if format < HOST_RESERVATIONS
+            && self
                 .regions
                 .iter()
                 .any(|region| !region.reserved.is_empty())
-            {
-                return Err(format!(
-                    "a host region holds a reservation of its units, which an image of format \
-                     {format} cannot state"
-                ));
-            }
-            // With no reservation the regions' reserved units are none, and both fields are
-            // left out of the encoding; the count of reservations issued is left out with them.
-            self.issued = 0;
+        {
+            return Err(format!(
+                "a host region holds a reservation of its units, which an image of format \
+                 {format} cannot state"
+            ));
         }
-        if format < PENDING_MIGRATE {
-            if self
+        if format < PENDING_MIGRATE
+            && self
                 .ledgers
                 .iter()
                 .any(|ledger| ledger.pending_migrate == Some(true))
-            {
-                return Err(format!(
-                    "a ledger's step-end migrate waits for its open question, which an image of \
-                     format {format} cannot state"
-                ));
-            }
+        {
+            return Err(format!(
+                "a ledger's step-end migrate waits for its open question, which an image of \
+                 format {format} cannot state"
+            ));
+        }
+        if format < HELD_ENDS {
+            self.held_ends = None;
+        }
+        if format < HOST_RESERVATIONS {
+            // With no reservation the regions' reserved units are none, and both fields are
+            // left out of the encoding; the count of reservations issued is left out with them.
+            self.issued = None;
+        }
+        if format < PENDING_MIGRATE {
             for ledger in &mut self.ledgers {
                 ledger.pending_migrate = None;
             }
