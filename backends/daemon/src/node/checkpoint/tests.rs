@@ -252,6 +252,7 @@ fn format_v8_rejects_v7_switchover_and_missing_previous_build() {
         highest_epoch: 0,
         launches: Vec::new(),
         policy_states: Vec::new(),
+        replay: None,
     };
     let encoded = encode_switchover(&payload).expect("payload encodes");
     let err = decode_and_validate_switchover(&encoded, "demo", "h0")
@@ -518,6 +519,7 @@ fn switchover_payload_preserves_highest_epoch_and_defaults_for_pre_fix_images() 
         highest_epoch: 7,
         launches: Vec::new(),
         policy_states: Vec::new(),
+        replay: None,
     };
     let encoded = encode_switchover(&payload).unwrap();
     let (decoded, _) = decode_and_validate_switchover(&encoded, "model", "10.0.0.2").unwrap();
@@ -591,6 +593,24 @@ fn checkpoint_and_switchover_preserve_all_four_policy_interfaces() {
         },
     ];
 
+    // The previous leader's replay ring: one batch of two concurrent requests.
+    let previous = crate::leader::replay_buffer::ReplayBuffer::default();
+    previous.record_batch(
+        (1..=2_u64)
+            .map(|request| proto::replay::ReplayRow {
+                request_id: request,
+                prefix_tokens: vec![1, 2, 3],
+                step_tokens: vec![4],
+                followup_tokens: Vec::new(),
+                seed: Some(request),
+                kind: proto::replay::ReplayKind::Decode,
+                has_multimodal: false,
+            })
+            .collect(),
+    );
+    let saved = previous.save();
+    let saved_batches = saved.batches();
+
     // 1. Cross-host leader switchover (`SwitchoverPayload`).
     let mut config = crate::test_support::default_config();
     config.checkpoint.model = Some("org/model".to_owned());
@@ -617,10 +637,27 @@ fn checkpoint_and_switchover_preserve_all_four_policy_interfaces() {
         highest_epoch: 2,
         launches: Vec::new(),
         policy_states: policy_states.clone(),
+        replay: Some(ReplayBytes {
+            batches: saved_batches as u64,
+            bytes: service::msgpack::encode(&saved).unwrap(),
+        }),
     };
     let encoded = encode_switchover(&payload).unwrap();
     let (decoded, _) = decode_and_validate_switchover(&encoded, "model", "10.0.0.2").unwrap();
     assert_eq!(decoded.policy_states, policy_states);
+
+    // The replay batches the previous leader saved are the batches the next one places.
+    let replay = decoded
+        .replay
+        .expect("the switchover carries the replay batches");
+    assert_eq!(replay.batches, saved_batches as u64);
+    let next = crate::leader::replay_buffer::ReplayBuffer::default();
+    next.reserve(saved_batches);
+    let restored: crate::leader::replay_buffer::SavedReplay =
+        service::msgpack::decode(&replay.bytes).unwrap();
+    assert_eq!(next.restore(restored), saved_batches);
+    let filter = proto::replay::ReplayFilter::default();
+    assert_eq!(next.snapshot(&filter), previous.snapshot(&filter));
 
     // 2. In-place daemon exec (`ServingState`).
     let serving = ServingState {
