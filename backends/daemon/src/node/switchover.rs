@@ -65,6 +65,10 @@ pub(crate) struct SwitchoverPayload {
     /// (`Schedule`, `Allocator`, `KvConnector`, `Controller`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) policy_states: Vec<proto::config::PolicyState>,
+    /// The replay ring's batches, which the sanitizer verifies updates with, saved while the
+    /// deployment served, before the freeze; `None` when the ring held none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) replay: Option<super::checkpoint::ReplayBytes>,
 }
 
 /// Encodes a [`SwitchoverPayload`] as MessagePack bytes.
