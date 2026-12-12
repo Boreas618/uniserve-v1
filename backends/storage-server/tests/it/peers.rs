@@ -96,6 +96,7 @@ fn an_unproven_connection_from_another_host_is_served_nothing() {
             spans: vec![span(tensor_region(1), 0, tensor_region(1), 32, 16)],
             priority: protocol::Priority::Background,
             update: 0,
+            token: None,
         },
         protocol::Request::Expose {
             deployment: "model".into(),
@@ -105,6 +106,7 @@ fn an_unproven_connection_from_another_host_is_served_nothing() {
                 bytes: 64,
             }],
             transport: hlse::kv::Transport::Nixl,
+            reader: None,
         },
         protocol::Request::Close,
     ];
@@ -340,6 +342,7 @@ fn a_borrow_whose_connection_closes_mid_read_keeps_its_blocks_until_the_read_is_
         deployment: "model".into(),
         ranges,
         transport: hlse::kv::Transport::Nixl,
+        reader: None,
     };
     borrower.submit(&read, &[]).unwrap();
     borrower.close().unwrap();

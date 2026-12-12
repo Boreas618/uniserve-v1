@@ -145,7 +145,7 @@ impl Server {
 
     /// Gives the connected Transfer Server `deployment`'s peer secret.
     fn give_peer_secret(&mut self, deployment: &str, secret: PeerSecret) {
-        if let Some(transfer_server) = self.transfers.client {
+        if let Some(transfer_server) = self.transfers.client() {
             self.connections.push_event(
                 transfer_server,
                 Event::Peers {
@@ -234,9 +234,7 @@ impl Server {
         &mut self,
         deployment: &str,
     ) -> Result<Handling, (ErrorKind, String)> {
-        if let Some((version, cached)) = self.store.weights_cache.get(deployment)
-            && *version == self.store.ledger_version
-        {
+        if let Some(cached) = self.store.cached_weights(deployment) {
             return Ok(Handling::Response(
                 Response::Weights(cached.clone()),
                 Vec::new(),
@@ -260,7 +258,7 @@ impl Server {
         let mut scope_ids: HashMap<hlse_core::device_storage::ScopeId, ::storage::protocol::Scope> =
             HashMap::new();
         let mut matched_retainers: Vec<(hlse_core::device_storage::ScopeId, u64)> = Vec::new();
-        for ((key, location), tensor) in self.store.ledger.list_tensors() {
+        for ((key, location), tensor) in self.store.ledger().list_tensors() {
             if tensor.access != TensorAccess::Shared {
                 continue;
             }
@@ -274,7 +272,7 @@ impl Server {
                 continue;
             }
             let (Some(storage), Some(location)) = (
-                self.store.ledger.storage(tensor.storage),
+                self.store.ledger().storage(tensor.storage),
                 self.store.names.location(*location),
             ) else {
                 continue;
@@ -317,7 +315,7 @@ impl Server {
             if matches!(location, Location::Host { .. })
                 && meta.name == ::storage::manifest::weights::NAME
                 && !manifests.contains_key(key)
-                && let Some(backing) = self.store.storages.get(&tensor.storage)
+                && let Some(backing) = self.store.storage(&tensor.storage)
             {
                 let length = usize::try_from(tensor.len).map_err(|_| {
                     resource(io::Error::other(
@@ -355,10 +353,7 @@ impl Server {
             .map(|(key, text)| WeightsManifest { key, text })
             .collect();
         let weights = RetainedWeights { tensors, manifests };
-        self.store.weights_cache.insert(
-            deployment.to_owned(),
-            (self.store.ledger_version, weights.clone()),
-        );
+        self.store.cache_weights(deployment, weights.clone());
         Ok(Handling::Response(Response::Weights(weights), Vec::new()))
     }
 }

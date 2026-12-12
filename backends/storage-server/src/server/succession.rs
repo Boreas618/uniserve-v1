@@ -49,6 +49,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
+use std::marker::PhantomData;
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -56,13 +57,9 @@ use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use ::storage::protocol::{
-    Allocation, Child, PeerSecret, Role, StorageRecord, TaskTotal, VERSIONS,
-};
-use ::storage::runtime::{self, RequestId};
-use hlse_core::device_storage::{
-    DeploymentId, DeviceStorage, Image as LedgerImage, LocationId, ReclaimImage,
-};
+use ::storage::protocol::{Allocation, Child, Role, StorageRecord, VERSIONS};
+use ::storage::runtime;
+use hlse_core::device_storage::Image as LedgerImage;
 use serde::{Deserialize, Serialize};
 use service::frame::MAX_DESCRIPTORS;
 use service::host::{SocketLock, SocketLockSnapshot};
@@ -71,21 +68,55 @@ use service::{
 };
 
 use super::connections::Connections;
-use super::exposures::Exposures;
-use super::kv_storage::KvStorage;
-use super::ledger::{Backing, Names, Store};
+use super::exposures::ExposuresInFlight;
+use super::kv_storage::{KvStorage, KvStorageBoundary, KvStorageInFlight};
+use super::ledger::{Backing, Names, PreparedStore, Store};
 use super::moves::Moves;
-use super::sessions::{
-    Engine, HostRegion, Part, Places, PlacesMap, PoolBoundaries, Restoring, Sessions,
-};
+use super::reclaim::ReclaimBoundary;
+use super::sessions::{Places, PlacesMap, Restoring, Sessions, SessionsBoundary, SessionsInFlight};
 use super::shoot::ShootDowns;
 use super::trace::Trace;
-use super::transfers::{HostCalibration, Transfers};
+use super::transfers::{Transfers, TransfersBoundary, TransfersInFlight};
 use super::{Client, Server, StorageId};
 use crate::ClientId;
-use crate::Secrets;
-use crate::buffer_pool::{ClientId as PoolSession, FORMATS, QueueId};
-use crate::child::{Backoff, ProcessSnapshot, Program};
+use crate::buffer_pool::FORMATS;
+use crate::child::{Backoff, Program};
+
+/// Zero-sized compile-time witness proving that transient in-flight state `T` was observed
+/// completely empty before placing a live switchover boundary.
+///
+/// Can only be minted by [`MustBeEmpty::prove_empty`], preventing callers from checkpointing a
+/// subsystem without first checking every in-flight field.
+pub(in crate::server) struct EmptyWitness<T: ?Sized>(PhantomData<fn() -> T>);
+
+/// Transient in-flight state that must be completely empty before a live switchover boundary.
+///
+/// Implementations must exhaustively destructure `self` (no `..`) so adding any new in-flight
+/// field forces a compile-time decision on how quiescence is checked.
+pub(in crate::server) trait MustBeEmpty {
+    /// Returns `true` iff no transient work remains in flight.
+    fn is_empty(&self) -> bool;
+
+    /// Proves that `self` is empty, returning an [`EmptyWitness`] if quiescent.
+    fn prove_empty(&self) -> Option<EmptyWitness<Self>> {
+        self.is_empty().then_some(EmptyWitness(PhantomData))
+    }
+}
+
+/// Aggregate compile-time quiescence proof across every transient subsystem of [`Server`].
+struct BoundaryProof {
+    _shootdowns: EmptyWitness<ShootDowns>,
+    reclaim: EmptyWitness<super::reclaim::Coordinator>,
+    _moves: EmptyWitness<Moves>,
+    _derives: EmptyWitness<super::derives::Derives>,
+    sessions: EmptyWitness<SessionsInFlight>,
+    kv_storage: EmptyWitness<KvStorageInFlight>,
+    transfers: (
+        EmptyWitness<TransfersInFlight>,
+        EmptyWitness<ExposuresInFlight>,
+    ),
+    _connections: EmptyWitness<Connections>,
+}
 
 /// How long a handover may take from its request to its boundary; past it the predecessor
 /// refuses the handover and serves on.
@@ -165,6 +196,8 @@ pub(in crate::server) struct State {
     protocol: Vec<u32>,
     runtime: Vec<u32>,
     format: u32,
+    /// Stable 128-bit Storage Server lineage identity carried across live switchover.
+    server_id: [u8; 16],
     /// Slot index in [`FdTable`] for the listening Unix socket.
     listener_fd: usize,
     /// Snapshot of the listening socket lock (path + [`FdTable`] slot).
@@ -184,45 +217,15 @@ pub(in crate::server) struct State {
     peers: Vec<(ClientId, i32, usize)>,
     /// The number the next part of a host region takes.
     next_part: StorageId,
-    /// Polling thread boundaries and queue-pair [`FdTable`] descriptor slots.
-    session_pools: PoolBoundaries,
-    session_open: BTreeMap<Engine, (ClientId, PoolSession)>,
-    session_gone: BTreeMap<Engine, PoolSession>,
-    session_hosts: BTreeMap<(String, String), HostRegion>,
-    session_part_bytes: BTreeMap<(String, String), u64>,
-    session_parts: BTreeMap<(String, String, u32), Part>,
-    session_remote: BTreeMap<Engine, BTreeSet<(u32, String)>>,
-    session_next: u64,
-    session_rolled: BTreeSet<(String, u64)>,
-    session_versions: BTreeMap<PoolSession, u32>,
-    session_quarantined: Vec<(String, QueueId, u64)>,
-    session_secrets: Vec<(String, PeerSecret)>,
-    session_host_names: BTreeMap<Engine, Vec<String>>,
-    session_unnamed: Vec<(String, String)>,
-    session_retiring: BTreeSet<(String, String)>,
-    #[serde(default)]
-    session_peer_follow_borrows: BTreeSet<(ClientId, String, u32, u64)>,
-    /// Mooncake connector child process and quiescent registration state.
-    connector_process: ProcessSnapshot,
-    connector_client: Option<ClientId>,
-    connector_next: u64,
-    connector_offered: BTreeSet<u64>,
-    connector_releasing: BTreeSet<u64>,
-    /// Transfer Server child process, hardware calibration, RDMA exposures, and byte totals.
-    transfers_process: ProcessSnapshot,
-    transfers_client: Option<ClientId>,
-    transfers_next_task: u64,
-    transfers_sessions: BTreeMap<u64, ClientId>,
-    transfers_next_session: u64,
-    transfers_mapped: BTreeSet<StorageId>,
-    transfers_calibration: HostCalibration,
-    transfers_exposures: Exposures,
-    transfers_totals: Vec<(String, Vec<TaskTotal>)>,
-    /// Verus-verified reclaim queue state (live procs, measured GPU overruns, reclaimable epochs,
-    /// and standing reclaim demands) plus active in-flight reclaim markers carried across handover.
-    reclaim: ReclaimImage,
-    reclaim_in_flight: Vec<(LocationId, DeploymentId, u64, u64)>,
-    reclaim_transfer_in_flight: BTreeSet<LocationId>,
+    /// Whole-struct buffer-pool sessions boundary (pool images, queue-pair fd slots, unified
+    /// engine/host-region/quarantine records, and peer secrets).
+    sessions: SessionsBoundary,
+    /// Whole-struct Mooncake connector child process and quiescent state boundary.
+    kv_storage: KvStorageBoundary,
+    /// Whole-struct Transfer Server child process, sessions, calibration, and RDMA exposures.
+    transfers: TransfersBoundary,
+    /// Whole-struct Verus-verified reclaim coordinator boundary.
+    reclaim: ReclaimBoundary,
 }
 
 /// A client's connection as the boundary passes it, embedding its [`ConnectionSnapshot`].
@@ -240,6 +243,7 @@ struct ClientSnapshot {
     /// Whether this local engine head explicitly opted into same-PID `Event::LocalCopy` delegation.
     #[serde(default)]
     local_copy_enabled: bool,
+    cancelled_tokens: BTreeSet<[u8; 16]>,
 }
 
 /// Whether this build speaks every protocol version `protocol` the connections agreed on and
@@ -400,11 +404,7 @@ enum Phase {
 /// boundary arrives.
 struct PreparedLedger {
     version: LedgerVersion,
-    ledger: DeviceStorage,
-    names: Names,
-    storages: HashMap<StorageId, Backing>,
-    totals: BTreeMap<[u8; 16], u64>,
-    tally: super::quota::Tally,
+    store: PreparedStore,
     highest: Vec<(String, u64)>,
     places: PlacesMap,
     given: BTreeSet<Allocation>,
@@ -419,6 +419,7 @@ struct Parked {
     version: u32,
     child: Option<Child>,
     local_copy_enabled: bool,
+    cancelled_tokens: BTreeSet<[u8; 16]>,
 }
 
 impl Parked {
@@ -430,8 +431,12 @@ impl Parked {
             role,
             version,
             child,
+            high: _,
+            low: _,
+            held: _,
+            challenge: _,
             local_copy_enabled,
-            ..
+            cancelled_tokens,
         } = client;
         let parked = Self {
             pid,
@@ -440,6 +445,7 @@ impl Parked {
             version,
             child,
             local_copy_enabled,
+            cancelled_tokens,
         };
         (parked, connection)
     }
@@ -457,6 +463,7 @@ impl Parked {
             held: false,
             challenge: None,
             local_copy_enabled: self.local_copy_enabled,
+            cancelled_tokens: self.cancelled_tokens,
         }
     }
 }
@@ -702,9 +709,9 @@ impl Server {
                 // way, which the boundary carries once it settled.
                 let pending: Vec<StorageId> = self
                     .store
-                    .storages
+                    .storages()
                     .keys()
-                    .filter(|storage| !self.transfers.allocating.contains_key(storage))
+                    .filter(|storage| !self.transfers.in_flight.allocating.contains_key(storage))
                     .copied()
                     .collect();
                 switching.phase = Phase::Copying(pending);
@@ -723,11 +730,11 @@ impl Server {
             (Phase::Copying(pending), None) => {
                 let batch: Vec<StorageId> = pending
                     .drain(pending.len().saturating_sub(MAX_DESCRIPTORS)..)
-                    .filter(|storage| self.store.storages.contains_key(storage))
+                    .filter(|storage| self.store.storages().contains_key(storage))
                     .collect();
                 let mut descriptors = Vec::with_capacity(batch.len());
                 for storage in &batch {
-                    let backing = &self.store.storages[storage];
+                    let backing = &self.store.storages()[storage];
                     descriptors.push(
                         backing
                             .descriptor
@@ -766,7 +773,7 @@ impl Server {
     /// device-region runs, and Transfer Server allocations.
     fn ledger_state_version(&self) -> LedgerVersion {
         (
-            self.store.ledger_version,
+            self.store.ledger_version(),
             self.store.names.count(),
             self.sessions.places_version(),
             self.transfers.given_version(),
@@ -787,12 +794,12 @@ impl Server {
                 "no boundary within {CONVERGENCE:?}: something of the server stayed in flight"
             ));
         }
-        // Gracefully end receiver-side cross-host follow helpers before placing the boundary so
-        // no `follow_at` thread is orphaned across exec and every followed block lands cleanly.
+        // Gracefully end receiver-side cross-host follow helpers and quarantine probes before
+        // placing the boundary so no helper thread crosses the boundary orphaned.
         self.sessions.drain_remote_follows();
-        if !self.main_loop_quiet() {
+        let Some(proof) = self.prove_quiescent() else {
             return Ok(None);
-        }
+        };
         let prepared = match switching.phase {
             Phase::Converging(prepared) => prepared,
             _ => return Ok(None),
@@ -803,7 +810,7 @@ impl Server {
             // successor has every descriptor referenced by `LedgerSnapshot`.
             let unsent: Vec<StorageId> = self
                 .store
-                .storages
+                .storages()
                 .keys()
                 .filter(|id| !switching.sent.contains(id))
                 .copied()
@@ -812,7 +819,7 @@ impl Server {
                 let mut descriptors = Vec::with_capacity(chunk.len());
                 for id in chunk {
                     descriptors.push(
-                        self.store.storages[id]
+                        self.store.storages()[id]
                             .descriptor
                             .try_clone()
                             .map_err(|error| failed("duplicating a storage's descriptor", error))?,
@@ -823,22 +830,13 @@ impl Server {
                     .outbox
                     .send(&Message::Storages(chunk.to_vec()), descriptors);
             }
+            let (ledger, names, storages, totals, _) = self.store.checkpoint_snapshot();
             let snapshot = LedgerSnapshot {
                 version: current,
-                ledger: self.store.ledger.image(),
-                names: self.store.names.clone(),
-                storages: self
-                    .store
-                    .storages
-                    .iter()
-                    .map(|(id, backing)| (*id, backing.record))
-                    .collect(),
-                totals: self
-                    .store
-                    .totals
-                    .iter()
-                    .map(|(gpu, bytes)| (*gpu, *bytes))
-                    .collect(),
+                ledger,
+                names,
+                storages,
+                totals,
                 places: self.sessions.places_snapshot(),
                 given: self.transfers.given_snapshot(),
             };
@@ -850,16 +848,16 @@ impl Server {
             return Ok(None);
         }
         let mut fds = FdTable::new();
-        let Some(session_pools) = self
+        let Some(sessions_boundary) = self
             .sessions
-            .boundary(&mut fds)
+            .checkpoint_boundary(&proof.sessions, &mut fds)
             .map_err(|error| failed("placing the buffer pools' boundary", error))?
         else {
             return Ok(None);
         };
         let stopped = Instant::now();
         let (taken, boundary_bytes) =
-            match self.send_boundary(switching, lock, session_pools, fds, current) {
+            match self.send_boundary(switching, lock, proof, sessions_boundary, fds, current) {
                 Ok(sent) => sent,
                 Err(error) => {
                     // The pools' thread stopped for a boundary that did not leave.
@@ -880,20 +878,42 @@ impl Server {
         Ok(Some(taken))
     }
 
-    /// Whether nothing of the main loop is in flight: no request waits or is held, the ledger
-    /// has no output out (no fence, no follow of a session's engine, no allocation, no move and
-    /// no derivation runs), neither child runs a task nor waits for a release, no exposure waits
-    /// for the Transfer Server, no revocation waits for its readers, and every reply and event
-    /// was written. The ledger's image crosses the boundary, and an output it gave cannot.
-    fn main_loop_quiet(&self) -> bool {
-        self.shootdowns.is_empty()
-            && self.reclaim.is_quiescent()
-            && self.moves.is_empty()
-            && self.derives.is_empty()
-            && self.sessions.peer_weights_idle()
-            && self.kv_storage.is_quiescent()
-            && self.transfers.quiescent()
-            && self.connections.is_quiescent()
+    /// Proves that every transient in-flight subsystem of [`Server`] is completely empty before
+    /// placing a live switchover boundary.
+    ///
+    /// Destructures every field of [`Server`] exhaustively (no `..`) so adding any new subsystem
+    /// forces an explicit compile-time classification into quiescence proof, boundary
+    /// serialization, pre-copy, or deliberately process-local state.
+    fn prove_quiescent(&self) -> Option<BoundaryProof> {
+        let Self {
+            connections,
+            store: _,
+            reclaim,
+            shootdowns,
+            settings: _,
+            kv_storage,
+            transfers,
+            moves,
+            derives,
+            program: _,
+            switching: _,
+            sessions,
+            readiness: _,
+            trace: _,
+            node: _,
+            server_id: _,
+            host_fd_closer: _,
+        } = self;
+        Some(BoundaryProof {
+            _shootdowns: shootdowns.prove_empty()?,
+            reclaim: reclaim.prove_empty()?,
+            _moves: moves.prove_empty()?,
+            _derives: derives.prove_empty()?,
+            sessions: sessions.prove_empty()?,
+            kv_storage: kv_storage.prove_empty()?,
+            transfers: transfers.prove_empty()?,
+            _connections: connections.prove_empty()?,
+        })
     }
 
     /// Encodes the main loop's state with `sessions` and sends it with its [`FdTable`]. The
@@ -903,7 +923,8 @@ impl Server {
         &mut self,
         switching: &Switching,
         lock: &SocketLock,
-        session_pools: PoolBoundaries,
+        proof: BoundaryProof,
+        sessions: SessionsBoundary,
         mut fds: FdTable,
         ledger_version: LedgerVersion,
     ) -> io::Result<(Taken, usize)> {
@@ -916,7 +937,7 @@ impl Server {
         for (id, client) in std::mem::take(&mut self.connections.clients) {
             let (client, connection) = Parked::of(client);
             // The connection is checkpointable: nothing waits to be written to it, and no
-            // descriptor waits to be taken from it (`main_loop_quiet`).
+            // descriptor waits to be taken from it (`prove_quiescent`).
             let snap = match connection.checkpoint(&mut fds) {
                 Ok(snap) => snap,
                 Err(error) => {
@@ -934,6 +955,7 @@ impl Server {
                 version: client.version,
                 child: client.child,
                 local_copy_enabled: client.local_copy_enabled,
+                cancelled_tokens: client.cancelled_tokens.clone(),
             });
             parked.push((id, client, snap));
         }
@@ -951,14 +973,13 @@ impl Server {
                 .iter()
                 .map(|(id, (pid, pidfd))| (*id, *pid, pidfds.index(pidfd)))
                 .collect();
-            let connector_process = self
+            let kv_storage = self
                 .kv_storage
-                .process
-                .checkpoint_ref(|pidfd| pidfds.index(pidfd));
-            let transfers_process = self
+                .checkpoint_boundary(&proof.kv_storage, |pidfd| pidfds.index(pidfd));
+            let transfers = self
                 .transfers
-                .process
-                .checkpoint_ref(|pidfd| pidfds.index(pidfd));
+                .checkpoint_boundary(&proof.transfers, |pidfd| pidfds.index(pidfd));
+            let reclaim = self.reclaim.checkpoint_boundary(&proof.reclaim);
             // A listener for other hosts the next settings state otherwise is bound by the
             // successor; this one closes with this server.
             let tcp = self
@@ -984,6 +1005,7 @@ impl Server {
                 protocol,
                 runtime,
                 format: FORMATS.newest(),
+                server_id: self.server_id,
                 listener_fd,
                 lock: SocketLockSnapshot {
                     fd: lock_fd,
@@ -996,45 +1018,11 @@ impl Server {
                 next_client: self.connections.next_client,
                 ledger_version,
                 peers,
-                next_part: self.store.next_part,
-                session_pools,
-                session_open: self.sessions.open.clone(),
-                session_gone: self.sessions.gone.clone(),
-                session_hosts: self.sessions.hosts.clone(),
-                session_part_bytes: self.sessions.part_bytes.clone(),
-                session_parts: self.sessions.parts.clone(),
-                session_remote: self.sessions.remote.clone(),
-                session_next: self.sessions.next,
-                session_rolled: self.sessions.rolled.clone(),
-                session_versions: self.sessions.versions.clone(),
-                session_quarantined: self
-                    .sessions
-                    .quarantined
-                    .keys()
-                    .map(|(deployment, (queue, request))| (deployment.clone(), *queue, request.0))
-                    .collect(),
-                session_secrets: self.sessions.secrets.all(),
-                session_host_names: self.sessions.host_names.clone(),
-                session_unnamed: self.sessions.unnamed.clone(),
-                session_retiring: self.sessions.retiring.clone(),
-                session_peer_follow_borrows: self.sessions.peer_follow_borrows.clone(),
-                connector_process,
-                connector_client: self.kv_storage.client,
-                connector_next: self.kv_storage.next,
-                connector_offered: self.kv_storage.offered.clone(),
-                connector_releasing: self.kv_storage.releasing.clone(),
-                transfers_process,
-                transfers_client: self.transfers.client,
-                transfers_next_task: self.transfers.next_task,
-                transfers_sessions: self.transfers.sessions.clone(),
-                transfers_next_session: self.transfers.next_session,
-                transfers_mapped: self.transfers.mapped.clone(),
-                transfers_calibration: self.transfers.calibration.clone(),
-                transfers_exposures: self.transfers.exposures.clone_quiescent(),
-                transfers_totals: self.transfers.all_totals(),
-                reclaim: self.reclaim.image(),
-                reclaim_in_flight: self.reclaim.in_flight_reclaim(),
-                reclaim_transfer_in_flight: self.reclaim.transfer_reclaim_in_flight(),
+                next_part: self.store.next_part(),
+                sessions,
+                kv_storage,
+                transfers,
+                reclaim,
             };
             Ok((state, wire_fds))
         })();
@@ -1223,7 +1211,7 @@ impl Server {
                     // Return descriptors from any earlier pre-copy round so still-live storages
                     // remain available to the fresh snapshot.
                     if let Some(previous) = prepared.take() {
-                        for (id, backing) in previous.storages {
+                        for (id, backing) in previous.store.into_storages() {
                             stored.insert(id, backing.descriptor);
                         }
                     }
@@ -1295,19 +1283,18 @@ impl Server {
             storages.insert(id, Backing { record, descriptor });
         }
         let highest = highest_epochs(&snapshot.ledger, &snapshot.names);
-        // The image is checked against the ledger's invariant before the ledger is rebuilt
-        // from it: a state that does not hold it is not gone on with.
-        let mut ledger = DeviceStorage::restore(snapshot.ledger)
-            .ok_or_else(|| invalid("the boundary's ledger does not hold the ledger's invariant"))?;
-        let tally = super::quota::Tally::from_ledger(&ledger, &snapshot.names, &storages);
-        ledger.track_changes();
+        // The image is checked against the ledger's invariant and tallied inside `Store` before
+        // the boundary arrives: a state that does not hold the invariant is refused.
+        let store = Store::prepare_restore(
+            snapshot.ledger,
+            snapshot.names,
+            storages,
+            snapshot.totals.into_iter().collect(),
+        )
+        .ok_or_else(|| invalid("the boundary's ledger does not hold the ledger's invariant"))?;
         Ok(PreparedLedger {
             version: snapshot.version,
-            ledger,
-            names: snapshot.names,
-            storages,
-            totals: snapshot.totals.into_iter().collect(),
-            tally,
+            store,
             highest,
             places: snapshot.places.into_iter().collect(),
             given: snapshot.given.into_iter().collect(),
@@ -1381,6 +1368,7 @@ impl Server {
                     held: false,
                     challenge: None,
                     local_copy_enabled: client.local_copy_enabled,
+                    cancelled_tokens: client.cancelled_tokens,
                 },
             );
         }
@@ -1389,85 +1377,31 @@ impl Server {
             peers.insert(id, (pid, pidfd(index)?));
         }
         let PreparedLedger {
-            ledger,
-            names,
-            storages,
-            totals,
-            tally,
+            version: _,
+            store,
             highest,
             places,
             given,
-            ..
         } = prepared;
+        let store = Store::from_prepared(store, state.next_part);
         let backoff = Backoff::of(&state.settings.server);
-        let kv_storage = KvStorage::restore(
-            state.connector_process,
-            (
-                state.connector_client,
-                state.connector_next,
-                state.connector_offered,
-                state.connector_releasing,
-            ),
-            backoff,
-            pidfd,
-        )?;
-        let transfers = Transfers::restore(
-            state.transfers_process,
-            (
-                state.transfers_client,
-                state.transfers_next_task,
-                state.transfers_sessions,
-                state.transfers_next_session,
-                state.transfers_mapped,
-            ),
-            (
-                state.transfers_calibration,
-                state.transfers_exposures,
-                state.transfers_totals,
-            ),
-            given,
-            backoff,
-            pidfd,
-        )?;
+        let kv_storage = KvStorage::restore(state.kv_storage, backoff, pidfd)?;
+        let transfers = Transfers::restore(state.transfers, given, backoff, pidfd, &store)?;
         let shootdowns = ShootDowns::new(state.settings.server.shoot_down())?;
-        let reclaim = super::reclaim::Coordinator::restore(
-            state.reclaim,
-            state.reclaim_in_flight,
-            state.reclaim_transfer_in_flight,
-        )?;
+        let reclaim = super::reclaim::Coordinator::restore(state.reclaim)?;
 
         // The pools are served from here on: nothing above may refuse the boundary after the
         // successor's first ring operation.
-        let mut sessions = Sessions::take_over_thread(
-            state.session_pools,
+        let sessions = Sessions::restore(
+            state.sessions,
             &mut fds,
             places,
             restoring,
             &state.settings.server,
         )?;
-        sessions.open = state.session_open;
-        sessions.gone = state.session_gone;
-        sessions.hosts = state.session_hosts;
-        sessions.part_bytes = state.session_part_bytes;
-        sessions.parts = state.session_parts;
-        sessions.refresh_next_pool();
-        sessions.remote = state.session_remote;
-        sessions.next = state.session_next;
-        sessions.rolled = state.session_rolled;
-        sessions.versions = state.session_versions;
-        sessions.quarantined = state
-            .session_quarantined
-            .into_iter()
-            .map(|(deployment, queue, request)| ((deployment, (queue, RequestId(request))), None))
-            .collect();
-        sessions.secrets = Secrets::of(state.session_secrets);
-        sessions.host_names = state.session_host_names;
-        sessions.unnamed = state.session_unnamed;
-        sessions.retiring = state.session_retiring;
-        sessions.peer_follow_borrows = state.session_peer_follow_borrows;
         let mut server = Self {
             connections: Connections::from_parts(listener, tcp, clients, state.next_client, peers),
-            store: Store::from_parts(storages, state.next_part, ledger, names, tally, totals),
+            store,
             reclaim,
             shootdowns,
             kv_storage,
@@ -1481,6 +1415,7 @@ impl Server {
             readiness: None,
             settings: state.settings.clone(),
             node,
+            server_id: state.server_id,
             host_fd_closer: None,
         };
         // Re-register connected local workers and engine heads with the reclaim coordinator.
@@ -1513,7 +1448,7 @@ impl Server {
         server.traced(|_| serde_json::json!({ "kind": "taken_over" }));
         tracing::info!(
             clients = server.connections.clients.len(),
-            tensors = server.store.ledger.list_tensors().count(),
+            tensors = server.store.ledger().list_tensors().count(),
             take_over_ms = started.elapsed().as_secs_f64() * 1e3,
             "the storage server serves after its predecessor"
         );

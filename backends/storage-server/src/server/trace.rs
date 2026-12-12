@@ -190,12 +190,12 @@ impl Server {
     /// Server's process and its tasks, and whether a switchover is under way.
     fn trace_state(&self) -> Value {
         json!({
-            "ledger": ledger_image(self.store.ledger.image()),
+            "ledger": ledger_image(self.store.ledger().image()),
             "names": serde_json::to_value(&self.store.names).unwrap_or(Value::Null),
             // The Transfer Server's process is up from its hello until it is reaped.
             "transfer": {
                 "up": self.transfers.process.pid().is_some() && self.transfers.process.has_connected(),
-                "connected": self.transfers.client.is_some(),
+                "connected": self.transfers.client().is_some(),
             },
             "tasks": self.trace_tasks(),
             "handing": self.switching.is_some(),

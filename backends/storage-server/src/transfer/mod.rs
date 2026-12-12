@@ -112,8 +112,8 @@ use std::time::Duration;
 
 use ::storage::client::Client;
 use ::storage::protocol::{
-    Allocation, Event, FabricHandle, Link, LinkEnd, LinkShare, Priority, Registration, Request,
-    Response, Role, Rounds, Span, StorageTag, TaskFailure, TaskStatus,
+    Allocation, Event, FabricHandle, Link, LinkEnd, LinkShare, PeerReader, Priority, Registration,
+    Request, Response, Role, Rounds, Span, StorageTag, TaskFailure, TaskStatus,
 };
 use ::storage::settings::Transports;
 use platform::{DeviceId, PhysicalAllocation};
@@ -196,6 +196,11 @@ pub struct Options {
     /// when `None`.
     #[serde(default)]
     pub peer_staging_bytes: Option<u64>,
+    /// Monotonic reader identity (`(server_id, generation)`) stamped by the parent Storage Server
+    /// on every Transfer Server launch so peers can settle revoked fabric exposures across
+    /// reconnects and Transfer Server restarts.
+    #[serde(default)]
+    pub reader: Option<PeerReader>,
     /// The host's calibration, measured when the server started: the GPUs to copy on (the
     /// CUDA driver loads only when it states one), the device storage the context takes on
     /// each, and the cost of every path it copies over; a copy over a path it does not state
@@ -216,6 +221,7 @@ impl Options {
                 .contains(&hlse::kv::Transport::Mooncake),
             node: node.to_owned(),
             peer_staging_bytes: settings.peer_staging_bytes,
+            reader: None,
             calibration,
         }
     }
@@ -253,6 +259,7 @@ pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error>
         options.transports,
         options.node.clone(),
         options.peer_staging_bytes,
+        options.reader,
     ));
     let mut warmup_handles = Vec::new();
     // A server that serves other hosts starts its agent now, beside the first tasks, so the first

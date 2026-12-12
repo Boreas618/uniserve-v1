@@ -113,13 +113,13 @@ fn an_unnamed_host_region_keeps_its_parts_while_the_tiers_fit_their_share() {
         Vec::<u64>::new()
     );
     assert_eq!(
-        sessions.unnamed,
+        sessions.persistent.unnamed_host_regions,
         vec![(DEPLOYMENT.to_owned(), "host a".to_owned())]
     );
 
     // A later session of the first layout names the region again and finds its parts.
     open(&mut sessions, 3, "host a");
-    assert!(sessions.unnamed.is_empty());
+    assert!(sessions.persistent.unnamed_host_regions.is_empty());
     assert_eq!(
         sessions
             .check_host_part(DEPLOYMENT, ("host a", 0), PART)
@@ -147,7 +147,7 @@ fn the_tiers_beyond_their_share_retire_the_oldest_unnamed_region_and_keep_a_name
     let room = 2 * (3 * REGION - 1);
     assert_eq!(storages(sessions.fit_host_tiers(0, room)), vec![10, 11]);
     assert_eq!(
-        sessions.unnamed,
+        sessions.persistent.unnamed_host_regions,
         vec![(DEPLOYMENT.to_owned(), "host b".to_owned())]
     );
 

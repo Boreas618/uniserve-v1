@@ -97,6 +97,31 @@ pub(in crate::server) use self::deployment::Grant;
 pub(super) use self::deployment::{Copy, HostPart, Notice};
 use crate::server::succession::{Message, Outbox};
 
+/// Notices from off-main-loop cross-host helpers carrying stop-evidence metadata without modifying
+/// the buffer-pool thread's own [`Notice`] enum.
+pub(in crate::server::sessions) enum HelperNotice {
+    /// One or more remote transfer or connector parts lost their connection or reported
+    /// `TaskStatus::Lost`, carrying the remote part identities required to probe peer stop proof.
+    PartsLost {
+        number: u64,
+        parts: Vec<super::LostRemotePart>,
+    },
+    /// A quarantine stop-proof probe completed for `(deployment, task)`, listing every submission
+    /// token whose peer explicitly confirmed `Response::TaskStopped { stopped: true }`.
+    QuarantineProbed {
+        deployment: String,
+        task: (QueueId, RequestId),
+        confirmed: Vec<[u8; 16]>,
+    },
+}
+
+/// Unified notice delivered to [`super::Sessions::prepare_notice`] from either the buffer-pool
+/// thread or an off-main-loop cross-host helper.
+pub(in crate::server::sessions) enum SessionNotice {
+    Pool(Notice),
+    Helper(HelperNotice),
+}
+
 /// Work the main loop sends the thread, run with the thread's state.
 pub(super) type Work = Box<dyn FnOnce(&mut Pools) + Send>;
 
@@ -104,7 +129,9 @@ pub(super) type Work = Box<dyn FnOnce(&mut Pools) + Send>;
 /// thread, and the helpers that talk to other hosts for its tasks.
 #[derive(Clone)]
 pub(in crate::server) struct Notifier {
-    notices: mpsc::Sender<Notice>,
+    /// Single FIFO channel preserving strict ordering between buffer-pool notices and cross-host
+    /// helper notices (`PartsLost`, `PagesMoved`, `TaskEnded`, `QuarantineProbed`).
+    notices: mpsc::Sender<SessionNotice>,
     /// The write end of the main loop's wake pipe.
     wake: Arc<OwnedFd>,
 }
@@ -112,8 +139,15 @@ pub(in crate::server) struct Notifier {
 impl Notifier {
     /// Sends the main loop a notice and wakes it.
     pub(super) fn send(&self, notice: Notice) {
-        if self.notices.send(notice).is_ok() {
+        if self.notices.send(SessionNotice::Pool(notice)).is_ok() {
             let _ = rustix::io::write(&*self.wake, b"n");
+        }
+    }
+
+    /// Sends the main loop a cross-host helper notice and wakes it on the shared wake pipe.
+    pub(in crate::server::sessions) fn send_helper(&self, notice: HelperNotice) {
+        if self.notices.send(SessionNotice::Helper(notice)).is_ok() {
+            let _ = rustix::io::write(&*self.wake, b"h");
         }
     }
 
@@ -143,7 +177,7 @@ pub(super) struct Thread {
     work: Option<mpsc::Sender<Work>>,
     /// Ends the thread's sleep once work was sent.
     awake: Wake,
-    notices: mpsc::Receiver<Notice>,
+    notices: mpsc::Receiver<SessionNotice>,
     /// The read end of the pipe a notice wakes the main loop through.
     wake: OwnedFd,
     notifier: Notifier,
@@ -164,7 +198,7 @@ impl Thread {
 
         let (reader, writer) = pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK)?;
         let (work, jobs) = mpsc::channel::<Work>();
-        let (notify, notices) = mpsc::channel::<Notice>();
+        let (notify, notices) = mpsc::channel::<SessionNotice>();
         let notifier = Notifier {
             notices: notify,
             wake: Arc::new(writer),
@@ -233,8 +267,8 @@ impl Thread {
         self.wake.as_fd()
     }
 
-    /// The notices that wait, in the order the thread sent them.
-    pub(super) fn notices(&self) -> Vec<Notice> {
+    /// The notices that wait, in the order the thread and helpers sent them.
+    pub(super) fn notices(&self) -> Vec<SessionNotice> {
         let mut buffer = [0_u8; 64];
         while matches!(rustix::io::read(&self.wake, &mut buffer), Ok(count) if count > 0) {}
         self.notices.try_iter().collect()

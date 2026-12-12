@@ -88,15 +88,19 @@ use std::sync::Arc;
 
 use ::storage::protocol::{
     Allocation, Bandwidths, ContextBytes, ErrorKind, Event, Exposed, Extent, FabricExport, Link,
-    LinkDemand, LinkEnd, LinkShare, Priority, Region, Registration, Response, Role, Rounds,
-    Sharing, Span, TaskListing, TaskStatus, TaskTotal, Throttle, TransferListing,
+    LinkDemand, LinkEnd, LinkShare, PeerReader, Priority, Region, Registration, Response, Role,
+    Rounds, Sharing, Span, TaskListing, TaskStatus, TaskTotal, Throttle, TransferListing,
 };
 
-use super::exposures::{self, Bytes, Exposure, Exposures, RegisteredOutcome};
+use super::exposures::{
+    self, Bytes, Exposure, Exposures, ExposuresInFlight, ExposuresState, RegisteredOutcome,
+};
+use super::ledger::Store;
+use super::succession::{EmptyWitness, MustBeEmpty};
 use super::{Attachment, Handling, Server, StorageId, invalid, stale_claim};
 use crate::ClientId;
 use crate::buffer_pool::Revoke;
-use crate::child::Process;
+use crate::child::{Process, ProcessSnapshot};
 
 /// A task the Transfer Server runs, as the server keeps it.
 pub(super) struct Task {
@@ -126,11 +130,22 @@ pub(super) struct Task {
     gpus: BTreeSet<[u8; 16]>,
 }
 
+/// A `TaskStatus::Lost` task whose copies may still touch `touches` until `pid` exits.
+struct LingeringTask {
+    pid: u32,
+    deployment: String,
+    touches: Vec<Bytes>,
+    token: Option<[u8; 16]>,
+}
+
 /// Who submitted a task, and learns of its progress and end.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Owner {
     /// A head or a worker, which receives its events.
-    Client(ClientId),
+    Client {
+        id: ClientId,
+        token: Option<[u8; 16]>,
+    },
     /// Item `index` of the server's own weight move `number`.
     Move { number: u64, index: usize },
     /// The copies of the server's derivation `number` ([`super::derives`]).
@@ -170,11 +185,9 @@ pub(super) struct PendingLocalCopy {
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct HostCalibration {
     /// Measured host-local link, end, remote-read, shared-pool, and pitched-row bandwidths.
-    bandwidths: Bandwidths,
+    costs: super::sessions::CopyCosts,
     /// Host platform topology (`storage::hardware`).
     platform: Option<::storage::protocol::Platform>,
-    /// Fixed per-task overhead in nanoseconds timed once host links arrive ([`Server::time_task`]).
-    task_ns: Option<u64>,
     /// Whether the connected Transfer Server's task cost was timed, or is being timed.
     timed: bool,
     /// Transfer Server CUDA context bytes per GPU: a host-level figure kept across restarts and
@@ -207,7 +220,8 @@ impl HostCalibration {
             source: LinkEnd::Host,
             destination: LinkEnd::Device { gpu },
         };
-        self.bandwidths
+        self.costs
+            .bandwidths
             .links
             .iter()
             .find(|measured| measured.link == link)
@@ -226,35 +240,38 @@ impl HostCalibration {
         self.measured = true;
         for measured in &bandwidths.links {
             match self
+                .costs
                 .bandwidths
                 .links
                 .iter_mut()
                 .find(|entry| entry.link == measured.link)
             {
                 Some(entry) => entry.clone_from(measured),
-                None => self.bandwidths.links.push(measured.clone()),
+                None => self.costs.bandwidths.links.push(measured.clone()),
             }
         }
         for measured in &bandwidths.ends {
             match self
+                .costs
                 .bandwidths
                 .ends
                 .iter_mut()
                 .find(|entry| entry.end == measured.end)
             {
                 Some(entry) => entry.clone_from(measured),
-                None => self.bandwidths.ends.push(measured.clone()),
+                None => self.costs.bandwidths.ends.push(measured.clone()),
             }
         }
         for measured in &bandwidths.reads {
             match self
+                .costs
                 .bandwidths
                 .reads
                 .iter_mut()
                 .find(|entry| entry.destination == measured.destination)
             {
                 Some(entry) => entry.clone_from(measured),
-                None => self.bandwidths.reads.push(measured.clone()),
+                None => self.costs.bandwidths.reads.push(measured.clone()),
             }
         }
         if platform.is_some() {
@@ -262,24 +279,26 @@ impl HostCalibration {
         }
         for measured in &bandwidths.pools {
             match self
+                .costs
                 .bandwidths
                 .pools
                 .iter_mut()
                 .find(|entry| entry.pool.kind == measured.pool.kind)
             {
                 Some(entry) => entry.clone_from(measured),
-                None => self.bandwidths.pools.push(measured.clone()),
+                None => self.costs.bandwidths.pools.push(measured.clone()),
             }
         }
         for measured in &bandwidths.rows {
             match self
+                .costs
                 .bandwidths
                 .rows
                 .iter_mut()
                 .find(|entry| entry.class == measured.class)
             {
                 Some(entry) => entry.clone_from(measured),
-                None => self.bandwidths.rows.push(measured.clone()),
+                None => self.costs.bandwidths.rows.push(measured.clone()),
             }
         }
         for context in contexts {
@@ -322,85 +341,142 @@ impl HostCalibration {
     /// Clears per-process link/pool measurements on disconnect while preserving host-level CUDA
     /// context sizes and VMM granularities across Transfer Server restarts.
     fn clear_on_disconnect(&mut self) {
-        self.bandwidths = Bandwidths::default();
+        self.costs.bandwidths = Bandwidths::default();
         self.platform = None;
-        self.task_ns = None;
+        self.costs.task_ns = None;
         self.timed = false;
         self.measured = false;
+    }
+}
+
+/// Unified open transfer session record (consolidating owner connection and pinned GPU list so
+/// live switchover preserves exact per-session GPU holds instead of dropping `session_gpus`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(in crate::server) struct TransferSession {
+    pub(super) owner: ClientId,
+    pub(super) gpus: Vec<[u8; 16]>,
+}
+
+/// Complete persistent state of [`Transfers`] serialized whole-struct across live switchover.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(in crate::server) struct TransfersState {
+    pub(super) client: Option<ClientId>,
+    pub(super) next_task: u64,
+    pub(super) sessions: BTreeMap<u64, TransferSession>,
+    pub(super) next_session: u64,
+    /// Storages given to the connected Transfer Server until freed.
+    pub(super) mapped: BTreeSet<StorageId>,
+    /// Measured host link/end/pool/row calibration, CUDA context sizes, and VMM granularities.
+    pub(super) calibration: HostCalibration,
+    /// Per-deployment submitted/copied byte totals by priority.
+    totals: BTreeMap<String, [Total; Priority::COUNT]>,
+    /// Strictly monotonic launch generation of this host's Transfer Server process (incremented
+    /// only after the prior Transfer Server has been reaped via kernel `pidfd`).
+    generation: u64,
+}
+
+impl TransfersState {
+    fn new(contexts: Vec<ContextBytes>) -> Self {
+        Self {
+            client: None,
+            next_task: 1,
+            sessions: BTreeMap::new(),
+            next_session: 1,
+            mapped: BTreeSet::new(),
+            calibration: HostCalibration::with_contexts(contexts),
+            totals: BTreeMap::new(),
+            generation: 0,
+        }
+    }
+
+    /// Advances and returns the next Transfer Server launch generation (called strictly after any
+    /// prior Transfer Server process has been reaped via kernel `pidfd`).
+    pub(super) fn next_generation(&mut self) -> u64 {
+        self.generation = self.generation.saturating_add(1);
+        self.generation
+    }
+}
+
+/// Whole-struct switchover boundary payload for [`Transfers`].
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(in crate::server) struct TransfersBoundary {
+    pub(in crate::server) process: ProcessSnapshot,
+    pub(in crate::server) state: TransfersState,
+    pub(in crate::server) exposures: ExposuresState,
+}
+
+/// Transient in-flight work of [`Transfers`] that must be completely empty at a switchover
+/// boundary (enforced at compile time via [`MustBeEmpty`] and [`EmptyWitness`]).
+#[derive(Default)]
+pub(in crate::server) struct TransfersInFlight {
+    pub(super) tasks: BTreeMap<u64, Task>,
+    /// Buffer pool transfers queued while the Transfer Server starts up after launch or exec.
+    pub(super) pending_pool_transfers: Vec<PendingPoolTransfer>,
+    /// In-flight device allocations the Transfer Server is creating for workers.
+    pub(super) allocating: BTreeMap<StorageId, super::tensors::Pending>,
+    /// Same-PID local device-to-device buffer-pool imports delegated via `Event::LocalCopy`.
+    pub(super) local_copies: BTreeMap<u64, PendingLocalCopy>,
+    /// Delegated local copies awaiting Transfer Server startup before fallback submission.
+    pub(super) fallback_local_copies: Vec<((String, u64), u64, Vec<Span>)>,
+    /// `TaskStatus::Lost` tasks whose copies may still touch bytes until their Transfer Server exits.
+    lingering: BTreeMap<u64, LingeringTask>,
+    /// Storages freed by the request currently being handled (whose response waits for release).
+    pub(super) freeing: Option<Vec<StorageId>>,
+    /// Freed storages queued to be sent to the Transfer Server in `Event::StoragesReleased`.
+    unsent: Vec<StorageId>,
+    /// Freed storages awaiting `Request::Released` from the connected Transfer Server.
+    releasing: BTreeMap<StorageId, Option<(hlse_core::device_storage::LocationId, u64)>>,
+    /// Aggregate bytes per GPU still physically held across `releasing`.
+    releasing_bytes: BTreeMap<hlse_core::device_storage::LocationId, u64>,
+    /// Client responses waiting for `Request::Released` on their freed storages.
+    unreleased: Vec<Unreleased>,
+}
+
+impl MustBeEmpty for TransfersInFlight {
+    fn is_empty(&self) -> bool {
+        let Self {
+            tasks,
+            pending_pool_transfers,
+            allocating,
+            local_copies,
+            fallback_local_copies,
+            lingering,
+            freeing,
+            unsent,
+            releasing,
+            releasing_bytes,
+            unreleased,
+        } = self;
+        tasks.is_empty()
+            && pending_pool_transfers.is_empty()
+            && allocating.is_empty()
+            && local_copies.is_empty()
+            && fallback_local_copies.is_empty()
+            && lingering.is_empty()
+            && freeing.is_none()
+            && unsent.is_empty()
+            && releasing.is_empty()
+            && releasing_bytes.is_empty()
+            && unreleased.is_empty()
     }
 }
 
 /// The Transfer Server process, its connection and its tasks.
 pub(super) struct Transfers {
     pub(super) process: Process,
-    /// The connected Transfer Server's client.
-    pub(super) client: Option<ClientId>,
-    pub(super) tasks: BTreeMap<u64, Task>,
-    pub(super) next_task: u64,
-    pub(super) sessions: BTreeMap<u64, ClientId>,
-    /// GPUs explicitly pinned by each open `Request::OpenSession` (absent only for sessions
-    /// restored across `exec`, which conservatively count as pinning every GPU until closed).
-    session_gpus: BTreeMap<u64, Vec<[u8; 16]>>,
-    pub(super) next_session: u64,
-    /// The allocations the connected Transfer Server was given.
+    /// Persistent transfer state serialized whole-struct across live switchover.
+    pub(super) persistent: TransfersState,
+    /// Transient in-flight transfer work that must be empty before placing a switchover boundary.
+    pub(super) in_flight: TransfersInFlight,
+    /// The allocations the connected Transfer Server was given (pre-copied during switchover).
     given: BTreeSet<Allocation>,
-    /// Incremented whenever `given` changes, so a switchover's ledger pre-copy detects stale
-    /// snapshots before placing the boundary.
+    /// Incremented whenever `given` changes, so pre-copy detects stale snapshots.
     given_version: u64,
-    /// The storages the connected Transfer Server was given an allocation of, until the server
-    /// frees them: after the server took the allocation back, the Transfer Server may still
-    /// hold it for a task or its mappings for the reclaimer ([`Server::mapped_freed`]).
-    pub(super) mapped: BTreeSet<StorageId>,
-    /// Measured host link/end/pool/row calibration, CUDA context sizes, and VMM granularities.
-    pub(super) calibration: HostCalibration,
-    /// Buffer pool transfers that arrived while the Transfer Server was still starting up after
-    /// server launch or exec, dispatched once it connects or fails to start.
-    pub(super) pending_pool_transfers: Vec<PendingPoolTransfer>,
-    /// In-flight device allocations the Transfer Server is creating for workers, keyed by ledger
-    /// storage id.
-    pub(super) allocating: BTreeMap<StorageId, super::tensors::Pending>,
-    /// Same-PID local device-to-device buffer-pool imports delegated directly to the importing
-    /// engine head (`Event::LocalCopy`), keyed by pool task `number`.
-    pub(super) local_copies: BTreeMap<u64, PendingLocalCopy>,
-    /// Delegated local copies whose engine head requested Transfer Server fallback while the
-    /// Transfer Server was still starting up.
-    pub(super) fallback_local_copies: Vec<((String, u64), u64, Vec<Span>)>,
     /// Peers' RDMA exposures, staging, and borrow revocations.
     pub(super) exposures: Exposures,
-    /// Local GPUs touched by each active (registering or live) RDMA exposure, keyed by
-    /// exposure number; cleared on deregistration, registration failure, or disconnect.
+    /// Local GPUs touched by each active (registering or live) RDMA exposure, keyed by exposure
+    /// number; re-derived on switchover restore from `exposures.live` + `store`.
     exposure_gpus: BTreeMap<u64, BTreeSet<[u8; 16]>>,
-    /// The tasks whose copies with another host the Transfer Server did not see end
-    /// ([`TaskStatus::Lost`]), with its process and the bytes they touch: those copies may
-    /// still reach the bytes until that process exits.
-    lingering: BTreeMap<u64, (u32, String, Vec<Bytes>)>,
-    /// The storages the Transfer Server may hold that the request being handled freed
-    /// ([`Server::storage_released`]): the request's response waits for the Transfer Server to
-    /// let go of them ([`Server::respond_once_released`]). `None` while no request is
-    /// handled, when a storage freed (a closed connection's, say) has no response to hold.
-    pub(super) freeing: Option<Vec<StorageId>>,
-    /// The storages the Transfer Server may hold that the server freed and has not named to it
-    /// yet ([`Server::send_releases`]).
-    unsent: Vec<StorageId>,
-    /// The storages the server freed that the connected Transfer Server has not reported
-    /// released yet ([`Request::Released`]), mapped to `Some((location_id, physical_bytes))`
-    /// for GPU storages whose HBM remains physically occupied until `Request::Released` confirms
-    /// `cuMemRelease` completed.
-    ///
-    /// [`Request::Released`]: ::storage::protocol::Request::Released
-    releasing: BTreeMap<StorageId, Option<(hlse_core::device_storage::LocationId, u64)>>,
-    /// Exact aggregate bytes per GPU still physically held by the Transfer Server across all
-    /// entries in [`Self::releasing`].
-    releasing_bytes: BTreeMap<hlse_core::device_storage::LocationId, u64>,
-    /// The responses that wait for the Transfer Server to let go of the storages their requests
-    /// freed.
-    unreleased: Vec<Unreleased>,
-    /// What each deployment's tasks copied since the server started, by
-    /// priority (indexed by [`Priority::rank`]): the bytes of the tasks
-    /// submitted, and the bytes copied of them as the Transfer Server
-    /// reported its progress. An exec of the process passes them over, so an
-    /// epoch change's head reads how much its update moved across execs.
-    totals: BTreeMap<String, [Total; Priority::COUNT]>,
 }
 
 /// A response held until the storages its request freed have left their GPU: the Transfer
@@ -420,16 +496,24 @@ struct Unreleased {
 }
 
 /// The bytes one deployment's tasks of one priority submitted and copied.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
 struct Total {
     bytes: u64,
     copied: u64,
 }
 
 impl Transfers {
+    /// Connected Transfer Server client id, if any.
+    pub(super) fn client(&self) -> Option<ClientId> {
+        self.persistent.client
+    }
+
     /// Whether any active transfer task touches `gpu` (across both local and remote spans).
     pub(super) fn has_task_touching_gpu(&self, gpu: [u8; 16]) -> bool {
-        self.tasks.values().any(|task| task.gpus.contains(&gpu))
+        self.in_flight
+            .tasks
+            .values()
+            .any(|task| task.gpus.contains(&gpu))
     }
 
     /// Whether any active (registering or live) RDMA exposure touches `gpu`.
@@ -439,7 +523,7 @@ impl Transfers {
 
     /// Whether any freed device storage releases are queued to be pushed to the Transfer Server.
     pub(super) fn has_unsent_releases(&self) -> bool {
-        !self.unsent.is_empty()
+        !self.in_flight.unsent.is_empty()
     }
 
     /// Exact physical bytes on `location` that have been removed from the ledger but are still
@@ -448,81 +532,62 @@ impl Transfers {
         &self,
         location: hlse_core::device_storage::LocationId,
     ) -> u64 {
-        self.releasing_bytes.get(&location).copied().unwrap_or(0)
+        self.in_flight
+            .releasing_bytes
+            .get(&location)
+            .copied()
+            .unwrap_or(0)
     }
 
     fn dec_releasing_bytes(&mut self, location: hlse_core::device_storage::LocationId, bytes: u64) {
-        if let Some(total) = self.releasing_bytes.get_mut(&location) {
+        if let Some(total) = self.in_flight.releasing_bytes.get_mut(&location) {
             *total = total.saturating_sub(bytes);
             if *total == 0 {
-                self.releasing_bytes.remove(&location);
+                self.in_flight.releasing_bytes.remove(&location);
             }
         }
     }
 
     /// What the connected Transfer Server measured and the task cost the server timed, which an
     /// import's copy manifest plans by; a task of no timed cost counts nothing.
-    pub(super) fn calibration(&self) -> super::sessions::Calibration<'_> {
-        super::sessions::Calibration {
-            bandwidths: &self.calibration.bandwidths,
-            task_ns: self.calibration.task_ns.unwrap_or(0),
-        }
+    pub(super) fn calibration(&self) -> &super::sessions::CopyCosts {
+        &self.persistent.calibration.costs
     }
 
     pub(super) fn new(process: Process) -> Self {
-        // The host's context figures, from the calibration every Transfer Server of this
-        // supervisor is launched with; none for a server that launches no Transfer Server,
-        // whose connecting one reports its own.
         let contexts = process
             .calibration()
             .map_or_else(Vec::new, |calibration| calibration.gpus.clone());
         Self {
             process,
-            client: None,
-            tasks: BTreeMap::new(),
-            next_task: 1,
-            sessions: BTreeMap::new(),
-            session_gpus: BTreeMap::new(),
-            next_session: 1,
+            persistent: TransfersState::new(contexts),
+            in_flight: TransfersInFlight::default(),
             given: BTreeSet::new(),
             given_version: 0,
-            mapped: BTreeSet::new(),
-            calibration: HostCalibration::with_contexts(contexts),
-            pending_pool_transfers: Vec::new(),
-            allocating: BTreeMap::new(),
-            local_copies: BTreeMap::new(),
-            fallback_local_copies: Vec::new(),
             exposures: Exposures::new(),
             exposure_gpus: BTreeMap::new(),
-            lingering: BTreeMap::new(),
-            freeing: None,
-            unsent: Vec::new(),
-            releasing: BTreeMap::new(),
-            releasing_bytes: BTreeMap::new(),
-            unreleased: Vec::new(),
-            totals: BTreeMap::new(),
         }
     }
 
     /// Whether a Transfer Server is configured and still in its initial startup after launch or
     /// exec: client requests that need it wait instead of failing with `Unavailable`.
     pub(super) fn starting(&self) -> bool {
-        self.client.is_none() && self.process.starting()
+        self.persistent.client.is_none() && self.process.starting()
     }
 
     /// Whether the Transfer Server is starting or has connected but not yet reported its initial
     /// measured contexts (which `OpenSession` validates GPUs against).
     pub(super) fn awaiting_measurement(&self) -> bool {
         self.starting()
-            || (self.client.is_some()
-                && !self.calibration.measured
+            || (self.persistent.client.is_some()
+                && !self.persistent.calibration.measured
                 && self.process.child().is_some())
     }
 
     /// What `deployment`'s tasks copied, by priority, highest first; the
     /// priorities it submitted no task of are left out.
     pub(super) fn totals(&self, deployment: &str) -> Vec<TaskTotal> {
-        let Some(totals) = self.totals.get(deployment) else {
+        let Some(totals) = self.persistent.totals.get(deployment) else {
             return Vec::new();
         };
         Priority::ORDER
@@ -537,22 +602,43 @@ impl Transfers {
             .collect()
     }
 
-    /// Whether nothing of the Transfer Server is in flight: no task runs or lingers, no worker
-    /// allocation, pool transfer, or delegated local copy waits for it, no freed storage waits
-    /// for its release, and no exposure waits for its registration or deregistration,
-    /// nor a revocation for its readers.
-    pub(super) fn quiescent(&self) -> bool {
-        self.tasks.is_empty()
-            && self.pending_pool_transfers.is_empty()
-            && self.allocating.is_empty()
-            && self.local_copies.is_empty()
-            && self.fallback_local_copies.is_empty()
-            && self.lingering.is_empty()
-            && self.freeing.is_none()
-            && self.unsent.is_empty()
-            && self.releasing.is_empty()
-            && self.unreleased.is_empty()
-            && self.exposures.quiescent()
+    /// Proves that all in-flight transfer and exposure tables are completely empty at a
+    /// switchover boundary.
+    pub(super) fn prove_empty(
+        &self,
+    ) -> Option<(
+        EmptyWitness<TransfersInFlight>,
+        EmptyWitness<ExposuresInFlight>,
+    )> {
+        Some((self.in_flight.prove_empty()?, self.exposures.prove_empty()?))
+    }
+
+    /// Captures the whole-struct [`TransfersBoundary`] once both [`TransfersInFlight`] and
+    /// [`ExposuresInFlight`] have been proved empty.
+    pub(super) fn checkpoint_boundary(
+        &self,
+        (_in_flight, exposures_empty): &(
+            EmptyWitness<TransfersInFlight>,
+            EmptyWitness<ExposuresInFlight>,
+        ),
+        pidfd: impl FnOnce(&Arc<OwnedFd>) -> usize,
+    ) -> TransfersBoundary {
+        // Exhaustively destructure every field of `Transfers` so any new field forces an explicit
+        // compile-time switchover classification.
+        let Self {
+            process,
+            persistent,
+            in_flight: _,
+            given: _,
+            given_version: _,
+            exposures,
+            exposure_gpus: _,
+        } = self;
+        TransfersBoundary {
+            process: process.checkpoint_ref(pidfd),
+            state: persistent.clone(),
+            exposures: exposures.checkpoint_state(exposures_empty),
+        }
     }
 
     /// The current mutation version of `given`, tracked by a switchover's pre-copy phase.
@@ -566,69 +652,65 @@ impl Transfers {
         self.given.iter().cloned().collect()
     }
 
-    /// Per-deployment copied-byte totals carried across a switchover boundary.
-    pub(super) fn all_totals(&self) -> Vec<(String, Vec<TaskTotal>)> {
-        self.totals
-            .keys()
-            .map(|deployment| (deployment.clone(), self.totals(deployment)))
-            .collect()
-    }
-
-    /// Restores [`Transfers`] across a switchover boundary, reattaching the running Transfer
-    /// Server's pidfd and merging pre-copied `given` allocations.
+    /// Restores [`Transfers`] from a whole-struct [`TransfersBoundary`], reattaching the running
+    /// Transfer Server's pidfd, merging pre-copied `given` allocations, and re-deriving
+    /// `exposure_gpus` from restored live exposures and `store`.
     ///
     /// # Errors
     ///
     /// Fails as [`Process::restore`] does.
     pub(super) fn restore(
-        process: crate::child::ProcessSnapshot,
-        (client, next_task, sessions, next_session, mapped): (
-            Option<ClientId>,
-            u64,
-            BTreeMap<u64, ClientId>,
-            u64,
-            BTreeSet<StorageId>,
-        ),
-        (calibration, exposures, totals): (
-            HostCalibration,
-            Exposures,
-            Vec<(String, Vec<TaskTotal>)>,
-        ),
+        boundary: TransfersBoundary,
         given: BTreeSet<Allocation>,
         restart_after: crate::child::Backoff,
         pidfd: impl FnOnce(usize) -> std::io::Result<Arc<OwnedFd>>,
+        store: &Store,
     ) -> std::io::Result<Self> {
-        let mut transfers = Self::new(Process::restore(process, restart_after, pidfd)?);
-        transfers.client = client;
-        transfers.next_task = next_task;
-        transfers.sessions = sessions;
-        transfers.next_session = next_session;
-        transfers.given = given;
-        transfers.mapped = mapped;
-        for allocation in &transfers.given {
+        let TransfersBoundary {
+            process,
+            mut state,
+            exposures,
+        } = boundary;
+        for allocation in &given {
             if let Allocation::Storage { storage } = allocation {
-                transfers.mapped.insert(*storage);
+                state.mapped.insert(*storage);
             }
         }
-        transfers.calibration = calibration;
-        transfers.exposures = exposures;
-        for (deployment, totals) in totals {
-            let entry = transfers.totals.entry(deployment).or_default();
-            for total in totals {
-                entry[total.priority.rank()] = Total {
-                    bytes: total.bytes,
-                    copied: total.copied,
-                };
+        let exposures = Exposures::restore(exposures);
+        let mut exposure_gpus = BTreeMap::new();
+        for (number, allocations) in exposures.live_allocations() {
+            let mut gpus = BTreeSet::new();
+            for allocation in allocations {
+                if let Allocation::Storage { storage } = allocation
+                    && let Some(backing) = store.storage(&storage)
+                    && let ::storage::protocol::Location::Device { gpu } = backing.record.location
+                {
+                    gpus.insert(gpu);
+                }
+            }
+            if !gpus.is_empty() {
+                exposure_gpus.insert(number, gpus);
             }
         }
-        Ok(transfers)
+        Ok(Self {
+            process: Process::restore(process, restart_after, pidfd)?,
+            persistent: state,
+            in_flight: TransfersInFlight::default(),
+            given,
+            given_version: 0,
+            exposures,
+            exposure_gpus,
+        })
     }
 
     /// Records task `task` and counts its bytes in its deployment's total.
     fn insert(&mut self, task: u64, entry: Task) {
-        self.totals.entry(entry.deployment.clone()).or_default()[entry.priority.rank()].bytes +=
-            entry.bytes;
-        self.tasks.insert(task, entry);
+        self.persistent
+            .totals
+            .entry(entry.deployment.clone())
+            .or_default()[entry.priority.rank()]
+        .bytes += entry.bytes;
+        self.in_flight.tasks.insert(task, entry);
     }
 }
 
@@ -652,6 +734,7 @@ impl Server {
     /// `gpu` has no reported startup granularity.
     pub(super) fn gpu_granularity(&self, gpu: [u8; 16]) -> Result<u64, (ErrorKind, String)> {
         self.transfers
+            .persistent
             .calibration
             .gpu_granularity(gpu)
             .ok_or_else(|| {
@@ -702,11 +785,21 @@ impl Server {
                 spans,
                 priority,
                 update,
+                token,
             } => {
+                if let Some(tok) = *token
+                    && self.connections.clients[&id]
+                        .cancelled_tokens
+                        .contains(&tok)
+                {
+                    return Err(invalid(
+                        "a remote transfer submission token already confirmed stopped cannot start",
+                    ));
+                }
                 if self.transfers.starting() {
                     return Ok(Handling::Wait);
                 }
-                let owner = Owner::Client(id);
+                let owner = Owner::Client { id, token: *token };
                 let task = self.submit_for(
                     owner,
                     &deployment,
@@ -721,17 +814,22 @@ impl Server {
                 if self.transfers.awaiting_measurement() {
                     return Ok(Handling::Wait);
                 }
-                let transfer = self.transfers.client.ok_or_else(unavailable)?;
+                let transfer = self.transfers.client().ok_or_else(unavailable)?;
                 if gpus
                     .iter()
-                    .any(|&gpu| !self.transfers.calibration.has_context_gpu(gpu))
+                    .any(|&gpu| !self.transfers.persistent.calibration.has_context_gpu(gpu))
                 {
                     return Err(invalid("a transfer session requires local GPUs"));
                 }
-                let session = self.transfers.next_session;
-                self.transfers.next_session += 1;
-                self.transfers.sessions.insert(session, id);
-                self.transfers.session_gpus.insert(session, gpus.clone());
+                let session = self.transfers.persistent.next_session;
+                self.transfers.persistent.next_session += 1;
+                self.transfers.persistent.sessions.insert(
+                    session,
+                    TransferSession {
+                        owner: id,
+                        gpus: gpus.clone(),
+                    },
+                );
                 self.connections.push_event(
                     transfer,
                     Event::Session {
@@ -751,7 +849,14 @@ impl Server {
                 ))
             }
             Request::CloseSession { session } => {
-                if self.transfers.sessions.get(session) != Some(&id) {
+                if self
+                    .transfers
+                    .persistent
+                    .sessions
+                    .get(session)
+                    .map(|entry| entry.owner)
+                    != Some(id)
+                {
                     return Err(invalid("the connection owns no such transfer session"));
                 }
                 self.close_transfer(*session);
@@ -797,7 +902,7 @@ impl Server {
                 platform,
                 granularities,
             } => {
-                if self.transfers.calibration.record_measured(
+                if self.transfers.persistent.calibration.record_measured(
                     bandwidths,
                     contexts,
                     platform,
@@ -850,8 +955,17 @@ impl Server {
         deployment: &str,
         ranges: &[Extent],
         transport: hlse::kv::Transport,
+        reader: Option<PeerReader>,
     ) -> Result<Handling, (ErrorKind, String)> {
-        let Some(transfer_server) = self.transfers.client else {
+        if let Some(reader) = reader
+            && self
+                .transfers
+                .exposures
+                .note_reader_generation(deployment, reader)
+        {
+            self.settle_revocations();
+        }
+        let Some(transfer_server) = self.transfers.client() else {
             if self.transfers.starting() {
                 return Ok(Handling::Wait);
             }
@@ -886,15 +1000,13 @@ impl Server {
             // A storage's creator may have recorded its fabric handle, which a reader of the
             // same fabric prefers to a READ.
             fabric.push(match &mapping.allocation {
-                Allocation::Storage { storage } => {
-                    self.store.storages.get(storage).and_then(|entry| {
-                        entry.record.fabric.map(|handle| FabricExport {
-                            handle,
-                            bytes: entry.record.bytes,
-                            offset: first,
-                        })
+                Allocation::Storage { storage } => self.store.storage(storage).and_then(|entry| {
+                    entry.record.fabric.map(|handle| FabricExport {
+                        handle,
+                        bytes: entry.record.bytes,
+                        offset: first,
                     })
-                }
+                }),
                 _ => None,
             });
             exposed.push(Exposed {
@@ -930,6 +1042,7 @@ impl Server {
                 deployment: deployment.to_owned(),
                 ranges: bytes,
                 fabric,
+                reader,
             },
             ranges: exposed,
             transport,
@@ -947,7 +1060,7 @@ impl Server {
     ) {
         let client = exposure.client;
         let request = exposure.request;
-        let Some(transfer_server) = self.transfers.client else {
+        let Some(transfer_server) = self.transfers.client() else {
             self.respond(client, request, error_reply(unavailable()), &[]);
             return;
         };
@@ -960,7 +1073,7 @@ impl Server {
         let mut gpus = BTreeSet::new();
         for range in &ranges {
             if let Allocation::Storage { storage } = range.allocation
-                && let Some(backing) = self.store.storages.get(&storage)
+                && let Some(backing) = self.store.storage(&storage)
                 && let ::storage::protocol::Location::Device { gpu } = backing.record.location
             {
                 gpus.insert(gpu);
@@ -1034,8 +1147,18 @@ impl Server {
     /// A peer's [`Request::Unexpose`](::storage::protocol::Request::Unexpose):
     /// its exposure `exposure` ends, unless it holds no such exposure. Its operations ended, so
     /// a revocation that waits for the exposure waits no more.
-    pub(super) fn unexpose(&mut self, peer: ClientId, exposure: u64) -> Handling {
-        if self.transfers.exposures.unexpose(peer, exposure) {
+    pub(super) fn unexpose(
+        &mut self,
+        peer: ClientId,
+        deployment: &str,
+        exposure: u64,
+        reader: Option<PeerReader>,
+    ) -> Handling {
+        if self
+            .transfers
+            .exposures
+            .unexpose(peer, deployment, exposure, reader)
+        {
             self.deregister(exposure);
         }
         self.settle_revocations();
@@ -1045,7 +1168,7 @@ impl Server {
     /// Have the Transfer Server let the places of exposure `number` go, which it reports
     /// ([`Self::deregistered`]).
     fn deregister(&mut self, number: u64) {
-        if let Some(transfer_server) = self.transfers.client {
+        if let Some(transfer_server) = self.transfers.client() {
             self.connections.push_event(
                 transfer_server,
                 Event::Deregister { request: number },
@@ -1087,7 +1210,7 @@ impl Server {
             // deployment's storage.
             let unplaced = bytes.is_empty() && !revoke.pages().is_empty();
             let mut tasks = BTreeSet::new();
-            for (&number, task) in &self.transfers.tasks {
+            for (&number, task) in &self.transfers.in_flight.tasks {
                 if exposures::reached(
                     &deployment,
                     &bytes,
@@ -1098,8 +1221,14 @@ impl Server {
                     tasks.insert(number);
                 }
             }
-            for (&number, (_, of, touches)) in &self.transfers.lingering {
-                if exposures::reached(&deployment, &bytes, unplaced, of, touches) {
+            for (&number, lingering) in &self.transfers.in_flight.lingering {
+                if exposures::reached(
+                    &deployment,
+                    &bytes,
+                    unplaced,
+                    &lingering.deployment,
+                    &lingering.touches,
+                ) {
                     tasks.insert(number);
                 }
             }
@@ -1141,6 +1270,49 @@ impl Server {
             .collect()
     }
 
+    /// Checks whether a remote transfer identified by `(task, token)` for `deployment` has
+    /// provably stopped on this host (`Request::ConfirmStopped`). Cancels any matching still-active
+    /// task and returns `false` while a transfer or its process could still access the destination.
+    pub(super) fn confirm_stopped_transfer(
+        &mut self,
+        deployment: &str,
+        task: Option<u64>,
+        token: Option<[u8; 16]>,
+    ) -> bool {
+        if task.is_none() && token.is_none() {
+            return false;
+        }
+        let matches_active = |id: u64, entry: &Task| {
+            entry.deployment == deployment
+                && (task == Some(id)
+                    || (token.is_some()
+                        && matches!(entry.owner, Owner::Client {token: submitted, ..} if submitted == token)))
+        };
+        let active = self
+            .transfers
+            .in_flight
+            .tasks
+            .iter()
+            .any(|(&id, entry)| matches_active(id, entry));
+        if active {
+            self.cancel_where(matches_active);
+            return false;
+        }
+        let lingering = self
+            .transfers
+            .in_flight
+            .lingering
+            .iter()
+            .any(|(&id, entry)| {
+                entry.deployment == deployment
+                    && (task == Some(id) || (token.is_some() && entry.token == token))
+            });
+        if lingering {
+            return false;
+        }
+        true
+    }
+
     /// Check and forward a transfer of `owner`'s, its spans copied in `rounds`; returns its task.
     /// `targets`, for a derivation: the storages it fills, which no tensor lies in yet, each as
     /// the region the spans' destinations name (a derived key at its location); a span with any
@@ -1154,7 +1326,7 @@ impl Server {
         update: Option<u64>,
         targets: &[(Region, StorageId)],
     ) -> Result<u64, (ErrorKind, String)> {
-        let Some(transfer_server) = self.transfers.client else {
+        let Some(transfer_server) = self.transfers.client() else {
             return Err(unavailable());
         };
         if spans.is_empty() {
@@ -1341,8 +1513,7 @@ impl Server {
     ) -> Result<(Mapping, u64, u64), (ErrorKind, String)> {
         let backing = self
             .store
-            .storages
-            .get(&storage)
+            .storage(&storage)
             .ok_or_else(|| invalid("a derivation's storage was released"))?;
         let bytes = backing.record.bytes;
         let mapping = Mapping {
@@ -1366,13 +1537,11 @@ impl Server {
         bytes: u64,
         (number, index): (u64, usize),
     ) -> Result<(), (ErrorKind, String)> {
-        let Some(transfer_server) = self.transfers.client else {
+        let Some(transfer_server) = self.transfers.client() else {
             return Err(unavailable());
         };
-        let (Some(from), Some(to)) = (
-            self.store.storages.get(&source),
-            self.store.storages.get(&target),
-        ) else {
+        let (Some(from), Some(to)) = (self.store.storage(&source), self.store.storage(&target))
+        else {
             return Err(invalid("a moved storage was released"));
         };
         let mapping = |storage: StorageId, record: &::storage::protocol::StorageRecord| Mapping {
@@ -1446,7 +1615,7 @@ impl Server {
     /// starting, and its end's report. A copy manifest adds it to its copies' makespan
     /// (`storage::manifest::Request::task_ns`).
     pub(super) fn time_task(&mut self) {
-        let Some(transfer_server) = self.transfers.client else {
+        let Some(transfer_server) = self.transfers.client() else {
             return;
         };
         let page = rustix::param::page_size() as u64;
@@ -1468,9 +1637,7 @@ impl Server {
                 Err(error) => {
                     tracing::warn!(%error, "no host storage to time a task by: its cost is unknown");
                     for storage in storages {
-                        if self.store.remove_backing(&storage).is_some() {
-                            self.store.note_change();
-                        }
+                        let _ = self.store.remove_backing(&storage);
                     }
                     return;
                 }
@@ -1534,14 +1701,12 @@ impl Server {
                 microseconds = cost / 1000,
                 "timed a transfer task's fixed cost"
             );
-            self.transfers.calibration.task_ns = Some(cost);
+            self.transfers.persistent.calibration.costs.task_ns = Some(cost);
         } else {
             tracing::warn!(?status, "the task timing a task's cost did not complete");
         }
         for storage in [storages.0, storages.1] {
-            if self.store.remove_backing(&storage).is_some() {
-                self.store.note_change();
-            }
+            let _ = self.store.remove_backing(&storage);
             self.allocation_released(Allocation::Storage { storage });
             self.mapped_freed(storage);
         }
@@ -1555,11 +1720,21 @@ impl Server {
         round_demands: &BTreeMap<u32, BTreeMap<Link, u64>>,
         task_links: &BTreeSet<Link>,
     ) -> Vec<LinkShare> {
-        if round_demands.is_empty() || self.transfers.calibration.bandwidths.links.is_empty() {
+        if round_demands.is_empty()
+            || self
+                .transfers
+                .persistent
+                .calibration
+                .costs
+                .bandwidths
+                .links
+                .is_empty()
+        {
             return Vec::new();
         }
         let concurrent_links: Vec<Link> = self
             .transfers
+            .in_flight
             .tasks
             .values()
             .filter(|task| {
@@ -1591,9 +1766,9 @@ impl Server {
             }
             for share in ::storage::manifest::budget::allocate(
                 &list,
-                &self.transfers.calibration.bandwidths.links,
-                &self.transfers.calibration.bandwidths.ends,
-                &self.transfers.calibration.bandwidths.pools,
+                &self.transfers.persistent.calibration.costs.bandwidths.links,
+                &self.transfers.persistent.calibration.costs.bandwidths.ends,
+                &self.transfers.persistent.calibration.costs.bandwidths.pools,
             ) {
                 if share.share_ppm < LinkShare::FULL && task_links.contains(&share.link) {
                     shares
@@ -1619,8 +1794,8 @@ impl Server {
         rounds: Rounds,
         pre_copy: Vec<LinkShare>,
     ) -> u64 {
-        let number = self.transfers.next_task;
-        self.transfers.next_task += 1;
+        let number = self.transfers.persistent.next_task;
+        self.transfers.persistent.next_task += 1;
         let priority = task.priority;
         let touched_gpus: Vec<[u8; 16]> = task.gpus.iter().copied().collect();
         tracing::info!(
@@ -1659,7 +1834,7 @@ impl Server {
         }
         self.transfers.given_version += 1;
         if let Allocation::Storage { storage } = &allocation {
-            self.transfers.mapped.insert(*storage);
+            self.transfers.persistent.mapped.insert(*storage);
         }
         let Some(attachment) = mapping.attachment else {
             return;
@@ -1711,8 +1886,7 @@ impl Server {
                 }
                 let storage = self
                     .store
-                    .storages
-                    .get(&tensor.storage)
+                    .storage(&tensor.storage)
                     .ok_or_else(|| invalid(&format!("{} has no storage", tensor.name)))?;
                 // The tensor's own bytes are the range its put stated, which the ledger keeps
                 // within its storage.
@@ -1792,14 +1966,15 @@ impl Server {
     /// Cancel every task `selected` picks that is not cancelled yet;
     /// returns how many.
     fn cancel_where(&mut self, selected: impl Fn(u64, &Task) -> bool) -> u64 {
+        let transfer_server = self.transfers.client();
         let mut cancelled = 0;
-        for (&id, task) in &mut self.transfers.tasks {
+        for (&id, task) in &mut self.transfers.in_flight.tasks {
             if task.cancelled || !selected(id, task) {
                 continue;
             }
             task.cancelled = true;
             cancelled += 1;
-            if let Some(transfer_server) = self.transfers.client {
+            if let Some(transfer_server) = transfer_server {
                 self.connections.push_event(
                     transfer_server,
                     Event::Cancel { task: id },
@@ -1824,11 +1999,12 @@ impl Server {
         links: &[Link],
         throttle: Throttle,
     ) -> Result<(), (ErrorKind, String)> {
-        let Some(transfer_server) = self.transfers.client else {
+        let Some(transfer_server) = self.transfers.client() else {
             return Err(unavailable());
         };
         let tasks = if links.is_empty() && throttle == Throttle::Halve {
             self.transfers
+                .in_flight
                 .tasks
                 .iter()
                 .filter(|(_, task)| task.deployment == deployment)
@@ -1853,7 +2029,7 @@ impl Server {
     /// bytes it touches until its process exits: a revocation that waits for it goes on
     /// waiting until then.
     fn copied(&mut self, task: u64, bytes: u64, end: Option<TaskStatus>) {
-        let Some(entry) = self.transfers.tasks.get_mut(&task) else {
+        let Some(entry) = self.transfers.in_flight.tasks.get_mut(&task) else {
             return;
         };
         // Each report states the task's bytes copied so far: its total
@@ -1861,17 +2037,26 @@ impl Server {
         let grown = bytes.saturating_sub(entry.copied);
         entry.copied = bytes;
         let owner = entry.owner;
-        if let Some(totals) = self.transfers.totals.get_mut(&entry.deployment) {
+        if let Some(totals) = self.transfers.persistent.totals.get_mut(&entry.deployment) {
             totals[entry.priority.rank()].copied += grown;
         }
         if let Some(status) = &end
-            && let Some(ended) = self.transfers.tasks.remove(&task)
+            && let Some(ended) = self.transfers.in_flight.tasks.remove(&task)
         {
             match (status, self.transfers.process.pid()) {
                 (TaskStatus::Lost { .. }, Some(pid)) => {
-                    self.transfers
-                        .lingering
-                        .insert(task, (pid, ended.deployment, ended.touches));
+                    self.transfers.in_flight.lingering.insert(
+                        task,
+                        LingeringTask {
+                            pid,
+                            deployment: ended.deployment,
+                            touches: ended.touches,
+                            token: match ended.owner {
+                                Owner::Client { token, .. } => token,
+                                _ => None,
+                            },
+                        },
+                    );
                 }
                 _ => self.task_ended(task),
             }
@@ -1885,21 +2070,23 @@ impl Server {
         self.settle_revocations();
     }
 
-    /// Whether any open explicit `Request::OpenSession` currently pins `gpu` (or an exec-restored
-    /// session whose GPU set was not snapshotted is still open).
+    /// Whether any open explicit `Request::OpenSession` currently pins `gpu`.
     pub(super) fn transfer_session_pins_gpu(&self, gpu: [u8; 16]) -> bool {
-        self.transfers.sessions.keys().any(|session| {
-            self.transfers
-                .session_gpus
-                .get(session)
-                .is_none_or(|gpus| gpus.contains(&gpu))
-        })
+        self.transfers
+            .persistent
+            .sessions
+            .values()
+            .any(|session| session.gpus.contains(&gpu))
     }
 
     fn close_transfer(&mut self, session: u64) {
-        self.transfers.sessions.remove(&session);
-        let gpus = self.transfers.session_gpus.remove(&session);
-        if let Some(transfer) = self.transfers.client {
+        let gpus = self
+            .transfers
+            .persistent
+            .sessions
+            .remove(&session)
+            .map(|entry| entry.gpus);
+        if let Some(transfer) = self.transfers.client() {
             self.connections.push_event(
                 transfer,
                 Event::Session {
@@ -1928,9 +2115,10 @@ impl Server {
     pub(super) fn transfer_client_gone(&mut self, id: ClientId) {
         let sessions: Vec<_> = self
             .transfers
+            .persistent
             .sessions
             .iter()
-            .filter(|(_, owner)| **owner == id)
+            .filter(|(_, entry)| entry.owner == id)
             .map(|(&session, _)| session)
             .collect();
         for session in sessions {
@@ -1941,11 +2129,13 @@ impl Server {
             self.deregister(number);
         }
         // Its staging goes once no exposure holds it.
-        if had_staging && let Some(transfer_server) = self.transfers.client {
+        if had_staging && let Some(transfer_server) = self.transfers.client() {
             self.connections
                 .push_event(transfer_server, Event::PeerEnded { peer: id }, Vec::new());
         }
-        let cancelled = self.cancel_where(|_, task| task.owner == Owner::Client(id));
+        let cancelled = self.cancel_where(
+            |_, task| matches!(task.owner, Owner::Client { id: owner, .. } if id == owner),
+        );
         if cancelled > 0 {
             tracing::info!(
                 tasks = cancelled,
@@ -1959,30 +2149,29 @@ impl Server {
     /// and the next one is given the allocations of new tasks afresh.
     pub(super) fn transfer_server_gone(&mut self) {
         tracing::warn!("the Transfer Server disconnected");
-        self.transfers.client = None;
+        self.transfers.persistent.client = None;
         if !self.transfers.given.is_empty() {
             self.transfers.given.clear();
             self.transfers.given_version += 1;
         }
-        self.transfers.mapped.clear();
+        self.transfers.persistent.mapped.clear();
         // No report of a release comes any more: the creating handles it held go with its
         // process, which the held responses wait for ([`Self::settle_lost_tasks`]). Wake any
         // GPU whose admissions were waiting behind physically unreleased storages.
-        self.transfers.unsent.clear();
-        self.transfers.releasing.clear();
-        for loc in std::mem::take(&mut self.transfers.releasing_bytes).into_keys() {
+        self.transfers.in_flight.unsent.clear();
+        self.transfers.in_flight.releasing.clear();
+        for loc in std::mem::take(&mut self.transfers.in_flight.releasing_bytes).into_keys() {
             self.reclaim.note_freed_gpu(loc);
         }
-        self.transfers.calibration.clear_on_disconnect();
-        self.transfers.sessions.clear();
-        self.transfers.session_gpus.clear();
+        self.transfers.persistent.calibration.clear_on_disconnect();
+        self.transfers.persistent.sessions.clear();
         self.transfers.exposure_gpus.clear();
         // The process may still copy until it has exited: it is ended, and its tasks end
         // once it has, so no submitter reads a destination or reuses a source a copy of
         // theirs still touches.
         let pid = self.transfers.process.pid().unwrap_or(0);
         self.transfers.process.kill();
-        for entry in self.transfers.tasks.values_mut() {
+        for entry in self.transfers.in_flight.tasks.values_mut() {
             entry.lost = Some(pid);
         }
         self.fabric_handles_ended();
@@ -1998,11 +2187,12 @@ impl Server {
     pub(super) fn trace_tasks(&self) -> serde_json::Value {
         let tasks: BTreeMap<String, serde_json::Value> = self
             .transfers
+            .in_flight
             .tasks
             .iter()
             .map(|(id, task)| {
                 let owner = match task.owner {
-                    Owner::Client(client) => format!("c{client}"),
+                    Owner::Client { id: client, .. } => format!("c{client}"),
                     Owner::Move { .. } => "move".to_owned(),
                     Owner::Derive { .. } => "derive".to_owned(),
                     Owner::Pool { .. } => "pool".to_owned(),
@@ -2032,6 +2222,7 @@ impl Server {
         let exited = |pid: u32| running != Some(pid);
         let ended: Vec<u64> = self
             .transfers
+            .in_flight
             .tasks
             .iter()
             .filter(|(_, entry)| entry.lost.is_some_and(exited))
@@ -2042,20 +2233,21 @@ impl Server {
             message: "the Transfer Server ended".into(),
         };
         for task in &ended {
-            let Some(entry) = self.transfers.tasks.remove(task) else {
+            let Some(entry) = self.transfers.in_flight.tasks.remove(task) else {
                 continue;
             };
             self.on_transfer_lost_ended(*task, entry.owner, entry.copied, failed.clone());
         }
         let lingering: Vec<u64> = self
             .transfers
+            .in_flight
             .lingering
             .iter()
-            .filter(|(_, (pid, ..))| exited(*pid))
+            .filter(|(_, entry)| exited(entry.pid))
             .map(|(&task, _)| task)
             .collect();
         for task in &lingering {
-            self.transfers.lingering.remove(task);
+            self.transfers.in_flight.lingering.remove(task);
         }
         // The creating handles an exited Transfer Server held went with its process.
         self.respond_released(|held| held.pid.is_none_or(exited));
@@ -2078,7 +2270,7 @@ impl Server {
             return;
         }
         self.transfers.given_version += 1;
-        if let Some(transfer_server) = self.transfers.client {
+        if let Some(transfer_server) = self.transfers.client() {
             self.connections.push_event(
                 transfer_server,
                 Event::AllocationReleased { allocation },
@@ -2090,7 +2282,7 @@ impl Server {
     /// The server freed the ledger's storage `storage`: returns whether the connected Transfer
     /// Server was given an allocation of it, which it may still hold, or its mappings.
     pub(super) fn mapped_freed(&mut self, storage: StorageId) -> bool {
-        self.transfers.mapped.remove(&storage)
+        self.transfers.persistent.mapped.remove(&storage)
     }
 
     /// The server freed, or never retained, the ledger's storage `storage`, which the connected
@@ -2115,23 +2307,30 @@ impl Server {
         storage: u64,
         device_release: Option<(hlse_core::device_storage::LocationId, u64)>,
     ) {
-        if self.transfers.client.is_none() {
+        if self.transfers.client().is_none() {
             return;
         }
 
-        self.transfers.unsent.push(storage);
-        if let Some(Some((prev_loc, prev_bytes))) =
-            self.transfers.releasing.insert(storage, device_release)
+        self.transfers.in_flight.unsent.push(storage);
+        if let Some(Some((prev_loc, prev_bytes))) = self
+            .transfers
+            .in_flight
+            .releasing
+            .insert(storage, device_release)
         {
             self.transfers.dec_releasing_bytes(prev_loc, prev_bytes);
         }
         if let Some((loc, bytes)) = device_release
             && bytes > 0
         {
-            *self.transfers.releasing_bytes.entry(loc).or_insert(0) =
-                self.transfers.releasing_bytes_on(loc).saturating_add(bytes);
+            *self
+                .transfers
+                .in_flight
+                .releasing_bytes
+                .entry(loc)
+                .or_insert(0) = self.transfers.releasing_bytes_on(loc).saturating_add(bytes);
         }
-        if let Some(freeing) = &mut self.transfers.freeing {
+        if let Some(freeing) = &mut self.transfers.in_flight.freeing {
             freeing.push(storage);
         }
     }
@@ -2139,11 +2338,11 @@ impl Server {
     /// Queues the storages freed since the last events were sent to the connected Transfer
     /// Server as one [`Event::StoragesReleased`], ahead of the events that are sent now.
     pub(super) fn send_releases(&mut self) {
-        let storages = std::mem::take(&mut self.transfers.unsent);
+        let storages = std::mem::take(&mut self.transfers.in_flight.unsent);
         if storages.is_empty() {
             return;
         }
-        if let Some(transfer_server) = self.transfers.client {
+        if let Some(transfer_server) = self.transfers.client() {
             self.connections.push_event(
                 transfer_server,
                 Event::StoragesReleased { storages },
@@ -2165,14 +2364,14 @@ impl Server {
     ) {
         let storages: BTreeSet<StorageId> = freeing
             .into_iter()
-            .filter(|storage| self.transfers.releasing.contains_key(storage))
+            .filter(|storage| self.transfers.in_flight.releasing.contains_key(storage))
             .collect();
         if let Some(entry) = self.connections.clients.get_mut(&client)
             && !entry.is_multiplexed()
         {
             entry.held = true;
         }
-        self.transfers.unreleased.push(Unreleased {
+        self.transfers.in_flight.unreleased.push(Unreleased {
             client,
             request,
             reply,
@@ -2190,12 +2389,12 @@ impl Server {
     /// [`Request::Released`]: ::storage::protocol::Request::Released
     pub(super) fn released(&mut self, storages: &[StorageId]) {
         for storage in storages {
-            if let Some(Some((loc, bytes))) = self.transfers.releasing.remove(storage) {
+            if let Some(Some((loc, bytes))) = self.transfers.in_flight.releasing.remove(storage) {
                 self.transfers.dec_releasing_bytes(loc, bytes);
                 self.reclaim.note_freed_gpu(loc);
             }
         }
-        for held in &mut self.transfers.unreleased {
+        for held in &mut self.transfers.in_flight.unreleased {
             for storage in storages {
                 held.storages.remove(storage);
             }
@@ -2207,10 +2406,10 @@ impl Server {
     /// their clients' queues again.
     fn respond_released(&mut self, done: impl Fn(&Unreleased) -> bool) {
         let (ready, waiting): (Vec<Unreleased>, Vec<Unreleased>) =
-            std::mem::take(&mut self.transfers.unreleased)
+            std::mem::take(&mut self.transfers.in_flight.unreleased)
                 .into_iter()
                 .partition(|held| done(held));
-        self.transfers.unreleased = waiting;
+        self.transfers.in_flight.unreleased = waiting;
 
         for held in ready {
             self.respond(held.client, held.request, held.reply, &held.attachments);
@@ -2224,15 +2423,13 @@ impl Server {
     /// a reader READs the storage instead. Its successor creates the storage of later
     /// allocations, and exports their handles, afresh.
     pub(super) fn fabric_handles_ended(&mut self) {
-        for backing in self.store.storages.values_mut() {
-            backing.record.fabric = None;
-        }
+        self.store.clear_fabric_handles();
     }
 
     /// The bandwidth of copies from host storage to `gpu` the connected
     /// Transfer Server measured, in bytes per second.
     pub(super) fn host_link(&self, gpu: [u8; 16]) -> Option<u64> {
-        self.transfers.calibration.host_link(gpu)
+        self.transfers.persistent.calibration.host_link(gpu)
     }
 
     /// Whether a Transfer Server is connected and has reported its initial calibration with at
@@ -2246,9 +2443,9 @@ impl Server {
     /// [`Request::Measured`]: ::storage::protocol::Request::Measured
     /// [`Control::wait_transfer_ready`]: crate::Control::wait_transfer_ready
     pub(super) fn transfer_ready(&self) -> bool {
-        self.transfers.client.is_some()
-            && self.transfers.calibration.measured
-            && !self.transfers.calibration.contexts.is_empty()
+        self.transfers.client().is_some()
+            && self.transfers.persistent.calibration.measured
+            && !self.transfers.persistent.calibration.contexts.is_empty()
     }
 
     /// The Transfer Server in a listing, once it is connected and has reported its initial
@@ -2259,19 +2456,20 @@ impl Server {
     ///
     /// [`Request::Measured`]: ::storage::protocol::Request::Measured
     pub(super) fn listed_transfer(&self) -> Option<TransferListing> {
-        let client = self.connections.clients.get(&self.transfers.client?)?;
-        let cal = &self.transfers.calibration;
+        let client = self.connections.clients.get(&self.transfers.client()?)?;
+        let cal = &self.transfers.persistent.calibration;
         if !cal.measured {
             return None;
         }
         Some(TransferListing {
             pid: client.pid,
-            bandwidths: cal.bandwidths.clone(),
-            task_ns: cal.task_ns,
+            bandwidths: cal.costs.bandwidths.clone(),
+            task_ns: cal.costs.task_ns,
             platform: cal.platform.clone(),
             contexts: cal.contexts.clone(),
             tasks: self
                 .transfers
+                .in_flight
                 .tasks
                 .iter()
                 .map(|(&task, entry)| TaskListing {
