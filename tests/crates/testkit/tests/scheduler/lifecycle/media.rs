@@ -8,8 +8,10 @@
 //! The suite's media model (`crate::harness::MEDIA_ARCHITECTURE`) plans `encode`, one `denoise`
 //! a step and `decode_video`; the fake answers the last call with the request's artifact.
 
+use std::time::Instant;
+
 use engine::scheduler::Message;
-use proto::request::{Event, FinishReason, MigrationCause, RejectionKind, RequestId};
+use proto::request::{Elapsed, Event, FinishReason, MigrationCause, RejectionKind, RequestId};
 use storage::runtime::Request;
 
 use crate::harness::{Deployment, Harness, media_request};
@@ -72,6 +74,99 @@ fn a_media_request_runs_its_planned_calls_and_ends_with_its_artifact() {
         .filter(|event| matches!(event, Event::MediaProgress { .. }))
         .count();
     assert_eq!(progress, planned().len(), "one progress event a call");
+}
+
+/// A media request's progress reports account for its time on the engine. Each report states
+/// the time since the report before it (since the request's arrival, for the first): the wait
+/// for the request's admission, which is the wait its `Scheduled` event states, and after it
+/// the time in the phase of the call that landed. Summed, the reports tile the time from the
+/// request's arrival to its last landed call.
+#[test]
+fn a_media_request_s_progress_reports_tile_its_time_on_the_engine() {
+    let mut harness = Deployment::media().build();
+    let id = harness.submit_media(media_request(1, STEPS));
+    let arrival = harness.now();
+
+    // Each report's phase and time, with the instant its call landed at. A call's output
+    // reaches the scheduler as a step starts, before the step's time passes, so the reports a
+    // step adds are of calls that landed at the instant the step started at.
+    let mut reports: Vec<(Instant, String, Elapsed)> = Vec::new();
+    for _ in 0..200 {
+        if harness.terminal(id).is_some() {
+            break;
+        }
+        let landed = harness.now();
+        harness.step();
+
+        let stated: Vec<(String, Elapsed)> = harness
+            .events(id)
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::MediaProgress {
+                    phase,
+                    elapsed: Some(elapsed),
+                    ..
+                } => Some((phase, elapsed)),
+                _ => None,
+            })
+            .skip(reports.len())
+            .collect();
+        for (phase, elapsed) in stated {
+            reports.push((landed, phase, elapsed));
+        }
+    }
+    assert!(completed(&harness, id), "{:?}", harness.events(id));
+
+    // One preparing call, the schedule's steps and one decoding call.
+    let phases: Vec<&str> = reports.iter().map(|(_, phase, _)| phase.as_str()).collect();
+    assert_eq!(
+        phases,
+        [
+            "preparing",
+            "denoising",
+            "denoising",
+            "denoising",
+            "decoding"
+        ]
+    );
+
+    let mut since = arrival;
+    for (landed, phase, elapsed) in &reports {
+        let interval = landed.duration_since(since).as_secs_f64();
+        assert!(
+            (elapsed.queued_s + elapsed.phase_s - interval).abs() < 1e-9,
+            "the `{phase}` report states {elapsed:?} of {interval} s"
+        );
+        since = *landed;
+    }
+
+    // The request was admitted once, before its first call: its first report states the
+    // wait. The event states instants in seconds since the Unix epoch, which resolve
+    // fractions of a microsecond.
+    let waited = harness
+        .events(id)
+        .iter()
+        .find_map(|event| match event {
+            Event::Scheduled {
+                queued_at,
+                scheduled_at,
+                ..
+            } => Some(scheduled_at - queued_at),
+            _ => None,
+        })
+        .expect("an admitted request reports its scheduling");
+    let (_, _, first) = &reports[0];
+    assert!(
+        (first.queued_s - waited).abs() < 1e-6,
+        "the first report states a wait of {} s, the scheduling one of {waited} s",
+        first.queued_s
+    );
+    assert!(
+        reports[1..]
+            .iter()
+            .all(|(_, _, elapsed)| elapsed.queued_s == 0.0),
+        "{reports:?}"
+    );
 }
 
 /// A drain that evicts a running media request ends it as migratable and keeps nothing of it at

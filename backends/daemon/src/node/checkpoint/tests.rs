@@ -3,7 +3,8 @@ use super::*;
 /// A daemon's hot restart hands its job records to the next image: a completed job keeps
 /// its record and its video, which crosses by its shared memory's descriptor, and a running
 /// job, stopped at an event boundary, is taken over where it stopped on the engine that
-/// computes it, without being cancelled there, and completes in the next image.
+/// computes it, without being cancelled there, and completes in the next image, where its
+/// record goes on summing the durations its request reports.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_job_survives_the_daemons_exec() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -21,9 +22,14 @@ async fn a_job_survives_the_daemons_exec() {
         prompt_tokens: 4,
         completion_tokens: 0,
     };
+    // Each report states two seconds of denoising after half a second waiting for admission.
     let progress = |completed_steps| Event::MediaProgress {
         phase: "denoising".to_owned(),
         completed_steps,
+        elapsed: Some(proto::request::Elapsed {
+            queued_s: 0.5,
+            phase_s: 2.0,
+        }),
     };
     let kept_video = vec![3_u8; 5000];
     let made_video = vec![9_u8; 7000];
@@ -139,6 +145,10 @@ async fn a_job_survives_the_daemons_exec() {
     .await;
     assert_eq!(done.created_at, running.created_at);
     assert_eq!(done.completed_steps, video_jobs::TOTAL_STEPS);
+    // One report before the exec and one after it.
+    assert_eq!(done.inference_time_s, Some(4.0));
+    assert_eq!(done.stage_durations["denoising"], 4.0);
+    assert_eq!(done.stage_durations["queued"], 1.0);
     let (_, media) = next.jobs().content(&running.id, unix_now()).unwrap();
     assert_eq!(media.bytes.bytes(), &made_video[..]);
 

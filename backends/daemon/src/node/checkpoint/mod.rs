@@ -390,8 +390,6 @@ pub(crate) struct JobSnapshot {
     #[serde(default)]
     pub(crate) media: Option<MediaSnapshot>,
     #[serde(default)]
-    pub(crate) started_ns: Option<u64>,
-    #[serde(default)]
     pub(crate) stream: Option<crate::leader::jobs::ResumeToken>,
 }
 
@@ -458,7 +456,6 @@ pub(crate) fn save_jobs(
             Ok(JobSnapshot {
                 record: prost::Message::encode_to_vec(&job.record),
                 media,
-                started_ns: job.started_ns,
                 stream: job.stream,
             })
         })
@@ -509,7 +506,6 @@ pub(crate) fn restore_jobs(
             Ok(crate::leader::jobs::SavedJob {
                 record,
                 media,
-                started_ns: job.started_ns,
                 stream: job.stream,
             })
         })

@@ -1178,9 +1178,12 @@ pub struct Job {
     /// Completed inference steps; `total_steps` once it completed.
     pub completed_steps: u32,
     pub total_steps: u32,
-    /// Seconds from its scheduling until it completed.
+    /// Seconds its request spent in the phases of its generation so far, as the engines that
+    /// computed it measured them; unset before the engine's first progress report.
     pub inference_time_s: Option<f64>,
-    /// Seconds each phase of its generation lasted, by phase.
+    /// Seconds its request spent in each stage so far: `queued`, waiting for admission, and
+    /// each phase the engine reported (`preparing`, `denoising`, `decoding`). The phases'
+    /// seconds sum to `inference_time_s`.
     pub stage_durations: Option<std::collections::BTreeMap<String, f64>>,
     /// Why it failed, for a failed job.
     pub error: Option<Failure>,

@@ -97,18 +97,20 @@ pub enum Event {
         /// Scored prompt positions in prompt order.
         positions: Vec<PositionLogprobs>,
     },
-    /// Reports actual media computation progress committed by the engine.
+    /// Reports a landed call of a media request.
     ///
-    /// The engine emits it for diffusion media requests after each valid media
-    /// call result, until the request fails. While delivery is backed up, a
-    /// newer progress event replaces an undelivered one that is still the most
-    /// recently queued event.
+    /// The engine emits one after each call of the request that lands.
     MediaProgress {
-        /// Current numerical or output phase: `preparing`, `denoising`,
-        /// `decoding`, or `finalizing`.
+        /// The phase the landed call belongs to: `preparing`, `denoising` or
+        /// `decoding`.
         phase: String,
         /// Number of completed denoising steps.
         completed_steps: u32,
+        /// The request's time on the engine since its previous report (since
+        /// its arrival, for its first), so that a request's reports tile its
+        /// time there. `None` in a report of an engine whose build measures
+        /// no time.
+        elapsed: Option<Elapsed>,
     },
     /// Publishes a transport-backed media artifact.
     Artifact(ArtifactEvent),
@@ -163,6 +165,18 @@ pub enum Event {
         /// For a handoff, the KV of the request's prompt the engine lent.
         lend: Option<Lend>,
     },
+}
+
+/// The time between two progress reports of a media request, cut at the
+/// admission the later report's call ran under when that came between them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Elapsed {
+    /// Seconds the request waited for an admission; zero when none came
+    /// between the reports.
+    pub queued_s: f64,
+    /// Seconds the request then spent in the phase of the later report's
+    /// call, until the call landed.
+    pub phase_s: f64,
 }
 
 /// Why a request leaves the engine that served it.

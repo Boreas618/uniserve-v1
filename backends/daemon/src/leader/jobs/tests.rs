@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use proto::config::VideoJobs;
 use proto::request::wire::{JobRecord, JobStatus};
-use proto::request::{Event, FinishReason, MigrationCause, RejectionKind, Request};
+use proto::request::{Elapsed, Event, FinishReason, MigrationCause, RejectionKind, Request};
 
 use super::{Jobs, drive, unix_now};
 use crate::engine::hold::{HoldTarget, RequestHold};
@@ -35,10 +35,16 @@ fn limits(max_jobs: usize, max_retained_bytes: usize) -> VideoJobs {
     }
 }
 
+/// A report of a call of `phase` that landed after two seconds in the phase, which followed
+/// half a second waiting for admission.
 fn progress(phase: &str, completed_steps: u32) -> Event {
     Event::MediaProgress {
         phase: phase.to_owned(),
         completed_steps,
+        elapsed: Some(Elapsed {
+            queued_s: 0.5,
+            phase_s: 2.0,
+        }),
     }
 }
 
@@ -111,6 +117,8 @@ fn status(status: JobStatus) -> impl Fn(&JobRecord) -> bool {
 /// its engine drains for an epoch change (the request migratable while no engine serves) its
 /// record stays and goes on: the next epoch's engine continues the request, and the record
 /// completes with every step and the video the engine sent in parts, kept for the retention.
+/// Its durations sum what both engines' reports state: the seconds in each phase, the seconds
+/// waiting for admission, and the phases' seconds together as its inference time.
 #[tokio::test]
 async fn a_job_survives_an_epoch_change_and_completes_with_its_video() {
     let (first, _first_engine) = engine(
@@ -152,13 +160,25 @@ async fn a_job_survives_an_epoch_change_and_completes_with_its_video() {
     let running = until(&jobs, &id, |record| record.completed_steps == 2).await;
     assert_eq!(running.status, JobStatus::InProgress as i32, "{running:?}");
     assert_eq!(running.phase.as_deref(), Some("denoising"));
+    assert_eq!(running.inference_time_s, Some(2.0));
 
     hold.set_target(HoldTarget::Engine(second));
     let done = until(&jobs, &id, status(JobStatus::Completed)).await;
     assert!(second_engine.submitted.try_recv().is_ok());
     assert_eq!(done.completed_steps, done.total_steps);
     assert_eq!(done.phase, None);
-    assert!(done.inference_time_s.is_some());
+    // One report of the first engine, two of the second.
+    assert_eq!(done.inference_time_s, Some(6.0));
+    let mut stages: Vec<(&str, f64)> = done
+        .stage_durations
+        .iter()
+        .map(|(stage, seconds)| (stage.as_str(), *seconds))
+        .collect();
+    stages.sort_by(|left, right| left.0.cmp(right.0));
+    assert_eq!(
+        stages,
+        [("decoding", 2.0), ("denoising", 4.0), ("queued", 1.5)]
+    );
     let completed_at = done.completed_at.unwrap();
     assert_eq!(done.expires_at, Some(completed_at + 3600));
 

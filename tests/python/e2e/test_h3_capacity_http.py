@@ -48,10 +48,11 @@ def test_every_admitted_duration_and_prompt_length_replays(
     of the 16 output lengths is then requested once, at a fractional
     duration, with prompt lengths at, around and between the capacities.
     Every request returns complete media of its aligned length, and serving
-    captures nothing. A denoiser that captures refuses to step eagerly, so a
-    served request is one whose eight denoising steps replayed. Two requests
-    of different layouts then run concurrently on the two request slots, and
-    each matches its own isolated execution.
+    captures nothing. A rank captures the calls a request's plan repeats,
+    which are its denoising steps, and computes every other call eagerly, so
+    a request replays one graph per step of the deployment's schedule. Two
+    requests of different layouts then run concurrently on the two request
+    slots, and each matches its own isolated execution.
     """
     tokenizer = media.tokenizer(assets.CHECKPOINTS["fasth3"])
 
@@ -80,6 +81,9 @@ def test_every_admitted_duration_and_prompt_length_replays(
             capabilities["max_seconds"],
             capabilities["model_max_seconds"],
         ) == (4.0, 15.0, 15.0)
+        # Every request runs the deployment's schedule, one call of the
+        # denoiser per step.
+        steps = capabilities["num_inference_steps"]
 
         for index, frames in enumerate(FRAME_COUNTS):
             # Eight frames short of the output length, which extends to it.
@@ -107,8 +111,11 @@ def test_every_admitted_duration_and_prompt_length_replays(
                 seconds,
                 tokens,
             )
-            # Eight denoising steps, the text encoder and the refiner.
-            assert after["graph_replay"] - before["graph_replay"] >= 10, (
+            # The denoising steps are the only calls the request's plan
+            # repeats, so each of them replays its captured graph and no
+            # other call does. A batch counts once, whichever number of
+            # ranks replayed it.
+            assert after["graph_replay"] - before["graph_replay"] == steps, (
                 seconds,
                 tokens,
             )
