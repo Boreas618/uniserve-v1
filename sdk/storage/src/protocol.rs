@@ -273,7 +273,7 @@ use crate::runtime::{Open, Opened};
 /// [`Request::Submit`] and [`Request::Pages`] for end-to-end fencing across mid-submit disconnects,
 /// and optional [`PeerReader`] identities on [`Request::Expose`] and [`Request::Unexpose`] so
 /// revoked fabric exposures settle across peer reconnects and Transfer Server restarts.
-pub const VERSIONS: service::Versions = service::Versions::new(59, 59);
+pub const VERSIONS: service::Versions = service::Versions::new(59, 60);
 
 /// How long a server of another host may take to respond to a request it responds from what it holds
 /// (a hello, a borrow or return of a lend, a task's submission, a connector's
@@ -379,6 +379,14 @@ pub enum Request {
     /// private until this request, including during preparation and trial.
     /// Every listed epoch must be claimed by the head's deployment.
     Publish { epochs: Vec<u64> },
+    /// Give up the listed epochs of the head's deployment (version 60): the targets of an update
+    /// that rolls back or is abandoned, which still run until their engines stop. A given-up
+    /// epoch takes nothing back of what the epochs that serve need: every booking of released
+    /// bytes to it ends at once, its unused bytes returning to the deployment's quota, and what
+    /// it releases from then on is booked to the deployment's published epochs, beside which
+    /// alone its own raises are admitted. Its storages stay its own until a claim retires it.
+    /// Every listed epoch must be held by the head's deployment and not published.
+    GiveUp { epochs: Vec<u64> },
     /// Release every tensor the caller's scope retains in the caller's epoch
     /// that `keys` does not list; the copies of listed keys at the locations
     /// `at` lists are retained (every copy when `at` is empty).
@@ -1138,6 +1146,8 @@ impl Request {
 #[serde(rename_all = "snake_case")]
 pub enum Response {
     Published,
+    /// The epochs a [`Request::GiveUp`] listed are given up.
+    GivenUp,
     Claimed {
         claim: Claim,
     },

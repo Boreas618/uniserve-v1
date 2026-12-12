@@ -743,6 +743,7 @@ impl Server {
                 self.sessions.commit_updates(deployment, newly);
                 Ok(handling)
             }
+            Request::GiveUp { epochs } => self.give_up(id, deployment, epochs),
             Request::Unclaim {
                 epoch: unclaim_epoch,
                 scopes,

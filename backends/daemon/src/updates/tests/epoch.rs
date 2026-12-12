@@ -809,6 +809,13 @@ fn a_rollback_ends_on_the_targets_hand_back_without_its_drained() {
         .rollback(decision("the model no longer responds usefully"))
         .expect("an update is in flight");
     deployment.run();
+    // The rollback's decision gives the target epoch up at its node, once.
+    let give_ups = deployment.engines.give_ups();
+    assert_eq!(give_ups.len(), 1, "{give_ups:?}");
+    assert_eq!(
+        (give_ups[0].host.as_str(), give_ups[0].epochs.as_slice()),
+        (HOST, &[TARGET][..])
+    );
     deployment.release(PREVIOUS);
     assert_eq!(*deployment.epochs.served().borrow(), SERVING);
     assert_eq!(
@@ -821,6 +828,7 @@ fn a_rollback_ends_on_the_targets_hand_back_without_its_drained() {
     deployment.updater.handed_back(HOST, SPAWNED);
     deployment.run();
     assert_eq!(deployment.entered(), ["switching", "rolled_back"]);
+    assert_eq!(deployment.engines.give_ups().len(), 1);
     assert_eq!(deployment.engines.stops(), vec![Some(SPAWNED)]);
     let retiring = deployment
         .engines

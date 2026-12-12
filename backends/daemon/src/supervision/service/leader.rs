@@ -1460,6 +1460,7 @@ fn target_host(request: &Request) -> Option<&str> {
         Some(request::Kind::ThrottleTransfers(throttle)) => Some(throttle.host.as_str()),
         Some(request::Kind::ExpirePending(expire)) => Some(expire.host.as_str()),
         Some(request::Kind::PublishEpochs(publish)) => Some(publish.host.as_str()),
+        Some(request::Kind::GiveUpEpochs(give_up)) => Some(give_up.host.as_str()),
         Some(request::Kind::ConfigureStorage(configure)) => Some(configure.host.as_str()),
         Some(request::Kind::Spans(query)) => Some(query.host.as_str()),
         Some(request::Kind::CopySource(copy)) => Some(copy.host.as_str()),

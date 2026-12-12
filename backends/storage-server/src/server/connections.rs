@@ -163,6 +163,7 @@ pub(super) fn is_high_priority(request: &Request) -> bool {
         | Request::Cancel { .. }
         | Request::Claim { .. }
         | Request::Publish { .. }
+        | Request::GiveUp { .. }
         | Request::Peers { .. } => true,
         // O(N) snapshots, status/telemetry polls, background weight
         // moves/derivations/cleanups, and admin/program configuration.
