@@ -384,7 +384,9 @@ pub(crate) fn kernels(
     let slot_ctx = crate::process::control::host::EpochContext::current();
 
     let (ready, peer_phase1_pending) = match (plan, options) {
-        (Plan::Shapes(shapes), Some(options)) if local_needs_load => {
+        // The measured shapes chose the modules the generation loads; the shapes are sized again
+        // once those modules are loaded (`size`), so the measure's own peaks are not used here.
+        (Plan::Shapes(_), Some(options)) if local_needs_load => {
             // Phase 1: load uncached open-time modules inside a boundary so `Model::open` can
             // launch them off-boundary before Phase 2 prepares the workers.
             let installed = if let Some(peer_modules) = peer_modules {
@@ -449,6 +451,7 @@ pub(crate) fn kernels(
                 let models = binding
                     .load_models(workers, generation, &options.runners, &nexts)
                     .context("loading the model the generation serves with")?;
+                let shapes = size(workers, &options.runners, (&models, &nexts))?;
                 let reshapes = regions(workers, binding, generation, options, (&shapes, models))?;
                 Ok(reshapes
                     .into_iter()
@@ -466,7 +469,7 @@ pub(crate) fn kernels(
             };
             (ReadyToPrepare::Reshaped { nexts, changes }, false)
         }
-        (Plan::Shapes(shapes), Some(options)) => {
+        (Plan::Shapes(_), Some(options)) => {
             // All modules for this reshaped generation are already cached in memory; resolve them
             // and open models/regions off-boundary before joining Phase 2's quiescent boundary.
             let prepared_shapes = (|| -> Result<(Vec<Arc<ops::Generation>>, Vec<Change>)> {
@@ -476,6 +479,7 @@ pub(crate) fn kernels(
                 let models = binding
                     .load_models(workers, generation, &options.runners, &nexts)
                     .context("loading the model the generation serves with")?;
+                let shapes = size(workers, &options.runners, (&models, &nexts))?;
                 let reshapes = regions(workers, binding, generation, options, (&shapes, models))?;
                 let changes = reshapes
                     .into_iter()
@@ -1169,6 +1173,32 @@ fn measure_one(
     Ok(shapes)
 }
 
+/// Each worker's shapes under `options`, sized once `nexts`, each worker's generation, holds every
+/// module the shapes launch loaded on its device (`Worker::size`): the measure that chose the
+/// modules ran over meta graphs, which consult no plan entry, so only now are a shape's
+/// plan-stated workspaces and its native calls' device state known, and with them the exact
+/// region it is given ([`regions`]). `models` is the model each worker loads for its shapes
+/// (`None` for the serving one).
+///
+/// # Errors
+///
+/// What a worker's sizing refuses.
+fn size(
+    workers: &[Arc<Worker>],
+    options: &GraphOptions,
+    (models, nexts): (
+        &[Option<crate::runner::model::Model>],
+        &[Arc<ops::Generation>],
+    ),
+) -> Result<Shapes> {
+    let work: Vec<_> = workers.iter().zip(models).zip(nexts).collect();
+    map_in_slot(work, "sizing runners", |rank, ((worker, model), next)| {
+        worker
+            .size(options, model.clone(), Arc::clone(next))
+            .with_context(|| format!("sizing the shapes of worker {rank}'s runners"))
+    })
+}
+
 /// The keys a generation's devices launch: `serving`'s, and those of every shape of `shapes`.
 fn shaped_keys(
     serving: &BTreeMap<String, BTreeSet<String>>,
@@ -1187,8 +1217,9 @@ fn shaped_keys(
 
 /// What each worker prepares of a generation of `options` whose shapes `shapes` measured: the
 /// options, and for each runner the region its shape computes in with the bytes of a replay's
-/// input values and of the planning region its captured buckets plan in. A shape whose
-/// peak its runner's region holds computes there; any other in a region of its own, which
+/// input values, of the planning region its captured buckets plan in and of its native calls'
+/// device state. A shape whose peak its runner's region holds, and whose call state the block
+/// at that region's start holds, computes there; any other in a region of its own, which
 /// `binding` maps on the runner's device for `generation` until the generation commits, which
 /// replaces the runner's region with it, or is given back.
 ///
@@ -1216,11 +1247,22 @@ fn regions(
         let mut profiles = Vec::with_capacity(measured.len());
         for (index, shape) in measured.iter().enumerate() {
             let Some(shape) = shape else {
-                regions.push((None, 0, 0));
+                regions.push((None, 0, 0, 0));
                 profiles.push(None);
                 continue;
             };
-            let region = if shape.peak > shape.region {
+            let state = shape.profiles.state();
+            tracing::info!(
+                generation,
+                runner = index,
+                peak = shape.peak,
+                state,
+                region = shape.region,
+                held_state = shape.held_state,
+                own_region = shape.needs_region(),
+                "a runner's shape is sized for the generation"
+            );
+            let region = if shape.needs_region() {
                 let runner = binding
                     .runner_of(worker, shape.region_base)
                     .unwrap_or_else(|| RunnerId(u32::try_from(index).unwrap_or(u32::MAX)));
@@ -1239,7 +1281,7 @@ fn regions(
             } else {
                 None
             };
-            regions.push((region, shape.values, shape.planning));
+            regions.push((region, shape.values, shape.planning, state));
             profiles.push(Some(shape.profiles.clone()));
         }
         let force_replan = model.is_some() || !same_mods || speculative_changed;

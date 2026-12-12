@@ -1338,7 +1338,7 @@ fn a_shape_rolled_back_on_trial_captures_no_further_bucket() {
     let reshape = Arc::new(super::Reshape {
         options,
         model: None,
-        regions: vec![(None, 0, 0)],
+        regions: vec![(None, 0, 0, 0)],
         profiles: vec![None],
         force_replan: false,
         recapture: false,
@@ -4646,3 +4646,38 @@ fn remote_multi_rank_peer_asymmetric_warmup_defers_round_two_admit_after_discard
 }
 
 mod group;
+
+/// A measured shape computes in its runner's region when its forwards fit there after the block
+/// of call state the region holds, and takes a region of its own when its calls keep more state
+/// than that block or when its forwards do not fit after it.
+#[test]
+fn a_shape_takes_its_own_region_when_its_call_state_or_its_forwards_outgrow_the_runners() {
+    use ops::allocator::ALIGNMENT;
+
+    let shape = |state: u64, rest: u64, (region, held_state): (u64, u64)| {
+        let mut profiles = crate::runner::graphs::Profiles::default();
+        profiles.plan_peaks(&std::collections::HashMap::new(), state);
+        super::Measured {
+            keys: BTreeSet::new(),
+            profiles,
+            // The shape's own region: its call state, then its input tensors and allocations.
+            peak: state.next_multiple_of(ALIGNMENT) + rest,
+            values: 0,
+            planning: 0,
+            region,
+            region_base: 0,
+            held_state,
+        }
+    };
+    let held = 4 * ALIGNMENT;
+
+    // Its state fits the held block and its forwards fit after it.
+    assert!(!shape(held, 10 * ALIGNMENT, (14 * ALIGNMENT, held)).needs_region());
+    // Less state than the block holds: its forwards still follow the whole block.
+    assert!(shape(ALIGNMENT, 10 * ALIGNMENT, (12 * ALIGNMENT, held)).needs_region());
+    assert!(!shape(ALIGNMENT, 10 * ALIGNMENT, (14 * ALIGNMENT, held)).needs_region());
+    // More state than the block holds, though its peak fits the region.
+    assert!(shape(held + 1, 2 * ALIGNMENT, (14 * ALIGNMENT, held)).needs_region());
+    // Forwards that do not fit.
+    assert!(shape(held, 11 * ALIGNMENT, (14 * ALIGNMENT, held)).needs_region());
+}

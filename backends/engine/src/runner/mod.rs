@@ -181,7 +181,10 @@ pub enum PrepareSpec<'a> {
         options: &'a GraphOptions,
         model: Option<&'a model::Model>,
         kernels: std::sync::Arc<ops::Generation>,
-        region: (Option<platform::Lease>, u64, u64),
+        /// The region the shape computes in (`None` for the runner's own), the bytes of a
+        /// replay's host values, of the planning region its captured buckets plan in, and of
+        /// its native calls' device state, which a region of its own holds at its start.
+        region: (Option<platform::Lease>, u64, u64, u64),
     },
 }
 
@@ -510,6 +513,27 @@ pub trait Runner: Forward {
     ///
     /// Options the runner cannot serve in place. The default measures nothing.
     fn measure(
+        &self,
+        options: &GraphOptions,
+        model: Option<&model::Model>,
+        kernels: &std::sync::Arc<ops::Generation>,
+    ) -> Result<Option<Measure>> {
+        let _ = (options, model, kernels);
+        Ok(None)
+    }
+
+    /// The runner's shape under `options` as [`Runner::measure`] states it, over graphs whose
+    /// profile run asks each native call's plan entry for the workspace and the device state the
+    /// call takes ([`Graphs::measuring_workspaces`]): the shape's exact region, its plan-stated
+    /// workspaces and its call state included, which a meta profile run cannot size. `kernels`
+    /// is the generation the shape launches, every module of which is loaded on the device;
+    /// `model` is the model it loads for the shape (`None` for the serving one). `None` for a
+    /// runner whose computation no option shapes.
+    ///
+    /// # Errors
+    ///
+    /// Options the runner cannot serve in place. The default sizes nothing.
+    fn size(
         &self,
         options: &GraphOptions,
         model: Option<&model::Model>,
