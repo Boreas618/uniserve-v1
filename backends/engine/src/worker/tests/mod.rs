@@ -35,6 +35,7 @@ use crate::worker::{Error, Result};
 use service::lock;
 use testkit::LONG;
 use testkit::serving::unlaunched_kernel;
+use platform::Background;
 
 const VOCABULARY: usize = 32;
 const HIDDEN: usize = 16;
@@ -650,7 +651,7 @@ fn replacing(serving: &Generation, number: u64, operator: &str) -> Arc<Generatio
 /// The worker with no device of rank `rank` of `sequences`' group over `runners`, mapping
 /// `regions`, with the tests' copy budget.
 fn spawn(
-    runners: Vec<Box<dyn Runner>>,
+    background: &Background, runners: Vec<Box<dyn Runner>>,
     kernels: &Arc<Generation>,
     watermark: &Arc<Watermark>,
     rank: usize,
@@ -688,7 +689,7 @@ fn worker(names: &[&'static str], log: &Log) -> (Worker, Arc<Generation>) {
         .collect();
 
     let watermark = Watermark::new(GROUP, 1, Vec::new());
-    let worker = spawn(runners, &kernels, &watermark, 0, &[DEVICE, HOST]);
+    let worker = spawn(background, runners, &kernels, &watermark, 0, &[DEVICE, HOST]);
     (worker, kernels)
 }
 
@@ -2015,9 +2016,9 @@ fn model_prepare_reconciles_cold_bucket_captured_between_profile_and_prepare() {
             let bucket = cold_hit.clone();
             let k1 = Arc::clone(&gen1);
             worker
-                .call("on-demand capture under gen 1", move |_, runners| {
+                .call("on-demand capture under gen 1", move |background, runners| {
                     let runner = &runners[0];
-                    let graph = runner.graphs().capture(&**runner, &bucket, &k1)?;
+                    let graph = runner.graphs().capture(background, &**runner, &bucket, &k1)?;
                     runner.graphs().install_on_demand(&bucket, 1, graph)?;
                     Ok(())
                 })
@@ -2447,7 +2448,7 @@ type ColdGate = (Receiver<Bucket>, Sender<Result<()>>);
 /// Builds a `LoggingRunner` whose `decode/2` bucket is warm and whose wider buckets (`decode/4`,
 /// `decode/8`) start cold, wired to a channel-controlled capture gate.
 fn cold_runner(
-    name: &'static str,
+    background: &Background, name: &'static str,
     kernels: &Arc<Generation>,
     log: &Log,
 ) -> (LoggingRunner, ColdGate) {
@@ -2471,7 +2472,7 @@ fn cold_runner(
 fn cold_bucket_runs_nonblocking_eager_while_capture_paused_deduplicates_and_switches_to_graph() {
     let log = Log::default();
     let kernels = serving();
-    let (runner, (entered_rx, release_tx)) = cold_runner("rank-0", &kernels, &log);
+    let (runner, (entered_rx, release_tx)) = cold_runner(background, "rank-0", &kernels, &log);
     let watermark = Watermark::new(GROUP, 1, Vec::new());
     let worker = spawn(
         vec![Box::new(runner)],
@@ -2542,7 +2543,7 @@ fn cold_bucket_runs_nonblocking_eager_while_capture_paused_deduplicates_and_swit
 fn cold_capture_failure_degrades_cleanly_to_eager_without_poisoning_or_retry_storm() {
     let log = Log::default();
     let kernels = serving();
-    let (runner, (entered_rx, release_tx)) = cold_runner("rank-0", &kernels, &log);
+    let (runner, (entered_rx, release_tx)) = cold_runner(background, "rank-0", &kernels, &log);
     let watermark = Watermark::new(GROUP, 1, Vec::new());
     let worker = spawn(
         vec![Box::new(runner)],
@@ -2619,7 +2620,7 @@ fn cold_capture_cancelled_by_prepare_and_shutdown_drops_stashed_graphs_cleanly()
     {
         let log = Log::default();
         let kernels = serving();
-        let (runner, (entered_rx, release_tx)) = cold_runner("rank-0", &kernels, &log);
+        let (runner, (entered_rx, release_tx)) = cold_runner(background, "rank-0", &kernels, &log);
         let watermark = Watermark::new(GROUP, 1, Vec::new());
         let worker = spawn(
             vec![Box::new(runner)],
@@ -2671,7 +2672,7 @@ fn cold_capture_cancelled_by_prepare_and_shutdown_drops_stashed_graphs_cleanly()
     {
         let log = Log::default();
         let kernels = serving();
-        let (runner, (entered_rx, release_tx)) = cold_runner("staged", &kernels, &log);
+        let (runner, (entered_rx, release_tx)) = cold_runner(background, "staged", &kernels, &log);
         let watermark = Watermark::new(GROUP, 1, Vec::new());
         let worker = spawn(
             vec![Box::new(runner)],
@@ -2719,7 +2720,7 @@ fn multi_node_route_stages_cold_graph_and_installs_atomically_across_leader_and_
     let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
     let address = listener.endpoint().to_string();
 
-    let (peer_runner, (peer_entered, peer_release)) = cold_runner("peer", &kernels, &log);
+    let (peer_runner, (peer_entered, peer_release)) = cold_runner(background, "peer", &kernels, &log);
     let (close_peer, peer_closed) = crossbeam_channel::bounded::<()>(1);
     let peer_kernels = Arc::clone(&kernels);
     let peer_thread = std::thread::spawn(move || {
@@ -2746,7 +2747,7 @@ fn multi_node_route_stages_cold_graph_and_installs_atomically_across_leader_and_
     let liveness = Liveness::new(Arc::new(|| {}));
     let remote = Remote::spawn(rank, channel, liveness).unwrap();
 
-    let (leader_runner, (leader_entered, leader_release)) = cold_runner("leader", &kernels, &log);
+    let (leader_runner, (leader_entered, leader_release)) = cold_runner(background, "leader", &kernels, &log);
     let group_wm = Watermark::new(GROUP, 2, Vec::new());
     let leader_worker = Arc::new(spawn(
         vec![Box::new(leader_runner)],
@@ -2823,7 +2824,7 @@ fn multi_node_route_partial_cold_failure_discards_leader_stash_and_degrades_to_e
     let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
     let address = listener.endpoint().to_string();
 
-    let (peer_runner, (peer_entered, peer_release)) = cold_runner("peer", &kernels, &log);
+    let (peer_runner, (peer_entered, peer_release)) = cold_runner(background, "peer", &kernels, &log);
     let (close_peer, peer_closed) = crossbeam_channel::bounded::<()>(1);
     let peer_kernels = Arc::clone(&kernels);
     let peer_thread = std::thread::spawn(move || {
@@ -2850,7 +2851,7 @@ fn multi_node_route_partial_cold_failure_discards_leader_stash_and_degrades_to_e
     let liveness = Liveness::new(Arc::new(|| {}));
     let remote = Remote::spawn(rank, channel, liveness).unwrap();
 
-    let (leader_runner, (leader_entered, leader_release)) = cold_runner("leader", &kernels, &log);
+    let (leader_runner, (leader_entered, leader_release)) = cold_runner(background, "leader", &kernels, &log);
     let group_wm = Watermark::new(GROUP, 2, Vec::new());
     let leader_worker = Arc::new(spawn(
         vec![Box::new(leader_runner)],
@@ -2931,7 +2932,7 @@ fn multi_node_route_partial_cold_failure_discards_leader_stash_and_degrades_to_e
 fn cold_capture_resumes_after_prepare_and_rollback_without_bricking() {
     let log = Log::default();
     let kernels = serving();
-    let (runner, (entered_rx, release_tx)) = cold_runner("rank-0", &kernels, &log);
+    let (runner, (entered_rx, release_tx)) = cold_runner(background, "rank-0", &kernels, &log);
     let watermark = Watermark::new(GROUP, 1, Vec::new());
     let worker = spawn(
         vec![Box::new(runner)],
@@ -3011,8 +3012,8 @@ fn single_node_multi_rank_tp_stages_cold_install_prevents_held_split_and_discard
     {
         let log = Log::default();
         let kernels = serving();
-        let (r0_runner, (r0_entered, r0_release)) = cold_runner("rank-0", &kernels, &log);
-        let (r1_runner, (r1_entered, r1_release)) = cold_runner("rank-1", &kernels, &log);
+        let (r0_runner, (r0_entered, r0_release)) = cold_runner(background, "rank-0", &kernels, &log);
+        let (r1_runner, (r1_entered, r1_release)) = cold_runner(background, "rank-1", &kernels, &log);
         let wm = Watermark::new(GROUP, 2, Vec::new());
         let w0 = Arc::new(spawn(
             vec![Box::new(r0_runner)],
@@ -3076,8 +3077,8 @@ fn single_node_multi_rank_tp_stages_cold_install_prevents_held_split_and_discard
     {
         let log = Log::default();
         let kernels = serving();
-        let (r0_runner, (r0_entered, r0_release)) = cold_runner("rank-0", &kernels, &log);
-        let (r1_runner, (r1_entered, r1_release)) = cold_runner("rank-1", &kernels, &log);
+        let (r0_runner, (r0_entered, r0_release)) = cold_runner(background, "rank-0", &kernels, &log);
+        let (r1_runner, (r1_entered, r1_release)) = cold_runner(background, "rank-1", &kernels, &log);
         let wm = Watermark::new(GROUP, 2, Vec::new());
         let w0 = Arc::new(spawn(
             vec![Box::new(r0_runner)],
@@ -3175,7 +3176,7 @@ fn multi_node_cold_ready_succeeds_when_peer_already_installed_bucket() {
     let liveness = Liveness::new(Arc::new(|| {}));
     let remote = Remote::spawn(rank, channel, liveness).unwrap();
 
-    let (leader_runner, (leader_entered, leader_release)) = cold_runner("leader", &kernels, &log);
+    let (leader_runner, (leader_entered, leader_release)) = cold_runner(background, "leader", &kernels, &log);
     let group_wm = Watermark::new(GROUP, 2, Vec::new());
     let leader_worker = Arc::new(spawn(
         vec![Box::new(leader_runner)],
@@ -3229,7 +3230,7 @@ fn remote_only_multi_node_route_stages_and_installs_cold_graphs_atomically() {
     let address = listener.endpoint().to_string();
 
     let spawn_peer = |name: &'static str, peer_rank: u32| {
-        let (runner, gate) = cold_runner(name, &kernels, &log);
+        let (runner, gate) = cold_runner(background, name, &kernels, &log);
         let (close_tx, close_rx) = crossbeam_channel::bounded::<()>(1);
         let addr = address.clone();
         let peer_kernels = Arc::clone(&kernels);
@@ -3320,7 +3321,7 @@ fn remote_only_multi_node_route_stages_and_installs_cold_graphs_atomically() {
 fn evict_unused_on_prepare_rollback_forces_peer_cold_ready_to_wait_for_recapture() {
     let log = Log::default();
     let kernels = serving();
-    let (runner, (entered_rx, release_tx)) = cold_runner("peer", &kernels, &log);
+    let (runner, (entered_rx, release_tx)) = cold_runner(background, "peer", &kernels, &log);
     let watermark = Watermark::new(GROUP, 1, Vec::new());
     let worker = spawn(
         vec![Box::new(runner)],
@@ -3433,7 +3434,7 @@ fn remote_only_multi_node_handles_partial_oom_lru_reentry_and_asymmetric_warmup(
         let address = listener.endpoint().to_string();
 
         let spawn_peer = |name: &'static str, peer_rank: u32| {
-            let (runner, gate) = cold_runner(name, &kernels, &log);
+            let (runner, gate) = cold_runner(background, name, &kernels, &log);
             let (close_tx, close_rx) = crossbeam_channel::bounded::<()>(1);
             let addr = address.clone();
             let peer_kernels = Arc::clone(&kernels);
@@ -3518,7 +3519,7 @@ fn remote_only_multi_node_handles_partial_oom_lru_reentry_and_asymmetric_warmup(
         let address = listener.endpoint().to_string();
 
         let spawn_capped_peer = |name: &'static str, peer_rank: u32| {
-            let (runner, gate) = cold_runner(name, &kernels, &log);
+            let (runner, gate) = cold_runner(background, name, &kernels, &log);
             runner.graphs.set_max_resident_graphs(Some(2));
             let (close_tx, close_rx) = crossbeam_channel::bounded::<()>(1);
             let addr = address.clone();
@@ -3651,7 +3652,7 @@ fn remote_only_multi_node_handles_partial_oom_lru_reentry_and_asymmetric_warmup(
             drop(worker);
         });
 
-        let (runner_b, (b_entered, b_release)) = cold_runner("peer-b", &kernels, &log);
+        let (runner_b, (b_entered, b_release)) = cold_runner(background, "peer-b", &kernels, &log);
         let (close_b, closed_b) = crossbeam_channel::bounded::<()>(1);
         let addr_b = address.clone();
         let kernels_b = Arc::clone(&kernels);
@@ -3905,7 +3906,7 @@ fn cross_host_stage_cold_drop_aborts_activation_preventing_graph_eager_split() {
     let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
     let address = listener.endpoint().to_string();
 
-    let (peer_runner, (peer_entered, peer_release)) = cold_runner("peer", &kernels, &log);
+    let (peer_runner, (peer_entered, peer_release)) = cold_runner(background, "peer", &kernels, &log);
     let (close_peer, peer_closed) = crossbeam_channel::bounded::<()>(1);
     let (park_peer_tx, park_peer_rx) = crossbeam_channel::bounded::<()>(1);
     let (peer_parked_tx, peer_parked_rx) = crossbeam_channel::bounded::<()>(1);
@@ -3957,7 +3958,7 @@ fn cross_host_stage_cold_drop_aborts_activation_preventing_graph_eager_split() {
     let liveness = Liveness::new(Arc::new(|| {}));
     let remote = Remote::spawn(rank, channel, liveness).unwrap();
 
-    let (leader_runner, (leader_entered, leader_release)) = cold_runner("leader", &kernels, &log);
+    let (leader_runner, (leader_entered, leader_release)) = cold_runner(background, "leader", &kernels, &log);
     let group_wm = Watermark::new(GROUP, 2, Vec::new());
     let leader_worker = Arc::new(spawn(
         vec![Box::new(leader_runner)],
@@ -4031,10 +4032,10 @@ fn threadless_cold_coordinator_does_not_block_sibling_groups_and_releases_group_
     let group_a = GroupId(31);
     let group_b = GroupId(32);
 
-    let (a0_runner, (a0_entered, a0_release)) = cold_runner("a0", &kernels, &log);
-    let (a1_runner, (a1_entered, a1_release)) = cold_runner("a1", &kernels, &log);
-    let (b0_runner, (b0_entered, b0_release)) = cold_runner("b0", &kernels, &log);
-    let (b1_runner, (b1_entered, b1_release)) = cold_runner("b1", &kernels, &log);
+    let (a0_runner, (a0_entered, a0_release)) = cold_runner(background, "a0", &kernels, &log);
+    let (a1_runner, (a1_entered, a1_release)) = cold_runner(background, "a1", &kernels, &log);
+    let (b0_runner, (b0_entered, b0_release)) = cold_runner(background, "b0", &kernels, &log);
+    let (b1_runner, (b1_entered, b1_release)) = cold_runner(background, "b1", &kernels, &log);
 
     let wm_a = Watermark::new(group_a, 2, Vec::new());
     let wm_b = Watermark::new(group_b, 2, Vec::new());
@@ -4153,7 +4154,7 @@ fn threadless_cold_coordinator_does_not_block_sibling_groups_and_releases_group_
 fn cold_capture_during_live_prepare_admits_new_serving_bucket_without_pause() {
     let log = Log::default();
     let kernels = serving();
-    let (runner, (entered_rx, release_tx)) = cold_runner("rank-0", &kernels, &log);
+    let (runner, (entered_rx, release_tx)) = cold_runner(background, "rank-0", &kernels, &log);
     let watermark = Watermark::new(GROUP, 1, Vec::new());
     let worker = spawn(
         vec![Box::new(runner)],
@@ -4240,7 +4241,7 @@ fn multi_node_transient_oom_discards_without_tombstone_and_recovers_on_next_batc
     let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
     let address = listener.endpoint().to_string();
 
-    let (peer_runner, (peer_entered, peer_release)) = cold_runner("peer", &kernels, &log);
+    let (peer_runner, (peer_entered, peer_release)) = cold_runner(background, "peer", &kernels, &log);
     let (close_peer, peer_closed) = crossbeam_channel::bounded::<()>(1);
     let peer_kernels = Arc::clone(&kernels);
     let peer_thread = std::thread::spawn(move || {
@@ -4267,7 +4268,7 @@ fn multi_node_transient_oom_discards_without_tombstone_and_recovers_on_next_batc
     let liveness = Liveness::new(Arc::new(|| {}));
     let remote = Remote::spawn(rank, channel, liveness).unwrap();
 
-    let (leader_runner, (leader_entered, leader_release)) = cold_runner("leader", &kernels, &log);
+    let (leader_runner, (leader_entered, leader_release)) = cold_runner(background, "leader", &kernels, &log);
     let group_wm = Watermark::new(GROUP, 2, Vec::new());
     let leader_worker = Arc::new(spawn(
         vec![Box::new(leader_runner)],
@@ -4353,8 +4354,8 @@ fn local_two_rank_discard_and_immediate_batch_requeue_activates_both_ranks() {
     for round in 0..8_u64 {
         let log = Log::default();
         let kernels = serving();
-        let (runner_a, (a_entered, a_release)) = cold_runner("rank-a", &kernels, &log);
-        let (runner_b, (b_entered, b_release)) = cold_runner("rank-b", &kernels, &log);
+        let (runner_a, (a_entered, a_release)) = cold_runner(background, "rank-a", &kernels, &log);
+        let (runner_b, (b_entered, b_release)) = cold_runner(background, "rank-b", &kernels, &log);
 
         let wm = Watermark::new(GROUP, 2, Vec::new());
         let worker_a = Arc::new(spawn(
@@ -4477,7 +4478,7 @@ fn remote_multi_rank_peer_asymmetric_warmup_defers_round_two_admit_after_discard
     let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
     let address = listener.endpoint().to_string();
 
-    let (fast_runner, (fast_entered, fast_release)) = cold_runner("peer-fast", &kernels, &log);
+    let (fast_runner, (fast_entered, fast_release)) = cold_runner(background, "peer-fast", &kernels, &log);
     let (warm_held_tx, warm_held_rx) = crossbeam_channel::unbounded::<u64>();
     let (warm_release_tx, warm_release_rx) = crossbeam_channel::bounded::<()>(0);
     let (close_peer, peer_closed) = crossbeam_channel::bounded::<()>(1);

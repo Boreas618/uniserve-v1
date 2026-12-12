@@ -1,6 +1,7 @@
 //! Multi-rank worker group, route, and buffer-pool queue-pair tests.
 
 use super::*;
+use platform::Background;
 
 /// The buffer pool's end of a queue pair of `registers` registers, and the engine's mapping of
 /// it that a group's sequences write the `completed` word into.
@@ -962,7 +963,7 @@ struct HeldArena {
 impl HeldArena {
     /// An arena of eight units of the device's allocation granularity on GPU 0, laid out for
     /// one appended context of one layer, in storage the process allocates for itself.
-    fn open() -> Self {
+    fn open(background: &Background) -> Self {
         use crate::storage::context::{ContextLayout, StateField};
         use crate::storage::pool::{CacheLayout, KvCacheConfig, KvStorage};
 
@@ -1033,7 +1034,7 @@ impl HeldArena {
     }
 
     /// The bytes of page `index`, once the arena's stream has run everything queued on it.
-    fn read(&self, index: u64) -> Vec<u8> {
+    fn read(&self, background: &Background, index: u64) -> Vec<u8> {
         let mut bytes = vec![0_u8; PAGE_BYTES as usize];
         self.stream.synchronize().unwrap();
         let page = self.base.slice(index * PAGE_BYTES, PAGE_BYTES).unwrap();
@@ -1073,8 +1074,8 @@ impl HeldArena {
 /// refilled on a stream of its own, as the buffer pool may then return it and a host tier's load
 /// write it. Returns the batch's submission, which has ended, whether `completed` reached the
 /// batch while its move was held, and the moved page's bytes.
-fn carry_a_held_move(batch: ScheduleOutput) -> (Submission, bool, Vec<u8>) {
-    let arena = HeldArena::open();
+fn carry_a_held_move(background: &Background, batch: ScheduleOutput) -> (Submission, bool, Vec<u8>) {
+    let arena = HeldArena::open(background);
     arena.fill(SOURCE, 0x11);
     arena.fill(TARGET, 0);
 
@@ -1131,7 +1132,7 @@ fn carry_a_held_move(batch: ScheduleOutput) -> (Submission, bool, Vec<u8>) {
         submission.wait_timeout(LONG).is_some(),
         "the batch did not end once its move ran"
     );
-    let bytes = arena.read(TARGET);
+    let bytes = arena.read(background, TARGET);
     worker.close().unwrap();
     (submission, passed, bytes)
 }
@@ -1146,7 +1147,7 @@ fn a_batch_with_no_rows_ends_only_once_the_move_it_carries_was_copied() {
     let mut empty = batch(1, "decode", 0);
     empty.requests.clear();
 
-    let (submission, passed, bytes) = carry_a_held_move(empty);
+    let (submission, passed, bytes) = carry_a_held_move(background, empty);
     assert!(
         bytes.iter().all(|byte| *byte == 0x11),
         "the moved page holds bytes written into its source after `completed` passed the \
@@ -1171,7 +1172,7 @@ fn a_batch_with_no_rows_ends_only_once_the_move_it_carries_was_copied() {
 #[test]
 #[ignore = "[hw:gpu1] requires a GPU"]
 fn a_failed_batch_ends_only_once_the_move_it_carries_was_copied() {
-    let (submission, passed, bytes) = carry_a_held_move(batch(REFUSED, "decode", 1));
+    let (submission, passed, bytes) = carry_a_held_move(background, batch(REFUSED, "decode", 1));
     assert!(
         bytes.iter().all(|byte| *byte == 0x11),
         "the moved page holds bytes written into its source after `completed` passed the \

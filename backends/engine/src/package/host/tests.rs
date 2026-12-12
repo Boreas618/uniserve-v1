@@ -863,7 +863,7 @@ fn derived_open_weights_are_retained_by_provenance_and_reused_across_opens() {
         }
 
         fn derive(
-            &self,
+            &self, background: &Background,
             outputs: &[(&WeightKey, &Shape)],
             write: &mut dyn FnMut(&[Tensor]) -> weights::Result<()>,
         ) -> weights::Result<Vec<Tensor>> {
@@ -1102,7 +1102,7 @@ fn derived_open_weights_are_retained_by_provenance_and_reused_across_opens() {
         let _: () = call(&mut objects, (top, TENSOR), 4, &()).unwrap().unwrap();
         ops::end_call("test_pack", ops::PACKAGE, (0, 0)).unwrap();
 
-        service::lock(&host).finalize_open().unwrap();
+        service::lock(&host).finalize_open(background).unwrap();
         let open_launches = ctx.take_launches();
         service::lock(&host).end_lending(objects.handles_mut());
 
