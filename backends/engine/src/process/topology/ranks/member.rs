@@ -275,7 +275,7 @@ impl ModelRunner {
         let built = crate::package::module(&config.builtins)?;
         let module = config
             .package
-            .as_ref()
+            .as_deref()
             .map(crate::package::module)
             .transpose()?;
         let checkpoint = weights::Checkpoint::config_only(self.checkpoint());

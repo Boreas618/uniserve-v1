@@ -180,17 +180,21 @@ struct RegionState {
 
 /// Scope-local budget and private VMM segment pool for one device.
 ///
-/// The process default scope lives in [`DeviceEntry::default_scope`] (owning live serving's
-/// [`StorageTag::Private`] budget). An isolated [`PrivateScope`] allocates its own `ScopeEntry`
-/// per touched device so colocated in-process sanitizer runs book exclusively under
-/// [`StorageTag::Sanitizer`] without ever colliding with or charging live serving's quota, while
-/// still sharing device-wide physical NVML counters (`nvml_counted_bytes`,
-/// `isolated_driver_bytes`) and the exclusive device window lock on [`DeviceEntry`].
+/// The process default scope lives in [`DeviceEntry::default_scope`] and books the private
+/// storage no serving scope owns. A serving [`PrivateScope`] ([`PrivateScope::serving`]) allocates
+/// its own `ScopeEntry` per touched device, so one epoch of a resident engine process books its
+/// [`StorageTag::Private`] storage under its own backend while its driver memory is measured with
+/// the whole process ([`StorageTag::Process`]). An isolated [`PrivateScope`] ([`PrivateScope::new`])
+/// allocates its own `ScopeEntry` per touched device so colocated in-process sanitizer runs book
+/// exclusively under [`StorageTag::Sanitizer`] without ever colliding with or charging live
+/// serving's quota. Every scope shares the device-wide physical NVML counters
+/// (`nvml_counted_bytes`, `isolated_driver_bytes`) and the exclusive device window lock on
+/// [`DeviceEntry`].
 struct ScopeEntry {
     device: DeviceId,
     isolated: bool,
-    /// Owning [`DeviceEntry`] captured when an isolated [`PrivateScope`] creates this entry (`None`
-    /// for [`DeviceEntry::default_scope`] to avoid an `Arc` cycle). Keeping the owner directly lets
+    /// Owning [`DeviceEntry`] captured when a [`PrivateScope`] creates this entry (`None` for
+    /// [`DeviceEntry::default_scope`] to avoid an `Arc` cycle). Keeping the owner directly lets
     /// cross-thread drops update `isolated_driver_bytes` on the exact originating device state.
     device_entry: Option<Arc<DeviceEntry>>,
     /// Delta-measured driver bytes attributed to this isolated scope on `device` (unused for the
@@ -322,6 +326,13 @@ pub(crate) struct DeviceEntry {
     serving_driver_delta: AtomicI64,
     /// Default process-wide serving scope for this device (`isolated == false`).
     default_scope: Arc<ScopeEntry>,
+    /// The serving scope that books, in place of the default scope, the private storage of the
+    /// threads that run in no scope ([`set_process_scope`]).
+    process_scope: Mutex<Option<std::sync::Weak<PrivateScopeInner>>>,
+    /// Every other live scope that touched this device ([`PrivateScope`]), so the end of any
+    /// measurement window tears down the empty segments each scope deferred while a window was
+    /// open, whichever scope opened the window.
+    scopes: Mutex<Vec<std::sync::Weak<ScopeEntry>>>,
     /// Process-local exclusive device window lock held across local `cuMemCreate` and
     /// `MeasuredWindow` calls so concurrent measurements never race on the same device.
     window: (Mutex<bool>, std::sync::Condvar),
@@ -356,6 +367,8 @@ impl DeviceEntry {
             process_bytes: AtomicU64::new(0),
             serving_driver_delta: AtomicI64::new(0),
             default_scope: Arc::new(ScopeEntry::new(device, false, None)),
+            process_scope: Mutex::new(None),
+            scopes: Mutex::new(Vec::new()),
             window: (Mutex::new(false), std::sync::Condvar::new()),
         }
     }
@@ -366,6 +379,7 @@ impl DeviceEntry {
         self.isolated_driver_bytes.store(0, Ordering::Release);
         self.process_bytes.store(0, Ordering::Release);
         self.serving_driver_delta.store(0, Ordering::Release);
+        *lock(&self.process_scope) = None;
         self.default_scope.reset();
     }
 
@@ -376,21 +390,43 @@ impl DeviceEntry {
 
     fn drain_pending_unmaps(&self) {
         self.default_scope.drain_pending_unmaps();
+        let scopes: Vec<Arc<ScopeEntry>> = {
+            let mut scopes = lock(&self.scopes);
+            scopes.retain(|scope| scope.strong_count() > 0);
+            scopes.iter().filter_map(std::sync::Weak::upgrade).collect()
+        };
+        for scope in scopes {
+            scope.drain_pending_unmaps();
+        }
+    }
+
+    fn track_scope(&self, scope: &Arc<ScopeEntry>) {
+        let mut scopes = lock(&self.scopes);
+        scopes.retain(|tracked| tracked.strong_count() > 0);
+        scopes.push(Arc::downgrade(scope));
     }
 }
 
 struct PrivateScopeInner {
+    /// Whether the scope's driver memory is measured apart from the serving process
+    /// ([`PrivateScope::new`]) or with it ([`PrivateScope::serving`]).
+    isolated: bool,
     entries: Mutex<BTreeMap<i32, Arc<ScopeEntry>>>,
 }
 
 impl PrivateScopeInner {
     fn entry_for(&self, device: DeviceId) -> Arc<ScopeEntry> {
         let mut entries = lock(&self.entries);
-        Arc::clone(
-            entries.entry(device.0).or_insert_with(|| {
-                Arc::new(ScopeEntry::new(device, true, Some(entry_for(device))))
-            }),
-        )
+        Arc::clone(entries.entry(device.0).or_insert_with(|| {
+            let device_entry = entry_for(device);
+            let scope = Arc::new(ScopeEntry::new(
+                device,
+                self.isolated,
+                Some(Arc::clone(&device_entry)),
+            ));
+            device_entry.track_scope(&scope);
+            scope
+        }))
     }
 }
 
@@ -404,13 +440,19 @@ impl Drop for PrivateScopeInner {
     }
 }
 
-/// Isolated thread-scoped private VMM pool and [`StorageAccounting`] domain.
+/// Thread-scoped private VMM pool and [`StorageAccounting`] domain.
 ///
 /// Entering a [`PrivateScope`] routes [`register`], [`reserve`], [`allocate`], and
 /// [`MeasuredWindow`] on the current thread into an independent per-device budget and VMM segment
-/// pool (for example, an in-process sanitizer session bounded by `sanitizer.memory_limit`) without
-/// interfering with live serving's process-wide [`StorageTag::Private`] / [`StorageTag::Process`]
-/// ledger, while still coordinating device-wide NVML counters and measurement windows cleanly.
+/// pool, while still coordinating device-wide NVML counters and measurement windows. A
+/// reservation remembers the scope it was booked in, so it is released there from any thread.
+///
+/// - An isolated scope ([`PrivateScope::new`], for example an in-process sanitizer session bounded
+///   by `sanitizer.memory_limit`) also measures its driver memory apart from live serving and
+///   books it with its private storage under [`StorageTag::Sanitizer`].
+/// - A serving scope ([`PrivateScope::serving`], one per epoch of a resident engine process) books
+///   only its private storage apart: its measurement windows settle the process's driver memory
+///   ([`StorageTag::Process`]) exactly as the default scope's do.
 #[derive(Clone)]
 pub struct PrivateScope(Arc<PrivateScopeInner>);
 
@@ -424,6 +466,16 @@ impl PrivateScope {
     /// Creates a fresh isolated private-accounting scope.
     pub fn new() -> Self {
         Self(Arc::new(PrivateScopeInner {
+            isolated: true,
+            entries: Mutex::new(BTreeMap::new()),
+        }))
+    }
+
+    /// Creates a fresh serving scope: its private storage has a budget and a backend of its own,
+    /// and its driver memory belongs to the serving process like the default scope's.
+    pub fn serving() -> Self {
+        Self(Arc::new(PrivateScopeInner {
+            isolated: false,
             entries: Mutex::new(BTreeMap::new()),
         }))
     }
@@ -482,18 +534,59 @@ thread_local! {
     static ACTIVE_SCOPE: RefCell<Option<Arc<PrivateScopeInner>>> = const { RefCell::new(None) };
 }
 
-/// Returns a clone of the calling thread's active isolated [`PrivateScope`], or `None` when
-/// running in the default process-wide serving scope.
+/// Returns a clone of the calling thread's active [`PrivateScope`], or `None` when running in the
+/// process default scope.
 pub fn current_scope() -> Option<PrivateScope> {
     ACTIVE_SCOPE.with(|slot| slot.borrow().as_ref().cloned().map(PrivateScope))
 }
 
+/// Spawns `body` on `threads` inside the [`PrivateScope`] active on the calling thread, with a
+/// background capability of its own admitted as the caller's ([`Background::spawn_in`]).
+///
+/// The active scope is thread-local, so a helper thread that the platform starts for its caller
+/// would otherwise reserve, allocate and measure in the process default scope: an in-process
+/// sanitizer's storage would then be booked as live serving's [`StorageTag::Private`] inside the
+/// deployment's quota rather than under [`StorageTag::Sanitizer`]. A helper thread that does
+/// private VMM work on its caller's behalf is started here, so the work is booked exactly where
+/// the caller's own would be.
+///
+/// # Panics
+///
+/// When the operating system refuses the thread, as [`std::thread::Scope::spawn`] does.
+pub fn spawn_in_scope<'scope, T: Send + 'scope>(
+    background: &Background,
+    threads: &'scope std::thread::Scope<'scope, '_>,
+    body: impl FnOnce(&Background) -> T + Send + 'scope,
+) -> std::thread::ScopedJoinHandle<'scope, T> {
+    let scope = current_scope();
+    background.spawn_in(threads, move |background| {
+        let _entered = scope.as_ref().map(PrivateScope::enter);
+        body(background)
+    })
+}
+
 fn active_scope_entry(device: DeviceId) -> Arc<ScopeEntry> {
     let scoped = ACTIVE_SCOPE.with(|slot| slot.borrow().as_ref().cloned());
-    match scoped {
-        Some(scope) => scope.entry_for(device),
-        None => Arc::clone(&entry_for(device).default_scope),
+    if let Some(scope) = scoped {
+        return scope.entry_for(device);
     }
+    let device_entry = entry_for(device);
+    let process = lock(&device_entry.process_scope)
+        .as_ref()
+        .and_then(std::sync::Weak::upgrade);
+    match process {
+        Some(scope) => scope.entry_for(device),
+        None => Arc::clone(&device_entry.default_scope),
+    }
+}
+
+/// Makes `scope` book the private storage of the threads that run in no scope on `device`, in
+/// place of the default scope, or ends that with `None`. A serving engine process sets the scope of
+/// its newest epoch, so that a helper thread's storage (a collective's buffers, a copy engine's
+/// staging) is booked under that epoch with the epoch's own private storage, not apart from it. A
+/// reservation stays with the scope it was booked in, whichever scope is set later.
+pub fn set_process_scope(device: DeviceId, scope: Option<&PrivateScope>) {
+    *lock(&entry_for(device).process_scope) = scope.map(|scope| Arc::downgrade(&scope.0));
 }
 
 enum ReleaseCommand {
@@ -751,6 +844,20 @@ fn install_backend(
 /// current cumulative total so the ledger starts exact without blocking concurrent readers on RPC.
 pub fn register(device: DeviceId, backend: Arc<dyn StorageAccounting>) -> Result<AccountingGuard> {
     let scope = active_scope_entry(device);
+    install_backend(&scope, device, backend, false)?
+        .ok_or_else(|| Error::invalid("unconditional accounting registration unexpectedly skipped"))
+}
+
+/// Registers the [`StorageAccounting`] backend for `device` in the process default scope, whichever
+/// scope the calling thread is in.
+///
+/// The default scope books the private storage that no serving scope owns, and its backend is the
+/// one the measurement windows of serving scopes settle the process's driver memory through.
+pub fn register_default(
+    device: DeviceId,
+    backend: Arc<dyn StorageAccounting>,
+) -> Result<AccountingGuard> {
+    let scope = Arc::clone(&entry_for(device).default_scope);
     install_backend(&scope, device, backend, false)?
         .ok_or_else(|| Error::invalid("unconditional accounting registration unexpectedly skipped"))
 }
@@ -1279,35 +1386,57 @@ pub fn allocate(
     })
 }
 
-/// Samples raw driver-attributed bytes on `device` across the whole process, excluding
-/// `created_bytes` and `nvml_counted_bytes` (retaining both serving and isolated-scope driver
-/// bytes so isolated-scope NVML deltas measure exact incremental driver allocations).
-fn sample_raw_driver_bytes(device: DeviceId) -> Result<Option<u64>> {
+/// The driver-internal bytes of this whole process on `device` out of `nvml_process`, NVML's
+/// usage of the process there: everything but its `cuMemCreate` physical allocations
+/// (`created_bytes`) and the private VMM pages every scope maps (`nvml_counted_bytes`). It keeps
+/// the driver bytes of isolated scopes, so an isolated scope's NVML deltas measure its own driver
+/// allocations exactly.
+fn raw_driver_bytes(device: DeviceId, nvml_process: u64) -> u64 {
+    nvml_process
+        .saturating_sub(crate::created_bytes(device))
+        .saturating_sub(nvml_counted_bytes(device))
+}
+
+/// The driver-internal bytes live serving holds on `device` out of `nvml_process`, NVML's usage
+/// of this process there: its CUDA context, loaded modules, instantiated graphs and communicator
+/// state, which [`StorageTag::Process`] books.
+///
+/// The figure leaves out the `cuMemCreate` physical allocations (`created_bytes`), the private
+/// VMM pages every scope maps (`nvml_counted_bytes`), and the driver bytes the active isolated
+/// [`PrivateScope`]s settled: a colocated sanitizer books those under
+/// [`StorageTag::Sanitizer`] itself, so counting them here too would book them twice, once inside
+/// the deployment's quota.
+pub fn serving_driver_bytes(device: DeviceId, nvml_process: u64) -> u64 {
+    let isolated = entry_for(device)
+        .isolated_driver_bytes
+        .load(Ordering::Acquire);
+    raw_driver_bytes(device, nvml_process).saturating_sub(isolated)
+}
+
+/// Samples NVML's usage of this process on `device` and passes it through `figure`; `Ok(None)`
+/// when NVML is unavailable or the device is gone, and a figure of 0 when NVML attributes no
+/// usage to the process.
+fn sample_process(device: DeviceId, figure: fn(DeviceId, u64) -> u64) -> Result<Option<u64>> {
     let Some(nvml) = shared_nvml()? else {
         return Ok(None);
     };
     match nvml.process_storage(device) {
-        Ok(total) => {
-            let retained = crate::created_bytes(device);
-            let private = nvml_counted_bytes(device);
-            Ok(Some(total.saturating_sub(retained).saturating_sub(private)))
-        }
+        Ok(total) => Ok(Some(figure(device, total))),
         Err(Error::ProcessNotFound { .. }) => Ok(Some(0)),
         Err(Error::Driver { code, .. }) if code == sys::CUDA_ERROR_NO_DEVICE as i32 => Ok(None),
         Err(err) => Err(err),
     }
 }
 
-/// Samples serving driver-attributed bytes on `device`, excluding `created_bytes`,
-/// `nvml_counted_bytes`, and any driver bytes owned by active isolated [`PrivateScope`]s.
+/// Samples raw driver-attributed bytes on `device` across the whole process
+/// ([`raw_driver_bytes`]), serving and isolated scopes together.
+fn sample_raw_driver_bytes(device: DeviceId) -> Result<Option<u64>> {
+    sample_process(device, raw_driver_bytes)
+}
+
+/// Samples serving driver-attributed bytes on `device` ([`serving_driver_bytes`]).
 fn sample_driver_bytes(device: DeviceId) -> Result<Option<u64>> {
-    let Some(raw) = sample_raw_driver_bytes(device)? else {
-        return Ok(None);
-    };
-    let isolated = entry_for(device)
-        .isolated_driver_bytes
-        .load(Ordering::Acquire);
-    Ok(Some(raw.saturating_sub(isolated)))
+    sample_process(device, serving_driver_bytes)
 }
 
 /// Process-wide driver-memory conservation snapshot captured before an out-of-window collective
@@ -2214,6 +2343,84 @@ mod tests {
             assert_eq!(reserved_bytes(dev_err), 0);
             assert_eq!(backend_err.server_bytes(), 0);
         })
+    }
+
+    /// A helper thread started through `spawn_in_scope` books its private storage in the scope of
+    /// the thread that started it, and its release lowers that scope, never the default scope.
+    #[test]
+    fn helper_thread_books_private_storage_in_its_caller_scope() {
+        crate::background::run(crate::Admission::Immediate, |background| {
+        let test_scope = TestDeviceScope::new();
+        let _test_entered = test_scope.enter();
+        let dev = DeviceId(0);
+        let sanitizer = PrivateScope::new();
+        let sanitizer_backend = Arc::new(MockAccounting::new(100_000, vec![]));
+
+        let reservation = {
+            let _entered = sanitizer.enter();
+            let _registered = register(
+                dev,
+                Arc::clone(&sanitizer_backend) as Arc<dyn StorageAccounting>,
+            )
+            .unwrap();
+            std::thread::scope(|threads| {
+                spawn_in_scope(background, threads, |_| {
+                    reserve(dev, 2_048, NvmlPresence::Counted)
+                })
+                .join()
+                .unwrap()
+            })
+            .unwrap()
+        };
+
+        assert_eq!(sanitizer.reserved_bytes(dev), 2_048);
+        assert_eq!(reserved_bytes(dev), 0);
+
+        drop(reservation);
+        flush_releases(background);
+        assert_eq!(sanitizer.reserved_bytes(dev), 0);
+        assert_eq!(reserved_bytes(dev), 0);
+        })
+    }
+
+    /// Live serving's process figure leaves out what a colocated sanitizer's isolated scope settled
+    /// as its own driver memory, which that scope books under `StorageTag::Sanitizer`, so the
+    /// bytes are booked once and never inside the deployment's quota; they come back to serving's
+    /// figure only as the scope gives them up.
+    #[test]
+    fn serving_driver_bytes_leave_out_an_isolated_scope_driver_memory() {
+        let test_scope = TestDeviceScope::new();
+        let _test_entered = test_scope.enter();
+        let dev = DeviceId(0);
+        crate::context::device_state(dev).add_created_bytes(10_000);
+        let pages = reserve(dev, 2_000, NvmlPresence::Counted).unwrap();
+        pages.mark_nvml_live();
+
+        // NVML states 50 000 bytes for the process: 10 000 created, 2 000 private pages, and
+        // 38 000 of driver memory, all of it serving's while no isolated scope settled any.
+        assert_eq!(serving_driver_bytes(dev, 50_000), 38_000);
+
+        let sanitizer = PrivateScope::new();
+        let sanitizer_backend = Arc::new(MockAccounting::new(100_000, vec![]));
+        {
+            let _entered = sanitizer.enter();
+            let _registered = register(
+                dev,
+                Arc::clone(&sanitizer_backend) as Arc<dyn StorageAccounting>,
+            )
+            .unwrap();
+            let window = MeasuredWindow::enter_for_test(dev, StorageTag::Process, 0, None).unwrap();
+            window.settle_total(15_000).unwrap();
+        }
+
+        // The sanitizer's communicator and modules grew NVML's figure by 15 000 bytes.
+        assert_eq!(sanitizer.driver_bytes(dev), 15_000);
+        assert_eq!(serving_driver_bytes(dev, 65_000), 38_000);
+
+        sanitizer.reset_driver_bytes(dev);
+        assert_eq!(serving_driver_bytes(dev, 50_000), 38_000);
+        assert_eq!(serving_driver_bytes(dev, 65_000), 53_000);
+        drop(pages);
     }
 
     #[test]

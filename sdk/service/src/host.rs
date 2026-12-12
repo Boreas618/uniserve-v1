@@ -33,7 +33,7 @@ use rustix::fs::FlockOperation;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::checkpoint::{Checkpointable, FdTable};
+use crate::checkpoint::{Checkpointable, FdTable, Inheritance};
 use crate::readiness::Readiness;
 
 /// The mode of a service's socket and lock files: its owner alone.
@@ -67,21 +67,29 @@ fn flock(file: &File, operation: FlockOperation) -> io::Result<bool> {
 }
 
 /// Removes a service's published readiness record and socket on drop unless disarmed by
-/// [`SocketLock::disarm`] or [`Checkpointable::checkpoint`].
+/// [`SocketLock::disarm`] or [`Checkpointable::checkpoint`], or restored under an
+/// [`Inheritance`] this process does not own yet.
 #[derive(Debug)]
-struct SocketCleanup(Option<PathBuf>);
+struct SocketCleanup {
+    socket: Option<PathBuf>,
+    /// `None` for a socket this process bound or took over by its descriptor.
+    inheritance: Option<Inheritance>,
+}
 
 impl SocketCleanup {
     fn new(socket: PathBuf) -> Self {
-        Self(Some(socket))
+        Self {
+            socket: Some(socket),
+            inheritance: None,
+        }
     }
 
     fn socket(&self) -> Option<&Path> {
-        self.0.as_deref()
+        self.socket.as_deref()
     }
 
     fn disarm(&mut self) {
-        self.0 = None;
+        self.socket = None;
     }
 }
 
@@ -89,7 +97,15 @@ impl Drop for SocketCleanup {
     /// The owner removes its socket and its record when it stops, so a later server binds a
     /// fresh socket and no reader finds the record of a server that is gone.
     fn drop(&mut self) {
-        if let Some(socket) = self.0.as_ref() {
+        // A socket restored from a predecessor that still serves is the predecessor's.
+        if self
+            .inheritance
+            .as_ref()
+            .is_some_and(|inheritance| !inheritance.owns())
+        {
+            return;
+        }
+        if let Some(socket) = self.socket.as_ref() {
             let _ = std::fs::remove_file(beside(socket, "ready"));
             let _ = std::fs::remove_file(socket);
         }
@@ -171,9 +187,11 @@ impl SocketLock {
     }
 }
 
+/// A restored lock removes its socket and record only once its [`Inheritance`] is this
+/// process's.
 impl Checkpointable for SocketLock {
     type Snapshot = SocketLockSnapshot;
-    type Context = ();
+    type Context = Inheritance;
     type Error = io::Error;
 
     fn checkpoint(self, fds: &mut FdTable) -> io::Result<SocketLockSnapshot> {
@@ -186,9 +204,15 @@ impl Checkpointable for SocketLock {
         Ok(SocketLockSnapshot { fd, socket })
     }
 
-    fn restore(snap: SocketLockSnapshot, fds: &mut FdTable, _ctx: &()) -> io::Result<Self> {
+    fn restore(
+        snap: SocketLockSnapshot,
+        fds: &mut FdTable,
+        inheritance: &Inheritance,
+    ) -> io::Result<Self> {
         let file = fds.take(snap.fd)?;
-        Ok(Self::from_fd(file, snap.socket))
+        let mut lock = Self::from_fd(file, snap.socket);
+        lock.cleanup.inheritance = Some(inheritance.clone());
+        Ok(lock)
     }
 }
 
@@ -542,12 +566,42 @@ mod tests {
         assert!(socket.exists(), "checkpoint must leave the socket in place");
         assert_eq!(running::<u32>(&socket).unwrap(), Some(published));
 
-        let restored = SocketLock::restore(snap, &mut fds, &()).unwrap();
+        let inheritance = Inheritance::new();
+        let restored = SocketLock::restore(snap, &mut fds, &inheritance).unwrap();
         assert!(
             own(&socket).unwrap().is_none(),
             "restored lock stays exclusive"
         );
+        inheritance.serve();
         drop(restored);
         assert!(!socket.exists(), "dropping restored lock removes socket");
+    }
+
+    /// A lock restored by a successor that never serves leaves the predecessor's socket and
+    /// readiness record in place: a client that reads the record and connects by the path
+    /// afterwards reaches the predecessor.
+    #[test]
+    fn a_lock_restored_by_a_successor_that_never_serves_leaves_the_socket_to_its_owner() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("service.sock");
+        let Bound::Owner { listener, starting } = bind::<u32>(&socket).unwrap() else {
+            panic!("first server owns the socket");
+        };
+        let published = record(&socket);
+        let lock = starting.finish(&published).unwrap();
+
+        let mut fds = FdTable::new();
+        fds.push(lock.duplicate().unwrap());
+        let snap = SocketLockSnapshot {
+            fd: 0,
+            socket: socket.clone(),
+        };
+        let restored = SocketLock::restore(snap, &mut fds, &Inheritance::new()).unwrap();
+        drop(restored);
+
+        assert_eq!(running::<u32>(&socket).unwrap(), Some(published));
+        std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        drop(listener);
+        drop(lock);
     }
 }

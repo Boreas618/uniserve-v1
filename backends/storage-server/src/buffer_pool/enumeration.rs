@@ -1049,6 +1049,7 @@ impl Driver {
                 group: GroupId(group),
                 keys: vec![key()],
                 tier: Medium::Host,
+                reservation: None,
             },
             Step::Evict => Request::Evict { keys: vec![key()] },
             Step::Release(o, mask) => Request::Release {
@@ -1137,6 +1138,7 @@ impl Driver {
                 group: GroupId(0),
                 keys: vec![key()],
                 tier: Medium::Remote,
+                reservation: None,
             },
             Step::Advance(client, group) => {
                 let completed = self
@@ -1248,7 +1250,7 @@ impl Driver {
                 };
                 // Capture `stated_input` against the pre-state before mutating `driver.pool` so
                 // session names match `tools/verification/buffer-pool/scripts/steps.py`.
-                let pre_pool = super::serde_image::to_vec(&self.driver.pool).ok();
+                let pre_pool = super::serde_image::to_newest(&self.driver.pool).ok();
                 let pre_names = self.driver.names.clone();
                 match self.driver.apply(step) {
                     Ok(input) => {
@@ -1294,7 +1296,7 @@ impl Driver {
 
         let capture = |m: &StepMachine| Snapshot {
             identity: m.driver.identity(),
-            image: super::serde_image::to_vec(&m.driver.pool).unwrap_or_default(),
+            image: super::serde_image::to_newest(&m.driver.pool).unwrap_or_default(),
             copies: m.driver.copies,
             number: m.driver.number,
             names: m.driver.names.clone(),

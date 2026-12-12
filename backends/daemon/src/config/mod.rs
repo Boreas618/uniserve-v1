@@ -817,11 +817,11 @@ pub fn engine_config(config: &Config) -> anyhow::Result<proto::config::EngineCon
         chat: chat(&config.checkpoint.chat)?,
         profiling: config.diagnostics.profiling.clone(),
         kv_events: config.diagnostics.kv_events.clone(),
-        package: config.engine.package.clone(),
+        package: config.engine.package.clone().map(std::sync::Arc::new),
         // A configuration no package was read for (one an earlier executable handed over, whose
         // engines run the built-in packages it compiled in, or a test's) names no built-in
         // packages: the empty package, which differs from every package read from a source tree.
-        builtins: config.engine.builtins.clone().unwrap_or_default(),
+        builtins: std::sync::Arc::new(config.engine.builtins.clone().unwrap_or_default()),
     };
     refuse_split_union(&engine)?;
     Ok(engine)
@@ -902,14 +902,38 @@ pub fn served_model_name(config: &Config) -> &str {
 ///
 /// Fails when `model` or `mem_fraction_static` is unset, `mem_fraction_static` lies outside
 /// (0, 1], a rank layout-shorthand option is stated with `worker_groups`, the
-/// server host or Unix socket path is blank, or
+/// server host or Unix socket path is blank,
 /// `video_config.max_seconds` lies outside the durations the video API
-/// admits.
+/// admits, or a deployment that caches prefixes without a host tier states no
+/// `kv_cache_config.host_gib` ([`validate_kv_cache`]).
 pub fn validate(config: &Config, stated: &Stated) -> anyhow::Result<()> {
     validate_checkpoints_and_adapters(config)?;
     validate_network_and_hosts(config)?;
     validate_compute_and_graphs(config, stated)?;
+    validate_kv_cache(config)?;
     validate_timeouts_and_updates(config)?;
+    Ok(())
+}
+
+/// Validates that a deployment that caches prefixes without a steady host tier
+/// (`kv_cache_config.prefix_caching` with `host_tier = false`) states the host
+/// memory its KV may take on each host (`kv_cache_config.host_gib`). Its
+/// updates offload the cached blocks a GPU memory shortfall gives up to
+/// temporary host storage instead of dropping them, and `host_gib` is the only
+/// statement of how much host memory that storage may take: no share of the
+/// host's memory stands in for it. A deployment with a host tier sizes it by
+/// `host_ratio` when `host_gib` is unset, and one that caches no prefix keeps
+/// nothing on the host, so neither needs it.
+fn validate_kv_cache(config: &Config) -> anyhow::Result<()> {
+    let kv = &config.engine.kv_cache;
+    anyhow::ensure!(
+        !kv.prefix_caching || kv.host_tier || kv.host_gib.is_some(),
+        "the package caches prefixes without a host tier (`kv_cache_config.host_tier = false`) \
+         and sets no `kv_cache_config.host_gib`: set `host_gib` in its \
+         `[package.metadata.hlse.kv_cache_config]` to the host memory, in GiB, the deployment's \
+         KV may take on each host, which an update's switch offloads the cached blocks a GPU \
+         memory shortfall gives up to"
+    );
     Ok(())
 }
 
@@ -1439,6 +1463,29 @@ mod tests {
         config.checkpoint.model = Some("org/model".to_owned());
         config.engine.mem_fraction_static = Some(0.7);
         config
+    }
+
+    /// A package that caches prefixes without a host tier is refused unless it states
+    /// `kv_cache_config.host_gib`, which bounds what its switches offload to the host; one with a
+    /// host tier, or one that caches no prefix, needs none.
+    #[test]
+    fn validate_requires_host_gib_for_prefix_caching_without_a_host_tier() {
+        let stated = Stated::default();
+
+        let mut unbudgeted = valid_config();
+        unbudgeted.engine.kv_cache.host_tier = false;
+        let err = validate(&unbudgeted, &stated).unwrap_err().to_string();
+        assert!(err.contains("kv_cache_config.host_gib"), "{err}");
+
+        let mut budgeted = unbudgeted.clone();
+        budgeted.engine.kv_cache.host_gib = Some(std::num::NonZeroU64::MIN);
+        validate(&budgeted, &stated).expect("a stated host_gib bounds the switch's host storage");
+
+        let mut uncached = unbudgeted.clone();
+        uncached.engine.kv_cache.prefix_caching = false;
+        validate(&uncached, &stated).expect("a deployment that caches no prefix keeps no host KV");
+
+        validate(&valid_config(), &stated).expect("a host tier is sized by host_ratio");
     }
 
     #[test]

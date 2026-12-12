@@ -606,6 +606,31 @@ LEMMA ContPendingR ==
   <1> QED
     BY <1>1, <1>6, <1>7 DEF WorldR
 
+(* The retirement record's cursor, error and ticket changed, or the        *)
+(* retirement ended with the epochs awaiting retirement changed: daemon     *)
+(* fields no fact reads.                                                    *)
+LEMMA RetirementFieldsR ==
+  ASSUME NEW b, NEW w, WorldR(w, b), NEW a, NEW e, NEW t, NEW x
+  PROVE  /\ WorldR([w EXCEPT !.d.retirement.cursor = a, !.d.retirement.err = e, !.d.retirement.ticket = t], b)
+         /\ WorldR([w EXCEPT !.d.retirement = NoRetirement, !.d.retire = IF e THEN @ ELSE @ \ x], b)
+  <1> DEFINE w1 == [w EXCEPT !.d.retirement.cursor = a, !.d.retirement.err = e, !.d.retirement.ticket = t]
+             w2 == [w EXCEPT !.d.retirement = NoRetirement, !.d.retire = IF e THEN @ ELSE @ \ x]
+  <1>1. WorldOK(w1) /\ WorldOK(w2)
+    BY RetirementFieldsW DEF WorldR
+  <1>2. DOMAIN w = {"d", "out"} /\ DOMAIN w.d = DFields
+    BY WorldFactsR
+  <1>3. /\ w1.out = w.out /\ w1.d.u = w.d.u /\ w1.d.active = w.d.active /\ w1.d.ended = w.d.ended
+        /\ w1.d.ticket = w.d.ticket /\ w1.d.cont = w.d.cont
+        /\ w2.out = w.out /\ w2.d.u = w.d.u /\ w2.d.active = w.d.active /\ w2.d.ended = w.d.ended
+        /\ w2.d.ticket = w.d.ticket /\ w2.d.cont = w.d.cont
+    BY <1>2 DEF DFields
+  <1>4. WorldR(w1, b)
+    BY <1>1, <1>3, FrameR DEF U
+  <1>5. WorldR(w2, b)
+    BY <1>1, <1>3, FrameR DEF U
+  <1> QED
+    BY <1>4, <1>5
+
 -----------------------------------------------------------------------------
 (* What the machine sends.                                                  *)
 
@@ -1997,9 +2022,11 @@ ApplyFactR(i) ==
     /\ \A j \in DOMAIN i.launches : i.launches[j].launch \in Launches /\ Info[i.launches[j].launch].kind = "target"
 
 (* The state an input's operators start from: for an apply taken while no  *)
-(* update is active, the update it activates.                               *)
+(* update and no retirement is in flight, the update it activates.          *)
 ActBase(x, input) ==
-    IF input.k = "apply" /\ ~x.active THEN [x EXCEPT !.active = TRUE, !.u = NewUpdate(input, x)] ELSE x
+    IF input.k = "apply" /\ ~x.active /\ ~x.retirement.on
+    THEN [x EXCEPT !.active = TRUE, !.u = NewUpdate(input, x)]
+    ELSE x
 
 InputFactR(x, input) ==
     /\ input.k = "apply" => ApplyFactR(input) /\ (~x.active => x.cont.k = "none")
@@ -2021,9 +2048,10 @@ LEMMA BaseR ==
   <1> QED
     BY <1>1, <1>3 DEF WorldR
 
-(* An update activated in a state with none active and nothing ended.       *)
+(* An update activated in a state with none active, no retirement in       *)
+(* flight and nothing ended.                                                *)
 LEMMA ActivateR ==
-  ASSUME NEW x, DaemonOK(x), RollD(x, << >>), ~x.active, x.cont.k = "none",
+  ASSUME NEW x, DaemonOK(x), RollD(x, << >>), ~x.active, ~x.retirement.on, x.cont.k = "none",
          NEW input, input.k = "apply", ApplyOK(input), ApplyFactR(input),
          NEW w1, WorldOK(w1), w1.out = << >>, w1.d.active, w1.d.u = NewUpdate(input, x), w1.d.ended = x.ended,
          w1.d.ticket = x.ticket, w1.d.cont = x.cont
@@ -2178,6 +2206,28 @@ LEMMA ReleaseHeldSanitizersR ==
   <1> QED
     BY <1>1, <1>4 DEF ReleaseHeldSanitizers, FoldP
 
+(* The storage held for engines not proven ended, a daemon field no fact    *)
+(* reads: holding more keeps the update, the continuation, the ticket, the *)
+(* outputs and whether an update is active.                                 *)
+
+LEMMA HoldR ==
+  ASSUME NEW b, NEW w, WorldR(w, b), NEW pairs, NEW epochs
+  PROVE  /\ WorldR(Hold(w, pairs, epochs), b)
+         /\ U(Hold(w, pairs, epochs)) = U(w) /\ Hold(w, pairs, epochs).d.active = w.d.active
+         /\ Hold(w, pairs, epochs).d.cont = w.d.cont /\ Ticket(Hold(w, pairs, epochs)) = Ticket(w)
+         /\ Hold(w, pairs, epochs).out = w.out
+  <1> DEFINE x == [w EXCEPT !.d["held"] = w.d.held \cup {p \in pairs : p[1] \in epochs}]
+  <1>0. "held" \in DFields \ {"u", "cont", "retention", "active", "ended", "ticket"}
+    BY DEF DFields
+  <1>1. WorldR(x, b) /\ x.d.active = w.d.active
+    BY <1>0, DFieldR
+  <1>2. DOMAIN w = {"d", "out"} /\ DOMAIN w.d = DFields
+    BY WorldFactsR
+  <1>3. x.d.u = w.d.u /\ x.d.cont = w.d.cont /\ x.d.ticket = w.d.ticket /\ x.out = w.out
+    BY <1>2 DEF DFields
+  <1> QED
+    BY <1>1, <1>3 DEF Hold, U, Ticket
+
 LEMMA AbandonEndR ==
   ASSUME NEW b, NEW w, WorldR(w, b), w.d.active, NEW f, NEW stopped, NEW err, NEW reply
   PROVE  WorldR(AbandonEnd(w, f, stopped, err, reply), b)
@@ -2187,21 +2237,29 @@ LEMMA AbandonEndR ==
     BY DEF UFields, SeqUFields, TrackedU
   <1>2. WorldR(SetU(w, "retire", U(w).retire \cup {f.epoch}), b)
     BY <1>0, SetUR
+  <1>3. WorldR(Hold(w, UnprovenPairs(U(w), stopped), {f.epoch}), b)
+    BY HoldR
   <1> QED
-    BY <1>1, <1>2, GrowOnR, ReleaseHeldSanitizersR, SettleR DEF AbandonEnd
+    BY <1>1, <1>2, <1>3, GrowOnR, ReleaseHeldSanitizersR, SettleR DEF AbandonEnd
 
 LEMMA BeginAbandonR ==
   ASSUME NEW b, NEW w, WorldR(w, b), NEW steps, NEW f, FinishOK(f), f.k = "abandon", NEW stopped,
          U(w).phase = "abandoned"
   PROVE  WorldR(BeginWith(w, steps, f, stopped, AbandonEnd), b)
-  <1>1. \A k, s : WorldR(ClaimAsk(SetCont(w, ClaimsCont(k, 1, FALSE, f, Ticket(w), stopped, {})), s), b)
-    BY AbandonContR, ClaimAskR
   <1>0. w.d.active
     BY DEF WorldR, RollD, BaseOK, U
-  <1>2. WorldR(AbandonEnd(w, f, stopped, FALSE, FALSE), b)
-    BY <1>0, AbandonEndR
+  \* The claims begin from the world that holds the storage of the engines not proven ended, which
+  \* keeps the update, so its phase, and whether it is active.
+  <1>1. \A pairs, epochs : /\ WorldR(Hold(w, pairs, epochs), b) /\ Hold(w, pairs, epochs).d.active
+                           /\ U(Hold(w, pairs, epochs)).phase = "abandoned"
+    BY <1>0, HoldR
+  <1>2. \A x : WorldR(x, b) /\ U(x).phase = "abandoned" =>
+                \A k, s : WorldR(ClaimAsk(SetCont(x, ClaimsCont(k, 1, FALSE, f, Ticket(x), stopped, {})), s), b)
+    BY AbandonContR, ClaimAskR
+  <1>3. \A x : WorldR(x, b) /\ x.d.active => WorldR(AbandonEnd(x, f, stopped, FALSE, FALSE), b)
+    BY AbandonEndR
   <1> QED
-    BY <1>1, <1>2 DEF BeginWith
+    BY <1>1, <1>2, <1>3 DEF BeginWith
 
 LEMMA StartAbandonR ==
   ASSUME NEW b, NEW w, WorldR(w, b), NEW steps, NEW f, FinishOK(f), f.k = "abandon", NEW stopped,
@@ -2353,34 +2411,51 @@ LEMMA BeginClaimsR ==
     BY ProvenTargets DEF WorldR, EpochOn, U
   <1>2. Ticket(w) # 0
     BY DEF WorldR, RollD, BaseOK, KindsOK, GensOK, DueOK, PhaseOK, SafeOK, DeadOK, CommitOK, Ticket, U
+  \* The claims begin from the world that holds the storage of the engines not proven ended, which
+  \* keeps the update, the continuation, the ticket and whether an update is active.
+  <1>h. \A pairs, epochs : /\ WorldR(Hold(w, pairs, epochs), b) /\ U(Hold(w, pairs, epochs)) = U(w)
+                           /\ Hold(w, pairs, epochs).d.active = w.d.active
+                           /\ Hold(w, pairs, epochs).d.cont = w.d.cont
+                           /\ Ticket(Hold(w, pairs, epochs)) = Ticket(w)
+    BY HoldR
   \* Steps go out as claims of the steps as they are kept, on the same hosts: a rollback that
   \* keeps a target has a claim in flight.
-  <1>3. \A k, s : DOMAIN k = DOMAIN steps =>
-                    WorldR(ClaimAsk(SetCont(w, ClaimsCont(k, 1, FALSE, f, Ticket(w), stopped, {})), s), b)
-    <2> SUFFICES ASSUME NEW k, NEW s, DOMAIN k = DOMAIN steps
-                 PROVE  WorldR(ClaimAsk(SetCont(w, ClaimsCont(k, 1, FALSE, f, Ticket(w), stopped, {})), s), b)
+  <1>3. \A x : WorldR(x, b) /\ U(x) = U(w) /\ x.d.active = w.d.active /\ x.d.cont = w.d.cont
+                /\ Ticket(x) = Ticket(w) =>
+                   \A k, s : DOMAIN k = DOMAIN steps =>
+                             WorldR(ClaimAsk(SetCont(x, ClaimsCont(k, 1, FALSE, f, Ticket(x), stopped, {})), s), b)
+    <2> SUFFICES ASSUME NEW x, WorldR(x, b), U(x) = U(w), x.d.active = w.d.active, x.d.cont = w.d.cont,
+                        Ticket(x) = Ticket(w), NEW k, NEW s, DOMAIN k = DOMAIN steps
+                 PROVE  WorldR(ClaimAsk(SetCont(x, ClaimsCont(k, 1, FALSE, f, Ticket(x), stopped, {})), s), b)
       OBVIOUS
-    <2> DEFINE c == ClaimsCont(k, 1, FALSE, f, Ticket(w), stopped, {})
-    <2>1. /\ ContOK(c) /\ c.k = "claims" /\ c.finish = f /\ c.ticket = Ticket(w) /\ c.stopped = stopped
+    <2> DEFINE c == ClaimsCont(k, 1, FALSE, f, Ticket(x), stopped, {})
+    <2>1. /\ ContOK(c) /\ c.k = "claims" /\ c.finish = f /\ c.ticket = Ticket(x) /\ c.stopped = stopped
           /\ c.awaiting = {} /\ c.steps = k
       BY ClaimsContOK DEF ClaimsCont, NoCont
-    <2>2. WorldR(SetCont(w, c), b)
+    <2>2. EpochOn(x.d) = EpochOn(w.d) /\ x.d.active
+      BY DEF EpochOn, U
+    <2>3. WorldR(SetCont(x, c), b)
       <3> HIDE DEF c
       <3> QED
-        BY <1>1, <1>2, <2>1, SetContR
+        BY <1>1, <1>2, <2>1, <2>2, SetContR
     <2> HIDE DEF c
     <2> QED
-      BY <2>2, ClaimAskR DEF c
+      BY <2>3, ClaimAskR DEF c
   \* No step: the claims end at once, and a rollback then keeps no target.
-  <1>4. DOMAIN steps = {} => WorldR(ClaimsEnd(w, f, stopped, FALSE, FALSE), b)
-    <2> SUFFICES ASSUME DOMAIN steps = {} PROVE WorldR(ClaimsEnd(w, f, stopped, FALSE, FALSE), b)
+  <1>4. \A x : WorldR(x, b) /\ U(x) = U(w) /\ x.d.active = w.d.active /\ x.d.cont = w.d.cont =>
+                (DOMAIN steps = {} => WorldR(ClaimsEnd(x, f, stopped, FALSE, FALSE), b))
+    <2> SUFFICES ASSUME NEW x, WorldR(x, b), U(x) = U(w), x.d.active = w.d.active, x.d.cont = w.d.cont,
+                        DOMAIN steps = {}
+                 PROVE  WorldR(ClaimsEnd(x, f, stopped, FALSE, FALSE), b)
       OBVIOUS
     <2>1. f.k = "rollback" => U(w).tstaying = {}
       OBVIOUS
+    <2>2. EpochOn(x.d) = EpochOn(w.d) /\ Preparing(x.d) = Preparing(w.d) /\ x.d.active
+      BY DEF EpochOn, Preparing, U
     <2> QED
-      BY <1>1, <2>1, ClaimsEndR
+      BY <1>1, <2>1, <2>2, ClaimsEndR
   <1> QED
-    BY <1>3, <1>4, IsSeqEmpty DEF BeginClaims, BeginWith
+    BY <1>h, <1>3, <1>4, IsSeqEmpty DEF BeginClaims, BeginWith
 
 LEMMA StartClaimsR ==
   ASSUME NEW b, NEW w, WorldR(w, b), w.d.active, U(w).phase # "trial", NEW steps, NEW f, FinishOK(f), f.k \in FinishKinds, NEW stopped,
@@ -4186,13 +4261,33 @@ LEMMA UndeliveredR ==
       BY <1>a, <2>1 DEF SafeOut
     <2>3. {"phase", "form", "program", "nodes", "back"} \subseteq UFields \ {"untrusted"}
       BY DEF UFields
+    \* Marking the update untrusted keeps what the rollback's premises read.
+    <2> DEFINE x == FailsUntrusted(w)
+    <2>4. /\ WorldR(x, b) /\ x.d.active = w.d.active /\ x.out = w.out
+          /\ U(x).phase = u.phase /\ U(x).form = u.form /\ U(x).program = u.program /\ U(x).nodes = u.nodes
+      BY <2>3, FailsUntrustedR
+    <2>5. GenOn(x.d) = GenOn(w.d) /\ (x.d.active => U(x).phase \in {"switching", "trial"})
+      BY <2>4 DEF GenOn, U
+    <2>6. GenOn(x.d) => i \in DOMAIN U(x).nodes /\ SafeOut(U(x).nodes[i].launch, x.out)
+      BY <2>2, <2>4, <2>5
     <2> QED
-      BY <2>2, <2>3, FailsUntrustedR, RollBackR DEF GenOn, GenForm, U
+      BY <2>4, <2>5, <2>6, RollBackR
+  \* A target the command did not reach is of an epoch update, which counts no engine back.
   <1>2. i # 0 /\ at.target /\ u.phase \in {"switching", "trial"} => WorldR(RollBack(FailsUntrusted(w), i), b)
-    <2>1. {"phase", "form", "program"} \subseteq UFields \ {"untrusted"}
+    <2> SUFFICES ASSUME at.target, u.phase \in {"switching", "trial"}
+                 PROVE  WorldR(RollBack(FailsUntrusted(w), i), b)
+      OBVIOUS
+    <2> DEFINE x == FailsUntrusted(w)
+    <2>1. {"phase", "form"} \subseteq UFields \ {"untrusted"}
       BY DEF UFields
+    <2>2. WorldR(x, b) /\ U(x).phase = u.phase /\ U(x).form = u.form
+      BY <2>1, FailsUntrustedR
+    <2>3. u.form = "epoch"
+      BY <1>b
+    <2>4. ~GenOn(x.d) /\ (x.d.active => U(x).phase \in {"switching", "trial"})
+      BY <2>2, <2>3 DEF GenOn, U
     <2> QED
-      BY <1>b, <2>1, FailsUntrustedR, RollBackR DEF GenOn, GenForm, U
+      BY <2>2, <2>4, RollBackR
   <1>2a. u.phase = "preparing" => WorldR(Abandon(AbandonsUntrusted(w)), b)
     <2>1. "phase" \in UFields \ {"untrusted"}
       BY DEF UFields
@@ -4207,6 +4302,75 @@ LEMMA UndeliveredR ==
   <1> HIDE DEF at, i
   <1> QED
     BY <1>1, <1>2, <1>2a, <1>3, <1>4, <1>5 DEF Undelivered, at, i
+
+LEMMA ProveHeldR ==
+  ASSUME NEW b, NEW w, WorldR(w, b), NEW l
+  PROVE  WorldR(ProveHeld(w, l), b)
+  <1> DEFINE gone == {p \in w.d.held : p[2] = l}
+             left == w.d.held \ gone
+             freed == {p[1] : p \in gone} \ {p[1] : p \in left}
+             w1 == [w EXCEPT !.d["held"] = left]
+  <1>0. /\ {"held", "retire"} \subseteq DFields \ {"u", "cont", "retention", "active", "ended", "ticket"}
+        /\ DOMAIN w = {"d", "out"} /\ DOMAIN w.d = DFields
+    BY WorldFactsR DEF DFields
+  <1>1. WorldR(w1, b)
+    BY <1>0, DFieldR
+  <1>2. WorldR([w1 EXCEPT !.d["retire"] = w.d.retire \cup freed], b)
+    BY <1>0, <1>1, DFieldR
+  <1>3. ProveHeld(w, l) = [w1 EXCEPT !.d["retire"] = w.d.retire \cup freed]
+    BY <1>0 DEF ProveHeld
+  <1> QED
+    BY <1>2, <1>3
+
+LEMMA ProveHeldAllR ==
+  ASSUME NEW b, NEW w, WorldR(w, b), NEW es, IsSeq(es)
+  PROVE  WorldR(ProveHeldAll(w, es), b)
+  <1> DEFINE Op(x, e) == IF e.k = "exit" /\ ~("DropIdleExits" \in Hazards /\ ~x.d.active) THEN ProveHeld(x, e.launch) ELSE x
+             FoldP(x) == WorldR(x, b)
+  <1>1. FoldP(w)
+    BY DEF FoldP
+  <1>2. \A acc : \A i \in 1..Len(es) : FoldP(acc) => FoldP(Op(acc, es[i]))
+    BY ProveHeldR DEF FoldP
+  <1>3. FoldP(Fold(es, w, Op))
+    <2> HIDE DEF Op, FoldP
+    <2> QED
+      BY ONLY <1>1, <1>2, IsSeq(es), FoldInv, IsaM("blast")
+  <1> QED
+    BY <1>3 DEF ProveHeldAll, FoldP
+
+\* With nothing in flight the retirement begins with its first claim: the retirement record, a
+\* field no fold reads, replaced whole.
+
+LEMMA RetireQueuedR ==
+  ASSUME NEW b, NEW w, WorldR(w, b), NEW input
+  PROVE  WorldR(RetireQueued(w, input), b)
+  <1>0. "retirement" \in DFields \ {"u", "cont", "retention", "active", "ended", "ticket"}
+    BY DEF DFields
+  <1>1. \A r : WorldR([w EXCEPT !.d["retirement"] = r], b)
+    BY <1>0, DFieldR
+  <1>2. \A r, s : WorldR(ClaimAsk([w EXCEPT !.d["retirement"] = r], s), b)
+    BY <1>1, ClaimAskR
+  <1> QED
+    BY <1>2 DEF RetireQueued
+
+\* The retirement record's cursor, error and ticket changed, or the retirement ended with the epochs
+\* awaiting retirement changed: fields no fold reads.
+
+LEMMA RetirementClaimedR ==
+  ASSUME NEW b, NEW w, WorldR(w, b), NEW ok
+  PROVE  WorldR(RetirementClaimed(w, ok), b)
+  <1> DEFINE r == w.d.retirement
+             batch == r.steps[r.cursor].batch
+             after == {j \in (r.cursor + 1)..Len(r.steps) : ok \/ r.steps[j].batch # batch}
+             cursor == IF after = {} THEN Len(r.steps) + 1 ELSE CHOOSE j \in after : \A x \in after : j <= x
+             err == r.err \/ ~ok
+  <1>1. WorldR(ClaimAsk([w EXCEPT !.d.retirement.cursor = cursor, !.d.retirement.err = err,
+                                   !.d.retirement.ticket = Ticket(w)], r.steps[cursor]), b)
+    BY RetirementFieldsR, ClaimAskR
+  <1>2. WorldR([w EXCEPT !.d.retirement = NoRetirement, !.d.retire = IF err THEN @ ELSE @ \ r.retiring], b)
+    BY RetirementFieldsR
+  <1> QED
+    BY <1>1, <1>2 DEF RetirementClaimed
 
 LEMMA EventsR ==
   ASSUME NEW b, NEW w, WorldR(w, b), NEW es, EventsOK(es), \A j \in 1..Len(es) : EvFact(es[j], b)
@@ -4254,7 +4418,10 @@ LEMMA EventsR ==
 LEMMA AdvanceUpdaterR ==
   ASSUME NEW b, NEW w, WorldR(w, b), NEW es, EventsOK(es), \A j \in 1..Len(es) : EvFact(es[j], b)
   PROVE  WorldR(AdvanceUpdater(w, es), b)
-  BY EventsR, ResolveStopsR, ProgressR, SettleR DEF AdvanceUpdater
+  <1>1. WorldR(ProveHeldAll(w, es), b)
+    BY ProveHeldAllR DEF EventsOK
+  <1> QED
+    BY <1>1, EventsR, ResolveStopsR, ProgressR, SettleR DEF AdvanceUpdater
 
 LEMMA ClaimPreparedR ==
   ASSUME NEW b, NEW w, WorldR(w, b), U(w).phase \in {"preparing", "abandoned"}
@@ -4471,7 +4638,7 @@ LEMMA RecoverySettleR ==
     BY <1>0, <1>6, <1>7 DEF RecoverySettle, st, w2, w1, Op
 
 LEMMA StartRecoveryR ==
-  ASSUME NEW x, DaemonOK(x), RollD(x, << >>), ~x.active, x.cont.k = "none",
+  ASSUME NEW x, DaemonOK(x), RollD(x, << >>), ~x.active, ~x.retirement.on, x.cont.k = "none",
          NEW input, input.k = "apply", input.form = "recovery", ApplyOK(input), ApplyFactR(input)
   PROVE  WorldR(StartRecovery([d |-> x, out |-> << >>], input), ActBase(x, input))
   <1> DEFINE w == [d |-> x, out |-> << >>]
@@ -4589,17 +4756,18 @@ LEMMA ApplyUpdateR ==
   PROVE  WorldR(ApplyUpdate([d |-> x, out |-> << >>], input), ActBase(x, input))
   <1> DEFINE w == [d |-> x, out |-> << >>]
              b == ActBase(x, input)
-  <1>1. CASE x.active
+  \* An update or a retirement in flight refuses the apply.
+  <1>1. CASE x.active \/ x.retirement.on
     <2>1. b = x /\ ApplyUpdate(w, input) = w
       BY <1>1 DEF ActBase, ApplyUpdate
     <2> QED
       BY <2>1, BaseR
-  <1>2. CASE ~x.active /\ input.form = "recovery"
+  <1>2. CASE ~x.active /\ ~x.retirement.on /\ input.form = "recovery"
     <2>1. ApplyUpdate(w, input) = StartRecovery(w, input)
       BY <1>2 DEF ApplyUpdate
     <2> QED
       BY <1>2, <2>1, StartRecoveryR DEF InputFactR
-  <1>3. CASE ~x.active /\ input.form # "recovery"
+  <1>3. CASE ~x.active /\ ~x.retirement.on /\ input.form # "recovery"
     <2> DEFINE w1 == [w EXCEPT !.d.active = TRUE, !.d.u = NewUpdate(input, w.d), !.d.trial = FALSE,
                                !.d.retire = IF input.form = "epoch" THEN {} ELSE @]
                w2 == IF input.form = "epoch"
@@ -5288,7 +5456,7 @@ LEMMA HandleDoneR ==
     BY <1>1, ReplyR
   <1> QED
     BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, RecoveryRestartDoneR, RecoveryPublishedR,
-       RetentionKeptR, RetentionStoppedR, ProgramDoneR, SanitizerHeldDoneR
+       RetentionKeptR, RetentionStoppedR, ProgramDoneR, SanitizerHeldDoneR, RetirementClaimedR
     DEF HandleDone, w0, DoneKinds
 
 LEMMA CommitUpdateR ==
@@ -5334,10 +5502,12 @@ THEOREM ActR ==
   <1>3. CASE input.k = "adopt"
     <2>1. WorldR([w EXCEPT !.d.recs = [y \in DOMAIN @ \cup DOMAIN input.recs |->
                                           IF y \in DOMAIN input.recs THEN input.recs[y] ELSE @[y]],
-                            !.d.unavailable = @ \cup input.unavailable], x)
+                            !.d.unavailable = @ \cup input.unavailable,
+                            !.d.retire = @ \cup input.retire, !.d.held = @ \cup input.held], x)
       <3>1. WorldOK([w EXCEPT !.d.recs = [y \in DOMAIN @ \cup DOMAIN input.recs |->
                                             IF y \in DOMAIN input.recs THEN input.recs[y] ELSE @[y]],
-                              !.d.unavailable = @ \cup input.unavailable])
+                              !.d.unavailable = @ \cup input.unavailable,
+                              !.d.retire = @ \cup input.retire, !.d.held = @ \cup input.held])
         BY IsSeqEmpty DEF WorldOK, DaemonOK, DFields
       <3> QED
         BY <1>1, <3>1, FrameR DEF U, DaemonOK, DFields
@@ -5358,12 +5528,18 @@ THEOREM ActR ==
       BY <1>0, <1>1, <1>8, <2>1 DEF Act, RevisionInputs
   <1>9. CASE input.k = "begin_trial"
     <2>1. WorldR([w EXCEPT !.d.trial = TRUE], x)
-      BY <1>1, DFieldR DEF DFields
+      <3>1. WorldOK([w EXCEPT !.d.trial = TRUE])
+        BY IsSeqEmpty DEF WorldOK, DaemonOK, DFields
+      <3> QED
+        BY <1>1, <3>1, FrameR DEF U, DaemonOK, DFields
     <2> QED
       BY <1>0, <1>1, <1>9, <2>1 DEF Act, RevisionInputs
   <1>10. CASE input.k = "done"
     <2>1. WorldR([w EXCEPT !.d.refusals = @ + 1], x)
-      BY <1>1, DFieldR DEF DFields
+      <3>1. WorldOK([w EXCEPT !.d.refusals = @ + 1])
+        BY IsSeqEmpty DEF WorldOK, DaemonOK, DFields
+      <3> QED
+        BY <1>1, <3>1, FrameR DEF U, DaemonOK, DFields
     <2>2. WorldR(HandleDone(w, input), x)
       BY <1>1, <1>10, HandleDoneR DEF InputOK, InputFactR
     <2> QED
@@ -5372,6 +5548,8 @@ THEOREM ActR ==
     BY <1>0, <1>1, <1>11, PromoteCmdR, ProgramAskR DEF Act, RevisionInputs
   <1>13. CASE input.k = "retain"
     BY <1>0, <1>1, <1>13, RetainR DEF Act, RevisionInputs, InputOK
+  <1>16. CASE input.k = "retire"
+    BY <1>0, <1>1, <1>16, RetireQueuedR DEF Act, RevisionInputs
   <1>14. CASE input.k \in RevisionInputs
     <2>1. DaemonOK(RevisionStep(x, input))
       BY <1>14, RevisionStepOK
@@ -5392,7 +5570,7 @@ THEOREM ActR ==
       <3> QED
         BY <1>1, <3>1, <3>2, <3>3, <3>4, FrameR
     <2>3. input.k \notin {"adopt", "apply", "advance", "commit", "steer", "rollback", "threshold", "begin_trial",
-                          "done", "promote", "retain"}
+                          "done", "promote", "retain", "retire"}
       BY <1>14 DEF RevisionInputs
     <2>4. Act(x, input) = [[d |-> x, out |-> << >>] EXCEPT !.d = RevisionStep(x, input)]
       BY <1>14, <2>3 DEF Act
@@ -5401,7 +5579,7 @@ THEOREM ActR ==
   <1>15. CASE input.k = "steer"
     BY <1>0, <1>1, <1>15, SteerUpdateR DEF Act, RevisionInputs
   <1> QED
-    BY <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>13, <1>14, <1>15
+    BY <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>13, <1>14, <1>15, <1>16
     DEF InputKinds
 
 =============================================================================

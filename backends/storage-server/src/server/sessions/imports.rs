@@ -29,7 +29,9 @@ use std::time::{Duration, Instant};
 
 use storage::Location;
 use storage::client::Wait;
-use storage::protocol::{Bandwidths, Event, Lent, LentRank, LinkEnd, Priority, Region, Span};
+use storage::protocol::{
+    ArenaClass, Bandwidths, Event, Lent, LentRank, LinkEnd, Priority, Region, Span,
+};
 use storage::runtime::{Lender, OwnerId, TransportCode};
 use storage::{Client, Result};
 
@@ -526,8 +528,16 @@ impl Sessions {
             .session_epoch(&session.0, work.lender.session)
             .ok_or_else(|| local_missing_lender(work.lent, "the lender's session is gone"))?;
         let mut source: Sources = BTreeMap::new();
+        // The classes of the lent blocks a swap-out left in each host region of this host's
+        // pool: their source is the lender's parts of that region, not its device arena.
+        let mut hosted: BTreeMap<String, BTreeSet<u8>> = BTreeMap::new();
         for page in &pages {
             let region = region_of(page.read_pages()).map_err(LocalImportError::Refused)?;
+            let host_region = (session.0.clone(), region.clone());
+            if self.persistent.host_regions.contains_key(&host_region) {
+                hosted.entry(region).or_default().insert(page.class);
+                continue;
+            }
             if source.contains_key(&region) {
                 continue;
             }
@@ -536,6 +546,12 @@ impl Sessions {
                 .into_iter()
                 .map(|(part, placed)| (part, placed.clone()))
                 .collect();
+            source.insert(region, ranks);
+        }
+        for (region, classes) in hosted {
+            let ranks = self
+                .host_lender_ranks(&session.0, (lender_epoch, memory), &region, &classes)
+                .map_err(LocalImportError::Refused)?;
             source.insert(region, ranks);
         }
         let regions = self
@@ -579,6 +595,60 @@ impl Sessions {
             calibration,
         );
         Ok(())
+    }
+
+    /// The lender's ranks of host region `region` of `deployment`, which holds its blocks of
+    /// `classes` that a swap-out moved off its device: rank `p` is its part `p` of the region
+    /// ([`arena::host_rank`]), every unit the region numbers, its pages laid out as the lender's
+    /// rank `p` of epoch `epoch` describes those classes in its device arena of `memory` (a host
+    /// part's index is the index of the rank that copies through it). Fails when the region is
+    /// not this host's, or a rank of the lender describes no page of one of `classes`.
+    fn host_lender_ranks(
+        &self,
+        deployment: &str,
+        (epoch, memory): (u64, &str),
+        region: &str,
+        classes: &BTreeSet<u8>,
+    ) -> std::result::Result<BTreeMap<u32, Rank>, String> {
+        let record = self
+            .persistent
+            .host_regions
+            .get(&(deployment.to_owned(), region.to_owned()))
+            .ok_or_else(|| format!("host region {region} is not this host's"))?;
+        // Each rank's description of each class, from whichever of its device arena regions
+        // describes it (a class's pages lie in one arena, or in both halves of a dual arena,
+        // which describe it alike).
+        let mut described: BTreeMap<u32, BTreeMap<u8, ArenaClass>> = BTreeMap::new();
+        for (_, part, rank) in self.memory_ranks(deployment, Some(epoch), memory) {
+            for &class in classes {
+                if let Some(found) = arena::described(rank, class) {
+                    described
+                        .entry(part)
+                        .or_default()
+                        .entry(class)
+                        .or_insert_with(|| found.clone());
+                }
+            }
+        }
+        if described.is_empty() {
+            return Err(format!(
+                "the lender placed no device arena in memory '{memory}' that describes the pages \
+                 its blocks in host region {region} hold"
+            ));
+        }
+        let mut ranks = BTreeMap::new();
+        for (part, by_class) in described {
+            if let Some(class) = classes.iter().find(|class| !by_class.contains_key(class)) {
+                return Err(format!(
+                    "rank {part} of the lender describes no page of class {class}, whose blocks \
+                     lie in host region {region}"
+                ));
+            }
+            let classes = by_class.into_values().collect();
+            let rank = arena::host_rank(region, part, (record.limit, record.part_bytes), classes);
+            ranks.insert(part, rank);
+        }
+        Ok(ranks)
     }
 
     /// Returns a remote host's standing lend after a zero-page final import (every block of the
@@ -1214,6 +1284,7 @@ fn sources_of(
                 endpoint: host,
                 runs,
                 layout,
+                host_part: None,
             },
         );
     }
@@ -1898,6 +1969,7 @@ mod tests {
                     bytes: 512,
                 }],
                 layout: Some(UnitLayout { paged: vec![class] }),
+                host_part: None,
             }
         };
 

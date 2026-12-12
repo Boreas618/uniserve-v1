@@ -1,8 +1,23 @@
 //! Per-GPU private-storage accounting bridge between `platform::private` and Storage Server.
 //!
-//! Provides the serving-rank accounting multiplexer ([`DeviceAccounting`]), dedicated
-//! measurement-window connection ([`ServingAccounting`]), isolated sanitizer accounting
-//! ([`SanitizerAccounting`]), and per-slot RAII unregister guard ([`AccountingGuard`]).
+//! Provides the serving-rank accounting multiplexer ([`DeviceAccounting`]), one epoch's
+//! connections ([`ServingAccounting`]) and the backend of its serving private scope
+//! ([`EpochPrivate`]), isolated sanitizer accounting ([`SanitizerAccounting`]), and per-slot RAII
+//! unregister guard ([`AccountingGuard`]).
+//!
+//! Two epochs of one deployment can share a resident engine OS process. Their storage is booked by
+//! who it belongs to:
+//!
+//! - The private storage an epoch's threads create (its step pages, local segments, graph update
+//!   memory, communicator arenas) is booked in the epoch's serving private scope
+//!   ([`platform::private::PrivateScope::serving`]) on the epoch's own rank connection, as
+//!   [`StorageTag::Private`] of that epoch. It stays there for the epoch's whole life, so the
+//!   Storage Server answers a raise of an older epoch as that epoch's own: an epoch that drains or
+//!   is promoted again never asks the Storage Server to reclaim from itself.
+//! - The driver memory of the process ([`StorageTag::Process`]) cannot be told apart by epoch, and
+//!   neither can private storage created outside every serving scope (the process default scope).
+//!   Both are booked once per process and device, on the dedicated window connection of the newest
+//!   registered epoch ([`DeviceAccounting`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
@@ -146,19 +161,30 @@ fn apply_sequenced_delta(
     }
 }
 
-/// Dedicated Storage Server connection implementing [`StorageAccounting`] for a serving rank's GPU.
+/// One epoch's Storage Server connections for a serving rank's GPU.
 ///
-/// Uses its own server-side `WindowOwner` connection identity so `WindowEnd` settles directly
-/// against the measurement window's owner while still running over [`FullDuplex`].
+/// `this` is the epoch's rank connection: it books the epoch's own private storage (`tag`) as the
+/// epoch's serving private scope states it ([`EpochPrivate`]). `client` is a dedicated connection
+/// with its own server-side `WindowOwner` identity, so `WindowEnd` settles directly against the
+/// measurement window's owner: while the slot is the newest of its device ([`DeviceAccounting`]),
+/// it books the process's driver memory (`StorageTag::Process`) and the private storage of the
+/// process default scope.
 pub(super) struct ServingAccounting {
     pub(super) this: Arc<StorageClient>,
     pub(super) tag: StorageTag,
     pub(super) gpu: [u8; 16],
     pub(super) total: u64,
     pub(super) client: FullDuplex,
-    /// Whether this slot currently owns the shared OS process's `StorageTag::Private` and
-    /// `StorageTag::Process` reservations on `gpu` inside [`DeviceAccounting`].
+    /// Whether this slot currently owns the shared OS process's `StorageTag::Process` and
+    /// default-scope private reservations on `gpu` inside [`DeviceAccounting`].
     pub(super) active: AtomicBool,
+    /// Signed net private bytes of the epoch's serving private scope on this device, as committed
+    /// on `this` ([`apply_sequenced_delta`]).
+    pub(super) ledger: Mutex<DeltaLedger>,
+    /// Held by the one raise of the epoch's private bytes that is being stated.
+    pub(super) raising: Mutex<()>,
+    /// The epoch's serving private scope, when the epoch runs in one.
+    pub(super) scope: Option<platform::private::PrivateScope>,
 }
 
 impl ServingAccounting {
@@ -166,31 +192,35 @@ impl ServingAccounting {
         self.active.load(Ordering::Acquire)
     }
 
-    /// Zeroes this slot's process-owned reservations on BOTH its main rank connection (`this`:
-    /// `StorageTag::Private` / any fallback `Process`) and its dedicated measurement-window
-    /// connection (`client`: `StorageTag::Process`) before either socket closes, so
-    /// `StorageServer::DisconnectProc` records `0` `lost` bytes on both connections.
+    /// Zeroes the process-owned reservations this slot holds while it is the newest of its device:
+    /// any fallback `StorageTag::Process` on its rank connection (`this`), and the process's
+    /// `StorageTag::Process` and default-scope private storage on its dedicated window connection
+    /// (`client`), so another slot can book them, or `StorageServer::DisconnectProc` records `0`
+    /// `lost` bytes for them.
+    ///
+    /// The epoch's own private storage on `this` is not touched: it is the epoch's, and its
+    /// reservations lower it as they end ([`EpochPrivate`]).
     pub(super) fn clear_reservations(&self) {
         let _ = self.this.inner.transport.reserve(
             self.gpu,
             self.total,
             None,
             None,
-            vec![(StorageTag::Process, 0), (self.tag, 0)],
+            vec![(StorageTag::Process, 0)],
         );
         let _ = self.client.reserve(
             self.gpu,
             self.total,
             None,
             None,
-            vec![(StorageTag::Process, 0)],
+            vec![(StorageTag::Process, 0), (self.tag, 0)],
         );
     }
 
-    /// Re-books the live process's `StorageTag::Private` onto this active owner's main rank
-    /// connection (`this`) and settles `StorageTag::Process` strictly through its dedicated window
-    /// connection (`WindowBegin`/`WindowEnd`) so `StorageTag::Process` never leaves a stale peak
-    /// on the main rank connection that would mask later `settle_process` reductions.
+    /// Re-books the default scope's private storage onto this active owner's dedicated window
+    /// connection (`client`) and settles `StorageTag::Process` strictly through the same connection
+    /// (`WindowBegin`/`WindowEnd`) so `StorageTag::Process` never leaves a stale peak on the rank
+    /// connection that would mask later `settle_process` reductions.
     ///
     /// Uses `MeasuredWindow::settle_observed` so live NVML driver bytes are sampled whenever NVML
     /// is available (falling back to `process_bytes(device)` in pure-CPU tests), and clears this
@@ -210,13 +240,9 @@ impl ServingAccounting {
                 return;
             }
             let private = guard.committed_bytes();
-            let _ = self.this.inner.transport.reserve(
-                self.gpu,
-                self.total,
-                None,
-                None,
-                vec![(self.tag, private)],
-            );
+            let _ =
+                self.client
+                    .reserve(self.gpu, self.total, None, None, vec![(self.tag, private)]);
         }
         if !self.is_active() {
             self.clear_reservations();
@@ -235,14 +261,37 @@ impl ServingAccounting {
             self.clear_reservations();
         }
     }
-    pub(super) fn reserve_total(&self, device: DeviceId, bytes: u64) -> platform::Result<()> {
-        match self.this.inner.transport.reserve(
+    /// States `bytes` as the epoch's own private storage on its rank connection.
+    pub(super) fn reserve_epoch_total(&self, device: DeviceId, bytes: u64) -> platform::Result<()> {
+        let answer = self.this.inner.transport.reserve(
             self.gpu,
             self.total,
             None,
             None,
             vec![(self.tag, bytes)],
-        ) {
+        );
+        self.private_answer(device, answer)
+    }
+
+    /// States `bytes` as the private storage of the process default scope on the dedicated window
+    /// connection.
+    pub(super) fn reserve_process_total(
+        &self,
+        device: DeviceId,
+        bytes: u64,
+    ) -> platform::Result<()> {
+        let answer = self
+            .client
+            .reserve(self.gpu, self.total, None, None, vec![(self.tag, bytes)]);
+        self.private_answer(device, answer)
+    }
+
+    fn private_answer<T>(
+        &self,
+        device: DeviceId,
+        answer: storage::Result<T>,
+    ) -> platform::Result<()> {
+        match answer {
             Ok(_) => Ok(()),
             Err(storage::Error::Server {
                 kind: ErrorKind::Quota,
@@ -293,9 +342,11 @@ pub(super) struct PredecessorTracking {
     /// CUDA primary-context driver bytes recorded once when the first serving slot on `device`
     /// initializes (stays resident across epochs in this OS process).
     baseline_process: Option<u64>,
-    /// Snapshotted retiring-predecessor `(process, private)` bytes keyed by the newer epoch that
-    /// superseded them, so every rank of that epoch excludes the same co-resident predecessor
-    /// footprint from `alone` sizing and a failed newer epoch never erases an earlier epoch's entry.
+    /// Snapshotted retiring-predecessor driver bytes keyed by the newer epoch that superseded
+    /// them, so every rank of that epoch excludes the same co-resident predecessor footprint from
+    /// `alone` sizing and a failed newer epoch never erases an earlier epoch's entry. A
+    /// predecessor's private storage needs no snapshot: it stays booked under the predecessor's
+    /// own epoch, where `CapacityPlanner::held_elsewhere` counts it.
     snapshots: BTreeMap<u64, CoResidentPredecessor>,
 }
 
@@ -317,10 +368,8 @@ impl PredecessorTracking {
             .next()
         {
             let delta_process = next_snap.process.saturating_sub(retired_below.process);
-            let delta_private = next_snap.private.saturating_sub(retired_below.private);
             for (_, snap) in self.snapshots.range_mut(next_ep..) {
                 snap.process = snap.process.saturating_sub(delta_process);
-                snap.private = snap.private.saturating_sub(delta_private);
             }
         }
         self.snapshots
@@ -328,23 +377,25 @@ impl PredecessorTracking {
     }
 }
 
-/// Process-wide per-device multiplexer keeping `platform::private` accounting live across
-/// overlapping co-resident epochs inside one `hlse engine` host.
+/// Process-wide per-device multiplexer for the storage of a resident `hlse engine` OS process that
+/// no epoch owns alone: the process's driver memory (`StorageTag::Process`) and the private storage
+/// of the process default scope. It is the default scope's [`StorageAccounting`] backend, and the
+/// one every serving scope's measurement windows go through ([`EpochPrivate`]).
 ///
 /// Enforces a strict single-owner invariant per `(OS PID, GPU)`: at any instant, only the newest
-/// registered slot (`slots.last()`) holds `StorageTag::Process` and `StorageTag::Private`
-/// reservations at the Storage Server, so co-resident epochs in the same OS process never double-
-/// or triple-count the process's shared CUDA/NCCL/VMM footprint against the GPU quota:
+/// registered slot (`slots.last()`) holds these reservations, on its dedicated window connection,
+/// so co-resident epochs in the same OS process never double- or triple-count the process's shared
+/// CUDA/NCCL footprint against the GPU quota:
 /// 1. when a newer co-resident epoch slot registers on `device`, every earlier co-resident slot
-///    is marked inactive and zeroes its `StorageTag::Process` and `StorageTag::Private` entries
-///    before live bytes transfer onto the new owner (so reclaim targeting also sees the newest
-///    `caller_epoch` and targets only older epochs);
-/// 2. when any slot retires while a sibling slot remains on `device`, the retiring slot zeroes its
-///    reservations on both its main and dedicated window connections (leaving `0` `lost` bytes on
-///    `DisconnectProc`), ownership promotes to the surviving newest slot, and live `Private` +
-///    observed `Process` bytes sync onto that survivor;
+///    is marked inactive and zeroes these entries before live bytes transfer onto the new owner;
+/// 2. when any slot retires while a sibling slot remains on `device`, the retiring slot zeroes
+///    these entries (leaving `0` `lost` bytes on `DisconnectProc`), ownership promotes to the
+///    surviving newest slot, and the default scope's private bytes + observed `Process` bytes sync
+///    onto that survivor;
 /// 3. `platform::private`'s underlying `AccountingGuard` drops only when the last slot on `device`
 ///    exits.
+///
+/// Each epoch's own private storage is not among them: it stays booked by the epoch itself.
 ///
 /// `window_holder` pins the exact slot backend that called [`StorageAccounting::begin_window`] so
 /// the paired [`StorageAccounting::end_window`] always routes to the same Storage Server
@@ -386,9 +437,9 @@ impl DeviceAccounting {
         tracking.baseline_process.get_or_insert(bytes);
     }
 
-    /// Returns the retiring same-process predecessor `(process, private)` bytes snapshotted when
-    /// `epoch` registered over an active older epoch on `self.device`, or zeros when `epoch` has no
-    /// older co-resident epoch in this process.
+    /// Returns the retiring same-process predecessor driver bytes snapshotted when `epoch`
+    /// registered over an active older epoch on `self.device`, or zero when `epoch` has no older
+    /// co-resident epoch in this process.
     pub(super) fn co_resident_predecessor(&self, epoch: u64) -> CoResidentPredecessor {
         lock(&self.predecessor)
             .snapshots
@@ -399,14 +450,12 @@ impl DeviceAccounting {
 
     fn capture_predecessor_snapshot(&self, epoch: u64) {
         let live_process = platform::private::process_bytes(self.device);
-        let live_private = platform::private::reserved_bytes(self.device);
         let mut tracking = lock(&self.predecessor);
         let baseline = tracking.baseline_process.unwrap_or(0);
         tracking.snapshots.insert(
             epoch,
             CoResidentPredecessor {
                 process: live_process.saturating_sub(baseline),
-                private: live_private,
             },
         );
     }
@@ -448,7 +497,7 @@ impl DeviceAccounting {
             if platform_guard.is_none() {
                 let hub_backend: Arc<dyn StorageAccounting> =
                     Arc::clone(self) as Arc<dyn StorageAccounting>;
-                match platform::private::register(self.device, hub_backend) {
+                match platform::private::register_default(self.device, hub_backend) {
                     Ok(guard) => *platform_guard = Some(guard),
                     Err(error) => {
                         let _window =
@@ -464,6 +513,33 @@ impl DeviceAccounting {
                 }
             }
         }
+        // The epoch's own private storage is booked in the serving private scope its threads run
+        // in, by the epoch's own connection, and so is the storage of the process's threads that
+        // run in no scope while the epoch is the newest: the Storage Server keeps one figure of an
+        // epoch's private storage per scope, so the epoch's storage is stated whole by one
+        // connection. Outside a serving scope (a process that hosts one epoch without an epoch
+        // context, as unit tests do) everything books in the default scope.
+        let epoch_private = match &backend.scope {
+            Some(scope) => {
+                let backend: Arc<dyn StorageAccounting> = Arc::new(EpochPrivate {
+                    slot: Arc::clone(&backend),
+                    hub: Arc::clone(self),
+                });
+                let _entered = scope.enter();
+                match platform::private::register(self.device, backend) {
+                    Ok(guard) => {
+                        platform::private::set_process_scope(self.device, Some(scope));
+                        Some(guard)
+                    }
+                    Err(error) => {
+                        // Unregister the slot exactly as a retiring epoch does.
+                        AccountingGuard::serving(Arc::clone(self), token, None).retire(background);
+                        return Err(error);
+                    }
+                }
+            }
+            None => None,
+        };
         if !superseded.is_empty() {
             for prev in superseded {
                 prev.clear_reservations();
@@ -479,7 +555,11 @@ impl DeviceAccounting {
                 self.capture_predecessor_snapshot(epoch);
             }
         }
-        Ok(Some(AccountingGuard::serving(Arc::clone(self), token)))
+        Ok(Some(AccountingGuard::serving(
+            Arc::clone(self),
+            token,
+            epoch_private,
+        )))
     }
 
     pub(super) fn active(&self) -> platform::Result<Arc<ServingAccounting>> {
@@ -503,7 +583,7 @@ impl StorageAccounting for DeviceAccounting {
                 if !slot.is_active() {
                     continue;
                 }
-                let result = slot.reserve_total(device, total);
+                let result = slot.reserve_process_total(device, total);
                 if !slot.is_active() {
                     // Ownership moved while this RPC was in flight: zero the superseded slot so it
                     // never double-counts, and replay a succeeded reservation onto the current owner.
@@ -541,6 +621,43 @@ impl StorageAccounting for DeviceAccounting {
     }
 }
 
+/// [`StorageAccounting`] backend of one epoch's serving private scope on one device.
+///
+/// The epoch's private storage is stated on the epoch's own rank connection, so the Storage Server
+/// books it under the epoch for the epoch's whole life, whichever epochs share the process. A
+/// raise therefore asks for room as the epoch itself: the Storage Server reclaims for it only from
+/// epochs older than it, and refuses it at once when none can give the bytes, instead of reclaiming
+/// from the epoch on behalf of a newer epoch's name. Measurement windows settle the process's
+/// driver memory, which no epoch owns alone, through the device's [`DeviceAccounting`].
+pub(super) struct EpochPrivate {
+    pub(super) slot: Arc<ServingAccounting>,
+    pub(super) hub: Arc<DeviceAccounting>,
+}
+
+impl StorageAccounting for EpochPrivate {
+    fn apply_delta(&self, device: DeviceId, seq: u64, delta_bytes: i64) -> platform::Result<()> {
+        apply_sequenced_delta(
+            &self.slot.ledger,
+            &self.slot.raising,
+            seq,
+            delta_bytes,
+            |total| self.slot.reserve_epoch_total(device, total),
+        )
+    }
+
+    fn begin_window(&self, device: DeviceId) -> platform::Result<()> {
+        self.hub.begin_window(device)
+    }
+
+    fn end_window(&self, device: DeviceId, tag: StorageTag, bytes: u64) -> platform::Result<()> {
+        self.hub.end_window(device, tag, bytes)
+    }
+
+    fn reclaim(&self, device: DeviceId, bytes: u64) -> platform::Result<bool> {
+        self.slot.reclaim(device, bytes)
+    }
+}
+
 pub(super) static NEXT_ACCOUNTING_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 /// The accounting registration of one rank of one epoch or of an isolated sanitizer scope, which
@@ -560,7 +677,13 @@ enum Registration {
     /// An isolated sanitizer scope's accounting hook and its backend.
     Sanitizer(platform::private::AccountingGuard, Arc<SanitizerAccounting>),
     /// A serving rank's slot of its device's accounting, by its token.
-    Serving(Arc<DeviceAccounting>, u64),
+    Serving {
+        hub: Arc<DeviceAccounting>,
+        token: u64,
+        /// The epoch's serving private scope registration ([`EpochPrivate`]), when the epoch
+        /// runs in one.
+        epoch_private: Option<platform::private::AccountingGuard>,
+    },
 }
 
 impl AccountingGuard {
@@ -573,9 +696,17 @@ impl AccountingGuard {
         }
     }
 
-    pub(super) fn serving(hub: Arc<DeviceAccounting>, token: u64) -> Self {
+    pub(super) fn serving(
+        hub: Arc<DeviceAccounting>,
+        token: u64,
+        epoch_private: Option<platform::private::AccountingGuard>,
+    ) -> Self {
         Self {
-            registration: Mutex::new(Some(Registration::Serving(hub, token))),
+            registration: Mutex::new(Some(Registration::Serving {
+                hub,
+                token,
+                epoch_private,
+            })),
         }
     }
 
@@ -590,7 +721,11 @@ impl AccountingGuard {
             Registration::Sanitizer(guard, backend) => {
                 Self::retire_sanitizer(background, guard, &backend);
             }
-            Registration::Serving(hub, token) => Self::retire_serving(background, &hub, token),
+            Registration::Serving {
+                hub,
+                token,
+                epoch_private,
+            } => Self::retire_serving(background, &hub, token, epoch_private),
         }
     }
 
@@ -610,12 +745,20 @@ impl AccountingGuard {
         backend.clear_reservations();
     }
 
-    fn retire_serving(background: &Background, hub: &DeviceAccounting, token: u64) {
+    fn retire_serving(
+        background: &Background,
+        hub: &DeviceAccounting,
+        token: u64,
+        epoch_private: Option<platform::private::AccountingGuard>,
+    ) {
         // Flush deferred CUDA unmaps (`GraphPool`, `VirtualRange`, `PhysicalAllocation`) before
         // detaching this slot so its `GraphPool` zeroing, `PrivateReservation` drops, and
         // `created_bytes` decrements complete before we sample `reserved_bytes` for the survivor.
         let _ = platform::reclaim::flush(background);
         platform::private::flush_releases(background);
+        // The epoch's own private storage was lowered by its reservations as they ended; what
+        // still lives past the epoch stays booked under it until its connection closes.
+        drop(epoch_private);
         let (removed, survivor) = {
             // Wait for any active in-process `MeasuredWindow` on `hub.device` to complete before
             // detaching the retiring slot, then release the local window lock prior to RPCs.
@@ -635,6 +778,11 @@ impl AccountingGuard {
                 slot.active.store(Some(idx) == last_idx, Ordering::Release);
             }
             let survivor = slots.last().map(|(_, _, b)| Arc::clone(b));
+            // The threads that run in no scope book their storage under the newest epoch left.
+            platform::private::set_process_scope(
+                hub.device,
+                survivor.as_ref().and_then(|slot| slot.scope.as_ref()),
+            );
             (removed.map(|(_, _, retiring)| retiring), survivor)
         };
         // Zero the retiring slot's process/private reservations on BOTH its main and dedicated

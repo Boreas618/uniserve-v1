@@ -75,6 +75,7 @@ fn a_node_started_as_its_entry_joins_and_is_reached_at_it() {
             deployment: "model".into(),
             runtime: service::RuntimeDirectory::within(directory.path()).unwrap(),
             gpus: directory.path().join("gpus"),
+            devices: daemon::Devices::All,
             nnodes: 2,
             node_rank: 0,
             host: "127.0.0.1".into(),

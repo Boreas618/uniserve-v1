@@ -13,7 +13,11 @@
 //! 1. **Versions.** The predecessor states the versions its connections and sessions agreed on,
 //!    the format of its pools' images and the settings it serves with after the handover
 //!    ([`Message::Versions`]). The successor refuses them when its windows do not hold every
-//!    version, and the predecessor goes on serving.
+//!    version, and the predecessor goes on serving. The images are of the format the
+//!    predecessor's own predecessor wrote until the update that started the predecessor's process
+//!    committed, and of its build's newest format from then on (`Server::image_format`): an
+//!    update that rolls back hands the pools to the build before it in a format that build reads.
+//!    A pool whose state that format cannot state sends its image once it is in one it can.
 //! 2. **Pre-copy.** While it serves, the predecessor sends every storage's descriptor in batches
 //!    of [`service::frame::MAX_DESCRIPTORS`] a main-loop turn ([`Message::Storages`]), and then has the buffer pools'
 //!    thread snapshot each pool and send its input log in batches as it goes idle
@@ -55,7 +59,6 @@ use std::io;
 use std::marker::PhantomData;
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
@@ -68,7 +71,8 @@ use serde::{Deserialize, Serialize};
 use service::frame::MAX_DESCRIPTORS;
 use service::host::{SocketLock, SocketLockSnapshot};
 use service::{
-    Checkpointable as _, Connection, ConnectionSnapshot, FdTable, HandoverReply, Message as _,
+    Checkpointable as _, Connection, ConnectionSnapshot, FdTable, HandoverReply, Inheritance,
+    Message as _,
 };
 
 use super::connections::Connections;
@@ -379,31 +383,6 @@ pub struct Succession {
     pub highest: Vec<(String, u64)>,
 }
 
-/// The lock of the predecessor's listening socket as the boundary passes it: held, but not yet
-/// this process's to remove. The socket and its readiness record stay the predecessor's until
-/// this process told it that it serves ([`SuccessionReply::Serving`]); a successor that refuses
-/// the boundary, or cannot tell, drops it and leaves both in place for the predecessor, which
-/// serves on.
-struct Inherited {
-    file: OwnedFd,
-    socket: PathBuf,
-}
-
-impl Inherited {
-    /// Takes the socket over: from now on this process removes the socket and its record when
-    /// it stops ([`SocketLock`]).
-    fn serve(self) -> SocketLock {
-        SocketLock::from_fd(self.file, self.socket)
-    }
-}
-
-/// What a successor restored from the boundary, before it told its predecessor that it serves.
-struct Restored {
-    server: Server,
-    lock: Inherited,
-    highest: Vec<(String, u64)>,
-}
-
 /// A switchover the process's owner asks of a running server ([`crate::Control::switch_to`]).
 pub struct Switchover {
     /// The predecessor's end of the socket pair.
@@ -521,6 +500,9 @@ enum Step {
 /// A switchover under way on the predecessor.
 pub(super) struct Switching {
     settings: ::storage::Settings,
+    /// The format of the pools' images this switchover writes, as [`Message::Versions`] states
+    /// it to the successor ([`Server::image_format`] when it began).
+    format: u32,
     link: Connection,
     outbox: Outbox,
     writer: Option<JoinHandle<io::Result<()>>>,
@@ -602,13 +584,14 @@ impl Server {
                 &Message::Versions {
                     protocol,
                     runtime,
-                    format: FORMATS.newest(),
+                    format: self.image_format,
                     settings: Box::new(settings.clone()),
                 },
                 Vec::new(),
             );
             Ok(Switching {
                 settings,
+                format: self.image_format,
                 link,
                 outbox,
                 writer: Some(writer),
@@ -622,7 +605,10 @@ impl Server {
         match started {
             Ok(switching) => {
                 self.traced(|_| serde_json::json!({ "kind": "handover_begun" }));
-                tracing::info!("the storage server switches over to its successor");
+                tracing::info!(
+                    image_format = switching.format,
+                    "the storage server switches over to its successor"
+                );
                 self.switching = Some(switching);
             }
             Err(error) => {
@@ -780,7 +766,7 @@ impl Server {
                     .send(&Message::Storages(batch), descriptors);
                 if pending.is_empty() {
                     self.sessions
-                        .precopy(switching.outbox.clone())
+                        .precopy(switching.outbox.clone(), switching.format)
                         .map_err(|error| failed("snapshotting the buffer pools", error))?;
                     switching.phase = Phase::Converging(None);
                     return self.try_converge(switching, lock);
@@ -935,6 +921,7 @@ impl Server {
             node: _,
             server_id: _,
             host_fd_closer: _,
+            image_format: _,
         } = self;
         Some(BoundaryProof {
             _shootdowns: shootdowns.prove_empty()?,
@@ -1036,7 +1023,7 @@ impl Server {
             let state = State {
                 protocol,
                 runtime,
-                format: FORMATS.newest(),
+                format: switching.format,
                 server_id: self.server_id,
                 listener_fd,
                 lock: SocketLockSnapshot {
@@ -1264,6 +1251,10 @@ impl Server {
                 Message::Boundary(state) => {
                     // What the predecessor sent and let go of before the boundary closes here.
                     drop(stored);
+                    // The socket and its record stay the predecessor's until it read that this
+                    // process serves: a failure until then leaves them to the predecessor, which
+                    // serves on.
+                    let inheritance = Inheritance::new();
                     let taken = match (restoring.take(), prepared.take(), failure) {
                         (Some(restoring), Some(prepared), None) => Self::take_boundary(
                             *state,
@@ -1272,6 +1263,7 @@ impl Server {
                             restoring,
                             node,
                             program,
+                            &inheritance,
                         ),
                         (None, _, _) => {
                             Err(io::Error::other("the boundary came before the versions"))
@@ -1282,22 +1274,12 @@ impl Server {
                         (_, _, Some(failure)) => Err(io::Error::other(failure)),
                     };
                     return match taken {
-                        // The socket becomes this process's only once the predecessor learned
-                        // that it serves: until then a failure leaves the socket and its record
-                        // to the predecessor, which serves on.
-                        Ok(Restored {
-                            server,
-                            lock,
-                            highest,
-                        }) => {
+                        Ok(taken) => {
                             link.deliver(&SuccessionReply::Serving {
                                 pid: std::process::id(),
                             })?;
-                            Ok(Succession {
-                                server,
-                                lock: lock.serve(),
-                                highest,
-                            })
+                            inheritance.serve();
+                            Ok(taken)
                         }
                         Err(error) => {
                             link.deliver(&SuccessionReply::Refused {
@@ -1353,7 +1335,8 @@ impl Server {
         restoring: Restoring,
         node: String,
         program: Option<Program>,
-    ) -> io::Result<Restored> {
+        inheritance: &Inheritance,
+    ) -> io::Result<Succession> {
         let started = Instant::now();
         let invalid = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_owned());
         speaks(&state.protocol, &state.runtime, state.format).map_err(io::Error::other)?;
@@ -1365,10 +1348,7 @@ impl Server {
         let mut fds = FdTable::from_fds(descriptors);
         let listener = UnixListener::from(fds.take(state.listener_fd)?);
         listener.set_nonblocking(true)?;
-        let lock = Inherited {
-            file: fds.take(state.lock.fd)?,
-            socket: state.lock.socket,
-        };
+        let lock = SocketLock::restore(state.lock, &mut fds, inheritance)?;
         let tcp = match (state.tcp, &state.settings.server.tcp) {
             (Some((address, slot)), _) => {
                 let listener = std::net::TcpListener::from(fds.take(slot)?);
@@ -1464,6 +1444,9 @@ impl Server {
             node,
             server_id: state.server_id,
             host_fd_closer: None,
+            // The image format the predecessor wrote, which this build reads (`speaks`): the
+            // build an update that started this process rolls back to reads it.
+            image_format: state.format,
         };
         // Re-register connected local workers and engine heads with the reclaim coordinator.
         let connected: Vec<(ClientId, String, u64, bool)> = server
@@ -1499,7 +1482,7 @@ impl Server {
             take_over_ms = started.elapsed().as_secs_f64() * 1e3,
             "the storage server serves after its predecessor"
         );
-        Ok(Restored {
+        Ok(Succession {
             server,
             lock,
             highest,

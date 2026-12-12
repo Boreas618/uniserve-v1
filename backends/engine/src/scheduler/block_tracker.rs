@@ -271,6 +271,10 @@ pub(super) struct EvictionQueue {
     /// The keys of granted reclaims waiting to be submitted together as ring-sized `Evict`
     /// batches.
     pub(super) pending_evicts: Vec<Key>,
+    /// The keys among `pending_evicts` that maintenance gave up (no online request waits for
+    /// their pages), marked as their reclaim is taken and submitted on the cold lane by
+    /// `Scheduler::flush_evicts`.
+    pub(super) maintenance: HashSet<Key, FastBuildHasher>,
     /// Keys the buffer pool kept while an in-flight batch held their releasing stamp; re-submitted
     /// once a batch completes or pages are freed.
     pub(super) kept: Vec<Key>,

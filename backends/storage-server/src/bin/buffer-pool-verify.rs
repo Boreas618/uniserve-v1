@@ -43,6 +43,17 @@ enum Verify {
         #[arg(long)]
         states: Option<PathBuf>,
     },
+    /// Hand every trace's pool over at every `every`-th input, as a Storage Server's switchover
+    /// does, and check that each successor goes on as the run did for the next `span` inputs
+    /// (`buffer_pool::replay::handover`).
+    Handover {
+        /// The directory the Storage Server recorded its traces in.
+        traces: PathBuf,
+        #[arg(long, default_value_t = 1000)]
+        every: usize,
+        #[arg(long, default_value_t = 2000)]
+        span: usize,
+    },
     /// Write what the KV data plane's model reads of each trace's pool, after every input
     /// (`<deployment>.plane` in `out`), for every trace in a directory.
     Plane {
@@ -60,6 +71,11 @@ fn main() -> ExitCode {
             configurations,
         } => enumerate(&configurations, states.as_deref()),
         Verify::Replay { traces, states } => replay_all(&traces, states.as_deref()),
+        Verify::Handover {
+            traces,
+            every,
+            span,
+        } => handover_all(&traces, every, span),
         Verify::Plane { traces, out } => plane_all(&traces, &out),
     };
     match result {
@@ -123,6 +139,17 @@ fn plane_all(traces: &Path, out: &Path) -> Result<(), String> {
 }
 
 /// Replays each trace of `traces` in the order of their names.
+fn handover_all(traces: &Path, every: usize, span: usize) -> Result<(), String> {
+    for (name, inputs) in traces_in(traces)? {
+        let (checked, inputs) = replay::handover(&inputs, every, span)
+            .map_err(|difference| format!("{name}: {difference}"))?;
+        println!(
+            "handed {name} over {checked} times in {inputs} inputs: every successor went on as the run did"
+        );
+    }
+    Ok(())
+}
+
 fn replay_all(traces: &Path, states: Option<&Path>) -> Result<(), String> {
     let found = traces_in(traces)?;
     for (name, inputs) in found {

@@ -130,7 +130,7 @@ impl EpochLoop {
         let pooled = self.services.handlers.idle();
         let chat = Arc::clone(&self.services.chat);
         let serving = (
-            self.generations.options.builtins.clone(),
+            Arc::clone(&self.generations.options.builtins),
             self.generations.options.package.clone(),
         );
         let target = (
@@ -176,13 +176,13 @@ impl EpochLoop {
                     )
                 };
                 let alike = service::logging::timed("alike", || -> weights::Result<bool> {
-                    if device_probes(&serving.0, serving.1.as_ref())
+                    if device_probes(&serving.0, serving.1.as_deref())
                         != device_probes(&target.0, target.1.as_ref())
                     {
                         return Ok(false);
                     }
                     crate::modules::computes_alike(
-                        (&serving.0, serving.1.as_ref()),
+                        (&serving.0, serving.1.as_deref()),
                         (&target.0, target.1.as_ref()),
                     )
                 })?;
@@ -258,7 +258,9 @@ impl EpochLoop {
     ///
     /// The modules are built off the control thread, as a program's are, and kept by their
     /// digest, so the update that follows finds them built; this process hands the peers the
-    /// modules it built, so no peer host needs the target's source.
+    /// modules it built, so no peer builds them again. Every rank opens the model under the
+    /// target's kernel sources, read by digest from its own host: the daemon has every host of
+    /// the epoch hold the target's source and kernel sources before it asks.
     pub(in crate::process) fn read_added_weights(
         &mut self,
         front: usize,

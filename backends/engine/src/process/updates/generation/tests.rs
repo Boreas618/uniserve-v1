@@ -683,7 +683,7 @@ fn generation_measurement_exposes_new_kernel_sources_from_stated_package() {
         let config = testkit::serving::launch().engine_config;
         let serving_opts = config.graph_options();
         let mut stated = serving_opts.clone();
-        stated.builtins.kernels.insert(
+        Arc::make_mut(&mut stated.builtins).kernels.insert(
             "builtin-kernels".to_owned(),
             BTreeMap::from([
                 ("existing.cu".to_owned(), old_digest),
@@ -704,7 +704,7 @@ fn generation_measurement_exposes_new_kernel_sources_from_stated_package() {
             ),
             drafter: stated.drafter.as_ref().map(std::path::PathBuf::from),
             package: stated.package.clone(),
-            builtins: stated.builtins.clone(),
+            builtins: Arc::clone(&stated.builtins),
         };
         let options = Options {
             stated,
@@ -920,7 +920,7 @@ fn a_generations_staging_states_whether_its_runners_compute_it_in_shapes_of_thei
             ),
             drafter: stated.drafter.as_ref().map(std::path::PathBuf::from),
             package: stated.package.clone(),
-            builtins: stated.builtins.clone(),
+            builtins: Arc::clone(&stated.builtins),
         };
         let options = Options {
             reshapes: stated.reshapes(&serving),

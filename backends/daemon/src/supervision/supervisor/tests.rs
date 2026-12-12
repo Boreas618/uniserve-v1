@@ -77,7 +77,12 @@ fn a_process_spawned_before_the_exec_is_reaped_with_its_status() {
 
 /// A supervisor of host `n0` over a GPU registration file in `dir`.
 fn supervisor(dir: &std::path::Path) -> Supervisor {
-    let gpus = crate::supervision::gpus::Gpus::open(&dir.join("gpus"), "deployment").unwrap();
+    let gpus = crate::supervision::gpus::Gpus::open(
+        &dir.join("gpus"),
+        "deployment",
+        crate::supervision::gpus::Devices::All,
+    )
+    .unwrap();
     Supervisor::new("n0".to_owned(), gpus, PathBuf::from("/bin/true"))
 }
 
@@ -209,8 +214,12 @@ fn storage_claim(epoch: u64, scopes: &[u32], retire: &[u64]) -> proto::process::
 fn a_gpu_is_released_once_its_processes_were_reaped_and_its_epoch_retired() {
     let dir = tempfile::tempdir().unwrap();
     let mut supervisor = supervisor(dir.path());
-    let mut other =
-        crate::supervision::gpus::Gpus::open(&dir.path().join("gpus"), "other").unwrap();
+    let mut other = crate::supervision::gpus::Gpus::open(
+        &dir.path().join("gpus"),
+        "other",
+        crate::supervision::gpus::Devices::All,
+    )
+    .unwrap();
     // Epoch 1's engine runs on GPU 0, epoch 2's on GPU 1, each rank 0 of its epoch.
     for (epoch, gpu) in [(1, 0), (2, 1)] {
         supervisor.gpus.claim(&[gpu]).unwrap();
@@ -583,8 +592,12 @@ fn spawning_selects_the_matching_daemon_image_and_refuses_mismatched_builds() {
     marker_script(&current_bin, "new", &current_marker);
     marker_script(&previous_bin, "old", &previous_marker);
 
-    let gpus =
-        crate::supervision::gpus::Gpus::open(&dir.path().join("gpus"), "deployment").unwrap();
+    let gpus = crate::supervision::gpus::Gpus::open(
+        &dir.path().join("gpus"),
+        "deployment",
+        crate::supervision::gpus::Devices::All,
+    )
+    .unwrap();
     let supervisor = Supervisor::new("n0".to_owned(), gpus, current_bin.clone());
     let current_build = supervisor.build.clone();
     let old_build = "2.0.0+oldbuild00000000";
@@ -989,8 +1002,12 @@ fn standby_launch_runs_isolated_while_same_build_shared_process_is_ready() {
     let current_bin = dir.path().join("hlse-standby");
     marker_script(&current_bin, "standby", &current_marker);
 
-    let gpus =
-        crate::supervision::gpus::Gpus::open(&dir.path().join("gpus"), "deployment").unwrap();
+    let gpus = crate::supervision::gpus::Gpus::open(
+        &dir.path().join("gpus"),
+        "deployment",
+        crate::supervision::gpus::Devices::All,
+    )
+    .unwrap();
     let mut supervisor = Supervisor::new("n0".to_owned(), gpus, current_bin);
     let build = supervisor.build.clone();
     let (shared_pid, mut host_peer) =
@@ -1041,8 +1058,12 @@ fn launch_of_other_counters_starts_its_own_shared_process() {
     let current_bin = dir.path().join("hlse-counters");
     marker_script(&current_bin, "counters", &current_marker);
 
-    let gpus =
-        crate::supervision::gpus::Gpus::open(&dir.path().join("gpus"), "deployment").unwrap();
+    let gpus = crate::supervision::gpus::Gpus::open(
+        &dir.path().join("gpus"),
+        "deployment",
+        crate::supervision::gpus::Devices::All,
+    )
+    .unwrap();
     let mut supervisor = Supervisor::new("n0".to_owned(), gpus, current_bin);
     let build = supervisor.build.clone();
     // The resident process started with the counters on.
@@ -1201,8 +1222,12 @@ fn shared_process_sticky_fault_fans_out_exits_and_releases_all_gpus() {
     let _ = shell();
     let dir = tempfile::tempdir().unwrap();
     let mut supervisor = supervisor(dir.path());
-    let mut other =
-        crate::supervision::gpus::Gpus::open(&dir.path().join("gpus"), "other").unwrap();
+    let mut other = crate::supervision::gpus::Gpus::open(
+        &dir.path().join("gpus"),
+        "other",
+        crate::supervision::gpus::Devices::All,
+    )
+    .unwrap();
     supervisor.gpus.claim(&[0, 1]).unwrap();
 
     let (pid, mut host_peer) =

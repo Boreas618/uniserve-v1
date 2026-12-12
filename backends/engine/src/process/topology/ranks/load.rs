@@ -110,7 +110,7 @@ impl ModelRunner {
         let modules = match modules {
             Some(modules) => modules,
             None => {
-                owned = super::model::runner_modules(&opts.builtins, opts.package.as_ref())?;
+                owned = super::model::runner_modules(&opts.builtins, opts.package.as_deref())?;
                 (&owned.0, owned.1.as_ref())
             }
         };
@@ -120,7 +120,7 @@ impl ModelRunner {
             &build.cuda_graph,
             drafts,
             &opts.builtins,
-            opts.package.as_ref(),
+            opts.package.as_deref(),
             Some(modules),
         )?;
         let widest = super::model::widest_buckets(
@@ -128,7 +128,7 @@ impl ModelRunner {
             &buckets,
             drafts,
             &opts.builtins,
-            opts.package.as_ref(),
+            opts.package.as_deref(),
             Some(modules),
         )?;
         let rows_bound = u32::try_from(build.max_running_requests.get())
@@ -2080,7 +2080,7 @@ fn load_rank(
     // 3. Load the newly staged CUDA images on `device` inside `measure_process`
     //    (`finish_load_ref`) right before `load_model_weights`.
     let built = &model_runner.launch.engine_config;
-    let sources = crate::modules::sources(&built.builtins, built.package.as_ref(), None)
+    let sources = crate::modules::sources(&built.builtins, built.package.as_deref(), None)
         .context("reading the kernel sources of the weights' conversions")?;
     let converter = if let Some(global_compiler) = crate::modules::kernels::compiler() {
         let mut converter_error: Option<anyhow::Error> = None;

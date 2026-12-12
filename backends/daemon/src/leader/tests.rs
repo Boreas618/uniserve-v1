@@ -240,7 +240,6 @@ async fn a_handoff_to_a_lost_replica_continues_where_the_schedule_routes_it() {
         session: 3,
         owner: 9,
         tokens: 4,
-        stored: 0,
         root: None,
     };
     let lent = lend.clone();

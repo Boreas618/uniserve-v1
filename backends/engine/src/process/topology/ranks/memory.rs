@@ -32,7 +32,7 @@ use std::sync::Arc;
 use crate::parallel::HostGroup;
 use crate::runner::step::{self, StepConfig};
 use crate::storage::allocation::Storage;
-use crate::storage::capacity::{CapacityPlanner, CoResidentPredecessor, ProcessFootprint};
+use crate::storage::capacity::{CapacityPlanner, ProcessFootprint};
 use crate::storage::client::{StorageClient, quota_limit};
 use crate::storage::context::ContextLayout;
 use crate::storage::pool::segments::{self, PlaneSegment};
@@ -659,23 +659,21 @@ pub(crate) fn first_units(
 ///
 /// The Storage Server's, NVML's or the driver's refusal, or a quota that states no limit.
 /// Applies the rank's own `share` ceiling to `planner`'s immediate (`now`) and post-drain
-/// (`alone`) budgets, excluding retiring same-process `predecessor.private` bytes from `alone`'s
-/// share cap while keeping `now`'s share cap strictly conservative.
+/// (`alone`) budgets. `private` is the private storage booked under the epoch on the device,
+/// which stays the epoch's whether or not older epochs of the process drain, so it counts against
+/// both.
 fn rank_unreserved_budget(
     planner: CapacityPlanner,
     total: u64,
     share: f64,
     held: u64,
     private: u64,
-    predecessor: CoResidentPredecessor,
 ) -> (u64, u64) {
     let share_limit = quota_limit(total, share);
-    let own_now = share_limit.saturating_sub(held.saturating_add(private));
-    let private_alone = private.saturating_sub(predecessor.private.min(private));
-    let own_alone = share_limit.saturating_sub(held.saturating_add(private_alone));
+    let own = share_limit.saturating_sub(held.saturating_add(private));
     (
-        planner.unreserved_now().min(own_now),
-        planner.unreserved_alone().min(own_alone),
+        planner.unreserved_now().min(own),
+        planner.unreserved_alone().min(own),
     )
 }
 
@@ -684,8 +682,10 @@ pub(crate) fn unreserved(
     device: DeviceId,
     share: f64,
 ) -> Result<(u64, u64)> {
-    // Exact driver/context/module bytes plus booked private VMM bytes (`Item::Private`), along with
-    // any co-resident retiring predecessor footprint in this same OS process.
+    // Exact driver/context/module bytes plus the private VMM bytes booked under this epoch
+    // (`Item::Private`, read in its serving private scope, which also books the storage of the
+    // process's threads that run in no scope while the epoch is the newest), along with any
+    // co-resident retiring predecessor driver footprint in this same OS process.
     let nvml = platform::Nvml::init().context("opening NVML")?;
     let process = CapacityPlanner::process_bytes(&nvml, device)?;
     let private = platform::private::reserved_bytes(device);
@@ -708,14 +708,12 @@ pub(crate) fn unreserved(
         predecessor,
     };
     let planner = client.capacity_planner(&quota, kept, local, effective_free)?;
-    let (now, alone) =
-        rank_unreserved_budget(planner, memory.total, share, held, private, predecessor);
+    let (now, alone) = rank_unreserved_budget(planner, memory.total, share, held, private);
     tracing::info!(
         device = device.0,
         process,
         private,
         predecessor_process = predecessor.process,
-        predecessor_private = predecessor.private,
         held,
         now,
         alone,
@@ -1313,7 +1311,7 @@ mod tests {
     }
 
     #[test]
-    fn rank_unreserved_budget_excludes_predecessor_private_from_alone_share_cap() {
+    fn rank_unreserved_budget_counts_predecessor_private_only_while_it_serves() {
         use storage::{Quota, Reservation, Scope, StorageTag};
 
         const GIB: u64 = 1 << 30;
@@ -1329,7 +1327,6 @@ mod tests {
         let e2_proc = GIB;
         let e2_priv = 500 * MIB;
         let live_proc = base_ctx + e1_proc + e2_proc;
-        let live_priv = e1_priv + e2_priv;
 
         let scope = Scope {
             deployment: "dep".into(),
@@ -1358,6 +1355,13 @@ mod tests {
                     bytes: 50 * GIB,
                 },
                 Reservation {
+                    tag: StorageTag::Private,
+                    scope: Some(scope.clone()),
+                    epochs: vec![1],
+                    segment: None,
+                    bytes: e1_priv,
+                },
+                Reservation {
                     tag: StorageTag::Process,
                     scope: Some(scope.clone()),
                     epochs: vec![2],
@@ -1369,14 +1373,11 @@ mod tests {
                     scope: Some(scope.clone()),
                     epochs: vec![2],
                     segment: None,
-                    bytes: live_priv,
+                    bytes: e2_priv,
                 },
             ],
         };
-        let pred = CoResidentPredecessor {
-            process: e1_proc,
-            private: e1_priv,
-        };
+        let pred = crate::storage::capacity::CoResidentPredecessor { process: e1_proc };
         let planner = CapacityPlanner::from_quota(
             &quota,
             &scope,
@@ -1384,17 +1385,17 @@ mod tests {
             0,
             ProcessFootprint {
                 process: live_proc,
-                private: live_priv,
+                private: e2_priv,
                 predecessor: pred,
             },
             30 * GIB,
         )
         .unwrap();
-        let (now, alone) = rank_unreserved_budget(planner, total, share, held, live_priv, pred);
+        let (now, alone) = rank_unreserved_budget(planner, total, share, held, e2_priv);
 
-        // `now` deducts full `live_proc + live_priv` and Epoch 1's 50 GiB KV.
-        assert_eq!(now, limit - held - 50 * GIB - live_proc - live_priv);
-        // `alone` is NOT clamped down by `e1_priv` via `own_alone`: it sees full solo room.
+        // `now` deducts the full live process, both epochs' private storage and Epoch 1's 50 GiB KV.
+        assert_eq!(now, limit - held - 50 * GIB - live_proc - e1_priv - e2_priv);
+        // `alone` sees the solo room: Epoch 1's private storage returns with Epoch 1.
         assert_eq!(alone, limit - held - (base_ctx + e2_proc) - e2_priv);
     }
 

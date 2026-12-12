@@ -82,6 +82,9 @@ pub(super) const DETACH_HOST: u8 = 40;
 // A grant and a withdrawal with the epoch they were made on behalf of and the pool's response.
 pub(super) const GRANT: u8 = 41;
 pub(super) const WITHDRAW: u8 = 42;
+pub(super) const RESERVE_HOST: u8 = 43;
+pub(super) const GROW_HOST: u8 = 44;
+pub(super) const END_RESERVATION: u8 = 45;
 
 /// An input the buffer pool's thread acts on, as a trace records it.
 pub(crate) enum Input {
@@ -146,8 +149,8 @@ pub(crate) enum Input {
     /// The revocation of a connection's borrow of a session's owner's lend is answered.
     Revoked(u64, (ClientId, OwnerId)),
     /// The host region of this name, which no session names, is retired with inline eviction
-    /// budget `usize` ([`BufferPool::retire_region_budgeted`]): the host tiers outgrew their
-    /// share of the host's memory.
+    /// budget `usize` ([`BufferPool::retire_region_budgeted`]): new host storage did not fit
+    /// what the host admits.
     RetireRegion(String, usize),
     /// A temporary switch-time host region attached to open session `client`
     /// ([`BufferPool::attach_host`]).
@@ -155,6 +158,15 @@ pub(crate) enum Input {
     /// A host region detached from open session `client` with inline eviction budget `usize`
     /// ([`BufferPool::detach_host_budgeted`]).
     DetachHost(ClientId, String, usize),
+    /// Open session `client` reserves this many units of the host region of this name
+    /// ([`BufferPool::reserve_host`]); the pool numbers the reservation as it did then.
+    ReserveHost(ClientId, String, u32),
+    /// The host region of this name of open session `client` grows by this many units
+    /// ([`BufferPool::grow_host`]).
+    GrowHost(ClientId, String, u32),
+    /// Open session `client` ends its reservation of this number
+    /// ([`BufferPool::end_reservation`]).
+    EndReservation(ClientId, u64),
 }
 
 /// The directory the traces of the node `node` are recorded in under `directory`, the one a
@@ -340,6 +352,21 @@ impl Input {
                 body.extend_from_slice(region.as_bytes());
                 DETACH_HOST
             }
+            Self::ReserveHost(client, region, units) | Self::GrowHost(client, region, units) => {
+                body.extend_from_slice(&client.to_le_bytes());
+                body.extend_from_slice(&units.to_le_bytes());
+                body.extend_from_slice(region.as_bytes());
+                if matches!(self, Self::ReserveHost(..)) {
+                    RESERVE_HOST
+                } else {
+                    GROW_HOST
+                }
+            }
+            Self::EndReservation(client, reservation) => {
+                body.extend_from_slice(&client.to_le_bytes());
+                body.extend_from_slice(&reservation.to_le_bytes());
+                END_RESERVATION
+            }
         };
         Ok((kind, body))
     }
@@ -519,6 +546,20 @@ impl Input {
                 let limit = budget(body)?;
                 Self::DetachHost(client, named(body)?, limit)
             }
+            RESERVE_HOST | GROW_HOST => {
+                let client = u32::from_le_bytes(field(body)?);
+                let units = u32::from_le_bytes(field(body)?);
+                let region = named(body)?;
+                if kind == RESERVE_HOST {
+                    Self::ReserveHost(client, region, units)
+                } else {
+                    Self::GrowHost(client, region, units)
+                }
+            }
+            END_RESERVATION => Self::EndReservation(
+                u32::from_le_bytes(field(body)?),
+                u64::from_le_bytes(field(body)?),
+            ),
             other => return Err(format!("no input is of the kind {other}")),
         };
         if body.is_empty() {
@@ -670,7 +711,7 @@ impl Trace {
             position,
             clock: (pool.now(), pool.now()),
         };
-        let image = super::serde_image::to_vec(pool).map_err(io::Error::other)?;
+        let image = super::serde_image::to_newest(pool).map_err(io::Error::other)?;
         trace.record(&Input::Image(image))?;
         // A pool told no time yet (a new one) states no clock to pair with the real time.
         if pool.now() > 0 {
@@ -848,6 +889,9 @@ mod tests {
                 },
             ),
             Input::DetachHost(2, "switch-host".into(), 0),
+            Input::ReserveHost(2, "switch-host".into(), 3),
+            Input::GrowHost(2, "switch-host".into(), 2),
+            Input::EndReservation(2, 7),
         ];
         let mut kinds = std::collections::BTreeMap::new();
         for input in inputs {

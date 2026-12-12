@@ -101,11 +101,11 @@ impl Deployment {
         updater.adopt_records(Vec::new());
         // The target serves another module of the deployment's root package.
         let mut target = serving.clone();
-        target.engine.package = Some(proto::config::Package {
+        target.engine.package = Some(std::sync::Arc::new(proto::config::Package {
             directory: "/deployment".to_owned(),
             digest: "next".to_owned(),
             kernels: proto::config::Kernels::new(),
-        });
+        }));
         Self {
             epochs,
             updater,
@@ -1735,8 +1735,7 @@ fn a_closed_epoch_s_ended_engines_stay_retainable_in_the_next_image() {
 
     // The next image's updater starts from nothing but what the previous image hands over.
     let mut next = Deployment::new(Refusals::default());
-    next.updater
-        .adopt_launches(previous.updater.launch_records());
+    next.updater.take_over(previous.updater.carried());
 
     let closed = next.updater.closed_engines(&[SERVING].into());
     assert_eq!(closed.epochs, [SERVING]);

@@ -154,8 +154,11 @@ fn operand(operator: &str, name: &str, tensor: &Tensor, dtype: DType) -> Result<
 }
 
 /// Whether the active device supports Blackwell (`sm_100+`) `tcgen05` kernels.
-fn is_sm100() -> Result<bool> {
-    Ok(compute::properties()?.capability >= (10, 0))
+///
+/// `false` on a host that serves no GPU, whose calls take the unfused kernels
+/// ([`crate::triton::capability_at_least`]).
+fn is_sm100() -> bool {
+    crate::triton::capability_at_least(10, 0)
 }
 
 /// The multiprocessors of the active device.
@@ -198,7 +201,7 @@ impl Kernel<MarkovArgmax> for MarkovGreedy {
                 a.embed.shape()
             )));
         }
-        if is_sm100()?
+        if is_sm100()
             && rows <= FUSED_ROWS
             && rank == FUSED_RANK
             && a.columns > 0
@@ -764,7 +767,7 @@ impl Kernel<MarkovChain> for Chain {
 
         // The buffer is reserved whenever the device could run the fused chain, whatever the
         // call's rows, so every forward of the model reserves alike.
-        let fused = is_sm100()? && multicast_capable() && CHAIN_RANKS.contains(&a.ranks);
+        let fused = is_sm100() && multicast_capable() && CHAIN_RANKS.contains(&a.ranks);
         let buffer = match fused {
             true => MARKOV_CHAIN_BUFFER.reserve(axis)?,
             false => None,

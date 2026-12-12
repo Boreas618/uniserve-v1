@@ -240,7 +240,7 @@ fn judge(
         .map_err(|error| anyhow::anyhow!("building builtins for controller: {error}"))?;
     let package = serving
         .package
-        .as_ref()
+        .as_deref()
         .map(crate::package::module)
         .transpose()
         .map_err(|error| anyhow::anyhow!("building package for controller: {error}"))?;

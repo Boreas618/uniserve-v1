@@ -159,11 +159,12 @@ pub(crate) struct Target {
     /// The model reads it when it opens, so another drafter is another load.
     pub drafter: Option<PathBuf>,
     /// The deployment's root package whose module's model the rank loads; `None` for the
-    /// engine's own family.
-    pub package: Option<proto::config::Package>,
+    /// engine's own family. Shared with the generation's options, never copied
+    /// (`proto::config::GraphOptions::package`).
+    pub package: Option<Arc<proto::config::Package>>,
     /// The built-in packages of the same generation, whose module the rank's model registry
-    /// layers `package`'s over.
-    pub builtins: proto::config::Package,
+    /// layers `package`'s over, shared as `package` is.
+    pub builtins: Arc<proto::config::Package>,
 }
 
 impl Target {
@@ -188,7 +189,7 @@ impl Target {
                 .drafter()
                 .map(std::path::Path::to_path_buf),
             package: config.package.clone(),
-            builtins: config.builtins.clone(),
+            builtins: Arc::clone(&config.builtins),
         }
     }
 }
@@ -1705,8 +1706,9 @@ impl WeightBinding {
                 package,
                 built,
             } => {
-                // The scheduler node's modules are installed rather than built here: a peer's host
-                // need not hold the target's source before the update that copies it.
+                // The scheduler node's modules are installed rather than built again here. The
+                // ranks' meta open reads the target's kernel sources by digest from this host,
+                // which the leader had hold them before it asked the question.
                 crate::modules::installed(&builtins, Some(&built.0))?;
                 if let Some(package) = package.as_ref() {
                     crate::modules::installed(package, built.1.as_ref())?;

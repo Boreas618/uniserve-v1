@@ -132,7 +132,7 @@ impl Kernel<GatedScatter> for BuiltinGatedScatter {
             a.span
         };
         let queries_col = stated(a.queries, &keys.queries);
-        let (capability, _) = compute::properties()?.capability;
+        let capability = crate::triton::capability_major();
         let stage_span = if effective_span > 1
             && self.tactic == AttentionTactic::Trtllm
             && trtllm_matches(
@@ -149,7 +149,7 @@ impl Kernel<GatedScatter> for BuiltinGatedScatter {
 
         let attended_contig =
             a.attended.strides() == contiguous_strides(&[tokens, q_heads, head_dim]);
-        if capability >= 9
+        if capability.is_some_and(|major| major >= 9)
             && out_dtype == DType::Bf16
             && a.gate.dtype() == DType::Bf16
             && attended_contig
@@ -328,6 +328,9 @@ mod tests {
                     Some("properties") => output(&Properties {
                         capability: (10, 0),
                         multiprocessors: 148,
+                        memory_bandwidth: 0,
+                        bf16_throughput: None,
+                        nvfp4_throughput: None,
                     }),
                     Some("tensor_temporary") => {
                         let (shape, dtype_code): (Vec<u64>, u32) = abi::decode(input)?;

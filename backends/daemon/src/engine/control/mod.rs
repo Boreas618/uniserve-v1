@@ -205,10 +205,11 @@ impl EngineControl {
         processes: String,
         host: String,
         deployment: String,
+        inheritance: &service::Inheritance,
     ) -> anyhow::Result<Self> {
         use service::Checkpointable as _;
         let endpoint = snap.endpoint.clone();
-        let passed = Listener::restore(snap, fds, &())
+        let passed = Listener::restore(snap, fds, inheritance)
             .with_context(|| format!("restoring the request socket {endpoint}"))?;
         let processes: service::Endpoint = processes.parse()?;
         match (&endpoint, &processes) {
@@ -1285,23 +1286,14 @@ impl EngineControl {
 
         // The process builds the deployment's module from its node's copy of the source, and
         // compiles the kernel sources its node keeps by their digests.
-        control.deliver(&process::Upstream {
-            kind: Some(upstream::Kind::Request(process::Request {
-                id: 2,
-                kind: Some(request::Kind::CopySource(crate::package::copy::request(
-                    host,
-                    launch.engine_config.package.as_ref(),
-                    &launch.engine_config.builtins,
-                ))),
-            })),
-        })?;
-        let reply =
-            await_reply(&mut control, 2).context("awaiting the copy of the module's source")?;
-        anyhow::ensure!(
-            reply.error.is_empty(),
-            "copying the source of the deployment's module to {host}: {}",
-            reply.error
-        );
+        copy_source(
+            &mut control,
+            host,
+            (
+                launch.engine_config.package.as_deref(),
+                &launch.engine_config.builtins,
+            ),
+        )?;
 
         // The process finds the modules the deployment's revision records by their keys: a
         // relaunch, a standby, a restarted node and a description compile none of them.
@@ -1309,6 +1301,25 @@ impl EngineControl {
         launch.module_keys =
             crate::package::revision::recorded_module_keys(&self.processes.deployment)?;
         Ok((control, launch))
+    }
+
+    /// Has the node of `host` hold the source of `packages`' module and every kernel source of
+    /// `packages` (the deployment's package, if any, and the built-in packages) by its digest,
+    /// where every process of that host reads them (`crate::package::copy`): what a serving
+    /// engine's process on `host` needs before it is asked a question about another package's
+    /// modules, as [`Self::copied`] is what a process of a launch needs before it starts.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the daemon cannot be reached, no reply comes, or the copy is refused; the
+    /// error names the host.
+    pub(crate) fn hold_source(
+        &self,
+        host: &str,
+        packages: (Option<&proto::config::Package>, &proto::config::Package),
+    ) -> anyhow::Result<()> {
+        let (mut control, _) = self.processes.connect()?;
+        copy_source(&mut control, host, packages)
     }
 
     /// Replicates precompiled sealed `.wasm` + `.slice` artifacts for `digests` from the leader's
@@ -1924,6 +1935,41 @@ pub(crate) fn host_ranks(
     }
     ranks.sort_unstable_by_key(|(scope, _)| scope.rank);
     ranks
+}
+
+/// The id of the copy of a source on a connection to the daemon's process socket. The request
+/// that follows the copy on the same connection (a spawn or a description) is id 1.
+const COPY_REQUEST: u64 = 2;
+
+/// Has the node of `host` hold the copy of the source of `package`'s module and every kernel
+/// source of `package` and `builtins` by its digest (`crate::package::copy::request`), asked over
+/// `control`, a connection to the daemon's process socket, and waits for the node's reply. The
+/// leader's service fills the request with the bytes the leader keeps and carries it to `host`.
+///
+/// # Errors
+///
+/// Fails when the request cannot be sent, no reply comes, or the node refuses the copy.
+fn copy_source(
+    control: &mut Connection,
+    host: &str,
+    (package, builtins): (Option<&proto::config::Package>, &proto::config::Package),
+) -> anyhow::Result<()> {
+    control.deliver(&process::Upstream {
+        kind: Some(upstream::Kind::Request(process::Request {
+            id: COPY_REQUEST,
+            kind: Some(request::Kind::CopySource(crate::package::copy::request(
+                host, package, builtins,
+            ))),
+        })),
+    })?;
+    let reply =
+        await_reply(control, COPY_REQUEST).context("awaiting the copy of the module's source")?;
+    anyhow::ensure!(
+        reply.error.is_empty(),
+        "copying the source of the deployment's module to {host}: {}",
+        reply.error
+    );
+    Ok(())
 }
 
 /// The hosts of the deployment's worker groups, in the order of the first rank each holds, each

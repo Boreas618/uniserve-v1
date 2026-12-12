@@ -70,6 +70,9 @@ pub(crate) struct Topology {
     pub(crate) sessions: DenseMap<ClientId, u64>,
     /// Per epoch, whether it is on trial; an epoch whose update was rolled back is absent.
     pub(crate) trial: DenseMap<u64, bool>,
+    /// The reservations of host region units issued so far ([`Region::reserve`]): the next one
+    /// takes the number past it, so no two reservations of the pool's life share a number.
+    pub(crate) issued: u64,
 }
 
 impl Topology {
@@ -118,6 +121,7 @@ impl Topology {
             classes: DenseMap::new(),
             sessions: DenseMap::new(),
             trial: DenseMap::new(),
+            issued: 0,
         }
     }
 
@@ -308,7 +312,9 @@ impl BufferPool {
         let ghost old_regions = self.topology.regions@;
         let mut ranges: Vec<(u64, u64)> = Vec::new();
         self.topology.quota.set_and_swap(space, &mut ranges);
+        let ghost pre_host = *self;
         let grown = self.topology.regions[r_idx].grow_from_quota(count, &mut ranges);
+        proof { super::swap::lemma_host_lent_meta(pre_host, *self); }
         self.topology.quota.set_and_swap(space, &mut ranges);
         proof {
             lemma_immutable_partners_wf_frame(old_regions, self.topology.regions@, self.workload.groups.vals_spec(), self.workload.groups.vals_spec());
@@ -420,7 +426,9 @@ impl BufferPool {
         }
         let (_, mut temp_quota) = self.topology.regions[r_idx].outside_byte_ranges(borrowed);
         let ghost old_regions = self.topology.regions@;
+        let ghost pre_host = *self;
         let grown = self.topology.regions[r_idx].grow_from_quota(borrowed, &mut temp_quota);
+        proof { super::swap::lemma_host_lent_meta(pre_host, *self); }
         proof {
             lemma_immutable_partners_wf_frame(old_regions, self.topology.regions@, self.workload.groups.vals_spec(), self.workload.groups.vals_spec());
             assert(self.topology.regions@[r_idx as int].free_set().union(self.topology.regions@[r_idx as int].outside_set())
@@ -692,7 +700,9 @@ impl BufferPool {
             }
         }
         let ghost old_regions = self.topology.regions@;
+        let ghost pre_host = *self;
         let left = self.topology.regions[r_idx].shrink_from(end);
+        proof { super::swap::lemma_host_lent_meta(pre_host, *self); }
         proof {
             lemma_immutable_partners_wf_frame(old_regions, self.topology.regions@, self.workload.groups.vals_spec(), self.workload.groups.vals_spec());
             assert(self.topology.regions@[r_idx as int].free_set().union(self.topology.regions@[r_idx as int].outside_set())
@@ -786,7 +796,9 @@ impl BufferPool {
             }
         }
         let ghost old_regions = self.topology.regions@;
+        let ghost pre_host = *self;
         let left = self.topology.regions[r_idx].close();
+        proof { super::swap::lemma_host_lent_meta(pre_host, *self); }
         proof {
             lemma_immutable_partners_wf_frame(old_regions, self.topology.regions@, self.workload.groups.vals_spec(), self.workload.groups.vals_spec());
             assert(self.topology.regions@[r_idx as int].free_set().union(self.topology.regions@[r_idx as int].outside_set())
@@ -852,7 +864,9 @@ impl BufferPool {
             final(self).workload.groups == old(self).workload.groups,
     {
         let ghost old_regions = self.topology.regions@;
+        let ghost pre_host = *self;
         self.topology.regions[idx].reopen();
+        proof { super::swap::lemma_host_lent_meta(pre_host, *self); }
         proof {
             lemma_regions_covered_same_nonfree(old_regions, self.topology.regions@, self.store.blocks@, idx as int);
             lemma_immutable_partners_wf_frame(old_regions, self.topology.regions@, self.workload.groups.vals_spec(), self.workload.groups.vals_spec());
@@ -911,7 +925,13 @@ impl BufferPool {
             decreases self.topology.regions@.len() - i,
         {
             let ghost prev_regions = self.topology.regions@;
+            let ghost pre_host = *self;
             self.topology.regions[i].recount();
+            proof {
+                if old(self).roles_inv() {
+                    super::swap::lemma_host_lent_meta(pre_host, *self);
+                }
+            }
             proof {
                 lemma_immutable_partners_wf_frame(prev_regions, self.topology.regions@, self.workload.groups.vals_spec(), self.workload.groups.vals_spec());
                 assert(regions_state(self.topology.regions@) =~= regions_state(old(self).topology.regions@));

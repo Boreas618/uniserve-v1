@@ -65,6 +65,76 @@ fn wire_records_round_trip() {
     assert_eq!(Completion::decode(&cbuf).unwrap(), (RequestId(77), comp));
 }
 
+/// A host store names its reservation in a record of its own, which reads back with it; a store
+/// naming none keeps the record it always had, and a host eviction and a swap, naming
+/// reservations or not, read back as written.
+#[test]
+fn reserved_store_and_host_eviction_round_trip() {
+    let key = Key([5; 32]);
+    let unreserved = Request::Store {
+        group: GroupId(1),
+        keys: vec![key],
+        tier: Medium::Host,
+        reservation: None,
+    };
+    let reserved = Request::Store {
+        group: GroupId(1),
+        keys: vec![key],
+        tier: Medium::Host,
+        reservation: Some(u64::MAX - 3),
+    };
+    let mut plain = Vec::new();
+    unreserved.encode(RequestId(30), &mut plain);
+    assert_eq!(plain[8], 11);
+    let mut named = Vec::new();
+    reserved.encode(RequestId(31), &mut named);
+    assert_eq!(named[8], 30);
+    assert_eq!(named.len(), plain.len() + 8);
+    // A swap naming reservations is its own record, which states at least one; a swap naming
+    // none keeps its record.
+    let mut swap = Vec::new();
+    Request::SwapOut {
+        owner: OwnerId(4),
+        reservations: vec![(1, 9)],
+    }
+    .encode(RequestId(35), &mut swap);
+    assert_eq!(swap[8], 32);
+    let mut empty = swap[..17].to_vec();
+    empty.extend_from_slice(&0u32.to_le_bytes());
+    assert!(
+        Request::decode(&empty).is_err(),
+        "a reserved swap states a reservation"
+    );
+    for (id, request) in [
+        (RequestId(30), unreserved),
+        (RequestId(31), reserved),
+        (
+            RequestId(32),
+            Request::EvictHost {
+                keys: vec![key, Key([6; 32])],
+            },
+        ),
+        (
+            RequestId(33),
+            Request::SwapOut {
+                owner: OwnerId(4),
+                reservations: Vec::new(),
+            },
+        ),
+        (
+            RequestId(34),
+            Request::SwapOut {
+                owner: OwnerId(4),
+                reservations: vec![(0, 7), (2, u64::MAX)],
+            },
+        ),
+    ] {
+        let mut buf = Vec::new();
+        request.encode(id, &mut buf);
+        assert_eq!(Request::decode(&buf).unwrap(), (id, request));
+    }
+}
+
 /// The records of the arena's questions, placements and moves read back as written.
 #[test]
 fn arena_records_round_trip() {
@@ -214,6 +284,7 @@ fn wire_codec_validates_group_id_store_tier_and_transport_symmetrically() {
             group: GroupId(GROUPS - 1),
             keys: vec![Key([9; 32])],
             tier,
+            reservation: None,
         };
         let mut buf = Vec::new();
         req.encode(RequestId(100), &mut buf);
@@ -226,6 +297,7 @@ fn wire_codec_validates_group_id_store_tier_and_transport_symmetrically() {
         group: GroupId(0),
         keys: vec![],
         tier: Medium::Host,
+        reservation: None,
     }
     .encode(RequestId(101), &mut bad_tier);
     let last = bad_tier.len() - 1;
@@ -285,12 +357,12 @@ fn wire_codec_validates_group_id_store_tier_and_transport_symmetrically() {
     bad_transport[transport_idx] = MAX_TRANSPORT_CODE + 1;
     assert!(Request::decode(&bad_transport).is_err());
 
-    // Unknown request tag reports the current version window (21).
+    // Unknown request tag reports the newest version of the runtime interface (23).
     let mut bad_tag = Vec::new();
     bad_tag.extend_from_slice(&1u64.to_le_bytes());
     bad_tag.push(200);
     let err = Request::decode(&bad_tag).unwrap_err();
-    assert!(err.0.contains("21"), "unexpected error: {}", err.0);
+    assert!(err.0.contains("23"), "unexpected error: {}", err.0);
 
     // Completion::Followed round-trips both incremental (`done: false`) and terminal (`done: true`).
     for done in [false, true] {
@@ -320,6 +392,7 @@ fn store_encode_rejects_device_tier_fail_closed() {
         group: GroupId(0),
         keys: vec![],
         tier: Medium::Device,
+        reservation: None,
     }
     .encode(RequestId(1), &mut buf);
 }

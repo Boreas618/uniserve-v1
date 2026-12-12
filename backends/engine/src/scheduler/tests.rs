@@ -1,7 +1,7 @@
 //! Scheduler drain, shrink, and lifecycle unit tests.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -35,15 +35,11 @@ impl Executor for RecordingExecutor {
         self.submitted.lock().unwrap().push(batch);
     }
 
-    fn map(
-        &self,
-        _group: GroupId,
-        _slot: u32,
-        _id: RequestId,
-        _request: Option<Request>,
-        completion: Completion,
-    ) {
-        self.mapped.lock().unwrap().push(completion);
+    fn map(&self, _: GroupId, mappings: Vec<crate::scheduler::Mapping>) {
+        self.mapped
+            .lock()
+            .unwrap()
+            .extend(mappings.into_iter().map(|mapping| mapping.completion));
     }
 
     fn stamp(&self, _group: GroupId, requests: Vec<Request>) {
@@ -613,6 +609,38 @@ fn make_dual_scheduler(rw_units: u32, ro_units: u32) -> (Scheduler, QueuePair, R
     (sched, pool, out_rx)
 }
 
+/// Leaves the writable half `0` of the dual pair unable to give the read-only half `1` a
+/// segment, as when running requests pin its tail: an expansion of `1` is emitted and the
+/// update thread cancels it with the donor pinned. The read-only half then recycles its own
+/// cached blocks.
+fn pin_writable_donor(sched: &mut Scheduler, outputs: &Receiver<Output>) {
+    while outputs.try_recv().is_ok() {}
+    if !sched.request_arena_expansion(1, PAGE, 0) {
+        return;
+    }
+    let flight_id = loop {
+        match outputs.try_recv() {
+            Ok(Output::ExpandArena {
+                target: 1,
+                donor: 0,
+                flight_id,
+                ..
+            }) => break flight_id,
+            Ok(_) => {}
+            Err(error) => panic!("expected Output::ExpandArena(1, 0): {error:?}"),
+        }
+    };
+    sched.apply(Message::CancelExpand {
+        target: 1,
+        flight_id,
+        free_units: None,
+        donor_pinned: true,
+    });
+    sched.lifecycle.paused = true;
+    sched.step();
+    sched.lifecycle.paused = false;
+}
+
 struct DualSchedulerFixture {
     sched: Scheduler,
     pool: QueuePair,
@@ -812,7 +840,7 @@ fn cancel_expand_clears_phantom_free_units_and_stops_shared_session_spin_without
     sched.apply(Message::PoolCapacity(0, 7194, 1));
     assert_eq!(sched.arenas.expand.free_units(0), Some(359));
     assert!(
-        sched.request_arena_expansion(1, PAGE, false, 0),
+        sched.request_arena_expansion(1, PAGE, 0),
         "phantom free_units triggers one ExpandArena before operations thread observes free=0"
     );
     let flight_id = match out_rx.try_recv() {
@@ -854,7 +882,7 @@ fn cancel_expand_clears_phantom_free_units_and_stops_shared_session_spin_without
     assert_eq!(sched.arenas.expand.free_units(0), Some(0));
     assert!(!sched.arenas.expand.is_expanding(1));
     assert!(
-        !sched.request_arena_expansion(1, PAGE, false, 0),
+        !sched.request_arena_expansion(1, PAGE, 0),
         "once phantom free_units == 0 and ro_sessions == 2, DualExpandPolicy must refuse via \
          SharedSession without spinning ExpandArena"
     );
@@ -870,7 +898,7 @@ fn cancel_expand_with_donor_pinned_marks_donor_pinned_without_lease() {
     finish_initial_listing(&mut sched, &mut pool, Vec::new());
 
     assert_eq!(sched.arenas.expand.free_units(0), Some(0));
-    assert!(sched.request_arena_expansion(0, PAGE, false, 0));
+    assert!(sched.request_arena_expansion(0, PAGE, 0));
     let flight_id = match out_rx.try_recv() {
         Ok(Output::ExpandArena {
             target: 0,
@@ -899,13 +927,13 @@ fn cancel_expand_with_donor_pinned_marks_donor_pinned_without_lease() {
     );
     assert!(!sched.arenas.expand.is_expanding(0));
     assert!(
-        !sched.request_arena_expansion(0, PAGE, false, 0),
+        !sched.request_arena_expansion(0, PAGE, 0),
         "donor_pinned must suppress immediate re-expansion"
     );
 
     sched.expand_donor_freed(1);
     assert!(
-        sched.request_arena_expansion(0, PAGE, false, 0),
+        sched.request_arena_expansion(0, PAGE, 0),
         "DonorFreed on donor arena must unlock subsequent expansion"
     );
 }
@@ -933,7 +961,7 @@ fn shared_ro_allows_non_spinning_mutable_quota_grow_and_clears_on_session_drop()
 
     // 1. Shared `kv_ro` expansion remains strictly forbidden (`SharedSession`).
     assert!(
-        !sched.request_arena_expansion(1, PAGE, false, 0),
+        !sched.request_arena_expansion(1, PAGE, 0),
         "kv_ro must never expand while ro_sessions == 2 and free_units == 0"
     );
     assert!(out_rx.try_recv().is_err());
@@ -965,7 +993,6 @@ fn shared_ro_allows_non_spinning_mutable_quota_grow_and_clears_on_session_drop()
             session: 2,
             owner: 99,
             tokens: 32,
-            stored: 0,
             root: None,
         }),
         extras: Default::default(),
@@ -990,7 +1017,7 @@ fn shared_ro_allows_non_spinning_mutable_quota_grow_and_clears_on_session_drop()
     assert!(!sched.below_reach(0).unwrap());
     assert!(sched.can_grow_mutable_under_shared_ro(0).unwrap());
     assert!(
-        sched.request_arena_expansion(0, PAGE, false, 0),
+        sched.request_arena_expansion(0, PAGE, 0),
         "epoch-private kv_rw with unallocated numbering must emit one ExpandArena under shared kv_ro"
     );
     let quota_flight_id = match out_rx.try_recv() {
@@ -1015,7 +1042,7 @@ fn shared_ro_allows_non_spinning_mutable_quota_grow_and_clears_on_session_drop()
 
     // 3. In-flight guard blocks duplicate emission while the first grow is running.
     assert!(
-        !sched.request_arena_expansion(0, PAGE, false, 0),
+        !sched.request_arena_expansion(0, PAGE, 0),
         "in-flight mutable quota grow must not spin duplicate ExpandArena"
     );
     assert!(out_rx.try_recv().is_err());
@@ -1037,7 +1064,7 @@ fn shared_ro_allows_non_spinning_mutable_quota_grow_and_clears_on_session_drop()
     );
     sched.step();
     assert!(
-        !sched.request_arena_expansion(0, PAGE, false, 0),
+        !sched.request_arena_expansion(0, PAGE, 0),
         "quota-exhausted mutable grow must not spin while ro_sessions == 2"
     );
     assert!(out_rx.try_recv().is_err());
@@ -1045,7 +1072,7 @@ fn shared_ro_allows_non_spinning_mutable_quota_grow_and_clears_on_session_drop()
     // 4. Deterministic capacity update (`PoolCapacity`) clears exhaustion and unlocks growth.
     sched.apply(Message::PoolCapacity(0, 665 + 6170, 2));
     assert!(
-        sched.request_arena_expansion(0, PAGE, false, 0),
+        sched.request_arena_expansion(0, PAGE, 0),
         "PoolCapacity event must clear mutable quota-grow exhaustion"
     );
     assert!(matches!(
@@ -1439,7 +1466,6 @@ fn partial_mapped_shared_kv_holds_shrink_and_skips_take_until_shrunk() {
             session: 2,
             owner: 99,
             tokens: 32,
-            stored: 0,
             root: None,
         }),
         extras: Default::default(),
@@ -1619,7 +1645,6 @@ fn resume_precopied_suffix(shortage: bool) {
             session: 2,
             owner: 99,
             tokens: 56,
-            stored: 0,
             root: None,
         }),
         extras: Default::default(),
@@ -1828,7 +1853,7 @@ fn dual_immutable_zero_or_growing_preserves_seeded_blocks_until_growth_completes
         BTreeMap::new(),
     )
     .remove(0);
-    let (out_tx, _out_rx) = crossbeam_channel::unbounded();
+    let (out_tx, out_rx) = crossbeam_channel::unbounded();
     let mut sched = Scheduler::new(
         SchedulerConfig {
             max_running_requests: 16,
@@ -2000,9 +2025,45 @@ fn dual_immutable_zero_or_growing_preserves_seeded_blocks_until_growth_completes
         "all 3 seeded blocks (KV + GDN snapshot) must survive partial post-switch kv_ro growth"
     );
 
-    // (3) Post-switch growth completes (`Message::Growing(1, None)`): steady-state LRU
-    //     eviction in full `kv_ro` resumes normally on the next step.
+    // (3) Post-switch growth completes (`Message::Growing(1, None)`) with `kv_ro` full: unified
+    //     memory, so `kv_ro` takes a segment of `kv_rw`'s surplus (32 mapped segments, almost
+    //     none held) and keeps its cached blocks.
+    while out_rx.try_recv().is_ok() {}
     sched.apply(Message::Growing(1, None));
+    sched.step();
+    let shift_evicts: Vec<_> = drain_requests(&mut pool)
+        .into_iter()
+        .filter(|(_, r)| matches!(r, Request::Evict { .. }))
+        .collect();
+    assert!(
+        shift_evicts.is_empty(),
+        "kv_ro takes kv_rw's surplus before it evicts: {shift_evicts:?}"
+    );
+    assert!(
+        out_rx.try_iter().any(|out| matches!(
+            out,
+            Output::ExpandArena {
+                target: 1,
+                donor: 0,
+                ..
+            }
+        )),
+        "a full kv_ro asks for a segment of kv_rw's surplus"
+    );
+    assert_eq!(sched.serving.contexts().shared_blocks(0).len(), 3);
+
+    // (4) Once `kv_rw` cannot give the segment (its tail pinned), steady-state LRU eviction in
+    //     the full `kv_ro` resumes.
+    let flight_id = match sched.arenas.expand.active_flight(1) {
+        Some(flight) => ExpandFlightId::Policy(flight.id),
+        None => panic!("the kv_ro expansion is in flight"),
+    };
+    sched.apply(Message::CancelExpand {
+        target: 1,
+        flight_id,
+        free_units: None,
+        donor_pinned: true,
+    });
     sched.step();
     let steady_evicts: Vec<_> = drain_requests(&mut pool)
         .into_iter()
@@ -2010,7 +2071,7 @@ fn dual_immutable_zero_or_growing_preserves_seeded_blocks_until_growth_completes
         .collect();
     assert!(
         !steady_evicts.is_empty(),
-        "once growth completes and kv_ro is full, steady-state LRU eviction must resume"
+        "once kv_rw cannot give a segment and kv_ro is full, steady-state LRU eviction must resume"
     );
     assert!(
         sched.serving.contexts().shared_blocks(0).len() < 3,
@@ -2130,7 +2191,6 @@ fn derive_dual_prefix_keys(prompt: &[u32], lent_tokens: u32) -> Vec<storage::Key
             session: 2,
             owner: 50,
             tokens: lent_tokens,
-            stored: 0,
             root: Some(root),
         }),
         extras: Default::default(),
@@ -2211,7 +2271,6 @@ fn land_in_place_continuation(
             session: 2,
             owner: 99,
             tokens: lent_tokens,
-            stored: 0,
             root: Some(root),
         }),
         extras: Default::default(),
@@ -2297,7 +2356,7 @@ fn steady_state_in_place_adopted_continuation_protects_shared_prefix_from_evicti
     );
     let cold_key = storage::Key([0xCC; 32]);
 
-    let (mut sched, mut pool, _, stamped) = make_dual_scheduler_stamped(512, 512);
+    let (mut sched, mut pool, outputs, stamped) = make_dual_scheduler_stamped(512, 512);
     sched
         .handoff
         .transports
@@ -2341,6 +2400,8 @@ fn steady_state_in_place_adopted_continuation_protects_shared_prefix_from_evicti
         .expect("seed full kv_ro occupancy");
     assert!(sched.arenas.growth.is_empty());
     assert_eq!(sched.free_pool_bytes(0, 1).unwrap(), 0);
+    // `kv_rw` cannot give `kv_ro` a segment, so `kv_ro` recycles its own cached blocks.
+    pin_writable_donor(&mut sched, &outputs);
 
     // `core::contexts` counts in-place adopted duplicate blocks directly as `Cell::Shared`
     // holders (`holder_count == 1`), excluding them from `unheld_named_count`.
@@ -3273,7 +3334,6 @@ fn cross_layout_unshared_region_skips_in_place_take_while_shared_keeps_take() {
             session: 2,
             owner: lent_owner,
             tokens: 40,
-            stored: 0,
             root: None,
         }),
         extras: Default::default(),
@@ -3512,7 +3572,6 @@ fn handoff_admit_and_lend_flush_stats_without_waiting_for_report_period() {
             session: 2,
             owner: 99,
             tokens: 16,
-            stored: 0,
             root: None,
         }),
         extras: Default::default(),
@@ -3949,7 +4008,6 @@ fn adopted_handoff_continuation_counts_only_unpreserved_tail_as_recomputed() {
                 session: 2,
                 owner: 99,
                 tokens: lent_tokens,
-                stored: 0,
                 root: None,
             }),
             extras: Default::default(),
@@ -5073,7 +5131,7 @@ fn mapped_slots_gates_admission_and_resumes_after_slot_region_resize() {
 #[test]
 fn proactive_refill_uses_exact_scheduled_batch_demand_independent_of_queue_depth() {
     let run_case = |queue_depth: usize| -> (usize, usize, usize) {
-        let (mut sched, mut pool, _) = make_dual_scheduler(512, 512);
+        let (mut sched, mut pool, outputs) = make_dual_scheduler(512, 512);
         sched.groups[0].config.queue_depth = queue_depth;
         sched.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
         sched.policy.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
@@ -5108,6 +5166,9 @@ fn proactive_refill_uses_exact_scheduled_batch_demand_independent_of_queue_depth
         sched.lifecycle.paused = true;
         sched.step();
         sched.lifecycle.paused = false;
+        let _ = drain_requests(&mut pool);
+        // `kv_rw` cannot give `kv_ro` a segment, so `kv_ro` recycles its own cached blocks.
+        pin_writable_donor(&mut sched, &outputs);
         let _ = drain_requests(&mut pool);
 
         // (A) Waiting requests with NO scheduled batch must trigger ZERO proactive eviction,
@@ -5380,7 +5441,6 @@ fn cross_replica_streaming_follow_streams_blocks_and_continuation_imports_only_t
             session: 5,
             owner: 202,
             tokens: 60,
-            stored: 0,
             root: Some(sched.lend_root(0)),
         }),
         extras: Default::default(),
@@ -5835,7 +5895,6 @@ fn pd_full_block_aligned_follow_submits_zero_page_import_to_return_lend() {
                 session: 5,
                 owner: 202,
                 tokens: 64,
-                stored: 0,
                 root: Some(sched.lend_root(0)),
             }),
             extras: Default::default(),
@@ -6251,7 +6310,6 @@ fn renumber_releases_active_followers_so_stale_numerics_cannot_be_adopted() {
             session: 12,
             owner: 606,
             tokens: 64,
-            stored: 0,
             root: Some(sched.lend_root(0)),
         }),
         extras: Default::default(),
@@ -7130,7 +7188,6 @@ fn target_cannot_fit_migrated_cache_emits_drain_failed_and_returns_lend() {
             session: 9,
             owner: 42,
             tokens: 64,
-            stored: 0,
             root: Some(sched.lend_root(0)),
         }),
         extras: Default::default(),
@@ -7381,7 +7438,6 @@ fn same_epoch_pd_handoff_cannot_fit_returns_lend_without_drain_failed() {
             session: 9,
             owner: 7100,
             tokens: 240,
-            stored: 0,
             root: Some(sched.lend_root(0)),
         }),
         extras: Default::default(),
@@ -7470,7 +7526,6 @@ fn same_epoch_pd_handoff_cannot_fit_returns_lend_without_drain_failed() {
             session: 9,
             owner: 7110,
             tokens: 64,
-            stored: 0,
             root: Some(sched.lend_root(0)),
         }),
         extras: Default::default(),
@@ -7569,7 +7624,7 @@ fn dual_mirror_rejects_stale_versions_and_mismatched_flight_ids() {
 
     // 2. Policy flight: mismatched flight ID must not cancel active expansion; matching flight ID
     //    with `free_units: None` cancels the flight while preserving `free_units == 4`.
-    assert!(sched.request_arena_expansion(0, PAGE, false, 0));
+    assert!(sched.request_arena_expansion(0, PAGE, 0));
     let policy_flight = match out_rx.try_recv() {
         Ok(Output::ExpandArena {
             target: 0,
@@ -7613,7 +7668,7 @@ fn dual_mirror_rejects_stale_versions_and_mismatched_flight_ids() {
     //    leave `rw_quota_grow_in_flight` intact; matching flight ID settles and marks exhausted.
     sched.apply(Message::PoolFree(0, 0, 11));
     sched.apply(Message::RegionSessions(1, 2, 21));
-    assert!(sched.request_arena_expansion(0, PAGE, false, 0));
+    assert!(sched.request_arena_expansion(0, PAGE, 0));
     let quota_flight = match out_rx.try_recv() {
         Ok(Output::ExpandArena {
             target: 0,
@@ -7930,7 +7985,6 @@ fn resume_returns_standing_drain_lends_and_guards_settled_shortage() {
             session: 9,
             owner: h_owner.0,
             tokens: 48,
-            stored: 0,
             root: Some(sched.lend_root(0)),
         }),
         extras: Default::default(),
@@ -8212,7 +8266,6 @@ fn abandon_followers_on_group_preserves_continuations_and_unblocks_waiting_admis
                 session: 3,
                 owner,
                 tokens: 40,
-                stored: 0,
                 root: Some(root),
             }),
             extras: Default::default(),
@@ -8615,7 +8668,6 @@ fn adoptable_continuations_bypass_full_slot_hol_waiting_warmup_and_new_arrivals(
                 session: 1,
                 owner: lender_owner,
                 tokens: 34,
-                stored: 0,
                 root: Some(root),
             }),
         );
@@ -8788,7 +8840,6 @@ fn contended_and_enter_named_exclude_holder_backed_continuations_from_free_slot_
                 session: 1,
                 owner: lender_owner,
                 tokens: 18,
-                stored: 0,
                 root: Some(root),
             }),
         );
@@ -9203,7 +9254,6 @@ fn continuations_past_the_step_page_backed_slots_wait_until_the_engine_maps_them
             session: 1,
             owner: holder.lent,
             tokens: 34,
-            stored: 0,
             root: Some(root),
         };
         sched.apply(Message::AddRequest(
@@ -9574,4 +9624,70 @@ fn batch_failure_fatal_stops_serving_before_dispatching_queued_while_non_fatal_f
         saw_carrier_fatal,
         "fatal carrier batch failure must emit Output::Failed(Error::Batch)"
     );
+}
+
+/// A page the pool keeps after its owner detached is a cached block's: the allocator attributes
+/// it to no owner, so no bound or reclaim counts it as a running request's.
+#[test]
+fn a_detached_owner_holds_no_page_the_pool_keeps() {
+    let DualSchedulerFixture {
+        mut sched,
+        mut pool,
+        stamped,
+        ..
+    } = make_transfer_scheduler();
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    let id = proto::request::RequestId(301);
+    sched.apply(Message::AddRequest(
+        gen_req(id.0, 16, false),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    let _ = pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 8);
+    let owner = sched
+        .requests
+        .get(&id)
+        .and_then(|entry| entry.owner)
+        .map(|(owner, _)| owner)
+        .expect("a running request has an owner");
+    // The arena of the request's context.
+    let arena = sched.arena(sched.groups[0].regions(0)[0]);
+
+    // The pool asks the allocator to place one page of the request's context, as it does for a
+    // step that grows it (`Completion::Upcall`).
+    push_completion(
+        &mut pool,
+        RequestId(0),
+        Completion::Upcall {
+            question: 1,
+            migrate: false,
+            arena: Some(arena),
+            demands: vec![storage::runtime::Demand {
+                owner,
+                context: 0,
+                position: 16,
+                arena,
+                bytes: PAGE,
+                align: PAGE,
+                optional: false,
+                copy_of: None,
+            }],
+            held: None,
+        },
+    );
+    sched.step();
+    assert!(
+        drain_requests(&mut pool).into_iter().any(|(_, request)| matches!(
+            request,
+            Request::Reply { question: 1, ref offsets, .. } if offsets.first().copied().flatten().is_some()
+        )),
+        "the allocator places the request's page"
+    );
+    assert_eq!(sched.allocator.past(arena, 0), (1, BTreeSet::from([owner])));
+
+    // The request ends and its owner detaches; the pool keeps the page as a cached block's.
+    sched.apply(Message::Cancel(id, proto::request::FinishReason::Cancelled));
+    let _ = pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 8);
+    assert_eq!(sched.allocator.past(arena, 0), (1, BTreeSet::new()));
 }

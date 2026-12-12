@@ -795,7 +795,7 @@ mod tests {
     use crossbeam_channel::{Receiver, unbounded};
     use engine::batch::{BatchId, Columns, Row, Rows, ScheduleOutput, Shape, StepMode};
     use engine::executor::Executor;
-    use engine::scheduler::Message;
+    use engine::scheduler::{Mapping, Message};
     use storage::runtime::{Class, Context, Group, Medium, OwnerId, Region, VERSIONS};
 
     use super::*;
@@ -973,8 +973,15 @@ mod tests {
             let (id, completion) = read.remove(0);
             if !matches!(completion, Completion::Done) {
                 let id = runtime::RequestId(id);
-                self.fake
-                    .map(group, slot, id, Some(request), completion.clone());
+                self.fake.map(
+                    group,
+                    vec![Mapping {
+                        slot,
+                        id,
+                        request: Some(request),
+                        completion: completion.clone(),
+                    }],
+                );
             }
             completion
         }
@@ -1022,10 +1029,12 @@ mod tests {
             let (_, completion) = read.remove(0);
             self.fake.map(
                 group,
-                slot,
-                runtime::RequestId(id),
-                Some(request),
-                completion.clone(),
+                vec![Mapping {
+                    slot,
+                    id: runtime::RequestId(id),
+                    request: Some(request),
+                    completion: completion.clone(),
+                }],
             );
             completion
         }

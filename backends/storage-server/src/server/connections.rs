@@ -155,6 +155,8 @@ pub(super) fn is_high_priority(request: &Request) -> bool {
         | Request::PlaceRemote { .. }
         | Request::HostPart { .. }
         | Request::AttachHost(_)
+        | Request::ReserveHost { .. }
+        | Request::EndReservation { .. }
         | Request::DetachHost { .. }
         | Request::Borrow { .. }
         | Request::Follow { .. }

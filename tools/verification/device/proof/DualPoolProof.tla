@@ -8,8 +8,7 @@
 (*              /\ SlideGuardAfterObserved /\ OwnerExactDetach             *)
 (*              /\ NoBorrowedPeerDetach /\ NoUnboundedDetach               *)
 (*              /\ ExpandSingleSession /\ NoExpandDuringDrain              *)
-(*              /\ NoConcurrentExpandOrBound                               *)
-(*              /\ NoRwToRoStealWhileRoReclaimable /\ NoPinnedDonorSpin)   *)
+(*              /\ NoConcurrentExpandOrBound /\ NoPinnedDonorSpin)         *)
 (***************************************************************************)
 EXTENDS DualPool, SequenceTheorems, FiniteSetTheorems, NaturalsInduction, TLAPS
 
@@ -29,7 +28,6 @@ Safety ==
     /\ ExpandSingleSession
     /\ NoExpandDuringDrain
     /\ NoConcurrentExpandOrBound
-    /\ NoRwToRoStealWhileRoReclaimable
     /\ NoPinnedDonorSpin
 
 PendingValid ==
@@ -426,11 +424,11 @@ LEMMA InitImpliesInd == Init => IndInv
     <1>4. SlideGuardAfterObserved /\ OwnerExactDetach
           /\ NoBorrowedPeerDetach /\ NoUnboundedDetach /\ ExpandSingleSession
           /\ NoExpandDuringDrain /\ NoConcurrentExpandOrBound
-          /\ NoRwToRoStealWhileRoReclaimable /\ NoPinnedDonorSpin /\ PendingValid
+          /\ NoPinnedDonorSpin /\ PendingValid
         BY Assumptions DEF Init, SlideGuardAfterObserved, OwnerExactDetach,
                            NoBorrowedPeerDetach, NoUnboundedDetach, ExpandSingleSession,
                            NoExpandDuringDrain, NoConcurrentExpandOrBound,
-                           NoRwToRoStealWhileRoReclaimable, NoPinnedDonorSpin, PendingValid,
+                           NoPinnedDonorSpin, PendingValid,
                            NoPending, NoFlight, Sizes
     <1> QED
         BY <1>2, <1>3, <1>4 DEF IndInv, Safety
@@ -463,7 +461,7 @@ LEMMA StepMapFree ==
                               GuardPageIsolation, SlideGuardAfterObserved, OwnerExactDetach,
                               NoBorrowedPeerDetach, NoUnboundedDetach,
                               ExpandSingleSession, NoExpandDuringDrain, NoConcurrentExpandOrBound,
-                              NoRwToRoStealWhileRoReclaimable, NoPinnedDonorSpin,
+                              NoPinnedDonorSpin,
                               PendingValid, TotalHeld, MapFree, policyVars, witnessVars, Sizes
     <1>4. CASE t = "rw"
         <2>1. /\ rwSlots' \in Seq(Sides) /\ Len(rwSlots') = Len(rwSlots) + c
@@ -475,7 +473,7 @@ LEMMA StepMapFree ==
                               GuardPageIsolation, SlideGuardAfterObserved, OwnerExactDetach,
                               NoBorrowedPeerDetach, NoUnboundedDetach,
                               ExpandSingleSession, NoExpandDuringDrain, NoConcurrentExpandOrBound,
-                              NoRwToRoStealWhileRoReclaimable, NoPinnedDonorSpin,
+                              NoPinnedDonorSpin,
                               PendingValid, TotalHeld, MapFree, policyVars, witnessVars, Sizes
     <1> QED
         BY <1>3, <1>4 DEF Sides
@@ -492,7 +490,7 @@ LEMMA StepBeginRetire ==
                     SlideGuardAfterObserved, OwnerExactDetach,
                     NoBorrowedPeerDetach, NoUnboundedDetach, ExpandSingleSession,
                     NoExpandDuringDrain, NoConcurrentExpandOrBound,
-                    NoRwToRoStealWhileRoReclaimable, NoPinnedDonorSpin,
+                    NoPinnedDonorSpin,
                     TotalHeld, BeginRetire, policyVars, witnessVars
 
 LEMMA StepObserveDrain ==
@@ -502,7 +500,7 @@ LEMMA StepObserveDrain ==
            SlideGuardAfterObserved, OwnerExactDetach,
            NoBorrowedPeerDetach, NoUnboundedDetach, ExpandSingleSession,
            NoExpandDuringDrain, NoConcurrentExpandOrBound,
-           NoRwToRoStealWhileRoReclaimable, NoPinnedDonorSpin, PendingValid,
+           NoPinnedDonorSpin, PendingValid,
            PendingRec, TotalHeld, ObserveLeaseDrain, ObservePublishDrain,
            policyVars, witnessVars
 
@@ -547,8 +545,7 @@ LEMMA StepCompleteRetire ==
                    GuardPageIsolation, SlideGuardAfterObserved, OwnerExactDetach,
                    NoBorrowedPeerDetach, NoUnboundedDetach,
                    ExpandSingleSession, NoExpandDuringDrain,
-                   NoConcurrentExpandOrBound, NoRwToRoStealWhileRoReclaimable,
-                   NoPinnedDonorSpin, PendingValid, TotalHeld, CompleteRetire,
+                   NoConcurrentExpandOrBound, NoPinnedDonorSpin, PendingValid, TotalHeld, CompleteRetire,
                    NoPending, PendingRec, RetireKinds, policyVars, Sizes, k, c
     <1>5. CASE k = "migrate_rw_to_ro"
         <2>1. c <= Len(rwSlots)
@@ -569,8 +566,7 @@ LEMMA StepCompleteRetire ==
                    GuardPageIsolation, SlideGuardAfterObserved, OwnerExactDetach,
                    NoBorrowedPeerDetach, NoUnboundedDetach,
                    ExpandSingleSession, NoExpandDuringDrain,
-                   NoConcurrentExpandOrBound, NoRwToRoStealWhileRoReclaimable,
-                   NoPinnedDonorSpin, PendingValid, TotalHeld, CompleteRetire,
+                   NoConcurrentExpandOrBound, NoPinnedDonorSpin, PendingValid, TotalHeld, CompleteRetire,
                    NoPending, PendingRec, RetireKinds, policyVars, Sizes, k, c
     <1>6. CASE k = "park_ro"
         <2>1. c <= Len(roSlots)
@@ -591,8 +587,7 @@ LEMMA StepCompleteRetire ==
                    GuardPageIsolation, SlideGuardAfterObserved, OwnerExactDetach,
                    NoBorrowedPeerDetach, NoUnboundedDetach,
                    ExpandSingleSession, NoExpandDuringDrain,
-                   NoConcurrentExpandOrBound, NoRwToRoStealWhileRoReclaimable,
-                   NoPinnedDonorSpin, PendingValid, TotalHeld, CompleteRetire,
+                   NoConcurrentExpandOrBound, NoPinnedDonorSpin, PendingValid, TotalHeld, CompleteRetire,
                    NoPending, PendingRec, RetireKinds, policyVars, Sizes, k, c
     <1>7. CASE k = "park_rw"
         <2>1. c <= Len(rwSlots)
@@ -613,8 +608,7 @@ LEMMA StepCompleteRetire ==
                    GuardPageIsolation, SlideGuardAfterObserved, OwnerExactDetach,
                    NoBorrowedPeerDetach, NoUnboundedDetach,
                    ExpandSingleSession, NoExpandDuringDrain,
-                   NoConcurrentExpandOrBound, NoRwToRoStealWhileRoReclaimable,
-                   NoPinnedDonorSpin, PendingValid, TotalHeld, CompleteRetire,
+                   NoConcurrentExpandOrBound, NoPinnedDonorSpin, PendingValid, TotalHeld, CompleteRetire,
                    NoPending, PendingRec, RetireKinds, policyVars, Sizes, k, c
     <1> QED
         BY <1>2, <1>4, <1>5, <1>6, <1>7 DEF PendingRec, RetireKinds
@@ -626,7 +620,7 @@ LEMMA StepCancelRetire ==
            SlideGuardAfterObserved, OwnerExactDetach,
            NoBorrowedPeerDetach, NoUnboundedDetach, ExpandSingleSession,
            NoExpandDuringDrain, NoConcurrentExpandOrBound,
-           NoRwToRoStealWhileRoReclaimable, NoPinnedDonorSpin, PendingValid,
+           NoPinnedDonorSpin, PendingValid,
            NoPending, PendingRec, RetireKinds, Sizes,
            TotalHeld, CancelRetire, policyVars, witnessVars
 
@@ -677,7 +671,7 @@ LEMMA StepDetachOwnedTail ==
                    GuardPageIsolation, SlideGuardAfterObserved,
                    OwnerExactDetach, NoBorrowedPeerDetach, NoUnboundedDetach,
                    ExpandSingleSession, NoExpandDuringDrain, NoConcurrentExpandOrBound,
-                   NoRwToRoStealWhileRoReclaimable, NoPinnedDonorSpin,
+                   NoPinnedDonorSpin,
                    PendingValid, TotalHeld, DetachOwnedTail,
                    policyVars, witnessVars, Sizes
     <1>6. CASE s = "rw"
@@ -692,7 +686,7 @@ LEMMA StepDetachOwnedTail ==
                    GuardPageIsolation, SlideGuardAfterObserved,
                    OwnerExactDetach, NoBorrowedPeerDetach, NoUnboundedDetach,
                    ExpandSingleSession, NoExpandDuringDrain, NoConcurrentExpandOrBound,
-                   NoRwToRoStealWhileRoReclaimable, NoPinnedDonorSpin,
+                   NoPinnedDonorSpin,
                    PendingValid, TotalHeld, DetachOwnedTail,
                    policyVars, witnessVars, Sizes
     <1> QED
@@ -750,7 +744,7 @@ LEMMA StepDetachWithPeerTail ==
                               GuardPageIsolation, SlideGuardAfterObserved, OwnerExactDetach,
                               NoBorrowedPeerDetach, NoUnboundedDetach,
                               ExpandSingleSession, NoExpandDuringDrain, NoConcurrentExpandOrBound,
-                              NoRwToRoStealWhileRoReclaimable, NoPinnedDonorSpin,
+                              NoPinnedDonorSpin,
                               PendingValid, TotalHeld, DetachWithPeerTail, policyVars, Sizes
     <1>6. CASE s = "rw"
         <2>1. /\ SubSeq(rwSlots, 1, Len(rwSlots) - 2) \in Seq(Sides)
@@ -769,7 +763,7 @@ LEMMA StepDetachWithPeerTail ==
                               GuardPageIsolation, SlideGuardAfterObserved, OwnerExactDetach,
                               NoBorrowedPeerDetach, NoUnboundedDetach,
                               ExpandSingleSession, NoExpandDuringDrain, NoConcurrentExpandOrBound,
-                              NoRwToRoStealWhileRoReclaimable, NoPinnedDonorSpin,
+                              NoPinnedDonorSpin,
                               PendingValid, TotalHeld, DetachWithPeerTail, policyVars, Sizes
     <1> QED
         BY <1>5, <1>6 DEF Sides
@@ -797,7 +791,7 @@ LEMMA StepDetachParkedOwned ==
                           GuardPageIsolation, SlideGuardAfterObserved, OwnerExactDetach,
                           NoBorrowedPeerDetach, NoUnboundedDetach,
                           ExpandSingleSession, NoExpandDuringDrain, NoConcurrentExpandOrBound,
-                          NoRwToRoStealWhileRoReclaimable, NoPinnedDonorSpin,
+                          NoPinnedDonorSpin,
                           PendingValid, TotalHeld, DetachParkedOwned, policyVars, witnessVars, Sizes
 
 LEMMA StepRestoreOne ==
@@ -816,7 +810,7 @@ LEMMA StepRestoreOne ==
                           GuardPageIsolation, SlideGuardAfterObserved, OwnerExactDetach,
                           NoBorrowedPeerDetach, NoUnboundedDetach,
                           ExpandSingleSession, NoExpandDuringDrain, NoConcurrentExpandOrBound,
-                          NoRwToRoStealWhileRoReclaimable, NoPinnedDonorSpin,
+                          NoPinnedDonorSpin,
                           PendingValid, TotalHeld, RestoreOne, policyVars, witnessVars, Sizes
 
 LEMMA StepRehome ==
@@ -834,7 +828,7 @@ LEMMA StepRehome ==
                               GuardPageIsolation, SlideGuardAfterObserved, OwnerExactDetach,
                               NoBorrowedPeerDetach, NoUnboundedDetach,
                               ExpandSingleSession, NoExpandDuringDrain, NoConcurrentExpandOrBound,
-                              NoRwToRoStealWhileRoReclaimable, NoPinnedDonorSpin,
+                              NoPinnedDonorSpin,
                               PendingValid, TotalHeld, Rehome, policyVars, witnessVars, Sizes
     <1>3. CASE t = "rw"
         <2>1. /\ RepeatSide("rw", Len(rwSlots)) \in Seq(Sides)
@@ -845,7 +839,7 @@ LEMMA StepRehome ==
                               GuardPageIsolation, SlideGuardAfterObserved, OwnerExactDetach,
                               NoBorrowedPeerDetach, NoUnboundedDetach,
                               ExpandSingleSession, NoExpandDuringDrain, NoConcurrentExpandOrBound,
-                              NoRwToRoStealWhileRoReclaimable, NoPinnedDonorSpin,
+                              NoPinnedDonorSpin,
                               PendingValid, TotalHeld, Rehome, policyVars, witnessVars, Sizes
     <1> QED
         BY <1>2, <1>3 DEF Sides
@@ -853,7 +847,7 @@ LEMMA StepRehome ==
 LEMMA StepPolicyEnv ==
     ASSUME IndInv,
            \/ \E n \in 1..MaxSessions : SetSessions(n)
-           \/ \E b \in BOOLEAN : SetDraining(b) \/ SetResizing(b) \/ SetBounded(b) \/ SetRoReclaimable(b)
+           \/ \E b \in BOOLEAN : SetDraining(b) \/ SetResizing(b) \/ SetBounded(b)
            \/ \E s \in Sides : DonorFreed(s)
            \/ \E g \in BOOLEAN : ExpandResized(g)
     PROVE  IndInv'
@@ -861,9 +855,9 @@ LEMMA StepPolicyEnv ==
            SlideGuardAfterObserved, OwnerExactDetach,
            NoBorrowedPeerDetach, NoUnboundedDetach, ExpandSingleSession,
            NoExpandDuringDrain, NoConcurrentExpandOrBound,
-           NoRwToRoStealWhileRoReclaimable, NoPinnedDonorSpin, PendingValid,
+           NoPinnedDonorSpin, PendingValid,
            NoFlight, FlightRec, Sides, Sizes, TotalHeld, poolVars, witnessVars,
-           SetSessions, SetDraining, SetResizing, SetBounded, SetRoReclaimable,
+           SetSessions, SetDraining, SetResizing, SetBounded,
            DonorFreed, ExpandResized
 
 LEMMA StepRequestExpand ==
@@ -873,7 +867,6 @@ LEMMA StepRequestExpand ==
           /\ ~H("ExpandDuringResizeOrBound")
           /\ ~H("ExpandWhileShared")
           /\ ~H("SpinOnPinnedDonor")
-          /\ ~H("RwToRoStealWhileRoReclaimable")
         BY Assumptions DEF Design, H
     <1>2. /\ OtherSide(t) \in Sides
           /\ donorPinned[OtherSide(t)] \in BOOLEAN
@@ -887,7 +880,6 @@ LEMMA StepRequestExpand ==
     <1>4. /\ expandedDuringDrain' = FALSE
           /\ expandedWhileConcurrent' = FALSE
           /\ expandedWhileShared' = FALSE
-          /\ stoleRwWhileRoReclaimable' = FALSE
           /\ spunOnPinnedDonor' = FALSE
           /\ everExpandedFromDonor' \in BOOLEAN
           /\ (~expandFlight'.fromFree => sessions' <= 1)
@@ -897,33 +889,28 @@ LEMMA StepRequestExpand ==
             BY <1>1, <1>2, <1>3, <2>1, <2>2, Assumptions
                DEF IndInv, Safety, TypeOK, ExpandSingleSession,
                    NoExpandDuringDrain, NoConcurrentExpandOrBound,
-                   NoRwToRoStealWhileRoReclaimable, NoPinnedDonorSpin,
+                   NoPinnedDonorSpin,
                    RequestExpand, Sides, Sizes
         <2>3. CASE ~(Len(freeSlots) > 0)
-            <3>1. sessions <= 1 /\ ~donorPinned[OtherSide(t)] /\ (t = "ro" => ~roReclaimable)
+            <3>1. sessions <= 1 /\ ~donorPinned[OtherSide(t)]
                 BY <1>1, <2>3 DEF RequestExpand
             <3>2. /\ (sessions > 1) = FALSE
                   /\ donorPinned[OtherSide(t)] = FALSE
-                  /\ (t = "ro" /\ roReclaimable) = FALSE
                   /\ draining = FALSE
                   /\ resizing = FALSE
                   /\ bounded = FALSE
                   /\ expandedDuringDrain = FALSE
                   /\ expandedWhileConcurrent = FALSE
                   /\ expandedWhileShared = FALSE
-                  /\ stoleRwWhileRoReclaimable = FALSE
                   /\ spunOnPinnedDonor = FALSE
                 BY <1>2, <2>1, <3>1, Assumptions DEF IndInv, Safety, TypeOK, ExpandSingleSession,
                                                      NoExpandDuringDrain, NoConcurrentExpandOrBound,
-                                                     NoRwToRoStealWhileRoReclaimable,
                                                      NoPinnedDonorSpin, Sizes
             <3>3. expandedDuringDrain' = FALSE
                 BY <3>2 DEF RequestExpand
             <3>4. expandedWhileConcurrent' = FALSE
                 BY <3>2 DEF RequestExpand
             <3>5. expandedWhileShared' = FALSE
-                BY <2>3, <3>2 DEF RequestExpand
-            <3>6. stoleRwWhileRoReclaimable' = FALSE
                 BY <2>3, <3>2 DEF RequestExpand
             <3>7. spunOnPinnedDonor' = FALSE
                 BY <2>3, <3>2 DEF RequestExpand
@@ -937,7 +924,7 @@ LEMMA StepRequestExpand ==
             <3>9. ~expandFlight'.fromFree => sessions' <= 1
                 BY <3>1 DEF RequestExpand
             <3> QED
-                BY <3>3, <3>4, <3>5, <3>6, <3>7, <3>8, <3>9
+                BY <3>3, <3>4, <3>5, <3>7, <3>8, <3>9
         <2> QED
             BY <2>2, <2>3
     <1> QED
@@ -945,7 +932,7 @@ LEMMA StepRequestExpand ==
                           GuardPageIsolation, SlideGuardAfterObserved, OwnerExactDetach,
                           NoBorrowedPeerDetach, NoUnboundedDetach,
                           ExpandSingleSession, NoExpandDuringDrain, NoConcurrentExpandOrBound,
-                          NoRwToRoStealWhileRoReclaimable, NoPinnedDonorSpin, PendingValid,
+                          NoPinnedDonorSpin, PendingValid,
                           FlightRec, TotalHeld, poolVars, RequestExpand, Sides, Sizes
 
 LEMMA NextPreservesInd == IndInv /\ [Next]_vars => IndInv'
@@ -967,7 +954,7 @@ LEMMA NextPreservesInd == IndInv /\ [Next]_vars => IndInv'
             BY <2>6, StepDetachOwnedTail, StepDetachWithPeerTail,
                StepDetachParkedOwned, StepRestoreOne, StepRehome
         <2>7. CASE \/ \E n \in 1..MaxSessions : SetSessions(n)
-                   \/ \E b \in BOOLEAN : SetDraining(b) \/ SetResizing(b) \/ SetBounded(b) \/ SetRoReclaimable(b)
+                   \/ \E b \in BOOLEAN : SetDraining(b) \/ SetResizing(b) \/ SetBounded(b)
                    \/ \E s \in Sides : DonorFreed(s)
                    \/ \E g \in BOOLEAN : ExpandResized(g)
             BY <2>7, StepPolicyEnv
@@ -980,7 +967,7 @@ LEMMA NextPreservesInd == IndInv /\ [Next]_vars => IndInv'
                     SlideGuardAfterObserved, OwnerExactDetach,
                     NoBorrowedPeerDetach, NoUnboundedDetach, ExpandSingleSession,
                     NoExpandDuringDrain, NoConcurrentExpandOrBound,
-                    NoRwToRoStealWhileRoReclaimable, NoPinnedDonorSpin,
+                    NoPinnedDonorSpin,
                     PendingValid, TotalHeld, vars
     <1> QED
         BY <1>1, <1>2

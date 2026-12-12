@@ -41,6 +41,12 @@ pub enum DeviceAttribute {
     /// dynamic shared memory may reach before its function attribute must raise it.
     MaxSharedMemoryPerBlock = sys::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK,
     MultiprocessorCount = sys::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
+    /// The multiprocessors' peak clock, in kHz.
+    ClockRate = sys::CU_DEVICE_ATTRIBUTE_CLOCK_RATE,
+    /// The device memory's peak clock, in kHz.
+    MemoryClockRate = sys::CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE,
+    /// The device memory's bus width, in bits.
+    GlobalMemoryBusWidth = sys::CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH,
     ComputeCapabilityMajor = sys::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
     ComputeCapabilityMinor = sys::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
     VirtualMemoryManagementSupported = sys::CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED,
@@ -58,6 +64,35 @@ pub enum DeviceAttribute {
     /// The host NUMA node closest to the device, or -1 when the host has no
     /// NUMA affinity for it.
     HostNumaId = sys::CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID,
+}
+
+/// An operand format of the tensor cores' dense products, whose rate the hardware description
+/// states ([`dense_per_clock`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TensorFormat {
+    /// BF16 operands accumulated in FP32.
+    Bf16,
+    /// NVFP4 operands (E2M1 codes with FP8 block scales) accumulated in FP32.
+    Nvfp4,
+}
+
+/// The dense multiply-adds one multiprocessor's tensor cores retire a clock in `format`, by
+/// compute capability: the hardware rate the driver does not report. Each is the architecture's
+/// peak dense rate over its multiprocessors and boost clock in NVIDIA's architecture white
+/// papers, two FLOPs a multiply-add: BF16 is 312 TFLOPS over the A100's (`sm_80`) 108
+/// multiprocessors at 1410 MHz, 989.4 TFLOPS over the H100 SXM's (`sm_90`) 132 at 1830 MHz, and
+/// twice Hopper's rate a multiprocessor on Blackwell (`sm_100`, fifth-generation tensor cores);
+/// NVFP4, which only Blackwell's tensor cores compute, is four times its BF16 rate (9 PFLOPS
+/// against 2.25 PFLOPS dense on the B200). `None` for a format or an architecture the table does
+/// not describe.
+pub const fn dense_per_clock(capability: (i32, i32), format: TensorFormat) -> Option<u64> {
+    match (capability, format) {
+        ((8, 0), TensorFormat::Bf16) => Some(1024),
+        ((9, 0), TensorFormat::Bf16) => Some(2048),
+        ((10, 0), TensorFormat::Bf16) => Some(4096),
+        ((10, 0), TensorFormat::Nvfp4) => Some(16384),
+        _ => None,
+    }
 }
 
 /// Device storage reported by `cuMemGetInfo`, in bytes.
@@ -198,6 +233,48 @@ impl DeviceId {
             .ok()
             .filter(|count| *count > 0)
             .ok_or_else(|| crate::Error::invalid(format!("{self} reports {count} multiprocessors")))
+    }
+
+    /// A positive attribute of the device, read without creating a context.
+    fn positive(self, attribute: DeviceAttribute) -> Result<u64> {
+        let value = self.attribute(attribute)?;
+        u64::try_from(value)
+            .ok()
+            .filter(|value| *value > 0)
+            .ok_or_else(|| crate::Error::invalid(format!("{self} reports {attribute:?} {value}")))
+    }
+
+    /// The device memory's peak bandwidth in bytes per second: two transfers a memory clock
+    /// (double data rate, as the driver's memory clock is stated for every GDDR and HBM device)
+    /// over the bus's width, `2 · MemoryClockRate · GlobalMemoryBusWidth / 8`, read without
+    /// creating a context.
+    ///
+    /// # Errors
+    ///
+    /// The driver's failure, and [`crate::Error::InvalidArgument`] for a clock or a width that is
+    /// not positive.
+    pub fn memory_bandwidth(self) -> Result<u64> {
+        let clock_hz = self.positive(DeviceAttribute::MemoryClockRate)? * 1000;
+        let bus_bits = self.positive(DeviceAttribute::GlobalMemoryBusWidth)?;
+        Ok(2 * clock_hz * bus_bits / 8)
+    }
+
+    /// The device's peak dense tensor-core throughput in `format`, in multiply-adds per second:
+    /// its multiprocessors at their peak clock (`ClockRate`), each retiring
+    /// [`dense_per_clock`]'s multiply-adds a clock. `None` for a format or an architecture the
+    /// table does not describe.
+    ///
+    /// # Errors
+    ///
+    /// The driver's failure, and [`crate::Error::InvalidArgument`] for a clock or a count that is
+    /// not positive.
+    pub fn tensor_throughput(self, format: TensorFormat) -> Result<Option<u64>> {
+        let Some(per_clock) = dense_per_clock(self.compute_capability()?, format) else {
+            return Ok(None);
+        };
+        let clock_hz = self.positive(DeviceAttribute::ClockRate)? * 1000;
+        let multiprocessors = u64::from(self.multiprocessors()?);
+        Ok(Some(multiprocessors * clock_hz * per_clock))
     }
 
     pub fn uuid(self) -> Result<DeviceUuid> {

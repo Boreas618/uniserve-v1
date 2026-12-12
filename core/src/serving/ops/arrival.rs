@@ -219,9 +219,9 @@ impl Serving {
             final(self).spec_inv(),
     {
         // Every path keeps the agreements by a lemma over whole states (`lemma_same_links`,
-        // `lemma_refused_arrival`, `lemma_arrived`, `arrive_waiting`), so the body reasons about
-        // them as facts and never unfolds them for each state it passes through; only the new
-        // slot's agreement is unfolded, where it is established.
+        // `lemma_refused_arrival`) or hands the registered request on (`arrive_waiting`,
+        // `arrive_running`), so the body reasons about them as facts and never unfolds them for
+        // each state it passes through.
         hide(Serving::spec_linked);
         hide(Serving::spec_link);
         // `Contexts`' invariant passes from each of its transitions to the next as a fact: the
@@ -362,48 +362,63 @@ impl Serving {
             assert(!spec_stutter(waiting, admitted));
             lemma_admitted(waiting, admitted, slot);
         }
+        self.arrive_running((request, slot, home), prompt, (seed, stop), import, Ghost(pre));
+    }
+
+    /// The arrival of `request`, registered in `Contexts` slot `slot` (free before the arrival
+    /// `pre`) and admitted there running from the cached prefix `Contexts` mapped: `Requests`
+    /// admits and mounts its record, which reaches that prefix with no step, the backend learns
+    /// it is admitted ([`Admit`]), and the model is asked for its first step, or, for a request
+    /// that imports its prompt's positions through `import`, the import starts.
+    ///
+    /// It is a function of its own, as [`Self::arrive_waiting`] is, and [`Self::admit_record`]
+    /// takes `Requests`' transitions, so that each proof reasons only about the states of its own
+    /// transitions: `Contexts`' in `arrive`, `Requests`' in `admit_record`, the slot's entry here.
+    pub(super) fn arrive_running(
+        &mut self,
+        target: (RequestId, usize, GroupId),
+        prompt: Vec<Token>,
+        sampling: (u64, Stop),
+        import: Option<usize>,
+        Ghost(pre): Ghost<Serving>,
+    )
+        requires
+            old(self).wf(),
+            pre.spec_inv(),
+            !pre.ids.map_view().dom().contains(target.0),
+            !pre.requests.records_spec().dom().contains(target.0),
+            !pre.scheduler.spec_requests_map().dom().contains(target.0),
+            old(self).requests == pre.requests,
+            old(self).scheduler == pre.scheduler,
+            old(self).entries@ == pre.entries@,
+            old(self).ids == pre.ids,
+            old(self).pending == pre.pending,
+            old(self).aside@ == pre.aside@,
+            0 <= target.1 <= pre.contexts.reqs@.len(),
+            old(self).contexts.reqs@.len() == if target.1 < pre.contexts.reqs@.len() { pre.contexts.reqs@.len() } else { pre.contexts.reqs@.len() + 1 },
+            forall|s: int| 0 <= s < pre.contexts.reqs@.len() && s != target.1 ==> #[trigger] old(self).contexts.reqs@[s] == pre.contexts.reqs@[s],
+            target.1 < pre.contexts.reqs@.len() ==> pre.contexts.reqs@[target.1 as int].state == RequestState::Free,
+            old(self).contexts.reqs@[target.1 as int].state == RequestState::Running,
+            old(self).contexts.reqs@[target.1 as int].rec@ == prompt@,
+            old(self).contexts.reqs@[target.1 as int].n < prompt@.len(),
+            old(self).contexts.reqs@[target.1 as int].steps@.len() == 0,
+            sampling.1.max_tokens >= 1,
+        ensures
+            final(self).spec_inv(),
+    {
+        // As in `arrive`: the agreements are kept by `lemma_arrived` over whole states, and
+        // `Contexts`' invariant passes through unchanged as a fact, so neither is unfolded for
+        // the states the body passes through; only the new slot's agreement is unfolded.
+        hide(Serving::spec_linked);
+        hide(Serving::spec_link);
+        hide(Contexts::config_wf);
+        hide(Contexts::req_inv);
+        let (request, slot, home) = target;
 
         // `Requests` admits and mounts the record, which reaches the cached prefix with no step.
         let prefix = self.contexts.reqs[slot].n;
         let prompt_len = prompt.len();
-        let ghost before = *self;
-        self.requests.take(ReqInput::Admit { request, prompt, seed, stop });
-        self.drain_requests(End::Refused);
-        let ghost admitted_r = self.requests;
-        self.requests.take(ReqInput::Mount { request });
-        self.drain_requests(End::Refused);
-        let ghost mounted_r = self.requests;
-        if prefix > 0 {
-            self.requests.take(ReqInput::Mapped { request, prefix });
-            self.drain_requests(End::Refused);
-        }
-        proof {
-            assert(!before.requests.records_spec().dom().contains(request));
-            let r = self.requests.records_spec()[request];
-            assert(r.state == RecordState::Running);
-            assert(r.mounted);
-            assert(r.rec_pos == prefix);
-            assert(r.steps@.len() == 0);
-            assert(r.generated@.len() == 0);
-            assert(crate::requests::other_records_unchanged(before.requests, self.requests, request)) by {
-                assert forall|x: RequestId| x != request && before.requests.records_spec().dom().contains(x)
-                    implies crate::requests::rec_tla_eq(self.requests.records_spec()[x], before.requests.records_spec()[x]) by {
-                    lemma_tla_eq_trans(
-                        mounted_r.records_spec()[x],
-                        admitted_r.records_spec()[x],
-                        before.requests.records_spec()[x],
-                    );
-                    if prefix == 0 {
-                        lemma_tla_eq_refl(mounted_r.records_spec()[x]);
-                    }
-                    lemma_tla_eq_trans(
-                        self.requests.records_spec()[x],
-                        mounted_r.records_spec()[x],
-                        before.requests.records_spec()[x],
-                    );
-                };
-            };
-        }
+        self.admit_record(request, prompt, sampling, prefix);
 
         // The slot's entry, and the request's number.
         self.extend_entries(slot);
@@ -447,6 +462,78 @@ impl Serving {
         match import {
             Some(through) => self.start_import(slot, through),
             None => self.ask_next(slot),
+        }
+    }
+
+    /// `Requests` admits the record of `request` with the prompt `prompt` and the seed and stop
+    /// of `sampling`, and mounts it at `prefix`, the cached prefix `Contexts` mapped: the record
+    /// runs, mounted, reaching `prefix` with no step and no generated token, and every other
+    /// record keeps what the agreements read of it. Nothing but `Requests` and the output queue
+    /// changes.
+    ///
+    /// The caller passes no request `Requests` holds, a prefix shorter than the prompt, and a
+    /// stop that allows a token, so each of the three transitions takes effect.
+    fn admit_record(&mut self, request: RequestId, prompt: Vec<Token>, sampling: (u64, Stop), prefix: usize)
+        requires
+            old(self).wf(),
+            !old(self).requests.records_spec().dom().contains(request),
+            prefix < prompt@.len(),
+            sampling.1.max_tokens >= 1,
+        ensures
+            final(self).wf(),
+            final(self).contexts == old(self).contexts,
+            final(self).scheduler == old(self).scheduler,
+            final(self).entries@ == old(self).entries@,
+            final(self).ids == old(self).ids,
+            final(self).pending == old(self).pending,
+            final(self).aside@ == old(self).aside@,
+            final(self).requests.ranks_spec() == old(self).requests.ranks_spec(),
+            final(self).requests.records_spec().dom() =~= old(self).requests.records_spec().dom().insert(request),
+            crate::requests::other_records_unchanged(old(self).requests, final(self).requests, request),
+            ({
+                let r = final(self).requests.records_spec()[request];
+                &&& r.state == RecordState::Running
+                &&& r.mounted
+                &&& r.rec_pos == prefix
+                &&& r.prompt@ == prompt@
+                &&& r.steps@.len() == 0
+                &&& r.generated@.len() == 0
+            }),
+    {
+        let (seed, stop) = sampling;
+        let ghost before = *self;
+        self.requests.take(ReqInput::Admit { request, prompt, seed, stop });
+        self.drain_requests(End::Refused);
+        let ghost admitted_r = self.requests;
+        self.requests.take(ReqInput::Mount { request });
+        self.drain_requests(End::Refused);
+        let ghost mounted_r = self.requests;
+        if prefix > 0 {
+            self.requests.take(ReqInput::Mapped { request, prefix });
+            self.drain_requests(End::Refused);
+        }
+        proof {
+            // Each transition keeps what the agreements read of every other record, so their
+            // composition does: `rec_tla_eq` chains from the record before the admission to
+            // the record after the last transition.
+            assert(crate::requests::other_records_unchanged(before.requests, self.requests, request)) by {
+                assert forall|x: RequestId| x != request && before.requests.records_spec().dom().contains(x)
+                    implies crate::requests::rec_tla_eq(self.requests.records_spec()[x], before.requests.records_spec()[x]) by {
+                    lemma_tla_eq_trans(
+                        mounted_r.records_spec()[x],
+                        admitted_r.records_spec()[x],
+                        before.requests.records_spec()[x],
+                    );
+                    if prefix == 0 {
+                        lemma_tla_eq_refl(mounted_r.records_spec()[x]);
+                    }
+                    lemma_tla_eq_trans(
+                        self.requests.records_spec()[x],
+                        mounted_r.records_spec()[x],
+                        before.requests.records_spec()[x],
+                    );
+                };
+            };
         }
     }
 

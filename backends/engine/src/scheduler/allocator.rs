@@ -73,6 +73,26 @@ impl OwnerLedger {
         }
     }
 
+    /// Forgets every page attributed to `owner`, which detached: the pool freed its pages or
+    /// published them as cached blocks, which no owner holds.
+    fn forget(&mut self, owner: OwnerId) {
+        let page_owner = &mut self.page_owner;
+        self.by_owner.retain(|&(arena, held), pages| {
+            if held != owner {
+                return true;
+            }
+            for &(_, offset) in pages.iter() {
+                if page_owner
+                    .get(&(arena, offset))
+                    .is_some_and(|&(attributed, _)| attributed == owner)
+                {
+                    page_owner.remove(&(arena, offset));
+                }
+            }
+            false
+        });
+    }
+
     fn owner_of(&self, arena: u32, offset: u64) -> Option<OwnerId> {
         self.page_owner
             .get(&(arena, offset))
@@ -544,6 +564,15 @@ impl Allocator {
         self.instances[self.instance_of(arena)].past(arena, end)
     }
 
+    /// Forgets the attribution of every page to `owner` once it detached: a page the pool keeps
+    /// after the detach is a cached block's, which no owner holds, so no bound or reclaim counts
+    /// it as a request's.
+    pub(super) fn forget_owner(&mut self, owner: OwnerId) {
+        for instance in &mut self.instances {
+            instance.owners.forget(owner);
+        }
+    }
+
     pub(super) fn any_owner_past<'a>(
         &self,
         arena: u32,
@@ -775,6 +804,30 @@ impl Allocator {
             }
         }
         out.into_iter().collect()
+    }
+
+    /// Whether the arenas `reach` names (`(arena, bytes)`), each holding no page and of those
+    /// bytes, place together every page of `pages` ([`Allocator::holds`]), asked of the
+    /// allocator instance of each arena for the pages of its arenas. An arena of `pages` that
+    /// `reach` does not name holds nothing.
+    ///
+    /// # Errors
+    ///
+    /// A fault of a deployment's allocator.
+    pub(super) fn holds(&mut self, reach: &[(u32, u64)], pages: &[Room]) -> Result<bool, Fault> {
+        let mut grouped: Vec<Vec<Room>> = vec![Vec::new(); self.instances.len()];
+        for &page in pages {
+            grouped[self.instance_of(page.arena)].push(page);
+        }
+        for (idx, group) in grouped.into_iter().enumerate() {
+            if group.is_empty() {
+                continue;
+            }
+            if !self.instances[idx].holds(reach, &group)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Confirms a started move: marks its destination started (removing it from `unstarted`),
@@ -1614,6 +1667,39 @@ impl LedgerAllocator {
             .zip(sizes)
             .any(|(fit, size)| fit.now < size.enough && fit.after_moves > fit.now);
         Ok((Some(counted), answers))
+    }
+
+    /// [`Allocator::holds`] of this instance's arenas, each described as it is laid out at the
+    /// bytes `reach` states for it.
+    fn holds(&mut self, reach: &[(u32, u64)], pages: &[Room]) -> Result<bool, Fault> {
+        let arenas: Vec<Arena> = reach
+            .iter()
+            .filter_map(|&(index, bytes)| {
+                let known = self.arenas.iter().find(|known| known.index == index)?;
+                Some(Arena {
+                    bytes,
+                    ..known.clone()
+                })
+            })
+            .collect();
+        match &mut self.backend {
+            Backend::Native(slabs) => {
+                Ok(hlse::allocator::Allocator::holds(&*slabs, &arenas, pages))
+            }
+            Backend::Custom(wasm) => {
+                let items = pages.len();
+                let named: BTreeSet<u32> = pages.iter().map(|page| page.arena).collect();
+                wasm.call::<_, bool>(
+                    hlse::abi::allocator::HOLDS,
+                    &(arenas, pages.to_vec()),
+                    items,
+                    (&named, false),
+                )
+                .inspect_err(|fault| {
+                    tracing::error!(%fault, method = "holds", items, "the deployment's custom allocator faulted");
+                })
+            }
+        }
     }
 
     fn vacancy(&mut self, sizes: &[(u32, u64, u64)]) -> Option<Vec<Vacancy>> {

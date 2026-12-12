@@ -306,6 +306,21 @@ pub fn stated_request(request: &Request, session: &str, of: &dyn Fn(ClientId) ->
             lent.0,
             span(*at, *count as usize)
         ),
+        Request::SwapOut {
+            owner,
+            reservations,
+        } => {
+            let reserved: Vec<String> = reservations
+                .iter()
+                .map(|(class, number)| format!("{class}:{number}"))
+                .collect();
+            let reserved = if reserved.is_empty() {
+                String::new()
+            } else {
+                format!(" reservations={}", reserved.join(","))
+            };
+            format!("swapout o={}{reserved}", owned(owner))
+        }
         Request::Pin {
             owner,
             class,
@@ -397,6 +412,7 @@ pub fn stated_request(request: &Request, session: &str, of: &dyn Fn(ClientId) ->
             }
         }
         Request::Evict { keys: named } => format!("evict ks={}", keys(named)),
+        Request::EvictHost { keys: named } => format!("evict_host ks={}", keys(named)),
         Request::List => "list".into(),
         Request::SetTarget { .. } => "set_target".into(),
         Request::Load {
@@ -414,14 +430,17 @@ pub fn stated_request(request: &Request, session: &str, of: &dyn Fn(ClientId) ->
             group,
             keys: named,
             tier,
+            reservation,
         } => {
             let tier = match tier {
                 Medium::Device => "device",
                 Medium::Host => "host",
                 Medium::Remote => "remote",
             };
+            let reserved =
+                reservation.map_or(String::new(), |number| format!(" reservation={number}"));
             format!(
-                "store g={session}.g{} ks={} tier={tier}",
+                "store g={session}.g{} ks={} tier={tier}{reserved}",
                 group.0,
                 keys(named)
             )
@@ -735,7 +754,12 @@ impl BufferPool {
                 group_name(*client, owner.group),
                 unit(owner.slot)
             );
+            // A position whose block a swap moved to host memory is the lend's, stated on its
+            // `lent` line: the design model's tables name device blocks alone.
             for &(position, held) in owner.tables.first().into_iter().flatten() {
+                if self.lies_on_host(held.block_id()) {
+                    continue;
+                }
                 let kind = if held.is_private() {
                     "private"
                 } else {
@@ -835,6 +859,12 @@ impl BufferPool {
                     owner_name(client, owner),
                     "-".to_owned(),
                     Memories::NONE,
+                ),
+                Target::Swap { owner, at, .. } => (
+                    "swap",
+                    owner_name(client, owner),
+                    at.to_string(),
+                    copy.memory,
                 ),
                 Target::Entry { .. }
                     if copy
@@ -956,9 +986,29 @@ impl BufferPool {
         }
 
         for (&(client, owner), _) in self.handoffs.lends.iter() {
-            if self.has_session(client) && self.workload.owners_find(client, owner).is_some() {
-                lines.push(format!("lent o={}", owner_name(client, owner)));
+            if !self.has_session(client) {
+                continue;
             }
+            let Some(oidx) = self.workload.owners_find(client, owner) else {
+                continue;
+            };
+            // The lend holds the host blocks a swap gave its positions (`Request::SwapOut`),
+            // which the design model states by place, as an import task's writes.
+            let mut line = format!("lent o={}", owner_name(client, owner));
+            for (class, table) in self.workload.owners.val_at(oidx).tables.iter().enumerate() {
+                for &(position, held) in table.iter() {
+                    if !self.lies_on_host(held.block_id()) {
+                        continue;
+                    }
+                    let place = if class == 0 {
+                        format!("p{position}")
+                    } else {
+                        format!("c{class}p{position}")
+                    };
+                    let _ = write!(line, " {place}={}", unit(held.block_id()));
+                }
+            }
+            lines.push(line);
         }
         for ((_, client, owner), blocks) in self.handoffs.borrows.iter() {
             let held: BTreeSet<String> = blocks.iter().copied().map(&unit).collect();

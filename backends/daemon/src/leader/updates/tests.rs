@@ -20,8 +20,8 @@ fn served(
     package: Option<proto::config::Package>,
 ) -> EngineConfig {
     let mut config = crate::config::engine_config(&crate::test_support::default_config()).unwrap();
-    config.builtins = builtins;
-    config.package = package;
+    config.builtins = std::sync::Arc::new(builtins);
+    config.package = package.map(std::sync::Arc::new);
     config
 }
 
@@ -470,7 +470,7 @@ async fn modules_that_read_other_weights_are_an_epoch() {
     let directory = tempfile::tempdir().unwrap();
     let (leader, engine) = serving_scripted(&supervision, directory.path(), None);
 
-    *service::lock(&engine.added) = proto::request::wire::AddedWeights {
+    *service::lock(&engine.added) = Box::new(|_| proto::request::wire::AddedWeights {
         weights: 48,
         bytes: 1_509_949_440,
         first: Some(
@@ -478,7 +478,7 @@ async fn modules_that_read_other_weights_are_an_epoch() {
              interleaved16_swizzled_128x4"
                 .to_owned(),
         ),
-    };
+    });
     let relaid = apply(&leader, with_package(&leader, "relaid")).await;
     match relaid {
         Ok(Convergence::Update { report, weights }) => {
@@ -530,6 +530,130 @@ async fn modules_whose_engine_cannot_tell_their_weights_are_an_epoch() {
         }
         other => panic!("modules whose engine cannot tell start an epoch update: {other:?}"),
     }
+    leader.shutdown().await.unwrap();
+}
+
+/// A change of the deployment's package whose model the serving engine is asked about (which
+/// weights it reads that the serving ranks do not serve) reaches that engine only once every host
+/// of the engine's world was given the target's source and kernel sources: the ranks of a peer's
+/// host open the model of the target's modules under kernel sources they read by digest from
+/// their own host, so a kernel file the serving generation never named must be there when the
+/// question arrives, the first time the deployment names it.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_host_of_the_asked_world_holds_the_target_kernel_sources_first() {
+    const PEER: &str = "peer-host";
+    const DIGEST: &str = "deployment-with-norm";
+    const KERNEL: &str = "b3fcf564bdd0937fd5473b97ac7b10ab012daba1402bfcc3b11d25249a1b7976";
+
+    let supervision = describing_nothing_retained();
+    let directory = tempfile::tempdir().unwrap();
+
+    // One world over two hosts: rank 0 and the scheduler on the leader's host, rank 1 on the
+    // peer's, each host's ranks in one engine process.
+    let mut options = crate::test_support::default_config();
+    options.checkpoint.model = Some(crate::test_support::SERVED_MODEL.to_owned());
+    options.placement.tensor_parallel_size = std::num::NonZeroUsize::new(2).unwrap();
+    options.placement.device.worker_hosts = vec![PEER.to_owned()];
+    // The generation the change starts verifies nothing here, so it waits for no replayed
+    // traffic: the test reads what the hosts held when the question was asked, before it.
+    options.diagnostics.sanitizer.enabled = false;
+    let host = crate::config::leader_host(&options);
+    let (scheduler, engine) = crate::test_support::scripted_client(1, |_| Vec::new());
+    // The peer's engine process is supervised by the test's node, which stops it at the end.
+    let (peer_end, peer_engine) = std::os::unix::net::UnixStream::pair().unwrap();
+    let reader = service::Connection::new(peer_end).unwrap();
+    let writer = reader.writer().unwrap();
+    let peer = EngineClient::new(
+        reader,
+        writer,
+        1,
+        crate::test_support::engine_info(),
+        crate::engine::client::EngineState::Serving,
+        Box::new(|_| {}),
+        crate::engine::client::EngineProcess {
+            engine: 2,
+            processes: supervision.processes.clone(),
+            control: None,
+        },
+    )
+    .unwrap()
+    .on_host(PEER);
+    let world = scheduler.on_host(&host).with_peers(vec![peer]);
+    let leader = crate::test_support::leader_serving(
+        options,
+        crate::config::ModelKind::Chat,
+        vec![Arc::new(world)],
+    );
+    let config = leader.serving_config();
+    let serving = crate::config::engine_config(&config).unwrap();
+    assert_eq!(
+        crate::engine::control::world_hosts(&serving)
+            .unwrap()
+            .into_iter()
+            .map(|ranks| ranks.host)
+            .collect::<Vec<_>>(),
+        [host.clone(), PEER.to_owned()],
+        "the serving world spans the leader's host and the peer's"
+    );
+    for replica in leader.replicas() {
+        replica.set_control(supervised_control(&supervision, directory.path(), &config));
+        replica.set_served(proto::config::EngineArgs::new(serving.clone()));
+    }
+    leader.epochs().record(
+        1,
+        EpochStatus {
+            epoch: 1,
+            engine_config: serving,
+            previous: None,
+            status: hlse_core::updater::EpochStatus::Serving,
+            generation: Some(1),
+        },
+    );
+
+    // What the supervision was asked to copy when the engine is asked the question: the hosts
+    // the engine reads the target's sources on hold what was copied to them by then.
+    let copies = supervision.copies();
+    let held_when_asked = Arc::new(std::sync::Mutex::new(None));
+    let held = Arc::clone(&held_when_asked);
+    *service::lock(&engine.added) = Box::new(move |_| {
+        *service::lock(&held) = Some(service::lock(&copies).clone());
+        proto::request::wire::AddedWeights::default()
+    });
+
+    let target = changed(&leader, |config| {
+        config.engine.package = Some(proto::config::Package {
+            directory: "/srv/deployment".to_owned(),
+            digest: DIGEST.to_owned(),
+            kernels: [(
+                "two-pass-rms-norm".to_owned(),
+                [("two_pass_rms_norm.cu".to_owned(), KERNEL.to_owned())].into(),
+            )]
+            .into(),
+        });
+    });
+    let applied = apply(&leader, target).await;
+    assert!(
+        matches!(applied, Ok(Convergence::Update { weights: false, .. })),
+        "modules over the serving weights start the update their options declare: {applied:?}"
+    );
+
+    let held = service::lock(&held_when_asked)
+        .take()
+        .expect("the serving engine was asked which weights the target's modules read");
+    for asked in [host.as_str(), PEER] {
+        assert!(
+            held.iter().any(|copy| copy.host == asked
+                && copy.digest == DIGEST
+                && copy.kernels.contains_key(KERNEL)),
+            "{asked} holds the target's source and its kernel source before the engine is asked: \
+             copies by then {held:?}"
+        );
+    }
+
+    // The program the update asks of the engine is never answered; the update ends with the
+    // leader, and the peer's engine ends its link as the scheduler's does.
+    drop(engine);
+    drop(peer_engine);
     leader.shutdown().await.unwrap();
 }
 
@@ -675,7 +799,7 @@ async fn an_abandoned_program_update_restores_a_build_that_landed_after_it() {
 
     // The target differs from the serving epoch in the built-in packages' host code alone.
     let mut target = Epoch::of(config).unwrap();
-    target.engine.builtins.digest = "next".to_owned();
+    std::sync::Arc::make_mut(&mut target.engine.builtins).digest = "next".to_owned();
     let node = update::node(
         "host-0".to_owned(),
         0,
@@ -1299,11 +1423,11 @@ async fn a_committed_updates_predecessor_answers_its_requests_whose_ends_arrive_
 
     // An epoch update to a target on this host, with no trial.
     let mut target = serving.clone();
-    target.engine.package = Some(proto::config::Package {
+    target.engine.package = Some(std::sync::Arc::new(proto::config::Package {
         directory: "/deployment".to_owned(),
         digest: "next".to_owned(),
         kernels: proto::config::Kernels::new(),
-    });
+    }));
     let mut launch = proto::config::EngineArgs::new(target.engine.clone());
     launch.epoch = 2;
     launch.host = host.clone();
@@ -1950,7 +2074,7 @@ async fn run_generation_trial_rollback_scenario(
 
     // Start a generation update with a long trial and drive it into `Stage::Trial`.
     let mut target = serving.clone();
-    target.engine.builtins.digest = "next-gen".to_owned();
+    std::sync::Arc::make_mut(&mut target.engine.builtins).digest = "next-gen".to_owned();
     let node = update::node(
         host,
         0,
@@ -2709,7 +2833,7 @@ async fn run_program_swap(leader: &Leader, number: u64, digest: &str, launches: 
         },
     );
     let mut target = Epoch::of(config).unwrap();
-    target.engine.builtins.digest = digest.to_owned();
+    std::sync::Arc::make_mut(&mut target.engine.builtins).digest = digest.to_owned();
     let nodes: Vec<Node> = launches
         .iter()
         .enumerate()
@@ -2928,7 +3052,6 @@ async fn program_swap_commit_reevaluates_live_pd_topologies_and_clears_stale_dec
                         session: 1,
                         owner: 1,
                         tokens: 4,
-                        stored: 0,
                         root: None,
                     }),
                 },
@@ -4395,11 +4518,11 @@ fn apply_preparing_epoch_update(
     );
     updater.adopt_records(Vec::new());
     let mut target = serving.clone();
-    target.engine.package = Some(proto::config::Package {
+    target.engine.package = Some(std::sync::Arc::new(proto::config::Package {
         directory: "/deployment".to_owned(),
         digest: "next".to_owned(),
         kernels: proto::config::Kernels::new(),
-    });
+    }));
     let mut record = epochs.get(1).expect("serving record");
     record.epoch = 2;
     record.generation = None;
@@ -4910,11 +5033,11 @@ async fn failed_rollback_relaunch_after_drain_command_failure_settles_kept_and_u
         replica.set_served(proto::config::EngineArgs::new(serving.engine.clone()));
 
         let mut target = serving.clone();
-        target.engine.package = Some(proto::config::Package {
+        target.engine.package = Some(std::sync::Arc::new(proto::config::Package {
             directory: "/deployment".to_owned(),
             digest: "next".to_owned(),
             kernels: proto::config::Kernels::new(),
-        });
+        }));
         let mut launch = proto::config::EngineArgs::new(target.engine.clone());
         launch.epoch = 2;
         launch.host = host.clone();

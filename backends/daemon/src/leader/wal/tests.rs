@@ -124,7 +124,6 @@ fn lend() -> Lend {
         session: 3,
         owner: 9,
         tokens: 4,
-        stored: 0,
         root: None,
     }
 }
@@ -3408,7 +3407,6 @@ async fn handoff_rerouted_to_different_decode_cancels_original_follow() {
                                 session: 5,
                                 owner: 301,
                                 tokens: 4,
-                                stored: 0,
                                 root: None,
                             }),
                             stored_layout: Vec::new(),

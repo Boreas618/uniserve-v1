@@ -30,6 +30,14 @@ const EXCESS: i32 = -2;
 /// it.
 const REJECTED: i32 = -3;
 
+/// The rustc beside the cargo that compiled this suite, which compiles every crate of the suite's
+/// deployment builds: the rustc on the `PATH` is rustup's proxy, which picks its toolchain by the
+/// working directory and the host's default when the suite runs outside `cargo test`, and could
+/// build host dependencies with another release than the one that later reads them.
+fn cargo_rustc() -> PathBuf {
+    PathBuf::from(env!("CARGO")).with_file_name("rustc")
+}
+
 /// The suite's deployment module, built once for wasm32 with the cargo that runs the suite.
 pub(crate) fn ranked() -> registry::Module {
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
@@ -37,6 +45,7 @@ pub(crate) fn ranked() -> registry::Module {
     let bytes = BYTES.get_or_init(|| {
         let target = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("packages");
         let build = Command::new(env!("CARGO"))
+            .env("RUSTC", cargo_rustc())
             .args(["build", "--release", "--offline", "--quiet"])
             .args(["--target", "wasm32-unknown-unknown"])
             .args(["--package", "testkit-deployment"])
@@ -68,6 +77,7 @@ pub(crate) fn reclaim() -> registry::Module {
         let manifest =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../deployments/Cargo.toml");
         let build = Command::new(env!("CARGO"))
+            .env("RUSTC", cargo_rustc())
             .args(["build", "--release", "--offline", "--quiet"])
             .args(["--target", "wasm32-unknown-unknown"])
             .args(["--package", "deployment-reclaim"])

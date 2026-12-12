@@ -378,13 +378,7 @@ fn a_stamped_request_returns_as_submit_with_the_last_batch_its_group_launched() 
             owner: OwnerId(1),
             group: GROUP,
         };
-        groups.map(
-            GROUP,
-            2,
-            runtime::RequestId(1),
-            Some(attach),
-            Completion::Attached { slot: 2 },
-        );
+        groups.map(GROUP, vec![crate::scheduler::Mapping { slot: 2, id: runtime::RequestId(1), request: Some(attach), completion: Completion::Attached { slot: 2 } }]);
         let grow = Request::Grow {
             group: GROUP,
             stamp: 1,
@@ -398,7 +392,7 @@ fn a_stamped_request_returns_as_submit_with_the_last_batch_its_group_launched() 
                 (0, 1, vec![page((DEVICE, 9, 1))]),
             ],
         };
-        groups.map(GROUP, 2, runtime::RequestId(2), Some(grow), place);
+        groups.map(GROUP, vec![crate::scheduler::Mapping { slot: 2, id: runtime::RequestId(2), request: Some(grow), completion: place }]);
 
         groups.submit(decode(1, 1));
         groups.stamp(GROUP, vec![release(Vec::new())]);
@@ -507,6 +501,7 @@ fn a_copy_s_finish_arrives_just_before_the_output_of_the_batch_that_ran_it() {
             group: GROUP,
             keys: vec![Key([4; 32])],
             tier: Medium::Host,
+            reservation: None,
         };
         let copy = Completion::Copy {
             group: GROUP,
@@ -516,7 +511,15 @@ fn a_copy_s_finish_arrives_just_before_the_output_of_the_batch_that_ran_it() {
             encodings: None,
             parts: Vec::new(),
         };
-        groups.map(GROUP, 0, runtime::RequestId(10), Some(store), copy);
+        groups.map(
+            GROUP,
+            vec![crate::scheduler::Mapping {
+                slot: 0,
+                id: runtime::RequestId(10),
+                request: Some(store),
+                completion: copy,
+            }],
+        );
         groups.submit(decode(1, 1));
         groups.submit(decode(2, 1));
 
@@ -552,13 +555,7 @@ fn a_failed_map_reaches_the_scheduler_as_failed_in_its_place_among_the_groups_jo
             group: GROUP,
         };
         groups.submit(decode(1, 1));
-        groups.map(
-            GROUP,
-            2,
-            runtime::RequestId(7),
-            Some(attach),
-            Completion::Attached { slot: 5 },
-        );
+        groups.map(GROUP, vec![crate::scheduler::Mapping { slot: 2, id: runtime::RequestId(7), request: Some(attach), completion: Completion::Attached { slot: 5 } }]);
         groups.submit(decode(2, 1));
 
         let sent = sent(groups, &messages);
@@ -927,28 +924,32 @@ fn spawn_probe_worker(
 fn map_pending_block(groups: &WorkerExecutor) {
     groups.map(
         GROUP,
-        1,
-        runtime::RequestId(1),
-        Some(Request::Attach {
-            owner: OwnerId(1),
-            group: GROUP,
-        }),
-        Completion::Attached { slot: 1 },
+        vec![crate::scheduler::Mapping {
+            slot: 1,
+            id: runtime::RequestId(1),
+            request: Some(Request::Attach {
+                owner: OwnerId(1),
+                group: GROUP,
+            }),
+            completion: Completion::Attached { slot: 1 },
+        }],
     );
     groups.map(
         GROUP,
-        1,
-        runtime::RequestId(2),
-        Some(Request::Grow {
-            group: GROUP,
-            stamp: 1,
-            items: vec![(OwnerId(1), vec![(0, 1)])],
-        }),
-        Completion::Place {
-            owner: OwnerId(1),
-            through: 1,
-            blocks: vec![(0, 0, vec![page((DEVICE, 3, 1))])],
-        },
+        vec![crate::scheduler::Mapping {
+            slot: 1,
+            id: runtime::RequestId(2),
+            request: Some(Request::Grow {
+                group: GROUP,
+                stamp: 1,
+                items: vec![(OwnerId(1), vec![(0, 1)])],
+            }),
+            completion: Completion::Place {
+                owner: OwnerId(1),
+                through: 1,
+                blocks: vec![(0, 0, vec![page((DEVICE, 3, 1))])],
+            },
+        }],
     );
 }
 
@@ -1254,6 +1255,7 @@ fn cross_host_runner_prepare_failure_aborts_peer_clears_staged_and_preserves_cop
             group: GROUP,
             keys: vec![Key([7; 32])],
             tier: Medium::Host,
+            reservation: None,
         };
         let copy = Completion::Copy {
             group: GROUP,
@@ -1263,7 +1265,7 @@ fn cross_host_runner_prepare_failure_aborts_peer_clears_staged_and_preserves_cop
             encodings: None,
             parts: Vec::new(),
         };
-        groups.map(GROUP, 0, runtime::RequestId(10), Some(store), copy);
+        groups.map(GROUP, vec![crate::scheduler::Mapping { slot: 0, id: runtime::RequestId(10), request: Some(store), completion: copy }]);
 
         groups.submit(decode(1, 1));
         let first = messages.recv_timeout(LONG).expect("batch 1 outcome");

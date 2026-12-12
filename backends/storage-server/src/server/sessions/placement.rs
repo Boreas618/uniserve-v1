@@ -41,6 +41,12 @@ pub(in crate::server) struct Rank {
     pub(super) endpoint: Option<String>,
     pub(super) runs: Vec<UnitRun>,
     pub(super) layout: Option<UnitLayout>,
+    /// The host region of this host's pool whose part this rank's units are, for a lender whose
+    /// blocks were swapped out to host memory: its runs then name the rank's part of that region
+    /// by the key [`super::arena::host_part_key`] makes, which the copies of a handoff name as
+    /// [`Region::Part`]. `None` for a rank that states its units' storage itself.
+    #[serde(default)]
+    pub(super) host_part: Option<String>,
 }
 
 impl Rank {

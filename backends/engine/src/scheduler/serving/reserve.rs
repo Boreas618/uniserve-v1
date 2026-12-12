@@ -541,7 +541,7 @@ impl Scheduler {
                             // `ro`'s cache without freeing `rw`. Expand `rw` from the shared free pool
                             // or shift the frontier `ro -> rw` instead (only when `ro` has at least one
                             // whole free segment or an unheld cached block to give up).
-                            self.request_arena_expansion(rw, lack_bytes, false, 0);
+                            self.request_arena_expansion(rw, lack_bytes, 0);
                         }
                     }
                 }
@@ -598,7 +598,7 @@ impl Scheduler {
                     };
                     if rw_free < low {
                         let lack = low.saturating_sub(rw_free);
-                        self.request_arena_expansion(rw, lack, false, 0);
+                        self.request_arena_expansion(rw, lack, 0);
                     }
                 } else if self.allocator.bytes(ro) > 0 {
                     // Once `free_pool == 0`, trigger proactive `RoToRw` only below the compact
@@ -617,7 +617,7 @@ impl Scheduler {
                         rw_free.saturating_add(rw_returning_bytes.get(&rw).copied().unwrap_or(0));
                     if rw_effective_free < steady && self.immutable_has_shiftable_room(index, ro) {
                         let lack = steady.saturating_sub(rw_effective_free);
-                        self.request_arena_expansion(rw, lack, false, 0);
+                        self.request_arena_expansion(rw, lack, 0);
                     }
                 }
             }
@@ -696,7 +696,7 @@ impl Scheduler {
                     let step_lack = ro_wanted_bytes.get(&ro).copied().unwrap_or(0);
                     let lack = step_lack.max(low.saturating_sub(ro_free));
                     if lack > 0 {
-                        self.request_arena_expansion(ro, lack, false, 0);
+                        self.request_arena_expansion(ro, lack, 0);
                     }
                 }
             }
@@ -724,9 +724,17 @@ impl Scheduler {
             if !ro_bounded && (free_pool > 0 || self.immutable_awaiting_growth(ro)) {
                 continue;
             }
-            // Step 2 (steady state `free_pool == 0`, or active shrinking bound on `ro`): recycle
-            // cold unheld cached blocks in `ro` via pure in-place LRU eviction (zero VMM calls).
-            let evicted = self.evict_in(index, &ro_wanted, &ro_classes);
+            // Step 2 (steady state `free_pool == 0`): unified memory, so `ro` takes the writable
+            // half's surplus before it evicts a cached block. The shift runs on the update thread;
+            // while it is in flight the publishes that lack room wait in `rw`, which the policy
+            // keeps above its held units, its step reserve and a hysteresis band.
+            let rw_reserve = rw_reserve_bytes.get(&rw).copied().unwrap_or(0);
+            if !ro_bounded && self.grow_immutable(ro, lack_bytes, rw_reserve) {
+                continue;
+            }
+            // Step 3 (the policy refused the shift, or an active shrinking bound on `ro`): recycle
+            // cold unheld cached blocks in `ro` by in-place LRU eviction (zero VMM calls).
+            self.evict_in(index, &ro_wanted, &ro_classes);
             if ro_bounded {
                 let returning_after = self.blocks.reserve.returning(index);
                 let cross_wanted = self.bounded_cross_class_cell_need(
@@ -739,15 +747,6 @@ impl Scheduler {
                 if !cross_wanted.is_empty() {
                     let _ = self.evict_in(index, &cross_wanted, &ro_classes);
                 }
-            }
-            // Step 3: only if `ro` is not actively shrinking and has neither unheld cached blocks
-            // nor in-flight returning frees (100% pinned by active requests) AND `rw` sits above
-            // its high-watermark hysteresis band (enforced by verified `DualExpandPolicy`), shift
-            // the frontier `rw -> ro`.
-            if evicted == 0 && !ro_bounded {
-                let ro_reclaimable = self.immutable_has_reclaimable(index, ro, &returning);
-                let rw_reserve = rw_reserve_bytes.get(&rw).copied().unwrap_or(0);
-                self.request_arena_expansion(ro, lack_bytes, ro_reclaimable, rw_reserve);
             }
         }
     }
@@ -923,22 +922,13 @@ impl Scheduler {
             || (self.arenas.growth.contains_key(&ro) && self.region_sessions(ro) <= 1)
     }
 
-    /// Whether immutable arena `ro` on group `index` still has cold unheld cached blocks or
-    /// already-dispatched evictions returning to `ro` (so `ro` must recycle in place instead of
-    /// stealing physical segments from `rw`).
-    fn immutable_has_reclaimable(&self, index: usize, ro: u32, returning: &Places) -> bool {
-        let ro_returning = returning.bytes().get(&ro).copied().unwrap_or(0) > 0;
-        let ro_unheld =
-            (0..self.arenas.contexts.len()).any(|ctx| self.has_evictable_unheld_named(index, ctx));
-        ro_returning || ro_unheld
-    }
-
-    /// Reactively relieves a failed publish `Allocate` in immutable arena `ro` (when `free_pool`
-    /// is empty) by evicting only cold unheld cached blocks whose page sizes match `unplaced`
+    /// Reactively relieves a failed publish `Allocate` in immutable arena `ro`, taking space in
+    /// the order of unified memory: the pair's unmapped free pool, then the writable half's
+    /// surplus beyond its held units, its step reserve and a one-quantum hysteresis band (a
+    /// cross-frontier shift the verified `DualExpandPolicy` admits), and only when the policy
+    /// refuses both, cold unheld cached blocks of `ro` whose page sizes match `unplaced`
     /// (preserving per-size isolation in hybrid models so one unplaced large state page never
-    /// evicts thousands of small-context prefix blocks), falling back to cross-frontier migration
-    /// from `rw` only when `ro` holds zero unheld cached blocks and zero returning frees (verified
-    /// `DualExpandPolicy` enforces `ro_reclaimable` and `rw_high` hysteresis).
+    /// evicts thousands of small-context prefix blocks).
     pub(super) fn relieve_immutable_publish(&mut self, ro: u32, unplaced: &Places) {
         let Some((rw, ro_arena)) = self.dual_pair(ro) else {
             return;
@@ -960,15 +950,17 @@ impl Scheduler {
                 }
             };
             if free_pool > 0 {
-                self.request_arena_expansion(ro, missing_bytes, false, 0);
+                self.request_arena_expansion(ro, missing_bytes, 0);
                 return;
             }
             if self.immutable_awaiting_growth(ro) {
                 return;
             }
+            // Unified memory: the writable half's surplus before any cached block.
+            if self.grow_immutable(ro, missing_bytes, self.dual_rw_reserve_bytes(rw)) {
+                return;
+            }
         }
-        let mut total_evicted: u64 = 0;
-        let mut any_ro_reclaimable = false;
         for index in 0..self.groups.len() {
             let ro_classes = self.immutable_class_rooms(index);
             if ro_classes.is_empty() {
@@ -976,22 +968,10 @@ impl Scheduler {
             }
             let wanted = publish_wanted(ro, unplaced, &ro_classes);
             let returning = self.blocks.reserve.returning(index);
-            if self.immutable_has_reclaimable(index, ro, &returning) {
-                any_ro_reclaimable = true;
-            }
             let wanted = wanted.beyond(&returning);
             if !wanted.is_empty() {
-                total_evicted =
-                    total_evicted.saturating_add(self.evict_in(index, &wanted, &ro_classes));
+                self.evict_in(index, &wanted, &ro_classes);
             }
-        }
-        if total_evicted == 0 && !ro_bounded {
-            let rw_reserve = if any_ro_reclaimable {
-                0
-            } else {
-                self.dual_rw_reserve_bytes(rw)
-            };
-            self.request_arena_expansion(ro, missing_bytes, any_ro_reclaimable, rw_reserve);
         }
     }
 
@@ -1136,7 +1116,7 @@ impl Scheduler {
     ) -> Places {
         let mut total = Places::default();
         for key in &self.tier.eviction_demotes {
-            let Some(store) = self.tier.storing.get(key) else {
+            let Some(store) = self.tier.storing.get(key).map(|storing| &storing.store) else {
                 continue;
             };
             if usize::try_from(store.group()).ok() != Some(index) {
@@ -1234,7 +1214,9 @@ impl Scheduler {
         let holders = |key: &Key| contexts.holder_count(index, &hlse_core::key::Key(key.0));
         let skip_protected = |key: &Key| {
             eviction_demotes.contains(key)
-                || storing.get(key).is_some_and(|store| store.demotes())
+                || storing
+                    .get(key)
+                    .is_some_and(|storing| storing.store.demotes())
                 || loading
                     .iter()
                     .any(|l| !l.yielding && l.group == index && l.protected_keys.contains(key))
@@ -1307,6 +1289,28 @@ impl Scheduler {
             return u64::from(!in_flight_demoting.is_empty());
         }
 
+        // Which blocks the reserve takes, by the first bytes of their keys and how long ago each
+        // was published, for the debug record below: it tells a prompt's cached chain from a
+        // running request's decode blocks.
+        let taken: Vec<(String, u128)> = if tracing::enabled!(tracing::Level::DEBUG) {
+            let now = self.clock.now();
+            offered
+                .iter()
+                .filter_map(|&(block, _)| {
+                    let key = self.blocks.catalogue.key_of(block)?;
+                    let age = self
+                        .blocks
+                        .catalogue
+                        .published_at(block)
+                        .map_or(0, |at| now.saturating_duration_since(at).as_millis());
+                    let prefix: String = key.0[..6].iter().map(|b| format!("{b:02x}")).collect();
+                    Some((prefix, age))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         let mut demoted: u64 = 0;
         let mut demote_offered: Vec<(usize, Key, Places)> = Vec::new();
         let mut reclaim_offered: Vec<(usize, Option<Key>, Places)> = Vec::new();
@@ -1350,6 +1354,7 @@ impl Scheduler {
             ?wanted,
             evicted,
             demoted,
+            ?taken,
             "the page reserve evicted or demoted released blocks"
         );
 

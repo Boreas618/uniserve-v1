@@ -60,15 +60,7 @@ impl Executor for RecordingExecutor {
         lock(&self.batches).push(batch);
     }
 
-    fn map(
-        &self,
-        _group: GroupId,
-        _slot: u32,
-        _id: PoolRequestId,
-        _request: Option<PoolRequest>,
-        _completion: Completion,
-    ) {
-    }
+    fn map(&self, _: GroupId, _: Vec<crate::scheduler::Mapping>) {}
 
     fn stamp(&self, _group: GroupId, requests: Vec<PoolRequest>) {
         lock(&self.stamped).extend(requests);
@@ -1277,7 +1269,6 @@ fn single_import_table_coexists_precopy_adopting_and_moving_and_reclaims_cleanly
             session: 99,
             owner: 777,
             tokens: 32,
-            stored: 0,
             root: Some(fix.sched.lend_root_for_test(0)),
         }),
         extras: Default::default(),
@@ -2025,7 +2016,6 @@ fn attach_shortage_during_handoff_adopting_and_returning_clears_imports_and_held
                 session: 99,
                 owner: 700 + id,
                 tokens: 32,
-                stored: 0,
                 root: Some(root),
             }),
             extras: Default::default(),
