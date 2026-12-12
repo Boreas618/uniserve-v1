@@ -376,6 +376,17 @@ mod boundary {
         pub capability: (u32, u32),
         /// The streaming multiprocessors one grid's blocks are spread over.
         pub multiprocessors: u32,
+        /// The device memory's peak bandwidth, in bytes per second: what reading a weight once
+        /// costs a product whose time its weight reads govern.
+        pub memory_bandwidth: u64,
+        /// The tensor cores' peak dense throughput of BF16 operands, in multiply-adds per second:
+        /// what a product's arithmetic costs where its arithmetic governs its time. `None` for a
+        /// device whose architecture the platform's hardware description does not state.
+        pub bf16_throughput: Option<u64>,
+        /// The tensor cores' peak dense throughput of NVFP4 operands, in multiply-adds per
+        /// second; `None` for a device whose tensor cores compute none, or whose architecture
+        /// the hardware description does not state.
+        pub nvfp4_throughput: Option<u64>,
     }
 
     /// How the base lays out a weight it reads: the arrangement the kernel that reads the weight is

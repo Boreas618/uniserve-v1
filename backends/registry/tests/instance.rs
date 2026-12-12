@@ -460,6 +460,9 @@ impl HostObject for TestDevice {
             6 => ok_reply(&hlse::compute::Properties {
                 capability: (10, 0),
                 multiprocessors: 148,
+                memory_bandwidth: 0,
+                bf16_throughput: None,
+                nvfp4_throughput: None,
             }),
             // live_rows / expert_load / token_history
             7 | 8 | 11 => ok_reply(&0u32),
