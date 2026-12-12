@@ -603,8 +603,8 @@ impl sealed::EventState for Recording {
             Ok(point) => crate::reclaim::park(vec![point], leases),
             Err(_) => {
                 let stream = self.stream.clone();
-                crate::reclaim::defer(move |background| {
-                    let waited = stream.synchronize(background);
+                crate::reclaim::defer(move |_background| {
+                    let waited = stream.synchronize();
                     // The leases return only once the work was observed ended; a failed wait
                     // leaves its end unknowable, and they are quarantined for the process's life.
                     if waited.is_err() {

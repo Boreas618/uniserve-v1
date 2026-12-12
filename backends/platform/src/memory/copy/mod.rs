@@ -160,6 +160,9 @@ const PAGEABLE_ASYNC_STAGE_BYTES: usize = 64 * 1024;
 /// `from` is pageable memory: page-locked memory is reached through its lease, whose owner never
 /// lends it as a slice ([`Lease::page_locked`]).
 ///
+/// A source larger than the driver stages itself goes through the pinned slab pool, which the
+/// copy enlarges when the pool has no room.
+///
 /// # Errors
 ///
 /// [`Error::InvalidArgument`] when the lengths differ; [`Error::Capturing`] on a capturing stream;
@@ -169,6 +172,37 @@ pub fn copy_from_host<A: Access>(
     to: &Lease<A>,
     from: &[u8],
     stream: &Stream,
+) -> Result<Event<Recording>> {
+    copy_from_host_staged(to, from, stream, |bytes| {
+        crate::PinnedBuffer::new(background, stream.device(), bytes)
+    })
+}
+
+/// As [`copy_from_host`], staging a large source through page-locked memory its owner reserved
+/// beforehand ([`crate::PinnedBuffer::carve`]), so the copy calls the driver for no allocation
+/// and any thread may make it.
+///
+/// # Errors
+///
+/// As [`copy_from_host`], and [`Error::PinnedReserve`] when the reserved staging has no room for
+/// `from`.
+pub fn copy_from_host_reserved<A: Access>(
+    to: &Lease<A>,
+    from: &[u8],
+    stream: &Stream,
+) -> Result<Event<Recording>> {
+    copy_from_host_staged(to, from, stream, |bytes| {
+        crate::PinnedBuffer::carve(stream.device(), bytes)
+    })
+}
+
+/// The copy of [`copy_from_host`] through the staging `stage` hands for a source the driver does
+/// not stage itself.
+fn copy_from_host_staged<A: Access>(
+    to: &Lease<A>,
+    from: &[u8],
+    stream: &Stream,
+    stage: impl FnOnce(usize) -> Result<crate::PinnedBuffer>,
 ) -> Result<Event<Recording>> {
     require_same_length(to.bytes(), from.len() as u64)?;
     stream.require_eager(ENTRY_CALL)?;
@@ -183,10 +217,9 @@ pub fn copy_from_host<A: Access>(
         // (`<= 64 KiB`) before `cuMemcpyAsync` returns, within the borrow of `from`.
         unsafe { memcpy_async(to.raw_address(), from.as_ptr() as u64, from.len(), stream) }?;
     } else {
-        // Stage through a pinned buffer from the pinned slab pool (O(1) alloc/free, zero runtime
-        // `cuMemHostAlloc`/`cuMemFreeHost`) so the H2D transfer stays purely asynchronous on
-        // `stream` without synchronizing or busy-spinning inside `cuMemcpyAsync`.
-        let mut staged = crate::PinnedBuffer::new(background, stream.device(), from.len())?;
+        // Stage through a pinned buffer so the H2D transfer stays purely asynchronous on `stream`
+        // without synchronizing or busy-spinning inside `cuMemcpyAsync`.
+        let mut staged = stage(from.len())?;
         // SAFETY: `staged` is freshly carved and not yet visible to any GPU stream.
         unsafe { staged.as_mut_slice() }.copy_from_slice(from);
         let staged = std::sync::Arc::new(staged);
@@ -201,7 +234,8 @@ pub fn copy_from_host<A: Access>(
 
 /// Copies the bytes `from` lends into the pageable host bytes `to`, behind the work `stream`
 /// holds, and returns once they are there: a copy into pageable memory completes before the call
-/// returns, and a point recorded behind it is observed before this returns.
+/// returns, and a point recorded behind it is observed before this returns. The copy stages
+/// through the pinned slab pool, which it enlarges when the pool has no room.
 ///
 /// # Errors
 ///
@@ -213,6 +247,32 @@ pub fn copy_to_host(
     from: &Lease,
     stream: &Stream,
 ) -> Result<()> {
+    copy_to_host_staged(to, from, stream, |bytes| {
+        crate::PinnedBuffer::new(background, stream.device(), bytes)
+    })
+}
+
+/// As [`copy_to_host`], staging through page-locked memory its owner reserved beforehand
+/// ([`crate::PinnedBuffer::carve`]), so the copy calls the driver for no allocation and any
+/// thread may make it.
+///
+/// # Errors
+///
+/// As [`copy_to_host`], and [`Error::PinnedReserve`] when the reserved staging has no room for
+/// `to`.
+pub fn copy_to_host_reserved(to: &mut [u8], from: &Lease, stream: &Stream) -> Result<()> {
+    copy_to_host_staged(to, from, stream, |bytes| {
+        crate::PinnedBuffer::carve(stream.device(), bytes)
+    })
+}
+
+/// The copy of [`copy_to_host`] through the staging `stage` hands for its bytes.
+fn copy_to_host_staged(
+    to: &mut [u8],
+    from: &Lease,
+    stream: &Stream,
+    stage: impl FnOnce(usize) -> Result<crate::PinnedBuffer>,
+) -> Result<()> {
     require_same_length(to.len() as u64, from.bytes())?;
     stream.require_eager(ENTRY_CALL)?;
     if to.is_empty() {
@@ -220,10 +280,10 @@ pub fn copy_to_host(
     }
 
     trace_read(stream, from)?;
-    // Bounce through a pinned buffer from the pinned slab pool and wait via an OS-blocking stream
-    // point (`CU_EVENT_BLOCKING_SYNC`) so D2H readback never busy-spins inside synchronous
-    // pageable `cuMemcpyAsync`.
-    let staged = crate::PinnedBuffer::new(background, stream.device(), to.len())?;
+    // Bounce through a pinned buffer and wait via an OS-blocking stream point
+    // (`CU_EVENT_BLOCKING_SYNC`) so D2H readback never busy-spins inside synchronous pageable
+    // `cuMemcpyAsync`.
+    let staged = stage(to.len())?;
     // SAFETY: `staged` is live and exclusively owned until the blocking point below completes.
     unsafe { memcpy_async(staged.address(), from.address(), to.len(), stream) }?;
     Point::record_blocking(stream)?.wait()?;

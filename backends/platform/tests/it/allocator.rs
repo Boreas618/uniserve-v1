@@ -140,7 +140,7 @@ fn a_freed_block_is_given_out_again_at_its_address_with_its_contents() {
         // SAFETY: the block holds the bytes and outlives the fill, which the
         // stream runs in order before the block is freed below.
         unsafe { platform::fill_u8(&at(&first, 0, 16), 0x5a, &stream).map(drop) }.unwrap();
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
 
         allocator.free(first);
         let host = platform::PinnedBuffer::new(background, DEVICE, 16).unwrap();
@@ -161,7 +161,7 @@ fn a_freed_block_is_given_out_again_at_its_address_with_its_contents() {
         // copy.
         unsafe { platform::copy(&locked(&host, 0, 16), &at(&second, 0, 16), &stream).map(drop) }
             .unwrap();
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
         assert_eq!(read(&host), vec![0x5a; 16]);
     })
 }
@@ -221,7 +221,7 @@ fn parts_lie_back_to_back_and_a_released_tail_leaves_the_budget() {
                 .map(drop)
                 .unwrap();
         }
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
         assert_eq!(read(&host), vec![0x6b; 32]);
 
         // The last two parts are given back: the budget reserves what stays, and the first part keeps
@@ -255,7 +255,7 @@ fn parts_lie_back_to_back_and_a_released_tail_leaves_the_budget() {
         assert_eq!(allocator.mapped_bytes(PoolKind::Resident), held);
         // SAFETY: as above, the first part is mapped again with its saved contents.
         unsafe { platform::copy(&locked(&host, 0, 16), &before, &stream).map(drop) }.unwrap();
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
         assert_eq!(read(&host)[..16], [0x6b; 16]);
 
         // The released addresses ended what the pool gave out, so new parts take them again.
@@ -322,7 +322,7 @@ fn each_pool_has_its_own_range_and_a_block_exports_a_working_descriptor() {
         // SAFETY: as above; the imported mapping addresses 16 mapped bytes.
         unsafe { platform::copy(&locked(&host, 0, 16), &at(&imported, 0, 16), &stream).map(drop) }
             .unwrap();
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
         assert_eq!(read(&host), vec![0x3c; 16]);
     })
 }
@@ -362,7 +362,7 @@ fn a_suspended_allocator_gives_its_budget_back_and_restores_its_blocks() {
                 .map(drop)
                 .unwrap();
         }
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
 
         // A parked standby gives the device's budget back: it counts what the
         // process maps, and the process maps nothing while suspended.
@@ -402,7 +402,7 @@ fn a_suspended_allocator_gives_its_budget_back_and_restores_its_blocks() {
         // buffer is as long as the copy.
         unsafe { platform::copy(&locked(&host, 0, 16), &at(&first, 0, 16), &stream).map(drop) }
             .unwrap();
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
         assert_eq!(read(&host), vec![0x11; 16]);
     })
 }
@@ -436,7 +436,7 @@ fn a_restore_a_shrunk_budget_refuses_parks_every_pool_again() {
         // SAFETY: the block holds these bytes and outlives the fill, which the
         // stream runs before the suspension.
         unsafe { platform::fill_u8(&at(&graph, 0, 16), 0x33, &stream).map(drop) }.unwrap();
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
 
         allocator
             .suspend(
@@ -500,7 +500,7 @@ fn a_restore_a_shrunk_budget_refuses_parks_every_pool_again() {
         // is as long as the copy.
         unsafe { platform::copy(&locked(&host, 0, 16), &at(&graph, 0, 16), &stream).map(drop) }
             .unwrap();
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
         assert_eq!(read(&host), vec![0x33; 16]);
     })
 }
@@ -548,7 +548,7 @@ fn a_pool_keeps_addresses_and_contents_across_a_suspension() {
         // now fills the second with 9s at every launch.
         // SAFETY: the ranges lie inside the allocator's blocks.
         unsafe { platform::fill_u8(&at(&first, 0, 256), 5, &stream).map(drop) }.unwrap();
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
         let capture = Capture::begin(background, &stream, CaptureMode::Relaxed).unwrap();
         let mut kept = Kept::default();
         // SAFETY: the range lies inside the block.
@@ -598,13 +598,13 @@ fn a_pool_keeps_addresses_and_contents_across_a_suspension() {
         // SAFETY: the ranges lie inside the restored blocks, at their addresses.
         unsafe { platform::copy(&locked(&host, 0, 256), &at(&first, 0, 256), &stream).map(drop) }
             .unwrap();
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
         assert_eq!(read(&host), vec![5; 256]);
         fill.launch(&stream).unwrap();
         // SAFETY: as above.
         unsafe { platform::copy(&locked(&host, 0, 256), &at(&second, 0, 256), &stream).map(drop) }
             .unwrap();
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
         assert_eq!(read(&host), vec![9; 256]);
 
         drop(fill);
@@ -825,7 +825,7 @@ fn multi_granularity_pool_chunk_maps_suspends_and_restores() {
                 .map(drop)
                 .unwrap();
         }
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
 
         allocator
             .suspend(
@@ -846,7 +846,7 @@ fn multi_granularity_pool_chunk_maps_suspends_and_restores() {
                 .map(drop)
                 .unwrap();
         }
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
         assert_eq!(read(&host), vec![0x7e; 32]);
     })
 }

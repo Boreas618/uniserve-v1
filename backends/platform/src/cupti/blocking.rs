@@ -221,24 +221,22 @@ mod tests {
     #[test]
     #[ignore = "[hw:gpu1] requires a CUDA device"]
     fn only_a_watched_thread_counts_its_waits_on_the_device() -> Result<()> {
-        crate::background::run(crate::Admission::Immediate, |background| {
-            let _serial = lock(&crate::cupti::tests::SERIAL);
-            let watch = BlockingWatch::start()?;
-            let stream = Stream::with_least_priority(DeviceId(0))?;
+        let _serial = lock(&crate::cupti::tests::SERIAL);
+        let watch = BlockingWatch::start()?;
+        let stream = Stream::with_least_priority(DeviceId(0))?;
 
-            // Outside a scope a wait is not counted.
-            let before = Calls::current();
-            stream.synchronize(background)?;
-            assert_eq!(Calls::current(), before);
+        // Outside a scope a wait is not counted.
+        let before = Calls::current();
+        stream.synchronize()?;
+        assert_eq!(Calls::current(), before);
 
-            let scope = Watched::enter();
-            stream.synchronize(background)?;
-            assert_eq!(scope.blocking_calls(), 1);
-            assert_eq!(scope.calls(), vec![("cuStreamSynchronize", 1)]);
-            drop(scope);
-            drop(watch);
-            Ok(())
-        })
+        let scope = Watched::enter();
+        stream.synchronize()?;
+        assert_eq!(scope.blocking_calls(), 1);
+        assert_eq!(scope.calls(), vec![("cuStreamSynchronize", 1)]);
+        drop(scope);
+        drop(watch);
+        Ok(())
     }
 
     #[test]
@@ -251,7 +249,7 @@ mod tests {
             let watch = BlockingWatch::start()?;
             drop(StreamActivity::start([("device", &stream)], false)?);
             drop(watch);
-            stream.synchronize(background)?;
+            stream.synchronize()?;
             assert_eq!(scope.blocking_calls(), 0);
 
             let watch = BlockingWatch::start()?;
@@ -261,7 +259,7 @@ mod tests {
             // SAFETY: the allocation holds `bytes` and outlives the fill, which
             // the synchronization waits for.
             unsafe { memset_d8(storage.address(), 0, bytes, &stream)? };
-            stream.synchronize(background)?;
+            stream.synchronize()?;
             assert_eq!(scope.calls(), vec![("cuStreamSynchronize", 1)]);
             let taken = crate::cupti::activity::tests::taken("device");
             assert!(taken.busy_us > 0, "{taken:?}");

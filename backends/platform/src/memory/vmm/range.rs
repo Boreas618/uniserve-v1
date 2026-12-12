@@ -672,107 +672,105 @@ mod tests {
 
     #[test]
     fn grant_spans_releases_driver_gate_between_mapped_spans_so_graph_launch_preempts() {
-        crate::background::run(crate::Admission::Immediate, |_background| {
-            let span_bytes = 8 * 1024 * 1024;
-            let base = 0x4000_0000_u64;
+        let span_bytes = 8 * 1024 * 1024;
+        let base = 0x4000_0000_u64;
 
-            // Phase 1: prove `grant_spans_with` holds `driver_gate` with tag `cuMemSetAccess` while
-            // inside a span callback and releases it cleanly on exit.
-            let (in_span_tx, in_span_rx) = mpsc::sync_channel(1);
-            let (release_span_tx, release_span_rx) = mpsc::sync_channel(1);
-            let holder_check = crate::background::spawn_immediate(move |background| {
-                grant_spans_with(background, 0, 0, &[(base, span_bytes)], |_, _| {
-                    in_span_tx.send(()).unwrap();
-                    release_span_rx.recv().unwrap();
+        // Phase 1: prove `grant_spans_with` holds `driver_gate` with tag `cuMemSetAccess` while
+        // inside a span callback and releases it cleanly on exit.
+        let (in_span_tx, in_span_rx) = mpsc::sync_channel(1);
+        let (release_span_tx, release_span_rx) = mpsc::sync_channel(1);
+        let holder_check = crate::background::spawn_immediate(move |background| {
+            grant_spans_with(background, 0, 0, &[(base, span_bytes)], |_, _| {
+                in_span_tx.send(()).unwrap();
+                release_span_rx.recv().unwrap();
+                Ok(())
+            })
+            .unwrap();
+        });
+        in_span_rx.recv().unwrap();
+        assert!(
+            crate::driver_gate::has_active_driver_holder("cuMemSetAccess"),
+            "expected cuMemSetAccess driver_gate holder during span"
+        );
+        release_span_tx.send(()).unwrap();
+        holder_check.join().unwrap();
+
+        // Phase 2: prove mutual exclusion (zero overlap) AND strict mid-operation preemption of
+        // foreground `enter_graph_launch` (Side A) between distinct `cuMemMap` spans of
+        // `grant_spans_with` (Side B) without any sleep/yield/park_timeout.
+        let in_span = Arc::new(AtomicUsize::new(0));
+        let in_launch = Arc::new(AtomicUsize::new(0));
+        let overlap = Arc::new(AtomicBool::new(false));
+        let spans_in_call = Arc::new(AtomicUsize::new(0));
+        let mid_call_preempted = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let span_count = 64usize;
+        let mapped: Vec<(u64, usize)> = (0..span_count)
+            .map(|i| (base + (i * span_bytes) as u64, span_bytes))
+            .collect();
+        let bg_in_span = Arc::clone(&in_span);
+        let bg_in_launch = Arc::clone(&in_launch);
+        let bg_overlap = Arc::clone(&overlap);
+        let bg_spans = Arc::clone(&spans_in_call);
+        let bg_stop = Arc::clone(&stop);
+
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let bg = crate::background::spawn_immediate(move |background| {
+            let mut signaled = false;
+            while !bg_stop.load(Ordering::Acquire) {
+                bg_spans.store(0, Ordering::Release);
+                grant_spans_with(background, 0, 0, &mapped, |_, _| {
+                    bg_in_span.fetch_add(1, Ordering::AcqRel);
+                    if bg_in_launch.load(Ordering::Acquire) > 0 {
+                        bg_overlap.store(true, Ordering::Release);
+                    }
+                    let done_now = bg_spans.fetch_add(1, Ordering::AcqRel) + 1;
+                    if !signaled && done_now == 1 {
+                        signaled = true;
+                        ready_tx.send(()).unwrap();
+                    }
+                    bg_in_span.fetch_sub(1, Ordering::AcqRel);
                     Ok(())
                 })
                 .unwrap();
-            });
-            in_span_rx.recv().unwrap();
-            assert!(
-                crate::driver_gate::has_active_driver_holder("cuMemSetAccess"),
-                "expected cuMemSetAccess driver_gate holder during span"
-            );
-            release_span_tx.send(()).unwrap();
-            holder_check.join().unwrap();
-
-            // Phase 2: prove mutual exclusion (zero overlap) AND strict mid-operation preemption of
-            // foreground `enter_graph_launch` (Side A) between distinct `cuMemMap` spans of
-            // `grant_spans_with` (Side B) without any sleep/yield/park_timeout.
-            let in_span = Arc::new(AtomicUsize::new(0));
-            let in_launch = Arc::new(AtomicUsize::new(0));
-            let overlap = Arc::new(AtomicBool::new(false));
-            let spans_in_call = Arc::new(AtomicUsize::new(0));
-            let mid_call_preempted = Arc::new(AtomicBool::new(false));
-            let stop = Arc::new(AtomicBool::new(false));
-
-            let span_count = 64usize;
-            let mapped: Vec<(u64, usize)> = (0..span_count)
-                .map(|i| (base + (i * span_bytes) as u64, span_bytes))
-                .collect();
-            let bg_in_span = Arc::clone(&in_span);
-            let bg_in_launch = Arc::clone(&in_launch);
-            let bg_overlap = Arc::clone(&overlap);
-            let bg_spans = Arc::clone(&spans_in_call);
-            let bg_stop = Arc::clone(&stop);
-
-            let (ready_tx, ready_rx) = mpsc::sync_channel(1);
-            let bg = crate::background::spawn_immediate(move |background| {
-                let mut signaled = false;
-                while !bg_stop.load(Ordering::Acquire) {
-                    bg_spans.store(0, Ordering::Release);
-                    grant_spans_with(background, 0, 0, &mapped, |_, _| {
-                        bg_in_span.fetch_add(1, Ordering::AcqRel);
-                        if bg_in_launch.load(Ordering::Acquire) > 0 {
-                            bg_overlap.store(true, Ordering::Release);
-                        }
-                        let done_now = bg_spans.fetch_add(1, Ordering::AcqRel) + 1;
-                        if !signaled && done_now == 1 {
-                            signaled = true;
-                            ready_tx.send(()).unwrap();
-                        }
-                        bg_in_span.fetch_sub(1, Ordering::AcqRel);
-                        Ok(())
-                    })
-                    .unwrap();
-                }
-            });
-
-            ready_rx.recv().unwrap();
-
-            let mut launches = 0usize;
-            while !mid_call_preempted.load(Ordering::Acquire) || launches < 16 {
-                let _launch = crate::driver_gate::enter_graph_launch();
-                in_launch.fetch_add(1, Ordering::AcqRel);
-                if in_span.load(Ordering::Acquire) > 0 {
-                    overlap.store(true, Ordering::Release);
-                }
-                let seen = spans_in_call.load(Ordering::Acquire);
-                if seen > 0 && seen < span_count {
-                    // Foreground Side A acquired `driver_gate` strictly between mapped spans of an
-                    // in-flight `grant_spans_with` call; while `_launch` is held, Side B must not
-                    // advance past `seen`.
-                    assert_eq!(
-                        spans_in_call.load(Ordering::Acquire),
-                        seen,
-                        "Side B advanced cuMemSetAccess while foreground graph launch held driver_gate"
-                    );
-                    mid_call_preempted.store(true, Ordering::Release);
-                }
-                in_launch.fetch_sub(1, Ordering::AcqRel);
-                launches += 1;
             }
+        });
 
-            stop.store(true, Ordering::Release);
-            bg.join().unwrap();
-            assert!(
-                !overlap.load(Ordering::Acquire),
-                "cuMemSetAccess span overlapped foreground enter_graph_launch"
-            );
-            assert!(
-                mid_call_preempted.load(Ordering::Acquire),
-                "foreground enter_graph_launch never preempted between cuMemSetAccess spans"
-            );
-        })
+        ready_rx.recv().unwrap();
+
+        let mut launches = 0usize;
+        while !mid_call_preempted.load(Ordering::Acquire) || launches < 16 {
+            let _launch = crate::driver_gate::enter_graph_launch();
+            in_launch.fetch_add(1, Ordering::AcqRel);
+            if in_span.load(Ordering::Acquire) > 0 {
+                overlap.store(true, Ordering::Release);
+            }
+            let seen = spans_in_call.load(Ordering::Acquire);
+            if seen > 0 && seen < span_count {
+                // Foreground Side A acquired `driver_gate` strictly between mapped spans of an
+                // in-flight `grant_spans_with` call; while `_launch` is held, Side B must not
+                // advance past `seen`.
+                assert_eq!(
+                    spans_in_call.load(Ordering::Acquire),
+                    seen,
+                    "Side B advanced cuMemSetAccess while foreground graph launch held driver_gate"
+                );
+                mid_call_preempted.store(true, Ordering::Release);
+            }
+            in_launch.fetch_sub(1, Ordering::AcqRel);
+            launches += 1;
+        }
+
+        stop.store(true, Ordering::Release);
+        bg.join().unwrap();
+        assert!(
+            !overlap.load(Ordering::Acquire),
+            "cuMemSetAccess span overlapped foreground enter_graph_launch"
+        );
+        assert!(
+            mid_call_preempted.load(Ordering::Acquire),
+            "foreground enter_graph_launch never preempted between cuMemSetAccess spans"
+        );
     }
 }

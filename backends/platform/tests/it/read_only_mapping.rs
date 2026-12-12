@@ -114,7 +114,7 @@ fn fault_writer_child() {
                 &mut parameters,
             )
         };
-        let sync_res = launch_res.and_then(|()| stream.synchronize(background));
+        let sync_res = launch_res.and_then(|()| stream.synchronize());
         let err = sync_res.expect_err("writing a ReadOnly VMM mapping must fault the CUDA context");
         // CUDA_ERROR_ILLEGAL_ADDRESS (700), or CUDA_ERROR_LAUNCH_FAILED (719) when the fault is
         // reported as a failed launch.
@@ -185,7 +185,7 @@ fn writing_a_read_only_shared_block_faults_and_keeps_bytes() {
             .map(drop)
         }
         .unwrap();
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
         let bytes = read(&host);
         assert!(
             bytes.iter().all(|&b| b == 0xA5),
@@ -271,7 +271,7 @@ fn same_process_dual_mapping_child() {
                 .map(drop)
                 .unwrap();
         }
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
         let observed = read(&host);
         let expected_head = 0x1357_2468_u32.to_le_bytes();
         for i in 0..8 {
@@ -298,7 +298,7 @@ fn same_process_dual_mapping_child() {
                 &mut ro_params,
             )
         };
-        let sync_res = launch_res.and_then(|()| stream.synchronize(background));
+        let sync_res = launch_res.and_then(|()| stream.synchronize());
 
         // 3. Confirm the CUDA primary context is poisoned after the hardware fault.
         let mut empty_params: [*mut c_void; 0] = [];
@@ -310,7 +310,7 @@ fn same_process_dual_mapping_child() {
                 &mut empty_params,
             )
         }
-        .and_then(|()| probe_stream.synchronize(background));
+        .and_then(|()| probe_stream.synchronize());
         assert!(
             poison_check.is_err(),
             "expected poisoned context after illegal address fault"
@@ -389,7 +389,7 @@ fn same_process_dual_mapping_read_only_faults_and_keeps_bytes() {
                 .map(drop)
                 .unwrap();
             }
-            stream.synchronize(background).unwrap();
+            stream.synchronize().unwrap();
             let bytes = read(&host);
             let expected_head = 0x1357_2468_u32.to_le_bytes();
             for i in 0..8 {
@@ -518,7 +518,7 @@ fn dual_mapping_guard_fault_child() {
                     &mut params,
                 )
             }
-            .and_then(|()| stream.synchronize(background))
+            .and_then(|()| stream.synchronize())
         } else {
             let mut out = fault_addr;
             let mut poison = 0xDEAD_BEEF_u32;
@@ -531,7 +531,7 @@ fn dual_mapping_guard_fault_child() {
                     &mut params,
                 )
             }
-            .and_then(|()| stream.synchronize(background))
+            .and_then(|()| stream.synchronize())
         };
 
         let err = sync_res.expect_err(&format!("case {case} must trigger a hardware fault"));
@@ -741,7 +741,7 @@ fn checker_refuses_read_only_copy_child() {
 
         // The refusal happened before submitting to CUDA, so the context stays healthy and bytes
         // remain bit-identical.
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
         let mut after = vec![0u8; 64];
         platform::copy_to_host(background, &mut after, &ro_sub, &stream).unwrap();
         assert!(after.iter().all(|&b| b == 0x42));

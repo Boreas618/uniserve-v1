@@ -2003,50 +2003,47 @@ mod tests {
 
     #[test]
     fn host_transport_round_trips_all_gather_broadcast_and_min_reduce() {
-        crate::background::run(crate::Admission::Immediate, |_background| {
-            let size = 4usize;
-            let shared = MemoryExchange::new(size);
-            let handles: Vec<_> = (0..size)
-                .map(|rank| {
-                    let shared = Arc::clone(&shared);
-                    crate::background::spawn_immediate(move |background| {
-                        let exchange = |send: &[u8]| shared.all_gather(rank, send);
-                        let transport = FabricTransport::Host {
-                            exchange: &exchange,
-                            size,
-                        };
+        let size = 4usize;
+        let shared = MemoryExchange::new(size);
+        let handles: Vec<_> = (0..size)
+            .map(|rank| {
+                let shared = Arc::clone(&shared);
+                crate::background::spawn_immediate(move |background| {
+                    let exchange = |send: &[u8]| shared.all_gather(rank, send);
+                    let transport = FabricTransport::Host {
+                        exchange: &exchange,
+                        size,
+                    };
 
-                        // Round 1: all_gather 4-byte rank records.
-                        let send = (rank as u32 + 10).to_ne_bytes();
-                        let mut recv = vec![0_u8; size * 4];
-                        transport.all_gather(background, &send, &mut recv).unwrap();
-                        for r in 0..size {
-                            let got =
-                                u32::from_ne_bytes(recv[r * 4..(r + 1) * 4].try_into().unwrap());
-                            assert_eq!(got, r as u32 + 10);
-                        }
+                    // Round 1: all_gather 4-byte rank records.
+                    let send = (rank as u32 + 10).to_ne_bytes();
+                    let mut recv = vec![0_u8; size * 4];
+                    transport.all_gather(background, &send, &mut recv).unwrap();
+                    for r in 0..size {
+                        let got = u32::from_ne_bytes(recv[r * 4..(r + 1) * 4].try_into().unwrap());
+                        assert_eq!(got, r as u32 + 10);
+                    }
 
-                        // Round 2: broadcast 8-byte payload from root = 2.
-                        let mut bcast = if rank == 2 { *b"FABHNDLE" } else { [0_u8; 8] };
-                        transport.broadcast(background, &mut bcast, 2).unwrap();
-                        assert_eq!(&bcast, b"FABHNDLE");
+                    // Round 2: broadcast 8-byte payload from root = 2.
+                    let mut bcast = if rank == 2 { *b"FABHNDLE" } else { [0_u8; 8] };
+                    transport.broadcast(background, &mut bcast, 2).unwrap();
+                    assert_eq!(&bcast, b"FABHNDLE");
 
-                        // Round 3: all_reduce_min_u64 / all_reduce_max_u64 consensus.
-                        let flag = if rank == 1 { 0 } else { 1 };
-                        let min_flag = transport.all_reduce_min_u64(background, flag).unwrap();
-                        assert_eq!(min_flag, 0);
-                        let max_demand = transport
-                            .all_reduce_max_u64(background, (rank as u64 + 1) * (4 << 20))
-                            .unwrap();
-                        assert_eq!(max_demand, (size as u64) * (4 << 20));
-                    })
+                    // Round 3: all_reduce_min_u64 / all_reduce_max_u64 consensus.
+                    let flag = if rank == 1 { 0 } else { 1 };
+                    let min_flag = transport.all_reduce_min_u64(background, flag).unwrap();
+                    assert_eq!(min_flag, 0);
+                    let max_demand = transport
+                        .all_reduce_max_u64(background, (rank as u64 + 1) * (4 << 20))
+                        .unwrap();
+                    assert_eq!(max_demand, (size as u64) * (4 << 20));
                 })
-                .collect();
+            })
+            .collect();
 
-            for handle in handles {
-                handle.join().unwrap();
-            }
-        })
+        for handle in handles {
+            handle.join().unwrap();
+        }
     }
 
     fn simulate_carve(requests: &[(&str, Reservation)], gran: usize) -> u64 {
@@ -2296,48 +2293,46 @@ mod tests {
 
     #[test]
     fn agree_local_setup_aborts_all_ranks_when_one_rank_fails_before_collective() {
-        crate::background::run(crate::Admission::Immediate, |_background| {
-            let size = 4usize;
-            let shared = MemoryExchange::new(size);
-            let handles: Vec<_> = (0..size)
-                .map(|rank| {
-                    let shared = Arc::clone(&shared);
-                    crate::background::spawn_immediate(move |background| {
-                        let exchange = |send: &[u8]| shared.all_gather(rank, send);
-                        let transport = FabricTransport::Host {
-                            exchange: &exchange,
-                            size,
-                        };
-                        let local: Result<usize> = if rank == 2 {
-                            Err(crate::Error::invalid("rank 2 lacks multicast support"))
-                        } else {
-                            Ok(rank + 100)
-                        };
-                        super::agree_local_setup(
-                            background,
-                            &transport,
-                            local,
-                            "fabric multicast local setup",
-                        )
-                    })
+        let size = 4usize;
+        let shared = MemoryExchange::new(size);
+        let handles: Vec<_> = (0..size)
+            .map(|rank| {
+                let shared = Arc::clone(&shared);
+                crate::background::spawn_immediate(move |background| {
+                    let exchange = |send: &[u8]| shared.all_gather(rank, send);
+                    let transport = FabricTransport::Host {
+                        exchange: &exchange,
+                        size,
+                    };
+                    let local: Result<usize> = if rank == 2 {
+                        Err(crate::Error::invalid("rank 2 lacks multicast support"))
+                    } else {
+                        Ok(rank + 100)
+                    };
+                    super::agree_local_setup(
+                        background,
+                        &transport,
+                        local,
+                        "fabric multicast local setup",
+                    )
                 })
-                .collect();
+            })
+            .collect();
 
-            let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-            for (rank, res) in results.into_iter().enumerate() {
-                let err = res.expect_err("all ranks must abort cleanly when one rank fails setup");
-                if rank == 2 {
-                    assert!(
-                        err.to_string().contains("rank 2 lacks multicast support"),
-                        "failing rank must preserve its exact error: {err}"
-                    );
-                } else {
-                    assert!(
-                        err.to_string().contains("failed on at least one peer rank"),
-                        "healthy peer rank must report peer setup failure: {err}"
-                    );
-                }
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for (rank, res) in results.into_iter().enumerate() {
+            let err = res.expect_err("all ranks must abort cleanly when one rank fails setup");
+            if rank == 2 {
+                assert!(
+                    err.to_string().contains("rank 2 lacks multicast support"),
+                    "failing rank must preserve its exact error: {err}"
+                );
+            } else {
+                assert!(
+                    err.to_string().contains("failed on at least one peer rank"),
+                    "healthy peer rank must report peer setup failure: {err}"
+                );
             }
-        })
+        }
     }
 }

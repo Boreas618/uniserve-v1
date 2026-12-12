@@ -1339,7 +1339,6 @@ impl Stream {
     /// any synchronization.
     pub fn run_plan<T>(
         &self,
-        background: &Background,
         has_scratch: bool,
         call: impl FnOnce() -> T,
         should_sync: impl FnOnce(&T) -> bool,
@@ -1347,7 +1346,7 @@ impl Stream {
         let began = std::time::Instant::now();
         let output = crate::driver_gate::run_plan_gated(has_scratch, || self.with_context(call))?;
         if should_sync(&output) {
-            self.synchronize(background)?;
+            self.synchronize()?;
         }
         Ok((output, began.elapsed()))
     }
@@ -1397,9 +1396,10 @@ impl Stream {
         }
     }
 
-    /// Blocks the calling thread until all work queued on the stream completes: a wait for work
-    /// the caller may not have issued itself, which only background work makes ([`Background`]).
-    pub fn synchronize(&self, _background: &Background) -> Result<()> {
+    /// Blocks the calling thread until all work queued on the stream completes. The caller names
+    /// the stream, whose work it issued itself, so the wait needs no [`Background`]; a wait for
+    /// every stream of a device takes one ([`quiesce`]).
+    pub fn synchronize(&self) -> Result<()> {
         let driver = driver()?;
         // The memory trace states the wait as a point behind everything queued, observed.
         let point = match crate::trace::wants("record") {

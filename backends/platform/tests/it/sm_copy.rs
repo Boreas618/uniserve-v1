@@ -121,13 +121,7 @@ fn batched_sm_copy_publishes_into_dual_mapping_and_supports_vmm_ring_and_graph_c
             .expect("push unaligned");
 
         let issued = copier
-            .submit_ordered(
-                background,
-                &batch,
-                &publish_stream,
-                Some(&e_ready),
-                Some(&e_published),
-            )
+            .submit_ordered(&batch, &publish_stream, Some(&e_ready), Some(&e_published))
             .expect("submit_ordered");
 
         // Wait on E_published on compute_stream and read back via the kernel-facing RO alias.
