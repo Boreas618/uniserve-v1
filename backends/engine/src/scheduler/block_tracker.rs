@@ -132,17 +132,6 @@ impl PublishTable {
         self.by_owner.contains_key(&owner)
     }
 
-    /// Iterates `(class, key)` entries in still-unsettled `Publish`es that already obtained a
-    /// `Blocks` identity (`Some(Some(_))`) before `publish.learned(ids)` ran.
-    pub(super) fn unlearned_identities(&self) -> impl Iterator<Item = (u8, Key)> + '_ {
-        self.entries.values().flat_map(|publishing| {
-            publishing
-                .blocks
-                .iter()
-                .filter_map(|&(_, class, _, key, id)| id.flatten().map(|_| (class, key)))
-        })
-    }
-
     /// Whether no `Publish` has unanswered commits in flight.
     pub(super) fn is_empty(&self) -> bool {
         self.by_owner.is_empty()

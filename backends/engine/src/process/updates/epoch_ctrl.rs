@@ -133,18 +133,11 @@ impl EpochLoop {
             return;
         };
         let switch_host = Arc::clone(&self.storage.switch_host);
-        let config = self.launch.engine_config.clone();
 
         self.dispatch(FnJob::new(
             Lane::Detached("close-host"),
             move || {
-                operations::reclaim::close_switch_hosts(
-                    &schedulers,
-                    &head,
-                    &binding,
-                    &switch_host,
-                    &config,
-                )
+                operations::reclaim::close_switch_hosts(&schedulers, &head, &binding, &switch_host)
             },
             |result, _proc: &mut EpochLoop| {
                 if let Err(error) = result {

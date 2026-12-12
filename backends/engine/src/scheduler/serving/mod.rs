@@ -99,15 +99,22 @@ fn illegal(fault: &hlse_core::fault::Fault) -> Fault {
 }
 
 /// How the host-tier store of one key ended ([`Scheduler::stored`]).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::scheduler::serving) enum StoreEnd {
     /// The host holds the copy this store made.
     Held,
-    /// The pool copied nothing: the host holds the block already, another store fills it, or
-    /// no device copy was left to store. The key is not offered again.
-    Skipped,
-    /// Refused, short of host room, or its copy failed: the key may be offered again.
-    Failed,
+    /// The host holds no copy from this store, for the reason the loss states. A key the pool
+    /// copied nothing for ([`StoreLoss::Skipped`]) is not offered again; any other loss leaves
+    /// the key to be offered again.
+    Lost(crate::scheduler::StoreLoss),
+}
+
+impl StoreEnd {
+    /// Whether the store failed rather than finding nothing to copy: a refusal, a host region
+    /// short of room, a failed copy, a detached tier, or a dropped store.
+    fn failed(&self) -> bool {
+        matches!(self, Self::Lost(loss) if *loss != crate::scheduler::StoreLoss::Skipped)
+    }
 }
 
 /// A `Load` under way: the owner the host tier's blocks are loaded into and, per block, its

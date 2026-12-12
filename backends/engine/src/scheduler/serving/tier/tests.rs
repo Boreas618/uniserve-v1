@@ -23,7 +23,7 @@ use crate::batch::{
     TimingCounters,
 };
 use crate::scheduler::types::tests::{built_in, capacity, tuned};
-use crate::scheduler::{Executor, Message, Scheduler};
+use crate::scheduler::{Executor, KeepFailure, Message, Scheduler, StoreLoss};
 use hlse_core::contexts::ContextDecl;
 
 const PAGE: u64 = 4096;
@@ -2033,7 +2033,18 @@ fn demote_unheld_reports_host_shortage_and_preserves_the_entire_device_batch() {
     let done = demote_rx
         .try_recv()
         .expect("host shortage must end the demotion");
-    assert!(done.failed);
+    // The reply states the pool's answer to the first store that kept nothing.
+    assert!(
+        matches!(
+            &done.unkept,
+            Some(KeepFailure::Store {
+                key,
+                loss: StoreLoss::Answered(Completion::Shortage { .. }),
+            }) if keys.contains(key)
+        ),
+        "the demotion must report the host region's shortage: {:?}",
+        done.unkept
+    );
     assert_eq!((done.blocks, done.bytes), (0, 0));
     assert!(
         drain_requests(&mut pool)
@@ -2718,7 +2729,13 @@ fn store_shortage_fast_circuits_only_the_failing_group_bucket() {
         })
         .flatten()
         .collect();
-    assert!(demote_rx0.try_recv().unwrap().failed);
+    assert!(matches!(
+        demote_rx0.try_recv().unwrap().unkept,
+        Some(KeepFailure::Store {
+            loss: StoreLoss::Answered(Completion::Shortage { .. }),
+            ..
+        })
+    ));
     assert!(!evicted.contains(&g0_a) && !evicted.contains(&g0_b));
     assert!(
         !evicted.contains(&g1_b),
@@ -3174,7 +3191,7 @@ fn demote_unheld_joining_other_region_write_through_store_preserves_other_region
             .try_recv()
             .expect("region 1 DemoteUnheld must reply once shared store settles");
         assert_eq!(done1.blocks, u32::from(succeed));
-        assert_eq!(done1.failed, !succeed);
+        assert_eq!(done1.unkept.is_some(), !succeed);
         assert_eq!(
             sched.serving.contexts().shared_entry(1, &digest).is_none(),
             succeed
