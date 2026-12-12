@@ -731,6 +731,13 @@ fn operate(
             peer_modules.run_load(generation)?;
             OperatedReply::Unit
         }
+        Operation::AwaitRoom { generation } => {
+            OperatedReply::Room(peer_modules.await_room(generation)?)
+        }
+        Operation::RoomMade { generation } => {
+            peer_modules.room_made(generation)?;
+            OperatedReply::Unit
+        }
         Operation::AwaitPrepare { generation } => {
             OperatedReply::Bool(peer_modules.await_prepare(generation)?)
         }

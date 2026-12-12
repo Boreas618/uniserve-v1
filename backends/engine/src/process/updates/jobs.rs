@@ -139,8 +139,10 @@ pub(super) fn prepare_generation(inputs: PrepareInputs) -> Result<(Prepared, Vec
     // `cuKernelGetFunction`. Routing through the control thread serializes the boundary with
     // `Drain` and refuses to pause if the engine began draining or discarded the update.
     // Gives back the epoch's own KV cache tail that no request holds until each device has
-    // room for what the generation maps there (`generation::kernels`), on the operations
-    // thread, where the epoch's segments change, while the schedulers serve.
+    // room for what the generation maps there, the peers' devices among them
+    // (`generation::make_room`), on the operations thread, where the epoch's segments change,
+    // while the schedulers serve. Only the scheduler node calls it: a peer asks the scheduler
+    // node for its room.
     let room_control = control.clone();
     let room = move |devices: std::collections::BTreeMap<[u8; 16], u64>| -> Result<()> {
         if alone {
