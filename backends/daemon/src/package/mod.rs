@@ -442,8 +442,11 @@ fn is_git(address: &str) -> bool {
 /// git address resolved to.
 fn checkout(cache: &Path, address: &str) -> anyhow::Result<(String, PathBuf, Option<String>)> {
     if !is_git(address) {
+        // The package is named by its canonical directory, as the copy of its module's source
+        // names every file (`builder::package::source`): a directory reached through a symbolic
+        // link names the same files as the one it links to.
         let directory =
-            std::path::absolute(address).with_context(|| format!("resolving {address}"))?;
+            std::fs::canonicalize(address).with_context(|| format!("resolving {address}"))?;
         ensure!(
             directory.join(MANIFEST).is_file(),
             "{} holds no {MANIFEST}: a deployment is a package",
@@ -491,6 +494,10 @@ fn checkout(cache: &Path, address: &str) -> anyhow::Result<(String, PathBuf, Opt
         Some(reference) => format!("{url}#{reference}"),
         None => url.to_owned(),
     };
+    // Named by its canonical directory, as a local package is: the cache directory may lie
+    // behind a symbolic link.
+    let directory = std::fs::canonicalize(&directory)
+        .with_context(|| format!("resolving {}", directory.display()))?;
     Ok((recorded, directory, Some(commit)))
 }
 
