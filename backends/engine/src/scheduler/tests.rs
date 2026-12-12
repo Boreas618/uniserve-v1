@@ -8145,17 +8145,14 @@ fn resume_returns_standing_drain_lends_and_guards_settled_shortage() {
     );
 }
 
-/// Regression for `#2261` Defect 4b (`running=18, waiting=46, 0 tok/s` on W4 `DP4->TP4` and
-/// `running=1, waiting=63, 0 tok/s` on W8 `DEP4->TP4`): when `import_short` triggers
-/// `abandon_followers_on_group` while both an active follower (`follow_active == true`) and a
-/// finished follower (`follow_active == false`) exist on that group and their continuations are
-/// waiting, detaching followers must never re-entrantly admit a continuation that adopts a later
-/// victim's `OwnerId` and then strip that live `ImportPhase::Handoff` entry (dropping its
-/// `hlse_core::serving::Import` token and detaching its live owner). Also verifies that ready
-/// continuations are not head-of-line blocked by a single lagging active follow and that
-/// `abandon_follower`/`release_holder` cannot remove or detach a live `ImportPhase::Handoff` entry.
+/// A continuation's import that the pool answers short of room keeps every pre-copy holder of its
+/// group: an active follower and a finished one both stay, each holding what a continuation
+/// imports, and no continuation loses its import. Ready continuations are not head-of-line blocked
+/// by a lagging active follow, `Message::CancelFollow` never removes or detaches an adopted
+/// `ImportPhase::Handoff` entry, and once every follow ends and every import lands the waiting
+/// fresh request is admitted.
 #[test]
-fn abandon_followers_on_group_preserves_continuations_and_unblocks_waiting_admissions() {
+fn a_short_import_keeps_every_precopy_holder_and_continuation() {
     let (mut sched, mut pool, _) = make_dual_scheduler(16, 16);
     sched
         .handoff
@@ -8436,9 +8433,9 @@ fn abandon_followers_on_group_preserves_continuations_and_unblocks_waiting_admis
     );
 
     // Arrive continuation 5 (lender 40) while `holder_40` is still active so req 5 sits in
-    // `waiting`, then flip `holder_40` to `follow_active = false` right before
-    // `Completion::Shortage` runs `abandon_followers_on_group(0)` with BOTH `holder_10` and
-    // `holder_40` in `victims`.
+    // `waiting`, then flip `holder_40` to `follow_active = false` before the pool answers
+    // continuation 1's import short of room, with an active follower (`holder_10`) and a finished
+    // one (`holder_40`) on the group.
     sched.apply(make_gen(5, 5, Some(40)));
     sched.step();
     assert!(
@@ -8457,9 +8454,6 @@ fn abandon_followers_on_group_preserves_continuations_and_unblocks_waiting_admis
         *follow_active = false;
     }
 
-    // Trigger `Completion::Shortage` on continuation 1 -> invokes `abandon_followers_on_group(0)`
-    // with BOTH `holder_10` (`follow_active = true`) and `holder_40` (`follow_active = false`)
-    // in `victims`. Every follower must be detached BEFORE `admit()` admits continuations 2 and 5.
     push_completion(
         &mut pool,
         import_1_id,
@@ -8470,9 +8464,23 @@ fn abandon_followers_on_group_preserves_continuations_and_unblocks_waiting_admis
     );
     sched.step();
 
-    // Verify continuations 1, 2, 3, and 5 ALL have live `Handoff`/`Adopting` entries in
-    // `self.handoff.imports` (NONE were stripped out by `abandon_followers_on_group`), and neither
-    // `holder_10` nor `holder_40` was adopted by continuation 2 or 5.
+    // Both pre-copy holders stay: neither is detached, and each is still the follower or the
+    // import of its continuation.
+    let after_short = drain_requests(&mut pool);
+    assert!(
+        !after_short.iter().any(|(_, req)| matches!(
+            req,
+            Request::Detach { owner, .. } if *owner == holder_10 || *owner == holder_40
+        )),
+        "a short import must detach no pre-copy holder: {after_short:?}"
+    );
+    assert!(
+        sched.handoff.imports.contains_key(&holder_10)
+            && sched.handoff.imports.contains_key(&holder_40),
+        "a short import must keep every pre-copy holder"
+    );
+    // No continuation is lost: each holds a live `Handoff`/`Adopting` entry or still waits for
+    // the holder it imports from.
     let handoff_reqs: std::collections::BTreeSet<proto::request::RequestId> = sched
         .handoff
         .imports
@@ -8485,29 +8493,32 @@ fn abandon_followers_on_group_preserves_continuations_and_unblocks_waiting_admis
             _ => None,
         })
         .collect();
-    assert_eq!(
-        handoff_reqs,
-        [
-            proto::request::RequestId(1),
-            proto::request::RequestId(2),
-            proto::request::RequestId(3),
-            proto::request::RequestId(5),
-        ]
-        .into_iter()
-        .collect(),
-        "all 4 continuations must retain live Handoff/Adopting entries after abandon_followers_on_group"
+    for id in [1, 2, 3, 5].map(proto::request::RequestId) {
+        assert!(
+            handoff_reqs.contains(&id) || sched.requests.waiting.contains(&id),
+            "continuation {id:?} must keep its import or keep waiting for its holder after a \
+             short import: {handoff_reqs:?}"
+        );
+    }
+
+    // The active follow of `holder_10` ends, so continuation 2 adopts it.
+    push_completion(
+        &mut pool,
+        follow_10,
+        Completion::Followed {
+            blocks: Vec::new(),
+            pages: Vec::new(),
+            done: true,
+        },
     );
-    assert!(
-        !sched.handoff.imports.contains_key(&holder_10)
-            && !sched.handoff.imports.contains_key(&holder_40),
-        "abandoned follower owners must be detached, never retained as live Handoff entries"
-    );
+    let mut next_requests = after_short;
 
     // Complete all 4 handoff imports -> `has_pending_imports()` must drop to false and fresh
     // waiting request 4 must be admitted (zero permanent `running=N, waiting=M, 0 tok/s` stall).
     let mut inflight_imports: Vec<storage::runtime::RequestId> = import_3_id.into_iter().collect();
     for _ in 0..8 {
-        for (id, req) in drain_requests(&mut pool) {
+        next_requests.extend(drain_requests(&mut pool));
+        for (id, req) in std::mem::take(&mut next_requests) {
             match req {
                 Request::Attach { .. } => {
                     push_completion(&mut pool, id, Completion::Attached { slot: next_slot });
@@ -8532,7 +8543,7 @@ fn abandon_followers_on_group_preserves_continuations_and_unblocks_waiting_admis
     }
     assert!(
         !sched.serving.has_pending_imports(),
-        "all 4 continuations must land cleanly with zero orphaned Import tokens in Serving"
+        "all 4 continuations must land with no orphaned Import token in Serving"
     );
     assert!(
         !sched
