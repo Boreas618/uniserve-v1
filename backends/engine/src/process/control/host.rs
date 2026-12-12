@@ -2647,9 +2647,10 @@ mod tests {
                             // An epoch loads its chat engine from the checkpoint its model reads
                             // before it serves anything, so the candidate names a checkpoint that
                             // opens: the testkit's Qwen3-MoE fixture.
-                            cand_launch.engine_config.model.model = testkit::fixtures::qwen3_moe_bf16()
-                                .to_string_lossy()
-                                .into_owned();
+                            cand_launch.engine_config.model.model =
+                                testkit::fixtures::qwen3_moe_bf16()
+                                    .to_string_lossy()
+                                    .into_owned();
                             cand_launch.predecessor = Some(proto::request::wire::Predecessor {
                                 epoch: 3,
                                 ..Default::default()
