@@ -285,7 +285,7 @@ fn commit_with_new_numerics_switches_off_trial_before_re_enabling_publication() 
 
 /// When `switch_whole` fails mid-switch (after `SetSchedule`, `route.switch`, and
 /// `Numerics(trial)` already executed on live ranks/schedulers), the entire rollback must run
-/// inside the same quiescent `at_boundary` without ever sending `Resume` in a half-switched state,
+/// inside the same halting boundary without ever sending `Resume` in a half-switched state,
 /// and must invoke `Numerics(kept, force_preempt=true)` consistently with `switch`.
 #[test]
 fn switch_whole_failure_rolls_back_inside_the_same_boundary_without_resuming_half_switched() {
@@ -303,7 +303,7 @@ fn switch_whole_failure_rolls_back_inside_the_same_boundary_without_resuming_hal
         while let Ok(msg) = proxy_rx.recv() {
             let label = match &msg {
                 Message::Prepare(_) => "Prepare".to_owned(),
-                Message::Pause(_) => "Pause".to_owned(),
+                Message::Halt(_) => "Halt".to_owned(),
                 Message::Resume => "Resume".to_owned(),
                 Message::SetSchedule(_, _) => "SetSchedule".to_owned(),
                 Message::RollbackSchedule(_) => "RollbackSchedule".to_owned(),
@@ -325,7 +325,7 @@ fn switch_whole_failure_rolls_back_inside_the_same_boundary_without_resuming_hal
         }
     });
 
-    // Second synthetic scheduler accepts Prepare/Pause/SetSchedule/Numerics(trial), then fails
+    // Second synthetic scheduler accepts Prepare/Halt/SetSchedule/Numerics(trial), then fails
     // on SetGraphs(next) so `switch_whole` hits a failure AFTER `route.switch(2)` already ran.
     let (fail_tx, fail_rx) = crossbeam_channel::unbounded::<Message>();
     let real_for_prep = node.schedulers[0].clone();
@@ -336,7 +336,7 @@ fn switch_whole_failure_rolls_back_inside_the_same_boundary_without_resuming_hal
                 Message::Prepare(reply) => {
                     let _ = real_for_prep.send(Message::Prepare(reply));
                 }
-                Message::Pause(reply) => {
+                Message::Halt(reply) => {
                     let _ = reply.send(());
                 }
                 Message::SetSchedule(_, reply) => {
@@ -391,9 +391,9 @@ fn switch_whole_failure_rolls_back_inside_the_same_boundary_without_resuming_hal
 
     let events = seen.lock().unwrap().clone();
     assert_eq!(
-        events.iter().filter(|e| e.as_str() == "Pause").count(),
+        events.iter().filter(|e| e.as_str() == "Halt").count(),
         1,
-        "rollback must stay inside the same single Pause boundary: {events:?}"
+        "rollback must stay inside the same single boundary: {events:?}"
     );
     assert_eq!(
         events.iter().filter(|e| e.as_str() == "Resume").count(),
@@ -404,7 +404,7 @@ fn switch_whole_failure_rolls_back_inside_the_same_boundary_without_resuming_hal
         events,
         vec![
             "Prepare",
-            "Pause",
+            "Halt",
             "SetSchedule",
             "Numerics(trial, force_preempt=false)",
             "SetGraphs",

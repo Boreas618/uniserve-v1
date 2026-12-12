@@ -84,11 +84,24 @@ impl Drain {
     }
 }
 
+/// How far a `Halt` got: asked while batches or moves are still in flight, and granted with the
+/// boundary's reply, from which the scheduler submits nothing until `Resume`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Halt {
+    #[default]
+    None,
+    Asked,
+    Granted,
+}
+
 /// Scheduler-wide lifecycle state: pause boundary, in-place generation trial, stopped state, and
 /// active drain.
 #[derive(Default)]
 pub(super) struct LifecycleState {
     pub(super) paused: bool,
+    /// Whether the pause is a `Halt`, which holds back the carriers of pending moves as well
+    /// once its boundary is reached.
+    pub(super) halt: Halt,
     /// Whether an in-place generation trial is currently active (`SetSchedule` succeeded and
     /// neither `CommitSchedule` nor `RollbackSchedule` has arrived yet). While active, workers
     /// arm `KvStorage::begin_trial` so dual-arena `kv_rw -> kv_ro` publications must defer until
@@ -103,16 +116,22 @@ pub(super) struct LifecycleState {
 }
 
 impl Scheduler {
-    /// Responds to `Pause` once paused, no group has a batch or pending move carrier in flight,
-    /// and the pool answered every `Grow`.
+    /// Responds to `Pause` and `Halt` once paused, no group has a batch or pending move carrier
+    /// in flight, and the pool answered every `Grow`. A halt is in force from this reply on.
     pub(super) fn reply_at_boundary(&mut self) {
+        // A halt in force keeps the moves that arrived since its reply waiting, with nothing of
+        // theirs submitted: the scheduler still stands at the boundary it replied at.
+        let halted = self.lifecycle.halt == Halt::Granted;
         let idle = self
             .groups
             .iter()
             .all(|group| group.in_flight == 0 && group.queued.is_empty())
             && self.exec.growing.is_empty()
-            && self.exec.pending_carriers.is_empty();
+            && (halted || self.exec.pending_carriers.is_empty());
         if self.lifecycle.paused && idle {
+            if self.lifecycle.halt == Halt::Asked {
+                self.lifecycle.halt = Halt::Granted;
+            }
             for reply in self.lifecycle.boundary.drain(..) {
                 let _ = reply.send(());
             }
@@ -147,6 +166,7 @@ impl Scheduler {
             self.handoff.holders_until = Some(self.clock.now() + ttl);
         }
         self.lifecycle.paused = false;
+        self.lifecycle.halt = Halt::None;
         if let Some(drain) = self.lifecycle.draining.take() {
             for lend in drain.deferred_lends {
                 self.take(lend.refused());
