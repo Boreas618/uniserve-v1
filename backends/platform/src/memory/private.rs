@@ -487,6 +487,25 @@ pub fn current_scope() -> Option<PrivateScope> {
     ACTIVE_SCOPE.with(|slot| slot.borrow().as_ref().cloned().map(PrivateScope))
 }
 
+/// Spawns `body` on `threads` inside the [`PrivateScope`] active on the calling thread.
+///
+/// The active scope is thread-local, so a helper thread that the platform starts for its caller
+/// would otherwise reserve, allocate and measure in the process default scope: an in-process
+/// sanitizer's storage would then be booked as live serving's [`StorageTag::Private`] inside the
+/// deployment's quota rather than under [`StorageTag::Sanitizer`]. A helper thread that does
+/// private VMM work on its caller's behalf is started here, so the work is booked exactly where
+/// the caller's own would be.
+pub fn spawn_in_scope<'scope, T: Send + 'scope>(
+    threads: &'scope std::thread::Scope<'scope, '_>,
+    body: impl FnOnce() -> T + Send + 'scope,
+) -> std::thread::ScopedJoinHandle<'scope, T> {
+    let scope = current_scope();
+    threads.spawn(move || {
+        let _entered = scope.as_ref().map(PrivateScope::enter);
+        body()
+    })
+}
+
 fn active_scope_entry(device: DeviceId) -> Arc<ScopeEntry> {
     let scoped = ACTIVE_SCOPE.with(|slot| slot.borrow().as_ref().cloned());
     match scoped {
@@ -2170,6 +2189,40 @@ mod tests {
         flush_releases();
         assert_eq!(reserved_bytes(dev_err), 0);
         assert_eq!(backend_err.server_bytes(), 0);
+    }
+
+    /// A helper thread started through `spawn_in_scope` books its private storage in the scope of
+    /// the thread that started it, and its release lowers that scope, never the default scope.
+    #[test]
+    fn helper_thread_books_private_storage_in_its_caller_scope() {
+        let test_scope = TestDeviceScope::new();
+        let _test_entered = test_scope.enter();
+        let dev = DeviceId(0);
+        let sanitizer = PrivateScope::new();
+        let sanitizer_backend = Arc::new(MockAccounting::new(100_000, vec![]));
+
+        let reservation = {
+            let _entered = sanitizer.enter();
+            let _registered = register(
+                dev,
+                Arc::clone(&sanitizer_backend) as Arc<dyn StorageAccounting>,
+            )
+            .unwrap();
+            std::thread::scope(|threads| {
+                spawn_in_scope(threads, || reserve(dev, 2_048, NvmlPresence::Counted))
+                    .join()
+                    .unwrap()
+            })
+            .unwrap()
+        };
+
+        assert_eq!(sanitizer.reserved_bytes(dev), 2_048);
+        assert_eq!(reserved_bytes(dev), 0);
+
+        drop(reservation);
+        flush_releases();
+        assert_eq!(sanitizer.reserved_bytes(dev), 0);
+        assert_eq!(reserved_bytes(dev), 0);
     }
 
     #[test]
