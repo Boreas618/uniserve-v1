@@ -97,6 +97,106 @@ pub(crate) open spec fn is_retired(h: Hold) -> bool {
     }
 }
 
+/// Whether one of the groups `g` holds the page `p`.
+pub(crate) open spec fn in_groups(g: Seq<Vec<Page>>, p: Page) -> bool {
+    exists|j: int| 0 <= j < g.len() && (#[trigger] g[j])@.contains(p)
+}
+
+/// Pushing a group adds its pages to those the groups hold.
+proof fn lemma_in_groups_push(pre: Seq<Vec<Page>>, post: Seq<Vec<Page>>, added: Seq<Page>)
+    requires
+        post.len() == pre.len() + 1,
+        forall|j: int| 0 <= j < pre.len() ==> post[j] == pre[j],
+        post[pre.len() as int]@ == added,
+    ensures
+        forall|p: Page| #[trigger] in_groups(post, p) <==> (in_groups(pre, p) || added.contains(p)),
+{
+    assert forall|p: Page| #[trigger] in_groups(post, p) <==> (in_groups(pre, p) || added.contains(p)) by {
+        if in_groups(post, p) {
+            let j = choose|j: int| 0 <= j < post.len() && (#[trigger] post[j])@.contains(p);
+            if j < pre.len() {
+                assert(pre[j] == post[j]);
+            }
+        }
+        if in_groups(pre, p) {
+            let j = choose|j: int| 0 <= j < pre.len() && (#[trigger] pre[j])@.contains(p);
+            assert(post[j] == pre[j]);
+        }
+        if added.contains(p) {
+            assert(post[pre.len() as int]@.contains(p));
+        }
+    };
+}
+
+/// Appends the pages of `groups` to `freed`, the last group first, each group's pages in order.
+fn append_groups(freed: &mut Vec<Page>, groups: &Vec<Vec<Page>>)
+    ensures
+        forall|p: Page| #[trigger] final(freed)@.contains(p) <==> (old(freed)@.contains(p) || in_groups(groups@, p)),
+{
+    let ghost pre_app = freed@;
+    let ghost g = groups@;
+    let mut gi: usize = groups.len();
+    while gi > 0
+        invariant
+            gi <= g.len(),
+            groups@ == g,
+            forall|p: Page| #[trigger] freed@.contains(p)
+                <==> (pre_app.contains(p) || exists|j: int| gi <= j < g.len() && (#[trigger] g[j])@.contains(p)),
+        decreases gi,
+    {
+        gi = gi - 1;
+        let ghost before = freed@;
+        let mut k: usize = 0;
+        while k < groups[gi].len()
+            invariant
+                gi < g.len(),
+                groups@ == g,
+                0 <= k <= g[gi as int]@.len(),
+                forall|p: Page| #[trigger] freed@.contains(p)
+                    <==> (before.contains(p) || g[gi as int]@.subrange(0, k as int).contains(p)),
+            decreases g[gi as int]@.len() - k,
+        {
+            let p = groups[gi][k];
+            let ghost bf = freed@;
+            freed.push(p);
+            proof {
+                assert(g[gi as int]@.subrange(0, k as int + 1) =~= g[gi as int]@.subrange(0, k as int).push(p));
+                assert forall|q: Page| #[trigger] freed@.contains(q)
+                    <==> (before.contains(q) || g[gi as int]@.subrange(0, k as int + 1).contains(q))
+                by {
+                    vstd::seq_lib::lemma_seq_contains_after_push(bf, p, q);
+                    vstd::seq_lib::lemma_seq_contains_after_push(g[gi as int]@.subrange(0, k as int), p, q);
+                };
+            }
+            k = k + 1;
+        }
+        proof {
+            assert(g[gi as int]@.subrange(0, g[gi as int]@.len() as int) =~= g[gi as int]@);
+            assert forall|p: Page| #[trigger] freed@.contains(p)
+                <==> (pre_app.contains(p) || exists|j: int| gi <= j < g.len() && (#[trigger] g[j])@.contains(p))
+            by {
+                if exists|j: int| gi <= j < g.len() && (#[trigger] g[j])@.contains(p) {
+                    let j = choose|j: int| gi <= j < g.len() && (#[trigger] g[j])@.contains(p);
+                    if j != gi {
+                        assert(gi + 1 <= j);
+                    }
+                }
+                if before.contains(p) && !pre_app.contains(p) {
+                    let j = choose|j: int| gi + 1 <= j < g.len() && (#[trigger] g[j])@.contains(p);
+                    assert(gi <= j);
+                }
+            };
+        }
+    }
+    proof {
+        assert forall|p: Page| #[trigger] freed@.contains(p) <==> (pre_app.contains(p) || in_groups(g, p)) by {
+            if in_groups(g, p) {
+                let j = choose|j: int| 0 <= j < g.len() && (#[trigger] g[j])@.contains(p);
+            }
+        };
+    }
+}
+
 /// The ranges ordered by offset: leaves in order, each holding between 1 and about [`LEAF`]
 /// ranges, together with per-leaf retired/unheld summaries and bottom-up OR-segment trees so
 /// both `running_reach` and `tail_past_bounded(..., skip_pinned_leaves = true)` run in `O(log N)`.
@@ -3960,6 +4060,9 @@ impl Extents {
         let ghost orig = self@;
         let ghost orig_s = self.leaves@;
         let ghost orig_f = self.unheld@;
+        // The pages of each leaf compacted in place, one group per leaf, in the order the leaves
+        // are taken (from the last leaf down); they reach `freed` in offset order at the end.
+        let mut groups: Vec<Vec<Page>> = Vec::new();
         proof {
             reveal(leaf_compacted);
         }
@@ -3998,21 +4101,21 @@ impl Extents {
                     hi < m < orig_s.len() ==> leaf_compacted(orig_s[m]@, (#[trigger] self.leaves@[m])@, due@),
                 !done ==> forall|m: int, x: Held|
                     hi < m < orig_s.len() && #[trigger] orig_s[m]@.contains(x) && is_due(x.hold, due@)
-                        ==> freed@.contains(page_of(index, x)),
+                        ==> in_groups(groups@, page_of(index, x)),
                 done && !need_full ==> forall|m: int|
                     0 <= m < orig_s.len() ==> leaf_compacted(orig_s[m]@, (#[trigger] self.leaves@[m])@, due@),
                 done && !need_full ==> forall|m: int, x: Held|
                     0 <= m < orig_s.len() && #[trigger] orig_s[m]@.contains(x) && is_due(x.hold, due@)
-                        ==> freed@.contains(page_of(index, x)),
+                        ==> in_groups(groups@, page_of(index, x)),
                 done && need_full ==> forall|m: int| 0 <= m <= hi ==> #[trigger] self.leaves@[m] == orig_s[m],
                 done && need_full ==> forall|m: int|
                     hi < m < orig_s.len() ==> leaf_compacted(orig_s[m]@, (#[trigger] self.leaves@[m])@, due@),
                 done && need_full ==> forall|m: int, x: Held|
                     hi < m < orig_s.len() && #[trigger] orig_s[m]@.contains(x) && is_due(x.hold, due@)
-                        ==> freed@.contains(page_of(index, x)),
-                forall|p: Page| #[trigger] freed@.contains(p) ==> old(freed)@.contains(p)
-                    || exists|x: Held| orig.contains(x) && is_due(x.hold, due@) && p == page_of(index, x),
-                forall|p: Page| old(freed)@.contains(p) ==> freed@.contains(p),
+                        ==> in_groups(groups@, page_of(index, x)),
+                forall|p: Page| #[trigger] in_groups(groups@, p)
+                    ==> exists|x: Held| orig.contains(x) && is_due(x.hold, due@) && p == page_of(index, x),
+                freed@ == old(freed)@,
                 forall|h: Held| self.unheld_contains_spec(h) ==> leaves_unheld_contains(orig_s, orig_f, h),
             decreases if done { 0int } else { hi as int + 1 },
         {
@@ -4037,7 +4140,7 @@ impl Extents {
                         };
                         assert forall|m: int, x: Held|
                             0 <= m < orig_s.len() && #[trigger] orig_s[m]@.contains(x) && is_due(x.hold, due@)
-                                implies freed@.contains(page_of(index, x))
+                                implies in_groups(groups@, page_of(index, x))
                         by {
                             if m <= old_hi {
                                 assert(self.leaves@[m] == orig_s[m]);
@@ -4063,7 +4166,7 @@ impl Extents {
                         };
                         assert forall|m: int, x: Held|
                             li < m <= old_hi && #[trigger] orig_s[m]@.contains(x) && is_due(x.hold, due@)
-                                implies freed@.contains(page_of(index, x))
+                                implies in_groups(groups@, page_of(index, x))
                         by {
                             assert(self.leaves@[m] == orig_s[m]);
                             assert(!self.retired@[m]);
@@ -4084,7 +4187,7 @@ impl Extents {
                             };
                             assert forall|m: int, x: Held|
                                 li <= m < orig_s.len() && #[trigger] orig_s[m]@.contains(x) && is_due(x.hold, due@)
-                                    implies freed@.contains(page_of(index, x))
+                                    implies in_groups(groups@, page_of(index, x))
                             by {
                                 if m == li {
                                     let q = choose|q: int| 0 <= q < orig_s[li as int]@.len() && orig_s[li as int]@[q] == x;
@@ -4137,28 +4240,11 @@ impl Extents {
                                 assert forall|m: int| hi < m < orig_s.len() implies leaf_compacted(orig_s[m]@, (#[trigger] self.leaves@[m])@, due@) by {};
                             }
                         } else {
-                            let ghost pre_freed = freed@;
-                            let mut k: usize = 0;
-                            while k < leaf_freed.len()
-                                invariant
-                                    0 <= k <= leaf_freed@.len(),
-                                    forall|p: Page| #[trigger] freed@.contains(p) <==> (pre_freed.contains(p) || leaf_freed@.subrange(0, k as int).contains(p)),
-                                decreases leaf_freed@.len() - k,
-                            {
-                                let p = leaf_freed[k];
-                                let ghost bf = freed@;
-                                freed.push(p);
-                                proof {
-                                    assert(leaf_freed@.subrange(0, k as int + 1) =~= leaf_freed@.subrange(0, k as int).push(p));
-                                    assert forall|q: Page| #[trigger] freed@.contains(q) <==> (pre_freed.contains(q) || leaf_freed@.subrange(0, k as int + 1).contains(q)) by {
-                                        vstd::seq_lib::lemma_seq_contains_after_push(bf, p, q);
-                                        vstd::seq_lib::lemma_seq_contains_after_push(leaf_freed@.subrange(0, k as int), p, q);
-                                    };
-                                }
-                                k = k + 1;
-                            }
+                            let ghost pre_groups = groups@;
+                            let ghost lf = leaf_freed@;
+                            groups.push(leaf_freed);
                             proof {
-                                assert(leaf_freed@.subrange(0, leaf_freed@.len() as int) =~= leaf_freed@);
+                                lemma_in_groups_push(pre_groups, groups@, lf);
                                 lemma_compact_leaf_in_place(cur_s, li as int, kept, due@);
                             }
                             let (kept_mp, kept_uc) = compute_leaf_summary(&kept, &kept_flags);
@@ -4246,11 +4332,11 @@ impl Extents {
                                         assert(leaves_unheld_contains(cur_s, cur_f, h));
                                     }
                                 };
-                                assert forall|p: Page| #[trigger] freed@.contains(p) implies old(freed)@.contains(p)
-                                    || exists|x: Held| orig.contains(x) && is_due(x.hold, due@) && p == page_of(index, x)
+                                assert forall|p: Page| #[trigger] in_groups(groups@, p)
+                                    implies exists|x: Held| orig.contains(x) && is_due(x.hold, due@) && p == page_of(index, x)
                                 by {
-                                    if !pre_freed.contains(p) {
-                                        assert(leaf_freed@.contains(p));
+                                    if !in_groups(pre_groups, p) {
+                                        assert(lf.contains(p));
                                         let x = choose|x: Held| cur_s[li as int]@.contains(x) && is_due(x.hold, due@) && p == page_of(index, x);
                                         assert(orig_s[li as int]@.contains(x));
                                         lemma_leaf_in_flat(orig_s, li as int, x);
@@ -4266,13 +4352,13 @@ impl Extents {
                                 };
                                 assert forall|m: int, x: Held|
                                     li <= m < orig_s.len() && #[trigger] orig_s[m]@.contains(x) && is_due(x.hold, due@)
-                                        implies freed@.contains(page_of(index, x))
+                                        implies in_groups(groups@, page_of(index, x))
                                 by {
                                     if m == li {
                                         assert(cur_s[li as int] == orig_s[li as int]);
-                                        assert(leaf_freed@.contains(page_of(index, x)));
+                                        assert(lf.contains(page_of(index, x)));
                                     } else {
-                                        assert(pre_freed.contains(page_of(index, x)));
+                                        assert(in_groups(pre_groups, page_of(index, x)));
                                     }
                                 };
                             }
@@ -4349,15 +4435,14 @@ impl Extents {
                     assert(self@.contains(x) <==> (mid.contains(x) && !is_due(x.hold, due@)));
                 };
                 assert forall|x: Held| orig.contains(x) && is_due(x.hold, due@) implies {
-                    &&& freed@.contains(page_of(index, x))
+                    &&& (freed@.contains(page_of(index, x)) || in_groups(groups@, page_of(index, x)))
                     &&& free_in(self@, x.offset as int, x.bytes as int)
                 } by {
                     let (m, _) = lemma_flat_contains_leaf(orig_s, x);
                     if m <= hi {
                         assert(mid.contains(x));
                     } else {
-                        assert(mid_freed.contains(page_of(index, x)));
-                        assert(freed@.contains(page_of(index, x)));
+                        assert(in_groups(groups@, page_of(index, x)));
                     }
                     assert forall|y: Held| self@.contains(y) implies orig.contains(y) && y.offset != x.offset by {
                         assert(self@.contains(y));
@@ -4396,11 +4481,11 @@ impl Extents {
                     }
                 };
                 assert forall|x: Held| orig.contains(x) && is_due(x.hold, due@) implies {
-                    &&& freed@.contains(page_of(index, x))
+                    &&& (freed@.contains(page_of(index, x)) || in_groups(groups@, page_of(index, x)))
                     &&& free_in(self@, x.offset as int, x.bytes as int)
                 } by {
                     let (m, _) = lemma_flat_contains_leaf(orig_s, x);
-                    assert(freed@.contains(page_of(index, x)));
+                    assert(in_groups(groups@, page_of(index, x)));
                     assert forall|y: Held| self@.contains(y) implies orig.contains(y) && y.offset != x.offset by {
                         assert(self@.contains(y));
                         assert(orig.contains(y) && !is_due(y.hold, due@));
@@ -4413,6 +4498,27 @@ impl Extents {
                     lemma_free_without(orig, self@, x);
                 };
             }
+        }
+        // The groups reach `freed` from the last one pushed, the lowest leaf, up: after the full
+        // pass's pages, which come from the leaves below every leaf compacted in place, the pages
+        // of this compaction are in the order of their offsets whatever the leaves' division.
+        let ghost pre_app = freed@;
+        let ghost g = groups@;
+        append_groups(freed, &groups);
+        proof {
+            assert forall|x: Held| old(self)@.contains(x) && is_due(x.hold, due@) implies {
+                &&& freed@.contains(page_of(index, x))
+                &&& free_in(self@, x.offset as int, x.bytes as int)
+            } by {
+                assert(orig.contains(x));
+            };
+            assert forall|p: Page| #[trigger] freed@.contains(p) implies old(freed)@.contains(p)
+                || exists|x: Held| old(self)@.contains(x) && is_due(x.hold, due@) && p == page_of(index, x)
+            by {
+                if !pre_app.contains(p) {
+                    assert(in_groups(g, p));
+                }
+            };
         }
     }
 
