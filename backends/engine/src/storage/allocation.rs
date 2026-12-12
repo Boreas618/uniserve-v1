@@ -658,13 +658,13 @@ impl HostMapping {
     ///
     /// The range resolves against registrations made already and registers nothing: a copy
     /// that addresses host pages runs beside online steps, where no driver call may run, and
-    /// the owner registers the segments of the units it makes active beforehand
+    /// the owner registers the segments of the units before the Storage Server makes them active
     /// ([`Storage::ensure_host_units`]).
     ///
     /// # Errors
     ///
-    /// When the range crosses a segment boundary, or lies in a segment of units that were not
-    /// made active.
+    /// When the range crosses a segment boundary; a range in a segment that was not registered
+    /// is an [`Error::Invariant`], since every unit a scheduler holds was registered first.
     fn slice_range(&self, offset: usize, bytes: usize) -> Result<DeviceRange> {
         match &self.registrations {
             HostRegistrations::Whole(registration) => {
@@ -673,9 +673,9 @@ impl HostMapping {
             HostRegistrations::Segmented { table, .. } => {
                 let (idx, rel_offset) = table.segment_index_for(offset, bytes)?;
                 let reg = table.registered(idx).ok_or_else(|| {
-                    Error::Invalid(format!(
-                        "host bytes [{offset}..{}) lie in segment {idx}, whose units were not \
-                         made active",
+                    Error::Invariant(format!(
+                        "host bytes [{offset}..{}) lie in segment {idx}, which was not registered \
+                         before its units became active",
                         offset + bytes
                     ))
                 })?;

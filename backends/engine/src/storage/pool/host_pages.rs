@@ -158,11 +158,14 @@ impl HostPart {
     }
 
     /// The host address of the `bytes` from byte `offset` of the part, which a device copy reads
-    /// or writes.
+    /// or writes. It resolves against the registrations made already and registers nothing: the
+    /// segments of every unit a scheduler can be handed were registered before the server made
+    /// the unit active ([`HostParts::register_ahead`], [`Self::map`]).
     ///
     /// # Errors
     ///
-    /// When the range lies outside the part or straddles two segment registrations.
+    /// When the range lies outside the part or straddles two segment registrations; a range in
+    /// a segment that was not registered is an [`Error::Invariant`].
     pub(crate) fn range(&self, offset: u64, bytes: u64) -> Result<platform::Lease> {
         let length = u64::from(self.units) * self.bytes;
         if offset.checked_add(bytes).is_none_or(|end| end > length) {
@@ -173,6 +176,18 @@ impl HostPart {
             )));
         }
         self.storage.host_lease(offset, bytes)
+    }
+}
+
+/// A mapped host part whose units' segments are registered with the device on demand.
+trait RegisteredUnits {
+    /// Registers the segments covering units `0..units` that are not registered yet.
+    fn register_units(&self, background: &Background, units: u32) -> Result<()>;
+}
+
+impl RegisteredUnits for HostPart {
+    fn register_units(&self, background: &Background, units: u32) -> Result<()> {
+        self.ensure_registered_units(background, units)
     }
 }
 
@@ -236,6 +251,32 @@ impl<T> HostPartCache<T> {
         if dead {
             parts.remove(key);
         }
+    }
+
+    /// Registers units `0..units` of every live part of `(deployment, region)`, the parts of
+    /// the region this process maps now, and returns how many there are.
+    fn register_region(
+        &self,
+        background: &Background,
+        (deployment, region): (Option<&str>, &str),
+        units: u32,
+    ) -> Result<usize>
+    where
+        T: RegisteredUnits,
+    {
+        let slots: Vec<WeakSlot<T>> = service::lock(&self.parts)
+            .iter()
+            .filter(|((dep, name, _), _)| dep.as_deref() == deployment && name == region)
+            .map(|(_, slot)| Arc::clone(slot))
+            .collect();
+        let parts: Vec<Arc<T>> = slots
+            .iter()
+            .filter_map(|slot| service::lock(slot).upgrade())
+            .collect();
+        for part in &parts {
+            part.register_units(background, units)?;
+        }
+        Ok(parts.len())
     }
 
     /// Removes every dead unshared slot belonging to `(deployment, region)` across all parts.
@@ -313,6 +354,31 @@ impl HostParts {
         )
     }
 
+    /// Registers the segments covering units `0..units` of every part of host region `region` of
+    /// `deployment` this process maps, and returns how many parts it holds.
+    ///
+    /// The process calls this before it asks the Storage Server to make `units` units of the
+    /// region active ([`crate::storage::client::StorageClient::attach_host_with_limit`]): the
+    /// server's buffer pool hands an active unit to a scheduler at once, and a copy that then
+    /// addresses the unit beside online steps resolves its host range against the registrations
+    /// made already, never registering one itself ([`HostPart::range`]). A part the region does
+    /// not map in this process yet is mapped and registered once the region is attached
+    /// ([`Self::map`]), before its classes reach the scheduler.
+    ///
+    /// # Errors
+    ///
+    /// The driver's refusal of a registration; the parts registered before it keep theirs.
+    pub(crate) fn register_ahead(
+        &self,
+        background: &Background,
+        deployment: Option<&str>,
+        region: &str,
+        units: u32,
+    ) -> Result<usize> {
+        self.cache
+            .register_region(background, (deployment, region), units)
+    }
+
     /// Prunes the cached slot for `(deployment, region, part)` once no rank or sibling epoch still
     /// holds an [`Arc<HostPart>`] for it.
     pub(crate) fn prune(&self, deployment: Option<&str>, region: &str, part: u32) {
@@ -343,6 +409,77 @@ mod tests {
         fn drop(&mut self) {
             self.drops.fetch_add(1, Ordering::AcqRel);
         }
+    }
+
+    impl RegisteredUnits for FakePart {
+        fn register_units(&self, _background: &Background, units: u32) -> Result<()> {
+            self.registered_units.fetch_max(units, Ordering::AcqRel);
+            Ok(())
+        }
+    }
+
+    /// A process grows a host region by registering every part of it that it maps before the
+    /// server makes the new units active: once the region grows, every unit a scheduler can be
+    /// handed lies in a registered segment of each of those parts, and the parts of other
+    /// regions and deployments keep their registrations.
+    #[test]
+    fn a_region_grows_only_over_units_every_mapped_part_registered() {
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let cache = HostPartCache::<FakePart>::default();
+            let drops = Arc::new(AtomicUsize::new(0));
+            let map = |deployment: &str, region: &str, part: u32, registered: u32| {
+                cache
+                    .get_or_map(
+                        (Some(deployment.to_owned()), region.to_owned(), part),
+                        |_| panic!("each part is mapped once"),
+                        || {
+                            Ok(FakePart {
+                                bytes: 4096,
+                                registered_units: AtomicU32::new(registered),
+                                drops: Arc::clone(&drops),
+                            })
+                        },
+                    )
+                    .unwrap()
+            };
+            let grown = [
+                map("dep", "host kv 0", 0, 608),
+                map("dep", "host kv 0", 1, 608),
+            ];
+            let other_region = map("dep", "host kv 1", 0, 608);
+            let other_deployment = map("other", "host kv 0", 0, 608);
+
+            // The server's region holds 608 active units; the process asks it for 1392 only
+            // after registering them, and the server then makes them active.
+            let registered = cache
+                .register_region(background, (Some("dep"), "host kv 0"), 1392)
+                .unwrap();
+            assert_eq!(registered, 2);
+            let active = 1392;
+
+            for unit in 0..active {
+                for part in &grown {
+                    assert!(
+                        unit < part.registered_units.load(Ordering::Acquire),
+                        "unit {unit} is active in a segment the part has not registered"
+                    );
+                }
+            }
+            assert_eq!(other_region.registered_units.load(Ordering::Acquire), 608);
+            assert_eq!(
+                other_deployment.registered_units.load(Ordering::Acquire),
+                608
+            );
+
+            // A region this process maps no part of grows without registering anything here:
+            // its parts are mapped, and registered, once the region is attached.
+            assert_eq!(
+                cache
+                    .register_region(background, (Some("dep"), "host kv 2"), 64)
+                    .unwrap(),
+                0
+            );
+        });
     }
 
     #[test]
