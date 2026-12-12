@@ -822,6 +822,15 @@ impl Graphs {
         }
     }
 
+    /// Gives the runner's eager exchange launches `meet`, or withdraws it
+    /// (`ops::Context::set_exchange_meet`); returns whether the runner's forwards exchange at
+    /// all, which is false for graphs that hold no device or no transport.
+    pub(crate) fn set_exchange_meet(&self, meet: Option<Meet>) -> bool {
+        self.device
+            .as_ref()
+            .is_some_and(|cuda| cuda.launching.set_exchange_meet(meet))
+    }
+
     /// Counts the tokens each expert of `layers`, the model's routed layers by module path with
     /// their expert counts, takes in the serving forwards of these graphs: zeroed counters on
     /// the device, which the launching context lends the forwards as their expert load
