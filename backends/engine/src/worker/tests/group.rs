@@ -783,103 +783,98 @@ fn a_batch_with_no_rows_takes_its_number_runs_the_copies_and_no_forward() {
 
 #[test]
 fn a_group_s_ranks_on_another_host_take_its_jobs_and_state_what_they_ended() {
-    platform::background::run(platform::Admission::Immediate, |background| {
-        let log = Log::default();
-        let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
-        let address = listener.endpoint().to_string();
+    let log = Log::default();
+    let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = listener.endpoint().to_string();
 
-        // The peer: an engine process holding the group's one rank, serving the scheduler node's
-        // jobs until the test closes the link. Its rank's kernels are made here, before any bounded
-        // wait: making them builds the tree's built-in packages on a process's first use
-        // (`registry::tree_builtins`), a cargo build that may take longer than a wait's bound when
-        // the build is cold or another process holds the build's lock.
-        let (release, released) = crossbeam_channel::bounded::<()>(1);
-        let peer = {
-            let peer_ranks = ranks(1, &log);
+    // The peer: an engine process holding the group's one rank, serving the scheduler node's
+    // jobs until the test closes the link. Its rank's kernels are made here, before any bounded
+    // wait: making them builds the tree's built-in packages on a process's first use
+    // (`registry::tree_builtins`), a cargo build that may take longer than a wait's bound when
+    // the build is cold or another process holds the build's lock.
+    let (release, released) = crossbeam_channel::bounded::<()>(1);
+    let peer = {
+        let peer_ranks = ranks(1, &log);
 
-            platform::background::spawn(
-                std::thread::Builder::new(),
-                platform::Admission::Immediate,
-                move |background| {
-                    let channel = register(&address, 0, 7, LONG).unwrap();
-                    let (ranks, _, _) = group(background, peer_ranks, Vec::new());
-                    let liveness = Liveness::new(Arc::new(|| {}));
-                    // This test's scheduler node runs no operation of the data plane.
-                    let upstream =
-                        Upstream::serve_jobs(channel, Arc::new(ranks), liveness).unwrap();
+        platform::background::spawn(
+            std::thread::Builder::new(),
+            platform::Admission::Immediate,
+            move |background| {
+                let channel = register(&address, 0, 7, LONG).unwrap();
+                let (ranks, _, _) = group(background, peer_ranks, Vec::new());
+                let liveness = Liveness::new(Arc::new(|| {}));
+                // This test's scheduler node runs no operation of the data plane.
+                let upstream = Upstream::serve_jobs(channel, Arc::new(ranks), liveness).unwrap();
 
-                    let _ = released.recv();
-                    upstream.close();
-                },
-            )
-            .unwrap()
-        };
-
-        // The scheduler node: it holds no rank of the group, only the link to the peer, whose
-        // ended sequence its register holds.
-        let (rank, channel) = accept(&listener, 1, 7, LONG).unwrap().pop().unwrap();
-        let liveness = Liveness::new(Arc::new(|| {}));
-        let remote = Remote::spawn(rank, channel, Arc::clone(&liveness)).unwrap();
-        let (pool, engine) = queue_pair(1);
-        let watermark = Watermark::new(GROUP, 1, vec![(engine, 0)]);
-        let node = Route::new(
-            vec![Arc::clone(&watermark)],
-            Vec::new(),
-            vec![(vec![GROUP], Arc::clone(&remote))],
+                let _ = released.recv();
+                upstream.close();
+            },
         )
-        .unwrap();
+        .unwrap()
+    };
 
-        // The completions and the batch reach the peer's rank in order, and the batch's output and
-        // the peer's ended sequence come back.
-        attach_and_allocate(&node);
-        let output = output_of(&node.submit(reading(1, 2)).unwrap());
-        assert_eq!(output.calls[0].tokens, [1]);
-        assert_eq!(
-            entries(&log),
-            [
-                "rank-0: execute 1 at generation 1 reading slot 2 at [(0, (0, 7, 1)), (1, (0, 9, 1))]"
-            ]
-        );
-        assert_eq!(pool.register(0).load(Ordering::Acquire), 1);
+    // The scheduler node: it holds no rank of the group, only the link to the peer, whose
+    // ended sequence its register holds.
+    let (rank, channel) = accept(&listener, 1, 7, LONG).unwrap().pop().unwrap();
+    let liveness = Liveness::new(Arc::new(|| {}));
+    let remote = Remote::spawn(rank, channel, Arc::clone(&liveness)).unwrap();
+    let (pool, engine) = queue_pair(1);
+    let watermark = Watermark::new(GROUP, 1, vec![(engine, 0)]);
+    let node = Route::new(
+        vec![Arc::clone(&watermark)],
+        Vec::new(),
+        vec![(vec![GROUP], Arc::clone(&remote))],
+    )
+    .unwrap();
 
-        // A stamp is the peer's.
-        let release_entry = Request::Release {
+    // The completions and the batch reach the peer's rank in order, and the batch's output and
+    // the peer's ended sequence come back.
+    attach_and_allocate(&node);
+    let output = output_of(&node.submit(reading(1, 2)).unwrap());
+    assert_eq!(output.calls[0].tokens, [1]);
+    assert_eq!(
+        entries(&log),
+        ["rank-0: execute 1 at generation 1 reading slot 2 at [(0, (0, 7, 1)), (1, (0, 9, 1))]"]
+    );
+    assert_eq!(pool.register(0).load(Ordering::Acquire), 1);
+
+    // A stamp is the peer's.
+    let release_entry = Request::Release {
+        owner: OwnerId(1),
+        class: 0,
+        at: 0,
+        count: 1,
+        after: Vec::new(),
+    };
+    let (_, requests) = returned_by(&node.stamp(GROUP, vec![release_entry]).unwrap());
+    assert_eq!(
+        requests,
+        [Request::Release {
             owner: OwnerId(1),
             class: 0,
             at: 0,
             count: 1,
-            after: Vec::new(),
-        };
-        let (_, requests) = returned_by(&node.stamp(GROUP, vec![release_entry]).unwrap());
-        assert_eq!(
-            requests,
-            [Request::Release {
-                owner: OwnerId(1),
-                class: 0,
-                at: 0,
-                count: 1,
-                after: vec![(GROUP, 1)],
-            }]
-        );
+            after: vec![(GROUP, 1)],
+        }]
+    );
 
-        // A batch the peer's ranks refuse fails the scheduler's submission with the peer's reason.
-        let refused = failure_of(&node.submit(batch(REFUSED, "decode", 2)).unwrap());
-        assert!(
-            refused.contains("the runner refuses this batch"),
-            "{refused}"
-        );
+    // A batch the peer's ranks refuse fails the scheduler's submission with the peer's reason.
+    let refused = failure_of(&node.submit(batch(REFUSED, "decode", 2)).unwrap());
+    assert!(
+        refused.contains("the runner refuses this batch"),
+        "{refused}"
+    );
 
-        // A batch of a phase the peer's ranks do not serve, which the group's ranks of another
-        // process would, takes its number there and responds to no call.
-        let passed = output_of(&node.submit(batch(3, UNSERVED, 2)).unwrap());
-        assert!(passed.calls.is_empty());
+    // A batch of a phase the peer's ranks do not serve, which the group's ranks of another
+    // process would, takes its number there and responds to no call.
+    let passed = output_of(&node.submit(batch(3, UNSERVED, 2)).unwrap());
+    assert!(passed.calls.is_empty());
 
-        // A close the scheduler node asked for is not the loss of its peer.
-        remote.close();
-        drop(release);
-        peer.join().unwrap();
-        assert_eq!(liveness.lost(), None);
-    })
+    // A close the scheduler node asked for is not the loss of its peer.
+    remote.close();
+    drop(release);
+    peer.join().unwrap();
+    assert_eq!(liveness.lost(), None);
 }
 
 #[test]

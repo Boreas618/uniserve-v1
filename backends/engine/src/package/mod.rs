@@ -2259,7 +2259,7 @@ mod tests {
     /// serving worker invoking its own `PackageModel` and `Kernels` stores.
     #[test]
     fn clone_instance_isolates_wasm_model_and_kernel_stores_from_driver_gate_abba() {
-    platform::background::run(platform::Admission::Immediate, |background| {
+        platform::background::run(platform::Admission::Immediate, |background| {
             use std::sync::atomic::{AtomicBool, Ordering};
             use std::sync::{Arc, Barrier, mpsc};
 
@@ -2281,12 +2281,15 @@ mod tests {
             let checkpoint = Arc::new(super::config_checkpoint(dir.path(), None).unwrap());
             let store = weights::MetaWeights::new();
             let loader = super::loader(&checkpoint, &store).unwrap();
-            let blocks =
-                std::collections::BTreeMap::from([("block".to_owned(), hlse::mesh::DeviceMesh::WHOLE)]);
+            let blocks = std::collections::BTreeMap::from([(
+                "block".to_owned(),
+                hlse::mesh::DeviceMesh::WHOLE,
+            )]);
 
             let scope = ops::SourceScope::new();
             let _scope = scope.enter();
-            let serving = super::load_with_format(background, 
+            let serving = super::load_with_format(
+                background,
                 (builtins, Some(&deployment)),
                 "TestkitPlannedMedia",
                 (
@@ -2383,7 +2386,7 @@ mod tests {
                 .expect("capture thread finishes cleanly");
             assert!(ran_plan.load(Ordering::Acquire));
         })
-}
+    }
 
     /// `dispatch::Kernels::clone_instance` creates an independent `Loaded` store/mutex and
     /// preserves diagnostic comparison references (`replaces`) so kernel dispatch on a capture
