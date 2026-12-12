@@ -943,4 +943,218 @@ mod tests {
         config.model.root = Some(proto::checkpoint::RootFile::ModularIndex);
         assert!(serves(&config));
     }
+
+    /// The configuration of MiniMax-H3's transformer, as the release states it.
+    const H3_TRANSFORMER: &str = r#"{
+        "_class_name": "MiniMaxH3Transformer3DModel",
+        "num_attention_heads": 56,
+        "attention_head_dim": 128,
+        "hidden_size": 5376,
+        "num_layers": 50,
+        "num_refiner_layers": 2,
+        "ffn_dim": 14336,
+        "in_channels": 24,
+        "audio_in_channels": 32,
+        "patch_size": [1, 2, 2],
+        "text_dim": 5120,
+        "freq_dim": 256,
+        "time_embed_hidden_dim": 5376,
+        "time_embed_dim": 2688,
+        "rope_freq_dim": 16,
+        "rope_theta": 10000.0,
+        "norm_eps": 1e-05,
+        "qk_norm_eps": 1e-05,
+        "final_norm_eps": 1e-05
+    }"#;
+
+    /// The conditioner's image and video processor configurations, as the release states them.
+    const H3_PREPROCESSORS: [(&str, &str); 2] = [
+        (
+            "preprocessor_config.json",
+            r#"{"size": {"longest_edge": 16777216, "shortest_edge": 65536}, "patch_size": 16,
+                "temporal_patch_size": 2, "merge_size": 2, "image_mean": [0.5, 0.5, 0.5],
+                "image_std": [0.5, 0.5, 0.5], "processor_class": "Qwen3VLProcessor",
+                "image_processor_type": "Qwen2VLImageProcessorFast"}"#,
+        ),
+        (
+            "video_preprocessor_config.json",
+            r#"{"size": {"longest_edge": 25165824, "shortest_edge": 4096}, "patch_size": 16,
+                "temporal_patch_size": 2, "merge_size": 2, "image_mean": [0.5, 0.5, 0.5],
+                "image_std": [0.5, 0.5, 0.5], "processor_class": "Qwen3VLProcessor",
+                "video_processor_type": "Qwen3VLVideoProcessor"}"#,
+        ),
+    ];
+
+    /// A word-level tokenizer of a few words, every other word its unknown token: what the
+    /// processor tokenizes a prompt with.
+    const TOKENIZER: &str = r#"{
+        "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+        "normalizer": null, "pre_tokenizer": {"type": "Whitespace"}, "post_processor": null,
+        "decoder": null,
+        "model": {"type": "WordLevel", "vocab": {"[UNK]": 0, "a": 1, "river": 2},
+                  "unk_token": "[UNK]"}
+    }"#;
+
+    /// Writes the BF16 safetensors file `path` of `tensors`, stating `metadata`.
+    fn shard(path: &std::path::Path, metadata: &[(&str, &str)], tensors: &[(&str, &[usize])]) {
+        let stored: Vec<(&str, weights::DType, Vec<usize>, Vec<u8>)> = tensors
+            .iter()
+            .map(|(name, shape)| {
+                let values = vec![0.5_f32; shape.iter().product()];
+                (
+                    *name,
+                    weights::DType::BF16,
+                    shape.to_vec(),
+                    nn_testing::encode(weights::DType::BF16, &values),
+                )
+            })
+            .collect();
+        nn_testing::write_file(path, metadata, &stored);
+    }
+
+    /// A MiniMax-H3 release in miniature, every file its request processor reads (the pipeline
+    /// index, the transformer's configuration and one shard of a `[2, 3]` projection, the
+    /// schedulers, the conditioner's processor files and a tokenizer) and no contract of a
+    /// student; and the directory of a FastVideo adapter of the projection beside the contract of
+    /// the four-step student it makes of the release.
+    fn release_and_adapter() -> (tempfile::TempDir, tempfile::TempDir) {
+        let release = tempfile::tempdir().unwrap();
+        let root = release.path();
+        let write = |name: &str, text: &str| {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(
+            "modular_model_index.json",
+            r#"{"_class_name": "MiniMaxH3ModularPipeline",
+                "transformer": ["diffusers", "MiniMaxH3Transformer3DModel"],
+                "scheduler": ["diffusers", "MiniMaxH3Scheduler"],
+                "audio_scheduler": ["diffusers", "MiniMaxH3Scheduler"],
+                "processor": ["transformers", "Qwen3VLProcessor"],
+                "tokenizer": ["transformers", "Qwen2TokenizerFast"]}"#,
+        );
+        write("transformer/config.json", H3_TRANSFORMER);
+        shard(
+            &root.join("transformer/diffusion_pytorch_model.safetensors"),
+            &[],
+            &[("blocks.0.proj.weight", &[2, 3])],
+        );
+        write("scheduler/scheduler_config.json", r#"{"shift": 12.0}"#);
+        write("audio_scheduler/scheduler_config.json", r#"{"shift": 3.0}"#);
+        for (name, text) in H3_PREPROCESSORS {
+            write(&format!("processor/{name}"), text);
+        }
+        write("tokenizer/tokenizer.json", TOKENIZER);
+
+        let adapter = tempfile::tempdir().unwrap();
+        shard(
+            &adapter.path().join("adapter_model.safetensors"),
+            &[
+                ("format", "fastvideo-lora-v2"),
+                ("low_rank_tensors", "2"),
+                ("diff_tensors", "0"),
+                ("set_weight_tensors", "0"),
+                ("rank", "1"),
+            ],
+            &[
+                ("blocks.0.proj.lora_A.weight", &[1, 3]),
+                ("blocks.0.proj.lora_B.weight", &[2, 1]),
+            ],
+        );
+        std::fs::write(
+            adapter.path().join("fastvideo_inference.json"),
+            r#"{"task": "t2av", "dmd_denoising_steps": [999, 749, 500, 250],
+                "attention_backend": "VIDEO_SPARSE_ATTN_H3", "vsa_tile_size": 64,
+                "vsa_sparsity": 0.9}"#,
+        )
+        .unwrap();
+        (release, adapter)
+    }
+
+    /// The deployment of the MiniMax-H3 package over the release at `release` with the weight
+    /// adapter in `adapter` (`lora_dir`), at one size and prompt capacity, one group placing
+    /// every block MiniMax-H3 declares.
+    fn adapted_deployment(
+        release: &std::path::Path,
+        adapter: &std::path::Path,
+    ) -> proto::config::EngineConfig {
+        let mut config = testkit::serving::launch().engine_config;
+        config.model.model = release.to_string_lossy().into_owned();
+        config.model.root = Some(proto::checkpoint::RootFile::ModularIndex);
+        config.model.lora_path = Some(adapter.to_string_lossy().into_owned());
+        config.model.max_model_len = 1024;
+        config.load.format = "safetensors".to_owned();
+        config.package = Some(testkit::layouts::package());
+        config.video = proto::config::VideoConfig {
+            max_seconds: Some(4.0),
+            sizes: Some(vec!["1344x768".to_owned()]),
+            text_capacities: Some(vec![std::num::NonZeroU32::new(1024).unwrap()]),
+            ..Default::default()
+        };
+        config.parallel.worker_groups = proto::config::WorkerGroupConfig::parse_file(
+            r#"
+[[worker_groups]]
+id = "model"
+ranks = ["cuda:0"]
+queue_depth = 2
+
+[worker_groups.blocks.transformer]
+[worker_groups.blocks.text_encoder]
+[worker_groups.blocks.video_decoder]
+[worker_groups.blocks.audio_decoder]
+"#,
+            "localhost",
+        )
+        .unwrap();
+        config
+    }
+
+    /// A deployment that fuses an adapter into a release serves the student the adapter's
+    /// contract states, not the release: the capabilities the engine's request processors state
+    /// name the contract's four denoiser evaluations, a request the processors lower computes
+    /// four steps, and a request that asks for the release's 49 is refused by the field.
+    #[test]
+    fn a_deployment_with_an_adapter_serves_the_steps_of_its_students_contract() {
+        let (release, adapter) = release_and_adapter();
+        let config = adapted_deployment(release.path(), adapter.path());
+        let chat = crate::process::ingress::chat::ChatEngine::of(
+            &config,
+            std::sync::Arc::new(crate::stats::Store::new()),
+            std::sync::Arc::new(registry::Unreachable),
+        )
+        .expect("the chat engine of an adapted release loads");
+        let (processors, max_model_len) = chat.media();
+        let modules = Modules::of(&config.builtins, config.package.as_ref());
+
+        let stated = capabilities(b"{}".to_vec(), chat.media(), &modules, &config);
+        let stated: Value = serde_json::from_slice(&stated).unwrap();
+        assert_eq!(
+            stated["video"]["model"]["num_inference_steps"],
+            Value::from(4),
+            "capabilities: {stated}"
+        );
+
+        let deployed = served(&config, max_model_len).unwrap();
+        let lowered = |body: Value| {
+            let (video, _, _) = parse_json(&body, unasked).unwrap();
+            processors.process(&modules, &video, &deployed).unwrap()
+        };
+        let record = lowered(serde_json::json!({
+            "prompt": "a river",
+            "size": "1344x768",
+            "seconds": "4",
+        }))
+        .expect("a request of the deployment lowers");
+        assert_eq!(record.steps, 4);
+
+        let refused = lowered(serde_json::json!({
+            "prompt": "a river",
+            "size": "1344x768",
+            "seconds": "4",
+            "num_inference_steps": 49,
+        }))
+        .expect_err("a request for the release's schedule is refused");
+        assert_eq!(refused.param.as_deref(), Some("num_inference_steps"));
+    }
 }

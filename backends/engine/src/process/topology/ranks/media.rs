@@ -191,19 +191,26 @@ impl ModelRunner {
     }
 
     /// The model's request processors and the modules that register them: what lowers the
-    /// profile run's requests and muxes a request's video.
-    pub(crate) fn processors(&self) -> (Arc<Processors>, Modules) {
+    /// profile run's requests and muxes a request's video. The processors read the files of the
+    /// checkpoint the rank's model reads ([`Self::checkpoint_read`]), so they lower requests by
+    /// the schedule the model computes (an adapter's student contract over the release's own).
+    ///
+    /// # Errors
+    ///
+    /// A checkpoint that does not open, or a weight adapter its fusion refuses.
+    pub(crate) fn processors(&self) -> Result<(Arc<Processors>, Modules)> {
         let config = self.engine_config();
-        (
+        let checkpoint = self.checkpoint_read()?;
+        Ok((
             Arc::new(Processors::new(
-                self.checkpoint(),
+                &checkpoint,
                 self.base(),
                 crate::package::resolved_root(&config.model)
                     == Some(proto::checkpoint::RootFile::ModularIndex),
                 &config.chat,
             )),
             Modules::of(&config.builtins, config.package.as_ref()),
-        )
+        ))
     }
 
     /// The records of the requests of the largest extents the deployment admits, in each prompt

@@ -1404,6 +1404,7 @@ mod tests {
         let format = hlse::model::AdapterFormat {
             format: "test-v1".to_owned(),
             file: "adapter.safetensors".to_owned(),
+            contract: "contract.json".to_owned(),
             rules: vec![hlse::model::AdapterRule {
                 suffix: ".diff".to_owned(),
                 leaf: "weight".to_owned(),
