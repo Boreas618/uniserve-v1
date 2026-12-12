@@ -804,10 +804,16 @@ def test_a_target_continues_a_request_from_its_predecessors_device_blocks(
         assert cached_response == response and before["hits"] > 0, before
 
         change = updates.epoch_change(1)
+        # The cached prompt's queries are counted already, so the streaming
+        # request's own query is awaited beyond them: the counters read after
+        # it are those the migrated request's admission is compared with.
+        cached = _settled_counters(server)
         streaming = Streaming(server)
         streaming.wait_for(EARLY_TOKENS)
         _query_reported(
-            server, 0, "the original request's cache query was not reported"
+            server,
+            cached["queries"],
+            "the original request's cache query was not reported",
         )
         counters = _counters(server)
 
