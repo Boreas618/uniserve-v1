@@ -437,6 +437,8 @@ impl Parked {
             challenge: _,
             local_copy_enabled,
             cancelled_tokens,
+            // A boundary is taken only once no connection retires (`MustBeEmpty`).
+            retiring: _,
         } = client;
         let parked = Self {
             pid,
@@ -464,6 +466,7 @@ impl Parked {
             challenge: None,
             local_copy_enabled: self.local_copy_enabled,
             cancelled_tokens: self.cancelled_tokens,
+            retiring: false,
         }
     }
 }
@@ -1369,6 +1372,7 @@ impl Server {
                     challenge: None,
                     local_copy_enabled: client.local_copy_enabled,
                     cancelled_tokens: client.cancelled_tokens,
+                    retiring: false,
                 },
             );
         }

@@ -4604,6 +4604,9 @@ pub(crate) proof fn lemma_spec_take_implies_next(
             Input::HeadDisconnect { head } => {
                 assert(spec_head_disconnect(pre, post, head));
             }
+            Input::HeadMove { from, to } => {
+                assert(spec_head_move(pre, post, from, to));
+            }
             Input::Claim { head, claimant, scopes, epoch, retire, .. } => {
                 if spec_claim(pre, post, head, claimant, scopes@.to_set(), epoch, retire@.to_set()) {
                     assert(spec_claim(pre, post, head, claimant, scopes@.to_set(), epoch, retire@.to_set()));

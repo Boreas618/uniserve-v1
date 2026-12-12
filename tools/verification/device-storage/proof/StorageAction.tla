@@ -42,6 +42,7 @@ THEOREM StepPriority ==
     BY <1>2
   <1>3. CASE \E h \in Heads :
                \/ HeadConnect(h) \/ HeadDisconnect(h) \/ ClaimWait(h)
+               \/ \E t \in Heads : HeadMove(h, t)
                \/ \E cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :
                      e \notin R /\ Claim(h, cl, S, e, R)
                \/ \E e \in Epochs, S \in SUBSET Scopes : S # {} /\ Unclaim(h, e, S)
@@ -53,6 +54,7 @@ THEOREM StepPriority ==
                \/ \E k \in Sessions : CloseSession(h, k)
     <2>1. PICK h \in Heads :
                \/ HeadConnect(h) \/ HeadDisconnect(h) \/ ClaimWait(h)
+               \/ \E t \in Heads : HeadMove(h, t)
                \/ \E cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :
                      e \notin R /\ Claim(h, cl, S, e, R)
                \/ \E e \in Epochs, S \in SUBSET Scopes : S # {} /\ Unclaim(h, e, S)
@@ -73,13 +75,13 @@ THEOREM StepPriority ==
           BY <2>2, <4>1 DEF HeadDisconnect, TaskRec
       <3> QED
         BY <1>1, <3>1
-    <2>3. CASE HeadConnect(h) \/ ClaimWait(h)
+    <2>3. CASE HeadConnect(h) \/ ClaimWait(h) \/ (\E t \in Heads : HeadMove(h, t))
                \/ (\E cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :
                      e \notin R /\ Claim(h, cl, S, e, R))
                \/ (\E e \in Epochs, S \in SUBSET Scopes : S # {} /\ Unclaim(h, e, S))
                \/ (\E E \in SUBSET Epochs : E # {} /\ (Publish(h, E) \/ KeepWeights(h, E, {})))
       <3>1. UNCHANGED task
-        BY <2>3 DEF HeadConnect, ClaimWait, Claim, Unclaim, Publish, KeepWeights
+        BY <2>3 DEF HeadConnect, ClaimWait, HeadMove, Claim, Unclaim, Publish, KeepWeights
       <3> QED
         BY <1>1, <3>1
     <2>4. CASE \/ \E src \in Storages, l \in Locs :
@@ -276,6 +278,7 @@ THEOREM StepRetired ==
     BY <1>2
   <1>3. CASE \E h \in Heads :
                \/ HeadConnect(h) \/ HeadDisconnect(h) \/ ClaimWait(h)
+               \/ \E t \in Heads : HeadMove(h, t)
                \/ \E cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :
                      e \notin R /\ Claim(h, cl, S, e, R)
                \/ \E e \in Epochs, S \in SUBSET Scopes : S # {} /\ Unclaim(h, e, S)
@@ -287,6 +290,7 @@ THEOREM StepRetired ==
                \/ \E k \in Sessions : CloseSession(h, k)
     <2>1. PICK h \in Heads :
                \/ HeadConnect(h) \/ HeadDisconnect(h) \/ ClaimWait(h)
+               \/ \E t \in Heads : HeadMove(h, t)
                \/ \E cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :
                      e \notin R /\ Claim(h, cl, S, e, R)
                \/ \E e \in Epochs, S \in SUBSET Scopes : S # {} /\ Unclaim(h, e, S)
@@ -352,7 +356,8 @@ THEOREM StepRetired ==
           BY <3>2, <3>3, <4>1 DEF Drop, NoTensor, TenRec
       <3> QED
         BY <3>4, <3>6, <3>7
-    <2>3. CASE HeadDisconnect(h) \/ (\E e \in Epochs, S \in SUBSET Scopes : S # {} /\ Unclaim(h, e, S))
+    <2>3. CASE HeadDisconnect(h) \/ (\E t \in Heads : HeadMove(h, t))
+               \/ (\E e \in Epochs, S \in SUBSET Scopes : S # {} /\ Unclaim(h, e, S))
                \/ (\E E \in SUBSET Epochs : E # {} /\ Publish(h, E))
       <3>1. \A d \in Deployments : dep'[d].epochs = dep[d].epochs
         <4> SUFFICES ASSUME NEW d \in Deployments PROVE dep'[d].epochs = dep[d].epochs
@@ -360,7 +365,7 @@ THEOREM StepRetired ==
         <4>1. dep[d] \in DepRec
           BY <1>0 DEF TypeInv, DepType
         <4> QED
-          BY <1>0, <2>3, <4>1 DEF HeadDisconnect, Unclaim, Publish, TypeInv, DepType, DepRec
+          BY <1>0, <2>3, <4>1 DEF HeadDisconnect, HeadMove, Unclaim, Publish, TypeInv, DepType, DepRec
       <3> QED
         BY <1>1, <3>1
     <2>4. CASE HeadConnect(h) \/ ClaimWait(h) \/ (\E E \in SUBSET Epochs : E # {} /\ KeepWeights(h, E, {}))
@@ -513,6 +518,7 @@ THEOREM StepSessionScoped ==
     BY <1>2
   <1>3. CASE \E h \in Heads :
                \/ HeadConnect(h) \/ HeadDisconnect(h) \/ ClaimWait(h)
+               \/ \E t \in Heads : HeadMove(h, t)
                \/ \E cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :
                      e \notin R /\ Claim(h, cl, S, e, R)
                \/ \E e \in Epochs, S \in SUBSET Scopes : S # {} /\ Unclaim(h, e, S)
@@ -524,6 +530,7 @@ THEOREM StepSessionScoped ==
                \/ \E k \in Sessions : CloseSession(h, k)
     <2>1. PICK h \in Heads :
                \/ HeadConnect(h) \/ HeadDisconnect(h) \/ ClaimWait(h)
+               \/ \E t \in Heads : HeadMove(h, t)
                \/ \E cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :
                      e \notin R /\ Claim(h, cl, S, e, R)
                \/ \E e \in Epochs, S \in SUBSET Scopes : S # {} /\ Unclaim(h, e, S)
@@ -577,7 +584,7 @@ THEOREM StepSessionScoped ==
           BY <1>0, <3>1, <4>1 DEF CloseSession, TypeInv, SessType, SessRec
       <3> QED
         BY <1>1, <3>2
-    <2>5. CASE HeadConnect(h) \/ ClaimWait(h)
+    <2>5. CASE HeadConnect(h) \/ ClaimWait(h) \/ (\E t \in Heads : HeadMove(h, t))
                \/ (\E cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :
                      e \notin R /\ Claim(h, cl, S, e, R))
                \/ (\E e \in Epochs, S \in SUBSET Scopes : S # {} /\ Unclaim(h, e, S))
@@ -586,7 +593,7 @@ THEOREM StepSessionScoped ==
                      (\E s \in Storages : ~sto[s].on)
                      /\ MoveBegin(h, {<<FreeStorage, src, l, IF l \in Gpus THEN None ELSE sto[src].loc>>}))
       <3>1. UNCHANGED sess
-        BY <2>5 DEF HeadConnect, ClaimWait, Claim, Unclaim, Publish, KeepWeights, MoveBegin
+        BY <2>5 DEF HeadConnect, ClaimWait, HeadMove, Claim, Unclaim, Publish, KeepWeights, MoveBegin
       <3> QED
         BY <1>1, <3>1
     <2> QED
@@ -760,6 +767,7 @@ LEMMA ScopedNoGrants ==
 LEMMA ScopedHeadActions ==
   ASSUME IndInv, SharedInv, NEW h \in Heads,
          \/ HeadConnect(h) \/ HeadDisconnect(h) \/ ClaimWait(h)
+         \/ \E t \in Heads : HeadMove(h, t)
          \/ \E cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :
                e \notin R /\ Claim(h, cl, S, e, R)
          \/ \E e \in Epochs, S \in SUBSET Scopes : S # {} /\ Unclaim(h, e, S)
@@ -773,6 +781,7 @@ LEMMA ScopedHeadActions ==
   <1>0. TypeInv
     BY DEF IndInv, CoreInv
   <1>1. CASE \/ HeadConnect(h) \/ ClaimWait(h)
+             \/ \E t \in Heads : HeadMove(h, t)
              \/ \E E \in SUBSET Epochs : E # {} /\ Publish(h, E)
              \/ \E src \in Storages, l \in Locs :
                    (\E s \in Storages : ~sto[s].on)
@@ -780,7 +789,7 @@ LEMMA ScopedHeadActions ==
              \/ \E e \in Epochs, g \in Gens, c \in {0, dep[HeadOf[h]].claim} : OpenSession(h, e, g, c)
              \/ \E k \in Sessions : CloseSession(h, k)
     <2>1. UNCHANGED <<ten, res, task>>
-      BY <1>1 DEF HeadConnect, ClaimWait, Publish, MoveBegin, OpenSession, CloseSession
+      BY <1>1 DEF HeadConnect, ClaimWait, HeadMove, Publish, MoveBegin, OpenSession, CloseSession
     <2>2. \A p \in Procs, x \in Slots : res'[p][x] \in Nat /\ res'[p][x] <= res[p][x]
       BY <1>0, <2>1 DEF TypeInv, ResType
     <2> QED
@@ -968,6 +977,7 @@ THEOREM StepScoped ==
       BY <1>1, <2>1 DEF SharedInv
   <1>2. CASE \E h \in Heads :
                \/ HeadConnect(h) \/ HeadDisconnect(h) \/ ClaimWait(h)
+               \/ \E t \in Heads : HeadMove(h, t)
                \/ \E cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :
                      e \notin R /\ Claim(h, cl, S, e, R)
                \/ \E e \in Epochs, S \in SUBSET Scopes : S # {} /\ Unclaim(h, e, S)
@@ -1664,6 +1674,7 @@ THEOREM StepBatchAtomicity ==
     BY <1>2
   <1>3. CASE \E h \in Heads :
                \/ HeadConnect(h) \/ HeadDisconnect(h) \/ ClaimWait(h)
+               \/ \E t \in Heads : HeadMove(h, t)
                \/ \E cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :
                      e \notin R /\ Claim(h, cl, S, e, R)
                \/ \E e \in Epochs, S \in SUBSET Scopes : S # {} /\ Unclaim(h, e, S)
@@ -1675,6 +1686,7 @@ THEOREM StepBatchAtomicity ==
                \/ \E k \in Sessions : CloseSession(h, k)
     <2>1. PICK h \in Heads :
                \/ HeadConnect(h) \/ HeadDisconnect(h) \/ ClaimWait(h)
+               \/ \E t \in Heads : HeadMove(h, t)
                \/ \E cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :
                      e \notin R /\ Claim(h, cl, S, e, R)
                \/ \E e \in Epochs, S \in SUBSET Scopes : S # {} /\ Unclaim(h, e, S)
@@ -1686,11 +1698,12 @@ THEOREM StepBatchAtomicity ==
                \/ \E k \in Sessions : CloseSession(h, k)
       BY <1>3
     <2>2. CASE HeadConnect(h) \/ HeadDisconnect(h) \/ ClaimWait(h)
+               \/ (\E t \in Heads : HeadMove(h, t))
                \/ (\E E \in SUBSET Epochs : E # {} /\ Publish(h, E))
                \/ (\E e \in Epochs, g \in Gens, c \in {0, dep[HeadOf[h]].claim} : OpenSession(h, e, g, c))
                \/ (\E k \in Sessions : CloseSession(h, k))
       <3>1. UNCHANGED sto
-        BY <2>2 DEF HeadConnect, HeadDisconnect, ClaimWait, Publish, OpenSession, CloseSession
+        BY <2>2 DEF HeadConnect, HeadDisconnect, ClaimWait, HeadMove, Publish, OpenSession, CloseSession
       <3> QED
         BY <1>1, <3>1
     <2>3. CASE (\E cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :

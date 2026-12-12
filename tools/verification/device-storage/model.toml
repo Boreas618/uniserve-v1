@@ -37,6 +37,7 @@ configs = [
   "MC_Device",
   "MC_Outside",
   "MC_Reclaim",
+  "MC_ClaimMove",
 ]
 
 [suite.parts.hazards]
@@ -76,6 +77,8 @@ hazards = [
   { module = "MC_Reclaim", hazards = "DropOverrunDemandOnDeath", expected = "Safety" },
   { module = "MC_Reclaim", hazards = "WindowBlockDropsRequest", expected = "Safety" },
   { module = "MC_Reclaim", hazards = "AllowNewerEpochTarget", expected = "Safety" },
+  { module = "MC_ClaimMove", hazards = "EarlyEnd", expected = "Delivered", only = "Delivered" },
+  { module = "MC_ClaimMove", hazards = "EarlySwitch", expected = "Delivered", only = "Delivered" },
 ]
 
 [suite.parts.witnesses]

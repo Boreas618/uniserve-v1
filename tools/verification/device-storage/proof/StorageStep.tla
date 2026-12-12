@@ -34,6 +34,7 @@ LEMMA FreeStorageIn ==
 LEMMA StepHead ==
   ASSUME IndInv, NEW h \in Heads,
          \/ HeadConnect(h) \/ HeadDisconnect(h) \/ ClaimWait(h)
+         \/ \E t \in Heads : HeadMove(h, t)
          \/ \E cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :
                e \notin R /\ Claim(h, cl, S, e, R)
          \/ \E e \in Epochs, S \in SUBSET Scopes : S # {} /\ Unclaim(h, e, S)
@@ -45,11 +46,12 @@ LEMMA StepHead ==
          \/ \E k \in Sessions : CloseSession(h, k)
   PROVE  CoreInv'
   <1>1. CASE \/ HeadConnect(h) \/ HeadDisconnect(h) \/ ClaimWait(h)
+             \/ \E t \in Heads : HeadMove(h, t)
              \/ \E cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :
                    e \notin R /\ Claim(h, cl, S, e, R)
              \/ \E e \in Epochs, S \in SUBSET Scopes : S # {} /\ Unclaim(h, e, S)
              \/ \E E \in SUBSET Epochs : E # {} /\ (Publish(h, E) \/ KeepWeights(h, E, {}))
-    BY <1>1, StepHeadConnect, StepHeadDisconnect, StepClaimWait, StepClaim,
+    BY <1>1, StepHeadConnect, StepHeadDisconnect, StepHeadMove, StepClaimWait, StepClaim,
        StepUnclaim, StepPublish, StepKeepWeights
   <1>2. CASE \E src \in Storages, l \in Locs :
                (\E s \in Storages : ~sto[s].on)
@@ -180,6 +182,7 @@ LEMMA DepInvStep ==
   PROVE  DepInv'
   <1>1. CASE \E h \in Heads :
                \/ HeadConnect(h) \/ HeadDisconnect(h) \/ ClaimWait(h)
+               \/ \E t \in Heads : HeadMove(h, t)
                \/ \E cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :
                      e \notin R /\ Claim(h, cl, S, e, R)
                \/ \E e \in Epochs, S \in SUBSET Scopes : S # {} /\ Unclaim(h, e, S)
@@ -191,6 +194,7 @@ LEMMA DepInvStep ==
                \/ \E k \in Sessions : CloseSession(h, k)
     <2>1. PICK h \in Heads :
                \/ HeadConnect(h) \/ HeadDisconnect(h) \/ ClaimWait(h)
+               \/ \E t \in Heads : HeadMove(h, t)
                \/ \E cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :
                      e \notin R /\ Claim(h, cl, S, e, R)
                \/ \E e \in Epochs, S \in SUBSET Scopes : S # {} /\ Unclaim(h, e, S)
@@ -203,6 +207,8 @@ LEMMA DepInvStep ==
       BY <1>1
     <2>2. CASE HeadDisconnect(h)
       BY <2>2, DepHeadDisconnect
+    <2>12. CASE \E t \in Heads : HeadMove(h, t)
+      BY <2>12, DepHeadMove
     <2>3. CASE \E cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :
                  e \notin R /\ Claim(h, cl, S, e, R)
       BY <2>3, DepClaim
@@ -225,7 +231,7 @@ LEMMA DepInvStep ==
     <2>11. CASE \E k \in Sessions : CloseSession(h, k)
       BY <2>11, DepKept DEF IndInv, CloseSession
     <2> QED
-      BY <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7, <2>8, <2>9, <2>10, <2>11
+      BY <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7, <2>8, <2>9, <2>10, <2>11, <2>12
   <1>2. CASE \E p \in Procs :
                \/ \E e \in Epochs, c \in {0, dep[Dep(p)].claim} : Launch(p, e, c)
                \/ Connect(p) \/ Die(p) \/ Disconnect(p) \/ ShootDone(p) \/ Kill(p) \/ Fenced(p)
@@ -348,6 +354,7 @@ THEOREM Step == IndInv /\ [Next]_vars => IndInv'
     BY DeriveInvStep, DepInvStep DEF IndInv
   <1>1. CASE \E h \in Heads :
                \/ HeadConnect(h) \/ HeadDisconnect(h) \/ ClaimWait(h)
+               \/ \E t \in Heads : HeadMove(h, t)
                \/ \E cl \in Claimants, S \in SUBSET Scopes, e \in Epochs, R \in SUBSET Epochs :
                      e \notin R /\ Claim(h, cl, S, e, R)
                \/ \E e \in Epochs, S \in SUBSET Scopes : S # {} /\ Unclaim(h, e, S)

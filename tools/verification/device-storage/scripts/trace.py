@@ -1001,6 +1001,14 @@ class Run:
             return step("HeadConnect", h=h)
         if name == "HeadDisconnect":
             return step("HeadDisconnect", h=h)
+        if name == "HeadMove":
+            if m["from"] not in self.heads or m["to"] not in self.heads:
+                if changed:
+                    raise AssertionError(
+                        "input HeadMove of a head the ledger never held changed the ledger"
+                    )
+                return [{"act": "Same"}]
+            return step("HeadMove", f=self.head(m["from"]), t=self.head(m["to"]))
         if name == "Claim":
             return step(
                 "Claim",
