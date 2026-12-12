@@ -3569,6 +3569,91 @@ fn cross_chunk_scored_step_alignment_passes_gate_forced_replay_and_rejects_score
     ));
 }
 
+/// A rank that holds no logits (the experts-only rank of a dedicated expert group) returns no
+/// outputs from a step. It must still execute every step of the plan, with the inputs each step
+/// states, because the other ranks of the replay meet it at each step; its suite has no outputs.
+/// A rank that returns outputs for some steps only is refused, since its outputs would not align
+/// with the plan.
+#[test]
+fn a_rank_without_logits_executes_every_step_of_the_replay() {
+    use super::worker::run_replay_steps;
+
+    /// A side that records the steps it is asked to execute and the inputs forced before each,
+    /// and returns outputs only for the steps in `with_outputs`.
+    struct SilentSide {
+        with_outputs: std::ops::Range<usize>,
+        executed: Vec<usize>,
+        forced_before: Vec<usize>,
+    }
+
+    impl ReplaySide for SilentSide {
+        fn start(&mut self, _plan: &ReplayPlan) -> Result<()> {
+            Ok(())
+        }
+
+        fn step(&mut self, plan: &ReplayPlan, index: usize) -> Result<Option<StepOutputs>> {
+            self.executed.push(index);
+            if !self.with_outputs.contains(&index) {
+                return Ok(None);
+            }
+            let step = &plan.steps[index];
+            Ok(Some(StepOutputs {
+                rows: step.logical_rows.len(),
+                chosen: vec![0; step.logical_rows.len()],
+                logits: Vec::new(),
+                futures: Vec::new(),
+                lengths: Vec::new(),
+                scored: false,
+            }))
+        }
+
+        fn force(&mut self, _slot: u32, _futures: &[u32]) -> Result<()> {
+            Ok(())
+        }
+
+        fn force_batch(&mut self, _updates: &[(u32, &[u32])]) -> Result<()> {
+            // The step these inputs precede is the one executed next.
+            self.forced_before.push(self.executed.len());
+            Ok(())
+        }
+
+        fn verify_poison(&mut self) -> Result<Option<PoisonTampering>> {
+            Ok(None)
+        }
+    }
+
+    let batch = sample_multi_row_batch(7, 2);
+    let indices: Vec<usize> = (0..batch.rows.len()).collect();
+    let plan = ReplayPlan::build_subset(&batch.rows, &indices, &test_shape(2), 16, false)
+        .expect("build a plan of a captured step and its follow-up decodes");
+    let every_step: Vec<usize> = (0..plan.steps.len()).collect();
+    assert!(plan.steps.len() > 1);
+    let forced_steps: Vec<usize> = every_step
+        .iter()
+        .copied()
+        .filter(|&index| !plan.steps[index].force_before.is_empty())
+        .collect();
+
+    let mut silent = SilentSide {
+        with_outputs: 0..0,
+        executed: Vec::new(),
+        forced_before: Vec::new(),
+    };
+    let outputs = run_replay_steps(&mut silent, &plan, None).expect("a rank without logits");
+    assert!(outputs.is_none());
+    assert_eq!(silent.executed, every_step);
+    assert_eq!(silent.forced_before, forced_steps);
+
+    let mut partial = SilentSide {
+        with_outputs: 0..1,
+        executed: Vec::new(),
+        forced_before: Vec::new(),
+    };
+    let refused = run_replay_steps(&mut partial, &plan, None)
+        .expect_err("outputs for the first step only do not align with the plan");
+    assert!(refused.to_string().contains("none for the other"));
+}
+
 /// Both `Sanitizer::build_spec` (after `apply_engine_config`) and `SanitizerMember::build_spec`
 /// (from `MemberStart.engine_config`) must carry the tuned `chunked_prefill_size` rather than the
 /// cold-start launch value.

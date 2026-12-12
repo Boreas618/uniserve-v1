@@ -1435,6 +1435,16 @@ impl ReplaySide for RankSide<'_> {
 
 /// Runs every step of `plan` on `side`, injecting explicit `force_before` inputs (captured real
 /// tokens / observed follow-ups) and teacher-forcing onto `reference` outputs when provided.
+///
+/// A rank that holds no logits (an experts-only rank of a dedicated expert group) returns no
+/// outputs from its steps, and the suite's outputs are then `None`. It still executes every step:
+/// each step is one launch of every rank of the replay, which the other ranks meet it at
+/// ([`StepSync`]) and whose collectives complete only once it launched too.
+///
+/// # Errors
+///
+/// When a step fails, or when the side returns outputs for some steps of the plan and none for
+/// others: the suite's outputs would then no longer align with the plan's steps.
 pub(crate) fn run_replay_steps(
     side: &mut impl ReplaySide,
     plan: &ReplayPlan,
@@ -1443,6 +1453,8 @@ pub(crate) fn run_replay_steps(
     side.start(plan)?;
 
     let mut steps = Vec::with_capacity(plan.steps.len());
+    // The steps the side executed without host outputs, which a rank without logits does on all.
+    let mut silent_steps = 0_usize;
     // Align teacher-forcing by scored step ordinal so a predecessor reference captured under a
     // different `chunked_prefill_size` (different leading unscored prefill chunk count) still
     // feeds every scored decode/prefill step in exact semantic order.
@@ -1462,7 +1474,9 @@ pub(crate) fn run_replay_steps(
             .step(plan, index)
             .with_context(|| format!("replay step {index} ({})", step.label))?
         else {
-            return Ok(None);
+            // Nothing to keep or to teacher-force from; the following steps still run.
+            silent_steps += 1;
+            continue;
         };
 
         // Teacher-force subsequent steps onto `reference`'s next inputs whenever present.
@@ -1504,6 +1518,15 @@ pub(crate) fn run_replay_steps(
             }
         }
         steps.push(outputs);
+    }
+
+    if silent_steps > 0 && !steps.is_empty() {
+        bail!(
+            "a sanitizer rank returned outputs for {} of the replay's {} steps and none for the \
+             other {silent_steps}",
+            steps.len(),
+            plan.steps.len()
+        );
     }
     Ok((!steps.is_empty()).then_some(SuiteOutputs { steps }))
 }
