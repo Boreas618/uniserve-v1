@@ -707,6 +707,57 @@ fn failed_finish_drops_pending_destination_and_detach_releases_slot_index() {
 }
 
 #[test]
+fn detaching_the_refused_slot_preserves_the_other_requests_writable_page() {
+    use proto::config::WriteProtection;
+
+    use crate::storage::pool::{KvCacheConfig, KvStorage, StepCounts, layout::MAX_ALIGN};
+
+    let layout = std::sync::Arc::new(layout());
+    let config = KvCacheConfig {
+        layout: std::sync::Arc::clone(&layout),
+        units: 2,
+        unit_bytes: MAX_ALIGN,
+        slots: 2,
+        width: 1,
+        segments: None,
+        step: StepCounts { pages: 2 },
+        queue_depth: 1,
+        write_protection: WriteProtection::Always,
+    };
+    let mut cache = KvStorage::meta_with_step_chunks(config, Some(0)).unwrap();
+    let mut host = PageTable::new(GROUP, &[(ARENA, MAX_ALIGN)], &[1, 1]);
+    attach(&mut host, 1, 1);
+    attach(&mut host, 2, 2);
+
+    // Both placements reach the same batch. Only the recurrent state needs a mapped step page.
+    let (kv, appended) = layout.appended().next().unwrap();
+    let (state, overwritten) = layout.overwritten().next().unwrap();
+    let block = page(0, appended.block_bytes());
+    let recurrent = page(MAX_ALIGN, overwritten.bytes);
+    place(&mut host, (1, 1), vec![(kv, 0, vec![block])]).unwrap();
+    place(&mut host, (2, 2), vec![(state, 0, vec![recurrent])]).unwrap();
+
+    assert!(matches!(
+        cache.sync_tables(&host, None),
+        Err(Error::Invalid(_))
+    ));
+    assert_eq!(cache.tables().host_pages(kv)[0], NO_PAGE);
+
+    // The worker acknowledges a table write only after all ranks accept it. A later batch
+    // must publish both the page number and its write permission without a second placement.
+    host.apply_request(&Request::Detach {
+        owner: OwnerId(2),
+        after: vec![],
+    })
+    .unwrap();
+    cache.sync_tables(&host, None).unwrap();
+    host.mark_written();
+    assert!(host.writable(1, kv, 0));
+    assert_ne!(cache.tables().host_pages(kv)[0], NO_PAGE);
+    assert_eq!(cache.tables().appended[usize::from(kv)].writable[0], 1);
+}
+
+#[test]
 fn a_change_states_each_layer_s_page_index_and_the_block_s_writable_bit() {
     let layout = layout();
     let mut tables = DeviceTables::meta(&layout, 2, 3).unwrap();
