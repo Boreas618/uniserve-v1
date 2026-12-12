@@ -35,15 +35,11 @@ impl Executor for RecordingExecutor {
         self.submitted.lock().unwrap().push(batch);
     }
 
-    fn map(
-        &self,
-        _group: GroupId,
-        _slot: u32,
-        _id: RequestId,
-        _request: Option<Request>,
-        completion: Completion,
-    ) {
-        self.mapped.lock().unwrap().push(completion);
+    fn map(&self, _: GroupId, mappings: Vec<crate::scheduler::Mapping>) {
+        self.mapped
+            .lock()
+            .unwrap()
+            .extend(mappings.into_iter().map(|mapping| mapping.completion));
     }
 
     fn stamp(&self, _group: GroupId, requests: Vec<Request>) {

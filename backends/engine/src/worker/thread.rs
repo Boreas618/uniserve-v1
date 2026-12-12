@@ -143,6 +143,10 @@ struct Carried {
 
 /// Outcome of one worker turn: continue with a parked/requeued remainder, complete the submission
 /// immediately, or leave completion to an asynchronous tail handed off to the capture thread.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a batch's output is returned by value once per batch, straight into its submission"
+)]
 enum Turn {
     Continue(Job),
     Complete((BatchOutput, Vec<Request>)),
@@ -746,15 +750,18 @@ impl Thread {
                     detached: false,
                 }))
             }
-            Job::Map {
-                position,
-                slot,
-                id,
-                request,
-                completion,
-            } => {
-                self.tables.advance(position);
-                self.tables.map(slot, id, request.as_ref(), &completion)?;
+            Job::Map { first, mappings } => {
+                // Each mapping is the group's next table job: its position marks the copies and
+                // moves it queues, which a batch carries only up to the position it reads behind.
+                for (position, mapping) in (first..).zip(mappings) {
+                    self.tables.advance(position);
+                    self.tables.map(
+                        mapping.slot,
+                        mapping.id,
+                        mapping.request.as_ref(),
+                        &mapping.completion,
+                    )?;
+                }
                 Ok(done)
             }
             Job::Stamp {
