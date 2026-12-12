@@ -1291,6 +1291,30 @@ fn epochs_retain_their_own_storage_and_a_claim_retires_one() {
     );
 }
 
+/// The engine of `epoch` of the deployment as a build before host region reservations speaks
+/// (versions up to [`::storage::protocol::HOST_RESERVATIONS`] less one): a head whose attachment
+/// of a switch host region states the units its stores need, which the server still serves to
+/// such a head.
+pub(crate) fn engine_head_before_reservations(socket: &Path, epoch: u64, claim: Claim) -> Client {
+    let window = service::Versions::new(
+        ::storage::protocol::VERSIONS.oldest(),
+        ::storage::protocol::HOST_RESERVATIONS - 1,
+    );
+    let head = Client::connect_speaking(
+        socket,
+        Role::Head {
+            deployment: "model".into(),
+            epoch,
+            generation: 0,
+            claim: Some(claim),
+        },
+        window,
+    )
+    .unwrap();
+    assert!(head.version() < ::storage::protocol::HOST_RESERVATIONS);
+    head
+}
+
 /// The engine of `epoch` of the deployment: a head of that epoch, launched under `claim`.
 pub(crate) fn engine_head(socket: &Path, epoch: u64, claim: Claim) -> Client {
     Client::connect(

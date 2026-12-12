@@ -72,39 +72,52 @@
 //! The worker thread owns the rank's [`PageTable`]. A completion the scheduler maps and a
 //! request it has stamped are jobs, so a batch sees exactly the entries of the jobs before it:
 //! "before the group's next batch launches" is the queue's order. Before each batch the worker
-//! hands every runner the table's changes and starts the queued copies the copy budget admits;
-//! when the batch has ended it applies the `Finish` of each copy it ran and returns it, stamped
-//! with the batch's number, with the batch's output.
+//! hands every runner the table's changes and starts the queued copies beside it ("Copies").
 //!
 //! ## Copies
 //!
-//! A copy the buffer pool's `Copy` queues starts with a later numbered batch that every rank of
-//! the group runs, on the device's copy stream, and the batch's end covers it. The copy budget
-//! bounds the bytes the copies started with one batch move together (`worker_config.copy_budget`,
-//! [`proto::config::DEFAULT_COPY_BUDGET`] unless the deployment states its own): a batch
-//! starts the oldest queued copies, in the order they were queued, while their bytes stay within
-//! the budget, and the first copy that would pass it waits, with every copy behind it, for a
-//! later batch. A copy larger than the budget starts alone, as the only copy of its batch. The
-//! bytes are those [`PageTable::queued_copies`] counts over the group's ranks, and the budget is
-//! the one the batch carries ([`ScheduleOutput::copy_budget`], of the step values it was assembled under),
-//! so every rank of a group starts the same copies with the same batch and returns the same
-//! `Finish`es, and a change of the budget takes effect with the next step's batches.
+//! A copy the buffer pool's `Copy` queues starts with the next numbered batch that every rank of
+//! the group runs, on the device's copy stream (or, for a copy inside the arena, on the stream of
+//! the runner that issues it), together with every other copy queued up to the table job the batch
+//! reads the tables behind: every rank of a group starts the same copies with the same batch.
+//! Nothing the batch reads is a copy's destination, which no table entry names until the copy's
+//! `Finish` was answered, and a copy's source stays the pool's until then; so a batch depends on
+//! none of the copies it carries, and its end does not wait for them. A batch that carries the
+//! copies of a long request's cache to the host ends when its own work ends, as one that carries
+//! none.
 //!
 //! Each copy a batch starts is run by a runner whose memory holds both runs of each of its pairs
 //! ([`Runner::maps`]), whichever runner serves the batch: the batch's own when it does, otherwise
-//! the first that does (`crate::runner`, "Which runner runs a copy"). The batch ends with the
-//! copies: each runner returns the pending work of the copies it issued ([`Runner::copy`]), and
-//! the worker joins it into the batch's end, which it observes once, before it applies their
-//! `Finish`. A copy is reported run when its runner issued it, and failed when the runner refused
-//! it or no runner maps it.
+//! the first that does (`crate::runner`, "Which runner runs a copy"). The runners return the
+//! pending work of the copies they issued ([`Runner::copy`]), which the worker hands, as the set
+//! named by the batch's number, to its copy lander: a thread beside the worker's that observes
+//! each set's end and publishes it under the set's number (`CopyEnds`); a set that issued
+//! nothing on a device stream ended as it started, and the worker publishes it then. A copy is
+//! reported run when its
+//! runner issued it and the device ran its set, and failed when the runner refused it, no runner
+//! maps it, or the device did not run its set.
 //!
-//! No copy runs outside a batch. A group whose worker holds copies not yet finished, and for which
-//! a step formed no other batch, is sent a batch with no rows: it takes its number, hands the
-//! runners the tables' changes and starts the copies the budget admits like any batch, and runs no
-//! forward; its runner ends the copies and returns an output with no calls. A batch whose runner
-//! fails after copies started with it reports each of them failed: once the device has passed what
-//! the batch issued, the batch's failure carries their `Finish { ok: false }`, stamped with the
-//! batch ([`Error::Copies`]).
+//! The end of a copy reaches the buffer pool as its `Finish`, which only the party that needs the
+//! copy's result waits for. A batch returns with its output the start of each copy that started
+//! with it: the copy's `Finish`, neither applied nor stamped. The executor hands these back to the
+//! group as a stamp ([`Job::Stamp`]), and each rank applies a `Finish` that names a copy it started
+//! only once the copy lander published the end of the copy's set: until then the stamp is parked
+//! off the worker's way ([`Job::Copied`]) while later batches run. The `Finish` is stamped with the
+//! batch the copy started with, and the group's stamp returns it to the buffer pool once every rank
+//! applied it, so the pool's completion of a store, a swap to host memory or a load follows the
+//! copy's end on every rank, and a step's output follows only its own work.
+//!
+//! No copy starts outside a batch. A group whose worker holds copies no batch started, and for
+//! which a step formed no other batch, is sent a batch with no rows: it takes its number, hands the
+//! runners the tables' changes and starts the copies like any batch, and runs no forward; its
+//! runner returns an output with no calls. A batch whose runner fails after copies started with it
+//! returns their starts with its failure ([`Error::Copies`]): the copies run on, and their
+//! `Finish` is reported as any copy's.
+//!
+//! The moves of pages a batch carries are not such copies: the batch reads the moved pages at
+//! their new place, so their copies run on its runner's stream ahead of it, its end covers them,
+//! and the copy budget bounds the bytes one batch moves (`worker_config.copy_budget`, carried by the
+//! batch as [`ScheduleOutput::copy_budget`] so every rank of a group carries the same moves).
 //!
 //! The rank counts the numbered jobs it has *launched* (the stamp a request gets when the rank
 //! applies it) and the ones it has *ended*: the last number whose job, and every earlier one,
@@ -205,27 +218,29 @@ use crate::storage::pool::PageTable;
 
 use self::capture::{Capturer, Key, Readiness};
 
-/// What starting a batch's copies and writing the tables before it issued, which the batch's end
-/// covers.
+/// What starting a batch's copies and writing the tables before it issued: the copies, which the
+/// batch returns the start of and whose end the copy lander observes, and the table writes, which
+/// the batch's end covers.
 pub(super) struct Started {
     /// Each copy's request, in the order they were queued, with whether its runner issued it.
     pub(super) copies: Vec<(RequestId, bool)>,
-    /// The pending work of the copies issued; `None` once the batch's runner took it to observe
-    /// on the thread that lands the batch ([`Runner::start`]).
-    pub(super) copied: Option<platform::Event<platform::Pending>>,
     /// The pending work of the table writes and resets issued on each runner's stream before the
     /// batch.
     pub(super) written: platform::Event<platform::Pending>,
 }
 
 impl Started {
+    /// What a batch that started `copies` and follows `written` holds.
+    pub(super) fn new(
+        copies: Vec<(RequestId, bool)>,
+        written: platform::Event<platform::Pending>,
+    ) -> Self {
+        Self { copies, written }
+    }
+
     /// What a batch that starts no copy and follows `written` holds.
     pub(super) fn written(written: platform::Event<platform::Pending>) -> Self {
-        Self {
-            copies: Vec::new(),
-            copied: None,
-            written,
-        }
+        Self::new(Vec::new(), written)
     }
 }
 
@@ -782,8 +797,8 @@ pub(crate) enum Job {
         prepare: Option<PrepareTicket>,
     },
     /// End `batch`, numbered `sequence`, whose host work its runner started and which ended:
-    /// the runner writes what the work produced, and the batch ends with the copies that started
-    /// with it.
+    /// the runner writes what the work produced, and the batch returns the starts of the copies
+    /// that started with it, which run on.
     Resume {
         batch: Arc<ScheduleOutput>,
         sequence: u64,
@@ -823,6 +838,10 @@ pub(crate) enum Job {
         requests: Vec<Request>,
         outcome: Arc<Mutex<Option<Result<()>>>>,
     },
+    /// Apply and stamp a [`Job::Stamp`] whose `Finish`es name block copies the rank started,
+    /// once the copy lander published the end of every one of them (`Thread::stamp`): parked
+    /// until then under its number `id`.
+    Copied { id: u64, requests: Vec<Request> },
     /// Register dynamically attached temporary switch-time host regions and per-rank copy part
     /// bits on the rank's [`PageTable`].
     AttachHostRegions {
@@ -888,15 +907,14 @@ pub(crate) enum Job {
         quiesce: bool,
     },
     /// Settle the failure `error` of a job of the rank, the group's job numbered `sequence` when
-    /// it is a numbered one: once the device has passed everything the rank issued, report each
-    /// of `copies`, which started with the job, given up with a `Finish` stamped `stamp`, and the
-    /// moves the job carried as carried out, and end the job's number. A failed job's turn
-    /// leaves its settlement to this remainder, taken in the lane of table jobs, whose jobs hold
-    /// the capability a wait for the device requires ([`queue::Background`]); the job's
-    /// submission completes with it.
+    /// it is a numbered one: once the device has passed everything the rank issued, report the
+    /// start of each of `copies`, which started with the job and run on, and the moves the job
+    /// carried as carried out, and end the job's number. A failed job's turn leaves its
+    /// settlement to this remainder, taken in the lane of table jobs, whose jobs hold the
+    /// capability a wait for the device requires ([`queue::Background`]); the job's submission
+    /// completes with it.
     Settle {
         sequence: Option<u64>,
-        stamp: u64,
         error: Box<Error>,
         copies: Vec<(RequestId, bool)>,
     },
@@ -919,6 +937,7 @@ impl Job {
             Self::Map { .. }
                 | Self::Stamp { .. }
                 | Self::FinishStamp { .. }
+                | Self::Copied { .. }
                 | Self::AttachHostRegions { .. }
                 | Self::DetachHostRegions(_)
                 | Self::Settle { .. }
@@ -939,6 +958,7 @@ impl Job {
         match self {
             Self::Resume { sequence, .. } => Some(queue::ParkKey::Batch(*sequence)),
             Self::FinishStamp { id, .. } => Some(queue::ParkKey::Stamp(*id)),
+            Self::Copied { id, .. } => Some(queue::ParkKey::Copies(*id)),
             _ => None,
         }
     }
@@ -953,6 +973,7 @@ impl Job {
             Self::Map { .. } => c"hlse.worker.map",
             Self::Stamp { .. } => c"hlse.worker.stamp",
             Self::FinishStamp { .. } => c"hlse.worker.finish_stamp",
+            Self::Copied { .. } => c"hlse.worker.copied",
             Self::AttachHostRegions { .. } => c"hlse.worker.attach_host_regions",
             Self::DetachHostRegions(_) => c"hlse.worker.detach_host_regions",
             Self::Capture { .. } => c"hlse.worker.capture",
@@ -1002,6 +1023,11 @@ impl std::fmt::Display for Job {
             Self::FinishStamp { requests, .. } => write!(
                 formatter,
                 "finishing settle for {} stamped requests",
+                requests.len()
+            ),
+            Self::Copied { requests, .. } => write!(
+                formatter,
+                "applying and stamping {} requests once the copies they finish ended",
                 requests.len()
             ),
             Self::AttachHostRegions { regions, .. } => write!(
@@ -1116,10 +1142,10 @@ pub(crate) fn alone(batch: &ScheduleOutput) -> Result<Option<u32>> {
 }
 
 /// Whether `batch` has no rows: it advances no request, and it is no expert join, whose forward
-/// serves a peer's step. A scheduler sends one to a group whose worker holds copies not yet
-/// finished when a step formed no other batch for the group:
-/// it takes its number, hands the runners the tables' changes and starts the copies the copy
-/// budget admits as any batch does, and runs no forward.
+/// serves a peer's step. A scheduler sends one to a group whose worker holds copies no batch
+/// started, or moves no batch carried, when a step formed no other batch for the group: it takes
+/// its number, hands the runners the tables' changes, carries the moves and starts the queued
+/// copies as any batch does, and runs no forward.
 pub(super) fn empty(batch: &ScheduleOutput) -> bool {
     batch.requests.is_empty() && !batch.shape.is_expert_join()
 }
@@ -1128,29 +1154,6 @@ pub(super) fn empty(batch: &ScheduleOutput) -> bool {
 /// such a batch is a step its graphs' probe points name.
 pub(super) fn forwards(batch: &ScheduleOutput) -> bool {
     !empty(batch) && !batch.shape.mode.is_host()
-}
-
-/// How many of the oldest queued copies, which move `sizes` bytes each in the order they were
-/// queued, one batch starts under `budget`: as many as fit in it together, and at least one, so
-/// a copy larger than the budget starts alone. The first copy that does not fit waits with every
-/// copy behind it, smaller ones included, so copies start in the order they were queued.
-pub(super) fn admitted(sizes: impl IntoIterator<Item = u64>, budget: u64) -> usize {
-    if budget == 0 {
-        return sizes.into_iter().count();
-    }
-    let mut moved: u64 = 0;
-    let mut count = 0;
-
-    for bytes in sizes {
-        let total = moved.saturating_add(bytes);
-        if count > 0 && total > budget {
-            break;
-        }
-
-        moved = total;
-        count += 1;
-    }
-    count
 }
 
 /// What a worker has done since it started; monotonic sums the control thread reads while
@@ -1202,10 +1205,9 @@ impl Worker {
     /// `rank` of the worker group whose device block tables `tables` holds for this rank, and
     /// which advances `watermark`.
     ///
-    /// The copies a batch starts are those its copy budget admits ([`ScheduleOutput::copy_budget`]); they
-    /// run on the device's copy stream beside the batch's forward, and the batch ends with them.
-    /// Every worker of a group is given tables of the same unit sizes, or the ranks would start
-    /// different copies with one batch and the group's submission would fail.
+    /// A batch starts every copy queued up to the table job it reads the tables behind; the
+    /// copies run on the device's copy stream beside the batch's forward, and their end is
+    /// observed apart from the batch's ("Copies" in the module documentation).
     ///
     /// `device` is the CUDA device the runners issue on: the worker keeps its context current on
     /// the thread and checks it for a sticky error. `None` is a worker of runners that hold no
@@ -1520,8 +1522,8 @@ impl Worker {
     }
 
     /// Submits `batch`, the group's job number `sequence`, for execution; the submission completes
-    /// with the step's output and the stamped `Finish` of each copy that ran with it. When the
-    /// batch fails after copies started with it, the failure carries their `Finish { ok: false }`
+    /// with the step's output and the start of each copy that started with it ("Copies"). When
+    /// the batch fails after copies started with it, the failure carries their starts
     /// ([`Error::finished`]). The group's jobs reach every rank in the order of their numbers
     /// ([`Route`]).
     ///

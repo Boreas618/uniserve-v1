@@ -130,7 +130,7 @@ impl EpochLoop {
         let pooled = self.services.handlers.idle();
         let chat = Arc::clone(&self.services.chat);
         let serving = (
-            self.generations.options.builtins.clone(),
+            Arc::clone(&self.generations.options.builtins),
             self.generations.options.package.clone(),
         );
         let target = (

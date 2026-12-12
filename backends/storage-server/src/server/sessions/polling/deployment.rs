@@ -25,7 +25,7 @@ use crate::buffer_pool::outstanding::{Awaited, Outstanding, ReplyKind, ReplyOutc
 use crate::buffer_pool::trace::{Input, Trace};
 use crate::buffer_pool::{
     BufferPool, ClientId, ImportWork, Input as PoolInput, LentBlocks, NamedPage, Output, QueueId,
-    Revoke, SpanEvent, Validity,
+    Reserved, Revoke, SpanEvent, Validity,
 };
 use crate::server::holders::Holders;
 
@@ -2564,6 +2564,80 @@ impl Deployment {
             "attached a temporary host region to an open session"
         );
         Ok((attached.0, attached.1, limit))
+    }
+
+    /// Reserves `units` free units of host region `region` for the stores of one reclaim of open
+    /// session `client` ([`BufferPool::reserve_host`]). When fewer free units are unreserved and
+    /// the units the reservation lacks are at most `grow`, the units this host admitted, the
+    /// region first grows by exactly them ([`BufferPool::grow_host`]) and the reservation is asked
+    /// again: in one turn of the pool, so no store that names no reservation takes the grown
+    /// units first. Returns the pool's answer and the region's active units after it.
+    pub(super) fn reserve_host(
+        &mut self,
+        deployment: &str,
+        client: ClientId,
+        region: &str,
+        (units, grow): (u32, u32),
+    ) -> Result<(Reserved, u32), String> {
+        let number = self
+            .pool
+            .region_number(region)
+            .ok_or_else(|| format!("no session of {deployment} stated a region {region}"))?;
+        let mut reserved = self.pool.reserve_host(client, number, units)?;
+        self.watch.acted(deployment, || {
+            Input::ReserveHost(client, region.to_owned(), units)
+        });
+        if let Reserved::Short(unreserved) = reserved
+            && units - unreserved <= grow
+        {
+            let lacking = units - unreserved;
+            let grown = self.pool.grow_host(client, number, lacking);
+            self.watch.acted(deployment, || {
+                Input::GrowHost(client, region.to_owned(), lacking)
+            });
+            if grown == lacking {
+                reserved = self.pool.reserve_host(client, number, units)?;
+                self.watch.acted(deployment, || {
+                    Input::ReserveHost(client, region.to_owned(), units)
+                });
+            }
+        }
+        let active = self.pool.units_of(number);
+        self.host_units.insert(region.to_owned(), active);
+        self.deliver(deployment);
+        tracing::info!(
+            deployment,
+            session = client,
+            region,
+            units,
+            grow,
+            ?reserved,
+            active,
+            "reserved host region units for a reclaim's stores"
+        );
+        Ok((reserved, active))
+    }
+
+    /// Ends reservation `reservation` of open session `client` ([`BufferPool::end_reservation`]),
+    /// returning the units it still held; `None` when it ended already.
+    pub(super) fn end_reservation(
+        &mut self,
+        deployment: &str,
+        client: ClientId,
+        reservation: u64,
+    ) -> Option<u32> {
+        let left = self.pool.end_reservation(client, reservation);
+        self.watch
+            .acted(deployment, || Input::EndReservation(client, reservation));
+        self.deliver(deployment);
+        tracing::info!(
+            deployment,
+            session = client,
+            reservation,
+            ?left,
+            "ended a reservation of host region units"
+        );
+        left
     }
 
     /// Detaches host region `region` from open session `client` ([`BufferPool::detach_host`]).

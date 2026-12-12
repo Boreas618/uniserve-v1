@@ -1085,7 +1085,7 @@ mod tests {
         config.model.lora_path = Some(adapter.to_string_lossy().into_owned());
         config.model.max_model_len = 1024;
         config.load.format = "safetensors".to_owned();
-        config.package = Some(testkit::layouts::package());
+        config.package = Some(std::sync::Arc::new(testkit::layouts::package()));
         config.video = proto::config::VideoConfig {
             max_seconds: Some(4.0),
             sizes: Some(vec!["1344x768".to_owned()]),
@@ -1125,7 +1125,7 @@ queue_depth = 2
         )
         .expect("the chat engine of an adapted release loads");
         let (processors, max_model_len) = chat.media();
-        let modules = Modules::of(&config.builtins, config.package.as_ref());
+        let modules = Modules::of(&config.builtins, config.package.as_deref());
 
         let stated = capabilities(b"{}".to_vec(), chat.media(), &modules, &config);
         let stated: Value = serde_json::from_slice(&stated).unwrap();

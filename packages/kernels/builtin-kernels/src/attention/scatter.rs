@@ -328,6 +328,9 @@ mod tests {
                     Some("properties") => output(&Properties {
                         capability: (10, 0),
                         multiprocessors: 148,
+                        memory_bandwidth: 0,
+                        bf16_throughput: None,
+                        nvfp4_throughput: None,
                     }),
                     Some("tensor_temporary") => {
                         let (shape, dtype_code): (Vec<u64>, u32) = abi::decode(input)?;

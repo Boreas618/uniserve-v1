@@ -36,7 +36,9 @@ mod peer_return;
 mod state;
 mod watch;
 
-pub(in crate::process::updates::operations) use host::{HostContext, ensure_switch_host_attached};
+pub(in crate::process::updates::operations) use host::{
+    HostContext, HostReservations, reserve_switch_host_for,
+};
 pub(crate) use host::{close_switch_hosts, detach_switch_hosts};
 pub(crate) use state::ReclaimState;
 pub(crate) use watch::{ReclaimSignal, ReclaimWatch};
@@ -56,7 +58,7 @@ use self::peer_return::{
 use self::state::{GroupClaim, wait_workers_idle};
 use crate::process::topology::binding::WeightBinding;
 use crate::process::updates::epoch::{self, ask, stopped};
-use crate::scheduler::{BoundMode, Bounded, Message};
+use crate::scheduler::{BoundMode, Bounded, Message, Reservations};
 use crate::storage::client::{ReclaimGpuInfo, StorageClient};
 
 /// Runs a coalesced `Event::Reclaim` job dispatched for `gpu` on a detached reclaim worker,
@@ -219,18 +221,20 @@ impl ReleaseContext<'_> {
     /// channel registered in [`ReclaimState`], sending `Message::LiftBound` immediately if
     /// cancelled. The bound has no deadline: the scheduler answers it when the region reaches
     /// it, when the pool's shrink stops short with nothing more to free, or when a drain or a
-    /// later quota of the region ends it.
+    /// later quota of the region ends it. The stores of the blocks that lose their last holder
+    /// while the bound waits take their units from `reservations`, the tail's.
     pub(super) fn ask_bound(
         &self,
         inbox: &Sender<Message>,
         scheduler: usize,
         region: u8,
         kept: u32,
+        reservations: Reservations,
     ) -> Result<Option<Bounded>> {
         ask_bound_event_driven(
             inbox,
             (scheduler, region, kept),
-            self.switch_host,
+            (self.switch_host, reservations),
             (self.gpu, self.start_lift_epoch, self.active_group),
         )
     }
@@ -248,7 +252,7 @@ pub(super) fn ask_bound_with_state(
     ask_bound_event_driven(
         inbox,
         (scheduler, region, kept),
-        switch_host,
+        (switch_host, Reservations::default()),
         (gpu, start_lift_epoch, None),
     )
 }
@@ -256,7 +260,7 @@ pub(super) fn ask_bound_with_state(
 fn ask_bound_event_driven(
     inbox: &Sender<Message>,
     (scheduler, region, kept): (usize, u8, u32),
-    switch_host: &Mutex<ReclaimState>,
+    (switch_host, reservations): (&Mutex<ReclaimState>, Reservations),
     (gpu, start_lift_epoch, active_group): ([u8; 16], u64, Option<u64>),
 ) -> Result<Option<Bounded>> {
     let Some((waiter_id, cancel_rx)) =
@@ -270,7 +274,10 @@ fn ask_bound_event_driven(
             region,
             kept,
             None,
-            BoundMode::Reclaim,
+            BoundMode::Reclaim {
+                yields: None,
+                reservations,
+            },
             reply_tx,
         ))
         .is_err()
@@ -1018,11 +1025,13 @@ fn reclaim_claimed_regions(
                     running_reach_bytes,
                     partial_kept_bytes,
                 ) {
+                    // The tail past this bound needs no host copy: it holds no published block.
                     let outcome = release_ctx.ask_bound(
                         inbox,
                         candidate.scheduler,
                         candidate.number,
                         partial_kept,
+                        Reservations::default(),
                     )?;
                     match outcome {
                         Some(Bounded::Reached(reached_units)) => {
@@ -1153,6 +1162,7 @@ fn reclaim_claimed_regions(
                         let Some(SavedTail {
                             first: pos,
                             kept: unpinned_kept,
+                            reservations,
                             ..
                         }) = offload_tail_unheld(
                             &release_ctx,
@@ -1175,7 +1185,10 @@ fn reclaim_claimed_regions(
                             candidate.scheduler,
                             candidate.number,
                             unpinned_kept,
+                            reservations.reservations(),
                         )?;
+                        // The bound replied: its stores ended, and so do the tail's reservations.
+                        drop(reservations);
                         match outcome {
                             Some(Bounded::Reached(reached_units)) => {
                                 let bounded = epoch::bounded_mapped_segments(
@@ -1263,7 +1276,12 @@ fn reclaim_claimed_regions(
             continue;
         }
 
-        let Some(SavedTail { first, kept, .. }) = offload_tail_unheld(
+        let Some(SavedTail {
+            first,
+            kept,
+            reservations,
+            ..
+        }) = offload_tail_unheld(
             &release_ctx,
             inbox,
             &candidate,
@@ -1279,7 +1297,15 @@ fn reclaim_claimed_regions(
             continue;
         };
 
-        let outcome = release_ctx.ask_bound(inbox, candidate.scheduler, candidate.number, kept)?;
+        let outcome = release_ctx.ask_bound(
+            inbox,
+            candidate.scheduler,
+            candidate.number,
+            kept,
+            reservations.reservations(),
+        )?;
+        // The bound replied: its stores ended, and so do the tail's reservations.
+        drop(reservations);
         let release_plan = match outcome {
             Some(Bounded::Reached(reached_units)) => {
                 let bounded = epoch::bounded_mapped_segments(
@@ -1367,7 +1393,8 @@ fn reclaim_claimed_regions(
     {
         anyhow::bail!(
             "preserving the smallest releasable cache tail requires {missing} additional host \
-             bytes beyond the deployment's host KV budget (`kv_cache_config.host_gib`)"
+             bytes beyond what the deployment's host KV budget (`kv_cache_config.host_gib`) and \
+             the hosts' memory hold"
         );
     }
     let reclaimed = if freed_bytes == 0 && !held_now {

@@ -37,7 +37,7 @@ use storage::runtime::{self, Completion, OwnerId};
 
 use super::super::Scheduler;
 use super::super::catalogue::FastBuildHasher;
-use super::super::types::{Handed, SegmentHolders};
+use super::super::types::{Handed, Reservations, SegmentHolders};
 
 /// A request whose hand over is under way, with the channel that tells the head how far it got.
 pub(in crate::scheduler) struct Handing {
@@ -473,9 +473,10 @@ impl Scheduler {
         units
     }
 
-    /// `Message::SwapOut`: the head grew the switch's host region for the handed request named
-    /// `key`; the pool copies its lent owner's pages there and repoints the owner's table.
-    pub(in crate::scheduler) fn swap_out(&mut self, key: RequestKey) {
+    /// `Message::SwapOut`: the head reserved host units for the handed request named `key`; the
+    /// pool copies its lent owner's pages there under `reservations` and repoints the owner's
+    /// table.
+    pub(in crate::scheduler) fn swap_out(&mut self, key: RequestKey, reservations: Reservations) {
         let Some((&id, handing)) = self
             .handoff
             .handing
@@ -493,7 +494,10 @@ impl Scheduler {
             owner = owner.0,
             "a handed request's pages are swapped out to the host"
         );
-        self.pair.submit(runtime::Request::SwapOut { owner });
+        self.pair.submit(runtime::Request::SwapOut {
+            owner,
+            reservations: reservations.pairs(),
+        });
     }
 
     /// The pool answered the swap-out of `owner`: its table points at the host and its device
@@ -551,11 +555,14 @@ impl Scheduler {
         completion: &Completion,
     ) {
         match (request, completion) {
-            (Some(runtime::Request::SwapOut { owner }), Completion::Copy { group, .. }) => {
+            (
+                Some(runtime::Request::SwapOut { owner, .. }),
+                Completion::Copy { group, .. },
+            ) => {
                 self.handoff.swap_copies.insert(number.0, *owner);
                 self.exec.pending_carriers.insert(*group, true);
             }
-            (Some(runtime::Request::SwapOut { owner }), completion) => {
+            (Some(runtime::Request::SwapOut { owner, .. }), completion) => {
                 self.swapped_out(*owner, completion);
             }
             (Some(runtime::Request::Finish { copy, .. }), completion) => {

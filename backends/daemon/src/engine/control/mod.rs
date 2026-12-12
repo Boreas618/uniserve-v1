@@ -1290,7 +1290,7 @@ impl EngineControl {
             &mut control,
             host,
             (
-                launch.engine_config.package.as_ref(),
+                launch.engine_config.package.as_deref(),
                 &launch.engine_config.builtins,
             ),
         )?;

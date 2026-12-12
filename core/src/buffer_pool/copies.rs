@@ -1859,7 +1859,7 @@ impl BufferPool {
                 sz as u32
             };
             let encoding = self.topology.representation(queue.0, class);
-            blocks = self.obtain(region, class, encoding, new_count, size, Validity::NOWHERE);
+            blocks = self.obtain((region, None), class, encoding, new_count, size, Validity::NOWHERE);
             if blocks.len() < new_count as usize {
                 proof {
                     assert forall|bid: BlockId|
@@ -2607,6 +2607,7 @@ impl BufferPool {
         group: GroupId,
         keys: &[Key],
         tier: Medium,
+        reservation: Option<u64>,
     ) -> (res: Taken)
         requires
             old(self).inv(),
@@ -2699,9 +2700,14 @@ impl BufferPool {
             fi = fi + 1;
         }
 
-        // A host copy takes units of the class's host region, as long as its free runs hold them.
+        // A host copy takes units of the class's host region, as long as its free runs hold them:
+        // those of the store's reservation when it names one, else those no reservation holds.
         let encoding = self.topology.representation(queue.0, class);
-        let blocks = self.obtain(region, class, encoding, new_count, size, Validity::NOWHERE);
+        let held_by = match reservation {
+            Some(r) => Some((queue.0, r)),
+            None => None,
+        };
+        let blocks = self.obtain((region, held_by), class, encoding, new_count, size, Validity::NOWHERE);
         let ghost after_obt = self._ghost_held@;
         let ghost after_obt_gp = self._ghost_priv@;
         proof {
@@ -3081,7 +3087,7 @@ impl BufferPool {
 
         let parts = self.workload.parts(client, group, trajectory);
         let encoding = self.topology.representation(client, trajectory);
-        let mut blocks = self.obtain(region, trajectory, encoding, 1, units, Validity::NOWHERE);
+        let mut blocks = self.obtain((region, None), trajectory, encoding, 1, units, Validity::NOWHERE);
         let ghost obt_blocks = blocks@;
         let write = match blocks.pop() {
             Some(bid) => bid,

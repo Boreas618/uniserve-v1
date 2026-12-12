@@ -912,7 +912,7 @@ impl EpochLoop {
         let handlers = Arc::clone(&self.services.handlers);
         let router_core = service::lock(&self.services.router).core();
         let (builtins, package) = (
-            self.generations.options.builtins.clone(),
+            Arc::clone(&self.generations.options.builtins),
             self.generations.options.package.clone(),
         );
         // The generation whose processor renders the request's prompt and parses its
@@ -941,7 +941,7 @@ impl EpochLoop {
                 self.services.handlers.is_query_path(
                     path,
                     &self.launch.engine_config.builtins,
-                    self.launch.engine_config.package.as_ref(),
+                    self.launch.engine_config.package.as_deref(),
                 )
             });
         // The id the command's response names: the `HandleBytes`' own until its handler fetches,
@@ -1558,7 +1558,7 @@ impl EpochLoop {
     pub(in crate::process) fn format_events(&mut self, front: usize, req: wire::FormatEvents) {
         let handlers = Arc::clone(&self.services.handlers);
         let (builtins, package) = (
-            self.generations.options.builtins.clone(),
+            Arc::clone(&self.generations.options.builtins),
             self.generations.options.package.clone(),
         );
         let fallback_modules =
@@ -1652,7 +1652,7 @@ impl EpochLoop {
     pub(in crate::process) fn route(&mut self, front: usize, req: wire::Route) {
         let router_core = service::lock(&self.services.router).core();
         let (builtins, package) = (
-            self.generations.options.builtins.clone(),
+            Arc::clone(&self.generations.options.builtins),
             self.generations.options.package.clone(),
         );
         let engine_config = Arc::new(self.launch.engine_config.clone());
@@ -1703,7 +1703,7 @@ impl EpochLoop {
     pub(in crate::process) fn route_batch(&mut self, front: usize, req: wire::RouteBatch) {
         let router_core = service::lock(&self.services.router).core();
         let (builtins, package) = (
-            self.generations.options.builtins.clone(),
+            Arc::clone(&self.generations.options.builtins),
             self.generations.options.package.clone(),
         );
         let engine_config = Arc::new(self.launch.engine_config.clone());
@@ -1753,7 +1753,7 @@ impl EpochLoop {
     pub(in crate::process) fn format_job(&mut self, front: usize, req: wire::FormatJob) {
         let handlers = Arc::clone(&self.services.handlers);
         let (builtins, package) = (
-            self.generations.options.builtins.clone(),
+            Arc::clone(&self.generations.options.builtins),
             self.generations.options.package.clone(),
         );
 
@@ -1795,7 +1795,7 @@ impl EpochLoop {
     pub(in crate::process) fn notify(&mut self, front: usize, req: wire::Notify) {
         let handlers = Arc::clone(&self.services.handlers);
         let (builtins, package) = (
-            self.generations.options.builtins.clone(),
+            Arc::clone(&self.generations.options.builtins),
             self.generations.options.package.clone(),
         );
         let chat = Arc::clone(&self.services.chat);

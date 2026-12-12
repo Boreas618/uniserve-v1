@@ -17,7 +17,7 @@ use super::completion::{Status, SubmissionState, Waker, add_stamp};
 use super::queue::{Background, Entry, ParkKey, Progress, Queue};
 use super::{
     COUNT_PERIOD, Change, Counters, Error, Fault, Job, PassGate, PassGuard, Profiled, Reshape,
-    Result, Started, Watermark, admitted, alone, empty, forwards,
+    Result, Started, Watermark, alone, empty, forwards,
 };
 use crate::batch::{BatchOutput, ScheduleOutput};
 use crate::profiling;
@@ -63,6 +63,101 @@ struct StampLanding {
     settled: Event<Pending>,
     outcome: Arc<Mutex<Option<Result<()>>>>,
     queue: Arc<Queue>,
+}
+
+/// The block copies a batch started, for the rank's copy lander to observe ([`Thread::copy_lander`]):
+/// the number of the batch they started with, which names the set, and their pending work.
+struct CopyLanding {
+    set: u64,
+    copied: Event<Pending>,
+    ends: Arc<CopyEnds>,
+    queue: Arc<Queue>,
+}
+
+impl CopyLanding {
+    /// Waits until the device ran the set's copies, publishes its end, and resumes every job
+    /// parked for it.
+    fn land(self) {
+        let ok = match self.copied.wait() {
+            Ok(_) => true,
+            Err(error) => {
+                tracing::error!(
+                    set = self.set,
+                    %error,
+                    "the block copies that started with a batch did not end on the device; they \
+                     are reported failed"
+                );
+                false
+            }
+        };
+        for id in self.ends.publish(self.set, ok) {
+            self.queue.resume(ParkKey::Copies(id));
+        }
+    }
+}
+
+/// The end of the rank's block copies, published under the number of the batch each set started
+/// with ("Copies" in the module documentation of [`crate::worker`]): by the copy lander once it
+/// observed the set's pending work, or by the worker as it starts a set that issued nothing on a
+/// device.
+#[derive(Default)]
+struct CopyEnds(Mutex<Ends>);
+
+#[derive(Default)]
+struct Ends {
+    /// The sets that ended, each with whether the device ran its copies, until their last
+    /// `Finish` was applied.
+    ended: BTreeMap<u64, bool>,
+    /// The jobs parked until sets ended: the sets each still waits for, and its
+    /// [`ParkKey::Copies`].
+    waiting: Vec<(Vec<u64>, u64)>,
+}
+
+impl CopyEnds {
+    /// The set started with batch `set` ended, `ok` when the device ran its copies. Returns the
+    /// keys of the parked jobs that waited for it and for no other set.
+    fn publish(&self, set: u64, ok: bool) -> Vec<u64> {
+        let mut ends = service::lock(&self.0);
+        ends.ended.insert(set, ok);
+
+        let mut resumed = Vec::new();
+        ends.waiting.retain_mut(|(sets, id)| {
+            sets.retain(|needed| *needed != set);
+            let ready = sets.is_empty();
+            if ready {
+                resumed.push(*id);
+            }
+            !ready
+        });
+        resumed
+    }
+
+    /// Whether every set of `sets` ended; when one has not, the job parked under `id` is resumed
+    /// once all have. Checked and registered under one lock with [`CopyEnds::publish`], so no end
+    /// falls between the two.
+    fn ended_or_wait(&self, sets: &BTreeSet<u64>, id: u64) -> bool {
+        let mut ends = service::lock(&self.0);
+        let missing: Vec<u64> = sets
+            .iter()
+            .copied()
+            .filter(|set| !ends.ended.contains_key(set))
+            .collect();
+        if missing.is_empty() {
+            return true;
+        }
+        ends.waiting.push((missing, id));
+        false
+    }
+
+    /// Whether the device failed to run the copies of the ended set `set`.
+    fn failed(&self, set: u64) -> bool {
+        service::lock(&self.0).ended.get(&set) == Some(&false)
+    }
+
+    /// Forgets the end of `set`, whose last copy was reported.
+    fn forget(&self, set: u64) {
+        service::lock(&self.0).ended.remove(&set);
+    }
 }
 
 /// The worker thread's state: the runners and the tables nothing else touches, and what the
@@ -120,8 +215,17 @@ pub(super) struct Thread {
     /// [`Job::Stamp`] so lends never spin or stall the worker thread behind an in-flight forward.
     /// Spawned lazily on the first pending settle event.
     stamp_lander: Option<crate::runner::Lander<StampLanding>>,
-    /// Monotonic key assigned to parked [`Job::FinishStamp`] jobs.
+    /// Monotonic key assigned to parked [`Job::FinishStamp`] and [`Job::Copied`] jobs.
     next_stamp: u64,
+    /// The thread that observes the end of the block copies the rank started beside its batches
+    /// and publishes it in [`Thread::ends`]. Spawned lazily with the first copy.
+    copy_lander: Option<crate::runner::Lander<CopyLanding>>,
+    /// The end of the rank's block copies, as the copy lander publishes it.
+    ends: Arc<CopyEnds>,
+    /// Every block copy the rank started whose `Finish` it has not applied, by the number of the
+    /// request its `Copy` responds to: the number of the batch it started with, which names its
+    /// set, and whether its runner issued it.
+    copying: HashMap<u64, (u64, bool)>,
     /// The rank's statement of the steps it has in flight, by which background driver calls of
     /// the process enter in the slack between its launches ([`platform::step_slack`]).
     launcher: platform::step_slack::Launcher,
@@ -260,6 +364,9 @@ impl Thread {
             nvtx_ranges,
             stamp_lander: None,
             next_stamp: 0,
+            copy_lander: None,
+            ends: Arc::new(CopyEnds::default()),
+            copying: HashMap::new(),
             launcher: platform::step_slack::Launcher::new(),
             step_times: HashMap::new(),
         }
@@ -457,6 +564,7 @@ impl Thread {
         let groups = std::mem::take(&mut self.groups);
         let capturer = self.capturer.take();
         let stamp_lander = self.stamp_lander.take();
+        let copy_lander = self.copy_lander.take();
         let readiness = Arc::clone(&self.readiness);
         let mut sticky = self.sticky.take();
 
@@ -484,6 +592,7 @@ impl Thread {
                 runners,
                 capturer,
                 stamp_lander,
+                copy_lander,
                 members,
                 groups,
                 readiness,
@@ -497,6 +606,7 @@ impl Thread {
         // block `ncclCommDestroy` waiting for its NCCL graph user-object callback.
         readiness.shutdown();
         drop(stamp_lander);
+        drop(copy_lander);
         drop(capturer);
         drop(runners);
 
@@ -649,16 +759,13 @@ impl Thread {
             return Err(failure.error);
         }
 
-        // The failure states the work it failed in, which its settlement no longer is. A `Finish`
-        // that gives a copy up is stamped with the job's number, or for an expert join with the
-        // last number the rank launched before it failed.
+        // The failure states the work it failed in, which its settlement no longer is.
         let error = match self.queue.turn() {
             Some(activity) => Error::in_flight(activity, failure.error),
             None => failure.error,
         };
         Ok(Turn::Continue(Job::Settle {
             sequence,
-            stamp: sequence.unwrap_or(self.numbered.launched()),
             error: Box::new(error),
             copies: failure.copies,
         }))
@@ -770,6 +877,8 @@ impl Thread {
                 self.tables.advance(position);
                 Ok(self.stamp(requests)?)
             }
+            // The copies the stamp's `Finish`es name ended: it is applied now.
+            Job::Copied { id: _, requests } => Ok(self.stamp(requests)?),
             Job::FinishStamp {
                 id: _,
                 requests,
@@ -861,17 +970,13 @@ impl Thread {
             }
             Job::Settle {
                 sequence,
-                stamp,
                 error,
                 copies,
             } => {
                 let background = handed(background)?;
-                Err(Failure::from(self.settle(
-                    background,
-                    (sequence, stamp),
-                    *error,
-                    copies,
-                )))
+                Err(Failure::from(
+                    self.settle(background, sequence, *error, copies),
+                ))
             }
         }
     }
@@ -961,8 +1066,29 @@ impl Thread {
     /// settled on the stream ahead of table updates ([`Runner::settle_slot`]); if the settle event
     /// is still pending on the device, its wait runs off the worker thread on
     /// [`Self::stamp_lander`] so subsequent batches execute without queueing behind it.
+    ///
+    /// A `Finish` that names a block copy the rank started is applied only once the copy ended on
+    /// the device: the stamp waits whole, parked as [`Job::Copied`] off the worker's way, until
+    /// the copy lander published the end of every set its `Finish`es name. Such a `Finish` is
+    /// stamped with the batch its copy started with (the buffer pool's copy ends with that batch's
+    /// stamp, R3), and states the copy failed when its runner did not issue it or the device did
+    /// not run it.
     fn stamp(&mut self, mut requests: Vec<Request>) -> Result<ControlFlow<Ended, Job>> {
         let group = self.tables.group();
+
+        // The sets whose copies a `Finish` of the stamp waits for.
+        let needed: BTreeSet<u64> = requests
+            .iter()
+            .filter_map(|request| match request {
+                Request::Finish { copy, .. } => self.copying.get(&copy.0).map(|(set, _)| *set),
+                _ => None,
+            })
+            .collect();
+        let id = self.next_stamp;
+        if !needed.is_empty() && !self.ends.ended_or_wait(&needed, id) {
+            self.next_stamp += 1;
+            return Ok(ControlFlow::Continue(Job::Copied { id, requests }));
+        }
 
         // Batch state-ring settling across all `Request::Lend`s in this stamp call: a single
         // lend settles its one slot (`Some(slot)`), while a multi-request cutover lend wave
@@ -991,8 +1117,36 @@ impl Thread {
         // already enqueued on the runner's stream ahead of any subsequent batch's `sync_tables` or
         // slot reuse, and `Request::Lend` is only returned to the pool once `settled` completes.
         for request in &mut requests {
+            // The first `Finish` the rank applies for a copy it started states the copy's end to
+            // the tables first, as the copy ran or did not: a scheduler's give-up that crosses a
+            // copy that ran keeps the copy's destinations for the pool's answer to whichever
+            // `Finish` it takes first, and a `Finish` applied again changes nothing.
+            let started = match request {
+                Request::Finish { copy, ok, .. } => match self.copying.remove(&copy.0) {
+                    Some((set, issued)) => {
+                        let ran = issued && !self.ends.failed(set);
+                        self.tables.apply_request(&Request::Finish {
+                            copy: *copy,
+                            ok: ran,
+                            after: Vec::new(),
+                        })?;
+                        *ok &= ran;
+                        Some(set)
+                    }
+                    None => None,
+                },
+                _ => None,
+            };
             self.tables.apply_request(request)?;
-            add_stamp(request, group, self.numbered.launched());
+            match started {
+                Some(set) => {
+                    add_stamp(request, group, set);
+                    if !self.copying.values().any(|(other, _)| *other == set) {
+                        self.ends.forget(set);
+                    }
+                }
+                None => add_stamp(request, group, self.numbered.launched()),
+            }
         }
 
         if settled.is_complete()? {
@@ -1037,19 +1191,19 @@ impl Thread {
     }
 
     /// Executes `batch`, numbered `sequence` unless it is an expert join, through the runner that
-    /// serves its phase: the tables' changes go to every runner first, and the queued copies the
-    /// copy budget admits start with a numbered batch every rank of the group runs. The batch
-    /// reads the tables behind the group's table job numbered `tables`, which the rank applied:
-    /// it carries the moves and starts the copies queued up to that job, the same on every rank
-    /// whatever later table job a rank applied already. Returns the
-    /// output and the stamped `Finish` of each copy that ran, or, when the runner started the
-    /// batch's host work ([`Runner::start`]), the batch's remainder, which waits for that work.
-    /// A batch with no rows and a host batch mark no step: their runner runs no forward.
+    /// serves its phase: the tables' changes go to every runner first, and every queued copy
+    /// starts with a numbered batch every rank of the group runs. The batch reads the tables
+    /// behind the group's table job numbered `tables`, which the rank applied: it carries the
+    /// moves and starts the copies queued up to that job, the same on every rank whatever later
+    /// table job a rank applied already. Returns the output and the start of each copy that
+    /// started with it ([`Thread::started`]), or, when the runner started the batch's host work
+    /// ([`Runner::start`]), the batch's remainder, which waits for that work. A batch with no rows
+    /// and a host batch mark no step: their runner runs no forward.
     ///
     /// # Errors
     ///
-    /// What fails the batch, with the copies that started with it, whose `Finish { ok: false }`
-    /// its settlement carries ([`Thread::settle`]).
+    /// What fails the batch, with the copies that started with it, whose starts its settlement
+    /// carries ([`Thread::settle`]).
     fn execute(
         &mut self,
         batch: Arc<ScheduleOutput>,
@@ -1147,10 +1301,11 @@ impl Thread {
             }
         }
 
-        let mut copies = if sequence.is_some() && !is_alone {
-            self.start_copies(index, (batch.copy_budget, tables), written)
-        } else {
-            Started::written(written)
+        let copies = match sequence {
+            Some(sequence) if !is_alone => {
+                Started::new(self.start_copies(index, (sequence, tables)), written)
+            }
+            _ => Started::written(written),
         };
         service::span::interval(
             service::span::Stage::Prepare,
@@ -1178,7 +1333,7 @@ impl Thread {
             });
 
             let launching = Instant::now();
-            match self.runners[index].start(&batch, &self.tables, &mut copies.copied, resume) {
+            match self.runners[index].start(&batch, &self.tables, resume) {
                 Ok(false) => {}
                 Ok(true) => {
                     // The step is in flight: the device is predicted to end it as long after its
@@ -1223,13 +1378,13 @@ impl Thread {
     /// Ends `batch`, numbered `sequence`, whose runner returned `output`, the observed end of
     /// its own work, with `started`, the copies that started with it and the table writes before
     /// it; the batch waited `queued.0` in the queue, and its first turn began at `queued.1`.
-    /// Returns the output and the stamped `Finish` of each copy, with the batch's observed end.
+    /// Returns the output, the start of each copy ([`Thread::started`]) and the stamped `Moved`
+    /// of each move it carried, with the batch's observed end. The copies' end is not waited for.
     ///
     /// # Errors
     ///
-    /// The runner's failure, or a wait for the copies, the writes or the moves that failed,
-    /// with the copies, whose `Finish { ok: false }` the batch's settlement carries
-    /// ([`Thread::settle`]).
+    /// The runner's failure, or a wait for the writes or the moves that failed, with the copies,
+    /// whose starts the batch's settlement carries ([`Thread::settle`]).
     fn ended(
         &mut self,
         batch: &ScheduleOutput,
@@ -1238,20 +1393,15 @@ impl Thread {
         started: Started,
         (queued, turned): (Duration, Instant),
     ) -> std::result::Result<Ended, Failure> {
-        let Started {
-            copies,
-            copied,
-            written,
-        } = started;
+        let Started { copies, written } = started;
 
-        // The batch's end is the runner's observed end of its work joined with every other work
-        // the batch carried, observed in one wait: the table writes and resets on each runner's
-        // stream, the copies that started with it (unless its runner's lander observed them), and
-        // the copies of its page moves. The buffer pool gives out what any of them addressed only
-        // once the batch ended.
+        // The batch's end is the runner's observed end of its work joined with the work the batch
+        // depends on, observed in one wait: the table writes and resets on each runner's stream,
+        // and the copies of its page moves, which it reads the pages at. The block copies that
+        // started with it are no part of it: nothing the batch reads is their destination, and
+        // their end is observed by the copy lander and reported by the copy's `Finish`.
         let output = output.and_then(|output| {
             let mut pending = written;
-            pending.join(copied.unwrap_or_else(Event::empty));
             if let Some(carried) = self.moved.get_mut(&sequence) {
                 for move_copy in std::mem::take(&mut carried.copies) {
                     pending.join(move_copy);
@@ -1269,8 +1419,8 @@ impl Thread {
             Err(error) => return Err(Failure { error, copies }),
         };
 
-        // The batch ended, and the copies and moves with it.
-        let mut finished = self.finish(copies, sequence)?;
+        // The batch ended, and the moves with it; the copies run on.
+        let mut finished = Self::started(copies);
         let carried = self.moved.remove(&sequence).unwrap_or_default();
         finished.extend(carried.moved);
 
@@ -1355,42 +1505,35 @@ impl Thread {
         }
     }
 
-    /// The `Finish` of each of `copies`, which started with the batch numbered `sequence` that
-    /// just ended, each `ok` as stated: it was issued, and the batch was served. Each is applied
-    /// to the tables, as every `Finish` is, and stamped with that batch, whose end covers the
-    /// copy: a later batch may already be in flight on the rank ([`Runner::start`]), and the
-    /// copy's end does not wait for it.
-    fn finish(&mut self, copies: Vec<(RequestId, bool)>, sequence: u64) -> Result<Vec<Request>> {
-        let group = self.tables.group();
-        let mut finished = Vec::with_capacity(copies.len());
-
-        for (copy, ok) in copies {
-            let mut finish = Request::Finish {
+    /// The start of each of `copies`, which started with a batch, `ok` as stated (its runner
+    /// issued it): its `Finish`, neither applied nor stamped. A batch returns these with its
+    /// output; the executor hands them back to the group as a stamp, which every rank applies once
+    /// the copy ended on its device ([`Thread::stamp`]), and that stamp returns the copy's
+    /// `Finish` to the buffer pool.
+    fn started(copies: Vec<(RequestId, bool)>) -> Vec<Request> {
+        copies
+            .into_iter()
+            .map(|(copy, ok)| Request::Finish {
                 copy,
                 ok,
                 after: Vec::new(),
-            };
-            self.tables.apply_request(&finish)?;
-            add_stamp(&mut finish, group, sequence);
-            finished.push(finish);
-        }
-        Ok(finished)
+            })
+            .collect()
     }
 
     /// Settles `error`, the failure of a job of the rank, the group's job numbered `sequence` when
     /// it is a numbered one, after `copies` started with it ([`Job::Settle`]).
     ///
-    /// Once the device has passed everything the rank issued, the copies and the copies of the
-    /// moves carried with the job included ([`Thread::quiesce`]), each copy is reported failed:
-    /// its result is unknown, and the scheduler learns it with the job instead of at its bound.
-    /// The failure then carries their `Finish { ok: false }`, stamped `stamp`, and the moves'
-    /// `Moved` ([`Error::Copies`]), and the job's number ends. While the device's progress is
-    /// unknown it carries none: the job stays open, the group's `completed` stays below it, and
-    /// whatever later gives the copies up is covered by a stamp no lower than the job's.
+    /// Once the device has passed everything the rank issued, the copies of the moves carried
+    /// with the job included ([`Thread::quiesce`]), the failure carries the start of each copy
+    /// ([`Thread::started`]), which runs on and is reported by its own `Finish` once it ended,
+    /// and the moves' `Moved` ([`Error::Copies`]), and the job's number ends. While the device's
+    /// progress is unknown it carries none: the job stays open, and the group's `completed`
+    /// stays below it.
     fn settle(
         &mut self,
         background: &Background,
-        (sequence, stamp): (Option<u64>, u64),
+        sequence: Option<u64>,
         error: Error,
         copies: Vec<(RequestId, bool)>,
     ) -> Error {
@@ -1415,22 +1558,16 @@ impl Thread {
         let error = if copies.is_empty() && !carries {
             error
         } else {
-            // Applying a `Finish` that gives a copy up cannot be refused.
-            let given_up = copies.into_iter().map(|(copy, _)| (copy, false)).collect();
-            match self.finish(given_up, stamp) {
-                Ok(mut finished) => {
-                    // The device ran each move's copy (`quiesce`): its entries name the new
-                    // place, and it is reported as carried out.
-                    let carried = sequence
-                        .and_then(|sequence| self.moved.remove(&sequence))
-                        .unwrap_or_default();
-                    finished.extend(carried.moved);
-                    Error::Copies {
-                        error: Box::new(error),
-                        finished,
-                    }
-                }
-                Err(_) => error,
+            let mut finished = Self::started(copies);
+            // The device ran each move's copy (`quiesce`): its entries name the new place, and it
+            // is reported as carried out.
+            let carried = sequence
+                .and_then(|sequence| self.moved.remove(&sequence))
+                .unwrap_or_default();
+            finished.extend(carried.moved);
+            Error::Copies {
+                error: Box::new(error),
+                finished,
             }
         };
 
@@ -1538,26 +1675,24 @@ impl Thread {
         carried.copies.extend(completion);
     }
 
-    /// Starts, for the batch runner `index` runs next, the oldest copies no batch has started
-    /// that the group's table jobs up to `through` queued and the batch's copy budget `budget`
-    /// admits, each on the runner whose memory holds it
-    /// ([`Thread::copier`]). Returns the copies with whether each was issued and the pending work
-    /// of those issued, with `written`, the table writes before the batch: a copy its runner
-    /// cannot issue, or that no runner maps, is reported failed, and the batch still runs.
+    /// Starts, beside the batch numbered `sequence` that runner `index` runs next, every copy no
+    /// batch has started that the group's table jobs up to `through` queued, each on the runner
+    /// whose memory holds it ([`Thread::copier`]), and hands their pending work to the copy
+    /// lander, which publishes their end as the set `sequence` ([`CopyEnds`]). Returns the copies
+    /// with whether each was issued: a copy its runner cannot issue, or that no runner maps, is
+    /// reported failed once the set ended, and the batch still runs.
     fn start_copies(
         &mut self,
         index: usize,
-        (budget, through): (u64, u64),
-        written: Event<Pending>,
-    ) -> Started {
-        // The queue's order, each copy's bytes over the group and the table job the batch reads
-        // the tables behind are the same on every rank, so every rank starts the same copies
-        // with this batch.
-        let queued = self.tables.queued_copies(through).map(|(_, bytes)| bytes);
-        let admitted = admitted(queued, budget);
-        let copies: Vec<BlockCopy> = std::iter::from_fn(|| self.tables.start_copy(through))
-            .take(admitted)
-            .collect();
+        (sequence, through): (u64, u64),
+    ) -> Vec<(RequestId, bool)> {
+        // The queue's order and the table job the batch reads the tables behind are the same on
+        // every rank, so every rank starts the same copies with this batch.
+        let copies: Vec<BlockCopy> =
+            std::iter::from_fn(|| self.tables.start_copy(through)).collect();
+        if copies.is_empty() {
+            return Vec::new();
+        }
 
         // Each copy's request, its runner, and whether a runner can run it. A copy without runs
         // lies in other ranks' memory and asks nothing of this rank.
@@ -1614,17 +1749,58 @@ impl Thread {
             issued.insert(runner, result.is_ok());
         }
 
-        let started = routes
+        let started: Vec<(RequestId, bool)> = routes
             .into_iter()
             .map(|(request, runner, runs)| {
                 let ok = runs && runner.is_none_or(|runner| issued.get(&runner) == Some(&true));
                 (request, ok)
             })
             .collect();
-        Started {
-            copies: started,
-            copied: Some(copied),
-            written,
+        for &(request, ok) in &started {
+            self.copying.insert(request.0, (sequence, ok));
+        }
+        self.land_copies(sequence, copied);
+        started
+    }
+
+    /// Hands `copied`, the pending work of the copies that started with the batch numbered `set`,
+    /// to the copy lander, which observes it apart from every batch and publishes its end. Work
+    /// that holds nothing (copies of a rank that issues nothing on a device, and holds no memory
+    /// for them) ended as it was issued, and its end is published here. A lander that cannot start or has
+    /// stopped leaves the observation to this thread, which waits for the copies here: their end
+    /// must be published for their `Finish` to be reported.
+    fn land_copies(&mut self, set: u64, copied: Event<Pending>) {
+        let landing = CopyLanding {
+            set,
+            copied,
+            ends: Arc::clone(&self.ends),
+            queue: Arc::clone(&self.queue),
+        };
+        if landing.copied.holds_nothing() {
+            landing.land();
+            return;
+        }
+        if self.copy_lander.is_none() {
+            match crate::runner::Lander::spawn(
+                &format!("worker-{}-copies", self.rank),
+                "starting the worker's copy lander",
+                CopyLanding::land,
+            ) {
+                Ok(lander) => self.copy_lander = Some(lander),
+                Err(error) => tracing::error!(
+                    device = ?self.device,
+                    %error,
+                    "the copy lander did not start; the worker observes the copies' end itself"
+                ),
+            }
+        }
+
+        let refused = match &self.copy_lander {
+            Some(lander) => lander.submit(landing).err().map(|landing| *landing),
+            None => Some(landing),
+        };
+        if let Some(landing) = refused {
+            landing.land();
         }
     }
 

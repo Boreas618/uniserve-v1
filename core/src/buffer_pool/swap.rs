@@ -44,6 +44,23 @@ use crate::collections::{lemma_seq_sum_at, lemma_seq_sum_push, seq_sum};
 
 verus! {
 
+/// The reservation the host blocks of `class` take their units from, as `reservations`
+/// (`(class, reservation)`) names it.
+fn reservation_of(reservations: &[(u8, u64)], class: u8) -> (res: Option<u64>) {
+    let mut i: usize = 0;
+    while i < reservations.len()
+        invariant
+            0 <= i <= reservations@.len(),
+        decreases reservations@.len() - i,
+    {
+        if reservations[i].0 == class {
+            return Some(reservations[i].1);
+        }
+        i = i + 1;
+    }
+    None
+}
+
 /// One position of a swap's plan: the class and position, the device block it names, the host
 /// region and units of its class's host copy, the host parts the copy writes, and for a shared
 /// block the key of its session's host copy with whether that copy already exists.
@@ -604,9 +621,16 @@ impl BufferPool {
         }
     }
 
-    /// See [`crate::storage::Request::SwapOut`].
+    /// See [`crate::storage::Request::SwapOut`]: the host blocks of a class `reservations` names
+    /// take their units from that reservation of the session's alone.
     #[verifier::spinoff_prover]
-    pub(crate) fn swap_out(&mut self, queue: QueueId, id: RequestId, owner: OwnerId) -> (res: Taken)
+    pub(crate) fn swap_out(
+        &mut self,
+        queue: QueueId,
+        id: RequestId,
+        owner: OwnerId,
+        reservations: &[(u8, u64)],
+    ) -> (res: Taken)
         requires
             old(self).inv(),
             !old(self).workload.copies.dom_spec().contains((queue, id)),
@@ -699,8 +723,12 @@ impl BufferPool {
         {
             if !items[ti].reused {
                 let encoding = self.topology.representation(client, items[ti].class);
+                let held_by = match reservation_of(reservations, items[ti].class) {
+                    Some(number) => Some((client, number)),
+                    None => None,
+                };
                 let got = self.obtain(
-                    items[ti].region,
+                    (items[ti].region, held_by),
                     items[ti].class,
                     encoding,
                     1,

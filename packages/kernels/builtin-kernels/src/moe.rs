@@ -43,10 +43,6 @@ pub(crate) const TILE_TOKENS: [usize; 5] = [8, 16, 32, 64, 128];
 /// row maxima alone (`mUseDeepSeekFp8 = false` here), and the entry refuses a shorter one.
 pub(crate) const GEMM_WORKSPACE: usize = 65_536;
 
-/// The imbalance FlashInfer's tile choice allows the busiest expert over the even split of the
-/// routes (`flashinfer.utils.calculate_tile_tokens_dim`), as a ratio of tenths: 1.3.
-const IMBALANCE_TENTHS: usize = 13;
-
 /// The dynamic shared memory one block of a per-route kernel may take without opting in.
 const ROUTES_SHARED: usize = 48 * 1024;
 
@@ -240,51 +236,183 @@ enum Tactic {
     },
 }
 
-/// The tactic of a step of `tokens` rows, `top` routes each, over `held` experts of `width`
-/// columns and `hidden` features.
-///
-/// The tile is [`token_tile`]'s among the tiles the library holds BF16 kernels of for these
-/// extents: its kernels of 64 or more rows run in clusters of two alone ([`cluster`]), so over
-/// extents no cluster fills the largest tile is 32.
+/// The tactic of a step of `tokens` rows, `top` routes each, over `held` of a block's `experts`
+/// experts of `width` columns and `hidden` features, whose tiles cost what `cost` states.
 ///
 /// A step with fewer than one route per expert on average (`routes < held`) would run the
 /// smallest 8-row tile mostly empty and pay a sort and a combine for it: it takes the per-route
-/// products (`routes.cu`), where their shared memory holds the step's rows.
-fn tactic(tokens: usize, top: usize, held: usize, (width, hidden): (usize, usize)) -> Tactic {
+/// products (`routes.cu`), where their shared memory holds the step's rows. Any other step takes
+/// the routed tile products at the tile [`token_tile`] expects to cost least among
+/// [`bf16_tiles`].
+///
+/// # Errors
+///
+/// What `cost` refuses (a device whose throughput the hardware description does not state).
+fn tactic(
+    tokens: usize,
+    top: usize,
+    (experts, held): (usize, usize),
+    (width, hidden): (usize, usize),
+    cost: impl FnOnce() -> Result<TileCost>,
+) -> Result<Tactic> {
     let routes = tokens * top;
     if routes < held && staged(top, (width, hidden)) {
-        return Tactic::Routes;
+        return Ok(Tactic::Routes);
     }
 
-    let tiles = match clustered((width, hidden)) {
-        true => &TILE_TOKENS[..],
-        false => &TILE_TOKENS[..3],
-    };
-    let tile = token_tile(routes, held, tiles);
+    let tile = token_tile(routes, experts, bf16_tiles((width, hidden)), cost()?);
     let cluster = cluster(tile, (width, hidden));
 
-    Tactic::Tiles { tile, cluster }
+    Ok(Tactic::Tiles { tile, cluster })
 }
 
-/// The sort's token tile of a step of `routes` routes over `held` experts, among `tiles`
-/// (ascending): FlashInfer's choice (`flashinfer.utils.calculate_tile_tokens_dim`), the routes
-/// the busiest expert is expected to take — the even split `routes / held` scaled by
-/// [`IMBALANCE_TENTHS`] and rounded up to a power of two — or the largest tile when it takes
-/// more. Sizing against `held` (rank-local experts) preserves wider MMA tiles and 2-CTA cluster
-/// execution (`tile >= 64`) on memory-bandwidth-bound quantized MoE blocks, avoiding weight
-/// re-reads when Zipfian routing skew sends many tokens to a single held expert.
+/// The token tiles the library holds BF16 kernels of for experts of `width` columns and `hidden`
+/// features: its kernels of 64 or more rows run in clusters of two alone ([`cluster`]), so over
+/// extents no cluster fills the largest tile is 32.
+fn bf16_tiles((width, hidden): (usize, usize)) -> &'static [usize] {
+    match clustered((width, hidden)) {
+        true => &TILE_TOKENS[..],
+        false => &TILE_TOKENS[..3],
+    }
+}
+
+/// What one token tile of a routed product costs the device, in seconds: one pass over its
+/// expert's weights, which every tile of the expert reads whole whatever its rows, and the
+/// arithmetic of each of its rows, a row of padding as much as a route's. A step's products at
+/// tile `t` cost `Σ_e ⌈r_e / t⌉ · (pass + t · row)` over the routes `r_e` each held expert takes:
+/// the products of a decode step read every held expert's weights at least once, and a larger
+/// tile reads an expert's weights fewer times at the price of rows of padding.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TileCost {
+    /// The seconds one pass over an expert's weights takes at the device memory's bandwidth.
+    pass: f64,
+    /// The seconds one row's multiply-adds take at the tensor cores' dense throughput.
+    row: f64,
+}
+
+/// The operand format of a routed product's arithmetic, whose tensor-core throughput its rows
+/// cost ([`TileCost::of`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Operands {
+    Bf16,
+    Nvfp4,
+}
+
+impl TileCost {
+    /// The cost of a tile of a block whose `held` experts' weights are the tensors `weights`
+    /// (every byte of them, block scales included), whose products take `row_macs`
+    /// multiply-adds a row in `operands`, on the rank's device (`compute::properties`).
+    ///
+    /// # Errors
+    ///
+    /// A device whose properties state no bandwidth, or no throughput of `operands`.
+    pub(crate) fn of(
+        weights: &[&Tensor],
+        held: usize,
+        row_macs: usize,
+        operands: Operands,
+    ) -> Result<Self> {
+        let properties = compute::properties()?;
+        let throughput = match operands {
+            Operands::Bf16 => properties.bf16_throughput,
+            Operands::Nvfp4 => properties.nvfp4_throughput,
+        };
+        let (Some(throughput), bandwidth @ 1..) = (throughput, properties.memory_bandwidth) else {
+            return Err(Error::new(format!(
+                "a routed product's tile is chosen by its cost, and the device of capability \
+                 {:?} states {} bytes a second of bandwidth and {throughput:?} {operands:?} \
+                 multiply-adds a second",
+                properties.capability, properties.memory_bandwidth
+            )));
+        };
+
+        let bytes: usize = weights
+            .iter()
+            .map(|weight| numel(&weight.shape()) * weight.dtype().size())
+            .sum();
+        Ok(Self {
+            pass: bytes as f64 / held.max(1) as f64 / bandwidth as f64,
+            row: row_macs as f64 / throughput as f64,
+        })
+    }
+
+    /// The cost of a BF16 block's tile: its `up_gate` and `down` stacks over `held` experts of
+    /// `width` columns and `hidden` features, `3 · width · hidden` multiply-adds a row (the gated
+    /// first product's `2 · width` rows and the second's `hidden`).
+    fn bf16(stacks: [&Tensor; 2], held: usize, (width, hidden): (usize, usize)) -> Result<Self> {
+        Self::of(&stacks, held, 3 * width * hidden, Operands::Bf16)
+    }
+
+    /// The cost of a tile of `rows` rows.
+    fn tile(self, rows: usize) -> f64 {
+        self.pass + rows as f64 * self.row
+    }
+}
+
+/// The token tile of a step of `routes` routes over a block of `experts` experts, among `tiles`
+/// (ascending), chosen before the step's routing is known: the tile of the least expected cost
+/// `E[⌈R/t⌉] · cost.tile(t)` for each held expert, where an expert's routes `R` are
+/// `Binomial(routes, 1/experts)`, every route taking each expert alike. Ties take the smaller
+/// tile. Every held expert's expectation is the same, so their number scales every tile's cost
+/// alike and does not enter the choice.
 ///
 /// The choice reads the bucket's extents alone, never the routing, so every replay of a
 /// captured step launches the modules its capture compiled.
-pub(crate) fn token_tile(routes: usize, held: usize, tiles: &[usize]) -> usize {
-    let even = routes / held.max(1);
-    let busiest = (even * IMBALANCE_TENTHS / 10).max(1).next_power_of_two();
-    let largest = tiles[tiles.len() - 1];
-    tiles
-        .iter()
-        .copied()
-        .find(|tile| *tile >= busiest)
-        .unwrap_or(largest)
+pub(crate) fn token_tile(routes: usize, experts: usize, tiles: &[usize], cost: TileCost) -> usize {
+    let expected = expected_tiles(routes, experts, tiles);
+    let mut chosen = (tiles[0], f64::INFINITY);
+    for (&tile, expected) in tiles.iter().zip(expected) {
+        let tile_cost = expected * cost.tile(tile);
+        if tile_cost < chosen.1 {
+            chosen = (tile, tile_cost);
+        }
+    }
+    chosen.0
+}
+
+/// `E[⌈R/t⌉]` for each tile `t` of `tiles` (ascending), for `R ~ Binomial(routes, 1/experts)`:
+/// the tiles one expert's routes fill on average when `routes` routes each take one of `experts`
+/// experts alike. Summed exactly over the distribution's terms from `R = 0` until, past its mean,
+/// a term no longer changes the sum in double precision. The expectations of a step's extents are
+/// kept for the life of the instance: every layer of a step asks for the same ones.
+fn expected_tiles(routes: usize, experts: usize, tiles: &[usize]) -> Vec<f64> {
+    type Key = (usize, usize, Vec<usize>);
+    thread_local! {
+        static EXPECTED: std::cell::RefCell<std::collections::HashMap<Key, Vec<f64>>> =
+            std::cell::RefCell::default();
+    }
+    let key = (routes, experts, tiles.to_vec());
+    if let Some(expected) = EXPECTED.with(|memo| memo.borrow().get(&key).cloned()) {
+        return expected;
+    }
+
+    let mut expected = vec![0.0; tiles.len()];
+    if experts <= 1 {
+        // Every route takes the one expert.
+        for (sum, &tile) in expected.iter_mut().zip(tiles) {
+            *sum = routes.div_ceil(tile) as f64;
+        }
+    } else if routes > 0 {
+        let p = 1.0 / experts as f64;
+        let n = routes as f64;
+        let log_odds = (p / (1.0 - p)).ln();
+        // `ln P(R = 0) = n · ln(1 − p)`, then `P(R = k + 1) / P(R = k) = (n − k) p / ((k + 1)(1 − p))`.
+        let mut log_term = n * (-p).ln_1p();
+        for k in 0..=routes {
+            let term = log_term.exp();
+            let densest = term * k.div_ceil(tiles[0]) as f64;
+            if k as f64 > n * p && expected[0] + densest == expected[0] {
+                break;
+            }
+            for (sum, &tile) in expected.iter_mut().zip(tiles) {
+                *sum += term * k.div_ceil(tile) as f64;
+            }
+            log_term += ((n - k as f64) / (k as f64 + 1.0)).ln() + log_odds;
+        }
+    }
+
+    EXPECTED.with(|memo| memo.borrow_mut().insert(key, expected.clone()));
+    expected
 }
 
 /// Whether a block of experts of `width` columns and `hidden` features fills the MMA of a
@@ -618,7 +746,9 @@ impl Kernel<FusedMoe> for Experts {
                      features and its {top} routes' {width} columns in {ROUTES_SHARED} bytes"
                 )));
             }
-            _ => tactic(tokens, top, held, (width, hidden)),
+            _ => tactic(tokens, top, (a.experts, held), (width, hidden), || {
+                TileCost::bf16([a.up_gate, a.down], held, (width, hidden))
+            })?,
         };
         match tactic {
             Tactic::Routes => routes(a, (tokens, top, held), (width, hidden)),
@@ -1147,7 +1277,8 @@ fn chosen_shared(
     (width, hidden, shared_k): (usize, usize, usize),
 ) -> Result<()> {
     let down_shared_smem = ((top * width + shared_k) * 2 + top * 8 + 4 + 15) & !15;
-    if tactic(tokens, top, held, (width, hidden)) == Tactic::Routes
+    let cost = || TileCost::bf16([b.up_gate, b.down], held, (width, hidden));
+    if tactic(tokens, top, (b.experts, held), (width, hidden), cost)? == Tactic::Routes
         && shared_k.is_multiple_of(8)
         && down_shared_smem <= ROUTES_SHARED
     {
@@ -1221,7 +1352,9 @@ impl Kernel<SparseExperts> for SparseExpertsKernel {
             first: a.first,
         };
 
-        if let Tactic::Tiles { tile, cluster } = tactic(tokens, top, held, (width, hidden))
+        let cost = || TileCost::bf16([a.up_gate, a.down], held, (width, hidden));
+        if let Tactic::Tiles { tile, cluster } =
+            tactic(tokens, top, (a.experts, held), (width, hidden), cost)?
             && combines_shared(&block, a.out, (tokens, top), (hidden, shared_k))
         {
             // The fused 8-CTA Hopper/Blackwell cluster top-k and sort where hardware capability
@@ -1342,7 +1475,9 @@ impl Kernel<RoutedExperts> for RoutedExpertsKernel {
             return Ok(());
         }
 
-        if let Tactic::Tiles { tile, cluster } = tactic(tokens, top, held, (width, hidden))
+        let cost = || TileCost::bf16([a.up_gate, a.down], held, (width, hidden));
+        if let Tactic::Tiles { tile, cluster } =
+            tactic(tokens, top, (a.experts, held), (width, hidden), cost)?
             && combines_shared(&block, a.out, (tokens, top), (hidden, shared_k))
         {
             let (ids, weights, live) = (a.ids, a.weights, a.live);
@@ -1757,9 +1892,44 @@ mod tests {
     use hlse::tensor::DType;
 
     use super::{
-        ClusterHardware, SharedExpertTile, max_tiles, select_shared_expert_tile,
-        select_shared_overlap_tile, select_topk_sort_kernel,
+        ClusterHardware, SharedExpertTile, TILE_TOKENS, TileCost, expected_tiles, max_tiles,
+        select_shared_expert_tile, select_shared_overlap_tile, select_topk_sort_kernel, token_tile,
     };
+
+    #[test]
+    fn expected_tiles_are_the_binomial_expectation_of_the_tiles_filled() {
+        // One expert takes every route.
+        assert_eq!(expected_tiles(100, 1, &[8, 32]), vec![13.0, 4.0]);
+        // A tile no expert's routes can overflow is filled once by every expert that takes a
+        // route: `P(R > 0) = 1 - (1 - p)^n`.
+        let expected = expected_tiles(64, 256, &[64, 128]);
+        let taken = 1.0 - (255.0_f64 / 256.0).powi(64);
+        for filled in expected {
+            assert!((filled - taken).abs() < 1e-12, "{filled} against {taken}");
+        }
+        // Two routes over two experts: `R` is 0, 1 or 2 with probabilities 1/4, 1/2, 1/4.
+        let expected = expected_tiles(2, 2, &[1, 2]);
+        assert!((expected[0] - 1.0).abs() < 1e-12);
+        assert!((expected[1] - 0.75).abs() < 1e-12);
+    }
+
+    #[test]
+    fn the_host_tile_is_the_least_expected_cost() {
+        // A pass over an expert of 128 columns and 2048 features (1.5 MiB of BF16 weights over
+        // both products) at 8.18 TB/s, and its row of 786432 multiply-adds at 1.19e15 a second.
+        let cost = TileCost {
+            pass: 192.2e-9,
+            row: 0.66e-9,
+        };
+        // 256 rows of 8 routes over 256 experts take 8 routes an expert on average: the tile of
+        // 8 rows is filled twice by most experts, the tile of 16 rarely, and larger tiles add
+        // padding alone.
+        assert_eq!(token_tile(2048, 256, &TILE_TOKENS, cost), 16);
+        // At 4 routes an expert the smallest tile is filled about once.
+        assert_eq!(token_tile(1024, 256, &TILE_TOKENS, cost), 8);
+        // Every route on one expert fills the largest tile best.
+        assert_eq!(token_tile(4096, 1, &TILE_TOKENS, cost), 128);
+    }
 
     #[test]
     fn the_sorts_tiles_hold_the_worst_routing() {

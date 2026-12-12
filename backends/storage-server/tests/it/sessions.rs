@@ -32,8 +32,9 @@ use ::storage::{
 
 use crate::server::PutWhole as _;
 use crate::server::{
-    Running, claimed, device, engine_head, epoch_worker, head, host, key, memfd, publish, scope,
-    server_error, stand_in_program, tensor, with_stand_in, worker,
+    Running, claimed, device, engine_head, engine_head_before_reservations, epoch_worker, head,
+    host, key, memfd, publish, scope, server_error, stand_in_program, tensor, with_stand_in,
+    worker,
 };
 
 pub(crate) const PREFILL: GroupId = GroupId(0);
@@ -726,6 +727,7 @@ fn the_operator_s_list_prints_the_buffer_pool_s_blocks_groups_and_copies() {
         group: PREFILL,
         keys: vec![key(7)],
         tier: Medium::Host,
+        reservation: None,
     });
     let (responded, response) = prefill.next();
     assert!(
@@ -1946,12 +1948,15 @@ fn a_pool_s_holders_kept_as_storages_change_decide_its_tables_as_a_count_afresh(
 /// A session opened without a host tier can attach a temporary switch host region via
 /// `Request::AttachHost`, materialize its memfd via `Request::HostPart`, share the region with a
 /// second same-layout session, and release the memfd immediately when the last session detaches.
+///
+/// The heads speak a version before host region reservations, whose attachment states the
+/// units its stores need ([`engine_head_before_reservations`]).
 #[test]
 fn attach_host_part_and_detach_releases_switch_host_memory() {
     let mut server = Running::with_children(None);
     let (_daemon, claim) = claimed(&server.socket, &[1, 2]);
-    let mut head1 = engine_head(&server.socket, 1, claim);
-    let mut head2 = engine_head(&server.socket, 2, claim);
+    let mut head1 = engine_head_before_reservations(&server.socket, 1, claim);
+    let mut head2 = engine_head_before_reservations(&server.socket, 2, claim);
     let mut worker1 = Client::connect(
         &server.socket,
         Role::Worker {
@@ -2060,11 +2065,14 @@ fn attach_host_part_and_detach_releases_switch_host_memory() {
 /// A switch-time host region's parts span its whole address range but promise only its active
 /// prefix of host memory: a range larger than the host's memory is attached and its part created,
 /// and a growth of the prefix past what the host admits is refused with the bytes it lacks.
+///
+/// The heads speak a version before host region reservations, whose attachment states the
+/// units its stores need ([`engine_head_before_reservations`]).
 #[test]
 fn switch_host_region_parts_promise_their_active_prefix_not_their_range() {
     let server = Running::with_children(None);
     let (_daemon, claim) = claimed(&server.socket, &[1]);
-    let mut head = engine_head(&server.socket, 1, claim);
+    let mut head = engine_head_before_reservations(&server.socket, 1, claim);
     let mut worker = Client::connect(
         &server.socket,
         Role::Worker {
@@ -2149,17 +2157,131 @@ fn switch_host_region_parts_promise_their_active_prefix_not_their_range() {
     assert!(head.detach_host(name).unwrap());
 }
 
+/// A head of the version with reservations attaches a switch host region growing nothing, and
+/// the units its reclaim's stores take are the ones it reserves: a reservation grows the region by
+/// exactly the units the unreserved free units lack, one past the head's limit reserves nothing
+/// and states the units it lacks, and an ended reservation's units serve the next one without
+/// growth. A growth this host's memory cannot admit is refused whole with the units and bytes it
+/// lacks, growing and reserving nothing: a region of sixteen TiB a unit takes more memory with
+/// its first unit than any host holds, whatever it has available.
+#[test]
+fn a_reservation_grows_a_switch_host_region_by_the_units_it_lacks() {
+    let server = Running::with_children(None);
+    let (_daemon, claim) = claimed(&server.socket, &[1]);
+    let mut head = engine_head(&server.socket, 1, claim);
+    assert_eq!(head.version(), ::storage::protocol::HOST_RESERVATIONS);
+    let mut worker = Client::connect(
+        &server.socket,
+        Role::Worker {
+            scope: ::storage::protocol::Scope {
+                deployment: "model".to_owned(),
+                group: "text".to_owned(),
+                rank: 0,
+            },
+            generation: 1,
+            claim,
+            epoch: 1,
+        },
+    )
+    .unwrap();
+    let mut open = layout(1);
+    open.regions.remove(HOST);
+    for class in &mut open.classes {
+        class.host = None;
+    }
+    for group in &mut open.groups {
+        for regs in &mut group.regions {
+            for r in regs {
+                if usize::from(*r) > HOST {
+                    *r -= 1;
+                }
+            }
+        }
+        group.parts.clear();
+    }
+    let _ = head.open_pool(open).unwrap();
+
+    let attach = |name: &str, part: u64, limit: u32| ::storage::runtime::HostAttachment {
+        region: Region {
+            name: name.to_owned(),
+            tier: Medium::Host,
+            space: name.to_owned(),
+            unit_bytes: part,
+            part_bytes: part,
+            reserved: 0,
+            units: 4,
+            limit,
+            segments: Vec::new(),
+            memory: String::new(),
+        },
+        bindings: vec![(0, 1)],
+        parts: vec![(GroupId(0), vec![(0, vec![("node-0".to_owned(), 0)])])],
+    };
+
+    // A region of a KiB a unit, whose growths any host admits.
+    const SMALL: u64 = 1 << 10;
+    let name = "host kv switch reservations".to_owned();
+    let (_, units, granted_limit) = head
+        .attach_host_with_limit(attach(&name, SMALL, 8))
+        .unwrap();
+    assert_eq!(
+        (units, granted_limit),
+        (0, 8),
+        "a head's attachment grows nothing"
+    );
+    let (_, _small_fd) = worker.host_part(name.clone(), 0, SMALL, None).unwrap();
+
+    let (first, active) = head.reserve_host(name.clone(), 3, 8).unwrap().unwrap();
+    assert_eq!(active, 3, "the region grows by the three units it lacks");
+    let (second, active) = head.reserve_host(name.clone(), 2, 8).unwrap().unwrap();
+    assert_ne!(first, second);
+    assert_eq!(
+        active, 5,
+        "the second reservation grows it by its two units alone"
+    );
+    assert_eq!(
+        head.reserve_host(name.clone(), 4, 6).unwrap(),
+        Err(3),
+        "a limit of six active units leaves one of the four units to grow by"
+    );
+    head.end_reservation(first).unwrap();
+    let (_, active) = head.reserve_host(name.clone(), 3, 5).unwrap().unwrap();
+    assert_eq!(
+        active, 5,
+        "the ended reservation's units serve the next without growth"
+    );
+    assert!(head.detach_host(name).unwrap());
+
+    // A region of sixteen TiB a unit: its part is created while it promises no unit, and the
+    // growth by one unit is more memory than the host admits.
+    const HUGE: u64 = 1 << 44;
+    let huge = "host kv switch beyond memory".to_owned();
+    let _ = head.attach_host_with_limit(attach(&huge, HUGE, 2)).unwrap();
+    let (_, _huge_fd) = worker.host_part(huge.clone(), 0, HUGE, None).unwrap();
+    assert_eq!(
+        head.reserve_host(huge.clone(), 1, 2).unwrap(),
+        Err(1),
+        "a growth the host's memory cannot admit reserves nothing and lacks its one unit"
+    );
+    let (_, units, _) = head.attach_host_with_limit(attach(&huge, HUGE, 2)).unwrap();
+    assert_eq!(units, 0, "the refused growth left the region as it was");
+    assert!(head.detach_host(huge).unwrap());
+}
+
 /// Reopening a retired host region (via `Request::AttachHost` or `Request::Open`) with a smaller
 /// caller `limit` MUST preserve the `BufferPool`'s authoritative `span.1` in `Response::HostAttached`,
 /// `Opened::limits`, and `Request::HostPart` so sibling growth never allocates host units past the
 /// backing memfd length. On a cross-node peer host-only session (`parts.is_empty()`), `AttachHost`
 /// also honors the larger of local `pool_limit` and the remote head's `attach.region.limit`.
+///
+/// The heads speak a version before host region reservations, whose attachment states the
+/// units its stores need ([`engine_head_before_reservations`]).
 #[test]
 fn reopened_host_region_after_retire_preserves_pool_limit_across_smaller_reattach_and_peer() {
     let server = Running::with_children(None);
     let (_daemon, claim) = claimed(&server.socket, &[1, 2, 3, 4]);
-    let mut head1 = engine_head(&server.socket, 1, claim);
-    let mut head2 = engine_head(&server.socket, 2, claim);
+    let mut head1 = engine_head_before_reservations(&server.socket, 1, claim);
+    let mut head2 = engine_head_before_reservations(&server.socket, 2, claim);
     let mut worker1 = Client::connect(
         &server.socket,
         Role::Worker {
@@ -2262,7 +2384,7 @@ fn reopened_host_region_after_retire_preserves_pool_limit_across_smaller_reattac
     // 3. Peer host-only session (`groups = []`, `parts = []`): before any memfd is materialized, a
     //    subsequent `AttachHost` carrying a remote head's larger authoritative limit (`8 > 4`)
     //    must raise the stored host limit to `8`.
-    let mut peer_head = engine_head(&server.socket, 3, claim);
+    let mut peer_head = engine_head_before_reservations(&server.socket, 3, claim);
     let mut peer_open = strip_host(3);
     peer_open.regions.clear();
     peer_open.groups.clear();
@@ -2329,7 +2451,7 @@ fn reopened_host_region_after_retire_preserves_pool_limit_across_smaller_reattac
         segments: Vec::new(),
         memory: String::new(),
     };
-    let mut head4 = engine_head(&server.socket, 4, claim);
+    let mut head4 = engine_head_before_reservations(&server.socket, 4, claim);
     let (opened4, _) = head4.open_pool(open_smaller).unwrap();
     assert_eq!(opened4.limits[HOST], 8);
     assert_eq!(

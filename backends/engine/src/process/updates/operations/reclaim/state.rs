@@ -48,8 +48,8 @@ pub(super) struct AttachedSwitchHost {
     pub(super) class: u8,
     pub(super) name: String,
     pub(super) region_number: u8,
-    /// Units requested by this session, excluding the other sessions
-    /// that share its host mapping.
+    /// The region's active units on the head's host as the last reservation in it left them:
+    /// the prefix every rank maps, whichever sessions' stores take its units.
     pub(super) active_units: u32,
     pub(super) limit_units: u32,
     pub(super) unit_bytes: u64,

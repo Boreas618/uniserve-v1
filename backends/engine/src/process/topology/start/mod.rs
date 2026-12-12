@@ -867,9 +867,9 @@ pub(crate) fn start(
         let slices = slices
             .join()
             .map_err(|_| anyhow::anyhow!("building the packages' device slices panicked"))??;
-        let packages = (
+        let packages: (&proto::config::Package, _) = (
             &launch.engine_config.builtins,
-            launch.engine_config.package.as_ref(),
+            launch.engine_config.package.as_deref(),
         );
         let drafter = super::ranks::drafter_identity(
             launch.engine_config.speculative.num_draft_tokens,

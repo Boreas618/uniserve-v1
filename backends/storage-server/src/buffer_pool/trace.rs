@@ -82,8 +82,11 @@ pub(super) const DETACH_HOST: u8 = 40;
 // A grant and a withdrawal with the epoch they were made on behalf of and the pool's response.
 pub(super) const GRANT: u8 = 41;
 pub(super) const WITHDRAW: u8 = 42;
+pub(super) const RESERVE_HOST: u8 = 43;
+pub(super) const GROW_HOST: u8 = 44;
+pub(super) const END_RESERVATION: u8 = 45;
 /// A lend transferred to the session that imports it.
-pub(super) const TRANSFER_LEND: u8 = 43;
+pub(super) const TRANSFER_LEND: u8 = 46;
 
 /// An input the buffer pool's thread acts on, as a trace records it.
 pub(crate) enum Input {
@@ -160,6 +163,15 @@ pub(crate) enum Input {
     /// A host region detached from open session `client` with inline eviction budget `usize`
     /// ([`BufferPool::detach_host_budgeted`]).
     DetachHost(ClientId, String, usize),
+    /// Open session `client` reserves this many units of the host region of this name
+    /// ([`BufferPool::reserve_host`]); the pool numbers the reservation as it did then.
+    ReserveHost(ClientId, String, u32),
+    /// The host region of this name of open session `client` grows by this many units
+    /// ([`BufferPool::grow_host`]).
+    GrowHost(ClientId, String, u32),
+    /// Open session `client` ends its reservation of this number
+    /// ([`BufferPool::end_reservation`]).
+    EndReservation(ClientId, u64),
 }
 
 /// The directory the traces of the node `node` are recorded in under `directory`, the one a
@@ -351,6 +363,21 @@ impl Input {
                 body.extend_from_slice(region.as_bytes());
                 DETACH_HOST
             }
+            Self::ReserveHost(client, region, units) | Self::GrowHost(client, region, units) => {
+                body.extend_from_slice(&client.to_le_bytes());
+                body.extend_from_slice(&units.to_le_bytes());
+                body.extend_from_slice(region.as_bytes());
+                if matches!(self, Self::ReserveHost(..)) {
+                    RESERVE_HOST
+                } else {
+                    GROW_HOST
+                }
+            }
+            Self::EndReservation(client, reservation) => {
+                body.extend_from_slice(&client.to_le_bytes());
+                body.extend_from_slice(&reservation.to_le_bytes());
+                END_RESERVATION
+            }
         };
         Ok((kind, body))
     }
@@ -535,6 +562,20 @@ impl Input {
                 let limit = budget(body)?;
                 Self::DetachHost(client, named(body)?, limit)
             }
+            RESERVE_HOST | GROW_HOST => {
+                let client = u32::from_le_bytes(field(body)?);
+                let units = u32::from_le_bytes(field(body)?);
+                let region = named(body)?;
+                if kind == RESERVE_HOST {
+                    Self::ReserveHost(client, region, units)
+                } else {
+                    Self::GrowHost(client, region, units)
+                }
+            }
+            END_RESERVATION => Self::EndReservation(
+                u32::from_le_bytes(field(body)?),
+                u64::from_le_bytes(field(body)?),
+            ),
             other => return Err(format!("no input is of the kind {other}")),
         };
         if body.is_empty() {
@@ -865,6 +906,9 @@ mod tests {
                 },
             ),
             Input::DetachHost(2, "switch-host".into(), 0),
+            Input::ReserveHost(2, "switch-host".into(), 3),
+            Input::GrowHost(2, "switch-host".into(), 2),
+            Input::EndReservation(2, 7),
         ];
         let mut kinds = std::collections::BTreeMap::new();
         for input in inputs {

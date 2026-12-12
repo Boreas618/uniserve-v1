@@ -1004,6 +1004,54 @@ impl<'a> Reader<'a> {
         Ok(out)
     }
 
+    pub(super) fn reservations(&mut self) -> (res: Result<Vec<(u8, u64)>, WireError>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).buf == old(self).buf,
+            match res {
+                Ok(rs) => {
+                    &&& rs@.len() <= u32::MAX
+                    &&& old(self).rem() =~= spec_encode_reservations(rs@) + final(self).rem()
+                }
+                Err(_) => true,
+            },
+    {
+        let count = self.length(9)?;
+        let ghost after_len = self.rem();
+        let mut out: Vec<(u8, u64)> = Vec::with_capacity(count);
+        let mut i: usize = 0;
+        while i < count
+            invariant
+                i <= count,
+                count <= u32::MAX,
+                self.wf(),
+                self.buf == old(self).buf,
+                out@.len() == i,
+                after_len =~= spec_reservations_body(out@) + self.rem(),
+            decreases count - i,
+        {
+            let class = self.byte()?;
+            let reservation = self.long()?;
+            let ghost prev_out = out@;
+            out.push((class, reservation));
+            proof {
+                assert(out@.drop_last() =~= prev_out);
+                assert(out@.last() == (class, reservation));
+                assert(spec_reservations_body(out@)
+                    =~= spec_reservations_body(prev_out) + seq![class]
+                        + spec_u64_to_le_bytes(reservation));
+                assert(after_len =~= spec_reservations_body(out@) + self.rem());
+            }
+            i += 1;
+        }
+        proof {
+            assert(old(self).rem() =~= spec_encode_reservations(out@) + self.rem());
+        }
+        Ok(out)
+    }
+
     pub(super) fn flag(&mut self) -> (res: Result<bool, WireError>)
         requires
             old(self).wf(),

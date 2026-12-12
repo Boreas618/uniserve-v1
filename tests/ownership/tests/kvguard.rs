@@ -153,6 +153,7 @@ fn b04_publishing_or_storing_a_block_the_owner_does_not_hold_changes_nothing() {
         group: support::GROUP,
         keys: vec![key(7)],
         tier: Medium::Host,
+        reservation: None,
     });
     assert_eq!(stored, Some(Completion::Stored { keys: Vec::new() }));
 
@@ -289,6 +290,7 @@ fn b21_an_owner_a_load_still_writes_is_not_lent() {
         group: support::GROUP,
         keys: vec![key(7)],
         tier: Medium::Host,
+        reservation: None,
     });
     assert!(matches!(
         pool.completion(store),

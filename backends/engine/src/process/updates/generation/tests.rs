@@ -674,7 +674,7 @@ fn generation_measurement_exposes_new_kernel_sources_from_stated_package() {
         ),
         drafter: stated.drafter.as_ref().map(std::path::PathBuf::from),
         package: stated.package.clone(),
-        builtins: stated.builtins.clone(),
+        builtins: Arc::clone(&stated.builtins),
     };
     let options = Options {
         stated,
@@ -874,7 +874,7 @@ fn a_generations_staging_states_whether_its_runners_compute_it_in_shapes_of_thei
         ),
         drafter: stated.drafter.as_ref().map(std::path::PathBuf::from),
         package: stated.package.clone(),
-        builtins: stated.builtins.clone(),
+        builtins: Arc::clone(&stated.builtins),
     };
     let options = Options {
         reshapes: stated.reshapes(&serving),

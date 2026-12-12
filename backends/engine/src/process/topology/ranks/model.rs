@@ -330,7 +330,7 @@ impl ModelRunner {
             config.speculative.draft_sample_method,
             config.speculative.synthetic_acceptance_length,
         ) = target.rejection_sampling;
-        config.package = target.package.as_deref().cloned();
+        config.package.clone_from(&target.package);
         config.builtins.clone_from(&target.builtins);
         Ok(model_runner)
     }
@@ -682,7 +682,7 @@ impl ModelRunner {
         // generation, which the model's registries layer one over the other.
         let (builtins, package) = (
             &self.engine_config().builtins,
-            self.engine_config().package.as_ref(),
+            self.engine_config().package.as_deref(),
         );
         let built = crate::package::module(builtins)?;
         let module = package.map(crate::package::module).transpose()?;
@@ -924,7 +924,7 @@ fn adapted(
     let built = crate::package::module(&config.builtins)?;
     let module = config
         .package
-        .as_ref()
+        .as_deref()
         .map(crate::package::module)
         .transpose()?;
     let format = crate::package::adapter_format((&built, module.as_ref()), &checkpoint)?
@@ -1016,7 +1016,7 @@ fn deployment_unread(config: &proto::config::EngineConfig, root: &Path) -> Resul
     let built = crate::package::module(&config.builtins)?;
     let module = config
         .package
-        .as_ref()
+        .as_deref()
         .map(crate::package::module)
         .transpose()?;
     let declared = crate::package::blocks(

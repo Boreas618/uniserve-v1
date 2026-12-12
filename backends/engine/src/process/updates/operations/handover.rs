@@ -60,7 +60,7 @@ use service::lock;
 use storage::protocol::{Holder, ReleaseStep, RequestKey};
 
 use super::handover_steps::{self, StepObject};
-use super::reclaim::{self, HostContext, ReclaimState, ensure_switch_host_attached};
+use super::reclaim::{self, HostContext, HostReservations, ReclaimState, reserve_switch_host_for};
 use crate::process::topology::binding::{Restructuring, WeightBinding};
 use crate::process::updates::epoch::{self, ask, receive, stopped};
 use crate::scheduler::{BoundMode, Bounded, Handed, Message, SegmentHolders};
@@ -1267,10 +1267,16 @@ fn demote_unheld(
     let demand = ask_one(inbox, scheduler, |reply| {
         Message::TailDemand(Arc::clone(&blocks), reply)
     })?;
-    grow_host(parts, gpu, (scheduler, number), &[], &demand)?;
+    let reservations = reserve_host(parts, gpu, &demand)?;
     let demoted = ask_one(inbox, scheduler, |reply| {
-        Message::DemoteUnheld(number, Arc::clone(&blocks), reply)
+        Message::DemoteUnheld(
+            number,
+            Arc::clone(&blocks),
+            reservations.reservations(),
+            reply,
+        )
     })?;
+    drop(reservations);
     if let Some(failure) = &demoted.unkept {
         bail!(
             "the host could not keep the cached blocks no request holds past unit {kept} of region \
@@ -1280,31 +1286,16 @@ fn demote_unheld(
     Ok(())
 }
 
-/// Grows the switch's host regions so that they take `units[class]` more blocks of each context
-/// class for the scheduler `scheduler`, whose region `number` reports the blocks its host tier
-/// holds; `occupied[class]` more units hold the private pages of earlier swap-outs.
-fn grow_host(
-    parts: &Parts<'_>,
+/// Reserves in each class's switch-time host region the exact `units[class]` the hand over or
+/// planned release moves there; fails with the exact host byte shortfall when the host cannot
+/// hold them, having reserved nothing.
+fn reserve_host<'a>(
+    parts: &Parts<'a>,
     gpu: [u8; 16],
-    (scheduler, number): (usize, u8),
-    occupied: &[u32],
     units: &[u32],
-) -> Result<()> {
+) -> Result<HostReservations<'a>> {
     if units.iter().all(|&count| count == 0) {
-        return Ok(());
-    }
-    let inbox = parts
-        .schedulers
-        .get(scheduler)
-        .ok_or_else(|| stopped(scheduler))?;
-    let mut tail = ask_one(inbox, scheduler, |reply| {
-        Message::InspectTail(number, u32::MAX, reply)
-    })?;
-    if tail.hosted_by_class.len() < occupied.len() {
-        tail.hosted_by_class.resize(occupied.len(), 0);
-    }
-    for (hosted, &more) in tail.hosted_by_class.iter_mut().zip(occupied) {
-        *hosted = hosted.saturating_add(more);
+        return Ok(HostReservations::none(parts.head));
     }
     let info = reclaim::gpu_reclaim_info(parts.head, parts.binding, gpu)?;
     let never = || false;
@@ -1318,11 +1309,12 @@ fn grow_host(
         host_link_bps: info.host_link_bytes_per_second,
         is_cancelled: &never,
     };
-    let missing = ensure_switch_host_attached(&host, &tail.hosted_by_class, units)?;
-    if missing > 0 {
-        bail!("the host lacks {missing} bytes to keep the KV the hand over moves there");
+    match reserve_switch_host_for(&host, units)? {
+        Ok(reservations) => Ok(reservations),
+        Err(missing) => {
+            bail!("the host lacks {missing} bytes to keep the KV the hand over moves there")
+        }
     }
-    Ok(())
 }
 
 /// Answers `Event::Hand { gpu, command, request }`: hands `request` over to the deployment's
@@ -1372,7 +1364,7 @@ pub(crate) fn hand(
         // units it takes beside what the region holds when it starts.
         let swapping = Arc::clone(&lock(parts.plans).swapping);
         let _swapping = lock(&swapping);
-        let (units, occupied) = match receive(replies.clone())?.ok_or_else(|| stopped(scheduler))? {
+        let (units, _occupied) = match receive(replies.clone())?.ok_or_else(|| stopped(scheduler))? {
             Handed::Absent => continue,
             Handed::Done => {
                 forget_handed(parts.plans, request);
@@ -1381,16 +1373,13 @@ pub(crate) fn hand(
             Handed::Failed(reason) => return Err(anyhow!(reason)),
             Handed::Lent { units, occupied } => (units, occupied),
         };
-        let region = regions_on(parts, gpu)?
-            .into_iter()
-            .find(|region| region.scheduler == scheduler)
-            .map(|region| region.number)
-            .ok_or_else(|| anyhow!("scheduler {scheduler} holds no KV region on the GPU"))?;
-        grow_host(parts, gpu, (scheduler, region), &occupied, &units)?;
+        let reservations = reserve_host(parts, gpu, &units)?;
         inbox
-            .send(Message::SwapOut(request))
+            .send(Message::SwapOut(request, reservations.reservations()))
             .map_err(|_| stopped(scheduler))?;
-        return match receive(replies)?.ok_or_else(|| stopped(scheduler))? {
+        let outcome = receive(replies)?.ok_or_else(|| stopped(scheduler))?;
+        drop(reservations);
+        return match outcome {
             Handed::Done => {
                 tracing::info!(
                     gpu = %platform::DeviceUuid(gpu),

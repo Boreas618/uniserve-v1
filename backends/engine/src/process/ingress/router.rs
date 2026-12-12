@@ -1211,7 +1211,7 @@ mod tests {
     fn builtin_arrival_rotates_equally_loaded_slots_and_prefers_least_loaded() {
         let mut router = Router::default();
         let config = testkit::serving::launch().engine_config;
-        let packages = (&config.builtins, None);
+        let packages = (&*config.builtins, None);
 
         let idle: Vec<Option<(usize, usize)>> = (1..=4)
             .map(|id| {
@@ -1248,7 +1248,7 @@ mod tests {
         let mut router = Router::default();
         let mut config = testkit::serving::launch().engine_config;
         config.scheduler.chunked_prefill_size = None;
-        let packages = (&config.builtins, None);
+        let packages = (&*config.builtins, None);
         let prompt = budget(&config).tokens * 2;
 
         let routed = router.route(
@@ -1279,7 +1279,7 @@ mod tests {
     #[test]
     fn a_refused_route_is_counted_and_a_starved_request_is_routed_by_the_builtin_schedule() {
         let mut config = testkit::serving::launch().engine_config;
-        let (builtins, deployment) = (config.builtins.clone(), ranked());
+        let (builtins, deployment) = ((*config.builtins).clone(), ranked());
         let packages = (&builtins, Some(&deployment));
         let mut router = Router::default();
         // The built-in schedule routes to the least loaded slot, 1; `Ranked` starts on slot 0.
@@ -1333,7 +1333,7 @@ mod tests {
         let mut config = testkit::serving::launch().engine_config;
         config.scheduler.starvation_timeout = Some(std::time::Duration::from_millis(200));
         let deployment = starvation();
-        let packages = (&config.builtins, Some(&deployment));
+        let packages = (&*config.builtins, Some(&deployment));
 
         // Within the bound the request is placed nowhere, asked again and again.
         for now_ms in [0_u64, 100] {
@@ -1377,7 +1377,7 @@ mod tests {
         let mut config = testkit::serving::launch().engine_config;
         config.scheduler.starvation_timeout = Some(std::time::Duration::from_millis(100));
         let deployment = starvation();
-        let packages = (&config.builtins, Some(&deployment));
+        let packages = (&*config.builtins, Some(&deployment));
         let full = [Slot {
             key: (0, 0),
             running: 4,
@@ -1424,7 +1424,7 @@ mod tests {
         let mut config = testkit::serving::launch().engine_config;
         config.scheduler.starvation_timeout = Some(std::time::Duration::from_millis(100));
         let deployment = starvation();
-        let packages = (&config.builtins, Some(&deployment));
+        let packages = (&*config.builtins, Some(&deployment));
         // One free page's positions, and a prompt of four pages.
         let page = config.kv_cache.block_tokens();
         let short = [Slot {
@@ -1455,7 +1455,7 @@ mod tests {
         let mut config = testkit::serving::launch().engine_config;
         config.scheduler.starvation_timeout = Some(std::time::Duration::from_millis(200));
         let deployment = starvation();
-        let packages = (&config.builtins, Some(&deployment));
+        let packages = (&*config.builtins, Some(&deployment));
         let roomy = slots(&[0]);
         let (waiting, arriving) = (request(0, 40), request(0, 40));
 
@@ -1508,7 +1508,7 @@ mod tests {
     #[test]
     fn router_exposes_opaque_request_extras_to_schedule_pick() {
         let config = testkit::serving::launch().engine_config;
-        let (builtins, deployment) = (config.builtins.clone(), ranked());
+        let (builtins, deployment) = ((*config.builtins).clone(), ranked());
         let packages = (&builtins, Some(&deployment));
         let mut router = Router::default();
         let two = slots(&[0, 0]);
@@ -1584,7 +1584,7 @@ mod tests {
         // 1. LatencySplit (2P2D over 4 slots: 0,1 = Prefill; 2,3 = Decode).
         let pd = deployment_package("../../tests/deployments/pd-schedule");
         let router = Router::default();
-        let pd_pkgs = (&config.builtins, Some(&pd));
+        let pd_pkgs = (&*config.builtins, Some(&pd));
         for &p_slot in &[0usize, 1] {
             let dec = router
                 .core
@@ -1628,7 +1628,7 @@ mod tests {
         //    Decode`), so slot 0 moves to least-loaded D slot 2 while slots 1..4 stay resident.
         let disagg = deployment_package("../../tests/deployments/disaggregation");
         let router_disagg = Router::default();
-        let disagg_pkgs = (&config.builtins, Some(&disagg));
+        let disagg_pkgs = (&*config.builtins, Some(&disagg));
         let moved = router_disagg
             .core
             .route_held(&config, disagg_pkgs, &decoding, &four, 0);
@@ -1648,7 +1648,7 @@ mod tests {
 
         // 3. Built-in Arrival (Unified DP4): every slot keeps its running request resident.
         let router_unified = Router::default();
-        let unified_pkgs = (&config.builtins, None);
+        let unified_pkgs = (&*config.builtins, None);
         for slot in 0..four.len() {
             assert_eq!(
                 router_unified
@@ -1673,7 +1673,7 @@ mod tests {
     fn route_held_respects_custom_request_extras_schedule() {
         let config = testkit::serving::launch().engine_config;
         let deployment = ranked();
-        let packages = (&config.builtins, Some(&deployment));
+        let packages = (&*config.builtins, Some(&deployment));
         let router = Router::default();
         let two = slots(&[1, 1]);
 
@@ -1750,7 +1750,7 @@ mod tests {
         let mut router = Router::default();
         let config = testkit::serving::launch().engine_config;
         let cache_aware = deployment_package("../../tests/deployments/cache-aware");
-        let packages = (&config.builtins, Some(&cache_aware));
+        let packages = (&*config.builtins, Some(&cache_aware));
         let scope = test_scope(7, 16);
         let req = request(1, 64);
         let keys = PromptCacheKeys::compute(&scope, &req.prompt_token_ids, None, 0)
@@ -1812,7 +1812,7 @@ mod tests {
     fn evicted_block_stops_hitting_prefix_cache() {
         let mut router = Router::default();
         let config = testkit::serving::launch().engine_config;
-        let packages = (&config.builtins, None);
+        let packages = (&*config.builtins, None);
         let scope = test_scope(9, 16);
         let req = request(1, 64);
         let keys = PromptCacheKeys::compute(&scope, &req.prompt_token_ids, None, 0)
@@ -1862,7 +1862,7 @@ mod tests {
     fn different_tenants_do_not_hit_each_others_cached_blocks() {
         let mut router = Router::default();
         let config = testkit::serving::launch().engine_config;
-        let packages = (&config.builtins, None);
+        let packages = (&*config.builtins, None);
         let scope = test_scope(11, 16);
 
         let mut tenant_a = request(1, 64);
@@ -1906,7 +1906,7 @@ mod tests {
     fn expected_blocks_route_consecutive_same_prefix_and_images_route_by_load() {
         let mut router = Router::default();
         let config = testkit::serving::launch().engine_config;
-        let packages = (&config.builtins, None);
+        let packages = (&*config.builtins, None);
         let scope = test_scope(13, 16);
         let req = request(1, 64);
         let keys = PromptCacheKeys::compute(&scope, &req.prompt_token_ids, None, 0)
@@ -1962,7 +1962,7 @@ mod tests {
         config.scheduler.balance_abs_threshold = 4;
         config.scheduler.balance_rel_threshold = 1.5;
         let cache_aware = deployment_package("../../tests/deployments/cache-aware");
-        let packages = (&config.builtins, Some(&cache_aware));
+        let packages = (&*config.builtins, Some(&cache_aware));
         let scope = test_scope(17, 16);
         let req = request(1, 64);
         let keys = PromptCacheKeys::compute(&scope, &req.prompt_token_ids, None, 0)
@@ -1999,7 +1999,7 @@ mod tests {
     fn route_held_batch_spreads_migrations_sequentially_without_double_counting() {
         let config = testkit::serving::launch().engine_config;
         let pd = deployment_package("../../tests/deployments/pd-schedule");
-        let packages = (&config.builtins, Some(&pd));
+        let packages = (&*config.builtins, Some(&pd));
         let router = Router::default();
 
         // 4 slots: 0,1 = Prefill (holding 4 active requests), 2,3 = Decode (0 running each).

@@ -1049,6 +1049,7 @@ impl Driver {
                 group: GroupId(group),
                 keys: vec![key()],
                 tier: Medium::Host,
+                reservation: None,
             },
             Step::Evict => Request::Evict { keys: vec![key()] },
             Step::Release(o, mask) => Request::Release {
@@ -1137,6 +1138,7 @@ impl Driver {
                 group: GroupId(0),
                 keys: vec![key()],
                 tier: Medium::Remote,
+                reservation: None,
             },
             Step::Advance(client, group) => {
                 let completed = self

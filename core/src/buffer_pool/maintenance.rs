@@ -57,11 +57,12 @@ pub(crate) enum Maintenance {
         next_index: usize,
         listed: Vec<(Key, u8, u16, u8, Groups, Groups)>,
     },
-    /// Bounded batch `Request::Evict { keys }`.
+    /// Bounded batch `Request::Evict { keys }`, or `Request::EvictHost { keys }` when `host`.
     Evict {
         queue: QueueId,
         id: RequestId,
         keys: Vec<Key>,
+        host: bool,
         next_index: usize,
         evicted: Vec<Key>,
     },
@@ -1575,6 +1576,7 @@ impl BufferPool {
                 queue,
                 id,
                 keys,
+                host,
                 mut next_index,
                 mut evicted,
             } => {
@@ -1598,7 +1600,12 @@ impl BufferPool {
                     decreases budget - consumed,
                 {
                     let key = keys[next_index];
-                    if self.evict_one(queue, &key) {
+                    let left = if host {
+                        self.evict_host_one(queue.0, &key)
+                    } else {
+                        self.evict_one(queue, &key)
+                    };
+                    if left {
                         evicted.push(key);
                         any = true;
                     }
@@ -1630,6 +1637,7 @@ impl BufferPool {
                             queue,
                             id,
                             keys,
+                            host,
                             next_index,
                             evicted,
                         }),
@@ -2019,6 +2027,10 @@ impl BufferPool {
             self.settle();
             return;
         }
+        let host = match &request {
+            Request::EvictHost { .. } => true,
+            _ => false,
+        };
         match request {
             Request::List => {
                 if self.store.cache.len() == 0 {
@@ -2037,7 +2049,7 @@ impl BufferPool {
                 };
                 self.run_or_enqueue_maintenance(item, budget);
             }
-            Request::Evict { keys } => {
+            Request::Evict { keys } | Request::EvictHost { keys } => {
                 if keys.len() == 0 {
                     self.complete(queue, id, Completion::Evicted { keys: Vec::new() });
                     self.settle();
@@ -2047,6 +2059,7 @@ impl BufferPool {
                     queue,
                     id,
                     keys,
+                    host,
                     next_index: 0,
                     evicted: Vec::new(),
                 };

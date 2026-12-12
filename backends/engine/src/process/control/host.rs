@@ -1870,7 +1870,7 @@ mod tests {
     use std::num::NonZeroUsize;
 
     use platform::runtime::{EpochId, MockRuntime};
-    use proto::config::{EngineConfig, ModelConfig, Package, ParallelConfig, World};
+    use proto::config::{EngineConfig, ModelConfig, ParallelConfig, World};
 
     use super::*;
 
@@ -1919,11 +1919,7 @@ mod tests {
             profiling: Default::default(),
             kv_events: Default::default(),
             package: None,
-            builtins: Package {
-                directory: String::new(),
-                digest: String::new(),
-                kernels: Default::default(),
-            },
+            builtins: Default::default(),
         };
         let mut launch = EngineArgs::new(config);
         launch.engine = engine;
@@ -2647,9 +2643,10 @@ mod tests {
                             // An epoch loads its chat engine from the checkpoint its model reads
                             // before it serves anything, so the candidate names a checkpoint that
                             // opens: the testkit's Qwen3-MoE fixture.
-                            cand_launch.engine_config.model.model = testkit::fixtures::qwen3_moe_bf16()
-                                .to_string_lossy()
-                                .into_owned();
+                            cand_launch.engine_config.model.model =
+                                testkit::fixtures::qwen3_moe_bf16()
+                                    .to_string_lossy()
+                                    .into_owned();
                             cand_launch.predecessor = Some(proto::request::wire::Predecessor {
                                 epoch: 3,
                                 ..Default::default()

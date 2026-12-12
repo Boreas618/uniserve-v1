@@ -733,11 +733,7 @@ impl Scheduler {
                 self.take(Input::Reclaim { block });
             }
         }
-        if !evict_tier.is_empty() {
-            self.take(Input::ForgetTier {
-                digests: evict_tier,
-            });
-        }
+        self.forget_tier(evict_tier);
         self.perform();
     }
 
@@ -2435,7 +2431,9 @@ impl Scheduler {
                 |key| contexts.holder_count(index, &hlse_core::key::Key(key.0)),
                 |key| {
                     eviction_demotes.contains(key)
-                        || storing.get(key).is_some_and(|store| store.demotes())
+                        || storing
+                            .get(key)
+                            .is_some_and(|storing| storing.store.demotes())
                 },
             );
             unheld.extend(oldest.into_iter().map(|(block, _)| block));

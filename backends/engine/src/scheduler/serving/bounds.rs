@@ -266,18 +266,6 @@ impl Scheduler {
             .collect();
         let past_unowned = self.allocator.past_unowned_in(arena, bytes, running.keys());
 
-        let contexts = self.serving.contexts();
-        let mut hosted_by_class: Vec<u32> = Vec::new();
-        for (_, shared) in contexts.tier_blocks() {
-            if let Some(&class) = self.arenas.contexts.get(shared.ctx) {
-                let idx = usize::from(class);
-                if hosted_by_class.len() <= idx {
-                    hosted_by_class.resize(idx + 1, 0);
-                }
-                hosted_by_class[idx] = hosted_by_class[idx].saturating_add(1);
-            }
-        }
-
         let import_bytes: u64 = self
             .handoff
             .imports
@@ -292,7 +280,6 @@ impl Scheduler {
             running_reach,
             past_unowned,
             past_running: past_running.len(),
-            hosted_by_class,
             pending_demand,
         });
     }
@@ -519,6 +506,7 @@ impl Scheduler {
             self.unkept(arena, holders.len(), KeepFailure::NoHostTier);
             return;
         }
+        let reservations = bound.mode.reservations().cloned();
         let blocks = self.missing_host_blocks(&holders);
         if blocks
             .values()
@@ -527,7 +515,7 @@ impl Scheduler {
             self.unkept(arena, holders.len(), KeepFailure::NoHostTier);
             return;
         }
-        let keys = match self.store_for_yield(blocks) {
+        let keys = match self.store_for_yield(blocks, reservations.as_ref()) {
             Ok(keys) => keys,
             Err(key) => {
                 self.unkept(arena, holders.len(), KeepFailure::Unstored { key });
@@ -567,29 +555,109 @@ impl Scheduler {
         holders
     }
 
-    /// The host-tier store of `key` ended, with the host holding its copy (`failure` is `None`)
-    /// or not for the reason `failure` states: updates both yielding bounds waiting on
-    /// `keeping`, which keep the first such reason, and non-yielding bounds waiting on
-    /// pre-resize `offloading`, returning `true` when any bound's pre-resize offload set just
-    /// drained to empty so the caller re-runs [`Self::approach_bounds`].
+    /// The host-tier store of `key`, of context class `class`, ended, with the host holding its
+    /// copy (`failure` is `None`) or not for the reason `failure` states, having taken its units
+    /// from reservation `under` (`None`: the unreserved free units): updates both yielding
+    /// bounds waiting on `keeping`, which keep the first such reason, and non-yielding bounds
+    /// waiting on pre-resize `offloading`. Returns whether any bound's pre-resize offload set
+    /// just drained to empty, so the caller re-runs [`Self::approach_bounds`], and the arenas of
+    /// the bounds that keep waiting on `key` to store it again under their own reservation
+    /// ([`Self::store_again_for_bounds`]): the store that failed took none of it.
     pub(in crate::scheduler) fn bounds_stored(
         &mut self,
         key: &Key,
         failure: Option<KeepFailure>,
-    ) -> bool {
+        under: Option<u64>,
+        class: u8,
+    ) -> (bool, Vec<u32>) {
         let mut offload_drained = false;
+        let mut again = Vec::new();
         for bound in &mut self.arenas.bounds {
+            let own = bound
+                .mode
+                .reservations()
+                .and_then(|reservations| reservations.of(class));
+            let store_again = failure.is_some() && own.is_some() && own != under;
             if let Some((keys, first)) = bound.keeping.as_mut()
-                && keys.remove(key)
+                && keys.contains(key)
+            {
+                if store_again {
+                    again.push(bound.arena);
+                } else {
+                    keys.remove(key);
+                    if first.is_none() {
+                        first.clone_from(&failure);
+                    }
+                }
+            }
+            if bound.offloading.contains(key) {
+                if store_again {
+                    again.push(bound.arena);
+                } else if bound.offloading.remove(key) && bound.offloading.is_empty() {
+                    offload_drained = true;
+                }
+            }
+        }
+        (offload_drained, again)
+    }
+
+    /// Stores each key `again` names once more, under the reservation of the bound of its arena:
+    /// the store of it the bound waited on took none of the reservation's units and ended
+    /// without a host copy. A key a store is under way for again waits for that store instead;
+    /// a key the machine issues no store for (its device copy is gone) ends the bound's wait for
+    /// it: a yield's as unstored, a pre-resize offload's as the shrink's to evict.
+    pub(in crate::scheduler) fn store_again_for_bounds(&mut self, again: Vec<(u32, Key)>) {
+        let mut offload_drained = false;
+        for (arena, key) in again {
+            let Some(reservations) = self
+                .arenas
+                .bounds
+                .iter()
+                .find(|bound| bound.arena == arena)
+                .and_then(|bound| bound.mode.reservations().cloned())
+            else {
+                continue;
+            };
+            if self.tier.storing.contains_key(&key) {
+                self.reserve_queued([key], &reservations);
+                continue;
+            }
+            let digest = hlse_core::key::Key(key.0);
+            let contexts = self.serving.contexts();
+            let block = (0..self.groups.len()).find_map(|group| {
+                contexts
+                    .shared_entry(group, &digest)
+                    .and_then(|shared| shared.id)
+            });
+            if let Some(block) = block {
+                self.tier.offered.insert(key);
+                self.take(hlse_core::serving::Input::Store { block });
+                self.perform_into(None, Some(&reservations));
+            }
+            if self.tier.storing.contains_key(&key) {
+                continue;
+            }
+            let Some(bound) = self
+                .arenas
+                .bounds
+                .iter_mut()
+                .find(|bound| bound.arena == arena)
+            else {
+                continue;
+            };
+            if let Some((keys, first)) = bound.keeping.as_mut()
+                && keys.remove(&key)
                 && first.is_none()
             {
-                first.clone_from(&failure);
+                *first = Some(KeepFailure::Unstored { key });
             }
-            if bound.offloading.remove(key) && bound.offloading.is_empty() {
+            if bound.offloading.remove(&key) && bound.offloading.is_empty() {
                 offload_drained = true;
             }
         }
-        offload_drained
+        if offload_drained {
+            self.approach_bounds(None);
+        }
     }
 
     /// Makes the requests of every yield whose stores all ended give way
@@ -850,6 +918,7 @@ impl Scheduler {
             return false;
         }
         let dirty = std::mem::take(&mut self.arenas.bounds[pos].dirty_unheld);
+        let reservations = self.arenas.bounds[pos].mode.reservations().cloned();
         let contexts = self.serving.contexts();
         let mut seen: HashSet<Key, FastBuildHasher> =
             HashSet::with_capacity_and_hasher(dirty.len(), FastBuildHasher);
@@ -903,13 +972,16 @@ impl Scheduler {
                 bound.held_at_start.remove(&key);
             }
         }
+        if let Some(reservations) = &reservations {
+            self.reserve_queued(waiting.iter().copied(), reservations);
+        }
         if !to_store.is_empty() {
             let mut issued = HashSet::new();
             for (block, key) in to_store {
                 self.tier.offered.insert(key);
                 self.take(hlse_core::serving::Input::Store { block });
             }
-            self.perform_into(Some(&mut issued));
+            self.perform_into(Some(&mut issued), reservations.as_ref());
             waiting.extend(issued);
             self.flush_stores();
         }
@@ -940,7 +1012,7 @@ impl Scheduler {
         };
         if bytes > self.arenas.bounds[position].bytes {
             let bound = &self.arenas.bounds[position];
-            if bound.mode == BoundMode::Reclaim
+            if matches!(bound.mode, BoundMode::Reclaim { yields: None, .. })
                 && bound.keeping.is_none()
                 && bound.offloading.is_empty()
                 && bound.yielding.is_empty()

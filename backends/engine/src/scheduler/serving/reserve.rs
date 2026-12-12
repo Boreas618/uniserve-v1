@@ -1116,7 +1116,7 @@ impl Scheduler {
     ) -> Places {
         let mut total = Places::default();
         for key in &self.tier.eviction_demotes {
-            let Some(store) = self.tier.storing.get(key) else {
+            let Some(store) = self.tier.storing.get(key).map(|storing| &storing.store) else {
                 continue;
             };
             if usize::try_from(store.group()).ok() != Some(index) {
@@ -1214,7 +1214,9 @@ impl Scheduler {
         let holders = |key: &Key| contexts.holder_count(index, &hlse_core::key::Key(key.0));
         let skip_protected = |key: &Key| {
             eviction_demotes.contains(key)
-                || storing.get(key).is_some_and(|store| store.demotes())
+                || storing
+                    .get(key)
+                    .is_some_and(|storing| storing.store.demotes())
                 || loading
                     .iter()
                     .any(|l| !l.yielding && l.group == index && l.protected_keys.contains(key))
