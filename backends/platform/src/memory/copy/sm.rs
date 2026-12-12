@@ -379,7 +379,6 @@ impl SmCopier {
     /// stream, [`Error::Capturing`] on a capturing stream, or any driver error.
     pub fn submit_ordered(
         &mut self,
-        background: &Background,
         batch: &SmCopyBatch,
         stream: &Stream,
         ready: Option<&CudaEvent>,
@@ -495,7 +494,7 @@ impl SmCopier {
                     // The kernel launch already succeeded and may still be reading `[start,
                     // start + desc_bytes)` from `host_ring`. Synchronize `stream` before
                     // returning so later ring writes cannot overwrite live descriptors.
-                    let _ = stream.synchronize(background);
+                    let _ = stream.synchronize();
                     return Err(error);
                 }
             }
@@ -509,13 +508,8 @@ impl SmCopier {
     }
 
     /// Convenience wrapper over [`Self::submit_ordered`] with no explicit cross-stream events.
-    pub fn submit(
-        &mut self,
-        background: &Background,
-        batch: &SmCopyBatch,
-        stream: &Stream,
-    ) -> Result<Event<Recording>> {
-        self.submit_ordered(background, batch, stream, None, None)
+    pub fn submit(&mut self, batch: &SmCopyBatch, stream: &Stream) -> Result<Event<Recording>> {
+        self.submit_ordered(batch, stream, None, None)
     }
 }
 

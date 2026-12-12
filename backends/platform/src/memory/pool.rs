@@ -870,7 +870,7 @@ impl VirtualPool {
                 "cuMemcpyAsync",
             )
         })
-        .and_then(|()| stream.synchronize(background));
+        .and_then(|()| stream.synchronize());
         if let Err(error) = copied {
             return SuspendStep::FailedStillMapped(error);
         }
@@ -998,7 +998,7 @@ impl VirtualPool {
                     "cuMemcpyAsync",
                 )
             })
-            .and_then(|()| stream.synchronize(background));
+            .and_then(|()| stream.synchronize());
             if let Err(error) = copied {
                 failure = Some(error);
                 break;

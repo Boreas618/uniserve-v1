@@ -98,7 +98,7 @@ fn fills_and_copies_round_trip_through_device_storage() {
                 .map(drop)
                 .unwrap();
         }
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
 
         let bytes = read(&host);
         assert!(bytes[..16].iter().all(|byte| *byte == 0xa5));
@@ -121,7 +121,7 @@ fn fills_and_copies_round_trip_through_device_storage() {
                 .map(drop)
                 .unwrap();
         }
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
         assert_eq!(read(&host), pattern);
     })
 }
@@ -138,7 +138,7 @@ fn operations_need_no_current_context_on_the_calling_thread() {
 
         // A fresh thread has no current CUDA context.
         thread::scope(|scope| {
-            background.spawn_scoped(scope, |background| {
+            background.spawn_scoped(scope, |_background| {
                 let mut batch = CopyBatch::new();
                 batch.push(host.lease(), device.lease()).unwrap();
                 let filled = platform::fill_u8(&device.lease(), 3, &stream).unwrap();
@@ -146,7 +146,7 @@ fn operations_need_no_current_context_on_the_calling_thread() {
                 drop((filled, copied));
                 event.record(&stream).unwrap();
                 event.synchronize().unwrap();
-                stream.synchronize(background).unwrap();
+                stream.synchronize().unwrap();
             });
         });
 
@@ -175,7 +175,7 @@ fn pageable_batches_read_host_sources_before_returning() {
         let returned = back.submit(&stream).unwrap();
         release.send(()).unwrap();
         drop((copied, returned));
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
 
         assert_eq!(read(&readback), (0..64).collect::<Vec<u8>>());
     })
@@ -213,7 +213,7 @@ fn a_page_locked_source_its_owner_dropped_lands_its_bytes() {
         );
         drop(copied);
         release.send(()).unwrap();
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
 
         let mut back = CopyBatch::new();
         back.push(readback.lease(), device.lease()).unwrap();
@@ -348,7 +348,7 @@ fn pageable_batches_copy_rows_of_a_freed_buffer() {
             // The pageable source was read before each call returned, so it may be freed now.
             drop(source);
             release.send(()).unwrap();
-            stream.synchronize(background).unwrap();
+            stream.synchronize().unwrap();
             drop(copies);
         }
 
@@ -386,7 +386,7 @@ fn a_wait_on_a_written_flag_orders_one_stream_behind_another() {
         // contain.
         // SAFETY: the flag lies inside `flag`, which outlives the synchronization.
         unsafe { platform::fill_u32(&at(&flag, 0, 4), 0, &writing).map(drop) }.unwrap();
-        writing.synchronize(background).unwrap();
+        writing.synchronize().unwrap();
 
         // The reader queues its wait before the writer queues anything, so a pass
         // says the wait did the ordering rather than the order of submission.
@@ -405,7 +405,7 @@ fn a_wait_on_a_written_flag_orders_one_stream_behind_another() {
                 .unwrap();
             writing.write_value32(&flag_word, 1).map(drop).unwrap();
         }
-        reading.synchronize(background).unwrap();
+        reading.synchronize().unwrap();
 
         assert!(
             read(&host).iter().all(|byte| *byte == 0x5a),
@@ -417,7 +417,7 @@ fn a_wait_on_a_written_flag_orders_one_stream_behind_another() {
         // SAFETY: the copy reads inside `flag`, and the host buffer holds four bytes.
         unsafe { platform::copy(&locked(&host, 0, 4), &at(&flag, 0, 4), &reading).map(drop) }
             .unwrap();
-        reading.synchronize(background).unwrap();
+        reading.synchronize().unwrap();
         assert_eq!(u32::from_ne_bytes(read(&host)[..4].try_into().unwrap()), 1);
 
         // The bit-test condition holds while no bit of the value is set and
@@ -429,7 +429,7 @@ fn a_wait_on_a_written_flag_orders_one_stream_behind_another() {
         let passed = CudaEvent::new(EventFlags::default());
         // SAFETY: the flag lies inside `flag`, which outlives this block.
         unsafe { platform::fill_u32(&at(&flag, 0, 4), 0, &writing).map(drop) }.unwrap();
-        writing.synchronize(background).unwrap();
+        writing.synchronize().unwrap();
         // SAFETY: the wait names the same flag the writer just wrote.
         reading
             .wait_value32(&flag_word, 2, WaitValue::AnyBitSet)
@@ -437,7 +437,7 @@ fn a_wait_on_a_written_flag_orders_one_stream_behind_another() {
             .unwrap();
         passed.record(&reading).unwrap();
         writing.write_value32(&flag_word, 1).map(drop).unwrap();
-        writing.synchronize(background).unwrap();
+        writing.synchronize().unwrap();
         assert!(
             !passed.query().unwrap(),
             "a flag without the named bit leaves the wait outstanding"
@@ -447,7 +447,7 @@ fn a_wait_on_a_written_flag_orders_one_stream_behind_another() {
         // needs beyond the flag itself.
         unsafe { platform::fill_u32(&at(&flag, 0, 4), 2, &writing).map(drop) }.unwrap();
         writing.write_value32(&flag_word, 2).map(drop).unwrap();
-        reading.synchronize(background).unwrap();
+        reading.synchronize().unwrap();
         assert!(
             passed.query().unwrap(),
             "the wait releases once the flag has the named bit"
@@ -496,7 +496,7 @@ fn events_order_streams_and_measure_time() {
         assert!(!ready.query().unwrap());
 
         release.send(()).unwrap();
-        consumer.synchronize(background).unwrap();
+        consumer.synchronize().unwrap();
         assert!(ready.query().unwrap());
         assert!(read(&host).iter().all(|byte| *byte == 9));
         assert!(start.elapsed_ms(&ready).unwrap() >= 0.0);
@@ -528,7 +528,7 @@ fn a_shared_stream_handle_outlives_the_handle_it_was_cloned_from() {
                 .map(drop)
                 .unwrap()
         };
-        shared.synchronize(background).unwrap();
+        shared.synchronize().unwrap();
         assert!(read(&host).iter().all(|byte| *byte == 5));
     })
 }
@@ -558,7 +558,7 @@ fn retained_storage_outlives_its_creator_and_changes_access_in_place() {
                 .map(drop)
                 .unwrap()
         };
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
         let descriptor = created.export_descriptor(background).unwrap().unwrap();
         assert!(
             DeviceAllocation::exportable(background, DEVICE, granularity, &[])
@@ -588,7 +588,7 @@ fn retained_storage_outlives_its_creator_and_changes_access_in_place() {
                 .map(drop)
                 .unwrap();
         }
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
         assert_eq!(read(&host), pattern);
 
         // A second mapping of the descriptor sees writes through the first.
@@ -618,7 +618,7 @@ fn retained_storage_outlives_its_creator_and_changes_access_in_place() {
                 .map(drop)
                 .unwrap();
         }
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
         let bytes = read(&host);
         assert!(bytes[..16].iter().all(|byte| *byte == 9));
         assert_eq!(&bytes[16..], &pattern[16..]);
@@ -703,7 +703,7 @@ fn multi_granularity_vmm_mappings_grant_and_reprotect_whole_spans() {
             .map(drop)
             .unwrap();
         }
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
         assert_eq!(read(&host), vec![0xa5; 64]);
 
         let quiet = platform::quiesce(background, DEVICE).unwrap();
@@ -723,7 +723,7 @@ fn multi_granularity_vmm_mappings_grant_and_reprotect_whole_spans() {
             .map(drop)
             .unwrap();
         }
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
         assert_eq!(read(&host), vec![0x5a; 64]);
 
         let quiet = platform::quiesce(background, DEVICE).unwrap();
@@ -780,7 +780,7 @@ fn exportable_storage_maps_through_imports_and_aliases() {
             .map(drop)
             .unwrap();
         }
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
         assert!(read(&host)[..granularity].iter().all(|byte| *byte == 1));
 
         // Writes through the alias land in the aliased allocations.
@@ -797,7 +797,7 @@ fn exportable_storage_maps_through_imports_and_aliases() {
             .map(drop)
             .unwrap();
         }
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
         let bytes = read(&host);
         assert!(bytes[..granularity].iter().all(|byte| *byte == 1));
         assert!(
@@ -815,7 +815,7 @@ fn exportable_storage_maps_through_imports_and_aliases() {
                 .map(drop)
                 .unwrap();
         }
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
         assert!(read(&host)[..16].iter().all(|byte| *byte == 1));
 
         assert!(linear_cannot_export(background));
@@ -919,7 +919,7 @@ fn graph_executables_launch_on_another_stream() {
                 .map(drop)
                 .unwrap();
         }
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
         assert_eq!(read(&host), vec![7; 256]);
     })
 }
@@ -972,7 +972,7 @@ fn an_edge_orders_a_branch_captured_later_before_one_captured_earlier() {
 
         for _ in 0..16 {
             graph.launch(&stream).unwrap();
-            stream.synchronize(background).unwrap();
+            stream.synchronize().unwrap();
             assert_eq!(read(&host), vec![2; 64]);
         }
     })
@@ -1062,7 +1062,7 @@ fn a_segment_created_within_its_length_maps_that_many_bytes_and_again_at_another
             .map(drop)
             .unwrap();
         }
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
         assert_eq!(read(&host), [9; 8]);
         // SAFETY: as above, the last bytes of the first segment.
         unsafe {
@@ -1074,7 +1074,7 @@ fn a_segment_created_within_its_length_maps_that_many_bytes_and_again_at_another
             .map(drop)
         }
         .unwrap();
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
         assert_eq!(read(&host), [3; 8]);
 
         // Released and created again at three granularities, whose last bytes the device reaches.
@@ -1092,7 +1092,7 @@ fn a_segment_created_within_its_length_maps_that_many_bytes_and_again_at_another
                 .map(drop)
                 .unwrap();
         }
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
         assert_eq!(read(&host), [5; 8]);
         segmented.release_segment(background, 1).unwrap();
     })
@@ -1151,7 +1151,7 @@ fn a_pitched_fill_across_a_released_segment_is_refused() {
                 }
             })
             .collect();
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
         println!("a pitched fill across a released segment: {spanning:?}");
         assert!(per_row.iter().all(Result::is_ok), "{per_row:?}");
         assert!(
@@ -1234,7 +1234,7 @@ fn pitched_copies_with_a_host_end_land_every_row_at_its_pitch() {
             .map(drop)
             .unwrap();
         }
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
 
         let copied = read(&readback);
         for z in 0..LAYERS {
@@ -1344,7 +1344,7 @@ fn a_pitched_copy_across_a_released_segment_is_refused() {
             });
             (refused, copied)
         };
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
         println!("a pitched copy across a released segment: {refused:?}");
         assert!(
             refused.is_err(),
@@ -1467,7 +1467,7 @@ fn single_rank_communicators_run_collectives() {
                 .map(drop)
                 .unwrap()
         };
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
         let words: Vec<u32> = read(&host)
             .as_chunks::<4>()
             .0
@@ -1512,7 +1512,7 @@ fn a_released_segment_is_mapped_again_at_its_address() {
                 .unwrap();
             }
         }
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
 
         // Another mapping maps the same storage from the segments' descriptors.
         let mut other = DualMapping::reserve(
@@ -1537,7 +1537,7 @@ fn a_released_segment_is_mapped_again_at_its_address() {
             .map(drop)
             .unwrap()
         };
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
         let bytes = read(&host);
         for index in 0..3 {
             assert!(
@@ -1568,7 +1568,7 @@ fn a_released_segment_is_mapped_again_at_its_address() {
             .map(drop)
             .unwrap();
         }
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
         let bytes = read(&host);
         assert!(bytes[..granularity].iter().all(|byte| *byte == 1));
         assert!(
@@ -1633,7 +1633,7 @@ fn a_captured_graph_reads_remapped_storage_without_changing_shared_bytes() {
                 .map(drop)
                 .unwrap();
         }
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
         let capture = Capture::begin(background, &stream, CaptureMode::Relaxed).unwrap();
         let mut kept = Kept::default();
         // SAFETY: the copy borrows allocations that outlive the executable.
@@ -1644,7 +1644,7 @@ fn a_captured_graph_reads_remapped_storage_without_changing_shared_bytes() {
             .unwrap();
         let read_back = capture.end().unwrap().instantiate(background).unwrap();
         read_back.launch(&stream).unwrap();
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
         assert_eq!(read(&host), vec![7; bytes]);
 
         active.release_segments(background, &[0, 1]).unwrap();
@@ -1652,7 +1652,7 @@ fn a_captured_graph_reads_remapped_storage_without_changing_shared_bytes() {
             .import_segments(background, &[(0, &descriptors[0]), (1, &descriptors[1])])
             .unwrap();
         read_back.launch(&stream).unwrap();
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
         let observed = read(&host);
         assert_eq!(&observed[..granularity], vec![13; granularity]);
         assert_eq!(&observed[granularity..], vec![17; granularity]);
@@ -1664,7 +1664,7 @@ fn a_captured_graph_reads_remapped_storage_without_changing_shared_bytes() {
                 .map(drop)
                 .unwrap()
         };
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
         assert_eq!(read(&host), vec![7; bytes]);
 
         // A retained creating handle keeps a remote fabric export usable even
@@ -1687,7 +1687,7 @@ fn a_captured_graph_reads_remapped_storage_without_changing_shared_bytes() {
                 .map(drop)
                 .unwrap()
             };
-            stream.synchronize(background).unwrap();
+            stream.synchronize().unwrap();
             assert_eq!(&read(&host)[..granularity], vec![7; granularity]);
         }
         drop(creator);
@@ -1866,7 +1866,7 @@ fn libraries_load_a_binary_image_and_launch_its_kernel() {
         // size.
         unsafe { platform::copy(&locked(&host, 0, 32), &at(&storage, 0, 32), &stream).map(drop) }
             .unwrap();
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
 
         assert_eq!(words(&host), vec![3; 8]);
     })
@@ -1922,7 +1922,7 @@ fn launch_ex_carries_the_grid_shared_memory_and_launch_attributes() {
             .map(drop)
         }
         .unwrap();
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
 
         let observed = words(&host);
         for block in 0..blocks as u32 {
@@ -1962,7 +1962,7 @@ fn launch_ex_carries_the_grid_shared_memory_and_launch_attributes() {
                     .map(drop)
                     .unwrap();
             }
-            stream.synchronize(background).unwrap();
+            stream.synchronize().unwrap();
             assert_eq!(words(&host)[..7], [0, 0, 0, 0, 0, 0, 0], "{config:?}");
         }
 
@@ -2000,7 +2000,7 @@ fn launch_ex_carries_the_grid_shared_memory_and_launch_attributes() {
                 .map(drop)
                 .unwrap();
             }
-            stream.synchronize(background).unwrap();
+            stream.synchronize().unwrap();
             let observed = words(&host);
             let written = &observed[..records / 4];
             for (block, record) in written.as_chunks::<8>().0.iter().enumerate() {
@@ -2079,7 +2079,7 @@ fn recapture_builds_an_executable_of_the_new_capture() {
         // SAFETY: the copy reads the allocation into the pinned buffer.
         unsafe { platform::copy(&locked(&host, 0, 32), &at(&storage, 0, 32), &stream).map(drop) }
             .unwrap();
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
         assert_eq!(
             words(&host),
             vec![3; 8],
@@ -2165,7 +2165,7 @@ fn a_copy_of_a_template_launches_another_function_at_its_kernel_nodes() {
                 platform::copy(&locked(&host, 0, 64), &at(&storage, 0, 64), &stream).map(drop)
             }
             .unwrap();
-            stream.synchronize(background).unwrap();
+            stream.synchronize().unwrap();
             words(&host)
         };
         assert_eq!(
@@ -2223,7 +2223,7 @@ fn an_executable_takes_a_capture_of_its_topology_in_place() {
         // SAFETY: the copy reads the allocation into the pinned buffer.
         unsafe { platform::copy(&locked(&host, 0, 32), &at(&storage, 0, 32), &stream).map(drop) }
             .unwrap();
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
         assert_eq!(
             words(&host),
             vec![9; 8],
@@ -2422,9 +2422,7 @@ fn two_rank_half(background: &Background, rank: i32, id: UniqueId) -> Result<(),
     // SAFETY: the copy fills the pinned buffer and the stream is synchronized.
     unsafe { platform::copy(&locked(&host, 0, 16), &at(&recv, 0, 16), &stream).map(drop) }
         .map_err(|error| error.to_string())?;
-    stream
-        .synchronize(background)
-        .map_err(|error| error.to_string())?;
+    stream.synchronize().map_err(|error| error.to_string())?;
 
     // Rank r read `[100·r, 100·r + 1, 100·r + 10, 100·r + 11]`; summed over
     // two ranks that is the same on both, and wrong block order, a wrong
@@ -2448,27 +2446,23 @@ fn two_rank_half(background: &Background, rank: i32, id: UniqueId) -> Result<(),
 #[test]
 #[ignore = "[hw:gpu4] requires two CUDA devices and NCCL"]
 fn two_ranks_exchange_blocks_and_reduce_across_their_group() {
-    platform::background::run(platform::Admission::Immediate, |_background| {
-        let _driver = exclusive_driver();
-        let devices = Device::count().unwrap();
-        assert!(
-            devices >= 2,
-            "the exchange needs two CUDA devices, and {devices} are visible"
-        );
-        let id = UniqueId::new().unwrap();
-        let ranks: Vec<_> = (0..2)
-            .map(|rank| {
-                crate::spawn_background(move |background| two_rank_half(background, rank, id))
-            })
-            .collect();
-        for (rank, handle) in ranks.into_iter().enumerate() {
-            match handle.join() {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => panic!("rank {rank}: {error}"),
-                Err(panic) => std::panic::resume_unwind(panic),
-            }
+    let _driver = exclusive_driver();
+    let devices = Device::count().unwrap();
+    assert!(
+        devices >= 2,
+        "the exchange needs two CUDA devices, and {devices} are visible"
+    );
+    let id = UniqueId::new().unwrap();
+    let ranks: Vec<_> = (0..2)
+        .map(|rank| crate::spawn_background(move |background| two_rank_half(background, rank, id)))
+        .collect();
+    for (rank, handle) in ranks.into_iter().enumerate() {
+        match handle.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => panic!("rank {rank}: {error}"),
+            Err(panic) => std::panic::resume_unwind(panic),
         }
-    })
+    }
 }
 
 /// Converts an `f32` value (exact representable BF16 inputs) to its BF16 bit pattern.
@@ -2589,7 +2583,7 @@ fn local_all_reduce_rank(
             .map(drop)
             .map_err(|e| e.to_string())?;
         }
-        stream.synchronize(background).map_err(|e| e.to_string())?;
+        stream.synchronize().map_err(|e| e.to_string())?;
 
         // SAFETY: stream has been synchronized.
         let got_f32 = unsafe { &h_f32.as_slice()[..f32_bytes] };
@@ -2637,7 +2631,7 @@ fn local_all_reduce_rank(
                 .map(drop)
                 .map_err(|e| e.to_string())?;
         }
-        stream.synchronize(background).map_err(|e| e.to_string())?;
+        stream.synchronize().map_err(|e| e.to_string())?;
         // SAFETY: stream synchronized.
         let got = unsafe { &h_f32.as_slice()[..12] };
         let expected = [size as f32, (size + 9) as f32, (size + 19) as f32];
@@ -2669,7 +2663,7 @@ fn local_all_reduce_rank(
                 .map(drop)
                 .map_err(|e| e.to_string())?;
         }
-        stream.synchronize(background).map_err(|e| e.to_string())?;
+        stream.synchronize().map_err(|e| e.to_string())?;
 
         let capture =
             Capture::begin(background, &stream, CaptureMode::Relaxed).map_err(|e| e.to_string())?;
@@ -2712,7 +2706,7 @@ fn local_all_reduce_rank(
                 platform::copy(&locked(&h_f32, 0, b2), &at(&d_dst_f32, 0, b2), &stream).map(drop)
             }
             .map_err(|e| e.to_string())?;
-            stream.synchronize(background).map_err(|e| e.to_string())?;
+            stream.synchronize().map_err(|e| e.to_string())?;
             // SAFETY: stream synchronized.
             let got = unsafe { &h_f32.as_slice()[..b2] };
             for i in 0..c2 {
@@ -2909,7 +2903,7 @@ fn peer_store_rank(
             (&raw mut value).cast(),
         ],
     )?;
-    stream.synchronize(background).map_err(|e| e.to_string())?;
+    stream.synchronize().map_err(|e| e.to_string())?;
     // Every rank's stores into this rank's memory completed.
     barrier.wait();
 
@@ -2929,7 +2923,7 @@ fn peer_store_rank(
         .map(drop)
     }
     .map_err(|e| e.to_string())?;
-    stream.synchronize(background).map_err(|e| e.to_string())?;
+    stream.synchronize().map_err(|e| e.to_string())?;
     let got: Vec<u64> = read(&host)
         .as_chunks::<8>()
         .0
@@ -3041,7 +3035,7 @@ fn two_shot_rank(
             platform::copy(&locked(&host, 0, count * 4), &at(&x, 0, count * 4), &stream).map(drop)
         }
         .map_err(|e| e.to_string())?;
-        stream.synchronize(background).map_err(|e| e.to_string())?;
+        stream.synchronize().map_err(|e| e.to_string())?;
         let got = read(&host);
         for (i, word) in got[..count * 4].as_chunks::<4>().0.iter().enumerate() {
             let value = f32::from_ne_bytes(*word);
@@ -3117,7 +3111,7 @@ fn a_lease_returned_behind_a_stream_is_held_until_the_stream_passes() {
         platform::fill_u32(&flag_word, 0, &stream)
             .map(drop)
             .unwrap();
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
 
         // The stream waits for the flag: what a launch still running is to the lease.
         stream
@@ -3150,7 +3144,7 @@ fn a_lease_returned_behind_a_stream_is_held_until_the_stream_passes() {
         }
 
         side.write_value32(&flag_word, 1).unwrap().wait().unwrap();
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
         reclaim::flush(background).unwrap();
         assert_eq!(
             lender.leases(),
@@ -3305,7 +3299,7 @@ fn filled_buffers_rank(
             (&raw mut value).cast(),
         ],
     )?;
-    stream.synchronize(background).map_err(|e| e.to_string())?;
+    stream.synchronize().map_err(|e| e.to_string())?;
     // Every rank's store reached every rank's memory.
     barrier.wait();
 
@@ -3360,7 +3354,7 @@ fn a_dropped_pending_parks_its_leases_until_its_point_is_passed() {
 
         // The held stream runs nothing past its wait until the flag is written.
         platform::fill_u32(&flag_word, 0, &held).map(drop).unwrap();
-        held.synchronize(background).unwrap();
+        held.synchronize().unwrap();
         held.wait_value32(&flag_word, 1, WaitValue::Equal)
             .map(drop)
             .unwrap();
@@ -3401,7 +3395,7 @@ fn a_dropped_pending_parks_its_leases_until_its_point_is_passed() {
             .unwrap()
             .wait()
             .unwrap();
-        held.synchronize(background).unwrap();
+        held.synchronize().unwrap();
         assert!(lender.idle(background).unwrap(), "the lease never returned");
     })
 }
@@ -3490,7 +3484,7 @@ fn verify_fabric_rank(
             ReduceOp::Sum,
         )
         .map_err(|e| e.to_string())?;
-        stream.synchronize(background).map_err(|e| e.to_string())
+        stream.synchronize().map_err(|e| e.to_string())
     };
 
     // 1. Direct `peers` stores into every rank's memory in `first` (offset 0).
@@ -3613,7 +3607,7 @@ fn verify_fabric_rank(
             (&raw mut cnt_u64).cast(),
         ],
     )?;
-    stream.synchronize(background).map_err(|e| e.to_string())?;
+    stream.synchronize().map_err(|e| e.to_string())?;
     // SAFETY: `x` outlives the copy, which `download` waits for.
     let whole = unsafe { at(&x, 0, COUNT * 4) };
     let out_bytes = download(background, &whole, x.address(), COUNT * 4, &stream)?;

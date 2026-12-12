@@ -92,7 +92,8 @@ pub use memory::allocation::{DeviceAllocation, HostRegistration, PeerMapping};
 pub use memory::allocator::{Allocator, Buffer};
 pub use memory::copy::{
     COPY_BATCH_CAPACITY, CopyBatch, CopyRecorder, Pitched, PitchedBatch, SmCopier, SmCopyBatch,
-    SmCopyDesc, copy, copy_from_host, copy_to_host, fill_rows_u32, fill_u8, fill_u32,
+    SmCopyDesc, copy, copy_from_host, copy_from_host_reserved, copy_to_host, copy_to_host_reserved,
+    fill_rows_u32, fill_u8, fill_u32,
 };
 pub use memory::lease::{
     Access, Completed, Drained, Event, EventState, Keeper, Lease, Lender, Memory, Pending,

@@ -969,7 +969,7 @@ pub(crate) mod tests {
                 let _ = take();
 
                 fills(&storage, &stream, 4)?;
-                stream.synchronize(background)?;
+                stream.synchronize()?;
                 let deadline = std::time::Instant::now() + 20 * FLUSH_PERIOD;
                 let mut busy_us = 0;
                 while busy_us == 0 && std::time::Instant::now() < deadline {
@@ -1004,7 +1004,7 @@ pub(crate) mod tests {
                 let activity = StreamActivity::start([("device", &stream)], false)?;
 
                 let first = fills(&storage, &stream, 16)?;
-                stream.synchronize(background)?;
+                stream.synchronize()?;
                 // The stream stands idle while another stream, one that is not
                 // registered, works: it waits on the other stream's last event,
                 // so its idle time is the other's fills, timed on the device.
@@ -1020,8 +1020,8 @@ pub(crate) mod tests {
                 launched[0].record(&stream)?;
                 graph.launch(&stream)?;
                 launched[1].record(&stream)?;
-                stream.synchronize(background)?;
-                other.synchronize(background)?;
+                stream.synchronize()?;
+                other.synchronize()?;
 
                 let spanned = elapsed_us(&first)? + elapsed_us(&launched)?;
                 let idle_us = elapsed_us(&idle)?;

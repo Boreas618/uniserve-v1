@@ -1099,90 +1099,88 @@ mod tests {
 
     #[test]
     fn release_sentinel_progresses_immediately_while_park_lane_is_blocked() {
-        crate::background::run(crate::Admission::Immediate, |_background| {
-            let (park_entered_tx, park_entered_rx) = mpsc::sync_channel(1);
-            let (unblock_park_tx, unblock_park_rx) = mpsc::sync_channel(1);
-            let (park_sender, park_receiver) = mpsc::channel::<ParkMessage>();
-            let park_handle = thread::spawn(move || {
-                while let Ok(msg) = park_receiver.recv() {
-                    match msg {
-                        ParkMessage::Park(_) => {
-                            let _ = park_entered_tx.send(());
-                            let _ = unblock_park_rx.recv();
-                        }
-                        ParkMessage::Flush(done) => {
-                            let _ = done.send(());
-                        }
-                        ParkMessage::Shutdown => break,
+        let (park_entered_tx, park_entered_rx) = mpsc::sync_channel(1);
+        let (unblock_park_tx, unblock_park_rx) = mpsc::sync_channel(1);
+        let (park_sender, park_receiver) = mpsc::channel::<ParkMessage>();
+        let park_handle = thread::spawn(move || {
+            while let Ok(msg) = park_receiver.recv() {
+                match msg {
+                    ParkMessage::Park(_) => {
+                        let _ = park_entered_tx.send(());
+                        let _ = unblock_park_rx.recv();
                     }
-                }
-            });
-
-            let (release_sender, release_receiver) = mpsc::channel::<ReleaseMessage>();
-            let release_handle = crate::background::spawn_immediate(move |background| {
-                ON_RECLAIMER.set(true);
-                while let Ok(msg) = release_receiver.recv() {
-                    match msg {
-                        ReleaseMessage::Release(queued) => {
-                            queued.run(background, &|_| {});
-                        }
-                        ReleaseMessage::Flush(done) => {
-                            let _ = done.send(());
-                        }
-                        ReleaseMessage::Shutdown => break,
+                    ParkMessage::Flush(done) => {
+                        let _ = done.send(());
                     }
+                    ParkMessage::Shutdown => break,
                 }
-            });
-
-            let mut lanes = HashMap::new();
-            lanes.insert(
-                DeviceId(0),
-                DeviceParkLane {
-                    sender: park_sender.clone(),
-                    handle: Some(park_handle),
-                },
-            );
-            let worker = ReclaimerWorker {
-                name: "test-park-blocked-release-free".to_owned(),
-                discarding_flag: Arc::new(|| false),
-                record_failure: Arc::new(|_| {}),
-                init_thread: Arc::new(|| {}),
-                shutting_down: AtomicBool::new(false),
-                park_lanes: Mutex::new(lanes),
-                release_sender,
-                release_handle: Mutex::new(Some(release_handle)),
-            };
-
-            // Block device 0's park lane as if `cuEventSynchronize` is waiting on an unfulfilled
-            // stream wait (`Event<Recording>` dropped behind `wait_value32`).
-            park_sender
-                .send(ParkMessage::Park(ParkedWork {
-                    points: Vec::new(),
-                    held: SharedHeld::new(Box::new(())),
-                }))
-                .unwrap();
-            park_entered_rx.recv().unwrap();
-
-            // Deferred releases on `cuda-reclaim` must still complete immediately with zero
-            // head-of-line blocking behind the parked device wait.
-            for _ in 0..4 {
-                let (done_tx, done_rx) = mpsc::sync_channel(1);
-                enqueue_release(
-                    &worker,
-                    Box::new(move |_background: &Background| {
-                        let _ = done_tx.send(());
-                        Ok(())
-                    }),
-                );
-                done_rx.recv_timeout(Duration::from_secs(2)).expect(
-                    "release sentinel must not head-of-line block behind parked device wait",
-                );
             }
+        });
 
-            unblock_park_tx.send(()).unwrap();
-            worker.flush_barrier().unwrap();
-            worker.shutdown_and_join().unwrap();
-        })
+        let (release_sender, release_receiver) = mpsc::channel::<ReleaseMessage>();
+        let release_handle = crate::background::spawn_immediate(move |background| {
+            ON_RECLAIMER.set(true);
+            while let Ok(msg) = release_receiver.recv() {
+                match msg {
+                    ReleaseMessage::Release(queued) => {
+                        queued.run(background, &|_| {});
+                    }
+                    ReleaseMessage::Flush(done) => {
+                        let _ = done.send(());
+                    }
+                    ReleaseMessage::Shutdown => break,
+                }
+            }
+        });
+
+        let mut lanes = HashMap::new();
+        lanes.insert(
+            DeviceId(0),
+            DeviceParkLane {
+                sender: park_sender.clone(),
+                handle: Some(park_handle),
+            },
+        );
+        let worker = ReclaimerWorker {
+            name: "test-park-blocked-release-free".to_owned(),
+            discarding_flag: Arc::new(|| false),
+            record_failure: Arc::new(|_| {}),
+            init_thread: Arc::new(|| {}),
+            shutting_down: AtomicBool::new(false),
+            park_lanes: Mutex::new(lanes),
+            release_sender,
+            release_handle: Mutex::new(Some(release_handle)),
+        };
+
+        // Block device 0's park lane as if `cuEventSynchronize` is waiting on an unfulfilled
+        // stream wait (`Event<Recording>` dropped behind `wait_value32`).
+        park_sender
+            .send(ParkMessage::Park(ParkedWork {
+                points: Vec::new(),
+                held: SharedHeld::new(Box::new(())),
+            }))
+            .unwrap();
+        park_entered_rx.recv().unwrap();
+
+        // Deferred releases on `cuda-reclaim` must still complete immediately with zero
+        // head-of-line blocking behind the parked device wait.
+        for _ in 0..4 {
+            let (done_tx, done_rx) = mpsc::sync_channel(1);
+            enqueue_release(
+                &worker,
+                Box::new(move |_background: &Background| {
+                    let _ = done_tx.send(());
+                    Ok(())
+                }),
+            );
+            done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("release sentinel must not head-of-line block behind parked device wait");
+        }
+
+        unblock_park_tx.send(()).unwrap();
+        worker.flush_barrier().unwrap();
+        worker.shutdown_and_join().unwrap();
     }
 
     #[test]

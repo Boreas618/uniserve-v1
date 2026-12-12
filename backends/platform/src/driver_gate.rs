@@ -1187,34 +1187,32 @@ mod tests {
 
     #[test]
     fn driver_op_inside_graph_submit_group_fails_immediately_instead_of_hanging() {
-        crate::background::run(crate::Admission::Immediate, |_background| {
-            let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
-            let hold = Arc::new(GroupHold::acquire(GroupMode::GraphSubmit));
-            let worker_hold = Arc::clone(&hold);
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        let hold = Arc::new(GroupHold::acquire(GroupMode::GraphSubmit));
+        let worker_hold = Arc::clone(&hold);
 
-            let worker = crate::background::spawn_immediate(move |background| {
-                let _member = worker_hold.join();
-                assert!(super::in_group(GroupMode::GraphSubmit));
-                // Participating threads skip redundant Tier 2 lock acquisition on graph launch.
-                let launch = super::enter_graph_launch();
-                assert!(launch.token.is_none());
-                drop(launch);
-                // Issuing a driver op while participating in the group hold returns an immediate
-                // error rather than blocking forever on the group's own Tier 2 Side A hold.
-                let err = super::try_enter_driver_op(background, "driver_op_inside_group").err();
-                let _ = done_tx.send(err);
-            });
+        let worker = crate::background::spawn_immediate(move |background| {
+            let _member = worker_hold.join();
+            assert!(super::in_group(GroupMode::GraphSubmit));
+            // Participating threads skip redundant Tier 2 lock acquisition on graph launch.
+            let launch = super::enter_graph_launch();
+            assert!(launch.token.is_none());
+            drop(launch);
+            // Issuing a driver op while participating in the group hold returns an immediate
+            // error rather than blocking forever on the group's own Tier 2 Side A hold.
+            let err = super::try_enter_driver_op(background, "driver_op_inside_group").err();
+            let _ = done_tx.send(err);
+        });
 
-            let outcome = done_rx.recv_timeout(Duration::from_millis(500));
-            drop(hold);
-            worker.join().expect("worker exited cleanly");
+        let outcome = done_rx.recv_timeout(Duration::from_millis(500));
+        drop(hold);
+        worker.join().expect("worker exited cleanly");
 
-            assert_eq!(
-                outcome,
-                Ok(Some(GateError::DriverOpWhileSubmit)),
-                "driver_op inside graph-submit group must fail immediately instead of hanging"
-            );
-        })
+        assert_eq!(
+            outcome,
+            Ok(Some(GateError::DriverOpWhileSubmit)),
+            "driver_op inside graph-submit group must fail immediately instead of hanging"
+        );
     }
 
     #[test]

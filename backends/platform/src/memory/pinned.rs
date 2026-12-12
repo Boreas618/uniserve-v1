@@ -354,31 +354,12 @@ impl PinnedBuffer {
     }
 
     /// Carves `bytes` of device-mapped page-locked host storage from `device`'s NUMA-local slab
-    /// pool.
+    /// pool, allocating another slab (`cuMemHostAlloc`) when the pool has no room.
     pub fn new(background: &Background, device: DeviceId, bytes: usize) -> Result<Self> {
-        if bytes == 0 {
-            return Err(Error::invalid("allocation size must be positive"));
-        }
-        let aligned = bytes
-            .checked_next_multiple_of(SLAB_ALIGNMENT)
-            .ok_or_else(|| Error::invalid("pinned allocation size overflows"))?;
-        let key = domain_key(device);
-
-        // Snapshot slabs without holding `DOMAINS` across free-list checks or `cuMemHostAlloc`.
-        let (existing, total_bytes): (Vec<Arc<Slab>>, usize) = {
-            let domains = lock(&DOMAINS);
-            match domains.get(&key) {
-                Some(pool) => (
-                    pool.slabs.clone(),
-                    pool.slabs.iter().map(|s| s.capacity).sum(),
-                ),
-                None => (Vec::new(), 0),
-            }
-        };
-        for slab in existing {
-            if let Some(offset) = slab.try_alloc(aligned) {
-                return Ok(Self::from_slab(slab, offset, aligned, bytes));
-            }
+        let (aligned, key) = Self::request(device, bytes)?;
+        let (carved, total_bytes) = Self::carve_from_pool(key, aligned, bytes);
+        if let Some(carved) = carved {
+            return Ok(carved);
         }
 
         let floor = aligned
@@ -398,6 +379,61 @@ impl PinnedBuffer {
             .slabs
             .push(Arc::clone(&slab));
         Ok(Self::from_slab(slab, offset, aligned, bytes))
+    }
+
+    /// Carves `bytes` from the slabs `device`'s NUMA domain already holds ([`warm_pinned`]),
+    /// without calling the driver, so any thread may: a thread that serves steps stages its host
+    /// copies here. The owner of the staging reserves the pool beforehand for what it will carve.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::PinnedReserve`] when the reserved slabs hold no free span of `bytes`: the owner
+    /// reserved less than it carves.
+    pub fn carve(device: DeviceId, bytes: usize) -> Result<Self> {
+        let (aligned, key) = Self::request(device, bytes)?;
+        match Self::carve_from_pool(key, aligned, bytes) {
+            (Some(carved), _) => Ok(carved),
+            (None, reserved) => Err(Error::PinnedReserve {
+                device,
+                bytes,
+                reserved,
+            }),
+        }
+    }
+
+    /// The aligned length of a request of `bytes` on `device`, and `device`'s NUMA domain.
+    fn request(device: DeviceId, bytes: usize) -> Result<(usize, DomainKey)> {
+        if bytes == 0 {
+            return Err(Error::invalid("allocation size must be positive"));
+        }
+        let aligned = bytes
+            .checked_next_multiple_of(SLAB_ALIGNMENT)
+            .ok_or_else(|| Error::invalid("pinned allocation size overflows"))?;
+        Ok((aligned, domain_key(device)))
+    }
+
+    /// A span of `aligned` bytes carved from a slab `key` holds, and the bytes its slabs hold.
+    fn carve_from_pool(key: DomainKey, aligned: usize, bytes: usize) -> (Option<Self>, usize) {
+        // Snapshot slabs without holding `DOMAINS` across free-list checks.
+        let (existing, total_bytes): (Vec<Arc<Slab>>, usize) = {
+            let domains = lock(&DOMAINS);
+            match domains.get(&key) {
+                Some(pool) => (
+                    pool.slabs.clone(),
+                    pool.slabs.iter().map(|s| s.capacity).sum(),
+                ),
+                None => (Vec::new(), 0),
+            }
+        };
+        for slab in existing {
+            if let Some(offset) = slab.try_alloc(aligned) {
+                return (
+                    Some(Self::from_slab(slab, offset, aligned, bytes)),
+                    total_bytes,
+                );
+            }
+        }
+        (None, total_bytes)
     }
 
     pub fn as_ptr(&self) -> *mut u8 {

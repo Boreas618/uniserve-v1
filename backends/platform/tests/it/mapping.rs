@@ -20,7 +20,6 @@ use platform::{
 use crate::at;
 
 use crate::gpu::{DEVICE, exclusive_driver};
-use platform::Background;
 
 /// Frames the measurement maps and unmaps: 1 GiB at the 2 MiB granularity.
 const FRAMES: usize = 512;
@@ -49,7 +48,7 @@ fn percentiles(samples: &mut [Duration]) -> (f64, f64) {
 
 /// Device milliseconds of `rounds` memsets over `buffer`, the device's work while the host
 /// maps frames or not.
-fn busy(background: &Background, stream: &Stream, buffer: &DeviceAllocation, rounds: usize) -> f32 {
+fn busy(stream: &Stream, buffer: &DeviceAllocation, rounds: usize) -> f32 {
     let (start, end) = (timing(), timing());
     start.record(stream).unwrap();
     for round in 0..rounds {
@@ -58,7 +57,7 @@ fn busy(background: &Background, stream: &Stream, buffer: &DeviceAllocation, rou
             .unwrap();
     }
     end.record(stream).unwrap();
-    stream.synchronize(background).unwrap();
+    stream.synchronize().unwrap();
 
     start.elapsed_ms(&end).unwrap()
 }
@@ -107,7 +106,7 @@ fn frame_mapping_costs_against_copies() {
                 .map(drop)
                 .unwrap();
         }
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
         origin.release_segments(background, &all).unwrap();
         assert!(!origin.is_mapped(0));
         assert!(!origin.is_mapped(FRAMES - 1));
@@ -219,7 +218,7 @@ fn frame_mapping_costs_against_copies() {
                 .unwrap();
             }
             end.record(&stream).unwrap();
-            stream.synchronize(background).unwrap();
+            stream.synchronize().unwrap();
             let ms = start.elapsed_ms(&end).unwrap();
             assert!(
                 ms.is_finite() && ms >= 0.0,
@@ -250,8 +249,8 @@ fn frame_mapping_costs_against_copies() {
         // device's work.
         let buffer = DeviceAllocation::linear(background, DEVICE, 4 << 30).unwrap();
         let rounds = 400;
-        busy(background, &stream, &buffer, 2);
-        let alone = busy(background, &stream, &buffer, rounds);
+        busy(&stream, &buffer, 2);
+        let alone = busy(&stream, &buffer, rounds);
 
         let running = Arc::new(AtomicBool::new(true));
         let started = Arc::new(Barrier::new(2));
@@ -280,7 +279,7 @@ fn frame_mapping_costs_against_copies() {
             })
         };
         started.wait();
-        let beside = busy(background, &stream, &buffer, rounds);
+        let beside = busy(&stream, &buffer, rounds);
         running.store(false, Ordering::Release);
         let (mut map, mut unmap) = mapper.join().unwrap();
 

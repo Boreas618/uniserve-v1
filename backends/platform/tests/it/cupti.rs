@@ -73,7 +73,7 @@ fn a_graph_traced_whole_replays_after_its_storage_is_remapped() {
         .unwrap();
         let executable = capture.end().unwrap().instantiate(background).unwrap();
         executable.launch(&stream).unwrap();
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
 
         // The range now maps other memory; the executable is replayed as it is.
         let mut source = DualMapping::reserve(
@@ -92,7 +92,7 @@ fn a_graph_traced_whole_replays_after_its_storage_is_remapped() {
         // SAFETY: the copy reads the remapped storage into the pinned buffer of its size.
         unsafe { platform::copy(&locked(&host, 0, 32), &at(&storage, 0, 32), &stream).map(drop) }
             .unwrap();
-        stream.synchronize(background).unwrap();
+        stream.synchronize().unwrap();
         assert_eq!(words(&host), vec![7; 8]);
 
         // The launches were recorded: CUPTI delivered them without dropping any.
