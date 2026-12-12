@@ -1141,8 +1141,8 @@ impl EpochLoop {
             if let Some(watch) = self.storage.reclaim_watch.take() {
                 let _ = std::mem::ManuallyDrop::new(watch);
             }
-            // The sanitizer waits for its run and its pre-publisher, whose threads synchronize
-            // the sanitizer streams, for up to `sanitizer_config.timeout`, then joins them.
+            // The sanitizer waits for its run, whose thread synchronizes the sanitizer streams,
+            // for up to `sanitizer_config.timeout`.
             if let Some(sanitizer) = self.sanitizer.handle.take() {
                 sanitizer.abandon();
                 let _ = std::mem::ManuallyDrop::new(sanitizer);

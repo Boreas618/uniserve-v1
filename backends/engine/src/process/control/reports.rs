@@ -702,10 +702,10 @@ impl EpochLoop {
         ));
     }
 
-    /// `HoldSanitizer`: pauses on-demand sanitizer launches while an epoch update prepares,
-    /// triggers non-blocking steady-state async `GoldenRef` pre-publishing when `!hold.held`
-    /// carries real `replay_batches`, or releases an existing hold when `!hold.held` carries no
-    /// batches.
+    /// `HoldSanitizer`: pauses on-demand sanitizer launches while an epoch update prepares
+    /// (`hold.held`), publishing the epoch's Gen 0 `GoldenRef` on the update's real
+    /// `replay_batches` first when the epoch has none, or releases an existing hold
+    /// (`!hold.held`). The sanitizer computes nothing outside an update.
     pub(in crate::process) fn hold_sanitizer(&mut self, front: usize, hold: &wire::HoldSanitizer) {
         let id = hold.id;
         let replay_batches: Vec<proto::replay::ReplayBatch> = if hold.replay_batches.is_empty() {
@@ -726,17 +726,6 @@ impl EpochLoop {
         };
 
         if !hold.held {
-            if !replay_batches.is_empty() {
-                // Steady-state async `GoldenRef` pre-publishing (zero proto change): kick off
-                // non-blocking background pre-publish on least-priority streams and reply now.
-                if self.sanitizer.handle.is_none() {
-                    self.spawn_sanitizer();
-                }
-                if let Some(sanitizer) = &self.sanitizer.handle {
-                    sanitizer.pre_publish(replay_batches);
-                }
-                return self.operated(front, id, Ok(None));
-            }
             if let Some(sanitizer) = &self.sanitizer.handle {
                 sanitizer.release_hold();
             } else {
