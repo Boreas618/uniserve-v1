@@ -21,6 +21,7 @@
 //! The pool's accounting, not memory protection, keeps a published unit unwritten
 //! (`storage-server`'s `server::sessions`, which states what read-only units would take).
 
+use platform::Background;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, Weak};
 
@@ -53,14 +54,18 @@ pub(crate) fn os_page_size() -> u64 {
 ///    present (derived from VMM granularity, GPU capacity, and POSIX `FD_SETSIZE`);
 /// 2. Otherwise the CUDA driver's [`DeviceAllocation::granularity`] on `device`;
 /// 3. Otherwise the host OS page size [`os_page_size`].
-fn host_registration_segment_target(device: DeviceId, runtime: Option<&dyn DeviceRuntime>) -> u64 {
+fn host_registration_segment_target(
+    background: &Background,
+    device: DeviceId,
+    runtime: Option<&dyn DeviceRuntime>,
+) -> u64 {
     if let Some(runtime) = runtime
-        && let Ok(slab_bytes) = runtime.slab_pool().slab_bytes(device)
+        && let Ok(slab_bytes) = runtime.slab_pool().slab_bytes(background, device)
         && slab_bytes > 0
     {
         return slab_bytes as u64;
     }
-    if let Ok(granularity) = DeviceAllocation::granularity(device)
+    if let Ok(granularity) = DeviceAllocation::granularity(background, device)
         && granularity > 0
     {
         return granularity as u64;
@@ -92,6 +97,7 @@ impl HostPart {
     /// bytes of a unit exceed the region's unit size), the part holds no unit, or its storage
     /// cannot be mapped.
     pub(crate) fn map(
+        background: &Background,
         client: &StorageClient,
         device: DeviceId,
         region: &str,
@@ -108,9 +114,13 @@ impl HostPart {
         }
 
         let initial_active = active_units.unwrap_or(units).min(units);
-        let segment_target =
-            host_registration_segment_target(device, client.runtime().map(|r| r.as_ref()));
+        let segment_target = host_registration_segment_target(
+            background,
+            device,
+            client.runtime().map(|r| r.as_ref()),
+        );
         let storage = Storage::map_host_units(
+            background,
             descriptor,
             (units, initial_active, bytes),
             segment_target,
@@ -136,8 +146,13 @@ impl HostPart {
 
     /// Incrementally registers any host segments covering `0..active_units` not yet registered
     /// with CUDA (O(1) no-op when already covered).
-    pub(crate) fn ensure_registered_units(&self, active_units: u32) -> Result<()> {
-        self.storage.ensure_host_units(active_units.min(self.units))
+    pub(crate) fn ensure_registered_units(
+        &self,
+        background: &Background,
+        active_units: u32,
+    ) -> Result<()> {
+        self.storage
+            .ensure_host_units(background, active_units.min(self.units))
     }
 
     /// The base host address of this part's mapping, used to qualify host-tier pages in traces.
@@ -263,6 +278,7 @@ impl HostParts {
     /// A part the process mapped with other bytes of a unit, or [`HostPart::map`]'s errors.
     pub(crate) fn map(
         &self,
+        background: &Background,
         client: &StorageClient,
         device: DeviceId,
         (region, part): (&str, u32),
@@ -285,10 +301,21 @@ impl HostParts {
                         held.bytes
                     )));
                 }
-                held.ensure_registered_units(active_units.unwrap_or(held.units))?;
+                held.ensure_registered_units(background, active_units.unwrap_or(held.units))?;
                 Ok(())
             },
-            || HostPart::map(client, device, region, part, bytes, active_units, numa_node),
+            || {
+                HostPart::map(
+                    background,
+                    client,
+                    device,
+                    region,
+                    part,
+                    bytes,
+                    active_units,
+                    numa_node,
+                )
+            },
         )
     }
 

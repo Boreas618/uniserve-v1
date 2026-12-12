@@ -9,7 +9,7 @@ use std::time::Instant;
 use anyhow::{Context as _, Result, anyhow, bail};
 use half::{bf16, f16};
 use platform::driver_gate::GroupMode;
-use platform::{DeviceId, PinnedBuffer, Stream};
+use platform::{Background, DeviceId, PinnedBuffer, Stream};
 use serde::{Deserialize, Serialize};
 use tensor::{DType, Tensor};
 
@@ -755,6 +755,7 @@ fn dispatch_host_step(
 /// decode or repeated bucket in `plan`, returning the set of bucket indices captured cleanly by
 /// every participating rank across all hosts.
 fn capture_shadow_buckets(
+    background: &Background,
     ranks: &mut [GoldenRank],
     candidates: Option<&mut [Candidate]>,
     plan: &ReplayPlan,
@@ -790,7 +791,7 @@ fn capture_shadow_buckets(
                 let candidate = candidate_iter.as_mut().and_then(Iterator::next);
                 let wanted = &wanted;
                 let cancel = Arc::clone(cancel);
-                spawn_rank(scope, index, move || {
+                spawn_rank(background, scope, index, move |background| {
                     let (runner_arc, kernels) = match candidate {
                         Some(candidate) => {
                             let kernels = Arc::clone(&candidate.kernels);
@@ -816,11 +817,12 @@ fn capture_shadow_buckets(
                         // The capture records the native calls' launches, not their host work:
                         // the bucket is planned first, as a serving bucket is before its capture.
                         let captured_bucket = graphs
-                            .plan_shadow_bucket(&*runner, bucket, &kernels, || {
+                            .plan_shadow_bucket(background, &*runner, bucket, &kernels, || {
                                 runner.shadow_forward(bucket).map(drop)
                             })
                             .and_then(|_| {
                                 graphs.capture_shadow_bucket(
+                                    background,
                                     &*runner,
                                     bucket,
                                     Arc::clone(&kernels),
@@ -883,6 +885,7 @@ fn capture_shadow_buckets(
 /// Runs `plan` across all local ranks, defaulting teacher-forcing to each rank's pinned
 /// `golden_outputs` when verifying candidates or to `forced` on ranks that compute logits.
 pub(super) fn run_replay_suites(
+    background: &Background,
     ranks: &mut [GoldenRank],
     candidates: Option<&mut [Candidate]>,
     plan: &ReplayPlan,
@@ -900,11 +903,20 @@ pub(super) fn run_replay_suites(
             }
         })
         .collect();
-    run_replay_suites_with_forced(ranks, candidates, plan, &forced_per_rank, run, peers)
+    run_replay_suites_with_forced(
+        background,
+        ranks,
+        candidates,
+        plan,
+        &forced_per_rank,
+        run,
+        peers,
+    )
 }
 
 /// Runs `plan` in parallel across all local ranks with per-rank teacher-forcing references.
 pub(super) fn run_replay_suites_with_forced(
+    background: &Background,
     ranks: &mut [GoldenRank],
     mut candidates: Option<&mut [Candidate]>,
     plan: &ReplayPlan,
@@ -912,7 +924,8 @@ pub(super) fn run_replay_suites_with_forced(
     run: ReplayRun,
     peers: &Peers,
 ) -> Result<Vec<RankSuiteResult>> {
-    let graphed_buckets = capture_shadow_buckets(ranks, candidates.as_deref_mut(), plan, peers)?;
+    let graphed_buckets =
+        capture_shadow_buckets(background, ranks, candidates.as_deref_mut(), plan, peers)?;
     let cancel = peers.cancel_signal();
     let sync = StepSync::new(ranks.len(), Arc::clone(cancel));
 
@@ -943,12 +956,13 @@ pub(super) fn run_replay_suites_with_forced(
                 let sync = Arc::clone(&sync);
                 let cancel = Arc::clone(cancel);
                 let graphed_buckets = &graphed_buckets;
-                spawn_rank(scope, index, move || {
+                spawn_rank(background, scope, index, move |background| {
                     let sync_guard =
                         StepSyncGuard::new(&sync, "sanitizer rank exited replay early");
                     let outcome = reported(
                         index,
                         run_replay_suite(
+                            background,
                             index,
                             rank,
                             candidate,
@@ -993,6 +1007,7 @@ fn reported<T>(rank: usize, result: Result<T>) -> Result<T> {
 }
 
 fn run_replay_suite(
+    background: &Background,
     rank_index: usize,
     rank: &mut GoldenRank,
     candidate: Option<&mut Candidate>,
@@ -1022,6 +1037,7 @@ fn run_replay_suite(
         ),
     };
     let mut side = RankSide {
+        background,
         runner,
         union_owner,
         device: rank.device,
@@ -1097,6 +1113,9 @@ impl<T: ReplaySide + ?Sized> ReplaySide for &mut T {
 }
 
 struct RankSide<'a> {
+    /// The rank thread's capability: a step whose readback outgrows the rank's page-locked
+    /// buffer allocates a larger one.
+    background: &'a Background,
     runner: Arc<Mutex<step::ModelRunner>>,
     /// When `runner` is a remodeled candidate instance (which shares `regions` but owns no
     /// expert-union `Member`), points at the golden rank's union owner so each shadow step writes
@@ -1175,10 +1194,12 @@ impl ReplaySide for RankSide<'_> {
             Some(owner) => service::lock(owner).prepare_shadow_exchange(bucket)?,
             None => service::lock(&self.runner).prepare_shadow_exchange(bucket)?,
         }
+        let background = self.background;
         let readback = &mut *self.readback;
         let staged = if graphed {
             let runner = service::lock(&self.runner);
             Forward::graphs(&*runner).run_shadow_graphed(
+                background,
                 &*runner,
                 (bucket, kernels),
                 |block| runner.probe_inputs(bucket, &step.columns, tables, block),
@@ -1192,6 +1213,7 @@ impl ReplaySide for RankSide<'_> {
                         return Ok(None);
                     };
                     let staged = queue_probe_readback(
+                        background,
                         &runner,
                         stream,
                         readback,
@@ -1244,6 +1266,7 @@ impl ReplaySide for RankSide<'_> {
                         return Ok(None);
                     };
                     let staged = queue_probe_readback(
+                        background,
                         &runner,
                         stream,
                         readback,
@@ -1306,7 +1329,7 @@ impl ReplaySide for RankSide<'_> {
             .iter()
             .map(|(_, range)| (range.offset, range.bytes))
             .collect();
-        let buffers = cache.read_arena_ranges(&raw_ranges, self.stream)?;
+        let buffers = cache.read_arena_ranges(self.background, &raw_ranges, self.stream)?;
         drop(cache);
 
         let mut total_tampered = 0_usize;
@@ -2014,6 +2037,7 @@ fn last_choices(
 /// `speculates`) the whole `future` and `lengths` tables into `readback`'s reusable page-locked
 /// host buffer on `stream`, behind the step's forward and ahead of the step's single stream sync.
 fn queue_probe_readback(
+    background: &Background,
     runner: &step::ModelRunner,
     stream: &Stream,
     readback: &mut PinnedReadback,
@@ -2083,7 +2107,7 @@ fn queue_probe_readback(
         None
     };
 
-    let pinned = readback.ensure(total)?;
+    let pinned = readback.ensure(background, total)?;
     let dst = pinned.lease();
     let mut batch = platform::CopyBatch::new();
     batch.push(dst.slice(0, chosen_len as u64)?, chosen_src)?;

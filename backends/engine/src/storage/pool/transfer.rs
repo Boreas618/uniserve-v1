@@ -1,7 +1,7 @@
 //! KV data-plane page moves, recurrent-state restores, host-tier mapping, and device-host block
 //! transfers.
 
-use platform::{CopyBatch, Event, Lease, Pending, ReadWrite, SmCopyBatch, Stream};
+use platform::{Background, CopyBatch, Event, Lease, Pending, ReadWrite, SmCopyBatch, Stream};
 use storage::runtime::Page;
 
 use super::KvStorage;
@@ -198,6 +198,7 @@ impl KvStorage {
     /// mapped with other bytes of a unit.
     pub(crate) fn map_host_parts(
         &mut self,
+        background: &Background,
         (mapped, client): (&HostParts, &StorageClient),
         (regions, part): (&[Option<HostRegionSpec<'_>>], u32),
         stream: Stream,
@@ -205,7 +206,13 @@ impl KvStorage {
         let device = self.arena.device_id().ok_or(Error::State(
             "the arena holds no device to copy host pages with",
         ))?;
-        let mut host = HostCache::map((mapped, client), device, (regions, part), stream)?;
+        let mut host = HostCache::map(
+            background,
+            (mapped, client),
+            device,
+            (regions, part),
+            stream,
+        )?;
         if let Some(stated) = &self.regions {
             host.numbered(&stated.host);
         }

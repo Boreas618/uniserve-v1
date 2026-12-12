@@ -50,6 +50,7 @@ mod session;
 mod tests;
 mod transport;
 
+use platform::Background;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -456,6 +457,7 @@ impl StorageClient {
 
     pub(crate) fn register_private_device(
         self: &Arc<Self>,
+        background: &Background,
         device: DeviceId,
         tag: StorageTag,
     ) -> Result<Option<AccountingGuard>> {
@@ -484,7 +486,7 @@ impl StorageClient {
             client: dedicated,
             active: AtomicBool::new(false),
         });
-        Ok(hub.register_slot(self.inner.epoch, backend)?)
+        Ok(hub.register_slot(background, self.inner.epoch, backend)?)
     }
 
     /// Records the process's CUDA primary-context baseline on `device` once on first startup so

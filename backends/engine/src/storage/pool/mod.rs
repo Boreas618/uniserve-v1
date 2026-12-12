@@ -79,7 +79,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use hlse_core::dual_pool::Subregion;
-use platform::{DeviceId, Event, Lease, Pending, Recording, Stream};
+use platform::{Background, DeviceId, Event, Lease, Pending, Recording, Stream};
 use proto::config::WriteProtection;
 use tensor::{DType, Tensor};
 
@@ -359,12 +359,14 @@ impl KvStorage {
     /// of `peers`, its step pages keyed by `epoch`, the rank's own; allocates its tables, its
     /// per-page state, and publisher on `stream`, which is synchronized before returning.
     pub fn open(
+        background: &Background,
         config: KvCacheConfig,
         (device, peers, epoch): (DeviceId, &[DeviceId], u64),
         owner: &dyn ExclusiveStorage,
         stream: &Stream,
     ) -> Result<Self> {
         Self::open_with_rw(
+            background,
             config,
             None,
             None,
@@ -380,6 +382,7 @@ impl KvStorage {
     /// step-page chunk cap (supplied by `open_rank` so coexisting epochs reserve full step-page VA
     /// while backing only the minimal leading chunk prefix before cutover).
     pub(crate) fn open_with_rw(
+        background: &Background,
         config: KvCacheConfig,
         initial_rw_segments: Option<u32>,
         defer_shared_prefix: Option<u32>,
@@ -420,6 +423,7 @@ impl KvStorage {
         // running requests in `MutableArena`.
         let tables = if config.write_protection == WriteProtection::Off {
             DeviceTables::open_linear(
+                background,
                 &config.layout,
                 (config.slots, config.width),
                 (device, stream),
@@ -427,6 +431,7 @@ impl KvStorage {
             )?
         } else {
             DeviceTables::open_protected(
+                background,
                 &config.layout,
                 (config.slots, config.width),
                 (device, stream),
@@ -436,13 +441,14 @@ impl KvStorage {
         let publisher = if config.write_protection == WriteProtection::Off {
             Publisher::none()
         } else {
-            Publisher::new(device)?
+            Publisher::new(background, device)?
         };
 
         // Only a model that keeps a recurrent state steps through spare pages, which a
         // generation's shape may need more of than the arena lays out (`Arena::spare`).
         let spares = !config.layout.fields.is_empty();
         let arena = Arena::open(
+            background,
             (config.units, config.unit_bytes, &step_layout, spares),
             config.segments.as_deref(),
             protection,
@@ -475,7 +481,7 @@ impl KvStorage {
         let per_page = per_page_states(
             &config.layout,
             arena.appended_bytes(),
-            Some((&taken, &mut init_fills)),
+            Some((background, &taken, &mut init_fills)),
         )?;
         init_fills.wait()?;
 
@@ -594,9 +600,14 @@ impl KvStorage {
     ///
     /// The arena's refusal of a spare segment: none reserved or every one held, or storage the
     /// device does not hold.
-    pub(crate) fn shape_pages(&self, counts: StepCounts, map: bool) -> Result<ShapePages> {
+    pub(crate) fn shape_pages(
+        &self,
+        background: &Background,
+        counts: StepCounts,
+        map: bool,
+    ) -> Result<ShapePages> {
         let bytes = StepPages::new(&self.config.layout, counts, 0).bytes();
-        let spare = self.arena.spare(bytes, map, counts.pages)?;
+        let spare = self.arena.spare(background, bytes, map, counts.pages)?;
         let pages = StepPages::new(&self.config.layout, counts, spare.offset());
         let view = self.arena.view_through(spare.offset() + spare.bytes());
         let spare = Arc::new(spare);
@@ -916,14 +927,22 @@ pub fn meta_arena(
 fn per_page_states(
     layout: &CacheLayout,
     bytes: u64,
-    taken: Option<(&Taken<'_>, &mut Event<Recording>)>,
+    taken: Option<(&Background, &Taken<'_>, &mut Event<Recording>)>,
 ) -> Result<Vec<PerPage>> {
     match taken {
-        Some((taken, init)) => layout
+        Some((background, taken, init)) => layout
             .appended()
             .map(|(class, appended)| {
                 let indices = (bytes / appended.align) as usize;
-                PerPage::open_shared(class, appended, layout.positions, indices, taken, init)
+                PerPage::open_shared(
+                    background,
+                    class,
+                    appended,
+                    layout.positions,
+                    indices,
+                    taken,
+                    init,
+                )
             })
             .collect(),
         None => layout

@@ -51,77 +51,79 @@ fn release_candidate_replacement_drops_before_forget() {
 /// the epoch's real non-`meta` `Build` and kernel `Sources`.
 #[test]
 fn spawn_rank_inherits_parent_source_scope_and_non_meta_build() {
-    let parent_build = Arc::new(builder::Build::new(
-        "tc-sanitizer-test",
-        "test-arch",
-        "test-gpu",
-    ));
-    let parent_sources = Arc::new(ops::compute::Sources::of([(
-        "sanitizer-test-pkg",
-        "kernel.cu",
-        "// test kernel",
-    )]));
-    let parent_scope = ops::SourceScope::with_build_and_sources(
-        Some(Arc::clone(&parent_build)),
-        Some(Arc::clone(&parent_sources)),
-    );
-    let _parent_guard = parent_scope.enter();
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let parent_build = Arc::new(builder::Build::new(
+            "tc-sanitizer-test",
+            "test-arch",
+            "test-gpu",
+        ));
+        let parent_sources = Arc::new(ops::compute::Sources::of([(
+            "sanitizer-test-pkg",
+            "kernel.cu",
+            "// test kernel",
+        )]));
+        let parent_scope = ops::SourceScope::with_build_and_sources(
+            Some(Arc::clone(&parent_build)),
+            Some(Arc::clone(&parent_sources)),
+        );
+        let _parent_guard = parent_scope.enter();
 
-    let observed = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..4)
-            .map(|index| {
-                let expected_build = Arc::clone(&parent_build);
-                spawn_rank(scope, index, move || {
-                    let child_scope = ops::current_scope()
-                        .expect("spawn_rank child thread must enter parent ops::SourceScope");
-                    let child_build = child_scope
-                        .build()
-                        .expect("inherited SourceScope must preserve parent Build");
-                    assert!(
-                        Arc::ptr_eq(&child_build, &expected_build),
-                        "spawn_rank must inherit the exact parent Build, not a meta fallback"
-                    );
-                    assert_ne!(child_build.target, "meta");
-                    assert_eq!(child_build.target, "test-arch");
-                    assert_eq!(child_build.device, "test-gpu");
-                    assert_eq!(child_build.toolchains.all, "tc-sanitizer-test");
+        let observed = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4)
+                .map(|index| {
+                    let expected_build = Arc::clone(&parent_build);
+                    spawn_rank(background, scope, index, move |_| {
+                        let child_scope = ops::current_scope()
+                            .expect("spawn_rank child thread must enter parent ops::SourceScope");
+                        let child_build = child_scope
+                            .build()
+                            .expect("inherited SourceScope must preserve parent Build");
+                        assert!(
+                            Arc::ptr_eq(&child_build, &expected_build),
+                            "spawn_rank must inherit the exact parent Build, not a meta fallback"
+                        );
+                        assert_ne!(child_build.target, "meta");
+                        assert_eq!(child_build.target, "test-arch");
+                        assert_eq!(child_build.device, "test-gpu");
+                        assert_eq!(child_build.toolchains.all, "tc-sanitizer-test");
 
-                    let sources = child_scope.sources();
-                    let source = sources
-                        .file("sanitizer-test-pkg", "kernel.cu")
-                        .expect("inherited SourceScope must carry parent Sources");
-                    assert_eq!(source.text.as_ref(), "// test kernel");
+                        let sources = child_scope.sources();
+                        let source = sources
+                            .file("sanitizer-test-pkg", "kernel.cu")
+                            .expect("inherited SourceScope must carry parent Sources");
+                        assert_eq!(source.text.as_ref(), "// test kernel");
 
-                    let generation = crate::modules::kernels::generation(7);
-                    let gen_source = generation
-                        .sources()
-                        .file("sanitizer-test-pkg", "kernel.cu")
-                        .expect("modules::kernels::generation must use inherited SourceScope");
-                    assert_eq!(gen_source.text.as_ref(), "// test kernel");
+                        let generation = crate::modules::kernels::generation(7);
+                        let gen_source = generation
+                            .sources()
+                            .file("sanitizer-test-pkg", "kernel.cu")
+                            .expect("modules::kernels::generation must use inherited SourceScope");
+                        assert_eq!(gen_source.text.as_ref(), "// test kernel");
 
-                    child_scope
+                        child_scope
+                    })
+                    .expect("spawning sanitizer rank thread")
                 })
-                .expect("spawning sanitizer rank thread")
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| handle.join().expect("rank thread panicked"))
-            .collect::<Vec<_>>()
-    });
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("rank thread panicked"))
+                .collect::<Vec<_>>()
+        });
 
-    // Mutating the parent scope's Build must be visible through every returned child SourceScope,
-    // proving they share the exact same underlying `SourceScope` state.
-    let updated_build = Arc::new(builder::Build::new(
-        "tc-sanitizer-updated",
-        "test-arch",
-        "test-gpu",
-    ));
-    parent_scope.set_build(Arc::clone(&updated_build));
-    for child_scope in observed {
-        let seen = child_scope.build().expect("updated build visible");
-        assert!(Arc::ptr_eq(&seen, &updated_build));
-    }
+        // Mutating the parent scope's Build must be visible through every returned child SourceScope,
+        // proving they share the exact same underlying `SourceScope` state.
+        let updated_build = Arc::new(builder::Build::new(
+            "tc-sanitizer-updated",
+            "test-arch",
+            "test-gpu",
+        ));
+        parent_scope.set_build(Arc::clone(&updated_build));
+        for child_scope in observed {
+            let seen = child_scope.build().expect("updated build visible");
+            assert!(Arc::ptr_eq(&seen, &updated_build));
+        }
+    });
 }
 
 /// Verifies `spawn_scoped_with_scope` (used by `open_sanitizer_ranks` as well as `spawn_rank`)
@@ -133,67 +135,70 @@ fn spawn_scoped_with_scope_propagates_parent_scope_and_handles_absent_scope() {
     let parent_scope =
         ops::SourceScope::with_build_and_sources(Some(Arc::clone(&parent_build)), None);
 
-    std::thread::scope(|scope| {
-        let _parent_guard = parent_scope.enter();
-        let build = spawn_scoped_with_scope(scope, "sanitizer-open-0".to_owned(), || {
-            let child_scope = ops::current_scope()
-                .expect("spawn_scoped_with_scope must enter parent ops::SourceScope");
-            child_scope.build().expect("parent Build must be visible")
-        })
-        .expect("spawning sanitizer-open thread")
-        .join()
-        .expect("sanitizer-open thread panicked");
-        assert!(Arc::ptr_eq(&build, &parent_build));
-        assert_ne!(build.target, "meta");
+    platform::background::run(platform::Admission::Immediate, |background| {
+        std::thread::scope(|scope| {
+            let _parent_guard = parent_scope.enter();
+            let build =
+                spawn_scoped_with_scope(background, scope, "sanitizer-open-0".to_owned(), |_| {
+                    let child_scope = ops::current_scope()
+                        .expect("spawn_scoped_with_scope must enter parent ops::SourceScope");
+                    child_scope.build().expect("parent Build must be visible")
+                })
+                .expect("spawning sanitizer-open thread")
+                .join()
+                .expect("sanitizer-open thread panicked");
+            assert!(Arc::ptr_eq(&build, &parent_build));
+            assert_ne!(build.target, "meta");
+        });
     });
 
     // Run on a clean thread with no entered `SourceScope`: `spawn_rank` must not fabricate one.
-    std::thread::spawn(|| {
+    platform::background::run(platform::Admission::Immediate, |background| {
         assert!(ops::current_scope().is_none());
         std::thread::scope(|scope| {
-            let seen = spawn_rank(scope, 0, ops::current_scope)
+            let seen = spawn_rank(background, scope, 0, |_| ops::current_scope())
                 .expect("spawning unscoped rank thread")
                 .join()
                 .expect("unscoped rank thread panicked");
             assert!(seen.is_none());
         });
-    })
-    .join()
-    .expect("clean thread panicked");
+    });
 }
 
 #[test]
 fn spawn_rank_inherits_isolated_private_scope_stream_scope_and_cancel() {
-    use crate::process::control::host::{CancelSignal, EpochContext};
+    platform::background::run(platform::Admission::Immediate, |background| {
+        use crate::process::control::host::{CancelSignal, EpochContext};
 
-    let cancel = Arc::new(CancelSignal::default());
-    let private_scope = platform::private::PrivateScope::new();
-    let stream_scope = platform::StreamScope::new();
-    let mut ctx = EpochContext::default();
-    ctx.stream_scope = Some(stream_scope);
-    ctx.private_scope = Some(private_scope);
-    ctx.cancel = Some(Arc::clone(&cancel));
-    let _guard = ctx.enter();
+        let cancel = Arc::new(CancelSignal::default());
+        let private_scope = platform::private::PrivateScope::new();
+        let stream_scope = platform::StreamScope::new();
+        let mut ctx = EpochContext::default();
+        ctx.stream_scope = Some(stream_scope);
+        ctx.private_scope = Some(private_scope);
+        ctx.cancel = Some(Arc::clone(&cancel));
+        let _guard = ctx.enter();
 
-    let (has_private, has_stream, same_cancel) = std::thread::scope(|scope| {
-        spawn_rank(scope, 0, || {
-            let child = EpochContext::current();
-            (
-                platform::private::current_scope().is_some(),
-                platform::current_stream_scope().is_some(),
-                child
-                    .cancel
-                    .as_ref()
-                    .is_some_and(|c| Arc::ptr_eq(c, &cancel)),
-            )
-        })
-        .expect("spawn_rank")
-        .join()
-        .expect("rank panicked")
+        let (has_private, has_stream, same_cancel) = std::thread::scope(|scope| {
+            spawn_rank(background, scope, 0, |_| {
+                let child = EpochContext::current();
+                (
+                    platform::private::current_scope().is_some(),
+                    platform::current_stream_scope().is_some(),
+                    child
+                        .cancel
+                        .as_ref()
+                        .is_some_and(|c| Arc::ptr_eq(c, &cancel)),
+                )
+            })
+            .expect("spawn_rank")
+            .join()
+            .expect("rank panicked")
+        });
+        assert!(has_private);
+        assert!(has_stream);
+        assert!(same_cancel);
     });
-    assert!(has_private);
-    assert!(has_stream);
-    assert!(same_cancel);
 }
 
 #[test]
@@ -290,188 +295,195 @@ static GPU_SETTLE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// serving's default scope.
 #[test]
 fn multi_gpu_settle_sanitizer_devices_preserves_private_scope_without_polluting_serving() {
-    use std::sync::Mutex;
+    platform::background::run(platform::Admission::Immediate, |background| {
+        use std::sync::Mutex;
 
-    use platform::DeviceId;
-    use platform::private::{PrivateScope, StorageAccounting, StorageTag};
+        use platform::DeviceId;
+        use platform::private::{PrivateScope, StorageAccounting, StorageTag};
 
-    use crate::process::control::host::EpochContext;
+        use crate::process::control::host::EpochContext;
 
-    struct RecordingAccounting {
-        windows: Mutex<Vec<(DeviceId, StorageTag)>>,
-    }
-
-    impl RecordingAccounting {
-        fn new() -> Arc<Self> {
-            Arc::new(Self {
-                windows: Mutex::new(Vec::new()),
-            })
+        struct RecordingAccounting {
+            windows: Mutex<Vec<(DeviceId, StorageTag)>>,
         }
-    }
 
-    impl StorageAccounting for RecordingAccounting {
-        fn apply_delta(
-            &self,
-            _device: DeviceId,
-            _seq: u64,
-            _delta_bytes: i64,
-        ) -> platform::Result<()> {
-            Ok(())
+        impl RecordingAccounting {
+            fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    windows: Mutex::new(Vec::new()),
+                })
+            }
         }
-        fn begin_window(&self, _device: DeviceId) -> platform::Result<()> {
-            Ok(())
+
+        impl StorageAccounting for RecordingAccounting {
+            fn apply_delta(
+                &self,
+                _device: DeviceId,
+                _seq: u64,
+                _delta_bytes: i64,
+            ) -> platform::Result<()> {
+                Ok(())
+            }
+            fn begin_window(&self, _device: DeviceId) -> platform::Result<()> {
+                Ok(())
+            }
+            fn end_window(
+                &self,
+                device: DeviceId,
+                tag: StorageTag,
+                _bytes: u64,
+            ) -> platform::Result<()> {
+                self.windows.lock().unwrap().push((device, tag));
+                Ok(())
+            }
+            fn reclaim(&self, _device: DeviceId, _bytes: u64) -> platform::Result<bool> {
+                Ok(false)
+            }
         }
-        fn end_window(
-            &self,
-            device: DeviceId,
-            tag: StorageTag,
-            _bytes: u64,
-        ) -> platform::Result<()> {
-            self.windows.lock().unwrap().push((device, tag));
-            Ok(())
-        }
-        fn reclaim(&self, _device: DeviceId, _bytes: u64) -> platform::Result<bool> {
-            Ok(false)
-        }
-    }
 
-    let _serial = GPU_SETTLE_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let (dev0, dev1) = if platform::DeviceId::count().unwrap_or(0) >= 2 {
-        (DeviceId(0), DeviceId(1))
-    } else {
-        (DeviceId(9_201), DeviceId(9_202))
-    };
-    let serving_backend = RecordingAccounting::new();
-    let sanitizer_backend = RecordingAccounting::new();
+        let _serial = GPU_SETTLE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (dev0, dev1) = if platform::DeviceId::count().unwrap_or(0) >= 2 {
+            (DeviceId(0), DeviceId(1))
+        } else {
+            (DeviceId(9_201), DeviceId(9_202))
+        };
+        let serving_backend = RecordingAccounting::new();
+        let sanitizer_backend = RecordingAccounting::new();
 
-    // Register live serving on both GPUs in the process default scope.
-    let _serving_g0 = platform::private::register(
-        dev0,
-        Arc::clone(&serving_backend) as Arc<dyn StorageAccounting>,
-    )
-    .unwrap();
-    let _serving_g1 = platform::private::register(
-        dev1,
-        Arc::clone(&serving_backend) as Arc<dyn StorageAccounting>,
-    )
-    .unwrap();
+        // Register live serving on both GPUs in the process default scope.
+        let _serving_g0 = platform::private::register(
+            dev0,
+            Arc::clone(&serving_backend) as Arc<dyn StorageAccounting>,
+        )
+        .unwrap();
+        let _serving_g1 = platform::private::register(
+            dev1,
+            Arc::clone(&serving_backend) as Arc<dyn StorageAccounting>,
+        )
+        .unwrap();
 
-    // Enter an isolated sanitizer `EpochContext` with its own `PrivateScope` and register both GPUs.
-    let private_scope = PrivateScope::new();
-    let mut ctx = EpochContext::default();
-    ctx.private_scope = Some(private_scope);
-    let _ctx_guard = ctx.enter();
+        // Enter an isolated sanitizer `EpochContext` with its own `PrivateScope` and register both GPUs.
+        let private_scope = PrivateScope::new();
+        let mut ctx = EpochContext::default();
+        ctx.private_scope = Some(private_scope);
+        let _ctx_guard = ctx.enter();
 
-    let _san_g0 = platform::private::register(
-        dev0,
-        Arc::clone(&sanitizer_backend) as Arc<dyn StorageAccounting>,
-    )
-    .unwrap();
-    let _san_g1 = platform::private::register(
-        dev1,
-        Arc::clone(&sanitizer_backend) as Arc<dyn StorageAccounting>,
-    )
-    .unwrap();
+        let _san_g0 = platform::private::register(
+            dev0,
+            Arc::clone(&sanitizer_backend) as Arc<dyn StorageAccounting>,
+        )
+        .unwrap();
+        let _san_g1 = platform::private::register(
+            dev1,
+            Arc::clone(&sanitizer_backend) as Arc<dyn StorageAccounting>,
+        )
+        .unwrap();
 
-    super::memory::settle_sanitizer_devices(&[dev0, dev1]).unwrap();
+        super::memory::settle_sanitizer_devices(background, &[dev0, dev1]).unwrap();
 
-    // Live serving backends must receive ZERO windows from multi-GPU sanitizer settlement.
-    assert!(
-        serving_backend.windows.lock().unwrap().is_empty(),
-        "multi-GPU settle_sanitizer_devices leaked into serving default_scope: {:?}",
-        serving_backend.windows.lock().unwrap()
-    );
-    // Isolated sanitizer backend must receive `StorageTag::Sanitizer` windows for BOTH GPUs.
-    let mut settled = sanitizer_backend.windows.lock().unwrap().clone();
-    settled.sort_by_key(|(dev, _)| dev.0);
-    assert_eq!(
-        settled,
-        vec![(dev0, StorageTag::Sanitizer), (dev1, StorageTag::Sanitizer)]
-    );
+        // Live serving backends must receive ZERO windows from multi-GPU sanitizer settlement.
+        assert!(
+            serving_backend.windows.lock().unwrap().is_empty(),
+            "multi-GPU settle_sanitizer_devices leaked into serving default_scope: {:?}",
+            serving_backend.windows.lock().unwrap()
+        );
+        // Isolated sanitizer backend must receive `StorageTag::Sanitizer` windows for BOTH GPUs.
+        let mut settled = sanitizer_backend.windows.lock().unwrap().clone();
+        settled.sort_by_key(|(dev, _)| dev.0);
+        assert_eq!(
+            settled,
+            vec![(dev0, StorageTag::Sanitizer), (dev1, StorageTag::Sanitizer)]
+        );
+    });
 }
 
 /// Verifies `#2176` P0: `settle_sanitizer_device` and multi-GPU `settle_sanitizer_devices` never
 /// swallow `OutsideExceeded` / `Error::Quota` or window failures returned by `end_window`.
 #[test]
 fn settle_sanitizer_device_propagates_quota_and_window_errors_without_swallowing() {
-    use platform::DeviceId;
-    use platform::private::{PrivateScope, StorageAccounting, StorageTag};
+    platform::background::run(platform::Admission::Immediate, |background| {
+        use platform::DeviceId;
+        use platform::private::{PrivateScope, StorageAccounting, StorageTag};
 
-    use crate::process::control::host::EpochContext;
+        use crate::process::control::host::EpochContext;
 
-    struct FailingWindowAccounting {
-        fail_device: DeviceId,
-    }
-
-    impl StorageAccounting for FailingWindowAccounting {
-        fn apply_delta(
-            &self,
-            _device: DeviceId,
-            _seq: u64,
-            _delta_bytes: i64,
-        ) -> platform::Result<()> {
-            Ok(())
+        struct FailingWindowAccounting {
+            fail_device: DeviceId,
         }
-        fn begin_window(&self, _device: DeviceId) -> platform::Result<()> {
-            Ok(())
-        }
-        fn end_window(
-            &self,
-            device: DeviceId,
-            _tag: StorageTag,
-            _bytes: u64,
-        ) -> platform::Result<()> {
-            if device == self.fail_device {
-                return Err(platform::Error::Quota(
-                    "simulated OutsideExceeded on sanitizer window_end".into(),
-                ));
+
+        impl StorageAccounting for FailingWindowAccounting {
+            fn apply_delta(
+                &self,
+                _device: DeviceId,
+                _seq: u64,
+                _delta_bytes: i64,
+            ) -> platform::Result<()> {
+                Ok(())
             }
-            Ok(())
+            fn begin_window(&self, _device: DeviceId) -> platform::Result<()> {
+                Ok(())
+            }
+            fn end_window(
+                &self,
+                device: DeviceId,
+                _tag: StorageTag,
+                _bytes: u64,
+            ) -> platform::Result<()> {
+                if device == self.fail_device {
+                    return Err(platform::Error::Quota(
+                        "simulated OutsideExceeded on sanitizer window_end".into(),
+                    ));
+                }
+                Ok(())
+            }
+            fn reclaim(&self, _device: DeviceId, _bytes: u64) -> platform::Result<bool> {
+                Ok(false)
+            }
         }
-        fn reclaim(&self, _device: DeviceId, _bytes: u64) -> platform::Result<bool> {
-            Ok(false)
-        }
-    }
 
-    let _serial = GPU_SETTLE_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let (ok_dev, fail_dev) = if platform::DeviceId::count().unwrap_or(0) >= 2 {
-        (DeviceId(0), DeviceId(1))
-    } else {
-        (DeviceId(9_211), DeviceId(9_212))
-    };
-    let backend = Arc::new(FailingWindowAccounting {
-        fail_device: fail_dev,
+        let _serial = GPU_SETTLE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (ok_dev, fail_dev) = if platform::DeviceId::count().unwrap_or(0) >= 2 {
+            (DeviceId(0), DeviceId(1))
+        } else {
+            (DeviceId(9_211), DeviceId(9_212))
+        };
+        let backend = Arc::new(FailingWindowAccounting {
+            fail_device: fail_dev,
+        });
+
+        let mut ctx = EpochContext::default();
+        ctx.private_scope = Some(PrivateScope::new());
+        let _ctx_guard = ctx.enter();
+
+        let _g0 =
+            platform::private::register(ok_dev, Arc::clone(&backend) as Arc<dyn StorageAccounting>)
+                .unwrap();
+        let _g1 = platform::private::register(
+            fail_dev,
+            Arc::clone(&backend) as Arc<dyn StorageAccounting>,
+        )
+        .unwrap();
+
+        super::memory::settle_sanitizer_device(background, ok_dev)
+            .expect("healthy device settles cleanly");
+        let single_err = super::memory::settle_sanitizer_device(background, fail_dev)
+            .expect_err("single-GPU settle_sanitizer_device must propagate Quota error");
+        assert!(
+            format!("{single_err:#}").contains("OutsideExceeded"),
+            "expected Quota/OutsideExceeded error, got: {single_err:#}"
+        );
+
+        let multi_err = super::memory::settle_sanitizer_devices(background, &[ok_dev, fail_dev])
+            .expect_err("multi-GPU settle_sanitizer_devices must propagate Quota error");
+        assert!(
+            format!("{multi_err:#}").contains("OutsideExceeded"),
+            "expected Quota/OutsideExceeded error, got: {multi_err:#}"
+        );
     });
-
-    let mut ctx = EpochContext::default();
-    ctx.private_scope = Some(PrivateScope::new());
-    let _ctx_guard = ctx.enter();
-
-    let _g0 =
-        platform::private::register(ok_dev, Arc::clone(&backend) as Arc<dyn StorageAccounting>)
-            .unwrap();
-    let _g1 =
-        platform::private::register(fail_dev, Arc::clone(&backend) as Arc<dyn StorageAccounting>)
-            .unwrap();
-
-    super::memory::settle_sanitizer_device(ok_dev).expect("healthy device settles cleanly");
-    let single_err = super::memory::settle_sanitizer_device(fail_dev)
-        .expect_err("single-GPU settle_sanitizer_device must propagate Quota error");
-    assert!(
-        format!("{single_err:#}").contains("OutsideExceeded"),
-        "expected Quota/OutsideExceeded error, got: {single_err:#}"
-    );
-
-    let multi_err = super::memory::settle_sanitizer_devices(&[ok_dev, fail_dev])
-        .expect_err("multi-GPU settle_sanitizer_devices must propagate Quota error");
-    assert!(
-        format!("{multi_err:#}").contains("OutsideExceeded"),
-        "expected Quota/OutsideExceeded error, got: {multi_err:#}"
-    );
 }
 
 /// Verifies `#2186` P0: single-host `Role::Alone` in `connect_leader_peers` returns a never-closing

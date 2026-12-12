@@ -62,6 +62,7 @@ mod split;
 mod tests;
 mod view;
 
+use platform::Background;
 use std::sync::{Arc, Mutex};
 
 use hlse_core::dual_pool::Subregion;
@@ -306,6 +307,7 @@ impl Arena {
     /// and zeroes what was created for this rank on `stream`, which is synchronized before
     /// returning.
     pub(crate) fn open(
+        background: &Background,
         (units, unit_bytes, step_layout, spares): (u32, u64, &StepLayout, bool),
         parts: Option<&[PlaneSegment]>,
         protection: ArenaProtection,
@@ -319,7 +321,7 @@ impl Arena {
         let step_bytes = step_layout.total_bytes;
         let granularity = match protection.mode {
             WriteProtection::Off => 0,
-            WriteProtection::Always => platform::DualMapping::granularity(device)?,
+            WriteProtection::Always => platform::DualMapping::granularity(background, device)?,
         };
         let guard_bytes = match protection.mode {
             WriteProtection::Always => granularity as u64,
@@ -369,7 +371,7 @@ impl Arena {
                     })
                     .unwrap_or_default();
                 let (storage, created) = owner
-                    .exclusive(&[config])?
+                    .exclusive(background, &[config])?
                     .pop()
                     .ok_or_else(|| Error::Invariant("the arena's storage is missing".into()))?;
                 let created = match created {
@@ -388,7 +390,7 @@ impl Arena {
                 // holds.
                 let spare = match spares {
                     true => {
-                        let gran = platform::PhysicalAllocation::granularity(device)?;
+                        let gran = platform::PhysicalAllocation::granularity(background, device)?;
                         let total = usize::try_from(device.total_memory()?).map_err(|_| {
                             Error::Invalid("the device holds more memory than is addressed".into())
                         })?;
@@ -397,6 +399,7 @@ impl Arena {
                     false => 0,
                 };
                 let (storage, segments, runs, runs_rw, created, step_meta) = split(
+                    background,
                     (parts, unit_bytes, step_layout, epoch),
                     protection,
                     guard_bytes,
@@ -906,10 +909,11 @@ impl Arena {
     /// # Errors
     ///
     /// The driver's refusal to state the granularity.
-    pub(crate) fn spare_bytes(&self, bytes: u64) -> Result<u64> {
+    pub(crate) fn spare_bytes(&self, background: &Background, bytes: u64) -> Result<u64> {
         match &self.device {
             Some(device) => {
-                let granularity = platform::PhysicalAllocation::granularity(device.device)?;
+                let granularity =
+                    platform::PhysicalAllocation::granularity(background, device.device)?;
                 Ok(bytes.next_multiple_of(granularity as u64))
             }
             None => Ok(bytes),
@@ -927,8 +931,14 @@ impl Arena {
     /// [`Error::Unsupported`] for an arena that reserved no spare segment or whose spare
     /// segments are held, or for more bytes than a spare segment reserves; the driver's
     /// refusal of the storage, such as a device out of memory.
-    pub(crate) fn spare(&self, bytes: u64, map: bool, tokens: u32) -> Result<Spare> {
-        let bytes = self.spare_bytes(bytes)?;
+    pub(crate) fn spare(
+        &self,
+        background: &Background,
+        bytes: u64,
+        map: bool,
+        tokens: u32,
+    ) -> Result<Spare> {
+        let bytes = self.spare_bytes(background, bytes)?;
         let device = match &self.device {
             Some(device) if map => device,
             _ => {
@@ -967,7 +977,7 @@ impl Arena {
             }
             let length = usize::try_from(bytes)
                 .map_err(|_| Error::Invalid("step pages larger than memory".into()))?;
-            device.storage.create_within(index, length)?;
+            device.storage.create_within(background, index, length)?;
             platform::trace::spare(
                 true,
                 device.device.0,

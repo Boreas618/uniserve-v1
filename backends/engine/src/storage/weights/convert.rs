@@ -15,6 +15,7 @@
 //! (`crate::profiling::markers`). A conversion is ordered on the stream it is launched on; its
 //! caller observes its completion before anything reads what it wrote or reuses what it read.
 
+use platform::Background;
 use std::sync::Arc;
 
 use ops::{Arguments, Image, LaunchGrid, Operand};
@@ -47,6 +48,7 @@ impl Converter {
     /// When the package holds no gather of runs, a compile job fails, or the device does not
     /// load the module.
     pub(crate) fn new(
+        background: &Background,
         compiler: &crate::modules::kernels::Compiler,
         sources: &ops::compute::Sources,
         device: DeviceId,
@@ -69,7 +71,7 @@ impl Converter {
             .map(|(_, function)| vec![("function".to_owned(), (*function).into())])
             .collect();
         let images = compiler
-            .images(device, &source, &variants)
+            .images(background, device, &source, &variants)
             .map_err(|error| Error::Invalid(format!("compiling the gather of runs: {error:#}")))?;
 
         Ok(Self { images })
@@ -85,6 +87,7 @@ impl Converter {
     /// uploading multiple run tables can join them into a single wait.
     pub(crate) fn upload_async(
         &self,
+        background: &Background,
         runs: &weights::Runs,
         index: &Lease,
         stream: &Stream,
@@ -95,7 +98,7 @@ impl Converter {
             #[cfg(target_endian = "little")]
             {
                 let bytes: &[u8] = bytemuck::cast_slice(&runs.index);
-                Some(platform::copy_from_host(&to, bytes, stream)?)
+                Some(platform::copy_from_host(background, &to, bytes, stream)?)
             }
             #[cfg(not(target_endian = "little"))]
             {
