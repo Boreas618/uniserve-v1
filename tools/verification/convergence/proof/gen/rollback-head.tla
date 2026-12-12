@@ -705,6 +705,14 @@ LEMMA CmdR ==
   <1> QED
     BY <1>1, TaggedOutR DEF Cmd
 
+LEMMA RollbackCmdR ==
+  ASSUME NEW b, NEW w, WorldR(w, b), w.d.active, NEW node, NEW untrusted
+  PROVE  WorldR(RollbackCmd(w, node, untrusted), b) /\ RollbackCmd(w, node, untrusted).d = w.d
+  <1>1. [k |-> "rollback", to |-> node.launch, n |-> U(w).n, untrusted |-> untrusted].k \in GenCmd \ {"switch", "commit"}
+    BY DEF GenCmd
+  <1> QED
+    BY <1>1, TaggedOutR DEF RollbackCmd
+
 LEMMA CmdCommitR ==
   ASSUME NEW b, NEW w, WorldR(w, b), NEW node, Decided(w.d)
   PROVE  WorldR(Cmd(w, node, "commit"), b) /\ Cmd(w, node, "commit").d = w.d
@@ -736,8 +744,8 @@ LEMMA PromoteCmdR ==
   BY SendR DEF PromoteCmd, GenCmd
 
 LEMMA DrainCmdR ==
-  ASSUME NEW b, NEW w, WorldR(w, b), NEW node, NEW epoch, NEW shrink
-  PROVE  WorldR(DrainCmd(w, node, epoch, shrink), b) /\ DrainCmd(w, node, epoch, shrink).d = w.d
+  ASSUME NEW b, NEW w, WorldR(w, b), NEW node, NEW epoch, NEW shrink, NEW lend
+  PROVE  WorldR(DrainCmd(w, node, epoch, shrink, lend), b) /\ DrainCmd(w, node, epoch, shrink, lend).d = w.d
   BY SendR DEF DrainCmd, GenCmd
 
 LEMMA StopR ==

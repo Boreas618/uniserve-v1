@@ -125,20 +125,17 @@ impl Updater {
         if let ActiveForm::Epoch(t) = &form {
             let epoch = t.plan.epoch;
             let modules = clone_string(&t.plan.modules);
-            records_insert(
-                &mut self.records,
-                epoch,
-                EpochRecord {
-                    status: EpochStatus::Preparing,
-                    modules,
-                    previous: None,
-                    generation: None,
-                },
-            );
+            let rec = EpochRecord {
+                status: EpochStatus::Preparing,
+                modules,
+                previous: None,
+                generation: None,
+            };
+            let emitted = clone_epoch_record(&rec);
+            records_insert(&mut self.records, epoch, rec);
             self.emit(Output::EpochRecorded {
                 epoch,
-                status: EpochStatus::Preparing,
-                generation: None,
+                record: emitted,
                 build: None,
             });
         }
@@ -489,7 +486,7 @@ impl Updater {
             Some(u) => match &u.form {
                 ActiveForm::Epoch(t) => (
                     clone_string(&u.group),
-                    clone_target_launches(t.plan.launches.as_slice()),
+                    clone_nodes(t.plan.launches.as_slice()),
                 ),
                 ActiveForm::Generation | ActiveForm::Recovery(_) => return,
             },
@@ -770,7 +767,7 @@ impl Updater {
     pub(super) fn reply_spawned(
         &mut self,
         next_index: usize,
-        launches: Vec<TargetLaunch>,
+        launches: Vec<Node>,
         now_ns: u64,
         ok: bool,
         lost: bool,

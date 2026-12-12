@@ -887,7 +887,7 @@ Written(x) == IF x.keep THEN Mixed ELSE Content(x.epoch)
 ArriveAt(q, r, e) ==
     LET x == req[q]
         lent == x.st = "lent"
-        keep == x.st \in {"migrating", "lent"} /\ ~d.u.recompute
+        keep == x.st \in {"migrating", "lent"} /\ ~d.u.recompute /\ ~(d.u.back /\ d.u.untrusted)
         \* The pages once a lent page is returned; its key stays what the lender published.
         back == IF lent THEN [pages EXCEPT ![x.host][x.page].holder = 0] ELSE pages
     IN /\ x.st \in {"idle", "migrating", "lent"}

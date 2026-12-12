@@ -4,7 +4,7 @@
 use proto::admin::UpdateReport;
 
 use crate::config::Config;
-use crate::updates::update::Node;
+use hlse_core::updater::Node;
 
 /// One serving replica as an epoch change finds it: the launch its engines serve with (none for
 /// a replica whose engine serves no launch) and those engines, one node each.

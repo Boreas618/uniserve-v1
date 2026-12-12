@@ -152,53 +152,6 @@ impl Epochs {
             .then_some(EpochId(epoch))
     }
 
-    /// Runs `change` on the record of `epoch`, which is kept since it is recorded.
-    #[expect(
-        clippy::expect_used,
-        reason = "an `EpochId`'s record exists: only `Epochs` makes one, and no record is \
-                  ever removed"
-    )]
-    fn change_record(&self, epoch: EpochId, change: impl FnOnce(&mut EpochStatus)) {
-        let mut table = service::lock(&self.records);
-        let record = table
-            .records
-            .get_mut(&epoch.0)
-            .expect("a recorded epoch's record is never removed");
-        change(record);
-    }
-
-    /// Records that epoch `epoch` switched to its next generation, built from `config`, on trial,
-    /// keeping the configuration it executed before as the previous generation's.
-    pub fn switched(&self, epoch: EpochId, config: proto::config::EngineConfig) {
-        self.change_record(epoch, |record| {
-            record.previous = Some(std::mem::replace(&mut record.engine_config, config));
-            if record.status == CoreEpochStatus::Serving {
-                record.status = CoreEpochStatus::Trial;
-            }
-        });
-    }
-
-    /// Records that epoch `epoch`'s new generation is what serves and the
-    /// previous generation is no longer kept.
-    pub fn committed(&self, epoch: EpochId) {
-        self.change_record(epoch, |record| {
-            record.previous = None;
-            record.status = CoreEpochStatus::Serving;
-        });
-    }
-
-    /// Ends a generation's trial by putting the previous generation back:
-    /// what the epoch executed before the update is what it executes again.
-    /// An epoch that kept none executes what it executed.
-    pub fn rolled_back(&self, epoch: EpochId) {
-        self.change_record(epoch, |record| {
-            if let Some(previous) = record.previous.take() {
-                record.engine_config = previous;
-            }
-            record.status = CoreEpochStatus::Serving;
-        });
-    }
-
     /// Epoch `epoch`'s record, if the daemon keeps one.
     pub fn get(&self, epoch: u64) -> Option<EpochStatus> {
         service::lock(&self.records).records.get(&epoch).cloned()

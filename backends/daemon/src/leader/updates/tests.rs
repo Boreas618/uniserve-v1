@@ -535,7 +535,7 @@ async fn an_abandoned_program_update_restores_a_build_that_landed_after_it() {
     // The target differs from the serving epoch in the built-in packages' host code alone.
     let mut target = Epoch::of(config).unwrap();
     target.engine.builtins.digest = "next".to_owned();
-    let node = Node::new(
+    let node = update::node(
         "host-0".to_owned(),
         0,
         launch,
@@ -1174,7 +1174,7 @@ async fn a_committed_updates_predecessor_answers_its_requests_whose_ends_arrive_
     let mut record = epochs.get(1).expect("the serving record");
     record.epoch = 2;
     record.generation = None;
-    let nodes = vec![Node::new(
+    let nodes = vec![update::node(
         host.clone(),
         0,
         PREDECESSOR,
@@ -1810,7 +1810,7 @@ async fn run_generation_trial_rollback_scenario(
     // Start a generation update with a long trial and drive it into `Stage::Trial`.
     let mut target = serving.clone();
     target.engine.builtins.digest = "next-gen".to_owned();
-    let node = Node::new(
+    let node = update::node(
         host,
         0,
         LAUNCH,
@@ -2636,7 +2636,7 @@ async fn run_program_swap(leader: &Leader, number: u64, digest: &str, launches: 
         .iter()
         .enumerate()
         .map(|(idx, &launch)| {
-            Node::new(
+            update::node(
                 format!("host-{idx}"),
                 0,
                 launch,
@@ -4325,7 +4325,7 @@ fn apply_preparing_epoch_update(
     let mut record = epochs.get(1).expect("serving record");
     record.epoch = 2;
     record.generation = None;
-    let nodes = vec![Node::new(
+    let nodes = vec![update::node(
         host.to_owned(),
         0,
         PREDECESSOR,
@@ -4848,7 +4848,7 @@ async fn failed_rollback_relaunch_after_drain_command_failure_settles_kept_and_u
         let mut record = epochs.get(1).expect("serving record");
         record.epoch = 2;
         record.generation = None;
-        let nodes = vec![Node::new(
+        let nodes = vec![update::node(
             host.clone(),
             0,
             PREDECESSOR,

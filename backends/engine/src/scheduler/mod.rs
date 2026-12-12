@@ -1355,13 +1355,10 @@ impl Scheduler {
 
         self.pair.flush(self.executor.as_ref());
         let pending_carriers = &self.exec.pending_carriers;
-        let generation_trial = self.lifecycle.generation_trial;
-        let expand = &self.arenas.expand;
         let moving = self.pair.start_moves(
             self.executor.as_ref(),
             self.policy.budget.copy_budget,
             |group| !pending_carriers.contains_key(&group),
-            |completion| Self::trial_deferred_move(generation_trial, expand, completion),
         );
         for group in moving {
             self.exec.mark_carrier(group, false);
@@ -1796,50 +1793,14 @@ impl Scheduler {
         self.groups.iter().position(|group| group.id() == id)
     }
 
-    /// Whether `completion` is a `kv_rw -> kv_ro` move that must stay deferred while a generation
-    /// trial is active so worker-held `Publisher::begin_trial` barriers are respected without
-    /// head-of-line blocking intra-arena compaction moves or spinning idle groups.
-    fn trial_deferred_move(
-        generation_trial: bool,
-        expand: &hlse_core::dual_pool::DualExpandPolicy,
-        completion: &runtime::Completion,
-    ) -> bool {
-        generation_trial
-            && matches!(
-                completion,
-                runtime::Completion::Move {
-                    page,
-                    to: runtime::Location::Page(dst),
-                    ..
-                } if expand
-                    .dual_pair(dst.arena)
-                    .is_some_and(|(_, ro)| dst.arena == ro && page.arena != ro)
-            )
-    }
-
-    /// Whether any non-deferred pool-initiated move is queued waiting to be mapped.
-    pub(super) fn has_active_moves(&self) -> bool {
-        let generation_trial = self.lifecycle.generation_trial;
-        let expand = &self.arenas.expand;
-        self.pair.has_active_moves(|completion| {
-            Self::trial_deferred_move(generation_trial, expand, completion)
-        })
-    }
-
-    /// Whether any idle group has a non-deferred move waiting for a carrier step.
+    /// Whether any idle group has a pool-initiated move waiting for a carrier step.
     pub(super) fn has_idle_moves(&self) -> bool {
-        let generation_trial = self.lifecycle.generation_trial;
-        let expand = &self.arenas.expand;
-        self.pair
-            .moving_groups(|completion| {
-                Self::trial_deferred_move(generation_trial, expand, completion)
-            })
-            .any(|group| {
-                !self.exec.pending_carriers.contains_key(&group)
-                    && self.group_index(group).is_some_and(|index| {
-                        self.groups[index].in_flight == 0 && self.groups[index].queued.is_empty()
-                    })
-            })
+        self.pair.moving_groups().any(|group| {
+            !self.exec.pending_carriers.contains_key(&group)
+                && self.group_index(group).is_some_and(|index| {
+                    self.groups[index].in_flight == 0 && self.groups[index].queued.is_empty()
+                })
+        })
     }
 }
 

@@ -348,7 +348,7 @@ LEMMA ArriveShape ==
     BY DEF Arrive
   <1> DEFINE x == req[q]
              lent == x.st = "lent"
-             keep == x.st \in {"migrating", "lent"} /\ ~d.u.recompute
+             keep == x.st \in {"migrating", "lent"} /\ ~d.u.recompute /\ ~(d.u.back /\ d.u.untrusted)
              back == IF lent THEN [pages EXCEPT ![x.host][x.page].holder = 0] ELSE pages
              New(l, h, k, b, wa) == [req EXCEPT ![q] = [st |-> "running", replica |-> r, epoch |-> e, engine |-> l,
                                                         host |-> h, page |-> k, keep |-> b, was |-> wa]]

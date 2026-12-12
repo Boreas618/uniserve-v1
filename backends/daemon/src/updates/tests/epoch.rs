@@ -19,7 +19,7 @@ fn an_epoch_update_moves_a_deployment_to_another_host_and_retires_the_old_host()
         .collect();
     deployment.target.engine.parallel.engine_host = OTHER.to_owned();
 
-    let serving_nodes = vec![Node::new(
+    let serving_nodes = vec![update::node(
         HOST.to_owned(),
         0,
         PREVIOUS,
@@ -103,7 +103,7 @@ fn an_epoch_update_covers_every_node_of_both_epochs() {
         })
         .collect();
     let nodes = vec![
-        Node::new(
+        update::node(
             HOST.to_owned(),
             0,
             PREVIOUS,
@@ -112,7 +112,7 @@ fn an_epoch_update_covers_every_node_of_both_epochs() {
             deployment.layout(),
             SERVING,
         ),
-        Node::new(
+        update::node(
             OTHER.to_owned(),
             2,
             SECOND,
@@ -1556,7 +1556,7 @@ fn a_rollback_for_a_wrong_value_keeps_no_replica_on_a_target() {
     // Two replicas, each one engine: the first moves from launch PREVIOUS to SPAWNED, the second
     // from SECOND to SPAWNED_PEER.
     let nodes = vec![
-        Node::new(
+        update::node(
             HOST.to_owned(),
             0,
             PREVIOUS,
@@ -1565,7 +1565,7 @@ fn a_rollback_for_a_wrong_value_keeps_no_replica_on_a_target() {
             deployment.layout(),
             SERVING,
         ),
-        Node::new(
+        update::node(
             HOST.to_owned(),
             1,
             SECOND,
@@ -1812,7 +1812,7 @@ fn a_commit_keeps_the_storage_an_unproven_engine_uses_where_no_bystander_runs() 
     deployment.engines.serve(SECOND);
     let nodes = deployment.nodes(1);
     let mut switch = deployment.switch(vec![(target_launch(HOST, 0, SPAWNED), Vec::new())]);
-    switch.bystanders = vec![Node::new(
+    switch.bystanders = vec![update::node(
         OTHER.to_owned(),
         1,
         SECOND,

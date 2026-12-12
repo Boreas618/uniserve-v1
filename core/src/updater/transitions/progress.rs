@@ -307,15 +307,24 @@ impl Updater {
             self.record_epochs_switched(prev_recs.as_slice(), &target_mods);
         }
         if let Some((epoch, generation, build)) = target_trial_record {
-            if let Some(ridx) = records_find(&self.records, epoch) {
-                let mut rec = clone_epoch_record(&self.records[ridx].1);
-                rec.status = EpochStatus::Trial;
-                records_insert(&mut self.records, epoch, rec);
-            }
+            let emitted = match records_find(&self.records, epoch) {
+                Some(ridx) => {
+                    let mut rec = clone_epoch_record(&self.records[ridx].1);
+                    rec.status = EpochStatus::Trial;
+                    let out = clone_epoch_record(&rec);
+                    records_insert(&mut self.records, epoch, rec);
+                    out
+                }
+                None => EpochRecord {
+                    status: EpochStatus::Trial,
+                    modules: String::new(),
+                    previous: None,
+                    generation,
+                },
+            };
             self.emit(Output::EpochRecorded {
                 epoch,
-                status: EpochStatus::Trial,
-                generation,
+                record: emitted,
                 build,
             });
         }
@@ -636,15 +645,24 @@ impl Updater {
             None => return,
         };
 
-        if let Some(ridx) = records_find(&self.records, epoch) {
-            let mut rec = clone_epoch_record(&self.records[ridx].1);
-            rec.status = EpochStatus::Serving;
-            records_insert(&mut self.records, epoch, rec);
-        }
+        let emitted = match records_find(&self.records, epoch) {
+            Some(ridx) => {
+                let mut rec = clone_epoch_record(&self.records[ridx].1);
+                rec.status = EpochStatus::Serving;
+                let out = clone_epoch_record(&rec);
+                records_insert(&mut self.records, epoch, rec);
+                out
+            }
+            None => EpochRecord {
+                status: EpochStatus::Serving,
+                modules: String::new(),
+                previous: None,
+                generation,
+            },
+        };
         self.emit(Output::EpochRecorded {
             epoch,
-            status: EpochStatus::Serving,
-            generation,
+            record: emitted,
             build,
         });
         let mut ri: usize = 0;
@@ -668,13 +686,12 @@ impl Updater {
             if pe != epoch {
                 if let Some(ridx) = records_find(&self.records, pe) {
                     let mut rec = clone_epoch_record(&self.records[ridx].1);
-                    let prev_gen = rec.generation;
                     rec.status = EpochStatus::Released;
+                    let emitted_prev = clone_epoch_record(&rec);
                     records_insert(&mut self.records, pe, rec);
                     self.emit(Output::EpochRecorded {
                         epoch: pe,
-                        status: EpochStatus::Released,
-                        generation: prev_gen,
+                        record: emitted_prev,
                         build: None,
                     });
                 }
@@ -810,6 +827,7 @@ impl Updater {
         let mut drain_targets: Vec<(String, u64, u64, bool, bool, bool)> = Vec::new();
         let mut all_left = false;
         if let Some(mut u) = self.active.take() {
+            let untrusted = opt_failure_untrusted(&u.failure);
             if let ActiveForm::Epoch(mut t) = u.form {
                 if !t.targets_draining {
                     t.targets_draining = true;
@@ -826,11 +844,10 @@ impl Updater {
                         {
                             let target = &t.targets[index];
                             let shrink = grows_across(target, t.targets.as_slice(), u.nodes.as_slice());
-                            // A migrated request lends its committed positions unless it
-                            // recomputes them, as on the way forward: the previous epoch finds
-                            // them by key where it shares the target's regions and imports them
-                            // where it does not.
-                            let lend = !t.plan.recompute;
+                            // A migrated request lends its committed positions unless the plan
+                            // recomputes them or the failure kind marks the target's outputs
+                            // untrusted (`Fault`, `Incorrect`, `RolledBack`, `ProcessExit`).
+                            let lend = !t.plan.recompute && !untrusted;
                             drain_targets.push((
                                 clone_string(&target.host),
                                 target.launch,
