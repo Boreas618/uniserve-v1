@@ -3719,7 +3719,8 @@ fn cross_host_streaming_follow_single_borrow_pushes_batches_and_releases_once() 
     use crate::buffer_pool::{Input, Output};
     use crate::machine::Machine;
 
-    // Lender host pool: prefill owner 1 grows 2 blocks and commits pos 0.
+    // The lender commits out of position order. A lower position must still be
+    // announced once after the peer has already received the higher one.
     let mut lender_fx = Fixture::new();
     lender_fx.attach(1, PREFILL);
     assert!(matches!(
@@ -3734,7 +3735,7 @@ fn cross_host_streaming_follow_single_borrow_pushes_batches_and_releases_once() 
         lender_fx.ask(Request::Commit {
             owner: OwnerId(1),
             class: KV,
-            at: 0,
+            at: 1,
             key: key(221),
             tokens: 16,
             after: Vec::new(),
@@ -3742,20 +3743,20 @@ fn cross_host_streaming_follow_single_borrow_pushes_batches_and_releases_once() 
         Some(Completion::Committed)
     );
 
-    // Single borrow_follow returns pos 0.
+    // Single borrow_follow returns position 1.
     let initial = lender_fx
         .pool
         .borrow_follow(7, SERVING, OwnerId(1))
         .expect("borrow_follow succeeds");
     assert_eq!(initial.1.len(), 1);
-    assert_eq!((initial.1[0].0, initial.1[0].1), (KV, 0));
+    assert_eq!((initial.1[0].0, initial.1[0].1), (KV, 1));
 
-    // Commit pos 1 -> lender emits Output::FollowBatch extending the same borrow.
+    // The late commit extends the same borrow.
     assert_eq!(
         lender_fx.ask(Request::Commit {
             owner: OwnerId(1),
             class: KV,
-            at: 1,
+            at: 0,
             key: key(222),
             tokens: 16,
             after: Vec::new(),
@@ -3776,7 +3777,7 @@ fn cross_host_streaming_follow_single_borrow_pushes_batches_and_releases_once() 
         } => {
             assert_eq!((peer, client, owner), (7, SERVING, OwnerId(1)));
             assert_eq!(blocks.len(), 1);
-            assert_eq!((blocks[0].0, blocks[0].1), (KV, 1));
+            assert_eq!((blocks[0].0, blocks[0].1), (KV, 0));
         }
         other => panic!("expected Output::FollowBatch, got {other:?}"),
     }
@@ -3872,15 +3873,14 @@ fn cross_host_streaming_follow_single_borrow_pushes_batches_and_releases_once() 
 
 #[test]
 fn streaming_follow_open_ended_range_streams_initial_and_subsequent_commits_until_lend() {
-    let mut fx = Fixture::new();
+    let mut fx = Fixture::built(PART, PART, 8, 2);
     fx.attach(1, PREFILL);
     fx.attach(2, DECODE);
-    // `Fixture::new()` has 4 KV pages total (2 for lender + 2 for follower).
     assert!(matches!(
         fx.ask(Request::Grow {
             group: PREFILL,
             stamp: 1,
-            items: vec![(OwnerId(1), vec![(KV, 2)])],
+            items: vec![(OwnerId(1), vec![(KV, 3)])],
         }),
         Some(Completion::Place { .. })
     ));
@@ -3915,11 +3915,35 @@ fn streaming_follow_open_ended_range_streams_initial_and_subsequent_commits_unti
         },
     );
     assert_eq!(drain_started(&mut fx.pool), [(QUEUE, follow_id)]);
+    // The third block becomes readable while the first batch is still in flight.
+    // Completing that batch must wake the subscription even though the middle
+    // position is still private and no further source request has arrived.
+    assert_eq!(
+        fx.ask(Request::Commit {
+            owner: OwnerId(1),
+            class: KV,
+            at: 2,
+            key: key(233),
+            tokens: 16,
+            after: Vec::new(),
+        }),
+        Some(Completion::Committed)
+    );
     fx.pool.ended((QUEUE, follow_id), true);
+    // Completing the first transfer can ask the allocator for the next block.
+    fx.checked();
     assert!(matches!(
         fx.response(follow_id),
         Some(Completion::Followed { blocks, pages, done: false })
             if blocks == vec![(KV, 0)] && pages.len() == 1
+    ));
+
+    assert_eq!(drain_started(&mut fx.pool), [(QUEUE, follow_id)]);
+    fx.pool.ended((QUEUE, follow_id), true);
+    assert!(matches!(
+        fx.response(follow_id),
+        Some(Completion::Followed { blocks, pages, done: false })
+            if blocks == vec![(KV, 2)] && pages.len() == 1
     ));
 
     // Predecessor commits block 1 after initial precopy caught up.
