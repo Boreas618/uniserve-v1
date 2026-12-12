@@ -347,8 +347,8 @@ struct ServingState {
     /// retention of a closed epoch still proves the engines this daemon saw end.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     launches: Vec<Launch>,
-    /// The epochs the leader's updater queued for retirement by the next epoch update's first
-    /// claim ([`Updater::carried`]); empty from a predecessor that states none.
+    /// The epochs awaiting retirement in the leader's updater ([`Updater::carried`]); empty
+    /// from a predecessor that states none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     retire: Vec<u64>,
     /// Each `(epoch, launch)` whose epoch's storage the leader's updater holds until the engine

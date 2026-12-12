@@ -504,8 +504,7 @@ impl Updater {
             i = i + 1;
         }
         // The storage of a withheld epoch stays held past the update until each of its engines
-        // not proven ended is (`Updater.tla` `BeginWith`): the next epoch update's first claim
-        // retires it then.
+        // not proven ended is (`Updater.tla` `BeginWith`), and awaits retirement then.
         hold_pairs(&mut self.retire.held, pairs.as_slice(), withheld.as_slice());
         if unproven.len() > 0 {
             if let Some(mut u) = self.active.take() {
@@ -635,8 +634,8 @@ impl Updater {
     }
 
     /// Starts the claims of the abandoned epoch update in flight, once its targets are proven
-    /// ended: a claimed target epoch is retired everywhere, and an unclaimed one is retired by
-    /// the next epoch update's first claim.
+    /// ended: a claimed target epoch is retired everywhere, and an unclaimed one awaits
+    /// retirement ([`Retirement`]).
     pub(super) fn abandon_claims(&mut self, now_ns: u64)
         requires
             old(self).abandon_ready(),

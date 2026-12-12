@@ -1750,8 +1750,59 @@ fn a_stop_without_proof_leaves_the_previous_epochs_storage_held() {
     );
     assert!(
         deployment.updater.retiring().is_empty(),
-        "nor is it retired later"
+        "nor does it await retirement while the engine may run"
     );
+}
+
+/// The storage a commit left held for a previous engine whose stop proved nothing is retired once
+/// the engine's exit proves it ended, though no update is in flight then: the daemon notes the
+/// epoch retirable, and the serving layout it is then given retires the epoch by a claim on the
+/// host the epoch's engine ran on.
+#[test]
+fn an_unproven_engines_exit_with_no_update_in_flight_retires_its_epoch() {
+    let mut deployment = Deployment::new(Refusals::default());
+    deployment.engines.refuse(Refusals {
+        stop: Some("host-0: the processes of launch generations [4] did not end".to_owned()),
+        ..Refusals::default()
+    });
+    let update = deployment.epoch(1, LONG);
+    deployment.apply(update);
+    assert!(deployment.updater.commit().is_some());
+    deployment.run();
+    assert_eq!(deployment.updater.in_flight(), None);
+    assert!(deployment.updater.retiring().is_empty());
+    let mut retirable = deployment.updater.watch_retirable();
+    retirable.borrow_and_update();
+
+    // The previous engine's process ends while no update is in flight.
+    deployment
+        .engines
+        .exit(HOST, PREVIOUS, "signal: 9 (SIGKILL)");
+    deployment.run();
+    assert_eq!(deployment.updater.retiring(), [SERVING]);
+    assert!(retirable.has_changed().expect("the updater is up"));
+
+    // The leader states the engine that serves: the target epoch claims the host, retiring the
+    // previous epoch there.
+    let claimed = deployment.engines.claims().len();
+    let target = update::node(
+        HOST.to_owned(),
+        0,
+        SPAWNED,
+        SPAWNED,
+        scopes(0..1),
+        deployment.layout(),
+        TARGET,
+    );
+    assert!(deployment.updater.retire(vec![target]));
+    deployment.run();
+    let claims = deployment.engines.claims();
+    let retiring = &claims[claimed..];
+    assert_eq!(retiring.len(), 1, "{retiring:?}");
+    assert_eq!(retiring[0].epoch, TARGET);
+    assert_eq!(retiring[0].retire, [SERVING]);
+    assert!(deployment.updater.retiring().is_empty());
+    assert!(deployment.updater.is_quiescent());
 }
 
 /// A change waits for a committed update still in flight, awaiting the ends of the effects that

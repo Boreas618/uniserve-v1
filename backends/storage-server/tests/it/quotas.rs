@@ -8452,6 +8452,36 @@ fn a_given_up_successor_returns_its_booking_and_books_what_it_releases_to_the_pr
     assert_eq!(quota_of(&mut daemon).usage(), 1000);
 }
 
+/// A given-up successor that holds no booking and no storage of its own on a GPU, only its
+/// process's reservation there, books what it releases on that GPU to the predecessor as one
+/// with storage does: the head gives an epoch up on every GPU the epoch is on.
+#[test]
+fn a_given_up_successor_with_only_a_reservation_books_what_it_releases_to_the_predecessor() {
+    let server = with_stand_in();
+    let (mut daemon, _predecessor_head, mut predecessor, claim) =
+        serving_epoch_beside_a_prepared_one(&server);
+    // The 100 bytes left beside the predecessor's 900 fit the successor without a demand.
+    let mut successor = epoch_worker(&server.socket, scope("text", 0), 2, claim);
+    successor
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 100)])
+        .unwrap();
+
+    assert!(daemon.give_up(vec![2]).unwrap());
+    successor
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 0)])
+        .unwrap();
+    let refused =
+        quota_refusal(successor.reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 100)]));
+    assert!(refused.contains("epoch 2 lacks 100 bytes"), "{refused}");
+    assert!(
+        refused.contains("100 bytes it released are booked"),
+        "{refused}"
+    );
+    predecessor
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 1000)])
+        .unwrap();
+}
+
 /// Only what the predecessor releases while it is asked to is booked: bytes it gives back
 /// once no demand stands against it are free to it again.
 #[test]

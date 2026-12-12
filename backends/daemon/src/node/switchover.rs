@@ -61,8 +61,8 @@ pub(crate) struct SwitchoverPayload {
     /// retention of a closed epoch still proves the engines the old leader saw end.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) launches: Vec<crate::supervision::processes::Launch>,
-    /// The epochs the old leader's updater queued for retirement by the next epoch update's
-    /// first claim (`Updater::carried`); empty from an old leader that states none.
+    /// The epochs awaiting retirement in the old leader's updater (`Updater::carried`); empty
+    /// from an old leader that states none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) retire: Vec<u64>,
     /// Each `(epoch, launch)` whose epoch's storage the old leader's updater holds until the
