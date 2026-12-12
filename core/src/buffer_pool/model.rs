@@ -26,6 +26,10 @@ impl BufferPool {
         let mut memory = BTreeMap::new();
         let mut segments = BTreeMap::new();
         for (number, name) in self.topology.spaces.iter().enumerate() {
+            // A number with no name holds no space.
+            if name.is_empty() {
+                continue;
+            }
             memory.insert(name.clone(), self.held_memory(number));
             let table = self
                 .topology
@@ -48,6 +52,11 @@ impl BufferPool {
         }
     }
 
+    /// Whether the pool holds a memory space named `name`; an empty name names none.
+    pub fn holds_space(&self, name: &str) -> bool {
+        !name.is_empty() && self.topology.spaces.iter().any(|held| held == name)
+    }
+
     /// Checks every space's held memory and segment table against recorded grant responses.
     pub fn check_grants(
         &self,
@@ -55,6 +64,9 @@ impl BufferPool {
         segments: &BTreeMap<String, Segments>,
     ) -> Result<(), String> {
         for (number, name) in self.topology.spaces.iter().enumerate() {
+            if name.is_empty() {
+                continue;
+            }
             let held = self.held_memory(number);
             let granted = memory.get(name).map_or(&[][..], Vec::as_slice);
             if held != granted {

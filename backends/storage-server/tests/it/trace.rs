@@ -3,13 +3,14 @@
 //! completion it produces, and a new pool driven by the recorded inputs
 //! produces the same completions.
 
+use ::storage::Claimant;
 use ::storage::runtime::{Completion, RequestId};
 use storage_server::buffer_pool::replay::replay;
 use storage_server::buffer_pool::trace::{files, node_directory};
 
 use crate::handoff::device::import_on_one_host;
-use crate::server::Running;
-use crate::sessions::{grow_into_segments, serve_a_session};
+use crate::server::{Running, claimed, engine_head};
+use crate::sessions::{grow_into_segments, layout, serve_a_session};
 use crate::transfer::{Gpus, serving_configured};
 
 /// The integration test of the buffer pool's sessions, recorded, replays with every completion
@@ -100,6 +101,38 @@ fn a_run_with_refused_withdrawals_replays_with_every_response_equal() {
             && difference.contains("the run's pool admitted it, the replay's refused it"),
         "{difference}"
     );
+}
+
+/// Engine epochs that each state arenas and slot rows of their own come and go, more of them than
+/// a byte numbers spaces: every epoch's session is admitted, and the recorded run replays with the
+/// region condition holding after every input. A pool that numbered a new space over a space in
+/// use would grant both the same memory, which the replay finds ("bytes are in two places").
+#[test]
+fn epochs_past_a_byte_of_spaces_replay_with_their_spaces_apart() {
+    let directory = tempfile::tempdir().unwrap();
+    let trace = directory.path().to_owned();
+    {
+        let recorded = trace.clone();
+        let server = Running::configured(move |server| server.watch_pools(Some(recorded)));
+        let (mut daemon, mut claim) = claimed(&server.socket, &[0]);
+        // Four device spaces of each epoch's own (its two arenas and two groups' slot rows).
+        for epoch in 0..80 {
+            // Each epoch's claim retires the epoch before it, as the daemon's update does.
+            if epoch > 0 {
+                claim = daemon
+                    .claim(Claimant::Head, epoch, Vec::new(), vec![epoch - 1])
+                    .unwrap();
+            }
+            let mut engine = engine_head(&server.socket, epoch, claim);
+            engine
+                .open_pool(layout(epoch))
+                .unwrap_or_else(|refusal| panic!("epoch {epoch} is refused: {refusal}"));
+            // The epoch's workers stop: its session closes before the next epoch opens.
+            engine.close_pool().unwrap();
+        }
+    }
+    let (inputs, _) = files(&node_directory(&trace, crate::server::NODE), "model");
+    replay(&inputs, None).unwrap();
 }
 
 /// A handoff's lend ends only once the pool took its import's end (the architecture documentation,
