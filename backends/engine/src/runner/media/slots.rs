@@ -236,9 +236,11 @@ impl RequestSlots {
                 )));
             }
 
-            // The destination is the request's buffer just allocated, which no call reads yet.
+            // The destination is the request's buffer just allocated, which no call reads yet. A
+            // step writes it, so the copy stages through the page-locked memory the rank reserved
+            // for the runner's steps (`MediaRunner::host_staging`) and allocates none.
             let to = super::super::span(buffer, bytes.len() as u64)?;
-            platform::copy_from_host(background, &to, &bytes, stream)?.wait()?;
+            platform::copy_from_host_reserved(&to, &bytes, stream)?.wait()?;
         }
         Ok(())
     }

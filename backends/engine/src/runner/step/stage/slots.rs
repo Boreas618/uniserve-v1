@@ -196,18 +196,19 @@ struct Device {
     /// The page-locked staging turns the steps' copies read, as `Readback` keeps its turns: a
     /// step writes into one turn, and a turn is written again only once the point recorded
     /// behind the copies that read it was passed. A step never waits for an earlier step's
-    /// replay: a step that finds every turn still read takes a new one.
+    /// replay: a step that finds every turn still read takes a new one, whose one block of the
+    /// most a step writes ([`Slots::staging_bytes`]) it carves from the page-locked memory the
+    /// rank reserved for its steps, which calls no driver.
     turns: Vec<Turn>,
     /// The turn the step in progress writes into, from [`Slots::begin`] on.
     current: Option<usize>,
 }
 
-/// One staging turn: the page-locked blocks one step's copies read, and those copies.
+/// One staging turn: the page-locked block one step's copies read, and those copies.
 struct Turn {
-    /// The blocks the turn's step wrote. A step that needs more than the blocks hold adds one;
-    /// the blocks are folded into one when a later step takes the turn.
-    blocks: Vec<Arc<PinnedBuffer>>,
-    /// The bytes of the last block the turn's step has written.
+    /// The block the turn's steps write, of the most a step writes ([`Slots::staging_bytes`]).
+    block: Arc<PinnedBuffer>,
+    /// The bytes of the block the turn's step has written.
     used: usize,
     /// The copies and fills the turn's step issued so far, holding their leases.
     copies: Option<Event<Recording>>,
@@ -217,9 +218,10 @@ struct Turn {
 }
 
 impl Turn {
-    fn new() -> Self {
+    /// A turn over `block`.
+    fn new(block: PinnedBuffer) -> Self {
         Self {
-            blocks: Vec::new(),
+            block: Arc::new(block),
             used: 0,
             copies: None,
             passed: None,
@@ -852,18 +854,44 @@ impl Slots {
         self.context.as_ref().map(|(table, _)| table)
     }
 
+    /// The most bytes one step writes through its staging turn, from the shape of the slot
+    /// state alone: every row of the step starts a request on a slot of its own (at most
+    /// `min(rows, slots)` new slots), each new slot writing its count and bias rows, its context
+    /// row, its future and parent rows and, in a decode batch, its four progress words
+    /// ([`Slots::start`]); and the step bans tokens of every row ([`Slots::ban`]). It is the size
+    /// of each turn's block, which the rank reserves page-locked memory for, once for each step
+    /// its worker keeps in flight.
+    pub(crate) fn staging_bytes(&self) -> usize {
+        let word = std::mem::size_of::<u32>();
+        let vocabulary = self.vocabulary as usize;
+        let width = self.width as usize;
+        let context = self
+            .context
+            .as_ref()
+            .map_or(0, |(_, history)| history.width as usize);
+
+        // Count row and bias row, context row, the future past its first token, the parents,
+        // and the decode start's token, position, draw and length.
+        let per_slot = (2 * vocabulary + context + (width - 1) + width + 4) * word;
+        let new_slots = self.rows.min(self.slots) as usize;
+        let bans = self.rows as usize * ban_words(self.vocabulary) as usize * word;
+        (new_slots * per_slot + bans).max(ALIGNMENT as usize)
+    }
+
     /// Begins a step's writes into a staging turn no copy in flight reads.
     ///
     /// The previous step's turn gets its event, recorded behind everything that step enqueued
     /// on the stream, so it is free again once the stream passed it. The step takes the first
-    /// turn whose event completed (a turn never recorded is free), or a new turn: it never
-    /// waits for the stream, so a step launched while earlier ones replay is not serialized
-    /// behind them.
+    /// turn whose event completed (a turn never recorded is free), or a new turn carved from the
+    /// rank's page-locked reservation: it never waits for the stream, so a step launched while
+    /// earlier ones replay is not serialized behind them, and it calls no driver.
     ///
     /// # Errors
     ///
-    /// When an event cannot be recorded or queried, or the write buffer cannot be allocated.
+    /// When an event cannot be recorded or queried, or the reservation holds no room for a new
+    /// turn ([`platform::Error::PinnedReserve`]).
     pub(crate) fn begin(&mut self) -> Result<()> {
+        let bytes = self.staging_bytes();
         let Some(device) = &mut self.device else {
             return Ok(());
         };
@@ -891,24 +919,13 @@ impl Slots {
         let index = match free {
             Some(index) => index,
             None => {
-                device.turns.push(Turn::new());
+                let block = PinnedBuffer::carve(device.stream.device(), bytes)?;
+                device.turns.push(Turn::new(block));
                 device.turns.len() - 1
             }
         };
 
-        let turn = &mut device.turns[index];
-        if turn.blocks.len() > 1 {
-            let bytes: usize = turn.blocks.iter().map(|block| block.len()).sum();
-            // Fold multi-block growth into one geometrically sized buffer; `PinnedBuffer` returns
-            // replaced ranges directly to the pinned slab pool in O(1) without calling `cuMemFreeHost`.
-            let grown = PinnedBuffer::new(
-                background,
-                device.stream.device(),
-                bytes.next_power_of_two(),
-            )?;
-            turn.blocks = vec![Arc::new(grown)];
-        }
-        turn.used = 0;
+        device.turns[index].used = 0;
         device.current = Some(index);
         Ok(())
     }
@@ -1091,27 +1108,19 @@ impl Slots {
         let stream = device.stream.clone();
         let turn = &mut device.turns[index];
 
-        // The bytes take the next free bytes of the turn's last block, or a block of their own.
-        let free = turn
-            .blocks
-            .last()
-            .map_or(0, |block| block.len() - turn.used);
-        if source.len() > free {
-            let bytes = source.len().next_power_of_two().max(ALIGNMENT as usize);
-            turn.blocks.push(Arc::new(PinnedBuffer::new(
-                background,
-                stream.device(),
-                bytes,
-            )?));
-            turn.used = 0;
+        // The bytes take the next free bytes of the turn's block, which holds the most a step
+        // writes ([`Slots::staging_bytes`]).
+        let block = Arc::clone(&turn.block);
+        if source.len() > block.len() - turn.used {
+            return Err(Error::Invariant(format!(
+                "a step writes more than the {} bytes of slot state a step writes at most",
+                block.len()
+            )));
         }
-        let Some(block) = turn.blocks.last() else {
-            return Err(Error::State("the slot state holds no write buffer"));
-        };
         let at = turn.used;
         turn.used += source.len();
 
-        // SAFETY: `at + source.len()` bytes lie inside the block, as reserved above, and no
+        // SAFETY: `at + source.len()` bytes lie inside the block, as checked above, and no
         // copy in flight reads them: the bytes written since `begin` are disjoint, and the turn
         // was taken only once the event behind every earlier copy that read it completed.
         unsafe {
