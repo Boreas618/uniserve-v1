@@ -113,6 +113,7 @@ impl Work {
             Output::NumericalFault(..) => "numerical_fault",
             Output::Shrunk(..) => "shrunk",
             Output::ExpandArena { .. } => "expand_arena",
+            Output::Demand { .. } => "demand",
             Output::CacheDelta(_) => "cache_delta",
             Output::Idle(_) => "idle",
             Output::DrainFailed(_) => "drain_failed",
