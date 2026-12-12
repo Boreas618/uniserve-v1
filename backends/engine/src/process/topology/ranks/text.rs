@@ -81,7 +81,7 @@ impl ModelRunner {
         };
 
         let mut runner =
-            step::ModelRunner::over_cache(model, config, graphs, stream.clone(), cache)
+            step::ModelRunner::over_cache(background, model, config, graphs, stream.clone(), cache)
                 .context("building the rank's causal runner")?;
 
         // The group's one axis is its whole width: a member's split is its position in the
@@ -92,14 +92,14 @@ impl ModelRunner {
 
         if !expert_layers.is_empty() {
             crate::runner::Forward::graphs(&runner)
-                .set_expert_load(&expert_layers)
+                .set_expert_load(background, &expert_layers)
                 .context("allocating the rank's expert load")?;
         }
 
         if let Some(mut union_member) = union_member {
             if let Some(stream) = &stream {
                 union_member
-                    .create_transport(kernels, stream)
+                    .create_transport(background, kernels, stream)
                     .context("creating the expert union's transport")?;
             }
             runner
@@ -190,12 +190,9 @@ pub(crate) fn profile(
         buckets.iter().skip(index).step_by(count).cloned().collect()
     };
 
-    // Defer symmetric buffer carving across parallel profiling threads so every host commits the
-    // discovered buffers in one canonical sorted `(name, reservation)` order after joining.
-    graphs.set_defer_profile_symmetric(true);
-    for instance in &beside {
-        crate::runner::Forward::graphs(instance).set_defer_profile_symmetric(true);
-    }
+    // The profiling forwards record the symmetric buffers they find without carving them, so every
+    // host commits the discovered buffers in one canonical sorted `(name, reservation)` order
+    // after joining.
 
     let slot_ctx = crate::process::control::host::EpochContext::current();
     let found = std::thread::scope(
@@ -238,7 +235,6 @@ pub(crate) fn profile(
         },
     );
 
-    graphs.set_defer_profile_symmetric(false);
     let own_deferred = graphs.take_deferred_profile_symmetric();
     let found = found?;
 

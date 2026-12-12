@@ -375,7 +375,7 @@ impl Capturer {
     ///
     /// When the thread cannot start.
     pub(crate) fn spawn(
-        device: Option<DeviceId>,
+        background: &Background, device: Option<DeviceId>,
         instances: Instances,
         first_generation: u64,
         queue: Arc<Queue>,
@@ -695,7 +695,7 @@ pub(super) fn deliver_captured(
 
 /// Services every pending high-priority command currently queued on `priority_rx`.
 fn drain_priority(
-    device: Option<DeviceId>,
+    background: &Background, device: Option<DeviceId>,
     (instances, trial_instances): (&mut Instances, &mut BTreeMap<(u64, usize), Pair>),
     mut current_work: Option<&mut Work>,
     (queue, priority_rx, work_rx, deferred_work): (
@@ -1041,7 +1041,7 @@ fn capture_cold_bucket(
         if is_cancelled() {
             return Ok(ColdCaptureOutcome::Cancelled);
         }
-        if let Err(error) = planning.graphs().plan(planning, bucket, kernels) {
+        if let Err(error) = planning.graphs().plan(background, planning, bucket, kernels) {
             if !error.is_transient_memory_pressure() {
                 return Err(error);
             }
@@ -1057,7 +1057,7 @@ fn capture_cold_bucket(
             if is_cancelled() {
                 return Ok(ColdCaptureOutcome::Cancelled);
             }
-            if let Err(retry_error) = planning.graphs().plan(planning, bucket, kernels) {
+            if let Err(retry_error) = planning.graphs().plan(background, planning, bucket, kernels) {
                 if retry_error.is_transient_memory_pressure() {
                     tracing::info!(
                         device = ?device,
@@ -1089,7 +1089,7 @@ fn capture_cold_bucket(
     }
 
     registry::take_crossings();
-    let mut graph = match graphs.capture(capture, bucket, kernels) {
+    let mut graph = match graphs.capture(background, capture, bucket, kernels) {
         Ok(graph) => graph,
         Err(error) if error.is_transient_memory_pressure() => {
             let _ = registry::take_crossings();
@@ -1106,7 +1106,7 @@ fn capture_cold_bucket(
                 return Ok(ColdCaptureOutcome::Cancelled);
             }
             registry::take_crossings();
-            match graphs.capture(capture, bucket, kernels) {
+            match graphs.capture(background, capture, bucket, kernels) {
                 Ok(graph) => graph,
                 Err(retry_error) if retry_error.is_transient_memory_pressure() => {
                     let _ = registry::take_crossings();
@@ -1138,7 +1138,7 @@ fn capture_cold_bucket(
     let inst_began = Instant::now();
     let instantiated = match device {
         Some(device) => {
-            if let Err(error) = graph.instantiate(device, None) {
+            if let Err(error) = graph.instantiate(background, device, None) {
                 if !error.is_transient_memory_pressure() {
                     return Err(error);
                 }
@@ -1155,7 +1155,7 @@ fn capture_cold_bucket(
                 if is_cancelled() {
                     return Ok(ColdCaptureOutcome::Cancelled);
                 }
-                if let Err(retry_error) = graph.instantiate(device, None) {
+                if let Err(retry_error) = graph.instantiate(background, device, None) {
                     if retry_error.is_transient_memory_pressure() {
                         tracing::info!(
                             device = ?device,
@@ -1316,7 +1316,7 @@ fn run_preplans(
         }
 
         let outcome = match work.instances.get(runner).or_else(|| instances.get(runner)) {
-            Some((_, planning)) => planning.graphs().plan(&**planning, bucket, &work.kernels),
+            Some((_, planning)) => planning.graphs().plan(background, &**planning, bucket, &work.kernels),
             None => Err(Error::Invariant(format!(
                 "generation {generation} pre-plan names runner {runner}, and the worker holds {}",
                 instances.len()
@@ -1436,7 +1436,7 @@ fn capture(
             if work.cancelled.load(Ordering::Acquire) || readiness.is_bg_cancelled(generation) {
                 break;
             }
-            let templated = plan.build_template();
+            let templated = plan.build_template(background);
             let built = match templated {
                 Ok((mut graph, nodes, Some(inst_device))) => {
                     drain_priority(
@@ -1455,7 +1455,7 @@ fn capture(
                     }
                     let bytes = graph.costs().bytes;
                     graph
-                        .instantiate(inst_device, bytes)
+                        .instantiate(background, inst_device, bytes)
                         .map(|()| (graph, nodes))
                 }
                 Ok((graph, nodes, None)) => Ok((graph, nodes)),
@@ -1596,7 +1596,7 @@ fn capture_bucket(
         }
         // Native plan calls inside `ops::plan` acquire `driver_gate::enter_plan` for capture
         // exclusion without blocking workspace growth RPCs.
-        planning.graphs().plan(planning, bucket, &work.kernels)?;
+        planning.graphs().plan(background, planning, bucket, &work.kernels)?;
         for kernel in &first {
             used.insert(Arc::as_ptr(kernel) as usize, Arc::downgrade(kernel));
         }
@@ -1611,7 +1611,7 @@ fn capture_bucket(
     // The capture runs the forward once, on this thread: the crossings of the module boundary it
     // makes are its forward's (none for a model of the base's built-in packages).
     registry::take_crossings();
-    let mut graph = capture.graphs().capture(capture, bucket, &work.kernels)?;
+    let mut graph = capture.graphs().capture(background, capture, bucket, &work.kernels)?;
     let crossings = registry::take_crossings();
     // A graph of a bucket whose serving graph is instantiated is instantiated here, beside
     // serving, so the switch replays it with its launch alone: neither `cuGraphInstantiate` nor
@@ -1623,7 +1623,7 @@ fn capture_bucket(
     let resident = work.resident.get(&(runner, bucket.clone())).copied();
     let instantiated = match (work.serving.is_some(), device, resident) {
         (true, Some(device), Some(bytes)) => {
-            graph.instantiate(device, Some(bytes))?;
+            graph.instantiate(background, device, Some(bytes))?;
             true
         }
         _ => false,

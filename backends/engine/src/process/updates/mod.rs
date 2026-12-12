@@ -82,7 +82,7 @@ pub(super) fn build_controllers(
 
 impl EpochLoop {
     /// One command of the process interface.
-    pub(in crate::process) fn command(&mut self, command: proto::process::Command) {
+    pub(in crate::process) fn command(&mut self, background: &Background, command: proto::process::Command) {
         let Some(kind) = command.kind else {
             return;
         };
@@ -348,7 +348,7 @@ impl EpochLoop {
         };
         self.dispatch(FnJob::new(
             Lane::Detached("work"),
-            move |_| prepare_generation(background, inputs),
+            move |background| prepare_generation(background, inputs),
             move |result, proc: &mut EpochLoop| proc.prepared(background, generation, updating, result),
         ));
     }
@@ -700,7 +700,7 @@ impl EpochLoop {
     /// scheduler, its hottest group of buckets as every rank captured them, then its kernels
     /// whole, the previous generation kept; `Switched` is reported then, which begins the trial,
     /// and the other groups switch during the trial ([`generation::Switching`]).
-    fn switch(&mut self, generation: u64, update: u64) {
+    fn switch(&mut self, background: &Background, generation: u64, update: u64) {
         if let Err(report) =
             lifecycle::switch(self.lifecycle, &mut self.generations.update, generation)
         {
@@ -940,7 +940,7 @@ impl EpochLoop {
 
     /// The switch of generation `generation`'s buckets during its trial failed for `reason`: a
     /// generation still on trial rolls back by itself, as one whose batches fault does.
-    pub(super) fn switching_failed(&mut self, generation: u64, reason: String) {
+    pub(super) fn switching_failed(&mut self, background: &Background, generation: u64, reason: String) {
         if self.generations.update != Update::Trial(generation) {
             return;
         }
@@ -1005,7 +1005,7 @@ impl EpochLoop {
     /// The commit in flight ended, however it ended: the engine is steady again, and the
     /// prepare that waited for it is taken now, under the engine's state from here on (a failed
     /// commit refuses it).
-    pub(super) fn end_commit(&mut self) {
+    pub(super) fn end_commit(&mut self, background: &Background) {
         if lifecycle::commit_ended(&mut self.generations.update).is_none() {
             return;
         }
@@ -1071,7 +1071,7 @@ impl EpochLoop {
         let updating = self.generations.updating;
         self.dispatch(FnJob::new(
             Lane::Serial,
-            move |_| {
+            move |background| {
                 let rolled = generation::rollback(background, 
                     &schedulers,
                     route.as_deref(),

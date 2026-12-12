@@ -370,7 +370,7 @@ pub(super) enum CommitOutcome {
 /// `Item::Process` reservation across local and peer ranks (releasing any co-resident same-PID
 /// over-charge before KV growth), and refreshes the unaccounted-memory baseline.
 pub(in crate::process) fn settle_retired_predecessor(
-    schedulers: &[Sender<crate::scheduler::Message>],
+    background: &Background, schedulers: &[Sender<crate::scheduler::Message>],
     binding: &binding::WeightBinding,
     predecessor: u64,
 ) -> bool {

@@ -296,7 +296,7 @@ fn cleanup_failed_open(background: &Background, ranks: &mut [LoadedRank]) {
                         drop(rank.pool.take());
                         rank.streams.clear();
                         if let Some(member) = member {
-                            let _ = member.release();
+                            let _ = member.release(background);
                         }
                     })
             })
@@ -772,7 +772,7 @@ fn open_rank(
         );
         let calls = region.narrow(start + held, region.bytes() - held)?;
         // A media call keeps no call state: its runner's region holds none.
-        let graphs = Graphs::new_with_markers(
+        let graphs = Graphs::new_with_markers(background, 
             stream.clone(),
             Arc::clone(kernels),
             calls,
@@ -813,7 +813,7 @@ fn open_rank(
     // the rank's one profile pass, which its captures are checked against.
     // The region's start holds the device state the runner's native calls keep, as large as
     // the rank's load planning walks stated (`Profiles::state`); `peaks.graph` counted it.
-    let graphs = Graphs::new_with_markers(
+    let graphs = Graphs::new_with_markers(background, 
         stream.clone(),
         Arc::clone(kernels),
         pool.region(RunnerId(0))?,

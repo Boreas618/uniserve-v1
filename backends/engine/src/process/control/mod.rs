@@ -343,7 +343,7 @@ pub(super) fn run_epoch(
         )
     });
 
-    match main.serve(start, filed) {
+    match main.serve(background, start, filed) {
         Ok(()) => {
             tracing::info!(engine = engine_id, epoch, "epoch shut down cleanly");
             host::EpochExit {
@@ -501,7 +501,11 @@ pub fn serve(
     launch: EngineArgs,
     start: Start,
 ) -> std::result::Result<(), Failed> {
-    EpochLoop::new(requests, window, agreed, process, launch)?.serve(start, Vec::new())
+    // This thread is the epoch's control thread, which holds the capability of the epoch's
+    // background work on the thread the platform starts for it.
+    platform::background::run(platform::Admission::Immediate, |background| {
+        EpochLoop::new(requests, window, agreed, process, launch)?.serve(background, start, Vec::new())
+    })
 }
 
 /// The control thread's state, touched on that thread only.
@@ -718,6 +722,7 @@ impl EpochLoop {
     /// for, then loads nothing.
     fn serve(
         mut self,
+        background: &Background,
         start: Start,
         filed: Vec<proto::process::Command>,
     ) -> std::result::Result<(), Failed> {
@@ -1834,7 +1839,7 @@ mod tests {
             Err(anyhow::anyhow!("{err}"))
         });
 
-        let serve_thread = std::thread::spawn(move || main.serve(start, Vec::new()));
+        let serve_thread = std::thread::spawn(move || platform::background::run(platform::Admission::Immediate, |background| main.serve(background, start, Vec::new())));
         entered_rx
             .recv_timeout(std::time::Duration::from_secs(2))
             .expect("start thread entered startup");
@@ -2163,7 +2168,7 @@ mod tests {
             Err(err.into())
         });
 
-        let control = std::thread::spawn(move || main.serve(start, Vec::new()));
+        let control = std::thread::spawn(move || platform::background::run(platform::Admission::Immediate, |background| main.serve(background, start, Vec::new())));
         entered_rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("startup thread entered collective");
@@ -2229,7 +2234,7 @@ mod tests {
             Err(anyhow::anyhow!("wedged start released"))
         });
 
-        let control = std::thread::spawn(move || main.serve(start, Vec::new()));
+        let control = std::thread::spawn(move || platform::background::run(platform::Admission::Immediate, |background| main.serve(background, start, Vec::new())));
         entered_rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("startup thread entered");
@@ -2375,7 +2380,7 @@ mod tests {
             Err(anyhow::anyhow!("cancelled during test start"))
         });
 
-        let control_thread = std::thread::spawn(move || main.serve(start, Vec::new()));
+        let control_thread = std::thread::spawn(move || platform::background::run(platform::Admission::Immediate, |background| main.serve(background, start, Vec::new())));
         let mut daemon = Connection::new(daemon_requests).unwrap();
 
         let recv_starting = |daemon: &mut Connection| -> wire::State {
