@@ -353,11 +353,11 @@ impl Deployment {
         // The updater takes the serving epoch's record as a daemon's next image does.
         updater.adopt_records(Vec::new());
         let mut target = serving.clone();
-        target.engine.package = Some(proto::config::Package {
+        target.engine.package = Some(std::sync::Arc::new(proto::config::Package {
             directory: "/deployment".to_owned(),
             digest: "next".to_owned(),
             kernels: proto::config::Kernels::new(),
-        });
+        }));
         let layout = target.engine.layout();
         let node = |engine: &Engine| {
             update::node(

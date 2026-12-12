@@ -941,7 +941,7 @@ impl EpochLoop {
                 self.services.handlers.is_query_path(
                     path,
                     &self.launch.engine_config.builtins,
-                    self.launch.engine_config.package.as_ref(),
+                    self.launch.engine_config.package.as_deref(),
                 )
             });
         // The id the command's response names: the `HandleBytes`' own until its handler fetches,

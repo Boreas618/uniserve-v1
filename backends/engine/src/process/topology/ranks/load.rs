@@ -2037,7 +2037,7 @@ fn load_rank(
     // 3. Load the newly staged CUDA images on `device` inside `measure_process`
     //    (`finish_load_ref`) right before `load_model_weights`.
     let built = &model_runner.launch.engine_config;
-    let sources = crate::modules::sources(&built.builtins, built.package.as_ref(), None)
+    let sources = crate::modules::sources(&built.builtins, built.package.as_deref(), None)
         .context("reading the kernel sources of the weights' conversions")?;
     let converter = if let Some(global_compiler) = crate::modules::kernels::compiler() {
         let mut converter_error: Option<anyhow::Error> = None;
