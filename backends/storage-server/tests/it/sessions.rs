@@ -620,6 +620,7 @@ fn a_head_resolves_its_arena_tail_in_a_version_a_server_ignoring_the_tail_does_n
         class: KV,
         key: key(7),
         hosted: false,
+        offset: 0,
     }];
     let resolved = |engine: &mut Client| {
         let (response, _) = engine.call(&tail, &[]).unwrap();

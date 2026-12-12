@@ -366,7 +366,7 @@ impl BufferPool {
     /// Whether something reads the lend of owner `owner` of `client`, or a swap of it runs: an
     /// import of this pool that names it as its lender, a borrow of another host's server, or a
     /// swap copy that writes for it.
-    fn lend_read(&self, client: ClientId, owner: OwnerId) -> bool
+    pub(super) fn lend_read(&self, client: ClientId, owner: OwnerId) -> bool
         requires
             self.inv(),
     {

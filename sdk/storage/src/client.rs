@@ -1411,11 +1411,13 @@ impl Client {
         gpu: [u8; 16],
         steps: Vec<crate::protocol::ReleaseStep>,
         complete: bool,
+        lends: Vec<crate::protocol::RequestKey>,
     ) -> Result<()> {
         let request = Request::ReleasePlan {
             gpu,
             steps,
             complete,
+            lends,
         };
         match self.request(&request, &[])?.0 {
             Response::ReclaimNoted => Ok(()),

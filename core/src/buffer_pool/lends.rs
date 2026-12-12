@@ -174,6 +174,25 @@ pub(crate) struct PeerFollow {
     pub(crate) sent: Vec<(u8, u32)>,
 }
 
+/// A lend whose blocks the importing session holds in place of the lender
+/// ([`BufferPool::transfer_lend`]), keyed in `handoffs.transfers` by the lender's name, which the
+/// importer keeps using.
+///
+/// Holds zero [`BlockId`]s: the blocks are held by the borrow `(TRANSFERRED | to, lender)` in
+/// `handoffs.borrows`, in the order of `positions`, so the reference counts of a transferred lend
+/// are the borrow's. The borrow is released, and the record removed, when the importer's import
+/// of the lend ends, when the importer returns the lend unread, or when the importer's session
+/// ends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
+pub(crate) struct Transfer {
+    /// The importing session, which now holds the lend's blocks.
+    pub(crate) to: ClientId,
+    /// Per held block, in the borrow's order: its class and position in the lender's tables, and
+    /// whether it is shareable (an immutable committed block an import may deduplicate).
+    pub(crate) positions: Vec<(u8, u32, bool)>,
+}
+
 /// Outcome of launching one import batch ([`BufferPool::launch_import_batch`]).
 enum BatchLaunch {
     /// Every requested position hit session-scoped `imported_sources` zero-copy.
@@ -199,6 +218,13 @@ pub type NamedPage = (String, u64, u64);
 /// of a connection, which never reaches this bit; a borrow, a return or a disconnection naming a
 /// peer that does is refused.
 pub const REVOKING: u64 = 0x8000_0000_0000_0000;
+
+/// The bit of a borrow's holder that names a session of this pool rather than a connection: the
+/// borrow `(TRANSFERRED | to, client, owner)` holds the blocks of a lend transferred to session
+/// `to` ([`BufferPool::transfer_lend`]). A connection's number never reaches this bit, and a
+/// borrow, a return or a disconnection by a peer that does is refused, so only the pool makes or
+/// ends such a borrow.
+pub(crate) const TRANSFERRED: u64 = 0x4000_0000_0000_0000;
 
 /// A borrow whose connection closed, which the pool asks its backend to revoke: whatever may
 /// still read the lent blocks (another host's reads through exposures of this host, this host's
@@ -1613,6 +1639,26 @@ impl BufferPool {
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
     {
+        // A holder with the transfer bit is a session of this pool, never a connection.
+        if peer >= REVOKING || peer & TRANSFERRED != 0 {
+            return None;
+        }
+        self.hold_lend(peer, client, owner)
+    }
+
+    /// Holds the blocks of the lend of `client`'s `owner` under the borrow of `holder`: another
+    /// host's server ([`Self::borrow`]) or, with [`TRANSFERRED`], the session a transfer gives the
+    /// lend to ([`Self::transfer_lend`]).
+    fn hold_lend(&mut self, peer: u64, client: ClientId, owner: OwnerId) -> (res: Option<LentBlocks>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            super::keeps_held(*old(self), *final(self)),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).now_spec() == old(self).now_spec(),
+            final(self).num_regions_spec() == old(self).num_regions_spec(),
+    {
         if peer >= REVOKING {
             return None;
         }
@@ -1846,6 +1892,230 @@ impl BufferPool {
         }
         let _ = self.peer_follows_remove((peer, client, owner));
         self.release_borrow((peer, client, owner))
+    }
+
+    /// The owners of session `client` whose lends stand.
+    pub fn lent_owners(&self, client: ClientId) -> (res: Vec<OwnerId>)
+        requires
+            self.inv(),
+    {
+        let mut owners: Vec<OwnerId> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.handoffs.lends.len()
+            invariant
+                self.inv(),
+                0 <= i <= self.handoffs.lends.keys_spec().len(),
+            decreases self.handoffs.lends.keys_spec().len() - i,
+        {
+            let key = *self.handoffs.lends.key_at(i);
+            if key.0 == client {
+                owners.push(key.1);
+            }
+            i = i + 1;
+        }
+        owners
+    }
+
+    /// Transfers the lend of the owner `owner` of `client` to the session `to` that imports it.
+    ///
+    /// The lend lies in host memory as a whole (its owner was swapped out, `Request::SwapOut`),
+    /// so what the import reads no longer depends on the lender's device memory or session. From
+    /// now on the importing session holds the lend's blocks, under the borrow
+    /// `(TRANSFERRED | to, client, owner)` beside a [`Transfer`] record of their positions, and the
+    /// lend ends for its lender as a return by its importer ends it ([`Self::give_back`]): the
+    /// lent owner is released and the queue pair that lent it is told so
+    /// ([`Completion::Returned`]). The lender's session may then close and its epoch retire, which
+    /// gives the device memory the import waits for. The blocks are still released when this
+    /// import of the lend completes: the importer keeps naming the lend by its lender, and an
+    /// import of it reads the transferred blocks ([`Self::import`]), and its return
+    /// ([`Self::return_lend`]) or the end of the importing session ([`Self::end_transfers_to`])
+    /// releases them.
+    ///
+    /// Returns whether the lend was transferred. Nothing changes unless the lend stands, nothing
+    /// reads it yet (no import, follow, borrow or swap copy, [`Self::lend_read`]), every block it
+    /// names lies in a host region, no transfer of a lend by the same name stands, and `to` is
+    /// another open session.
+    pub fn transfer_lend(&mut self, client: ClientId, owner: OwnerId, to: ClientId) -> (moved: bool)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            super::keeps_held(*old(self), *final(self)),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).now_spec() == old(self).now_spec(),
+            final(self).num_regions_spec() == old(self).num_regions_spec(),
+    {
+        if to == client || !self.topology.sessions.contains_key(&to) {
+            return false;
+        }
+        if self.handoffs.lends_find(client, owner).is_none()
+            || self.transfer_index((client, owner)).is_some()
+            || self.lend_read(client, owner)
+        {
+            return false;
+        }
+        let blocks = match self.lent_blocks(client, owner) {
+            Some((_, blocks)) => blocks,
+            None => return false,
+        };
+        let mut positions: Vec<(u8, u32, bool)> = Vec::with_capacity(blocks.len());
+        let mut i: usize = 0;
+        while i < blocks.len()
+            invariant
+                self.inv(),
+                0 <= i <= blocks@.len(),
+            decreases blocks@.len() - i,
+        {
+            let (class, at, block_id, shareable) = blocks[i];
+            if !self.lies_on_host(block_id) {
+                return false;
+            }
+            positions.push((class, at, shareable));
+            i = i + 1;
+        }
+        // The borrow holds the blocks in the order `lent_blocks` states them, the order of
+        // `positions`: the pool is unchanged between the two readings.
+        if self.hold_lend(TRANSFERRED | (to as u64), client, owner).is_none() {
+            return false;
+        }
+        self.transfers_insert((client, owner), Transfer { to, positions });
+        let _ = self.give_back(client, owner);
+        true
+    }
+
+    /// The blocks of the lend of `client`'s `owner` transferred to the session `to`, by class and
+    /// position as the lender's tables held them; `None` when no such transfer stands.
+    fn transferred_blocks(&self, to: ClientId, client: ClientId, owner: OwnerId) -> (res: Option<Vec<LentBlock>>)
+        requires
+            self.inv(),
+        ensures
+            match res {
+                Some(blks) => forall|i: int| 0 <= i < blks@.len() ==>
+                    (#[trigger] blks@[i].2 as int) < self.store.blocks@.len()
+                    && self.store.blocks@[blks@[i].2 as int].is_some(),
+                None => true,
+            },
+    {
+        let transfer = match self.transfer_index((client, owner)) {
+            Some(index) => &self.handoffs.transfers[index].1,
+            None => return None,
+        };
+        if transfer.to != to {
+            return None;
+        }
+        let held = match self.handoffs.borrows.get(&(TRANSFERRED | (to as u64), client, owner)) {
+            Some(held) => held,
+            None => return None,
+        };
+        if held.len() != transfer.positions.len() {
+            return None;
+        }
+        let mut blocks: Vec<LentBlock> = Vec::with_capacity(held.len());
+        let mut i: usize = 0;
+        while i < held.len()
+            invariant
+                self.inv(),
+                held@.len() == transfer.positions@.len(),
+                0 <= i <= held@.len(),
+                forall|j: int| 0 <= j < blocks@.len() ==>
+                    (#[trigger] blocks@[j].2 as int) < self.store.blocks@.len()
+                    && self.store.blocks@[blocks@[j].2 as int].is_some(),
+            decreases held@.len() - i,
+        {
+            let block_id = held[i];
+            // A borrowed block is live while the borrow holds it; the check states it here.
+            if (block_id as usize) >= self.store.blocks.len() || self.store.blocks[block_id as usize].is_none() {
+                return None;
+            }
+            let (class, at, shareable) = transfer.positions[i];
+            blocks.push((class, at, block_id, shareable));
+            i = i + 1;
+        }
+        Some(blocks)
+    }
+
+    /// Ends the transfer of the lend of `client`'s `owner`: the importing session's borrow of
+    /// its blocks is released, and what nothing else holds is reclaimed. Returns whether such a
+    /// transfer stood.
+    fn end_transfer(&mut self, client: ClientId, owner: OwnerId) -> (ended: bool)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            super::keeps_held(*old(self), *final(self)),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).now_spec() == old(self).now_spec(),
+            final(self).num_regions_spec() == old(self).num_regions_spec(),
+    {
+        let index = match self.transfer_index((client, owner)) {
+            Some(index) => index,
+            None => return false,
+        };
+        let transfer = self.transfers_remove(index);
+        let _ = self.release_borrows(TRANSFERRED | (transfer.to as u64), (client, owner));
+        true
+    }
+
+    /// The importer of the lend of `client`'s `owner` returns it: its import of the lend ended, or
+    /// it returns the lend unread. A standing lend ends ([`Self::give_back`]); a lend transferred
+    /// to the importer ([`Self::transfer_lend`]) releases its blocks. Returns whether either
+    /// stood.
+    pub fn return_lend(&mut self, client: ClientId, owner: OwnerId) -> (changed: bool)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            super::keeps_held(*old(self), *final(self)),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).now_spec() == old(self).now_spec(),
+            final(self).num_regions_spec() == old(self).num_regions_spec(),
+    {
+        if self.give_back(client, owner) {
+            return true;
+        }
+        self.end_transfer(client, owner)
+    }
+
+    /// Ends every transfer to the session `to`, which closes: the lends it was to import release
+    /// their blocks with it.
+    pub fn end_transfers_to(&mut self, to: ClientId)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            super::keeps_held(*old(self), *final(self)),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).now_spec() == old(self).now_spec(),
+            final(self).num_regions_spec() == old(self).num_regions_spec(),
+    {
+        let mut lenders: Vec<(ClientId, OwnerId)> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.handoffs.transfers.len()
+            invariant
+                self.inv(),
+                0 <= i <= self.handoffs.transfers@.len(),
+            decreases self.handoffs.transfers@.len() - i,
+        {
+            if self.handoffs.transfers[i].1.to == to {
+                lenders.push(self.handoffs.transfers[i].0);
+            }
+            i = i + 1;
+        }
+        let mut k: usize = 0;
+        while k < lenders.len()
+            invariant
+                self.inv(),
+                super::keeps_held(*old(self), *self),
+                super::keeps_outputs(*old(self), *self),
+                self.now_spec() == old(self).now_spec(),
+                self.num_regions_spec() == old(self).num_regions_spec(),
+                0 <= k <= lenders@.len(),
+            decreases lenders@.len() - k,
+        {
+            let (client, owner) = lenders[k];
+            let _ = self.end_transfer(client, owner);
+            k = k + 1;
+        }
     }
 
     /// The connection of `peer` closed. Its borrows are not released (R9): another host's
@@ -2539,8 +2809,9 @@ impl BufferPool {
 
     /// See [`crate::storage::Request::Import`]. R1: every position named is free, all or
     /// none take blocks, and the owner takes no other request until the task ends. A lender of
-    /// this pool (`lender.endpoint` absent) must have its lend standing, or the import fails at
-    /// once; its blocks at the same positions are what the task reads, and holds (R9).
+    /// this pool (`lender.endpoint` absent) must have its lend standing or transferred to the
+    /// importing session ([`Self::transfer_lend`]), or the import fails at once; its blocks at the
+    /// same positions are what the task reads, and holds (R9).
     ///
     /// When `follow` is `true`, registers a streaming follow ([`Follow`]) that incrementally
     /// copies committed blocks as the lender produces them and completes each landed batch with
@@ -2725,7 +2996,8 @@ impl BufferPool {
         // or cross-host empty-page `Import` task issuing `Request::Return`).
         if wanted.len() == 0 {
             if lender.endpoint.is_none() {
-                let _ = self.give_back(lender.session, lender.owner);
+                // A lend transferred to this importer ends alike: its blocks are released.
+                let _ = self.return_lend(lender.session, lender.owner);
                 return Ok(Some(Completion::Imported { pages: Vec::new() }));
             }
             return self.start_empty_remote_import(queue, request, owner, lender, transport);
@@ -2741,14 +3013,19 @@ impl BufferPool {
         }
         let mut live = false;
         if lender.endpoint.is_none() {
+            // A lend transferred to this importer ([`Self::transfer_lend`]) is read from the
+            // blocks its session holds for it, by the lender's name the importer keeps using.
             let lent = match self.lent_blocks(lender.session, lender.owner) {
                 Some((_, blocks)) => blocks,
-                None => match self.committed_blocks(lender.session, lender.owner) {
-                    Some((_, blocks)) => {
-                        live = true;
-                        blocks
-                    }
-                    None => return Ok(Some(Completion::Failed)),
+                None => match self.transferred_blocks(client, lender.session, lender.owner) {
+                    Some(blocks) => blocks,
+                    None => match self.committed_blocks(lender.session, lender.owner) {
+                        Some((_, blocks)) => {
+                            live = true;
+                            blocks
+                        }
+                        None => return Ok(Some(Completion::Failed)),
+                    },
                 },
             };
             reads_index = Self::index_lent_blocks(&lent, Ghost(old(self).store.blocks@));

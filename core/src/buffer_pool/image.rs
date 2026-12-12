@@ -27,7 +27,7 @@ use super::arena::{Arenas, LedgerSnapshot};
 use super::arena::{LedgerState, ledger_state};
 #[cfg(verus_keep_ghost)]
 use super::blocks_disjoint;
-use super::lends::{Follow, Import, PeerFollow};
+use super::lends::{Follow, Import, PeerFollow, Transfer};
 use super::machine::Output;
 #[cfg(verus_keep_ghost)]
 use super::machine::SpanEvent;
@@ -92,6 +92,9 @@ pub struct Snapshot {
     pub(crate) borrows: Vec<((u64, ClientId, OwnerId), Vec<BlockId>)>,
     pub(crate) follows: Vec<((QueueId, RequestId), Follow)>,
     pub(crate) peer_follows: Vec<((u64, ClientId, OwnerId), PeerFollow)>,
+    /// The lends transferred to their importing sessions, by the lender's name.
+    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default))]
+    pub(crate) transfers: Vec<((ClientId, OwnerId), Transfer)>,
     /// The ledger of every queue pair that owns arenas.
     pub(crate) ledgers: Vec<LedgerSnapshot>,
     /// The page sets asked of a ledger and not yet placed or short, by number.
@@ -178,6 +181,7 @@ pub(crate) ghost struct PoolState {
     pub(crate) borrows: Map<(u64, ClientId, OwnerId), Vec<BlockId>>,
     pub(crate) follows: Map<(QueueId, RequestId), Follow>,
     pub(crate) peer_follows: Map<(u64, ClientId, OwnerId), PeerFollow>,
+    pub(crate) transfers: Map<(ClientId, OwnerId), Transfer>,
     pub(crate) traces: Map<(QueueId, RequestId), u64>,
     pub(crate) spans: Seq<SpanEvent>,
     pub(crate) responses_out: Seq<Output>,
@@ -320,6 +324,7 @@ impl Snapshot {
             borrows: pairs_map(self.borrows@),
             follows: pairs_map(self.follows@),
             peer_follows: pairs_map(self.peer_follows@),
+            transfers: pairs_map(self.transfers@),
             traces: Map::empty(),
             spans: Seq::empty(),
             responses_out: Seq::empty(),
@@ -366,6 +371,7 @@ impl BufferPool {
             borrows: self.handoffs.borrows.map_view(),
             follows: self.handoffs.follows.map_view(),
             peer_follows: self.handoffs.peer_follows.map_view(),
+            transfers: pairs_map(self.handoffs.transfers@),
             traces: self.handoffs.traces.map_view(),
             spans: self.outbox.spans.view(),
             responses_out: self.outbox.responses_out.view(),
@@ -416,6 +422,7 @@ impl BufferPool {
         &&& self.handoffs.borrows == other.handoffs.borrows
         &&& self.handoffs.follows == other.handoffs.follows
         &&& self.handoffs.peer_follows == other.handoffs.peer_follows
+        &&& self.handoffs.transfers == other.handoffs.transfers
         &&& self.handoffs.traces == other.handoffs.traces
         &&& self.outbox.spans == other.outbox.spans
         &&& self.outbox.responses_out == other.outbox.responses_out
@@ -1943,6 +1950,7 @@ impl BufferPool {
             borrows: raw_borrows,
             follows: raw_follows,
             peer_follows: raw_peer_follows,
+            transfers: raw_transfers,
             ledgers: raw_ledgers,
             placing: raw_placing,
             places: raw_places,
@@ -2153,6 +2161,7 @@ impl BufferPool {
         let borrows = pairs_into_map(raw_borrows);
         let follows = pairs_into_map(raw_follows);
         let peer_follows = pairs_into_map(raw_peer_follows);
+        let transfers = raw_transfers;
         let mut ledgers = ledgers_from_snapshot(&raw_ledgers)?;
         restore_cross_ledger_publish_pins(&mut ledgers);
         let mut dirty_ledgers: DenseMap<LedgerId, ()> = DenseMap::new();
@@ -2316,6 +2325,7 @@ impl BufferPool {
                 borrows,
                 follows,
                 peer_follows,
+                transfers,
                 traces: DenseMap::new(),
             },
             paging: super::pages::Paging {
@@ -2727,6 +2737,15 @@ impl BufferPool {
             .collect();
         peer_follows.sort_unstable_by_key(|&(k, _)| k);
 
+        // A transfer names no block, so it needs no renumbering.
+        let mut transfers: Vec<((ClientId, OwnerId), Transfer)> = self
+            .handoffs
+            .transfers
+            .iter()
+            .map(|(key, transfer)| (*key, transfer.clone()))
+            .collect();
+        transfers.sort_unstable_by_key(|&(k, _)| k);
+
         let mut mapped: Vec<((ClientId, u8), u32)> =
             self.topology.mapped.iter().map(|(&k, &v)| (k, v)).collect();
         mapped.sort_unstable_by_key(|&(k, _)| k);
@@ -2811,6 +2830,7 @@ impl BufferPool {
             borrows,
             follows,
             peer_follows,
+            transfers,
             ledgers,
             placing,
             places,

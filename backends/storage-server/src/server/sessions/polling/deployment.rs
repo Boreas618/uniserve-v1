@@ -2473,6 +2473,8 @@ impl Deployment {
         // What the pool produced goes out first: the session's own
         // completions leave with its queue pairs, the others' are kept.
         let mut notices = self.deliver(deployment);
+        // The lends transferred to the session were its imports' to read: they end with it.
+        self.pool.end_transfers_to(client);
         self.pool.end_budgeted(client, 0);
         self.watch.acted(deployment, || Input::Close(client, 0));
         self.queues.retain(|queue, _| queue.0 != client);
@@ -2761,11 +2763,45 @@ impl Deployment {
             .acted(deployment, || Input::ReleaseBorrows(peer, lend));
     }
 
-    /// Ends the lend of `session`'s owner `owner` ([`BufferPool::give_back`]).
+    /// Ends the lend of `session`'s owner `owner`, or the transfer of that lend to its importer
+    /// ([`BufferPool::return_lend`]).
     pub(super) fn give_back(&mut self, deployment: &str, session: ClientId, owner: OwnerId) {
-        self.pool.give_back(session, owner);
+        self.pool.return_lend(session, owner);
         self.watch
             .acted(deployment, || Input::GiveBack(session, owner));
+    }
+
+    /// Transfers to the session of epoch `to` every lend of the session of epoch `from` that lies
+    /// in host memory as a whole and that nothing reads yet ([`BufferPool::transfer_lend`]).
+    /// Returns the owners whose lends were transferred.
+    pub(super) fn transfer_host_lends(
+        &mut self,
+        deployment: &str,
+        from: u64,
+        to: u64,
+    ) -> Vec<OwnerId> {
+        let (Some(lender), Some(importer)) = (self.pool.session(from), self.pool.session(to))
+        else {
+            return Vec::new();
+        };
+        let mut moved = Vec::new();
+        for owner in self.pool.lent_owners(lender) {
+            if self.pool.transfer_lend(lender, owner, importer) {
+                self.watch
+                    .acted(deployment, || Input::TransferLend(lender, owner, importer));
+                moved.push(owner);
+            }
+        }
+        if !moved.is_empty() {
+            tracing::info!(
+                deployment,
+                from,
+                to,
+                lends = moved.len(),
+                "lends in host memory were transferred to the epoch that imports them"
+            );
+        }
+        moved
     }
 
     /// This pool as an operator's listing states it.

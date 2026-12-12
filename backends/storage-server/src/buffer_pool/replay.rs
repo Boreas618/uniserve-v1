@@ -521,6 +521,12 @@ pub(crate) fn stated_input(pool: &BufferPool, names: &SessionNames, input: &Inpu
         }
         Input::FollowRemoteEnded(_) => "follow-remote-ended".into(),
         Input::GiveBack(client, owner) => format!("give-back o={}.{}", session(*client), owner.0),
+        Input::TransferLend(client, owner, to) => format!(
+            "transfer o={}.{} s={}",
+            session(*client),
+            owner.0,
+            session(*to)
+        ),
         // A return of a borrow, and the answer to a revocation, end one borrow; a closed
         // connection ends none.
         Input::ReleaseBorrows(_, (client, owner)) | Input::Revoked(_, (client, owner)) => {
