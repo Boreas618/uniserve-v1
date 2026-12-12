@@ -383,13 +383,30 @@ fn block_bytes(class: &ArenaClass) -> u64 {
 /// The units of each class's host region for a cache laid out as `cache`, whose arena takes
 /// `arena_bytes` on one rank, split over `tensor` ranks, served by `arenas` schedulers each of an
 /// arena of its own, by the deployment's `kv` options; `None` for a class whose blocks have no
-/// host copy ([`host_copied`]). The classes with host copies share the host tier evenly, each in
-/// its own blocks:
+/// host copy ([`host_copied`]).
 ///
-/// - `host_gib` states the tier's bytes on the host: a class takes its share of them over the
-///   bytes its block takes on every rank of a group;
-/// - otherwise `host_ratio` times the deployment's device cache: a class takes its share of the
-///   blocks of it every scheduler's arena would hold if it held that class's blocks alone.
+/// The tier holds cached prefixes, and a prefix is a hit only as deep as every class holds its
+/// blocks of it, so the tier is split by what a prefix takes of each class. Over a period of
+/// `lcm(positions, checkpoint_interval)` positions of a prefix ([`period_blocks`]), an appended
+/// class stores exactly a block every `positions` positions, and an overwritten class at most one
+/// checkpoint: a step writes a request's recurrent state after the last whole block it crosses,
+/// the allocator keeps it where the position is a multiple of `checkpoint_interval`, and the tier
+/// stores only a full block, so the checkpoints a prefix stores lie where a block ends on a
+/// multiple of the interval, one at each such position when the prefill's steps end at every one
+/// and fewer when they span several. A class's units are the periods the tier holds times its
+/// blocks of a period, so the appended classes hold the same prefixes and the overwritten classes
+/// have room for every checkpoint those prefixes can store, which never limits how deep a prefix
+/// hits:
+///
+/// - `host_gib` states the tier's bytes on the host: the periods they hold, a period taking every
+///   class's blocks of it on every rank of a group;
+/// - otherwise `host_ratio` times the periods of every scheduler's arena, which holds every
+///   class's blocks on one rank.
+///
+/// The checkpoint interval is the epoch's as it starts: a later change of it, which takes effect
+/// at a step, keeps the regions the epoch opened. The checkpoint a request keeps where its prompt
+/// ends, when that position is no multiple of the interval, is one per prefix rather than per
+/// period, and takes the place of another block of its class as the tier evicts.
 ///
 /// Every class takes at least one block. The size is kept as the options state it: the host's
 /// Storage Server admits each part of a region whole as a rank takes it, against the host memory
@@ -403,29 +420,59 @@ fn host_blocks(
     arenas: u64,
     kv: &KvCacheConfig,
 ) -> Vec<Option<u32>> {
-    let copied: Vec<Option<u64>> = cache
+    let blocks = period_blocks(cache, kv.checkpoint_interval.get());
+    // Each class with host copies: its blocks of a period and the bytes one takes on one rank.
+    let copied: Vec<Option<(u64, u64)>> = cache
         .classes
         .iter()
-        .map(|class| host_copied(class).then(|| block_bytes(class).max(1)))
+        .zip(blocks)
+        .map(|(class, blocks)| host_copied(class).then(|| (blocks, block_bytes(class).max(1))))
         .collect();
-    let shares = copied.iter().flatten().count().max(1) as u64;
+    // The bytes one period of a prefix takes on one rank, of every class with host copies.
+    let period_bytes: u128 = copied
+        .iter()
+        .flatten()
+        .map(|&(blocks, bytes)| u128::from(blocks) * u128::from(bytes))
+        .sum::<u128>()
+        .max(1);
 
     copied
         .iter()
-        .map(|bytes| {
-            bytes.map(|bytes| {
-                let blocks = match kv.host_gib {
+        .map(|class| {
+            class.map(|(blocks, _)| {
+                let units = match kv.host_gib {
                     Some(gib) => {
-                        let unit = bytes.saturating_mul(tensor).saturating_mul(shares);
-                        gib.get().saturating_mul(1 << 30) / unit
+                        let tier = u128::from(gib.get()) << 30;
+                        tier * u128::from(blocks) / (period_bytes * u128::from(tensor))
                     }
                     None => {
-                        let device = (arena_bytes / bytes).saturating_mul(arenas);
-                        (device as f64 * kv.host_ratio / shares as f64) as u64
+                        let periods = arena_bytes as f64 * arenas as f64 / period_bytes as f64
+                            * kv.host_ratio;
+                        (periods * blocks as f64) as u128
                     }
                 };
-                u32::try_from(blocks.max(1)).unwrap_or(u32::MAX)
+                u32::try_from(units.max(1)).unwrap_or(u32::MAX)
             })
+        })
+        .collect()
+}
+
+/// Each class's blocks of a period of a prefix in which every class of `cache` stores whole
+/// blocks, when the scheduler keeps a recurrent state every `interval` positions: the period is
+/// `lcm(positions, interval)` positions, of which an appended class stores a block every
+/// `positions` positions and an overwritten class the one checkpoint at the period's end, the
+/// first position that both ends a block and is a multiple of the interval.
+fn period_blocks(cache: &CacheLayout, interval: u32) -> Vec<u64> {
+    let positions = u64::from(cache.positions.max(1));
+    let interval = u64::from(interval.max(1));
+    let period = positions / crate::storage::allocation::gcd_u64(positions, interval) * interval;
+
+    cache
+        .classes
+        .iter()
+        .map(|class| match class {
+            ArenaClass::Appended(_) => period / positions,
+            ArenaClass::Overwritten(_) => 1,
         })
         .collect()
 }
