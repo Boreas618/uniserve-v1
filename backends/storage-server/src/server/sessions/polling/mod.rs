@@ -799,13 +799,13 @@ impl Pools {
             .borrow_follow(deployment, peer, session, owner)
     }
 
-    /// Feeds newly committed remote lender positions into a cross-host follow
-    /// ([`BufferPool::follow_remote_batch`]).
+    /// Feeds the blocks a remote lender newly committed into a cross-host follow
+    /// ([`BufferPool::follow_remote_batch`]): `(class, position, positions)`.
     pub(super) fn follow_remote_batch(
         &mut self,
         deployment: &str,
         task: (QueueId, RequestId),
-        positions: Vec<(u8, u32)>,
+        positions: Vec<(u8, u32, u32)>,
     ) {
         if let Some(hosted) = self.deployments.get_mut(deployment) {
             hosted.follow_remote_batch(deployment, task, positions);

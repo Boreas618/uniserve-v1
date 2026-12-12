@@ -18,9 +18,13 @@
 //!   blocks held by that revocation, and releases them only once the backend answers that
 //!   nothing can read them any more ([`BufferPool::revoked`]).
 //! - **`Import`.** The owner's private blocks at the positions named are written by a task of
-//!   the Transfer Server, read from the lender's blocks at the same positions: a lend of this
-//!   pool, whose blocks the task holds, or of another host's pool, which this host's server
-//!   borrows. The owner takes no other request until the task ends. The task is responded to
+//!   the Transfer Server, read from the lender's blocks that hold the same request positions: a
+//!   lend of this pool, whose blocks the task holds, or of another host's pool, which this host's
+//!   server borrows. Each block covers the request positions its class states per block
+//!   ([`crate::storage::Class::positions`]), which two layouts may state differently: an
+//!   importing block then reads half of a lent block, or several lent blocks
+//!   ([`crate::storage::covering`]), and the lender's block at its own position when both state
+//!   the same. The owner takes no other request until the task ends. The task is responded to
 //!   `Done` when it copied every page, `Failed` otherwise; the main loop returns the lend once
 //!   the task ended.
 //! - **An import from a running owner.** A lender of this pool that is not lent may still be
@@ -56,10 +60,10 @@ use super::{
     device_pins_visible, f_bid_count, f_copy_priv_write_refs, f_copy_refs, f_entry_device_refs,
     f_entry_host_refs, f_entry_refs, f_group_commit_refs, f_held_refs, f_owner_priv_refs,
     f_owner_refs, f_owner_shared_refs, f_owner_slot_refs, f_owner_table_refs, f_vec_bid_refs,
-    fill_copies_cache_wf, held_at, held_dec, held_eq, imported_entry_wf, imported_sources_wf,
-    is_load_fill, keeps_pending_commits, lemma_bid_seq_count_suffix_step, lemma_cache_push_kept,
-    lemma_fills_visible_cache, lemma_load_fill_refs, lemma_pins_visible_push,
-    lemma_roles_ok_drop_ghost_priv, owner_pins, spec_visible_client,
+    fill_copies_cache_wf, held_at, held_dec, held_eq, held_inc, imported_entry_wf,
+    imported_sources_wf, is_load_fill, keeps_pending_commits, lemma_bid_seq_count_suffix_step,
+    lemma_cache_push_kept, lemma_fills_visible_cache, lemma_load_fill_refs,
+    lemma_pins_visible_push, lemma_roles_ok_drop_ghost_priv, owner_pins, spec_visible_client,
 };
 
 verus! {
@@ -108,9 +112,14 @@ pub struct ImportWork {
     pub transport: TransportCode,
     /// The memory the importing owner's group addresses.
     pub memory: String,
-    /// Per page, its class and position, the pages of the importing owner's block, and for a
-    /// lender of this pool the pages of its block, by the names of their regions.
-    pub pages: Vec<(u8, u32, Vec<NamedPage>, Vec<NamedPage>)>,
+    /// Per importing block, its class and position, its pages, and for a lender of this pool the
+    /// lent blocks it reads, each by its position in the lender's table with its pages, by the
+    /// names of their regions. The lent blocks are those that hold the importing block's
+    /// positions ([`crate::storage::covering`]): the lender's block at the same position when
+    /// both sides' blocks cover as many positions, half of one or several when they differ, in
+    /// position order. A lender of another host lends nothing here: its server's borrow states
+    /// its blocks.
+    pub pages: Vec<(u8, u32, Vec<NamedPage>, Vec<LentRead>)>,
     /// For a lender of this pool, the memory its group addresses.
     pub lender_memory: Option<String>,
     /// Whether the import reads a standing lend, which ends once its task ended; `false` for
@@ -156,8 +165,11 @@ pub(crate) struct Follow {
     pub(crate) transport: TransportCode,
     /// Remaining `(class, at, count)` position ranges not yet dispatched.
     pub(crate) remaining: Vec<(u8, u32, u32)>,
-    /// Remote lender positions `(class, pos)` announced by `FollowBatch` and not yet dispatched.
-    pub(crate) remote_ready: Vec<(u8, u32)>,
+    /// The blocks a lender of another host announced by `FollowBatch` that an importing block
+    /// not yet dispatched may still read: `(class, position, positions)`, where `position` is
+    /// the block's position in the lender's table and `positions` the request positions one
+    /// lent block of the class covers ([`crate::storage::Class::positions`]).
+    pub(crate) remote_ready: Vec<(u8, u32, u32)>,
     /// Whether a Transfer Server copy batch is currently in flight under `(queue, request)`.
     pub(crate) in_flight: bool,
     /// Whether the lender has stopped committing (`Lend` / `Detach` / `Close` / `FollowEnded`).
@@ -192,6 +204,14 @@ pub type LentBlocks = (String, Vec<(u8, u32, Vec<NamedPage>)>);
 /// region (the ranks of a group share every offset). What a task of the Transfer Server names:
 /// a page of an arena lies at any byte of it, and a block of a unit region covers whole units.
 pub type NamedPage = (String, u64, u64);
+
+/// A lent block an importing block reads ([`ImportWork::pages`]): its position in the lender's
+/// table and its pages, by the names of their regions.
+pub type LentRead = (u32, Vec<NamedPage>);
+
+/// The lent blocks of a lender of this pool by `(class, position)` key
+/// ([`BufferPool::index_lent_blocks`]), each with whether it is shareable.
+type LentIndex = DenseMap<u64, (BlockId, bool)>;
 
 /// The bit a borrow's holder takes once the connection that held the borrow closed: the borrow
 /// is then held by its revocation, under `(peer + REVOKING, client, owner)`, until the backend
@@ -1545,6 +1565,10 @@ impl BufferPool {
                     // reads in place: cross-layout blocks, and same-layout dual-arena blocks still
                     // sitting in a foreign epoch-private mutable arena (`kv_rw`).
                     let table = &tables[c];
+                    // A run is stated in the asking session's blocks: those whose positions the
+                    // run's committed blocks hold in full ([`asked_run`]).
+                    let held_positions = self.block_positions(session, c as u8);
+                    let own_positions = self.block_positions(client, c as u8);
                     let mut run: Option<(u32, u32)> = None;
                     let mut k: usize = 0;
                     while k < table.len()
@@ -1579,7 +1603,11 @@ impl BufferPool {
                                 Some((at, sat_add_u32(count, 1)))
                             }
                             Some((at, count)) => {
-                                runs.push((session, owner, c as u8, at, count));
+                                if let Some((first, blocks)) =
+                                    asked_run((at, count), held_positions, own_positions)
+                                {
+                                    runs.push((session, owner, c as u8, first, blocks));
+                                }
                                 if needs_copy { Some((position, 1)) } else { None }
                             }
                             None => if needs_copy { Some((position, 1)) } else { None },
@@ -1587,7 +1615,11 @@ impl BufferPool {
                         k = k + 1;
                     }
                     if let Some((at, count)) = run {
-                        runs.push((session, owner, c as u8, at, count));
+                        if let Some((first, blocks)) =
+                            asked_run((at, count), held_positions, own_positions)
+                        {
+                            runs.push((session, owner, c as u8, first, blocks));
+                        }
                     }
                     c = c + 1;
                 }
@@ -2440,6 +2472,204 @@ impl BufferPool {
         index
     }
 
+    /// The request positions one block of class `class` of session `client` covers
+    /// ([`crate::storage::Class::positions`]); one for a class the session does not state, whose
+    /// blocks then pair by their position in the table alone.
+    fn block_positions(&self, client: ClientId, class: u8) -> (n: u32)
+        requires
+            self.inv(),
+        ensures
+            n >= 1,
+    {
+        match self.topology.class(client, class) {
+            Ok(found) => found.positions(),
+            Err(_) => 1,
+        }
+    }
+
+    /// The lent blocks of class `class` an importing block reads: the lender's blocks
+    /// `first..=last` that hold the positions the importing block covers
+    /// ([`crate::storage::covering`]), in position order, each with whether it is shareable.
+    ///
+    /// The lender's blocks of the class end before `end`. A block at or past `end` holds no
+    /// position of the request, so the importing block's positions there are past the request's
+    /// last one and nothing is read for them; a block missing before `end` is a gap the
+    /// importing block cannot be filled across, and gives `None`, as does a range holding no lent
+    /// block at all. A running owner's committed blocks pass `u64::MAX`: a block it has not
+    /// committed is one it still writes, which no copy may read.
+    fn lent_reads(
+        reads_index: &crate::collections::DenseMap<u64, (BlockId, bool)>,
+        class: u8,
+        (first, last): (u64, u64),
+        end: u64,
+        Ghost(blocks): Ghost<Seq<Option<super::Block>>>,
+    ) -> (res: Option<Vec<(BlockId, bool)>>)
+        requires
+            reads_index.wf(),
+            reads_index_live(*reads_index, blocks),
+        ensures
+            match res {
+                Some(found) => {
+                    &&& found@.len() > 0
+                    &&& forall|i: int| 0 <= i < found@.len() ==> (
+                        (#[trigger] found@[i].0 as int) < blocks.len()
+                        && blocks[found@[i].0 as int].is_some()
+                    )
+                },
+                None => true,
+            },
+    {
+        let mut found: Vec<(BlockId, bool)> = Vec::new();
+        let mut q = first;
+        while q <= last
+            invariant
+                reads_index.wf(),
+                reads_index_live(*reads_index, blocks),
+                forall|i: int| 0 <= i < found@.len() ==> (
+                    (#[trigger] found@[i].0 as int) < blocks.len()
+                    && blocks[found@[i].0 as int].is_some()
+                ),
+            decreases last - q,
+        {
+            // No table holds a position beyond `u32::MAX`, so such a block is never lent.
+            let lent = if q <= u32::MAX as u64 {
+                let key = Self::lent_block_key(class, q as u32);
+                match reads_index.get(&key) {
+                    Some(&(read_id, shared)) => {
+                        proof {
+                            reveal(reads_index_live);
+                            assert(reads_index.dom_spec().contains(key));
+                            assert(reads_index.map_view()[key].0 == read_id);
+                        }
+                        Some((read_id, shared))
+                    },
+                    None => None,
+                }
+            } else {
+                None
+            };
+            match lent {
+                Some(read) => found.push(read),
+                None => {
+                    if q >= end {
+                        break;
+                    }
+                    return None;
+                },
+            }
+            if q == last {
+                break;
+            }
+            q = q + 1;
+        }
+        if found.len() == 0 {
+            None
+        } else {
+            Some(found)
+        }
+    }
+
+    /// Retains every lent block in `reads` for the copy that reads them, and gives their ids in
+    /// the order given: each is held once more, as [`Self::retain_block`] holds one.
+    fn retain_reads(&mut self, reads: &Vec<(BlockId, bool)>) -> (ids: Vec<BlockId>)
+        requires
+            old(self).inv(),
+            forall|i: int| 0 <= i < reads@.len() ==> (
+                (#[trigger] reads@[i].0 as int) < old(self).store.blocks@.len()
+                && old(self).store.blocks@[reads@[i].0 as int].is_some()
+            ),
+        ensures
+            final(self).inv(),
+            final(self).handoffs.lends == old(self).handoffs.lends,
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).store.cache == old(self).store.cache,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
+            final(self).store.blocks@.len() == old(self).store.blocks@.len(),
+            forall|b: int| 0 <= b < final(self).store.blocks@.len() ==> {
+                &&& final(self).store.blocks@[b].is_some() == old(self).store.blocks@[b].is_some()
+                &&& (old(self).store.blocks@[b].is_some() ==> {
+                    &&& final(self).store.blocks@[b].unwrap().valid == old(self).store.blocks@[b].unwrap().valid
+                    &&& final(self).store.blocks@[b].unwrap().runs@ == old(self).store.blocks@[b].unwrap().runs@
+                    &&& final(self).store.blocks@[b].unwrap().paged == old(self).store.blocks@[b].unwrap().paged
+                })
+            },
+            ids@.len() == reads@.len(),
+            forall|i: int| 0 <= i < ids@.len() ==> #[trigger] ids@[i] == reads@[i].0,
+            forall|b: BlockId| #[trigger] held_at(final(self)._ghost_held@, b)
+                == held_at(old(self)._ghost_held@, b) + bid_seq_count(ids@, b),
+    {
+        let mut ids: Vec<BlockId> = Vec::with_capacity(reads.len());
+        let mut i: usize = 0;
+        while i < reads.len()
+            invariant
+                self.inv(),
+                self.handoffs.lends == old(self).handoffs.lends,
+                super::keeps_outputs(*old(self), *self),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@ == old(self).topology.regions@,
+                self.workload.groups == old(self).workload.groups,
+                self.store.cache == old(self).store.cache,
+                self.workload.owners == old(self).workload.owners,
+                self.workload.copies == old(self).workload.copies,
+                self.topology.sessions == old(self).topology.sessions,
+                self.handoffs.imports == old(self).handoffs.imports,
+                self.handoffs.imported_sources == old(self).handoffs.imported_sources,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.paging.placing == old(self).paging.placing,
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
+                self.store.blocks@.len() == old(self).store.blocks@.len(),
+                forall|b: int| 0 <= b < self.store.blocks@.len() ==> {
+                    &&& self.store.blocks@[b].is_some() == old(self).store.blocks@[b].is_some()
+                    &&& (old(self).store.blocks@[b].is_some() ==> {
+                        &&& self.store.blocks@[b].unwrap().valid == old(self).store.blocks@[b].unwrap().valid
+                        &&& self.store.blocks@[b].unwrap().runs@ == old(self).store.blocks@[b].unwrap().runs@
+                        &&& self.store.blocks@[b].unwrap().paged == old(self).store.blocks@[b].unwrap().paged
+                    })
+                },
+                forall|j: int| 0 <= j < reads@.len() ==> (
+                    (#[trigger] reads@[j].0 as int) < old(self).store.blocks@.len()
+                    && old(self).store.blocks@[reads@[j].0 as int].is_some()
+                ),
+                0 <= i <= reads@.len(),
+                ids@.len() == i,
+                forall|j: int| 0 <= j < ids@.len() ==> #[trigger] ids@[j] == reads@[j].0,
+                forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b)
+                    == held_at(old(self)._ghost_held@, b) + bid_seq_count(ids@, b),
+            decreases reads@.len() - i,
+        {
+            let id = reads[i].0;
+            let ghost pre_ids = ids@;
+            let ghost pre_held = self._ghost_held@;
+            proof {
+                assert((id as int) < old(self).store.blocks@.len() && old(self).store.blocks@[id as int].is_some());
+            }
+            self.retain_block(id);
+            ids.push(id);
+            proof {
+                assert forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b)
+                    == held_at(old(self)._ghost_held@, b) + bid_seq_count(ids@, b)
+                by {
+                    lemma_seq_sum_push(pre_ids, id, f_bid_count(b));
+                    assert(held_at(self._ghost_held@, b) == held_at(held_inc(pre_held, id, 1), b));
+                };
+            }
+            i = i + 1;
+        }
+        ids
+    }
+
     /// Zero-copy fast path for `import`: every requested position already has an entry in
     /// `self.handoffs.imported_sources` for `client`, so mount each block directly as `Held::Shared`.
     fn mount_reused_import(
@@ -2540,7 +2770,9 @@ impl BufferPool {
     /// See [`crate::storage::Request::Import`]. R1: every position named is free, all or
     /// none take blocks, and the owner takes no other request until the task ends. A lender of
     /// this pool (`lender.endpoint` absent) must have its lend standing, or the import fails at
-    /// once; its blocks at the same positions are what the task reads, and holds (R9).
+    /// once; its blocks that hold the positions of each block named ([`Self::lent_reads`]) are
+    /// what the task reads, and holds (R9). A block some of whose positions no lent block holds
+    /// fails the import at once.
     ///
     /// When `follow` is `true`, registers a streaming follow ([`Follow`]) that incrementally
     /// copies committed blocks as the lender produces them and completes each landed batch with
@@ -2740,6 +2972,9 @@ impl BufferPool {
             reveal(reads_index_live);
         }
         let mut live = false;
+        // Where a standing lend's blocks of each wanted class end; none for a running owner's
+        // committed blocks, whose every block an importing block covers must be committed.
+        let mut ends: Vec<(u8, u64)> = Vec::new();
         if lender.endpoint.is_none() {
             let lent = match self.lent_blocks(lender.session, lender.owner) {
                 Some((_, blocks)) => blocks,
@@ -2752,6 +2987,13 @@ impl BufferPool {
                 },
             };
             reads_index = Self::index_lent_blocks(&lent, Ghost(old(self).store.blocks@));
+            if !live {
+                ends = lent_ends(&lent, wanted.as_slice());
+            }
+            // Each importing block reads the lent blocks that hold its positions: the lender's
+            // block at its own position when both sides' blocks cover as many positions, half
+            // of one or several of them when they differ. An importing block some of whose
+            // positions no lent block holds is not imported.
             let mut wi: usize = 0;
             while wi < wanted.len()
                 invariant
@@ -2770,6 +3012,9 @@ impl BufferPool {
                 decreases wanted@.len() - wi,
             {
                 let (class, at, count, _, _) = wanted[wi];
+                let own = self.block_positions(client, class);
+                let lends = self.block_positions(lender.session, class);
+                let end = end_of(ends.as_slice(), class);
                 let mut offset: u32 = 0;
                 while offset < count
                     invariant
@@ -2788,8 +3033,10 @@ impl BufferPool {
                     decreases count - offset,
                 {
                     let pos = sat_add_u32(at, offset);
-                    let rkey = Self::lent_block_key(class, pos);
-                    if !reads_index.contains_key(&rkey) {
+                    let covered = crate::storage::covering(pos, own, lends);
+                    if Self::lent_reads(&reads_index, class, covered, end, Ghost(old(self).store.blocks@))
+                        .is_none()
+                    {
                         return Ok(Some(Completion::Failed));
                     }
                     offset = offset + 1;
@@ -2807,7 +3054,7 @@ impl BufferPool {
             (owner, group, memory),
             wanted.as_slice(),
             (lender, false, transport, live),
-            &reads_index,
+            (&reads_index, ends.as_slice()),
         ) {
             BatchLaunch::Reused(_, runs) => {
                 if !live && lender_local {
@@ -2934,7 +3181,7 @@ impl BufferPool {
         (owner, group, memory): (OwnerId, GroupId, super::Memories),
         wanted: &[(u8, u32, u32, u8, u32)],
         (lender, follow, transport, live): (Lender, bool, TransportCode, bool),
-        reads_index: &crate::collections::DenseMap<u64, (BlockId, bool)>,
+        (reads_index, ends): (&LentIndex, &[(u8, u64)]),
     ) -> (res: BatchLaunch)
         requires
             old(self).inv(),
@@ -3030,7 +3277,11 @@ impl BufferPool {
             // keep `Held::Private` copies so the destination can `Commit` them into `self.store.cache`
             // (and relocate them to `kv_ro` under dual-arena) without leaving un-evictable entries
             // in `imported_sources` on long-lived P/D sessions.
-            let cross_repr = if lender.endpoint.is_none() && lender.session != client {
+            // A deduplicated source is one lent block standing for one importing block, which
+            // holds only when both sides' blocks cover as many positions.
+            let cross_repr = if lender.endpoint.is_none() && lender.session != client
+                && self.block_positions(client, class) == self.block_positions(lender.session, class)
+            {
                 let wanted_repr = self.topology.representation(client, class);
                 let lender_repr = self.topology.representation(lender.session, class);
                 !bytes32_eq(&wanted_repr.0, &lender_repr.0)
@@ -3387,6 +3638,15 @@ impl BufferPool {
         {
             let (class, at, count, _, _) = miss_runs[wi2];
             let blk_list_len = taken[wi2].len();
+            // The positions one block covers on each side: a lender of another host is read by
+            // its own server, which pairs the blocks, so its copies name no lent block here.
+            let own = self.block_positions(client, class);
+            let lends = if lender.endpoint.is_none() {
+                self.block_positions(lender.session, class)
+            } else {
+                own
+            };
+            let end = end_of(ends, class);
             let mut bi: usize = 0;
             while bi < blk_list_len && (bi as u64) < (count as u64)
                 invariant
@@ -3440,25 +3700,30 @@ impl BufferPool {
                 let ghost pre_copies = copies@;
                 let position = sat_add_u32(at, bi as u32);
                 let write_id = taken[wi2][bi];
-                let mut copy_reads: Vec<BlockId> = Vec::new();
-                let rkey = Self::lent_block_key(class, position);
-                let found_read: Option<(BlockId, bool)> = match reads_index.get(&rkey) {
-                    Some(&(read_id, shared)) => Some((read_id, shared)),
-                    None => None,
+                // The lent blocks that hold the block's positions, each held by the copy until it
+                // ends (R9); none for a lender of another host.
+                let found = Self::lent_reads(
+                    reads_index,
+                    class,
+                    crate::storage::covering(position, own, lends),
+                    end,
+                    Ghost(old(self).store.blocks@),
+                );
+                let reads: Vec<(BlockId, bool)> = match found {
+                    Some(lent) => lent,
+                    None => Vec::new(),
                 };
-                if let Some((read_id, _)) = found_read {
-                    proof {
-                        reveal(reads_index_live);
-                        assert(reads_index.dom_spec().contains(rkey));
-                        assert(reads_index.map_view()[rkey].0 == read_id);
-                        assert((read_id as int) < old(self).store.blocks@.len()
-                            && old(self).store.blocks@[read_id as int].is_some());
-                        assert((read_id as int) < self.store.blocks@.len()
-                            && self.store.blocks@[read_id as int].is_some());
-                    }
-                    self.retain_block(read_id);
-                    copy_reads.push(read_id);
+                let ghost pre_held = self._ghost_held@;
+                proof {
+                    assert forall|i: int| 0 <= i < reads@.len() implies (
+                        (#[trigger] reads@[i].0 as int) < self.store.blocks@.len()
+                        && self.store.blocks@[reads@[i].0 as int].is_some()
+                    ) by {
+                        assert((reads@[i].0 as int) < old(self).store.blocks@.len()
+                            && old(self).store.blocks@[reads@[i].0 as int].is_some());
+                    };
                 }
+                let copy_reads = self.retain_reads(&reads);
                 let cp = Copy {
                     memory,
                     reads: copy_reads,
@@ -3476,25 +3741,15 @@ impl BufferPool {
                 proof {
                     assert(taken@[wi2 as int]@.subrange(0, bi as int).push(write_id)
                         =~= taken@[wi2 as int]@.subrange(0, bi + 1));
-                    match found_read {
-                        Some((read_id, _)) => {
-                            assert(pushed_cp.reads@ =~= Seq::empty().push(read_id));
-                        }
-                        None => {
-                            assert(pushed_cp.reads@ =~= Seq::empty());
-                        }
-                    }
+                    // The copy holds each block it reads once more than before, as
+                    // `retain_reads` counted them.
                     assert forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b)
                         + seq_sum(taken@.subrange(0, wi2 as int), f_vec_bid_refs(b))
                         + bid_seq_count(taken@[wi2 as int]@.subrange(0, bi + 1), b)
                         == held_at(after_alloc, b) + copy_list_refs(copies@, b)
                     by {
-                        match found_read {
-                            Some((read_id, _)) => {
-                                lemma_seq_sum_push(Seq::empty(), read_id, f_bid_count(b));
-                            }
-                            None => {}
-                        }
+                        assert(held_at(self._ghost_held@, b)
+                            == held_at(pre_held, b) + bid_seq_count(pushed_cp.reads@, b));
                         lemma_seq_sum_push(pre_copies, pushed_cp, f_copy_refs(b));
                         lemma_seq_sum_push(taken@[wi2 as int]@.subrange(0, bi as int), write_id, f_bid_count(b));
                     };
@@ -3685,7 +3940,7 @@ impl BufferPool {
         } else {
             None
         };
-        let mut pages: Vec<(u8, u32, Vec<NamedPage>, Vec<NamedPage>)> = Vec::new();
+        let mut pages: Vec<(u8, u32, Vec<NamedPage>, Vec<LentRead>)> = Vec::new();
         if let Some(cidx) = self.workload.copies_find(task) {
             let copies = self.workload.copies.val_at(cidx);
             let mut ci: usize = 0;
@@ -3697,12 +3952,29 @@ impl BufferPool {
             {
                 if let Target::Import { class, at,.. } = copies[ci].to {
                     let write_pages = self.named_pages(copies[ci].write);
-                    let read_pages = if copies[ci].reads.len() > 0 {
-                        self.named_pages(copies[ci].reads[0])
-                    } else {
-                        Vec::new()
-                    };
-                    pages.push((class, at, write_pages, read_pages));
+                    // A copy reads the lender's blocks from the first one that holds the
+                    // importing block's first position, consecutively ([`Self::lent_reads`]).
+                    let mut reads: Vec<LentRead> = Vec::new();
+                    if copies[ci].reads.len() > 0 {
+                        let own = self.block_positions(client, class);
+                        let lends = self.block_positions(importing.lender.session, class);
+                        let first = crate::storage::covering(at, own, lends).0;
+                        let mut r: usize = 0;
+                        while r < copies[ci].reads.len()
+                            invariant
+                                self.inv(),
+                                0 <= ci < copies@.len(),
+                                0 <= r <= copies@[ci as int].reads@.len(),
+                            decreases copies@[ci as int].reads@.len() - r,
+                        {
+                            let position = sat_add_u64(first, r as u64);
+                            if position <= u32::MAX as u64 {
+                                reads.push((position as u32, self.named_pages(copies[ci].reads[r])));
+                            }
+                            r = r + 1;
+                        }
+                    }
+                    pages.push((class, at, write_pages, reads));
                 }
                 ci = ci + 1;
             }
@@ -4957,14 +5229,15 @@ impl BufferPool {
     }
 
     /// The outstanding interval usually begins beyond a long prefix that the destination
-    /// already owns. Seek directly to its first possible source entry. The exclusive end
-    /// is wider than a position so that an interval can include the last u32 position.
-    fn readable_in(&self, table: &[(u32, Held)], start: u32, count: u32) -> (ready: bool)
+    /// already owns. Seek directly to its first possible source entry. The bounds are `u64`
+    /// and inclusive, since the lent blocks that meet an importing range may lie past the last
+    /// `u32` position when the lender's blocks are smaller.
+    fn readable_in(&self, table: &[(u32, Held)], first: u64, last: u64) -> (ready: bool)
         requires
             super::table_sorted(table@),
         ensures
             ready == (exists|i: int| 0 <= i < table@.len()
-                && start <= (#[trigger] table@[i]).0 < start as int + count as int
+                && first <= (#[trigger] table@[i]).0 <= last
                 && self.readable(table@[i].1)),
     {
         let mut lo = 0usize;
@@ -4973,14 +5246,14 @@ impl BufferPool {
             invariant
                 super::table_sorted(table@),
                 0 <= lo <= hi <= table@.len(),
-                forall|i: int| 0 <= i < lo ==> (#[trigger] table@[i]).0 < start,
-                forall|i: int| hi <= i < table@.len() ==> (#[trigger] table@[i]).0 >= start,
+                forall|i: int| 0 <= i < lo ==> (#[trigger] table@[i]).0 < first,
+                forall|i: int| hi <= i < table@.len() ==> (#[trigger] table@[i]).0 >= first,
             decreases hi - lo,
         {
             let mid = lo + (hi - lo) / 2;
-            if table[mid].0 < start {
+            if (table[mid].0 as u64) < first {
                 proof {
-                    assert forall|i: int| 0 <= i <= mid implies (#[trigger] table@[i]).0 < start by {
+                    assert forall|i: int| 0 <= i <= mid implies (#[trigger] table@[i]).0 < first by {
                         if i < mid {
                             assert(table@[i].0 < table@[mid as int].0);
                         }
@@ -4989,7 +5262,7 @@ impl BufferPool {
                 lo = mid + 1;
             } else {
                 proof {
-                    assert forall|i: int| mid <= i < table@.len() implies (#[trigger] table@[i]).0 >= start by {
+                    assert forall|i: int| mid <= i < table@.len() implies (#[trigger] table@[i]).0 >= first by {
                         if i > mid {
                             assert(table@[i].0 > table@[mid as int].0);
                         }
@@ -4999,20 +5272,18 @@ impl BufferPool {
             }
         }
 
-        let end = start as u64 + count as u64;
         while lo < table.len()
             invariant
                 super::table_sorted(table@),
-                end == start as int + count as int,
                 0 <= lo <= table@.len(),
-                forall|i: int| 0 <= i < lo ==> (#[trigger] table@[i]).0 < start || !self.readable(table@[i].1),
-                forall|i: int| lo <= i < table@.len() ==> (#[trigger] table@[i]).0 >= start,
+                forall|i: int| 0 <= i < lo ==> (#[trigger] table@[i]).0 < first || !self.readable(table@[i].1),
+                forall|i: int| lo <= i < table@.len() ==> (#[trigger] table@[i]).0 >= first,
             decreases table@.len() - lo,
         {
             let (pos, held) = table[lo];
-            if pos as u64 >= end {
+            if pos as u64 > last {
                 proof {
-                    assert forall|i: int| lo <= i < table@.len() implies (#[trigger] table@[i]).0 >= end by {
+                    assert forall|i: int| lo <= i < table@.len() implies (#[trigger] table@[i]).0 > last by {
                         if i > lo {
                             assert(table@[i].0 > table@[lo as int].0);
                         }
@@ -5031,19 +5302,69 @@ impl BufferPool {
         false
     }
 
-    spec fn no_readable(&self, tables: Seq<Vec<(u32, Held)>>, range: (u8, u32, u32)) -> bool {
+    /// The lender's blocks `(first, last)`, both inclusive, that hold a request position of
+    /// the importing blocks `range = (class, at, count)`, when one importing block of the class
+    /// covers `sizes.0` request positions and one lent block `sizes.1`: the first lent block
+    /// [`crate::storage::covering`] names for block `at` and the last it names for the range's
+    /// last block. An importing table ends at position `u32::MAX`.
+    spec fn lent_span(range: (u8, u32, u32), sizes: (u32, u32)) -> (int, int) {
+        let o = crate::storage::spec_block_positions(sizes.0);
+        let t = crate::storage::spec_block_positions(sizes.1);
+        let end = range.1 as int + range.2 as int - 1;
+        let last = if end > u32::MAX as int { u32::MAX as int } else { end };
+        ((range.1 as int * o) / t, ((last + 1) * o - 1) / t)
+    }
+
+    /// No lent block of the lender's `tables` that holds a request position of the importing
+    /// range `range` is readable, at the block sizes `sizes` ([`Self::lent_span`]).
+    spec fn no_readable(&self, tables: Seq<Vec<(u32, Held)>>, range: (u8, u32, u32), sizes: (u32, u32)) -> bool {
         let c = range.0 as int;
-        c < tables.len() ==> forall|i: int| 0 <= i < tables[c]@.len()
-            && range.1 <= (#[trigger] tables[c]@[i]).0 < range.1 as int + range.2 as int
+        let span = Self::lent_span(range, sizes);
+        c < tables.len() && range.2 > 0 ==> forall|i: int| 0 <= i < tables[c]@.len()
+            && span.0 <= (#[trigger] tables[c]@[i]).0 <= span.1
             ==> !self.readable(tables[c]@[i].1)
     }
 
-    /// Only a source entry in a remaining range can start a local batch. Check the
-    /// current tables after settlement so that a delayed stamp, a completed load or a
-    /// newly released destination needs no separate notification or invalidation.
-    fn follow_ready(&self, fl: &Follow) -> (ready: bool)
+    /// Per remaining range of follow `fl` of session `client` from a lender of this pool, the
+    /// request positions one block of the range's class covers at the importing owner and at
+    /// the lender ([`Self::block_positions`]).
+    fn follow_sizes(&self, client: ClientId, fl: &Follow) -> (sizes: Vec<(u32, u32)>)
         requires
             self.inv(),
+        ensures
+            sizes@.len() == fl.remaining@.len(),
+    {
+        let mut sizes: Vec<(u32, u32)> = Vec::with_capacity(fl.remaining.len());
+        let mut r: usize = 0;
+        while r < fl.remaining.len()
+            invariant
+                self.inv(),
+                0 <= r <= fl.remaining@.len(),
+                sizes@.len() == r,
+            decreases fl.remaining@.len() - r,
+        {
+            let class = fl.remaining[r].0;
+            sizes.push((
+                self.block_positions(client, class),
+                self.block_positions(fl.lender.session, class),
+            ));
+            r = r + 1;
+        }
+        sizes
+    }
+
+    /// Only a lent block that holds a request position of a remaining range can start a local
+    /// batch, at the block sizes `sizes` of each remaining range ([`Self::follow_sizes`]). Check
+    /// the current tables after settlement so that a delayed stamp, a completed load or a newly
+    /// released destination needs no separate notification or invalidation.
+    ///
+    /// A readable lent block wakes the follow even when another lent block an importing block
+    /// also reads is not readable yet ([`Self::follow_batch`] then copies nothing): the check
+    /// only spares the follows whose lender committed nothing they read.
+    fn follow_ready(&self, fl: &Follow, sizes: &[(u32, u32)]) -> (ready: bool)
+        requires
+            self.inv(),
+            sizes@.len() == fl.remaining@.len(),
         ensures
             !ready ==> {
                 let key = (fl.lender.session, fl.lender.owner);
@@ -5051,7 +5372,7 @@ impl BufferPool {
                 &&& self.workload.owners.dom_spec().contains(key)
                 &&& !self.workload.owners.map_view()[key].moving
                 &&& forall|r: int| 0 <= r < fl.remaining@.len() ==>
-                    self.no_readable(tables, #[trigger] fl.remaining@[r])
+                    self.no_readable(tables, #[trigger] fl.remaining@[r], sizes@[r])
             },
     {
         let key = (fl.lender.session, fl.lender.owner);
@@ -5073,20 +5394,198 @@ impl BufferPool {
                 self.inv(),
                 self.workload.owners.dom_spec().contains(key),
                 tables@ == self.workload.owners.map_view()[key].tables@,
+                sizes@.len() == fl.remaining@.len(),
                 0 <= r <= fl.remaining@.len(),
                 forall|k: int| 0 <= k < r ==>
-                    self.no_readable(tables@, #[trigger] fl.remaining@[k]),
+                    self.no_readable(tables@, #[trigger] fl.remaining@[k], sizes@[k]),
             decreases fl.remaining@.len() - r,
         {
             let (class, start, count) = fl.remaining[r];
-            if (class as usize) < tables.len()
-                && self.readable_in(tables[class as usize].as_slice(), start, count)
-            {
-                return true;
+            let (own, other) = sizes[r];
+            if count > 0 && (class as usize) < tables.len() {
+                // The range's last importing block; no table holds one past `u32::MAX`.
+                let last = if start as u64 + count as u64 - 1 > u32::MAX as u64 {
+                    u32::MAX
+                } else {
+                    start + (count - 1)
+                };
+                let (first_lent, _) = crate::storage::covering(start, own, other);
+                let (_, last_lent) = crate::storage::covering(last, own, other);
+                proof {
+                    assert(Self::lent_span(fl.remaining@[r as int], sizes@[r as int])
+                        == (first_lent as int, last_lent as int));
+                }
+                if self.readable_in(tables[class as usize].as_slice(), first_lent, last_lent) {
+                    return true;
+                }
             }
             r = r + 1;
         }
         false
+    }
+
+    /// Whether every lent block `first..=last` of class `class` is ready to be read: committed
+    /// by a lender of this pool (`reads_index`, [`Self::committed_blocks`]), or announced by a
+    /// lender of another host (`announced`, `remote`). No table holds a block past `u32::MAX`.
+    fn lent_ready(
+        reads_index: &crate::collections::DenseMap<u64, (BlockId, bool)>,
+        (announced, remote): (&[(u8, u32, u32)], bool),
+        class: u8,
+        (first, last): (u64, u64),
+    ) -> (ready: bool)
+        requires
+            reads_index.wf(),
+    {
+        let mut q = first;
+        while q <= last
+            invariant
+                reads_index.wf(),
+            decreases last - q,
+        {
+            if q > u32::MAX as u64 {
+                return false;
+            }
+            let found = if remote {
+                contains_lent(announced, class, q as u32)
+            } else {
+                reads_index.contains_key(&Self::lent_block_key(class, q as u32))
+            };
+            if !found {
+                return false;
+            }
+            if q == last {
+                break;
+            }
+            q = q + 1;
+        }
+        true
+    }
+
+    /// The blocks of a remote lender's `ready` blocks that follow `fl` of session `client` may
+    /// still read once the runs `wanted` are dispatched. A lent block stays while an importing
+    /// block that holds one of its request positions, `covering(position, other, own)`, lies in
+    /// no dispatched run: that block's copy reads it later. With equal block sizes a lent block
+    /// stays unless the importing block at its own position was dispatched.
+    fn unread_remote(
+        &self,
+        client: ClientId,
+        ready: &[(u8, u32, u32)],
+        wanted: &[(u8, u32, u32, u8, u32)],
+    ) -> Vec<(u8, u32, u32)>
+        requires
+            self.inv(),
+    {
+        let mut kept: Vec<(u8, u32, u32)> = Vec::new();
+        let mut i: usize = 0;
+        while i < ready.len()
+            invariant
+                self.inv(),
+                0 <= i <= ready@.len(),
+            decreases ready@.len() - i,
+        {
+            let (class, position, other) = ready[i];
+            let own = self.block_positions(client, class);
+            let (first, last) = crate::storage::covering(position, other, own);
+            // No importing table holds a block past `u32::MAX`, so none reads from there.
+            let mut read = false;
+            let mut p = first;
+            while p <= last && p <= u32::MAX as u64
+                decreases last - p,
+            {
+                if !wanted_contains(wanted, class, p as u32) {
+                    read = true;
+                    break;
+                }
+                if p == last {
+                    break;
+                }
+                p = p + 1;
+            }
+            if read {
+                kept.push(ready[i]);
+            }
+            i = i + 1;
+        }
+        kept
+    }
+
+    /// The importing owner's blocks the next batch of follow `fl` copies, as runs `(class, at,
+    /// count, region, size)` in the order of the lender's `ready` blocks `(class, position,
+    /// other)`, where `other` is the request positions one lent block of the class covers.
+    ///
+    /// A ready lent block at `position` holds request positions of the importing blocks
+    /// `covering(position, other, own)`, where one block of the class covers `own` request
+    /// positions at the importing owner ([`Self::block_positions`]). Such an importing block is
+    /// copied once it lies in a remaining range, the owner holds no entry for it, no copy in
+    /// flight writes for it (`writing`), and every lent block its copy reads, `covering(at, own,
+    /// other)`, is ready ([`Self::lent_ready`]). With equal block sizes both ranges are the
+    /// block's own position, so the lent block at a position fills the importing block at the
+    /// same position.
+    ///
+    /// Each ready block is visited once and meets `other / own + 1` importing blocks at most, so
+    /// an open-ended follow (`count = u32::MAX - at`) stays O(|ready| * |remaining|) per step.
+    fn follow_batch(
+        &self,
+        (client, group): (ClientId, GroupId),
+        fl: &Follow,
+        reads_index: &crate::collections::DenseMap<u64, (BlockId, bool)>,
+        ready: &[(u8, u32, u32)],
+        writing: &[(u8, u32)],
+    ) -> (wanted: Vec<(u8, u32, u32, u8, u32)>)
+        requires
+            self.inv(),
+            reads_index.wf(),
+        ensures
+            wanted@.len() > 0 ==> self.workload.groups.dom_spec().contains((client, group)),
+    {
+        let remote = fl.lender.endpoint.is_some();
+        let mut wanted: Vec<(u8, u32, u32, u8, u32)> = Vec::new();
+        let mut pi: usize = 0;
+        while pi < ready.len()
+            invariant
+                self.inv(),
+                reads_index.wf(),
+                0 <= pi <= ready@.len(),
+                wanted@.len() > 0 ==> self.workload.groups.dom_spec().contains((client, group)),
+            decreases ready@.len() - pi,
+        {
+            let (class, position, other) = ready[pi];
+            let own = self.block_positions(client, class);
+            let (first, last) = crate::storage::covering(position, other, own);
+            let mut p = first;
+            while p <= last && p <= u32::MAX as u64
+                invariant
+                    self.inv(),
+                    reads_index.wf(),
+                    wanted@.len() > 0 ==> self.workload.groups.dom_spec().contains((client, group)),
+                decreases last - p,
+            {
+                let at = p as u32;
+                if in_ranges(fl.remaining.as_slice(), class, at)
+                    && !wanted_contains(wanted.as_slice(), class, at)
+                    && self.unheld_positions(client, fl.owner, class, at, 1)
+                    && !contains_pos(writing, class, at)
+                    && Self::lent_ready(
+                        reads_index,
+                        (ready, remote),
+                        class,
+                        crate::storage::covering(at, own, other),
+                    )
+                {
+                    if let Ok(found) = self.topology.class(client, class) {
+                        if let Ok(region) = self.workload.region(client, group, class) {
+                            coalesce_wanted(&mut wanted, class, at, region, found.units);
+                        }
+                    }
+                }
+                if p == last {
+                    break;
+                }
+                p = p + 1;
+            }
+            pi = pi + 1;
+        }
+        wanted
     }
 
     /// Advances one streaming follow `task`, launching the next batch of committed blocks
@@ -5121,12 +5620,14 @@ impl BufferPool {
             if !fl.in_flight && !fl.closing && fl.remaining.len() > 0
                 && fl.lender.endpoint.is_none()
                 && self.workload.settled(task.0.0, fl.owner).is_ok()
-                && !self.follow_ready(fl)
             {
-                proof {
-                    super::lemma_preserved_refl(*self);
+                let sizes = self.follow_sizes(task.0.0, fl);
+                if !self.follow_ready(fl, sizes.as_slice()) {
+                    proof {
+                        super::lemma_preserved_refl(*self);
+                    }
+                    return;
                 }
-                return;
             }
         }
         let mut fl = match self.follows_remove(task) {
@@ -5175,7 +5676,9 @@ impl BufferPool {
 
         let mut reads_index: crate::collections::DenseMap<u64, (BlockId, bool)> =
             crate::collections::DenseMap::new();
-        let mut ready_positions: Vec<(u8, u32)> = Vec::new();
+        // The lender's ready blocks, each with the request positions one block of its class
+        // covers at the lender ([`Self::follow_batch`]).
+        let mut ready_positions: Vec<(u8, u32, u32)> = Vec::new();
         proof {
             reveal(reads_index_live);
         }
@@ -5202,11 +5705,12 @@ impl BufferPool {
             let mut ci: usize = 0;
             while ci < committed.len()
                 invariant
+                    self.inv(),
                     0 <= ci <= committed@.len(),
                 decreases committed@.len() - ci,
             {
                 let (c, p, _, _) = committed[ci];
-                ready_positions.push((c, p));
+                ready_positions.push((c, p, self.block_positions(fl.lender.session, c)));
                 ci = ci + 1;
             }
         } else {
@@ -5226,55 +5730,18 @@ impl BufferPool {
         // read per ready position would cost every copy of the session times the batch's blocks.
         let writing = self.writes_in_flight(client, fl.owner);
 
-        // Intersect `ready_positions` with `fl.remaining` in O(|ready| * |remaining|) so
-        // open-ended follows (`count = u32::MAX - at`) stay O(|committed|) per step.
-        let mut batch_wanted: Vec<(u8, u32, u32, u8, u32)> = Vec::new();
-        let mut pi: usize = 0;
-        while pi < ready_positions.len()
-            invariant
-                self.inv(),
-                reads_index.wf(),
-                reads_index_live(reads_index, self.store.blocks@),
-                held_eq(self._ghost_held@, old(self)._ghost_held@),
-                held_eq(self._ghost_priv@, old(self)._ghost_priv@),
-                held_eq(self._ghost_commit@, old(self)._ghost_commit@),
-                super::keeps_outputs(*old(self), *self),
-                super::reclaim_frame(*old(self), *self),
-                self.workload.now == old(self).workload.now,
-                self.topology.regions@.len() == old(self).topology.regions@.len(),
-                !self.workload.copies.dom_spec().contains(task),
-                self.workload.groups.dom_spec().contains((client, group)) ==> memory.0 != 0,
-                batch_wanted@.len() > 0 ==> memory.0 != 0,
-                0 <= pi <= ready_positions@.len(),
-            decreases ready_positions@.len() - pi,
-        {
-            let (class, pos) = ready_positions[pi];
-            if in_ranges(fl.remaining.as_slice(), class, pos)
-                && !wanted_contains(batch_wanted.as_slice(), class, pos)
-                && self.unheld_positions(client, fl.owner, class, pos, 1)
-                && !contains_pos(writing.as_slice(), class, pos)
-            {
-                let size = match self.topology.class(client, class) {
-                    Ok(c) => c.units,
-                    Err(_) => {
-                        pi = pi + 1;
-                        continue;
-                    }
-                };
-                let region = match self.workload.region(client, group, class) {
-                    Ok(r) => r,
-                    Err(_) => {
-                        pi = pi + 1;
-                        continue;
-                    }
-                };
-                proof {
-                    assert(self.workload.groups.dom_spec().contains((client, group)));
-                    assert(memory.0 != 0);
-                }
-                coalesce_wanted(&mut batch_wanted, class, pos, region, size);
+        let batch_wanted = self.follow_batch(
+            (client, group),
+            &fl,
+            &reads_index,
+            ready_positions.as_slice(),
+            writing.as_slice(),
+        );
+        proof {
+            if batch_wanted@.len() > 0 {
+                assert(self.workload.groups.dom_spec().contains((client, group)));
+                assert(memory.0 != 0);
             }
-            pi = pi + 1;
         }
 
         if batch_wanted.len() == 0 {
@@ -5310,13 +5777,16 @@ impl BufferPool {
         proof {
             super::lemma_reclaim_frame_preserves(*old(self), before_launch);
         }
+        // A follow reads committed blocks only, so every lent block a batch's block covers is
+        // committed: no class's lent blocks end short of it.
+        let no_ends: Vec<(u8, u64)> = Vec::new();
         let launch = self.launch_import_batch(
             task.0,
             task.1,
             (owner, group, memory),
             batch_wanted.as_slice(),
             (lender, true, transport, true),
-            &reads_index,
+            (&reads_index, no_ends.as_slice()),
         );
         let ghost after_launch = *self;
         match launch {
@@ -5339,7 +5809,11 @@ impl BufferPool {
             BatchLaunch::Reused(blocks, runs) => {
                 fl.remaining = subtract_wanted(fl.remaining, batch_wanted.as_slice());
                 if is_remote {
-                    fl.remote_ready = filter_remote_ready(fl.remote_ready.as_slice(), batch_wanted.as_slice());
+                    fl.remote_ready = self.unread_remote(
+                        client,
+                        fl.remote_ready.as_slice(),
+                        batch_wanted.as_slice(),
+                    );
                 }
                 let done = fl.remaining.len() == 0 || fl.closing;
                 if done {
@@ -5357,7 +5831,11 @@ impl BufferPool {
             BatchLaunch::Started => {
                 fl.remaining = subtract_wanted(fl.remaining, batch_wanted.as_slice());
                 if is_remote {
-                    fl.remote_ready = filter_remote_ready(fl.remote_ready.as_slice(), batch_wanted.as_slice());
+                    fl.remote_ready = self.unread_remote(
+                        client,
+                        fl.remote_ready.as_slice(),
+                        batch_wanted.as_slice(),
+                    );
                 }
                 fl.in_flight = true;
                 self.follows_insert(task, fl);
@@ -6597,9 +7075,15 @@ impl BufferPool {
         }
     }
 
-    /// Feeds newly committed remote lender positions into receiver-side follow `task` and
-    /// immediately advances it if idle.
-    pub fn follow_remote_batch(&mut self, task: (QueueId, RequestId), positions: Vec<(u8, u32)>)
+    /// Feeds the blocks a remote lender newly committed into receiver-side follow `task` and
+    /// immediately advances it if idle: `(class, position, positions)`, each block's position in
+    /// the lender's table and the request positions one lent block of its class covers, as the
+    /// lender's layout states them. A block announced twice is kept once.
+    pub fn follow_remote_batch(
+        &mut self,
+        task: (QueueId, RequestId),
+        positions: Vec<(u8, u32, u32)>,
+    )
         requires
             old(self).inv(),
         ensures
@@ -6619,9 +7103,9 @@ impl BufferPool {
                 0 <= i <= positions@.len(),
             decreases positions@.len() - i,
         {
-            let (class, pos) = positions[i];
-            if !contains_pos(fl.remote_ready.as_slice(), class, pos) {
-                fl.remote_ready.push((class, pos));
+            let (class, pos, _) = positions[i];
+            if !contains_lent(fl.remote_ready.as_slice(), class, pos) {
+                fl.remote_ready.push(positions[i]);
             }
             i = i + 1;
         }
@@ -6728,6 +7212,107 @@ impl BufferPool {
             forall|b: BlockId| held_at(self._ghost_held@, b) == 0,
     {
     }
+}
+
+/// A run `(at, count)` of an owner's committed blocks that cover `held` positions each, as the
+/// blocks of a session whose blocks cover `own` positions each: the asking session's blocks
+/// whose every position the run's blocks hold, `(first, count)`, which it may then import
+/// without reading a position the owner still writes; `None` when the run holds no such block
+/// in full. Equal block sizes state the run as it is.
+fn asked_run((at, count): (u32, u32), held: u32, own: u32) -> Option<(u32, u32)> {
+    let held = if held == 0 { 1u128 } else { held as u128 };
+    let own = if own == 0 { 1u128 } else { own as u128 };
+    // The run's positions `[start, end)`, which fit `u128`: each factor is below 2^33.
+    let through = at as u128 + count as u128;
+    proof {
+        assert(at as u128 * held <= 0x1_0000_0000u128 * 0x1_0000_0000u128) by (nonlinear_arith)
+            requires
+                at as u128 <= 0x1_0000_0000u128,
+                held <= 0x1_0000_0000u128,
+        ;
+        assert(through * held <= 0x2_0000_0000u128 * 0x1_0000_0000u128) by (nonlinear_arith)
+            requires
+                through <= 0x2_0000_0000u128,
+                held <= 0x1_0000_0000u128,
+        ;
+    }
+    let start = at as u128 * held;
+    let end = through * held;
+    // The asking session's blocks inside them: from the first that starts at or after `start`
+    // to the last that ends at or before `end`.
+    let first = (start + own - 1) / own;
+    let last = end / own;
+    if first >= last || first > u32::MAX as u128 {
+        return None;
+    }
+    let last = if last > u32::MAX as u128 + 1 { u32::MAX as u128 + 1 } else { last };
+    Some((first as u32, (last - first) as u32))
+}
+
+/// Where a standing lend's blocks of each class end, `(class, end)` for every class of `wanted`:
+/// one past the last position the lender holds a block of the class at, zero when it holds
+/// none. An importing block whose positions run past the end reads only the lent blocks before
+/// it ([`BufferPool::lent_reads`]).
+fn lent_ends(lent: &Vec<LentBlock>, wanted: &[(u8, u32, u32, u8, u32)]) -> Vec<(u8, u64)> {
+    let mut ends: Vec<(u8, u64)> = Vec::new();
+    let mut w: usize = 0;
+    while w < wanted.len()
+        invariant
+            0 <= w <= wanted@.len(),
+        decreases wanted@.len() - w,
+    {
+        let class = wanted[w].0;
+        if !has_end(ends.as_slice(), class) {
+            let mut end: u64 = 0;
+            let mut i: usize = 0;
+            while i < lent.len()
+                invariant
+                    0 <= i <= lent@.len(),
+                decreases lent@.len() - i,
+            {
+                if lent[i].0 == class && lent[i].1 as u64 >= end {
+                    end = lent[i].1 as u64 + 1;
+                }
+                i = i + 1;
+            }
+            ends.push((class, end));
+        }
+        w = w + 1;
+    }
+    ends
+}
+
+/// Whether `ends` states where the lent blocks of `class` end.
+fn has_end(ends: &[(u8, u64)], class: u8) -> bool {
+    let mut i: usize = 0;
+    while i < ends.len()
+        invariant
+            0 <= i <= ends@.len(),
+        decreases ends@.len() - i,
+    {
+        if ends[i].0 == class {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+/// Where the lent blocks of `class` end, as `ends` states it ([`lent_ends`]); `u64::MAX` for a
+/// class it does not state, whose every block an importing block covers must then be lent.
+fn end_of(ends: &[(u8, u64)], class: u8) -> u64 {
+    let mut i: usize = 0;
+    while i < ends.len()
+        invariant
+            0 <= i <= ends@.len(),
+        decreases ends@.len() - i,
+    {
+        if ends[i].0 == class {
+            return ends[i].1;
+        }
+        i = i + 1;
+    }
+    u64::MAX
 }
 
 /// Whether `(class, pos)` falls inside any `(c, at, count)` range in `ranges`.
@@ -6870,39 +7455,20 @@ fn subtract_wanted(
     ranges
 }
 
-/// Removes positions covered by `wanted` from `ready`.
-fn filter_remote_ready(
-    ready: &[(u8, u32)],
-    wanted: &[(u8, u32, u32, u8, u32)],
-) -> Vec<(u8, u32)> {
-    let mut out: Vec<(u8, u32)> = Vec::new();
+/// Whether `list` holds the lent block at `(class, pos)`, whatever block size it states.
+fn contains_lent(list: &[(u8, u32, u32)], class: u8, pos: u32) -> bool {
     let mut i: usize = 0;
-    while i < ready.len()
+    while i < list.len()
         invariant
-            0 <= i <= ready@.len(),
-        decreases ready@.len() - i,
+            0 <= i <= list@.len(),
+        decreases list@.len() - i,
     {
-        let (c, p) = ready[i];
-        let mut covered = false;
-        let mut j: usize = 0;
-        while j < wanted.len()
-            invariant
-                0 <= j <= wanted@.len(),
-            decreases wanted@.len() - j,
-        {
-            let (wc, wat, wcnt, _, _) = wanted[j];
-            if wc == c && (p as u64) >= (wat as u64) && (p as u64) < (wat as u64) + (wcnt as u64) {
-                covered = true;
-                break;
-            }
-            j = j + 1;
-        }
-        if !covered {
-            out.push((c, p));
+        if list[i].0 == class && list[i].1 == pos {
+            return true;
         }
         i = i + 1;
     }
-    out
+    false
 }
 
 } // verus!
