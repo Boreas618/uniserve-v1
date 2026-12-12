@@ -88,7 +88,8 @@ pub(crate) fn drain_for(
 ///
 /// A region the session does not state, or a rank's failure to release what the head withdrew.
 pub(crate) fn release(
-    background: &Background, schedulers: &[Sender<Message>],
+    background: &Background,
+    schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
     region: u8,
@@ -136,7 +137,8 @@ pub(crate) fn release(
                         .unwrap_or_default();
                     (name, scheduler_of(&open, &opened, region).ok())
                 };
-                if let Some((_, updated)) = try_rehome_unmapped_ro_tail(background, 
+                if let Some((_, updated)) = try_rehome_unmapped_ro_tail(
+                    background,
                     head,
                     binding,
                     ro_sched.and_then(|s| schedulers.get(s)),
@@ -193,8 +195,8 @@ pub(crate) fn release(
                         is_cancelled: &|| false,
                         wait: TailWait::Immediate,
                     };
-                    match return_peer_borrowed_tail(background, 
-                        schedulers, head, binding, &mut held, &target, options,
+                    match return_peer_borrowed_tail(
+                        background, schedulers, head, binding, &mut held, &target, options,
                     )? {
                         PeerTailReturn::Ready { layout, .. }
                         | PeerTailReturn::Held { layout, .. }
@@ -276,7 +278,13 @@ pub(crate) fn release(
         return Ok((Vec::new(), 0));
     }
 
-    let devices = binding.release_segments_bounded(background, &groups, region, keep_owned, bounded_mapped)?;
+    let devices = binding.release_segments_bounded(
+        background,
+        &groups,
+        region,
+        keep_owned,
+        bounded_mapped,
+    )?;
     if let Some((owned_before, seg_units)) = owned_before_dual
         && let Some(after) = binding.dual_layout(&groups, region)?
     {
@@ -476,7 +484,8 @@ pub(crate) fn ready_promotion(
         {
             let pinned_bytes = pinned_bytes_by_region(head, &pinned, &unshared_dual_rw)?;
             if !pinned_bytes.is_empty() {
-                grow_dual_rw_regions(background, 
+                grow_dual_rw_regions(
+                    background,
                     schedulers,
                     head,
                     binding,
@@ -509,8 +518,15 @@ pub(crate) fn ready_promotion(
     }
 
     // Each scheduler requests its own deficit after accounting for the seeded pages.
-    opening.precopied = precopy_beside(background, schedulers, head, binding, &unshared_dual_rw, &seeded_bytes)
-        .context("pre-copying the predecessor's running requests")?;
+    opening.precopied = precopy_beside(
+        background,
+        schedulers,
+        head,
+        binding,
+        &unshared_dual_rw,
+        &seeded_bytes,
+    )
+    .context("pre-copying the predecessor's running requests")?;
     opening.precopy_ms = elapsed_ms(began);
     Ok(opening)
 }
@@ -751,7 +767,8 @@ fn grow_region_to_target(
 /// capacity falls below `required_bytes[(scheduler, rw_num)]`, then runs `place_peers` and sends
 /// `Message::Resize` to each grown scheduler.
 fn grow_dual_rw_regions(
-    background: &Background, schedulers: &[Sender<Message>],
+    background: &Background,
+    schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
     unshared_dual_rw: &[UnsharedDualRw],
@@ -911,7 +928,8 @@ fn grow_dual_rw_regions(
 /// Grows unshared target arenas to cover the assigned sources and returns the
 /// subset held after all local schedulers finish pre-copying.
 fn precopy_beside(
-    background: &Background, schedulers: &[Sender<Message>],
+    background: &Background,
+    schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
     unshared_dual_rw: &[UnsharedDualRw],
@@ -944,7 +962,8 @@ fn precopy_beside(
             }
         }
         if !required.is_empty() {
-            grow_dual_rw_regions(background, 
+            grow_dual_rw_regions(
+                background,
                 schedulers,
                 head,
                 binding,
@@ -1030,8 +1049,8 @@ pub(crate) fn promote(
     }
 
     let began = Instant::now();
-    let (resizing, wait_before_resume) =
-        ask_resizes(background, schedulers, head, binding).context("resizing the promoted engine's regions")?;
+    let (resizing, wait_before_resume) = ask_resizes(background, schedulers, head, binding)
+        .context("resizing the promoted engine's regions")?;
     opening.resize_ms = elapsed_ms(began);
 
     // An engine that was not readied states its growth outstanding before it admits, so the

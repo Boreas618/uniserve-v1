@@ -1383,7 +1383,12 @@ impl EpochLoop {
     }
 
     /// One command of the request interface for the whole engine.
-    fn engine_command(&mut self, background: &Background, front: usize, command: wire::EngineCommand) {
+    fn engine_command(
+        &mut self,
+        background: &Background,
+        front: usize,
+        command: wire::EngineCommand,
+    ) {
         use engine_command::Kind;
 
         let Some(kind) = command.kind else {
@@ -1506,7 +1511,8 @@ impl EpochLoop {
                     .into_iter()
                     .map(|(module, order)| (module, order.experts))
                     .collect();
-                self.on_ranks(background, 
+                self.on_ranks(
+                    background,
                     front,
                     prepare.id,
                     Ok(RankOperation::PrepareExperts { orders }),

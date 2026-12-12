@@ -223,7 +223,8 @@ pub(in crate::process::updates) fn unshared_kv_units(
 ///
 /// When the head opened no session, or a scheduler has stopped.
 pub(in crate::process::updates) fn ask_resizes(
-    background: &Background, schedulers: &[Sender<Message>],
+    background: &Background,
+    schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
 ) -> Result<(Resizing, bool)> {

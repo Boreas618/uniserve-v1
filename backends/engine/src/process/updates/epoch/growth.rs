@@ -36,7 +36,8 @@ pub(crate) const MAX_GROW_ROUND: u32 = 16;
 /// `ResizeCache { Grow }`) are driven round-by-round through the single control-thread `Growth`
 /// state machine so rounds yield between `Lane::Serial` operations and never interleave.
 pub(crate) fn grow_round(
-    background: &Background, schedulers: &[Sender<Message>],
+    background: &Background,
+    schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
     round: u32,
@@ -53,7 +54,8 @@ pub(crate) fn grow_round(
     // has a slot before the cache grows.
     let step_mapped = binding.grow_step_pages(background)? as usize;
     sync_dual_rw_demand(schedulers, head, binding)?;
-    let created = create_fitting_with_blocked(background, head, binding, None, Some(round), blocked_grants)?;
+    let created =
+        create_fitting_with_blocked(background, head, binding, None, Some(round), blocked_grants)?;
     if created > 0 {
         map_parked_owned_after_grow(background, head, binding, blocked_grants)?;
     }
@@ -166,7 +168,8 @@ pub(crate) fn state_growth(
 /// A stated arena the quota cannot hold, a rank's failure or refusal, or the Storage
 /// Server's refusal of a grant.
 pub(crate) fn create_fitting(
-    background: &Background, head: &StorageClient,
+    background: &Background,
+    head: &StorageClient,
     binding: &WeightBinding,
     arena: Option<u64>,
     limit: Option<u32>,
@@ -176,7 +179,8 @@ pub(crate) fn create_fitting(
 }
 
 pub(super) fn create_fitting_with_blocked(
-    background: &Background, head: &StorageClient,
+    background: &Background,
+    head: &StorageClient,
     binding: &WeightBinding,
     arena: Option<u64>,
     limit: Option<u32>,
@@ -341,7 +345,9 @@ pub(super) fn create_fitting_with_blocked(
         // predecessor is immediately usable by `grow_regions` without waiting for shortage relief.
         if let Some((_, _, free, _)) = binding.dual_pool_units(&groups, number)?
             && free > 0
-            && binding.premap_dual_buffers(background, &groups, number)?.is_some()
+            && binding
+                .premap_dual_buffers(background, &groups, number)?
+                .is_some()
         {
             binding.place_peers(head, Some(&groups))?;
         }
@@ -360,7 +366,11 @@ pub(super) fn create_fitting_with_blocked(
 /// rank actually mapped after `open_ranks` (for example after `pre_reclaim` shrank a shared
 /// `ImmutableArena` table between `Open` and `Arena::open`). Releases any excess tail segments on
 /// ranks that mapped further than a peer rank so every rank agrees on the same prefix.
-pub(crate) fn sync_mapped_tables(background: &Background, head: &StorageClient, binding: &WeightBinding) -> Result<()> {
+pub(crate) fn sync_mapped_tables(
+    background: &Background,
+    head: &StorageClient,
+    binding: &WeightBinding,
+) -> Result<()> {
     let regions = device_regions(head)?;
     let dual_mutable = dual_mutable_regions(&session(head)?.0);
     for (index, number, name, groups) in regions {
@@ -484,7 +494,11 @@ fn raise_stated_units_to_mapped(head: &StorageClient, binding: &WeightBinding) -
 /// Zero-copy imports any predecessor-owned retained KV segments whose mapping was deferred past
 /// `Arena::open` so the predecessor could reclaim unshared tail segments while `step_pages`,
 /// `Slots`, warm-up, graph instantiation, and process reservation settled.
-fn import_shared_segments(background: &Background, head: &StorageClient, binding: &WeightBinding) -> Result<()> {
+fn import_shared_segments(
+    background: &Background,
+    head: &StorageClient,
+    binding: &WeightBinding,
+) -> Result<()> {
     let (epoch, dual_mutable) = {
         let open = session(head)?.0;
         (open.epoch, dual_mutable_regions(&open))
@@ -516,7 +530,8 @@ fn import_shared_segments(background: &Background, head: &StorageClient, binding
             import_to += 1;
         }
         if import_to > held as usize {
-            binding.import_segments(background, 
+            binding.import_segments(
+                background,
                 &groups,
                 number,
                 u32::try_from(import_to).unwrap_or(u32::MAX),
@@ -828,7 +843,8 @@ pub(in crate::process::updates) fn grant_held_with_blocked(
 ///
 /// When the head opened no session, or a scheduler has stopped.
 pub(in crate::process::updates) fn grow_regions(
-    background: &Background, schedulers: &[Sender<Message>],
+    background: &Background,
+    schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
 ) -> Result<Vec<(u8, u32)>> {

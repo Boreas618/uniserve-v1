@@ -33,8 +33,8 @@ use super::{Target, WeightBinding};
 use crate::executor::messages::{DataOperation, OperatedReply};
 use crate::runner::GraphOptions;
 use crate::worker::{Error, Result, Worker};
-use weights::MetaWeights;
 use platform::Background;
+use weights::MetaWeights;
 
 /// The model a kernel generation serves a rank's shapes with, loaded over meta weights, the
 /// device bytes the weights its load adds to the rank's take
@@ -153,6 +153,7 @@ impl WeightBinding {
     /// that loads none.
     pub(crate) fn meta_models(
         &self,
+        background: &Background,
         workers: &[Arc<Worker>],
         options: &GraphOptions,
         kernels: Option<&[Arc<ops::Generation>]>,
@@ -198,7 +199,9 @@ impl WeightBinding {
                 self.count_open();
                 let loaded = {
                     let _guard = meta_ctx.as_ref().map(ops::Context::enter);
-                    model.model(&target, &meta).map_err(Error::Invalid)?
+                    model
+                        .model(background, &target, &meta)
+                        .map_err(Error::Invalid)?
                 };
                 let open_keys: std::collections::BTreeSet<ops::LaunchRecord> = match meta_ctx {
                     Some(ctx) => ctx
@@ -235,7 +238,8 @@ impl WeightBinding {
     /// Another generation's models held, or a rank's load that failed: what the loads before it
     /// published is released, and the ranks serve as they did.
     pub(crate) fn load_models(
-        &self, background: &Background,
+        &self,
+        background: &Background,
         workers: &[Arc<Worker>],
         generation: u64,
         options: &GraphOptions,
@@ -330,7 +334,8 @@ impl WeightBinding {
 
     /// One rank's load of `target` through its store ([`Self::load_models`]).
     fn load_rank(
-        &self, background: &Background,
+        &self,
+        background: &Background,
         index: usize,
         target: &Target,
         kernels: Arc<ops::Generation>,
@@ -373,7 +378,7 @@ impl WeightBinding {
         let opened = {
             let _load_guard = load_ctx.enter();
             let result = model
-                .model(target, &weights.bound(background))
+                .model(background, target, &weights.bound(background))
                 .map_err(Error::Invalid);
             // Synchronize `load_stream` unconditionally before `weights.finish()` (which reads
             // tables back for launch-fingerprint equating) or `weights.abandon()` (which drops
@@ -492,7 +497,11 @@ impl WeightBinding {
     /// # Errors
     ///
     /// As [`Self::release_models`].
-    pub(crate) fn release_models_before(&self, background: &Background, generation: u64) -> Result<()> {
+    pub(crate) fn release_models_before(
+        &self,
+        background: &Background,
+        generation: u64,
+    ) -> Result<()> {
         let earlier = lock(&self.models.drafting)
             .as_ref()
             .map(|drafting| drafting.generation)
@@ -518,6 +527,7 @@ impl WeightBinding {
     /// none.
     pub(crate) fn added_weights(
         &self,
+        background: &Background,
         modules: (&proto::config::Package, Option<&proto::config::Package>),
         built: &(crate::modules::Built, Option<crate::modules::Built>),
     ) -> Result<AddedWeights> {
@@ -528,7 +538,7 @@ impl WeightBinding {
             package: modules.1.cloned(),
             built: Box::new(built.clone()),
         })?;
-        let here = self.added_here(modules);
+        let here = self.added_here(background, modules);
         let peers = collect_replies(responses, |reply| match reply {
             OperatedReply::AddedWeights(added) => Ok(added),
             other => Err(other),
@@ -547,6 +557,7 @@ impl WeightBinding {
     /// load is its own load's and no weight of the epoch, so it is not counted.
     pub(super) fn added_here(
         &self,
+        background: &Background,
         (builtins, package): (&proto::config::Package, Option<&proto::config::Package>),
     ) -> Result<AddedWeights> {
         let serving = self.target();
@@ -571,9 +582,9 @@ impl WeightBinding {
                 .filter(|rank| rank.worker.upgrade().is_some())
                 .map(|rank| {
                     let slot_ctx = slot_ctx.clone();
-                    scope.spawn(move || {
+                    background.spawn_in(scope, move |background| {
                         let _ctx = slot_ctx.enter();
-                        Self::added_by(rank, target)
+                        Self::added_by(background, rank, target)
                     })
                 })
                 .collect();
@@ -608,7 +619,11 @@ impl WeightBinding {
 
     /// The weights `rank`'s model of `target` reads that the rank does not serve
     /// ([`Self::added_here`]).
-    fn added_by(rank: &super::BoundRank, target: &Target) -> Result<AddedWeights> {
+    fn added_by(
+        background: &Background,
+        rank: &super::BoundRank,
+        target: &Target,
+    ) -> Result<AddedWeights> {
         let serving: HashSet<WeightKey> = lock(&rank.serving)
             .iter()
             .filter(|(_, writable)| !*writable)
@@ -641,7 +656,9 @@ impl WeightBinding {
         let meta = MetaWeights::new();
         {
             let _entered = context.enter();
-            rank.model.model(target, &meta).map_err(Error::Invalid)?;
+            rank.model
+                .model(background, target, &meta)
+                .map_err(Error::Invalid)?;
         }
 
         // A key the load reaches twice (two modules sharing a weight) is one weight.

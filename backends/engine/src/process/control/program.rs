@@ -12,6 +12,7 @@ use super::reports::starting;
 use crate::executor::messages::RankOperation;
 use crate::process::ingress::{handlers, router};
 use crate::process::updates::generation;
+use platform::Background;
 
 /// What a program's modules take, as `EpochLoop::apply_program` classifies them: a swap at the
 /// next step boundary of the program prepared beside serving, or a generation with the modules
@@ -283,7 +284,7 @@ impl EpochLoop {
             Lane::Detached("work"),
             front,
             id,
-            move |_| {
+            move |background| {
                 let built = (
                     crate::modules::Built::of(&crate::modules::module(&builtins)?),
                     package
@@ -294,7 +295,8 @@ impl EpochLoop {
                         })
                         .transpose()?,
                 );
-                let added = binding.added_weights((&builtins, package.as_ref()), &built)?;
+                let added =
+                    binding.added_weights(background, (&builtins, package.as_ref()), &built)?;
                 Ok(Some(wire::operated::Reports::AddedWeights(
                     wire::AddedWeights {
                         weights: added.weights,

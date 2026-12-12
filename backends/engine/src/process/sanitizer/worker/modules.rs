@@ -20,7 +20,10 @@ use super::rank::spawn_scoped_with_scope;
 /// Deduplicates runners with identical placed block sets so symmetric TP ranks probe only once.
 /// Returns `Some(empty)` when `load_model_weights` launches no kernels (allowing `load_ranks` to
 /// run with `compiler: None` and load exact `rank.keys` modules once in [`load_golden_modules`]).
-pub(super) fn discover_open_keys(model_runners: &[ModelRunner]) -> Option<BTreeSet<builder::Key>> {
+pub(super) fn discover_open_keys(
+    background: &Background,
+    model_runners: &[ModelRunner],
+) -> Option<BTreeSet<builder::Key>> {
     let mut seen_blocks: HashSet<Vec<String>> = HashSet::new();
     let mut open_keys = BTreeSet::new();
     for runner in model_runners {
@@ -35,7 +38,7 @@ pub(super) fn discover_open_keys(model_runners: &[ModelRunner]) -> Option<BTreeS
         opening.record_launches();
         let meta = {
             let _guard = opening.enter();
-            runner.load_text(&weights::MetaWeights::new(), &runner.experts())
+            runner.load_text(background, &weights::MetaWeights::new(), &runner.experts())
         }
         .ok()?;
         open_keys.extend(meta.open_keys().iter().cloned());

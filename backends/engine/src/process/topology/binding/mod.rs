@@ -205,6 +205,7 @@ pub(crate) trait ModelLoad: Send + Sync {
     /// Why the checkpoint cannot be this model's, as a sentence.
     fn load(
         &self,
+        background: &Background,
         target: &Target,
         weights: &dyn weights::RetainedWeights,
     ) -> std::result::Result<(), String>;
@@ -218,6 +219,7 @@ pub(crate) trait ModelLoad: Send + Sync {
     /// Why the checkpoint or module cannot be this model's, as a sentence.
     fn model(
         &self,
+        background: &Background,
         target: &Target,
         weights: &dyn weights::RetainedWeights,
     ) -> std::result::Result<crate::runner::model::Model, String>;
@@ -625,7 +627,8 @@ fn publish(gauge: Option<&AtomicU64>, cache: &KvStorage) {
 /// ranks derive their weights from. A load that fails leaves the store with no load in progress;
 /// what it published is the discard's to release.
 fn reload(
-    background: &Background, model: &dyn ModelLoad,
+    background: &Background,
+    model: &dyn ModelLoad,
     weights: &WeightStore,
     serving: &[(WeightKey, bool)],
     target: &Target,
@@ -635,8 +638,11 @@ fn reload(
     // expert this rank does not hold, from the peer GPU that does) are derived on this rank's
     // GPU before the load, which then maps them; the rest it rearranges or reads.
     let meta = MetaWeights::new();
-    model.load(target, &meta).map_err(Error::Invalid)?;
-    let derived = crate::storage::derive::derive(background, weights, &meta.into_loads(), &[], host)?;
+    model
+        .load(background, target, &meta)
+        .map_err(Error::Invalid)?;
+    let derived =
+        crate::storage::derive::derive(background, weights, &meta.into_loads(), &[], host)?;
     if derived.derived > 0 {
         tracing::info!(
             device = %weights.device(),
@@ -647,7 +653,7 @@ fn reload(
     }
 
     let load = Reload::new(background, weights, serving)?;
-    let loaded = match model.load(target, &load) {
+    let loaded = match model.load(background, target, &load) {
         Ok(()) => load.finish(),
         Err(refusal) => Err(Error::Invalid(refusal)),
     };
@@ -1474,7 +1480,8 @@ impl WeightBinding {
     ///
     /// A worker of no rank of this process, or the pool's refusal.
     pub(crate) fn open_region(
-        &self, background: &Background,
+        &self,
+        background: &Background,
         worker: &Arc<Worker>,
         runner: crate::runner::RunnerId,
         generation: u64,
@@ -1520,7 +1527,11 @@ impl WeightBinding {
     /// # Errors
     ///
     /// The first pool's refusal; every rank's are given back all the same.
-    pub(crate) fn release_regions_before(&self, background: &Background, generation: u64) -> Result<()> {
+    pub(crate) fn release_regions_before(
+        &self,
+        background: &Background,
+        generation: u64,
+    ) -> Result<()> {
         self.each_pool(|pool| pool.release_regions_before(background, generation))
     }
 
@@ -1554,7 +1565,8 @@ impl WeightBinding {
                 from,
                 bounded_mapped,
             } => {
-                let released = self.release_segments_bounded(background, 
+                let released = self.release_segments_bounded(
+                    background,
                     &groups,
                     region,
                     from,
@@ -1596,17 +1608,19 @@ impl WeightBinding {
                 region,
                 count,
             } => {
-                let (pool, mapped) = match self.map_free_segments_here(background, &groups, region, count)? {
-                    Some((pool, mapped)) => (Some(pool), mapped),
-                    None => (None, 0),
-                };
+                let (pool, mapped) =
+                    match self.map_free_segments_here(background, &groups, region, count)? {
+                        Some((pool, mapped)) => (Some(pool), mapped),
+                        None => (None, 0),
+                    };
                 OperatedReply::MappedFree { pool, mapped }
             }
             Op::MigrateDualSegments {
                 groups,
                 target_region,
                 count,
-            } => OperatedReply::DualPool(self.migrate_dual_segments(background, 
+            } => OperatedReply::DualPool(self.migrate_dual_segments(
+                background,
                 &groups,
                 target_region,
                 count,
@@ -1618,12 +1632,16 @@ impl WeightBinding {
                 groups,
                 region,
                 count,
-            } => OperatedReply::DualPool(self.park_dual_segments(background, &groups, region, count)?),
+            } => OperatedReply::DualPool(
+                self.park_dual_segments(background, &groups, region, count)?,
+            ),
             Op::UnparkDualSegments {
                 groups,
                 region,
                 count,
-            } => OperatedReply::DualPool(self.unpark_dual_segments_here(background, &groups, region, count)?),
+            } => OperatedReply::DualPool(
+                self.unpark_dual_segments_here(background, &groups, region, count)?,
+            ),
             Op::RehomeDualSegments { groups, region } => {
                 OperatedReply::DualPool(self.rehome_dual_segments(background, &groups, region)?)
             }
@@ -1697,7 +1715,9 @@ impl WeightBinding {
                 if let Some(package) = package.as_ref() {
                     crate::modules::installed(package, built.1.as_ref())?;
                 }
-                OperatedReply::AddedWeights(self.added_here((&builtins, package.as_ref()))?)
+                OperatedReply::AddedWeights(
+                    self.added_here(background, (&builtins, package.as_ref()))?,
+                )
             }
             other => return Ok(Err(other)),
         };

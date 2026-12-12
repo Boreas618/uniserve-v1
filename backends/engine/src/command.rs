@@ -138,7 +138,10 @@ fn describe(levels: &logging::Levels) -> Result<()> {
     logging::init("Describe", levels, logging::Output::Stderr);
     let describing: proto::config::Describing = serde_json::from_reader(std::io::stdin().lock())
         .context("reading the description's input")?;
-    let description = crate::describe(&describing)?;
+    // The description opens the models it describes on a thread with a capability.
+    let description = platform::background::run(platform::Admission::Immediate, |background| {
+        crate::describe(background, &describing)
+    })?;
     serde_json::to_writer(std::io::stdout().lock(), &description)
         .context("writing the description")?;
     Ok(())

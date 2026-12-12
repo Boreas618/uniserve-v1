@@ -1780,18 +1780,21 @@ impl Worker {
         sources: Option<Arc<ops::compute::Sources>>,
     ) -> Result<Vec<Option<Measured>>> {
         let asked = options.clone();
-        let measures = self.call("measuring the runners' shapes", move |_, runners| {
-            runners
-                .iter()
-                .map(|runner| {
-                    let graphs = runner.graphs();
-                    let kernels = keyed(graphs.kernels(), sources.as_ref());
-                    Ok(runner
-                        .measure(&asked, model.as_ref(), &kernels)?
-                        .map(|measure| (measure, held(graphs))))
-                })
-                .collect::<Result<Vec<_>>>()
-        })?;
+        let measures = self.call(
+            "measuring the runners' shapes",
+            move |background, runners| {
+                runners
+                    .iter()
+                    .map(|runner| {
+                        let graphs = runner.graphs();
+                        let kernels = keyed(graphs.kernels(), sources.as_ref());
+                        Ok(runner
+                            .measure(background, &asked, model.as_ref(), &kernels)?
+                            .map(|measure| (measure, held(graphs))))
+                    })
+                    .collect::<Result<Vec<_>>>()
+            },
+        )?;
 
         measures.into_iter().map(measured).collect()
     }
@@ -1817,12 +1820,12 @@ impl Worker {
         kernels: Arc<Generation>,
     ) -> Result<Vec<Option<Measured>>> {
         let asked = options.clone();
-        let measures = self.call("sizing the runners' shapes", move |_, runners| {
+        let measures = self.call("sizing the runners' shapes", move |background, runners| {
             runners
                 .iter()
                 .map(|runner| {
                     Ok(runner
-                        .size(&asked, model.as_ref(), &kernels)?
+                        .size(background, &asked, model.as_ref(), &kernels)?
                         .map(|measure| (measure, held(runner.graphs()))))
                 })
                 .collect::<Result<Vec<_>>>()

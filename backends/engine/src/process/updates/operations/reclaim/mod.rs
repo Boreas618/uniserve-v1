@@ -91,7 +91,8 @@ pub(crate) fn reclaim_queued_gpu(
 /// ([`close_switch_hosts`]) and enters the unified incremental growth state machine. Returns
 /// `Ok(false)` when stale, still reclaiming, or still sharing `gpu` with another epoch.
 pub(crate) fn lift_reclaim(
-    background: &Background, schedulers: &[Sender<Message>],
+    background: &Background,
+    schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
     switch_host: &Mutex<ReclaimState>,
@@ -960,8 +961,12 @@ fn reclaim_claimed_regions(
             .get(candidate.scheduler)
             .ok_or_else(|| stopped(candidate.scheduler))?;
 
-        let dual_info = match return_peer_borrowed_segments(background, &release_ctx, &mut candidate, deadline)?
-        {
+        let dual_info = match return_peer_borrowed_segments(
+            background,
+            &release_ctx,
+            &mut candidate,
+            deadline,
+        )? {
             PeerReturn::Ready(info) => info,
             PeerReturn::Held => {
                 if had_retained {
@@ -1185,7 +1190,8 @@ fn reclaim_claimed_regions(
                             first: pos,
                             kept: unpinned_kept,
                             ..
-                        }) = offload_tail_unheld(background, 
+                        }) = offload_tail_unheld(
+                            background,
                             &release_ctx,
                             inbox,
                             &candidate,
@@ -1318,7 +1324,8 @@ fn reclaim_claimed_regions(
             continue;
         }
 
-        let Some(SavedTail { first, kept, .. }) = offload_tail_unheld(background, 
+        let Some(SavedTail { first, kept, .. }) = offload_tail_unheld(
+            background,
             &release_ctx,
             inbox,
             &candidate,
@@ -1479,15 +1486,19 @@ fn reclaim_claimed_regions(
             let inbox = schedulers
                 .get(candidate.scheduler)
                 .ok_or_else(|| stopped(candidate.scheduler))?;
-            let dual_info =
-                match return_peer_borrowed_segments(background, &release_ctx, &mut candidate, deadline)? {
-                    PeerReturn::Ready(info) => info,
-                    PeerReturn::Held | PeerReturn::HeldWritable => {
-                        held_by_running = true;
-                        continue;
-                    }
-                    PeerReturn::Cancelled => return Ok(None),
-                };
+            let dual_info = match return_peer_borrowed_segments(
+                background,
+                &release_ctx,
+                &mut candidate,
+                deadline,
+            )? {
+                PeerReturn::Ready(info) => info,
+                PeerReturn::Held | PeerReturn::HeldWritable => {
+                    held_by_running = true;
+                    continue;
+                }
+                PeerReturn::Cancelled => return Ok(None),
+            };
             let dual_peer = dual_info.map(|info| info.peer_region);
             if let Some(info) = dual_info {
                 let parked_released = release_parked_owned_tail(
@@ -1535,7 +1546,8 @@ fn reclaim_claimed_regions(
                 first,
                 kept,
                 blocks,
-            }) = offload_tail_unheld(background, 
+            }) = offload_tail_unheld(
+                background,
                 &release_ctx,
                 inbox,
                 &candidate,

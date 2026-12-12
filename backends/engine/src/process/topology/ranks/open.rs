@@ -702,7 +702,7 @@ fn open_rank(
         )?;
         runner.set_store(Arc::clone(store));
         if rank.has_content {
-            runner.set_content()?;
+            runner.set_content(background)?;
         }
         runner.set_partitionings(model_runner.partitionings(&rank.block_axes));
         crate::runner::Forward::graphs(&runner).adopt_profiles(&rank.profiles);
@@ -733,7 +733,8 @@ fn open_rank(
     let peers = model_runner.peers(device)?;
     let kv_peers = model_runner.kv_peers(device)?;
     check_open_alive()?;
-    let pool = GraphPool::open(background, 
+    let pool = GraphPool::open(
+        background,
         Arc::clone(&client),
         (device, &peers),
         fraction,
@@ -752,7 +753,8 @@ fn open_rank(
     // replacement, and standby opens reserve full step-page VA while mapping only the first chunk
     // up front, freeing tens of GiB per GPU for open and pre-cutover KV growth.
     let initial_steps = initial_step_chunks(standing_by, rank.replaces, coexisting);
-    let cache = KvStorage::open_with_rw(background, 
+    let cache = KvStorage::open_with_rw(
+        background,
         cache_config,
         initial_rw_segments,
         defer_shared_prefix,
@@ -869,7 +871,7 @@ fn open_rank(
     let runner = rank.runner.insert(runner);
     runner.set_store(Arc::clone(store));
     if rank.has_content {
-        runner.set_content()?;
+        runner.set_content(background)?;
     }
     // A model of blocks computes each function over the groups of the block that computes it.
     runner.set_partitionings(model_runner.partitionings(&rank.block_axes));
@@ -949,7 +951,8 @@ pub(crate) enum Placing<'a> {
 /// one page-locked mapping per `(region, part)`. Under [`Placing::Here`] each rank places where
 /// its units lie at its Storage Server.
 pub(crate) fn bind(
-    background: &Background, ranks: &mut [LoadedRank],
+    background: &Background,
+    ranks: &mut [LoadedRank],
     layout: &Open,
     opened: &Opened,
     placing: Placing<'_>,

@@ -1438,7 +1438,7 @@ fn load_golden_ranks(
     preloaded_devices: &[DeviceId],
     weight_sources: &[DeviceId],
 ) -> Result<Vec<LoadedRank>> {
-    let open_keys = discover_open_keys(&model_runners);
+    let open_keys = discover_open_keys(background, &model_runners);
     let rank_meeting = meeting(spec)?;
     if open_keys.as_ref().is_some_and(BTreeSet::is_empty) {
         let mut loaded = load_ranks(

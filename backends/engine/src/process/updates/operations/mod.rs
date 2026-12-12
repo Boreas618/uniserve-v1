@@ -59,7 +59,8 @@ use platform::Background;
 /// A scheduler that stopped, the Storage Server's refusal of a withdrawal, or a rank's failure;
 /// [`wake`] undoes what was done.
 pub(crate) fn sleep(
-    background: &Background, schedulers: &[Sender<Message>],
+    background: &Background,
+    schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
 ) -> Result<()> {
@@ -95,7 +96,8 @@ pub(crate) fn sleep(
 ///
 /// A rank's failure, the Storage Server's refusal of a grant, or a scheduler that stopped.
 pub(crate) fn wake(
-    background: &Background, schedulers: &[Sender<Message>],
+    background: &Background,
+    schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
 ) -> Result<Vec<(u8, u32)>> {
@@ -132,7 +134,8 @@ pub(crate) fn wake(
 /// the host tier cannot keep; a scheduler that stopped, the Storage Server's refusal, or a rank's
 /// failure.
 pub(crate) fn shrink_for_limits(
-    background: &Background, schedulers: &[Sender<Message>],
+    background: &Background,
+    schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
     devices: &BTreeMap<[u8; 16], u64>,
@@ -306,8 +309,8 @@ pub(crate) fn shrink_for_limits(
                     ask_bound: &ask_peer_bound,
                 },
             };
-            match epoch::return_peer_borrowed_tail(background, 
-                schedulers, head, binding, &mut held, &target, options,
+            match epoch::return_peer_borrowed_tail(
+                background, schedulers, head, binding, &mut held, &target, options,
             )? {
                 epoch::PeerTailReturn::Ready { layout, .. }
                 | epoch::PeerTailReturn::Rehomed { layout, .. } => {
@@ -426,7 +429,8 @@ pub(crate) fn shrink_for_limits(
             epoch::withdraw_from(head, index, first)
         };
         // What the head withdrew is released whatever stopped the withdrawals.
-        binding.release_segments_bounded(background, 
+        binding.release_segments_bounded(
+            background,
             &groups,
             number,
             u32::try_from(from).unwrap_or(u32::MAX),
@@ -460,7 +464,8 @@ pub(crate) fn shrink_for_limits(
 /// As [`shrink_for_limits`], with nothing changed, when the cache cannot give back enough; the
 /// quota's refusal of the new limit.
 pub(crate) fn set_shares(
-    background: &Background, schedulers: &[Sender<Message>],
+    background: &Background,
+    schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
     fractions: &BTreeMap<u32, f64>,
@@ -469,7 +474,9 @@ pub(crate) fn set_shares(
 ) -> Result<()> {
     let lowered = binding.lowered_limits(fractions)?;
     if !lowered.is_empty() {
-        shrink_for_limits(background, schedulers, head, binding, &lowered, demote, wait)?;
+        shrink_for_limits(
+            background, schedulers, head, binding, &lowered, demote, wait,
+        )?;
     }
     binding
         .set_fractions(fractions)
@@ -494,7 +501,8 @@ pub(crate) fn flush(schedulers: &[Sender<Message>]) -> Result<()> {
 ///
 /// As [`WeightBinding::commit_experts`], or a scheduler that stopped.
 pub(crate) fn commit_experts(
-    background: &Background, schedulers: &[Sender<Message>],
+    background: &Background,
+    schedulers: &[Sender<Message>],
     binding: &WeightBinding,
     order: &BTreeMap<String, Vec<u32>>,
 ) -> Result<Vec<WeightsUpdated>> {
@@ -515,7 +523,8 @@ pub(crate) fn commit_experts(
 ///
 /// The operation's failure on a rank of this process or of a peer.
 pub(crate) fn on_ranks(
-    background: &Background, binding: &Arc<WeightBinding>,
+    background: &Background,
+    binding: &Arc<WeightBinding>,
     operation: &RankOperation,
 ) -> Result<RankReports> {
     // Every process runs the operation at once, the peers' share on a thread of its own while
@@ -539,7 +548,11 @@ pub(crate) fn on_ranks(
 /// # Errors
 ///
 /// The operation's failure.
-fn here(background: &Background, binding: &Arc<WeightBinding>, operation: &RankOperation) -> Result<RankReports> {
+fn here(
+    background: &Background,
+    binding: &Arc<WeightBinding>,
+    operation: &RankOperation,
+) -> Result<RankReports> {
     Ok(match operation {
         RankOperation::PrepareExperts { orders } => {
             RankReports::ExpertAllocations(binding.prepare_experts(background, orders)?)
@@ -723,8 +736,12 @@ fn operate(
                 }
                 peer_attached.push(attach.region.name.clone());
             }
-            match binding.attach_temporary_host_parts_here(background, &attachments, &entries, &rollback_names)
-            {
+            match binding.attach_temporary_host_parts_here(
+                background,
+                &attachments,
+                &entries,
+                &rollback_names,
+            ) {
                 Ok(places) => OperatedReply::Places(places),
                 Err(error) => {
                     for name in &rollback_names {

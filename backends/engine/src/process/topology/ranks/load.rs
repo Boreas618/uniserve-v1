@@ -56,14 +56,16 @@ impl RankModel {
 impl crate::process::topology::binding::ModelLoad for RankModel {
     fn load(
         &self,
+        background: &Background,
         target: &crate::process::topology::binding::Target,
         weights: &dyn weights::RetainedWeights,
     ) -> std::result::Result<(), String> {
-        self.model(target, weights).map(drop)
+        self.model(background, target, weights).map(drop)
     }
 
     fn model(
         &self,
+        background: &Background,
         target: &crate::process::topology::binding::Target,
         weights: &dyn weights::RetainedWeights,
     ) -> std::result::Result<crate::runner::model::Model, String> {
@@ -1424,16 +1426,20 @@ fn load_rank(
             let model_runner_ref = &model_runner;
             let experts_ref = &experts;
             let meta_ctx = crate::process::control::host::EpochContext::current();
-            let meta_thread = std::thread::Builder::new()
-                .name(format!("rank-meta-{}", model_runner_ref.rank()))
-                .spawn_scoped(scope, move || {
-                    let _ctx = meta_ctx.enter();
-                    let planned = MetaWeights::new();
-                    let meta = model_runner_ref
-                        .load_text(background, &planned, experts_ref)
-                        .context("loading the epoch's model from its checkpoint's headers")?;
-                    Ok::<_, anyhow::Error>((planned, meta))
-                })
+            let meta_thread = background
+                .spawn_scoped(
+                    std::thread::Builder::new()
+                        .name(format!("rank-meta-{}", model_runner_ref.rank())),
+                    scope,
+                    move |background| {
+                        let _ctx = meta_ctx.enter();
+                        let planned = MetaWeights::new();
+                        let meta = model_runner_ref
+                            .load_text(background, &planned, experts_ref)
+                            .context("loading the epoch's model from its checkpoint's headers")?;
+                        Ok::<_, anyhow::Error>((planned, meta))
+                    },
+                )
                 .context("starting the rank's meta load")?;
             let least_priority = matches!(backing, Backing::Sanitizer { .. });
             let runtime = client
@@ -1600,6 +1606,7 @@ fn load_rank(
             .context("lowering the deployment's largest requests for the rank's profile run")?;
         let partitionings = model_runner.partitionings(&groups_guard.block_axes);
         let (mut keys, measured, deferred) = profile_media(
+            background,
             &model_runner,
             (meta.as_ref(), &experts),
             &functions,
@@ -1668,7 +1675,7 @@ fn load_rank(
         // records its content-encoding kernel keys on the meta device.
         let has_content = model_runner.encodes_images(meta.as_ref())?;
         if has_content {
-            profiled.set_content()?;
+            profiled.set_content(background)?;
         }
         let (profiles, mut deferred) = match backing {
             // A shadow rank's buckets are probe steps, each of which projects its logits rows'
@@ -1964,13 +1971,13 @@ fn load_rank(
                 &serving,
                 platform::current_stream_scope(),
             )?);
-            let (model, _) =
-                load_model_weights(
-            &model_runner,
-            &store.bound(background),
-            &experts,
-            (device, &kernels),
-        )?;
+            let (model, _) = load_model_weights(
+                background,
+                &model_runner,
+                &store.bound(background),
+                &experts,
+                (device, &kernels),
+            )?;
             // The order is what the sanitizer gives back once a candidate of another model replaces
             // this one (`process::sanitizer`).
             let weights = store
@@ -2132,7 +2139,8 @@ fn load_rank(
         // (`weight_peers`) are derived on this rank's GPU from their copies, by the copy
         // manifest the host's ranks compute together, before the load maps them; the rest it
         // reads.
-        let derived = crate::storage::derive::derive(background, 
+        let derived = crate::storage::derive::derive(
+            background,
             store.as_ref(),
             &loads,
             &model_runner.launch.weight_peers,
@@ -2269,13 +2277,13 @@ fn load_rank(
         Arc::new(crate::modules::kernels::generation(FIRST_GENERATION).with_modules(modules));
     check_slot_alive()?;
 
-    let (model, _) =
-        load_model_weights(
-            &model_runner,
-            &store.bound(background),
-            &experts,
-            (device, &kernels),
-        )?;
+    let (model, _) = load_model_weights(
+        background,
+        &model_runner,
+        &store.bound(background),
+        &experts,
+        (device, &kernels),
+    )?;
     let (free, ledger, outside) = device_memory(&client, device)?;
     tracing::info!(
         rank = model_runner.rank(),
@@ -2607,7 +2615,7 @@ fn plan_load(
         kernels,
     )?;
     if content {
-        runner.set_content()?;
+        runner.set_content(background)?;
     }
     runner.set_partitionings(partitionings.clone());
 
@@ -2764,7 +2772,7 @@ fn size_sanitizer_workspaces(
         kernels,
     )?;
     if content {
-        runner.set_content()?;
+        runner.set_content(background)?;
     }
     runner.set_partitionings(partitionings.clone());
 
@@ -2800,6 +2808,7 @@ fn size_sanitizer_workspaces(
 ///
 /// What the load, a kernel it launches or the stream's synchronization fails with.
 pub(crate) fn load_model_weights(
+    background: &Background,
     model_runner: &ModelRunner,
     weights: &dyn weights::RetainedWeights,
     experts: &ExpertOrder,
@@ -2859,6 +2868,7 @@ pub(crate) fn load_model_weights(
 ///
 /// A model instance that does not load, a call the model refuses, or a thread that panicked.
 fn profile_media(
+    background: &Background,
     model_runner: &ModelRunner,
     (meta, experts): (&crate::package::PackageModel, &ExpertOrder),
     functions: &[String],
@@ -2892,9 +2902,10 @@ fn profile_media(
         for index in 1..count {
             let share = share(index);
             let ctx = media_ctx.clone();
-            let thread = std::thread::Builder::new()
-                .name(format!("rank-media-profile-{index}"))
-                .spawn_scoped(scope, move || -> Result<_> {
+            let thread = background.spawn_scoped(
+                std::thread::Builder::new().name(format!("rank-media-profile-{index}")),
+                scope,
+                move |background| -> Result<_> {
                     let _ctx = ctx.enter();
                     let instance = model_runner
                         .load_text(background, &weights::MetaWeights::new(), experts)
@@ -3004,7 +3015,7 @@ fn widest_peaks(
         unserved,
     )?;
     if content {
-        runner.set_content()?;
+        runner.set_content(background)?;
     }
 
     let graphs = crate::runner::Forward::graphs(&runner);
@@ -3053,7 +3064,7 @@ fn profile_instances(
             unserved,
         )?;
         if content {
-            runner.set_content()?;
+            runner.set_content(background)?;
         }
         Ok(runner)
     };

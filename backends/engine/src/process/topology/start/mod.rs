@@ -963,7 +963,14 @@ pub(crate) fn start(
             markers.as_ref(),
             &store,
         )?;
-        bind(background, &mut ranks, &open, &opened, Placing::Here, &host_parts)?;
+        bind(
+            background,
+            &mut ranks,
+            &open,
+            &opened,
+            Placing::Here,
+            &host_parts,
+        )?;
 
         let registers = |group: GroupId| head.completed_registers(group, &pairs);
         let crate::process::topology::ranks::SpawnedWorkers {
