@@ -72,6 +72,14 @@ fn sample_row(
     }
 }
 
+/// `rows` ordered by request, so two selections of the same rows compare equal whatever order a
+/// replay lays them out in.
+fn rows_by_request(rows: &[ReplayRow]) -> Vec<ReplayRow> {
+    let mut rows = rows.to_vec();
+    rows.sort_by_key(|row| row.request_id);
+    rows
+}
+
 fn sample_multi_row_batch(seq: u64, count: usize) -> ReplayBatch {
     let rows = (0..count)
         .map(|i| {
@@ -413,7 +421,8 @@ fn calibrated_plan_multi_row_and_single_row_warmup() {
 
     // Multi-row B = 4: full plan has 1 captured decode + D = 4 follow-up decodes (5 scored steps),
     // an interleaved bisection (even slots `[1, 3]` against odd slots `[2, 4]`) and a contiguous
-    // bisection (the first two slots `[1, 2]` against the last two `[3, 4]`).
+    // bisection (the first two slots against the last two), whose halves run their rows in
+    // descending order so the first row of the batch also runs second.
     let batch = sample_multi_row_batch(7, 4);
     let plan = CalibratedPlan::build(&batch, &shape, 16).expect("build B=4 calibrated plan");
     assert_eq!(plan.full.slots, 4);
@@ -439,7 +448,7 @@ fn calibrated_plan_multi_row_and_single_row_warmup() {
             ),
             (
                 BisectionKind::RowBit { bit: 1 },
-                vec![vec![1, 2], vec![3, 4]],
+                vec![vec![2, 1], vec![4, 3]],
             ),
         ]
     );
@@ -451,7 +460,7 @@ fn calibrated_plan_multi_row_and_single_row_warmup() {
         halves_of(&odd),
         vec![
             (BisectionKind::RowBit { bit: 0 }, vec![vec![1, 3], vec![2]]),
-            (BisectionKind::RowBit { bit: 1 }, vec![vec![1, 2], vec![3]]),
+            (BisectionKind::RowBit { bit: 1 }, vec![vec![2, 1], vec![3]]),
         ]
     );
 
@@ -1876,7 +1885,7 @@ fn select_fitting_batch_trims_long_prefix_before_halving_row_count() {
         "4x507 ({bytes_4x507}) must strictly exceed 4x256 ({bytes_4x256})"
     );
 
-    // 1. When 4x507 fits verbatim, verbatim batch is returned untouched (exact `batch_digest`).
+    // 1. When 4x507 fits verbatim, the batch's rows are returned untouched.
     let verbatim = select_fitting_batch(
         std::slice::from_ref(&long_batch),
         &layout,
@@ -1890,7 +1899,10 @@ fn select_fitting_batch_trims_long_prefix_before_halving_row_count() {
         |_, _| 0,
     )
     .expect("verbatim 4x507 must fit");
-    assert_eq!(batch_digest(&verbatim), batch_digest(&long_batch));
+    assert_eq!(
+        rows_by_request(&verbatim.rows),
+        rows_by_request(&long_batch.rows)
+    );
 
     // 2. Under tighter budget (`bytes_4x256 < bytes_4x507`), `select_fitting_batch` with
     //    `prefer_verbatim = false` preserves all 4 rows (`B = 4 -> B/2 = 2`) by trimming
@@ -1909,7 +1921,12 @@ fn select_fitting_batch_trims_long_prefix_before_halving_row_count() {
     )
     .expect("prefix-trimmed 4-row batch must fit");
     assert_eq!(preserved_b4.rows.len(), 4);
-    for (orig, trimmed) in long_batch.rows.iter().zip(&preserved_b4.rows) {
+    for trimmed in &preserved_b4.rows {
+        let orig = long_batch
+            .rows
+            .iter()
+            .find(|row| row.request_id == trimmed.request_id)
+            .expect("a trimmed row of the batch");
         assert_eq!(trimmed.prefix_tokens.len(), 256);
         assert_eq!(trimmed.step_tokens, orig.step_tokens);
         assert_eq!(trimmed.followup_tokens, orig.followup_tokens);
@@ -1935,9 +1952,14 @@ fn select_fitting_batch_trims_long_prefix_before_halving_row_count() {
     // 2b. Under the exact same tight budget with `prefer_verbatim = true` (cross-epoch succession
     //     comparing against a predecessor's published `GoldenRef`), narrowing to 2 verbatim rows
     //     strictly beats trimming 4 rows so `is_verbatim_row_prefix` stays true and `NumericGate`
-    //     comparison is preserved instead of forcing `Uncompared("rebuilding GoldenRef")`.
+    //     comparison is preserved instead of forcing `Uncompared("rebuilding GoldenRef")`. The
+    //     successor selects from the batch its predecessor published, which a plan lays out in
+    //     the canonical order of its rows.
+    let published = CalibratedPlan::build(&long_batch, &shape, 64)
+        .unwrap()
+        .batch;
     let succession_verbatim = select_fitting_batch(
-        std::slice::from_ref(&long_batch),
+        std::slice::from_ref(&published),
         &layout,
         &shape,
         BatchLimits {
@@ -1951,7 +1973,7 @@ fn select_fitting_batch_trims_long_prefix_before_halving_row_count() {
     .expect("verbatim 2-row prefix must fit under succession budget");
     assert_eq!(succession_verbatim.rows.len(), 2);
     assert!(
-        is_verbatim_row_prefix(&succession_verbatim, &long_batch),
+        is_verbatim_row_prefix(&succession_verbatim, &published),
         "succession selection must preserve verbatim row prefix over token trimming"
     );
 
@@ -2003,8 +2025,8 @@ fn select_fitting_batch_trims_long_prefix_before_halving_row_count() {
     .expect("verbatim 4-row batch must fit");
     assert_eq!(prefer_verbatim.seq, short_verbatim.seq);
     assert_eq!(
-        batch_digest(&prefer_verbatim),
-        batch_digest(&short_verbatim)
+        rows_by_request(&prefer_verbatim.rows),
+        rows_by_request(&short_verbatim.rows)
     );
 
     // 5. Prefill rows keep their contiguous trailing window (preserving the prompt's trailing
@@ -2215,7 +2237,10 @@ fn offline_diagnostic_bytes_fit_within_budget_via_compact_poison_guards() {
     )
     .expect("16-row batch must fit with compact PoisonPool guards plus diagnostic scratch");
     assert_eq!(selected.rows.len(), 16);
-    assert_eq!(batch_digest(&selected), batch_digest(&batch));
+    assert_eq!(
+        rows_by_request(&selected.rows),
+        rows_by_request(&batch.rows)
+    );
 
     let arena_budget = tight_avail - (fixed_plus_region + diag_bytes);
     let chosen_poison = build_poison_layout(&layout, &plan.full.pages, Some(arena_budget));
@@ -2289,12 +2314,13 @@ fn multi_row_calibration_halves_bisect_rows_two_ways_and_split_prefill_chunks() 
     let plan = CalibratedPlan::build(&batch, &shape, 64).expect("build 8-row decode plan");
 
     // Eight row indices take three bits: the lowest parts even rows from odd ones, the highest
-    // the first four rows from the last four.
+    // the first four rows from the last four. The halves of the middle, odd bit run their rows
+    // in descending order.
     assert_eq!(plan.bisections.len(), 3);
     let (interleaved, contiguous) = (&plan.bisections[0], &plan.bisections[2]);
     assert_eq!(interleaved.kind, BisectionKind::RowBit { bit: 0 });
-    assert_eq!(plan.bisections[1].halves[0].active_slots, vec![1, 2, 5, 6]);
-    assert_eq!(plan.bisections[1].halves[1].active_slots, vec![3, 4, 7, 8]);
+    assert_eq!(plan.bisections[1].halves[0].active_slots, vec![6, 5, 2, 1]);
+    assert_eq!(plan.bisections[1].halves[1].active_slots, vec![8, 7, 4, 3]);
     assert_eq!(interleaved.halves[0].active_slots, vec![1, 3, 5, 7]);
     assert_eq!(interleaved.halves[1].active_slots, vec![2, 4, 6, 8]);
     assert_eq!(contiguous.kind, BisectionKind::RowBit { bit: 2 });
@@ -2669,7 +2695,10 @@ fn replay_content_fits_what_the_candidate_room_leaves_down_to_the_smallest_real_
 
     // With no room left for a candidate the whole real batch is replayed verbatim.
     let unnarrowed = select(whole).expect("the whole batch fits its own bytes");
-    assert_eq!(unnarrowed.rows, batch.rows);
+    assert_eq!(
+        rows_by_request(&unnarrowed.rows),
+        rows_by_request(&batch.rows)
+    );
 
     // Every arena unit of room left for the candidate narrows what remains for the content.
     for room in (0..=whole).step_by(unit as usize) {
@@ -4659,7 +4688,8 @@ fn calibration_batches_join_in_their_widest_form_the_pinned_ranks_hold() {
         distinct_decode_batch(2, 4),
         // The pinned batch's own sequence number: it is already calibrated as the pinned batch.
         distinct_decode_batch(1, 4),
-        // More rows than the pinned plan has slots: joins as its widest row prefix that fits.
+        // More rows than the pinned plan has slots: joins as the widest prefix of its rows, in the
+        // order a plan replays them, that fits.
         distinct_decode_batch(3, 8),
         long,
         distinct_decode_batch(5, 4),
@@ -4674,8 +4704,13 @@ fn calibration_batches_join_in_their_widest_form_the_pinned_ranks_hold() {
 
     let unbounded = calibration_batches(&batches, &pinned, &shape, page, usize::MAX, everything);
     assert_eq!(chosen(&unbounded), vec![(2, 4), (3, 4), (5, 4)]);
-    assert_eq!(unbounded[0].batch, batches[0]);
-    assert!(is_verbatim_row_prefix(&unbounded[1].batch, &batches[2]));
+    assert_eq!(unbounded[0].batch.seq, batches[0].seq);
+    assert_eq!(
+        rows_by_request(&unbounded[0].batch.rows),
+        rows_by_request(&batches[0].rows)
+    );
+    let widest = CalibratedPlan::build(&batches[2], &shape, page).unwrap();
+    assert!(is_verbatim_row_prefix(&unbounded[1].batch, &widest.batch));
 
     // The calibrated batches stay within the replay token budget together: once the pinned
     // batch and sequences 2 and 3 are counted, sequence 5 has room for two of its rows only.
@@ -5091,7 +5126,8 @@ fn calibration_divisions_part_every_two_rows_whatever_their_order() {
         "the two fixed divisions measured the step for some row orders and missed it for others"
     );
 
-    // The plans of a real batch are those divisions, in the batch's own slots.
+    // The plans of a real batch are those divisions, in the batch's own slots, with the halves of
+    // odd bits running their rows in descending order.
     let plan = CalibratedPlan::build(&sample_multi_row_batch(1100, 5), &test_shape(8), 16).unwrap();
     let slots: Vec<Vec<Vec<u32>>> = plan
         .bisections
@@ -5108,8 +5144,185 @@ fn calibration_divisions_part_every_two_rows_whatever_their_order() {
         slots,
         vec![
             vec![vec![1, 3, 5], vec![2, 4]],
-            vec![vec![1, 2, 5], vec![3, 4]],
+            vec![vec![5, 2, 1], vec![4, 3]],
             vec![vec![1, 2, 3, 4], vec![5]],
         ]
     );
+}
+
+/// Real rows of different prompt lengths, two of them with the same content, whose prefill
+/// tokens exceed one 64-token chunk of [`test_shape`] together, so the order of the rows decides
+/// how a batched prefill packs them.
+fn prompts_of_mixed_lengths() -> Vec<ReplayRow> {
+    let mut rows: Vec<ReplayRow> = (0..11_u32)
+        .map(|prompt| {
+            let len = 5 + (prompt * 7) % 13;
+            let tokens: Vec<u32> = (0..len).map(|t| (prompt * 3 + t * 7) % 15 + 1).collect();
+            sample_row(
+                u64::from(prompt) + 1,
+                &[],
+                &tokens,
+                &[],
+                ReplayKind::Prefill,
+            )
+        })
+        .collect();
+    let mut repeated = rows[4].clone();
+    repeated.request_id = 12;
+    rows.push(repeated);
+    rows
+}
+
+/// Deterministic arrival orders of `count` rows: as recorded, reversed, rotated, even positions
+/// before odd ones, and a Fisher-Yates shuffle driven by a fixed linear congruential sequence.
+fn arrival_orders(count: usize) -> Vec<Vec<usize>> {
+    let recorded: Vec<usize> = (0..count).collect();
+    let reversed: Vec<usize> = recorded.iter().rev().copied().collect();
+    let rotated: Vec<usize> = (0..count).map(|index| (index + 5) % count).collect();
+    let interleaved: Vec<usize> = (0..count).step_by(2).chain((1..count).step_by(2)).collect();
+    let mut shuffled = recorded.clone();
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    for index in (1..count).rev() {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        shuffled.swap(index, (state >> 33) as usize % (index + 1));
+    }
+    vec![recorded, reversed, rotated, interleaved, shuffled]
+}
+
+/// The verdict on a candidate depends on the rows of real traffic the sanitizer replays, not on
+/// the order their requests arrived in: the same rows, recorded in any order, are selected,
+/// narrowed, replayed, calibrated and judged alike, to the bit. The simulated model's logits of
+/// a row depend on the rows beside it in each step and on how many rows a step holds, as a real
+/// kernel's rounding does, so a replay laid out in arrival order would calibrate a different
+/// bound for each order.
+#[test]
+fn the_same_rows_are_judged_alike_whatever_order_they_arrived_in() {
+    let shape = test_shape(16);
+    let layout = test_cache_layout(64, 4);
+    let rows = prompts_of_mixed_lengths();
+
+    let mut golden = SimulatedModel::new(16);
+    golden.batch_jitter = 0.002;
+    golden.cross_talk = 0.03;
+    let mut candidate = golden.clone();
+    candidate.drift_logit = 0.01;
+
+    let mut judged = BTreeSet::new();
+    let mut replayed = BTreeSet::new();
+    for order in arrival_orders(rows.len()) {
+        let batch = ReplayBatch {
+            seq: 40,
+            rows: order.iter().map(|&index| rows[index].clone()).collect(),
+        };
+        // A row cap below the batch narrows it, so which rows are kept is part of the verdict.
+        let selected = select_fitting_batch(
+            std::slice::from_ref(&batch),
+            &layout,
+            &shape,
+            BatchLimits {
+                max_replay_tokens: 8192,
+                max_rows_cap: Some(8),
+                avail_bytes: u64::MAX,
+                prefer_verbatim: false,
+            },
+            |_, _| 0,
+        )
+        .expect("eight rows fit");
+        let plan = CalibratedPlan::build(&selected, &shape, layout.positions).unwrap();
+        replayed.insert(batch_digest(&plan.batch));
+
+        let (metrics, verdict, calibrated) = drive_candidate_verification(
+            &mut golden,
+            &mut candidate,
+            &plan,
+            DEFAULT_SANITIZER_TOLERANCE,
+        )
+        .unwrap();
+        assert!(calibrated, "a drifting candidate is calibrated against");
+        assert!(
+            metrics.eps_nat_max > 0.0,
+            "calibration measured natural noise"
+        );
+        judged.insert((
+            metrics.d_max.to_bits(),
+            metrics.d_mean.to_bits(),
+            metrics.eps_nat_max.to_bits(),
+            metrics.eps_nat_mean.to_bits(),
+            format!("{verdict:?}"),
+        ));
+    }
+    assert_eq!(replayed.len(), 1, "every order replays the same rows");
+    assert_eq!(judged.len(), 1, "every order is judged alike: {judged:?}");
+}
+
+/// A [`ReplaySide`] that records, for each row of the full batch, every position it takes among
+/// the rows of the decode steps it runs in.
+struct PositionRecorder {
+    model: SimulatedModel,
+    positions: BTreeMap<usize, BTreeSet<usize>>,
+}
+
+impl ReplaySide for PositionRecorder {
+    fn start(&mut self, plan: &ReplayPlan) -> Result<()> {
+        self.model.start(plan)
+    }
+
+    fn step(&mut self, plan: &ReplayPlan, index: usize) -> Result<Option<StepOutputs>> {
+        let step = &plan.steps[index];
+        if plan.buckets[step.bucket].is_decode() {
+            for (position, &slot) in step.columns.slots.iter().enumerate() {
+                let row = plan.slot_full_row(slot).expect("a slot of the plan");
+                self.positions.entry(row).or_default().insert(position);
+            }
+        }
+        self.model.step(plan, index)
+    }
+
+    fn force(&mut self, slot: u32, futures: &[u32]) -> Result<()> {
+        self.model.force(slot, futures)
+    }
+
+    fn verify_poison(&mut self) -> Result<Option<PoisonTampering>> {
+        self.model.verify_poison()
+    }
+}
+
+/// A row's logits vary with its position in a step, so calibration replays every row of a batch
+/// of three or more rows at two different positions at least: the full batch and its halves
+/// together never pin a row to one place. (A two-row batch has one-row halves, so its first row
+/// has only one place to run in.)
+#[test]
+fn calibration_runs_every_row_at_two_positions_at_least() {
+    let shape = test_shape(32);
+    for rows in 3..=17 {
+        let plan = CalibratedPlan::build(&sample_multi_row_batch(50, rows), &shape, 16).unwrap();
+        let mut golden = PositionRecorder {
+            model: SimulatedModel::new(16),
+            positions: BTreeMap::new(),
+        };
+        golden.model.batch_jitter = 0.002;
+        let mut candidate = golden.model.clone();
+        candidate.drift_logit = 0.01;
+
+        let (_, _, calibrated) = drive_candidate_verification(
+            &mut golden,
+            &mut candidate,
+            &plan,
+            DEFAULT_SANITIZER_TOLERANCE,
+        )
+        .unwrap();
+        assert!(
+            calibrated,
+            "{rows} rows: a drifting candidate is calibrated against"
+        );
+        assert_eq!(golden.positions.len(), rows, "{rows} rows");
+        for (row, positions) in &golden.positions {
+            assert!(
+                positions.len() >= 2,
+                "row {row} of {rows} runs only at positions {positions:?}"
+            );
+        }
+    }
 }
