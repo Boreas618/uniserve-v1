@@ -18,6 +18,7 @@ use storage::runtime;
 use super::super::entry::Entry;
 use super::super::package::Fault;
 use super::super::{Error, Scheduler};
+use super::precopy::HolderBacking;
 
 /// The rejection of a waiting request the deployment's schedule named in its `reject`.
 const REJECTED: &str = "the deployment's schedule rejected the request while it waited";
@@ -712,13 +713,27 @@ impl Scheduler {
             .is_some_and(|lend| self.has_active_follow_for(lend))
     }
 
-    /// Whether waiting request `id` is a continuation whose holder's slot row lies past its
-    /// group's step-page-backed slots ([`Scheduler::holder_past_mapped_slots`]).
-    fn awaits_step_pages(&self, id: RequestId) -> bool {
-        self.requests
+    /// Whether waiting request `id` is a continuation whose holder's slot row lies in a step-page
+    /// chunk its group's ranks do not all map ([`Scheduler::holder_backing`]). The engine is
+    /// asked to map the chunk the row lies in, once until it states the chunk mapped
+    /// ([`Scheduler::ask_step_chunk`]), so the continuation waits for exactly that chunk.
+    fn awaits_step_pages(&mut self, id: RequestId) -> bool {
+        let Some(backing) = self
+            .requests
             .get(&id)
             .and_then(|entry| entry.input.lend.as_ref())
-            .is_some_and(|lend| self.holder_past_mapped_slots(lend))
+            .map(|lend| self.holder_backing(lend))
+        else {
+            return false;
+        };
+        if let HolderBacking::Unmapped {
+            home,
+            chunk: Some(chunk),
+        } = backing
+        {
+            self.ask_step_chunk(home, chunk);
+        }
+        backing.waits()
     }
 
     /// Worker-group index of an already-attached follower holder that waiting continuation `id`
@@ -964,14 +979,12 @@ impl Scheduler {
             return Entering::Waits;
         }
         // A holder attached before the group's step-page-backed slots were stated (an epoch
-        // update's pre-copy, which precedes the promotion) may hold a slot row past them. Its
-        // continuation waits here, with its holder, until the engine mapped the row's step
-        // pages and stated them (the `slots` region's next resize): the step that reads that
-        // answer admits it.
-        if lend
-            .as_ref()
-            .is_some_and(|lend| self.holder_past_mapped_slots(lend))
-        {
+        // update's pre-copy, which precedes the promotion) may hold a slot row whose step-page
+        // chunk the ranks do not map. Its continuation waits here, with its holder, and the
+        // engine is asked to map exactly that chunk (an exact demand of the chunk's bytes, which
+        // the Storage Server answers from what the leaving epoch gives back); the step that
+        // reads the engine's statement of the mapped chunks (`Message::StepChunks`) admits it.
+        if self.awaits_step_pages(id) {
             return Entering::Waits;
         }
         let mut holder = lend.as_ref().and_then(|lend| self.adopt(lend));

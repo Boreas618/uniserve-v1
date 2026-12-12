@@ -1624,13 +1624,15 @@ impl WeightBinding {
                 OperatedReply::Unit
             }
             Op::GrowStepPages => OperatedReply::Count(self.grow_step_pages_here()?),
-            Op::ReleaseStepPages => {
-                let (devices, bytes) = self.release_step_pages_here()?;
+            Op::MapStepChunks { groups, chunks } => {
+                self.map_step_chunks_here(&groups, &chunks)?;
+                OperatedReply::Unit
+            }
+            Op::ReleaseStepChunks { groups, chunks } => {
+                let (devices, bytes) = self.release_step_chunks_here(&groups, &chunks)?;
                 OperatedReply::StepReleased { devices, bytes }
             }
-            Op::MappedStepSlots { groups } => {
-                OperatedReply::Count(self.mapped_step_slots_here(&groups))
-            }
+            Op::StepChunks { groups } => OperatedReply::StepChunks(self.step_chunks_here(&groups)),
             Op::LoweredLimits { fractions } => {
                 OperatedReply::LoweredLimits(self.lowered_here(&fractions)?)
             }

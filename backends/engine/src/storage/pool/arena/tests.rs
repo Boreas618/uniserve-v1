@@ -1,4 +1,4 @@
-use std::sync::{Arc, Barrier};
+use std::sync::Arc;
 use std::time::Duration;
 
 use super::dual::DualShell;
@@ -495,10 +495,11 @@ fn dual_plan_restore_parts_skips_retained_parked_and_foreign_slots() {
     assert_eq!(after_grows, vec![0, 1, 2, 3, 4, 5, 6, 7]);
 }
 
-/// Chunked VMM step pages advance `Extent::step_end` and `Arena::classify_range` strictly with the
-/// mapped leading prefix, rejecting accesses into unmapped trailing chunks until mapped.
+/// Step-page chunks map and release on their own, in any order: `Arena::classify_range` accepts
+/// exactly the bytes of mapped chunks, `Extent::step_end` follows the highest mapped chunk, and a
+/// released chunk maps again at the same addresses.
 #[test]
-fn chunked_step_pages_bounds_and_extent_advance_monotonically() {
+fn step_chunks_map_and_release_independently_in_any_order() {
     use proto::config::WriteProtection;
 
     use super::StepLayout;
@@ -521,125 +522,105 @@ fn chunked_step_pages_bounds_and_extent_advance_monotonically() {
         },
     )
     .unwrap();
-
     let step_start = arena.step_va_start();
     let extent = arena.extent();
-    assert_eq!(extent.step_end(), step_start + chunk);
-    assert_eq!(arena.classify_range(step_start, chunk), Some(false));
-    assert_eq!(
-        arena.classify_range(step_start + chunk, chunk),
-        None,
-        "unmapped chunk 1 must be rejected"
-    );
-
-    // Off-hotpath pre-mapping up to 3 chunks: chunks 0..3 accessible, chunk 3 still refused.
     let handle = arena.step_grow_handle().unwrap();
-    assert_eq!(handle.map_to(3, None).unwrap(), 2);
-    assert_eq!(extent.step_end(), step_start + 3 * chunk);
-    assert_eq!(arena.classify_range(step_start, 3 * chunk), Some(false));
+    let at = |index: u64| step_start + index * chunk;
+
+    assert_eq!(handle.mapped(), vec![0]);
+    assert_eq!(extent.step_end(), at(1));
+
+    // Chunk 2 maps without chunk 1: its bytes are reachable, chunk 1's are not.
+    assert_eq!(handle.map(&[2], None).unwrap(), 1);
+    assert_eq!(handle.mapped(), vec![0, 2]);
+    assert_eq!(extent.step_end(), at(3));
+    assert_eq!(arena.classify_range(at(2), chunk), Some(false));
     assert_eq!(
-        arena.classify_range(step_start + 3 * chunk, chunk),
+        arena.classify_range(at(1), chunk),
         None,
-        "unmapped chunk 3 must remain rejected"
+        "unmapped chunk 1 is refused"
+    );
+    assert_eq!(
+        arena.classify_range(at(1), 2 * chunk),
+        None,
+        "a range across an unmapped chunk is refused"
     );
 
-    // Pre-mapping remaining chunk 3 covers the full span cleanly.
-    let mapped_now = handle.map_to(4, None).unwrap();
-    assert_eq!(mapped_now, 1);
-    assert_eq!(handle.mapped_chunks(), 4);
-    assert_eq!(extent.step_end(), step_start + 4 * chunk);
-    assert_eq!(arena.classify_range(step_start, 4 * chunk), Some(false));
-    assert_eq!(arena.classify_range(step_start + 4 * chunk, 1), None);
+    // Chunk 0 releases while chunk 2 stays: the bound stays at chunk 2's end.
+    assert_eq!(handle.release(&[0]).unwrap(), (1, chunk));
+    assert_eq!(handle.mapped(), vec![2]);
+    assert_eq!(handle.mapped_bytes(), chunk);
+    assert_eq!(extent.step_end(), at(3));
+    assert_eq!(arena.classify_range(at(0), chunk), None);
+    assert_eq!(arena.classify_range(at(2), chunk), Some(false));
 
-    // Releasing idle step pages (`Drain` idle) must wait for any live `Extent::lease()` (even when
-    // KV extent is `0`) to drop before unmapping, then reset `mapped_chunks` to `0` and
-    // `Extent::step_end` to `step_start`, while preserving the VA span for transparent re-mapping.
-    let zero_cancel = std::sync::Arc::new(crate::process::control::host::CancelSignal::default());
-    let zero_extent = Extent::new(0, None, Some(std::sync::Arc::clone(&zero_cancel)));
-    let zero_lease = zero_extent.lease().unwrap();
-    let zero_extent_bg = zero_extent.clone();
-    let (zero_tx, zero_rx) = crossbeam_channel::bounded(1);
-    let zero_waiter = std::thread::spawn(move || {
-        let _ = zero_tx.send(zero_extent_bg.wait_all_returned());
-    });
-    assert!(
-        matches!(
-            zero_rx.recv_timeout(Duration::from_millis(20)),
-            Err(crossbeam_channel::RecvTimeoutError::Timeout)
-        ),
-        "wait_all_returned must also track leases acquired at KV extent 0"
-    );
-    zero_cancel.trigger();
-    assert!(
-        zero_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("wait_all_returned must wake immediately on epoch cancellation")
-            .is_err()
-    );
-    zero_waiter.join().unwrap();
-    drop(zero_lease);
-    zero_extent.wait_all_returned().unwrap();
+    // Releasing it again releases nothing; it maps again at the same addresses.
+    assert_eq!(handle.release(&[0]).unwrap(), (0, 0));
+    assert_eq!(handle.map(&[0, 3], None).unwrap(), 2);
+    assert_eq!(handle.mapped(), vec![0, 2, 3]);
+    assert_eq!(extent.step_end(), at(4));
 
-    let active_lease = extent.lease().unwrap();
-    let started = Arc::new(Barrier::new(2));
+    // Releasing the highest chunk lowers the bound to the next mapped one.
+    assert_eq!(handle.release(&[3, 2]).unwrap(), (2, 2 * chunk));
+    assert_eq!(handle.mapped(), vec![0]);
+    assert_eq!(extent.step_end(), at(1));
+}
+
+/// A step-chunk release waits for the launches leased before it, and for them alone: a launch
+/// leased after the release began does not hold it back, so a worker that keeps launching steps
+/// of other rows never delays the release.
+#[test]
+fn a_step_chunk_release_waits_for_the_launches_before_it_alone() {
+    use proto::config::WriteProtection;
+
+    use super::StepLayout;
+
+    let chunk = super::super::layout::MAX_ALIGN;
+    let step_layout = StepLayout {
+        total_bytes: 2 * chunk,
+        chunk_lengths: vec![chunk; 2],
+        initial_chunks: None,
+    };
+    let arena = Arena::meta_with_step_layout(
+        2,
+        chunk,
+        &step_layout,
+        ArenaProtection {
+            mode: WriteProtection::Off,
+            initial_rw_segments: None,
+            rw_warm_segments: None,
+            defer_shared_prefix: None,
+        },
+    )
+    .unwrap();
+    let extent = arena.extent();
+    let handle = arena.step_grow_handle().unwrap();
+
+    let before = extent.lease().unwrap();
     let (done_tx, done_rx) = crossbeam_channel::bounded(1);
-    let release_handle = handle.clone();
-    let started_bg = Arc::clone(&started);
+    let releasing = handle.clone();
     let releaser = std::thread::spawn(move || {
-        started_bg.wait();
-        let res = release_handle.release_all();
-        let _ = done_tx.send(res);
+        let _ = done_tx.send(releasing.release(&[1]));
     });
-    started.wait();
     assert!(
         matches!(
-            done_rx.recv_timeout(Duration::from_millis(20)),
+            done_rx.recv_timeout(Duration::from_millis(50)),
             Err(crossbeam_channel::RecvTimeoutError::Timeout)
         ),
-        "release_all must wait for live Extent::lease() before completing"
+        "the release waits for the launch leased before it"
     );
-    drop(active_lease);
-    let (released_chunks, released_bytes) = done_rx
+    // The flag drops before the wait, so a row of the chunk staged from now on is refused.
+    assert!(!handle.is_mapped(1));
+    let after = extent.lease().unwrap();
+    drop(before);
+    let released = done_rx
         .recv_timeout(Duration::from_secs(5))
-        .unwrap()
+        .expect("a launch leased after the release began does not hold it back")
         .unwrap();
     releaser.join().unwrap();
-    assert_eq!(released_chunks, 4);
-    assert_eq!(released_bytes, 4 * chunk);
-    assert_eq!(handle.mapped_chunks(), 0);
-    assert_eq!(handle.mapped_bytes(), 0);
-    assert_eq!(extent.step_end(), step_start);
-    assert_eq!(
-        arena.classify_range(step_start, chunk),
-        None,
-        "released chunk 0 must be rejected until demand-mapped again"
-    );
-    // Repeat release is an idempotent no-op.
-    assert_eq!(handle.release_all().unwrap(), (0, 0));
-
-    // Re-mapping off the hot path after rollback restores access monotonically.
-    assert_eq!(handle.map_to(2, None).unwrap(), 2);
-    assert_eq!(handle.mapped_chunks(), 2);
-    assert_eq!(extent.step_end(), step_start + 2 * chunk);
-    assert_eq!(arena.classify_range(step_start, 2 * chunk), Some(false));
-    assert_eq!(arena.classify_range(step_start + 2 * chunk, chunk), None);
-
-    // Non-prefix residual recovery (Defect 4b): if chunk 0 unmapped while chunks 1 and 3
-    // remained mapped after a partial release failure, the published prefix stays `0` (never
-    // exposing unmapped chunk 0) while a retry `release_all` scan with `current == 0` still finds
-    // and releases residual chunks `[1, 3]`.
-    let residual = [false, true, false, true];
-    assert_eq!(
-        super::split::contiguous_mapped_prefix(4, |i| residual[i]),
-        0,
-        "hole at chunk 0 must keep published prefix at 0"
-    );
-    assert_eq!(
-        super::split::collect_step_release_chunks(0, 4, |i| residual[i]),
-        vec![1, 3],
-        "retry release_all with current == 0 must still harvest non-prefix residual chunks"
-    );
-    assert_eq!(super::split::contiguous_mapped_prefix(4, |i| i < 2), 2);
+    assert_eq!(released, (1, chunk));
+    assert_eq!(handle.mapped(), vec![0]);
+    drop(after);
 }
 
 /// `DualShell::table_segments_for` budgets `Mutable` table segments to its layout-derived
@@ -932,106 +913,6 @@ fn dual_prepare_and_commit_keep_pool_live_prefix_unchanged_until_commit() {
     assert!(gate_b.try_lock().is_err());
     drop(guard);
     assert!(gate_b.try_lock().is_ok());
-}
-
-/// Regression for MNNVL `E02`/`E04`/`E06` 60s `split.rs:498` self-deadlock:
-/// `StepGrowHandle::release_all` MUST NOT hold `StepChunkState::gate` while awaiting
-/// `Extent::wait_all_returned`, must never transiently zero `step_end()` / `mapped_chunks()`
-/// while a live lease exists, yields concurrent off-hotpath `map_to` cleanly, and unmaps every
-/// mapped chunk once the lease drops.
-#[test]
-fn step_release_all_drops_gate_while_waiting_for_in_flight_leases() {
-    use std::sync::atomic::Ordering;
-    use std::sync::{Arc, Barrier};
-
-    use super::StepLayout;
-
-    let chunk = super::super::layout::MAX_ALIGN;
-    let step_layout = StepLayout {
-        total_bytes: 4 * chunk,
-        chunk_lengths: vec![chunk; 4],
-        initial_chunks: Some(1),
-    };
-    let arena =
-        Arena::meta_with_step_layout(4, chunk, &step_layout, ArenaProtection::default()).unwrap();
-    let handle = arena.step_grow_handle().expect("chunked step handle");
-    let extent = arena.extent();
-
-    // Hold a live forward lease on `extent` so `release_all` must wait outside `gate`
-    // without ever transiently zeroing `extent.step_end()` or `handle.mapped_chunks()`.
-    let lease = extent.lease().expect("live forward lease");
-    let step_base = arena.step_va_start();
-    assert_eq!(extent.step_end(), step_base + chunk);
-    assert_eq!(handle.mapped_chunks(), 1);
-
-    let stop_probe = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let saw_zero_dip = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stop_probe_bg = Arc::clone(&stop_probe);
-    let saw_zero_dip_bg = Arc::clone(&saw_zero_dip);
-    let probe_extent = extent.clone();
-    let probe_handle = handle.clone();
-    let probe = std::thread::spawn(move || {
-        while !stop_probe_bg.load(Ordering::Acquire) {
-            if probe_extent.step_end() <= step_base || probe_handle.mapped_chunks() == 0 {
-                saw_zero_dip_bg.store(true, Ordering::Release);
-            }
-            std::hint::spin_loop();
-        }
-    });
-
-    let started = Arc::new(Barrier::new(2));
-    let started_bg = Arc::clone(&started);
-    let handle_bg = handle.clone();
-    let releaser = std::thread::spawn(move || {
-        started_bg.wait();
-        handle_bg.release_all()
-    });
-    started.wait();
-
-    // Wait deterministically until `release_all` has dropped `gate` and parked in
-    // `Extent::wait_all_returned` before testing concurrent off-hotpath `map_to`.
-    let wait_enter = std::time::Instant::now();
-    while !handle.is_waiting_for_leases() {
-        assert!(
-            wait_enter.elapsed() < Duration::from_secs(2),
-            "release_all never entered wait_all_returned"
-        );
-        std::hint::spin_loop();
-    }
-    assert_eq!(handle.mapped_chunks(), 1);
-    assert_eq!(extent.step_end(), step_base + chunk);
-
-    // Off-hotpath pre-mapping must yield cleanly without deadlocking behind `release_all`.
-    let map_started = std::time::Instant::now();
-    assert_eq!(
-        handle
-            .map_to(4, None)
-            .expect("off-hotpath map_to yields while release_all is active"),
-        0
-    );
-    assert!(
-        map_started.elapsed() < Duration::from_millis(500),
-        "map_to stalled behind release_all: {:?}",
-        map_started.elapsed()
-    );
-
-    stop_probe.store(true, Ordering::Release);
-    probe.join().expect("probe thread joined");
-    assert!(
-        !saw_zero_dip.load(Ordering::Acquire),
-        "step_end() and mapped_chunks() must never dip to zero while a forward lease is live"
-    );
-
-    // Dropping the live forward lease wakes `release_all_within` immediately and unmaps chunk 0.
-    drop(lease);
-    let (released_chunks, released_bytes) = releaser
-        .join()
-        .expect("releaser thread joined")
-        .expect("release_all succeeds once lease returns");
-    assert_eq!(released_chunks, 1);
-    assert_eq!(released_bytes, chunk);
-    assert_eq!(handle.mapped_chunks(), 0);
-    assert_eq!(extent.step_end(), step_base);
 }
 
 /// First-principles dual-arena working-set sizing (`dual_rw_working_segments`): derives `kv_rw`

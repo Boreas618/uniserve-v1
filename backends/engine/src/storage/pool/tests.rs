@@ -1209,12 +1209,11 @@ fn off_mode_disables_kv_and_table_dual_mapping_on_gpu() {
     );
 }
 
-/// `KvStorage::sync_entries` NEVER performs on-demand step-page VMM mapping on the inference
-/// worker hot path: it accepts appended KV precopy, overwritten clears (`pages: &[]`), and
-/// overwritten placements within already pre-mapped slots (`1..=mapped_step_slots()`), explicitly
-/// refuses any unmapped overwritten slot with `Error::Invalid` without mutating `mapped_chunks()`
-/// or `extent().step_end()`, and succeeds with zero hot-path mapping once chunks are pre-mapped
-/// off the hot path via `StepGrowHandle::map_to`.
+/// `KvStorage::sync_entries` never maps step pages on the inference worker thread: it accepts
+/// appended KV pre-copy, overwritten clears (`pages: &[]`) and overwritten placements on a slot
+/// whose own chunk is mapped, refuses a placement on a slot whose chunk is not mapped with
+/// `Error::Invalid` and maps nothing, and follows chunks that map and release on their own, in
+/// any order, off the hot path (`StepGrowHandle::map`, `StepGrowHandle::release`).
 #[test]
 fn sync_entries_refuses_unmapped_step_slots_without_mapping_and_accepts_premapped_slots() {
     use proto::config::WriteProtection;
@@ -1237,15 +1236,14 @@ fn sync_entries_refuses_unmapped_step_slots_without_mapping_and_accepts_premappe
         write_protection: WriteProtection::Always,
     };
 
-    let full_step_bytes = config.step_pages().bytes();
-    assert!(config.fixed_bytes() >= full_step_bytes);
+    assert!(config.fixed_bytes() >= config.step_pages().bytes());
 
     let mut cache = KvStorage::meta_with_step_chunks(config, Some(1)).unwrap();
     let handle = cache.step_grow_handle().unwrap();
     let chunk_lengths = handle.chunk_lengths().to_vec();
     assert_eq!(chunk_lengths.len(), 3, "20 slots -> 3 chunks (8, 8, 4)");
-    assert_eq!(handle.mapped_chunks(), 1);
-    assert_eq!(cache.mapped_step_slots(), 8);
+    assert_eq!(handle.mapped(), vec![0]);
+    assert_eq!(cache.step_chunks().leading_slots(), 8);
     let (step_start, step_end) = cache.steps();
     assert_eq!(cache.extent().step_end(), step_start + chunk_lengths[0]);
 
@@ -1277,7 +1275,7 @@ fn sync_entries_refuses_unmapped_step_slots_without_mapping_and_accepts_premappe
             None,
         )
         .unwrap();
-    assert_eq!(handle.mapped_chunks(), 1);
+    assert_eq!(handle.mapped(), vec![0]);
 
     // Clearing an overwritten slot (`pages: &[]`) MUST NOT require mapped step chunks.
     cache
@@ -1294,7 +1292,7 @@ fn sync_entries_refuses_unmapped_step_slots_without_mapping_and_accepts_premappe
             None,
         )
         .unwrap();
-    assert_eq!(handle.mapped_chunks(), 1);
+    assert_eq!(handle.mapped(), vec![0]);
 
     // Overwritten placement in pre-mapped slot 5 (chunk 0: slots 1..=8) succeeds with 0 mapping.
     cache
@@ -1311,7 +1309,7 @@ fn sync_entries_refuses_unmapped_step_slots_without_mapping_and_accepts_premappe
             None,
         )
         .unwrap();
-    assert_eq!(handle.mapped_chunks(), 1);
+    assert_eq!(handle.mapped(), vec![0]);
 
     // Overwritten placement in unmapped slot 10 (chunk 1: slots 9..=16) MUST be refused cleanly
     // with `Error::Invalid` and ZERO stealth mapping on the hot path.
@@ -1333,89 +1331,23 @@ fn sync_entries_refuses_unmapped_step_slots_without_mapping_and_accepts_premappe
         matches!(err, crate::error::Error::Invalid(_)),
         "expected Error::Invalid for unmapped step slot, got {err:?}"
     );
-    assert_eq!(handle.mapped_chunks(), 1);
+    assert_eq!(handle.mapped(), vec![0]);
     assert_eq!(cache.extent().step_end(), step_start + chunk_lengths[0]);
 
-    // Pre-map chunk 1 off the hot path (`16` slots covered): slot 10 now succeeds with zero
-    // hot-path mapping while slot 19 (`> 16`) is still refused.
-    assert_eq!(handle.map_to(2, None).unwrap(), 1);
-    assert_eq!(handle.mapped_chunks(), 2);
-    assert_eq!(cache.mapped_step_slots(), 16);
+    // Map chunk 2 alone off the hot path: slot 19 (chunk 2) now succeeds while slot 10 (chunk 1,
+    // below it) is still refused, since chunks map on their own.
+    assert_eq!(handle.map(&[2], None).unwrap(), 1);
+    assert_eq!(handle.mapped(), vec![0, 2]);
     assert_eq!(
-        cache.extent().step_end(),
-        step_start + chunk_lengths[0] + chunk_lengths[1]
+        cache.step_chunks().mapped,
+        std::collections::BTreeSet::from([0, 2])
     );
-
-    cache
-        .sync_entries(
-            [PendingEntry {
-                imported: false,
-                slot: 10,
-                class: ovw_class,
-                position: 0,
-                pages: &state_page,
-                reset: false,
-                writable: true,
-            }],
-            None,
-        )
-        .unwrap();
-    assert_eq!(handle.mapped_chunks(), 2);
-
-    assert!(matches!(
-        cache.sync_entries(
-            [PendingEntry {
-                imported: false,
-                slot: 19,
-                class: ovw_class,
-                position: 0,
-                pages: &state_page,
-                reset: false,
-                writable: true,
-            }],
-            None,
-        ),
-        Err(crate::error::Error::Invalid(_))
-    ));
-    assert_eq!(handle.mapped_chunks(), 2);
-
-    // Pre-mapping chunk 2 covers all 20 slots; releasing idle step pages drops `mapped_step_slots`
-    // to 0 so even slot 1 is refused until off-hotpath pre-mapping restores chunks before resume.
-    assert_eq!(handle.map_to(3, None).unwrap(), 1);
-    assert_eq!(cache.mapped_step_slots(), 20);
     assert_eq!(cache.extent().step_end(), step_end);
-
-    let (released_chunks, released_bytes) = handle.release_all().unwrap();
-    assert_eq!(released_chunks, 3);
-    assert_eq!(released_bytes, full_step_bytes);
-    assert_eq!(handle.mapped_chunks(), 0);
-    assert_eq!(cache.mapped_step_slots(), 0);
-    assert_eq!(cache.extent().step_end(), step_start);
-
-    assert!(matches!(
+    let place = |cache: &mut KvStorage, slot: u32| {
         cache.sync_entries(
             [PendingEntry {
                 imported: false,
-                slot: 1,
-                class: ovw_class,
-                position: 0,
-                pages: &state_page,
-                reset: false,
-                writable: true,
-            }],
-            None,
-        ),
-        Err(crate::error::Error::Invalid(_))
-    ));
-    assert_eq!(handle.mapped_chunks(), 0);
-
-    assert_eq!(handle.map_to(2, None).unwrap(), 2);
-    assert_eq!(cache.mapped_step_slots(), 16);
-    cache
-        .sync_entries(
-            [PendingEntry {
-                imported: false,
-                slot: 10,
+                slot,
                 class: ovw_class,
                 position: 0,
                 pages: &state_page,
@@ -1424,8 +1356,25 @@ fn sync_entries_refuses_unmapped_step_slots_without_mapping_and_accepts_premappe
             }],
             None,
         )
-        .unwrap();
-    assert_eq!(handle.mapped_chunks(), 2);
+    };
+    place(&mut cache, 19).unwrap();
+    assert!(matches!(
+        place(&mut cache, 10),
+        Err(crate::error::Error::Invalid(_))
+    ));
+
+    // Release chunk 0 while chunk 2 stays: slot 5 is refused, slot 19 still succeeds.
+    assert_eq!(handle.release(&[0]).unwrap(), (1, chunk_lengths[0]));
+    assert_eq!(
+        cache.step_chunks().mapped,
+        std::collections::BTreeSet::from([2])
+    );
+    assert!(matches!(
+        place(&mut cache, 5),
+        Err(crate::error::Error::Invalid(_))
+    ));
+    place(&mut cache, 19).unwrap();
+    assert_eq!(handle.mapped(), vec![2]);
 }
 
 #[test]

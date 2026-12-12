@@ -14,6 +14,7 @@ use crate::process::updates::operations::tests::{
     KV_UNITS, Node, SEGMENT_UNITS, UNIT_BYTES, segment,
 };
 use crate::scheduler::Message;
+use crate::storage::pool::StepChunks;
 use testkit::LONG;
 
 /// The epoch whose sessions read what the buffer pool holds, beside the engines of each case.
@@ -1578,7 +1579,9 @@ fn ask_resizes_caps_kv_ro_to_granted_segments_and_rw_to_ro_defers_while_pool_gro
                                     seg_units: SEGMENT_UNITS,
                                 }))
                             }
-                            DataOperation::MappedStepSlots { .. } => OperatedReply::Count(u32::MAX),
+                            DataOperation::StepChunks { .. } => {
+                                OperatedReply::StepChunks(StepChunks::unchunked())
+                            }
                             other => panic!(
                                 "unexpected peer operation (must not migrate Mutable into kv_ro): {other:?}"
                             ),
@@ -1663,17 +1666,17 @@ fn ask_resizes_caps_kv_ro_to_granted_segments_and_rw_to_ro_defers_while_pool_gro
     drop(server);
 }
 
-/// Multi-host regression for P0-1 (`ask_resizes` + `DataOperation::MappedStepSlots`):
-/// When a remote-only DP group (zero local ranks on head) had its step pages released (`0` mapped
-/// slots on peer), `ask_resizes` MUST detect `mapped_step_slots == 0` via peer RPC, trigger
-/// `DataOperation::GrowStepPages`, re-query `MappedStepSlots`, and cap the group's `slots` region
-/// to the peer's actual pre-mapped ceiling (`12`, never the full `64`). When the peer already has
-/// pre-mapped slots (`20`), `ask_resizes` MUST cap `slots` in a single query without invoking
-/// `GrowStepPages`.
+/// A group whose ranks all lie on a peer process bounds its `slots` region by the step-page
+/// chunks the peer maps (`DataOperation::StepChunks`): when the peer maps no chunk, `ask_resizes`
+/// first has it map what fits (`DataOperation::GrowStepPages`) and bounds `slots` to the leading
+/// slots the chunks then back (`16`, never the region's `64`); when the peer maps chunks with a
+/// gap, the bound is the run before the gap (`24`) and nothing is grown. Either way the
+/// scheduler is told the chunks the peer maps (`Message::StepChunks`), the gap's chunk included.
 #[test]
-fn ask_resizes_queries_peer_mapped_step_slots_grows_remote_group_and_caps_slots() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+fn ask_resizes_bounds_a_remote_group_s_slots_by_the_chunks_its_peer_maps() {
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use storage::runtime::{self, Class, Group, GroupId, Medium, Open, Region};
     use testkit::serving::{DEPLOYMENT, StorageServer};
@@ -1758,11 +1761,16 @@ fn ask_resizes_queries_peer_mapped_step_slots_grows_remote_group_and_caps_slots(
     let (_, opened) = head.session().expect("session");
     let slots_num = opened.regions[1].0;
 
-    // Peer starts at 0 mapped step slots (after `release_step_pages()`); `GrowStepPages` maps
-    // only 12 slots under peer GPU quota.
-    let peer_slots = Arc::new(AtomicU32::new(0));
+    // The peer maps no chunk of eight slots at first, as once its epoch gave every chunk back
+    // to an update's other side; `GrowStepPages` maps the two its GPU quota holds.
+    let stated = |mapped: &BTreeSet<u32>| StepChunks {
+        slots_per_chunk: 8,
+        total: 8,
+        mapped: mapped.clone(),
+    };
+    let peer_chunks = Arc::new(Mutex::new(BTreeSet::new()));
     let grow_calls = Arc::new(AtomicUsize::new(0));
-    let peer_slots_bg = Arc::clone(&peer_slots);
+    let peer_chunks_bg = Arc::clone(&peer_chunks);
     let grow_calls_bg = Arc::clone(&grow_calls);
 
     let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
@@ -1776,14 +1784,14 @@ fn ask_resizes_queries_peer_mapped_step_slots_grows_remote_group_and_caps_slots(
             match request {
                 MainProcessRequest::Data { operation } => {
                     let reply = match operation {
-                        DataOperation::MappedStepSlots { groups } => {
+                        DataOperation::StepChunks { groups } => {
                             assert_eq!(groups, vec![G_REMOTE]);
-                            OperatedReply::Count(peer_slots_bg.load(Ordering::Acquire))
+                            OperatedReply::StepChunks(stated(&peer_chunks_bg.lock().unwrap()))
                         }
                         DataOperation::GrowStepPages => {
                             grow_calls_bg.fetch_add(1, Ordering::AcqRel);
-                            peer_slots_bg.store(12, Ordering::Release);
-                            OperatedReply::Count(1)
+                            peer_chunks_bg.lock().unwrap().extend([0, 1]);
+                            OperatedReply::Count(2)
                         }
                         other => panic!("unexpected peer operation: {other:?}"),
                     };
@@ -1809,37 +1817,48 @@ fn ask_resizes_queries_peer_mapped_step_slots_grows_remote_group_and_caps_slots(
         vec![(vec![G_REMOTE], Arc::clone(&remote))],
     );
 
-    // Pass 1: peer has 0 mapped slots -> triggers `GrowStepPages` once and bounds `slots` to 12.
+    // The `slots` resize and the chunk statements one `ask_resizes` sends the scheduler.
     let (tx, rx) = crossbeam_channel::unbounded();
-    let (resizing, _) = super::ask_resizes(std::slice::from_ref(&tx), &head, &binding).unwrap();
-    let mut resized_slots = None;
-    while let Ok(msg) = rx.try_recv() {
-        if let Message::Resize(region, units, reply) = msg {
-            if region == slots_num {
-                resized_slots = Some(units);
+    let resize = || {
+        let (resizing, _) = super::ask_resizes(std::slice::from_ref(&tx), &head, &binding).unwrap();
+        let mut resized_slots = None;
+        let mut statements = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                Message::Resize(region, units, reply) => {
+                    if region == slots_num {
+                        resized_slots = Some(units);
+                    }
+                    let _ = reply.send(units);
+                }
+                Message::StepChunks(group, chunks) => statements.push((group, chunks)),
+                _ => {}
             }
-            let _ = reply.send(units);
         }
-    }
-    let _ = super::reached(resizing).unwrap();
-    assert_eq!(grow_calls.load(Ordering::Acquire), 1);
-    assert_eq!(resized_slots, Some(12));
+        let _ = super::reached(resizing).unwrap();
+        (resized_slots, statements)
+    };
 
-    // Pass 2: peer already has 20 mapped slots -> no redundant `GrowStepPages`, bounds to 20.
-    peer_slots.store(20, Ordering::Release);
-    let (resizing, _) = super::ask_resizes(std::slice::from_ref(&tx), &head, &binding).unwrap();
-    let mut resized_slots = None;
-    while let Ok(msg) = rx.try_recv() {
-        if let Message::Resize(region, units, reply) = msg {
-            if region == slots_num {
-                resized_slots = Some(units);
-            }
-            let _ = reply.send(units);
-        }
-    }
-    let _ = super::reached(resizing).unwrap();
+    // The peer maps no chunk: it grows once, and `slots` is bounded to the 16 slots of chunks 0
+    // and 1.
+    let (resized_slots, statements) = resize();
     assert_eq!(grow_calls.load(Ordering::Acquire), 1);
-    assert_eq!(resized_slots, Some(20));
+    assert_eq!(resized_slots, Some(16));
+    assert_eq!(
+        statements,
+        vec![(G_REMOTE, stated(&BTreeSet::from([0, 1])))]
+    );
+
+    // The peer maps chunks 0 to 2 and chunk 4: nothing grows, `slots` is bounded to the 24 slots
+    // before the gap, and the scheduler learns of chunk 4 too.
+    *peer_chunks.lock().unwrap() = BTreeSet::from([0, 1, 2, 4]);
+    let (resized_slots, statements) = resize();
+    assert_eq!(grow_calls.load(Ordering::Acquire), 1);
+    assert_eq!(resized_slots, Some(24));
+    assert_eq!(
+        statements,
+        vec![(G_REMOTE, stated(&BTreeSet::from([0, 1, 2, 4])))]
+    );
 
     drop(binding);
     remote.close();
@@ -1850,12 +1869,12 @@ fn ask_resizes_queries_peer_mapped_step_slots_grows_remote_group_and_caps_slots(
 
 /// Regression for `#2156` Item 3: `epoch::promote(..., readied = false)` (rollback / standby
 /// promotion) MUST pre-map trailing step pages via `DataOperation::GrowStepPages` on the control
-/// thread BEFORE sending `Resize` and `Resume` even when `mapped_step_slots` is non-zero but
+/// thread BEFORE sending `Resize` and `Resume` even when the peer maps some leading chunks but
 /// partial, and MUST fail promotion without resuming if `GrowStepPages` returns a non-quota error.
 #[test]
 fn promote_unready_premaps_step_pages_on_control_thread_before_resuming_and_fails_on_error() {
     use std::collections::BTreeMap;
-    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use crate::executor::messages::{
@@ -1944,12 +1963,13 @@ fn promote_unready_premaps_step_pages_on_control_thread_before_resuming_and_fail
     let (_, opened) = head.session().expect("session");
     let slots_num = opened.regions[1].0;
 
-    let peer_slots = Arc::new(AtomicU32::new(8));
+    // The peer maps the first of the eight chunks of eight slots.
+    let peer_chunks = Arc::new(Mutex::new(std::collections::BTreeSet::from([0_u32])));
     let fail_grow = Arc::new(AtomicBool::new(false));
     let grow_calls = Arc::new(AtomicUsize::new(0));
     let op_order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
 
-    let peer_slots_bg = Arc::clone(&peer_slots);
+    let peer_chunks_bg = Arc::clone(&peer_chunks);
     let fail_grow_bg = Arc::clone(&fail_grow);
     let grow_calls_bg = Arc::clone(&grow_calls);
     let op_order_bg = Arc::clone(&op_order);
@@ -1989,16 +2009,20 @@ fn promote_unready_premaps_step_pages_on_control_thread_before_resuming_and_fail
                                     0,
                                 )
                             } else {
-                                peer_slots_bg.store(24, Ordering::Release);
+                                peer_chunks_bg.lock().unwrap().extend([1, 2]);
                                 MainProcessResponse::Operated {
                                     reply: OperatedReply::Count(2),
                                 }
                             }
                         }
-                        DataOperation::MappedStepSlots { .. } => {
-                            op_order_bg.lock().unwrap().push("mapped_step_slots");
+                        DataOperation::StepChunks { .. } => {
+                            op_order_bg.lock().unwrap().push("step_chunks");
                             MainProcessResponse::Operated {
-                                reply: OperatedReply::Count(peer_slots_bg.load(Ordering::Acquire)),
+                                reply: OperatedReply::StepChunks(StepChunks {
+                                    slots_per_chunk: 8,
+                                    total: 8,
+                                    mapped: peer_chunks_bg.lock().unwrap().clone(),
+                                }),
                             }
                         }
                         DataOperation::DualPoolUnits { .. } => MainProcessResponse::Operated {
@@ -2024,7 +2048,7 @@ fn promote_unready_premaps_step_pages_on_control_thread_before_resuming_and_fail
     );
 
     // Pass 1: `readied = false` with partial step pages (`8 < 64`) MUST run `GrowStepPages` on
-    // the control thread BEFORE querying `MappedStepSlots`, sending `Resize(slots, 24)`, and
+    // the control thread BEFORE querying `StepChunks`, sending `Resize(slots, 24)`, and
     // sending `Resume`.
     let (tx, rx) = crossbeam_channel::unbounded();
     let resized_slots = Arc::new(Mutex::new(None::<u32>));
@@ -2058,7 +2082,7 @@ fn promote_unready_premaps_step_pages_on_control_thread_before_resuming_and_fail
     assert!(saw_resume.load(Ordering::Acquire));
     assert_eq!(
         *op_order.lock().unwrap(),
-        vec!["restore", "reserve", "grow_step_pages", "mapped_step_slots"]
+        vec!["restore", "reserve", "grow_step_pages", "step_chunks"]
     );
 
     // Pass 2: non-quota failure in `GrowStepPages` fails `promote` BEFORE sending `Resume`.

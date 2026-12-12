@@ -45,6 +45,7 @@ use proto::config::EngineConfig;
 use service::lock;
 use storage::protocol::{Holder, ReleaseStep, RequestKey};
 
+use super::handover_steps::{self, StepObject};
 use super::reclaim::{self, HostContext, ReclaimState, ensure_switch_host_attached};
 use crate::process::topology::binding::WeightBinding;
 use crate::process::updates::epoch::{self, ask, receive, stopped};
@@ -80,7 +81,13 @@ pub(crate) struct Plans {
 /// reported each holder.
 #[derive(Default)]
 struct GpuPlan {
+    /// The regions' tail segments the plan lists.
     objects: Vec<Object>,
+    /// The step-page chunks the plan lists (`handover_steps`).
+    chunks: Vec<StepObject>,
+    /// The names of the objects of `objects` and `chunks` in the order the plan first listed
+    /// them: every later plan states the objects that remain in this order.
+    order: Vec<u64>,
     holders: HashMap<RequestKey, usize>,
 }
 
@@ -114,6 +121,39 @@ impl Object {
                 .collect(),
         }
     }
+}
+
+/// The plan's objects as it states them, in the order it first listed them; objects listed for
+/// the first time are appended to that order, tail segments before chunks being immaterial since
+/// chunks are of no chain.
+fn ordered_steps(plan: &mut GpuPlan) -> Vec<ReleaseStep> {
+    let present: Vec<u64> = plan
+        .objects
+        .iter()
+        .map(Object::id)
+        .chain(plan.chunks.iter().map(StepObject::id))
+        .collect();
+    plan.order.retain(|id| present.contains(id));
+    for id in present {
+        if !plan.order.contains(&id) {
+            plan.order.push(id);
+        }
+    }
+    plan.order
+        .iter()
+        .filter_map(|&id| {
+            plan.objects
+                .iter()
+                .find(|object| object.id() == id)
+                .map(Object::step)
+                .or_else(|| {
+                    plan.chunks
+                        .iter()
+                        .find(|chunk| chunk.id() == id)
+                        .map(StepObject::step)
+                })
+        })
+        .collect()
 }
 
 fn object_id(region: u8, segment: usize) -> u64 {
@@ -349,11 +389,27 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
             .find(|region| region.number == object.region)
             .is_some_and(|region| object.segment < region.table.len())
     });
+    // So do the step-page chunks a release on another GPU of their group took. The chunks of
+    // the draining groups no plan lists yet come next; they cover the demand before any further
+    // tail segment, since they need no host copy of a cached block.
+    handover_steps::still_mapped(parts, &mut plan.chunks)?;
+    let listed_chunks: BTreeSet<u64> = plan.chunks.iter().map(StepObject::id).collect();
+    for chunk in handover_steps::unlisted(parts, gpu, &listed_chunks)? {
+        for &key in chunk.holders() {
+            plan.holders.insert(key, chunk.scheduler);
+        }
+        plan.chunks.push(chunk);
+    }
 
     // What each region still has to give below the objects already planned. A segment of a dual
     // arena's read-only half that the writable half maps is not this region's to give: the
     // region's part of the plan ends above it.
-    let mut listed: u64 = plan.objects.iter().map(|object| object.bytes).sum();
+    let mut listed: u64 = plan.objects.iter().map(|object| object.bytes).sum::<u64>()
+        + plan
+            .chunks
+            .iter()
+            .map(|chunk| chunk.step().bytes)
+            .sum::<u64>();
     let mut queues: Vec<(usize, Vec<usize>)> = Vec::new();
     let mut lent_cut: BTreeSet<u8> = BTreeSet::new();
     for (at, region) in regions.iter().enumerate() {
@@ -474,6 +530,11 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
         .objects
         .iter()
         .flat_map(|object| object.holders.iter().map(|&(key, _)| key))
+        .chain(
+            plan.chunks
+                .iter()
+                .flat_map(|chunk| chunk.holders().iter().copied()),
+        )
         .collect();
     let mut lends: BTreeSet<RequestKey> = BTreeSet::new();
     for (scheduler, inbox) in parts.schedulers.iter().enumerate() {
@@ -542,12 +603,13 @@ pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> R
                 .any(|object| object.segment <= floor)
     });
     let cut_by_foreign = !blocked.is_empty();
-    let steps: Vec<ReleaseStep> = plan.objects.iter().map(Object::step).collect();
-    let held: usize = plan
-        .objects
-        .iter()
-        .filter(|object| !object.holders.is_empty())
-        .count();
+    let steps = ordered_steps(
+        plans
+            .gpus
+            .get_mut(&gpu)
+            .ok_or_else(|| anyhow!("the plan of the GPU vanished"))?,
+    );
+    let held: usize = steps.iter().filter(|step| !step.holders.is_empty()).count();
     tracing::info!(
         gpu = %platform::DeviceUuid(gpu),
         need,
@@ -582,13 +644,22 @@ pub(crate) fn release(
     let serial = Arc::clone(lock(parts.plans).releasing.entry(gpu).or_default());
     let _serial = lock(&serial);
 
+    // Step-page chunks are named apart from the regions' tail segments and released on their
+    // own, wherever the plan lists them.
+    let (chunks, segments): (Vec<u64>, Vec<u64>) = objects
+        .iter()
+        .partition(|&&id| handover_steps::is_step_object(id));
+    let mut freed = if chunks.is_empty() {
+        0
+    } else {
+        handover_steps::release(parts, gpu, &chunks)?
+    };
     let mut by_region: BTreeMap<u8, BTreeSet<usize>> = BTreeMap::new();
-    for &id in objects {
+    for &id in &segments {
         let (region, segment) = object_parts(id);
         by_region.entry(region).or_default().insert(segment);
     }
     let regions = regions_on(parts, gpu)?;
-    let mut freed = 0u64;
     for (number, segments) in &by_region {
         let Some(&from) = segments.first() else {
             continue;
@@ -617,6 +688,8 @@ pub(crate) fn release(
         if let Some(plan) = plans.gpus.get_mut(&gpu) {
             plan.objects
                 .retain(|object| !objects.contains(&object.id()));
+            plan.chunks.retain(|chunk| !objects.contains(&chunk.id()));
+            plan.order.retain(|id| !objects.contains(id));
         }
     }
     tracing::info!(
@@ -940,5 +1013,74 @@ pub(crate) fn lift(schedulers: &[Sender<Message>], plans: &Mutex<Plans>, gpu: [u
         for inbox in schedulers {
             let _ = inbox.send(Message::Unfence);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use storage::runtime::GroupId;
+
+    use super::*;
+
+    fn segment(region: u8, segment: usize, holders: &[u64]) -> Object {
+        Object {
+            region,
+            segment,
+            bytes: 100,
+            holders: holders
+                .iter()
+                .map(|&request| (RequestKey { origin: 1, request }, false))
+                .collect(),
+        }
+    }
+
+    fn chunk(group: u8, chunk: u32, holders: &[u64]) -> StepObject {
+        StepObject::new(
+            GroupId(group),
+            chunk,
+            200,
+            holders
+                .iter()
+                .map(|&request| RequestKey { origin: 1, request })
+                .collect(),
+        )
+    }
+
+    /// A plan states its step-page chunks of no chain beside the regions' tail segments, each
+    /// chunk with the requests whose rows lie in it; a later plan states the objects that remain
+    /// in the order it first listed them, leaves out the chunks a release took wherever they
+    /// stood, and appends what it lists for the first time.
+    #[test]
+    fn a_later_plan_keeps_the_remaining_objects_in_order_and_appends_new_chunks() {
+        let mut plan = GpuPlan {
+            objects: vec![segment(2, 5, &[7])],
+            chunks: vec![chunk(0, 1, &[]), chunk(0, 3, &[8, 9])],
+            ..GpuPlan::default()
+        };
+        let first = ordered_steps(&mut plan);
+        let names: Vec<u64> = first.iter().map(|step| step.object).collect();
+        assert_eq!(names, plan.order);
+        assert_eq!(first[0].chain, Some(2));
+        assert_eq!(first[1].chain, None);
+        assert!(first[1].holders.is_empty());
+        assert_eq!(first[2].chain, None);
+        assert_eq!(
+            first[2]
+                .holders
+                .iter()
+                .map(|holder| holder.request.request)
+                .collect::<Vec<_>>(),
+            vec![8, 9]
+        );
+
+        // Chunk 1 was released; a new tail segment and a new chunk are listed.
+        plan.chunks.retain(|object| object.id() != names[1]);
+        plan.objects.push(segment(2, 4, &[]));
+        plan.chunks.push(chunk(1, 0, &[]));
+        let later = ordered_steps(&mut plan);
+        let later_names: Vec<u64> = later.iter().map(|step| step.object).collect();
+        assert_eq!(&later_names[..2], &[names[0], names[2]]);
+        assert_eq!(later_names.len(), 4);
+        assert!(!later_names.contains(&names[1]));
     }
 }

@@ -24,10 +24,14 @@ use crate::worker::{Error, Result};
 
 /// What a peer runs a data plane's operation with: its typed [`OperatedReply`], or a structured
 /// [`MainProcessResponseError`] (preserving `fatal` across the wire). It runs on the peer's
-/// operations thread, one operation at a time, and [`Upstream`] frames the reply directly into
-/// [`MainProcessResponse::Operated`] or [`MainProcessResponse::Error`].
-pub(crate) type Operate = Box<
-    dyn FnMut(DataOperation) -> std::result::Result<OperatedReply, MainProcessResponseError> + Send,
+/// operations thread, one operation at a time, except an operation that waits for the Storage
+/// Server's answer to an exact demand ([`DataOperation::runs_apart`]), which runs on a thread of
+/// its own so the operations behind it are not held for that answer. [`Upstream`] frames the
+/// reply directly into [`MainProcessResponse::Operated`] or [`MainProcessResponse::Error`].
+pub(crate) type Operate = Arc<
+    dyn Fn(DataOperation) -> std::result::Result<OperatedReply, MainProcessResponseError>
+        + Send
+        + Sync,
 >;
 
 /// Out-of-band rendezvous hooks invoked directly on [`Upstream`]'s link thread so generation
@@ -255,7 +259,7 @@ impl Upstream {
             channel,
             route,
             liveness,
-            Box::new(|_| {
+            Arc::new(|_| {
                 Err(MainProcessResponseError::non_fatal(
                     "this peer runs no operation",
                 ))
@@ -289,7 +293,7 @@ impl Upstream {
         channel: Connection,
         route: Arc<Route>,
         liveness: Arc<Liveness>,
-        mut operate: Operate,
+        operate: Operate,
         hooks: PeerCancelHooks,
     ) -> Result<Self> {
         // Keep already-spawned threads in an RAII rollback guard so if any later thread fails to
@@ -339,16 +343,36 @@ impl Upstream {
                 .name("peer-operations".into())
                 .spawn(move || {
                     let _ctx = slot_ctx.enter();
-                    for (id, operation) in operating {
-                        let response = match operate(operation) {
+                    let respond = |id, result| {
+                        let response = match result {
                             Ok(reply) => MainProcessResponse::Operated { reply },
                             Err(error) => MainProcessResponse::failed_error(error, &[], 0),
                         };
-                        if responses.send(FromPeer { id, response }).is_err() {
-                            return;
+                        let sent = responses.send(FromPeer { id, response }).is_ok();
+                        if sent {
+                            wake.wake();
                         }
-                        wake.wake();
-                    }
+                        sent
+                    };
+                    // The operations that run apart end before this thread does, so the
+                    // closure's references are released with it.
+                    std::thread::scope(|apart| {
+                        for (id, operation) in operating {
+                            if operation.runs_apart() {
+                                let operate = &operate;
+                                let respond = &respond;
+                                let slot_ctx = slot_ctx.clone();
+                                apart.spawn(move || {
+                                    let _ctx = slot_ctx.enter();
+                                    respond(id, operate(operation));
+                                });
+                                continue;
+                            }
+                            if !respond(id, operate(operation)) {
+                                return;
+                            }
+                        }
+                    });
                 })
                 .map_err(|error| {
                     Error::transport_source("starting the peer's operations thread", error)
@@ -1672,7 +1696,7 @@ mod tests {
         let log = Arc::clone(&operated_log);
         let (remote, peer) = linked(1, 3, liveness, move |channel| {
             let route = Route::new(Vec::new(), Vec::new(), Vec::new()).expect("a route");
-            let operate: Operate = Box::new(move |operation| {
+            let operate: Operate = Arc::new(move |operation| {
                 lock(&log).push(operation.clone());
                 match operation {
                     DataOperation::AwaitModules { generation } => {
@@ -1735,6 +1759,64 @@ mod tests {
             "fatal peer error must propagate as Error::Fatal / is_partial_unmap: {fatal}"
         );
         assert_eq!(*lock(&operated_log), sent);
+
+        remote.close();
+        peer.join().expect("the peer");
+    }
+
+    /// A mapping of step-page chunks, which waits for the Storage Server's answer to an exact
+    /// demand, runs apart on the peer: the operations that arrive after it are answered while it
+    /// still waits, and its own answer comes once it ends.
+    #[test]
+    fn a_peer_answers_later_operations_while_a_step_chunk_mapping_waits() {
+        let (liveness, _called) = liveness();
+        let (peer_liveness, peer_called) = self::liveness();
+        let (release, released) = crossbeam_channel::bounded::<()>(1);
+
+        let (remote, peer) = linked(1, 3, liveness, move |channel| {
+            let route = Route::new(Vec::new(), Vec::new(), Vec::new()).expect("a route");
+            let operate: Operate = Arc::new(move |operation| match operation {
+                DataOperation::MapStepChunks { .. } => {
+                    released.recv_timeout(LONG).expect("the mapping is let go");
+                    Ok(OperatedReply::Unit)
+                }
+                DataOperation::AwaitModules { generation } => {
+                    Ok(OperatedReply::Bool(generation % 2 == 1))
+                }
+                _ => Err(MainProcessResponseError::non_fatal(
+                    "this peer refuses the operation",
+                )),
+            });
+            let upstream = Upstream::serve(
+                channel,
+                Arc::new(route),
+                Arc::clone(&peer_liveness),
+                operate,
+                PeerCancelHooks::default(),
+            )
+            .expect("the peer serves");
+            peer_called.recv_timeout(LONG).expect("the close is told");
+            upstream.close();
+        });
+
+        let mapping = remote
+            .operate(DataOperation::MapStepChunks {
+                groups: vec![storage::runtime::GroupId(0)],
+                chunks: vec![3],
+            })
+            .expect("the mapping is sent");
+        let later = remote
+            .operate(DataOperation::AwaitModules { generation: 1 })
+            .expect("the later operation is sent");
+        assert_eq!(
+            operated(1, &later).expect("answered while the mapping waits"),
+            OperatedReply::Bool(true)
+        );
+        release.send(()).expect("the mapping waits");
+        assert_eq!(
+            operated(1, &mapping).expect("the mapping is answered"),
+            OperatedReply::Unit
+        );
 
         remote.close();
         peer.join().expect("the peer");
@@ -1911,7 +1993,7 @@ mod tests {
         let peer = std::thread::spawn(move || {
             let channel = register(&address, 4, 7, LONG).expect("the peer registers");
             let route = Route::new(Vec::new(), Vec::new(), Vec::new()).expect("a route");
-            let operate: Operate = Box::new(|op| match op {
+            let operate: Operate = Arc::new(|op| match op {
                 DataOperation::ReportReclaimed { .. } => Ok(OperatedReply::Unit),
                 other => Err(MainProcessResponseError::non_fatal(format!(
                     "unexpected op {other:?}"

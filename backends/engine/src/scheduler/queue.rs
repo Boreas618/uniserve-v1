@@ -604,6 +604,19 @@ impl Pair {
         self.owners.get(&owner).and_then(|attached| attached.slot)
     }
 
+    /// The owners attached on group `group`, each with its slot row once its `Attached` was read
+    /// and `None` before. A lent owner is not among them: the pair forgets it at its lend
+    /// ([`Self::lent`]).
+    pub(super) fn placed_on(
+        &self,
+        group: GroupId,
+    ) -> impl Iterator<Item = (OwnerId, Option<u32>)> + '_ {
+        self.owners
+            .iter()
+            .filter(move |(_, attached)| attached.group == group)
+            .map(|(&owner, attached)| (owner, attached.slot))
+    }
+
     /// Takes a request for the pool; [`Pair::post`] writes it. Nothing here waits.
     ///
     /// An `Attach` records its owner's group. A `Release`, `Commit`, `Lend` or `Detach` is queued
