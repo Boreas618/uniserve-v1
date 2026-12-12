@@ -65,7 +65,11 @@ use super::{
 /// reserving, growing and ending, and the ring's reserved store and host eviction requests
 /// (variants 30 through 32). An image of an older format states no reservation, which is what a pool
 /// of that format held.
-pub const FORMATS: crate::storage::Versions = crate::storage::Versions::new(21, 23);
+///
+/// Format 24 states the copies of a lent owner's swap to host memory (`Request::SwapOut`, whose
+/// copies write a [`super::Target::Swap`]), which no older format can state: a pool whose swap
+/// copies run writes no image of an older format until they landed.
+pub const FORMATS: crate::storage::Versions = crate::storage::Versions::new(21, 24);
 
 verus! {
 
@@ -2869,7 +2873,11 @@ const PENDING_MIGRATE: u32 = 22;
 
 /// The first image format that states the reservations of host region units
 /// (`Region::reserved`, `Snapshot::issued`).
-const HOST_RESERVATIONS: u32 = 23;
+pub(crate) const HOST_RESERVATIONS: u32 = 23;
+
+/// The first image format that states the copies of a swap to host memory
+/// ([`super::Target::Swap`]).
+pub(crate) const SWAP_COPIES: u32 = 24;
 
 impl Snapshot {
     /// Makes this snapshot, which states the pool in the newest of [`FORMATS`], the snapshot of
@@ -2884,8 +2892,22 @@ impl Snapshot {
     /// question closed, which asks that `migrate`, can be stated. In a format before 23, a
     /// region that holds a reservation of its units (`Region::reserved`): a reservation ends with
     /// the reclaim whose stores take it, or with its session or region, after which the pool can
-    /// be stated, its count of reservations issued left out.
+    /// be stated, its count of reservations issued left out. In a format before 24, a swap's
+    /// copies to host memory that run ([`super::Target::Swap`]): the snapshot of the pool once
+    /// they landed, whose positions then name their host blocks, can be stated.
     pub fn express(&mut self, format: u32) -> Result<(), String> {
+        if format < SWAP_COPIES
+            && self.copies.iter().any(|(_, copies)| {
+                copies
+                    .iter()
+                    .any(|copy| matches!(copy.to, super::Target::Swap { .. }))
+            })
+        {
+            return Err(format!(
+                "the copies of a swap to host memory run, which an image of format {format} \
+                 cannot state"
+            ));
+        }
         if format < HOST_RESERVATIONS {
             if self
                 .regions
