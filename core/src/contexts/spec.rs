@@ -1633,6 +1633,7 @@ pub open(crate) spec fn spec_add_request(
         &&& q.skip_reading_prefix_cache == skip_reading_prefix_cache
         &&& q.no_write == no_write
         &&& q.n == 0
+        &&& q.published == 0
         &&& q.group == home
         &&& q.steps@.len() == 0
         &&& spec_chain_ok(q, pre.block_size as nat)
@@ -1724,6 +1725,7 @@ pub open(crate) spec fn spec_admit(pre: Contexts, post: Contexts, r: usize) -> b
         &&& e > d ==> spec_tail_hit(pre, r as int, g, e)
         &&& forall|f: int| e < f < d + b && f < p.rec@.len() ==> !#[trigger] spec_tail_hit(pre, r as int, g, f)
         &&& q.state == RequestState::Running
+        &&& q.published == q.n
         &&& spec_same_record(q, p)
         &&& q.steps@.len() == 0
         &&& spec_req_shape(q, nc, ni, pre.block_size as nat)
@@ -2269,15 +2271,42 @@ pub open(crate) spec fn spec_filled_cell(s: Contexts, req: Request, c: int, k: i
     spec_filled_own(req, s.block_size as int, s.decls@[c].window as int, k, s.pubs@.contains(d) || s.skipped@.contains(d))
 }
 
-/// Block `k` of context `c` is newly filled by the kept positions while publication is active (the
-/// committed positions before the step did not fill it): it is published, or, when the group holds
-/// its key already, handed the pool as a duplicate and kept as the request's own. A request that
-/// writes nothing, or any request while publication is suspended (`!pre.publishing`), keeps it as
-/// its own and hands the pool nothing.
+/// The committed position past which a commit of `p` takes the blocks of context `c` it hands
+/// the pool: the request's committed positions `n`, or, in a context without a window, its
+/// publication watermark when that is lower. The watermark stays behind `n` only across commits
+/// that landed while publication was suspended, so the first commit after publication resumes
+/// also takes the blocks those commits kept private (a windowed context keeps at most its window
+/// private, and only its newly filled blocks are taken).
+pub open(crate) spec fn commit_from(pre: Contexts, p: Request, c: int) -> int {
+    if pre.decls@[c].window == 0 && (p.published as int) < (p.n as int) {
+        p.published as int
+    } else {
+        p.n as int
+    }
+}
+
+/// The publication watermark a commit of `p` that keeps the request running leaves: the
+/// committed position the step reaches, or, for a request that writes while publication is
+/// suspended, the watermark it held (at most its committed positions), so that the first commit
+/// after publication resumes takes the blocks this one kept private.
+pub open(crate) spec fn commit_published(pre: Contexts, p: Request) -> int {
+    if !pre.publishing && !p.no_write {
+        if (p.published as int) < (p.n as int) { p.published as int } else { p.n as int }
+    } else {
+        commit_kept(p)
+    }
+}
+
+/// Block `k` of context `c` is filled by the kept positions and was not handed the pool yet while
+/// publication is active (it ends past `commit_from`: newly filled, or kept private by a commit
+/// while publication was suspended): it is published, or, when the group holds its key already,
+/// handed the pool as a duplicate and kept as the request's own. A request that writes nothing,
+/// or any request while publication is suspended (`!pre.publishing`), keeps it as its own and
+/// hands the pool nothing.
 pub open(crate) spec fn commit_full(pre: Contexts, p: Request, c: int, k: int) -> bool {
     &&& pre.decls@[c].kind == Kind::Append
     &&& p.tab@[c]@[k] == Cell::Own
-    &&& (k + 1) * (pre.block_size as int) > p.n as int
+    &&& (k + 1) * (pre.block_size as int) > commit_from(pre, p, c)
     &&& (k + 1) * (pre.block_size as int) <= commit_kept(p)
     &&& !commit_passed(pre, p, c, k)
     &&& !p.no_write
@@ -2631,11 +2660,13 @@ pub open(crate) spec fn spec_commit(
         &&& if done {
             &&& q.state == RequestState::Done
             &&& q.n == 0
+            &&& q.published == 0
             &&& q.steps@.len() == 0
             &&& spec_cells_released(q, pre.block_size as nat)
         } else {
             &&& q.state == RequestState::Running
             &&& q.n as int == m
+            &&& q.published as int == commit_published(pre, p)
             &&& q.steps@ == commit_rest(p)
             &&& q.live@ == p.live@
             &&& q.lval@ == p.lval@
@@ -2674,6 +2705,7 @@ pub open(crate) spec fn spec_discard(pre: Contexts, post: Contexts, r: usize) ->
         let q = post.reqs@[r as int];
         &&& q.state == RequestState::Done
         &&& q.n == 0
+        &&& q.published == 0
         &&& q.steps@.len() == 0
         &&& spec_same_record(q, p)
         &&& spec_req_shape(q, pre.decls@.len() as int, pre.num_indices as int, pre.block_size as nat)
@@ -2706,6 +2738,7 @@ pub open(crate) spec fn spec_preempt(pre: Contexts, post: Contexts, r: usize) ->
         let q = post.reqs@[r as int];
         &&& q.state == RequestState::Waiting
         &&& q.n == 0
+        &&& q.published == 0
         &&& q.steps@.len() == 0
         &&& spec_same_record(q, p)
         &&& spec_req_shape(q, pre.decls@.len() as int, pre.num_indices as int, pre.block_size as nat)
@@ -2948,6 +2981,7 @@ pub open(crate) spec fn spec_fault(pre: Contexts, post: Contexts, group: usize) 
         } else if invalid {
             &&& q.state == RequestState::Waiting
             &&& q.n == 0
+            &&& q.published == 0
             &&& q.steps@.len() == 0
             &&& spec_same_record(q, p)
             &&& spec_req_shape(q, nc, ni, pre.block_size as nat)
@@ -3008,6 +3042,7 @@ pub open(crate) spec fn spec_replace(
         let q = post.reqs@[r];
         &&& q.state == if p.state == RequestState::Running { RequestState::Waiting } else { p.state }
         &&& q.n == 0
+        &&& q.published == if p.state == RequestState::Running { 0 } else { p.published }
         &&& q.steps@.len() == 0
         &&& spec_same_record(q, p)
         &&& spec_req_shape(q, nd.len() as int, pre.num_indices as int, pre.block_size as nat)

@@ -34,10 +34,14 @@ CmDropped(r, c, k) ==
     /\ tab[r][c][k] = Own
     /\ ((k - 1) * B >= CmResv(r, c) \/ CmPassed(r, c, k))
 CmUnheld(r, c, k) == c \in Appended /\ IsRef(tab[r][c][k]) /\ CmPassed(r, c, k)
+(* The positions past which the commit takes the blocks it hands the pool *)
+(* (`from` of Commit): n[r], or the watermark a paused commit left.       *)
+CmFrom(r, c) ==
+    IF Window[c] = 0 /\ published[r] \in Nat /\ published[r] < n[r] THEN published[r] ELSE n[r]
 CmFull(r, c, k) ==
     /\ c \in Appended
     /\ tab[r][c][k] = Own
-    /\ k * B > n[r]
+    /\ k * B > CmFrom(r, c)
     /\ k * B <= CmKept(r)
     /\ ~CmPassed(r, c, k)
     /\ "KeepFilled" \notin Hazards
@@ -116,7 +120,7 @@ LEMMA CommitListed ==
          /\ UNCHANGED <<grp, ver, publishing, replaces, faults, moves, preempts, forgets>>
   BY ONLY Commit(r), Zenon
      DEF Commit, CmS, CmRest, CmG, CmM, CmR2, CmKept, CmResv, CmWritten, CmPassed,
-         CmDropped, CmUnheld, CmFull, CmSkippedFull, CmSkippedFilled, CmPubKey, CmDup, CmDups,
+         CmDropped, CmUnheld, CmFrom, CmFull, CmSkippedFull, CmSkippedFilled, CmPubKey, CmDup, CmDups,
          CmFresh, CmFilled, CmClear, CmReach, CmBoundary, CmNewTab, CmDone, CmSnapKey,
          CmNewSnaps, CmT, CmPval, CmPubs, CmSnapVal, CmSnaps, CmPubKeys, CmSkippedKeys,
          CmSnapKeys, CmTaken
@@ -1445,8 +1449,10 @@ THEOREM StepCommit ==
         <4> QED
           BY <3>6, <4>3 DEF CmPubKey
       <3>8a. CASE ~CmFull(r, c, k) /\ k * B > n[r] /\ k * B <= CmKept(r)
+        <4>0. k * B > CmFrom(r, c)
+          BY <3>1, <3>8a DEF CmFrom
         <4>1. ~publishing
-          BY <3>3, <3>4, <3>5, <3>8a DEF CmFull
+          BY <3>3, <3>4, <3>5, <3>8a, <4>0 DEF CmFull
         <4>2. CmSkippedFull(r, c, k)
           BY <3>3, <3>4, <3>5, <3>8a, <4>1 DEF CmSkippedFull
         <4>3. <<c, k>> \in CmSkippedFilled(r)

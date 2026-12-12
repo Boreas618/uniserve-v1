@@ -41,6 +41,7 @@ pub open(crate) spec fn no_values(contexts: nat) -> Seq<Option<SpecContent>> {
 pub open(crate) spec fn spec_replaced(p: Request, q: Request, nc: int, ni: int, b: nat) -> bool {
     &&& q.state == if p.state == RequestState::Running { RequestState::Waiting } else { p.state }
     &&& q.n == 0
+    &&& q.published == if p.state == RequestState::Running { 0 } else { p.published }
     &&& q.steps@.len() == 0
     &&& spec_same_record(q, p)
     &&& spec_req_shape(q, nc, ni, b)
@@ -222,6 +223,7 @@ pub(super) fn vacant_request() -> (res: Request) {
         skip_reading_prefix_cache: false,
         no_write: false,
         n: 0,
+        published: 0,
         group: 0,
         chain: Vec::new(),
         digests: None,
@@ -1528,6 +1530,7 @@ impl Contexts {
             req.salt = Ghost(salt@);
             req.skip_reading_prefix_cache = skip_reading_prefix_cache;
             req.no_write = no_write;
+            req.published = 0;
             req.chain = chain;
             req.digests = digests;
             req.group = home;
@@ -1560,6 +1563,7 @@ impl Contexts {
                 skip_reading_prefix_cache,
                 no_write,
                 n: 0,
+                published: 0,
                 group: home,
                 chain,
                 digests,
@@ -2323,6 +2327,7 @@ impl Contexts {
                 clear_live(&mut req.live);
                 req.state = RequestState::Waiting;
                 req.n = 0;
+                req.published = 0;
                 reset.push(r);
             }
             resize_rows(&mut req.tab, contexts, indices);
@@ -2535,6 +2540,7 @@ impl Contexts {
         self.reqs.set_and_swap(request, &mut req);
         req.state = RequestState::Done;
         req.n = 0;
+        req.published = 0;
         req.steps = Vec::new();
         req.digests = None;
         self.reqs.set_and_swap(request, &mut req);
@@ -2657,6 +2663,7 @@ impl Contexts {
         self.reqs.set_and_swap(request, &mut req);
         req.state = RequestState::Waiting;
         req.n = 0;
+        req.published = 0;
         self.reqs.set_and_swap(request, &mut req);
 
         proof {

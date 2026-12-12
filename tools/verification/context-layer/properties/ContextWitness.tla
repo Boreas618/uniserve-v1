@@ -53,5 +53,6 @@ NoRolledBack == "rolledBack" \notin seen      \* Replace restores an earlier com
 NoRollbackHit == "rollbackHit" \notin seen    \* a request re-hits a cached block after restoring an earlier computation identity
 NoPaused == publishing                        \* publication is paused (SetPublishing(FALSE))
 NoPausedCommit == "pausedCommit" \notin seen  \* a commit fills a block while publication is paused without publishing it
+NoBackfilled == "backfilled" \notin seen      \* a commit after publication resumed publishes a block a paused commit kept
 
 =============================================================================

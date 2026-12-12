@@ -2319,6 +2319,7 @@ impl Contexts {
         }
         req.state = RequestState::Running;
         req.n = e;
+        req.published = e;
         self.held.set_and_swap(g, &mut group.held);
         self.unheld_named.set_and_swap(g, &mut group.unheld);
         self.holders = Ghost(self.holders@.update(g as int, group.holders@));

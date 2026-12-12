@@ -260,6 +260,16 @@ pub struct Request {
     pub no_write: bool,
     /// Committed position currently held in this request's contexts.
     pub n: usize,
+    /// Committed positions through which a commit handed the buffer pool every block the request
+    /// filled in a context without a window. It equals `n` (an admission sets it to the depth the
+    /// request starts at, and a request that gives its positions up returns it to `0`) except
+    /// across commits that landed while publication was suspended (an uncommitted generation
+    /// trial), which leave it where it was: the first commit after publication resumes
+    /// publishes the blocks those commits kept private, from here on, so a trial's blocks leave
+    /// the request's private (writable) pages once the trial ends rather than when the request
+    /// does. A trial that is rolled back as untrusted preempts the request first, which gives
+    /// those blocks up unpublished.
+    pub published: usize,
     /// Group currently hosting this request's contexts.
     pub group: usize,
     /// `chain[k]`: the token chain digest of the record's first `k` blocks (`keys::chain_next`),
@@ -916,6 +926,7 @@ impl Clone for Request {
             skip_reading_prefix_cache: self.skip_reading_prefix_cache,
             no_write: self.no_write,
             n: self.n,
+            published: self.published,
             group: self.group,
             chain: self.chain.clone(),
             digests: self.digests.clone(),
@@ -938,6 +949,7 @@ impl core::fmt::Debug for Request {
             .field("skip_reading_prefix_cache", &self.skip_reading_prefix_cache)
             .field("no_write", &self.no_write)
             .field("n", &self.n)
+            .field("published", &self.published)
             .field("group", &self.group)
             .field("tab", &self.tab)
             .field("live", &self.live)
@@ -954,6 +966,7 @@ impl PartialEq for Request {
             && self.skip_reading_prefix_cache == other.skip_reading_prefix_cache
             && self.no_write == other.no_write
             && self.n == other.n
+            && self.published == other.published
             && self.group == other.group
             && self.chain == other.chain
             && self.tab == other.tab

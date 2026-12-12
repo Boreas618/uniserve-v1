@@ -306,6 +306,7 @@ class Normalizer:
             "phase": per_request("phase"),
             "rec": [self.tokens(x) for x in per_request("rec")],
             "n": per_request("n"),
+            "published": per_request("published"),
             "grp": [groups.index(g) for g in per_request("grp")],
             "tab": [
                 [[self.cell(x) for x in fn_get(row, c)] for c in self.ctx]
