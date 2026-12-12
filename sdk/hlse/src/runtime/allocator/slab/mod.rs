@@ -1140,6 +1140,23 @@ impl Mirror {
         self.any_page_past(bound, |page, fixed| !fixed && page.end() <= mapped)
     }
 
+    /// Counts the held pages past `bound` as `(all, fixed, outside)`: every page, the fixed pages
+    /// of runs, and the pages held outside every run, which no migration of this allocator
+    /// moves.
+    fn census_past(&self, bound: u64) -> (u64, u64, u64) {
+        let (mut all, mut fixed, mut outside) = (0, 0, 0);
+        self.any_page_past(bound, |page, is_fixed| {
+            all += 1;
+            if self.pinned.contains_key(&page.offset) {
+                outside += 1;
+            } else if is_fixed {
+                fixed += 1;
+            }
+            false
+        });
+        (all, fixed, outside)
+    }
+
     /// Counts all held pages with `page.end() > bound`.
     fn count_pages_past(&self, bound: u64) -> usize {
         let mut count = 0usize;
@@ -1304,6 +1321,14 @@ impl Slabs {
         self.arenas
             .get(arena)
             .is_some_and(|mirror| mirror.has_unfixed_tail(bound, mapped))
+    }
+
+    /// The held pages of `arena` past `bound` as `(all, fixed, outside)`: every page, the fixed
+    /// pages of runs, and the pages held outside every run.
+    pub fn census_past(&self, arena: u32, bound: u64) -> (u64, u64, u64) {
+        self.arenas
+            .get(arena)
+            .map_or((0, 0, 0), |mirror| mirror.census_past(bound))
     }
 
     /// Whether at least one held page in `arena` extending strictly past `bound` satisfies `pred`.

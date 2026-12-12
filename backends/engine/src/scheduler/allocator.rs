@@ -598,6 +598,13 @@ impl Allocator {
         self.instances[self.instance_of(arena)].tail_pages_past_bound_capped(arena, bound, caps)
     }
 
+    /// The held pages of `arena` past `bound` as `(all, fixed, outside)`: every page, the pages
+    /// the pool fixed (another queue pair's tables name them), and (with the built-in allocator)
+    /// the pages held outside its runs. The last two no move relocates.
+    pub(super) fn census_past(&self, arena: u32, bound: u64) -> (u64, u64, u64) {
+        self.instances[self.instance_of(arena)].census_past(arena, bound)
+    }
+
     pub(super) fn migrates_nothing(&self, arena: Option<u32>) -> bool {
         match arena {
             Some(a) => self.instances[self.instance_of(a)].migrates_nothing(),
@@ -1226,6 +1233,27 @@ impl LedgerAllocator {
 
     fn migrates_nothing(&self) -> bool {
         self.uses_builtin() && !self.compacting && !self.has_tail_past_bound()
+    }
+
+    fn census_past(&self, arena: u32, bound: u64) -> (u64, u64, u64) {
+        match &self.backend {
+            Backend::Native(slabs) => slabs.census_past(arena, bound),
+            Backend::Custom(wasm) => {
+                let past = |offset: u64, bytes: u64| offset.saturating_add(bytes) > bound;
+                let all = lock(&wasm.host.0)
+                    .held
+                    .range((arena, 0)..=(arena, u64::MAX))
+                    .filter(|&(&(_, offset), &bytes)| past(offset, bytes))
+                    .count();
+                let fixed = self
+                    .fixed
+                    .range((arena, 0)..=(arena, u64::MAX))
+                    .filter(|&(&(_, offset), &bytes)| past(offset, bytes))
+                    .count();
+                let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+                (count(all), count(fixed), 0)
+            }
+        }
     }
 
     fn apply_upcall_preamble(
