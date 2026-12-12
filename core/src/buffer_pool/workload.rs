@@ -1984,7 +1984,9 @@ impl BufferPool {
                 at,
                 count,
             } => self.take_lent(queue, owner, (session, lent), (class, at, count)),
-            Request::SwapOut { owner } => self.swap_out(queue, id, owner),
+            Request::SwapOut { owner, reservations } => {
+                self.swap_out(queue, id, owner, reservations.as_slice())
+            }
             Request::Pin {
                 owner,
                 class,

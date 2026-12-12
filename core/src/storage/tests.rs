@@ -66,7 +66,8 @@ fn wire_records_round_trip() {
 }
 
 /// A host store names its reservation in a record of its own, which reads back with it; a store
-/// naming none keeps the record it always had, and a host eviction reads back as written.
+/// naming none keeps the record it always had, and a host eviction and a swap, naming
+/// reservations or not, read back as written.
 #[test]
 fn reserved_store_and_host_eviction_round_trip() {
     let key = Key([5; 32]);
@@ -89,6 +90,21 @@ fn reserved_store_and_host_eviction_round_trip() {
     reserved.encode(RequestId(31), &mut named);
     assert_eq!(named[8], 30);
     assert_eq!(named.len(), plain.len() + 8);
+    // A swap naming reservations is its own record, which states at least one; a swap naming
+    // none keeps its record.
+    let mut swap = Vec::new();
+    Request::SwapOut {
+        owner: OwnerId(4),
+        reservations: vec![(1, 9)],
+    }
+    .encode(RequestId(35), &mut swap);
+    assert_eq!(swap[8], 32);
+    let mut empty = swap[..17].to_vec();
+    empty.extend_from_slice(&0u32.to_le_bytes());
+    assert!(
+        Request::decode(&empty).is_err(),
+        "a reserved swap states a reservation"
+    );
     for (id, request) in [
         (RequestId(30), unreserved),
         (RequestId(31), reserved),
@@ -96,6 +112,20 @@ fn reserved_store_and_host_eviction_round_trip() {
             RequestId(32),
             Request::EvictHost {
                 keys: vec![key, Key([6; 32])],
+            },
+        ),
+        (
+            RequestId(33),
+            Request::SwapOut {
+                owner: OwnerId(4),
+                reservations: Vec::new(),
+            },
+        ),
+        (
+            RequestId(34),
+            Request::SwapOut {
+                owner: OwnerId(4),
+                reservations: vec![(0, 7), (2, u64::MAX)],
             },
         ),
     ] {

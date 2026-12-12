@@ -294,6 +294,23 @@ pub open spec fn spec_encode_stamps(stamps: Seq<(GroupId, u64)>) -> Seq<u8> {
     spec_u32_to_le_bytes(stamps.len() as u32) + spec_stamps_body(stamps)
 }
 
+/// Spec encoding of a sequence of `(class, reservation)` pairs (without the leading count).
+pub open spec fn spec_reservations_body(reservations: Seq<(u8, u64)>) -> Seq<u8>
+    decreases reservations.len(),
+{
+    if reservations.len() == 0 {
+        Seq::empty()
+    } else {
+        let last = reservations.last();
+        spec_reservations_body(reservations.drop_last()) + seq![last.0] + spec_u64_to_le_bytes(last.1)
+    }
+}
+
+/// Spec encoding of a length-prefixed `(class, reservation)` list.
+pub open spec fn spec_encode_reservations(reservations: Seq<(u8, u64)>) -> Seq<u8> {
+    spec_u32_to_le_bytes(reservations.len() as u32) + spec_reservations_body(reservations)
+}
+
 /// Spec encoding of an optional UTF-8 byte payload.
 pub open spec fn spec_encode_opt_bytes(text: Option<Seq<u8>>) -> Seq<u8> {
     match text {
@@ -507,7 +524,11 @@ pub open spec fn spec_encode_request(id: RequestId, req: Request) -> Seq<u8> {
                 + spec_u32_to_le_bytes(at)
                 + spec_u32_to_le_bytes(count)
         }
-        Request::SwapOut { owner } => seq![29u8] + spec_u64_to_le_bytes(owner.0),
+        Request::SwapOut { owner, reservations } => if reservations@.len() == 0 {
+            seq![29u8] + spec_u64_to_le_bytes(owner.0)
+        } else {
+            seq![32u8] + spec_u64_to_le_bytes(owner.0) + spec_encode_reservations(reservations@)
+        },
     }
 }
 
@@ -656,8 +677,8 @@ pub open spec fn spec_request_wire_valid(req: Request) -> bool {
         Request::Instance
         | Request::Lease { .. }
         | Request::Owners
-        | Request::Take { .. }
-        | Request::SwapOut { .. } => true,
+        | Request::Take { .. } => true,
+        Request::SwapOut { reservations, .. } => reservations@.len() <= u32::MAX,
     }
 }
 
@@ -1293,6 +1314,41 @@ pub(super) fn push_stamps(out: &mut Vec<u8>, stamps: &Stamps)
     }
     proof {
         assert(stamps@.subrange(0, stamps@.len() as int) =~= stamps@);
+    }
+}
+
+pub(super) fn push_reservations(out: &mut Vec<u8>, reservations: &Vec<(u8, u64)>)
+    requires
+        reservations@.len() <= u32::MAX,
+    ensures
+        final(out)@ =~= old(out)@ + spec_encode_reservations(reservations@),
+{
+    let ghost base = old(out)@ + spec_u32_to_le_bytes(reservations@.len() as u32);
+    push_len_u32(out, reservations.len());
+    let mut i: usize = 0;
+    while i < reservations.len()
+        invariant
+            i <= reservations@.len(),
+            out@ =~= base + spec_reservations_body(reservations@.subrange(0, i as int)),
+        decreases reservations@.len() - i,
+    {
+        let ghost prev = reservations@.subrange(0, i as int);
+        let ghost next = reservations@.subrange(0, (i + 1) as int);
+        let (class, reservation) = reservations[i];
+        out.push(class);
+        push_u64_le(out, reservation);
+        proof {
+            assert(next.drop_last() =~= prev);
+            assert(next.last() == reservations@[i as int]);
+            assert(spec_reservations_body(next)
+                =~= spec_reservations_body(prev) + seq![class] + spec_u64_to_le_bytes(reservation));
+            assert(((base + spec_reservations_body(prev)) + seq![class])
+                + spec_u64_to_le_bytes(reservation) =~= base + spec_reservations_body(next));
+        }
+        i += 1;
+    }
+    proof {
+        assert(reservations@.subrange(0, reservations@.len() as int) =~= reservations@);
     }
 }
 
