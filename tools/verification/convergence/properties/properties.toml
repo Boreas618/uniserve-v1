@@ -170,6 +170,21 @@ configurations = ["MC_RollbackEnds"]
 violated_by = ["NoHandBack"]
 status = "checked"
 
+[[property]]
+id = "C14"
+file = "ConvergenceLiveness.tla"
+name = "Kept epochs are retired"
+kind = "liveness"
+statement = """The storage of an epoch an update left held for engines whose end it did not prove is \
+retired once those engines ended, under the fairness the deployment provides: each engine's exit \
+proves it ended whatever update is in flight, none included, and an epoch no unproven engine \
+holds is retired by the next epoch update's first claim or, with nothing in flight, by claims \
+of the serving layout the leader states; no page or weight record of it is left (`KeptRetired`)."""
+formulas = ["KeptRetired"]
+configurations = ["MC_KeptRetired"]
+violated_by = ["DropIdleExits"]
+status = "checked"
+
 # The guarantees the data plane's model assumes of convergence
 # (tools/verification/data-plane/README.md).
 

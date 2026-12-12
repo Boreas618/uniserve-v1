@@ -364,6 +364,11 @@ impl Node {
             Err(error) => return rollback(format!("{error:#}")).await,
         };
         let policy_states = leader.snapshot_live_policy_states(None).await;
+        let crate::updates::Carried {
+            launches,
+            retire,
+            held,
+        } = leader.updater().carried();
         let payload = checkpoint::SwitchoverPayload {
             format: checkpoint::FORMATS.newest(),
             deployment: self.deployment.clone(),
@@ -380,7 +385,9 @@ impl Node {
             peer_secret: target_info.peer_secret,
             spoken,
             highest_epoch: leader.epochs().highest_epoch(),
-            launches: leader.updater().launch_records(),
+            launches,
+            retire,
+            held,
             policy_states,
             replay,
         };

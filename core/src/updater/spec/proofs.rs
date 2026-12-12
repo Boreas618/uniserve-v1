@@ -213,6 +213,7 @@ pub(super) proof fn lemma_step_daemon_actions(pre: SpecState, post: SpecState)
         spec_inv(pre),
         spec_start_generation(pre, post)
             || spec_adopt(pre, post)
+            || spec_retire(pre, post)
             || spec_prepare(pre, post)
             || spec_switch(pre, post)
             || spec_begin_trial(pre, post)
@@ -254,6 +255,7 @@ pub(super) proof fn lemma_step_daemon_actions(pre: SpecState, post: SpecState)
         if spec_commit_decided(post) && !post.commit_decided {
             if spec_start_generation(pre, post)
                 || spec_adopt(pre, post)
+                || spec_retire(pre, post)
                 || spec_prepare(pre, post)
                 || spec_begin_trial(pre, post)
             {
@@ -891,6 +893,7 @@ pub proof fn lemma_spec_next_preserves_inv(pre: SpecState, post: SpecState)
         lemma_step_start_epoch(pre, post);
     } else if spec_start_generation(pre, post)
         || spec_adopt(pre, post)
+        || spec_retire(pre, post)
         || spec_prepare(pre, post)
         || spec_switch(pre, post)
         || spec_begin_trial(pre, post)

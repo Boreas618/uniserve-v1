@@ -237,8 +237,6 @@ impl Server {
                 .promised_units(&deployment, region)
                 .unwrap_or(limit),
         ) * bytes;
-        // The host tiers make room for the part within their share of the host's memory.
-        self.fit_host_tiers(promised);
         self.admit_host(promised)?;
         let (descriptor, _) =
             memory::shared_memory("hlse-host-region", total, numa_node, false).map_err(resource)?;
@@ -265,34 +263,6 @@ impl Server {
             Response::HostPart { units: limit },
             vec![Attachment::Storage(storage)],
         ))
-    }
-
-    /// Keeps the host tiers within their share of the host's memory before `adding` more bytes
-    /// of parts ([`sessions::Sessions::fit_host_tiers`]), and releases the parts of the host
-    /// regions that retired at once.
-    pub(super) fn fit_host_tiers(&mut self, adding: u64) {
-        let available = match platform::host::available_memory() {
-            Ok(available) => available,
-            Err(error) => {
-                tracing::error!(%error, "the host's available memory cannot be read; no host region retires");
-                return;
-            }
-        };
-        // What the parts already take was taken from what the host has available.
-        let resident: u64 = self
-            .sessions
-            .part_storages()
-            .iter()
-            .filter_map(|storage| self.store.storage(storage))
-            .map(|storage| {
-                rustix::fs::fstat(&storage.descriptor)
-                    .map_or(0, |stat| (stat.st_blocks as u64).saturating_mul(512))
-            })
-            .sum();
-        let released = self
-            .sessions
-            .fit_host_tiers(adding, available.saturating_add(resident));
-        self.release_host_parts(released);
     }
 
     /// Releases the parts of a retired host region, each `(storage, pool)`: the server hands
@@ -346,11 +316,7 @@ impl Server {
                         .map(|loc| (loc, backing.record.bytes)),
                     Location::Host { .. } => None,
                 };
-                self.allocation_released(Allocation::Storage { storage: *storage });
-                let mapped = self.mapped_freed(*storage);
-                let deferred_to_transfer = self.transfers.client().is_some()
-                    && (mapped || backing.record.fabric.is_some());
-                if deferred_to_transfer {
+                if self.storage_freed(*storage, backing.record.fabric.is_some()) {
                     self.storage_released(*storage, device_release);
                 }
                 if let Some((loc, _)) = device_release {
@@ -361,13 +327,12 @@ impl Server {
     }
 
     /// The session of `engine` closes in its buffer pool ([`sessions::Sessions::close_engine`]);
-    /// the host regions it alone named become unnamed, and retire if the host tiers outgrow
-    /// their share of the host's memory. Its epoch, if a claim retired it meanwhile, is no
-    /// longer live: what it left in the pool's tables leaves them.
+    /// the host regions it alone named become unnamed, and keep their parts until new host
+    /// storage needs their memory ([`Self::admit_host`]). Its epoch, if a claim retired it
+    /// meanwhile, is no longer live: what it left in the pool's tables leaves them.
     pub(super) fn close_engine(&mut self, engine: &sessions::Engine) {
         let _ = self.sessions.close_engine(engine);
         self.reclaim_segments(&engine.0);
-        self.fit_host_tiers(0);
     }
 
     /// Withdraws from `deployment`'s buffer pool every table entry that nothing live holds, as

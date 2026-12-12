@@ -29,7 +29,7 @@ use crate::observation::record::Recorder;
 use crate::package::revision::Revisions;
 use crate::supervision::processes::Launch;
 use crate::supervision::{self, Daemon, ServiceSnapshot};
-use crate::updates::{Updater, spawn_advancer};
+use crate::updates::{Carried, Updater, spawn_advancer};
 
 pub(crate) use super::switchover::{
     FORMATS, ReplicaSnapshot, SwitchoverPayload, adopt_switchover_replicas, build_adopted_leader,
@@ -343,10 +343,19 @@ struct ServingState {
     /// Monotonic high-water mark of every epoch number issued or observed by this deployment,
     /// so rolled-back/discarded epoch numbers are never reused.
     highest_epoch: u64,
-    /// Every launch the leader's updater knows ([`Updater::launch_records`]), so the successor's
+    /// Every launch the leader's updater knows ([`Updater::carried`]), so the successor's
     /// retention of a closed epoch still proves the engines this daemon saw end.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     launches: Vec<Launch>,
+    /// The epochs awaiting retirement in the leader's updater ([`Updater::carried`]); empty
+    /// from a predecessor that states none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retire: Vec<u64>,
+    /// Each `(epoch, launch)` whose epoch's storage the leader's updater holds until the engine
+    /// of `launch` is proven ended ([`Updater::carried`]); empty from a predecessor that states
+    /// none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    held: Vec<(u64, u64)>,
     /// Daemon-owned [`hlse::Checkpointable`] soft states across all four policy interfaces
     /// (`Schedule`, `Allocator`, `KvConnector`, `Controller`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -890,6 +899,13 @@ pub(crate) async fn exec(
             sysroot: prev.sysroot.unwrap_or(own_sysroot),
             build: prev.build,
         });
+        // Taken once the service stopped reaping: every exit it reaped reached the updater's
+        // supervision link, and the updater takes it before its state is carried.
+        let Carried {
+            launches,
+            retire,
+            held,
+        } = leader.updater().carried();
         let checkpoint = LeaderCheckpoint {
             identity: DeploymentIdentity {
                 stated: stated.paths(),
@@ -907,7 +923,9 @@ pub(crate) async fn exec(
                 adapters: leader.adapters_snapshot(),
                 admissions_paused: leader.paused(),
                 highest_epoch: leader.epochs().highest_epoch(),
-                launches: leader.updater().launch_records(),
+                launches,
+                retire,
+                held,
                 policy_states,
                 replay,
             },
@@ -1588,9 +1606,15 @@ fn restore_member(
             .transpose()
             .context("duplicating the previous member executable for supervision"),
     );
+    let inheritance = predecessor.inheritance().clone();
     let command = predecessor.require(
-        crate::connections::command::Listener::restore(command, &mut fds, &deployment)
-            .context("restoring the member command socket"),
+        crate::connections::command::Listener::restore(
+            command,
+            &mut fds,
+            &deployment,
+            &inheritance,
+        )
+        .context("restoring the member command socket"),
     );
     let mut state = predecessor.require(supervision::MemberState::restore(
         host,
@@ -1816,6 +1840,7 @@ fn restore_ingress_handles(
     deployment: &str,
     moved: Option<Listener>,
     fds: &mut FdTable,
+    inheritance: &service::Inheritance,
 ) -> anyhow::Result<RestoredIngress> {
     let IngressState {
         listener,
@@ -1827,10 +1852,11 @@ fn restore_ingress_handles(
         jobs,
     } = ingress;
     let jobs = restore_jobs(jobs, Some(fds))?;
-    let listener = restore_client_listener(listener, moved, fds)?;
-    let admin = Listener::restore(admin, fds, &()).context("restoring the admin socket")?;
-    let command = crate::connections::command::Listener::restore(command, fds, deployment)
-        .context("restoring the command's socket")?;
+    let listener = restore_client_listener(listener, moved, fds, inheritance)?;
+    let admin = Listener::restore(admin, fds, inheritance).context("restoring the admin socket")?;
+    let command =
+        crate::connections::command::Listener::restore(command, fds, deployment, inheritance)
+            .context("restoring the command's socket")?;
     let commanded = commanded.map(|slot| fds.take(slot)).transpose()?;
     Ok(RestoredIngress {
         listener,
@@ -1904,6 +1930,8 @@ async fn restore(
                 admissions_paused,
                 highest_epoch,
                 launches,
+                retire,
+                held,
                 policy_states,
                 replay,
             },
@@ -1930,11 +1958,13 @@ async fn restore(
         &window,
         &mut fds,
     ));
+    let inheritance = predecessor.inheritance().clone();
     let restored_ingress = predecessor.require(restore_ingress_handles(
         ingress,
         &deployment,
         moved,
         &mut fds,
+        &inheritance,
     ));
 
     // A leader that leads several nodes from now on serves its process socket on its address,
@@ -1961,6 +1991,7 @@ async fn restore(
             processes.clone(),
             leader_host.clone(),
             deployment.clone(),
+            &inheritance,
         ))
         .with_window(window.clone());
 
@@ -2012,6 +2043,7 @@ async fn restore(
                 storage,
                 previous: supervisor_previous,
                 window,
+                inheritance,
             },
             config.service.admin.node_lease,
             network,
@@ -2029,9 +2061,14 @@ async fn restore(
     if highest_epoch > 0 {
         epoch_records.observe_epoch(highest_epoch);
     }
-    // The launches are taken before the updater's thread reads the first event: the exit of an
-    // engine the supervisor adopted alive finds its launch, and proves its end, here.
-    updates.adopt_launches(launches);
+    // The launches and the storage awaiting retirement are taken before the updater's thread
+    // reads the first event: the exit of an engine the supervisor adopted alive finds its launch,
+    // and proves its end and frees the storage held for it, here.
+    updates.take_over(Carried {
+        launches,
+        retire,
+        held,
+    });
     predecessor.require(
         spawn_advancer(Arc::clone(&updates), awake).context("starting the updater's thread"),
     );
@@ -2117,9 +2154,10 @@ fn restore_client_listener(
     listener: ListenerSnapshot,
     moved: Option<Listener>,
     fds: &mut FdTable,
+    inheritance: &service::Inheritance,
 ) -> anyhow::Result<Listener> {
     let restored =
-        Listener::restore(listener, fds, &()).context("restoring the client listener")?;
+        Listener::restore(listener, fds, inheritance).context("restoring the client listener")?;
     Ok(moved.unwrap_or(restored))
 }
 

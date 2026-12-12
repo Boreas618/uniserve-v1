@@ -380,6 +380,9 @@ pub(super) struct Predecessor {
     /// deployment, until the boundary's restore takes it ([`Self::take_storage`]). Held here so
     /// that no failure drops it, which would stop the server.
     taken: Option<(storage_server::Storage, Vec<(String, u64)>)>,
+    /// Whose the socket files of the listeners this process restores are: the predecessor's
+    /// until this process told it that it serves ([`Self::serve`]).
+    inheritance: service::Inheritance,
 }
 
 /// What the predecessor sent after the proposal.
@@ -412,7 +415,14 @@ impl Predecessor {
             pid,
             storage: None,
             taken: None,
+            inheritance: service::Inheritance::new(),
         })
+    }
+
+    /// The inheritance the listeners this process restores are restored under: their socket
+    /// files stay the predecessor's until this process serves.
+    pub(super) fn inheritance(&self) -> &service::Inheritance {
+        &self.inheritance
     }
 
     /// The predecessor's proposal.
@@ -502,6 +512,9 @@ impl Predecessor {
             warn!(%error, "telling the predecessor this process serves failed");
             return;
         }
+        // The predecessor lets go of its sockets once it reads that this process serves: their
+        // files are this process's to remove from now on.
+        self.inheritance.serve();
         match self.channel.recv_next::<ToSuccessor>() {
             Ok(ToSuccessor::Passed) => info!("this process is the shell's serving process"),
             Ok(other) => warn!("the predecessor sent {other:?} once this process served"),

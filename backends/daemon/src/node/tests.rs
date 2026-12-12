@@ -1359,6 +1359,7 @@ async fn unavailable_and_restarting_responses_follow_declared_host_responses() {
         &weak,
         admin_conn,
         b"GET /ops/sql HTTP/1.1\r\nHost: local\r\n\r\n",
+        None,
     ) {
         crate::connections::ByteDecision::Commit {
             consumed,
@@ -1382,6 +1383,7 @@ async fn unavailable_and_restarting_responses_follow_declared_host_responses() {
         &weak,
         client_conn,
         b"GET /health HTTP/1.1\r\nHost: local\r\n\r\n",
+        None,
     ) {
         crate::connections::ByteDecision::Commit { response, .. } => {
             let text = String::from_utf8(response).unwrap();
@@ -1389,6 +1391,32 @@ async fn unavailable_and_restarting_responses_follow_declared_host_responses() {
             assert!(text.contains("custom protocol offline"), "{text}");
         }
         other => panic!("expected Commit for client listener, got {other:?}"),
+    }
+
+    // A replica that closed for good: the admin answer states why after its declared message.
+    let closed = "replica 0 is closed: GPU 0 on host-a (GPU reset required)";
+    let (admin_srv, _admin_cli) = tokio::net::UnixStream::pair().unwrap();
+    let admin_conn = manager
+        .accept_stream_on(
+            crate::connections::ADMIN_LISTENER,
+            tokio_util::either::Either::Right(admin_srv),
+            shutdown.clone(),
+        )
+        .unwrap();
+    match super::bridge::service_unavailable(
+        &weak,
+        admin_conn,
+        b"GET /ops/sql HTTP/1.1\r\nHost: local\r\n\r\n",
+        Some(closed),
+    ) {
+        crate::connections::ByteDecision::Commit { response, .. } => {
+            let text = String::from_utf8(response).unwrap();
+            assert!(
+                text.contains(&format!("custom ops-sql package unavailable: {closed}")),
+                "{text}"
+            );
+        }
+        other => panic!("expected Commit for a closed replica's admin answer, got {other:?}"),
     }
 
     // `end_unfinished` writes the declared restarting response and closes the connection.

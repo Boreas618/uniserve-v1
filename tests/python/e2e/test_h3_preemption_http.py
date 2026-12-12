@@ -1,12 +1,12 @@
-"""A FastH3 video request preempted mid-trajectory continues exactly.
+"""A MiniMax-H3 video request preempted mid-trajectory continues exactly.
 
-Serves FastH3 on the two GPUs each case leases: a Ulysses-2 denoiser and a
-TP2 text encoder beside the decoders and the media stages. One ``t2va``
-request is served uninterrupted as the reference. The same request, as a
-video job, is then preempted at a denoising step boundary, where the
-scheduler saves its trajectory (``Save``) into a host block of the
-deployment's buffer pool under the trajectory's key, and later restores it
-(``Restore``) into the slot of the admission that continues it:
+Serves the base MiniMax-H3 release on the two GPUs each case leases: a
+Ulysses-2 denoiser and a TP2 text encoder beside the decoders and the media
+stages. One ``t2va`` request is served uninterrupted as the reference. The
+same request, as a video job, is then preempted at a denoising step
+boundary, where the scheduler saves its trajectory (``Save``) into a host
+block of the deployment's buffer pool under the trajectory's key, and later
+restores it (``Restore``) into the slot of the admission that continues it:
 
 - by a sleep, which serving uses to give back device storage, applied once
   the request completed its first step: the request waits in the hold
@@ -17,28 +17,26 @@ deployment's buffer pool under the trajectory's key, and later restores it
   which starts a new epoch, applied with ``hlse serve`` run again): the
   switch promotes the target and drains the serving engine, which ends the
   request in flight at its next step boundary with its trajectory saved; the
-  daemon resubmits it to the target, which restores it and continues.
-  A FastH3 request denoises in seconds while a
-  target prepares for tens of them, so the request starts once the target
-  prepares, and the serving engine's process is paused (``SIGSTOP``, as
-  fault-injection suites pause a process) after its first denoising step and
-  continued once the switch begins: the drain then lands at a step boundary
-  of the trajectory, whatever the two durations. The package holds no pause
-  at a step boundary (``paused = true`` holds new requests only), so the
-  process is paused by its signal.
+  daemon migrates it to the target (``Drain``), which restores it and
+  continues.
+
+The serving epoch and the update's target run in one engine process, so the
+serving engine is never paused: the drain lands mid-trajectory because the
+request outlasts the target's preparation. The base release's schedule is 49
+denoiser evaluations, a request of minutes on two GPUs against the tens of
+seconds a target prepares in, so a job started once the target prepares and
+its first step completed is still denoising when the switch begins. The case
+asserts that it was: when the update enters ``switching`` the job is in its
+denoising phase with steps left, and the daemon's log records the job's
+migration by the drain carrying the calls the serving epoch computed.
 
 A preemption ends a request once its calls in flight complete, and a
 request whose denoising is scheduled whole finishes instead
 (``docs/architecture.md``, Video preemption). A request holds at most its
 denoising group's call window of steps in flight, its queue depth: the
-deployment files' depth of 6 schedules FastH3's eight steps whole once two
-completed, so the group states a depth of 2, with which a request offers its
-last step only after its sixth completed. A sleep applied once the first
-step completed reaches the engine within the five steps that follow, about
-four seconds against the second the daemon takes to apply it, so it finds
-steps left to offer; so does a drain whose engine was paused after the
-first step, which on continuing completes at most the two steps in flight
-and offers two more before the drain.
+group states a depth of 2, so a request offers its last step only after all
+but two completed, and both the sleep and the drain find steps left to
+offer.
 
 Each preempted video is the reference video, frame for frame and sample
 for sample. Preemption starts only after the public job status reports
@@ -63,9 +61,7 @@ and finishes with the reference's video and audio frame counts.
 
 from __future__ import annotations
 
-import os
-import signal
-import time
+import re
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from pathlib import Path
@@ -84,7 +80,7 @@ pytestmark = [
     pytest.mark.model("minimax_h3"),
 ]
 
-NAME = "FastH3"
+NAME = "MiniMax-H3"
 PROMPT = (
     "A red fox trots across a snowy meadow at sunrise, its breath steaming, "
     "while birds call from the pines."
@@ -148,14 +144,15 @@ def _layout(
 def _serve(
     deployments: Deployments, repository: Path, layout: dict[str, Any]
 ) -> AbstractContextManager[Server]:
-    """The deployment of the MiniMax-H3 package in the tree `repository`
+    """The deployment of the base MiniMax-H3 release, served by the MiniMax-H3
+    package in the tree `repository`,
     that `layout` places, admitting one request of up to :data:`SECONDS` at
     :data:`SIZE`.
     """  # noqa: D205
     return deployments.serve(
         merged(
             {
-                "model": assets.CHECKPOINTS["fasth3"].model,
+                "model": assets.CHECKPOINTS["minimax-h3"].model,
                 "served_model_name": NAME,
                 "max_running_requests": 1,
                 "max_model_len": 1024,
@@ -187,7 +184,9 @@ def _reference(server: Server) -> bytes:
     with media.api(server) as api:
         capabilities = api.get("/v1/capabilities").json()
         steps = capabilities["video"]["model"]["num_inference_steps"]
-        assert steps >= 4, steps
+        # The released schedule's 50 sigma points are 49 denoiser
+        # evaluations: the request outlasts a target's preparation.
+        assert steps == 49, steps
         reference = api.post("/v1/videos/sync", json=_request())
     assert reference.status_code == 200, reference.text
     return reference.content
@@ -214,49 +213,28 @@ def _denoised(steps: int) -> Callable[[dict[str, Any]], bool]:
     return reached
 
 
-def _wait_for_switching_while_paused(
-    server: Server, after: int, timeout_s: float = 900.0
-) -> None:
-    """Wait for the daemon's ``update`` log of ``phase = switching`` while the
-    serving engine is ``SIGSTOP``ped.
+# A migration the daemon logs as it hands a video request to the engine that
+# serves next (`leader::wal`), with the calls of its trajectory that earlier
+# lives computed; ANSI styling is stripped first.
+MIGRATED = re.compile(
+    r"a media request migrated to the engine that serves next"
+    r".*cause=(?P<cause>\w+).*num_computed_calls=(?P<calls>\d+)"
+)
+STYLE = re.compile(r"\x1b\[[0-9;]*m")
 
-    ``/admin/query`` executes inside the currently serving engine's
-    ``sql-query`` package, so probes sent before the target engine promotes
-    time out against the paused engine; once the daemon promotes the target
-    and switches routing to it, the next probe completes immediately.
+
+def _migrations(server: Server, since: int) -> list[tuple[str, int]]:
+    """The media migrations the server's log records past its byte `since`:
+    each one's cause and the calls it carried.
     """  # noqa: D205
-    sql = (
-        "SELECT fields FROM events "
-        "WHERE kind = 'log' AND labels['source'] = 'update' "
-        f"AND CAST(time AS BIGINT) > {int(after)} ORDER BY 1"
-    )
-    deadline = time.monotonic() + server.scaled(timeout_s)
-    while True:
-        try:
-            response = admin.request(
-                server, "POST", admin.QUERY, data={"q": sql}, timeout_s=2.0
-            )
-        except httpx.TimeoutException:
-            response = None
-        if response is not None and response.status_code == 200:
-            for row in response.json():
-                fields = row.get("fields", {})
-                if (
-                    "phase" in fields
-                    and admin.decoded(fields["phase"]) == "switching"
-                ):
-                    return
-        elif (
-            response is not None
-            and response.status_code != httpx.codes.SERVICE_UNAVAILABLE
-        ):
-            raise AssertionError(f"{sql}: {response.text}")
-        if time.monotonic() >= deadline:
-            raise TimeoutError(
-                "no update log of phase=switching within "
-                f"{server.scaled(timeout_s):.0f} s"
-            )
-        time.sleep(admin.POLL_S)
+    assert server.log_path is not None
+    with Path(server.log_path).open("rb") as log:
+        log.seek(since)
+        text = STYLE.sub("", log.read().decode("utf-8", errors="replace"))
+    return [
+        (found["cause"], int(found["calls"]))
+        for found in MIGRATED.finditer(text)
+    ]
 
 
 def _change_under_a_denoising_request(
@@ -266,26 +244,33 @@ def _change_under_a_denoising_request(
     while a video job denoises on the serving epoch; returns the job and the
     update as its trial began, once the change committed.
 
-    The job starts once the target prepares. The serving engine's process
-    is paused after the job's first denoising step and continued once the
-    switch begins, so the drain finds the job mid-trajectory.
+    The job starts once the target prepares and the case waits for its first
+    denoising step. When the update enters ``switching`` the job is still
+    denoising with steps left, and the switch's drain hands it to the target
+    at a step boundary: the daemon logs one migration by the drain, carrying
+    the calls the serving epoch computed.
     """  # noqa: D205
+    assert server.log_path is not None
+    since = Path(server.log_path).stat().st_size
     after = admin.now(server)
     with admin.changing(server, changes) as change:
         admin.wait_for_log(server, "update", after=after, phase="preparing")
         job = _start_job(server)
         media.wait_for_job(server, job, _denoised(1), "the job did not denoise")
-        engine = admin.serving_engine(server)["pid"]
-        os.kill(engine, signal.SIGSTOP)
-        try:
-            _wait_for_switching_while_paused(server, after)
-        finally:
-            os.kill(engine, signal.SIGCONT)
+        admin.wait_for_log(server, "update", after=after, phase="switching")
+        record = media.job(server, job)
+        assert record["phase"] == "denoising", record
+        assert 0 < record["completed_steps"] < record["total_steps"], record
         trial = admin.wait_for_log(
             server, "update", after=after, phase="trial"
         ).fields
-        record = admin.revision(change.result())
-    assert record["effect"] == "epoch", record
+        revision = admin.revision(change.result())
+    assert revision["effect"] == "epoch", revision
+    migrations = _migrations(server, since)
+    assert len(migrations) == 1, migrations
+    cause, calls = migrations[0]
+    assert cause == "Drain", migrations
+    assert calls > 0, migrations
     return job, trial
 
 

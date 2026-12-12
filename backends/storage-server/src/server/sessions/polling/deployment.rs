@@ -1993,22 +1993,32 @@ impl Deployment {
     }
 
     /// The snapshot a handover's successor restores while this process goes on serving: the
-    /// pool's image, from which the pool's log records every input the thread acts on until the
-    /// log is closed at the boundary ([`Deployment::close_log`]). The completions the pool
-    /// produced are delivered to their queue pairs first, so the image holds none of the
-    /// predecessor's outputs. A snapshot taken again starts the log again from it.
+    /// pool's image in image format `format`, which the successor reads, from which the pool's
+    /// log records every input the thread acts on until the log is closed at the boundary
+    /// ([`Deployment::close_log`]). The completions the pool produced are delivered to their
+    /// queue pairs first, so the image holds none of the predecessor's outputs. A snapshot taken
+    /// again starts the log again from it. `None`, starting no log, while the pool is in a state
+    /// `format` cannot state (`hlse_core::buffer_pool::Snapshot::express`): a later input of
+    /// the pool leaves it.
     ///
     /// # Errors
     ///
-    /// Fails when the pool has no snapshot ([`BufferPool::snapshot`]).
-    pub(super) fn snapshot(&mut self, deployment: &str) -> io::Result<Vec<u8>> {
+    /// Fails when the pool has no snapshot ([`BufferPool::snapshot`]) or it cannot be encoded.
+    pub(super) fn snapshot(
+        &mut self,
+        deployment: &str,
+        format: u32,
+    ) -> io::Result<Option<Vec<u8>>> {
         self.drain_maintenance(deployment);
         self.deliver(deployment);
-        let image =
-            crate::buffer_pool::serde_image::to_vec(&self.pool).map_err(io::Error::other)?;
+        let Some(image) = crate::buffer_pool::serde_image::to_vec(&self.pool, format)
+            .map_err(io::Error::other)?
+        else {
+            return Ok(None);
+        };
         self.watch.log = Some(Log::start(&self.pool));
         self.watch.log_failed = false;
-        Ok(image)
+        Ok(Some(image))
     }
 
     /// The inputs the pool's log recorded since the snapshot or the last batch taken; empty while

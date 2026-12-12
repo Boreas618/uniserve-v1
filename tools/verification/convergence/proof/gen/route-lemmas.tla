@@ -391,7 +391,10 @@ LEMMA EventsS ==
 LEMMA AdvanceUpdaterS ==
   ASSUME NEW w, WorldS(w), NEW es, EventsOK(es), \A j \in 1..Len(es) : EventFact(es[j])
   PROVE  WorldS(AdvanceUpdater(w, es))
-  BY EventsS, ResolveStopsS, ProgressS, SettleS DEF AdvanceUpdater
+  <1>1. WorldS(ProveHeldAll(w, es))
+    BY ProveHeldAllS DEF EventsOK
+  <1> QED
+    BY <1>1, EventsS, ResolveStopsS, ProgressS, SettleS DEF AdvanceUpdater
 
 LEMMA StartSpawnTargetsS ==
   ASSUME NEW w, WorldS(w), w.d.active
@@ -619,9 +622,10 @@ LEMMA RecoveryRestartDoneS ==
 LEMMA ApplyUpdateS ==
   ASSUME NEW w, WorldS(w), NEW input, ApplyOK(input), ApplyFact(input)
   PROVE  WorldS(ApplyUpdate(w, input))
-  <1>0. CASE w.d.active
+  \* An update or a retirement in flight refuses the apply.
+  <1>0. CASE w.d.active \/ w.d.retirement.on
     BY <1>0 DEF ApplyUpdate
-  <1>a. CASE ~w.d.active
+  <1>a. CASE ~w.d.active /\ ~w.d.retirement.on
     <2> DEFINE w1 == [w EXCEPT !.d.active = TRUE, !.d.u = NewUpdate(input, w.d), !.d.trial = FALSE,
                                !.d.retire = IF input.form = "epoch" THEN {} ELSE @]
                w2 == IF input.form = "epoch"
@@ -1075,7 +1079,7 @@ LEMMA HandleDoneS ==
   <1> HIDE DEF w0
   <1> QED
     BY <1>1, <1>2, <1>3, <1>4, RecoveryPublishedS, RetentionKeptS,
-       RetentionStoppedS, ReplyS, ProgramDoneS, SanitizerHeldDoneS
+       RetentionStoppedS, ReplyS, ProgramDoneS, SanitizerHeldDoneS, RetirementClaimedS
     DEF HandleDone, w0, DoneKinds
 
 THEOREM ActS ==
@@ -1089,7 +1093,8 @@ THEOREM ActS ==
   <1>3. CASE input.k = "adopt"
     <2> DEFINE w2 == [w EXCEPT !.d.recs = [y \in DOMAIN @ \cup DOMAIN input.recs |->
                                              IF y \in DOMAIN input.recs THEN input.recs[y] ELSE @[y]],
-                               !.d.unavailable = @ \cup input.unavailable]
+                               !.d.unavailable = @ \cup input.unavailable,
+                               !.d.retire = @ \cup input.retire, !.d.held = @ \cup input.held]
     <2>1. WorldOK(w2)
       BY <1>1 DEF WorldS, WorldOK, DaemonOK, DFields
     <2>1a. w2.d.u = w.d.u /\ w2.d.cont = w.d.cont /\ w2.d.active = w.d.active /\ w2.out = w.out
@@ -1109,19 +1114,27 @@ THEOREM ActS ==
   <1>8. CASE input.k = "threshold"
     BY <1>1, <1>8, RollBackS, SettleS DEF Act, RevisionInputs
   <1>9. CASE input.k = "begin_trial"
-    <2>1. WorldS([w EXCEPT !.d.trial = TRUE])
-      BY <1>1, DFieldS DEF DFields
+    <2> DEFINE w2 == [w EXCEPT !.d.trial = TRUE]
+    <2>0. WorldOK(w2) /\ w2.d.u = w.d.u /\ w2.d.cont = w.d.cont /\ w2.d.active = w.d.active /\ w2.out = w.out
+      BY <1>1 DEF WorldS, WorldOK, DaemonOK, DFields
+    <2>1. WorldS(w2)
+      BY <1>1, <2>0, FrameS DEF U
     <2> QED
       BY <1>1, <1>9, <2>1 DEF Act, RevisionInputs
   <1>10. CASE input.k = "done"
-    <2>1. WorldS([w EXCEPT !.d.refusals = @ + 1])
-      BY <1>1, DFieldS DEF DFields
+    <2> DEFINE w2 == [w EXCEPT !.d.refusals = @ + 1]
+    <2>0. WorldOK(w2) /\ w2.d.u = w.d.u /\ w2.d.cont = w.d.cont /\ w2.d.active = w.d.active /\ w2.out = w.out
+      BY <1>1 DEF WorldS, WorldOK, DaemonOK, DFields
+    <2>1. WorldS(w2)
+      BY <1>1, <2>0, FrameS DEF U
     <2> QED
       BY <1>1, <1>2, <1>10, <2>1, HandleDoneS DEF Act, RevisionInputs, InputOK, InputS
   <1>11. CASE input.k = "promote"
     BY <1>1, <1>11, PromoteCmdS, ProgramAskS DEF Act, RevisionInputs
   <1>13. CASE input.k = "retain"
     BY <1>1, <1>2, <1>13, RetainS DEF Act, RevisionInputs, InputOK
+  <1>16. CASE input.k = "retire"
+    BY <1>1, <1>16, RetireQueuedS DEF Act, RevisionInputs
   <1>14. CASE input.k \in RevisionInputs
     <2>1. DaemonOK(RevisionStep(x, input))
       BY <1>14, RevisionStepOK DEF DaemonS
@@ -1134,7 +1147,7 @@ THEOREM ActS ==
     <2>3. WorldS([w EXCEPT !.d = RevisionStep(x, input)])
       BY <2>1, <2>2, IsSeqEmpty DEF WorldS, WorldOK, RouteOK
     <2>4. input.k \notin {"adopt", "apply", "advance", "commit", "steer", "rollback", "threshold", "begin_trial",
-                          "done", "promote", "retain"}
+                          "done", "promote", "retain", "retire"}
       BY <1>14 DEF RevisionInputs
     <2>5. Act(x, input) = [[d |-> x, out |-> << >>] EXCEPT !.d = RevisionStep(x, input)]
       BY <1>14, <2>4 DEF Act
@@ -1146,7 +1159,7 @@ THEOREM ActS ==
     <2> QED
       BY <1>1, <2>1, SteerUpdateS
   <1> QED
-    BY <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>13, <1>14, <1>15
+    BY <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>13, <1>14, <1>15, <1>16
     DEF InputKinds
 
 THEOREM StepS ==

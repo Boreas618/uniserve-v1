@@ -1132,16 +1132,11 @@ def _degree_changed(
     return read, derived
 
 
-# Each change of degree leases the GPUs of the larger of its two degrees.
-@pytest.mark.parametrize(
-    ("serving", "target"),
-    [
-        pytest.param(2, 4, marks=pytest.mark.gpus(4)),
-        pytest.param(4, 2, marks=pytest.mark.gpus(4)),
-        pytest.param(4, 8, marks=pytest.mark.gpus(8)),
-        pytest.param(8, 4, marks=pytest.mark.gpus(8)),
-    ],
-)
+# Each change of degree leases the GPUs of the larger of its two degrees, four.
+# A host holds four GPUs, so a degree of eight spans two hosts: that change is
+# test_a_tensor_group_over_two_hosts_changes_its_degree_in_place.
+@pytest.mark.gpus(4)
+@pytest.mark.parametrize(("serving", "target"), [(2, 4), (4, 2)])
 @pytest.mark.parametrize("checkpoint", DEGREE_CHECKPOINTS)
 def test_a_change_of_tensor_parallel_degree_copies_the_weights_between_gpus(
     deployments: Deployments, checkpoint: str, serving: int, target: int

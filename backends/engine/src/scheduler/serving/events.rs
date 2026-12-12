@@ -520,6 +520,7 @@ impl Scheduler {
         // owner its arrival attached. The machine started no import for it either, so a lend it
         // named is returned as the lend of every request refused before the machine held it.
         if end == End::Refused {
+            self.exec.lacked.remove(&id);
             let home = self.requests.homes.remove(&id);
             let entry = self.remove_entry(id);
             if let Some(lend) = entry.as_ref().and_then(|entry| entry.input.lend.as_ref()) {
@@ -615,8 +616,8 @@ mod tests {
     use proto::request::{GenerationFeatures, GenerationLimits, MigrationCause};
     use storage::QueuePair;
     use storage::runtime::{
-        Class, Completion, Context, Group, GroupId, Medium, Open, Opened, Region, Registers,
-        Request as PoolRequest, RequestId as PoolRequestId, Segments,
+        Class, Context, Group, GroupId, Medium, Open, Opened, Region, Registers,
+        Request as PoolRequest, Segments,
     };
 
     use crate::batch::capacity::CapturedShapes;
@@ -640,8 +641,7 @@ mod tests {
             self.submitted.lock().unwrap().push(batch);
         }
 
-        fn map(&self, _: GroupId, _: u32, _: PoolRequestId, _: Option<PoolRequest>, _: Completion) {
-        }
+        fn map(&self, _: GroupId, _: Vec<crate::scheduler::Mapping>) {}
 
         fn stamp(&self, _: GroupId, _: Vec<PoolRequest>) {}
     }
@@ -919,15 +919,7 @@ mod tests {
                     .push((batch.id, output_already_emitted));
             }
 
-            fn map(
-                &self,
-                _: GroupId,
-                _: u32,
-                _: PoolRequestId,
-                _: Option<PoolRequest>,
-                _: Completion,
-            ) {
-            }
+            fn map(&self, _: GroupId, _: Vec<crate::scheduler::Mapping>) {}
 
             fn stamp(&self, _: GroupId, _: Vec<PoolRequest>) {}
         }
@@ -996,15 +988,7 @@ mod tests {
                     .push((batch.id, output_already_emitted));
             }
 
-            fn map(
-                &self,
-                _: GroupId,
-                _: u32,
-                _: PoolRequestId,
-                _: Option<PoolRequest>,
-                _: Completion,
-            ) {
-            }
+            fn map(&self, _: GroupId, _: Vec<crate::scheduler::Mapping>) {}
 
             fn stamp(&self, _: GroupId, _: Vec<PoolRequest>) {}
         }

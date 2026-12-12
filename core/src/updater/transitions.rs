@@ -4,7 +4,7 @@
 //! This module holds the phases' specification view, their invariant, their queries and the
 //! helpers every part of the protocol shares; each part's transitions are a child module:
 //! [`claims`], [`prepare`], [`answers`], [`reports`], [`rollback`], [`programs`], [`retention`],
-//! [`recovery`] and [`progress`].
+//! [`retirement`], [`recovery`] and [`progress`].
 
 use vstd::prelude::*;
 
@@ -24,6 +24,7 @@ mod progress;
 mod recovery;
 mod reports;
 mod retention;
+mod retirement;
 mod rollback;
 
 verus! {
@@ -175,7 +176,9 @@ impl Updater {
             trial_observing: self.trial_observing,
             records: records_map(self.records@),
             unavailable: unavail_set(self.unavailable@),
-            retire: self.retire@.to_set(),
+            retire: self.retire.queued@.to_set(),
+            held: self.retire.held@.to_set(),
+            retiring: self.retire.claims.is_some(),
             ended: self.ended@,
         }
     }
@@ -205,6 +208,11 @@ impl Updater {
         &&& forall|i: int| 0 <= i < self.ended@.len() ==> (#[trigger] self.ended@[i]).1.spec_ended()
         &&& self.trial_observing ==> self.active.is_some()
         &&& self.active.is_none() ==> self.continuation.is_none()
+        // A retirement's claims run only while no update is in flight, one step at a time.
+        &&& match &self.retire.claims {
+            None => true,
+            Some(claims) => self.active.is_none() && claims.cursor < claims.steps@.len(),
+        }
         &&& match &self.active {
             None => true,
             Some(u) => {
@@ -332,6 +340,19 @@ impl Updater {
         &&& post.refused == pre.refused
     }
 
+    /// A retirement in flight runs while no update is, and its claim in flight is one of its
+    /// steps.
+    proof fn lemma_wf_retirement(&self)
+        requires
+            self.wf(),
+        ensures
+            match &self.retire.claims {
+                Some(claims) => self.active.is_none() && claims.cursor < claims.steps@.len(),
+                None => true,
+            },
+    {
+    }
+
     proof fn lemma_wf_implies_spec_inv(&self)
         requires
             self.wf(),
@@ -397,7 +418,7 @@ impl Updater {
             continuation: None,
             trial_observing: false,
             unavailable: Vec::new(),
-            retire: Vec::new(),
+            retire: Retirement { queued: Vec::new(), held: Vec::new(), claims: None },
             ended: Vec::new(),
             outputs: FifoQueue::new(),
             asked: Vec::new(),
@@ -411,7 +432,8 @@ impl Updater {
             assert(records_dom(res.records@) =~= Set::empty());
             assert(records_map(res.records@) =~= Map::empty());
             assert(unavail_set(res.unavailable@) =~= Set::empty());
-            assert(res.retire@.to_set() =~= Set::empty());
+            assert(res.retire.queued@.to_set() =~= Set::empty());
+            assert(res.retire.held@.to_set() =~= Set::empty());
             assert(res.outputs.view().subrange(0, 0) =~= Seq::<Output>::empty());
             assert(res.spec_view() == spec_updater_init());
         }
@@ -425,16 +447,18 @@ impl Updater {
     }
 
     /// Abstract predicate for [`Self::is_quiescent`]: no active update, continuation, retention,
-    /// or awaited effect tickets.
+    /// retirement, or awaited effect tickets.
     pub closed spec fn spec_quiescent(&self) -> bool {
         self.active.is_none()
             && self.continuation.is_none()
             && self.retention.is_none()
+            && self.retire.claims.is_none()
             && self.asked@.len() == 0
     }
 
-    /// Whether the updater has no active update, no pending continuation, no retention in flight,
-    /// and no awaited effect tickets (`Handover.tla::Quiescent`). Zero-allocation O(1) check.
+    /// Whether the updater has no active update, no pending continuation, no retention or
+    /// retirement in flight, and no awaited effect tickets (`Handover.tla::Quiescent`).
+    /// Zero-allocation O(1) check.
     pub fn is_quiescent(&self) -> (res: bool)
         ensures
             res == self.spec_quiescent(),
@@ -442,14 +466,23 @@ impl Updater {
         self.active.is_none()
             && self.continuation.is_none()
             && self.retention.is_none()
+            && self.retire.claims.is_none()
             && self.asked.is_empty()
     }
 
-    /// Takes the epochs `records` and the unavailable marks `marks` the deployment carries over:
-    /// the epoch its first launch serves, or what a daemon's previous image held. A record
-    /// replaces the one of its epoch; nothing else changes, and each record is given back as
-    /// [`Output::EpochRecorded`], which the backend's epoch table is written from.
-    fn adopt(&mut self, records: Vec<(u64, EpochRecord)>, marks: Vec<UnavailableMark>)
+    /// Takes the epochs `records`, the unavailable marks `marks` and the storage awaiting
+    /// retirement (`retire` awaiting it, `held` for engines not proven ended) the deployment
+    /// carries over: the epoch its first launch serves, or what a daemon's previous image held. A
+    /// record replaces the one of its epoch; nothing else changes. Each record is given back as
+    /// [`Output::EpochRecorded`], which the backend's epoch table is written from, and the epochs
+    /// awaiting retirement as [`Output::Retirable`], which the backend retires them on.
+    fn adopt(
+        &mut self,
+        records: Vec<(u64, EpochRecord)>,
+        marks: Vec<UnavailableMark>,
+        retire: Vec<u64>,
+        held: Vec<(u64, u64)>,
+    )
         requires
             old(self).wf(),
         ensures
@@ -505,6 +538,49 @@ impl Updater {
             let mark = clone_unavailable_mark(&marks[m]);
             unavail_insert(&mut self.unavailable, mark);
             m = m + 1;
+        }
+        // The storage a previous image left awaiting retirement awaits it here as it did there,
+        // and a held one awaits the proof that its engines ended.
+        let mut r: usize = 0;
+        while r < retire.len()
+            invariant
+                0 <= r <= retire@.len(),
+                Self::step_wf(*old(self), *self),
+                self.active == old(self).active,
+                self.continuation == old(self).continuation,
+                self.trial_observing == old(self).trial_observing,
+                self.ended == old(self).ended,
+                self.retire.held == old(self).retire.held,
+                self.retire.claims == old(self).retire.claims,
+                pre.retire.subset_of(self.retire.queued@.to_set()),
+                pre.records.dom().subset_of(records_map(self.records@).dom()),
+                pre.unavailable.subset_of(unavail_set(self.unavailable@)),
+            decreases retire@.len() - r,
+        {
+            u64_set_add(&mut self.retire.queued, retire[r]);
+            r = r + 1;
+        }
+        let mut h: usize = 0;
+        while h < held.len()
+            invariant
+                0 <= h <= held@.len(),
+                Self::step_wf(*old(self), *self),
+                self.active == old(self).active,
+                self.continuation == old(self).continuation,
+                self.trial_observing == old(self).trial_observing,
+                self.ended == old(self).ended,
+                self.retire.claims == old(self).retire.claims,
+                pre.retire.subset_of(self.retire.queued@.to_set()),
+                pre.held.subset_of(self.retire.held@.to_set()),
+                pre.records.dom().subset_of(records_map(self.records@).dom()),
+                pre.unavailable.subset_of(unavail_set(self.unavailable@)),
+            decreases held@.len() - h,
+        {
+            pair_set_add(&mut self.retire.held, held[h]);
+            h = h + 1;
+        }
+        if retire.len() > 0 {
+            self.emit(Output::Retirable { epochs: retire });
         }
         proof { self.lemma_wf_implies_spec_inv(); }
     }
@@ -618,9 +694,16 @@ impl Updater {
         }
     }
 
-    /// Epochs queued for retirement by the next epoch update.
+    /// The epochs awaiting retirement: an epoch update's first claim retires them, and with no
+    /// update in flight a retirement does ([`Input::Retire`]).
     pub fn retiring(&self) -> &[u64] {
-        self.retire.as_slice()
+        self.retire.queued.as_slice()
+    }
+
+    /// Each `(epoch, launch)` whose epoch's storage stays held until the engine of `launch` is
+    /// proven ended ([`Retirement`]).
+    pub fn held(&self) -> &[(u64, u64)] {
+        self.retire.held.as_slice()
     }
 
     /// Unavailable mark for `digest`, if any.
@@ -1321,7 +1404,7 @@ impl Updater {
             ActiveForm::Generation | ActiveForm::Recovery(_) => Vec::new(),
             ActiveForm::Epoch(t) => t.retire,
         };
-        u64_vec_extend(&mut self.retire, retire.as_slice());
+        u64_vec_extend(&mut self.retire.queued, retire.as_slice());
         // Every end is kept: a decision about an update never reads an end that is gone.
         let ghost old_ended = self.ended@;
         self.ended.push((u.number, u.stage));
@@ -1575,10 +1658,12 @@ spec fn spec_finish_rank(finish: ClaimFinish) -> nat {
 /// corresponding TLA+ action (`Updater.tla` / `spec_next`).
 pub open spec fn spec_updater_step_for_input(pre: SpecUpdater, post: SpecUpdater, input: Input) -> bool {
     if spec_updater_recovering(pre) {
-        // A recovery moves on by the ends of its own effects alone.
+        // A recovery moves on by the ends of its own effects alone; the exits of engines whose
+        // ends prove storage held for them still prove it.
         match input {
             Input::Adopt { .. } => spec_updater_adopt(pre, post),
             Input::Done { .. } => spec_updater_recovery_done(pre, post),
+            Input::Events { .. } => spec_held_proven(pre, post),
             _ => post == pre,
         }
     } else {
@@ -1591,7 +1676,7 @@ pub open spec fn spec_updater_step_unless_recovering(pre: SpecUpdater, post: Spe
     match input {
         Input::Adopt { .. } => spec_updater_adopt(pre, post),
         Input::Apply { spec, .. } => {
-            if pre.active.is_some() {
+            if pre.active.is_some() || pre.retiring {
                 post == pre
             } else {
                 match spec.form {
@@ -1612,6 +1697,7 @@ pub open spec fn spec_updater_step_unless_recovering(pre: SpecUpdater, post: Spe
         Input::Tick { .. } => spec_updater_tick(pre, post),
         Input::Steer { .. } => spec_updater_steer(pre, post),
         Input::PromoteStandby { .. } | Input::Retain { .. } => post == pre,
+        Input::Retire { .. } => spec_updater_retire(pre, post),
     }
 }
 
@@ -1697,6 +1783,12 @@ pub proof fn lemma_take_refines_spec_next(
                     assert(spec_recovery_step(s, post_s));
                 }
             }
+            Input::Events { .. } => {
+                pre.lemma_wf_implies_spec_inv();
+                assert(spec_with_retirement_of(post.spec_view(), pre.spec_view()) == pre.spec_view());
+                lemma_same_or_settled_refl(pre.spec_view());
+                assert(spec_engine_event(s, post_s));
+            }
             _ => {
                 assert(post_s == s);
             }
@@ -1709,7 +1801,7 @@ pub proof fn lemma_take_refines_spec_next(
             assert(spec_adopt(s, post_s));
         }
         Input::Apply { spec, .. } => {
-            if pre.spec_view().active.is_some() {
+            if pre.spec_view().active.is_some() || pre.spec_view().retiring {
                 assert(post_s == s);
             } else {
                 match spec.form {
@@ -1756,6 +1848,13 @@ pub proof fn lemma_take_refines_spec_next(
         }
         Input::PromoteStandby { .. } | Input::Retain { .. } => {
             assert(post_s == s);
+        }
+        Input::Retire { .. } => {
+            if post.spec_view() == pre.spec_view() {
+                assert(post_s == s);
+            } else {
+                assert(spec_retire(s, post_s));
+            }
         }
     }
     lemma_spec_next_preserves_inv(s, post_s);

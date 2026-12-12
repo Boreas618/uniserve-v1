@@ -3943,6 +3943,127 @@ fn restore_guards_disconnected_transfer_and_startup_measurement() {
     let _daemon = restore_thread.join().unwrap();
 }
 
+/// The Transfer Server learns that a device storage it was given is freed through the storage's
+/// release alone, while it still holds the storage's allocation: it reports the release only once
+/// the mappings of the allocations it takes back in that release are torn down, so the server
+/// keeps the bytes among those still leaving the GPU until they have left it, and admits no new
+/// device storage into them before.
+#[test]
+fn a_freed_storage_reaches_the_transfer_server_while_it_holds_the_allocation() {
+    use ::storage::protocol::{Allocation, Event, Location, Request as ServerRequest, TaskStatus};
+
+    let (server, _handoff, mut transfer, _peer) = crate::server::with_transfer_handoff(1);
+    let deadline = || std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let measured = transfer
+        .submit(
+            &ServerRequest::Measured {
+                bandwidths: ::storage::protocol::Bandwidths::default(),
+                contexts: Vec::new(),
+                platform: None,
+                granularities: vec![(GPU, 10)],
+            },
+            &[],
+        )
+        .unwrap();
+    transfer
+        .wait_response(measured, None, Some(deadline()))
+        .unwrap();
+
+    let mut daemon = head(&server.socket);
+    let claim = daemon
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    daemon.publish(vec![1]).unwrap();
+    let mut worker_1 = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+
+    // Epoch 1 publishes one 10-byte weight on the GPU.
+    let allocating = std::thread::spawn(move || {
+        let (storage, _, fd) = worker_1
+            .allocate(Location::Device { gpu: GPU }, 10, None)
+            .unwrap();
+        let mut weight = tensor(key(1), "w0", 0, 0, Sharing::Shared);
+        weight.bytes = 10;
+        weight.shape = vec![10];
+        worker_1.put(vec![storage], vec![weight]).unwrap();
+        (worker_1, storage, fd)
+    });
+    match transfer.wait_next_event(None, Some(deadline())).unwrap() {
+        ::storage::client::Wait::Done((Event::Allocate { request, bytes, .. }, _)) => {
+            let fd = memfd(&[0u8; 10]);
+            let id = transfer
+                .submit(
+                    &ServerRequest::Allocated {
+                        request,
+                        bytes,
+                        fabric: None,
+                        failure: None,
+                    },
+                    &[fd.as_fd()],
+                )
+                .unwrap();
+            transfer.wait_response(id, None, Some(deadline())).unwrap();
+        }
+        other => panic!("expected Event::Allocate for the weight, got {other:?}"),
+    }
+    let (_worker_1, weight_storage, _weight_fd) = allocating.join().unwrap();
+    let weight_allocation = Allocation::Storage {
+        storage: weight_storage,
+    };
+
+    // Moving the weight to host storage gives the Transfer Server the GPU storage's allocation
+    // for the copy and frees the GPU storage once the copy ended.
+    let offloading = std::thread::spawn(move || {
+        assert_eq!(daemon.offload(1).unwrap(), (1, 10));
+        daemon
+    });
+    let mut holds_weight = false;
+    loop {
+        match transfer.wait_next_event(None, Some(deadline())).unwrap() {
+            ::storage::client::Wait::Done((Event::Allocation { allocation, .. }, _)) => {
+                if allocation == weight_allocation {
+                    holds_weight = true;
+                }
+            }
+            ::storage::client::Wait::Done((Event::AllocationReleased { allocation }, _)) => {
+                assert_ne!(
+                    allocation, weight_allocation,
+                    "the freed GPU storage's allocation was taken back ahead of its release"
+                );
+            }
+            ::storage::client::Wait::Done((Event::Task { task, .. }, _)) => {
+                let id = transfer
+                    .submit(
+                        &ServerRequest::Copied {
+                            task,
+                            bytes: 10,
+                            status: Some(TaskStatus::Complete),
+                        },
+                        &[],
+                    )
+                    .unwrap();
+                transfer.wait_response(id, None, Some(deadline())).unwrap();
+            }
+            ::storage::client::Wait::Done((Event::StoragesReleased { storages }, _)) => {
+                let released_weight = storages.contains(&weight_storage);
+                let id = transfer
+                    .submit(&ServerRequest::Released { storages }, &[])
+                    .unwrap();
+                transfer.wait_response(id, None, Some(deadline())).unwrap();
+                if released_weight {
+                    break;
+                }
+            }
+            ::storage::client::Wait::Done(_) => {}
+            other => panic!("expected the offload's events, got {other:?}"),
+        }
+    }
+    assert!(
+        holds_weight,
+        "the Transfer Server was given the weight's allocation for the copy"
+    );
+    offloading.join().unwrap();
+}
+
 /// Regression test (`#2174`/`#2175` Defect A):
 /// 1. When `window_end` encounters `Refusal::OutsideExceeded`, it MUST still execute
 ///    `ReclaimInput::ExitWindow` unconditionally so the GPU's exclusive `MeasuredWindow` never
@@ -8457,6 +8578,36 @@ fn a_given_up_successor_returns_its_booking_and_books_what_it_releases_to_the_pr
         .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 1000)])
         .unwrap();
     assert_eq!(quota_of(&mut daemon).usage(), 1000);
+}
+
+/// A given-up successor that holds no booking and no storage of its own on a GPU, only its
+/// process's reservation there, books what it releases on that GPU to the predecessor as one
+/// with storage does: the head gives an epoch up on every GPU the epoch is on.
+#[test]
+fn a_given_up_successor_with_only_a_reservation_books_what_it_releases_to_the_predecessor() {
+    let server = with_stand_in();
+    let (mut daemon, _predecessor_head, mut predecessor, claim) =
+        serving_epoch_beside_a_prepared_one(&server);
+    // The 100 bytes left beside the predecessor's 900 fit the successor without a demand.
+    let mut successor = epoch_worker(&server.socket, scope("text", 0), 2, claim);
+    successor
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 100)])
+        .unwrap();
+
+    assert!(daemon.give_up(vec![2]).unwrap());
+    successor
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 0)])
+        .unwrap();
+    let refused =
+        quota_refusal(successor.reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 100)]));
+    assert!(refused.contains("epoch 2 lacks 100 bytes"), "{refused}");
+    assert!(
+        refused.contains("100 bytes it released are booked"),
+        "{refused}"
+    );
+    predecessor
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 1000)])
+        .unwrap();
 }
 
 /// Only what the predecessor releases while it is asked to is booked: bytes it gives back

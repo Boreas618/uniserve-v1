@@ -17,8 +17,8 @@ use std::os::fd::AsFd as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
-use service::FdTable;
 use service::host::{SocketLock, SocketLockSnapshot};
+use service::{FdTable, Inheritance};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio_util::either::Either;
 use tracing::trace;
@@ -64,16 +64,27 @@ pub(crate) struct ListenerSnapshot {
 }
 
 /// The filesystem entry of a Unix-domain socket this process renamed onto its path, removed
-/// when dropped.
+/// when dropped; one restored from a predecessor only once its [`Inheritance`] is this
+/// process's.
 #[derive(Debug)]
 pub(crate) struct SocketFile {
     path: PathBuf,
     device: u64,
     inode: u64,
+    /// `None` for a socket this process renamed onto the path.
+    inheritance: Option<Inheritance>,
 }
 
 impl Drop for SocketFile {
     fn drop(&mut self) {
+        // A socket restored from a predecessor that still serves is the predecessor's.
+        if self
+            .inheritance
+            .as_ref()
+            .is_some_and(|inheritance| !inheritance.owns())
+        {
+            return;
+        }
         let bound = std::fs::symlink_metadata(&self.path)
             .is_ok_and(|metadata| metadata.dev() == self.device && metadata.ino() == self.inode);
         if bound {
@@ -161,6 +172,7 @@ impl Listener {
                     path: path.to_owned(),
                     device: metadata.dev(),
                     inode: metadata.ino(),
+                    inheritance: None,
                 },
             }),
         })
@@ -236,9 +248,11 @@ impl Listener {
     }
 }
 
+/// A restored Unix listener removes its socket file only once its [`Inheritance`] is this
+/// process's.
 impl service::Checkpointable for Listener {
     type Snapshot = ListenerSnapshot;
-    type Context = ();
+    type Context = Inheritance;
     type Error = anyhow::Error;
 
     fn checkpoint(self, fds: &mut FdTable) -> anyhow::Result<ListenerSnapshot> {
@@ -248,7 +262,11 @@ impl service::Checkpointable for Listener {
         Ok(snap)
     }
 
-    fn restore(snap: ListenerSnapshot, fds: &mut FdTable, _ctx: &()) -> anyhow::Result<Self> {
+    fn restore(
+        snap: ListenerSnapshot,
+        fds: &mut FdTable,
+        inheritance: &Inheritance,
+    ) -> anyhow::Result<Self> {
         let socket = fds.take(snap.fd)?;
         match snap.unix {
             Some(UnixListenerOwner::Renamed(path)) => {
@@ -264,6 +282,7 @@ impl service::Checkpointable for Listener {
                             path,
                             device: metadata.dev(),
                             inode: metadata.ino(),
+                            inheritance: Some(inheritance.clone()),
                         },
                     }),
                 })
@@ -271,7 +290,7 @@ impl service::Checkpointable for Listener {
             Some(UnixListenerOwner::Lock(lock_snap)) => {
                 let listener = std::os::unix::net::UnixListener::from(socket);
                 listener.set_nonblocking(true)?;
-                let lock = SocketLock::restore(lock_snap, fds, &())?;
+                let lock = SocketLock::restore(lock_snap, fds, inheritance)?;
                 Ok(Self::Unix {
                     listener: UnixListener::from_std(listener)?,
                     owner: Some(Owner::Lock(lock)),
@@ -288,7 +307,7 @@ impl service::Checkpointable for Listener {
 
 #[cfg(test)]
 mod tests {
-    use service::{Checkpointable as _, FdTable};
+    use service::{Checkpointable as _, FdTable, Inheritance};
 
     use super::Listener;
     use crate::config::AdminConfig;
@@ -376,7 +395,7 @@ mod tests {
         let previous = Listener::bind_over(&path, 0o600).unwrap();
         let mut fds = FdTable::new();
         let snap = previous.checkpoint(&mut fds).unwrap();
-        let next = Listener::restore(snap, &mut fds, &()).unwrap();
+        let next = Listener::restore(snap, &mut fds, &Inheritance::owned()).unwrap();
         std::os::unix::net::UnixStream::connect(&path).unwrap();
         drop(next);
         assert!(!path.exists());
@@ -391,11 +410,39 @@ mod tests {
         let mut fds = FdTable::new();
         let snap = previous.checkpoint(&mut fds).unwrap();
         assert!(path.exists());
-        let next = Listener::restore(snap, &mut fds, &()).unwrap();
+        let next = Listener::restore(snap, &mut fds, &Inheritance::owned()).unwrap();
         assert!(Listener::bind(&uds(&path)).await.is_err());
         std::os::unix::net::UnixStream::connect(&path).unwrap();
 
         drop(next);
         assert!(!path.exists());
+    }
+
+    /// A successor that restores the listeners of a predecessor and drops them without serving,
+    /// as one that refuses the handover does, leaves both kinds of socket file to the
+    /// predecessor: a new client connects to each by its path and is accepted by the
+    /// predecessor's listener.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_successor_that_never_serves_leaves_the_predecessors_socket_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let locked = directory.path().join("hlse.sock");
+        let renamed = directory.path().join("admin.sock");
+        let predecessor = [
+            Listener::bind(&uds(&locked)).await.unwrap(),
+            Listener::bind_over(&renamed, 0o600).unwrap(),
+        ];
+
+        let inheritance = Inheritance::new();
+        for listener in &predecessor {
+            let mut fds = FdTable::new();
+            let snap = listener.checkpoint_ref(&mut fds).unwrap();
+            drop(Listener::restore(snap, &mut fds, &inheritance).unwrap());
+        }
+
+        for (path, listener) in [&locked, &renamed].into_iter().zip(&predecessor) {
+            assert!(path.exists(), "{} is gone", path.display());
+            let _client = tokio::net::UnixStream::connect(path).await.unwrap();
+            listener.accept().await.unwrap();
+        }
     }
 }

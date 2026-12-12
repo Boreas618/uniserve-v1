@@ -653,7 +653,7 @@ fn generation_measurement_exposes_new_kernel_sources_from_stated_package() {
     let config = testkit::serving::launch().engine_config;
     let serving_opts = config.graph_options();
     let mut stated = serving_opts.clone();
-    stated.builtins.kernels.insert(
+    Arc::make_mut(&mut stated.builtins).kernels.insert(
         "builtin-kernels".to_owned(),
         BTreeMap::from([
             ("existing.cu".to_owned(), old_digest),

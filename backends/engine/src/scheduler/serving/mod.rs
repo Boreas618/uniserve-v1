@@ -1263,13 +1263,30 @@ impl Scheduler {
     }
 
     /// Submits any granted reclaim keys queued by [`Scheduler::reclaimed`] in ring-sized `Evict`
-    /// batches.
+    /// batches: maintenance keys on the cold lane, every other key (a shortage reclaim, whose
+    /// freed pages a waiting `Grow` is retried on) on the hot lane.
     pub(super) fn flush_evicts(&mut self) {
         if self.blocks.evicts.pending_evicts.is_empty() {
             return;
         }
         let keys = std::mem::take(&mut self.blocks.evicts.pending_evicts);
-        self.submit_evicts(keys);
+        let marked = &self.blocks.evicts.maintenance;
+        let (maintenance, online): (Vec<storage::Key>, Vec<storage::Key>) =
+            keys.into_iter().partition(|key| marked.contains(key));
+        // A mark whose key never became pending (a reclaim the machine refused, or a block that
+        // vanished or waits behind its store) is dropped with the rest, so a later reclaim of the
+        // same key is classified afresh.
+        self.blocks.evicts.maintenance.clear();
+        self.pair.submit_maintenance_evicts(maintenance);
+        self.submit_evicts(online);
+    }
+
+    /// Marks `block`'s coming reclaim as maintenance, before its `Input::Reclaim` or
+    /// `Input::Demote` is taken: [`Scheduler::flush_evicts`] submits its eviction on the cold lane.
+    pub(in crate::scheduler) fn reclaim_for_maintenance(&mut self, block: usize) {
+        if let Some(key) = self.blocks.catalogue.key_of(block) {
+            self.blocks.evicts.maintenance.insert(key);
+        }
     }
 
     /// Re-submits keys the buffer pool kept while an in-flight batch held their releasing stamp.
@@ -1445,6 +1462,7 @@ impl Scheduler {
     fn forget(&mut self, forget: &Forget) {
         let id = forget.request();
         self.obs.shortage_warned.remove(&id);
+        self.exec.lacked.remove(&id);
         let home = self.requests.homes.remove(&id);
         let Some(entry) = self.remove_entry(id) else {
             let _ = self.cleanup_request_import(id, None);
@@ -1736,6 +1754,10 @@ impl Scheduler {
                     );
                 }
                 self.exec.credited.remove(&owner);
+                if let Some(id) = self.request_of(owner) {
+                    // Its step is placed: the group owes it nothing any more.
+                    self.exec.lacked.remove(&id);
+                }
                 self.grown(owner);
                 if let Some(grow) = self.exec.growing.remove(&owner) {
                     // The placement launches the answer once every reservation is placed: a
@@ -1803,7 +1825,7 @@ impl Scheduler {
                             .get(&id)
                             .is_none_or(|entry| entry.binding.writes);
                         if cause == runtime::Cause::Size {
-                            match self.fits(index, top, writes) {
+                            match self.holds_alone(index, top, writes, relief::Extent::Reach) {
                                 Ok(true) => {
                                     short.push((id, index, top, credited));
                                     continue;
@@ -2336,7 +2358,7 @@ impl Scheduler {
                                     }
                                 };
                                 if free_pool > 0 || self.allocator.bytes(ro) > 0 {
-                                    self.request_arena_expansion(rw, missing_bytes, false, 0);
+                                    self.request_arena_expansion(rw, missing_bytes, 0);
                                 }
                             }
                         }

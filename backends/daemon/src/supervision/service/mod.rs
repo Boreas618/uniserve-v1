@@ -428,6 +428,7 @@ impl Local {
                 reply.kind = Some(reply::Kind::Gpus(super::gpus::node_gpus_report(
                     &query.host,
                     &self.gpus_path,
+                    self.supervisor.devices(),
                 )));
             }
             Some(request::Kind::Nodes(_)) => {
@@ -1670,9 +1671,10 @@ pub(crate) fn serve_member(
                 Ok(Some(ToMember {
                     kind: Some(to_member::Kind::MemberExecCommit(_)),
                 })) => {
-                    // The member is committed to this image, as the leader is: its claim speaks
-                    // the newest version this image and its Storage Server share.
-                    local.claims.upgrade();
+                    // The member is committed to this image, as the leader is: its Storage Server
+                    // writes its newest image format, and its claim speaks the newest version
+                    // this image and its Storage Server share.
+                    local.claims.commit();
                     return Ok(Ended::MemberExecCommit(Box::new(MemberState {
                         local,
                         leader,

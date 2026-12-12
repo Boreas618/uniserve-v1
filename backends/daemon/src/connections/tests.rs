@@ -371,6 +371,40 @@ async fn a_client_connecting_while_accepting_is_stopped_waits_and_is_served() {
     server.await.unwrap().unwrap();
 }
 
+/// An exec's stop of the intake returns once every granted take settled, however the accept
+/// loops' settlements interleave. The stop wakes every loop at once; each settles its take and
+/// asks for another on its own worker thread, so the settlements race one another, and the stop
+/// must still see the last of them. The rounds give the race many chances to interleave.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn stopping_the_intake_ends_once_concurrently_settled_takes_settle() {
+    let loops = 8;
+    let rounds = 500;
+    let dir = tempfile::tempdir().unwrap();
+    let manager = ConnectionManager::new(64 * 1024);
+    let shutdown = CancellationToken::new();
+    let servers: Vec<_> = (0..loops)
+        .map(|index| {
+            let listener =
+                Listener::bind_over(&dir.path().join(format!("client-{index}.sock")), 0o600)
+                    .unwrap();
+            tokio::spawn(Arc::clone(&manager).serve_on(CLIENT_LISTENER, listener, shutdown.clone()))
+        })
+        .collect();
+
+    for round in 0..rounds {
+        let stopped = tokio::time::timeout(Duration::from_secs(10), manager.stop_accepting())
+            .await
+            .unwrap_or_else(|_| panic!("round {round}: the stop waits for takes that settled"));
+        // Dropping the stop resumes the intake, and every loop takes again.
+        drop(stopped);
+    }
+
+    shutdown.cancel();
+    for server in servers {
+        server.await.unwrap().unwrap();
+    }
+}
+
 /// A streamed response starts only once the machine committed its request bytes, after its
 /// head: its chunks follow the head.
 #[tokio::test]

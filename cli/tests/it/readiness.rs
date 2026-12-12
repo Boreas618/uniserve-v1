@@ -164,10 +164,13 @@ fn a_daemon_reports_the_listeners_it_bound_on_port_0() {
     terminate(&daemon);
     let status = daemon.wait().unwrap();
 
+    // The error names the reason: no engine of the deployment serves. No engine has served yet,
+    // so no package has declared a message of its own route to the daemon, and the error is the
+    // node's own (`hlse::handler::HostResponses::http_json_default`).
     let admin_error = unavailable("the admin socket", read, &response);
     let message = admin_error["error"]["message"].as_str().unwrap_or_default();
     assert!(
-        message.contains("query package") && message.contains("not serving"),
+        message.contains("no engine of the deployment serves"),
         "{admin_error}"
     );
     let client_error = unavailable("the client listener", client_read, &client_response);

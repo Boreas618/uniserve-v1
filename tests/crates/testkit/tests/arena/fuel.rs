@@ -3,7 +3,7 @@
 //! runs within the instructions a schedule's call may execute.
 
 use hlse::abi;
-use hlse::allocator::{Allocator, Arena, Demand, Medium, Move, Page};
+use hlse::allocator::{Allocator, Arena, Demand, Medium, Move, Page, Room};
 use hlse::objects::Scheduler;
 
 use crate::replay::{Model, replay};
@@ -70,6 +70,9 @@ impl Allocator for Hosted {
             .registry
             .call("Allocator", "allocator", method, &(unplaced,));
         self.reply(method, reply)
+    }
+    fn holds(&self, _arenas: &[Arena], _pages: &[Room]) -> bool {
+        unreachable!("the fuel replay asks the hosted allocator nothing read-only")
     }
 }
 

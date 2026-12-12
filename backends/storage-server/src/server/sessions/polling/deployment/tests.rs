@@ -405,8 +405,17 @@ fn settle(hosted: &mut Deployment, now: u64) {
     }
 }
 
+/// The snapshot of `hosted`'s pool a successor of this build restores: its image in the newest
+/// format, from which its log goes on ([`Deployment::snapshot`]).
+fn newest_snapshot(hosted: &mut Deployment) -> Vec<u8> {
+    hosted
+        .snapshot(DEPLOYMENT, crate::buffer_pool::FORMATS.newest())
+        .unwrap()
+        .expect("the newest image format states every pool")
+}
+
 fn image(pool: &crate::buffer_pool::BufferPool) -> Vec<u8> {
-    serde_image::to_vec(pool).unwrap()
+    serde_image::to_newest(pool).unwrap()
 }
 
 /// The successor that restores the snapshot and replays the log's batches holds the predecessor's
@@ -439,7 +448,7 @@ fn a_snapshot_and_its_log_reach_the_pool_at_the_boundary() {
     let first = engine.question();
 
     // The snapshot holds the first question open.
-    let snapshot = hosted.snapshot(DEPLOYMENT).unwrap();
+    let snapshot = newest_snapshot(&mut hosted);
 
     let answer = |question, offset| Request::Reply {
         question,
@@ -515,7 +524,7 @@ fn a_snapshot_and_its_log_reach_the_pool_at_the_boundary() {
 fn a_log_closes_only_after_a_snapshot() {
     let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::ZERO, None);
     assert!(hosted.close_log(DEPLOYMENT).is_err());
-    hosted.snapshot(DEPLOYMENT).unwrap();
+    newest_snapshot(&mut hosted);
     hosted.close_log(DEPLOYMENT).unwrap();
     // A closed log records no more: the next boundary needs a snapshot of its own.
     assert!(hosted.close_log(DEPLOYMENT).is_err());
@@ -624,7 +633,7 @@ fn snapshot_drains_pending_maintenance_and_keeps_log_replay_identical() {
     assert!(hosted.pool.has_pending_maintenance());
 
     // Snapshot drains the remaining slices before serializing and starting the switchover log.
-    let snapshot = hosted.snapshot(DEPLOYMENT).unwrap();
+    let snapshot = newest_snapshot(&mut hosted);
     assert!(!hosted.pool.has_pending_maintenance());
     let (busy, _) = hosted.turn(DEPLOYMENT, 15);
     assert!(!busy);
@@ -861,7 +870,7 @@ fn bounded_close_drains_across_turns_interleaves_online_requests_and_keeps_repla
     // Take a snapshot (enters `watching() == true`) and verify closing a session STILL enqueues
     // bounded maintenance (`budget = 0`), interleaves sibling online traffic mid-drain, drains
     // across recorded `StepMaintenance` turns, and replays to the exact predecessor pool image.
-    let snapshot = hosted.snapshot(DEPLOYMENT).unwrap();
+    let snapshot = newest_snapshot(&mut hosted);
     let watch_blocks = 4u32;
     let (client3, mut engine3) = open_with(
         &mut hosted,
@@ -1174,7 +1183,7 @@ fn shared_host_region_prefetch_uses_exact_class_tokens_and_retire_clears_host_un
     assert!(hosted.task_tokens.is_empty());
 
     // Handover preserves `session_class_tokens` so successor prefetches keep exact tokens.
-    let snapshot = hosted.snapshot(DEPLOYMENT).unwrap();
+    let snapshot = newest_snapshot(&mut hosted);
     let mut handed_fds = Vec::new();
     let boundary = hosted.boundary(DEPLOYMENT, &mut handed_fds).unwrap();
     let restored = log::restore(&snapshot, LIMITS).unwrap();
@@ -1382,7 +1391,7 @@ fn multi_item_grow_and_empty_grow_after_hot_over_cold_reorder_preserve_wire_ids_
         2
     );
 
-    let snapshot = hosted.snapshot(DEPLOYMENT).unwrap();
+    let snapshot = newest_snapshot(&mut hosted);
     let mut handed_fds = Vec::new();
     let boundary = hosted.boundary(DEPLOYMENT, &mut handed_fds).unwrap();
     let restored = log::restore(&snapshot, LIMITS).unwrap();
@@ -1640,7 +1649,7 @@ fn worker_copy_and_finish_cleanup_and_refusal_retry_after_reorder() {
     );
 
     // Hand over while the copy is still active, then retry `Request::Finish` on the successor.
-    let snapshot = hosted.snapshot(DEPLOYMENT).unwrap();
+    let snapshot = newest_snapshot(&mut hosted);
     let mut handed_fds = Vec::new();
     let boundary = hosted.boundary(DEPLOYMENT, &mut handed_fds).unwrap();
     let restored = log::restore(&snapshot, LIMITS).unwrap();
@@ -2785,7 +2794,7 @@ fn shrinking_set_target_preserves_fifo_against_subsequent_grow_set_target_and_sn
 
     // Verify watch/log replay executes shrinking SetTarget on the exact same bounded path,
     // preserves strict FIFO against a subsequent grow SetTarget, and replays identically.
-    let snapshot = hosted.snapshot(DEPLOYMENT).unwrap();
+    let snapshot = newest_snapshot(&mut hosted);
     let mut watched_next = next_id;
     let watched_owner = OwnerId(2);
     engine.submit(
@@ -3147,7 +3156,7 @@ fn same_turn_import_start_and_owner_detach_settles_without_start_import_notice()
 
     // Start handover log right before the same-turn Reply + Detach race to verify deterministic
     // replay equivalence across exec switchover.
-    let snapshot = hosted.snapshot(DEPLOYMENT).unwrap();
+    let snapshot = newest_snapshot(&mut hosted);
 
     // Submit streaming follow Import on owner 2; it waits on allocator Upcall.
     let follow_id = 6u64;
@@ -3305,7 +3314,7 @@ fn segmented_maintenance_trace_and_log_replay_identical_across_slices_and_bounda
     );
 
     // 2) Start switchover snapshot + log while Trace is also active.
-    let snapshot = hosted.snapshot(DEPLOYMENT).unwrap();
+    let snapshot = newest_snapshot(&mut hosted);
 
     // 3) Bounded shrinking SetTarget + deferred regrow SetTarget under both Trace and Log.
     let shrink_id = next_id;
@@ -3869,7 +3878,7 @@ fn segments_granted_and_withdrawn_for_an_epoch_reach_the_successor_and_its_answe
         .unwrap();
     let _target = open_with_layout(&mut hosted, &segmented_layout(2));
 
-    let snapshot = hosted.snapshot(DEPLOYMENT).unwrap();
+    let snapshot = newest_snapshot(&mut hosted);
 
     // Epoch 1 gives back units 4..8 and epoch 2 grants them again: only epoch 1's session maps
     // less, and only epoch 2's maps the new entry.
@@ -3981,7 +3990,7 @@ fn a_lease_taken_over_in_the_log_displaces_the_same_question_in_the_successor() 
     );
     let displaced = previous.question();
 
-    let snapshot = hosted.snapshot(DEPLOYMENT).unwrap();
+    let snapshot = newest_snapshot(&mut hosted);
 
     taking.submit(1, Request::Lease { arena: 0 });
     settle(&mut hosted, 20);
@@ -4027,7 +4036,7 @@ fn a_lease_taken_over_in_the_log_displaces_the_same_question_in_the_successor() 
 fn a_successor_refuses_a_boundary_whose_open_questions_its_pool_does_not_hold() {
     let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::ZERO, None);
     let mut engine = open(&mut hosted);
-    let older = hosted.snapshot(DEPLOYMENT).unwrap();
+    let older = newest_snapshot(&mut hosted);
     engine.submit(
         1,
         Request::Attach {
@@ -4044,7 +4053,7 @@ fn a_successor_refuses_a_boundary_whose_open_questions_its_pool_does_not_hold() 
         },
     );
     settle(&mut hosted, 10);
-    let _ = hosted.snapshot(DEPLOYMENT).unwrap();
+    let _ = newest_snapshot(&mut hosted);
 
     let refusal = hand_over(&mut hosted, &older)
         .err()
@@ -4090,7 +4099,7 @@ fn a_migrate_pending_at_the_snapshot_is_asked_alike_in_the_successor() {
     engine.complete(1);
     settle(&mut hosted, 20);
 
-    let snapshot = hosted.snapshot(DEPLOYMENT).unwrap();
+    let snapshot = newest_snapshot(&mut hosted);
 
     // The answer closes the `allocate`, and the pool asks the pending `migrate`.
     engine.submit(
@@ -4119,6 +4128,108 @@ fn a_migrate_pending_at_the_snapshot_is_asked_alike_in_the_successor() {
     };
 
     let mut successor = hand_over(&mut hosted, &snapshot).unwrap();
+    engine.submit(
+        4,
+        Request::Reply {
+            question: migrate,
+            offsets: Vec::new(),
+            moves: Vec::new(),
+        },
+    );
+    settle(&mut successor, 40);
+    assert_eq!(successor.refused, 0);
+    assert!(successor.is_quiet(DEPLOYMENT, &BTreeSet::new()));
+}
+
+/// A ledger whose step-end `migrate` waits for an open question is in a state the oldest image
+/// format cannot state: the pool's image in that format waits until the answer closes the
+/// question and the pool asks the `migrate`. The image made then leaves out the field the newer
+/// format added, and a successor that restores it in the oldest format takes the boundary over.
+#[test]
+fn an_image_in_an_older_format_waits_for_a_state_that_format_states() {
+    let older = crate::buffer_pool::FORMATS.oldest();
+    let newest = crate::buffer_pool::FORMATS.newest();
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::ZERO, None);
+    let mut engine = open(&mut hosted);
+    engine.submit(
+        1,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    engine.submit(
+        2,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 64)])],
+        },
+    );
+    settle(&mut hosted, 10);
+    assert_eq!(
+        engine.completion(),
+        (RequestId(1), Completion::Attached { slot: 1 })
+    );
+    let allocate = engine.question();
+
+    // The group's batch ends while the `allocate` is open: the step's `migrate` waits for it.
+    engine.complete(1);
+    settle(&mut hosted, 20);
+    assert!(
+        hosted.snapshot(DEPLOYMENT, older).unwrap().is_none(),
+        "an image of format {older} stated a pending migrate"
+    );
+
+    // The answer closes the `allocate`, and the pool asks the pending `migrate`.
+    engine.submit(
+        3,
+        Request::Reply {
+            question: allocate,
+            offsets: vec![Some(0)],
+            moves: Vec::new(),
+        },
+    );
+    settle(&mut hosted, 30);
+    assert!(matches!(
+        engine.completion(),
+        (RequestId(2), Completion::Place { .. })
+    ));
+    let migrate = match engine.completion() {
+        (
+            RequestId(0),
+            Completion::Upcall {
+                question,
+                migrate: true,
+                ..
+            },
+        ) => question,
+        other => panic!("the pool asked no migrate: {other:?}"),
+    };
+    let snapshot = hosted
+        .snapshot(DEPLOYMENT, older)
+        .unwrap()
+        .expect("the image waits once the migrate was asked");
+    if older < newest {
+        let stated = serde_image::to_vec(&hosted.pool, newest).unwrap().unwrap();
+        assert!(
+            snapshot.len() < stated.len(),
+            "the image of format {older} states the field format {newest} added"
+        );
+    }
+
+    let mut descriptors = Vec::new();
+    let boundary = hosted.boundary(DEPLOYMENT, &mut descriptors).unwrap();
+    let restored = log::restore_format(&snapshot, older, LIMITS).unwrap();
+    let mut successor = Deployment::take_over(
+        DEPLOYMENT,
+        restored,
+        boundary,
+        &mut descriptors.into_iter(),
+        LIMITS,
+        Duration::ZERO,
+    )
+    .unwrap();
     engine.submit(
         4,
         Request::Reply {

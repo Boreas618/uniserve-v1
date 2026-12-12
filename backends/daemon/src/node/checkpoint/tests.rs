@@ -251,6 +251,8 @@ fn format_v8_rejects_v7_switchover_and_missing_previous_build() {
         spoken: Vec::new(),
         highest_epoch: 0,
         launches: Vec::new(),
+        retire: Vec::new(),
+        held: Vec::new(),
         policy_states: Vec::new(),
         replay: None,
     };
@@ -518,6 +520,8 @@ fn switchover_payload_preserves_highest_epoch_and_defaults_for_pre_fix_images() 
         spoken: Vec::new(),
         highest_epoch: 7,
         launches: Vec::new(),
+        retire: Vec::new(),
+        held: Vec::new(),
         policy_states: Vec::new(),
         replay: None,
     };
@@ -563,6 +567,7 @@ fn switchover_payload_preserves_highest_epoch_and_defaults_for_pre_fix_images() 
     let (decoded_old, _) = decode_and_validate_switchover(&pre_fix, "model", "10.0.0.2").unwrap();
     assert_eq!(decoded_old.highest_epoch, 0);
     assert!(decoded_old.policy_states.is_empty());
+    assert!(decoded_old.retire.is_empty() && decoded_old.held.is_empty());
 }
 
 /// Both in-place daemon exec (`ServingState`) and cross-host leader switchover
@@ -636,6 +641,8 @@ fn checkpoint_and_switchover_preserve_all_four_policy_interfaces() {
         spoken: Vec::new(),
         highest_epoch: 2,
         launches: Vec::new(),
+        retire: Vec::new(),
+        held: Vec::new(),
         policy_states: policy_states.clone(),
         replay: Some(ReplayBytes {
             batches: saved_batches as u64,
@@ -670,12 +677,17 @@ fn checkpoint_and_switchover_preserve_all_four_policy_interfaces() {
         admissions_paused: false,
         highest_epoch: 2,
         launches: Vec::new(),
+        retire: vec![3],
+        held: vec![(4, 9)],
         policy_states: policy_states.clone(),
         replay: None,
     };
     let encoded_serving = service::msgpack::encode(&serving).unwrap();
     let decoded_serving: ServingState = service::msgpack::decode(&encoded_serving).unwrap();
     assert_eq!(decoded_serving.policy_states, policy_states);
+    // The storage awaiting retirement crosses the exec with the policy states.
+    assert_eq!(decoded_serving.retire, vec![3]);
+    assert_eq!(decoded_serving.held, vec![(4, 9)]);
 
     // 3. `EngineArgs` JSON round-trip (epoch launches).
     let mut args = proto::config::EngineArgs::new(crate::config::engine_config(&config).unwrap());

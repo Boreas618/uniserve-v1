@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 
-use hlse::allocator::{self, Allocator, Demand, Location, Move, Page};
+use hlse::allocator::{self, Allocator, Arena, Demand, Location, Move, Page, Room};
 
 /// Bytes of a slab: the driver's allocation granularity on Hopper and Blackwell, so a slab is
 /// also the quantum the arena grows and shrinks by when the device's quota changes.
@@ -377,5 +377,23 @@ impl Allocator for Slabs {
         }
 
         moves
+    }
+
+    /// An empty arena of the described bytes holds whole slabs, and each size's pages fill runs
+    /// of `span_of` slabs each.
+    fn holds(&self, arenas: &[Arena], pages: &[Room]) -> bool {
+        let mut taken: BTreeMap<u32, u64> = BTreeMap::new();
+        for asked in pages.iter().filter(|asked| asked.enough > 0) {
+            let size = size_of(asked.bytes, asked.align);
+            let span = span_of(size) as u64;
+            let runs = asked.enough.div_ceil(span * SLAB / size);
+            *taken.entry(asked.arena).or_default() += runs * span;
+        }
+        taken.iter().all(|(&index, &slabs)| {
+            arenas
+                .iter()
+                .find(|arena| arena.index == index)
+                .is_some_and(|arena| slabs <= arena.bytes / SLAB)
+        })
     }
 }

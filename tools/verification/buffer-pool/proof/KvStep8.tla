@@ -1,7 +1,7 @@
 ------------------------------- MODULE KvStep8 -------------------------------
 (***************************************************************************)
-(* The inductive step of IndInv for the handoff: LendDue, Import, Borrow,  *)
-(* GiveBack, ReleaseBorrow and ImportEnd.                                  *)
+(* The inductive step of IndInv for the handoff: LendDue, Import, Follow,  *)
+(* Borrow, GiveBack, ReleaseBorrow and ImportEnd.                          *)
 (***************************************************************************)
 EXTENDS KvInductive, KvProof, KvFrame, TLAPS
 
@@ -710,12 +710,34 @@ LEMMA Import_Effect ==
                         member, valid, vis, dbt, launched, inflight, handoff, requests>>
   BY DEF Import, Takes, Taken, ReadUnits, ImportTask, plane, On, AllRules
 
+(* What an import task reads, at the positions ps of owner l of this pool: *)
+(* a block at each, each held by a lend of l that stands (`Import`), or    *)
+(* each shared (`Follow`). With l = NONE it reads another host's blocks,   *)
+(* none of this pool.                                                      *)
+SourceOk(ps, l) ==
+    l # NONE =>
+        /\ \A p \in ps : table[l][p] # Empty
+        /\ \/ \E t \in tasks : t.kind = "lend" /\ t.o = l
+           \/ \A p \in ps : table[l][p].k = "shared"
+
+(* An import task starts: `Import` and `Follow` take the same step, owner  *)
+(* o, attached and taking no other request, taking the units w for its     *)
+(* free positions ps, which no copy writes for, from blocks SourceOk       *)
+(* describes.                                                              *)
+ImportStarts(o, ps, l, w) ==
+    /\ ostate[o] = "live"
+    /\ ~Moving(o)
+    /\ \A p \in ps : table[o][p] = Empty /\ ~CopyFor(o, p)
+    /\ SourceOk(ps, l)
+    /\ Takes(o, ps, w)
+    /\ tasks' = tasks \cup {ImportTask(o, ps, l, w)}
+    /\ UNCHANGED <<ostate, ogroup, oslot, table, hcache, deferred, copies, ncopy, trial,
+                   member, valid, vis, dbt, launched, inflight, handoff, requests>>
+
 (* The units the import takes, and those it reads.                         *)
 LEMMA Import_Units ==
   ASSUME IndInv, NEW o \in Owners, ostate[o] = "live", NEW ps \in SUBSET Positions,
-         NEW l \in Owners \cup {NONE},
-         l # NONE => /\ \E t \in tasks : t.kind = "lend" /\ t.o = l
-                     /\ \A p \in ps : table[l][p] # Empty,
+         NEW l \in Owners \cup {NONE}, SourceOk(ps, l),
          NEW w \in [ps -> RegionUnits(o)], Takes(o, ps, w)
   PROVE  /\ Taken(ps, w) \subseteq Units /\ Taken(ps, w) \subseteq member
          /\ \A u \in Taken(ps, w) : alloc[u] \in {NONE, "shared"} /\ Unheld(u)
@@ -764,7 +786,7 @@ LEMMA Import_Units ==
     <2>0. p \in Positions
       BY <2>2
     <2>3. table[l][p] # Empty
-      BY <2>0, <2>1, <2>2
+      BY <2>0, <2>1, <2>2 DEF SourceOk
     <2>4. (table[l][p] = Private(u) \/ table[l][p] = Shared(u)) /\ u \in Units
       <3>1. \/ table[l][p] = Empty
             \/ table[l][p] = Private(table[l][p].u) /\ table[l][p].u \in Units
@@ -782,14 +804,30 @@ LEMMA Import_Units ==
         BY <1>1 DEF Unheld
       <3> QED
         BY <3>1, <2>0, <2>1, <2>2
-    <2>7. alloc[u] = "shared" \/ alloc[u] = l
+    <2>7. \/ alloc[u] = "shared"
+          \/ alloc[u] = l /\ \E t \in tasks : t.kind = "lend" /\ t.o = l
       <3>1. /\ table[l][p].k = "private" => alloc[table[l][p].u] = l
             /\ table[l][p].k = "shared" => alloc[table[l][p].u] = "shared"
         BY <2>0, <2>1 DEF IndInv, Tables
+      <3>2. CASE \E t \in tasks : t.kind = "lend" /\ t.o = l
+        BY <3>1, <3>2, <2>2, <2>4 DEF Private, Shared
+      <3>3. CASE \A q \in ps : table[l][q].k = "shared"
+        BY <3>1, <3>3, <2>2
       <3> QED
-        BY <3>1, <2>2, <2>4 DEF Private, Shared
+        BY <3>2, <3>3, <2>1 DEF SourceOk
     <2>8. \A b \in inflight : \A x \in b.writes : x[2] # u
-      BY <2>0, <2>1, <2>2, <2>3, LentUnwritten
+      <3>1. CASE \E t \in tasks : t.kind = "lend" /\ t.o = l
+        BY <3>1, <2>0, <2>1, <2>2, <2>3, LentUnwritten
+      (* A batch writes only blocks allocated to an owner (BatchesOk). *)
+      <3>2. CASE alloc[u] = "shared"
+        <4> SUFFICES ASSUME NEW b \in inflight, NEW x \in b.writes, x[2] = u PROVE FALSE
+          OBVIOUS
+        <4>1. alloc[x[2]] = x[1] /\ x[1] \in Owners
+          BY DEF IndInv, BatchesOk
+        <4> QED
+          BY <4>1, <3>2
+      <3> QED
+        BY <2>7, <3>1, <3>2
     <2>9. \A c \in copies : ~c.fill => c.write # u
       <3>1. \A c \in copies : ~c.fill => \A q \in Owners, r \in Positions : table[q][r].u # c.write
         BY DEF IndInv, CopiesOk
@@ -800,25 +838,23 @@ LEMMA Import_Units ==
   <1> QED
     BY <1>1, <1>2, <1>3 DEF Taken
 
-LEMMA Import_Inv ==
+LEMMA ImportStart_Inv ==
   ASSUME IndInv, NEW o \in Owners, NEW ps \in SUBSET Positions, NEW l \in Owners \cup {NONE},
-         Import(o, ps, l), UNCHANGED rare
+         NEW w \in [ps -> RegionUnits(o)], ImportStarts(o, ps, l, w), UNCHANGED rare
   PROVE  IndInv'
   <1>0. /\ UnitTyped /\ OwnerTyped /\ PlaneTyped /\ WorkTyped /\ RequestTyped
     BY UnitTypes, OwnerTypes, PlaneTypes, WorkTypes, RequestTypes
   <1>1. /\ ostate[o] = "live"
         /\ ~Moving(o)
         /\ \A p \in ps : table[o][p] = Empty /\ ~CopyFor(o, p)
-        /\ l # NONE => /\ \E t \in tasks : t.kind = "lend" /\ t.o = l
-                       /\ \A p \in ps : table[l][p] # Empty
+        /\ SourceOk(ps, l)
         /\ UNCHANGED <<ostate, ogroup, oslot, table, hcache, deferred, copies, ncopy, trial,
                        member, valid, vis, dbt, launched, inflight, handoff, requests, remote,
                        lost, bad>>
-    BY Import_Effect DEF rare
-  <1>2. PICK w \in [ps -> RegionUnits(o)] :
-          /\ Takes(o, ps, w)
-          /\ tasks' = tasks \cup {ImportTask(o, ps, l, w)}
-    BY Import_Effect
+    BY DEF ImportStarts, rare
+  <1>2. /\ Takes(o, ps, w)
+        /\ tasks' = tasks \cup {ImportTask(o, ps, l, w)}
+    BY DEF ImportStarts
   <1> DEFINE W == Taken(ps, w)
              R == ReadUnits(ps, l)
              T == ImportTask(o, ps, l, w)
@@ -1323,6 +1359,44 @@ LEMMA Import_Inv ==
   <1> QED
     BY <1>8, <1>9, <1>10, <1>11, <1>12, <1>13, <1>14, <1>15, <1>16, <1>17, <1>18, <1>19, <1>20
        DEF IndInv
+
+(* `Import` reads the blocks of a lend that stands.                        *)
+LEMMA Import_Inv ==
+  ASSUME IndInv, NEW o \in Owners, NEW ps \in SUBSET Positions, NEW l \in Owners \cup {NONE},
+         Import(o, ps, l), UNCHANGED rare
+  PROVE  IndInv'
+  <1>1. PICK w \in [ps -> RegionUnits(o)] : ImportStarts(o, ps, l, w)
+    BY Import_Effect DEF ImportStarts, SourceOk
+  <1> QED
+    BY <1>1, ImportStart_Inv
+
+-----------------------------------------------------------------------------
+(* Follow                                                                  *)
+
+LEMMA Follow_Effect ==
+  ASSUME NEW o \in Owners, NEW ps \in SUBSET Positions, NEW l \in Owners \cup {NONE},
+         Follow(o, ps, l)
+  PROVE  /\ ostate[o] = "live"
+         /\ ~Moving(o)
+         /\ \A p \in ps : table[o][p] = Empty /\ ~CopyFor(o, p)
+         /\ l # NONE => \A p \in ps : table[l][p] # Empty /\ table[l][p].k = "shared"
+         /\ \E w \in [ps -> RegionUnits(o)] :
+              /\ Takes(o, ps, w)
+              /\ tasks' = tasks \cup {ImportTask(o, ps, l, w)}
+         /\ UNCHANGED <<ostate, ogroup, oslot, table, hcache, deferred, copies, ncopy, trial,
+                        member, valid, vis, dbt, launched, inflight, handoff, requests>>
+  BY DEF Follow, Takes, Taken, ReadUnits, ImportTask, plane, On, AllRules
+
+(* `Follow` reads committed blocks of a running owner, which are shared:   *)
+(* its task starts as an import's does.                                    *)
+LEMMA Follow_Inv ==
+  ASSUME IndInv, NEW o \in Owners, NEW ps \in SUBSET Positions, NEW l \in Owners \cup {NONE},
+         Follow(o, ps, l), UNCHANGED rare
+  PROVE  IndInv'
+  <1>1. PICK w \in [ps -> RegionUnits(o)] : ImportStarts(o, ps, l, w)
+    BY Follow_Effect DEF ImportStarts, SourceOk
+  <1> QED
+    BY <1>1, ImportStart_Inv
 
 -----------------------------------------------------------------------------
 (* Borrow                                                                  *)
@@ -3203,12 +3277,13 @@ LEMMA ImportEnd_Inv ==
 THEOREM Step8 ==
     IndInv /\ (/\ \/ \E d \in deferred : LendDue(d)
                   \/ \E o \in Owners, ps \in SUBSET Positions, l \in Owners \cup {NONE} :
-                       Import(o, ps, l)
+                       Import(o, ps, l) \/ Follow(o, ps, l)
                   \/ \E o \in Owners : Borrow(o)
                   \/ \E t \in tasks : GiveBack(t) \/ ReleaseBorrow(t)
                   \/ \E t \in tasks, ok \in BOOLEAN : ImportEnd(t, ok)
                /\ UNCHANGED rare)
     => IndInv'
-  BY LendDue_Inv, Import_Inv, Borrow_Inv, GiveBack_Inv, ReleaseBorrow_Inv, ImportEnd_Inv
+  BY LendDue_Inv, Import_Inv, Follow_Inv, Borrow_Inv, GiveBack_Inv, ReleaseBorrow_Inv,
+     ImportEnd_Inv
 
 =============================================================================
