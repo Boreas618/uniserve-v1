@@ -151,12 +151,13 @@ impl ContentState {
         Ok(layout_offsets(tokens, fields)?.3)
     }
 
-    /// Allocates fixed-address staging tensors over `stream`'s device (or meta tensors when `None`)
-    /// for all fields declared by `model`'s content-keyed context.
+    /// Allocates fixed-address staging tensors over the device of `device`'s stream, background
+    /// work of its capability (or meta tensors when `None`), for all fields declared by `model`'s
+    /// content-keyed context.
     pub(crate) fn new(
         model: &PackageModel,
         tokens: usize,
-        stream: Option<&Stream>,
+        device: Option<(&platform::Background, &Stream)>,
     ) -> Result<Self> {
         let function = Self::function_name(model)
             .ok_or_else(|| Error::Invalid("model declares no content-keyed context".into()))?;
@@ -165,11 +166,11 @@ impl ContentState {
             .to_vec();
         let (offsets, marks_offset, spill_offsets, bytes) = layout_offsets(tokens, &fields)?;
 
-        let storage = match stream {
-            Some(stream) => {
+        let storage = match device {
+            Some((background, stream)) => {
                 let bytes = usize::try_from(bytes)
                     .map_err(|_| Error::Resource("content staging buffer exceeds address space"))?;
-                let storage = Storage::linear(stream.device(), bytes)?;
+                let storage = Storage::linear(background, stream.device(), bytes)?;
                 let marks = storage.lease().slice(marks_offset, tokens as u64)?;
                 drop(platform::fill_u8(&marks, 0, stream)?);
                 Some(storage)
@@ -216,17 +217,18 @@ impl ContentState {
         })
     }
 
-    /// Reuses this staging buffer when it already fits `tokens`, or allocates a larger one.
+    /// Reuses this staging buffer when it already fits `tokens`, or allocates a larger one, as
+    /// [`ContentState::new`] does over `device`.
     pub(crate) fn with_tokens(
         &self,
         model: &PackageModel,
         tokens: usize,
-        stream: Option<&Stream>,
+        device: Option<(&platform::Background, &Stream)>,
     ) -> Result<Self> {
         if tokens <= self.tokens {
             return Ok(self.clone());
         }
-        Self::new(model, tokens, stream)
+        Self::new(model, tokens, device)
     }
 
     /// Computes `batch`'s image blocks into the staging, on `stream` ahead of the batch's forward:
