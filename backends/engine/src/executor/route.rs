@@ -1415,6 +1415,12 @@ impl Route {
     fn peer_slot_ask(&self, asking: &Arc<Remote>, ask: PeerSlotAsk) {
         match ask {
             PeerSlotAsk::Wanted { groups, token } => {
+                tracing::info!(
+                    rank = asking.rank(),
+                    ?groups,
+                    token,
+                    "a peer host's sanitizer asked this scheduler node for a sanitizer slot"
+                );
                 let answering = Arc::clone(asking);
                 let told: Phase1Told = Box::new(move |outcome| {
                     let (ok, reason) = match outcome {
@@ -1453,6 +1459,15 @@ impl Route {
                 let Some(prepared) = lock(&self.asked_slots).remove(&token) else {
                     return;
                 };
+                // The asking sanitizer proceeds only once this node answered that the slot's
+                // first phase ended on every rank; an abort states why.
+                tracing::info!(
+                    rank = asking.rank(),
+                    token,
+                    proceed,
+                    reason = reason.as_deref().unwrap_or_default(),
+                    "a peer host's sanitizer decided the sanitizer slot it asked for"
+                );
                 match proceed {
                     true => prepared.proceed(),
                     false => prepared.abort(reason.unwrap_or_else(|| {
