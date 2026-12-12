@@ -449,6 +449,9 @@ impl Scheduler {
             class,
             reservation: reservations.and_then(|reservations| reservations.of(class)),
         };
+        if let Some(reservation) = bucket.reservation {
+            *self.tier.reserved_stores.entry(reservation).or_default() += 1;
+        }
         self.tier.storing.insert(
             key,
             Storing {
@@ -490,6 +493,7 @@ impl Scheduler {
             };
             moved.entry(storing.bucket).or_default().insert(key);
             storing.bucket.reservation = Some(reservation);
+            *self.tier.reserved_stores.entry(reservation).or_default() += 1;
             self.tier
                 .pending_stores
                 .entry(storing.bucket)

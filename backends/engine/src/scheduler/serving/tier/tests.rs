@@ -3734,7 +3734,7 @@ fn demote_unheld_stores_under_its_reservation_apart_from_unreserved_stores() {
     sched.apply(Message::DemoteUnheld(
         0,
         cached(0, 0, [b, c]),
-        Reservations::new(vec![(0, 7)]),
+        Reservations::new(vec![(0, 7, 8)]),
         demoted_tx,
     ));
     sched.step();
@@ -3782,7 +3782,7 @@ fn demote_unheld_waits_on_a_submitted_unreserved_store_and_stores_again_if_it_fa
         sched.apply(Message::DemoteUnheld(
             0,
             cached(0, 0, [a]),
-            Reservations::new(vec![(0, 7)]),
+            Reservations::new(vec![(0, 7, 8)]),
             demoted_tx,
         ));
         sched.step();
@@ -3850,7 +3850,7 @@ fn a_failed_unreserved_store_drops_no_other_store() {
     sched.apply(Message::DemoteUnheld(
         0,
         cached(0, 0, [c]),
-        Reservations::new(vec![(0, 7)]),
+        Reservations::new(vec![(0, 7, 8)]),
         demoted_tx,
     ));
     sched.step();
@@ -3992,7 +3992,7 @@ fn evict_host_frees_the_units_of_host_blocks_no_device_holds() {
     sched.apply(Message::DemoteUnheld(
         0,
         cached(0, 0, [kept]),
-        Reservations::new(vec![(0, 7)]),
+        Reservations::new(vec![(0, 7, 8)]),
         demoted_tx,
     ));
     sched.step();
