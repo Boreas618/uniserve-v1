@@ -373,6 +373,38 @@ pub(in crate::process::updates) fn dual_pair_sessions(
     Ok(((state.rw_sessions, state.ro_sessions), state.version))
 }
 
+/// The scheduler can shrink its target while the server still holds a unit on behalf
+/// of a region. Only the tail beyond the server's last remaining segment can move.
+/// A suffix withdrawn before the refusal remains available for the same migration.
+pub(super) fn withdraw_for_migration(
+    head: &StorageClient,
+    index: usize,
+    mapped: u32,
+    keep: u32,
+) -> Result<u32> {
+    let (from, result) = withdraw_from(head, index, keep as usize);
+    if let Err(error) = result {
+        if !matches!(
+            error.downcast_ref::<storage::Error>(),
+            Some(storage::Error::Server {
+                kind: storage::protocol::ErrorKind::Invalid,
+                ..
+            })
+        ) {
+            return Err(error);
+        }
+        tracing::info!(
+            mapped,
+            keep,
+            from,
+            error = %format!("{error:#}"),
+            "the storage server retained the occupied read-only prefix"
+        );
+    }
+    let retained = u32::try_from(from).context("too many read-only segments")?;
+    Ok(mapped.saturating_sub(keep.max(retained)))
+}
+
 /// Parameters for a single off-scheduler dual-arena expansion job dispatched from
 /// `Output::ExpandArena`.
 #[derive(Debug, Clone, Copy)]
@@ -912,70 +944,81 @@ pub(crate) fn expand_arena(
             "converted idle Mutable segments into granted Immutable kv_ro segments"
         );
     } else if freed_segs > 0 {
-        let migrated = match binding.migrate_dual_segments_versioned(&groups, target, freed_segs) {
-            Ok(migrated) => migrated,
-            Err(error) => {
-                // Partial VMM unmap divergence leaves live mappings shrunk/partial: never restore
-                // donor `BufferPool` capacity over unmapped slots or resume expansion retries.
-                if error.is_partial_unmap() {
-                    return Err(error.into());
-                }
-                if donor_resized
-                    && new_donor_units != cur_donor
-                    && let Err(restore_error) =
-                        send_resize(donor, cur_donor.saturating_sub(donor_reserved))
-                {
-                    tracing::error!(
-                        donor,
-                        cur_donor,
-                        restore_error = %format!("{restore_error:#}"),
-                        "failed to restore donor resize after migrate_dual_segments error"
-                    );
-                }
-                cancel_local(None, false);
-                return Err(error.into());
-            }
+        // The pool grants and the scheduler's target are different facts. Revoke the
+        // immutable tail before BeginRetire shrinks the device extent seen by moves.
+        let readonly = if target_is_ro {
+            None
+        } else {
+            Some(ro_idx.context("the read-only donor has no region")?)
         };
-        let Some(DualPoolSnapshot {
-            ro_units: new_ro,
-            rw_units: new_rw,
-            free_units: new_free,
-            version: migrated_version,
-            ..
-        }) = migrated
-        else {
-            if donor_resized && new_donor_units != cur_donor {
-                send_resize(donor, cur_donor.saturating_sub(donor_reserved))?;
+        let resize_donor = |mapped: u32| -> Result<()> {
+            let mut usable = mapped.saturating_sub(donor_reserved);
+            if let Some(index) = readonly {
+                usable = usable.min(granted_ro_usable(head, index)?);
             }
-            cancel_local(None, false);
-            return Ok(());
+            if new_donor_units.saturating_sub(donor_reserved) != usable {
+                send_resize(donor, usable)?;
+            }
+            Ok(())
+        };
+        let restore_donor = || -> Result<()> {
+            if let Some(index) = readonly {
+                // A failed VMM operation need not have retained the original mapping.
+                // Only grant the common mapped prefix and advertise what the server accepted.
+                let tables = binding.segment_tables(&groups, ro_num)?;
+                grant_held_with_blocked(head, index, &tables, &mut BTreeSet::new())?;
+            }
+            resize_donor(cur_donor)
+        };
+        let migrate = || -> Result<_> {
+            let count = match readonly {
+                Some(index) => {
+                    withdraw_for_migration(head, index, cur_donor_segs, keep_donor_segs)?
+                }
+                None => freed_segs,
+            };
+            if count == 0 {
+                return Ok(None);
+            }
+            let pool = binding
+                .migrate_dual_segments_versioned(&groups, target, count)?
+                .context("the dual arena disappeared during segment migration")?;
+            Ok(Some((pool, count)))
+        };
+        let (
+            DualPoolSnapshot {
+                ro_units: new_ro,
+                rw_units: new_rw,
+                free_units: new_free,
+                version: migrated_version,
+                ..
+            },
+            migrated_segs,
+        ) = match migrate() {
+            Ok(Some(state)) => state,
+            Ok(None) => {
+                // A blocked donor remains mapped. A later release will wake expansion.
+                resize_donor(cur_donor)?;
+                cancel_local(Some((free_units, init_pool_version)), true);
+                return Ok(());
+            }
+            Err(error) => {
+                if crate::error::has_partial_unmap(&error) {
+                    return Err(error);
+                }
+                restore_donor().with_context(|| format!("restoring the donor after {error:#}"))?;
+                cancel_local(None, false);
+                return Err(error);
+            }
         };
         binding.place_peers(head, Some(&groups))?;
         let new_donor_exact = if target_is_ro { new_rw } else { new_ro };
         let new_target_exact = if target_is_ro { new_ro } else { new_rw };
         let _ = inbox.send(Message::PoolFree(rw_num, new_free, migrated_version));
-        // Always shrink `donor` in `BufferPool` before withdrawing migrated `kv_ro` tail segments
-        // so `BufferPool::withdraw_segment` observes zero region units past `new_ro`.
-        let _ = send_resize(donor, new_donor_exact.saturating_sub(donor_reserved))?;
-        // Eager atomic ownership transfer (`DualPoolInput::Rehome`): on `RoToRw` under
-        // `ExpandSingleSession`, withdraw the migrated tail from `BufferPool::segments[kv_ro]` and
-        // transfer ownership to `Mutable` so `peer_borrowed(Immutable) == 0` continuously.
-        if !target_is_ro && let Some(ro_index) = ro_idx {
-            let new_ro_segs = (new_ro / seg_units) as usize;
-            let (w_from, w_res) = withdraw_from(head, ro_index, new_ro_segs);
-            if let Err(withdraw_error) = &w_res {
-                tracing::warn!(
-                    ro_num,
-                    new_ro_segs,
-                    w_from,
-                    error = %format!("{withdraw_error:#}"),
-                    "withdrawing migrated kv_ro tail before rehome failed"
-                );
-            }
-            if w_res.is_ok() && w_from <= new_ro_segs {
-                let _ = binding.rehome_dual_segments(&groups, rw_num)?;
-                binding.place_peers(head, Some(&groups))?;
-            }
+        resize_donor(new_donor_exact)?;
+        if readonly.is_some() {
+            binding.rehome_dual_segments(&groups, rw_num)?;
+            binding.place_peers(head, Some(&groups))?;
         }
         let mut target_usable = new_target_exact.saturating_sub(target_reserved);
         if target_is_ro && let Some(ro_index) = ro_idx {
@@ -989,7 +1032,7 @@ pub(crate) fn expand_arena(
         tracing::info!(
             target,
             donor,
-            migrated_segs = freed_segs,
+            migrated_segs,
             reached,
             new_ro,
             new_rw,
