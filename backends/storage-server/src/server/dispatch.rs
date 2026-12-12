@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use ::storage::protocol::{
     Child, Claim, ClientMessage, ErrorKind, Hello, Refusal, Request, Response, Role, ServerMessage,
-    Usage, VERSIONS, Welcome,
+    Usage, Welcome,
 };
 use hlse_core::device_storage::ProcIdentity;
 use service::Connection;
@@ -94,10 +94,12 @@ impl Server {
 
     /// Answer a client's hello: admit its role in the newest version of the protocol both speak,
     /// or refuse it; a connection from another host, which must prove its deployment's peer
-    /// secret first, is challenged instead ([`peers`]).
+    /// secret first, is challenged instead ([`peers`]). The server speaks its window of the
+    /// protocol up to the version it holds to for its predecessor's build until an update
+    /// commits ([`Server::protocol`]).
     fn welcome(&mut self, id: ClientId, hello: Hello) -> ServerMessage {
         let refused = |refusal| ServerMessage::Welcome(Welcome::Refused { refusal });
-        let version = match hello.agree(VERSIONS) {
+        let version = match hello.agree(self.protocol()) {
             Ok(version) => version,
             Err(refusal) => return refused(refusal),
         };

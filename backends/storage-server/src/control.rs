@@ -33,9 +33,10 @@ pub struct Control {
     switchover: Mutex<Option<crate::server::Switchover>>,
     /// The predecessor whose clients the loop re-binds to this process; taken by the loop.
     rebind: Mutex<Option<i32>>,
-    /// Whether the update that started this process committed: no build before it takes the
-    /// server over any more, so the server writes its images in this build's newest format.
-    committed: AtomicBool,
+    /// Where the loop tells that it took the commit the owner told it of, while it did not take
+    /// it yet: the update that started this process committed, and no build before it takes the
+    /// server over any more.
+    commit: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     /// Whether the server completed switchover and released everything: set before the outcome
     /// is sent so the owner observes it immediately.
     switched: AtomicBool,
@@ -61,7 +62,7 @@ impl Control {
             suppress_child_restarts: AtomicBool::new(false),
             switchover: Mutex::new(None),
             rebind: Mutex::new(None),
-            committed: AtomicBool::new(false),
+            commit: Mutex::new(None),
             switched: AtomicBool::new(false),
             transfer_ready: (Mutex::new(TransferReadyState::default()), Condvar::new()),
         })
@@ -92,10 +93,10 @@ impl Control {
         service::lock(&self.rebind).take()
     }
 
-    /// Whether the owner told the server that the update that started its process committed
-    /// ([`Self::commit`]).
-    pub(crate) fn committed(&self) -> bool {
-        self.committed.load(Ordering::Acquire)
+    /// Where to tell that the loop took the commit the owner told it of ([`Self::commit`]) since
+    /// the last call, if it told one.
+    pub(crate) fn take_commit(&self) -> Option<std::sync::mpsc::Sender<()>> {
+        service::lock(&self.commit).take()
     }
 
     /// Records that the server completed switchover and released everything it held.
@@ -174,12 +175,16 @@ impl Control {
         self.notify();
     }
 
-    /// Tells the server that the update that started its process committed: from its next
-    /// switchover on it writes the buffer pools' images in this build's newest format, which a
-    /// build before it may not read.
-    pub fn commit(&self) {
-        self.committed.store(true, Ordering::Release);
+    /// Tells the server that the update that started its process committed: from then on it
+    /// writes the buffer pools' images in this build's newest format and agrees on the newest
+    /// versions of its protocol and its pools' interface with every connection and session, which
+    /// a build before it may not read or speak. The receiver is told once the loop took it, before
+    /// it reads another hello; a server whose thread ended tells nothing: the sender drops.
+    pub fn commit(&self) -> std::sync::mpsc::Receiver<()> {
+        let (told, taken) = std::sync::mpsc::channel();
+        *service::lock(&self.commit) = Some(told);
         self.notify();
+        taken
     }
 
     /// Asks the server, a switchover's successor, to re-bind every client and peer whose process

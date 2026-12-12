@@ -15,9 +15,11 @@
 //!    ([`Message::Versions`]). The successor refuses them when its windows do not hold every
 //!    version, and the predecessor goes on serving. The images are of the format the
 //!    predecessor's own predecessor wrote until the update that started the predecessor's process
-//!    committed, and of its build's newest format from then on (`Server::image_format`): an
-//!    update that rolls back hands the pools to the build before it in a format that build reads.
-//!    A pool whose state that format cannot state sends its image once it is in one it can.
+//!    committed, and of its build's newest format from then on (`Server::image_format`); until
+//!    then its new connections agree on no newer storage protocol version than its predecessor's
+//!    did (`super::Previous`): an update that rolls back hands the pools to the build before it in
+//!    a format that build reads, with connections in versions it speaks. A pool whose state that
+//!    format cannot state sends its image once it is in one it can.
 //! 2. **Pre-copy.** While it serves, the predecessor sends every storage's descriptor in batches
 //!    of [`service::frame::MAX_DESCRIPTORS`] a main-loop turn ([`Message::Storages`]), and then has the buffer pools'
 //!    thread snapshot each pool and send its input log in batches as it goes idle
@@ -85,7 +87,7 @@ use super::sessions::{Places, PlacesMap, Restoring, Sessions, SessionsBoundary, 
 use super::shoot::ShootDowns;
 use super::trace::Trace;
 use super::transfers::{Transfers, TransfersBoundary, TransfersInFlight};
-use super::{Client, Server, StorageId};
+use super::{Client, Previous, Server, StorageId};
 use crate::ClientId;
 use crate::buffer_pool::FORMATS;
 use crate::child::{Backoff, Program};
@@ -584,14 +586,14 @@ impl Server {
                 &Message::Versions {
                     protocol,
                     runtime,
-                    format: self.image_format,
+                    format: self.image_format(),
                     settings: Box::new(settings.clone()),
                 },
                 Vec::new(),
             );
             Ok(Switching {
                 settings,
-                format: self.image_format,
+                format: self.image_format(),
                 link,
                 outbox,
                 writer: Some(writer),
@@ -921,7 +923,7 @@ impl Server {
             node: _,
             server_id: _,
             host_fd_closer: _,
-            image_format: _,
+            previous: _,
         } = self;
         Some(BoundaryProof {
             _shootdowns: shootdowns.prove_empty()?,
@@ -1340,6 +1342,19 @@ impl Server {
         let started = Instant::now();
         let invalid = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_owned());
         speaks(&state.protocol, &state.runtime, state.format).map_err(io::Error::other)?;
+        // The build an update that started this process may roll back to reads the image format
+        // the predecessor wrote and speaks the storage protocol versions its connections agreed on
+        // (each in this build's windows, `speaks`); a predecessor with none states the oldest.
+        // Buffer-pool runtime sessions are not held back (see `Previous`).
+        let previous = Previous {
+            format: state.format,
+            protocol: state
+                .protocol
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(VERSIONS.oldest()),
+        };
         if prepared.version != state.ledger_version {
             return Err(invalid(
                 "the boundary's ledger version does not match the prepared ledger",
@@ -1444,9 +1459,7 @@ impl Server {
             node,
             server_id: state.server_id,
             host_fd_closer: None,
-            // The image format the predecessor wrote, which this build reads (`speaks`): the
-            // build an update that started this process rolls back to reads it.
-            image_format: state.format,
+            previous: None,
         };
         // Re-register connected local workers and engine heads with the reclaim coordinator.
         let connected: Vec<(ClientId, String, u64, bool)> = server
@@ -1473,6 +1486,7 @@ impl Server {
                 .note_connected_proc(cid, dep_id, epoch, is_engine_head);
         }
         server.watch_pools(state.settings.server.buffer_pool_trace.clone());
+        server.hold_to(previous);
         // The trace goes on in a new file, whose first record is the state the server took over.
         server.trace = Trace::open(state.settings.server.server_trace.as_deref());
         server.traced(|_| serde_json::json!({ "kind": "taken_over" }));
