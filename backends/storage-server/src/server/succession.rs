@@ -13,7 +13,11 @@
 //! 1. **Versions.** The predecessor states the versions its connections and sessions agreed on,
 //!    the format of its pools' images and the settings it serves with after the handover
 //!    ([`Message::Versions`]). The successor refuses them when its windows do not hold every
-//!    version, and the predecessor goes on serving.
+//!    version, and the predecessor goes on serving. The images are of the format the
+//!    predecessor's own predecessor wrote until the update that started the predecessor's process
+//!    committed, and of its build's newest format from then on (`Server::image_format`): an
+//!    update that rolls back hands the pools to the build before it in a format that build reads.
+//!    A pool whose state that format cannot state sends its image once it is in one it can.
 //! 2. **Pre-copy.** While it serves, the predecessor sends every storage's descriptor in batches
 //!    of [`service::frame::MAX_DESCRIPTORS`] a main-loop turn ([`Message::Storages`]), and then has the buffer pools'
 //!    thread snapshot each pool and send its input log in batches as it goes idle
@@ -521,6 +525,9 @@ enum Step {
 /// A switchover under way on the predecessor.
 pub(super) struct Switching {
     settings: ::storage::Settings,
+    /// The format of the pools' images this switchover writes, as [`Message::Versions`] states
+    /// it to the successor ([`Server::image_format`] when it began).
+    format: u32,
     link: Connection,
     outbox: Outbox,
     writer: Option<JoinHandle<io::Result<()>>>,
@@ -602,13 +609,14 @@ impl Server {
                 &Message::Versions {
                     protocol,
                     runtime,
-                    format: FORMATS.newest(),
+                    format: self.image_format,
                     settings: Box::new(settings.clone()),
                 },
                 Vec::new(),
             );
             Ok(Switching {
                 settings,
+                format: self.image_format,
                 link,
                 outbox,
                 writer: Some(writer),
@@ -622,7 +630,10 @@ impl Server {
         match started {
             Ok(switching) => {
                 self.traced(|_| serde_json::json!({ "kind": "handover_begun" }));
-                tracing::info!("the storage server switches over to its successor");
+                tracing::info!(
+                    image_format = switching.format,
+                    "the storage server switches over to its successor"
+                );
                 self.switching = Some(switching);
             }
             Err(error) => {
@@ -780,7 +791,7 @@ impl Server {
                     .send(&Message::Storages(batch), descriptors);
                 if pending.is_empty() {
                     self.sessions
-                        .precopy(switching.outbox.clone())
+                        .precopy(switching.outbox.clone(), switching.format)
                         .map_err(|error| failed("snapshotting the buffer pools", error))?;
                     switching.phase = Phase::Converging(None);
                     return self.try_converge(switching, lock);
@@ -935,6 +946,7 @@ impl Server {
             node: _,
             server_id: _,
             host_fd_closer: _,
+            image_format: _,
         } = self;
         Some(BoundaryProof {
             _shootdowns: shootdowns.prove_empty()?,
@@ -1036,7 +1048,7 @@ impl Server {
             let state = State {
                 protocol,
                 runtime,
-                format: FORMATS.newest(),
+                format: switching.format,
                 server_id: self.server_id,
                 listener_fd,
                 lock: SocketLockSnapshot {
@@ -1464,6 +1476,9 @@ impl Server {
             node,
             server_id: state.server_id,
             host_fd_closer: None,
+            // The image format the predecessor wrote, which this build reads (`speaks`): the
+            // build an update that started this process rolls back to reads it.
+            image_format: state.format,
         };
         // Re-register connected local workers and engine heads with the reclaim coordinator.
         let connected: Vec<(ClientId, String, u64, bool)> = server
