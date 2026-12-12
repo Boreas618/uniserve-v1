@@ -26,7 +26,7 @@ use crate::config::{AdminConfig, Config, ServerConfig, Stated};
 use crate::connections::command;
 use crate::connections::listener::{Listener, ListenerSnapshot};
 use crate::connections::ready::{Ready, create_instance};
-use crate::connections::{ConnectionManager, Consumer};
+use crate::connections::{ByteDecision, ConnectionManager, Consumer};
 use crate::leader::Leader;
 use crate::observation::Kind;
 use crate::observation::format;
@@ -383,13 +383,26 @@ pub(crate) async fn run_with_admin(
         switched: AtomicBool::new(false),
         trace: std::sync::OnceLock::new(),
     });
-    // Until a deployment's engines serve (`Node::serve`), the node answers by itself.
-    {
-        let connections = Arc::downgrade(&node.connections);
-        node.connections
-            .set_consumer(Consumer::Sync(Arc::new(move |conn_id, _gen, bytes| {
-                service_unavailable(&connections, conn_id, bytes)
-            })));
+    // Until a deployment's engines serve (`Node::serve`), the node answers by itself, unless it
+    // goes on with a deployment a previous image handed it: that deployment serves throughout,
+    // and the connections the previous image handed over may bring a request before this image
+    // installed the deployment's consumer. Such a request waits unread, and the consumer, once
+    // set, drives it (`ConnectionManager::set_consumer`); the restoration that installs it takes
+    // milliseconds and has no engine to wait for.
+    match &first {
+        First::Package { .. } => {
+            let connections = Arc::downgrade(&node.connections);
+            node.connections
+                .set_consumer(Consumer::Sync(Arc::new(move |conn_id, _gen, bytes| {
+                    service_unavailable(&connections, conn_id, bytes)
+                })));
+        }
+        First::Serving(_) => {
+            node.connections
+                .set_consumer(Consumer::Sync(Arc::new(|_conn_id, _gen, _bytes| {
+                    ByteDecision::NeedMore
+                })));
+        }
     }
 
     command::serve(command, Arc::clone(&node), &node.shutdown);
