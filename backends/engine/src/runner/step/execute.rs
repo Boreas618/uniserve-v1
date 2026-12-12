@@ -1044,10 +1044,13 @@ impl Runner for ModelRunner {
                     return Ok(false);
                 };
                 let model = Arc::clone(model);
+                // The shape's measure kept the runner's call state (`Graphs::measuring`), so a
+                // region of its own holds as much.
+                let state = self.active.graphs.state_bytes();
                 let shape = self.shape(options, &model, true, |inputs| {
                     self.active
                         .graphs
-                        .over(kernels, region, inputs, (values, planning))
+                        .over(kernels, region, inputs, (values, planning, state))
                 })?;
                 self.shapes.prepare(number, shape)?;
                 Ok(true)
@@ -1780,15 +1783,15 @@ impl ModelRunner {
 
     /// Walks `buckets` of `model` under a workspace-sizing context ([`Graphs::measuring_workspaces`])
     /// once `kernels` holds the compiled modules, returning each bucket's exact activation peak
-    /// including plan-sized temporary workspaces (`Tensor::temporary`) without allocating GPU
-    /// memory or launching kernels.
+    /// including plan-sized temporary workspaces (`Tensor::temporary`), and the device state the
+    /// calls keep (`Profiles::state`), without allocating GPU memory or launching kernels.
     pub(crate) fn size_shadow_workspaces(
         &self,
         model: &Arc<crate::package::PackageModel>,
         kernels: &Arc<ops::Generation>,
         buckets: &[Bucket],
         width: u32,
-    ) -> Result<std::collections::HashMap<Bucket, u64>> {
+    ) -> Result<(std::collections::HashMap<Bucket, u64>, u64)> {
         let graphs = self
             .active
             .graphs
@@ -1811,7 +1814,8 @@ impl ModelRunner {
         graphs.set_defer_profile_symmetric(false);
         let _ = graphs.take_deferred_profile_symmetric();
         result?;
-        Ok(graphs.profiles().bucket_peaks())
+        let profiles = graphs.profiles();
+        Ok((profiles.bucket_peaks(), profiles.state()))
     }
 
     /// The runner of `model`, a candidate generation's, over this runner's stream, slot state,
@@ -1837,7 +1841,7 @@ impl ModelRunner {
             kernels,
             region,
             self.active.graphs.inputs_bytes(),
-            (values, 0),
+            (values, 0, profiles.state()),
         )?;
         graphs.adopt_profiles(profiles);
         let mut runner = self.remodeled(model, graphs)?;

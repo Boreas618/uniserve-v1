@@ -806,6 +806,12 @@ pub fn plan(module: u32, arguments: &[Argument]) -> Result<u64> {
     Proxy::<dyn Module>::new(module).plan(arguments)
 }
 
+/// The handle of the device state `module`'s native calls keep from one launch to the next, 0
+/// where the forward has none.
+pub fn state(module: u32) -> Result<u32> {
+    Proxy::<dyn Module>::new(module).state()
+}
+
 /// Orders the forward after the launch [`start`] returned `started` for.
 pub fn finish(started: u32) -> Result<()> {
     Proxy::<dyn Device>::startup()?.finish(started)
@@ -1348,6 +1354,7 @@ mod tests {
         assert_eq!(<dyn Tensor>::CONTEXT_CONTENT, 23);
         assert_eq!(<dyn Module>::LAUNCH, 0);
         assert_eq!(<dyn Module>::PLAN, 4);
+        assert_eq!(<dyn Module>::STATE, 5);
         assert_eq!(<dyn Runner>::CAPTURE, 0);
         assert_eq!(<dyn Runner>::REPLAY, 3);
         assert_eq!(<dyn Scheduler>::OPTIONS, 0);
