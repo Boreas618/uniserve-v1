@@ -29,7 +29,7 @@ use builder::{Build, Cache, Jobs, Key, Target};
 use hlse::compute::Properties;
 use ops::compute::{KernelCatalog, KernelHandle, StagedArtifact};
 use ops::{Image, LaunchRecord};
-use platform::DeviceId;
+use platform::{DeviceId, TensorFormat};
 use proto::config::EngineArgs;
 
 /// Terminal state of an in-flight [`SingleFlight`] build slot.
@@ -752,10 +752,17 @@ pub(crate) fn start_in(
             let properties = (
                 (capability.0 as u32, capability.1 as u32),
                 device.multiprocessors()?,
+                device.memory_bandwidth()?,
+                device.tensor_throughput(TensorFormat::Bf16)?,
+                device.tensor_throughput(TensorFormat::Nvfp4)?,
             );
             models.insert((target, device.name()?, properties));
         }
-        let (target, name, (capability, multiprocessors)) = match models.len() {
+        let (
+            target,
+            name,
+            (capability, multiprocessors, memory_bandwidth, bf16_throughput, nvfp4_throughput),
+        ) = match models.len() {
             1 => models
                 .into_iter()
                 .next()
@@ -804,9 +811,20 @@ pub(crate) fn start_in(
 
         scope.set_build(Arc::new(jobs.build().clone()));
         // A process starts one epoch over devices of one model: their properties are every kernel's.
+        tracing::info!(
+            ?capability,
+            multiprocessors,
+            memory_bandwidth,
+            ?bf16_throughput,
+            ?nvfp4_throughput,
+            "the start's devices"
+        );
         let _ = PROPERTIES.set(Properties {
             capability,
             multiprocessors,
+            memory_bandwidth,
+            bf16_throughput,
+            nvfp4_throughput,
         });
         Ok(Arc::new(Compiler {
             jobs,
@@ -859,6 +877,9 @@ pub(crate) fn properties() -> std::result::Result<Properties, String> {
         Ok(Properties {
             capability: (capability.0 as u32, capability.1 as u32),
             multiprocessors: device.multiprocessors()?,
+            memory_bandwidth: device.memory_bandwidth()?,
+            bf16_throughput: device.tensor_throughput(TensorFormat::Bf16)?,
+            nvfp4_throughput: device.tensor_throughput(TensorFormat::Nvfp4)?,
         })
     });
     match described {

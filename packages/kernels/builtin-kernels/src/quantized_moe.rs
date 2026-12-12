@@ -36,8 +36,8 @@ use crate::core::reserve_ar_grn_bt_buffer;
 use crate::gemm::{CUBLAS_WORKSPACE, start_act_linear_relu2};
 
 use crate::moe::{
-    GEMM_WORKSPACE, SigmoidRouter, Sorted, TILE_COLUMNS, TILE_TOKENS, cluster, combine,
-    routed_gemm_constants, routed_gemm_tactic, sort, token_tile,
+    GEMM_WORKSPACE, Operands, SigmoidRouter, Sorted, TILE_COLUMNS, TILE_TOKENS, TileCost, cluster,
+    combine, routed_gemm_constants, routed_gemm_tactic, sort, token_tile,
 };
 use crate::quantized::{
     DEQUANT_BLOCK_N, Packing, dequant_tile, encode_nvfp4, matrix, pointer, require_dense,
@@ -363,9 +363,11 @@ impl Kernel<Nvfp4FusedMoe> for Nvfp4Experts {
             Layout::ROW_MAJOR,
         )?;
 
-        // The tile is FlashInfer's for the step's extents; the library holds NVFP4 kernels of
-        // every tile in clusters of one, and of two where the extents fill them.
-        let tile = token_tile(tokens * top, held, &TILE_TOKENS);
+        // The tile the host expects to cost least for the step's extents; the library holds
+        // NVFP4 kernels of every tile in clusters of one, and of two where the extents fill them.
+        let stacks = [a.up_gate, a.up_gate_scales, a.down, a.down_scales];
+        let cost = TileCost::of(&stacks, held, 3 * width * hidden, Operands::Nvfp4)?;
+        let tile = token_tile(tokens * top, a.experts, &TILE_TOKENS, cost);
         let (cluster_rows, cluster_columns) = cluster(tile, (width, hidden));
         let Sorted {
             rows,
@@ -1338,7 +1340,10 @@ impl Kernel<DequantFusedMoe> for DequantExperts {
             return fill(a.out, 0.0);
         }
 
-        let tile = token_tile(tokens * top, held, &DEQUANT_TILES);
+        // The weight-only program multiplies in the activations' 16-bit type after decoding.
+        let stacks = [a.up_gate, a.up_gate_scales, a.down, a.down_scales];
+        let cost = TileCost::of(&stacks, held, 3 * width * hidden, Operands::Bf16)?;
+        let tile = token_tile(tokens * top, a.experts, &DEQUANT_TILES, cost);
         let sorted = routing.sort(tile)?;
         let products = Products {
             packing,
