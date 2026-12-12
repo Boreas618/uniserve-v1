@@ -75,30 +75,30 @@ impl Room {
     }
 }
 
-/// Live driver-owned process and private VMM bytes belonging to an older co-resident epoch
-/// sharing this OS process on the same GPU.
+/// Live driver-owned process bytes belonging to an older co-resident epoch sharing this OS process
+/// on the same GPU.
 ///
 /// When two epochs coexist inside one resident `hlse engine` OS process, `DeviceAccounting` moves
-/// ownership of `StorageTag::Process` and `StorageTag::Private` to the newer epoch so the shared
-/// OS process is never double-counted in the GPU quota. Consequently `CapacityPlanner::held_elsewhere`
-/// does not see the retiring predecessor's process/private footprint; supplying the exact bytes
-/// snapshotted at handoff lets `alone` sizing exclude what returns when the predecessor retires
-/// while `now` sizing continues to count the full live process.
+/// ownership of `StorageTag::Process` to the newer epoch so the shared OS process is never
+/// double-counted in the GPU quota. Consequently `CapacityPlanner::held_elsewhere` does not see the
+/// retiring predecessor's driver footprint; supplying the exact bytes snapshotted at handoff lets
+/// `alone` sizing exclude what returns when the predecessor retires while `now` sizing continues to
+/// count the full live process. The predecessor's private storage needs no snapshot: it stays
+/// booked under the predecessor's own epoch, which `held_elsewhere` counts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CoResidentPredecessor {
     /// Retiring predecessor's driver-owned process bytes above the shared CUDA primary context.
     pub(crate) process: u64,
-    /// Retiring predecessor's private VMM reservations (`platform::private::reserved_bytes`).
-    pub(crate) private: u64,
 }
 
-/// Live driver-owned process and private VMM bytes held by this OS process on one GPU, together
-/// with any co-resident retiring predecessor subset snapshotted at epoch handoff.
+/// Live driver-owned process bytes and the epoch's own private VMM bytes on one GPU, together with
+/// any co-resident retiring predecessor driver bytes snapshotted at epoch handoff.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ProcessFootprint {
     /// Whole-process driver-owned bytes (`CapacityPlanner::process_bytes`).
     pub(crate) process: u64,
-    /// Whole-process booked private VMM bytes (`platform::private::reserved_bytes`).
+    /// The epoch's own booked private VMM bytes (`platform::private::reserved_bytes` in the epoch's
+    /// serving private scope).
     pub(crate) private: u64,
     /// Retiring same-process predecessor bytes excluded from `alone` sizing.
     pub(crate) predecessor: CoResidentPredecessor,
@@ -110,27 +110,21 @@ impl ProcessFootprint {
         self.process.saturating_add(self.private)
     }
 
-    /// Retiring same-process predecessor bytes clamped to live usage so `alone` never underflows.
-    const fn predecessor_released(self) -> (u64, u64) {
-        let pred_process = if self.predecessor.process < self.process {
+    /// Retiring same-process predecessor driver bytes clamped to live usage so `alone` never
+    /// underflows.
+    const fn predecessor_released(self) -> u64 {
+        if self.predecessor.process < self.process {
             self.predecessor.process
         } else {
             self.process
-        };
-        let pred_private = if self.predecessor.private < self.private {
-            self.predecessor.private
-        } else {
-            self.private
-        };
-        (pred_process, pred_private)
+        }
     }
 
     /// Process + private bytes remaining once co-resident older epochs in this PID retire (`alone`).
     const fn alone_bytes(self) -> u64 {
-        let (pred_process, pred_private) = self.predecessor_released();
         self.process
-            .saturating_sub(pred_process)
-            .saturating_add(self.private.saturating_sub(pred_private))
+            .saturating_sub(self.predecessor_released())
+            .saturating_add(self.private)
     }
 }
 
@@ -160,8 +154,7 @@ impl CapacityPlanner {
         local: ProcessFootprint,
         free: u64,
     ) -> Result<Self> {
-        let (pred_process, pred_private) = local.predecessor_released();
-        let pred_released = pred_process.saturating_add(pred_private);
+        let pred_released = local.predecessor_released();
 
         let elsewhere = Self::held_elsewhere(quota, epoch);
         let unreserved_now = Self::unreserved(quota, scope, epoch, kept, local.now_bytes(), free)?;
@@ -886,11 +879,11 @@ mod tests {
     #[test]
     fn co_resident_same_pid_epoch_excludes_retiring_predecessor_from_alone_but_keeps_now() {
         // Reproduces the `test_replicas_over_two_hosts` shared-PID overlap:
-        // - Epoch 1 holds 100 GiB KV segments and 240 MiB GraphPool in the quota, while its
-        //   Process (2.35 GiB = 520 MiB primary context + 1.83 GiB Epoch 1 driver state) and
-        //   Private (1.62 GiB) were transferred to Epoch 2 by `DeviceAccounting`.
-        // - Epoch 2 adds its own NCCL/module process (+1.04 GiB -> 3.39 GiB total) and private
-        //   (+0.49 GiB -> 2.11 GiB total) before sizing its virtual KV arena.
+        // - Epoch 1 holds 100 GiB KV segments, 240 MiB GraphPool and its own Private (1.62 GiB)
+        //   in the quota, while its Process (2.35 GiB = 520 MiB primary context + 1.83 GiB Epoch 1
+        //   driver state) was transferred to Epoch 2 by `DeviceAccounting`.
+        // - Epoch 2 adds its own NCCL/module process (+1.04 GiB -> 3.39 GiB total) and its own
+        //   private (0.49 GiB) before sizing its virtual KV arena.
         let limit = 138 * GIB;
         let weights = 30 * GIB;
         let kv1 = 100 * GIB;
@@ -902,7 +895,6 @@ mod tests {
         let e2_priv = 490 * MIB;
 
         let live_proc = base_ctx + e1_proc + e2_proc;
-        let live_priv = e1_priv + e2_priv;
         let s1 = scope(0);
         let s2 = scope(0);
         let quota = quota(
@@ -910,16 +902,14 @@ mod tests {
             vec![
                 reservation(StorageTag::Weights, None, &[1, 2], weights),
                 reservation(StorageTag::CacheSegment, Some(s1.clone()), &[1], kv1),
-                reservation(StorageTag::GraphPool, Some(s1), &[1], gp1),
+                reservation(StorageTag::GraphPool, Some(s1.clone()), &[1], gp1),
+                reservation(StorageTag::Private, Some(s1), &[1], e1_priv),
                 reservation(StorageTag::Process, Some(s2.clone()), &[2], live_proc),
-                reservation(StorageTag::Private, Some(s2.clone()), &[2], live_priv),
+                reservation(StorageTag::Private, Some(s2.clone()), &[2], e2_priv),
             ],
         );
 
-        let pred = CoResidentPredecessor {
-            process: e1_proc,
-            private: e1_priv,
-        };
+        let pred = CoResidentPredecessor { process: e1_proc };
         let free_now = 60 * GIB;
         let planner = CapacityPlanner::from_quota(
             &quota,
@@ -928,7 +918,7 @@ mod tests {
             0,
             ProcessFootprint {
                 process: live_proc,
-                private: live_priv,
+                private: e2_priv,
                 predecessor: pred,
             },
             free_now,
@@ -936,7 +926,7 @@ mod tests {
         .unwrap();
 
         // Immediate `now` budget remains strictly conservative while Epoch 1 is still resident.
-        let expected_now = limit - weights - kv1 - gp1 - live_proc - live_priv;
+        let expected_now = limit - weights - kv1 - gp1 - e1_priv - live_proc - e2_priv;
         assert_eq!(planner.unreserved_now(), expected_now);
 
         // Post-drain `alone` budget excludes Epoch 1's KV, GraphPool, Process, AND Private,
@@ -945,8 +935,8 @@ mod tests {
         assert_eq!(planner.unreserved_alone(), expected_alone);
 
         // When physical HBM `free` is tighter than quota, `alone` credits Epoch 1's returning
-        // `held_elsewhere + pred.process + pred.private` back into `free`, and clamps oversized
-        // predecessor figures cleanly without underflow.
+        // `held_elsewhere + pred.process` back into `free`, and clamps an oversized predecessor
+        // figure cleanly without underflow.
         let tight_free = 2 * GIB;
         let tight = CapacityPlanner::from_quota(
             &quota,
@@ -955,10 +945,9 @@ mod tests {
             0,
             ProcessFootprint {
                 process: live_proc,
-                private: live_priv,
+                private: e2_priv,
                 predecessor: CoResidentPredecessor {
                     process: live_proc + GIB,
-                    private: live_priv + GIB,
                 },
             },
             tight_free,
@@ -967,7 +956,7 @@ mod tests {
         assert_eq!(tight.unreserved_now(), expected_now.min(tight_free));
         assert_eq!(
             tight.unreserved_alone(),
-            (limit - weights).min(tight_free + kv1 + gp1 + live_proc + live_priv)
+            (limit - weights - e2_priv).min(tight_free + kv1 + gp1 + e1_priv + live_proc)
         );
     }
 }
