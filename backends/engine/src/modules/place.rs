@@ -9,8 +9,12 @@
 //! again from nothing. The files are staged instead by what they are:
 //!
 //! - a source root (the outermost directory of a workspace the copy holds the manifest of, or
-//!   the directory of a package of no such workspace) lies in a directory named by the manifests
-//!   it holds ([`Placement::of`]), which every checkout of the same crates shares;
+//!   the directory of a package of no such workspace) lies in a directory named by the names its
+//!   own manifest states ([`Placement::of`]): its package's, and its workspace's dependencies'.
+//!   No path and no member list enters the name, so every checkout of the same workspace shares
+//!   it, and so does every copy that holds another subset of its packages (a copy lists as
+//!   members only the packages it holds): a deployment that gains or drops a package of a
+//!   workspace keeps the staged paths of the others, and Cargo their units;
 //! - a toolchain or cargo configuration file of a parent of the root package, which cargo and
 //!   rustup read from the directory a build runs in and its parents, lies in a level of its own
 //!   above the roots, outermost first, so each is still a parent's;
@@ -88,25 +92,21 @@ impl Placement {
             level.push(LEVEL);
         }
 
-        // Each root named by the packages it holds: each manifest's path inside it and the
-        // package it names. Roots of the same packages (two checkouts of one tree in one copy)
-        // are told apart by their order.
+        // Each root named by what its own manifest states it is (`root_identity`), not by the
+        // packages the copy holds of it, which differ from one deployment to another. Roots of
+        // one identity in one copy (two checkouts of one tree) are told apart by their order.
         let mut named: BTreeMap<String, usize> = BTreeMap::new();
         let roots = roots
             .into_iter()
             .map(|root| {
-                let held: BTreeMap<&Path, String> = manifests
-                    .iter()
-                    .filter_map(|(manifest, bytes)| {
-                        Some((manifest.strip_prefix(&root).ok()?, package_name(bytes)))
-                    })
-                    .collect();
+                let identity = manifests
+                    .get(&root.join("Cargo.toml"))
+                    .map(|bytes| root_identity(bytes))
+                    .unwrap_or_default();
                 let mut digest = sha2::Sha256::new();
-                for (manifest, name) in held {
-                    for text in [manifest.to_string_lossy().as_ref(), name.as_str()] {
-                        digest.update((text.len() as u64).to_le_bytes());
-                        digest.update(text.as_bytes());
-                    }
+                for text in &identity {
+                    digest.update((text.len() as u64).to_le_bytes());
+                    digest.update(text.as_bytes());
                 }
                 let digest: [u8; 32] = digest.finalize().into();
                 let name: String = digest[..8]
@@ -248,6 +248,40 @@ fn package_name(bytes: &[u8]) -> String {
         .and_then(|text| text.parse::<toml::Table>().ok())
         .and_then(|table| Some(table.get("package")?.get("name")?.as_str()?.to_owned()))
         .unwrap_or_default()
+}
+
+/// What the manifest of a source root, of `bytes`, states the root is, by names alone: the
+/// package it states, whether it declares a workspace, and the names of the dependencies the
+/// workspace states for its members. Nothing in it is a path or a member list: a checkout at
+/// another directory states other paths, and a copy states as members only the packages it holds,
+/// so both differ between copies of the same workspace, while these names do not.
+fn root_identity(bytes: &[u8]) -> Vec<String> {
+    let Some(table) = std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|text| text.parse::<toml::Table>().ok())
+    else {
+        return Vec::new();
+    };
+    let mut identity = Vec::new();
+    let name = package_name(bytes);
+    if !name.is_empty() {
+        identity.push(format!("package {name}"));
+    }
+    if let Some(workspace) = table.get("workspace") {
+        identity.push("workspace".to_owned());
+        let mut dependencies: Vec<&String> = workspace
+            .get("dependencies")
+            .and_then(toml::Value::as_table)
+            .map(|dependencies| dependencies.keys().collect())
+            .unwrap_or_default();
+        dependencies.sort();
+        identity.extend(
+            dependencies
+                .into_iter()
+                .map(|name| format!("dependency {name}")),
+        );
+    }
+    identity
 }
 
 /// Whether the manifest of `bytes` declares a workspace.

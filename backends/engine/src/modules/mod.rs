@@ -505,8 +505,9 @@ fn held(package: &proto::config::Package) -> weights::Result<bool> {
 
 /// The key of `package`'s build lock, staging root and Cargo target directory: the SHA-256, as
 /// 32 hexadecimal digits, of where the build reads its source (this node's copy of it or the
-/// package's directory) and the source directories of its dependencies ([`dependency_roots`]),
-/// read from the copy when the node holds one and else from the directory. A copy's directories
+/// package's directory), the source roots of its dependencies (the outermost of their
+/// directories, [`source_roots`]) and whether the root crate lies inside one of them, read from
+/// the copy when the node holds one and else from the directory. A copy's directories
 /// are named as they are staged ([`place::Placement`]): by the crates they hold, not the checkout
 /// the leader read them from, since staging writes every file whose bytes changed and keeps the
 /// modification time of every other, so Cargo judges every unit of the staged tree by the copy it
@@ -524,9 +525,17 @@ fn held(package: &proto::config::Package) -> weights::Result<bool> {
 /// root crate left passes for this one's. Two checkouts built from their directories never share a
 /// key: Cargo names a path package's units by its path relative to its workspace's root and judges
 /// them fresh by the modification times of the files their dep-info lists, so a target directory
-/// two checkouts shared would serve units of one as the other's. The built-in packages and a
-/// deployment's package have distinct dependency sets and compile concurrently under locks of
-/// their own.
+/// two checkouts shared would serve units of one as the other's.
+///
+/// The key names the dependencies' source roots, not each dependency package: a deployment that
+/// gains or drops a package of a workspace it already depends on (a probe or kernel package of
+/// the repository) keeps its target directory, so Cargo compiles the added crates and the units
+/// whose features change, not every dependency again. A package outside every root it reached
+/// before (one written next to the deployment) is a root of its own and a new key. Builds of one
+/// key run one at a time under its build lock ([`lock_package_build`]), so two dependency sets of
+/// one target directory never invalidate each other's units mid-build. The built-in packages,
+/// whose root crate lies inside the repository's workspace, and a deployment's package, whose root
+/// crate lies outside it, keep distinct keys and compile concurrently under locks of their own.
 fn package_key(package: &proto::config::Package) -> String {
     let directory = Path::new(&package.directory);
     let manifest = format!("{}/Cargo.toml", package.directory.trim_end_matches('/'));
@@ -586,17 +595,39 @@ fn build_key(
     let mut hash = sha2::Sha256::new();
     hash.update(source.as_bytes());
     hash.update([0]);
-    let roots: BTreeSet<PathBuf> = dependency_roots(directory, read, place)
+    let placed = place(directory);
+    let roots = source_roots(&dependency_roots(directory, read, &place));
+    for root in roots
         .iter()
         .map(|root| named(root))
-        .collect();
-    for root in roots {
+        .collect::<BTreeSet<PathBuf>>()
+    {
         hash.update(root.as_os_str().as_encoded_bytes());
         hash.update([0]);
     }
+    // The root crate inside a dependency's workspace (the built-in packages) and one outside every
+    // root (a deployment's package) build in target directories of their own.
+    let inside = roots.iter().any(|root| placed.starts_with(root));
+    hash.update([u8::from(inside)]);
     hash.finalize()[..16]
         .iter()
         .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The source roots of the dependency directories `roots` ([`dependency_roots`]): those that lie
+/// inside no other of them. A workspace's root is among the directories of every package it
+/// holds, so the packages of one workspace come down to its root, and a package of no workspace
+/// to its own directory.
+fn source_roots(roots: &BTreeSet<PathBuf>) -> BTreeSet<PathBuf> {
+    roots
+        .iter()
+        .filter(|root| {
+            !roots
+                .iter()
+                .any(|other| other != *root && root.starts_with(other))
+        })
+        .cloned()
         .collect()
 }
 
@@ -1109,6 +1140,86 @@ mod tests {
             ],
         );
         assert_eq!(key, package_key(&one));
+    }
+
+    /// A checkout of a repository workspace in `root`: the SDK crate `hlse` in `sdk`, its
+    /// macros crate, a probe package and the built-in packages' crate, which depends on the SDK.
+    fn workspace_checkout(root: &Path) {
+        write_tree(
+            root,
+            &[
+                (
+                    "Cargo.toml",
+                    "[workspace]\nmembers = ['sdk', 'macros', 'probe', 'builtins']\n",
+                ),
+                (
+                    "sdk/Cargo.toml",
+                    "[package]\nname = 'hlse'\n[dependencies]\nmacros = { path = '../macros' }\n",
+                ),
+                ("sdk/src/lib.rs", ""),
+                ("macros/Cargo.toml", "[package]\nname = 'macros'\n"),
+                ("macros/src/lib.rs", ""),
+                ("probe/Cargo.toml", "[package]\nname = 'probe'\n"),
+                ("probe/src/lib.rs", ""),
+                (
+                    "builtins/Cargo.toml",
+                    "[package]\nname = 'builtins'\n[dependencies]\nhlse = { path = '../sdk' }\n",
+                ),
+                ("builtins/src/main.rs", "fn main() {}\n"),
+            ],
+        );
+    }
+
+    /// A deployment's package in `directory`, a crate of its own workspace, that depends by
+    /// absolute path on each crate of `dependencies` (name, directory).
+    fn deployment_in(directory: &Path, dependencies: &[(&str, &Path)]) -> proto::config::Package {
+        let mut manifest = String::from("[package]\nname = 'deployment'\n[dependencies]\n");
+        for (name, path) in dependencies {
+            manifest.push_str(&format!("{name} = {{ path = '{}' }}\n", path.display()));
+        }
+        manifest.push_str("[workspace]\n");
+        write_tree(
+            directory,
+            &[("Cargo.toml", &manifest), ("src/main.rs", "fn main() {}\n")],
+        );
+        package_in(directory)
+    }
+
+    /// A deployment that gains a package of the repository's workspace keeps its key, and so its
+    /// target directory; one that gains a package outside every root it reached gets another;
+    /// and the built-in packages, whose root crate is a member of the workspace, keep a key
+    /// apart from a deployment's on the same dependencies.
+    #[test]
+    fn a_package_of_a_workspace_the_deployment_reaches_keeps_its_key() {
+        let host = tempfile::tempdir().unwrap();
+        let repository = host.path().join("repository");
+        workspace_checkout(&repository);
+        let sdk = repository.join("sdk");
+        let probe = repository.join("probe");
+        let written = host.path().join("written");
+        write_tree(
+            &written,
+            &[
+                ("Cargo.toml", "[package]\nname = 'written'\n[workspace]\n"),
+                ("src/lib.rs", ""),
+            ],
+        );
+
+        let alone = deployment_in(&host.path().join("one"), &[("hlse", &sdk)]);
+        let probed = deployment_in(
+            &host.path().join("two"),
+            &[("hlse", &sdk), ("probe", &probe)],
+        );
+        let outside = deployment_in(
+            &host.path().join("three"),
+            &[("hlse", &sdk), ("written", &written)],
+        );
+        let builtins = package_in(&repository.join("builtins"));
+
+        let key = package_key(&alone);
+        assert_eq!(key, package_key(&probed));
+        assert_ne!(key, package_key(&outside));
+        assert_ne!(key, package_key(&builtins));
     }
 
     /// The directories of a copy's build are read from the copy's manifests by their paths:
@@ -1820,6 +1931,114 @@ mod tests {
             package_key(&one),
             package_key(&package_in(Path::new("/launch/one/pkg")))
         );
+    }
+
+    /// A copy of a deployment that also depends on a second package of the workspace its SDK
+    /// lies in (a probe package of the repository) builds under the key of the copy without it,
+    /// and stages the SDK at the same path, whichever of the two comes first: the SDK's files keep
+    /// their modification times when the package is added and when it is dropped again, so a
+    /// build after either change compiles no unit of the SDK.
+    #[test]
+    fn a_copy_that_gains_or_drops_a_package_of_its_workspace_keeps_its_key_and_staged_paths() {
+        let checkout = "/trees/subsets";
+        // A copy states as the workspace's members the packages it holds, as a node's copy does.
+        let workspace = |members: &str| {
+            (
+                format!("{checkout}/Cargo.toml"),
+                format!("[workspace]\nmembers = [{members}]\nresolver = \"3\"\n"),
+            )
+        };
+        let sdk = [
+            (
+                format!("{checkout}/sdk/hlse/Cargo.toml"),
+                "[package]\nname = \"hlse\"\n".to_owned(),
+            ),
+            (
+                format!("{checkout}/sdk/hlse/src/lib.rs"),
+                "pub fn a() {}\n".to_owned(),
+            ),
+        ];
+        let deployment = |package: &str, probes: bool| {
+            let mut dependencies = format!("hlse = {{ path = \"{checkout}/sdk/hlse\" }}\n");
+            let members = if probes {
+                "\"sdk/hlse\", \"probes\""
+            } else {
+                "\"sdk/hlse\""
+            };
+            let mut files = vec![workspace(members)];
+            files.extend(sdk.iter().cloned());
+            if probes {
+                dependencies.push_str(&format!("probes = {{ path = \"{checkout}/probes\" }}\n"));
+                files.push((
+                    format!("{checkout}/probes/Cargo.toml"),
+                    "[package]\nname = \"probes\"\n".to_owned(),
+                ));
+                files.push((format!("{checkout}/probes/src/lib.rs"), String::new()));
+            }
+            files.push((
+                format!("{package}/Cargo.toml"),
+                format!("[package]\nname = \"p\"\n\n[dependencies]\n{dependencies}\n[workspace]\n"),
+            ));
+            files.push((
+                format!("{package}/src/main.rs"),
+                "fn main() {}\n".to_owned(),
+            ));
+            files
+        };
+
+        let alone_files = deployment("/launch/alone/pkg", false);
+        let probed_files = deployment("/launch/probed/pkg", true);
+        let alone = copied_package("/launch/alone/pkg", &alone_files);
+        let probed = copied_package("/launch/probed/pkg", &probed_files);
+        assert_eq!(package_key(&alone), package_key(&probed));
+
+        let dir = tempfile::tempdir().unwrap();
+        let stage = dir.path().join("staging");
+        let tree = |package: &str, files: &[(String, String)]| {
+            let files: Vec<(&str, &str)> = files
+                .iter()
+                .map(|(path, text)| (path.as_str(), text.as_str()))
+                .collect();
+            copied(package, &files)
+        };
+        let stage_alone = || {
+            sync_staging(
+                &tree("/launch/alone/pkg", &alone_files),
+                &stage,
+                Path::new("/launch/alone/pkg"),
+            )
+            .unwrap()
+        };
+        let stage_probed = || {
+            sync_staging(
+                &tree("/launch/probed/pkg", &probed_files),
+                &stage,
+                Path::new("/launch/probed/pkg"),
+            )
+            .unwrap()
+        };
+
+        let first = stage_alone();
+        let sdk = staged_dependency(&first);
+        let lib = sdk.join("src/lib.rs");
+        // Rewind the SDK file's time so a rewrite would move it forward without a sleep.
+        let rewound =
+            fs::metadata(&lib).unwrap().modified().unwrap() - std::time::Duration::from_secs(10);
+        fs::File::options()
+            .write(true)
+            .open(&lib)
+            .unwrap()
+            .set_modified(rewound)
+            .unwrap();
+        let lib_time = fs::metadata(&lib).unwrap().modified().unwrap();
+
+        // The package gained, then dropped again.
+        let gained = stage_probed();
+        assert_eq!(staged_dependency(&gained), sdk);
+        assert_eq!(fs::metadata(&lib).unwrap().modified().unwrap(), lib_time);
+        let dropped = stage_alone();
+        assert_eq!(staged_dependency(&dropped), sdk);
+        assert_eq!(fs::metadata(&lib).unwrap().modified().unwrap(), lib_time);
     }
 
     #[test]
