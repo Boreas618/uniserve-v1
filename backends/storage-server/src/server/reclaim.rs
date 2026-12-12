@@ -2497,6 +2497,43 @@ impl Server {
         holders
     }
 
+    /// The epochs of [`Self::gpu_epoch_holders`] on `location` that can give bytes back there:
+    /// those that alone retain or hold a storage there ([`super::quota::Tally::exclusive_bytes`]),
+    /// or whose connected or lost processes reserve bytes there. An epoch whose only storages on
+    /// `location` are retained by another epoch as well, such as an epoch kept as the weights its
+    /// successor maps, gives nothing back by releasing what it retains: the bytes stay counted
+    /// while the other epoch retains them, so a reclaim demand against it can never be answered
+    /// with bytes, and it is no target.
+    fn releasing_holders(&self, location: LocationId) -> BTreeSet<(DeploymentId, u64)> {
+        let mut reserving = BTreeSet::new();
+        for (_, st) in self.store.ledger().list_procs() {
+            if st.lifecycle == hlse_core::device_storage::ProcLifecycle::Connected
+                && st
+                    .reservations
+                    .iter()
+                    .any(|((loc, _), bytes)| *loc == location && *bytes > 0)
+            {
+                reserving.insert((st.identity.deployment, st.epoch));
+            }
+        }
+        for ((dep, _, epoch), items) in self.store.ledger().list_lost() {
+            if items
+                .iter()
+                .any(|((loc, _), bytes)| *loc == location && *bytes > 0)
+            {
+                reserving.insert((*dep, *epoch));
+            }
+        }
+
+        let tally = self.store.tally();
+        self.gpu_epoch_holders(location)
+            .into_iter()
+            .filter(|&(dep, epoch)| {
+                reserving.contains(&(dep, epoch)) || tally.exclusive_bytes(dep, location, epoch) > 0
+            })
+            .collect()
+    }
+
     /// Returns reclaimable `(deployment, epoch)` holders on `location`:
     /// - enforces same-deployment epoch monotonicity for engine epochs (`Caller::Epoch`): an
     ///   engine epoch never targets itself or any newer epoch of its own deployment
@@ -2515,7 +2552,7 @@ impl Server {
         allow_self_fallback: bool,
     ) -> Vec<(DeploymentId, u64)> {
         let is_control_plane = caller.is_control_plane();
-        let holders = self.gpu_epoch_holders(location);
+        let holders = self.releasing_holders(location);
         let mut targets: Vec<(DeploymentId, u64)> = holders
             .iter()
             .copied()
