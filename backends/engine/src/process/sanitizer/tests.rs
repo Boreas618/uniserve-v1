@@ -272,6 +272,8 @@ impl ReplaySide for SimulatedModel {
             futures: Vec::new(),
             lengths: Vec::new(),
             scored: step.scored,
+            places: Vec::new(),
+            inputs: Vec::new(),
         }))
     }
 
@@ -1209,6 +1211,8 @@ fn compact_binary_reference_round_trips_and_rejects_corrupt_frames() {
                 futures: Vec::new(),
                 lengths: Vec::new(),
                 scored: false,
+                places: Vec::new(),
+                inputs: Vec::new(),
             },
             StepOutputs {
                 rows: 4,
@@ -1217,6 +1221,8 @@ fn compact_binary_reference_round_trips_and_rejects_corrupt_frames() {
                 futures: vec![vec![5, 9], vec![6, 10]],
                 lengths: vec![12, 13],
                 scored: true,
+                places: Vec::new(),
+                inputs: Vec::new(),
             },
         ],
     };
@@ -1296,6 +1302,8 @@ fn same_logits_epoch_chain_preserves_each_epochs_reference_after_retirement() {
             futures: Vec::new(),
             lengths: Vec::new(),
             scored: true,
+            places: Vec::new(),
+            inputs: Vec::new(),
         }],
     };
 
@@ -1388,6 +1396,8 @@ fn multi_replica_same_and_cross_epoch_reads_preserve_published_reference() {
             futures: Vec::new(),
             lengths: Vec::new(),
             scored: true,
+            places: Vec::new(),
+            inputs: Vec::new(),
         }],
     };
 
@@ -1499,6 +1509,8 @@ fn needs_forced_rerun_skips_second_pass_only_when_feeding_steps_match() {
                     futures: Vec::new(),
                     lengths: Vec::new(),
                     scored: step.scored,
+                    places: Vec::new(),
+                    inputs: Vec::new(),
                 }
             })
             .collect();
@@ -1548,6 +1560,8 @@ fn parallel_gate_tally_and_agreement_match_sequential_on_large_vocab() {
                         futures: Vec::new(),
                         lengths: Vec::new(),
                         scored: false,
+                        places: Vec::new(),
+                        inputs: Vec::new(),
                     };
                 }
                 let mut logits = Vec::with_capacity(rows * vocab);
@@ -1581,6 +1595,8 @@ fn parallel_gate_tally_and_agreement_match_sequential_on_large_vocab() {
                     futures: Vec::new(),
                     lengths: Vec::new(),
                     scored: true,
+                    places: Vec::new(),
+                    inputs: Vec::new(),
                 }
             })
             .collect();
@@ -2156,6 +2172,8 @@ fn multi_row_calibration_halves_bisect_rows_two_ways_and_split_prefill_chunks() 
                             futures: Vec::new(),
                             lengths: Vec::new(),
                             scored: true,
+                            places: Vec::new(),
+                            inputs: Vec::new(),
                         }
                     })
                     .collect();
@@ -2331,6 +2349,8 @@ fn project_published_row_prefix_matches_narrowed_subset_and_detects_fault() {
                         futures,
                         lengths,
                         scored: true,
+                        places: Vec::new(),
+                        inputs: Vec::new(),
                     }
                 })
                 .collect();
@@ -2591,6 +2611,8 @@ fn reassemble_preserves_speculative_lengths_and_filters_diverged_multi_row_slots
                     futures,
                     lengths,
                     scored: true,
+                    places: Vec::new(),
+                    inputs: Vec::new(),
                 }
             })
             .collect();
@@ -2917,6 +2939,179 @@ fn hold_of_a_published_epoch_returns_immediately() {
     sanitizer.release_hold();
 }
 
+/// A predecessor's reference that replayed other steps than the target (another speculative
+/// stride verifies four positions of a slot per decode step where the target verifies one) is
+/// compared row by row where both computed the same prediction: the same slot and position in
+/// the same context. A row the reference computed only in another context diverged; a position
+/// the reference never computed is no row of the comparison.
+#[test]
+fn a_reference_of_other_replay_steps_is_compared_by_the_place_each_row_predicts() {
+    use super::numeric_gate::{CalibrationBaseline, GateTally};
+    use super::replay::{RowPlace, SuiteOutputs};
+
+    let page = 16_u32;
+    let vocab = 64_usize;
+    let rows: Vec<ReplayRow> = (0..2_u64)
+        .map(|id| {
+            let prefix: Vec<u32> = (0..100_u32).map(|k| (id as u32 * 7 + k) % 50 + 1).collect();
+            sample_row(
+                id + 1,
+                &prefix,
+                &[10 + id as u32],
+                &[
+                    20 + id as u32,
+                    30 + id as u32,
+                    40 + id as u32,
+                    50 + id as u32,
+                ],
+                ReplayKind::Decode,
+            )
+        })
+        .collect();
+    let all: Vec<usize> = (0..rows.len()).collect();
+    let mut shape = test_shape(4);
+    shape.vocabulary = vocab as u32;
+    let plan = ReplayPlan::build_subset(&rows, &all, &shape, page, false).expect("target plan");
+
+    // A row's logits are a function of the context it is conditioned on alone, as a model's
+    // are: one-hot at an argmax the context names.
+    let context = |slot: u32, position: u32, diverged: bool| -> u64 {
+        u64::from(slot) << 40 | u64::from(position) << 1 | u64::from(diverged)
+    };
+    let logits_of = |context: u64| -> Vec<f32> {
+        (0..vocab)
+            .map(|v| {
+                if v == (context % vocab as u64) as usize {
+                    5.0
+                } else {
+                    0.0
+                }
+            })
+            .collect()
+    };
+
+    // The target: one row per slot and scored step, at consecutive positions from 1000. Slot 2
+    // chose another token at its third scored row, so its later rows are in another context.
+    let mut next_position: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut target_places = Vec::new();
+    let steps = plan
+        .steps
+        .iter()
+        .map(|step| {
+            let slots = step.logits_slots(&plan.buckets[step.bucket]);
+            let mut places = Vec::with_capacity(slots.len());
+            let mut logits = Vec::with_capacity(slots.len() * vocab);
+            for &slot in &slots {
+                // The unscored prefix chunks predict nothing the comparison reads.
+                if !step.scored {
+                    places.push(RowPlace {
+                        slot,
+                        position: 0,
+                        context: 0,
+                    });
+                    continue;
+                }
+                let position = next_position.entry(slot).or_insert(1000);
+                let diverged = slot == 2 && *position >= 1002;
+                let place = RowPlace {
+                    slot,
+                    position: *position,
+                    context: context(slot, *position, diverged),
+                };
+                *position += 1;
+                logits.extend(logits_of(place.context));
+                places.push(place);
+            }
+            if step.scored {
+                target_places.extend(places.iter().copied());
+            }
+            StepOutputs {
+                rows: slots.len(),
+                chosen: vec![0; slots.len()],
+                logits: if step.scored { logits } else { Vec::new() },
+                futures: Vec::new(),
+                lengths: Vec::new(),
+                scored: step.scored,
+                places,
+                inputs: Vec::new(),
+            }
+        })
+        .collect();
+    let target = SuiteOutputs { steps };
+
+    // The reference: decode steps of stride 4 over every slot the target scored, covering the
+    // positions 1000 to 1003 in the undiverged contexts, and position 1001 once more in a
+    // rejected draft's context, which pairs with nothing.
+    let slots: BTreeSet<u32> = target_places.iter().map(|place| place.slot).collect();
+    let mut places = Vec::new();
+    for &slot in &slots {
+        for position in 1000..1004 {
+            places.push(RowPlace {
+                slot,
+                position,
+                context: context(slot, position, false),
+            });
+        }
+        places.push(RowPlace {
+            slot,
+            position: 1001,
+            context: context(slot, 1001, false) ^ 0xff,
+        });
+    }
+    let reference = SuiteOutputs {
+        steps: vec![StepOutputs {
+            rows: places.len(),
+            chosen: vec![0; places.len()],
+            logits: places
+                .iter()
+                .flat_map(|place| logits_of(place.context))
+                .collect(),
+            futures: Vec::new(),
+            lengths: Vec::new(),
+            scored: true,
+            places,
+            inputs: Vec::new(),
+        }],
+    };
+
+    let tally = GateTally::of_refs(&plan, &[Some(&reference)], &[Some(&target)]);
+    let covered = |place: &RowPlace| (1000..1004).contains(&place.position);
+    let expected = target_places.iter().filter(|place| covered(place)).count();
+    let diverged = target_places
+        .iter()
+        .filter(|place| covered(place) && place.slot == 2 && place.position >= 1002)
+        .count();
+    assert!(expected > diverged && diverged > 0);
+    assert!(!tally.suite_mismatch);
+    assert_eq!(tally.non_finite_rows, 0);
+    assert_eq!(tally.diverged_rows, diverged);
+    assert_eq!(tally.js.len(), expected - diverged);
+    let metrics = tally.into_metrics(
+        CalibrationBaseline {
+            eps_nat_max: 0.0,
+            eps_nat_mean: 0.0,
+            rows: expected,
+            non_finite_rows: 0,
+            ..CalibrationBaseline::default()
+        },
+        DEFAULT_SANITIZER_TOLERANCE,
+    );
+    assert_eq!(metrics.d_max, 0.0);
+    assert_eq!(metrics.expected_rows, expected);
+    assert_eq!(
+        evaluate_gate(&metrics, DEFAULT_SANITIZER_TOLERANCE),
+        Verdict::Admitted
+    );
+
+    // The same reference with its places left out, as a build before row places published it,
+    // replayed other steps than the target and is refused as such, never compared out of step.
+    let mut unplaced = reference.clone();
+    unplaced.steps[0].places.clear();
+    let tally = GateTally::of_refs(&plan, &[Some(&unplaced)], &[Some(&target)]);
+    assert!(tally.suite_mismatch);
+    assert!(tally.l_inf.is_nan());
+}
+
 /// Cross-epoch replay comparing a predecessor captured at `chunked_prefill_size = 1024`
 /// (2 unscored prefill chunks + 5 scored decode steps = 7 steps) against a target captured at
 /// `chunked_prefill_size = 512` (4 unscored prefill chunks + 5 scored decode steps = 9 steps)
@@ -2991,6 +3186,8 @@ fn cross_chunk_scored_step_alignment_passes_gate_forced_replay_and_rejects_score
                         futures: Vec::new(),
                         lengths: Vec::new(),
                         scored: false,
+                        places: Vec::new(),
+                        inputs: Vec::new(),
                     };
                 }
                 let scored_ord = ord;
@@ -3011,6 +3208,8 @@ fn cross_chunk_scored_step_alignment_passes_gate_forced_replay_and_rejects_score
                     futures: Vec::new(),
                     lengths: Vec::new(),
                     scored: true,
+                    places: Vec::new(),
+                    inputs: Vec::new(),
                 }
             })
             .collect();
@@ -3074,6 +3273,8 @@ fn cross_chunk_scored_step_alignment_passes_gate_forced_replay_and_rejects_score
                     futures: Vec::new(),
                     lengths: Vec::new(),
                     scored: false,
+                    places: Vec::new(),
+                    inputs: Vec::new(),
                 }));
             }
             // Emit deliberately different chosen tokens `(99)` so every scored step forces
@@ -3087,6 +3288,8 @@ fn cross_chunk_scored_step_alignment_passes_gate_forced_replay_and_rejects_score
                 futures: Vec::new(),
                 lengths: Vec::new(),
                 scored: true,
+                places: Vec::new(),
+                inputs: Vec::new(),
             }))
         }
         fn force(&mut self, slot: u32, futures: &[u32]) -> Result<()> {
@@ -3209,6 +3412,8 @@ fn a_rank_without_logits_executes_every_step_of_the_replay() {
                 futures: Vec::new(),
                 lengths: Vec::new(),
                 scored: false,
+                places: Vec::new(),
+                inputs: Vec::new(),
             }))
         }
 
@@ -3545,6 +3750,8 @@ fn cross_epoch_isomorphic_skip_rejects_every_weight_numerical_config_package_and
                 futures: Vec::new(),
                 lengths: Vec::new(),
                 scored: true,
+                places: Vec::new(),
+                inputs: Vec::new(),
             }],
         },
         calibration: CalibrationBaseline {
@@ -3921,6 +4128,8 @@ fn serving_aligned_padded_buckets_calibrate_and_evaluate_active_rows() {
                         futures: Vec::new(),
                         lengths: Vec::new(),
                         scored: false,
+                        places: Vec::new(),
+                        inputs: Vec::new(),
                     };
                 }
                 if require_padded {
@@ -3948,6 +4157,8 @@ fn serving_aligned_padded_buckets_calibrate_and_evaluate_active_rows() {
                     futures: vec![vec![1, 2, 3, 4]; slot_count],
                     lengths: vec![512; slot_count],
                     scored: true,
+                    places: Vec::new(),
+                    inputs: Vec::new(),
                 }
             })
             .collect();
@@ -4275,6 +4486,8 @@ fn published_calibration_states_its_sample_and_is_reused_with_it() {
             futures: Vec::new(),
             lengths: Vec::new(),
             scored: true,
+            places: Vec::new(),
+            inputs: Vec::new(),
         }],
     };
     let measured = CalibrationBaseline {
@@ -4891,4 +5104,238 @@ fn a_single_real_row_is_calibrated_at_the_design_width() {
     // Calibrating the same real row again measures the same bound.
     let (_, again) = calibrated(&single);
     assert_eq!(again, single_cal);
+}
+
+/// A replay side whose logits are a fixed function of each row's context, as a model's are, and
+/// which verifies speculative drafts greedily: a draft is accepted while it equals the token the
+/// row before it chose, the slot commits through its last accepted draft, and the next step's
+/// first input is the token chosen after it. Its choices lie in the upper half of the vocabulary
+/// and its drafter proposes tokens of the lower half, as the replayed rows' recorded tokens are, so
+/// every draft it verifies is rejected.
+struct ContextModel {
+    vocab: u32,
+    drafts: u32,
+    /// Tokens fed to each slot by absolute position.
+    fed: BTreeMap<u32, Vec<u32>>,
+    /// Each slot's next inputs `[token, draft_1, ...]`.
+    next: BTreeMap<u32, Vec<u32>>,
+}
+
+impl ContextModel {
+    fn new(vocab: u32, drafts: u32) -> Self {
+        Self {
+            vocab,
+            drafts,
+            fed: BTreeMap::new(),
+            next: BTreeMap::new(),
+        }
+    }
+
+    /// The token the model chooses after `context`, always in the upper half of the vocabulary.
+    fn choose(&self, context: &[u32]) -> u32 {
+        let half = self.vocab / 2;
+        let digest = context.iter().fold(17_u32, |digest, &token| {
+            digest.wrapping_mul(31).wrapping_add(token + 1)
+        });
+        half + digest % half
+    }
+}
+
+impl ReplaySide for ContextModel {
+    fn start(&mut self, _plan: &ReplayPlan) -> Result<()> {
+        self.fed.clear();
+        self.next.clear();
+        Ok(())
+    }
+
+    fn step(&mut self, plan: &ReplayPlan, index: usize) -> Result<Option<StepOutputs>> {
+        let step = &plan.steps[index];
+        let decode = plan.buckets[step.bucket].is_decode();
+        let rows = &step.columns.rows;
+        let mut outputs = StepOutputs {
+            scored: step.scored,
+            ..StepOutputs::default()
+        };
+        for call in &rows.calls {
+            let first = rows.query_offsets[call.rows.start as usize] as usize;
+            let end = rows.query_offsets[call.rows.end as usize] as usize;
+            let next = self.next.get(&call.slot).cloned().unwrap_or_default();
+            let mut fed = self.fed.remove(&call.slot).unwrap_or_default();
+            let mut chosen = Vec::new();
+            for token in first..end {
+                let id = u32::try_from(step.columns.input_ids[token])
+                    .unwrap_or_else(|_| next[token - first]);
+                fed.truncate(rows.positions[token] as usize);
+                fed.push(id);
+                // A decode row emits logits on every token, a prefill row on its last one.
+                if decode || token + 1 == end {
+                    chosen.push(self.choose(&fed));
+                }
+            }
+            self.fed.insert(call.slot, fed);
+
+            // Greedy verification: inputs after the first are drafts of the tokens chosen before.
+            let accepted = match decode {
+                true => (1..end - first)
+                    .take_while(|&draft| next.get(draft) == chosen.get(draft - 1))
+                    .count(),
+                false => 0,
+            };
+            let committed = match decode {
+                true => rows.positions[first] as u32 + accepted as u32 + 1,
+                false => rows.positions[end - 1] as u32 + 1,
+            };
+            let bonus = if decode {
+                chosen[accepted]
+            } else {
+                chosen[chosen.len() - 1]
+            };
+            let half = self.vocab / 2;
+            let future: Vec<u32> = std::iter::once(bonus)
+                .chain((1..=self.drafts).map(|draft| (bonus + draft) % half))
+                .collect();
+            self.next.insert(call.slot, future.clone());
+
+            for &token in &chosen {
+                if step.scored {
+                    outputs
+                        .logits
+                        .extend((0..self.vocab).map(|v| if v == token { 5.0_f32 } else { 0.0 }));
+                }
+            }
+            outputs.rows += chosen.len();
+            outputs.chosen.extend(chosen);
+            if self.drafts > 0 {
+                outputs.futures.push(future);
+                outputs.lengths.push(committed);
+            }
+        }
+        Ok(Some(outputs))
+    }
+
+    fn force(&mut self, slot: u32, futures: &[u32]) -> Result<()> {
+        let next = self.next.entry(slot).or_default();
+        if next.len() < futures.len() {
+            next.resize(futures.len(), 0);
+        }
+        next[..futures.len()].copy_from_slice(futures);
+        Ok(())
+    }
+
+    fn verify_poison(&mut self) -> Result<Option<PoisonTampering>> {
+        Ok(None)
+    }
+}
+
+/// The same replayed rows run once without speculative decoding and once verifying three drafts
+/// per step, each in turn the reference the other is teacher-forced onto. Every position both
+/// replays computed for a slot is an expected row; the candidate is fed the reference's token at
+/// every position, so each such row is compared, except a row after a verification step that
+/// rejected a draft, whose recurrent state rolled back to another commit length than the other
+/// replay's: that row diverged and is not compared.
+#[test]
+fn replays_of_other_speculative_strides_compare_every_position_both_computed() {
+    use super::replay::RowPlace;
+
+    let vocab = 64_u32;
+    // Two decode rows captured on a speculative server (the step carries three drafts), whose
+    // recorded tokens lie in the lower half of the vocabulary the model never chooses.
+    let rows: Vec<ReplayRow> = (0..2_u32)
+        .map(|row| {
+            let prefix: Vec<u32> = (0..100).map(|k| (row * 7 + k) % 30 + 1).collect();
+            sample_row(
+                u64::from(row) + 1,
+                &prefix,
+                &[1 + row, 2 + row, 3 + row, 4 + row],
+                &[10 + row, 11 + row, 12 + row, 13 + row],
+                ReplayKind::Decode,
+            )
+        })
+        .collect();
+    let all: Vec<usize> = (0..rows.len()).collect();
+    let plan = |drafts: u32| {
+        let mut shape = test_shape(4);
+        shape.vocabulary = vocab;
+        shape.drafts = drafts;
+        ReplayPlan::build_subset(&rows, &all, &shape, 16, false).expect("replay plan")
+    };
+
+    // The first input position at which a run's rows of a slot follow a draft rejection: the end
+    // of the slot's first verification step that committed short of the positions it fed.
+    let rejections = |plan: &ReplayPlan, outputs: &SuiteOutputs| -> BTreeMap<u32, u32> {
+        let mut first = BTreeMap::new();
+        for (step, out) in plan.steps.iter().zip(&outputs.steps) {
+            for (index, &slot) in step.columns.slots.iter().enumerate() {
+                let slot = slot as u32;
+                let end = out
+                    .places
+                    .iter()
+                    .filter(|place| place.slot == slot)
+                    .map(|place| place.position)
+                    .max();
+                if let (Some(end), Some(&committed)) = (end, out.lengths.get(index))
+                    && committed < end
+                {
+                    first.entry(slot).or_insert(end);
+                }
+            }
+        }
+        first
+    };
+
+    for (reference_drafts, candidate_drafts) in [(0, 3), (3, 0)] {
+        let reference_plan = plan(reference_drafts);
+        let candidate_plan = plan(candidate_drafts);
+        let reference = run_replay_steps(
+            &mut ContextModel::new(vocab, reference_drafts),
+            &reference_plan,
+            None,
+        )
+        .expect("reference replay")
+        .expect("reference outputs");
+        let candidate = run_replay_steps(
+            &mut ContextModel::new(vocab, candidate_drafts),
+            &candidate_plan,
+            Some(&reference),
+        )
+        .expect("candidate replay")
+        .expect("candidate outputs");
+
+        // Expected rows: the candidate's scored rows at a slot and position the reference scored.
+        let computed: BTreeSet<(u32, u32)> = reference
+            .scored_steps()
+            .iter()
+            .flat_map(|step| step.places.iter().map(|place| (place.slot, place.position)))
+            .collect();
+        let shared: Vec<RowPlace> = candidate
+            .scored_steps()
+            .iter()
+            .flat_map(|step| step.places.iter().copied())
+            .filter(|place| computed.contains(&(place.slot, place.position)))
+            .collect();
+        // Diverged rows: those after a rejection in either replay.
+        let rejected = [
+            rejections(&reference_plan, &reference),
+            rejections(&candidate_plan, &candidate),
+        ];
+        let after_rejection = |place: &RowPlace| {
+            rejected.iter().any(|first| {
+                first
+                    .get(&place.slot)
+                    .is_some_and(|&end| place.position > end)
+            })
+        };
+        let diverged = shared.iter().filter(|place| after_rejection(place)).count();
+
+        let tally = GateTally::of_refs(&candidate_plan, &[Some(&reference)], &[Some(&candidate)]);
+        let case =
+            format!("{reference_drafts} reference drafts, {candidate_drafts} candidate drafts");
+        assert!(diverged > 0 && shared.len() > diverged, "{case}");
+        assert!(!tally.suite_mismatch, "{case}");
+        assert_eq!(tally.non_finite_rows, 0, "{case}");
+        assert_eq!(tally.expected_rows, shared.len(), "{case}");
+        assert_eq!(tally.diverged_rows, diverged, "{case}");
+        assert_eq!(tally.js.len(), shared.len() - diverged, "{case}");
+        assert!(tally.js.iter().all(|&js| js == 0.0), "{case}");
+    }
 }

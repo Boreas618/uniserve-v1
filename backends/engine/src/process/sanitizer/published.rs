@@ -28,7 +28,7 @@ use storage::{Key, Location, Mode, TensorRecord};
 use crate::storage::client::{StorageClient, StorageLaunch};
 
 use super::numeric_gate::CalibrationBaseline;
-use super::replay::{ReplayBatch, StepOutputs, SuiteOutputs};
+use super::replay::{ReplayBatch, RowPlace, StepOutputs, SuiteOutputs};
 
 /// Worker group of the scope a sanitizer publishes its cross-epoch reference under.
 const BASELINE_GROUP: &str = proto::SANITIZER_BASELINE_GROUP;
@@ -448,6 +448,12 @@ struct StepHeader {
     futures: Vec<Vec<u32>>,
     lengths: Vec<u32>,
     scored: bool,
+    /// Absent from a reference published by a build that recorded no places: decoded as none,
+    /// which `NumericGate` aligns by scored step order.
+    #[serde(default)]
+    places: Vec<RowPlace>,
+    #[serde(default)]
+    inputs: Vec<u32>,
 }
 
 /// Borrowed view of [`StepHeader`] for zero-copy encoding.
@@ -459,6 +465,8 @@ struct StepHeaderRef<'a> {
     futures: &'a [Vec<u32>],
     lengths: &'a [u32],
     scored: bool,
+    places: &'a [RowPlace],
+    inputs: &'a [u32],
 }
 
 /// Header of an `HSB1`-encoded sanitizer reference.
@@ -498,6 +506,8 @@ pub(super) fn encode_published(
             futures: &step.futures,
             lengths: &step.lengths,
             scored: step.scored,
+            places: &step.places,
+            inputs: &step.inputs,
         })
         .collect();
     let header = service::msgpack::encode(&BinaryHeaderRef {
@@ -568,6 +578,8 @@ pub(super) fn decode_published(bytes: &[u8]) -> Result<Published> {
             futures: step.futures,
             lengths: step.lengths,
             scored: step.scored,
+            places: step.places,
+            inputs: step.inputs,
         });
     }
     if cursor != bytes.len() {
