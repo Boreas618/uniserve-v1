@@ -17,6 +17,7 @@ use crate::worker::Worker;
 use crate::worker::capture::Key;
 
 use super::{ended, on_ranks};
+use platform::Background;
 
 /// The modules a generation's schedulers serve: the built-in packages' module of `builtins` and
 /// the deployment's module of `package`, its root package (`None` for a deployment without one,
@@ -847,7 +848,11 @@ fn devices_with_reserved_graph_memory(
 /// zero NCCL collectives are in flight on any rank (local or peer).
 ///
 /// [`Compiler::reclaim_unused_images`]: crate::modules::kernels::Compiler::reclaim_unused_images
-pub(crate) fn reclaim_local(workers: &[Arc<Worker>], binding: &WeightBinding) -> Result<()> {
+pub(crate) fn reclaim_local(
+    background: &Background,
+    workers: &[Arc<Worker>],
+    binding: &WeightBinding,
+) -> Result<()> {
     let compiler = crate::modules::kernels::compiler();
     let mut unloaded_images = compiler.map_or(0, |compiler| {
         compiler.reclaim_unused_images(false, Some(MAX_BOUNDARY_IMAGE_UNLOADS))
@@ -859,7 +864,7 @@ pub(crate) fn reclaim_local(workers: &[Arc<Worker>], binding: &WeightBinding) ->
 
     // Flush deferred `cuGraphExecDestroy` / `cuGraphDestroy` / `cuMemFree` / `cuLibraryUnload`
     // queued during generation commit or rollback before checking NVML.
-    platform::reclaim::flush()
+    platform::reclaim::flush(background)
         .context("flushing deferred CUDA releases at quiescent generation boundary")?;
 
     if let Some(compiler) = compiler.filter(|compiler| compiler.holds_unused_images())
@@ -868,7 +873,7 @@ pub(crate) fn reclaim_local(workers: &[Arc<Worker>], binding: &WeightBinding) ->
         let unloaded = compiler.reclaim_unused_images(true, None);
         if unloaded > 0 {
             unloaded_images += unloaded;
-            platform::reclaim::flush()
+            platform::reclaim::flush(background)
                 .context("flushing the unloads of unreferenced module images")?;
         }
     }
@@ -886,7 +891,7 @@ pub(crate) fn reclaim_local(workers: &[Arc<Worker>], binding: &WeightBinding) ->
         let should_trim = before_graph.is_none_or(|(_, reserved)| reserved > 0);
         if should_trim {
             trimmed_any = true;
-            if let Err(error) = device.trim_graph_memory() {
+            if let Err(error) = device.trim_graph_memory(background) {
                 tracing::warn!(%device, %error, "trimming CUDA graph memory pool at generation boundary failed");
             }
         }
@@ -908,7 +913,7 @@ pub(crate) fn reclaim_local(workers: &[Arc<Worker>], binding: &WeightBinding) ->
     }
 
     if trimmed_any {
-        let _ = platform::reclaim::flush();
+        let _ = platform::reclaim::flush(background);
     }
 
     crate::heap::release();
@@ -922,6 +927,7 @@ pub(crate) fn reclaim_local(workers: &[Arc<Worker>], binding: &WeightBinding) ->
 /// `MAX_BOUNDARY_IMAGE_UNLOADS` GPU module images, trims only devices with non-zero reserved graph
 /// memory, and flushes only when a quiescent CUDA release actually ran.
 fn reclaim_quiescent_local(
+    background: &Background,
     devices_to_trim: &[(platform::DeviceId, (u64, u64))],
     exceeded: bool,
     released_modules: usize,
@@ -931,13 +937,13 @@ fn reclaim_quiescent_local(
         compiler.reclaim_unused_images(exceeded, Some(MAX_BOUNDARY_IMAGE_UNLOADS))
     });
     if unloaded_images > 0 {
-        platform::reclaim::flush()
+        platform::reclaim::flush(background)
             .context("flushing quiescent image unloads at generation boundary")?;
     }
     let mut trimmed_any = false;
     for &(device, (used_before, reserved_before)) in devices_to_trim {
         trimmed_any = true;
-        if let Err(error) = device.trim_graph_memory() {
+        if let Err(error) = device.trim_graph_memory(background) {
             tracing::warn!(%device, %error, "trimming CUDA graph memory pool at generation boundary failed");
         }
         let after_graph = device.graph_memory_bytes().ok();
@@ -953,7 +959,7 @@ fn reclaim_quiescent_local(
         );
     }
     if trimmed_any {
-        let _ = platform::reclaim::flush();
+        let _ = platform::reclaim::flush(background);
     } else if unloaded_images > 0 || released_modules > 0 {
         tracing::info!(
             unloaded_images,
@@ -990,6 +996,7 @@ fn reclaim_inside_boundary(workers: &[Arc<Worker>], binding: &WeightBinding) -> 
 /// GPU module image unloads, non-zero graph pool trims, and peer reclamation run inside
 /// `at_boundary`.
 pub(crate) fn reclaim_at_boundary(
+    background: &Background,
     schedulers: &[Sender<Message>],
     workers: &[Arc<Worker>],
     binding: &WeightBinding,
@@ -1000,7 +1007,7 @@ pub(crate) fn reclaim_at_boundary(
 
     // 1. Pre-boundary work that does not contend with in-flight TP collectives.
     let released_modules = crate::modules::release_unused_modules();
-    platform::reclaim::flush()
+    platform::reclaim::flush(background)
         .context("flushing deferred CUDA releases before generation boundary")?;
 
     let compiler = crate::modules::kernels::compiler();
@@ -1041,7 +1048,7 @@ pub(crate) fn reclaim_at_boundary(
                     let count =
                         compiler.reclaim_unused_images(true, Some(MAX_BOUNDARY_IMAGE_UNLOADS));
                     if count > 0 {
-                        platform::reclaim::flush()
+                        platform::reclaim::flush(background)
                             .context("flushing bounded unloads of unreferenced module images")?;
                     }
                     Ok(count)

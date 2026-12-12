@@ -221,6 +221,7 @@ impl ModelRunner {
 }
 
 use hlse_core::updater::FIRST_GENERATION;
+use platform::Background;
 
 /// What the ranks of a start load onto.
 #[derive(Clone, Copy)]
@@ -404,7 +405,11 @@ impl Drop for LoadedRank {
 ///
 /// On the normal success path, spawned workers already hold their own `Arc<ops::Group>` references
 /// so `Arc::into_inner` returns `None` and this function performs zero CUDA or reclaim calls.
-fn abort_unshared_groups(group: Option<Arc<ops::Group>>, block_axes: Vec<Arc<ops::Group>>) {
+fn abort_unshared_groups(
+    background: &Background,
+    group: Option<Arc<ops::Group>>,
+    block_axes: Vec<Arc<ops::Group>>,
+) {
     let mut owned = Vec::new();
     if let Some(group) = group
         && let Ok(group) = Arc::try_unwrap(group)
@@ -419,16 +424,16 @@ fn abort_unshared_groups(group: Option<Arc<ops::Group>>, block_axes: Vec<Arc<ops
     if owned.is_empty() {
         return;
     }
-    let _ = platform::reclaim::flush();
+    let _ = platform::reclaim::flush(background);
     for group in owned {
-        if let Err(error) = group.abort() {
+        if let Err(error) = group.abort(background) {
             tracing::warn!(
                 %error,
                 "aborting an unspawned rank's communicator during startup unwind failed"
             );
         }
     }
-    let _ = platform::reclaim::flush();
+    let _ = platform::reclaim::flush(background);
 }
 
 /// Per-block axis communicators formed for a rank placed by blocks.
@@ -691,6 +696,7 @@ pub(crate) fn load_ranks(
 /// before `plan_load` begins, allowing single-host epoch updates to overlap on-demand sanitizer
 /// verification with `plan_load + open_ranks + warm_up`.
 pub(crate) fn load_ranks_with_hook(
+    background: &Background,
     model_runners: Vec<ModelRunner>,
     backing: Backing<'_>,
     launch: &EngineArgs,
@@ -827,7 +833,7 @@ pub(crate) fn load_ranks_with_hook(
             // Drop every succeeded rank (aborting its unspawned communicators via
             // `LoadedRank::drop`) and flush cross-rank deferred symmetric teardowns before failing.
             drop(ranks);
-            let _ = platform::reclaim::flush();
+            let _ = platform::reclaim::flush(background);
             anyhow::bail!("the ranks' loads failed: {}", failures.join("; "));
         }
         Ok(ranks)
@@ -1257,6 +1263,7 @@ fn check_slot_alive() -> Result<()> {
 /// group's other ranks in this process ([`meetings`]). The rank's profile pass runs over
 /// `profilers` instances of its runner at once.
 fn load_rank(
+    background: &Background,
     model_runner: ModelRunner,
     host: HostGroup,
     union: Option<(HostGroup, Members)>,
@@ -1313,6 +1320,7 @@ fn load_rank(
                     .context("registering the serving rank's private VMM and window hooks")?
                     .map(Arc::new);
                 let initial = platform::private::settle_initial_driver_bytes(
+                    background,
                     device,
                     platform::private::StorageTag::Process,
                 )
@@ -1320,7 +1328,7 @@ fn load_rank(
                 // If startup context preload did not retain the primary context yet, retain it
                 // inside an exclusive measured window before NCCL or weights.
                 let context = if initial == 0 {
-                    let (ctx, _) = platform::private::measure_process(device, || {
+                    let (ctx, _) = platform::private::measure_process(background, device, || {
                         platform::PrimaryContext::retain(device)
                     })
                     .context("retaining CUDA primary context inside measured window")?;
@@ -1797,7 +1805,7 @@ fn load_rank(
                         .map_err(|err| platform::Error::InvalidArgument(err.to_string()))?;
                     Ok(records)
                 };
-                heap.materialize_fabric(&exchange, arena_bytes)
+                heap.materialize_fabric(background, &exchange, arena_bytes)
                     .with_context(|| {
                         format!(
                             "materializing fabric multicast arena for {label} \
@@ -1819,7 +1827,7 @@ fn load_rank(
             .map(|(_, _, g)| g);
         materialize_pending(&check.label, axis_group, check.members.as_deref())?;
     }
-    ops::collective::commit_symmetric(deferred_symmetric)
+    ops::collective::commit_symmetric(background, deferred_symmetric)
         .context("reserving the rank's symmetric buffers in canonical order")?;
     if let Some(guard) = symmetric_commit_guard {
         guard.complete(());
@@ -1835,7 +1843,7 @@ fn load_rank(
             let warm_bytes = usize::try_from(peaks.inputs)
                 .unwrap_or(usize::MAX)
                 .saturating_mul(2);
-            platform::warm_pinned(device, warm_bytes)
+            platform::warm_pinned(background, device, warm_bytes)
                 .context("warming page-locked host staging slab for rank inputs")?;
         }
         let group_digest = groups_guard
@@ -1895,6 +1903,7 @@ fn load_rank(
             let modules = match (compiler, prepared) {
                 (Some(compiler), Some(prepared)) if prepared.needs_load() => {
                     let window = platform::private::MeasuredWindow::enter(
+                        background,
                         device,
                         platform::private::StorageTag::Sanitizer,
                         0,
@@ -2041,22 +2050,23 @@ fn load_rank(
         .context("reading the kernel sources of the weights' conversions")?;
     let converter = if let Some(global_compiler) = crate::modules::kernels::compiler() {
         let mut converter_error: Option<anyhow::Error> = None;
-        let (converter, _converter_bytes) = platform::private::measure_process(device, || {
-            match Converter::new(global_compiler, &sources, device).map(Arc::new) {
-                Ok(converter) => Ok(converter),
-                Err(error) => {
-                    converter_error = Some(anyhow::Error::from(error));
-                    Err(platform::Error::InvalidArgument(
-                        "converter kernel load failure".to_owned(),
-                    ))
+        let (converter, _converter_bytes) =
+            platform::private::measure_process(background, device, || {
+                match Converter::new(global_compiler, &sources, device).map(Arc::new) {
+                    Ok(converter) => Ok(converter),
+                    Err(error) => {
+                        converter_error = Some(anyhow::Error::from(error));
+                        Err(platform::Error::InvalidArgument(
+                            "converter kernel load failure".to_owned(),
+                        ))
+                    }
                 }
-            }
-        })
-        .map_err(|error| {
-            converter_error
-                .unwrap_or_else(|| anyhow::Error::new(error))
-                .context("loading the gather of runs of the weights' conversions")
-        })?;
+            })
+            .map_err(|error| {
+                converter_error
+                    .unwrap_or_else(|| anyhow::Error::new(error))
+                    .context("loading the gather of runs of the weights' conversions")
+            })?;
         Some(converter)
     } else {
         None
@@ -2194,22 +2204,23 @@ fn load_rank(
     let modules = match (compiler, prepared_modules) {
         (Some(compiler), Some(prepared)) if prepared.needs_load() => {
             let mut load_error: Option<anyhow::Error> = None;
-            let (modules, _modules_bytes) = platform::private::measure_process(device, || {
-                match compiler.finish_load_ref(&prepared) {
-                    Ok(modules) => Ok(modules),
-                    Err(error) => {
-                        load_error = Some(error);
-                        Err(platform::Error::InvalidArgument(
-                            "kernel load failure".to_owned(),
-                        ))
+            let (modules, _modules_bytes) =
+                platform::private::measure_process(background, device, || {
+                    match compiler.finish_load_ref(&prepared) {
+                        Ok(modules) => Ok(modules),
+                        Err(error) => {
+                            load_error = Some(error);
+                            Err(platform::Error::InvalidArgument(
+                                "kernel load failure".to_owned(),
+                            ))
+                        }
                     }
-                }
-            })
-            .map_err(|error| {
-                load_error
-                    .unwrap_or_else(|| anyhow::Error::new(error))
-                    .context("loading the rank's kernels")
-            })?;
+                })
+                .map_err(|error| {
+                    load_error
+                        .unwrap_or_else(|| anyhow::Error::new(error))
+                        .context("loading the rank's kernels")
+                })?;
             modules
         }
         (Some(compiler), Some(prepared)) => compiler
@@ -2300,7 +2311,7 @@ fn load_rank(
             pass.plan.region.grow_to(standing)?;
         }
         pass.plan.region.settle();
-        platform::reclaim::flush()?;
+        platform::reclaim::flush(background)?;
         tracing::info!(
             rank = model_runner.rank(),
             device = %device,
@@ -2497,6 +2508,7 @@ struct LoadPass {
 ///
 /// What the runner, a walk or a plan entry fails with; a settled region a walk reaches past.
 fn plan_load(
+    background: &Background,
     model_runner: &ModelRunner,
     (model, config, cache): (
         &Arc<crate::package::PackageModel>,
@@ -2634,7 +2646,7 @@ fn plan_load(
     // pre-growth planning allocations replaced during the walks are freed before the division
     // measures this process's device memory.
     drop(runner);
-    platform::reclaim::flush()
+    platform::reclaim::flush(background)
         .context("reclaiming superseded planning allocations before division")?;
 
     Ok(LoadPass {
@@ -3188,16 +3200,17 @@ fn collective_groups(model_runner: &ModelRunner) -> Result<Vec<Option<usize>>> {
 /// without reporting the failed allocation size: the resident runtime's physical slab size when
 /// installed, else the device's hardware VMM allocation granularity (never a hardcoded byte guess).
 fn nccl_reclaim_quantum(
+    background: &Background,
     device: DeviceId,
     runtime: Option<&dyn platform::runtime::DeviceRuntime>,
 ) -> u64 {
     if let Some(runtime) = runtime
-        && let Ok(bytes) = runtime.slab_pool().slab_bytes(device)
+        && let Ok(bytes) = runtime.slab_pool().slab_bytes(background, device)
         && bytes > 0
     {
         return bytes as u64;
     }
-    platform::DeviceAllocation::granularity(device)
+    platform::DeviceAllocation::granularity(background, device)
         .ok()
         .and_then(|bytes| u64::try_from(bytes).ok())
         .filter(|&bytes| bytes > 0)
@@ -3205,6 +3218,7 @@ fn nccl_reclaim_quantum(
 }
 
 fn communicator_over(
+    background: &Background,
     host: &HostGroup,
     device: DeviceId,
     runtime: Option<&dyn platform::runtime::DeviceRuntime>,
@@ -3225,7 +3239,7 @@ fn communicator_over(
                 let member = i32::try_from(rank)
                     .map_err(|_| platform::Error::InvalidArgument("rank past i32".into()))?;
                 if all_local {
-                    platform::Communicator::init_local(device, size, member, id)
+                    platform::Communicator::init_local(background, device, size, member, id)
                 } else {
                     let exchange = |send: &[u8]| -> platform::Result<Vec<u8>> {
                         let total = send.len().checked_mul(group.len()).ok_or_else(|| {
@@ -3239,12 +3253,12 @@ fn communicator_over(
                         Ok(records)
                     };
                     platform::Communicator::init_with_exchange(
-                        device, size, member, &exchange, None, id,
+                        background, device, size, member, &exchange, None, id,
                     )
                 }
             },
             abort_comm: &|comm: platform::Communicator| {
-                let _ = comm.abort();
+                let _ = comm.abort(background);
             },
             request_reclaim: &|attempt| {
                 let quantum = nccl_reclaim_quantum(device, runtime);
@@ -3257,11 +3271,11 @@ fn communicator_over(
                 );
                 let freed = platform::private::request_reclaim(device, quantum)
                     .context("requesting GPU reclaim after NCCL communicator OOM")?;
-                let _ = platform::reclaim::flush();
+                let _ = platform::reclaim::flush(background);
                 Ok(freed)
             },
             flush_reclaim: &|| {
-                let _ = platform::reclaim::flush();
+                let _ = platform::reclaim::flush(background);
             },
         },
     )?;

@@ -43,6 +43,7 @@ use proto::config::{WorkerGroupConfig, WriteProtection};
 use storage::runtime::Segments;
 
 use super::model::ModelRunner;
+use platform::Background;
 
 /// What a profile run states of a rank's runner, which the division sizes the rank's pools by.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -156,11 +157,12 @@ impl ModelRunner {
     /// When the driver cannot state the device's VMM allocation granularity.
     pub(crate) fn segment_granularity(
         &self,
+        background: &Background,
         device: DeviceId,
         runtime: Option<&dyn platform::runtime::DeviceRuntime>,
     ) -> Result<u64> {
         if let Some(runtime) = runtime
-            && let Ok(bytes) = runtime.slab_pool().slab_bytes(device)
+            && let Ok(bytes) = runtime.slab_pool().slab_bytes(background, device)
         {
             return Ok(bytes as u64);
         }
@@ -811,8 +813,8 @@ pub(crate) fn pool_granularity(device: DeviceId) -> Result<u64> {
 
 /// The size and alignment unit of the exportable allocations of `device`, which a pool's mapping
 /// and a segment's every part take whole.
-pub(crate) fn granularity(device: DeviceId) -> Result<u64> {
-    let granularity = platform::DeviceAllocation::granularity(device)
+pub(crate) fn granularity(background: &Background, device: DeviceId) -> Result<u64> {
+    let granularity = platform::DeviceAllocation::granularity(background, device)
         .with_context(|| format!("reading device {}'s allocation granularity", device.0))?;
     Ok(granularity as u64)
 }

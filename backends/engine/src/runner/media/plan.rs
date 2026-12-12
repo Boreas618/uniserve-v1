@@ -261,7 +261,7 @@ pub(super) fn plan_load(
     // deferred CUDA frees so the media planning region is released before quota division.
     sync_stream.synchronize()?;
     drop(walk);
-    platform::reclaim::flush()?;
+    platform::reclaim::flush(background)?;
     plan.walk = began.elapsed();
     Ok(plan)
 }

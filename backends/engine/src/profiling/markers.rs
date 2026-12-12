@@ -69,6 +69,7 @@ use registry::Closed;
 use tensor::DType;
 
 use crate::error::{Error, Result};
+use platform::Background;
 use service::lock;
 
 /// `log2` of the stamps a half holds: 4096 stamps, 64 KiB.
@@ -783,14 +784,14 @@ fn lose(taken: &mut Vec<Read>, stamps: u64) {
 }
 
 impl DeviceMarkers {
-    fn new(device: DeviceId, kernels: Kernels) -> Result<Self> {
+    fn new(background: &Background, device: DeviceId, kernels: Kernels) -> Result<Self> {
         let control = Stream::with_side_priority(device)?;
-        let switches = private::allocate(device, 4)?;
-        let counters = private::allocate(device, 16)?;
-        let cells = private::allocate(device, 4 * CELLS)?;
-        let mut stamps = PinnedBuffer::new(device, (16 * 2 * HALF) as usize)?;
-        let mut filled = PinnedBuffer::new(device, 16)?;
-        let mut clock_out = PinnedBuffer::new(device, 8)?;
+        let switches = private::allocate(background, device, 4)?;
+        let counters = private::allocate(background, device, 16)?;
+        let cells = private::allocate(background, device, 4 * CELLS)?;
+        let mut stamps = PinnedBuffer::new(background, device, (16 * 2 * HALF) as usize)?;
+        let mut filled = PinnedBuffer::new(background, device, 16)?;
+        let mut clock_out = PinnedBuffer::new(background, device, 8)?;
 
         // Every slot starts tagged with an epoch no write of the first two epochs carries.
         // SAFETY: no device work addresses the buffers yet.

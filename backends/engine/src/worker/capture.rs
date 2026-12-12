@@ -72,6 +72,7 @@ use crate::worker::completion::{
 };
 use crate::worker::queue::Queue;
 use crate::worker::{Error, Job, Result};
+use platform::Background;
 
 /// A bucket of one of a worker's runners: the runner's index among the worker's, and the bucket.
 /// The ranks of a group hold the same runners in the same order, each stating the same buckets,
@@ -960,11 +961,11 @@ enum ColdCaptureOutcome {
 
 /// Reclaims capture-arena host blocks, deferred CUDA releases, and unused CUDA graph pool pages
 /// before retrying a cold capture that hit transient memory pressure.
-fn reclaim_for_cold_retry(device: Option<DeviceId>) {
+fn reclaim_for_cold_retry(background: &Background, device: Option<DeviceId>) {
     crate::heap::release_from_capture();
-    let _ = platform::reclaim::flush();
+    let _ = platform::reclaim::flush(background);
     if let Some(device) = device {
-        let _ = device.trim_graph_memory();
+        let _ = device.trim_graph_memory(background);
     }
 }
 

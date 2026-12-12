@@ -1559,7 +1559,7 @@ impl TransferServer {
                     }
                 });
                 if !removed.is_empty() {
-                    self.helpers.spawn(move |background| {
+                    self.helpers.spawn(move |_| {
                         drop(removed);
                         None
                     });
@@ -1715,7 +1715,7 @@ impl TransferServer {
             return;
         }
         let network = Arc::clone(&self.network);
-        self.helpers.spawn(move |background| {
+        self.helpers.spawn(move |_| {
             network.unexpose(leases);
             None
         });
@@ -1799,7 +1799,7 @@ impl TransferServer {
     /// (its placement failed) is reported at once.
     fn deregister(&mut self, request: u64) {
         let exposure = self.exposures.remove(&request);
-        self.helpers.spawn(move |background| {
+        self.helpers.spawn(move |_| {
             drop(exposure);
             Some(Done::Deregistered {
                 request,

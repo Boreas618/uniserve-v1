@@ -589,7 +589,7 @@ pub(crate) mod readback {
                 // `PinnedBuffer` sub-allocates from the process-lifetime pinned slab pool (growing
                 // via `cuMemHostAlloc` under `driver_gate` only when the slab pool expands),
                 // strictly outside `readback`'s mutex.
-                |alloc_bytes| Ok(PinnedBuffer::new(device, alloc_bytes)?),
+                |alloc_bytes| Ok(PinnedBuffer::new(background, device, alloc_bytes)?),
                 |memory| {
                     // The destinations are disjoint ranges of the claimed turn, which no copy in
                     // flight writes (`taken == true`). Each source is read in stream order behind

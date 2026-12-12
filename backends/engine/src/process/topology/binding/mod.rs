@@ -125,6 +125,7 @@ use weights::WeightKey;
 
 use crate::runner::Runner;
 use crate::worker::{Error, Result, Worker};
+use platform::Background;
 
 /// The name [`WeightBinding::memory`] reports the planes of a device's KV regions under, beside the
 /// pools of its allocators (`graph`, `scratch`, `resident`): the segments the ranks map of the
@@ -1221,12 +1222,12 @@ impl WeightBinding {
     }
 
     /// Suspends this process's local graph pools on every rank's worker.
-    fn suspend_local_ranks(&self) -> Result<()> {
+    fn suspend_local_ranks(&self, background: &Background) -> Result<()> {
         self.each("suspending the graph pools", |_, rank| {
             let graphs = Arc::clone(&rank.graphs);
             Box::new(move |_: &mut [Box<dyn Runner>]| {
                 let mut graphs = lock(&graphs);
-                let quiet = platform::quiesce(graphs.device())?;
+                let quiet = platform::quiesce(background, graphs.device())?;
                 graphs.suspend(&quiet)?;
                 crate::profiling::storage_remapped();
                 Ok(())
@@ -1237,13 +1238,13 @@ impl WeightBinding {
 
     /// Restores this process's local graph pools on every rank's worker (a no-op on pools that are
     /// not suspended), recomputing derived weight tables when `stale` is true.
-    fn restore_local_ranks(&self, stale: bool) -> Result<()> {
+    fn restore_local_ranks(&self, background: &Background, stale: bool) -> Result<()> {
         self.each("restoring the graph pools", |_, rank| {
             let graphs = Arc::clone(&rank.graphs);
             Box::new(move |runners: &mut [Box<dyn Runner>]| {
                 {
                     let mut graphs = lock(&graphs);
-                    let quiet = platform::quiesce(graphs.device())?;
+                    let quiet = platform::quiesce(background, graphs.device())?;
                     graphs.restore(&quiet)?;
                 }
                 crate::profiling::storage_remapped();

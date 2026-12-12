@@ -202,6 +202,7 @@ use crate::runner::{GraphOptions, Runner};
 use crate::storage::pool::PageTable;
 
 use self::capture::{Capturer, Key, Readiness};
+use platform::Background;
 
 /// What starting a batch's copies and writing the tables before it issued, which the batch's end
 /// covers.
@@ -1484,9 +1485,9 @@ impl Worker {
     /// Safe and idempotent to call before joining a worker thread that may be blocked inside a
     /// collective with a lost or wedged peer: once aborted, `Thread::retire`'s `Group::destroy`
     /// becomes a clean no-op instead of double-destroying the communicator.
-    pub(crate) fn abort_communicators(&self) {
+    pub(crate) fn abort_communicators(&self, background: &Background) {
         for handle in &self.communicators {
-            if let Err(error) = handle.abort() {
+            if let Err(error) = handle.abort(background) {
                 tracing::warn!(
                     device = ?self.device,
                     %error,

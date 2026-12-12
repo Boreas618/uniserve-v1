@@ -241,8 +241,8 @@ pub(crate) mod experts {
             // SAFETY: `Arc::clone(&self.group)` keeps the `HostGroup` referent of `abi.handle` alive
             // at a fixed heap address for the entire lifetime of `OwnedHostGroup`.
             let owned_group = unsafe { OwnedHostGroup::new(abi, Arc::clone(&self.group)) };
-            let transport =
-                Transport::create(module, owned_group, self.shape, stream).map_err(|error| {
+            let transport = Transport::create(background, module, owned_group, self.shape, stream)
+                .map_err(|error| {
                     if self.group.is_aborted() {
                         Error::transport(format!(
                             "host group aborted while creating the expert transport: {error}"
@@ -317,7 +317,7 @@ pub(crate) mod experts {
                 return Ok(());
             };
             transport
-                .release()
+                .release(background)
                 .map_err(|error| Error::Invalid(format!("releasing the expert transport: {error}")))
         }
 
@@ -1566,7 +1566,7 @@ pub(crate) mod wiring {
         let storage = Storage::linear(stream.device(), (all.len() * 8).max(8))?;
         let bytes: &[u8] = bytemuck::cast_slice(&all);
         let to = storage.lease().slice(0, bytes.len() as u64)?;
-        platform::copy_from_host(&to, bytes, stream)?.wait()?;
+        platform::copy_from_host(background, &to, bytes, stream)?.wait()?;
 
         let mut offset = 0;
         let mut tensors = Vec::with_capacity(values.len());

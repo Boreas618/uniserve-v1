@@ -443,7 +443,7 @@ impl Thread {
     /// error, or whose observation fails, never states that its work ended: the runners, the
     /// capture thread, the transports and the communicators are quarantined for the process's
     /// life instead, so nothing a use may still address is released.
-    fn retire(&mut self) {
+    fn retire(&mut self, background: &Background) {
         // Close every current collective launch barrier (including any attached dynamically via
         // shape/model updates) and end the runners' meetings before tearing down runners and
         // communicators.
@@ -465,7 +465,7 @@ impl Thread {
 
         if sticky.is_none()
             && let Some(device) = device
-            && let Err(error) = platform::quiesce(device)
+            && let Err(error) = platform::quiesce(background, device)
         {
             sticky = Some(error);
         }
@@ -500,7 +500,7 @@ impl Thread {
         // lease returns onto `cuda-reclaim` asynchronously; flush the reclaimer before releasing
         // expert transports or destroying NCCL communicators so every graph callback has executed.
         if device.is_some()
-            && let Err(error) = platform::reclaim::flush()
+            && let Err(error) = platform::reclaim::flush(background)
         {
             tracing::warn!(
                 ?device,
@@ -520,7 +520,7 @@ impl Thread {
         }
         for group in groups {
             let destroyed = match Arc::into_inner(group) {
-                Some(group) => group.destroy(),
+                Some(group) => group.destroy(background),
                 None => Err(ops::Error::Unsupported {
                     operation: "destroying a group's communicator",
                     reason: "another holder outlived the worker's runners".to_owned(),
@@ -2940,7 +2940,7 @@ impl Thread {
     /// its points are observed.
     fn quiesce(&mut self, _background: &Background) -> Result<Event<Completed>> {
         if let Some(device) = self.device {
-            platform::quiesce(device)?;
+            platform::quiesce(background, device)?;
         }
         let mut pending = Event::empty();
         for carried in self.moved.values_mut() {

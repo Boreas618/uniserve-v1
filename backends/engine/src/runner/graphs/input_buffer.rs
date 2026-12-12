@@ -102,7 +102,7 @@ impl InputBuffer {
         // At least one alignment unit: an allocation of no byte is refused by the driver.
         let bytes = ((self.columns + self.values) as usize).max(ALIGNMENT as usize);
         let memory = match self.device {
-            Some(device) => Memory::Pinned(Arc::new(PinnedBuffer::new(device, bytes)?)),
+            Some(device) => Memory::Pinned(Arc::new(PinnedBuffer::new(background, device, bytes)?)),
             None => Memory::Host(vec![0; bytes]),
         };
 
