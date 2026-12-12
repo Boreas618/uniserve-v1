@@ -75,20 +75,25 @@ impl Background {
         }
     }
 
-    /// Starts a thread of `scope` that runs `work` with a capability of its own, admitted as this
-    /// one is: background work that splits across threads (one per device, for example) keeps
-    /// its capability on each of them.
+    /// Starts a thread of `scope` from `builder` that runs `work` with a capability of its own,
+    /// admitted as this one is: background work that splits across threads (one per device, for
+    /// example) keeps its capability on each of them.
+    ///
+    /// # Errors
+    ///
+    /// When the operating system refuses the thread ([`Builder::spawn_scoped`]).
     pub fn spawn_scoped<'scope, 'env, F, T>(
         &self,
+        builder: Builder,
         scope: &'scope Scope<'scope, 'env>,
         work: F,
-    ) -> ScopedJoinHandle<'scope, T>
+    ) -> io::Result<ScopedJoinHandle<'scope, T>>
     where
         F: FnOnce(&Background) -> T + Send + 'scope,
         T: Send + 'scope,
     {
         let admission = self.admission.clone();
-        scope.spawn(move || work(&Background::new(admission)))
+        builder.spawn_scoped(scope, move || work(&Background::new(admission)))
     }
 
     /// The step slack this thread's driver calls wait for, when they yield to online steps.

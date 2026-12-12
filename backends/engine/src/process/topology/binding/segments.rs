@@ -189,7 +189,7 @@ impl WeightBinding {
             let cache = rank.cache.as_ref().map(Arc::clone);
             let gauge = self.kv_gauge(index);
 
-            Box::new(move |_: &mut [Box<dyn Runner>]| {
+            Box::new(move |background: &Background, _: &mut [Box<dyn Runner>]| {
                 let Some(cache) = cache else {
                     return Ok((index, None, None));
                 };
@@ -263,12 +263,11 @@ impl WeightBinding {
             let handles: Vec<_> = pending
                 .into_iter()
                 .map(|(slot, client, cache, gauge, reported_region, work)| {
-                    let slot_ctx = slot_ctx.clone();
-                    let handle = scope.spawn(move || -> Result<Option<CacheTable>> {
-                        let _ctx = slot_ctx.enter();
-                        // Each segment's unmap excludes the process's graph launches while it
-                        // runs: it enters in the slack of the online steps in flight.
-                        let _slack = platform::step_slack::StepSlack::new().enter();
+                    // Each segment's unmap excludes the process's graph launches while it runs: its
+                    // thread's driver calls enter in the slack of the online steps in flight.
+                    let admission =
+                        platform::Admission::Slack(platform::step_slack::StepSlack::new());
+                    let handle = slot_ctx.spawn_background_scoped(scope, admission, move |background| -> Result<Option<CacheTable>> {
                         let result = platform::reclaim::relaxed(|| work.run(&cache, &*client));
                         // Always drop `work` before locking `cache` so uncommitted RAII rollback
                         // never re-enters `cache`.
@@ -2294,10 +2293,10 @@ impl WeightBinding {
     /// reservations and re-settling `Item::Process` in Storage Server.
     ///
     /// Idempotent: returns empty `(devices, 0)` once step pages are already unmapped.
-    pub(crate) fn release_step_pages(&self) -> Result<(Released, u64)> {
+    pub(crate) fn release_step_pages(&self, background: &Background) -> Result<(Released, u64)> {
         let responses = self.ask_peers(None, || DataOperation::ReleaseStepPages)?;
         let peers: Vec<u32> = responses.iter().map(|(rank, _)| *rank).collect();
-        let here = self.release_step_pages_here();
+        let here = self.release_step_pages_here(background);
         let peers_released = collect_replies(responses, |reply| match reply {
             OperatedReply::StepReleased { devices, bytes } => Ok((devices, bytes)),
             other => Err(other),
@@ -2344,7 +2343,7 @@ impl WeightBinding {
             "draining worker streams before releasing idle step pages",
             |index, rank| {
                 let cache = rank.cache.as_ref().map(Arc::clone);
-                Box::new(move |_: &mut [Box<dyn Runner>]| {
+                Box::new(move |background: &Background, _: &mut [Box<dyn Runner>]| {
                     let Some(cache) = cache else {
                         return Ok((index, None, Vec::new()));
                     };
@@ -2442,7 +2441,7 @@ impl WeightBinding {
         // Flush any deferred reclaim entries and settle exact `Item::Process` alongside the
         // synchronous `Item::Private` drop so Storage Server quota reflects all freed bytes now.
         let _ = platform::reclaim::flush(background);
-        if let Err(error) = self.ledger.settle_process(&self.ranks) {
+        if let Err(error) = self.ledger.settle_process(background, &self.ranks) {
             tracing::warn!(
                 error = %format!("{error:#}"),
                 "settling exact process storage after releasing idle step pages failed"
@@ -2844,7 +2843,7 @@ impl WeightBinding {
     /// local GPU matching `gpu` back to the CUDA driver (`cuMemRelease`) up to `target_bytes`
     /// (`u64::MAX` releases all free slabs on `gpu`), flushing deferred reclaim entries and
     /// settling `Item::Process` when bytes were freed.
-    pub(crate) fn release_free_slabs_for_gpu(&self, gpu: [u8; 16], target_bytes: u64) -> u64 {
+    pub(crate) fn release_free_slabs_for_gpu(&self, background: &Background, gpu: [u8; 16], target_bytes: u64) -> u64 {
         if target_bytes == 0 {
             return 0;
         }
@@ -2854,19 +2853,19 @@ impl WeightBinding {
             .filter(|rank| rank.device_uuid().is_ok_and(|uuid| uuid == gpu))
             .map(|rank| rank.device)
             .collect();
-        self.release_free_slabs_for_device_ids(&devices, target_bytes)
+        self.release_free_slabs_for_device_ids(background, &devices, target_bytes)
     }
 
     /// Returns parked free physical slabs held in this process's resident [`SlabPool`] across
     /// local CUDA ordinals `devices` up to `target_bytes` (`u64::MAX` releases all free slabs),
     /// flushing deferred reclaim entries and settling `Item::Process` when bytes were freed.
-    pub(super) fn release_free_slabs_for_devices(&self, devices: &[u32], target_bytes: u64) -> u64 {
+    pub(super) fn release_free_slabs_for_devices(&self, background: &Background, devices: &[u32], target_bytes: u64) -> u64 {
         let device_ids: Vec<DeviceId> = devices
             .iter()
             .copied()
             .filter_map(|ord| i32::try_from(ord).ok().map(DeviceId))
             .collect();
-        self.release_free_slabs_for_device_ids(&device_ids, target_bytes)
+        self.release_free_slabs_for_device_ids(background, &device_ids, target_bytes)
     }
 
     fn release_free_slabs_for_device_ids(
@@ -2881,13 +2880,12 @@ impl WeightBinding {
         let Some(runtime) = self.ranks.iter().find_map(|rank| rank.client.runtime()) else {
             return 0;
         };
-        // The slabs' handles go back to the driver for another epoch or process, which no step of
-        // this one waits for: each release enters in the slack of the online steps in flight.
-        let _slack = platform::step_slack::StepSlack::new().enter();
+        // The slabs' handles go back to the driver on the release thread, whose driver calls enter
+        // in the slack of the online steps in flight ([`platform::reclaim`]).
         let released = release_free_slabs_on_runtime(runtime.as_ref(), device_ids, target_bytes);
         if released > 0 {
             let _ = platform::reclaim::flush(background);
-            if let Err(error) = self.ledger.settle_process(&self.ranks) {
+            if let Err(error) = self.ledger.settle_process(background, &self.ranks) {
                 tracing::warn!(
                     ?device_ids,
                     released_bytes = released,

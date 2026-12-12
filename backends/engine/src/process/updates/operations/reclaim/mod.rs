@@ -55,6 +55,7 @@ use crate::process::topology::binding::WeightBinding;
 use crate::process::updates::epoch::{self, ask, stopped};
 use crate::scheduler::{BoundMode, Bounded, Message};
 use crate::storage::client::{ReclaimGpuInfo, StorageClient};
+use platform::Background;
 
 /// Runs a coalesced `Event::Reclaim` job dispatched for `gpu` on a detached reclaim worker,
 /// coalescing sibling GPUs that share the same TP/TEP KV region(s) into one unified reclaim pass
@@ -676,7 +677,7 @@ type ReclaimOutcome = (Reclaimed, BTreeSet<[u8; 16]>);
 /// candidates for an already-claimed region group, returning `Some((reclaimed,
 /// credited_peers))` to report or `None` when cancelled.
 fn reclaim_claimed_regions(
-    schedulers: &[Sender<Message>],
+    background: &Background, schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
     (switch_host, config): (&Mutex<ReclaimState>, &EngineConfig),
@@ -700,7 +701,7 @@ fn reclaim_claimed_regions(
     // already satisfy the Storage Server's reclaim demand).
     let mut tally = ReleaseTally::default();
     let pre_slab_gens = lock(switch_host).snapshot_gens(&[gpu]);
-    let pre_slab_freed = binding.release_free_slabs_for_gpu(gpu, bytes);
+    let pre_slab_freed = binding.release_free_slabs_for_gpu(background, gpu, bytes);
     if pre_slab_freed > 0 {
         let cleared = lock(switch_host).credit_freed(&pre_slab_gens, pre_slab_freed);
         for peer_gpu in cleared {

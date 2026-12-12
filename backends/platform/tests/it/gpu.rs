@@ -138,16 +138,18 @@ fn operations_need_no_current_context_on_the_calling_thread() {
 
         // A fresh thread has no current CUDA context.
         thread::scope(|scope| {
-            background.spawn_scoped(scope, |_background| {
-                let mut batch = CopyBatch::new();
-                batch.push(host.lease(), device.lease()).unwrap();
-                let filled = platform::fill_u8(&device.lease(), 3, &stream).unwrap();
-                let copied = batch.submit(&stream).unwrap();
-                drop((filled, copied));
-                event.record(&stream).unwrap();
-                event.synchronize().unwrap();
-                stream.synchronize().unwrap();
-            });
+            background
+                .spawn_scoped(thread::Builder::new(), scope, |_background| {
+                    let mut batch = CopyBatch::new();
+                    batch.push(host.lease(), device.lease()).unwrap();
+                    let filled = platform::fill_u8(&device.lease(), 3, &stream).unwrap();
+                    let copied = batch.submit(&stream).unwrap();
+                    drop((filled, copied));
+                    event.record(&stream).unwrap();
+                    event.synchronize().unwrap();
+                    stream.synchronize().unwrap();
+                })
+                .unwrap();
         });
 
         assert!(read(&host).iter().all(|byte| *byte == 3));

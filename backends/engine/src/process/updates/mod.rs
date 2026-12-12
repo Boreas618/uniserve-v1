@@ -30,6 +30,7 @@ use super::control::lifecycle::{self, Update};
 use super::control::reports::{self, starting};
 use super::topology::shapes;
 use crate::batch::Numerics;
+use platform::Background;
 
 /// A prepared generation's graph options where they differ from the serving ones, with the
 /// bounds they hold the engine to ([`shapes::Bounds`]), and whether its runners compute it in
@@ -164,7 +165,7 @@ impl EpochLoop {
     /// selected, installed and prepared on every worker, and the deployment's module its
     /// schedulers serve built and registered once. A generation of other graph options prepares every runner's shape
     /// under them, and the bounds they hold the engine to.
-    fn prepare(&mut self, prepare: proto::process::Prepare) {
+    fn prepare(&mut self, background: &Background, prepare: proto::process::Prepare) {
         // What an earlier update left on this engine, its last command never having reached it,
         // gives way to the newer update: a stale preparation is discarded as a rollback discards
         // it, a trial is committed as a commit commits it (`lifecycle::superseded`).
@@ -180,7 +181,7 @@ impl EpochLoop {
                     next = prepare.update,
                     "a newer update's prepare discards the generation an ended update left"
                 );
-                self.discard(stale);
+                self.discard(background, stale);
             }
             Some(lifecycle::Stale::Commit) => {
                 tracing::warn!(
@@ -347,7 +348,7 @@ impl EpochLoop {
         };
         self.dispatch(FnJob::new(
             Lane::Detached("work"),
-            move || prepare_generation(inputs),
+            move |_| prepare_generation(inputs),
             move |result, proc: &mut EpochLoop| proc.prepared(generation, updating, result),
         ));
     }
@@ -380,7 +381,7 @@ impl EpochLoop {
             let _ = reply.send(job());
             return;
         }
-        self.dispatch(SilentJob::serial(move || {
+        self.dispatch(SilentJob::serial(move |_| {
             let result = epoch::at_boundary(&schedulers, job);
             let _ = reply.send(result);
         }));
@@ -419,7 +420,7 @@ impl EpochLoop {
         let queued = std::time::Instant::now();
         self.dispatch(FnJob::new(
             Lane::Serial,
-            move || apply_program_swap(&schedulers, &chat, &router, &handlers, *program, queued),
+            move |_| apply_program_swap(&schedulers, &chat, &router, &handlers, *program, queued),
             move |ProgramSwap {
                       target,
                       built,
@@ -487,7 +488,7 @@ impl EpochLoop {
         let egress: Arc<dyn registry::Egress> =
             Arc::clone(&self.links.egress_relay) as Arc<dyn registry::Egress>;
         let launch_states = self.launch.policy_states.clone();
-        self.dispatch(OperatedJob::new(Lane::AdminPool, front, id, move || {
+        self.dispatch(OperatedJob::new(Lane::AdminPool, front, id, move |_| {
             let target_lost = slot.with_host(
                 version,
                 || build_controllers(&builtins, package.as_ref(), &store, &egress),
@@ -533,7 +534,7 @@ impl EpochLoop {
             .map(crate::process::topology::start::Engine::inboxes)
             .unwrap_or_default();
         let launch_states = self.launch.policy_states.clone();
-        self.dispatch(OperatedJob::new(Lane::AdminPool, front, id, move || {
+        self.dispatch(OperatedJob::new(Lane::AdminPool, front, id, move |_| {
             let snapshot_scheduler = || -> Result<Vec<proto::config::PolicyState>> {
                 let Some(scheduler) = schedulers.first() else {
                     return Ok(Vec::new());
@@ -626,7 +627,7 @@ impl EpochLoop {
     }
 
     pub(super) fn prepared(
-        &mut self,
+        &mut self, background: &Background,
         generation: u64,
         update: u64,
         prepared: Result<(Prepared, Vec<String>)>,
@@ -634,13 +635,13 @@ impl EpochLoop {
         // A preparation of an update the engine no longer prepares for (rolled back, and the
         // same generation number prepared again for another) answers nothing.
         if update != self.generations.updating {
-            return self.discard(generation);
+            return self.discard(background, generation);
         }
         match prepared {
             Ok((prepared, uncompared)) => {
                 if !lifecycle::prepared(&mut self.generations.update, generation) {
                     // A rollback or a drain discarded the update while it was prepared.
-                    return self.discard(generation);
+                    return self.discard(background, generation);
                 }
                 let opens = prepared.opens;
                 self.generations.prepared = Some(prepared);
@@ -658,7 +659,7 @@ impl EpochLoop {
             }
             Err(error) => {
                 lifecycle::prepare_ended(&mut self.generations.update, generation);
-                self.discard(generation);
+                self.discard(background, generation);
                 self.report(lifecycle::prepare_failed(format!("{error:#}")));
             }
         }
@@ -666,7 +667,7 @@ impl EpochLoop {
 
     /// Discards `generation`, prepared or being prepared, on the operations thread, and grows the
     /// KV cache back into the room its preparation took and its reclaim gives back.
-    pub(super) fn discard(&mut self, generation: u64) {
+    pub(super) fn discard(&mut self, background: &Background, generation: u64) {
         self.generations.prepared = None;
         if let Some(sanitizer) = &self.sanitizer.handle {
             sanitizer.discard(generation);
@@ -685,11 +686,11 @@ impl EpochLoop {
         let schedulers = engine.inboxes();
         let workers = engine.execution.workers.clone();
         let binding = Arc::clone(&engine.execution.binding);
-        self.dispatch(SilentJob::serial(move || {
+        self.dispatch(SilentJob::serial(move |background| {
             if let Err(error) = generation::discard(&workers, &binding, generation) {
                 tracing::warn!(generation, %error, "a discarded generation was not released");
             }
-            if let Err(error) = generation::reclaim_at_boundary(&schedulers, &workers, &binding) {
+            if let Err(error) = generation::reclaim_at_boundary(background, &schedulers, &workers, &binding) {
                 tracing::warn!(generation, %error, "boundary reclamation after discard failed");
             }
         }));
@@ -752,7 +753,7 @@ impl EpochLoop {
         let shaped = shaped.map(Box::new);
         self.dispatch(FnJob::new(
             Lane::Serial,
-            move || {
+            move |background| {
                 generation::switch(
                     &schedulers,
                     route.as_ref(),
@@ -773,7 +774,7 @@ impl EpochLoop {
     /// The switch to `generation`, of graph options `shaped` where they differ from the serving
     /// ones and of kernels that compute with `numerics`, ended: on trial once it switched.
     pub(super) fn switched(
-        &mut self,
+        &mut self, background: &Background,
         generation: u64,
         (shaped, numerics): (Option<Shaped>, Numerics),
         switched: Result<Option<generation::Switching>>,
@@ -785,7 +786,7 @@ impl EpochLoop {
                     let reason = format!("the switch to generation {generation} failed: {error:#}");
                     self.report(lifecycle::rolled_back(reason));
                 }
-                return self.discard(generation);
+                return self.discard(background, generation);
             }
         };
 
@@ -835,7 +836,7 @@ impl EpochLoop {
 
     /// `Commit`: the generation on trial stays, and the kept one is released after its last
     /// batch; the engine is committing until that job ended ([`Self::committed`]).
-    fn commit(&mut self, update: u64) {
+    fn commit(&mut self, background: &Background, update: u64) {
         let generation =
             match lifecycle::commit(&mut self.generations.update, self.generations.generation) {
                 Ok(Some(generation)) => generation,
@@ -858,7 +859,7 @@ impl EpochLoop {
         if engine.peers.upstream.is_some() {
             return self.dispatch(FnJob::new(
                 Lane::Serial,
-                move || {
+                move |background| {
                     binding
                         .commit_regions(generation)
                         .and_then(|()| binding.commit_models(generation))
@@ -890,7 +891,7 @@ impl EpochLoop {
         let updating = self.generations.updating;
         self.dispatch(FnJob::new(
             Lane::Serial,
-            move || {
+            move |background| {
                 // The trial's buckets after its hottest group switch before the commit; a switch
                 // that failed ends the trial in a rollback instead.
                 if let Some(Err(error)) = switching.map(generation::Switching::finish) {
@@ -913,7 +914,7 @@ impl EpochLoop {
                         result: rolled,
                     };
                 }
-                let committed = generation::commit(
+                let committed = generation::commit(background, 
                     &schedulers,
                     route.as_deref(),
                     (&workers, &binding),
@@ -1020,14 +1021,14 @@ impl EpochLoop {
     /// running requests are preempted and resumed from pre-trial trusted blocks even if the kept
     /// generation shares the trial's numerics.
     pub(in crate::process) fn roll_back(
-        &mut self,
+        &mut self, background: &Background,
         generation: u64,
         executed: bool,
         untrusted: bool,
         reason: String,
     ) {
         if !executed {
-            self.discard(generation);
+            self.discard(background, generation);
             return self.report(lifecycle::rolled_back(reason));
         }
         let Some(engine) = self.engine.as_ref() else {
@@ -1072,7 +1073,7 @@ impl EpochLoop {
         let updating = self.generations.updating;
         self.dispatch(FnJob::new(
             Lane::Serial,
-            move || {
+            move |_| {
                 let rolled = generation::rollback(
                     &schedulers,
                     route.as_deref(),

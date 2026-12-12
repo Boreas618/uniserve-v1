@@ -389,6 +389,7 @@ impl Markers {
     ///
     /// Fails when a device cannot allocate its marker buffers.
     pub(crate) fn with_calibration_interval(
+        background: &Background,
         kernels: Vec<(DeviceId, Kernels)>,
         sink: Arc<dyn Fn(Closed) + Send + Sync>,
         calibration_interval: Option<std::time::Duration>,
@@ -408,7 +409,7 @@ impl Markers {
             &markers.devices,
             &markers.install_gate,
             kernels,
-            DeviceMarkers::new,
+            |device, kernels| DeviceMarkers::new(background, device, kernels),
         )?;
         Ok(markers)
     }

@@ -1027,7 +1027,7 @@ impl EpochLoop {
         };
         self.dispatch(FnJob::new(
             lane,
-            move || {
+            move |_| {
                 let result = (|| -> Result<Option<wire::operated::Reports>> {
                     // The request is the pooled thread's while it handles it: a service its packages
                     // call meanwhile (the media a processor reads) records its stages under the
@@ -1569,7 +1569,7 @@ impl EpochLoop {
             .as_ref()
             .and_then(|engine| engine.observability.probing.clone());
 
-        self.dispatch(OperatedJob::new(Lane::WorkPool, front, req.id, move || {
+        self.dispatch(OperatedJob::new(Lane::WorkPool, front, req.id, move |_| {
             let mut session = match service::msgpack::decode::<FormatSession>(&req.session)
                 .map_err(|err| anyhow::anyhow!("decoding format session: {err}"))?
             {
@@ -1656,7 +1656,7 @@ impl EpochLoop {
         );
         let engine_config = Arc::new(self.launch.engine_config.clone());
 
-        self.dispatch(OperatedJob::new(Lane::WorkPool, front, req.id, move || {
+        self.dispatch(OperatedJob::new(Lane::WorkPool, front, req.id, move |_| {
             let decoded = proto::request::Request::decode_wire(&req.request)
                 .map_err(|err| anyhow::anyhow!("the routed request: {err}"))?;
             let slots: Vec<router::Slot> = req.slots.iter().map(router::Slot::from).collect();
@@ -1707,7 +1707,7 @@ impl EpochLoop {
         );
         let engine_config = Arc::new(self.launch.engine_config.clone());
 
-        self.dispatch(OperatedJob::new(Lane::WorkPool, front, req.id, move || {
+        self.dispatch(OperatedJob::new(Lane::WorkPool, front, req.id, move |_| {
             let slots: Vec<router::Slot> = req.slots.iter().map(router::Slot::from).collect();
             let routed = router_core.route_held_batch(
                 &engine_config,
@@ -1756,7 +1756,7 @@ impl EpochLoop {
             self.generations.options.package.clone(),
         );
 
-        self.dispatch(OperatedJob::new(Lane::WorkPool, front, req.id, move || {
+        self.dispatch(OperatedJob::new(Lane::WorkPool, front, req.id, move |_| {
             let handlers::Subscription {
                 key,
                 request,
@@ -1803,7 +1803,7 @@ impl EpochLoop {
             Lane::AdminPool,
             front,
             req.id,
-            move || {
+            move |_| {
                 let handlers::Subscription {
                     key,
                     mut request,

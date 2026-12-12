@@ -14,7 +14,8 @@ use storage::runtime::{Request, RequestId};
 
 use super::capture::{self, Capturer, Key, Readiness, Work};
 use super::completion::{Status, SubmissionState, Waker, add_stamp};
-use super::queue::{Background, Entry, ParkKey, Progress, Queue};
+use super::queue::{Entry, ParkKey, Progress, Queue};
+use platform::Background;
 use super::{
     COUNT_PERIOD, Change, Counters, Error, Fault, Job, PassGate, PassGuard, Profiled, Reshape,
     Result, Started, Watermark, admitted, alone, empty, forwards,
@@ -282,8 +283,10 @@ impl Thread {
             })
     }
 
-    /// Performs the queue's jobs until it closes.
-    pub(super) fn run(mut self) {
+    /// Performs the queue's jobs until it closes. `background` is the thread's capability, which
+    /// the queue lends to every job that is not a batch's turn ([`Queue::next`]) and which the
+    /// thread's retirement uses once the queue closed.
+    pub(super) fn run(mut self, background: &Background) {
         // The device's context stays current on this thread: a native module reads the device
         // from the runtime to find its per-device handles, and a thread with no current context
         // reads device zero.
@@ -322,7 +325,7 @@ impl Thread {
                 behind,
             },
             background,
-        )) = self.queue.next(Progress {
+        )) = self.queue.next(background, Progress {
             applied: self.tables.position(),
             launched: self.numbered.launched(),
         }) {
@@ -423,7 +426,7 @@ impl Thread {
             }
         }
 
-        self.retire();
+        self.retire(background);
     }
 
     /// Ends the thread's state once its queue closed: the capture thread and the runners, with
@@ -510,7 +513,7 @@ impl Thread {
         }
 
         for member in members {
-            if let Err(error) = member.release() {
+            if let Err(error) = member.release(background) {
                 tracing::warn!(
                     ?device,
                     %error,
@@ -551,7 +554,7 @@ impl Thread {
         job: Job,
         submission: &Arc<SubmissionState>,
         queued: Duration,
-        background: Option<Background>,
+        background: Option<&Background>,
     ) -> Result<Turn> {
         // The number of a numbered job, whether this turn is its first, and the step id of any
         // forward batch so an error before `Graphs::replay` wakes peer ranks immediately.
@@ -581,7 +584,7 @@ impl Thread {
             let _traced = sequence.map(|sequence| {
                 platform::trace::batch(self.watermark.trace_rank(self.rank), sequence)
             });
-            self.perform(job, submission, queued, background.as_ref())
+            self.perform(job, submission, queued, background)
         };
         if turn.is_err() {
             // Wake peer TP or expert-union ranks waiting at the collective launch barrier for this
@@ -849,7 +852,7 @@ impl Thread {
                     self.quiesce(handed(background)?)?;
                     written.wait()?;
                 }
-                operation(&mut self.runners)?;
+                operation(handed(background)?, &mut self.runners)?;
                 Ok(done)
             }
             Job::Settle {
@@ -2938,7 +2941,7 @@ impl Thread {
     /// A device fault: whether the work ended is unknown then, and nothing is stated ended; the
     /// moves' pending work stays with its batches, and what it holds is never released before
     /// its points are observed.
-    fn quiesce(&mut self, _background: &Background) -> Result<Event<Completed>> {
+    fn quiesce(&mut self, background: &Background) -> Result<Event<Completed>> {
         if let Some(device) = self.device {
             platform::quiesce(background, device)?;
         }

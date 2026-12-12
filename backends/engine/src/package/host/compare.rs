@@ -162,7 +162,7 @@ impl Compare {
     }
 
     pub(crate) fn lend_compare(
-        &self,
+        &self, background: &Background,
         runtime: &mut Runtime,
         handles: &mut Handles<ObjectEntry>,
         (written, clobbered): (&[u32], &[u32]),
@@ -187,7 +187,7 @@ impl Compare {
                 .map(|(_, spans)| spans.clone());
             let held = match stated {
                 Some(spans) => Some(spans),
-                None => plane_spans(runtime, handles, handle, &tensor, &stream)?,
+                None => plane_spans(background, runtime, handles, handle, &tensor, &stream)?,
             };
             operands.push(::ops::operand(&tensor).map_err(|error| error.to_string())?);
             if held.is_none() {
@@ -760,7 +760,7 @@ fn plane_bound(
 }
 
 fn plane_spans(
-    runtime: &Runtime,
+    background: &Background, runtime: &Runtime,
     handles: &Handles<ObjectEntry>,
     handle: u32,
     plane: &Tensor,
@@ -778,7 +778,7 @@ fn plane_spans(
     let width = ::ops::abi::bytes(plane.dtype())
         .ok_or_else(|| format!("plane dtype {:?} has no whole-byte width", plane.dtype()))?;
     let row_bytes = row_elems as u64 * width;
-    let rows = active_plane_slots(&slots, ratio, plane.elem_count() / row_elems, stream)?;
+    let rows = active_plane_slots(background, &slots, ratio, plane.elem_count() / row_elems, stream)?;
     let spans = rows.into_iter().map(|row| ::ops::Span {
         at: row as u64 * row_bytes,
         bytes: row_bytes,

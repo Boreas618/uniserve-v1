@@ -71,6 +71,7 @@ use reports::{starting, weight_reports};
 use super::ingress::chat;
 use super::topology::start::{self, Engine};
 use super::updates::{epoch, generation, operations};
+use platform::Background;
 
 /// Builds the started epoch from the launch: the binary's rank start, or a test's fakes. It
 /// runs on a thread of its own while the control thread serves.
@@ -173,6 +174,7 @@ pub fn run(launch: EngineArgs) -> Result<()> {
 /// handshake, enters an isolated [`host::EpochContext`] binding `source_scope`, `cancel`, and
 /// `runtime`, and drives [`EpochLoop::serve`] to completion.
 pub(super) fn run_epoch(
+    background: &Background,
     launch: EngineArgs,
     preconnected: (Option<Connection>, Option<Connection>),
     mut ctx: host::EpochContext,
@@ -329,7 +331,7 @@ pub(super) fn run_epoch(
             })
             .context("starting the device slices' build")?;
 
-        start::start(
+        start::start(background, 
             launch,
             &storage,
             (schedule, slices),
@@ -750,7 +752,7 @@ impl EpochLoop {
                 "start",
                 FnJob::new(
                     Lane::Detached("start"),
-                    move || {
+                    move |_| {
                         struct NotifyOnExit(Option<Sender<()>>);
                         impl Drop for NotifyOnExit {
                             fn drop(&mut self) {
@@ -1071,7 +1073,7 @@ impl EpochLoop {
             return;
         };
         let binding = Arc::clone(&engine.execution.binding);
-        self.dispatch(SilentJob::serial(move || binding.state_ledger(&ended)));
+        self.dispatch(SilentJob::serial(move |_| binding.state_ledger(&ended)));
     }
 
     /// Dispatches `job` onto its declared [`Lane`], failing the epoch if the lane ended or a
@@ -1114,7 +1116,7 @@ impl EpochLoop {
     /// failure (such as a candidate sanitizer numerical refusal or recoverable start/promotion
     /// failure), and bypassing blocking teardown on a sticky/wedged fault so [`host::Process`]
     /// exits immediately without hanging on wedged device or collective threads ([`Failed`]).
-    pub(in crate::process) fn end(mut self, ending: Result<()>) -> std::result::Result<(), Failed> {
+    pub(in crate::process) fn end(mut self, background: &Background, ending: Result<()>) -> std::result::Result<(), Failed> {
         self.cancel.trigger();
         self.start_cancel_tx = None;
         self.telemetry.next_start_progress = None;
@@ -1259,7 +1261,7 @@ impl EpochLoop {
         // their events are written before the engine states that it stopped (on a non-sticky
         // failure `EpochLoop::fail` already broadcast `EngineState::Failed` and `self.lose()`).
         let closed = self.engine.take().map_or(Ok(()), |engine| {
-            engine.close(|_, output| {
+            engine.close(background, |_, output| {
                 if orderly && let Output::Events(events) = output {
                     self.events(events);
                 }
@@ -1451,7 +1453,7 @@ impl EpochLoop {
                 self.attach_requested(front);
                 let job = FnJob::new(
                     Lane::Detached("attach"),
-                    move || {
+                    move |_| {
                         let process = (!process_addr.is_empty()).then(|| {
                             daemon::attach_process(&process_addr, &deployment, engine, agreed)
                         });
@@ -1542,7 +1544,7 @@ impl EpochLoop {
                     Lane::Serial,
                     front,
                     commit.id,
-                    move || {
+                    move |_| {
                         operations::commit_experts(&schedulers, &binding, &order)
                             .map(|reports| Some(weight_reports(reports)))
                     },
@@ -1557,7 +1559,7 @@ impl EpochLoop {
                     return;
                 };
                 let schedulers = engine.inboxes();
-                self.dispatch(SilentJob::serial(move || {
+                self.dispatch(SilentJob::serial(move |_| {
                     if let Err(error) = operations::flush(&schedulers) {
                         tracing::warn!(error = %format!("{error:#}"), "a flush failed");
                     }
@@ -1610,7 +1612,7 @@ impl EpochLoop {
         if targets.is_empty() {
             return self.operated(front, req.id, Ok(None));
         }
-        self.dispatch(OperatedJob::new(Lane::WorkPool, front, req.id, move || {
+        self.dispatch(OperatedJob::new(Lane::WorkPool, front, req.id, move |_| {
             let mut replies = Vec::with_capacity(targets.len());
             for (inbox, handoff, keep) in targets {
                 let (reply, answered) = crossbeam_channel::bounded(1);

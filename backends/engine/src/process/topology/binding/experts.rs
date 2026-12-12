@@ -185,11 +185,7 @@ impl WeightBinding {
     /// Maps `replacement`'s weights at the addresses of the ones they replace, on every rank's
     /// worker between two of its jobs, has the runners recompute what they derive from them,
     /// and returns each rank's report.
-    fn rebind(
-        &self,
-        background: &Background,
-        replacement: Replacement,
-    ) -> Result<Vec<WeightsUpdated>> {
+    fn rebind(&self, replacement: Replacement) -> Result<Vec<WeightsUpdated>> {
         let Replacement { target, ranks, .. } = replacement;
 
         // What a runner derives from its weights is computed in its graph pool, which a suspended
@@ -206,7 +202,7 @@ impl WeightBinding {
                 .map(|share| share.pairs.clone())
                 .unwrap_or_default();
 
-            Box::new(move |runners: &mut [Box<dyn Runner>]| {
+            Box::new(move |background: &Background, runners: &mut [Box<dyn Runner>]| {
                 // The worker runs this between two jobs; the observation states that the device
                 // ran every use the rank gave it, which the region permission map asks of each
                 // weight mapping it replaces.

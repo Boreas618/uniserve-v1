@@ -1038,20 +1038,26 @@ mod tests {
                     let peak = Arc::clone(&peak);
                     let start = Arc::clone(&start);
                     let worker_scope = test_scope.clone();
-                    workers.push(background.spawn_scoped(scope, move |background| {
-                        let _entered = worker_scope.enter();
-                        let device = DeviceId(ordinal as i32);
-                        start.wait();
-                        for _ in 0..ROUNDS {
-                            let _window =
-                                crate::memory::private::lock_device_window(background, device);
-                            let _op =
-                                enter_graph_driver_op(background, "cuGraphInstantiateWithFlags");
-                            let now = active.fetch_add(1, Ordering::AcqRel) + 1;
-                            peak.fetch_max(now, Ordering::AcqRel);
-                            active.fetch_sub(1, Ordering::AcqRel);
-                        }
-                    }));
+                    workers.push(background.spawn_scoped(
+                        std::thread::Builder::new(),
+                        scope,
+                        move |background| {
+                            let _entered = worker_scope.enter();
+                            let device = DeviceId(ordinal as i32);
+                            start.wait();
+                            for _ in 0..ROUNDS {
+                                let _window =
+                                    crate::memory::private::lock_device_window(background, device);
+                                let _op = enter_graph_driver_op(
+                                    background,
+                                    "cuGraphInstantiateWithFlags",
+                                );
+                                let now = active.fetch_add(1, Ordering::AcqRel) + 1;
+                                peak.fetch_max(now, Ordering::AcqRel);
+                                active.fetch_sub(1, Ordering::AcqRel);
+                            }
+                        },
+                    ));
                 }
 
                 // Concurrent foreground Side-A `GroupHold(GraphSubmit)` interleaved across the same rounds.
@@ -1065,7 +1071,10 @@ mod tests {
                 });
 
                 for worker in workers {
-                    worker.join().expect("rank graph worker must not panic");
+                    worker
+                        .expect("the operating system starts a rank graph worker")
+                        .join()
+                        .expect("rank graph worker must not panic");
                 }
                 serving
                     .join()
