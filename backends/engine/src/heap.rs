@@ -206,7 +206,7 @@ pub(crate) fn release() {
     if PURGE_QUEUED.swap(true, Ordering::AcqRel) {
         return;
     }
-    crate::reaper::run(move || {
+    crate::reaper::run(move |_| {
         // Clear before purging so pages freed concurrently with this pass schedule one follow-up.
         PURGE_QUEUED.store(false, Ordering::Release);
         purge_arena(arena);

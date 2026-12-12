@@ -1504,7 +1504,7 @@ impl EpochLoop {
                 let id = reply_to.load(Ordering::Acquire);
                 (id, result)
             },
-            move |(id, result), _| proc.operated(front, id, result),
+            move |(id, result), proc, _| proc.operated(front, id, result),
         ));
     }
 

@@ -1472,7 +1472,7 @@ impl EpochLoop {
                         };
                         (requests, attached, process)
                     },
-                    move |(address, result, _| {
+                    move |(address, result, process), proc, _| {
                         proc.attached(front, &address, result, process);
                     },
                 );
