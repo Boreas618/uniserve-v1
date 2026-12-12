@@ -55,7 +55,6 @@ SimSetSessions(n)          == SetSessions(n)
 SimSetDraining(b)          == SetDraining(b)
 SimSetResizing(b)          == SetResizing(b)
 SimSetBounded(b)           == SetBounded(b)
-SimSetRoReclaimable(b)     == SetRoReclaimable(b)
 SimDonorFreed(s)           == DonorFreed(s)
 SimRequestExpand(s)        == RequestExpand(s)
 SimExpandResized(g)        == ExpandResized(g)
@@ -73,7 +72,7 @@ SimNext ==
     \/ \E n \in 1..MaxSessions : SimSetSessions(n)
     \/ \E b \in BOOLEAN :
         SimSetDraining(b) \/ SimSetResizing(b)
-        \/ SimSetBounded(b) \/ SimSetRoReclaimable(b)
+        \/ SimSetBounded(b)
     \/ \E s \in Sides : SimDonorFreed(s) \/ SimRequestExpand(s)
     \/ \E g \in BOOLEAN : SimExpandResized(g)
 
@@ -187,8 +186,6 @@ def _infer_action(
         return "SetResizing", str(cur["resizing"]).lower(), "-"
     if cur["bounded"] != prev["bounded"]:
         return "SetBounded", str(cur["bounded"]).lower(), "-"
-    if cur["roReclaimable"] != prev["roReclaimable"]:
-        return "SetRoReclaimable", str(cur["roReclaimable"]).lower(), "-"
     if not prev["expandFlight"]["active"] and cur["expandFlight"]["active"]:
         return "RequestExpand", cur["expandFlight"]["target"], "-"
     if prev["expandFlight"]["active"] and not cur["expandFlight"]["active"]:

@@ -2263,13 +2263,9 @@ impl Server {
     /// The server released `allocation`: the Transfer Server, if it was given it, unmaps it
     /// once no task copies it, and the exposures of it end at once.
     pub(super) fn allocation_released(&mut self, allocation: Allocation) {
-        for number in self.transfers.exposures.allocation_released(&allocation) {
-            self.deregister(number);
-        }
-        if !self.transfers.given.remove(&allocation) {
+        if !self.allocation_taken_back(&allocation) {
             return;
         }
-        self.transfers.given_version += 1;
         if let Some(transfer_server) = self.transfers.client() {
             self.connections.push_event(
                 transfer_server,
@@ -2277,6 +2273,36 @@ impl Server {
                 Vec::new(),
             );
         }
+    }
+
+    /// Ends the exposures of `allocation` and takes it out of what the Transfer Server was
+    /// given, without telling the Transfer Server; returns whether it was given.
+    fn allocation_taken_back(&mut self, allocation: &Allocation) -> bool {
+        for number in self.transfers.exposures.allocation_released(allocation) {
+            self.deregister(number);
+        }
+        if !self.transfers.given.remove(allocation) {
+            return false;
+        }
+        self.transfers.given_version += 1;
+        true
+    }
+
+    /// The server freed the ledger's device or host storage `storage`; returns whether the
+    /// connected Transfer Server holds anything of it and so reports its release
+    /// ([`Self::storage_released`]).
+    ///
+    /// A storage the Transfer Server holds is taken back by its release alone
+    /// ([`Event::StoragesReleased`]), never by an [`Event::AllocationReleased`] before it: the
+    /// Transfer Server waits for the teardown of the mappings of the allocations it takes back in
+    /// a release before it reports the storages released, so an allocation dropped ahead of the
+    /// release would leave its unmap and `cuMemRelease` running after the report, while the
+    /// server no longer counts the bytes anywhere and admits new device storage into them.
+    pub(super) fn storage_freed(&mut self, storage: StorageId, fabric: bool) -> bool {
+        let allocation = Allocation::Storage { storage };
+        let given = self.allocation_taken_back(&allocation);
+        let mapped = self.mapped_freed(storage);
+        self.transfers.client().is_some() && (mapped || given || fabric)
     }
 
     /// The server freed the ledger's storage `storage`: returns whether the connected Transfer
@@ -2336,7 +2362,8 @@ impl Server {
     }
 
     /// Queues the storages freed since the last events were sent to the connected Transfer
-    /// Server as one [`Event::StoragesReleased`], ahead of the events that are sent now.
+    /// Server as one [`Event::StoragesReleased`], after the events queued before it, so a task
+    /// already sent that copies one of them still finds its allocation.
     pub(super) fn send_releases(&mut self) {
         let storages = std::mem::take(&mut self.transfers.in_flight.unsent);
         if storages.is_empty() {

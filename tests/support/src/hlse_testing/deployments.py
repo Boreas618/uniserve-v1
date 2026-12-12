@@ -53,11 +53,14 @@ from hlse_testing.servers import (
     launch,
 )
 
-#: The host tier a deployment holds unless its case sizes it, in GiB: every
-#: case runs its own Storage Server, which budgets the host's available
-#: storage as if it were the host's only one, so concurrent cases sized by
-#: the default ratio would together commit more host storage than the host
-#: has.
+#: The host memory a deployment's KV may take on each host unless its case
+#: states it, in GiB (``kv_cache_config.host_gib``): its host tier's size,
+#: or without a host tier the most its updates offload to the host. A case
+#: shares its host with the cases that run beside it, and every case runs
+#: its own Storage Server, which budgets the host's available storage as if
+#: it were the host's only one, so a case cannot take the host's memory less
+#: a measured reserve as a deployment that owns its hosts does: each takes a
+#: bounded part, which concurrent cases together leave within the host.
 HOST_CACHE_GIB = 16
 
 #: How long a deployment's second host waits for its leader to end before
@@ -362,8 +365,10 @@ class Deployments:
                 (``<log>.log``), for a case that starts one deployment more
                 than once and keeps each start's log.
             serving: Whether to wait for its serving record.
-            host_gib: Its host tier in GiB (:data:`HOST_CACHE_GIB`); ``None``
-                for a case whose `config` sizes it.
+            host_gib: The host memory its KV may take on each host, in GiB
+                (:data:`HOST_CACHE_GIB`); ``None`` for a case whose
+                `config` states ``kv_cache_config.host_gib`` or sizes its
+                host tier by ``host_ratio``.
             runtime: A runtime directory the caller owns
                 (:func:`runtime_directory`), for a case that reads a
                 deployment's Storage Server or starts the deployment again

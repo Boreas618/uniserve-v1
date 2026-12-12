@@ -22,7 +22,7 @@
 //! KV unit placed in its group's arena by the queue pair's allocator; and the stored
 //! trajectories. An image's encoder output is no class: a prefill computes it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -106,6 +106,11 @@ pub(crate) struct Harness {
     /// The epoch this one runs beside ([`Harness::beside`]), parked with its session open; it
     /// holds a stand-in pool while this one serves.
     pub(super) parked: Option<Box<Harness>>,
+    /// The requests whose consumer the case plays itself, returning their credit by
+    /// `Message::Consumed` or not at all ([`Harness::consume_by_hand`]). The harness takes every
+    /// other request's events as a daemon's consumer does: each as it is sent, returning its
+    /// credit at once.
+    pub(super) by_hand: HashSet<RequestId>,
 }
 
 impl Harness {
@@ -212,7 +217,7 @@ impl Harness {
         self.clock.advance(STEP_TIME);
         let formed = self.scheduler.step();
         self.steps += 1;
-        self.record.extend(self.outputs.try_iter());
+        self.take_outputs();
 
         let violations = self.fake.violations();
         assert!(
@@ -350,7 +355,39 @@ impl Harness {
 
     pub(crate) fn apply(&mut self, message: Message) {
         self.scheduler.apply(message);
-        self.record.extend(self.outputs.try_iter());
+        self.take_outputs();
+    }
+
+    /// Request `id`'s consumer is the case's: the harness returns none of its credit, so the
+    /// request stops at its event window unless the case sends `Message::Consumed` for it.
+    pub(crate) fn consume_by_hand(&mut self, id: RequestId) {
+        self.by_hand.insert(id);
+    }
+
+    /// Records the scheduler's outputs, and takes every event sent to a request whose consumer
+    /// the harness plays as a daemon's consumer takes it, returning its credit
+    /// (`Message::Consumed`); the outputs that return makes are taken the same way.
+    fn take_outputs(&mut self) {
+        loop {
+            let fresh: Vec<Output> = self.outputs.try_iter().collect();
+            if fresh.is_empty() {
+                return;
+            }
+            let mut sent: HashMap<RequestId, u32> = HashMap::new();
+            for output in &fresh {
+                if let Output::Events(events) = output {
+                    for (to, _) in events {
+                        if !self.by_hand.contains(to) {
+                            *sent.entry(*to).or_default() += 1;
+                        }
+                    }
+                }
+            }
+            self.record.extend(fresh);
+            for (id, events) in sent {
+                self.scheduler.apply(Message::Consumed(id, events));
+            }
+        }
     }
 
     /// The tokens request `id`'s next sampling calls sample, one each, in order; after them the

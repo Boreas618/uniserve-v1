@@ -1,8 +1,10 @@
 //! Per-rank region matching, read-only mapping reuse, encoded group planning, and fill generation.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::super::layout::{Encoding, Field, Logical, Piece};
+use super::super::pages::Pages;
 use super::super::region::{IndexRange, atoms, volume};
 use super::super::{
     Conversion, ConversionField, Error, Fill, Gpu, Mapping, Missing, Names, Reason, Result, Side,
@@ -508,6 +510,9 @@ impl<'c, 'o, 'r> RankDraft<'c, 'o, 'r> {
             }
             return Ok(());
         }
+        if self.split_pages(rank, needed)? {
+            return Ok(());
+        }
 
         let members = context.group_fields(Side::Target, rank, group);
         let convertible = members.iter().all(|&at| {
@@ -570,6 +575,107 @@ impl<'c, 'o, 'r> RankDraft<'c, 'o, 'r> {
             }
         }
         Ok(())
+    }
+
+    /// Plans `needed`, the fields of one encoded group, as copies of their sources' pages when
+    /// each is stored in E4M3 pages and every page of it lies whole in one page of a source
+    /// ([`super::super::pages`]): the page copies its held values' E4M3 bytes and that source
+    /// page's scale, and its entries no segment holds are zeroed. Consecutive pages held so by the
+    /// same sources are one block ([`Block::Pages`]). Returns whether it planned them; a field of
+    /// another encoding, or a page whose elements lie in several pages of every source (a page
+    /// gathering entries or heads), leaves the group to its conversion and plans nothing.
+    fn split_pages(&mut self, rank: u32, needed: &[FieldRef]) -> Result<bool> {
+        let context = self.context;
+        let mut cells = Vec::new();
+        let mut fills = Vec::new();
+        // Each source field met so far as its E4M3 pages; `None` for one of another encoding.
+        let mut paged: HashMap<FieldRef, Option<Pages<'r>>> = HashMap::new();
+        for &at in needed {
+            let field = context.field(Side::Target, at);
+            let Some(target) = Pages::stored(field)? else {
+                return Ok(false);
+            };
+            let canonical = target.canonical();
+            let zeroed = |offset: u64, length: u64| Fill {
+                rank,
+                storage: at.storage,
+                offset,
+                length,
+                rows: 1,
+                pitch: 0,
+            };
+            let block = |pages: std::ops::Range<u64>, bytes: u64, candidates: Candidates| Cell {
+                target: at,
+                form: Form::Stored,
+                what: Block::Pages(pages),
+                bytes,
+                candidates,
+                chosen: None,
+            };
+
+            // The block being gathered: its first page, its bytes and its sources.
+            let mut gathered: Option<(u64, u64, Candidates)> = None;
+            for page in 0..target.pages() {
+                for padding in target.padding(page) {
+                    fills.push(zeroed(padding.start, padding.end - padding.start));
+                }
+                let boxes = target.boxes(page);
+                if boxes.is_empty() {
+                    // A page holding no entry is padding whole, its scale included.
+                    fills.push(zeroed(target.scale(page), 4));
+                    if let Some((first, bytes, candidates)) = gathered.take() {
+                        cells.push(block(first..page, bytes, candidates));
+                    }
+                    continue;
+                }
+
+                // The sources one of whose pages holds every element of this page, in E4M3 of
+                // the same canonical element type.
+                let first = boxes.iter().map(|logical| logical[0].start).min();
+                let last = boxes.iter().filter_map(|logical| logical[0].last()).max();
+                let mut candidates = Candidates::new();
+                for source in self.read.meeting_indices(&field.tensor, first.zip(last)) {
+                    let from = match paged.entry(source) {
+                        Entry::Occupied(known) => known.into_mut(),
+                        Entry::Vacant(new) => {
+                            new.insert(Pages::stored(context.field(Side::Source, source))?)
+                        }
+                    };
+                    let Some(from) = from else {
+                        continue;
+                    };
+                    let alike = from.canonical().dtype == canonical.dtype
+                        && from.canonical().element == canonical.element
+                        && from.canonical().logical.shape == canonical.logical.shape;
+                    if alike && from.page_holding(&boxes).is_some() {
+                        candidates.push((source, Form::Stored));
+                    }
+                }
+                if candidates.is_empty() {
+                    return Ok(false);
+                }
+
+                // One E4M3 byte a held element, and the scale.
+                let bytes = boxes.iter().map(|logical| volume(logical)).sum::<u64>() + 4;
+                match &mut gathered {
+                    Some((_, gathered_bytes, held)) if *held == candidates => {
+                        *gathered_bytes += bytes;
+                    }
+                    _ => {
+                        if let Some((first, bytes, candidates)) = gathered.take() {
+                            cells.push(block(first..page, bytes, candidates));
+                        }
+                        gathered = Some((page, bytes, candidates));
+                    }
+                }
+            }
+            if let Some((first, bytes, candidates)) = gathered {
+                cells.push(block(first..target.pages(), bytes, candidates));
+            }
+        }
+        self.cells.extend(cells);
+        self.fills.extend(fills);
+        Ok(true)
     }
 
     fn fill(&mut self, rank: u32, storage: u32, field: &Field, local: &[u64], counts: &[u64]) {

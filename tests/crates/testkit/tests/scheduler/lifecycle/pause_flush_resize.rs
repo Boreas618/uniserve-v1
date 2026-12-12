@@ -10,7 +10,7 @@
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, bounded};
-use engine::scheduler::{BoundMode, Bounded, Message};
+use engine::scheduler::{BoundMode, Bounded, KeepFailure, Message};
 use proto::request::FinishReason;
 use storage::Key;
 use storage::runtime::{Completion, Page, Request};
@@ -1128,7 +1128,13 @@ fn a_yielding_bound_without_a_host_tier_keeps_its_requests_and_is_unkept() {
     let deadline = harness.now() + Duration::from_secs(600);
     let replied = bound_yielding(&mut harness, units, deadline, true);
     harness.run_until(5, |_| !replied.is_empty());
-    assert_eq!(replied.try_recv(), Ok(Bounded::Unkept { requests: 1 }));
+    assert_eq!(
+        replied.try_recv(),
+        Ok(Bounded::Unkept {
+            requests: 1,
+            failure: KeepFailure::NoHostTier,
+        })
+    );
 
     harness.settle(400);
     assert!(harness.finished_with(running, FinishReason::MaxTokens));

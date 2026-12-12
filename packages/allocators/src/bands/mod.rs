@@ -20,9 +20,9 @@
 
 use std::collections::BTreeMap;
 
-use hlse::allocator::{Allocator, Demand, Location, Move, Page};
+use hlse::allocator::{Allocator, Arena, Demand, Location, Move, Page, Room};
 
-use crate::arena::{ArenaState, ArenaTable, demand_size};
+use crate::arena::{ArenaState, ArenaTable, aligned_size, demand_size};
 
 #[derive(Debug, Default)]
 struct Band {
@@ -348,6 +348,29 @@ impl Allocator for Bands {
         }
 
         moves
+    }
+
+    /// Each page takes a range of its aligned bytes in one of the two bands, which together
+    /// span the arena, so an empty arena holds the pages of its sizes when their aligned bytes
+    /// sum to no more than its bytes.
+    fn holds(&self, arenas: &[Arena], pages: &[Room]) -> bool {
+        let mut taken: Vec<(u32, u64)> = Vec::new();
+        for asked in pages {
+            let bytes = aligned_size(asked.bytes, asked.align).saturating_mul(asked.enough);
+            if bytes == 0 {
+                continue;
+            }
+            match taken.iter_mut().find(|(arena, _)| *arena == asked.arena) {
+                Some((_, sum)) => *sum = sum.saturating_add(bytes),
+                None => taken.push((asked.arena, bytes)),
+            }
+        }
+        taken.iter().all(|&(index, sum)| {
+            arenas
+                .iter()
+                .find(|arena| arena.index == index)
+                .is_some_and(|arena| sum <= arena.bytes)
+        })
     }
 }
 
