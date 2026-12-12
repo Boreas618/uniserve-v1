@@ -12,7 +12,7 @@
 //! gave it, and the imaged pool's free list in its order, so the restored pool numbers the
 //! blocks it creates and visits its blocks as the imaged pool would have.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use vstd::prelude::*;
 
@@ -3334,16 +3334,41 @@ impl BufferPool {
 
         let mut unpublished: Vec<(UnpublishedKey, UnpublishedItem)> =
             Vec::with_capacity(self.paging.unpublished.len());
-        for (&(bid, page_index, arena), item) in self.paging.unpublished.iter() {
+        let mut emitted: HashSet<UnpublishedKey> =
+            HashSet::with_capacity(self.paging.unpublished.len());
+        let mut push_unpublished = |key: UnpublishedKey, item: UnpublishedItem| {
+            if !emitted.insert(key) {
+                return;
+            }
+            let (bid, page_index, arena) = key;
             if own_numbers {
                 // The pool keeps a retry whose block it freed until the retry's turn comes, and
                 // such retries hold places in the retry queues: the image keeps them all.
-                unpublished.push(((bid, page_index, arena), *item));
+                unpublished.push(((bid, page_index, arena), item));
             } else if let Some(&new_bid) = index.get(&bid) {
-                let mut remapped = *item;
+                let mut remapped = item;
                 remapped.block = new_bid;
                 unpublished.push(((new_bid, page_index, arena), remapped));
             }
+        };
+        // State live retries in each target arena's FIFO queue order (`unpublished_queues`),
+        // with arenas in ascending order, so `from_snapshot` -> `Paging::build_unpublished_queues`
+        // restores every arena's exact pop order (even across swap-removals in `unpublished`) and
+        // re-snapshotting is byte-identical.
+        let mut queue_arenas: Vec<usize> = (0..self.paging.unpublished_queues.len()).collect();
+        queue_arenas.sort_by_key(|&idx| *self.paging.unpublished_queues.key_at(idx));
+        for idx in queue_arenas {
+            let queue = self.paging.unpublished_queues.val_at(idx);
+            for &key in queue.iter() {
+                if let Some(&item) = self.paging.unpublished.get(&key) {
+                    push_unpublished(key, item);
+                }
+            }
+        }
+        // Preserve any entry absent from `unpublished_queues` (cannot arise under normal
+        // enqueueing, maintains exact map equivalence if it ever did).
+        for (&key, &item) in self.paging.unpublished.iter() {
+            push_unpublished(key, item);
         }
 
         Ok(Snapshot {

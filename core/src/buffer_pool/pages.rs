@@ -488,6 +488,126 @@ impl Paging {
         res
     }
 
+    /// Re-inserts entries from `saved` in each arena's FIFO queue order (`saved.queues`),
+    /// optionally excluding entries belonging to `exclude_ledger`, so neither swap-removals in
+    /// `saved.map` nor snapshot restoration can scramble retry pop order.
+    pub(crate) fn reinsert_saved(
+        &mut self,
+        mut saved: SavedUnpublished,
+        exclude_ledger: Option<LedgerId>,
+    )
+        requires
+            old(self).wf(),
+            saved.wf(),
+        ensures
+            final(self).wf(),
+            final(self).ledgers == old(self).ledgers,
+            final(self).dirty_ledgers == old(self).dirty_ledgers,
+            final(self).placing == old(self).placing,
+            final(self).places == old(self).places,
+            final(self).next_set == old(self).next_set,
+            final(self).held_ends == old(self).held_ends,
+    {
+        proof {
+            reveal(unpublished_queues_wf);
+            saved.queues.lemma_wf_lens();
+        }
+        let qn = saved.queues.len();
+        let mut qi: usize = 0;
+        while qi < qn
+            invariant
+                self.wf(),
+                saved.wf(),
+                saved.queues.wf(),
+                qn == saved.queues.keys_spec().len(),
+                qn == saved.queues.vals_spec().len(),
+                0 <= qi <= qn,
+                self.ledgers == old(self).ledgers,
+                self.dirty_ledgers == old(self).dirty_ledgers,
+                self.placing == old(self).placing,
+                self.places == old(self).places,
+                self.next_set == old(self).next_set,
+                self.held_ends == old(self).held_ends,
+            decreases qn - qi,
+        {
+            proof {
+                reveal(unpublished_queues_wf);
+                saved.queues.lemma_map_view_at(qi as int);
+            }
+            let qlen = saved.queues.val_at(qi).len();
+            let mut j: usize = 0;
+            while j < qlen
+                invariant
+                    self.wf(),
+                    saved.wf(),
+                    saved.queues.wf(),
+                    qn == saved.queues.keys_spec().len(),
+                    qn == saved.queues.vals_spec().len(),
+                    0 <= qi < qn,
+                    qlen == saved.queues.vals_spec()[qi as int].view().len(),
+                    saved.queues.vals_spec()[qi as int].wf(),
+                    0 <= j <= qlen,
+                    self.ledgers == old(self).ledgers,
+                    self.dirty_ledgers == old(self).dirty_ledgers,
+                    self.placing == old(self).placing,
+                    self.places == old(self).places,
+                    self.next_set == old(self).next_set,
+                    self.held_ends == old(self).held_ends,
+                decreases qlen - j,
+            {
+                if let Some(&key) = saved.queues.val_at(qi).get(j) {
+                    if let Some(item) = saved.map.remove(&key) {
+                        let keep = match exclude_ledger {
+                            Some(ledger) => {
+                                item.ledger.0.0 != ledger.0.0
+                                    || item.ledger.0.1 != ledger.0.1
+                                    || item.ledger.1 != ledger.1
+                            },
+                            None => true,
+                        };
+                        if keep {
+                            self.insert_unpublished(key, item);
+                        }
+                    }
+                }
+                j = j + 1;
+            }
+            qi = qi + 1;
+        }
+        // Preserve any entry that was present in `saved.map` but absent from `saved.queues`.
+        let rem = saved.map.len();
+        let mut i: usize = 0;
+        while i < rem
+            invariant
+                self.wf(),
+                saved.map.wf(),
+                rem == saved.map.keys_spec().len(),
+                0 <= i <= rem,
+                self.ledgers == old(self).ledgers,
+                self.dirty_ledgers == old(self).dirty_ledgers,
+                self.placing == old(self).placing,
+                self.places == old(self).places,
+                self.next_set == old(self).next_set,
+                self.held_ends == old(self).held_ends,
+            decreases rem - i,
+        {
+            let key = *saved.map.key_at(i);
+            let item = *saved.map.val_at(i);
+            let keep = match exclude_ledger {
+                Some(ledger) => {
+                    item.ledger.0.0 != ledger.0.0
+                        || item.ledger.0.1 != ledger.0.1
+                        || item.ledger.1 != ledger.1
+                },
+                None => true,
+            };
+            if keep {
+                self.insert_unpublished(key, item);
+            }
+            i = i + 1;
+        }
+    }
+
     /// Inserts `(key, item)` into `self.unpublished` and appends `key` to its target arena's
     /// derived FIFO retry queue if `key` was not already present (preserving `self.wf()`).
     pub(crate) fn insert_unpublished(&mut self, key: UnpublishedKey, item: UnpublishedItem)
@@ -500,6 +620,7 @@ impl Paging {
             final(self).placing == old(self).placing,
             final(self).places == old(self).places,
             final(self).next_set == old(self).next_set,
+            final(self).held_ends == old(self).held_ends,
     {
         let existed = self.unpublished.insert(key, item).is_some();
         if !existed {
@@ -518,6 +639,7 @@ impl Paging {
             final(self).placing == old(self).placing,
             final(self).places == old(self).places,
             final(self).next_set == old(self).next_set,
+            final(self).held_ends == old(self).held_ends,
             final(self).unpublished == old(self).unpublished,
             forall|q: LedgerId, idx: u32, h: arena::Held|
                 final(self).ledgers.dom_spec().contains(q)
@@ -4811,37 +4933,7 @@ impl BufferPool {
             return;
         }
         let saved = self.take_unpublished();
-        let n = saved.map.len();
-        let mut i: usize = 0;
-        while i < n
-            invariant
-                self.inv(),
-                saved.wf(),
-                n == saved.map.keys_spec().len(),
-                self._ghost_held@ == old(self)._ghost_held@,
-                self._ghost_priv@ == old(self)._ghost_priv@,
-                self._ghost_commit@ == old(self)._ghost_commit@,
-                keeps_outputs(*old(self), *self),
-                self.workload.now == old(self).workload.now,
-                self.topology.regions@ == old(self).topology.regions@,
-                self.workload.groups == old(self).workload.groups,
-                self.workload.owners == old(self).workload.owners,
-                self.store.cache == old(self).store.cache,
-                self.workload.copies == old(self).workload.copies,
-                self.topology.sessions == old(self).topology.sessions,
-                0 <= i <= n,
-            decreases n - i,
-        {
-            let key = *saved.map.key_at(i);
-            let item = *saved.map.val_at(i);
-            if item.ledger.0.0 != ledger.0.0
-                || item.ledger.0.1 != ledger.0.1
-                || item.ledger.1 != ledger.1
-            {
-                self.paging.insert_unpublished(key, item);
-            }
-            i = i + 1;
-        }
+        self.paging.reinsert_saved(saved, Some(ledger));
     }
 
     /// Removes any queued unpublished publish retry items belonging to `bid` across page indices
@@ -6068,38 +6160,7 @@ impl BufferPool {
             self.paging.unpublished_queues = items.queues;
             return;
         }
-        let n = items.map.len();
-        let mut i: usize = 0;
-        while i < n
-            invariant
-                self.inv(),
-                items.wf(),
-                n == items.map.keys_spec().len(),
-                self._ghost_held@ == old(self)._ghost_held@,
-                self._ghost_priv@ == old(self)._ghost_priv@,
-                self._ghost_commit@ == old(self)._ghost_commit@,
-                keeps_outputs(*old(self), *self),
-                self.workload.now == old(self).workload.now,
-                self.topology.regions@ == old(self).topology.regions@,
-                self.workload.groups == old(self).workload.groups,
-                self.workload.owners == old(self).workload.owners,
-                self.store.cache == old(self).store.cache,
-                self.workload.copies == old(self).workload.copies,
-                self.topology.sessions == old(self).topology.sessions,
-                self.handoffs.imports == old(self).handoffs.imports,
-                self.topology.classes == old(self).topology.classes,
-                self.topology.trial == old(self).topology.trial,
-                self.handoffs.borrows == old(self).handoffs.borrows,
-                self.paging.placing == old(self).paging.placing,
-                self.store.blocks@ == old(self).store.blocks@,
-                0 <= i <= n,
-            decreases n - i,
-        {
-            let key = *items.map.key_at(i);
-            let item = *items.map.val_at(i);
-            self.paging.insert_unpublished(key, item);
-            i = i + 1;
-        }
+        self.paging.reinsert_saved(items, None);
     }
 
     /// Collects the region indices of all epoch-private [`LEDGER_MUTABLE`] arenas leased by
