@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use platform::DeviceId;
+use platform::{Background, DeviceId};
 use proto::config::GraphOptions;
 
 use crate::process::control::host::CancelSignal;
@@ -52,7 +52,11 @@ use super::{Built, Failure, meeting};
 /// of the pinned batch, the matched-sample [`CalibrationBaseline`], and the configured
 /// `memory_limit` enforced authoritatively by Storage Server `DeviceStorage` (`OutsideBound` +
 /// `DeviceBound`).
-pub(super) struct Session {
+pub(super) struct Session<'a> {
+    /// The capability of the sanitizer thread that owns the session: its ranks' storage, modules
+    /// and communicators are made and released on that thread or on scoped threads it starts,
+    /// including when the session drops without an explicit teardown.
+    pub(super) background: &'a Background,
     pub(super) compiler: Arc<crate::modules::kernels::Compiler>,
     pub(super) memory_limit: u64,
     pub(super) offloaded: bool,
@@ -76,10 +80,11 @@ pub(super) struct Session {
     pub(super) verified_fingerprints: BTreeSet<([u8; 32], [u8; 32])>,
 }
 
-impl Session {
+impl<'a> Session<'a> {
     /// Loads pinned Gen 0 `GoldenRef` over zero-copy RO shared weights and builds the real
     /// [`CalibratedPlan`] + `PoisonPool` arena within `spec.memory_limit`.
     pub(super) fn load(
+        background: &'a Background,
         spec: &mut SanitizerSpec,
         progress: &Progress,
         peers: &Peers,
@@ -165,6 +170,7 @@ impl Session {
             .collect();
 
         let mut loaded = load_golden_ranks(
+            background,
             spec,
             &launch,
             &compiler,
@@ -176,7 +182,7 @@ impl Session {
             .iter()
             .filter_map(|rank| rank.model_runner.device())
             .collect();
-        settle_sanitizer_devices(&loaded_devices)?;
+        settle_sanitizer_devices(background, &loaded_devices)?;
 
         let memory_limit = spec.memory_limit;
         let baselines = measure_post_warmup_baselines(&loaded, memory_limit, offloaded)?;
@@ -194,6 +200,7 @@ impl Session {
         let publisher = Publisher::new(spec.storage.clone(), first_rank);
 
         let (ranks, plan, golden_full_elapsed) = size_and_warm_golden(
+            background,
             spec,
             baselines,
             &mut loaded,
@@ -230,6 +237,7 @@ impl Session {
         }
 
         Ok(Self {
+            background,
             compiler,
             memory_limit,
             offloaded,
@@ -253,8 +261,9 @@ impl Session {
     /// handles/workspaces lazily created on a forward) into `Item::Sanitizer` in parallel across
     /// devices.
     pub(super) fn settle_sanitizer_memory(&self) -> Result<()> {
+        let background = self.background;
         let devices: Vec<DeviceId> = self.ranks.iter().map(|rank| rank.device).collect();
-        settle_sanitizer_devices(&devices)
+        settle_sanitizer_devices(background, &devices)
     }
 
     /// Verifies candidate generation `generation` (`stated`) directly against pinned Gen 0
@@ -273,6 +282,7 @@ impl Session {
         peers: &Peers,
         on_executing: impl FnOnce() -> Result<()>,
     ) -> std::result::Result<VerifyOutcome, Failure> {
+        let background = self.background;
         peers.check_cancelled()?;
         let verify_began = Instant::now();
         let (stated, golden) = (&judged(stated), &judged(golden));
@@ -393,6 +403,7 @@ impl Session {
         {
             if let Some(mut staged) = self.staged.take() {
                 let diag = compare_operators_offline(
+                    background,
                     &mut self.ranks,
                     &self.compiler,
                     &self.plan.full,
@@ -533,6 +544,7 @@ impl Session {
         (stated, golden): (&GraphOptions, &GraphOptions),
         cancel: &CancelSignal,
     ) -> std::result::Result<Build, Failure> {
+        let background = self.background;
         let sources = Arc::new(
             crate::modules::sources(&stated.builtins, stated.package.as_ref(), None)
                 .map_err(|error| Failure::clean(format!("reading kernel sources: {error}")))?,
@@ -543,6 +555,7 @@ impl Session {
 
         let candidates = match kernels_only {
             true => build_replaced_candidates(
+                background,
                 &mut self.ranks,
                 &self.compiler,
                 generation,
@@ -551,6 +564,7 @@ impl Session {
                 cancel,
             )?,
             false => build_remodeled_candidates(
+                background,
                 &mut self.ranks,
                 &self.compiler,
                 &self.plan.full.buckets,
@@ -564,7 +578,9 @@ impl Session {
     }
 
     fn give_back(&self, candidates: Vec<Candidate>) -> std::result::Result<(), Failure> {
+        let background = self.background;
         release_candidates(
+            background,
             &self.ranks,
             &self.compiler,
             candidates,
@@ -575,8 +591,10 @@ impl Session {
     }
 
     fn discard_staged(&mut self) -> std::result::Result<(), Failure> {
+        let background = self.background;
         if let Some(staged) = self.staged.take() {
             release_candidates(
+                background,
                 &self.ranks,
                 &self.compiler,
                 staged.candidates,
@@ -593,11 +611,13 @@ impl Session {
         tolerance: f64,
         peers: &Peers,
     ) -> std::result::Result<(GateMetrics, Verdict), Failure> {
+        let background = self.background;
         let Some(mut staged) = self.staged.take() else {
             return Err(Failure::clean("no candidate is staged"));
         };
         let suite_began = Instant::now();
         let results = run_replay_suites(
+            background,
             &mut self.ranks,
             Some(&mut staged.candidates),
             &self.plan.full,
@@ -700,11 +720,12 @@ impl Session {
     /// `ncclCommDestroy` so teardown cannot hang on a faulted context, while still releasing
     /// outside-quota ledger reservations cleanly.
     pub(super) fn teardown(mut self, poisoned: bool) {
+        let background = self.background;
         let began = Instant::now();
         let devices: Vec<DeviceId> = self.ranks.iter().map(|rank| rank.device).collect();
         let _ = self.discard_staged();
         let ranks = std::mem::take(&mut self.ranks);
-        let private_guards = teardown_ranks(ranks, self.memory_limit, poisoned);
+        let private_guards = teardown_ranks(background, ranks, self.memory_limit, poisoned);
 
         let _ = self.compiler.release_unused_images();
         let _ = crate::modules::release_unused_modules();
@@ -712,7 +733,7 @@ impl Session {
             // Quiesce ONLY the sanitizer's isolated `StreamScope` and flush deferred VMM unmaps;
             // never call `reclaim::begin_discard()` or `PrimaryContext::reset_all()` in-process!
             for &device in &devices {
-                if let Err(error) = platform::quiesce(device) {
+                if let Err(error) = platform::quiesce(background, device) {
                     tracing::warn!(
                         device = device.0,
                         %error,
@@ -720,7 +741,7 @@ impl Session {
                     );
                 }
             }
-            if let Err(error) = platform::reclaim::flush() {
+            if let Err(error) = platform::reclaim::flush(background) {
                 tracing::warn!(%error, "sanitizer reclaim flush failed during orderly teardown");
             }
             if let Some(scope) = platform::private::current_scope() {
@@ -740,20 +761,22 @@ impl Session {
     }
 }
 
-impl Drop for Session {
+impl Drop for Session<'_> {
     fn drop(&mut self) {
         // If `Session` unwinds without an explicit `Session::teardown` call (e.g. a broken IPC
         // send), drop any staged candidate runners first so cloned transport region leases clear
-        // before tearing down the golden ranks' expert-exchange transports in parallel.
+        // before tearing down the golden ranks' expert-exchange transports in parallel. The
+        // release runs on the session's own thread, with the capability it borrows.
+        let background = self.background;
         self.staged = None;
         let ranks = std::mem::take(&mut self.ranks);
         if !ranks.is_empty() {
             let devices: Vec<DeviceId> = ranks.iter().map(|rank| rank.device).collect();
-            let private_guards = teardown_ranks(ranks, self.memory_limit, false);
+            let private_guards = teardown_ranks(background, ranks, self.memory_limit, false);
             for device in devices {
-                let _ = platform::quiesce(device);
+                let _ = platform::quiesce(background, device);
             }
-            let _ = platform::reclaim::flush();
+            let _ = platform::reclaim::flush(background);
             drop(private_guards);
         }
     }
@@ -820,6 +843,7 @@ impl<T, F: FnOnce(Vec<T>)> Drop for TeardownGuard<T, F> {
 /// the error states each part in bytes; no content is tried and nothing is sent to the Storage
 /// Server's admission queue.
 fn size_and_warm_golden(
+    background: &Background,
     spec: &SanitizerSpec,
     mut baselines: Vec<u64>,
     loaded: &mut [LoadedRank],
@@ -864,7 +888,7 @@ fn size_and_warm_golden(
         let agreed_avail =
             agreed_avail_bytes(content_limit, &baselines, &measured_open_overheads, peers)?;
         let non_arena_for_plan = |selected_slots: u32, selected_buckets: &[Bucket]| -> u64 {
-            sanitizer_non_arena_bytes(loaded, selected_slots, selected_buckets)
+            sanitizer_non_arena_bytes(background, loaded, selected_slots, selected_buckets)
         };
         let effective_replay_tokens =
             max_tokens_cap.map_or(spec.replay_tokens, |cap| spec.replay_tokens.min(cap));
@@ -912,6 +936,7 @@ fn size_and_warm_golden(
             (agreed_avail.saturating_sub(selected_non_arena) / unit).saturating_mul(unit);
         let poison_layout = build_poison_layout(&layout, &plan.full.pages, Some(arena_budget));
         let memories = open_sanitizer_ranks(
+            background,
             loaded,
             selected_slots,
             poison_layout.total_bytes,
@@ -938,10 +963,17 @@ fn size_and_warm_golden(
             .map(|rank| progress.watch(rank.model_runner.rank() as usize))
             .collect();
         let mut ranks = TeardownGuard::new(
-            init_golden_ranks(loaded, memories, watches, &plan.full.pages, arena_budget)?,
+            init_golden_ranks(
+                background,
+                loaded,
+                memories,
+                watches,
+                &plan.full.pages,
+                arena_budget,
+            )?,
             move |ranks| {
-                let private_guards = teardown_ranks(ranks, memory_limit, false);
-                let _ = platform::reclaim::flush();
+                let private_guards = teardown_ranks(background, ranks, memory_limit, false);
+                let _ = platform::reclaim::flush(background);
                 drop(private_guards);
             },
         );
@@ -952,6 +984,7 @@ fn size_and_warm_golden(
         // strictly within `memory_limit`.
         let full_began = Instant::now();
         let full_outputs = run_replay_suites(
+            background,
             &mut ranks,
             None,
             &plan.full,
@@ -968,7 +1001,8 @@ fn size_and_warm_golden(
         let mut local_over: Option<u64> = None;
         for (rank, loaded_rank) in ranks.iter().zip(loaded.iter()) {
             let measured = measure_sanitizer_bytes(rank.device, offloaded, "after_golden_full")?;
-            let rank_diag = sanitizer_diagnostic_bytes(loaded_rank, &plan.full.buckets)?;
+            let rank_diag =
+                sanitizer_diagnostic_bytes(background, loaded_rank, &plan.full.buckets)?;
             if let Some(bytes) = measured {
                 let peak_with_diag = bytes.saturating_add(rank_diag);
                 if peak_with_diag > content_limit {
@@ -1006,10 +1040,17 @@ fn size_and_warm_golden(
                             .and_then(platform::private::snapshot_driver)
                     })
                     .collect();
-                reclaim_oversized_ranks(ranks.take(), loaded, &meta_caches, &base_model_runners);
-                platform::reclaim::flush()
+                reclaim_oversized_ranks(
+                    background,
+                    ranks.take(),
+                    loaded,
+                    &meta_caches,
+                    &base_model_runners,
+                );
+                platform::reclaim::flush(background)
                     .context("flushing reclaimed sanitizer PoisonPool/runner allocations")?;
                 remeasure_after_reclaim(
+                    background,
                     (memory_limit, offloaded),
                     &mut baselines,
                     &mut measured_open_overheads,
@@ -1021,6 +1062,7 @@ fn size_and_warm_golden(
                 let next_avail =
                     agreed_avail_bytes(content_limit, &baselines, &measured_open_overheads, peers)?;
                 if let Some((next_rows, next_tokens)) = next_retry_caps(
+                    background,
                     spec,
                     loaded,
                     (&layout, shape, &plan),
@@ -1064,7 +1106,7 @@ fn size_and_warm_golden(
         }
 
         let devices: Vec<DeviceId> = local_measured.iter().map(|&(device, _)| device).collect();
-        settle_sanitizer_devices(&devices)?;
+        settle_sanitizer_devices(background, &devices)?;
         for (rank, (_, measured)) in ranks.iter().zip(local_measured) {
             if let Some(bytes) = measured {
                 reserve_outside(rank.client.as_deref(), rank.device, bytes, memory_limit)?;
@@ -1103,6 +1145,7 @@ fn agreed_avail_bytes(
 }
 
 fn remeasure_after_reclaim(
+    background: &Background,
     (memory_limit, offloaded): (u64, bool),
     baselines: &mut [u64],
     measured_open_overheads: &mut [u64],
@@ -1122,7 +1165,7 @@ fn remeasure_after_reclaim(
             .device()
             .context("a sanitizer rank serves no device")?;
         let snap = reclaim_snaps.get(idx).copied().flatten();
-        settle_sanitizer_device_since(device, snap)?;
+        settle_sanitizer_device_since(background, device, snap)?;
         let post_reclaim = settle_nvml_outside(
             rank.client.as_deref(),
             device,
@@ -1132,7 +1175,8 @@ fn remeasure_after_reclaim(
         )?;
         *baseline_slot = post_reclaim.unwrap_or(0);
         let prev_fixed = sanitizer_fixed_bytes(rank, selected_slots).unwrap_or(0);
-        let prev_region = sanitizer_region_bytes(rank, selected_slots, all_buckets).unwrap_or(0);
+        let prev_region =
+            sanitizer_region_bytes(background, rank, selected_slots, all_buckets).unwrap_or(0);
         if let Some(prev_measured) = local_measured[idx].1 {
             let delta = observed_open_overhead(
                 prev_measured,
@@ -1160,6 +1204,7 @@ fn remeasure_after_reclaim(
 /// 3. Else keep `prev_rows` with a strictly shorter real prefix window if one fits;
 /// 4. Else drop row count to `prev_rows - 1` with untrimmed prefix budget.
 fn next_retry_caps(
+    background: &Background,
     spec: &SanitizerSpec,
     loaded: &[LoadedRank],
     (layout, shape, plan): (&CacheLayout, &ReplayShape, &CalibratedPlan),
@@ -1196,7 +1241,7 @@ fn next_retry_caps(
                 prefer_verbatim: false,
             },
             |selected_slots, selected_buckets| {
-                sanitizer_non_arena_bytes(loaded, selected_slots, selected_buckets)
+                sanitizer_non_arena_bytes(background, loaded, selected_slots, selected_buckets)
             },
         )
         .is_some_and(|cand| cand.rows.len() == prev_rows && cand.total_tokens() < prev_tokens);
@@ -1379,6 +1424,7 @@ fn build_shape_and_buckets(
 }
 
 fn load_golden_ranks(
+    background: &Background,
     spec: &mut SanitizerSpec,
     launch: &proto::config::EngineArgs,
     compiler: &crate::modules::kernels::Compiler,
@@ -1390,6 +1436,7 @@ fn load_golden_ranks(
     let rank_meeting = meeting(spec)?;
     if open_keys.as_ref().is_some_and(BTreeSet::is_empty) {
         let mut loaded = load_ranks(
+            background,
             model_runners,
             Backing::Sanitizer {
                 storage: &spec.storage,
@@ -1401,10 +1448,11 @@ fn load_golden_ranks(
             launch,
             rank_meeting,
         )?;
-        load_golden_modules(compiler, &mut loaded)?;
+        load_golden_modules(background, compiler, &mut loaded)?;
         Ok(loaded)
     } else {
         preload_open_key_modules(
+            background,
             compiler,
             &model_runners,
             launch,
@@ -1412,6 +1460,7 @@ fn load_golden_ranks(
             open_keys,
         )?;
         let loaded = load_ranks(
+            background,
             model_runners,
             Backing::Sanitizer {
                 storage: &spec.storage,

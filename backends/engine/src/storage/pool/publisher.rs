@@ -12,6 +12,7 @@
 //! Trial isolation is enforced in the core context state machine (`Contexts::publishing = false`
 //! during an uncommitted trial), so every block scheduled for publication is already trusted.
 
+use platform::Background;
 use platform::{DeviceId, SmCopier};
 
 use crate::error::Result;
@@ -30,9 +31,9 @@ impl Publisher {
     /// A device publisher on `device` owning an [`SmCopier`] locked to `batched_sm_copy`
     /// (`pdl: false`), using a zero-copy device-mapped pinned host descriptor ring (zero GPU VRAM
     /// allocated for descriptors).
-    pub(crate) fn new(device: DeviceId) -> Result<Self> {
+    pub(crate) fn new(background: &Background, device: DeviceId) -> Result<Self> {
         Ok(Self {
-            copier: Some(SmCopier::new(device)?),
+            copier: Some(SmCopier::new(background, device)?),
         })
     }
 

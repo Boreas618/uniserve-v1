@@ -25,7 +25,7 @@ use super::replay::{
 };
 use super::session::Session;
 
-impl Session {
+impl Session<'_> {
     /// Reads an already-published calibrated Gen 0 `GoldenRef` baseline for this exact epoch
     /// identity (and optionally active `batch_digest`) across peers. Propagates Storage Server /
     /// I/O read failures as `Err(Failure)` rather than swallowing them into empty defaults.
@@ -226,6 +226,7 @@ impl Session {
         &mut self,
         peers: &Peers,
     ) -> std::result::Result<Duration, Failure> {
+        let background = self.background;
         if self.calibrated && self.calibration.rows > 0 {
             return Ok(Duration::ZERO);
         }
@@ -259,6 +260,7 @@ impl Session {
         let replayed = calibrate(&self.plan, &pinned_full, &further, |plan, forced, phase| {
             peers.check_cancelled()?;
             let results = run_replay_suites_with_forced(
+                background,
                 ranks.as_mut_slice(),
                 None,
                 plan,
@@ -346,6 +348,7 @@ impl Session {
         tolerance: f64,
         peers: &Peers,
     ) -> std::result::Result<Succession, Failure> {
+        let background = self.background;
         peers.check_cancelled()?;
         #[derive(Clone, Serialize, Deserialize)]
         enum LocalReference {
@@ -576,6 +579,7 @@ impl Session {
         let forced_results = if rerun {
             Some(
                 run_replay_suites(
+                    background,
                     &mut self.ranks,
                     None,
                     &self.plan.full,

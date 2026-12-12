@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
+use platform::Background;
 use storage::manifest::Gpu;
 use storage::protocol::{Region, Span, StorageRecord, TensorRecord};
 use storage::{Key, Location, Mode};
@@ -76,6 +77,7 @@ fn allocate_gpu_batch(
 ///   Storage Server speaks a protocol below `AllocateBatch` (v53), letting the caller fall back
 ///   cleanly to `WeightStore::derive_tensor`.
 pub(super) fn try_derive_local_copy(
+    background: &Background,
     store: &WeightStore,
     tensors: &[(Location, TensorRecord)],
     spans: &[Span],
@@ -167,6 +169,7 @@ pub(super) fn try_derive_local_copy(
         {
             let (_, record, descriptor) = &sources.storages[storage_idx];
             let mapped = crate::storage::allocation::Storage::map_device(
+                background,
                 descriptor,
                 record.bytes as usize,
                 src_device,
@@ -253,7 +256,7 @@ pub(super) fn try_derive_local_copy(
             let _ = store.free_storages(allocated_ids_so_far);
         }
         for mapping in imported_source_storages.into_values() {
-            let _ = mapping.release_mapping();
+            let _ = mapping.release_mapping(background);
         }
         return Err(error);
     }
@@ -270,6 +273,7 @@ pub(super) fn try_derive_local_copy(
     let copy_outcome: Result<usize> = (|| {
         for (tensor_idx, device, _, record, descriptor) in &all_allocated {
             let mapped = crate::storage::allocation::Storage::map_device(
+                background,
                 descriptor,
                 record.bytes as usize,
                 *device,
@@ -359,14 +363,14 @@ pub(super) fn try_derive_local_copy(
     // publishing read-only tensors via `Request::Put`.
     let mut unmap_result: Result<()> = Ok(());
     for (_, mapping, _) in dst_mappings.into_iter().flatten() {
-        if let Err(error) = mapping.release_mapping()
+        if let Err(error) = mapping.release_mapping(background)
             && unmap_result.is_ok()
         {
             unmap_result = Err(error);
         }
     }
     for mapping in imported_source_storages.into_values() {
-        if let Err(error) = mapping.release_mapping()
+        if let Err(error) = mapping.release_mapping(background)
             && unmap_result.is_ok()
         {
             unmap_result = Err(error);
