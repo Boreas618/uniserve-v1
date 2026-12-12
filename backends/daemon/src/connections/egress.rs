@@ -17,11 +17,10 @@ use std::time::Duration;
 
 use hlse_core::connections::{ConnId, Dial, Input, Output};
 use tokio::net::{TcpStream, UnixStream};
-use tokio::sync::watch;
 use tokio_util::either::Either;
 use tokio_util::sync::CancellationToken;
 
-use super::{CLIENT_LISTENER, ConnectionManager, ManagerState, intake_of, refusal};
+use super::{CLIENT_LISTENER, ConnectionManager, ManagerState, refusal};
 
 /// The longest a dial waits for its peer: a caller's own bound is shorter when its deadline is.
 /// A peer that answers neither a connect nor a refusal in it is unreachable for the package.
@@ -31,22 +30,17 @@ pub(crate) const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// dialing is cancelled, it settles as failed, so no dial holds an exec's handover back.
 struct Dialing<'a> {
     state: &'a Mutex<ManagerState>,
-    intake: &'a watch::Sender<(bool, u64)>,
     dial: Option<Dial>,
 }
 
 impl Dialing<'_> {
-    /// Settles the dial with `input`, made from it, and publishes the intake the machine states.
+    /// Settles the dial with `input`, made from it; the step publishes the intake the machine
+    /// then states.
     fn settle(&mut self, settle: impl FnOnce(Dial) -> Input) -> Vec<Output> {
         let Some(dial) = self.dial.take() else {
             return Vec::new();
         };
-        let mut state = service::lock(self.state);
-        let outputs = state.step(settle(dial));
-        let intake = intake_of(&state.machine);
-        drop(state);
-        self.intake.send_replace(intake);
-        outputs
+        service::lock(self.state).step(settle(dial))
     }
 }
 
@@ -81,13 +75,9 @@ impl ConnectionManager {
         }
 
         let asked = {
-            let mut state = service::lock(&self.state);
-            let outputs = state.step(Input::Connect {
+            let outputs = service::lock(&self.state).step(Input::Connect {
                 address: address.to_owned(),
             });
-            let intake = intake_of(&state.machine);
-            drop(state);
-            self.intake.send_replace(intake);
             match refusal(&outputs) {
                 Some(fault) => Err(format!("the dial of {address} is refused: {fault}")),
                 None => outputs
@@ -101,7 +91,6 @@ impl ConnectionManager {
         };
         let mut dialing = Dialing {
             state: &self.state,
-            intake: &self.intake,
             dial: Some(asked?),
         };
 
@@ -138,7 +127,6 @@ impl ConnectionManager {
         let id: ConnId = state.next_id;
         state.next_id = state.next_id.saturating_add(1);
         let outputs = state.step(dial.established(id));
-        self.intake.send_replace(intake_of(&state.machine));
         let established = outputs.iter().any(
             |output| matches!(output, Output::Established(established) if established.connection() == id),
         );
@@ -382,10 +370,10 @@ mod tests {
             .dial(&egress[0], &egress, DIAL_TIMEOUT, shutdown.clone())
             .await;
         assert!(refused.unwrap_err().contains("failed"), "the dial fails");
+        assert_eq!(*manager.intake().borrow(), (true, 0));
         let state = service::lock(&manager.state);
         assert_eq!(state.machine.dialing(), 0);
         assert!(state.live.is_empty());
-        assert_eq!(*manager.intake.borrow(), (true, 0));
     }
 
     /// The bytes a peer sent before it closed stay readable; once read, the next read states
