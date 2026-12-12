@@ -9816,7 +9816,9 @@ fn segment_holders_name_the_owners_and_the_mappers_of_each_segment() {
         Vec::new(),
     ));
     let _ = pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 8);
-    let _prefill = submitted.lock().unwrap().pop().expect("prefill batch");
+    let prefill = submitted.lock().unwrap().pop().expect("prefill batch");
+    sched.apply(complete_batch_with_token(prefill, 16, 42));
+    let _ = pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 8);
     let key = sched
         .request_key(id)
         .expect("every admitted request has a key");

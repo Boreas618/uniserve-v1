@@ -48,6 +48,10 @@ fn no_inverse(what: &str) -> Error {
     ))
 }
 
+/// The segments of a dual-arena region's own handles its peer subregion maps, with the peer's
+/// region number: `(peer, [(segment, peer slot)])` ([`WeightBinding::lent_segments`]).
+pub(crate) type LentSegments = (u8, Vec<(storage::Segment, u32)>);
+
 impl WeightBinding {
     /// The ranks' side of a release from segment `first` on (module documentation): every rank
     /// of the worker groups `groups`, which state the device region `region` (the buffer pool's
@@ -1922,8 +1926,8 @@ impl WeightBinding {
         &self,
         groups: &[GroupId],
         region: u8,
-    ) -> Result<Option<(u8, Vec<(storage::Segment, u32)>)>> {
-        let mut expected: Option<(u8, Vec<(u64, u32, u32)>)> = None;
+    ) -> Result<Option<LentSegments>> {
+        let mut expected: Option<crate::storage::pool::info::LentHandles> = None;
         for rank in &self.ranks {
             if !rank.of(groups) {
                 continue;
