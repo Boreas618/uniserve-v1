@@ -267,6 +267,13 @@ impl Node {
             }
         };
 
+        // The replay ring's batches are saved while the deployment still serves, so the freeze
+        // does not wait for their copy; batches recorded after it stay with this leader.
+        let replay = match checkpoint::encode_replay(leader).await {
+            Ok(replay) => replay,
+            Err(error) => return rollback(format!("{error:#}")).await,
+        };
+
         // 4. Freeze (`Leadership.tla::Freeze`, `Handover.tla::Freeze`): stop acting, pause
         //    streams/jobs/admissions, snapshot state, and write `switching.toml` synced BEFORE
         //    sending anything over the wire.
@@ -375,6 +382,7 @@ impl Node {
             highest_epoch: leader.epochs().highest_epoch(),
             launches: leader.updater().launch_records(),
             policy_states,
+            replay,
         };
         let payload_bytes = match checkpoint::encode_switchover(&payload) {
             Ok(bytes) => bytes,

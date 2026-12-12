@@ -384,19 +384,14 @@ async fn save_replay(
 ) -> anyhow::Result<Option<ReplaySnapshot>> {
     use proto::media::ArtifactMedia as _;
 
-    let buffer = Arc::clone(leader.replay_buffer());
     let began = std::time::Instant::now();
-    let (encoded, batches) = tokio::task::spawn_blocking(move || {
-        let saved = buffer.save();
-        let batches = saved.batches();
-        service::msgpack::encode(&saved).map(|encoded| (encoded, batches))
-    })
-    .await
-    .context("saving the replay ring panicked")?
-    .context("encoding the replay ring")?;
-    if batches == 0 {
+    let Some(ReplayBytes {
+        batches,
+        bytes: encoded,
+    }) = encode_replay(leader).await?
+    else {
         return Ok(None);
-    }
+    };
     let medium = proto::media::MappedMedia::copy(&encoded)
         .context("copying the replay ring into shared memory")?;
     let descriptor = medium
@@ -413,7 +408,40 @@ async fn save_replay(
     Ok(Some(ReplaySnapshot {
         fd: fds.push(descriptor),
         length: encoded.len() as u64,
+        batches,
+    }))
+}
+
+/// The replay ring's batches, encoded ([`crate::leader::replay_buffer::SavedReplay`]), as a
+/// leader switchover carries them inline to the member that leads next.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct ReplayBytes {
+    /// How many batches `bytes` holds, whose sequence numbers the receiver sets apart before it
+    /// serves ([`crate::leader::replay_buffer::ReplayBuffer::reserve`]).
+    pub(crate) batches: u64,
+    #[serde(with = "serde_bytes")]
+    pub(crate) bytes: Vec<u8>,
+}
+
+/// Saves and encodes the leader's replay ring on a blocking thread, while the deployment serves:
+/// the tokens are copied outside the ring's lock. `None` when the ring holds no batch.
+///
+/// # Errors
+///
+/// When the ring cannot be encoded.
+pub(crate) async fn encode_replay(leader: &Arc<Leader>) -> anyhow::Result<Option<ReplayBytes>> {
+    let buffer = Arc::clone(leader.replay_buffer());
+    let (bytes, batches) = tokio::task::spawn_blocking(move || {
+        let saved = buffer.save();
+        let batches = saved.batches();
+        service::msgpack::encode(&saved).map(|encoded| (encoded, batches))
+    })
+    .await
+    .context("saving the replay ring panicked")?
+    .context("encoding the replay ring")?;
+    Ok((batches > 0).then_some(ReplayBytes {
         batches: batches as u64,
+        bytes,
     }))
 }
 
@@ -430,10 +458,28 @@ fn restore_replay(leader: &Arc<Leader>, replay: ReplaySnapshot, fds: &mut FdTabl
             return;
         }
     };
+    place_replay(leader, replay.batches, move || {
+        let medium = proto::media::MappedMedia::map(descriptor, replay.length)
+            .context("mapping the predecessor's replay batches")?;
+        service::msgpack::decode(medium.bytes())
+            .context("decoding the predecessor's replay batches")
+    });
+}
+
+/// Gives a leader the replay batches its predecessor saved, which `load` reads: sets their
+/// `batches` sequence numbers apart now, before the leader serves, and reads and places them on a
+/// blocking thread, so the handover does not wait for them. A batch recorded meanwhile stays
+/// newer than all of them, and an update's snapshot settles on the restore
+/// ([`crate::leader::replay_buffer::ReplayBuffer::settle`]).
+pub(crate) fn place_replay(
+    leader: &Arc<Leader>,
+    batches: u64,
+    load: impl FnOnce() -> anyhow::Result<crate::leader::replay_buffer::SavedReplay> + Send + 'static,
+) {
     let buffer = Arc::clone(leader.replay_buffer());
-    buffer.reserve(usize::try_from(replay.batches).unwrap_or(usize::MAX));
-    // An update's snapshot settles on this restore ([`ReplayBuffer::settle`]); the guard gives
-    // it up should the thread end without restoring, so no update waits on it forever.
+    buffer.reserve(usize::try_from(batches).unwrap_or(usize::MAX));
+    // The guard gives the restore up should the thread end without placing the batches, so no
+    // update waits on it forever.
     struct Restoring(Arc<crate::leader::replay_buffer::ReplayBuffer>);
     impl Drop for Restoring {
         fn drop(&mut self) {
@@ -443,19 +489,11 @@ fn restore_replay(leader: &Arc<Leader>, replay: ReplaySnapshot, fds: &mut FdTabl
     tokio::task::spawn_blocking(move || {
         let _restoring = Restoring(Arc::clone(&buffer));
         let began = std::time::Instant::now();
-        let saved = proto::media::MappedMedia::map(descriptor, replay.length)
-            .context("mapping the predecessor's replay batches")
-            .and_then(|medium| {
-                service::msgpack::decode::<crate::leader::replay_buffer::SavedReplay>(
-                    medium.bytes(),
-                )
-                .context("decoding the predecessor's replay batches")
-            });
-        match saved {
+        match load() {
             Ok(saved) => {
                 let placed = buffer.restore(saved);
                 info!(
-                    batches = replay.batches,
+                    batches,
                     placed,
                     elapsed_ms = began.elapsed().as_millis() as u64,
                     "the predecessor's replay batches are restored"
