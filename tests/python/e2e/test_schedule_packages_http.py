@@ -744,7 +744,7 @@ def test_reclaim_gives_up_cached_blocks_before_requests_lowest_priority_first(
         kv_cache_config={"arena_bytes": 1 << 30, "host_tier": False},
     )
     with deployments.serve(
-        config, name="reclaim", **crate(repository, "reclaim"), host_gib=None
+        config, name="reclaim", **crate(repository, "reclaim")
     ) as server:
         alone = [
             chat.ranked_tokens(
