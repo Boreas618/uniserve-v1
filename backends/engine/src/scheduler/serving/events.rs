@@ -443,10 +443,15 @@ impl Scheduler {
         // A refused arrival was never held: a request's arrival is stated once, as its admission
         // takes it out of the waiting queue (`Scheduler::enter`), so the machine holds nothing of
         // a request whose arrival it refuses. Nothing forgets it but its end, which detaches the
-        // owner its arrival attached.
+        // owner its arrival attached. The machine started no import for it either, so a lend it
+        // named is returned as the lend of every request refused before the machine held it.
         if end == End::Refused {
             let home = self.requests.homes.remove(&id);
-            match self.remove_entry(id).and_then(|entry| entry.owner) {
+            let entry = self.remove_entry(id);
+            if let Some(lend) = entry.as_ref().and_then(|entry| entry.input.lend.as_ref()) {
+                self.return_unattached_lend(lend);
+            }
+            match entry.and_then(|entry| entry.owner) {
                 Some((owner, _)) => {
                     self.pair.submit(runtime::Request::Detach {
                         owner,
