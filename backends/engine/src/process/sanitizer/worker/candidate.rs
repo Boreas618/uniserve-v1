@@ -221,8 +221,7 @@ pub(super) fn build_replaced_candidates(
 pub(super) fn build_remodeled_candidates(
     background: &Background,
     ranks: &mut [GoldenRank],
-    compiler: &Arc<crate::modules::kernels::Compiler>,
-    buckets: &[Bucket],
+    (compiler, buckets): (&Arc<crate::modules::kernels::Compiler>, &[Bucket]),
     generation: u64,
     (sources, stated): (&Arc<ops::compute::Sources>, &GraphOptions),
     (memory_limit, offloaded): (u64, bool),
@@ -249,8 +248,7 @@ pub(super) fn build_remodeled_candidates(
                 spawn_rank(background, scope, index, move |background| {
                     remodel_rank(
                         background,
-                        &compiler,
-                        buckets,
+                        (&compiler, buckets),
                         (&*rank, index),
                         generation,
                         (sources, stated),
@@ -328,8 +326,7 @@ pub(super) fn build_remodeled_candidates(
 /// (`Item::Sanitizer`, zero headroom, zero pre-allocated diagnostic comparison region).
 fn remodel_rank(
     background: &Background,
-    compiler: &crate::modules::kernels::Compiler,
-    buckets: &[Bucket],
+    (compiler, buckets): (&crate::modules::kernels::Compiler, &[Bucket]),
     (rank, index): (&GoldenRank, usize),
     generation: u64,
     (sources, stated): (&Arc<ops::compute::Sources>, &GraphOptions),

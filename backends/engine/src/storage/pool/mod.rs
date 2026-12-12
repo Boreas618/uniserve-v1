@@ -368,9 +368,7 @@ impl KvStorage {
         Self::open_with_rw(
             background,
             config,
-            None,
-            None,
-            None,
+            (None, None, None),
             (device, peers, epoch),
             owner,
             stream,
@@ -384,9 +382,11 @@ impl KvStorage {
     pub(crate) fn open_with_rw(
         background: &Background,
         config: KvCacheConfig,
-        initial_rw_segments: Option<u32>,
-        defer_shared_prefix: Option<u32>,
-        initial_step_chunks: Option<usize>,
+        (initial_rw_segments, defer_shared_prefix, initial_step_chunks): (
+            Option<u32>,
+            Option<u32>,
+            Option<usize>,
+        ),
         (device, peers, epoch): (DeviceId, &[DeviceId], u64),
         owner: &dyn ExclusiveStorage,
         stream: &Stream,

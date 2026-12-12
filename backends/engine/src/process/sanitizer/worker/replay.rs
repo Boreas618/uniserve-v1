@@ -966,8 +966,7 @@ pub(super) fn run_replay_suites_with_forced(
                             index,
                             rank,
                             candidate,
-                            plan,
-                            forced.as_ref(),
+                            (plan, forced.as_ref()),
                             run,
                             (&sync, &cancel, graphed_buckets, peers),
                         ),
@@ -1011,8 +1010,7 @@ fn run_replay_suite(
     rank_index: usize,
     rank: &mut GoldenRank,
     candidate: Option<&mut Candidate>,
-    plan: &ReplayPlan,
-    forced: Option<&SuiteOutputs>,
+    (plan, forced): (&ReplayPlan, Option<&SuiteOutputs>),
     run: ReplayRun,
     (sync, cancel, graphed_buckets, peers): (&StepSync, &CancelSignal, &BTreeSet<usize>, &Peers),
 ) -> Result<RankSuiteResult> {
@@ -1219,8 +1217,7 @@ impl ReplaySide for RankSide<'_> {
                         readback,
                         (chosen, logits),
                         (active_rows, bucket_logits),
-                        scored,
-                        speculates,
+                        (scored, speculates),
                     )?;
                     Ok(Some(staged))
                 },
@@ -1272,8 +1269,7 @@ impl ReplaySide for RankSide<'_> {
                         readback,
                         (&chosen, &logits),
                         (active_rows, bucket_logits),
-                        scored,
-                        speculates,
+                        (scored, speculates),
                     )?;
                     Ok(Some(staged))
                 },
@@ -2043,8 +2039,7 @@ fn queue_probe_readback(
     readback: &mut PinnedReadback,
     (chosen, logits): (&Tensor, &Tensor),
     (active_rows, bucket_logits): (usize, usize),
-    scored: bool,
-    speculates: bool,
+    (scored, speculates): (bool, bool),
 ) -> crate::error::Result<StagedReadback> {
     let tensor_lease = |tensor: &Tensor| -> crate::error::Result<(platform::Lease, usize)> {
         if !tensor.is_contiguous() {
