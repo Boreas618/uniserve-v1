@@ -84,6 +84,21 @@ pub(crate) enum LeaderRequest {
     },
 }
 
+/// What the leader's next image takes over from this updater ([`Updater::carried`],
+/// [`Updater::take_over`]): every launch it knows, so a retention of a closed epoch still proves
+/// the engines this image saw end, and the storage awaiting retirement past the updates that
+/// left it, so the next image retires the epochs this one left awaiting retirement and the exits
+/// of the engines it held storage for still free that storage there.
+#[derive(Debug, Default)]
+pub(crate) struct Carried {
+    pub(crate) launches: Vec<Launch>,
+    /// The epochs awaiting retirement ([`core::Updater::retiring`]).
+    pub(crate) retire: Vec<u64>,
+    /// Each `(epoch, launch)` whose epoch's storage stays held until the engine of `launch` is
+    /// proven ended ([`core::Updater::held`]).
+    pub(crate) held: Vec<(u64, u64)>,
+}
+
 /// The digest of what `target` moves a deployment to: its build configuration and the options
 /// its generation's graphs are captured with, the root package's module among them.
 pub(crate) fn target_digest(target: &Epoch) -> String {
@@ -244,6 +259,10 @@ pub(crate) struct Updater {
     state: Mutex<State>,
     phase: tokio::sync::watch::Sender<Option<(u64, Stage)>>,
     quiescent: tokio::sync::watch::Sender<bool>,
+    /// Counts the notices that epochs joined those awaiting retirement outside an update's claims
+    /// ([`core::Output::Retirable`], an update that ended leaving epochs to retire): the leader
+    /// retires them once nothing is in flight ([`Self::retire`]).
+    retirable: tokio::sync::watch::Sender<u64>,
     transitions: tokio::sync::mpsc::UnboundedSender<Transition>,
     entered: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<Transition>>>,
     /// Monotonic counter bumped whenever the machine appends a [`LeaderRequest`] to the single
@@ -303,6 +322,10 @@ struct Driven {
     refused_in_progress: bool,
     requests_added: bool,
     expire_probed_gauges: bool,
+    /// Epochs joined those awaiting retirement outside an update's claims.
+    retirable: bool,
+    /// A retirement ended ([`core::Output::Retired`]).
+    retired: bool,
 }
 
 impl State {
@@ -343,11 +366,13 @@ impl State {
             .map(|(update, _)| (*update, Stage::Committed))
     }
 
-    /// Whether no update, effect, retention, continuation, or post-commit release is in flight.
+    /// Whether no update, effect, retention, retirement, continuation, or post-commit release is
+    /// in flight.
     fn is_quiescent(&self) -> bool {
         self.core.in_flight().is_none()
             && self.core.asked().is_empty()
             && self.core.retention().is_none()
+            && self.core.retirement().is_none()
             && self.core.continuation().is_none()
             && self.awaiting.is_empty()
             && self.releasing().is_none()
@@ -396,6 +421,7 @@ impl Updater {
             }),
             phase: tokio::sync::watch::Sender::new(None),
             quiescent: tokio::sync::watch::Sender::new(true),
+            retirable: tokio::sync::watch::Sender::new(0),
             transitions,
             entered: Mutex::new(Some(entered)),
             requests: tokio::sync::watch::Sender::new(0),
@@ -729,6 +755,7 @@ impl Updater {
             core::Output::UpdateEnded {
                 number,
                 unavailable,
+                retire,
                 snapshot,
                 ..
             } => {
@@ -748,6 +775,9 @@ impl Updater {
                         },
                     );
                 }
+                // The epochs the update left unretired await retirement, which the leader states
+                // the layout for once nothing is in flight.
+                driven.retirable |= !retire.is_empty();
                 let trial_began = state.trial.is_some();
                 state.ended.insert(number, (*snapshot, trial_began));
                 state.last = Some(report.clone());
@@ -791,6 +821,30 @@ impl Updater {
             core::Output::Retained { kept, reason, .. } => {
                 if let Some(retained) = state.retained.take() {
                     let _ = retained.send(if kept { Ok(()) } else { Err(reason) });
+                }
+            }
+            core::Output::Retirable { epochs } => {
+                tracing::info!(
+                    ?epochs,
+                    "the engines of these epochs are proven ended: their storage awaits retirement"
+                );
+                driven.retirable = true;
+            }
+            core::Output::Retired {
+                epochs,
+                retired,
+                reason,
+            } => {
+                driven.retired = true;
+                if retired {
+                    tracing::info!(?epochs, "the hosts retired the epochs' storage");
+                } else {
+                    tracing::warn!(
+                        ?epochs,
+                        %reason,
+                        "the hosts did not retire the epochs' storage: the epochs keep awaiting \
+                         retirement"
+                    );
                 }
             }
             // Effects are carried out by `perform`.
@@ -967,6 +1021,9 @@ impl Updater {
         if driven.requests_added {
             self.requests.send_modify(|seq| *seq = seq.wrapping_add(1));
         }
+        if driven.retirable {
+            self.retirable.send_modify(|seq| *seq = seq.wrapping_add(1));
+        }
         let is_quiescent = state.is_quiescent();
         self.quiescent.send_if_modified(|current| {
             let changed = *current != is_quiescent;
@@ -1063,6 +1120,7 @@ impl Updater {
             "ticket": state.core.next_ticket(),
             "cont": update::continuation_json(state.core.continuation()),
             "retention": update::retention_json(state.core.retention()),
+            "retirement": update::retirement_json(state.core.retirement()),
             "refusals": state.core.refusals(),
             "ended": state
                 .core
@@ -1072,6 +1130,7 @@ impl Updater {
                 .collect::<Vec<_>>(),
             "unavailable": state.core.unavailable_marks().keys().collect::<Vec<_>>(),
             "retire": retire,
+            "held": update::held_json(state.core.held()),
             "recs": records,
             "trial": state.core.trial_observing(),
         })
@@ -1311,17 +1370,34 @@ impl Updater {
         self.lock().processes.closed_engines(closed)
     }
 
-    /// Every launch this updater knows, which the leader's next image takes over
-    /// ([`Self::adopt_launches`]).
-    pub(crate) fn launch_records(&self) -> Vec<Launch> {
-        self.lock().processes.launch_records()
+    /// What the leader's next image takes over ([`Self::take_over`]). The supervision's latest
+    /// starts and exits are taken first, and the launches and the storage awaiting retirement
+    /// are read together, so an exit this image took is in both or in neither.
+    pub(crate) fn carried(&self) -> Carried {
+        self.advance_inner(false);
+        let state = self.lock();
+        Carried {
+            launches: state.processes.launch_records(),
+            retire: state.core.retiring().to_vec(),
+            held: state.core.held().to_vec(),
+        }
     }
 
-    /// Takes over the launches the leader's previous image knew, before this image's updater
-    /// reads any event: a closed epoch whose engines that image saw end stays retainable here,
-    /// and its storage returns at the next retention instead of staying held for good.
-    pub(crate) fn adopt_launches(&self, records: Vec<Launch>) {
-        self.lock().processes.adopt_launches(records);
+    /// Takes over what the leader's previous image carried ([`Self::carried`]), before this
+    /// image's updater reads any event: a closed epoch whose engines that image saw end stays
+    /// retainable here, and its storage returns at the next retention instead of staying held for
+    /// good; the epochs it left awaiting retirement are retired here, and the storage it held for
+    /// engines not proven ended is freed once their exits reach this image.
+    pub(crate) fn take_over(&self, carried: Carried) {
+        let Carried {
+            launches,
+            retire,
+            held,
+        } = carried;
+        self.lock().processes.adopt_launches(launches);
+        if !retire.is_empty() || !held.is_empty() {
+            self.adopt(Vec::new(), Vec::new(), retire, held);
+        }
     }
 
     /// Keeps the weights of `epochs`, which no replica serves, on `hosts` and releases the rest of
@@ -1817,11 +1893,50 @@ impl Updater {
         true
     }
 
-    /// The epochs earlier updates dropped whose storage the next epoch update's first claim
-    /// retires.
-    #[cfg(test)]
+    /// The epochs awaiting retirement: an epoch update's first claim retires them, and with
+    /// nothing in flight a retirement does ([`Self::retire`]).
     pub(crate) fn retiring(&self) -> Vec<u64> {
         self.lock().core.retiring().to_vec()
+    }
+
+    /// The count of the notices that epochs joined those awaiting retirement outside an update's
+    /// claims, as it changes.
+    pub(crate) fn watch_retirable(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.retirable.subscribe()
+    }
+
+    /// Resolves once nothing is in flight ([`Self::is_quiescent`]): no update, effect,
+    /// retention, retirement, continuation or post-commit release.
+    pub(crate) async fn idle(&self) {
+        let mut quiescent = self.quiescent.subscribe();
+        // The sender lives as long as this updater, which `self` borrows.
+        let _ = quiescent.wait_for(|ready| *ready).await;
+    }
+
+    /// States `nodes`, the engines that serve, each executing the epoch its replica serves, as
+    /// the layout on which the epochs awaiting retirement are retired ([`core::Input::Retire`]):
+    /// each serving epoch claims every host keeping the scopes it executes there, each claim
+    /// retiring those epochs. The hosts claimed on are those of `nodes` and those the engines of
+    /// the epochs to retire ran on, which this daemon's process table states. Returns whether the
+    /// updater took the statement; it takes it only while nothing is in flight, and changes
+    /// nothing otherwise.
+    pub(crate) fn retire(&self, nodes: Vec<core::Node>) -> bool {
+        let (taken, expire) = {
+            let mut state = self.lock();
+            let retiring: std::collections::BTreeSet<u64> =
+                state.core.retiring().iter().copied().collect();
+            let mut hosts: std::collections::BTreeSet<String> =
+                nodes.iter().map(|node| node.host.clone()).collect();
+            hosts.extend(state.processes.hosts_of(&retiring));
+            let hosts: Vec<String> = hosts.into_iter().collect();
+            let now_ns = self.now_ns();
+            let record = update::retire_json(&nodes, &hosts);
+            let driven = self.drive(&mut state, core::Input::Retire { nodes, hosts }, record);
+            let taken = driven.retired || state.core.retirement().is_some();
+            (taken, self.publish(&state, driven, now_ns))
+        };
+        self.finish_publish(expire);
+        taken
     }
 
     /// `steps` holds the serving epoch's steps against their baseline while the target prepares,
@@ -1870,7 +1985,7 @@ impl Updater {
             status: core::EpochStatus::Serving,
             generation: None,
         };
-        self.adopt(vec![(epoch, record)], Vec::new());
+        self.adopt(vec![(epoch, record)], Vec::new(), Vec::new(), Vec::new());
     }
 
     /// Takes the epoch records the table holds and the unavailable marks `marks` a daemon's
@@ -1878,10 +1993,18 @@ impl Updater {
     /// written back from its outputs.
     pub(crate) fn adopt_records(&self, marks: Vec<Unavailable>) {
         let records = self.epochs.records().into_iter().collect();
-        self.adopt(records, marks);
+        self.adopt(records, marks, Vec::new(), Vec::new());
     }
 
-    fn adopt(&self, records: Vec<(u64, EpochStatus)>, marks: Vec<Unavailable>) {
+    /// Has the machine take `records`, `marks` and the storage awaiting retirement (`retire`
+    /// queued, `held` for engines not proven ended) a deployment carries over.
+    fn adopt(
+        &self,
+        records: Vec<(u64, EpochStatus)>,
+        marks: Vec<Unavailable>,
+        retire: Vec<u64>,
+        held: Vec<(u64, u64)>,
+    ) {
         let expire = {
             let mut state = self.lock();
             let now_ns = self.now_ns();
@@ -1908,12 +2031,14 @@ impl Updater {
                 });
                 state.unavailable.insert(mark.digest.clone(), mark);
             }
-            let record = update::adopt_json(&core_records, &core_marks);
+            let record = update::adopt_json(&core_records, &core_marks, &retire, &held);
             let driven = self.drive(
                 &mut state,
                 core::Input::Adopt {
                     records: core_records,
                     unavailable: core_marks,
+                    retire,
+                    held,
                 },
                 record,
             );

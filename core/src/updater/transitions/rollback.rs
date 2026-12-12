@@ -214,6 +214,7 @@ impl Updater {
                 unavail_wf(self.unavailable@),
                 self.continuation == old(self).continuation,
                 self.trial_observing == old(self).trial_observing,
+                self.retire == old(self).retire,
                 self.ended == old(self).ended,
                 self.active.is_some(),
                 self.active.unwrap().number == old(self).active.unwrap().number,
