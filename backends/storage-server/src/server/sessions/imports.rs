@@ -508,10 +508,10 @@ impl Sessions {
         let pages: Vec<ImportPage> = work
             .pages
             .iter()
-            .map(|(class, position, destination, source)| ImportPage {
+            .map(|(class, position, destination, reads)| ImportPage {
                 class: *class,
                 position: *position,
-                reads: vec![(*position, source.clone())],
+                reads: reads.clone(),
                 destination: destination.clone(),
             })
             .collect();

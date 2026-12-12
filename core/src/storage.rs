@@ -1223,7 +1223,9 @@ pub enum Completion {
     },
     /// The response to `Request::Owners`: per owner, each run of consecutive positions of one
     /// class it holds committed blocks at (shared, or private duplicates a commit left with it), as `(session, owner, class, at, count)`, in the pool's
-    /// order of owners and by ascending position.
+    /// order of owners and by ascending position. A run is stated in the asking session's blocks
+    /// of the class: those whose every request position the run's committed blocks hold
+    /// ([`Class::positions`]), the run itself when both sessions' blocks cover as many positions.
     Owners {
         runs: Vec<(u32, OwnerId, u8, u32, u32)>,
     },
