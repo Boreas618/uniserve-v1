@@ -686,6 +686,90 @@ fn a_successor_refusing_the_boundary_leaves_the_server_serving() {
     assert!(!thread.join().unwrap().0);
 }
 
+/// A successor of this process taking the server over through a relay on `channel`, the
+/// predecessor's end of the switchover: every frame passes as it was sent, but the boundary
+/// arrives without its last descriptor, a queue pair's, so the successor restores the boundary
+/// as far as the pools and refuses it there, as a successor that cannot take the pools over
+/// does. Returns the successor's thread.
+fn succeeding_without_a_queue_pair(channel: UnixStream) -> JoinHandle<io::Result<Succession>> {
+    let (relayed, successor_end) = UnixStream::pair().unwrap();
+    let mut from_predecessor = Connection::new(channel.try_clone().unwrap()).unwrap();
+    let mut to_predecessor = Connection::new(channel).unwrap();
+    let mut to_successor = Connection::new(relayed.try_clone().unwrap()).unwrap();
+    let mut from_successor = Connection::new(relayed).unwrap();
+    std::thread::spawn(move || {
+        while let Ok((message, mut descriptors)) = from_predecessor.recv_next_with::<Message>() {
+            if matches!(message, Message::Boundary(_)) {
+                descriptors.pop();
+            }
+            if to_successor.send_owned(&message, descriptors).is_err() {
+                return;
+            }
+        }
+    });
+    std::thread::spawn(move || {
+        while let Ok((reply, _)) = from_successor.recv_next_with::<SuccessionReply>() {
+            if to_predecessor.deliver(&reply).is_err() {
+                return;
+            }
+        }
+    });
+    succeeding(successor_end)
+}
+
+/// A successor that refuses the boundary after restoring it as far as the pools leaves the
+/// predecessor's socket and readiness record in place: a process that connects to the socket by
+/// its path afterwards reaches the predecessor, which serves on, and a later handover goes
+/// through.
+#[test]
+fn a_successor_refusing_the_boundary_leaves_the_socket_to_the_server() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("storage.sock");
+    let (listener, lock) = bound(&path);
+    let control = Arc::new(Control::new().unwrap());
+    let thread = running(server_on(listener), Arc::clone(&control), lock);
+    let Session {
+        _daemon,
+        engine: _engine,
+        mut pair,
+        ..
+    } = session(&path);
+
+    let (theirs, told) = switch_over(&control);
+    let successor = succeeding_without_a_queue_pair(theirs);
+    let refusal = told.recv().unwrap().unwrap_err();
+    assert!(
+        refusal.contains("the successor refuses the boundary"),
+        "{refusal}"
+    );
+    assert!(successor.join().unwrap().is_err());
+
+    // A process that connects by the socket's path finds the predecessor's record and is
+    // served by it; the session it held serves on.
+    assert!(
+        service::host::running::<::storage::Settings>(&path)
+            .unwrap()
+            .is_some(),
+        "the predecessor's readiness record is gone"
+    );
+    let mut operator = ::storage::Client::connect(&path, Role::Operator)
+        .expect("a process connects to the predecessor by the socket's path");
+    assert_eq!(operator.list().unwrap().buffer_pools.len(), 1);
+    submit(&mut pair, 1, Request::List);
+    assert_eq!(
+        completion(&mut pair),
+        (RequestId(1), Completion::Listing { keys: Vec::new() })
+    );
+
+    // A later handover goes through, and its successor serves on the same path.
+    let (thread, control, _) = handed(thread, &control);
+    let mut operator = ::storage::Client::connect(&path, Role::Operator)
+        .expect("a process connects to the successor by the socket's path");
+    assert_eq!(operator.list().unwrap().buffer_pools.len(), 1);
+    control.stop();
+    assert!(!thread.join().unwrap().0);
+}
+
 /// A successor takes the server over when it speaks every version the connections and the
 /// sessions agreed on and reads the pools' image format, and refuses it naming the version
 /// otherwise.

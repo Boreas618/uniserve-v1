@@ -320,9 +320,10 @@ pub struct Arenas {
     /// Publish relocation demands that wait behind active step demands for the open question to
     /// close.
     pub(super) pending_publishes: FifoQueue<Vec<(BlockId, Demand)>>,
-    /// Non-persisted flag recording that a step-end `Advance` arrived while another non-`Migrate`
-    /// question (such as `Question::Publish`) occupied the question slot, so the next question
-    /// closure opens a step-end `Migrate` ahead of queued `pending_publishes` (`#1440` T3).
+    /// Whether a step-end `Advance` arrived while another non-`Migrate` question (such as
+    /// `Question::Publish`) occupied the question slot, so the next question closure opens a
+    /// step-end `Migrate` ahead of queued `pending_publishes`. The ledger's image carries it, so
+    /// a pool restored from an image asks the questions the imaged pool would have asked.
     pub(super) pending_migrate: bool,
     /// Whether the next question goes to an allocator instance that has answered none.
     pub(super) fresh: bool,

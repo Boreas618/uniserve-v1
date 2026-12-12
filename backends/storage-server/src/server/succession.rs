@@ -55,6 +55,7 @@ use std::io;
 use std::marker::PhantomData;
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
@@ -376,6 +377,31 @@ pub struct Succession {
     pub lock: SocketLock,
     /// The highest epoch the ledger names for each deployment, by the deployment's name.
     pub highest: Vec<(String, u64)>,
+}
+
+/// The lock of the predecessor's listening socket as the boundary passes it: held, but not yet
+/// this process's to remove. The socket and its readiness record stay the predecessor's until
+/// this process told it that it serves ([`SuccessionReply::Serving`]); a successor that refuses
+/// the boundary, or cannot tell, drops it and leaves both in place for the predecessor, which
+/// serves on.
+struct Inherited {
+    file: OwnedFd,
+    socket: PathBuf,
+}
+
+impl Inherited {
+    /// Takes the socket over: from now on this process removes the socket and its record when
+    /// it stops ([`SocketLock`]).
+    fn serve(self) -> SocketLock {
+        SocketLock::from_fd(self.file, self.socket)
+    }
+}
+
+/// What a successor restored from the boundary, before it told its predecessor that it serves.
+struct Restored {
+    server: Server,
+    lock: Inherited,
+    highest: Vec<(String, u64)>,
 }
 
 /// A switchover the process's owner asks of a running server ([`crate::Control::switch_to`]).
@@ -1253,11 +1279,22 @@ impl Server {
                         (_, _, Some(failure)) => Err(io::Error::other(failure)),
                     };
                     return match taken {
-                        Ok(taken) => {
+                        // The socket becomes this process's only once the predecessor learned
+                        // that it serves: until then a failure leaves the socket and its record
+                        // to the predecessor, which serves on.
+                        Ok(Restored {
+                            server,
+                            lock,
+                            highest,
+                        }) => {
                             link.deliver(&SuccessionReply::Serving {
                                 pid: std::process::id(),
                             })?;
-                            Ok(taken)
+                            Ok(Succession {
+                                server,
+                                lock: lock.serve(),
+                                highest,
+                            })
                         }
                         Err(error) => {
                             link.deliver(&SuccessionReply::Refused {
@@ -1313,7 +1350,7 @@ impl Server {
         restoring: Restoring,
         node: String,
         program: Option<Program>,
-    ) -> io::Result<Succession> {
+    ) -> io::Result<Restored> {
         let started = Instant::now();
         let invalid = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_owned());
         speaks(&state.protocol, &state.runtime, state.format).map_err(io::Error::other)?;
@@ -1325,7 +1362,10 @@ impl Server {
         let mut fds = FdTable::from_fds(descriptors);
         let listener = UnixListener::from(fds.take(state.listener_fd)?);
         listener.set_nonblocking(true)?;
-        let lock = SocketLock::restore(state.lock, &mut fds, &())?;
+        let lock = Inherited {
+            file: fds.take(state.lock.fd)?,
+            socket: state.lock.socket,
+        };
         let tcp = match (state.tcp, &state.settings.server.tcp) {
             (Some((address, slot)), _) => {
                 let listener = std::net::TcpListener::from(fds.take(slot)?);
@@ -1455,7 +1495,7 @@ impl Server {
             take_over_ms = started.elapsed().as_secs_f64() * 1e3,
             "the storage server serves after its predecessor"
         );
-        Ok(Succession {
+        Ok(Restored {
             server,
             lock,
             highest,
