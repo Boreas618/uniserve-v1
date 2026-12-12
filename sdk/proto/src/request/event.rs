@@ -210,8 +210,6 @@ pub struct Lend {
     pub owner: u64,
     /// The prefix of the prompt the lent pages hold, in tokens.
     pub tokens: u32,
-    /// The leading pages of the prompt the lender put in the remote store.
-    pub stored: u32,
     /// The root of the keys the lender published the request's blocks under: its scheduler's
     /// key root for the request's home group (`Scheduler::key_root`); `None` when unknown. An
     /// importer whose own root differs computes with other weights, another layout or other
