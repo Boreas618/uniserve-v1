@@ -658,7 +658,7 @@ impl EpochLoop {
     /// Opens admission on the operations thread ([`epoch::promote`]): a target readied before it
     /// parked has its regions resized to what the epoch states of them and every scheduler
     /// resumed; any other engine first has its graph storage restored and what serving holds
-    /// reserved. Then the warm-up on the first opening, and `Serving`. Every start settled its
+    /// reserved. A cold start warms the request path on its first opening. Every start settled its
     /// memory before it parked (`epoch::settle_warm`), an epoch update's target beside its
     /// serving predecessor, so nothing here waits for another epoch: the time from the promotion
     /// to the admission is the opening's alone, which `opened` states part by part.
@@ -726,7 +726,10 @@ impl EpochLoop {
             return;
         }
 
-        if !self.requests.warmed {
+        // A replacement has warmed its runners for the predecessor's workload.
+        // A synthetic prefill here would compete with the arriving continuations
+        // for pages and could evict the blocks already copied on their behalf.
+        if self.launch.predecessor.is_none() && !self.requests.warmed {
             self.warm_up();
             self.requests.warmed = true;
         }

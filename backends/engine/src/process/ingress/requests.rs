@@ -1,6 +1,6 @@
 //! Requests and their event streams: the submission of each request to a scheduler, the
 //! commands for one request, the events each admitted request produces and their journal, and
-//! the warm-up requests of admission's first opening.
+//! warm-up requests when a cold start first opens admission.
 //!
 //! A submitted request is refused at once with a `Rejected` event while the engine does not
 //! serve; while admissions are paused (`Pause`, the operator's `pause_generation`) it waits,
@@ -72,7 +72,7 @@ pub(in crate::process) struct ServingStreams {
     pub(in crate::process) paused: bool,
     /// Whether requests carried from another epoch recompute their state (`Promote.recompute`).
     pub(in crate::process) recompute: bool,
-    /// Whether admission opened once and the serving path's warm-up ran.
+    /// Whether a cold start already requested a warm-up through the serving path.
     pub(in crate::process) warmed: bool,
 }
 
@@ -967,7 +967,7 @@ impl EpochLoop {
         self.send(front, from_engine::Kind::Event(event), None);
     }
 
-    /// The warm-up requests of admission's first opening: one token request per scheduler of one
+    /// A cold start's first opening sends one request per scheduler with one
     /// prompt token and two generated tokens, greedy, ignoring the end of sequence, reading and
     /// writing no cache, so every scheduler's prefill and decode path runs before a client's
     /// request does. Each is the scheduler's warm-up request (`Message::WarmUp`), which it numbers
