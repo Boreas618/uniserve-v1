@@ -1425,9 +1425,10 @@ impl EpochLoop {
     }
 
     /// Gives back the KV cache tail of this epoch until every device of `devices` (by GPU UUID)
-    /// has room in its quota for the bytes there, and answers `reply` with the outcome: what a
-    /// kernel generation of the epoch maps of its own (its shapes' step pages and regions,
-    /// `generation::kernels`) before it raises the quota for them
+    /// has room under `bound` for the bytes there, and answers `reply` with the outcome: in its
+    /// quota for what a kernel generation of the epoch maps of its own (its shapes' step pages
+    /// and regions, `generation::kernels`) before it raises the quota for them, or among its free
+    /// bytes for what the epoch's sanitizer books outside every quota to verify that generation
     /// ([`operations::make_own_room`]).
     ///
     /// It runs on `Lane::Serial`, where the epoch's segments change, while the schedulers serve.
@@ -1438,7 +1439,10 @@ impl EpochLoop {
     /// (`generation::make_room`), so an engine with no such session is refused here.
     pub(in crate::process) fn own_room(
         &mut self,
-        devices: std::collections::BTreeMap<[u8; 16], u64>,
+        (devices, bound): (
+            std::collections::BTreeMap<[u8; 16], u64>,
+            crate::storage::capacity::Bound,
+        ),
         reply: crossbeam_channel::Sender<Result<()>>,
     ) {
         let (schedulers, head, binding) = match self.segment_parts() {
@@ -1457,6 +1461,7 @@ impl EpochLoop {
                 &binding,
                 (&switch_host, &config),
                 &devices,
+                bound,
             );
             let _ = reply.send(made);
         }));

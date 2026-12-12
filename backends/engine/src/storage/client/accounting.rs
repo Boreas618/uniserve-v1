@@ -791,6 +791,13 @@ pub(super) struct SanitizerLedger {
 /// of the deployment through its admission queue when the room is short.
 const NO_OUTSIDE_CAP: Option<u64> = Some(0);
 
+/// Makes room among the free bytes of each device (by GPU UUID) for the bytes there by the
+/// serving epoch's own reclaim pass, for a raise of the sanitizer's storage the Storage Server
+/// refused for want of room: `Ok` once the room is made, or the statement of the bytes running
+/// requests still hold.
+pub(crate) type RoomMaker =
+    Arc<dyn Fn(BTreeMap<[u8; 16], u64>) -> std::result::Result<(), String> + Send + Sync>;
+
 /// Dedicated Storage Server connection for an isolated in-process sanitizer scope on one GPU,
 /// combining sequenced private VMM allocations (`apply_delta`), delta-measured driver bytes
 /// (`end_window`), and explicit `reserve_sanitizer` reservations into one single-owner
@@ -800,22 +807,32 @@ const NO_OUTSIDE_CAP: Option<u64> = Some(0);
 /// Every raising statement is the exact total the sanitizer holds once the allocation or the
 /// measured growth it books is made, and serializes private deltas, driver-window settlements,
 /// and explicit reservations under one `ledger` lock so refused RPCs never drift committed
-/// state. A refusal states the exact bytes asked, what the sanitizer held, and what the Storage
-/// Server found the GPU short of.
+/// state. A raise the Storage Server refuses for want of room asks `room`, when the session has
+/// one, for the exact bytes the raise adds, and is made once more when the room is made: the
+/// Storage Server reclaims from older epochs of the deployment by itself, but a sanitizer that
+/// verifies a generation of the serving epoch takes its room from that epoch's own KV cache. A
+/// refusal states the exact bytes asked, what the sanitizer held, and what the GPU lacked.
 pub(super) struct SanitizerAccounting {
     pub(super) gpu: [u8; 16],
     pub(super) total: u64,
     pub(super) ledger: Mutex<SanitizerLedger>,
     pub(super) client: FullDuplex,
+    pub(super) room: Option<RoomMaker>,
 }
 
 impl SanitizerAccounting {
-    pub(super) fn new(gpu: [u8; 16], total: u64, client: FullDuplex) -> Self {
+    pub(super) fn new(
+        gpu: [u8; 16],
+        total: u64,
+        client: FullDuplex,
+        room: Option<RoomMaker>,
+    ) -> Self {
         Self {
             gpu,
             total,
             ledger: Mutex::new(SanitizerLedger::default()),
             client,
+            room,
         }
     }
 
@@ -844,25 +861,59 @@ impl SanitizerAccounting {
             .max(ledger.explicit_bytes)
     }
 
-    fn reserve_rpc(&self, device: DeviceId, bytes: u64, held: u64) -> platform::Result<()> {
-        match self.client.reserve(
-            self.gpu,
-            self.total,
-            None,
-            NO_OUTSIDE_CAP,
-            vec![(StorageTag::Sanitizer, bytes)],
-        ) {
-            Ok(_) => Ok(()),
-            Err(storage::Error::Server {
+    /// Reserves `bytes`, the sanitizer's whole storage on the GPU, where it held `held`. A raise
+    /// the Storage Server refuses for want of room asks [`Self::room`] for the bytes it adds and
+    /// is made once more when the room is made; every other refusal, and the room's, is the
+    /// outcome. Returns the Storage Server's quota refusal as `Err(Ok(message))` and any other
+    /// failure as `Err(Err(error))`.
+    fn reserve_with_room(
+        &self,
+        bytes: u64,
+        held: u64,
+    ) -> std::result::Result<(), std::result::Result<String, storage::Error>> {
+        let reserve = || {
+            self.client.reserve(
+                self.gpu,
+                self.total,
+                None,
+                NO_OUTSIDE_CAP,
+                vec![(StorageTag::Sanitizer, bytes)],
+            )
+        };
+        let quota = |error: storage::Error| match error {
+            storage::Error::Server {
                 kind: ErrorKind::Quota,
                 message,
-            }) => Err(platform::Error::Quota(format!(
-                "the {} storage on {device} was refused at {bytes} bytes (it held {held}): \
-                 {message}",
-                StorageTag::Sanitizer.name()
-            ))),
-            Err(error) => Err(platform::Error::InvalidArgument(error.to_string())),
+            } => Ok(message),
+            other => Err(other),
+        };
+        let refused = match reserve() {
+            Ok(_) => return Ok(()),
+            Err(error) => quota(error).map_err(Err)?,
+        };
+        let (Some(room), Some(adds)) = (self.room.as_ref(), bytes.checked_sub(held)) else {
+            return Err(Ok(refused));
+        };
+        if adds == 0 {
+            return Err(Ok(refused));
         }
+        // The serving epoch's own pass gives back the tail of its KV cache until the device has
+        // the bytes this raise adds free; the raise is then made again, once.
+        room(BTreeMap::from([(self.gpu, adds)]))
+            .map_err(|lacks| Ok(format!("{refused}; making room for it: {lacks}")))?;
+        reserve().map(|_| ()).map_err(quota)
+    }
+
+    fn reserve_rpc(&self, device: DeviceId, bytes: u64, held: u64) -> platform::Result<()> {
+        self.reserve_with_room(bytes, held)
+            .map_err(|refused| match refused {
+                Ok(message) => platform::Error::Quota(format!(
+                    "the {} storage on {device} was refused at {bytes} bytes (it held {held}): \
+                 {message}",
+                    StorageTag::Sanitizer.name()
+                )),
+                Err(error) => platform::Error::InvalidArgument(error.to_string()),
+            })
     }
 
     /// Applies an explicit sanitizer reservation (`StorageClient::reserve_sanitizer`) on the exact
@@ -881,23 +932,13 @@ impl SanitizerAccounting {
             .committed_bytes()
             .saturating_add(ledger.driver_bytes);
         let combined = bytes.max(tracked);
-        self.client
-            .reserve(
-                self.gpu,
-                self.total,
-                None,
-                NO_OUTSIDE_CAP,
-                vec![(StorageTag::Sanitizer, combined)],
-            )
-            .map_err(|error| match error {
-                storage::Error::Server {
-                    kind: ErrorKind::Quota,
-                    message,
-                } => crate::error::Error::Unsupported(format!(
+        self.reserve_with_room(combined, held)
+            .map_err(|refused| match refused {
+                Ok(message) => crate::error::Error::Unsupported(format!(
                     "the sanitizer's reservation of {combined} bytes on {device} (it held \
                      {held}) was refused: {message}"
                 )),
-                other => super::storage_error("reserving sanitizer storage", other),
+                Err(other) => super::storage_error("reserving sanitizer storage", other),
             })?;
         ledger.explicit_bytes = bytes;
         Ok(())

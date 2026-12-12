@@ -1041,7 +1041,7 @@ fn verify_fails_fast_when_no_real_batches_exist_and_close_fences_spawn() {
     // Empty batches fail fast instead of blocking for `sanitizer.timeout`.
     let began = Instant::now();
     let err = sandbox
-        .verify(1, gen0.clone(), Vec::new())
+        .verify(1, gen0.clone(), Vec::new(), None)
         .expect_err("empty batches must fail fast");
     assert!(
         err.to_string().contains("zero real batches"),
@@ -1056,7 +1056,7 @@ fn verify_fails_fast_when_no_real_batches_exist_and_close_fences_spawn() {
     sandbox.close();
     assert!(service::lock(&sandbox.core).closing);
     let err = sandbox
-        .verify(2, gen0, Vec::new())
+        .verify(2, gen0, Vec::new(), None)
         .expect_err("closed sanitizer must refuse new verification runs");
     assert!(
         err.to_string().contains("cannot start"),
@@ -2876,7 +2876,7 @@ fn isomorphic_fingerprints_skip_identical_updates_and_never_skip_divergent_or_ze
     let batch = sample_multi_row_batch(1, 2);
     let began = Instant::now();
     let outcome = sanitizer
-        .verify(1, runtime_only, vec![batch])
+        .verify(1, runtime_only, vec![batch], None)
         .expect("isomorphic same-epoch update skips GPU replay cleanly");
     assert_eq!(outcome.verdict, Verdict::Admitted);
     assert_eq!(outcome.forward_ms, 0);
@@ -2908,7 +2908,7 @@ fn hold_of_a_published_epoch_returns_immediately() {
     // An earlier update of the epoch published the reference: `hold()` computes nothing.
     let batch = sample_multi_row_batch(7, 2);
     let began = Instant::now();
-    sanitizer.hold(vec![batch]);
+    sanitizer.hold(vec![batch], None);
     assert!(
         began.elapsed() < Duration::from_millis(50),
         "hold() of an epoch that published its GoldenRef must return immediately, took {:?}",
@@ -3293,7 +3293,7 @@ fn sanitizer_and_member_specs_adopt_tuned_chunked_prefill_size() {
     tuned_config.sanitizer.tolerance = 2.5;
     sanitizer.apply_engine_config(&tuned_config);
 
-    let spec = sanitizer.build_spec(&sanitizer.settings(), Vec::new());
+    let spec = sanitizer.build_spec(&sanitizer.settings(), Vec::new(), None);
     assert_eq!(
         spec.launch.engine_config.scheduler.chunked_prefill_size,
         NonZeroUsize::new(512)
@@ -3717,7 +3717,7 @@ fn hold_cancels_an_active_verify_and_returns_without_waiting_for_the_timeout() {
     active_rx.recv().unwrap();
 
     let began = Instant::now();
-    sanitizer.hold(Vec::new());
+    sanitizer.hold(Vec::new(), None);
     let elapsed = began.elapsed();
     let was_cancelled = verify_thread.join().unwrap();
 
@@ -4366,7 +4366,7 @@ fn abandon_cancels_the_active_run_and_returns_without_waiting_for_it() {
     // The handle admits no further publish: it returns without starting one, where an open
     // handle would refuse to start a run beside the live one.
     sanitizer
-        .publish_reference(vec![sample_multi_row_batch(950, 2)])
+        .publish_reference(vec![sample_multi_row_batch(950, 2)], None)
         .expect("an abandoned handle starts no publish");
     assert!(!sanitizer.has_published());
 
@@ -4397,7 +4397,7 @@ fn verify_waiting_for_a_resolving_generation_ends_when_the_sanitizer_closes() {
     let verifying = {
         let sanitizer = Arc::clone(&sanitizer);
         std::thread::spawn(move || {
-            let outcome = sanitizer.verify(2, gen0, vec![sample_multi_row_batch(960, 2)]);
+            let outcome = sanitizer.verify(2, gen0, vec![sample_multi_row_batch(960, 2)], None);
             let _ = ended_tx.send(outcome.map(|_| ()));
         })
     };

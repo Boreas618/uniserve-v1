@@ -507,6 +507,7 @@ fn alone_role_leader_loop_delivers_publish_verify_shutdown_without_spurious_peer
         golden: golden.clone(),
         batches: Vec::new(),
         replay_tokens: 1,
+        room: None,
         pre_resolved_env: None,
     };
     let peer_lost = Arc::new(Mutex::new(None));
