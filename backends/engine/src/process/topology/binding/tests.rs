@@ -1896,6 +1896,7 @@ fn a_split_operation_without_an_inverse_is_fatal() {
             vec![
                 peer_fallible(1, vec![GROUP], move |op| match op {
                     DataOperation::SetDualRwDemand { .. } => Ok(OperatedReply::Unit),
+                    DataOperation::Sleep => Ok(OperatedReply::Tables(vec![Some(table(0))])),
                     _ => Ok(pool()),
                 }),
                 peer_fallible(2, vec![GROUP], |_| Err("the device call failed".into())),
@@ -1911,4 +1912,5 @@ fn a_split_operation_without_an_inverse_is_fatal() {
     split(|binding| binding.premap_dual_buffers(&[GROUP], 0).map(drop));
     split(|binding| binding.rehome_dual_segments(&[GROUP], 0).map(drop));
     split(|binding| binding.set_dual_rw_demand(&[GROUP], 0, 3));
+    split(|binding| binding.sleep().map(drop));
 }

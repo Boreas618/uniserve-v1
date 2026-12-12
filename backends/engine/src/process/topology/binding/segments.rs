@@ -1266,22 +1266,138 @@ impl WeightBinding {
     /// segment of every rank's KV planes is released. Returns each rank's segment
     /// table of its KV region.
     ///
+    /// A sleep holds on every host or on none. When a host fails it, the hosts where it succeeded
+    /// wake again as they were: their graph pools are restored and their ranks create again, for
+    /// each worker group and region, the segments every rank owned before the sleep; the hosts'
+    /// dual layouts are then compared again. A wake-back that fails, layouts that still differ, or
+    /// a split sleep this process cannot read the prior state of (a peer holds ranks of a group
+    /// this process holds none of) are fatal ([`Error::is_partial_unmap`]).
+    ///
     /// # Errors
     ///
     /// As [`Self::suspend_graphs`] and [`Self::release_segments`]; a wake undoes what was done.
     pub(crate) fn sleep(&self) -> Result<Vec<Option<CacheTable>>> {
-        let responses = self.ask_peers(None, || DataOperation::Sleep)?;
-        let here = self.suspend_here().and_then(|did_suspend| {
-            let res = self.release_of(None, None, 0, 0);
-            if res.is_err() && did_suspend {
-                let _ = self.restore_here();
+        let tables = if self.mesh.is_empty() {
+            self.sleep_here()?
+        } else {
+            let before = self.slept_from();
+            let entries = || before.clone().ok_or_else(|| no_inverse("a sleep"));
+            let slept = self.mesh.run_with_undo(
+                None,
+                (
+                    || DataOperation::Sleep,
+                    |reply| match reply {
+                        OperatedReply::Tables(tables) => Ok(tables),
+                        other => Err(other),
+                    },
+                ),
+                || self.sleep_here(),
+                |_, _| Ok(()),
+                (
+                    |_| {
+                        self.restore_here()?;
+                        for (group, region, owned) in entries()? {
+                            self.create_of(Some(&[group]), region, Some(owned))?;
+                        }
+                        Ok(())
+                    },
+                    |_| {
+                        let mut undo = vec![DataOperation::RestoreGraphs];
+                        undo.extend(entries()?.into_iter().map(|(group, region, owned)| {
+                            DataOperation::CreateSegments {
+                                groups: vec![group],
+                                region,
+                                to: Some(owned),
+                            }
+                        }));
+                        Ok(undo)
+                    },
+                ),
+            );
+            match slept {
+                Ok((mut tables, peers)) => {
+                    tables.extend(peers.into_iter().flatten());
+                    tables
+                }
+                Err(error) if error.is_partial_unmap() => return Err(error),
+                Err(error) => {
+                    // The wake-back maps and parks by the pool's plan: the hosts must state the
+                    // same layout of every region again, or they differ for good.
+                    for (group, region, _) in before.unwrap_or_default() {
+                        if let Err(differ) = self.dual_layout(&[group], region) {
+                            return Err(Error::Fatal(format!(
+                                "the hosts' dual arenas differ after waking back a sleep that \
+                                 failed on a host ({error}): {differ}"
+                            )));
+                        }
+                    }
+                    return Err(error);
+                }
             }
-            res
-        });
-        let tables = joined_tables(here, responses)?;
+        };
 
         tracing::info!("the ranks sleep: their graph storage and KV planes are given back");
         Ok(tables)
+    }
+
+    /// [`Self::sleep`] on this process's ranks: a failed release restores the graph pools the
+    /// sleep suspended.
+    fn sleep_here(&self) -> Result<Vec<Option<CacheTable>>> {
+        let did_suspend = self.suspend_here()?;
+        let released = self.release_of(None, None, 0, 0);
+        if released.is_err() && did_suspend {
+            let _ = self.restore_here();
+        }
+        released
+    }
+
+    /// What a wake-back after a sleep that failed on another host creates again: for each worker
+    /// group and split region of this process's ranks, the segments the ranks own before the
+    /// sleep (a dual-arena subregion's owned segments, a single arena's fewest held), as
+    /// `(group, region, owned)`. Empty when one host holds every rank, which needs no undo;
+    /// `None` when a peer holds ranks of a group this process holds none of, whose state it cannot
+    /// read.
+    fn slept_from(&self) -> Option<Vec<(GroupId, u8, u32)>> {
+        let mut owned: BTreeMap<(GroupId, u8), u32> = BTreeMap::new();
+        let mut local = BTreeSet::new();
+        for rank in &self.ranks {
+            let Some(worker) = rank.worker.upgrade() else {
+                continue;
+            };
+            let group = worker.group();
+            local.insert(group);
+            let Some(cache) = rank.cache.as_ref() else {
+                continue;
+            };
+            let cache = lock(cache);
+            for region in cache.split_regions() {
+                let held = match cache.dual_layout(region) {
+                    Some(layout) => layout.owned,
+                    None => match cache.segment_table(region) {
+                        Some((table, _)) => table.held,
+                        None => continue,
+                    },
+                };
+                owned
+                    .entry((group, region))
+                    .and_modify(|fewest| *fewest = (*fewest).min(held))
+                    .or_insert(held);
+            }
+        }
+
+        let remote = self.mesh.groups();
+        if local.is_empty() && self.mesh.links() <= 1 {
+            return Some(Vec::new());
+        }
+        if !remote.is_subset(&local) {
+            return None;
+        }
+        Some(
+            owned
+                .into_iter()
+                .map(|((group, region), held)| (group, region, held))
+                .collect(),
+        )
     }
 
     /// Serializes a dual-pool observation or VMM transition against other dual-pool mirror
