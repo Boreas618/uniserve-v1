@@ -7523,6 +7523,7 @@ fn epochs_without_end_are_admitted_and_their_spaces_never_share_memory() {
                 },
                 1,
             )],
+            Some(u64::from(epoch)),
         )
         .unwrap_or_else(|refusal| {
             panic!("the shared arena's grant in epoch {epoch} is refused: {refusal}")
@@ -7562,6 +7563,7 @@ fn a_layout_is_refused_once_every_space_number_holds_a_space() {
                         },
                         1,
                     )],
+                    Some(u64::from(epoch)),
                 )
                 .unwrap_or_else(|refusal| {
                     panic!("the grant in epoch {epoch} is refused: {refusal}")
