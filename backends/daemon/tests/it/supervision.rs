@@ -357,17 +357,6 @@ fn a_killed_daemon_takes_its_processes_with_it() {
     process.wait();
 }
 
-/// The node ordinal by which a daemon names the GPU a launch states as `ordinal`: the ordinal
-/// itself, or the entry `CUDA_VISIBLE_DEVICES` lists at it when the test's environment narrows
-/// the devices and that entry is an integer. `None` when the entry names a GPU by its UUID, whose
-/// node ordinal the daemon reads from the driver.
-fn node_gpu(ordinal: usize) -> Option<u32> {
-    match std::env::var("CUDA_VISIBLE_DEVICES") {
-        Err(_) => u32::try_from(ordinal).ok(),
-        Ok(visible) => visible.split(',').nth(ordinal)?.trim().parse().ok(),
-    }
-}
-
 /// A GPU belongs to one deployment: on a node whose GPU an engine of one deployment runs on, a
 /// second deployment's engine that names the GPU is refused before it starts, with an error that
 /// names the first deployment, and starts once the first deployment's daemon ended.
@@ -409,13 +398,8 @@ fn a_gpu_of_another_deployment_refuses_the_engine_naming_it() {
         "{}",
         refused.error
     );
-    if let Some(gpu) = node_gpu(1) {
-        assert!(
-            refused.error.contains(&format!("GPU {gpu} ")),
-            "{}",
-            refused.error
-        );
-    }
+    // The test's daemons place engines on every GPU of the node, each under its own ordinal.
+    assert!(refused.error.contains("GPU 1 "), "{}", refused.error);
 
     // The first deployment's claims end with its daemon.
     drop(engine);

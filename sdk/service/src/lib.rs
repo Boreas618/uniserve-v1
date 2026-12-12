@@ -67,7 +67,7 @@ pub mod shm;
 pub mod span;
 mod versions;
 
-pub use checkpoint::{Checkpointable, FdTable, HandoverReply};
+pub use checkpoint::{Checkpointable, FdTable, HandoverReply, Inheritance};
 pub use connection::{
     Cancel, Cancellation, Connection, ConnectionSnapshot, Hangup, Listener, ListenerSnapshot,
     Liveness, Message, Socket, Wake, Waker, keep_alive, poll_fd, readable_fd, receive_buffer_bytes,

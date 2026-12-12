@@ -458,14 +458,19 @@ impl Listener {
         Ok(Self { listener, path })
     }
 
-    /// Restores the command socket of `deployment` from its [`super::listener::ListenerSnapshot`].
+    /// Restores the command socket of `deployment` from its [`super::listener::ListenerSnapshot`],
+    /// whose file stays the predecessor's until `inheritance` is this process's.
     pub(crate) fn restore(
         snap: super::listener::ListenerSnapshot,
         fds: &mut service::FdTable,
         deployment: &str,
+        inheritance: &service::Inheritance,
     ) -> anyhow::Result<Self> {
-        let listener =
-            <super::listener::Listener as service::Checkpointable>::restore(snap, fds, &())?;
+        let listener = <super::listener::Listener as service::Checkpointable>::restore(
+            snap,
+            fds,
+            inheritance,
+        )?;
         Ok(Self {
             listener,
             path: socket(deployment)?,
