@@ -2158,6 +2158,38 @@ impl Scheduler {
         id: RequestId,
         index: usize,
     ) -> Result<Option<bool>, super::super::Error> {
+        let writes = self
+            .requests
+            .get(&id)
+            .is_none_or(|entry| entry.binding.writes);
+        // Each running request owes the pages of its record and its next position.
+        let (mut wanted, running) =
+            self.running_owed(index, Some(id), |record, reserved| record.max(reserved) + 1);
+        if !running && wanted.is_empty() {
+            return Ok(Some(true));
+        }
+        let Some(held) = self.needs_places(index, self.waiting_record(id) + 1, writes) else {
+            return Ok(None);
+        };
+        wanted.add_all(&held, 1);
+        Ok(self.room_now_holds(&wanted).then_some(false))
+    }
+
+    /// The pages group `index` owes beyond what its running requests hold, and whether any
+    /// request other than `exclude` runs there: the unplaced pages of its reservations in flight,
+    /// loads and imports ([`Scheduler::scheduled_grow_places`]); for each running request, the
+    /// pages of its context through position `through(record, reserved)` it has not reserved
+    /// yet (`record` the positions of its record, `reserved` those its steps computed or
+    /// reserved, none while it is being admitted or resumed), its overwritten contexts' pages
+    /// among them until a placement gave it its live pages; and the pages of each running
+    /// request's step that last found no room and has not been placed since
+    /// (`ExecutionState::lacked`).
+    fn running_owed(
+        &self,
+        index: usize,
+        exclude: Option<RequestId>,
+        through: impl Fn(usize, usize) -> usize,
+    ) -> (Places, bool) {
         let preempted = self.serving.preempted();
         let writes_of = |request: RequestId| {
             self.requests
@@ -2167,7 +2199,7 @@ impl Scheduler {
         let mut wanted = self.scheduled_grow_places(index);
         let mut running = false;
         for (&request, &home) in &self.requests.homes {
-            if home != index || request == id || preempted.contains(&request) {
+            if home != index || Some(request) == exclude || preempted.contains(&request) {
                 continue;
             }
             // A request the serving machine no longer records has ended and holds nothing.
@@ -2184,7 +2216,7 @@ impl Scheduler {
                 .serving
                 .view(request)
                 .map_or(0, |view| view.computed.saturating_add(view.in_flight));
-            let through = self.record_len(request).max(reserved) + 1;
+            let through = through(self.record_len(request), reserved);
             let writes = writes_of(request);
             let (Some(whole), Some(reserved_places), Some(overwritten)) = (
                 self.needs_places(index, through, writes),
@@ -2220,26 +2252,92 @@ impl Scheduler {
             };
             wanted.add_all(&whole.beyond(&held), 1);
         }
-        if !running && wanted.is_empty() {
-            return Ok(Some(true));
-        }
-        let Some(held) = self.needs_places(index, self.waiting_record(id) + 1, writes_of(id))
-        else {
-            return Ok(None);
-        };
-        wanted.add_all(&held, 1);
-        Ok(self.room_now_holds(&wanted).then_some(false))
+        (wanted, running)
     }
 
-    /// Whether a request running on a group that places pages in writable arena `rw` waits for
-    /// room there: its last step found none and has not been placed since
-    /// (`ExecutionState::lacked`).
-    pub(in crate::scheduler) fn writable_awaited(&self, rw: u32) -> bool {
-        self.exec.lacked.iter().any(|(request, pages)| {
-            self.requests.homes.get(request).is_some()
-                && pages
-                    .iter()
-                    .any(|(&(arena, _, _), &count)| arena == rw && count > 0)
+    /// Whether writable arena `rw` has demand its room would not meet once it gave `segments`
+    /// whole segments of `segment_bytes` to its read-only partner, so that the partner evicts its
+    /// own unheld blocks instead of taking them ([`Scheduler::grow_immutable`]). The demand of the
+    /// groups placing pages in `rw`:
+    ///
+    /// - a running request waits for room there: its last step found none and has not been
+    ///   placed since (`ExecutionState::lacked`);
+    /// - a request that ran there and was preempted waits to be readmitted
+    ///   ([`Scheduler::resumable_preempted`], of the requests a step launched): its pages come
+    ///   back to `rw` when it resumes, and a segment taken meanwhile keeps it out;
+    /// - the pages every running request owes through its next block ([`Scheduler::running_owed`]
+    ///   through the end of the block after the one its record or reservation reaches into) are
+    ///   not placed, now and together, by `rw`'s free slots and cells beside pages of the largest
+    ///   of their sizes that fill the segments given ([`Scheduler::room_now_holds`]).
+    ///
+    /// Requests of equal lengths that decode together reach their next blocks at the same step,
+    /// and a page size is short whatever the arena's free bytes when no slot of it is vacant and
+    /// no free run of cells takes it, so the owed pages are asked per page size at slot level,
+    /// beside the cells the segments given take away. A segment the partner takes fills with the
+    /// running requests' published blocks and does not come back before they end.
+    pub(in crate::scheduler) fn writable_unmet(
+        &self,
+        rw: u32,
+        segment_bytes: u64,
+        segments: u64,
+    ) -> bool {
+        let block = self.arenas.block_size.max(1);
+        // The requests that ran and gave way, and wait to be readmitted: not those still to be
+        // admitted for the first time, nor those whose blocks load from the host tier.
+        let readmitting: Vec<RequestId> = self
+            .resumable_preempted()
+            .into_iter()
+            .filter(|id| self.requests.get(id).is_some_and(|entry| entry.cursor.seen))
+            .collect();
+        let mut wanted = Places::default();
+        for index in 0..self.groups.len() {
+            if !self.group_places_in(index, rw) {
+                continue;
+            }
+            let homed = |request: &RequestId| self.requests.homes.get(request) == Some(&index);
+            let waiting = self.exec.lacked.iter().any(|(request, pages)| {
+                homed(request)
+                    && pages
+                        .iter()
+                        .any(|(&(arena, _, _), &count)| arena == rw && count > 0)
+            });
+            if waiting || readmitting.iter().any(homed) {
+                return true;
+            }
+            let (owed, _) = self.running_owed(index, None, |record, reserved| {
+                record.max(reserved).next_multiple_of(block) + 1
+            });
+            for (&size, &pages) in owed.iter() {
+                if size.0 == rw && pages > 0 {
+                    wanted.add(size, pages);
+                }
+            }
+        }
+        // The largest page size owed stands for the segments given: pages of it that fill them.
+        let Some(largest) = wanted
+            .iter()
+            .map(|(&size, _)| size)
+            .max_by_key(|size| size.1)
+        else {
+            return false;
+        };
+        let given = segments
+            .saturating_mul(segment_bytes)
+            .div_ceil(largest.1.max(1));
+        wanted.add(largest, given);
+        !self.room_now_holds(&wanted)
+    }
+
+    /// Whether group `index` places pages of any context class in arena `arena`.
+    fn group_places_in(&self, index: usize, arena: u32) -> bool {
+        let Some(group) = self.groups.get(index) else {
+            return false;
+        };
+        self.arenas.contexts.iter().any(|&class| {
+            group
+                .regions(class)
+                .iter()
+                .any(|&region| self.arena(region) == arena)
         })
     }
 
