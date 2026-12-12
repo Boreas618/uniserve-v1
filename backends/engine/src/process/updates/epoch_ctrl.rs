@@ -1432,8 +1432,10 @@ impl EpochLoop {
     ///
     /// It runs on `Lane::Serial`, where the epoch's segments change, while the schedulers serve.
     /// The tail returns to the KV cache, and the switch-time host regions the release attached
-    /// close, when the update ends (`grow_after_update`). An engine with no Storage Server
-    /// session of its own (a peer process) has no KV segments to give back, and is refused.
+    /// close, when the update ends (`grow_after_update`). `devices` may name the GPUs of peer
+    /// processes, whose segments the release gives back through the binding: a peer holds no
+    /// Storage Server session over the epoch's KV cache and asks the scheduler node for its room
+    /// (`generation::make_room`), so an engine with no such session is refused here.
     pub(in crate::process) fn own_room(
         &mut self,
         devices: std::collections::BTreeMap<[u8; 16], u64>,
