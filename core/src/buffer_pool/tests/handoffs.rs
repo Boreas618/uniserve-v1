@@ -5789,7 +5789,7 @@ fn setup_move_under_import() -> (MoveUnderImport, crate::buffer_pool::Move) {
     let work = state.pool.import_work((importer_queue, copy)).unwrap();
     let region = state.pool.region_name(kv1).to_owned();
     assert_eq!(work.pages.len(), 1);
-    assert_eq!(work.pages[0].3, vec![(region, old.offset, PAGE)]);
+    assert_eq!(work.pages[0].3, vec![(0, vec![(region, old.offset, PAGE)])]);
     state.copy = copy;
 
     (state, token)
