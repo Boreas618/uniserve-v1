@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use engine::batch::ScheduleOutput;
-use engine::scheduler::{BoundMode, Bounded, Message, Output};
+use engine::scheduler::{BoundMode, Bounded, Message, Output, Reservations};
 use hlse_core::contexts::ContextDecl;
 use proto::request::{Event, FinishReason, Lend, MigrationCause, RequestId};
 use storage::Key;
@@ -549,7 +549,10 @@ fn a_drain_s_reply_waits_until_the_importer_returns_its_lend() {
         region,
         0,
         None,
-        BoundMode::Reclaim { yields: None },
+        BoundMode::Reclaim {
+            yields: None,
+            reservations: Reservations::default(),
+        },
         reply,
     ));
     harness.run_until(20, |_| !held.is_empty());

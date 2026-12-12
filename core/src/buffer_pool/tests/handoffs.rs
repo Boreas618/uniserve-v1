@@ -1093,6 +1093,7 @@ fn a_store_to_the_remote_store_is_responded_to_when_the_connector_has_put_the_ke
             group: PREFILL,
             keys: vec![key(7)],
             tier: Medium::Host,
+            reservation: None,
         },
     );
     fixture.finish(store, true);
@@ -1103,6 +1104,7 @@ fn a_store_to_the_remote_store_is_responded_to_when_the_connector_has_put_the_ke
             group: PREFILL,
             keys: vec![key(7), key(9)],
             tier: Medium::Remote,
+            reservation: None,
         },
     );
     assert_eq!(fixture.response(put), None);
@@ -1129,6 +1131,7 @@ fn a_store_to_the_remote_store_is_responded_to_when_the_connector_has_put_the_ke
         group: PREFILL,
         keys: vec![key(7)],
         tier: Medium::Remote,
+        reservation: None,
     };
     assert_eq!(
         fixture.ask(again),
@@ -4441,7 +4444,13 @@ fn a_swapped_lend_is_imported_from_host_memory() {
     };
     assert_eq!(fixture.ask(lend), Some(Completion::Done));
 
-    let swap = fixture.submit(QUEUE, Request::SwapOut { owner: OwnerId(1) });
+    let swap = fixture.submit(
+        QUEUE,
+        Request::SwapOut {
+            owner: OwnerId(1),
+            reservations: Vec::new(),
+        },
+    );
     let Some(Completion::Copy {
         group,
         keys,
@@ -4538,7 +4547,13 @@ fn a_swapped_lend_states_its_host_blocks_on_its_lent_line() {
         after: Vec::new(),
     };
     assert_eq!(fixture.ask(lend), Some(Completion::Done));
-    let swap = fixture.submit(QUEUE, Request::SwapOut { owner: OwnerId(1) });
+    let swap = fixture.submit(
+        QUEUE,
+        Request::SwapOut {
+            owner: OwnerId(1),
+            reservations: Vec::new(),
+        },
+    );
     assert!(matches!(
         fixture.response(swap),
         Some(Completion::Copy { .. })
@@ -4591,7 +4606,13 @@ fn swapped_lends_share_one_host_copy_of_a_shared_block() {
         assert_eq!(fixture.ask(lend), Some(Completion::Done));
     }
 
-    let first = fixture.submit(QUEUE, Request::SwapOut { owner: OwnerId(2) });
+    let first = fixture.submit(
+        QUEUE,
+        Request::SwapOut {
+            owner: OwnerId(2),
+            reservations: Vec::new(),
+        },
+    );
     assert!(matches!(
         fixture.response(first),
         Some(Completion::Copy { .. })
@@ -4600,7 +4621,10 @@ fn swapped_lends_share_one_host_copy_of_a_shared_block() {
     assert_eq!(fixture.free(HOST), host - 1);
 
     assert_eq!(
-        fixture.ask(Request::SwapOut { owner: OwnerId(3) }),
+        fixture.ask(Request::SwapOut {
+            owner: OwnerId(3),
+            reservations: Vec::new(),
+        }),
         Some(Completion::Done)
     );
     assert_eq!(
@@ -4608,6 +4632,52 @@ fn swapped_lends_share_one_host_copy_of_a_shared_block() {
         host - 1,
         "the second swap mounts the first one's copy"
     );
+}
+
+/// A swap takes the host units of the reservation it names for its class, which a swap naming
+/// none cannot take: with the region's one unit reserved, the unreserved swap is short of room
+/// and the reserved one copies.
+#[test]
+fn a_swap_takes_the_units_of_the_reservation_it_names() {
+    let mut fixture = Fixture::with_host_units(1);
+    fixture.cached(1, 7);
+    fixture.attach(2, PREFILL);
+    assert!(matches!(
+        fixture.pin(2, 0, &[7]),
+        Some(Completion::Pinned { .. })
+    ));
+    let lend = Request::Lend {
+        owner: OwnerId(2),
+        lease: 1_000,
+        after: Vec::new(),
+    };
+    assert_eq!(fixture.ask(lend), Some(Completion::Done));
+    let reservation = match fixture.pool.reserve_host(QUEUE.0, HOST, 1) {
+        Ok(crate::buffer_pool::Reserved::Granted(number)) => number,
+        other => panic!("the host region's unit is reservable, got {other:?}"),
+    };
+
+    assert!(matches!(
+        fixture.ask(Request::SwapOut {
+            owner: OwnerId(2),
+            reservations: Vec::new(),
+        }),
+        Some(Completion::Shortage { .. })
+    ));
+    let swap = fixture.submit(
+        QUEUE,
+        Request::SwapOut {
+            owner: OwnerId(2),
+            reservations: vec![(0, reservation)],
+        },
+    );
+    assert!(matches!(
+        fixture.response(swap),
+        Some(Completion::Copy { .. })
+    ));
+    assert_eq!(fixture.finish(swap, true), Some(Completion::Done));
+    assert_eq!(fixture.free(HOST), 0);
+    fixture.checked();
 }
 
 /// A swap names a lent owner nothing reads: an owner that is not lent is refused, as is a lend an
@@ -4619,7 +4689,10 @@ fn a_swap_is_refused_for_an_owner_that_is_not_lent_or_whose_lend_is_read() {
     fixture.attach(1, PREFILL);
     fixture.allocate(1, 0, 2);
     assert_eq!(
-        fixture.ask(Request::SwapOut { owner: OwnerId(1) }),
+        fixture.ask(Request::SwapOut {
+            owner: OwnerId(1),
+            reservations: Vec::new(),
+        }),
         Some(Completion::Refused {
             cause: Cause::Owner
         })
@@ -4633,7 +4706,10 @@ fn a_swap_is_refused_for_an_owner_that_is_not_lent_or_whose_lend_is_read() {
     assert_eq!(fixture.ask(lend), Some(Completion::Done));
     // One host unit holds one of the two copies: the swap takes none.
     assert_eq!(
-        fixture.ask(Request::SwapOut { owner: OwnerId(1) }),
+        fixture.ask(Request::SwapOut {
+            owner: OwnerId(1),
+            reservations: Vec::new(),
+        }),
         Some(Completion::Shortage {
             owner: Some(OwnerId(1)),
             rollback_pages: Vec::new()
@@ -4646,7 +4722,10 @@ fn a_swap_is_refused_for_an_owner_that_is_not_lent_or_whose_lend_is_read() {
     let id = fixture.submit(QUEUE, import(2, 0, 2, 1));
     assert_eq!(drain_started(&mut fixture.pool), [(QUEUE, id)]);
     assert_eq!(
-        fixture.ask(Request::SwapOut { owner: OwnerId(1) }),
+        fixture.ask(Request::SwapOut {
+            owner: OwnerId(1),
+            reservations: Vec::new(),
+        }),
         Some(Completion::Refused { cause: Cause::Copy })
     );
 }
@@ -4668,7 +4747,13 @@ fn a_take_of_a_swapped_lend_takes_no_host_block() {
         after: Vec::new(),
     };
     assert_eq!(fixture.ask(lend), Some(Completion::Done));
-    let swap = fixture.submit(QUEUE, Request::SwapOut { owner: OwnerId(1) });
+    let swap = fixture.submit(
+        QUEUE,
+        Request::SwapOut {
+            owner: OwnerId(1),
+            reservations: Vec::new(),
+        },
+    );
     assert!(matches!(
         fixture.response(swap),
         Some(Completion::Copy { .. })

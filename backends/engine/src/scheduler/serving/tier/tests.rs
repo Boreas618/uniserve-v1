@@ -23,7 +23,7 @@ use crate::batch::{
     TimingCounters,
 };
 use crate::scheduler::types::tests::{built_in, capacity, tuned};
-use crate::scheduler::{Executor, KeepFailure, Message, Scheduler, StoreLoss};
+use crate::scheduler::{Executor, KeepFailure, Message, Reservations, Scheduler, StoreLoss};
 use hlse_core::contexts::ContextDecl;
 
 const PAGE: u64 = 4096;
@@ -657,6 +657,7 @@ fn a_closed_switch_host_serves_its_blocks_until_none_is_left() {
     sched.apply(Message::DemoteUnheld(
         0,
         cached(0, 0, [key_cached]),
+        Reservations::default(),
         demoted_tx,
     ));
     sched.step();
@@ -763,6 +764,7 @@ fn detach_host_drops_switch_classes_aborts_queued_stores_and_forgets_tier() {
     sched.apply(Message::DemoteUnheld(
         0,
         cached(0, 0, [gpu_a, gpu_b]),
+        Reservations::default(),
         demote_tx,
     ));
     sched.pair.post().unwrap();
@@ -1074,7 +1076,12 @@ fn background_store_copy_piggybacks_on_active_decode_and_carries_when_idle() {
     let _ = drain_requests(&mut pool);
 
     let (demote_tx, _demote_rx) = crossbeam_channel::bounded(1);
-    sched.apply(Message::DemoteUnheld(0, cached(0, 0, [key]), demote_tx));
+    sched.apply(Message::DemoteUnheld(
+        0,
+        cached(0, 0, [key]),
+        Reservations::default(),
+        demote_tx,
+    ));
     sched.step();
     let store_id = drain_requests(&mut pool)
         .into_iter()
@@ -1523,12 +1530,14 @@ fn demote_unheld_and_tail_demand_filter_superseded_and_partial_blocks() {
     sched.apply(Message::DemoteUnheld(
         0,
         cached(0, 0, [kv_tail]),
+        Reservations::default(),
         demote0_tx,
     ));
     let (demote_tx, demote_rx) = crossbeam_channel::bounded(1);
     sched.apply(Message::DemoteUnheld(
         1,
         cached(0, 1, [snap_live, snap_superseded]),
+        Reservations::default(),
         demote_tx,
     ));
     sched.step();
@@ -1628,6 +1637,7 @@ fn demote_unheld_and_tail_demand_filter_superseded_and_partial_blocks() {
     sched_nohost.apply(Message::DemoteUnheld(
         1,
         cached(0, 1, [snap_live_2, snap_superseded_2]),
+        Reservations::default(),
         demote_tx2,
     ));
     sched_nohost.step();
@@ -1808,6 +1818,7 @@ fn demote_unheld_offloads_large_batch_within_copy_budget() {
     sched.apply(Message::DemoteUnheld(
         0,
         cached(0, 0, keys.iter().copied()),
+        Reservations::default(),
         demote_tx,
     ));
     assert!(
@@ -1994,6 +2005,7 @@ fn demote_unheld_reports_host_shortage_and_preserves_the_entire_device_batch() {
     sched.apply(Message::DemoteUnheld(
         0,
         cached(0, 0, keys.iter().copied()),
+        Reservations::default(),
         demote_tx,
     ));
     sched.pair.post().unwrap();
@@ -2057,6 +2069,7 @@ fn demote_unheld_reports_host_shortage_and_preserves_the_entire_device_batch() {
     sched.apply(Message::DemoteUnheld(
         0,
         cached(0, 0, keys.iter().copied()),
+        Reservations::default(),
         tx,
     ));
     sched.pair.post().unwrap();
@@ -2677,12 +2690,14 @@ fn store_shortage_fast_circuits_only_the_failing_group_bucket() {
     sched.apply(Message::DemoteUnheld(
         0,
         cached(0, 0, [g0_a, g0_b]),
+        Reservations::default(),
         demote_tx0,
     ));
     let (demote_tx1, _demote_rx1) = crossbeam_channel::bounded(1);
     sched.apply(Message::DemoteUnheld(
         1,
         cached(1, 0, [g1_a, g1_b]),
+        Reservations::default(),
         demote_tx1,
     ));
     sched.pair.post().unwrap();
@@ -3074,9 +3089,19 @@ fn concurrent_multi_region_demote_unheld_shared_key_settles_both_regions() {
     // Concurrently trigger `DemoteUnheld` on region 0 then region 1 while the host `Store` for
     // `shared_key` is still in flight.
     let (tx0, rx0) = crossbeam_channel::bounded(1);
-    sched.apply(Message::DemoteUnheld(0, cached(0, 0, [shared_key]), tx0));
+    sched.apply(Message::DemoteUnheld(
+        0,
+        cached(0, 0, [shared_key]),
+        Reservations::default(),
+        tx0,
+    ));
     let (tx1, rx1) = crossbeam_channel::bounded(1);
-    sched.apply(Message::DemoteUnheld(1, cached(1, 0, [shared_key]), tx1));
+    sched.apply(Message::DemoteUnheld(
+        1,
+        cached(1, 0, [shared_key]),
+        Reservations::default(),
+        tx1,
+    ));
     sched.pair.post().unwrap();
 
     assert!(rx0.try_recv().is_err(), "region 0 waits for host store");
@@ -3163,13 +3188,18 @@ fn demote_unheld_joining_other_region_write_through_store_preserves_other_region
                 .tier
                 .storing
                 .get(&shared_key)
-                .is_some_and(|s| s.block() == block_a && !s.demotes()),
+                .is_some_and(|s| s.store.block() == block_a && !s.store.demotes()),
             "g0 write-through store must be in flight with demotes=false"
         );
 
         // Concurrently issue `DemoteUnheld` on `region 1` (`block_b`) joining the in-flight store.
         let (tx1, rx1) = crossbeam_channel::bounded(1);
-        sched.apply(Message::DemoteUnheld(1, cached(1, 0, [shared_key]), tx1));
+        sched.apply(Message::DemoteUnheld(
+            1,
+            cached(1, 0, [shared_key]),
+            Reservations::default(),
+            tx1,
+        ));
         sched.pair.post().unwrap();
         assert!(rx1.try_recv().is_err(), "region 1 waits for shared store");
 
@@ -3240,6 +3270,7 @@ fn incremental_demote_unheld_wave_pacing() {
     sched.apply(Message::DemoteUnheld(
         0,
         cached(0, 0, keys.iter().copied()),
+        Reservations::default(),
         demote_tx,
     ));
     sched.pair.post().unwrap();
@@ -3623,5 +3654,305 @@ fn host_load_protects_resident_prefix_from_publish_eviction_and_expands_ro() {
     assert_eq!(
         view.computed, 112,
         "request 1 must hit all 4 resident + 3 loaded blocks (112 tokens), not 0"
+    );
+}
+
+/// A hybrid scheduler with a switch host region attached for class 0 and the class-0 blocks
+/// `keys` cached on group 0's device, none of them on the host, held by no request.
+fn switch_host_with_cached(keys: &[Key]) -> (Scheduler, QueuePair) {
+    let (mut sched, mut pool, _, _) = make_hybrid_scheduler();
+    finish_listing(&mut sched, &mut pool, Vec::new());
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::AttachHost(vec![0], None, tx));
+    sched.step();
+    assert_eq!(rx.try_recv(), Ok(()));
+    sched.apply(Message::Relist);
+    finish_listing(
+        &mut sched,
+        &mut pool,
+        keys.iter().map(|&key| (key, 0, 16, 0, 1, 0)).collect(),
+    );
+    (sched, pool)
+}
+
+/// Paces host-tier copies to one class-0 block in flight per group.
+fn one_block_copy_budget(sched: &mut Scheduler) {
+    let block_bytes = sched.class_block_bytes(0);
+    let mut tuning = (*sched.policy.tuning.load_full()).clone();
+    tuning.copy_budget = Some(block_bytes);
+    sched.policy.tuning.store(Arc::new(tuning));
+    sched.policy.budget.copy_budget = block_bytes;
+}
+
+/// The host-tier stores among `requests`: `(request, keys, reservation)` each.
+fn host_stores(
+    requests: &[(PoolRequestId, PoolRequest)],
+) -> Vec<(PoolRequestId, Vec<Key>, Option<u64>)> {
+    requests
+        .iter()
+        .filter_map(|(id, request)| match request {
+            PoolRequest::Store {
+                keys,
+                tier: Medium::Host,
+                reservation,
+                ..
+            } => Some((*id, keys.clone(), *reservation)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Has the write policy store `keys` to the host tier, each taking unreserved units.
+fn write_through(sched: &mut Scheduler, keys: &[Key]) {
+    for key in keys {
+        let block = sched.blocks.catalogue.id_of(key).expect("block is cached");
+        sched.take(hlse_core::serving::Input::Store { block });
+    }
+    sched.perform();
+    sched.flush_stores();
+    sched.pair.post().unwrap();
+}
+
+/// A reclaim's demotion stores its blocks under the reservation the engine made for them, in
+/// stores apart from those taking unreserved units: a block whose unreserved store still waits
+/// unsubmitted moves under the reservation, and the store already submitted keeps its own.
+#[test]
+fn demote_unheld_stores_under_its_reservation_apart_from_unreserved_stores() {
+    let (a, b, c) = (Key([0x61; 32]), Key([0x62; 32]), Key([0x63; 32]));
+    let (mut sched, mut pool) = switch_host_with_cached(&[a, b, c]);
+    one_block_copy_budget(&mut sched);
+
+    // The write policy stores `a` and `b`: `a`'s copy is submitted, `b`'s waits behind it.
+    write_through(&mut sched, &[a, b]);
+    let stores = host_stores(&drain_requests(&mut pool));
+    assert_eq!(stores.len(), 1, "{stores:?}");
+    let (store_a, keys, reservation) = stores[0].clone();
+    assert_eq!((keys, reservation), (vec![a], None));
+
+    // The reclaim keeps `b` and `c` under reservation 7 of class 0's region.
+    let (demoted_tx, demoted_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::DemoteUnheld(
+        0,
+        cached(0, 0, [b, c]),
+        Reservations::new(vec![(0, 7)]),
+        demoted_tx,
+    ));
+    sched.step();
+    assert!(host_stores(&drain_requests(&mut pool)).is_empty());
+
+    // Each copy that ends makes room for the next, and every copy of the reclaim's blocks names
+    // its reservation.
+    push_completion(&mut pool, store_a, Completion::Stored { keys: vec![a] });
+    sched.step();
+    let stores = host_stores(&drain_requests(&mut pool));
+    assert_eq!(stores.len(), 1, "{stores:?}");
+    let (store_b, keys, reservation) = stores[0].clone();
+    assert_eq!((keys, reservation), (vec![b], Some(7)));
+
+    push_completion(&mut pool, store_b, Completion::Stored { keys: vec![b] });
+    sched.step();
+    let stores = host_stores(&drain_requests(&mut pool));
+    assert_eq!(stores.len(), 1, "{stores:?}");
+    let (store_c, keys, reservation) = stores[0].clone();
+    assert_eq!((keys, reservation), (vec![c], Some(7)));
+
+    push_completion(&mut pool, store_c, Completion::Stored { keys: vec![c] });
+    sched.step();
+    let demoted = demoted_rx
+        .try_recv()
+        .expect("the demotion ends with its stores");
+    assert_eq!((demoted.blocks, demoted.unkept), (2, None));
+}
+
+/// A reclaim that reaches a block whose unreserved store is already submitted waits for that
+/// store: a copy the host then holds counts as kept, and a store that ended without one is
+/// followed by one store of the block under the reclaim's reservation.
+#[test]
+fn demote_unheld_waits_on_a_submitted_unreserved_store_and_stores_again_if_it_fails() {
+    for succeed in [true, false] {
+        let a = Key([0x71; 32]);
+        let (mut sched, mut pool) = switch_host_with_cached(&[a]);
+        write_through(&mut sched, &[a]);
+        let stores = host_stores(&drain_requests(&mut pool));
+        assert_eq!(stores.len(), 1, "{stores:?}");
+        let (store_a, _, reservation) = stores[0].clone();
+        assert_eq!(reservation, None);
+
+        let (demoted_tx, demoted_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::DemoteUnheld(
+            0,
+            cached(0, 0, [a]),
+            Reservations::new(vec![(0, 7)]),
+            demoted_tx,
+        ));
+        sched.step();
+        assert!(
+            host_stores(&drain_requests(&mut pool)).is_empty(),
+            "the reclaim waits for the store under way"
+        );
+
+        let answer = if succeed {
+            Completion::Stored { keys: vec![a] }
+        } else {
+            Completion::Shortage {
+                owner: None,
+                rollback_pages: Vec::new(),
+            }
+        };
+        push_completion(&mut pool, store_a, answer);
+        sched.step();
+        let stores = host_stores(&drain_requests(&mut pool));
+        if succeed {
+            assert!(stores.is_empty(), "{stores:?}");
+        } else {
+            assert!(demoted_rx.try_recv().is_err());
+            assert_eq!(stores.len(), 1, "{stores:?}");
+            let (again, keys, reservation) = stores[0].clone();
+            assert_eq!((keys, reservation), (vec![a], Some(7)));
+            push_completion(&mut pool, again, Completion::Stored { keys: vec![a] });
+            sched.step();
+        }
+        let demoted = demoted_rx
+            .try_recv()
+            .expect("the demotion ends once the block is kept");
+        assert_eq!(
+            (demoted.blocks, demoted.unkept),
+            (1, None),
+            "succeed={succeed}"
+        );
+    }
+}
+
+/// A store that took unreserved units and failed ends alone: eviction pressure's demotion of
+/// its block falls back to evicting the device copy, while the next unreserved store of the
+/// same group and class and a reclaim's reserved store both still reach the pool.
+#[test]
+fn a_failed_unreserved_store_drops_no_other_store() {
+    use super::super::reserve::EvictOutcome;
+    let (a, b, c) = (Key([0x81; 32]), Key([0x82; 32]), Key([0x83; 32]));
+    let (mut sched, mut pool) = switch_host_with_cached(&[a, b, c]);
+    one_block_copy_budget(&mut sched);
+
+    // Eviction pressure demotes `a` and `b`: `a`'s copy is submitted, `b`'s waits behind it.
+    for key in [a, b] {
+        let block = sched.blocks.catalogue.id_of(&key).unwrap();
+        assert_eq!(sched.evict_or_demote_block(block), EvictOutcome::Demoting);
+    }
+    sched.flush_stores();
+    sched.pair.post().unwrap();
+    let stores = host_stores(&drain_requests(&mut pool));
+    assert_eq!(stores.len(), 1, "{stores:?}");
+    let (store_a, keys, _) = stores[0].clone();
+    assert_eq!(keys, vec![a]);
+
+    // A reclaim keeps `c` under reservation 7; its copy waits behind `a`'s.
+    let (demoted_tx, demoted_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::DemoteUnheld(
+        0,
+        cached(0, 0, [c]),
+        Reservations::new(vec![(0, 7)]),
+        demoted_tx,
+    ));
+    sched.step();
+    assert!(host_stores(&drain_requests(&mut pool)).is_empty());
+
+    // The host region has no unreserved unit left for `a`.
+    push_completion(
+        &mut pool,
+        store_a,
+        Completion::Shortage {
+            owner: None,
+            rollback_pages: Vec::new(),
+        },
+    );
+    sched.step();
+    let requests = drain_requests(&mut pool);
+    let evicted: Vec<Key> = requests
+        .iter()
+        .filter_map(|(_, request)| match request {
+            PoolRequest::Evict { keys } => Some(keys.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(evicted.contains(&a), "{requests:?}");
+    assert!(!evicted.contains(&b), "{requests:?}");
+    let stores = host_stores(&requests);
+    assert_eq!(stores.len(), 1, "{stores:?}");
+    let (store_b, keys, reservation) = stores[0].clone();
+    assert_eq!((keys, reservation), (vec![b], None));
+
+    push_completion(&mut pool, store_b, Completion::Stored { keys: vec![b] });
+    sched.step();
+    let stores = host_stores(&drain_requests(&mut pool));
+    assert_eq!(stores.len(), 1, "{stores:?}");
+    let (store_c, keys, reservation) = stores[0].clone();
+    assert_eq!((keys, reservation), (vec![c], Some(7)));
+    push_completion(&mut pool, store_c, Completion::Stored { keys: vec![c] });
+    sched.step();
+    let demoted = demoted_rx.try_recv().expect("the reclaim's store ended");
+    assert_eq!((demoted.blocks, demoted.unkept), (1, None));
+}
+
+/// The blocks the scheduler forgets from the host tier have their host copies dropped: once a
+/// switch host region's class is detached, the scheduler no longer serves the copies the region
+/// holds, and the pool is asked to evict them.
+#[test]
+fn forgotten_host_tier_blocks_have_their_host_copies_evicted() {
+    let (hosted, cached) = (Key([0xA1; 32]), Key([0xA2; 32]));
+    let (mut sched, mut pool, _, _) = make_hybrid_scheduler();
+    finish_listing(&mut sched, &mut pool, Vec::new());
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::AttachHost(vec![0], None, tx));
+    assert_eq!(rx.try_recv(), Ok(()));
+    finish_listing(
+        &mut sched,
+        &mut pool,
+        vec![(hosted, 0, 16, 0, 0, 1), (cached, 0, 16, 0, 1, 0)],
+    );
+    assert_eq!(sched.serving.contexts().tier_blocks().count(), 1);
+
+    let (detached_tx, detached_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::DetachHost(vec![0], detached_tx));
+    assert_eq!(detached_rx.try_recv(), Ok(()));
+    sched.step();
+
+    let evicted: Vec<Key> = drain_requests(&mut pool)
+        .into_iter()
+        .filter_map(|(_, request)| match request {
+            PoolRequest::EvictHost { keys } => Some(keys),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(sched.serving.contexts().tier_blocks().count(), 0);
+    assert_eq!(
+        evicted,
+        vec![hosted],
+        "only the host copy the scheduler forgot is evicted"
+    );
+}
+
+/// A switch host region attached anew may already hold copies an earlier epoch of the same
+/// layout stored under its name: the scheduler asks the pool for its catalogue, and a block the
+/// listing states only the host holds becomes a host-tier block a request can load.
+#[test]
+fn attaching_a_switch_host_learns_the_copies_its_region_already_holds() {
+    let key = Key([0x91; 32]);
+    let (mut sched, mut pool, _, _) = make_hybrid_scheduler();
+    finish_listing(&mut sched, &mut pool, Vec::new());
+
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::AttachHost(vec![0], None, tx));
+    assert_eq!(rx.try_recv(), Ok(()));
+    finish_listing(&mut sched, &mut pool, vec![(key, 0, 16, 0, 0, 1)]);
+
+    assert!(
+        sched
+            .serving
+            .contexts()
+            .tier_blocks()
+            .any(|(digest, _)| digest.0 == key.0),
+        "the copy the region held must be learned as a host-tier block"
     );
 }

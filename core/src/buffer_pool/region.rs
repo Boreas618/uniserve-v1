@@ -1306,6 +1306,112 @@ pub(crate) fn runs_total(s: &Vec<Run>, Ghost(region_id): Ghost<u8>, Ghost(lo): G
     sum
 }
 
+/// A reservation of a host region's free units: the units one session set aside for the stores
+/// of one operation (a reclaim's demotion, a request's swap out), which only stores naming the
+/// reservation take. `units` is what the reservation still holds; each reserved store takes its
+/// units from it, and its end returns what is left to the unreserved free units.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
+pub(crate) struct Reservation {
+    /// The pool-wide number the reservation was issued under.
+    pub(crate) id: u64,
+    /// The session whose stores may take its units.
+    pub(crate) session: u32,
+    /// The free units it still holds.
+    pub(crate) units: u32,
+}
+
+/// Total units the reservations of `s` still hold.
+pub(crate) open spec fn reserved_sum(s: Seq<Reservation>) -> int
+    decreases s.len(),
+{
+    if s.len() == 0 {
+        0
+    } else {
+        reserved_sum(s.drop_last()) + s.last().units as int
+    }
+}
+
+/// Appending a reservation adds its units.
+pub(crate) proof fn lemma_reserved_sum_push(s: Seq<Reservation>, r: Reservation)
+    ensures
+        reserved_sum(s.push(r)) == reserved_sum(s) + r.units as int,
+{
+    assert(s.push(r).drop_last() =~= s);
+}
+
+/// The units of reservations are never negative in sum.
+pub(crate) proof fn lemma_reserved_sum_nonneg(s: Seq<Reservation>)
+    ensures
+        reserved_sum(s) >= 0,
+    decreases s.len(),
+{
+    if s.len() > 0 {
+        lemma_reserved_sum_nonneg(s.drop_last());
+    }
+}
+
+/// Replacing the reservation at `i` changes the sum by the difference of their units.
+pub(crate) proof fn lemma_reserved_sum_update(s: Seq<Reservation>, i: int, r: Reservation)
+    requires
+        0 <= i < s.len(),
+    ensures
+        reserved_sum(s.update(i, r)) == reserved_sum(s) - s[i].units as int + r.units as int,
+    decreases s.len(),
+{
+    if i == s.len() - 1 {
+        assert(s.update(i, r).drop_last() =~= s.drop_last());
+    } else {
+        assert(s.update(i, r).drop_last() =~= s.drop_last().update(i, r));
+        lemma_reserved_sum_update(s.drop_last(), i, r);
+    }
+}
+
+/// Removing the reservation at `i` takes its units out of the sum.
+pub(crate) proof fn lemma_reserved_sum_remove(s: Seq<Reservation>, i: int)
+    requires
+        0 <= i < s.len(),
+    ensures
+        reserved_sum(s.remove(i)) == reserved_sum(s) - s[i].units as int,
+        s[i].units as int <= reserved_sum(s),
+    decreases s.len(),
+{
+    if i == s.len() - 1 {
+        assert(s.remove(i) =~= s.drop_last());
+        lemma_reserved_sum_nonneg(s.drop_last());
+    } else {
+        assert(s.remove(i).drop_last() =~= s.drop_last().remove(i));
+        assert(s.remove(i).last() == s.last());
+        lemma_reserved_sum_remove(s.drop_last(), i);
+    }
+}
+
+/// A prefix of the reservations holds no more than all of them.
+pub(crate) proof fn lemma_reserved_sum_prefix_le(s: Seq<Reservation>, i: int)
+    requires
+        0 <= i <= s.len(),
+    ensures
+        reserved_sum(s.subrange(0, i)) <= reserved_sum(s),
+    decreases s.len(),
+{
+    if i == s.len() {
+        assert(s.subrange(0, i) =~= s);
+    } else {
+        assert(s.drop_last().subrange(0, i) =~= s.subrange(0, i));
+        lemma_reserved_sum_prefix_le(s.drop_last(), i);
+    }
+}
+
+/// The first `i + 1` reservations hold those of the first `i` and the `i`-th.
+pub(crate) proof fn lemma_reserved_sum_prefix(s: Seq<Reservation>, i: int)
+    requires
+        0 <= i < s.len(),
+    ensures
+        reserved_sum(s.subrange(0, i + 1)) == reserved_sum(s.subrange(0, i)) + s[i].units as int,
+{
+    assert(s.subrange(0, i + 1).drop_last() =~= s.subrange(0, i));
+}
+
 #[derive(Debug)]
 #[cfg_attr(not(verus_keep_ghost), derive(Clone))]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
@@ -1344,6 +1450,16 @@ pub(crate) struct Region {
     /// whenever an open session acquires a lease. Active-lessee arenas synchronize shrinks
     /// strictly via explicit `Request::SetTarget -> Completion::Resized` handshakes.
     pub(crate) target_units: Option<u32>,
+    /// The reservations of the region's free units ([`Reservation`]), each set aside for the
+    /// stores of one operation of one session. Only a host region of one unit a block holds any.
+    /// An image leaves both fields out while the region holds none: they are the last of the
+    /// region's, which a positional image of a format before reservations ends without.
+    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default, skip_serializing_if = "Vec::is_empty"))]
+    pub(crate) reserved: Vec<Reservation>,
+    /// Cached sum of the units `reserved` still holds; never above `free_units`, so every
+    /// reservation can take its units whatever the stores without a reservation took.
+    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default, skip_serializing_if = "crate::buffer_pool::image::is_zero"))]
+    pub(crate) reserved_units: u32,
 }
 
 impl Region {
@@ -1357,6 +1473,8 @@ impl Region {
         &&& self.free_units as int == runs_sum(self.free@)
         &&& self.units as int + runs_sum(self.outside@) == self.span.1 as int - self.span.0 as int
         &&& self.free_units <= self.units
+        &&& self.reserved_units as int == reserved_sum(self.reserved@)
+        &&& self.reserved_units <= self.free_units
     }
 
     /// Set of free units in this region.
@@ -1486,8 +1604,11 @@ impl Region {
             free_units: units,
             immutable_partner: None,
             target_units: None,
+            reserved: Vec::new(),
+            reserved_units: 0,
         };
         proof {
+            assert(res.reserved@ =~= Seq::<Reservation>::empty());
             if units > 0 {
                 lemma_runs_sum_single(res.free@[0]);
             }
@@ -1604,6 +1725,29 @@ impl Region {
         if units as u64 + outside_units as u64 != (span.1 - span.0) as u64 || free_units > units {
             return None;
         }
+        // The reservations the image states hold no more than the free units.
+        let reserved = raw.reserved;
+        let mut reserved_units: u32 = 0;
+        let mut k: usize = 0;
+        while k < reserved.len()
+            invariant
+                0 <= k <= reserved@.len(),
+                reserved_units as int == reserved_sum(reserved@.subrange(0, k as int)),
+                reserved_units <= free_units,
+            decreases reserved@.len() - k,
+        {
+            proof {
+                lemma_reserved_sum_prefix(reserved@, k as int);
+            }
+            if reserved[k].units > free_units - reserved_units {
+                return None;
+            }
+            reserved_units = reserved_units + reserved[k].units;
+            k = k + 1;
+        }
+        proof {
+            assert(reserved@.subrange(0, reserved@.len() as int) =~= reserved@);
+        }
         Some(Self {
             id,
             name,
@@ -1621,6 +1765,8 @@ impl Region {
             free_units,
             immutable_partner: None,
             target_units: raw.target_units,
+            reserved,
+            reserved_units,
         })
     }
 
@@ -1719,7 +1865,8 @@ impl Region {
         self.target_units = None;
     }
 
-    /// Shrinks all free units out of the region and marks it closed, returning the freed byte ranges.
+    /// Ends every reservation, shrinks all free units out of the region and marks it closed,
+    /// returning the freed byte ranges.
     pub(crate) fn close(&mut self) -> (left: Vec<(u64, u64)>)
         requires
             old(self).wf(old(self).id),
@@ -1728,6 +1875,7 @@ impl Region {
             final(self).tier == old(self).tier,
             final(self).wf(old(self).id),
             final(self).closed,
+            final(self).reserved_units == 0,
             final(self).free_units == 0,
             final(self).free@.len() == 0,
             final(self).free_set().union(final(self).outside_set()) =~= old(self).free_set().union(old(self).outside_set()),
@@ -1739,6 +1887,11 @@ impl Region {
             final(self).target_units == None,
             forall|k: int| 0 <= k < left@.len() ==> left@[k].0 as int + left@[k].1 as int <= u64::MAX as int,
     {
+        self.reserved = Vec::new();
+        self.reserved_units = 0;
+        proof {
+            assert(self.reserved@ =~= Seq::<Reservation>::empty());
+        }
         let left = self.shrink_from(0);
         self.closed = true;
         self.target_units = None;
@@ -1826,7 +1979,8 @@ impl Region {
         self.outside.as_slice()
     }
 
-    /// Takes a run of `count` units from the free list: the lowest free run that holds it.
+    /// Takes a run of `count` unreserved units from the free list: the lowest free run that
+    /// holds it, as long as the free units past what the reservations hold number `count`.
     pub(crate) fn take(&mut self, count: u32) -> (res: Option<Run>)
         requires
             old(self).wf(old(self).id),
@@ -1834,6 +1988,291 @@ impl Region {
         ensures
             final(self).tier == old(self).tier,
             final(self).wf(old(self).id),
+            final(self).outside@ =~= old(self).outside@,
+            final(self).units == old(self).units,
+            final(self).span == old(self).span,
+            final(self).memory == old(self).memory,
+            final(self).immutable_partner == old(self).immutable_partner,
+            (old(self).free_units as int) - (old(self).reserved_units as int) < count as int ==> res.is_none(),
+            match res {
+                None => {
+                    &&& final(self).free@ =~= old(self).free@
+                    &&& final(self).free_units == old(self).free_units
+                }
+                Some(taken) => {
+                    &&& taken.wf(old(self).id, old(self).span.0, old(self).span.1)
+                    &&& taken.count == count
+                    &&& taken.unit_set().subset_of(old(self).free_set())
+                    &&& final(self).free_set() =~= old(self).free_set().difference(taken.unit_set())
+                    &&& final(self).free_units as int == old(self).free_units as int - count as int
+                }
+            },
+    {
+        if self.free_units - self.reserved_units < count {
+            return None;
+        }
+        self.carve(count)
+    }
+
+    /// Takes `count` units of reservation `id` of session `session`: a run of them from the free
+    /// list, the lowest free run that holds it, which the reservation no longer holds. Fails,
+    /// changing nothing, when the region holds no such reservation, the reservation holds fewer
+    /// than `count` units, or no free run holds `count` units; a store of one unit a block
+    /// reaches the last only past its reservation, as every reserved unit is a free one.
+    pub(crate) fn take_reserved(&mut self, id: u64, session: u32, count: u32) -> (res: Option<Run>)
+        requires
+            old(self).wf(old(self).id),
+            count > 0,
+        ensures
+            final(self).tier == old(self).tier,
+            final(self).wf(old(self).id),
+            final(self).outside@ =~= old(self).outside@,
+            final(self).units == old(self).units,
+            final(self).span == old(self).span,
+            final(self).memory == old(self).memory,
+            final(self).immutable_partner == old(self).immutable_partner,
+            match res {
+                None => {
+                    &&& final(self).free@ =~= old(self).free@
+                    &&& final(self).free_units == old(self).free_units
+                    &&& final(self).reserved_units == old(self).reserved_units
+                }
+                Some(taken) => {
+                    &&& taken.wf(old(self).id, old(self).span.0, old(self).span.1)
+                    &&& taken.count == count
+                    &&& taken.unit_set().subset_of(old(self).free_set())
+                    &&& final(self).free_set() =~= old(self).free_set().difference(taken.unit_set())
+                    &&& final(self).free_units as int == old(self).free_units as int - count as int
+                    &&& final(self).reserved_units as int == old(self).reserved_units as int - count as int
+                }
+            },
+    {
+        let mut found: Option<usize> = None;
+        let mut i: usize = 0;
+        while i < self.reserved.len()
+            invariant_except_break
+                found.is_none(),
+            invariant
+                self.wf(old(self).id),
+                *self == *old(self),
+                0 <= i <= self.reserved@.len(),
+            ensures
+                match found {
+                    Some(idx) => idx < self.reserved@.len(),
+                    None => true,
+                },
+            decreases self.reserved@.len() - i,
+        {
+            if self.reserved[i].id == id && self.reserved[i].session == session {
+                found = Some(i);
+                break;
+            }
+            i = i + 1;
+        }
+        let idx = match found {
+            Some(idx) => idx,
+            None => return None,
+        };
+        let held = self.reserved[idx];
+        if held.units < count {
+            return None;
+        }
+        // The reservation gives the units up first, so the free units it leaves behind still
+        // cover every other reservation once the run is taken.
+        let ghost old_reserved = self.reserved@;
+        proof {
+            lemma_reserved_sum_remove(old_reserved, idx as int);
+            lemma_reserved_sum_update(old_reserved, idx as int, Reservation { units: (held.units - count) as u32, ..held });
+        }
+        self.reserved.set(idx, Reservation { units: held.units - count, ..held });
+        self.reserved_units = self.reserved_units - count;
+        match self.carve(count) {
+            Some(run) => Some(run),
+            None => {
+                proof {
+                    lemma_reserved_sum_update(self.reserved@, idx as int, held);
+                    assert(self.reserved@.update(idx as int, held) =~= old_reserved);
+                }
+                self.reserved.set(idx, held);
+                self.reserved_units = self.reserved_units + count;
+                None
+            }
+        }
+    }
+
+    /// Reserves `count` of the region's unreserved free units under the new reservation `id`
+    /// of session `session` ([`Reservation`]). Changes nothing and returns `false` when fewer
+    /// than `count` free units are unreserved: a reservation is whole or none.
+    pub(crate) fn reserve(&mut self, id: u64, session: u32, count: u32) -> (ok: bool)
+        requires
+            old(self).wf(old(self).id),
+        ensures
+            final(self).tier == old(self).tier,
+            final(self).wf(old(self).id),
+            final(self).state() == old(self).state(),
+            final(self).free@ == old(self).free@,
+            final(self).outside@ == old(self).outside@,
+            final(self).units == old(self).units,
+            final(self).free_units == old(self).free_units,
+            final(self).span == old(self).span,
+            final(self).memory == old(self).memory,
+            final(self).closed == old(self).closed,
+            final(self).immutable_partner == old(self).immutable_partner,
+            final(self).target_units == old(self).target_units,
+            ok <==> (old(self).free_units as int) - (old(self).reserved_units as int) >= count as int,
+    {
+        if self.free_units - self.reserved_units < count {
+            return false;
+        }
+        let entry = Reservation { id, session, units: count };
+        proof {
+            lemma_reserved_sum_push(self.reserved@, entry);
+        }
+        self.reserved.push(entry);
+        self.reserved_units = self.reserved_units + count;
+        true
+    }
+
+    /// Ends reservation `id` of session `session`: the units it still holds return to the
+    /// unreserved free units. Returns them, `None` when the region holds no such reservation.
+    pub(crate) fn end_reservation(&mut self, id: u64, session: u32) -> (res: Option<u32>)
+        requires
+            old(self).wf(old(self).id),
+        ensures
+            final(self).tier == old(self).tier,
+            final(self).wf(old(self).id),
+            final(self).state() == old(self).state(),
+            final(self).free@ == old(self).free@,
+            final(self).outside@ == old(self).outside@,
+            final(self).units == old(self).units,
+            final(self).free_units == old(self).free_units,
+            final(self).span == old(self).span,
+            final(self).memory == old(self).memory,
+            final(self).closed == old(self).closed,
+            final(self).immutable_partner == old(self).immutable_partner,
+            final(self).target_units == old(self).target_units,
+    {
+        let mut i: usize = 0;
+        while i < self.reserved.len()
+            invariant
+                self.wf(old(self).id),
+                *self == *old(self),
+                0 <= i <= self.reserved@.len(),
+            decreases self.reserved@.len() - i,
+        {
+            if self.reserved[i].id == id && self.reserved[i].session == session {
+                let ghost old_reserved = self.reserved@;
+                proof {
+                    lemma_reserved_sum_remove(old_reserved, i as int);
+                }
+                let ended = self.reserved.remove(i);
+                self.reserved_units = self.reserved_units - ended.units;
+                return Some(ended.units);
+            }
+            i = i + 1;
+        }
+        None
+    }
+
+    /// Ends every reservation of session `session` ([`Self::end_reservation`]), as its session
+    /// closes or lets go of the region.
+    pub(crate) fn end_reservations_of(&mut self, session: u32)
+        requires
+            old(self).wf(old(self).id),
+        ensures
+            final(self).tier == old(self).tier,
+            final(self).wf(old(self).id),
+            final(self).state() == old(self).state(),
+            final(self).free@ == old(self).free@,
+            final(self).outside@ == old(self).outside@,
+            final(self).units == old(self).units,
+            final(self).free_units == old(self).free_units,
+            final(self).span == old(self).span,
+            final(self).memory == old(self).memory,
+            final(self).closed == old(self).closed,
+            final(self).immutable_partner == old(self).immutable_partner,
+            final(self).target_units == old(self).target_units,
+    {
+        let mut kept: Vec<Reservation> = Vec::new();
+        let mut kept_units: u32 = 0;
+        let mut i: usize = 0;
+        while i < self.reserved.len()
+            invariant
+                self.wf(old(self).id),
+                self.reserved@ == old(self).reserved@,
+                self.reserved_units == old(self).reserved_units,
+                0 <= i <= self.reserved@.len(),
+                kept_units as int == reserved_sum(kept@),
+                kept_units as int <= reserved_sum(self.reserved@.subrange(0, i as int)),
+            decreases self.reserved@.len() - i,
+        {
+            proof {
+                lemma_reserved_sum_prefix(self.reserved@, i as int);
+                lemma_reserved_sum_prefix_le(self.reserved@, i as int + 1);
+            }
+            let entry = self.reserved[i];
+            if entry.session != session {
+                proof {
+                    lemma_reserved_sum_push(kept@, entry);
+                }
+                kept.push(entry);
+                kept_units = kept_units + entry.units;
+            }
+            i = i + 1;
+        }
+        proof {
+            assert(self.reserved@.subrange(0, self.reserved@.len() as int) =~= self.reserved@);
+        }
+        self.reserved = kept;
+        self.reserved_units = kept_units;
+    }
+
+    /// The free units no reservation holds: what stores without a reservation may take.
+    pub(crate) fn unreserved(&self) -> (res: u32)
+        requires
+            self.wf(self.id),
+        ensures
+            res as int == self.free_units as int - self.reserved_units as int,
+    {
+        self.free_units - self.reserved_units
+    }
+
+    /// Whether the region holds reservation `id` of session `session`.
+    pub(crate) fn holds_reservation(&self, id: u64, session: u32) -> bool {
+        let mut i: usize = 0;
+        while i < self.reserved.len()
+            invariant
+                0 <= i <= self.reserved@.len(),
+            decreases self.reserved@.len() - i,
+        {
+            if self.reserved[i].id == id && self.reserved[i].session == session {
+                return true;
+            }
+            i = i + 1;
+        }
+        false
+    }
+
+    /// The units the region's reservations still hold.
+    pub(crate) fn reserved_units(&self) -> (res: u32)
+        ensures
+            res == self.reserved_units,
+    {
+        self.reserved_units
+    }
+
+    /// Takes a run of `count` units from the free list: the lowest free run that holds it. The
+    /// caller leaves the reservations their units: `count` lies within the unreserved ones.
+    fn carve(&mut self, count: u32) -> (res: Option<Run>)
+        requires
+            old(self).wf(old(self).id),
+            count > 0,
+            old(self).reserved_units as int + count as int <= old(self).free_units as int,
+        ensures
+            final(self).tier == old(self).tier,
+            final(self).wf(old(self).id),
+            final(self).reserved@ == old(self).reserved@,
+            final(self).reserved_units == old(self).reserved_units,
             final(self).outside@ =~= old(self).outside@,
             final(self).units == old(self).units,
             final(self).span == old(self).span,
@@ -1925,12 +2364,15 @@ impl Region {
     fn carve_free_unit(&mut self, idx: usize, unit: u32) -> (row: Run)
         requires
             old(self).wf(old(self).id),
+            old(self).reserved_units < old(self).free_units,
             idx < old(self).free@.len(),
             old(self).free@[idx as int].first <= unit,
             (unit as int) < old(self).free@[idx as int].end_spec(),
         ensures
             final(self).tier == old(self).tier,
             final(self).wf(old(self).id),
+            final(self).reserved@ == old(self).reserved@,
+            final(self).reserved_units == old(self).reserved_units,
             final(self).outside@ =~= old(self).outside@,
             final(self).units == old(self).units,
             final(self).span == old(self).span,
@@ -2026,13 +2468,16 @@ impl Region {
         row
     }
 
-    /// Takes one unit: the one given back last that is still free, otherwise the lowest free one.
+    /// Takes one unreserved unit: the one given back last that is still free, otherwise the
+    /// lowest free one.
     pub(crate) fn take_row(&mut self) -> (res: Option<Run>)
         requires
             old(self).wf(old(self).id),
         ensures
             final(self).tier == old(self).tier,
             final(self).wf(old(self).id),
+            final(self).reserved@ == old(self).reserved@,
+            final(self).reserved_units == old(self).reserved_units,
             final(self).outside@ =~= old(self).outside@,
             final(self).units == old(self).units,
             final(self).span == old(self).span,
@@ -2052,10 +2497,16 @@ impl Region {
                 }
             },
     {
+        if self.free_units - self.reserved_units < 1 {
+            return None;
+        }
         while self.returned.len() > 0
             invariant
                 self.wf(old(self).id),
                 self.tier == old(self).tier,
+                self.reserved@ == old(self).reserved@,
+                self.reserved_units == old(self).reserved_units,
+                self.reserved_units < self.free_units,
                 self.free@ =~= old(self).free@,
                 self.outside@ =~= old(self).outside@,
                 self.units == old(self).units,
@@ -2102,7 +2553,8 @@ impl Region {
             let row = self.carve_free_unit(idx, unit);
             return Some(row);
         }
-        self.take(1)
+        // An unreserved unit is free past the reservations (checked above): carve it.
+        self.carve(1)
     }
 
     /// Returns a run to the free list (R2: only `BufferPool::reclaim` calls this).
@@ -2177,7 +2629,9 @@ impl Region {
     }
 
     /// Shrinks the region to its units below `end`: every free unit at or past `end` leaves
-    /// the region, moving from `free` to `outside` and returning its byte ranges.
+    /// the region, moving from `free` to `outside` and returning its byte ranges. Reserved units
+    /// stay: a free run past `end` whose leaving would take the free units below what the
+    /// reservations hold stays whole, so the shrink never breaks a reservation's promise.
     pub(crate) fn shrink_from(&mut self, end: u32) -> (left: Vec<(u64, u64)>)
         requires
             old(self).wf(old(self).id),
@@ -2188,10 +2642,12 @@ impl Region {
             final(self).span == old(self).span,
             final(self).memory == old(self).memory,
             final(self).immutable_partner == old(self).immutable_partner,
+            final(self).reserved@ == old(self).reserved@,
+            final(self).reserved_units == old(self).reserved_units,
             final(self).free_set().union(final(self).outside_set()) =~= old(self).free_set().union(old(self).outside_set()),
             final(self).units <= old(self).units,
             final(self).units as int - final(self).free_units as int == old(self).units as int - old(self).free_units as int,
-            end == 0 ==> final(self).free_units == 0 && final(self).free@.len() == 0,
+            end == 0 && old(self).reserved_units == 0 ==> final(self).free_units == 0 && final(self).free@.len() == 0,
             forall|k: int| 0 <= k < left@.len() ==> left@[k].0 as int + left@[k].1 as int <= u64::MAX as int,
     {
         let mut left: Vec<(u64, u64)> = Vec::new();
@@ -2232,7 +2688,10 @@ impl Region {
                 self.units <= old(self).units,
                 self.free_units as int == kept_sum as int + runs_sum(self.free@.subrange(i as int, n as int)),
                 self.free_units <= self.units,
-                end == 0 ==> kept@.len() == 0 && kept_sum == 0,
+                self.reserved@ == old(self).reserved@,
+                self.reserved_units == old(self).reserved_units,
+                self.reserved_units <= self.free_units,
+                end == 0 && old(self).reserved_units == 0 ==> kept@.len() == 0 && kept_sum == 0,
                 forall|k: int| 0 <= k < left@.len() ==> left@[k].0 as int + left@[k].1 as int <= u64::MAX as int,
                 // preserve unrelated fields
             decreases n - i,
@@ -2258,7 +2717,18 @@ impl Region {
                 };
             }
 
-            if !Self::lies_past(&run, end) {
+            // The units of the run at or past `end`, which leave unless a reservation needs them.
+            let past = if run.first + run.count <= end {
+                0
+            } else if run.first < end {
+                run.first + run.count - end
+            } else {
+                run.count
+            };
+            proof {
+                assert(run.count <= self.free_units);
+            }
+            if !Self::lies_past(&run, end) || self.free_units - past < self.reserved_units {
                 let ghost old_kept = kept@;
                 kept.push(run);
                 proof {
@@ -2424,6 +2894,8 @@ impl Region {
                     == runs_sum(old(self).outside@) - grown as int,
                 self.units as int == old(self).units as int,
                 self.free_units as int == old(self).free_units as int,
+                self.reserved@ == old(self).reserved@,
+                self.reserved_units == old(self).reserved_units,
             decreases n - i,
         {
             let mut run = self.outside[i];
@@ -2659,6 +3131,32 @@ mod tests {
             .iter()
             .map(|r| (r.first(), r.count()))
             .collect()
+    }
+
+    #[test]
+    fn reserved_units_stay_through_a_shrink_and_leave_at_close() {
+        let mut region = region(4, 5);
+        assert!(region.reserve(1, 7, 3));
+        assert!(!region.reserve(2, 7, 2));
+        assert_eq!(region.unreserved(), 1);
+        // The free run past the shrink's end would take the free units below the reservation.
+        let left = region.shrink_from(region.tail_of(1));
+        assert!(left.is_empty());
+        assert_eq!((region.units(), region.free_units()), (4, 4));
+        assert!(region.take(2).is_none());
+        assert_eq!(
+            region.take_reserved(1, 7, 2).map(|run| run.count()),
+            Some(2)
+        );
+        assert!(
+            region.take_reserved(1, 8, 1).is_none(),
+            "another session's store takes none"
+        );
+        region.end_reservations_of(7);
+        assert_eq!(region.unreserved(), 2);
+        assert!(region.reserve(3, 7, 2));
+        let _ = region.close();
+        assert_eq!((region.reserved_units(), region.free_units()), (0, 0));
     }
 
     #[test]

@@ -373,6 +373,7 @@ fn a_completion_the_pool_wrote_before_a_carried_move_ended_names_the_new_place()
         group: GROUP,
         keys: keys(1),
         tier: ::storage::runtime::Medium::Host,
+        reservation: None,
     };
     let stored = Completion::Copy {
         group: GROUP,
@@ -409,6 +410,7 @@ fn a_copy_queued_before_a_carried_move_reads_the_new_place() {
         group: GROUP,
         keys: keys(1),
         tier: ::storage::runtime::Medium::Host,
+        reservation: None,
     };
     let stored = Completion::Copy {
         group: GROUP,
@@ -468,6 +470,7 @@ fn read_for(tables: &mut PageTable, page: Page) -> Page {
         group: GROUP,
         keys: keys(1),
         tier: ::storage::runtime::Medium::Host,
+        reservation: None,
     };
     let stored = Completion::Copy {
         group: GROUP,
@@ -659,6 +662,7 @@ fn a_batch_starts_the_copies_and_moves_queued_up_to_the_table_job_it_reads_behin
         group: GROUP,
         keys: keys(1),
         tier: ::storage::runtime::Medium::Host,
+        reservation: None,
     };
     let stored = |offset: u64| Completion::Copy {
         group: GROUP,
@@ -817,6 +821,7 @@ fn a_host_unit_is_split_into_the_pages_of_its_block() {
         group: GROUP,
         keys: keys(1),
         tier: ::storage::runtime::Medium::Host,
+        reservation: None,
     };
     let stored = Completion::Copy {
         group: GROUP,
@@ -1673,6 +1678,7 @@ fn attach_and_detach_host_regions_admit_and_remove_dynamic_host_copies() {
         group: GROUP,
         keys: keys(1),
         tier: ::storage::runtime::Medium::Host,
+        reservation: None,
     };
     let stored = Completion::Copy {
         group: GROUP,

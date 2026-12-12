@@ -692,9 +692,26 @@ impl Pair {
     pub(super) fn submit_cold(&mut self, request: runtime::Request) {
         debug_assert!(matches!(
             request,
-            runtime::Request::List | runtime::Request::Evict { .. }
+            runtime::Request::List
+                | runtime::Request::Evict { .. }
+                | runtime::Request::EvictHost { .. }
         ));
         self.held[lane_index(Lane::Cold)].push(request);
+    }
+
+    /// Submits the eviction of the host copies of `keys` (`Request::EvictHost`) on
+    /// [`Lane::Cold`], in as few requests as that lane's ring allows (each response at most a
+    /// quarter of the ring, as for [`Self::submit_evicts`]). No request waits for the answer.
+    pub(super) fn submit_host_evicts(&mut self, keys: Vec<storage::Key>) {
+        let bound = self.ring_on(Lane::Cold) / 4;
+        let overhead =
+            runtime::wire::framed_record_bytes(usize::MAX, runtime::wire::max_evicted_payload(0));
+        let max_keys = (bound.saturating_sub(overhead) / runtime::wire::KEY_BYTES).max(1);
+        let mut keys = keys.into_iter().peekable();
+        while keys.peek().is_some() {
+            let chunk: Vec<storage::Key> = keys.by_ref().take(max_keys).collect();
+            self.submit_cold(runtime::Request::EvictHost { keys: chunk });
+        }
     }
 
     /// Maximum keys per `Request::Evict` so its `Completion::Evicted` response fits comfortably
@@ -1914,7 +1931,9 @@ impl Pair {
             runtime::Request::Finish { .. } => Some(wire::max_finish_payload()),
             runtime::Request::Attach { .. } => Some(wire::max_attached_payload()),
             runtime::Request::SetTarget { .. } => Some(wire::max_resized_payload()),
-            runtime::Request::Evict { keys } => Some(wire::max_evicted_payload(keys.len())),
+            runtime::Request::Evict { keys } | runtime::Request::EvictHost { keys } => {
+                Some(wire::max_evicted_payload(keys.len()))
+            }
             runtime::Request::Store { keys, .. } => {
                 let pages = self.max_class_pages();
                 Some(wire::max_store_copy_payload(keys.len(), pages))
@@ -3131,6 +3150,7 @@ mod tests {
             group: GroupId(0),
             keys: vec![storage::Key([1; 32]), storage::Key([2; 32])],
             tier: runtime::Medium::Host,
+            reservation: None,
         };
         let copy_bytes = framed(runtime::Completion::Copy {
             group: GroupId(0),

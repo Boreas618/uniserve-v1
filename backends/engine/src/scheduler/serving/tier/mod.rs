@@ -12,7 +12,7 @@ use storage::runtime::{self, Completion, GroupId, OwnerId};
 use crate::scheduler::catalogue::FastBuildHasher;
 use crate::scheduler::serving::{Loading, StoreEnd};
 use crate::scheduler::types::DemotedUnheld;
-use crate::scheduler::{KeepFailure, Scheduler, StoreLoss};
+use crate::scheduler::{KeepFailure, Reservations, Scheduler, StoreLoss};
 
 mod load;
 mod store;
@@ -41,7 +41,35 @@ pub(in crate::scheduler) enum Listing {
     },
 }
 
-/// One queued live unheld full block waiting for its incremental `DemoteUnheld` store wave.
+/// The queue a host-tier store waits in before it is submitted, and the units it takes in the
+/// host: the group whose device copy it reads, the context class whose host region it fills, and
+/// the reservation of that region it takes its units from. A store with no reservation takes
+/// only the free units no reservation holds (`runtime::Request::Store::reservation`), so the
+/// stores of a reclaim, which name the reservation the engine made for exactly the host copies
+/// their tail needs, never compete for host units with the stores of the write policy, of
+/// eviction pressure or of any other reclaim, and a failure of one of those drops none of them
+/// ([`Scheduler::stored`]). Every bucket of a group shares the group's `copy_budget`, which
+/// paces the device copy work its batches carry. One `Request::Store` names one bucket's keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(in crate::scheduler) struct Bucket {
+    pub(in crate::scheduler) group: GroupId,
+    pub(in crate::scheduler) class: u8,
+    pub(in crate::scheduler) reservation: Option<u64>,
+}
+
+/// A host-tier store the machine emitted that has not ended yet.
+pub(in crate::scheduler) struct Storing {
+    /// The machine's store, answered once the host holds the copy.
+    pub(in crate::scheduler) store: Store,
+    /// The bucket the store waits in, or was submitted from.
+    pub(in crate::scheduler) bucket: Bucket,
+    /// Once the store is submitted to the pool, the device bytes its copy adds to its group's
+    /// [`TierState::store_bytes_in_flight`]; `None` while it waits in its bucket's queue.
+    pub(in crate::scheduler) submitted: Option<u64>,
+}
+
+/// One live unheld full block a `DemoteUnheld` keeps on the host: queued for its incremental
+/// store wave, or waiting for a store of its key under way.
 pub(super) struct QueuedDemote {
     pub(super) group_idx: usize,
     pub(super) block: usize,
@@ -54,10 +82,12 @@ pub(super) struct QueuedDemote {
 /// queued and issued host stores settle.
 pub(in crate::scheduler) struct DemoteUnheld {
     pub(super) reply: Sender<DemotedUnheld>,
+    /// The reservations the engine made for the host copies of this region's tail: the stores
+    /// this demotion issues take their units from the one of their class.
+    pub(super) reservations: Reservations,
     /// Pending host-store keys awaited by this region's `DemoteUnheld`, mapped to the exact
-    /// `Contexts` block identity on this region to demote or reclaim once the shared host store
-    /// settles.
-    pub(super) pending: HashMap<Key, usize>,
+    /// `Contexts` block on this region to demote once the store of the key settles.
+    pub(super) pending: HashMap<Key, QueuedDemote>,
     /// Remaining superseded checkpoints and sub-block tail blocks queued for incremental
     /// `Input::Reclaim` slices bounded by `Pair::max_evict_keys()`.
     pub(super) queued_reclaims: VecDeque<usize>,
@@ -96,14 +126,14 @@ pub(in crate::scheduler) struct TierState {
     pub(in crate::scheduler) offered: HashSet<Key>,
     /// Keys admitted into `Contexts.shared` after an immediate `Completion::Loaded` with no copy.
     pub(in crate::scheduler) unfilled_loaded: HashSet<Key>,
-    /// Machine `Store`s not yet answered by the pool, by the digest key they copy.
-    pub(in crate::scheduler) storing: HashMap<Key, Store>,
-    /// Queued host-tier store keys waiting to be submitted within `copy_budget`.
-    pub(in crate::scheduler) pending_stores: BTreeMap<(GroupId, u8), VecDeque<Key>>,
-    /// Total device bytes of host-tier `Request::Store` batches currently in flight per group.
+    /// Machine `Store`s not yet ended, by the digest key they copy.
+    pub(in crate::scheduler) storing: HashMap<Key, Storing>,
+    /// Queued host-tier store keys waiting to be submitted within `copy_budget`, by bucket.
+    pub(in crate::scheduler) pending_stores: BTreeMap<Bucket, VecDeque<Key>>,
+    /// Total device bytes of host-tier `Request::Store` batches currently in flight per group:
+    /// the copy work the group's batches carry, which `copy_budget` paces whatever host units
+    /// the stores take.
     pub(in crate::scheduler) store_bytes_in_flight: HashMap<GroupId, u64>,
-    /// `(group, block_bytes)` accounted in `store_bytes_in_flight` for each submitted store key.
-    pub(in crate::scheduler) store_key_bytes: HashMap<Key, (GroupId, u64)>,
     /// Keys of each host-tier store's copy the workers carry out, by `Store` request number,
     /// paired with the copy's `(group, class)` so `Message::DetachHost` can expedite and drain
     /// in-flight copies for detached classes.
@@ -149,7 +179,6 @@ impl TierState {
             storing: HashMap::new(),
             pending_stores: BTreeMap::new(),
             store_bytes_in_flight: HashMap::new(),
-            store_key_bytes: HashMap::new(),
             store_copies: HashMap::new(),
             behind_stores: Vec::new(),
             eviction_demotes: HashSet::new(),
@@ -189,11 +218,14 @@ impl TierState {
 
     /// Attaches switch-time host offload/load for `classes` and records an optional calibrated
     /// host-link transfer rate (`bytes/s`). An attach during a switch reclaim opens every closed
-    /// region to stores again, which answers the closes waiting on them with `false`.
-    pub(in crate::scheduler) fn attach_switch_host(&mut self, classes: Vec<u8>, bps: Option<u64>) {
+    /// region to stores again, which answers the closes waiting on them with `false`. Returns
+    /// whether any class was attached anew ([`Scheduler::attach_host`]).
+    fn attach_switch_host(&mut self, classes: Vec<u8>, bps: Option<u64>) -> bool {
+        let mut attached = false;
         for class in classes {
             if !self.hosted.contains(&class) && !self.switch_hosted.contains(&class) {
                 self.switch_hosted.push(class);
+                attached = true;
             }
         }
         if bps.is_some() {
@@ -201,6 +233,7 @@ impl TierState {
         }
         self.closed.clear();
         self.end_closes();
+        attached
     }
 
     /// Answers the pending closes with `false` once no class is closed any more: the regions
@@ -234,6 +267,20 @@ struct CatalogueTables {
 }
 
 impl Scheduler {
+    /// `Message::AttachHost`: the switch-time host regions of `classes` take stores and serve
+    /// loads ([`TierState::attach_switch_host`]). When a class is attached anew, the scheduler
+    /// learns the pool's catalogue (a cold-lane listing no request waits on): a region of the
+    /// same name may already hold copies an earlier epoch of the same layout stored there, which
+    /// the pool lists as loadable here only once this session's class is bound to the region.
+    /// Learned, they serve this epoch's requests, and they are forgotten, with their host copies
+    /// dropped ([`Self::forget_tier`]), when the region closes or detaches; unlearned, they would
+    /// hold units of the region until it retires.
+    pub(in crate::scheduler) fn attach_host(&mut self, classes: Vec<u8>, bps: Option<u64>) {
+        if self.tier.attach_switch_host(classes, bps) {
+            self.list_catalogue(false);
+        }
+    }
+
     /// The pool's listing of the blocks it holds, the answer to the oldest `List` submitted.
     /// Returns whether waiting arrivals may be admitted now.
     ///
@@ -490,9 +537,29 @@ impl Scheduler {
             return;
         }
 
-        self.take(Input::ForgetTier { digests });
+        self.forget_tier(digests);
         self.perform();
         self.try_finish_close_host();
+    }
+
+    /// The machine forgets the host-tier blocks `digests` (`Input::ForgetTier`), and the pool is
+    /// asked to drop their host copies (`runtime::Request::EvictHost`). A host copy the
+    /// scheduler forgot is one no request of it loads again, yet it keeps its unit in the host
+    /// region until the region retires; dropping it returns the unit, so the free units a
+    /// reclaim reserves are those of copies the scheduler still serves from. The pool keeps a
+    /// copy that something else holds (a load reading it), and one in a region another session
+    /// names, which that session may still load.
+    ///
+    /// The request travels on the cold lane: no request of this scheduler waits for its answer.
+    /// The engine and the Storage Server it opens its session with are one build, whose
+    /// buffer-pool runtime interface states `EvictHost`, so the session speaks it.
+    pub(in crate::scheduler) fn forget_tier(&mut self, digests: Vec<hlse_core::key::Key>) {
+        if digests.is_empty() {
+            return;
+        }
+        let keys: Vec<Key> = digests.iter().map(|digest| Key(digest.0)).collect();
+        self.take(Input::ForgetTier { digests });
+        self.pair.submit_host_evicts(keys);
     }
 
     /// Answers the pending closes with `true` once the closed host regions hold no block of
@@ -502,12 +569,11 @@ impl Scheduler {
         if self.tier.pending_closes.is_empty() || !self.tier.closed_keys.is_empty() {
             return;
         }
-        let storing_closed = self.tier.storing.values().any(|store| {
-            self.blocks
-                .catalogue
-                .class_of(store.block())
-                .is_some_and(|class| self.tier.closed.contains(&class))
-        });
+        let storing_closed = self
+            .tier
+            .storing
+            .values()
+            .any(|storing| self.tier.closed.contains(&storing.bucket.class));
         if storing_closed {
             return;
         }
@@ -520,12 +586,12 @@ impl Scheduler {
     /// stores not yet submitted end as failed, so pending eviction-demotions fall back at once,
     /// and the unheld demotions queued for them reclaim their blocks' device pages directly.
     fn abort_unstorable(&mut self) {
-        let detached_buckets: Vec<(GroupId, u8)> = self
+        let detached_buckets: Vec<Bucket> = self
             .tier
             .pending_stores
             .keys()
             .copied()
-            .filter(|(_, class)| !self.tier.stores_class(*class))
+            .filter(|bucket| !self.tier.stores_class(bucket.class))
             .collect();
         let mut aborted_stores = Vec::new();
         for bucket in detached_buckets {
@@ -556,14 +622,15 @@ impl Scheduler {
         let detached = |class: u8| {
             !self.tier.has_host_class(class) && (filter.is_empty() || filter.contains(&class))
         };
-        self.tier.storing.values().any(|store| {
-            let class = self.blocks.catalogue.class_of(store.block()).unwrap_or(0);
-            detached(class)
-        }) || self
-            .tier
-            .store_copies
+        self.tier
+            .storing
             .values()
-            .any(|&(_, class, _)| detached(class))
+            .any(|storing| detached(storing.bucket.class))
+            || self
+                .tier
+                .store_copies
+                .values()
+                .any(|&(_, class, _)| detached(class))
             || self
                 .tier
                 .load_copies
@@ -604,7 +671,7 @@ impl Scheduler {
                 "the host tier of these blocks' classes is detached: the scheduler forgets the \
                  blocks only the host held"
             );
-            self.take(Input::ForgetTier { digests });
+            self.forget_tier(digests);
             self.perform();
         }
         // If steady-state `hosted` is empty and no switch host remains attached, forget remaining

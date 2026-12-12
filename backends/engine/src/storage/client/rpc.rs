@@ -57,6 +57,55 @@ impl StorageClient {
         }
     }
 
+    /// Reserves `units` free units of switch-time host region `region` of this head's open
+    /// buffer pool session for the stores of one reclaim (`Request::ReserveHost`), growing the
+    /// region to at most `limit` active units for it. Returns `Ok((reservation, active_units))`,
+    /// the reservation's number, which the stores name, and the region's active units on this
+    /// host after the growth; or `Err(lacking)`, the units the region lacks, when the limit, its
+    /// address range or the host's memory cannot hold the growth, reserving nothing.
+    pub(crate) fn reserve_host(
+        &self,
+        region: String,
+        (units, limit): (u32, u32),
+    ) -> anyhow::Result<std::result::Result<(u64, u32), u32>> {
+        match self
+            .inner
+            .transport
+            .request(&Request::ReserveHost {
+                region,
+                units,
+                limit,
+            })
+            .map_err(|error| anyhow::anyhow!("reserving switch-time host region units: {error}"))?
+            .0
+        {
+            Response::HostReserved { reservation, units } => Ok(Ok((reservation, units))),
+            Response::HostShort { units, .. } => Ok(Err(units)),
+            other => Err(anyhow::Error::new(unexpected_response(
+                "reserve_host",
+                &other,
+            ))),
+        }
+    }
+
+    /// Ends reservation `reservation` of this head's open buffer pool session
+    /// (`Request::EndReservation`): the units it still holds return to every store.
+    pub(crate) fn end_reservation(&self, reservation: u64) -> anyhow::Result<()> {
+        match self
+            .inner
+            .transport
+            .request(&Request::EndReservation { reservation })
+            .map_err(|error| anyhow::anyhow!("ending a host region reservation: {error}"))?
+            .0
+        {
+            Response::ReservationEnded => Ok(()),
+            other => Err(anyhow::Error::new(unexpected_response(
+                "end_reservation",
+                &other,
+            ))),
+        }
+    }
+
     /// Detaches a temporary switch-time host region from this head's open buffer pool session
     /// (`Request::DetachHost`), returning whether the region was retired by the last holder.
     pub(crate) fn detach_host(&self, region: String) -> anyhow::Result<bool> {

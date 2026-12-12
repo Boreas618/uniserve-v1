@@ -13,6 +13,7 @@ use service::Connection;
 
 use super::connections::{Attachment, Client, StepQueue};
 use super::ledger::{self, Answer, Input, refused};
+use super::sessions::HostReservation;
 use super::{Handling, Server, peers, reclaim, tensors};
 use crate::ClientId;
 use crate::control::{invalid, resource};
@@ -637,11 +638,79 @@ impl Server {
                 self.session_claim(deployment, epoch, claim)?;
                 // The growth of the region's active prefix is host memory the parts on this host
                 // promise: the host admits it before the pool grows the region.
-                let growth = self
-                    .sessions
-                    .attach_growth(id, (deployment, epoch), attach)?;
+                let version = self
+                    .connections
+                    .clients
+                    .get(&id)
+                    .map_or(0, |client| client.version);
+                let growth =
+                    self.sessions
+                        .attach_growth(id, (deployment, epoch), attach, version)?;
                 self.admit_host(growth)?;
-                self.sessions.attach_host(id, (deployment, epoch), attach)
+                self.sessions
+                    .attach_host(id, (deployment, epoch), attach, version)
+            }
+            Request::ReserveHost {
+                region,
+                units,
+                limit,
+            } => {
+                if !local {
+                    return Err(invalid("a session's host region is reserved on its host"));
+                }
+                self.session_claim(deployment, epoch, claim)?;
+                let asked = (region.as_str(), *units, *limit);
+                match self
+                    .sessions
+                    .reserve_host(id, (deployment, epoch), asked, None)?
+                {
+                    HostReservation::Reserved(handling) => Ok(handling),
+                    HostReservation::Grows {
+                        units: lacking,
+                        bytes,
+                    } => {
+                        // The host admits the growth's memory first, making room among the host
+                        // regions no session names; what it cannot admit is the reservation's
+                        // shortfall.
+                        if let Err((_, refusal)) = self.admit_host(bytes) {
+                            tracing::info!(
+                                deployment,
+                                region,
+                                lacking,
+                                bytes,
+                                refusal,
+                                "the host admits no growth a reservation of host region units needs"
+                            );
+                            return Ok(Handling::Response(
+                                Response::HostShort {
+                                    units: lacking,
+                                    bytes,
+                                },
+                                Vec::new(),
+                            ));
+                        }
+                        match self.sessions.reserve_host(
+                            id,
+                            (deployment, epoch),
+                            asked,
+                            Some(lacking),
+                        )? {
+                            HostReservation::Reserved(handling) => Ok(handling),
+                            HostReservation::Grows { .. } => {
+                                unreachable!(
+                                    "a reservation asked with admitted units grows or is refused"
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            Request::EndReservation { reservation } => {
+                if !local {
+                    return Err(invalid("a session's reservation is ended on its host"));
+                }
+                self.sessions
+                    .end_reservation(id, (deployment, epoch), *reservation)
             }
             Request::DetachHost { region } => {
                 if !local {

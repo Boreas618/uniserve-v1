@@ -40,6 +40,22 @@ use super::{
 
 verus! {
 
+/// What [`BufferPool::reserve_host`] answers a reservation of host region units.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reserved {
+    /// The reservation stands under this number.
+    Granted(u64),
+    /// The region's free units no reservation holds, fewer than asked: nothing was reserved.
+    Short(u32),
+}
+
+/// A change of a region's reservations ([`BufferPool::change_reservations`]).
+enum ReservationChange {
+    Reserve { id: u64, session: ClientId, units: u32 },
+    End { id: u64, session: ClientId },
+    EndSession { session: ClientId },
+}
+
 /// The most regions a pool numbers at once: a run names its region by a byte (§11), and a
 /// region's number is reused once the region is closed (every session that named it ended).
 const REGIONS: usize = 255;
@@ -1715,6 +1731,19 @@ impl BufferPool {
         }
     }
 
+    /// The active units of region `region`, the prefix of its address range it holds; none for
+    /// a number the pool does not hold.
+    pub fn units_of(&self, region: u8) -> u32
+        requires
+            self.inv(),
+    {
+        if (region as usize) < self.topology.regions.len() {
+            self.topology.regions[region as usize].units()
+        } else {
+            0
+        }
+    }
+
     /// The limit of the numbering a layout's region `stated` is opened with.
     fn stated_limit(&self, stated: &crate::storage::Region) -> u32
         requires
@@ -2551,6 +2580,263 @@ impl BufferPool {
         Ok((num, units))
     }
 
+    /// Changes the reservations of region `r_idx` as `change` states ([`Region::reserve`],
+    /// [`Region::end_reservation`], [`Region::end_reservations_of`]) without touching its units,
+    /// runs or anything else of the pool: every block, quota and partner invariant stands as it
+    /// was. Returns whether a reservation was granted or ended, and the units an ended one held.
+    fn change_reservations(&mut self, r_idx: usize, change: ReservationChange) -> (res: Option<u32>)
+        requires
+            old(self).inv(),
+            r_idx < old(self).topology.regions@.len(),
+        ensures
+            final(self).inv(),
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
+            final(self)._ghost_closing@ == old(self)._ghost_closing@,
+            final(self).outbox == old(self).outbox,
+            super::keeps_held(*old(self), *final(self)),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).topology.classes == old(self).topology.classes,
+    {
+        let ghost old_regions = self.topology.regions@;
+        let ghost pre_host = *self;
+        let res = match change {
+            ReservationChange::Reserve { id, session, units } => {
+                if self.topology.regions[r_idx].reserve(id, session, units) {
+                    Some(units)
+                } else {
+                    None
+                }
+            }
+            ReservationChange::End { id, session } => {
+                self.topology.regions[r_idx].end_reservation(id, session)
+            }
+            ReservationChange::EndSession { session } => {
+                self.topology.regions[r_idx].end_reservations_of(session);
+                None
+            }
+        };
+        proof {
+            // A reservation changes no region's tier and no block: lent host blocks stay as they
+            // were.
+            super::swap::lemma_host_lent_meta(pre_host, *self);
+            super::lemma_immutable_partners_wf_frame(
+                old_regions,
+                self.topology.regions@,
+                self.workload.groups.vals_spec(),
+                self.workload.groups.vals_spec(),
+            );
+            super::lemma_regions_covered_same_nonfree(
+                old_regions,
+                self.topology.regions@,
+                self.store.blocks@,
+                r_idx as int,
+            );
+            assert forall|bid: int| 0 <= bid < self.store.blocks@.len() implies
+                match #[trigger] self.store.blocks@[bid] {
+                    None => true,
+                    Some(b) => b.wf(self.topology.regions@),
+                }
+            by {
+                if let Some(b) = self.store.blocks@[bid] {
+                    assert forall|k: int| 0 <= k < b.runs@.len() implies {
+                        let br = #[trigger] b.runs@[k];
+                        &&& (br.region as int) < self.topology.regions@.len()
+                        &&& br.wf(
+                            br.region,
+                            self.topology.regions@[br.region as int].span_spec().0,
+                            self.topology.regions@[br.region as int].span_spec().1,
+                        )
+                        &&& self.topology.regions@[br.region as int].free_set().disjoint(br.unit_set())
+                        &&& self.topology.regions@[br.region as int].outside_set().disjoint(br.unit_set())
+                    } by {
+                        let br = b.runs@[k];
+                        if br.region as int == r_idx as int {
+                            assert(self.topology.regions@[r_idx as int].free@ == old_regions[r_idx as int].free@);
+                            assert(self.topology.regions@[r_idx as int].outside@ == old_regions[r_idx as int].outside@);
+                        }
+                    };
+                }
+            };
+        }
+        res
+    }
+
+    /// Reserves `units` free units of host region `region` for the stores of one operation of
+    /// open session `client` ([`Region::reserve`]): what the pool answers is the exact free units
+    /// no reservation holds, so a reservation is whole or refused. The region must be one a class
+    /// of the session binds as its host tier at one unit a block, where a count of units holds
+    /// any block whatever the free runs' fragmentation.
+    ///
+    /// Returns [`Reserved::Granted`] with the reservation's number, or [`Reserved::Short`] with
+    /// the free units no reservation holds when they are fewer than `units`; an error when the
+    /// session, the region or its binding does not allow a reservation.
+    pub fn reserve_host(&mut self, client: ClientId, region: u8, units: u32) -> (res: Result<Reserved, String>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            super::keeps_held(*old(self), *final(self)),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).now_spec() == old(self).now_spec(),
+            final(self).num_regions_spec() == old(self).num_regions_spec(),
+    {
+        if self.topology.sessions_find(client).is_none() {
+            let mut msg = "session ".to_owned();
+            push_u64(&mut msg, client as u64);
+            msg.push_str(" is not open");
+            return Err(msg);
+        }
+        let r_idx = region as usize;
+        if r_idx >= self.topology.regions.len()
+            || !medium_eq(self.topology.regions[r_idx].tier, Medium::Host)
+            || self.topology.regions[r_idx].is_closed()
+        {
+            return Err("a reservation names no open host region".to_owned());
+        }
+        if units == 0 {
+            return Err("a reservation holds at least one unit".to_owned());
+        }
+        let Some(cidx) = self.topology.classes_find(client) else {
+            return Err("session states no classes".to_owned());
+        };
+        let classes = &self.topology.classes.val_at(cidx).0;
+        let mut bound = false;
+        let mut ci: usize = 0;
+        while ci < classes.len()
+            invariant
+                0 <= ci <= classes@.len(),
+            decreases classes@.len() - ci,
+        {
+            if let Some((host, per_block)) = classes[ci].host {
+                if host == region && per_block == 1 {
+                    bound = true;
+                }
+            }
+            ci = ci + 1;
+        }
+        if !bound {
+            return Err("no class of the session keeps one unit a block in the reserved region".to_owned());
+        }
+        if self.topology.issued == u64::MAX {
+            return Err("the pool issued every reservation number".to_owned());
+        }
+        let id = self.topology.issued + 1;
+        match self.change_reservations(r_idx, ReservationChange::Reserve { id, session: client, units }) {
+            Some(_) => {
+                self.topology.issued = id;
+                Ok(Reserved::Granted(id))
+            }
+            None => Ok(Reserved::Short(self.topology.regions[r_idx].unreserved())),
+        }
+    }
+
+    /// Grows host region `region` of open session `client` by `units` units of its address range
+    /// past its active prefix: the Storage Server grows a region by the exact units a reservation
+    /// lacks ([`Self::reserve_host`]) once it admitted their host memory. Returns the units the
+    /// region grew by, fewer than `units` when its address range ends first; none for a region
+    /// that is not an open host region the session's classes bind.
+    pub fn grow_host(&mut self, client: ClientId, region: u8, units: u32) -> (res: u32)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            super::keeps_held(*old(self), *final(self)),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).now_spec() == old(self).now_spec(),
+            final(self).num_regions_spec() == old(self).num_regions_spec(),
+    {
+        let r_idx = region as usize;
+        if self.topology.sessions_find(client).is_none()
+            || r_idx >= self.topology.regions.len()
+            || !medium_eq(self.topology.regions[r_idx].tier, Medium::Host)
+            || self.topology.regions[r_idx].is_closed()
+            || !contains_u8(self.named(client).as_slice(), region)
+        {
+            return 0;
+        }
+        self.grow_region_from_quota(region, units)
+    }
+
+    /// Ends reservation `reservation` of session `client` ([`Region::end_reservation`]): the
+    /// units it still holds return to the free units no reservation holds. Returns them, `None`
+    /// when no region holds such a reservation (it ended already, with its session or region).
+    pub fn end_reservation(&mut self, client: ClientId, reservation: u64) -> (res: Option<u32>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            super::keeps_held(*old(self), *final(self)),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).now_spec() == old(self).now_spec(),
+            final(self).num_regions_spec() == old(self).num_regions_spec(),
+    {
+        let mut r_idx: usize = 0;
+        while r_idx < self.topology.regions.len()
+            invariant
+                self.inv(),
+                *self == *old(self),
+                0 <= r_idx <= self.topology.regions@.len(),
+            decreases self.topology.regions@.len() - r_idx,
+        {
+            if self.topology.regions[r_idx].holds_reservation(reservation, client) {
+                return self.change_reservations(r_idx, ReservationChange::End { id: reservation, session: client });
+            }
+            r_idx = r_idx + 1;
+        }
+        None
+    }
+
+    /// Ends every reservation of session `client` in region `region`, or in every region when
+    /// `region` is `None`, as the session lets go of the region or closes.
+    pub(crate) fn end_reservations_of(&mut self, client: ClientId, region: Option<u8>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
+            final(self)._ghost_closing@ == old(self)._ghost_closing@,
+            final(self).outbox == old(self).outbox,
+            super::keeps_held(*old(self), *final(self)),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).topology.classes == old(self).topology.classes,
+    {
+        let mut r_idx: usize = 0;
+        while r_idx < self.topology.regions.len()
+            invariant
+                self.inv(),
+                self._ghost_held@ == old(self)._ghost_held@,
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
+                self._ghost_closing@ == old(self)._ghost_closing@,
+                self.outbox == old(self).outbox,
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
+                self.topology.sessions == old(self).topology.sessions,
+                self.topology.classes == old(self).topology.classes,
+                0 <= r_idx <= self.topology.regions@.len(),
+            decreases self.topology.regions@.len() - r_idx,
+        {
+            let named = match region {
+                Some(only) => only as usize == r_idx,
+                None => true,
+            };
+            if named && self.topology.regions[r_idx].reserved_units() > 0 {
+                let _ = self.change_reservations(r_idx, ReservationChange::EndSession { session: client });
+            }
+            r_idx = r_idx + 1;
+        }
+    }
+
     /// Detaches host region `region` from open session `client`: clears every class binding on
     /// `client` pointing to `region` along with the corresponding per-group host parts, and if no
     /// open session still names `region`, immediately retires it ([`Self::retire_region`]).
@@ -2594,6 +2880,8 @@ impl BufferPool {
         {
             return (false, false);
         }
+        // A session that lets go of the region ends its reservations of it.
+        self.end_reservations_of(client, Some(region));
 
         let mut cleared: Vec<usize> = Vec::new();
         if let Some(cidx) = self.topology.classes_find(client) {
@@ -4992,6 +5280,63 @@ impl BufferPool {
         (names, parts)
     }
 
+    /// Whether `region` is named by open session `client` and by no other open session.
+    pub(crate) fn named_only_by(&self, client: ClientId, region: u8) -> bool
+        requires
+            self.inv(),
+    {
+        if !contains_u8(self.named(client).as_slice(), region) {
+            return false;
+        }
+        let mut i: usize = 0;
+        while i < self.topology.sessions.len()
+            invariant
+                self.inv(),
+                0 <= i <= self.topology.sessions.keys_spec().len(),
+            decreases self.topology.sessions.keys_spec().len() - i,
+        {
+            let other = *self.topology.sessions.key_at(i);
+            if other != client && contains_u8(self.named(other).as_slice(), region) {
+                return false;
+            }
+            i = i + 1;
+        }
+        true
+    }
+
+    /// Evicts the host copy of `key` when nothing but the cache holds it and its host region
+    /// is named by session `client` alone ([`Request::EvictHost`]): its units return to the
+    /// region. A copy of a region another session names stays, as that session may load it.
+    /// Returns whether the copy left.
+    ///
+    /// [`Request::EvictHost`]: crate::storage::Request::EvictHost
+    pub(crate) fn evict_host_one(&mut self, client: ClientId, key: &Key) -> bool
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).workload.groups == old(self).workload.groups,
+            super::reclaim_frame(*old(self), *final(self)),
+    {
+        let region = match self.store.cache_get(key) {
+            Some(entry) => match entry.host {
+                Some((hid, _, _)) => self.store.region(hid),
+                None => return false,
+            },
+            None => return false,
+        };
+        if !self.named_only_by(client, region) {
+            return false;
+        }
+        self.evict_in(key, region)
+    }
+
     /// The regions a session names (deduplicated).
     fn named(&self, client: ClientId) -> Vec<u8>
         requires
@@ -5271,6 +5616,8 @@ impl BufferPool {
         } else {
             Vec::new()
         };
+        // The session's reservations end with it: their units return to every other store.
+        self.end_reservations_of(client, None);
         self.close_inner(client, budget == usize::MAX);
         let ghost closed = *self;
         let still = self.named_by_sessions();

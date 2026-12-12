@@ -1602,6 +1602,7 @@ fn worker_copy_and_finish_cleanup_and_refusal_retry_after_reorder() {
             group: GroupId(0),
             keys: vec![key],
             tier: Medium::Host,
+            reservation: None,
         },
     );
     settle(&mut hosted, 50);

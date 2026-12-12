@@ -2182,10 +2182,12 @@ impl BufferPool {
         id
     }
 
-    /// Takes `size` contiguous units from `region` and allocates a new block in the arena.
+    /// Takes `size` contiguous units from `region` and allocates a new block in the arena: units
+    /// of reservation `reservation` `(session, number)` when it names one, else units no
+    /// reservation holds.
     pub(crate) fn take_and_alloc_block(
         &mut self,
-        region: u8,
+        (region, reservation): (u8, Option<(ClientId, u64)>),
         class: u8,
         encoding: Encoding,
         size: u32,
@@ -2234,7 +2236,11 @@ impl BufferPool {
         }
         let ghost old_regions = self.topology.regions@;
         let ghost pre_host = *self;
-        let run = match self.topology.regions[r_idx].take(size) {
+        let taken = match reservation {
+            Some((session, number)) => self.topology.regions[r_idx].take_reserved(number, session, size),
+            None => self.topology.regions[r_idx].take(size),
+        };
+        let run = match taken {
             Some(r) => r,
             None => {
                 proof {

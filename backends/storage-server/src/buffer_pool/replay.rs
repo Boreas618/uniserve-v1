@@ -688,5 +688,14 @@ pub(crate) fn stated_input(pool: &BufferPool, names: &SessionNames, input: &Inpu
         Input::DetachHost(client, region, _) => {
             format!("detach-host s={} r={region}", session(*client))
         }
+        Input::ReserveHost(client, region, units) => {
+            format!("reserve-host s={} r={region} u={units}", session(*client))
+        }
+        Input::GrowHost(client, region, units) => {
+            format!("grow-host s={} r={region} u={units}", session(*client))
+        }
+        Input::EndReservation(client, reservation) => {
+            format!("end-reservation s={} n={reservation}", session(*client))
+        }
     }
 }
