@@ -102,6 +102,9 @@ pub(crate) struct Deployment {
     /// Optional replica namespace suffix for device regions and memories (so two replicas opened
     /// via `Harness::beside` address separate device arenas/GPUs, mirroring same-host P/D).
     replica: Option<&'static str>,
+    /// The devices every group's ranks address, when stated apart from the replica's name
+    /// ([`Deployment::devices`]).
+    devices: Option<&'static str>,
     /// The class encoding digest (`storage::runtime::Class::encoding`) stated for each cache class.
     encoding: [u8; 32],
 }
@@ -146,6 +149,7 @@ impl Deployment {
             weights: "testkit-weights",
             numerics: None,
             replica: None,
+            devices: None,
             encoding: [0; 32],
         }
     }
@@ -309,6 +313,14 @@ impl Deployment {
     /// on the same buffer pool addresses distinct arenas and GPUs (same-host P/D disaggregation).
     pub(crate) fn replica(mut self, name: &'static str) -> Self {
         self.replica = Some(name);
+        self
+    }
+
+    /// Places every group's ranks on `devices`, whatever the replica's name: a replica whose
+    /// regions are its own on the GPUs another replica addresses, as the target of an epoch
+    /// update to another layout is, so that its pre-copy lists that replica's owners.
+    pub(crate) fn devices(mut self, devices: &'static str) -> Self {
+        self.devices = Some(devices);
         self
     }
 
@@ -689,7 +701,10 @@ impl Deployment {
                 });
                 runtime::Group {
                     id: group_id(at),
-                    memory: self.region_name("gpu", at),
+                    memory: match self.devices {
+                        Some(devices) => format!("{devices}/{at}"),
+                        None => self.region_name("gpu", at),
+                    },
                     slots,
                     regions: per_class.collect(),
                     receives: Vec::new(),
