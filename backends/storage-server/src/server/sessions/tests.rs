@@ -156,7 +156,8 @@ fn an_unnamed_host_region_keeps_its_parts_until_new_storage_needs_its_memory() {
     open(&mut sessions, 2, "host b");
     sessions.close_engine(&first);
 
-    // No shortfall retires nothing.
+    // The unnamed region would return its parts' bytes; no shortfall retires it.
+    assert_eq!(sessions.unnamed_bytes(), REGION);
     assert_eq!(storages(sessions.make_host_room(0)), (Vec::new(), 0));
     assert_eq!(
         sessions.persistent.unnamed_host_regions,
@@ -166,6 +167,7 @@ fn an_unnamed_host_region_keeps_its_parts_until_new_storage_needs_its_memory() {
     // A later session of the first layout names the region again and finds its parts.
     open(&mut sessions, 3, "host a");
     assert!(sessions.persistent.unnamed_host_regions.is_empty());
+    assert_eq!(sessions.unnamed_bytes(), 0);
     assert_eq!(
         sessions
             .check_host_part(DEPLOYMENT, ("host a", 0), PART)
@@ -194,6 +196,7 @@ fn a_shortfall_retires_the_oldest_unnamed_regions_that_cover_it_and_keeps_a_name
 
     // Three regions and a byte short: the three unnamed regions cannot cover it, as the third
     // layout's region is named, so none retires and each keeps its parts.
+    assert_eq!(sessions.unnamed_bytes(), 3 * REGION);
     assert_eq!(
         storages(sessions.make_host_room(3 * REGION + 1)),
         (Vec::new(), 3 * REGION)
@@ -217,6 +220,7 @@ fn a_shortfall_retires_the_oldest_unnamed_regions_that_cover_it_and_keeps_a_name
         (vec![20, 21, 40, 41], 2 * REGION)
     );
     assert!(sessions.persistent.unnamed_host_regions.is_empty());
+    assert_eq!(sessions.unnamed_bytes(), 0);
     assert_eq!(storages(sessions.make_host_room(1)), (Vec::new(), 0));
     assert!(
         sessions

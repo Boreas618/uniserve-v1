@@ -507,7 +507,7 @@ impl Server {
                     .unwrap_or_default();
                 return Ok(Handling::ok(Response::Usage(Usage {
                     quotas,
-                    host: self.host_storage().map_err(resource)?,
+                    host: self.host_report(id).map_err(resource)?,
                     tasks,
                 })));
             }

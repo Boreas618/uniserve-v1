@@ -289,7 +289,12 @@ use crate::runtime::{Open, Opened};
 /// classes and parts and grows nothing ([`Request::AttachHost`]); the stores name their
 /// reservation on the session's queue pairs (buffer-pool runtime interface 23,
 /// `runtime::Request::Store::reservation`). A head of an older version attaches as before.
-pub const VERSIONS: service::Versions = service::Versions::new(59, HOST_RESERVATIONS);
+/// In version 64 ([`UNNAMED_HOST_REGIONS`]) the host storage a server reports
+/// ([`HostStorage::unnamed`](crate::HostStorage::unnamed)) states the bytes the host
+/// regions no session names return as they retire for new host storage, which its room counts; a
+/// server states them only on a connection of version 64, so a peer of an older version reads the
+/// report as it always did.
+pub const VERSIONS: service::Versions = service::Versions::new(59, UNNAMED_HOST_REGIONS);
 
 /// The protocol version from which a head's segment query resolves the cached blocks in the pages
 /// of a device arena's tail ([`TailPages`], [`Response::Cached`]).
@@ -299,6 +304,11 @@ pub const TAIL_PAGES: u32 = 62;
 /// switch host region ([`Request::ReserveHost`]) and its own attachment of the region grows
 /// nothing ([`Request::AttachHost`]).
 pub const HOST_RESERVATIONS: u32 = 63;
+
+/// The protocol version from which the host storage a server reports states the bytes the host
+/// regions no session names return as they retire
+/// ([`HostStorage::unnamed`](crate::HostStorage::unnamed)).
+pub const UNNAMED_HOST_REGIONS: u32 = 64;
 
 /// How long a server of another host may take to respond to a request it responds from what it holds
 /// (a hello, a borrow or return of a lend, a task's submission, a connector's
