@@ -1794,7 +1794,8 @@ impl Graphs {
         let mut keys: Vec<(Bucket, u64)> = state
             .graphs
             .iter()
-            .filter_map(|(key, graph)| graph.instantiated_ahead().then(|| key.clone()))
+            .filter(|(_, graph)| graph.instantiated_ahead())
+            .map(|(key, _)| key.clone())
             .collect();
         keys.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
 
