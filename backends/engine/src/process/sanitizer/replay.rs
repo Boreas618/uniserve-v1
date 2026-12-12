@@ -4,14 +4,17 @@
 //! strictly from real [`ReplayBatch`] records captured from serving traffic (filtered by the
 //! sanitizer's token budget and the replay shapes the deployment serves).
 //!
-//! For each real batch of `B` rows, [`CalibratedPlan::build`] constructs:
+//! For each real batch of `B` rows, [`CalibratedPlan::build`] constructs, with the rows in the
+//! canonical order of their content ([`into_canonical_order`]) so that the plans of a set of rows
+//! do not depend on the order its requests arrived in:
 //! - A **full-batch plan** (`B` rows): prefix reconstruction, the captured step, and
 //!   [`FOLLOWUP_DECODE_STEPS`] (`D = 4`) teacher-forced follow-up decode steps.
 //! - **Matched-sample bisections** ([`Bisection`]) executed on pinned Gen 0 `GoldenRef` to measure
 //!   natural floating-point / MoE-routing JSD noise (`eps_nat_max`, `eps_nat_mean`): the batch's
-//!   rows re-executed as two half-batches, once with even rows against odd rows and once with the
-//!   first `B/2` rows against the rest when `B >= 2`, or a `T/2 + T/2` real prefill split when
-//!   `B == 1`. Every bisection scores each row of the batch once more.
+//!   rows re-executed as two half-batches once for each bit of a row index ([`row_bit_halves`])
+//!   when `B >= 2`, so every two rows are replayed apart at least once and every row runs at two
+//!   positions within a batch when `B >= 3`, or a `T/2 + T/2` real prefill split when `B == 1`.
+//!   Every bisection scores each row of the batch once more.
 //!
 //! The pinned batch of a sanitizer session is the one [`select_fitting_batch`] chooses; the
 //! candidate comparison runs on it alone. Self-calibration also runs on the other real batches of
@@ -51,18 +54,45 @@ pub(crate) fn batch_digest(batch: &ReplayBatch) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update((batch.rows.len() as u64).to_le_bytes());
     for row in &batch.rows {
-        hasher.update([match row.kind {
-            ReplayKind::Prefill => 0,
-            ReplayKind::Decode => 1,
-        }]);
-        for slice in [&row.prefix_tokens, &row.step_tokens, &row.followup_tokens] {
-            hasher.update((slice.len() as u64).to_le_bytes());
-            for &token in slice {
-                hasher.update(token.to_le_bytes());
-            }
-        }
+        hash_row(&mut hasher, row);
     }
     hasher.finalize().into()
+}
+
+/// Feeds what a replay of `row` computes from into `hasher`: its kind and its prefix, step and
+/// follow-up tokens, each sequence preceded by its length. A row's request identity and sampling
+/// seed are not fed, because a replay runs greedily on the tokens alone.
+fn hash_row(hasher: &mut Sha256, row: &ReplayRow) {
+    hasher.update([match row.kind {
+        ReplayKind::Prefill => 0,
+        ReplayKind::Decode => 1,
+    }]);
+    for slice in [&row.prefix_tokens, &row.step_tokens, &row.followup_tokens] {
+        hasher.update((slice.len() as u64).to_le_bytes());
+        for &token in slice {
+            hasher.update(token.to_le_bytes());
+        }
+    }
+}
+
+/// Puts `rows` in the canonical order of their content: ascending by the SHA-256 digest of what
+/// a replay of each row computes from ([`hash_row`]).
+///
+/// A replay's numerics depend on where each row sits: the rows of a batched prefill are packed
+/// into chunks of the prefill size in row order, so the order decides where a row's tokens are
+/// split, which rows share a step, and the position of each row in every step. The order in
+/// which serving recorded the rows is the order requests happened to arrive in, so replaying in
+/// it would make the calibrated bound, and with it the verdict, depend on arrival order. In
+/// the canonical order the same rows give the same plans, whatever order they arrived in.
+///
+/// The sort is stable. Rows of equal digest carry the same replay content, so their relative
+/// order changes no plan.
+fn into_canonical_order(rows: &mut [ReplayRow]) {
+    rows.sort_by_cached_key(|row| {
+        let mut hasher = Sha256::new();
+        hash_row(&mut hasher, row);
+        <[u8; 32]>::from(hasher.finalize())
+    });
 }
 
 /// Pure host-RAM bounded ring buffer of real serving batches used by unit/behavioral tests
@@ -404,7 +434,9 @@ impl ReplayPlan {
     }
 
     /// Builds a replay plan for `rows` (with their original indices in the full batch
-    /// `full_row_indices`). When `split_prefill_halves` is true (used only for the matched-sample
+    /// `full_row_indices`), executed in the order given: `full_row_indices` need not ascend, and
+    /// every row keeps the slot of its full-batch index whatever position it takes in the plan's
+    /// steps. When `split_prefill_halves` is true (used only for the matched-sample
     /// self-calibration halves on pinned Gen 0 `GoldenRef`), each multi-token prefix / prefill
     /// sequence is split at `T / 2` into two real chunked-prefill passes so self-calibration
     /// faithfully exercises real chunked-prefill GEMM / attention / recurrent-state FP variance
@@ -730,7 +762,8 @@ impl BisectionKind {
 }
 
 /// The row divisions a batch of `rows` rows (`rows >= 2`) is calibrated over: for each bit of
-/// a row index, the rows with the bit clear against the rows with it set, in index order.
+/// a row index, the rows with the bit clear against the rows with it set. Each half lists its
+/// rows in the order they execute: ascending index for an even bit, descending for an odd one.
 ///
 /// A row's logits vary with the rows it is batched with, so the natural noise of a row is
 /// measured by replaying it beside other rows. Two distinct indices differ in some bit, so for
@@ -739,6 +772,14 @@ impl BisectionKind {
 /// every pair, since `k` divisions tell at most `2^k` rows apart, and that count is the number
 /// of bits of the largest index. Every bit below that count has rows on both sides, so no half
 /// is empty.
+///
+/// A row's logits also vary with its position in a step, which decides where a batched prefill
+/// splits its tokens and which tile of a kernel computes it. The full batch runs row `i` at
+/// position `i`. With `rows >= 3` every row also runs at another position: row `i > 0` runs at
+/// position `i / 2` in its bit-0 half, and row 0, first in the full batch and in its bit-0
+/// half, runs last in the bit-1 half it shares with row 1. With `rows >= 5` the halves alone
+/// already run every row at two positions. A two-row batch has one-row halves, so its row 0
+/// runs only at position 0.
 pub(crate) fn row_bit_halves(rows: usize) -> Vec<[Vec<usize>; 2]> {
     let bits = match rows {
         0 | 1 => 0,
@@ -746,8 +787,12 @@ pub(crate) fn row_bit_halves(rows: usize) -> Vec<[Vec<usize>; 2]> {
     };
     (0..bits)
         .map(|bit| {
-            let (set, clear): (Vec<usize>, Vec<usize>) =
+            let (mut set, mut clear): (Vec<usize>, Vec<usize>) =
                 (0..rows).partition(|row| (row >> bit) & 1 == 1);
+            if bit % 2 == 1 {
+                set.reverse();
+                clear.reverse();
+            }
             [clear, set]
         })
         .collect()
@@ -767,7 +812,7 @@ pub(crate) struct Bisection {
 /// The full-batch plan of one real [`ReplayBatch`] and its matched-sample bisections.
 #[derive(Clone, Debug)]
 pub(crate) struct CalibratedPlan {
-    /// The real batch from `ReplayBuffer` this plan replays.
+    /// The real batch from `ReplayBuffer` this plan replays, with its rows in canonical order.
     pub(crate) batch: ReplayBatch,
     /// Full `B`-row plan executed on `GoldenRef` and on `Candidate`.
     pub(crate) full: ReplayPlan,
@@ -783,15 +828,21 @@ pub(crate) struct CalibratedPlan {
 
 impl CalibratedPlan {
     /// Builds the full-batch plan and the matched-sample bisections of one real `batch`.
+    ///
+    /// The plan replays the rows in their canonical order ([`into_canonical_order`]), and keeps
+    /// the first `shape.decode_rows` of that order when the batch has more, so the plan and the
+    /// [`Self::batch`] it publishes depend on the rows alone, not on the order of `batch.rows`.
     pub(crate) fn build(batch: &ReplayBatch, shape: &ReplayShape, page: u32) -> Result<Self> {
         if batch.rows.is_empty() {
             bail!("cannot build a calibrated sanitizer plan from an empty ReplayBatch");
         }
         let max_rows = shape.decode_rows.max(1) as usize;
-        let clamped_rows: Vec<ReplayRow> = batch.rows.iter().take(max_rows).cloned().collect();
+        let mut rows = batch.rows.clone();
+        into_canonical_order(&mut rows);
+        rows.truncate(max_rows);
         let batch = ReplayBatch {
             seq: batch.seq,
-            rows: clamped_rows,
+            rows,
         };
         let b = batch.rows.len();
         let full_indices: Vec<usize> = (0..b).collect();
@@ -1181,9 +1232,13 @@ pub(crate) fn is_verbatim_row_prefix(narrowed: &ReplayBatch, full: &ReplayBatch)
 /// The rows of `batch` a replay plan can be built from under `shape`: text-only rows whose
 /// captured length leaves room for the follow-up decode steps and whose tokens the model's
 /// vocabulary holds (every token when `shape.vocabulary` is not yet known).
+///
+/// The rows come in their canonical order ([`into_canonical_order`]). Every selection and
+/// narrowing of a batch takes a prefix of these rows, so which rows a sanitizer replays depends
+/// on the batch's rows alone, not on the order their requests arrived in.
 fn replayable_rows(batch: &ReplayBatch, shape: &ReplayShape) -> Vec<ReplayRow> {
     let max_captured = shape.max_captured_row_len() as usize;
-    batch
+    let mut rows: Vec<ReplayRow> = batch
         .rows
         .iter()
         .filter(|row| !row.has_multimodal)
@@ -1198,7 +1253,9 @@ fn replayable_rows(batch: &ReplayBatch, shape: &ReplayShape) -> Vec<ReplayRow> {
                     .all(|&token| token < shape.vocabulary)
         })
         .cloned()
-        .collect()
+        .collect();
+    into_canonical_order(&mut rows);
+    rows
 }
 
 /// Every form the replayable `rows` of one real batch may be narrowed to, widest first: at each

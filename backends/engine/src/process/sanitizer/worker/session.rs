@@ -794,8 +794,16 @@ fn size_and_warm_golden(
         cancel,
     )?;
 
+    // The content digest the published reference names this batch by, in hexadecimal: two
+    // sessions replayed the same real rows exactly when their digests are equal, whichever
+    // requests and sequence numbers carried the rows.
+    let digest: String = batch_digest(&plan.batch)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     tracing::info!(
         batch_seq = plan.batch.seq,
+        batch_digest = %digest,
         rows = plan.batch.rows.len(),
         total_tokens = plan.batch.total_tokens(),
         full_steps = plan.full.steps.len(),
