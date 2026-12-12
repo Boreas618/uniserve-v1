@@ -1759,7 +1759,7 @@ fn reclaim_harvests_unshared_ro_tail_when_rw_at_floor_and_prefix_pinned() {
 
 /// `build_switch_host_plans` skips planning when `host_tier = true`, when `prefix_caching = false`,
 /// or when `tail == 0`; otherwise computes canonical `host kv <class> <short>` regions sized to
-/// exact unheld tail demand, bounded strictly by `available_host_bytes`, and supports incremental
+/// exact unheld tail demand, bounded strictly by the host budget it is given, and supports incremental
 /// growth across successive reclaim waves.
 #[test]
 fn build_switch_host_plans_sizes_exact_unheld_tail_and_respects_budget_and_host_tier() {
@@ -2137,6 +2137,8 @@ fn ensure_switch_host_attached_propagates_effective_limit_and_places_remote_peer
     config.parallel.worker_groups.clear();
     config.kv_cache.host_tier = false;
     config.kv_cache.prefix_caching = true;
+    // The deployment's host KV budget, one GiB, bounds the switch-time host regions together.
+    config.kv_cache.host_gib = Some(std::num::NonZeroU64::MIN);
 
     // Seed head's `BufferPool` with a larger `limit = 32` for the canonical class-0 host region,
     // then detach it so the pool preserves `pool_limit = 32` while the next switch-host plan only
@@ -2262,6 +2264,28 @@ fn ensure_switch_host_attached_propagates_effective_limit_and_places_remote_peer
         resident_by_class: vec![8],
         pending_demand: 0,
     };
+
+    // 0. The switch-time host regions take no more than the deployment's host KV budget: a
+    //    deployment that states no `host_gib` keeps nothing on the host and lacks every byte of
+    //    the tail (4 blocks of a 4096-byte part on each of the group's two ranks), and one whose
+    //    `host_gib` is short of the tail lacks the rest. Neither attaches a region.
+    let mut unbudgeted = config.clone();
+    unbudgeted.kv_cache.host_gib = None;
+    let unbudgeted_ctx = ReleaseContext {
+        config: &unbudgeted,
+        ..ctx
+    };
+    assert_eq!(
+        ensure_switch_host_attached(&unbudgeted_ctx, &tail, &[4]).unwrap(),
+        4 * 2 * UNIT_BYTES
+    );
+    let beyond = 200_000;
+    assert_eq!(
+        ensure_switch_host_attached(&ctx, &tail, &[beyond]).unwrap(),
+        u64::from(beyond) * 2 * UNIT_BYTES - (1 << 30)
+    );
+    assert!(!lock(&switch_host).has_attached_hosts());
+    assert!(lock(&seen_specs).is_empty());
 
     // 1. First verify an invalid empty peer endpoint is genuinely submitted to
     //    `head.place_remote(...)`, rejected by real `StorageServer`, and cleanly rolled back.
@@ -2406,6 +2430,8 @@ fn ensure_switch_host_attached_partial_failure_rollback_preserves_earlier_live_c
     config.parallel.worker_groups.clear();
     config.kv_cache.host_tier = false;
     config.kv_cache.prefix_caching = true;
+    // The deployment's host KV budget, one GiB, bounds the switch-time host regions together.
+    config.kv_cache.host_gib = Some(std::num::NonZeroU64::MIN);
 
     let fail_attach = Arc::new(AtomicBool::new(false));
     let fail_attach_bg = Arc::clone(&fail_attach);

@@ -237,10 +237,13 @@ impl Server {
             return Err((
                 ErrorKind::Resource,
                 format!(
-                    "{bytes} bytes of host storage exceed the {room} bytes the host can hold: \
-                    {} bytes available, less {} bytes retained storage has yet to allocate and \
-                     the server's reserve of {} bytes",
-                    host.available, host.unallocated, host.reserve
+                    "{bytes} bytes of host storage exceed the {room} bytes the host can hold by \
+                     {} bytes: {} bytes available, less {} bytes retained storage has yet to \
+                     allocate and the server's reserve of {} bytes",
+                    bytes - room,
+                    host.available,
+                    host.unallocated,
+                    host.reserve
                 ),
             ));
         }

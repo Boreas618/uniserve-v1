@@ -313,19 +313,22 @@ pub struct KvCacheConfig {
     /// next step on; switched on, a new epoch opens the host region ([`switched_off`]).
     #[reload(by = switched_off)]
     pub host_tier: bool,
-    /// The host KV cache's token count over the device KV cache's, the
-    /// same on every rank of an epoch (as SGLang's `--hicache-ratio`); the
-    /// epoch's session lowers the host regions together to a quarter of the host
-    /// memory available when it opens beside the graphs its warm-up captures, so a
-    /// target epoch of another layout's regions fit beside them within half of it.
-    /// [`DEFAULT_HOST_RATIO`] unless stated. The host region is created at its size when an epoch of the deployment first
-    /// opens it, under a name its size is no part of, and each later epoch's open keeps its
-    /// numbering, so a change of it is an epoch's.
+    /// The host KV cache's token count over the device KV cache's, the same on every rank of
+    /// an epoch (as SGLang's `--hicache-ratio`), when the deployment states no `host_gib`;
+    /// [`DEFAULT_HOST_RATIO`] unless stated. The size is kept as stated: each host's Storage
+    /// Server admits the host regions' parts whole against the host memory it measures
+    /// available as the epoch opens (less its reserve), and an epoch whose host tier does not
+    /// fit fails to open with the bytes the host lacks. The host region is created at its size
+    /// when an epoch of the deployment first opens it, under a name its size is no part of, and
+    /// each later epoch's open keeps its numbering, so a change of it is an epoch's.
     #[reload(epoch)]
     pub host_ratio: f64,
-    /// The deployment's host KV cache on each host, in GiB, over the ranks
-    /// there, in place of `host_ratio` (as SGLang's `--hicache-size`); sized as `host_ratio`
-    /// is, so a change of it is an epoch's.
+    /// The host memory, in GiB, the deployment's KV may take on each host, over the ranks
+    /// there. With `host_tier`, the host KV cache's size, in place of `host_ratio` (as SGLang's
+    /// `--hicache-size`), admitted as `host_ratio`'s size is. Without `host_tier`, the most the
+    /// temporary host regions of a switch's reclaim take together; unset, a switch keeps no
+    /// cache on the host, and a reclaim whose cache tail needs host copies is refused with the
+    /// host bytes it lacks. A change of it is an epoch's.
     #[reload(epoch)]
     pub host_gib: Option<NonZeroU64>,
     /// Keep every page of the host KV cache in Mooncake, the KV storage,
