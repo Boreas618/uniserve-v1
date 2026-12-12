@@ -221,13 +221,15 @@ pub(super) fn bytes(tensor: &Tensor) -> u64 {
 }
 
 /// `values` as a `[values]` U32 tensor of the context installed on the thread, copied on
-/// `stream`; on a meta context, a meta tensor of their extents.
+/// `stream`; on a meta context, a meta tensor of their extents. A step uploads them (a request's
+/// prompt as its slot takes it), so the copy stages through the page-locked memory the rank
+/// reserved for the runner's steps (`MediaRunner::host_staging`) and allocates none.
 pub(super) fn upload(values: &[u32], stream: Option<&Stream>) -> Result<Tensor> {
     let tensor = ops::empty(vec![values.len()], DType::U32)?;
     if let Some(stream) = stream {
         let bytes: &[u8] = bytemuck::cast_slice(values);
         let to = super::super::span(&tensor, bytes.len() as u64)?;
-        platform::copy_from_host(background, &to, bytes, stream)?.wait()?;
+        platform::copy_from_host_reserved(&to, bytes, stream)?.wait()?;
     }
     Ok(tensor)
 }
@@ -291,6 +293,10 @@ pub(super) struct MediaCaptures {
     captured: HashMap<Bucket, u64>,
     /// The buckets whose capture failed, whose calls run eagerly.
     refused: BTreeSet<Bucket>,
+    /// Buckets a step computed eagerly because their graph was captured for an earlier
+    /// generation: the background captures each again ([`MediaCaptures::stale_wanted`]), since a
+    /// capture is background work and a step makes none.
+    wanted: RefCell<BTreeSet<Bucket>>,
     /// The call a captured bucket's forward computes (`Forward::forward`): record and call index.
     current: RefCell<Option<(Arc<Media>, u32)>>,
     /// The native kernels whose first use ran on the device, recorded across captures.
@@ -323,6 +329,7 @@ impl MediaCaptures {
             state,
             captured: HashMap::new(),
             refused: BTreeSet::new(),
+            wanted: RefCell::new(BTreeSet::new()),
             current: RefCell::new(None),
             used: FirstUses::new(),
             finishing: RefCell::new(Vec::new()),
@@ -350,8 +357,42 @@ impl MediaCaptures {
         self.captured.insert(bucket, generation);
     }
 
+    /// Whether `bucket` was captured under some generation.
+    pub(super) fn is_captured(&self, bucket: &Bucket) -> bool {
+        self.captured.contains_key(bucket)
+    }
+
     pub(super) fn is_ready(&self, bucket: &Bucket, serving: u64) -> bool {
         !self.refused.contains(bucket) && self.captured.get(bucket) == Some(&serving)
+    }
+
+    /// Marks `bucket`, which a step computed eagerly while its graph is stale, for the
+    /// background to capture again.
+    pub(super) fn want(&self, bucket: &Bucket) {
+        self.wanted.borrow_mut().insert(bucket.clone());
+    }
+
+    /// The wanted buckets ([`MediaCaptures::want`]) whose graph is still stale under the serving
+    /// generation `serving`, each with the record and call index its capture computes; the
+    /// others are forgotten.
+    pub(super) fn stale_wanted(&self, serving: u64) -> Vec<(Bucket, Arc<Media>, u32)> {
+        let mut wanted = self.wanted.borrow_mut();
+        wanted.retain(|bucket| self.is_stale(bucket, serving));
+        wanted
+            .iter()
+            .filter_map(|bucket| {
+                let (media, index) = self.spec.record_of(bucket).ok()?;
+                Some((bucket.clone(), media, index))
+            })
+            .collect()
+    }
+
+    /// Whether a wanted bucket's graph is stale under the serving generation `serving`.
+    pub(super) fn wants_capture(&self, serving: u64) -> bool {
+        self.wanted
+            .borrow()
+            .iter()
+            .any(|bucket| self.is_stale(bucket, serving))
     }
 
     pub(super) fn is_stale(&self, bucket: &Bucket, serving: u64) -> bool {
