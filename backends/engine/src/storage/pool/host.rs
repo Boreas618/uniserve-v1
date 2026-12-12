@@ -5,9 +5,10 @@
 //! part of every unit, which every epoch that names the region maps. The rank takes its part of
 //! each such region from its process's mappings, writable and registered for device copies once
 //! per process however many of its ranks copy with it ([`HostParts`]). The buffer pool
-//! names a host copy of a page as a page of the region, `(region, offset, bytes)` in the rank's
-//! part, which holds the device page's bytes as they are: a host page is the device page,
-//! byte for byte.
+//! names a host copy of a block as a unit of the region, `(region, offset, bytes)` in the rank's
+//! part, which holds the block whole (`layout::Class::host_bytes`): the device block's bytes as
+//! they are, then the scales of the fields its class stores in E4M3, which the arena keeps in its
+//! scale planes beside the pages.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
