@@ -33,7 +33,7 @@ use crate::protocol::{
 };
 use crate::queue::QueueDescriptors;
 use crate::runtime::{Open, Opened};
-use service::Connection;
+use service::{Connection, Versions};
 
 /// A connection to a Storage Server.
 pub struct Client {
@@ -57,6 +57,13 @@ impl Client {
     /// Connect to the server at `socket` as `role`.
     pub fn connect(socket: &Path, role: Role) -> Result<Self> {
         Self::open(Connection::new(UnixStream::connect(socket)?)?, role, None)
+    }
+
+    /// Connect to the server at `socket` as `role`, speaking only the protocol's `versions`, as a
+    /// client of a build of that window does: the server answers it in the version they agree on.
+    pub fn connect_speaking(socket: &Path, role: Role, versions: Versions) -> Result<Self> {
+        let connection = Connection::new(UnixStream::connect(socket)?)?;
+        Self::open_in(connection, role, None, None, versions)
     }
 
     /// Say hello as `role` on `connection`, a connection to this host's server that exists
@@ -173,13 +180,23 @@ impl Client {
     }
 
     fn open_with(
-        mut connection: Connection,
+        connection: Connection,
         role: Role,
         secret: Option<&PeerSecret>,
         interrupt: Option<(BorrowedFd<'_>, Instant)>,
     ) -> Result<Self> {
+        Self::open_in(connection, role, secret, interrupt, VERSIONS)
+    }
+
+    fn open_in(
+        mut connection: Connection,
+        role: Role,
+        secret: Option<&PeerSecret>,
+        interrupt: Option<(BorrowedFd<'_>, Instant)>,
+        versions: Versions,
+    ) -> Result<Self> {
         let remote = secret.is_some();
-        let hello = Hello::new(VERSIONS, role);
+        let hello = Hello::new(versions, role);
         connection.send(&ClientMessage::Hello(hello.clone()))?;
         let (interrupt_fd, deadline) = match interrupt {
             Some((fd, deadline)) => (Some(fd), Some(deadline)),
@@ -202,7 +219,7 @@ impl Client {
             other => return Err(Error::Protocol(format!("{other:?} before a welcome"))),
         };
         let version = welcome
-            .version(VERSIONS)
+            .version(versions)
             .map_err(Error::Protocol)?
             .ok_or_else(|| Error::Protocol("the server refused the hello unstated".into()))?;
         Ok(Self {
@@ -544,6 +561,13 @@ impl Client {
     ) -> Result<(Response, Vec<OwnedFd>)> {
         match self.call(request, descriptors)? {
             (Response::Error { kind, message }, _) => Err(Error::Server { kind, message }),
+            (
+                Response::Refused {
+                    shortfall,
+                    retirement,
+                },
+                _,
+            ) => Err(Error::refused(shortfall, retirement)),
             response => Ok(response),
         }
     }
@@ -1377,6 +1401,34 @@ impl Client {
         match self.request(&Request::Reclaimed { gpu, exhausted }, &[])?.0 {
             Response::ReclaimNoted => Ok(()),
             other => Err(unexpected("reclaimed", &other)),
+        }
+    }
+
+    /// See [`Request::ReleasePlan`]: state the release plan of the head's epoch on `gpu`, as
+    /// [`crate::protocol::Event::DescribeRelease`] asked (version 62).
+    pub fn release_plan(
+        &mut self,
+        gpu: [u8; 16],
+        steps: Vec<crate::protocol::ReleaseStep>,
+        complete: bool,
+    ) -> Result<()> {
+        let request = Request::ReleasePlan {
+            gpu,
+            steps,
+            complete,
+        };
+        match self.request(&request, &[])?.0 {
+            Response::ReclaimNoted => Ok(()),
+            other => Err(unexpected("release_plan", &other)),
+        }
+    }
+
+    /// See [`Request::CommandDone`]: report that the command `command` on `gpu` is done
+    /// (version 62).
+    pub fn command_done(&mut self, gpu: [u8; 16], command: u64) -> Result<()> {
+        match self.request(&Request::CommandDone { gpu, command }, &[])?.0 {
+            Response::ReclaimNoted => Ok(()),
+            other => Err(unexpected("command_done", &other)),
         }
     }
 

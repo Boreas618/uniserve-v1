@@ -9,6 +9,7 @@ mod kv_storage;
 mod ledger;
 mod moves;
 mod peers;
+mod plans;
 mod pool_bridge;
 mod quota;
 mod reclaim;

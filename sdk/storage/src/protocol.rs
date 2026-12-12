@@ -277,7 +277,21 @@ use crate::runtime::{Open, Opened};
 /// In version 61 a head's connection takes the deployment's claim over from the connection that
 /// holds it ([`Request::TakeClaim`]), so that the daemon's claim speaks the newest version both
 /// images speak once either of them changed image.
-pub const VERSIONS: service::Versions = service::Versions::new(59, 61);
+/// In version 62 the server answers a demand of a deployment's epoch for device memory that a
+/// leaving epoch of the deployment holds with one of three answers, never by waiting to see what
+/// a reclaim pass frees: it asks the leaving epoch's head for a release plan of the GPU
+/// ([`Event::DescribeRelease`], [`Request::ReleasePlan`]); it grants the demand from the free
+/// quota and the plan's objects that release now, which it commands the head to release
+/// ([`Event::Release`]); it commands the head to hand a named request over first
+/// ([`Event::Hand`]); or it refuses the demand with the exact shortfall ([`Response::Refused`]).
+/// The head reports each command done ([`Request::CommandDone`]). A head that agreed on an
+/// earlier version keeps the reclaim coordination of version 51 while resident services roll
+/// over to builds of this version.
+pub const VERSIONS: service::Versions = service::Versions::new(59, 62);
+
+/// The first version whose engine heads state release plans and whose servers answer a leaving
+/// epoch's part in a demand from them ([`Event::DescribeRelease`]).
+pub const RELEASE_PLANS: u32 = 62;
 
 /// How long a server of another host may take to respond to a request it responds from what it holds
 /// (a hello, a borrow or return of a lend, a task's submission, a connector's
