@@ -128,6 +128,10 @@ pub(super) struct Thread {
     launcher: platform::step_slack::Launcher,
     /// By runner, tokens and requests of a batch: the time from the launch of the last such
     /// batch to the landing of its outputs, which predicts when the next such batch ends.
+    /// The page-locked staging reserved for each batch in flight, by its submission's number:
+    /// what its step carves ([`Runner::host_staging`] and [`Runner::staging`]), held until
+    /// the batch ended ([`Thread::reserve_staging`]).
+    staging: HashMap<u64, platform::PinnedReservation>,
     step_times: HashMap<(usize, usize, usize), Duration>,
 }
 
@@ -259,6 +263,7 @@ impl Thread {
             next_stamp: 0,
             launcher: platform::step_slack::Launcher::new(),
             step_times: HashMap::new(),
+            staging: HashMap::new(),
         }
     }
 
@@ -368,6 +373,17 @@ impl Thread {
                 job_range,
                 job.batch().map(|batch| batch.id.0),
             );
+            // A batch's step carves its page-locked staging from what is reserved for it: the
+            // worker reserves it here, before the batch's first turn, with its capability, and
+            // only this batch waits for the reservation.
+            if let Job::Execute { batch, .. } = &job
+                && let Err(error) = self.reserve_staging(background, number, batch)
+            {
+                drop(range);
+                tracing::warn!(device = ?self.device, %error, "a batch's staging was not reserved");
+                self.queue.complete(submission, Err(error));
+                continue;
+            }
             let turn = self.turn(
                 job,
                 &submission,
@@ -416,9 +432,15 @@ impl Thread {
                         None => self.queue.requeue(entry),
                     }
                 }
-                Ok(Turn::Complete(returned)) => self.queue.complete(submission, Ok(returned)),
-                Ok(Turn::Detached) => {}
+                Ok(Turn::Complete(returned)) => {
+                    self.staging.remove(&number);
+                    self.queue.complete(submission, Ok(returned));
+                }
+                Ok(Turn::Detached) => {
+                    self.staging.remove(&number);
+                }
                 Err(error) => {
+                    self.staging.remove(&number);
                     tracing::warn!(
                         device = ?self.device,
                         %error,
@@ -431,6 +453,40 @@ impl Thread {
         }
 
         self.retire(background);
+    }
+
+    /// Reserves the page-locked staging the step of `batch`, submission `number`, carves: what one
+    /// step of its runner carves ([`Runner::host_staging`]) and what this batch's requests add
+    /// ([`Runner::staging`]). The reservation is held until the batch ended, beside those of
+    /// the other batches in flight, so the steps in flight never carve into each other's room;
+    /// it calls the driver only when the reservations of the device's NUMA domain need more than
+    /// its pool holds ([`platform::reserve_pinned`]).
+    ///
+    /// # Errors
+    ///
+    /// No runner serves the batch's function, the runner cannot measure the batch's staging, or
+    /// the driver refuses page-locked storage.
+    fn reserve_staging(
+        &mut self,
+        background: &Background,
+        number: u64,
+        batch: &ScheduleOutput,
+    ) -> Result<()> {
+        let Some(device) = self.device else {
+            return Ok(());
+        };
+        let runner = &self.runners[self.runner_of(&batch.function)?];
+        let bytes = runner
+            .host_staging()
+            .saturating_add(runner.staging(batch));
+        if bytes == 0 {
+            return Ok(());
+        }
+        let bytes = usize::try_from(bytes)
+            .map_err(|_| Error::Invariant(format!("a step's staging of {bytes} bytes")))?;
+        let reserved = platform::reserve_pinned(background, device, bytes)?;
+        self.staging.insert(number, reserved);
+        Ok(())
     }
 
     /// The background work the runners' steps asked for, which a batch's turn cannot do: the
