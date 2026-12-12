@@ -18,6 +18,15 @@
 //!    Stop selecting regions once their tails cover the deficit. A storage lift cancels the
 //!    bounds, and a host that cannot preserve the blocks refuses the switch.
 //!
+//!    No wait of either pass has a deadline. Every `Message::Bound` the pass sends is a reclaim
+//!    bound (`BoundMode::Reclaim`), which the scheduler answers by events alone: the `Resized`
+//!    that puts the region within the bound, or, as soon as no release the bound issued (a host
+//!    store of the yield or of a block that lost its last holder, the preemption of a request
+//!    that gives way, a `Resize` in flight) can move the region further, the units it holds and
+//!    the running requests that keep it past the bound ([`Bounded::Held`]). The pass therefore
+//!    waits only for releases already under way, and a bound that nothing issued can advance is
+//!    answered at once with the exact gap.
+//!
 //!    A pass ends in one of three ways, which its report keeps apart ([`Reclaimed`]): it freed
 //!    bytes, or what remains is held now by running requests or by handles the peer subregion
 //!    maps (`Request::Reclaimed { exhausted: false }`); nothing on the GPU can be given back
@@ -39,7 +48,6 @@ pub(crate) use watch::{ReclaimSignal, ReclaimWatch};
 
 use std::collections::BTreeSet;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use crossbeam_channel::{Select, Sender};
@@ -78,7 +86,7 @@ pub(crate) fn reclaim_queued_gpu(
         switch_host,
         config,
         (gpu, bytes, start_lift_epoch),
-        (config.worker.watchdog_timeout, true),
+        true,
     )
 }
 
@@ -210,19 +218,21 @@ impl ReleaseContext<'_> {
     /// Sends a non-preempting `Message::Bound` to `inbox` and blocks via
     /// `crossbeam_channel::select!` on both the scheduler reply and the event-driven cancellation
     /// channel registered in [`ReclaimState`], sending `Message::LiftBound` immediately if
-    /// cancelled. The stores of the blocks that lose their last holder while the bound waits
+    /// cancelled. The bound carries no deadline: the scheduler answers it once the region reached
+    /// it, or at once with the gap ([`Bounded::Held`]) when no release it has issued can move the
+    /// region further. The stores of the blocks that lose their last holder while the bound waits
     /// take their units from `reservations`, the tail's.
     pub(super) fn ask_bound(
         &self,
         inbox: &Sender<Message>,
         scheduler: usize,
         region: u8,
-        (kept, deadline): (u32, Option<Instant>),
+        kept: u32,
         reservations: Reservations,
     ) -> Result<Option<Bounded>> {
         ask_bound_event_driven(
             inbox,
-            (scheduler, region, kept, deadline),
+            (scheduler, region, kept),
             (self.switch_host, reservations),
             (self.gpu, self.start_lift_epoch, self.active_group),
         )
@@ -234,13 +244,13 @@ impl ReleaseContext<'_> {
 #[cfg(test)]
 pub(super) fn ask_bound_with_state(
     inbox: &Sender<Message>,
-    (scheduler, region, kept, deadline): (usize, u8, u32, Option<Instant>),
+    (scheduler, region, kept): (usize, u8, u32),
     switch_host: &Mutex<ReclaimState>,
     (gpu, start_lift_epoch): ([u8; 16], u64),
 ) -> Result<Option<Bounded>> {
     ask_bound_event_driven(
         inbox,
-        (scheduler, region, kept, deadline),
+        (scheduler, region, kept),
         (switch_host, Reservations::default()),
         (gpu, start_lift_epoch, None),
     )
@@ -248,7 +258,7 @@ pub(super) fn ask_bound_with_state(
 
 fn ask_bound_event_driven(
     inbox: &Sender<Message>,
-    (scheduler, region, kept, deadline): (usize, u8, u32, Option<Instant>),
+    (scheduler, region, kept): (usize, u8, u32),
     (switch_host, reservations): (&Mutex<ReclaimState>, Reservations),
     (gpu, start_lift_epoch, active_group): ([u8; 16], u64, Option<u64>),
 ) -> Result<Option<Bounded>> {
@@ -262,7 +272,7 @@ fn ask_bound_event_driven(
         .send(Message::Bound(
             region,
             kept,
-            deadline,
+            None,
             BoundMode::Reclaim {
                 yields: None,
                 reservations,
@@ -455,30 +465,7 @@ pub(crate) fn reclaim_gpu(
         switch_host,
         config,
         (gpu, bytes, start_lift_epoch),
-        (config.worker.watchdog_timeout, false),
-    )
-}
-
-#[cfg(test)]
-pub(super) fn reclaim_gpu_with_deadline(
-    schedulers: &[Sender<Message>],
-    head: &StorageClient,
-    binding: &WeightBinding,
-    switch_host: &Mutex<ReclaimState>,
-    gpu: [u8; 16],
-    bytes: u64,
-    wait: Option<Duration>,
-) -> Result<()> {
-    let config = testkit::serving::launch().engine_config;
-    let start_lift_epoch = lock(switch_host).enter_direct_reclaim(gpu);
-    reclaim_gpu_inner(
-        schedulers,
-        head,
-        binding,
-        switch_host,
-        &config,
-        (gpu, bytes, start_lift_epoch),
-        (wait, false),
+        false,
     )
 }
 
@@ -489,7 +476,7 @@ fn reclaim_gpu_inner(
     switch_host: &Mutex<ReclaimState>,
     config: &EngineConfig,
     (gpu, mut bytes, start_lift_epoch): ([u8; 16], u64, u64),
-    (wait, coalesce_shared_regions): (Option<Duration>, bool),
+    coalesce_shared_regions: bool,
 ) -> Result<()> {
     if lock(switch_host).is_reclaim_cancelled(gpu, start_lift_epoch) {
         return Ok(());
@@ -566,7 +553,6 @@ fn reclaim_gpu_inner(
         binding,
         (switch_host, config),
         (gpu, bytes, start_lift_epoch, active_group),
-        wait,
         matching_regions,
     );
     finish_pass(
@@ -685,7 +671,6 @@ fn reclaim_claimed_regions(
     binding: &WeightBinding,
     (switch_host, config): (&Mutex<ReclaimState>, &EngineConfig),
     (gpu, bytes, start_lift_epoch, active_group): ([u8; 16], u64, u64, Option<u64>),
-    wait: Option<Duration>,
     matching_regions: Vec<MatchingRegion>,
 ) -> Result<Option<ReclaimOutcome>> {
     let is_cancelled = || {
@@ -891,7 +876,6 @@ fn reclaim_claimed_regions(
         empty_shared: &empty_shared,
     };
 
-    let deadline = wait.map(|duration| Instant::now() + duration);
     let mut freed_bytes: u64 = pre_slab_freed;
     let mut held_by_running = false;
     let mut any_unshared = false;
@@ -958,8 +942,7 @@ fn reclaim_claimed_regions(
             .get(candidate.scheduler)
             .ok_or_else(|| stopped(candidate.scheduler))?;
 
-        let dual_info = match return_peer_borrowed_segments(&release_ctx, &mut candidate, deadline)?
-        {
+        let dual_info = match return_peer_borrowed_segments(&release_ctx, &mut candidate)? {
             PeerReturn::Ready(info) => info,
             PeerReturn::Held => {
                 if had_retained {
@@ -1049,7 +1032,7 @@ fn reclaim_claimed_regions(
                         inbox,
                         candidate.scheduler,
                         candidate.number,
-                        (partial_kept, deadline),
+                        partial_kept,
                         Reservations::default(),
                     )?;
                     match outcome {
@@ -1204,7 +1187,7 @@ fn reclaim_claimed_regions(
                             inbox,
                             candidate.scheduler,
                             candidate.number,
-                            (unpinned_kept, deadline),
+                            unpinned_kept,
                             reservations.reservations(),
                         )?;
                         // The bound replied: its stores ended, and so do the tail's reservations.
@@ -1341,7 +1324,7 @@ fn reclaim_claimed_regions(
             inbox,
             candidate.scheduler,
             candidate.number,
-            (kept, deadline),
+            kept,
             reservations.reservations(),
         )?;
         // The bound replied: its stores ended, and so do the tail's reservations.
@@ -1493,15 +1476,14 @@ fn reclaim_claimed_regions(
             let inbox = schedulers
                 .get(candidate.scheduler)
                 .ok_or_else(|| stopped(candidate.scheduler))?;
-            let dual_info =
-                match return_peer_borrowed_segments(&release_ctx, &mut candidate, deadline)? {
-                    PeerReturn::Ready(info) => info,
-                    PeerReturn::Held | PeerReturn::HeldWritable => {
-                        held_by_running = true;
-                        continue;
-                    }
-                    PeerReturn::Cancelled => return Ok(None),
-                };
+            let dual_info = match return_peer_borrowed_segments(&release_ctx, &mut candidate)? {
+                PeerReturn::Ready(info) => info,
+                PeerReturn::Held | PeerReturn::HeldWritable => {
+                    held_by_running = true;
+                    continue;
+                }
+                PeerReturn::Cancelled => return Ok(None),
+            };
             let dual_peer = dual_info.map(|info| info.peer_region);
             if let Some(info) = dual_info {
                 let parked_released = release_parked_owned_tail(
@@ -1576,7 +1558,7 @@ fn reclaim_claimed_regions(
                 .send(Message::Bound(
                     candidate.number,
                     kept,
-                    deadline,
+                    None,
                     BoundMode::Reclaim {
                         yields: yields.clone(),
                         reservations: reservations.reservations(),
@@ -1702,7 +1684,7 @@ fn reclaim_claimed_regions(
                                     .send(Message::Bound(
                                         candidate.number,
                                         kept,
-                                        deadline,
+                                        None,
                                         BoundMode::Reclaim {
                                             yields: yields.clone(),
                                             reservations: reservations.reservations(),

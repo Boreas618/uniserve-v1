@@ -58,6 +58,15 @@
 //! bound; any remaining unmovable or tight-capacity pages wait for their requests without
 //! preempting them.
 //!
+//! A reclaim bound (`BoundMode::Reclaim`, a generation update's reclaim pass) has no deadline and
+//! waits for no request to end by itself. It waits only for releases it issued: the host stores of
+//! its yield or of blocks that lost their last holder, the preemption of the requests that give
+//! way, and a `Resize` in flight. Once none of them is under way and the region still reaches
+//! past the bound, it is answered as held ([`Bounded::Held`]) at once, with the units the region
+//! holds and the running requests that keep it past the bound: in [`Scheduler::approach_bounds`]
+//! when running requests own pages past it, and in [`Scheduler::bound_resized`] when the pool
+//! took the shrink short.
+//!
 //! A bound that yields (a generation update's room, which the update cannot wait out) does not
 //! wait for the requests that hold pages past it to end: it has them give way at once, their KV
 //! kept in the host tier. Each holder’s recoverable blocks missing from the host are stored there
@@ -335,9 +344,13 @@ impl Scheduler {
         }
         let yields = mode.yields();
         self.begin_bound(arena, bytes, deadline, mode, reply);
+        // A yield issues its stores and marks its requests before the bound is first approached:
+        // a reclaim bound is answered as held once no release it issued can move its region
+        // ([`Self::approach_bounds`]), and its yield is such a release.
         if yields {
             self.begin_yield(arena);
         }
+        self.approach_bounds(Some(&[]));
     }
 
     /// The `Resize` of arena `arena` was answered with more bytes than `bytes`, the most this
@@ -372,8 +385,8 @@ impl Scheduler {
     }
 
     /// Bounds the allocator of arena `arena` to `bytes` for a `Message::Bound` answered on
-    /// `reply`, at `deadline` at the latest, and moves the bound toward its region
-    /// ([`Self::approach_bounds`]). The pool's `evict_past` evicts unheld cached blocks past
+    /// `reply`, at `deadline` at the latest. The caller then moves the bound toward its region
+    /// ([`Self::approach_bounds`]); the pool's `evict_past` evicts unheld cached blocks past
     /// `bytes` atomically on `Request::Resize`.
     fn begin_bound(
         &mut self,
@@ -406,7 +419,6 @@ impl Scheduler {
             yielding: BTreeSet::new(),
         });
         self.sync_expand_bound(arena);
-        self.approach_bounds(Some(&[]));
     }
 
     /// Records that published key `key` just dropped to zero holders so any active
@@ -952,6 +964,24 @@ impl Scheduler {
             // `held_eq`) and preserves every block still held by a running request.
             let running = running.get_or_insert_with(|| self.running_owners());
             if self.allocator.any_owner_past(arena, bytes, running.keys()) {
+                // A reclaim bound waits only for releases it issued: the host stores of its
+                // yield (`keeping`) or of blocks that lost their last holder (`offloading`), and
+                // the preemption of the requests that give way (`yielding`). With none of them
+                // under way, the running requests that own pages past the bound keep them until
+                // they end by themselves, which nothing issued, so the bound is answered now
+                // with the units its region holds and the requests that keep it past the bound.
+                let bound = &self.arenas.bounds[index];
+                if is_bound
+                    && matches!(bound.mode, BoundMode::Reclaim { .. })
+                    && bound.keeping.is_none()
+                    && bound.offloading.is_empty()
+                    && bound.yielding.is_empty()
+                {
+                    let bound = self.arenas.bounds.remove(index);
+                    self.sync_expand_bound(arena);
+                    self.answer_held(bound, running);
+                    continue;
+                }
                 index += 1;
                 continue;
             }
