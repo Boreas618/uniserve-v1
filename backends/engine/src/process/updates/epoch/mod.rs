@@ -52,13 +52,13 @@ pub(crate) use lifecycle::{
     ready_promotion, release,
 };
 
-pub(crate) use rpc::at_boundary;
 pub(in crate::process) use rpc::kv_regions;
 pub(super) use rpc::{
     ask, bounded_mapped_segments, every, groups_of, receive, resume, scheduler_of, session, stopped,
 };
 #[cfg(test)]
 pub(super) use rpc::{ask_resizes, reached, unshared_kv_units};
+pub(crate) use rpc::{at_boundary, at_halt};
 
 #[cfg(test)]
 mod tests;

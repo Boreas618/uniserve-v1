@@ -151,8 +151,15 @@ pub enum Message {
     /// From the executor: a job of a worker group outside a batch, a `map` or a `stamp`, failed.
     /// The group's device block tables lack what the scheduler counts on, so it fails at once.
     Failed(Error),
-    /// Form no batch; the reply is sent once nothing is in flight.
+    /// Form no batch of requests; the reply is sent once nothing is in flight. A paused scheduler
+    /// still gives a group the batch of no rows that carries out its pending moves
+    /// (`Scheduler::carry`), which the work at the boundary may wait for.
     Pause(Sender<()>),
+    /// As `Pause`, and from the reply to `Resume` submit nothing at all, the batch that carries
+    /// out pending moves included: what the ranks serve changes at this boundary, and a batch
+    /// names a function of the ranks as the scheduler knew them when it formed it. The moves
+    /// that wait are carried out after `Resume`.
+    Halt(Sender<()>),
     Resume,
     /// The predecessor whose regions this scheduler shares is retired and publishes nothing
     /// more: the scheduler learns the buffer pool's catalogue again, forgetting the blocks the
@@ -302,6 +309,7 @@ impl Message {
             Self::Submit(..) => "Submit",
             Self::Failed(..) => "Failed",
             Self::Pause(..) => "Pause",
+            Self::Halt(..) => "Halt",
             Self::Resume => "Resume",
             Self::Relist => "Relist",
             Self::Drain(..) => "Drain",
@@ -1016,6 +1024,13 @@ impl Scheduler {
                 self.lifecycle.paused = true;
                 self.lifecycle.boundary.push(reply);
             }
+            Message::Halt(reply) => {
+                self.lifecycle.paused = true;
+                if self.lifecycle.halt == lifecycle::Halt::None {
+                    self.lifecycle.halt = lifecycle::Halt::Asked;
+                }
+                self.lifecycle.boundary.push(reply);
+            }
             Message::Resume => self.resume(),
             Message::Relist => self.list_catalogue(true),
             Message::Drain(cause, deadline, shrink, lend, reply) => {
@@ -1379,10 +1394,14 @@ impl Scheduler {
         }
         let formed = self.submitted() > submitted;
 
+        // A halted scheduler submits nothing between its reply and its `Resume`: the moves that
+        // wait keep their groups marked, and are carried out by the first step after it.
+        let halted = self.lifecycle.halt == lifecycle::Halt::Granted;
         let carry_groups: Vec<runtime::GroupId> = self
             .exec
             .pending_carriers
             .iter()
+            .filter(|_| !halted)
             .filter_map(|(&group, &urgent_copy)| {
                 let index = self.group_index(group)?;
                 let group_state = &self.groups[index];
