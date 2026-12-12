@@ -128,20 +128,258 @@ proof fn lemma_in_groups_push(pre: Seq<Vec<Page>>, post: Seq<Vec<Page>>, added: 
     };
 }
 
+/// The pages of the ranges of `w` retired under one of `due`, in the order of `w`: the pages a
+/// compaction of the ranges `w` frees, in the order it frees them. Opaque, so the large proofs
+/// that state it reason through the lemmas below.
+#[verifier::opaque]
+pub(crate) open spec fn due_pages(w: Seq<Held>, due: Seq<u64>, index: u32) -> Seq<Page>
+    decreases w.len(),
+{
+    if w.len() == 0 {
+        Seq::empty()
+    } else if is_due(w.last().hold, due) {
+        due_pages(w.drop_last(), due, index).push(page_of(index, w.last()))
+    } else {
+        due_pages(w.drop_last(), due, index)
+    }
+}
+
+/// The pages of `groups`, the last group first and each group's pages in order: the order in
+/// which [`append_groups`] appends them. Opaque, as [`due_pages`] is.
+#[verifier::opaque]
+pub(crate) open spec fn groups_pages(groups: Seq<Vec<Page>>) -> Seq<Page>
+    decreases groups.len(),
+{
+    if groups.len() == 0 {
+        Seq::empty()
+    } else {
+        groups.last()@ + groups_pages(groups.drop_last())
+    }
+}
+
+/// Pages in strictly ascending order of offset.
+pub(crate) open spec fn ascending(pages: Seq<Page>) -> bool {
+    forall|a: int, b: int|
+        #![trigger pages[a], pages[b]]
+        0 <= a < b < pages.len() ==> pages[a].offset < pages[b].offset
+}
+
+/// The due pages of a prefix of `w` one range longer: those of the shorter prefix, then the
+/// page of range `i` if it is due.
+proof fn lemma_due_pages_prefix(w: Seq<Held>, i: int, due: Seq<u64>, index: u32)
+    requires
+        0 <= i < w.len(),
+    ensures
+        due_pages(w.subrange(0, i + 1), due, index) == if is_due(w[i].hold, due) {
+            due_pages(w.subrange(0, i), due, index).push(page_of(index, w[i]))
+        } else {
+            due_pages(w.subrange(0, i), due, index)
+        },
+{
+    reveal(due_pages);
+    assert(w.subrange(0, i + 1).drop_last() =~= w.subrange(0, i));
+}
+
+/// No ranges have no due pages.
+proof fn lemma_due_pages_empty(due: Seq<u64>, index: u32)
+    ensures
+        due_pages(Seq::<Held>::empty(), due, index) == Seq::<Page>::empty(),
+{
+    reveal(due_pages);
+}
+
+/// No groups have no pages.
+proof fn lemma_groups_pages_empty()
+    ensures
+        groups_pages(Seq::<Vec<Page>>::empty()) == Seq::<Page>::empty(),
+{
+    reveal(groups_pages);
+}
+
+/// The due pages of `a` and then `b` are those of `a` and then those of `b`.
+proof fn lemma_due_pages_add(a: Seq<Held>, b: Seq<Held>, due: Seq<u64>, index: u32)
+    ensures
+        due_pages(a + b, due, index) == due_pages(a, due, index) + due_pages(b, due, index),
+    decreases b.len(),
+{
+    reveal(due_pages);
+    if b.len() == 0 {
+        assert(a + b =~= a);
+        assert(due_pages(a, due, index) + due_pages(b, due, index) =~= due_pages(a, due, index));
+    } else {
+        lemma_due_pages_add(a, b.drop_last(), due, index);
+        assert((a + b).drop_last() =~= a + b.drop_last());
+        assert((a + b).last() == b.last());
+        let head = due_pages(a, due, index);
+        let tail = due_pages(b.drop_last(), due, index);
+        assert((head + tail).push(page_of(index, b.last())) =~= head + tail.push(page_of(index, b.last())));
+    }
+}
+
+/// Ranges none of which is due have no due pages.
+proof fn lemma_due_pages_none(w: Seq<Held>, due: Seq<u64>, index: u32)
+    requires
+        forall|x: Held| w.contains(x) ==> !is_due(x.hold, due),
+    ensures
+        due_pages(w, due, index) == Seq::<Page>::empty(),
+    decreases w.len(),
+{
+    reveal(due_pages);
+    if w.len() > 0 {
+        let rest = w.drop_last();
+        assert(w[w.len() - 1] == w.last());
+        assert(w.contains(w.last()));
+        assert forall|x: Held| rest.contains(x) implies !is_due(x.hold, due) by {
+            let k = choose|k: int| 0 <= k < rest.len() && rest[k] == x;
+            assert(w[k] == x);
+            assert(w.contains(x));
+        };
+        lemma_due_pages_none(rest, due, index);
+    }
+}
+
+/// Every due page of `w` is the page of one of its ranges.
+proof fn lemma_due_pages_of(w: Seq<Held>, due: Seq<u64>, index: u32, a: int) -> (k: int)
+    requires
+        0 <= a < due_pages(w, due, index).len(),
+    ensures
+        0 <= k < w.len(),
+        due_pages(w, due, index)[a] == page_of(index, w[k]),
+    decreases w.len(),
+{
+    reveal(due_pages);
+    if w.len() == 0 {
+        assert(false);
+        0
+    } else {
+        let rest = due_pages(w.drop_last(), due, index);
+        if a < rest.len() {
+            let k = lemma_due_pages_of(w.drop_last(), due, index, a);
+            assert(w.drop_last()[k] == w[k]);
+            k
+        } else {
+            w.len() - 1
+        }
+    }
+}
+
+/// The due pages of ordered ranges are in ascending order of offset.
+proof fn lemma_due_pages_ascending(w: Seq<Held>, due: Seq<u64>, index: u32)
+    requires
+        ordered(w),
+    ensures
+        ascending(due_pages(w, due, index)),
+    decreases w.len(),
+{
+    reveal(due_pages);
+    if w.len() > 0 {
+        let rest = w.drop_last();
+        assert(ordered(rest)) by {
+            assert forall|i: int| 0 <= i < rest.len() implies (#[trigger] rest[i]).bytes > 0 by {
+                assert(rest[i] == w[i]);
+            };
+            assert forall|i: int, j: int|
+                #![trigger rest[i], rest[j]]
+                0 <= i < j < rest.len() implies held_end(rest[i]) <= rest[j].offset as int
+            by {
+                assert(rest[i] == w[i] && rest[j] == w[j]);
+            };
+        };
+        lemma_due_pages_ascending(rest, due, index);
+        if is_due(w.last().hold, due) {
+            let head = due_pages(rest, due, index);
+            let all = head.push(page_of(index, w.last()));
+            assert forall|a: int, b: int|
+                #![trigger all[a], all[b]]
+                0 <= a < b < all.len() implies all[a].offset < all[b].offset
+            by {
+                if b == head.len() {
+                    let k = lemma_due_pages_of(rest, due, index, a);
+                    assert(rest[k] == w[k]);
+                    lemma_ordered_before(w, k, w.len() - 1);
+                } else {
+                    assert(all[a] == head[a] && all[b] == head[b]);
+                }
+            };
+        }
+    }
+}
+
+/// The pages of one more group come before those of the groups before it.
+proof fn lemma_groups_pages_push(groups: Seq<Vec<Page>>, group: Vec<Page>)
+    ensures
+        groups_pages(groups.push(group)) == group@ + groups_pages(groups),
+{
+    reveal(groups_pages);
+    assert(groups.push(group).drop_last() =~= groups);
+}
+
+/// The due pages of the leaves of `s` from leaf `a` on: those of leaf `a`, then those of the
+/// leaves after it.
+proof fn lemma_due_pages_leaf(s: Seq<Vec<Held>>, a: int, due: Seq<u64>, index: u32)
+    requires
+        0 <= a < s.len(),
+    ensures
+        due_pages(flat(s.skip(a)), due, index)
+            == due_pages(s[a]@, due, index) + due_pages(flat(s.skip(a + 1)), due, index),
+{
+    assert(s.skip(a) =~= seq![s[a]] + s.skip(a + 1));
+    lemma_flat_add(seq![s[a]], s.skip(a + 1));
+    lemma_flat_one(s[a]);
+    lemma_due_pages_add(s[a]@, flat(s.skip(a + 1)), due, index);
+}
+
+/// Leaves `a..b` of `s` that hold no due range add no due pages to the leaves from `a` on.
+proof fn lemma_due_pages_clean(s: Seq<Vec<Held>>, a: int, b: int, due: Seq<u64>, index: u32)
+    requires
+        0 <= a <= b <= s.len(),
+        forall|m: int, x: Held| a <= m < b && #[trigger] s[m]@.contains(x) ==> !is_due(x.hold, due),
+    ensures
+        due_pages(flat(s.skip(a)), due, index) == due_pages(flat(s.skip(b)), due, index),
+    decreases b - a,
+{
+    if a < b {
+        lemma_due_pages_leaf(s, a, due, index);
+        lemma_due_pages_none(s[a]@, due, index);
+        lemma_due_pages_clean(s, a + 1, b, due, index);
+        let rest = due_pages(flat(s.skip(a + 1)), due, index);
+        assert(Seq::<Page>::empty() + rest =~= rest);
+    }
+}
+
+/// The due pages of all the leaves of `s`: those of the leaves before `a`, then those of the
+/// leaves from `a` on.
+proof fn lemma_due_pages_split(s: Seq<Vec<Held>>, a: int, due: Seq<u64>, index: u32)
+    requires
+        0 <= a <= s.len(),
+    ensures
+        due_pages(flat(s), due, index)
+            == due_pages(flat(s.take(a)), due, index) + due_pages(flat(s.skip(a)), due, index),
+{
+    assert(s =~= s.take(a) + s.skip(a));
+    lemma_flat_add(s.take(a), s.skip(a));
+    lemma_due_pages_add(flat(s.take(a)), flat(s.skip(a)), due, index);
+}
+
 /// Appends the pages of `groups` to `freed`, the last group first, each group's pages in order.
 fn append_groups(freed: &mut Vec<Page>, groups: &Vec<Vec<Page>>)
     ensures
         forall|p: Page| #[trigger] final(freed)@.contains(p) <==> (old(freed)@.contains(p) || in_groups(groups@, p)),
+        final(freed)@ == old(freed)@ + groups_pages(groups@),
 {
     let ghost pre_app = freed@;
     let ghost g = groups@;
     let mut gi: usize = groups.len();
+    proof {
+        assert(g.take(g.len() as int) =~= g);
+    }
     while gi > 0
         invariant
             gi <= g.len(),
             groups@ == g,
             forall|p: Page| #[trigger] freed@.contains(p)
                 <==> (pre_app.contains(p) || exists|j: int| gi <= j < g.len() && (#[trigger] g[j])@.contains(p)),
+            freed@ + groups_pages(g.take(gi as int)) == pre_app + groups_pages(g),
         decreases gi,
     {
         gi = gi - 1;
@@ -154,6 +392,7 @@ fn append_groups(freed: &mut Vec<Page>, groups: &Vec<Vec<Page>>)
                 0 <= k <= g[gi as int]@.len(),
                 forall|p: Page| #[trigger] freed@.contains(p)
                     <==> (before.contains(p) || g[gi as int]@.subrange(0, k as int).contains(p)),
+                freed@ == before + g[gi as int]@.subrange(0, k as int),
             decreases g[gi as int]@.len() - k,
         {
             let p = groups[gi][k];
@@ -161,6 +400,7 @@ fn append_groups(freed: &mut Vec<Page>, groups: &Vec<Vec<Page>>)
             freed.push(p);
             proof {
                 assert(g[gi as int]@.subrange(0, k as int + 1) =~= g[gi as int]@.subrange(0, k as int).push(p));
+                assert(freed@ =~= before + g[gi as int]@.subrange(0, k as int + 1));
                 assert forall|q: Page| #[trigger] freed@.contains(q)
                     <==> (before.contains(q) || g[gi as int]@.subrange(0, k as int + 1).contains(q))
                 by {
@@ -172,6 +412,11 @@ fn append_groups(freed: &mut Vec<Page>, groups: &Vec<Vec<Page>>)
         }
         proof {
             assert(g[gi as int]@.subrange(0, g[gi as int]@.len() as int) =~= g[gi as int]@);
+            // The groups not yet appended are those before `gi`; group `gi` now follows `before`.
+            assert(g.take(gi as int + 1) =~= g.take(gi as int).push(g[gi as int]));
+            lemma_groups_pages_push(g.take(gi as int), g[gi as int]);
+            assert(freed@ + groups_pages(g.take(gi as int))
+                =~= before + (g[gi as int]@ + groups_pages(g.take(gi as int))));
             assert forall|p: Page| #[trigger] freed@.contains(p)
                 <==> (pre_app.contains(p) || exists|j: int| gi <= j < g.len() && (#[trigger] g[j])@.contains(p))
             by {
@@ -194,6 +439,9 @@ fn append_groups(freed: &mut Vec<Page>, groups: &Vec<Vec<Page>>)
                 let j = choose|j: int| 0 <= j < g.len() && (#[trigger] g[j])@.contains(p);
             }
         };
+        assert(g.take(0) =~= Seq::<Vec<Page>>::empty());
+        lemma_groups_pages_empty();
+        assert(freed@ + groups_pages(g.take(0)) =~= freed@);
     }
 }
 
@@ -2802,6 +3050,7 @@ impl Extents {
     }
 
     /// Whether the bytes `[offset, offset + bytes)` meet no range.
+    #[verifier::spinoff_prover]
     pub(crate) fn fits(&self, offset: u64, bytes: u64) -> (ok: bool)
         requires
             ordered(self@),
@@ -4015,7 +4264,10 @@ impl Extents {
     /// Drops every range retired under one of the retirements `due`, pushing its page to
     /// `freed`. Skips clean arenas in `O(1)` via `retired_seg`, compacts non-emptying marked
     /// leaves in place in `O(k log N)` without rebuilding segment trees, and falls back to a
-    /// single `O(N)` pass ([`Self::compact_full`]) only when an entire leaf empties.
+    /// single `O(N)` pass ([`Self::compact_full`]) only when an entire leaf empties. Whichever
+    /// path it takes, it pushes exactly the pages of the due ranges in the order of their
+    /// offsets ([`due_pages`], [`ascending`]): what it frees, and in which order, depends on the
+    /// ranges alone, not on their division into leaves.
     pub(super) fn compact(&mut self, due: &Vec<u64>, due_set: &DueSet, index: u32, freed: &mut Vec<Page>)
         requires
             ordered(old(self)@),
@@ -4031,11 +4283,19 @@ impl Extents {
                 || exists|x: Held| old(self)@.contains(x) && is_due(x.hold, due@) && p == page_of(index, x),
             forall|p: Page| old(freed)@.contains(p) ==> final(freed)@.contains(p),
             forall|h: Held| final(self).unheld_contains_spec(h) ==> old(self).unheld_contains_spec(h),
+            final(freed)@ == old(freed)@ + due_pages(old(self)@, due@, index),
+            ascending(due_pages(old(self)@, due@, index)),
     {
         proof {
             self.lemma_wf();
+            lemma_due_pages_ascending(self@, due@, index);
         }
         if self.leaves.len() == 0 {
+            proof {
+                assert(self@ =~= Seq::<Held>::empty());
+                lemma_due_pages_empty(due@, index);
+                assert(old(freed)@ + due_pages(self@, due@, index) =~= old(freed)@);
+            }
             return;
         }
         if self.seg_cap == 0 {
@@ -4054,6 +4314,8 @@ impl Extents {
                     assert(!self.retired@[li]);
                     assert(!is_retired(self.leaves@[li]@[lj].hold));
                 };
+                lemma_due_pages_none(self@, due@, index);
+                assert(old(freed)@ + due_pages(self@, due@, index) =~= old(freed)@);
             }
             return;
         }
@@ -4065,6 +4327,11 @@ impl Extents {
         let mut groups: Vec<Vec<Page>> = Vec::new();
         proof {
             reveal(leaf_compacted);
+            assert(orig_s.skip(orig_s.len() as int) =~= Seq::<Vec<Held>>::empty());
+            assert(flat(orig_s.skip(orig_s.len() as int)) =~= Seq::<Held>::empty());
+            assert(groups@ =~= Seq::<Vec<Page>>::empty());
+            lemma_due_pages_empty(due@, index);
+            lemma_groups_pages_empty();
         }
         let mut hi: usize = self.leaves.len() - 1;
         let mut done = false;
@@ -4115,6 +4382,11 @@ impl Extents {
                         ==> in_groups(groups@, page_of(index, x)),
                 forall|p: Page| #[trigger] in_groups(groups@, p)
                     ==> exists|x: Held| orig.contains(x) && is_due(x.hold, due@) && p == page_of(index, x),
+                // The groups hold the due pages of the leaves above `hi` in offset order, once
+                // they are appended, or of every leaf once no leaf is left to compact.
+                !(done && !need_full) ==> groups_pages(groups@)
+                    == due_pages(flat(orig_s.skip(hi as int + 1)), due@, index),
+                done && !need_full ==> groups_pages(groups@) == due_pages(orig, due@, index),
                 freed@ == old(freed)@,
                 forall|h: Held| self.unheld_contains_spec(h) ==> leaves_unheld_contains(orig_s, orig_f, h),
             decreases if done { 0int } else { hi as int + 1 },
@@ -4149,6 +4421,17 @@ impl Extents {
                                 assert(!is_retired(self.leaves@[m]@[q].hold));
                             }
                         };
+                        // No leaf up to `hi` holds a due range: the groups hold every due page.
+                        assert forall|m: int, x: Held|
+                            0 <= m < old_hi + 1 && #[trigger] orig_s[m]@.contains(x) implies !is_due(x.hold, due@)
+                        by {
+                            assert(self.leaves@[m] == orig_s[m]);
+                            assert(!self.retired@[m]);
+                            let q = choose|q: int| 0 <= q < orig_s[m]@.len() && orig_s[m]@[q] == x;
+                            assert(!is_retired(self.leaves@[m]@[q].hold));
+                        };
+                        lemma_due_pages_clean(orig_s, 0, old_hi + 1, due@, index);
+                        assert(orig_s.skip(0) =~= orig_s);
                     }
                     done = true;
                 },
@@ -4173,6 +4456,18 @@ impl Extents {
                             let q = choose|q: int| 0 <= q < orig_s[m]@.len() && orig_s[m]@[q] == x;
                             assert(!is_retired(self.leaves@[m]@[q].hold));
                         };
+                        // The unmarked leaves between `li` and `hi` hold no due range.
+                        assert forall|m: int, x: Held|
+                            li + 1 <= m < old_hi + 1 && #[trigger] orig_s[m]@.contains(x)
+                            implies !is_due(x.hold, due@)
+                        by {
+                            assert(self.leaves@[m] == orig_s[m]);
+                            assert(!self.retired@[m]);
+                            let q = choose|q: int| 0 <= q < orig_s[m]@.len() && orig_s[m]@[q] == x;
+                            assert(!is_retired(self.leaves@[m]@[q].hold));
+                        };
+                        lemma_due_pages_clean(orig_s, li as int + 1, old_hi + 1, due@, index);
+                        lemma_due_pages_leaf(orig_s, li as int, due@, index);
                     }
                     if !leaf_has_due(&self.leaves[li], due, due_set) {
                         proof {
@@ -4194,6 +4489,14 @@ impl Extents {
                                     assert(!is_due(self.leaves@[li as int]@[q].hold, due@));
                                 }
                             };
+                            assert forall|x: Held| orig_s[li as int]@.contains(x) implies !is_due(x.hold, due@) by {
+                                let q = choose|q: int| 0 <= q < orig_s[li as int]@.len() && orig_s[li as int]@[q] == x;
+                                assert(!is_due(self.leaves@[li as int]@[q].hold, due@));
+                            };
+                            lemma_due_pages_none(orig_s[li as int]@, due@, index);
+                            let rest = due_pages(flat(orig_s.skip(li as int + 1)), due@, index);
+                            assert(Seq::<Page>::empty() + rest =~= rest);
+                            assert(orig_s.skip(0) =~= orig_s);
                         }
                         if li == 0 {
                             done = true;
@@ -4242,10 +4545,18 @@ impl Extents {
                         } else {
                             let ghost pre_groups = groups@;
                             let ghost lf = leaf_freed@;
+                            let ghost group = leaf_freed;
                             groups.push(leaf_freed);
                             proof {
                                 lemma_in_groups_push(pre_groups, groups@, lf);
                                 lemma_compact_leaf_in_place(cur_s, li as int, kept, due@);
+                                // The leaf's due pages come before those of the leaves above it.
+                                lemma_groups_pages_push(pre_groups, group);
+                                assert(Seq::<Page>::empty() + due_pages(cur_s[li as int]@, due@, index)
+                                    =~= due_pages(cur_s[li as int]@, due@, index));
+                                assert(cur_s[li as int] == orig_s[li as int]);
+                                assert(groups_pages(groups@) == due_pages(flat(orig_s.skip(li as int)), due@, index));
+                                assert(orig_s.skip(0) =~= orig_s);
                             }
                             let (kept_mp, kept_uc) = compute_leaf_summary(&kept, &kept_flags);
                             let mark = holds_retired(&kept);
@@ -4379,6 +4690,7 @@ impl Extents {
         }
         if need_full {
             let ghost mid = self@;
+            let ghost mid_leaves = self.leaves@;
             let ghost mid_freed = freed@;
             proof {
                 assert forall|x: Held| #[trigger] mid.contains(x) <==> (
@@ -4463,6 +4775,25 @@ impl Extents {
                         assert(orig.contains(x));
                     }
                 };
+                // The full pass freed the due pages of the leaves up to `hi`, the only leaves that
+                // still held due ranges; the groups hold those of the leaves above it.
+                reveal(leaf_compacted);
+                let n = mid_leaves.len() as int;
+                assert forall|m: int, x: Held|
+                    hi + 1 <= m < n && #[trigger] mid_leaves[m]@.contains(x) implies !is_due(x.hold, due@)
+                by {
+                    assert(leaf_compacted(orig_s[m]@, mid_leaves[m]@, due@));
+                };
+                lemma_due_pages_clean(mid_leaves, hi as int + 1, n, due@, index);
+                assert(mid_leaves.skip(n) =~= Seq::<Vec<Held>>::empty());
+                assert(flat(mid_leaves.skip(n)) =~= Seq::<Held>::empty());
+                lemma_due_pages_empty(due@, index);
+                lemma_due_pages_split(mid_leaves, hi as int + 1, due@, index);
+                assert(mid_leaves.take(hi as int + 1) =~= orig_s.take(hi as int + 1));
+                let below = due_pages(flat(orig_s.take(hi as int + 1)), due@, index);
+                assert(below + Seq::<Page>::empty() =~= below);
+                lemma_due_pages_split(orig_s, hi as int + 1, due@, index);
+                assert(freed@ + groups_pages(groups@) =~= old(freed)@ + due_pages(orig, due@, index));
             }
         } else {
             proof {
@@ -4497,6 +4828,7 @@ impl Extents {
                     };
                     lemma_free_without(orig, self@, x);
                 };
+                assert(freed@ + groups_pages(groups@) =~= old(freed)@ + due_pages(orig, due@, index));
             }
         }
         // The groups reach `freed` from the last one pushed, the lowest leaf, up: after the full
@@ -4506,6 +4838,7 @@ impl Extents {
         let ghost g = groups@;
         append_groups(freed, &groups);
         proof {
+            assert(freed@ == old(freed)@ + due_pages(orig, due@, index));
             assert forall|x: Held| old(self)@.contains(x) && is_due(x.hold, due@) implies {
                 &&& freed@.contains(page_of(index, x))
                 &&& free_in(self@, x.offset as int, x.bytes as int)
@@ -4524,6 +4857,7 @@ impl Extents {
 
     /// Full `O(N)` compaction pass that drops every range retired under `due` and removes any
     /// leaves that become completely empty, rebuilding the summary segment trees once at the end.
+    /// It pushes the pages of the due ranges leaf after leaf, in the order of the ranges.
     fn compact_full(&mut self, due: &Vec<u64>, due_set: &DueSet, index: u32, freed: &mut Vec<Page>)
         requires
             ordered(old(self)@),
@@ -4539,6 +4873,7 @@ impl Extents {
                 || exists|x: Held| old(self)@.contains(x) && is_due(x.hold, due@) && p == page_of(index, x),
             forall|p: Page| old(freed)@.contains(p) ==> final(freed)@.contains(p),
             forall|h: Held| final(self).unheld_contains_spec(h) ==> old(self).unheld_contains_spec(h),
+            final(freed)@ == old(freed)@ + due_pages(old(self)@, due@, index),
     {
         proof {
             self.lemma_wf();
@@ -4559,6 +4894,12 @@ impl Extents {
         core::mem::swap(&mut old_unheld, &mut self.unheld);
         core::mem::swap(&mut old_mp, &mut self.max_pinned_end);
         core::mem::swap(&mut old_uc, &mut self.unheld_count);
+        proof {
+            assert(s.take(0) =~= Seq::<Vec<Held>>::empty());
+            assert(flat(s.take(0)) =~= Seq::<Held>::empty());
+            lemma_due_pages_empty(due@, index);
+            assert(old(freed)@ + due_pages(flat(s.take(0)), due@, index) =~= old(freed)@);
+        }
         let mut i: usize = 0;
         while i < old_leaves.len()
             invariant
@@ -4588,6 +4929,7 @@ impl Extents {
                 forall|p: Page| #[trigger] freed@.contains(p) ==> old(freed)@.contains(p)
                     || exists|x: Held| w.contains(x) && is_due(x.hold, due@) && p == page_of(index, x),
                 forall|p: Page| old(freed)@.contains(p) ==> freed@.contains(p),
+                freed@ == old(freed)@ + due_pages(flat(s.take(i as int)), due@, index),
             decreases s.len() - i,
         {
             let mut leaf: Vec<Held> = Vec::new();
@@ -4626,9 +4968,18 @@ impl Extents {
                     };
                     assert(forall|x: Held| leaf@.contains(x) <==> (src.contains(x) && !is_due(x.hold, due@)));
                 }
+                proof {
+                    lemma_due_pages_none(src, due@, index);
+                    assert(freed@ =~= pre_freed + due_pages(src, due@, index));
+                }
                 (leaf, flags, prev_mp, prev_uc)
             };
             proof {
+                // The pages of leaf `i` follow those of the leaves before it.
+                assert(s.take(i as int + 1) =~= s.take(i as int).push(s[i as int]));
+                lemma_flat_push(s.take(i as int), s[i as int]);
+                lemma_due_pages_add(flat(s.take(i as int)), src, due@, index);
+                assert(freed@ =~= old(freed)@ + due_pages(flat(s.take(i as int + 1)), due@, index));
                 assert(forall|x: Held| kept@.contains(x) <==> (s[i as int]@.contains(x) && !is_due(x.hold, due@)));
                 assert forall|p: Page| #[trigger] freed@.contains(p) implies old(freed)@.contains(p)
                     || exists|x: Held| w.contains(x) && is_due(x.hold, due@) && p == page_of(index, x) by {
@@ -4877,7 +5228,8 @@ proof fn lemma_compact_leaf_in_place(s: Seq<Vec<Held>>, li: int, kept: Vec<Held>
 }
 
 /// Compacts one leaf alongside its parallel `unheld` flags so surviving live ranges keep their
-/// unheld flags without invalidating summaries.
+/// unheld flags without invalidating summaries, pushing the pages of the leaf's due ranges in
+/// the order of the ranges.
 fn compact_leaf_with_flags(
     s: &Vec<Held>,
     flags: &Vec<bool>,
@@ -4903,7 +5255,13 @@ fn compact_leaf_with_flags(
         forall|p: Page| #[trigger] final(freed)@.contains(p) ==> old(freed)@.contains(p)
             || exists|x: Held| s@.contains(x) && is_due(x.hold, due@) && p == page_of(index, x),
         forall|p: Page| old(freed)@.contains(p) ==> final(freed)@.contains(p),
+        final(freed)@ == old(freed)@ + due_pages(s@, due@, index),
 {
+    proof {
+        assert(s@.subrange(0, 0) =~= Seq::<Held>::empty());
+        lemma_due_pages_empty(due@, index);
+        assert(old(freed)@ + due_pages(s@.subrange(0, 0), due@, index) =~= old(freed)@);
+    }
     let mut t: Vec<Held> = Vec::new();
     let mut tf: Vec<bool> = Vec::new();
     let mut i: usize = 0;
@@ -4926,10 +5284,14 @@ fn compact_leaf_with_flags(
             forall|p: Page| #[trigger] freed@.contains(p) ==> old(freed)@.contains(p)
                 || exists|x: Held| s@.contains(x) && is_due(x.hold, due@) && p == page_of(index, x),
             forall|p: Page| old(freed)@.contains(p) ==> freed@.contains(p),
+            freed@ == old(freed)@ + due_pages(s@.subrange(0, i as int), due@, index),
         decreases s@.len() - i,
     {
         let e = s[i];
         let fl = flags[i];
+        proof {
+            lemma_due_pages_prefix(s@, i as int, due@, index);
+        }
         let gone = match e.hold {
             Hold::Retired { retirement } => due_set.contains(due, retirement),
             _ => false,
@@ -4944,6 +5306,7 @@ fn compact_leaf_with_flags(
         if gone {
             freed.push(Page { arena: index, offset: e.offset, bytes: e.bytes });
             proof {
+                assert(freed@ =~= old(freed)@ + due_pages(s@.subrange(0, i as int + 1), due@, index));
                 assert forall|x: Held| t@.contains(x) <==> (s@.subrange(0, i as int + 1).contains(x) && !is_due(x.hold, due@)) by {
                     vstd::seq_lib::lemma_seq_contains_after_push(s@.subrange(0, i as int), e, x);
                 };
