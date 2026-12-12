@@ -273,27 +273,27 @@ impl ContentState {
     /// reservation: each block's eager run stages its encode's host values
     /// ([`ContentState::encode_inputs`]), as [`crate::runner::graphs::Graphs::run_eager`] carves
     /// for them, and the blocks' runs may all be in flight at once. Zero for staging that holds
-    /// no device. What the worker reserves for the batch before it dispatches it
-    /// ([`crate::runner::Runner::batch_staging`]).
+    /// no device. What the worker reserves for the batch before its first turn
+    /// ([`crate::runner::Runner::staging`]).
     ///
-    /// # Errors
-    ///
-    /// An image the media backend cannot probe, or the model's refusal of the measuring encode.
+    /// A block whose image cannot be probed, or whose measuring encode the model refuses, stages
+    /// nothing: its step refuses the batch at the same probe or encode before it carves.
     pub(crate) fn staging(
         &self,
         model: &PackageModel,
         graphs: &crate::runner::graphs::Graphs,
         batch: &ScheduleOutput,
-    ) -> Result<u64> {
+    ) -> u64 {
         if self.storage.is_none() {
-            return Ok(0);
+            return 0;
         }
-        let mut total = 0_u64;
-        for block in &batch.columns.vision {
-            let inputs = self.encode_inputs(model, graphs, block)?;
-            total = total.saturating_add(graphs.eager_staging(inputs));
-        }
-        Ok(total)
+        batch
+            .columns
+            .vision
+            .iter()
+            .filter_map(|block| self.encode_inputs(model, graphs, block).ok())
+            .map(|inputs| graphs.eager_staging(inputs))
+            .fold(0, u64::saturating_add)
     }
 
     /// The host bytes the encode of `block`'s image stages: the frame, decoded at the size its
@@ -301,7 +301,7 @@ impl ContentState {
     /// run lays its copies. Measured by the encode itself under the meta context that states a
     /// forward's host values ([`crate::runner::graphs::Graphs::eager_inputs`]), over a frame
     /// and output rows of the block's sizes, once for each such size; nothing is decoded or
-    /// launched.
+    /// launched, and no driver is called.
     ///
     /// # Errors
     ///
