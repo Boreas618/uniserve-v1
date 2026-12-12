@@ -154,6 +154,47 @@ async fn bytes_arriving_during_a_handover_are_delivered_once_after_resume() {
     next.cancel();
 }
 
+/// A request a handed-over connection completes in the next image before that image installed
+/// its deployment's consumer waits unread under the consumer that holds every request, and the
+/// deployment's consumer, once set, answers it: the client receives the deployment's answer, not
+/// the node's own refusal.
+#[tokio::test]
+async fn a_request_before_the_next_images_consumer_waits_for_it() {
+    let (server_sock, mut client) = UnixStream::pair().unwrap();
+    let shutdown = CancellationToken::new();
+    let manager = ConnectionManager::new(64 * 1024);
+    manager.set_consumer(Consumer::Sync(answering("before")));
+    manager
+        .accept_stream_on(
+            CLIENT_LISTENER,
+            Either::Right(server_sock),
+            shutdown.clone(),
+        )
+        .unwrap();
+    let (snap, mut fds, held, accepting) = checkpoint_manager(&manager).await;
+    shutdown.cancel();
+    replaced(held, accepting);
+
+    let next = CancellationToken::new();
+    let resumed = ConnectionManager::restore(snap, &mut fds, next.clone()).unwrap();
+    resumed.set_consumer(Consumer::Sync(Arc::new(|_id, _generation, _bytes| {
+        ByteDecision::NeedMore
+    })));
+    client
+        .write_all(b"GET /v1/models HTTP/1.1\r\nhost: x\r\n\r\n")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    resumed.set_consumer(Consumer::Sync(answering("served")));
+    let response = tokio::time::timeout(Duration::from_secs(5), read_all(&mut client))
+        .await
+        .expect("the deployment's consumer answers");
+    let response = String::from_utf8_lossy(&response);
+    assert!(response.ends_with("served"), "{response}");
+    next.cancel();
+}
+
 /// A response larger than the socket's buffer, to a client that reads only after the exec,
 /// reaches it exactly once: the old image's writer stopped between two writes having
 /// reported what it wrote, and the next image writes the rest from there.
