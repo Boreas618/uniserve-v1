@@ -131,7 +131,9 @@ mod transfer_spec;
 mod types;
 
 pub use credit::Credit;
-pub use handover::{Answer, Decision, HandoverBook, Holder, ReleaseStep, RequestKey};
+pub use handover::{
+    Answer, Decision, HandoverBook, HandoverInput, HandoverOutput, Holder, ReleaseStep, RequestKey,
+};
 #[cfg(verus_keep_ghost)]
 pub use image::image_state;
 #[cfg(verus_keep_ghost)]
