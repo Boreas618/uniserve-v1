@@ -3487,6 +3487,9 @@ impl Snapshot {
                  format {format} cannot state"
             ));
         }
+        if format < BLOCK_NUMBERS {
+            self.compact_block_numbers()?;
+        }
         if format < HELD_ENDS {
             self.held_ends = None;
         }
@@ -3500,6 +3503,104 @@ impl Snapshot {
                 ledger.pending_migrate = None;
             }
         }
+        Ok(())
+    }
+
+    /// Rewrites a snapshot carrying explicit [`Self::block_numbers`] and [`Self::free_blocks`]
+    /// into the compacted `0..blocks.len()` block numbering expected by formats before
+    /// [`BLOCK_NUMBERS`], leaving both optional fields out of the encoding.
+    fn compact_block_numbers(&mut self) -> Result<(), String> {
+        let Some(numbers) = self.block_numbers.take() else {
+            self.free_blocks = None;
+            return Ok(());
+        };
+        self.free_blocks = None;
+        if numbers.len() != self.blocks.len() {
+            return Err("the snapshot's block numbers differ in count from its blocks".to_owned());
+        }
+        let mut index: HashMap<BlockId, BlockId> = HashMap::with_capacity(numbers.len());
+        for (compact, &bid) in numbers.iter().enumerate() {
+            if index.insert(bid, compact).is_some() {
+                return Err("the snapshot numbers two blocks alike".to_owned());
+            }
+        }
+        let remap = |bid: BlockId| -> Result<BlockId, String> {
+            index
+                .get(&bid)
+                .copied()
+                .ok_or_else(|| "a holder holds a block the snapshot does not list".to_owned())
+        };
+
+        for (_, entry) in &mut self.cache {
+            for (bid, _) in &mut entry.device {
+                *bid = remap(*bid)?;
+            }
+            if let Some((bid, _, _)) = &mut entry.host {
+                *bid = remap(*bid)?;
+            }
+        }
+        for (_, owner) in &mut self.owners {
+            owner.slot = remap(owner.slot)?;
+            for table in &mut owner.tables {
+                for (_, held) in table {
+                    match held {
+                        Held::Private(bid) | Held::Shared(bid) => *bid = remap(*bid)?,
+                    }
+                }
+            }
+        }
+        for (_, group) in &mut self.groups {
+            for (_, work) in &mut group.deferred {
+                match work {
+                    Deferred::Release { blocks } => {
+                        for bid in blocks {
+                            *bid = remap(*bid)?;
+                        }
+                    }
+                    Deferred::Commit { block, .. } | Deferred::Replicate { block, .. } => {
+                        *block = remap(*block)?;
+                    }
+                    Deferred::Lend { .. } | Deferred::Finish { .. } => {}
+                }
+            }
+        }
+        for (_, copies) in &mut self.copies {
+            for cp in copies {
+                for bid in &mut cp.reads {
+                    *bid = remap(*bid)?;
+                }
+                cp.write = remap(cp.write)?;
+            }
+        }
+        for (_, blks) in &mut self.holds {
+            for bid in blks {
+                *bid = remap(*bid)?;
+            }
+        }
+        for (_, blks) in &mut self.borrows {
+            for bid in blks {
+                *bid = remap(*bid)?;
+            }
+        }
+        for (_, waiting) in &mut self.placing {
+            for (bid, _, _, _) in &mut waiting.blocks {
+                *bid = remap(*bid)?;
+            }
+        }
+        for (_, bid) in &mut self.places {
+            *bid = remap(*bid as BlockId)? as u64;
+        }
+        for (_, bid) in &mut self.imported_sources {
+            *bid = remap(*bid)?;
+        }
+        let mut compacted_unpublished = Vec::with_capacity(self.unpublished.len());
+        for ((bid, page_index, arena), mut item) in std::mem::take(&mut self.unpublished) {
+            if let Some(&new_bid) = index.get(&bid) {
+                item.block = new_bid;
+                compacted_unpublished.push(((new_bid, page_index, arena), item));
+            }
+        }
+        self.unpublished = compacted_unpublished;
         Ok(())
     }
 

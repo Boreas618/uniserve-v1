@@ -32,7 +32,7 @@ pub(crate) mod serde_image {
     ///
     /// Fails when the pool has no snapshot ([`BufferPool::snapshot`]) or it cannot be encoded.
     pub(crate) fn to_vec(pool: &BufferPool, format: u32) -> Result<Option<Vec<u8>>, String> {
-        let mut snapshot = pool.snapshot()?;
+        let mut snapshot = pool.snapshot_in(format)?;
         if snapshot.express(format).is_err() {
             return Ok(None);
         }
