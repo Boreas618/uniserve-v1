@@ -60,7 +60,8 @@ impl ModelRunner {
                   the worker group's communicator and the expert union"
     )]
     pub(crate) fn runner(
-        &self, background: &Background,
+        &self,
+        background: &Background,
         model: Arc<crate::package::PackageModel>,
         config: StepConfig,
         graphs: Graphs,

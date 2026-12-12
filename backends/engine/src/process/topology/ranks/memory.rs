@@ -323,7 +323,8 @@ impl ModelRunner {
     /// segment of multiples of the allocation granularity: the memory of a device KV region is the segments its ranks
     /// create, and planes that do not split are none.
     pub(crate) fn divide(
-        &self, background: &Background,
+        &self,
+        background: &Background,
         client: &StorageClient,
         device: DeviceId,
         host: &HostGroup,
@@ -331,7 +332,8 @@ impl ModelRunner {
         layout: &Arc<CacheLayout>,
         regions: &[(&'static str, u64)],
     ) -> Result<(u32, (u32, u32))> {
-        let granularity = self.segment_granularity(background, device, client.runtime().map(|r| r.as_ref()))?;
+        let granularity =
+            self.segment_granularity(background, device, client.runtime().map(|r| r.as_ref()))?;
         let (share, _) = self.fractions()?;
         let (_, alone) = unreserved(client, device, share)?;
 

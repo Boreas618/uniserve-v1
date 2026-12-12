@@ -333,7 +333,8 @@ pub(super) fn run_epoch(
             })
             .context("starting the device slices' build")?;
 
-        start::start(background, 
+        start::start(
+            background,
             launch,
             &storage,
             (schedule, slices),
@@ -504,7 +505,11 @@ pub fn serve(
     // This thread is the epoch's control thread, which holds the capability of the epoch's
     // background work on the thread the platform starts for it.
     platform::background::run(platform::Admission::Immediate, |background| {
-        EpochLoop::new(requests, window, agreed, process, launch)?.serve(background, start, Vec::new())
+        EpochLoop::new(requests, window, agreed, process, launch)?.serve(
+            background,
+            start,
+            Vec::new(),
+        )
     })
 }
 
@@ -1001,7 +1006,12 @@ impl EpochLoop {
     }
 
     /// Applies one output of scheduler `scheduler`.
-    pub(in crate::process) fn output(&mut self, background: &Background, scheduler: usize, output: Output) {
+    pub(in crate::process) fn output(
+        &mut self,
+        background: &Background,
+        scheduler: usize,
+        output: Output,
+    ) {
         match output {
             Output::Events(events) => self.events(events),
             Output::FollowReady {
@@ -1013,7 +1023,9 @@ impl EpochLoop {
             Output::ScheduleRolledBack(reason) => {
                 self.schedule_rolled_back(background, scheduler, reason);
             }
-            Output::NumericalFault(batch, requests) => self.numerical_fault(background, batch, requests),
+            Output::NumericalFault(batch, requests) => {
+                self.numerical_fault(background, batch, requests)
+            }
             Output::Shrunk(region, units) => self.shrunk(region, units),
             Output::ExpandArena {
                 target,
@@ -1123,7 +1135,11 @@ impl EpochLoop {
     /// failure (such as a candidate sanitizer numerical refusal or recoverable start/promotion
     /// failure), and bypassing blocking teardown on a sticky/wedged fault so [`host::Process`]
     /// exits immediately without hanging on wedged device or collective threads ([`Failed`]).
-    pub(in crate::process) fn end(mut self, background: &Background, ending: Result<()>) -> std::result::Result<(), Failed> {
+    pub(in crate::process) fn end(
+        mut self,
+        background: &Background,
+        ending: Result<()>,
+    ) -> std::result::Result<(), Failed> {
         self.cancel.trigger();
         self.start_cancel_tx = None;
         self.telemetry.next_start_progress = None;
@@ -1839,7 +1855,11 @@ mod tests {
             Err(anyhow::anyhow!("{err}"))
         });
 
-        let serve_thread = std::thread::spawn(move || platform::background::run(platform::Admission::Immediate, |background| main.serve(background, start, Vec::new())));
+        let serve_thread = std::thread::spawn(move || {
+            platform::background::run(platform::Admission::Immediate, |background| {
+                main.serve(background, start, Vec::new())
+            })
+        });
         entered_rx
             .recv_timeout(std::time::Duration::from_secs(2))
             .expect("start thread entered startup");
@@ -2168,7 +2188,11 @@ mod tests {
             Err(err.into())
         });
 
-        let control = std::thread::spawn(move || platform::background::run(platform::Admission::Immediate, |background| main.serve(background, start, Vec::new())));
+        let control = std::thread::spawn(move || {
+            platform::background::run(platform::Admission::Immediate, |background| {
+                main.serve(background, start, Vec::new())
+            })
+        });
         entered_rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("startup thread entered collective");
@@ -2234,7 +2258,11 @@ mod tests {
             Err(anyhow::anyhow!("wedged start released"))
         });
 
-        let control = std::thread::spawn(move || platform::background::run(platform::Admission::Immediate, |background| main.serve(background, start, Vec::new())));
+        let control = std::thread::spawn(move || {
+            platform::background::run(platform::Admission::Immediate, |background| {
+                main.serve(background, start, Vec::new())
+            })
+        });
         entered_rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("startup thread entered");
@@ -2380,7 +2408,11 @@ mod tests {
             Err(anyhow::anyhow!("cancelled during test start"))
         });
 
-        let control_thread = std::thread::spawn(move || platform::background::run(platform::Admission::Immediate, |background| main.serve(background, start, Vec::new())));
+        let control_thread = std::thread::spawn(move || {
+            platform::background::run(platform::Admission::Immediate, |background| {
+                main.serve(background, start, Vec::new())
+            })
+        });
         let mut daemon = Connection::new(daemon_requests).unwrap();
 
         let recv_starting = |daemon: &mut Connection| -> wire::State {

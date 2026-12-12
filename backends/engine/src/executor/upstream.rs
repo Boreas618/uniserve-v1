@@ -360,7 +360,9 @@ impl Upstream {
                     }
                 },
             )
-            .map_err(|error| Error::transport_source("starting the peer's operations thread", error))?
+            .map_err(|error| {
+                Error::transport_source("starting the peer's operations thread", error)
+            })?
         };
         spawned.threads.push(operator);
 

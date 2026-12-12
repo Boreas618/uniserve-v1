@@ -216,7 +216,8 @@ fn submit_prepare(
 /// Executes [`ReadyToPrepare`] on the local workers inside a quiescent batch boundary, recording
 /// the instant module loading completed in `loaded_at`.
 fn run_local_prepare(
-    background: &Background, workers: &[Arc<Worker>],
+    background: &Background,
+    workers: &[Arc<Worker>],
     generation: u64,
     compiler: Option<&'static crate::modules::kernels::Compiler>,
     ready: ReadyToPrepare,
@@ -290,7 +291,8 @@ fn run_local_prepare(
 /// not prepare the generation: what was prepared is given back on every device, and serving is
 /// untouched.
 pub(crate) fn kernels(
-    background: &Background, workers: &[Arc<Worker>],
+    background: &Background,
+    workers: &[Arc<Worker>],
     (generation, options): (u64, Option<&Options>),
     binding: &Arc<WeightBinding>,
     peer_modules: Option<&Arc<PeerModules>>,
@@ -561,10 +563,18 @@ pub(crate) fn kernels(
     let local_workers = workers.to_vec();
     let local_loaded = Arc::clone(&loaded_at_slot);
     let local_ctx = slot_ctx.clone();
-    let run_prepare: Box<dyn FnOnce(&Background) -> Result<()> + Send> = Box::new(move |background| {
-        let _slot_guard = local_ctx.enter();
-        run_local_prepare(background, &local_workers, generation, compiler, ready, &local_loaded)
-    });
+    let run_prepare: Box<dyn FnOnce(&Background) -> Result<()> + Send> =
+        Box::new(move |background| {
+            let _slot_guard = local_ctx.enter();
+            run_local_prepare(
+                background,
+                &local_workers,
+                generation,
+                compiler,
+                ready,
+                &local_loaded,
+            )
+        });
 
     let prepared_result = if let Some(peer_modules) = peer_modules {
         if peer_phase1_pending {
@@ -1876,7 +1886,8 @@ impl PeerModules {
     /// Executes Phase 2 staged worker preparation (and any combined CUDA module load) for
     /// `generation`.
     pub(crate) fn run_prepare(&self, background: &Background, generation: u64) -> Result<()> {
-        self.prepare.run(background, generation, "preparing workers")
+        self.prepare
+            .run(background, generation, "preparing workers")
     }
 
     /// Cancels any pending Phase 1 or Phase 2 staged work for `generation`, waking both the

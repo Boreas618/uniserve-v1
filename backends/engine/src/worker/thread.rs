@@ -15,7 +15,6 @@ use storage::runtime::{Request, RequestId};
 use super::capture::{self, Capturer, Key, Readiness, Work};
 use super::completion::{Status, SubmissionState, Waker, add_stamp};
 use super::queue::{Entry, ParkKey, Progress, Queue};
-use platform::Background;
 use super::{
     COUNT_PERIOD, Change, Counters, Error, Fault, Job, PassGate, PassGuard, Profiled, Reshape,
     Result, Started, Watermark, admitted, alone, empty, forwards,
@@ -26,6 +25,7 @@ use crate::runner::Runner;
 use crate::runner::buckets::Bucket;
 use crate::runner::graphs::Retargeted;
 use crate::storage::pool::{BlockCopy, PageTable};
+use platform::Background;
 
 /// The retarget plans of a generation's modules, each by the key of the module it replaces.
 type Retargets = Vec<(Key, crate::runner::graphs::RetargetPlan)>;
@@ -132,6 +132,10 @@ pub(super) struct Thread {
     /// what its step carves ([`Runner::host_staging`] and [`Runner::staging`]), held until
     /// the batch ended ([`Thread::reserve_staging`]).
     staging: HashMap<u64, platform::PinnedReservation>,
+    /// For each runner, by its index, whether the executables its steps found stale are being
+    /// instantiated off this thread ([`Thread::catch_up`]): set when the plans leave, cleared
+    /// when the instantiated executables are installed.
+    renewing: HashMap<usize, Arc<AtomicBool>>,
     step_times: HashMap<(usize, usize, usize), Duration>,
 }
 
@@ -264,6 +268,7 @@ impl Thread {
             launcher: platform::step_slack::Launcher::new(),
             step_times: HashMap::new(),
             staging: HashMap::new(),
+            renewing: HashMap::new(),
         }
     }
 
@@ -330,10 +335,13 @@ impl Thread {
                 behind,
             },
             lent,
-        )) = self.queue.next(background, Progress {
-            applied: self.tables.position(),
-            launched: self.numbered.launched(),
-        }) {
+        )) = self.queue.next(
+            background,
+            Progress {
+                applied: self.tables.position(),
+                launched: self.numbered.launched(),
+            },
+        ) {
             if let Some(sticky) = &self.sticky {
                 // Nothing is issued to an unusable context, and the job fails with the sticky
                 // error instead of a launch error that would hide it.
@@ -476,9 +484,7 @@ impl Thread {
             return Ok(());
         };
         let runner = &self.runners[self.runner_of(&batch.function)?];
-        let bytes = runner
-            .host_staging()
-            .saturating_add(runner.staging(batch));
+        let bytes = runner.host_staging().saturating_add(runner.staging(batch));
         if bytes == 0 {
             return Ok(());
         }
@@ -489,31 +495,86 @@ impl Thread {
         Ok(())
     }
 
-    /// The background work the runners' steps asked for, which a batch's turn cannot do: the
-    /// executables a step found stale (it ran its bucket eagerly instead) are instantiated again,
-    /// each planned and installed on this thread and instantiated with `background`, and a
-    /// runner whose step wanted a capture warms again ([`Runner::wants_warm`]). The checks
-    /// compare versions and call no driver; a failure leaves the step's eager path in place and
-    /// is reported, and the next batch that wants the work asks for it again.
+    /// The background work the runners' steps asked for, which a batch's turn cannot do.
+    ///
+    /// - Executables a step found stale (it ran its bucket eagerly instead): their
+    ///   instantiation is planned here, calling no driver; a thread of its own instantiates them
+    ///   with a capability of its own, so no batch waits behind an instantiation (each takes 0.1
+    ///   to 0.6 s on GB200 while unmaps hold the driver's lock); and a control job of this queue
+    ///   installs them between two batches, in microseconds. A runner's renewal runs once at a
+    ///   time; its buckets stay eager until it is installed.
+    /// - A capture a step wanted ([`Runner::wants_warm`]): the runner captures it here with
+    ///   `background`, as the runner is this thread's alone.
+    ///
+    /// The checks compare versions and call no driver. A failure leaves the step's eager path in
+    /// place and is reported; the next step that wants the work asks for it again.
     fn catch_up(&mut self, background: &Background) {
-        for runner in &mut self.runners {
-            if runner.graphs().wants_instantiation() {
-                let renewed = runner.graphs().plan_instantiate().and_then(|plans| {
-                    let ready = plans
-                        .into_iter()
-                        .map(|plan| plan.execute(background))
-                        .collect::<crate::error::Result<Vec<_>>>()?;
-                    runner.graphs().install_instantiated(ready);
-                    Ok(())
-                });
-                if let Err(error) = renewed {
-                    tracing::warn!(
+        for index in 0..self.runners.len() {
+            let runner = &mut self.runners[index];
+            let renewing = Arc::clone(self.renewing.entry(index).or_default());
+            if runner.graphs().wants_instantiation() && !renewing.load(Ordering::Acquire) {
+                match runner.graphs().plan_instantiate() {
+                    Ok(plans) if !plans.is_empty() => {
+                        renewing.store(true, Ordering::Release);
+                        let renewer = Arc::clone(&renewing);
+                        let queue = Arc::clone(&self.queue);
+                        let device = self.device;
+                        let admission =
+                            crate::process::control::host::EpochContext::current().admission();
+                        let started = platform::background::spawn(
+                            std::thread::Builder::new().name("renew-graphs".into()),
+                            admission,
+                            move |background| {
+                                let ready = plans
+                                    .into_iter()
+                                    .filter_map(|plan| {
+                                        plan.execute(background)
+                                            .map_err(|error| {
+                                                tracing::warn!(
+                                                    ?device,
+                                                    %error,
+                                                    "a stale executable was not instantiated: \
+                                                     its bucket stays eager"
+                                                );
+                                            })
+                                            .ok()
+                                    })
+                                    .collect::<Vec<_>>();
+                                let installing = Arc::clone(&renewer);
+                                let submitted = queue.submit(Job::Control {
+                                    label: "installing renewed executables".into(),
+                                    operation: Box::new(move |_, runners| {
+                                        if let Some(runner) = runners.get(index) {
+                                            runner.graphs().install_instantiated(ready);
+                                        }
+                                        installing.store(false, Ordering::Release);
+                                        Ok(())
+                                    }),
+                                    quiesce: false,
+                                });
+                                if submitted.is_err() {
+                                    renewer.store(false, Ordering::Release);
+                                }
+                            },
+                        );
+                        if let Err(error) = started {
+                            renewing.store(false, Ordering::Release);
+                            tracing::warn!(
+                                device = ?self.device,
+                                %error,
+                                "no thread instantiates the stale executables: their buckets stay eager"
+                            );
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => tracing::warn!(
                         device = ?self.device,
                         %error,
-                        "the executables a step wanted were not instantiated: its buckets stay eager"
-                    );
+                        "the stale executables were not planned: their buckets stay eager"
+                    ),
                 }
             }
+            let runner = &mut self.runners[index];
             if runner.wants_warm()
                 && let Err(error) = runner.warm(background)
             {
@@ -890,7 +951,7 @@ impl Thread {
                 Ok(done)
             }
             Job::Prepare(next, change) => {
-                self.prepare(&next, change)?;
+                self.prepare(handed(background)?, &next, change)?;
                 Ok(done)
             }
             Job::Captured { generation, key } => {
@@ -2029,7 +2090,11 @@ impl Thread {
 
     /// Warms up: hands the active startup buckets of each runner to the capture thread under the
     /// serving generation. Any uncaptured bucket is captured lazily on first demand.
-    fn capture(&mut self, background: &Background, profile: crate::runner::buckets::WarmupProfile) -> Result<()> {
+    fn capture(
+        &mut self,
+        background: &Background,
+        profile: crate::runner::buckets::WarmupProfile,
+    ) -> Result<()> {
         let kernels = self.serving()?;
         let number = kernels.number();
 
@@ -2083,7 +2148,12 @@ impl Thread {
     ///   it beside the serving model (`Runner::prepare_model`) and hands the buckets whose
     ///   launches the model changes, which the generation examined already, with the instances
     ///   that profiled them; every other bucket keeps its graph.
-    fn prepare(&mut self, next: &Arc<Generation>, change: Change) -> Result<()> {
+    fn prepare(
+        &mut self,
+        background: &Background,
+        next: &Arc<Generation>,
+        change: Change,
+    ) -> Result<()> {
         let number = next.number();
         // Cancel only currently in-flight background cold captures of older serving generations so
         // the capture thread transitions promptly to `next` without pausing new cold captures on the
@@ -2092,7 +2162,12 @@ impl Thread {
         self.prepare_inner(background, next, change)
     }
 
-    fn prepare_inner(&mut self, background: &Background, next: &Arc<Generation>, change: Change) -> Result<()> {
+    fn prepare_inner(
+        &mut self,
+        background: &Background,
+        next: &Arc<Generation>,
+        change: Change,
+    ) -> Result<()> {
         let number = next.number();
         let serving = self.serving()?;
 
@@ -2121,14 +2196,20 @@ impl Thread {
                 let profiled = replacement.runners.get_mut(index).and_then(Option::take);
                 (&replacement.model, profiled)
             });
-            let mut prepared =
-                match self.prepare_runner(background, index, next, reshape.as_deref(), remodel, recapture) {
-                    Ok(prepared) => prepared,
-                    Err(error) => {
-                        self.rollback_prepared_runners(index + 1, number);
-                        return Err(error);
-                    }
-                };
+            let mut prepared = match self.prepare_runner(
+                background,
+                index,
+                next,
+                reshape.as_deref(),
+                remodel,
+                recapture,
+            ) {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    self.rollback_prepared_runners(index + 1, number);
+                    return Err(error);
+                }
+            };
             preplans.extend(prepared.preplans);
             let split = prepared.hot_sent.min(prepared.sent.len());
             let rest = prepared.sent.split_off(split);
@@ -2364,7 +2445,8 @@ impl Thread {
     /// any ABI-compatible `Graph::with_functions` retarget plans, optional shaped/model forward
     /// instances for the capture thread, and `(hot_captures, hot_retargets)` foreground counts.
     fn prepare_runner(
-        &mut self, background: &Background,
+        &mut self,
+        background: &Background,
         index: usize,
         next: &Arc<Generation>,
         reshape: Option<&Reshape>,
@@ -2384,7 +2466,11 @@ impl Thread {
         // replacements use zero-recapture `Graph::with_functions` retargeting; remaining changed
         // buckets are captured again over the instances that profiled them.
         if let Some((model, Some(profiled))) = remodel {
-            if !runner.prepare_resource(background, number, crate::runner::PrepareSpec::Model(model))? {
+            if !runner.prepare_resource(
+                background,
+                number,
+                crate::runner::PrepareSpec::Model(model),
+            )? {
                 return Err(Error::Invariant(format!(
                     "runner {index} was profiled with the generation's model and does not \
                      compute with it"
@@ -2479,7 +2565,8 @@ impl Thread {
 
         let region = reshape.map(|reshape| reshape.regions.get(index).cloned().unwrap_or_default());
         let shaped = match (reshape, region) {
-            (Some(reshape), Some(region)) => runner.prepare_resource(background, 
+            (Some(reshape), Some(region)) => runner.prepare_resource(
+                background,
                 number,
                 crate::runner::PrepareSpec::Shape {
                     options: &reshape.options,
@@ -2814,7 +2901,12 @@ impl Thread {
     ///
     /// Returns `Ok(true)` when `submission` was detached for asynchronous completion on the
     /// capture thread, or `Ok(false)` when no renewal or teardown was required.
-    fn commit(&mut self, background: &Background, number: u64, submission: &Arc<SubmissionState>) -> Result<bool> {
+    fn commit(
+        &mut self,
+        background: &Background,
+        number: u64,
+        submission: &Arc<SubmissionState>,
+    ) -> Result<bool> {
         let mut committed = Ok(());
         let mut renew = Vec::new();
         let mut retired = Vec::new();
@@ -2858,8 +2950,10 @@ impl Thread {
                         profiles: graphs.profiles(),
                     })
                 } else {
-                    let pair =
-                        runner.capture_pair(graphs.beside()?, super::planning(background, runner.as_ref())?)?;
+                    let pair = runner.capture_pair(
+                        graphs.beside()?,
+                        super::planning(background, runner.as_ref())?,
+                    )?;
                     Ok(capture::RenewAction::Install {
                         runner: index,
                         pair,

@@ -436,7 +436,7 @@ impl Capturer {
                 let mut deferred_work: VecDeque<Work> = VecDeque::new();
 
                 loop {
-                    drain_priority(background, 
+                    drain_priority(background,
                         device,
                         (&mut instances, &mut trial_instances),
                         None,
@@ -459,7 +459,7 @@ impl Capturer {
                         if !work.cancelled.load(Ordering::Acquire)
                             && readiness_thread.start_bg_work_for(generation)
                         {
-                            capture(background, 
+                            capture(background,
                                 device,
                                 (&mut instances, &mut trial_instances),
                                 &queue,
@@ -484,7 +484,7 @@ impl Capturer {
                             let Ok(pjob) = priority_rx.recv() else {
                                 break;
                             };
-                            handle_priority(background, 
+                            handle_priority(background,
                                 pjob,
                                 device,
                                 (&mut instances, &mut trial_instances),
@@ -503,7 +503,7 @@ impl Capturer {
                     crossbeam_channel::select! {
                         recv(priority_rx) -> msg => {
                             let Ok(pjob) = msg else { break; };
-                            handle_priority(background, 
+                            handle_priority(background,
                                 pjob,
                                 device,
                                 (&mut instances, &mut trial_instances),
@@ -700,7 +700,8 @@ pub(super) fn deliver_captured(
 
 /// Services every pending high-priority command currently queued on `priority_rx`.
 fn drain_priority(
-    background: &Background, device: Option<DeviceId>,
+    background: &Background,
+    device: Option<DeviceId>,
     (instances, trial_instances): (&mut Instances, &mut BTreeMap<(u64, usize), Pair>),
     mut current_work: Option<&mut Work>,
     (queue, priority_rx, work_rx, deferred_work): (
@@ -714,7 +715,8 @@ fn drain_priority(
     pending_drains: &mut Vec<(u64, std::sync::mpsc::SyncSender<()>)>,
 ) {
     while let Ok(pjob) = priority_rx.try_recv() {
-        handle_priority(background, 
+        handle_priority(
+            background,
             pjob,
             device,
             (instances, trial_instances),
@@ -732,7 +734,8 @@ fn drain_priority(
 /// `CaptureCoordinator::flush_drains` confirms zero leases remain.
 #[expect(clippy::too_many_arguments)]
 fn handle_priority(
-    background: &Background, job: PriorityJob,
+    background: &Background,
+    job: PriorityJob,
     device: Option<DeviceId>,
     (instances, trial_instances): (&mut Instances, &mut BTreeMap<(u64, usize), Pair>),
     mut current_work: Option<&mut Work>,
@@ -896,7 +899,8 @@ fn handle_priority(
                     }),
                 };
                 let outcome = match pair {
-                    Ok((capture, planning)) => capture_cold_bucket(background, 
+                    Ok((capture, planning)) => capture_cold_bucket(
+                        background,
                         device,
                         (&**capture, &**planning),
                         &key,
@@ -1016,7 +1020,8 @@ fn flush_drains(
 /// worker thread so its first replay never blocks on `cuStreamBeginCapture` or
 /// `cuGraphInstantiateWithFlags`.
 fn capture_cold_bucket(
-    background: &Background, device: Option<DeviceId>,
+    background: &Background,
+    device: Option<DeviceId>,
     (capture, planning): (&dyn Forward, &dyn Forward),
     (runner, bucket): &Key,
     (epoch, kernels, serving): (u64, &Arc<Generation>, Option<&Generation>),
@@ -1046,7 +1051,10 @@ fn capture_cold_bucket(
         if is_cancelled() {
             return Ok(ColdCaptureOutcome::Cancelled);
         }
-        if let Err(error) = planning.graphs().plan(background, planning, bucket, kernels) {
+        if let Err(error) = planning
+            .graphs()
+            .plan(background, planning, bucket, kernels)
+        {
             if !error.is_transient_memory_pressure() {
                 return Err(error);
             }
@@ -1062,7 +1070,10 @@ fn capture_cold_bucket(
             if is_cancelled() {
                 return Ok(ColdCaptureOutcome::Cancelled);
             }
-            if let Err(retry_error) = planning.graphs().plan(background, planning, bucket, kernels) {
+            if let Err(retry_error) = planning
+                .graphs()
+                .plan(background, planning, bucket, kernels)
+            {
                 if retry_error.is_transient_memory_pressure() {
                     tracing::info!(
                         device = ?device,
@@ -1208,7 +1219,8 @@ fn capture_cold_bucket(
 /// on `readiness`).
 #[expect(clippy::too_many_arguments)]
 fn run_preplans(
-    background: &Background, device: Option<DeviceId>,
+    background: &Background,
+    device: Option<DeviceId>,
     (instances, trial_instances): (&mut Instances, &mut BTreeMap<(u64, usize), Pair>),
     work: &mut Work,
     (queue, priority_rx, work_rx, deferred_work): (
@@ -1232,7 +1244,8 @@ fn run_preplans(
     let mut runner_new_native: BTreeSet<usize> = BTreeSet::new();
     let mut scanned = Vec::with_capacity(preplans.len());
     for (runner, bucket) in preplans {
-        drain_priority(background, 
+        drain_priority(
+            background,
             device,
             (instances, trial_instances),
             Some(work),
@@ -1292,7 +1305,8 @@ fn run_preplans(
     let mut total_runs = 0_u64;
 
     for (runner, bucket, first) in &scanned {
-        drain_priority(background, 
+        drain_priority(
+            background,
             device,
             (instances, trial_instances),
             Some(work),
@@ -1321,7 +1335,11 @@ fn run_preplans(
         }
 
         let outcome = match work.instances.get(runner).or_else(|| instances.get(runner)) {
-            Some((_, planning)) => planning.graphs().plan(background, &**planning, bucket, &work.kernels),
+            Some((_, planning)) => {
+                planning
+                    .graphs()
+                    .plan(background, &**planning, bucket, &work.kernels)
+            }
             None => Err(Error::Invariant(format!(
                 "generation {generation} pre-plan names runner {runner}, and the worker holds {}",
                 instances.len()
@@ -1377,7 +1395,8 @@ fn run_preplans(
 /// generation is examined.
 #[expect(clippy::too_many_arguments)]
 fn capture(
-    background: &Background, device: Option<DeviceId>,
+    background: &Background,
+    device: Option<DeviceId>,
     (instances, trial_instances): (&mut Instances, &mut BTreeMap<(u64, usize), Pair>),
     queue: &Queue,
     (priority_rx, work_rx, deferred_work): (
@@ -1402,7 +1421,8 @@ fn capture(
     // before any retarget, capture, readiness settlement, or switch can complete for `generation`.
     if !work.preplans.is_empty() {
         let preplans = std::mem::take(&mut work.preplans);
-        if run_preplans(background, 
+        if run_preplans(
+            background,
             device,
             (instances, trial_instances),
             &mut work,
@@ -1429,7 +1449,8 @@ fn capture(
         let mut total_nodes = 0_usize;
 
         for (key, plan) in retargets {
-            drain_priority(background, 
+            drain_priority(
+                background,
                 device,
                 (instances, trial_instances),
                 Some(&mut work),
@@ -1444,7 +1465,8 @@ fn capture(
             let templated = plan.build_template(background);
             let built = match templated {
                 Ok((mut graph, nodes, Some(inst_device))) => {
-                    drain_priority(background, 
+                    drain_priority(
+                        background,
                         device,
                         (instances, trial_instances),
                         Some(&mut work),
@@ -1494,7 +1516,8 @@ fn capture(
     }
 
     for index in 0..work.buckets.len() {
-        drain_priority(background, 
+        drain_priority(
+            background,
             device,
             (instances, trial_instances),
             Some(&mut work),
@@ -1514,7 +1537,8 @@ fn capture(
 
         let ((runner, bucket), held, examined) = &work.buckets[index];
         let outcome = match work.instances.get(runner).or_else(|| instances.get(runner)) {
-            Some((capture, planning)) => capture_bucket(background, 
+            Some((capture, planning)) => capture_bucket(
+                background,
                 device,
                 (&**capture, &**planning),
                 (*runner, bucket),
@@ -1569,7 +1593,8 @@ enum CaptureOutcome {
 /// (`planned`): its planning builds the plans native modules make for its shapes, which a
 /// capture does not build. The kernels and the bucket it planned are recorded there.
 fn capture_bucket(
-    background: &Background, device: Option<DeviceId>,
+    background: &Background,
+    device: Option<DeviceId>,
     (capture, planning): (&dyn Forward, &dyn Forward),
     (runner, bucket): (usize, &Bucket),
     (held, examined): (Option<&Launches>, bool),
@@ -1601,7 +1626,9 @@ fn capture_bucket(
         }
         // Native plan calls inside `ops::plan` acquire `driver_gate::enter_plan` for capture
         // exclusion without blocking workspace growth RPCs.
-        planning.graphs().plan(background, planning, bucket, &work.kernels)?;
+        planning
+            .graphs()
+            .plan(background, planning, bucket, &work.kernels)?;
         for kernel in &first {
             used.insert(Arc::as_ptr(kernel) as usize, Arc::downgrade(kernel));
         }
@@ -1616,7 +1643,9 @@ fn capture_bucket(
     // The capture runs the forward once, on this thread: the crossings of the module boundary it
     // makes are its forward's (none for a model of the base's built-in packages).
     registry::take_crossings();
-    let mut graph = capture.graphs().capture(background, capture, bucket, &work.kernels)?;
+    let mut graph = capture
+        .graphs()
+        .capture(background, capture, bucket, &work.kernels)?;
     let crossings = registry::take_crossings();
     // A graph of a bucket whose serving graph is instantiated is instantiated here, beside
     // serving, so the switch replays it with its launch alone: neither `cuGraphInstantiate` nor
