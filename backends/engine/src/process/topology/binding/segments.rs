@@ -1206,6 +1206,51 @@ impl WeightBinding {
         }
     }
 
+    /// States the epoch's release plan of `gpu` (`Request::ReleasePlan`) to its owning peer's local
+    /// Storage Server; returns `Ok(false)` when `gpu` belongs to this process's local Storage
+    /// Server.
+    pub(crate) fn report_peer_release_plan(
+        &self,
+        gpu: [u8; 16],
+        steps: &[storage::protocol::ReleaseStep],
+        complete: bool,
+    ) -> Result<bool> {
+        let Some(remote) = self.remote_for_gpu(gpu) else {
+            return Ok(false);
+        };
+        let pending = remote.operate(DataOperation::ReportReleasePlan {
+            gpu,
+            steps: steps.to_vec(),
+            complete,
+        })?;
+        match operated(remote.rank(), &pending)? {
+            OperatedReply::Unit => Ok(true),
+            other => Err(Error::transport(format!(
+                "rank {}'s engine process responded to report_release_plan with {}",
+                remote.rank(),
+                other.kind_name()
+            ))),
+        }
+    }
+
+    /// Reports the Storage Server's command `command` on `gpu` done (`Request::CommandDone`) to its
+    /// owning peer's local Storage Server; returns `Ok(false)` when `gpu` belongs to this
+    /// process's local Storage Server.
+    pub(crate) fn report_peer_command_done(&self, gpu: [u8; 16], command: u64) -> Result<bool> {
+        let Some(remote) = self.remote_for_gpu(gpu) else {
+            return Ok(false);
+        };
+        let pending = remote.operate(DataOperation::ReportCommandDone { gpu, command })?;
+        match operated(remote.rank(), &pending)? {
+            OperatedReply::Unit => Ok(true),
+            other => Err(Error::transport(format!(
+                "rank {}'s engine process responded to report_command_done with {}",
+                remote.rank(),
+                other.kind_name()
+            ))),
+        }
+    }
+
     /// Reports switch reclaim outcome (`Request::Reclaimed`) for `gpu` to its owning peer's local
     /// Storage Server; returns `Ok(false)` when `gpu` belongs to this process's local Storage
     /// Server.

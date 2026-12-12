@@ -88,7 +88,7 @@ pub(in crate::scheduler) struct Bound {
     /// The region's arena, by the pool's number.
     pub(in crate::scheduler) arena: u32,
     /// The bound in bytes: units of the arena's part bytes.
-    bytes: u64,
+    pub(in crate::scheduler) bytes: u64,
     /// When the bound is answered as held, if the region has not reached it by then; none for a
     /// shrink a `Resize` asked that the pool took short ([`Scheduler::hold_shrink`]), which holds
     /// until the region reaches it.
@@ -141,18 +141,13 @@ pub(in crate::scheduler) struct TailCandidate {
     pub(in crate::scheduler) class: u8,
 }
 
-/// The keys of a reclaim bound's tail ([`BoundMode::Reclaim`]) as a set.
-fn tail_keys(tail: &[Key]) -> HashSet<Key, FastBuildHasher> {
-    tail.iter().copied().collect()
-}
-
 impl Scheduler {
-    /// `Message::TailDemand`: the host copies, per context class, that the tail past a reclaim
-    /// bound needs before its pages can be given back, from its published blocks as the pool
-    /// resolved them by address. A block needs one when the host tier holds no copy of it and
-    /// its device copy is still the block's current one: an unheld block is demoted, a held
-    /// block is stored before its holders give way. A superseded checkpoint or a tail block is
-    /// reclaimed instead, and nothing below the bound is counted.
+    /// `Message::TailDemand`: the host copies, per context class, that the unheld blocks of the
+    /// tail past a reclaim bound need before its pages can be given back, from its published
+    /// blocks as the pool resolved them by address. A block needs one when no request holds it,
+    /// the host tier holds no copy of it and its device copy is still the block's current one:
+    /// it is demoted. A held block stays with its holders, a superseded checkpoint or a tail
+    /// block is reclaimed instead, and nothing below the bound is counted.
     pub(in crate::scheduler) fn tail_host_demand(
         &self,
         blocks: &[storage::protocol::CachedBlock],
@@ -173,6 +168,7 @@ impl Scheduler {
             };
             let digest = hlse_core::key::Key(cached.key.0);
             if contexts.has_tier_block(&digest)
+                || contexts.holder_count(group, &digest) != 0
                 || contexts
                     .shared_entry(group, &digest)
                     .and_then(|entry| entry.id)
@@ -347,7 +343,7 @@ impl Scheduler {
     /// their pages are gone. A later `Resize` or `Bound` of the region, or a drain, ends it.
     pub(in crate::scheduler) fn hold_shrink(&mut self, arena: u32, bytes: u64) {
         self.end_bounds(Some(arena));
-        self.allocator.bound(arena, Some(bytes));
+        self.allocator.bound(arena, Some(self.fenced(arena, bytes)));
         // The pool has just refused the shrink: it is asked again once places were freed since.
         self.arenas.bounds.push(Bound {
             arena,
@@ -379,7 +375,7 @@ impl Scheduler {
         mode: BoundMode,
         reply: Sender<Bounded>,
     ) {
-        self.allocator.bound(arena, Some(bytes));
+        self.allocator.bound(arena, Some(self.fenced(arena, bytes)));
         let mapping = self.running_owners().into_values().collect();
         let held_at_start = if !mode.yields() && self.tier.stores_any() {
             self.held_hosted_keys_on_arena(arena)
@@ -470,15 +466,7 @@ impl Scheduler {
     /// Returns the published full blocks needed to resume these requests that
     /// have no host copy. An overwritten checkpoint can become superseded,
     /// and a partial block is recomputed from its last committed boundary.
-    ///
-    /// With `tail`, the published blocks whose pages lie past a reclaim bound, only those of
-    /// the holders' blocks are returned: the holders' blocks below the bound stay on the device
-    /// when they give way, and a resumed request maps them there again.
-    fn missing_host_blocks(
-        &self,
-        holders: &BTreeSet<RequestId>,
-        tail: Option<&HashSet<Key, FastBuildHasher>>,
-    ) -> HashMap<Key, (usize, u8)> {
+    fn missing_host_blocks(&self, holders: &BTreeSet<RequestId>) -> HashMap<Key, (usize, u8)> {
         let mut blocks = HashMap::new();
         let contexts = self.serving.contexts();
         for id in holders {
@@ -489,9 +477,6 @@ impl Scheduler {
                 continue;
             };
             for ((ctx, _), &key) in entry.binding.shared.iter() {
-                if tail.is_some_and(|tail| !tail.contains(&key)) {
-                    continue;
-                }
                 let digest = hlse_core::key::Key(key.0);
                 if blocks.contains_key(&key) || contexts.has_tier_block(&digest) {
                     continue;
@@ -531,8 +516,7 @@ impl Scheduler {
             self.unkept(arena, holders.len(), KeepFailure::NoHostTier);
             return;
         }
-        let tail = bound.mode.yielded_tail().map(tail_keys);
-        let blocks = self.missing_host_blocks(&holders, tail.as_ref());
+        let blocks = self.missing_host_blocks(&holders);
         if blocks
             .values()
             .any(|(_, class)| !self.tier.stores_class(*class))
@@ -558,11 +542,9 @@ impl Scheduler {
         self.yield_kept();
     }
 
-    /// The running requests that hold pages past `bound`: those that own places past it, and
-    /// those that map a cached block past it. A yielding reclaim bound states the published
-    /// blocks past it ([`BoundMode::Reclaim`]), so a request maps one exactly when its table
-    /// holds one of their keys. Any other bound knows no block's place: while places no running
-    /// request owns lie past it, every request that held a place as the bound began may map them.
+    /// The running requests that hold pages past `bound`: those that own places past it, and,
+    /// while places no running request owns lie past it, every request that held a place as the
+    /// bound began (the only ones that may map a cached block there).
     fn holders(&self, bound: &Bound, running: &HashMap<OwnerId, RequestId>) -> BTreeSet<RequestId> {
         let mut holders: BTreeSet<RequestId> = self
             .allocator
@@ -570,19 +552,6 @@ impl Scheduler {
             .into_iter()
             .filter_map(|owner| running.get(&owner).copied())
             .collect();
-        if let Some(tail) = bound.mode.yielded_tail() {
-            let tail = tail_keys(tail);
-            holders.extend(running.values().copied().filter(|id| {
-                self.requests.get(id).is_some_and(|entry| {
-                    entry
-                        .binding
-                        .shared
-                        .iter()
-                        .any(|(_, key)| tail.contains(key))
-                })
-            }));
-            return holders;
-        }
         let has_cached = self
             .allocator
             .has_past_unowned(bound.arena, bound.bytes, |owner| {
@@ -727,7 +696,7 @@ impl Scheduler {
         };
         let bound = self.arenas.bounds.remove(position);
         self.sync_expand_bound(arena);
-        self.allocator.bound(arena, None);
+        self.allocator.bound(arena, self.fence(arena));
         self.release_bound_yielding(bound.yielding);
         // A yielding bound is a `Message::Bound`'s, which always has a reply.
         if let Some(reply) = bound.reply {
@@ -968,7 +937,7 @@ impl Scheduler {
         };
         if bytes > self.arenas.bounds[position].bytes {
             let bound = &self.arenas.bounds[position];
-            if matches!(bound.mode, BoundMode::Reclaim { .. })
+            if bound.mode == BoundMode::Reclaim
                 && bound.keeping.is_none()
                 && bound.offloading.is_empty()
                 && bound.yielding.is_empty()
@@ -988,7 +957,7 @@ impl Scheduler {
         }
         let bound = self.arenas.bounds.remove(position);
         self.sync_expand_bound(arena);
-        self.allocator.bound(arena, None);
+        self.allocator.bound(arena, self.fence(arena));
         self.release_bound_yielding(bound.yielding);
         if let Some(reply) = bound.reply {
             let _ = reply.send(Bounded::Reached(self.units_of(arena, bytes)));
@@ -1020,7 +989,7 @@ impl Scheduler {
         let Some(reply) = bound.reply else {
             return;
         };
-        self.allocator.bound(bound.arena, None);
+        self.allocator.bound(bound.arena, self.fence(bound.arena));
         let (_, holds) = self.allocator.usage(bound.arena);
         let (reach, _) = self.allocator.reach(bound.arena);
         let requests: BTreeSet<RequestId> = self
@@ -1046,7 +1015,7 @@ impl Scheduler {
         self.arenas.bounds = kept;
         for bound in ended {
             self.sync_expand_bound(bound.arena);
-            self.allocator.bound(bound.arena, None);
+            self.allocator.bound(bound.arena, self.fence(bound.arena));
             self.release_bound_yielding(bound.yielding);
             let (_, holds) = self.allocator.usage(bound.arena);
             if let Some(reply) = bound.reply {
@@ -1090,11 +1059,12 @@ impl Scheduler {
         self.arenas.contexts.iter().any(|&class| {
             group.regions(class).iter().any(|&region| {
                 let arena = self.arena(region);
-                self.arenas.bounds.iter().any(|bound| {
-                    bound.arena == arena
-                        && bound.reply.is_some()
-                        && (bound.mode.yields() || !builtin)
-                })
+                self.arenas.fences.contains_key(&arena)
+                    || self.arenas.bounds.iter().any(|bound| {
+                        bound.arena == arena
+                            && bound.reply.is_some()
+                            && (bound.mode.yields() || !builtin)
+                    })
             })
         })
     }
@@ -1595,11 +1565,11 @@ mod tests {
         saw_release_or_detach
     }
 
-    /// The host copies a reclaim tail needs are those of the published blocks in it that the
-    /// host lacks, a block a running request holds included; a block outside the tail asks for
-    /// none, whichever request holds it.
+    /// The host copies a reclaim tail needs are those of the published blocks in it that no
+    /// request holds and the host lacks: a block a running request holds stays with it and asks
+    /// for none until the request ends, and a block outside the tail asks for none.
     #[test]
-    fn tail_demand_counts_the_held_blocks_in_the_tail_and_no_other() {
+    fn tail_demand_counts_the_unheld_blocks_in_the_tail_and_no_other() {
         let (mut sched, mut pool, submitted, stamped) = make_scheduler();
         finish_initial_listing(&mut sched, &mut pool);
 
@@ -1623,6 +1593,7 @@ mod tests {
                     class,
                     key,
                     hosted: false,
+                    offset: 0,
                 })
                 .collect()
         };
@@ -1638,13 +1609,21 @@ mod tests {
 
         assert_eq!(
             demand(&mut sched, &[held]),
+            0,
+            "a block a running request holds stays with it"
+        );
+        assert!(finish_request(
+            &mut sched, &mut pool, &submitted, &stamped, 1
+        ));
+        assert_eq!(
+            demand(&mut sched, &[held]),
             1,
-            "the held block in the tail needs a copy"
+            "the block no request holds any more needs a copy"
         );
         assert_eq!(
             demand(&mut sched, &[Key([0xA7; 32])]),
             0,
-            "a tail without the held block needs no copy of it"
+            "a tail without the block needs no copy of it"
         );
     }
 

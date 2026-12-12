@@ -450,14 +450,11 @@ pub(super) fn partial_release_from(
     }
 }
 
-/// The plan a bound of a region's tail follows once the host keeps the tail's blocks: the
-/// first segment it releases, the units it keeps, and the published blocks whose pages lie past
-/// those units, which a yielding bound hands to the scheduler
-/// ([`crate::scheduler::BoundMode::Reclaim`]).
+/// The plan a bound of a region's tail follows once the host keeps the tail's unheld blocks: the
+/// first segment it releases and the units it keeps.
 pub(super) struct SavedTail {
     pub(super) first: usize,
     pub(super) kept: u32,
-    pub(super) blocks: Arc<[storage::Key]>,
 }
 
 /// A bound may only cover complete segments whose blocks can be preserved.
@@ -475,10 +472,9 @@ pub(super) fn offload_tail_unheld(
         return Ok(Some(SavedTail {
             first: plan.0,
             kept: plan.1,
-            blocks: Arc::from([]),
         }));
     };
-    let (mut missing, blocks) = save_tail(ctx, inbox, candidate, plan.1, tail)?;
+    let mut missing = save_tail(ctx, inbox, candidate, plan.1, tail)?;
     if ctx.is_cancelled() {
         return Ok(None);
     }
@@ -486,7 +482,6 @@ pub(super) fn offload_tail_unheld(
         return Ok(Some(SavedTail {
             first: plan.0,
             kept: plan.1,
-            blocks,
         }));
     }
     let last = candidate.table.len() - 1;
@@ -494,17 +489,13 @@ pub(super) fn offload_tail_unheld(
         let kept = candidate.table[last].1.saturating_sub(candidate.reserved);
         let tail = super::inspect_candidate_tail(inbox, candidate, kept)?
             .ok_or_else(|| anyhow::anyhow!("the scheduler did not report its last segment"))?;
-        let (last_missing, blocks) = save_tail(ctx, inbox, candidate, kept, &tail)?;
+        let last_missing = save_tail(ctx, inbox, candidate, kept, &tail)?;
         missing = last_missing;
         if ctx.is_cancelled() {
             return Ok(None);
         }
         if missing == 0 {
-            return Ok(Some(SavedTail {
-                first: last,
-                kept,
-                blocks,
-            }));
+            return Ok(Some(SavedTail { first: last, kept }));
         }
     }
     tally.host_shortfall = Some(
@@ -515,26 +506,24 @@ pub(super) fn offload_tail_unheld(
     Ok(None)
 }
 
-/// Keeps on the host the published blocks whose pages lie past `kept` units of the region:
-/// resolves those pages to their blocks by address, has the scheduler count the host copies
-/// they need ([`crate::scheduler::Message::TailDemand`]), attaches that much switch-time host
-/// memory and demotes the unheld blocks; the held ones are stored by the yielding bound whose
-/// holders give way. Once the host keeps them, the drain's lends that hold pages past `kept`
-/// end ([`end_tail_lends`]). Returns the additional host bytes needed, without copying any
-/// block or ending any lend, when the host cannot keep them all, and the blocks past `kept`.
+/// Keeps on the host the published blocks no request holds whose pages lie past `kept` units of
+/// the region: resolves those pages to their blocks by address, has the scheduler count the host
+/// copies they need ([`crate::scheduler::Message::TailDemand`]), attaches that much switch-time
+/// host memory and demotes them. Returns the additional host bytes needed, without copying any
+/// block, when the host cannot keep them all.
 fn save_tail(
     ctx: &ReleaseContext<'_>,
     inbox: &Sender<Message>,
     candidate: &ReclaimCandidate,
     kept: u32,
     tail: &crate::scheduler::TailState,
-) -> Result<(u64, Arc<[storage::Key]>)> {
+) -> Result<u64> {
     let region = candidate.number;
     if ctx.is_cancelled()
         || tail.reach <= kept
         || (tail.past_unowned == 0 && tail.past_running == 0)
     {
-        return Ok((0, Arc::from([])));
+        return Ok(0);
     }
 
     // The scheduler owns physical placement while the pool owns cache
@@ -544,26 +533,37 @@ fn save_tail(
     })?
     .remove(0);
     if pages.offsets.is_empty() {
-        return Ok((0, Arc::from([])));
+        return Ok(0);
     }
     let blocks: Arc<[storage::protocol::CachedBlock]> =
         ctx.head.cached_blocks(&candidate.name, pages)?.into();
-    let keys: Arc<[storage::Key]> = blocks.iter().map(|block| block.key).collect();
     let demand = ask(std::slice::from_ref(inbox), |reply| {
         Message::TailDemand(Arc::clone(&blocks), reply)
     })?
     .remove(0);
-    let missing = super::host::ensure_switch_host_attached(ctx, tail, &demand)?;
+    let is_cancelled = || ctx.is_cancelled();
+    let host = super::host::HostContext {
+        schedulers: ctx.schedulers,
+        head: ctx.head,
+        binding: ctx.binding,
+        switch_host: ctx.switch_host,
+        config: ctx.config,
+        gpu: ctx.gpu,
+        host_link_bps: ctx.host_link_bps,
+        is_cancelled: &is_cancelled,
+    };
+    let missing = super::host::ensure_switch_host_attached(
+        &host,
+        &tail.hosted_by_class,
+        &demand,
+    )?;
     if missing != 0 || ctx.is_cancelled() {
-        return Ok((missing, keys));
+        return Ok(missing);
     }
     if !blocks.is_empty() {
         demote_tail(ctx, inbox, candidate, kept, tail, &blocks)?;
     }
-    if !ctx.is_cancelled() {
-        end_tail_lends(ctx, inbox, candidate, kept)?;
-    }
-    Ok((0, keys))
+    Ok(0)
 }
 
 /// Stores on the host the published blocks past `kept` units of the candidate's region that no
@@ -612,40 +612,6 @@ fn demote_tail(
             offload_ms,
             lower_bound_ms,
             "demoted unheld cached KV blocks for switch reclaim"
-        );
-    }
-    Ok(())
-}
-
-/// Ends the drain's lends whose owners hold pages past `kept` units of the candidate's region
-/// (`Message::EndLends`), once [`save_tail`] kept their published blocks there on the host.
-///
-/// A lend holds its pages until the continuation imports them, while the continuation's engine
-/// may wait for exactly this memory to place them: a bound past which a lend holds pages is
-/// otherwise never reached, and the pass would answer that it freed nothing. The scheduler
-/// replies once the pool released the lent owners, so the bound asked next finds the pages
-/// gone; each continuation's import then fails and its request computes on the engine that
-/// serves it.
-fn end_tail_lends(
-    ctx: &ReleaseContext<'_>,
-    inbox: &Sender<Message>,
-    candidate: &ReclaimCandidate,
-    kept: u32,
-) -> Result<()> {
-    let region = candidate.number;
-    let ended = ask(std::slice::from_ref(inbox), |reply| {
-        Message::EndLends(region, kept, reply)
-    })?
-    .into_iter()
-    .next()
-    .unwrap_or_default();
-    if ended > 0 {
-        tracing::info!(
-            gpu = %platform::DeviceUuid(ctx.gpu),
-            region,
-            kept,
-            lends = ended,
-            "ended the drain's lends that held the reclaimed tail"
         );
     }
     Ok(())

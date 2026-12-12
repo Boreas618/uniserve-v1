@@ -369,6 +369,53 @@ impl StorageClient {
         }
     }
 
+    /// States the release plan of this head's epoch on `gpu` (`Request::ReleasePlan`),
+    /// answering `Event::DescribeRelease`: its objects in the order they are released, each with
+    /// its exact bytes and the requests that hold it; `complete` when they are every object the
+    /// epoch can release before it retires.
+    pub(crate) fn release_plan(
+        &self,
+        gpu: [u8; 16],
+        steps: Vec<storage::protocol::ReleaseStep>,
+        complete: bool,
+    ) -> anyhow::Result<()> {
+        match self
+            .inner
+            .transport
+            .request(&Request::ReleasePlan {
+                gpu,
+                steps,
+                complete,
+            })
+            .context("stating a release plan to the Storage Server")?
+            .0
+        {
+            Response::ReclaimNoted => Ok(()),
+            other => Err(
+                anyhow::Error::new(unexpected_response("release_plan", &other))
+                    .context("stating a release plan to the Storage Server"),
+            ),
+        }
+    }
+
+    /// Reports that the Storage Server's command `command` on `gpu` (`Event::Release` or
+    /// `Event::Hand`) is done (`Request::CommandDone`).
+    pub(crate) fn command_done(&self, gpu: [u8; 16], command: u64) -> anyhow::Result<()> {
+        match self
+            .inner
+            .transport
+            .request(&Request::CommandDone { gpu, command })
+            .context("reporting a done command to the Storage Server")?
+            .0
+        {
+            Response::ReclaimNoted => Ok(()),
+            other => Err(
+                anyhow::Error::new(unexpected_response("command_done", &other))
+                    .context("reporting a done command to the Storage Server"),
+            ),
+        }
+    }
+
     /// Reports reclaim progress or exhaustion for `gpu` on this head's Storage Server connection.
     pub(crate) fn reclaimed(&self, gpu: [u8; 16], exhausted: bool) -> anyhow::Result<()> {
         match self

@@ -14,8 +14,8 @@ use crossbeam_channel::Receiver;
 use proto::config::{SchedulerConfig, Tuning};
 use proto::report::SchedulerStats;
 use proto::request::{Event, MigrationCause, RequestId};
-use storage::runtime::{self, GroupId, OwnerId};
 use storage::{Key, QueuePair};
+use storage::runtime::{self, GroupId, OwnerId};
 
 use crate::batch::{BatchId, Capacity, ErrorCode, ScheduleOutput};
 
@@ -256,35 +256,54 @@ impl Clock {
 }
 
 /// The authority a scheduler has to make room for a bound.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BoundMode {
     /// Ordinary quota changes may wait for running requests to finish.
     Wait,
     /// A release of a region's tail saves and preempts the requests that block it. It states no
     /// block's place, so every request that may map a cached page past the bound gives way.
     Yield,
-    /// A borrower may need the answer before it can return the loan.
-    /// Only the second pass may save and preempt the remaining holders: `yields` then states
-    /// the published blocks whose pages lie past the bound, as the pool resolved the region's
-    /// tail pages by address (`Message::TailPages`). The scheduler places pages but does not
-    /// know which page a mapped cached block occupies, so these keys alone tell which running
-    /// requests hold pages past the bound and which of their blocks the host must keep before
-    /// they give way; the blocks below the bound stay on the device.
-    Reclaim { yields: Option<Arc<[Key]>> },
+    /// A release of the tail no running request holds, at the Storage Server's demand: once the
+    /// region's shrink stops short with nothing more to free, the bound is answered held at the
+    /// units the region keeps, since what still holds the pages past it (a standing lend, a
+    /// copy that reads them) lets them go without a `Freed` this scheduler sees.
+    Reclaim,
 }
 
 impl BoundMode {
-    pub(super) fn yields(&self) -> bool {
-        matches!(self, Self::Yield | Self::Reclaim { yields: Some(_) })
+    pub(super) fn yields(self) -> bool {
+        self == Self::Yield
     }
+}
 
-    /// The published blocks past the bound whose holders give way, when the mode states them.
-    pub(super) fn yielded_tail(&self) -> Option<&[Key]> {
-        match self {
-            Self::Reclaim { yields: Some(tail) } => Some(tail),
-            Self::Wait | Self::Yield | Self::Reclaim { yields: None } => None,
-        }
-    }
+/// The holders of one tail segment of a region, as a release plan states them
+/// (`Message::Holders`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SegmentHolders {
+    /// The requests that hold a page of the segment, each with whether it holds it through a lend
+    /// the demanding epoch's import reads (`true`) or as a running request (`false`).
+    pub holders: Vec<(storage::protocol::RequestKey, bool)>,
+    /// Whether an owner that is no request's (a seeding target's shared-prefix helper) holds a
+    /// page of the segment: no hand over releases it.
+    pub foreign: bool,
+}
+
+/// How a hand over of a request (`Message::Hand`) ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Handed {
+    /// The request's lend stands; its swap-out takes `units[class]` host units of each context
+    /// class, which the head adds to the switch's host region before it asks for the swap-out
+    /// (`Message::SwapOut`). `occupied[class]` are the units the private pages of earlier
+    /// swap-outs whose lends still stand take in the region, beside the blocks its host tier
+    /// counts.
+    Lent { units: Vec<u32>, occupied: Vec<u32> },
+    /// The request holds nothing in this epoch's device memory: its pages are on the host and
+    /// its lend stands, or its import returned the lend.
+    Done,
+    /// This scheduler holds no page of the request.
+    Absent,
+    /// The hand over failed for the reason stated; the request runs on here.
+    Failed(String),
 }
 
 /// Why the host tier does not hold the copy of a block that a host-tier store was to make, as

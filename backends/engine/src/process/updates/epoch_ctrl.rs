@@ -121,6 +121,83 @@ impl EpochLoop {
         ));
     }
 
+    /// Handles a Storage Server hand over command (`Event::DescribeRelease`,
+    /// `Event::Release`, `Event::Hand`) on a detached worker: each waits for schedulers and the
+    /// pool, never for the control thread or `Lane::Serial`. A command that fails is reported as
+    /// failed, so the demands waiting on this epoch are refused with its cause.
+    fn on_handover(&mut self, signal: operations::reclaim::ReclaimSignal) {
+        let Some(engine) = self.engine.as_ref() else {
+            return;
+        };
+        let Some(head) = engine.execution.head.clone() else {
+            return;
+        };
+        let schedulers = engine.inboxes();
+        let binding = Arc::clone(&engine.execution.binding);
+        let switch_host = Arc::clone(&self.storage.switch_host);
+        let plans = Arc::clone(&self.storage.plans);
+        let config = self.launch.engine_config.clone();
+        self.dispatch(FnJob::new(
+            Lane::Detached("handover"),
+            move || {
+                let parts = operations::handover::Parts {
+                    schedulers: &schedulers,
+                    head: &head,
+                    binding: &binding,
+                    switch_host: &switch_host,
+                    config: &config,
+                    plans: &plans,
+                };
+                use operations::reclaim::ReclaimSignal as Signal;
+                let (gpu, result) = match signal {
+                    Signal::DescribeRelease { gpu, need } => (
+                        gpu,
+                        operations::handover::describe_release(&parts, gpu, need),
+                    ),
+                    Signal::Release {
+                        gpu,
+                        command,
+                        objects,
+                    } => (
+                        gpu,
+                        operations::handover::release(&parts, gpu, command, &objects),
+                    ),
+                    Signal::Hand {
+                        gpu,
+                        command,
+                        request,
+                    } => (
+                        gpu,
+                        operations::handover::hand(&parts, gpu, command, request),
+                    ),
+                    Signal::Reclaim { .. } | Signal::LiftReclaim { .. } => return Ok(()),
+                };
+                if let Err(error) = &result
+                    && !crate::error::has_partial_unmap(error)
+                {
+                    operations::handover::report_failed(&parts, gpu, error);
+                }
+                result.map_err(|error| (gpu, error))
+            },
+            move |result, proc: &mut EpochLoop| {
+                if let Err((gpu, error)) = result
+                    && crate::error::has_partial_unmap(&error)
+                {
+                    let reason = format!(
+                        "partial VMM unmap divergence while releasing a planned KV tail on {}: \
+                         {error:#}",
+                        platform::DeviceUuid(gpu)
+                    );
+                    tracing::error!(gpu = %platform::DeviceUuid(gpu), %reason);
+                    proc.fail(
+                        reason.clone(),
+                        lifecycle::fault(proto::process::FaultKind::Release, reason, None),
+                    );
+                }
+            },
+        ));
+    }
+
     /// Ends the switch for the switch-time host regions this epoch attached, while it keeps
     /// serving: they take no more stores and are detached once the requests that hit their
     /// blocks loaded them back (`operations::reclaim::close_switch_hosts`). The close waits for
@@ -161,6 +238,9 @@ impl EpochLoop {
         let Some(engine) = self.engine.as_ref() else {
             return;
         };
+        // The epoch no longer leaves on `gpu`: its release plan is dropped, and once
+        // no GPU has one its fences are lifted and its handed requests' terminals sent.
+        operations::handover::lift(&engine.inboxes(), &self.storage.plans, gpu);
         if all_clear {
             for scheduler in &engine.schedulers.threads {
                 let _ = scheduler
@@ -260,6 +340,7 @@ impl EpochLoop {
                     operations::reclaim::ReclaimSignal::LiftReclaim { gpu } => {
                         proc.on_lift_reclaim(gpu);
                     }
+                    signal => proc.on_handover(signal),
                 });
             }) {
                 Ok(watch) => self.storage.reclaim_watch = Some(watch),
@@ -288,6 +369,49 @@ impl EpochLoop {
                             binding.record_peer_gpu(remote_rank, gpu);
                         }
                         let _ = control.post(move |proc| proc.on_lift_reclaim(gpu));
+                    }
+                    crate::executor::messages::PeerReclaim::DescribeRelease { gpu, need } => {
+                        if let Some(binding) = binding.upgrade() {
+                            binding.record_peer_gpu(remote_rank, gpu);
+                        }
+                        let _ = control.post(move |proc| {
+                            proc.on_handover(operations::reclaim::ReclaimSignal::DescribeRelease {
+                                gpu,
+                                need,
+                            });
+                        });
+                    }
+                    crate::executor::messages::PeerReclaim::Release {
+                        gpu,
+                        command,
+                        objects,
+                    } => {
+                        if let Some(binding) = binding.upgrade() {
+                            binding.record_peer_gpu(remote_rank, gpu);
+                        }
+                        let _ = control.post(move |proc| {
+                            proc.on_handover(operations::reclaim::ReclaimSignal::Release {
+                                gpu,
+                                command,
+                                objects,
+                            });
+                        });
+                    }
+                    crate::executor::messages::PeerReclaim::Hand {
+                        gpu,
+                        command,
+                        request,
+                    } => {
+                        if let Some(binding) = binding.upgrade() {
+                            binding.record_peer_gpu(remote_rank, gpu);
+                        }
+                        let _ = control.post(move |proc| {
+                            proc.on_handover(operations::reclaim::ReclaimSignal::Hand {
+                                gpu,
+                                command,
+                                request,
+                            });
+                        });
                     }
                 });
             }
@@ -327,6 +451,33 @@ impl EpochLoop {
                     operations::reclaim::ReclaimSignal::LiftReclaim { gpu } => {
                         crate::executor::messages::PeerReclaim::LiftReclaim { gpu }
                     }
+                    // The scheduler node states the plan of a peer's GPU, whose regions its
+                    // schedulers own; the memory this process parks for reuse goes back to the
+                    // driver first, since it holds no object of any plan.
+                    operations::reclaim::ReclaimSignal::DescribeRelease { gpu, need } => {
+                        if let Some(binding) = peer_binding.upgrade() {
+                            binding.release_free_slabs_for_gpu(gpu, u64::MAX);
+                        }
+                        crate::executor::messages::PeerReclaim::DescribeRelease { gpu, need }
+                    }
+                    operations::reclaim::ReclaimSignal::Release {
+                        gpu,
+                        command,
+                        objects,
+                    } => crate::executor::messages::PeerReclaim::Release {
+                        gpu,
+                        command,
+                        objects,
+                    },
+                    operations::reclaim::ReclaimSignal::Hand {
+                        gpu,
+                        command,
+                        request,
+                    } => crate::executor::messages::PeerReclaim::Hand {
+                        gpu,
+                        command,
+                        request,
+                    },
                 };
                 notify(peer_signal);
             }) {

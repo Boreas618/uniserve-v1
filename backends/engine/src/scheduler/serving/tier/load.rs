@@ -482,6 +482,7 @@ impl Scheduler {
         completion: &Completion,
     ) {
         self.store_copied(number, request, completion);
+        self.swap_copied(number, request, completion);
         let (tail, refused, short, failed) = match (request, completion) {
             (
                 Some(runtime::Request::Clone {

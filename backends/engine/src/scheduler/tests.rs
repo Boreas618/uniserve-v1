@@ -3249,122 +3249,6 @@ fn lending_drain_declaratively_gives_back_tail_and_finishes_on_return() {
     panic!("shrinking lending drain did not complete after lent owners returned");
 }
 
-/// A reclaim bound past which a drain's lend holds pages is reached only once that lend ends:
-/// `Message::EndLends` detaches exactly the lent owners whose pages lie past the bound, answers
-/// with their count once the pool answered every `Detach`, and the drain stops waiting for
-/// those lends, so it completes once the lends within the bound return.
-#[test]
-fn end_lends_detaches_only_the_lends_past_the_bound_and_the_drain_stops_waiting_for_them() {
-    let (mut sched, mut pool, _submitted, _mapped) = make_scheduler();
-    finish_initial_listing(&mut sched, &mut pool, Vec::new());
-
-    let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
-    sched.take(Input::Drain {
-        deadline: Some(0),
-        lend: true,
-        fallback: None,
-        wave_limit: Some(usize::MAX),
-    });
-    sched.perform();
-    let lent_low = OwnerId(42);
-    let lent_high = OwnerId(43);
-    let mut drain = Drain::new(MigrationCause::Drain, None, None, false, true, reply_tx);
-    drain.lent.insert(lent_low, proto::request::RequestId(777));
-    drain.lent.insert(lent_high, proto::request::RequestId(778));
-    sched.lifecycle.draining = Some(drain);
-
-    // The two lent owners keep one page each of the two-unit `kv` arena: the bound at one unit
-    // leaves exactly one of them past it.
-    let demand = |owner| runtime::Demand {
-        owner,
-        context: 0,
-        position: 1,
-        arena: 0,
-        bytes: PAGE,
-        align: PAGE,
-        optional: false,
-        copy_of: None,
-    };
-    let answers = sched
-        .allocator
-        .answer(
-            (1, false),
-            Some(0),
-            &[demand(lent_low), demand(lent_high)],
-            Some(Vec::new()),
-            |_| None,
-            |_| 0,
-        )
-        .expect("the allocator places both pages");
-    let offsets = match answers.as_slice() {
-        [Request::Reply { offsets, .. }, ..] => offsets.clone(),
-        other => panic!("one reply of offsets: {other:?}"),
-    };
-    let (past, within) = match offsets.as_slice() {
-        [Some(0), Some(PAGE)] => (lent_high, lent_low),
-        [Some(PAGE), Some(0)] => (lent_low, lent_high),
-        other => panic!("both pages placed in the two units: {other:?}"),
-    };
-    sched.step();
-    let _ = drain_requests(&mut pool);
-
-    // A bound at two units has no lend past it: answered at once, nothing detached.
-    let (none_tx, none_rx) = crossbeam_channel::bounded(1);
-    sched.apply(Message::EndLends(0, 2, none_tx));
-    assert_eq!(none_rx.try_recv(), Ok(0));
-    sched.step();
-    assert!(
-        !drain_requests(&mut pool)
-            .iter()
-            .any(|(_, req)| matches!(req, Request::Detach { .. })),
-        "no lend lies past a bound that holds every page"
-    );
-
-    // A bound at one unit: only the lend past it is detached, and the answer waits for the pool.
-    let (ended_tx, ended_rx) = crossbeam_channel::bounded(1);
-    sched.apply(Message::EndLends(0, 1, ended_tx));
-    sched.step();
-    let detaches: Vec<(RequestId, OwnerId)> = drain_requests(&mut pool)
-        .into_iter()
-        .filter_map(|(id, req)| match req {
-            Request::Detach { owner, .. } => Some((id, owner)),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        detaches.iter().map(|&(_, owner)| owner).collect::<Vec<_>>(),
-        vec![past],
-        "exactly the lend whose page lies past the bound ends"
-    );
-    assert!(
-        ended_rx.try_recv().is_err(),
-        "answered only once the pool released the owner"
-    );
-
-    push_completion(&mut pool, detaches[0].0, Completion::Done);
-    sched.step();
-    assert_eq!(ended_rx.try_recv(), Ok(1));
-    assert!(
-        reply_rx.try_recv().is_err(),
-        "the lend within the bound still stands"
-    );
-
-    // The drain waits for no ended lend: the return of the one within the bound completes it.
-    push_completion(
-        &mut pool,
-        RequestId(0),
-        Completion::Returned { owner: within },
-    );
-    for _ in 0..4 {
-        sched.step();
-        let _ = drain_requests(&mut pool);
-        if reply_rx.try_recv().is_ok() {
-            return;
-        }
-    }
-    panic!("the drain still waits for a lend that ended");
-}
-
 /// Regression for P0-3 (`adopt_in_place` cross-layout `Request::Take` skip): when the Storage
 /// Server reports `RegionSessions(kv_ro, 1)` for a foreign-session lend (`lend.session !=
 /// self.session`), no other session shares `kv_ro` so `adopt_in_place` skips `Request::Take`
@@ -9689,5 +9573,169 @@ fn batch_failure_fatal_stops_serving_before_dispatching_queued_while_non_fatal_f
     assert!(
         saw_carrier_fatal,
         "fatal carrier batch failure must emit Output::Failed(Error::Batch)"
+    );
+}
+
+/// The migratable terminals `outputs` carries for request `id`, each with whether it names a lend.
+fn migratable_terminals(
+    outputs: &Receiver<Output>,
+    id: proto::request::RequestId,
+) -> Vec<(MigrationCause, bool)> {
+    let mut found = Vec::new();
+    while let Ok(output) = outputs.try_recv() {
+        if let Output::Events(events) = output {
+            for (event_id, event) in events {
+                if let proto::request::Event::Migratable { cause, lend, .. } = event
+                    && event_id == id
+                {
+                    found.push((cause, lend.is_some()));
+                }
+            }
+        }
+    }
+    found
+}
+
+/// A request handed over during an update stops at its step boundary: it lends once its step in
+/// flight landed, the head is told the host units its swap-out takes, the pool swaps its lent
+/// owner out, and the hand over is done. Its migratable terminal, a drain's naming the lend, is
+/// held until the update ends for this epoch, so its continuation goes to the engine that serves
+/// then.
+#[test]
+fn a_handed_request_lends_at_its_step_boundary_swaps_out_and_leaves_when_the_update_ends() {
+    let DualSchedulerFixture {
+        mut sched,
+        mut pool,
+        outputs,
+        submitted,
+        stamped,
+        ..
+    } = make_transfer_scheduler();
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    let id = proto::request::RequestId(201);
+    sched.apply(Message::AddRequest(
+        gen_req(id.0, 16, false),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    let _ = pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 8);
+    let prefill = submitted.lock().unwrap().pop().expect("prefill batch");
+    sched.apply(complete_batch_with_token(prefill, 16, 42));
+    let _ = pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 8);
+    let decode = submitted
+        .lock()
+        .unwrap()
+        .pop()
+        .expect("decode batch in flight");
+    let key = sched
+        .request_key(id)
+        .expect("every admitted request has a key");
+
+    let (reply, replies) = crossbeam_channel::bounded(2);
+    sched.apply(Message::Hand(key, reply));
+    assert!(
+        pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 4).is_empty(),
+        "the request does not lend while its step is in flight"
+    );
+
+    sched.apply(complete_batch_with_token(decode, 1, 43));
+    let lent = pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 6);
+    assert_eq!(lent.len(), 1, "the request lends at its step boundary");
+    assert!(
+        submitted.lock().unwrap().is_empty(),
+        "no step of the handed request launches after the hand over began"
+    );
+    match replies.try_recv() {
+        Ok(Handed::Lent { units, .. }) => {
+            assert!(
+                units.iter().sum::<u32>() > 0,
+                "its swap-out takes host units"
+            )
+        }
+        other => panic!("expected the lend's report, got {other:?}"),
+    }
+    assert!(
+        migratable_terminals(&outputs, id).is_empty(),
+        "the terminal waits for the end of the update"
+    );
+
+    sched.apply(Message::SwapOut(key));
+    sched.step();
+    let swap = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(number, request)| {
+            matches!(request, Request::SwapOut { owner } if owner == lent[0]).then_some(number)
+        })
+        .expect("the lent owner is swapped out");
+    push_completion(&mut pool, swap, Completion::Done);
+    sched.step();
+    assert_eq!(replies.try_recv(), Ok(Handed::Done));
+
+    sched.apply(Message::Unfence);
+    assert_eq!(
+        migratable_terminals(&outputs, id),
+        vec![(MigrationCause::Drain, true)],
+        "the request leaves as a drain's, naming its lend"
+    );
+}
+
+/// A segment of a region is held by the running request that owns a page of it and by every
+/// request that maps a cached block whose page lies in it; a segment past every page has no
+/// holder.
+#[test]
+fn segment_holders_name_the_owners_and_the_mappers_of_each_segment() {
+    let DualSchedulerFixture {
+        mut sched,
+        mut pool,
+        submitted,
+        stamped,
+        ..
+    } = make_transfer_scheduler();
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    let id = proto::request::RequestId(301);
+    sched.apply(Message::AddRequest(
+        gen_req(id.0, 16, false),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    let _ = pump_pool_for_transfer(&mut sched, &mut pool, &stamped, 8);
+    let _prefill = submitted.lock().unwrap().pop().expect("prefill batch");
+    let key = sched
+        .request_key(id)
+        .expect("every admitted request has a key");
+    // The arena of the request's context class where the allocator placed its prompt's pages.
+    let (arena, pages) = sched.groups[0]
+        .regions(0)
+        .iter()
+        .map(|&region| sched.arena(region))
+        .map(|arena| (arena, sched.allocator.held_past(arena, 0)))
+        .find(|(_, pages)| pages.iter().any(|(_, _, owner)| owner.is_some()))
+        .expect("the request owns a page");
+    let owned = pages
+        .iter()
+        .find(|(_, _, owner)| owner.is_some())
+        .map(|&(offset, _, _)| offset)
+        .expect("the request owns a page");
+    let beyond = pages
+        .iter()
+        .map(|&(offset, bytes, _)| offset + bytes)
+        .max()
+        .unwrap_or(0);
+
+    let (reply, replies) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Holders(
+        u8::try_from(arena).unwrap(),
+        vec![owned, beyond],
+        Arc::from([]),
+        reply,
+    ));
+    let holders = replies.try_recv().expect("answered at once");
+    assert_eq!(holders[0].holders, vec![(key, false)]);
+    assert!(!holders[0].foreign);
+    assert!(
+        holders[1].holders.is_empty(),
+        "no page lies past the last one"
     );
 }

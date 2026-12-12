@@ -11,11 +11,33 @@ use storage::protocol::Event;
 
 use crate::storage::client::StorageClient;
 
-/// Unsolicited reclaim signals delivered from the Storage Server head connection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Unsolicited reclaim and hand over signals delivered from the Storage Server head connection.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ReclaimSignal {
-    Reclaim { gpu: [u8; 16], bytes: u64 },
-    LiftReclaim { gpu: [u8; 16] },
+    Reclaim {
+        gpu: [u8; 16],
+        bytes: u64,
+    },
+    LiftReclaim {
+        gpu: [u8; 16],
+    },
+    /// State the epoch's release plan of `gpu`; a demand of `need` bytes waits for it.
+    DescribeRelease {
+        gpu: [u8; 16],
+        need: u64,
+    },
+    /// Release the plan's `objects` on `gpu` and report `command` done.
+    Release {
+        gpu: [u8; 16],
+        command: u64,
+        objects: Vec<u64>,
+    },
+    /// Hand `request` over to the deployment's other epoch and report `command` done.
+    Hand {
+        gpu: [u8; 16],
+        command: u64,
+        request: storage::protocol::RequestKey,
+    },
 }
 
 /// Background watcher consuming unsolicited `Event::Reclaim`, `Event::LiftReclaim`, and same-PID
@@ -409,6 +431,34 @@ impl ReclaimWatch {
                         }
                         Event::LiftReclaim { gpu } => {
                             deliver(ReclaimSignal::LiftReclaim { gpu });
+                        }
+                        Event::DescribeRelease { gpu, need } => {
+                            deliver(ReclaimSignal::DescribeRelease { gpu, need });
+                        }
+                        Event::Release {
+                            gpu,
+                            command,
+                            objects,
+                        } => {
+                            deliver(ReclaimSignal::Release {
+                                gpu,
+                                command,
+                                objects,
+                            });
+                        }
+                        // Either hand over moves the request's pages to the host: a request a
+                        // drain lent and one that runs end the same way (`handover`).
+                        Event::Hand {
+                            gpu,
+                            command,
+                            request,
+                            ..
+                        } => {
+                            deliver(ReclaimSignal::Hand {
+                                gpu,
+                                command,
+                                request,
+                            });
                         }
                         Event::LocalCopy { number, spans } => {
                             let _ = watch_copy_tx.send((number, spans));

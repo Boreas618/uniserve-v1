@@ -331,6 +331,11 @@ pub struct CachedBlock {
     pub class: u8,
     pub key: Key,
     pub hosted: bool,
+    /// The byte offset, in the arena, of the page the block was resolved at (from the version that adds release plans, [`Request::ReleasePlan`]): the
+    /// engine assigns each cached block to the tail segment holding its page when it states a
+    /// release plan. Absent from an older server's answer, which states no offset.
+    #[serde(default)]
+    pub offset: u64,
 }
 
 impl TailPages {
@@ -354,6 +359,7 @@ impl TailPages {
                             key,
                             class,
                             hosted,
+                            offset,
                         });
                     }
                     break;

@@ -98,8 +98,8 @@ use serving::{Listing, TierState};
 pub(crate) use types::Budget;
 pub use types::{
     BatchFailure, BoundMode, Bounded, Ceilings, Clock, DemotedUnheld, Error, Executor,
-    ExpandFlightId, FailureSource, GraphLimits, KeepFailure, ModelCheckpoint, Output, StoreLoss,
-    TailState, ceilings,
+    ExpandFlightId, FailureSource, GraphLimits, Handed, KeepFailure, ModelCheckpoint, Output,
+    SegmentHolders, StoreLoss, TailState, ceilings,
 };
 
 /// Parameters for a cross-replica (`ToEngine::Follow`) streaming KV follow request.
@@ -249,11 +249,29 @@ pub enum Message {
         std::sync::Arc<[storage::protocol::CachedBlock]>,
         Sender<Vec<u32>>,
     ),
-    /// Ends the drain's standing lends whose owners hold pages past `units` of device region
-    /// `u8` (by number), once the caller kept their published blocks there on the host; replies
-    /// with the number of lends ended once the pool answered every one of their `Detach`es
-    /// ([`Scheduler::end_tail_lends`]).
-    EndLends(u8, u32, Sender<usize>),
+    /// The holders of each tail segment of device region `u8` (by number) whose byte starts are
+    /// the ascending offsets given, the last segment running to the region's end, from the cached
+    /// blocks the pool resolved by address past the first start ([`Scheduler::segment_holders`]).
+    Holders(
+        u8,
+        Vec<u64>,
+        std::sync::Arc<[storage::protocol::CachedBlock]>,
+        Sender<Vec<SegmentHolders>>,
+    ),
+    /// A release plan of the leaving epoch stands on device region `u8` (by number) from byte
+    /// `u64` on: no page is placed and no cached block mapped there from now on; `None` lifts the
+    /// region's fence ([`Scheduler::set_fence`]).
+    Fence(u8, Option<u64>),
+    /// The update ended for this epoch: every fence is lifted and the terminals of the requests
+    /// handed over are sent ([`Scheduler::unfence`]).
+    Unfence,
+    /// Hand the request named by the key over to the deployment's other epoch: the reply is told
+    /// once its lend stands and once it holds nothing in this epoch's device memory
+    /// ([`Scheduler::hand`]).
+    Hand(storage::protocol::RequestKey, Sender<Handed>),
+    /// The switch's host region holds the units the handed request named by the key takes: its
+    /// lent owner's pages are swapped out to the host ([`Scheduler::swap_out`]).
+    SwapOut(storage::protocol::RequestKey),
     /// Rechecks the selected blocks before releasing or copying them.
     DemoteUnheld(
         u8,
@@ -351,7 +369,11 @@ impl Message {
             Self::InspectTail(..) => "InspectTail",
             Self::TailPages(..) => "TailPages",
             Self::TailDemand(..) => "TailDemand",
-            Self::EndLends(..) => "EndLends",
+            Self::Holders(..) => "Holders",
+            Self::Fence(..) => "Fence",
+            Self::Unfence => "Unfence",
+            Self::Hand(..) => "Hand",
+            Self::SwapOut(..) => "SwapOut",
             Self::DemoteUnheld(..) => "DemoteUnheld",
             Self::AttachHost(..) => "AttachHost",
             Self::DetachHost(..) => "DetachHost",
@@ -1185,7 +1207,13 @@ impl Scheduler {
             Message::TailDemand(blocks, reply) => {
                 let _ = reply.send(self.tail_host_demand(&blocks));
             }
-            Message::EndLends(region, units, reply) => self.end_tail_lends(region, units, reply),
+            Message::Holders(region, starts, blocks, reply) => {
+                self.segment_holders(region, &starts, &blocks, reply);
+            }
+            Message::Fence(region, bytes) => self.set_fence(region, bytes),
+            Message::Unfence => self.unfence(),
+            Message::Hand(key, reply) => self.hand(key, reply),
+            Message::SwapOut(key) => self.swap_out(key),
             Message::DemoteUnheld(region, blocks, reply) => {
                 self.demote_unheld(region, &blocks, reply);
             }
@@ -1420,6 +1448,7 @@ impl Scheduler {
         if !self.lifecycle.paused {
             self.exec.step += 1;
             self.preempt_yielding();
+            self.hand_idle();
             self.start_loads();
             self.admit();
             let picked = self.picks_observed().then(registry::clock::now);

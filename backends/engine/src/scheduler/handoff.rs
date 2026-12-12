@@ -471,15 +471,6 @@ impl PendingImport {
     }
 }
 
-/// One `Message::EndLends` the pool has not yet answered in full: the lent owners whose
-/// `Detach` it has not answered, how many lends the message ended, and who is told that count
-/// once the last `Detach` was answered (the owners' pages are then free at the pool).
-pub(super) struct EndingLends {
-    pub(super) owners: HashSet<OwnerId>,
-    pub(super) ended: usize,
-    pub(super) reply: crossbeam_channel::Sender<usize>,
-}
-
 /// Cross-epoch handoff, pre-copy, in-place adoption, prefix seeding, and cross-group move state.
 pub(super) struct HandoffState {
     /// `Migratable` terminals waiting for their owner's commits to finish before leaving.
@@ -496,9 +487,18 @@ pub(super) struct HandoffState {
     /// rows count in [`Scheduler::group_slot_demand`], so no owner is attached to a row the pool
     /// has not freed.
     pub(super) standing: HashMap<OwnerId, usize>,
-    /// The drain's lends a reclaim ended to give back the pages they held past a bound
-    /// (`Message::EndLends`), each request's still undetached owners with its reply.
-    pub(super) ending: Vec<EndingLends>,
+    /// The requests being handed over to the deployment's other epoch (`Message::Hand`).
+    pub(super) handing: HashMap<RequestId, serving::Handing>,
+    /// The request each standing lend carries, with the blocks its table maps.
+    pub(super) lent_requests: HashMap<OwnerId, serving::LentRequest>,
+    /// The handed requests whose lend stands and whose terminal is not yet held.
+    pub(super) handed: HashSet<RequestId>,
+    /// The `Migratable` terminals of handed requests, held until the drain begins or the update
+    /// ends ([`Scheduler::release_handed`]).
+    pub(super) held_terminals: HashMap<RequestId, Event>,
+    /// The swap-outs whose copies the workers carry out, by the number of their `SwapOut`, which
+    /// the copies' `Finish` names.
+    pub(super) swap_copies: HashMap<u64, OwnerId>,
     /// Standing lends from pre-attach rejected/cancelled requests waiting for a free worker-group
     /// slot so a transient zero-page `Attach` + `Import { tables: [] }` + `Detach` can return them
     /// without ever overbooking `group.slots`.
@@ -533,7 +533,11 @@ impl HandoffState {
             lending: HashMap::new(),
             imports: HashMap::new(),
             standing: HashMap::new(),
-            ending: Vec::new(),
+            handing: HashMap::new(),
+            lent_requests: HashMap::new(),
+            handed: HashSet::new(),
+            held_terminals: HashMap::new(),
+            swap_copies: HashMap::new(),
             pending_returns: std::collections::VecDeque::new(),
             holders_until: None,
             adopted: HashMap::new(),

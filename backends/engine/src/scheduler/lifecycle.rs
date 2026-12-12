@@ -217,6 +217,9 @@ impl Scheduler {
             reply,
         ));
         self.expand_set_draining(true);
+        // The requests handed over during the update leave with the drain: the daemon routes
+        // their continuations to the engine that serves next.
+        self.release_handed();
         self.end_waiting(cause);
         self.end_bounds(None);
         self.abort_precopy();
@@ -330,7 +333,12 @@ impl Scheduler {
         }
         let shrink = drain.shrink;
         let flushed_published = drain.flushed_published;
-        let lent_empty = drain.lent.is_empty() && drain.deferred_lends.is_empty();
+        // A request handed over during the update lends from the switch's host memory, which the
+        // drained epoch detaches: the drain waits for its import to return the lend as it waits
+        // for its own lends.
+        let lent_empty = drain.lent.is_empty()
+            && drain.deferred_lends.is_empty()
+            && !self.handoff.lent_requests.values().any(|lent| lent.handed);
         if !self.serving.drained()
             || !self.requests.waiting.is_empty()
             || !self.handoff.migrations.is_empty()
@@ -606,11 +614,16 @@ impl Scheduler {
         for (id, (_, event)) in self.handoff.migrations.drain() {
             self.obs.send_direct(id, event);
         }
+        self.abort_hands("the scheduler failed");
+        for (id, event) in self.handoff.held_terminals.drain() {
+            self.obs.send_direct(id, event);
+        }
         self.requests.clear_on_fail();
     }
 
     /// `Shutdown`: every request ends, aborted, and the scheduler stops.
     pub(super) fn shutdown(&mut self) {
+        self.abort_hands("the scheduler shuts down");
         self.tier.pending_detaches.clear();
         self.abort_precopy();
         self.release_all_followers();

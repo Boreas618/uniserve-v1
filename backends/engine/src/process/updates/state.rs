@@ -140,6 +140,8 @@ pub(in crate::process) struct EpochStorage {
     pub(in crate::process) reclaim_watch: Option<operations::reclaim::ReclaimWatch>,
     /// Active GPU reclaim coordination state.
     pub(in crate::process) switch_host: Arc<Mutex<operations::reclaim::ReclaimState>>,
+    /// The release plans this epoch stated while it leaves its deployment in an update.
+    pub(in crate::process) plans: Arc<Mutex<operations::handover::Plans>>,
     /// Monotonic generation incremented on every accepted `EpochLoop::drain` and every immediate
     /// `EpochLoop::open_admission` (which cancels an in-flight drain), tagging detached drain
     /// completion callbacks (`idle_replies` and `replies`) so a late callback from a cancelled or
@@ -165,6 +167,7 @@ impl EpochStorage {
             prepared_experts: BTreeMap::new(),
             reclaim_watch: None,
             switch_host: Arc::new(Mutex::new(operations::reclaim::ReclaimState::default())),
+            plans: Arc::new(Mutex::new(operations::handover::Plans::default())),
             drain_gen: 0,
             promote_gen: 0,
             promoting: false,

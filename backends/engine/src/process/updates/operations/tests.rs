@@ -671,153 +671,9 @@ fn two_pass_reclaim_harvests_empty_sibling_first_and_never_bounds_pinned_writabl
     handler2.join().unwrap();
 
     assert_eq!(
-        ro_bound_count.load(std::sync::atomic::Ordering::Relaxed),
-        2,
-        "both pinned retained kv ro regions must receive a Pass 2 bound"
-    );
-    assert_eq!(
         rw_bound_count2.load(std::sync::atomic::Ordering::Relaxed),
         0,
-        "writable kv rw must never receive a blocking Pass 2 Bound while pinned (`NoStarveWriteArena`)"
-    );
-}
-
-/// A draining epoch's lends that hold the pages past a reclaim bound do not leave by
-/// themselves: their continuations' imports may wait for exactly this memory. A pass ends those
-/// lends once the host keeps their blocks (`Message::EndLends`) before it bounds the tail, so
-/// the bound is reached and the tail released, instead of the bound being answered held and the
-/// pass reporting that it freed nothing.
-#[test]
-fn reclaim_ends_the_lends_that_hold_a_tail_before_bounding_it() {
-    use std::time::Duration;
-
-    let server = StorageServer::start();
-    let client = head(&server, 1);
-    let mut pairs = client.open(two_region_dual_open(1)).unwrap();
-    let mut pair = pairs.remove(0);
-    let (_, opened) = client.session().unwrap();
-    let ro_num = opened.regions[1].0;
-    let head = client;
-    let config = testkit::serving::launch().engine_config;
-    let binding = WeightBinding::new(Vec::new(), Target::of(&config, BTreeMap::new()), Vec::new());
-    let gpu = [0x66_u8; 16];
-
-    // Every unit of the retained `kv ro` region is held, by pages no running request owns: the
-    // drain's lent owners keep them until the lends end, and the pool's shrink stops short of
-    // them until then.
-    let (tx, rx) = crossbeam_channel::unbounded::<Message>();
-    let log = Arc::new(Mutex::new(Vec::<(&'static str, u8, u32)>::new()));
-    let log_bg = Arc::clone(&log);
-    let handler = std::thread::spawn(move || {
-        let mut lends_ended = false;
-        let mut next_id = 1_u64;
-        let mut record = Vec::new();
-        while let Ok(msg) = rx.recv() {
-            match msg {
-                Message::InspectTail(region, _, reply) => {
-                    let lent = region == ro_num && !lends_ended;
-                    let _ = reply.send(crate::scheduler::TailState {
-                        reach: if lent { KV_UNITS - 1 } else { 0 },
-                        running_reach: 0,
-                        past_unowned: usize::from(lent),
-                        past_running: 0,
-                        hosted_by_class: Vec::new(),
-                        resident_by_class: Vec::new(),
-                        pending_demand: 0,
-                    });
-                }
-                // The lent pages are the owners' own: the pool resolves no published block
-                // there, so the host has nothing to keep before the lends end.
-                Message::TailPages(region, units, reply) => {
-                    let _ = reply.send(storage::protocol::TailPages {
-                        arena: u32::from(region),
-                        groups: Vec::new(),
-                        offsets: vec![u64::from(units) * UNIT_BYTES],
-                    });
-                }
-                Message::TailDemand(_, reply) => {
-                    let _ = reply.send(Vec::new());
-                }
-                Message::EndLends(region, units, reply) => {
-                    log_bg.lock().unwrap().push(("end_lends", region, units));
-                    lends_ended |= region == ro_num;
-                    let _ = reply.send(usize::from(region == ro_num));
-                }
-                Message::Bound(region, kept, _, _, reply) => {
-                    log_bg.lock().unwrap().push(("bound", region, kept));
-                    if region == ro_num && !lends_ended {
-                        let _ = reply.send(crate::scheduler::Bounded::Held {
-                            units: KV_UNITS - 1,
-                            reach: KV_UNITS - 1,
-                            requests: 0,
-                        });
-                        continue;
-                    }
-                    record.clear();
-                    runtime::Request::SetTarget {
-                        arena: u32::from(region),
-                        bytes: u64::from(kept) * UNIT_BYTES,
-                    }
-                    .encode(runtime::RequestId(next_id), &mut record);
-                    next_id += 1;
-                    assert!(pair.submit(&record).unwrap());
-                    let reached = loop {
-                        let seen = pair.signals();
-                        record.clear();
-                        if pair.next_completion(&mut record).unwrap() {
-                            let (_, completion) = runtime::Completion::decode(&record).unwrap();
-                            if let runtime::Completion::Resized { bytes } = completion {
-                                break u32::try_from(bytes / UNIT_BYTES).unwrap();
-                            }
-                        } else {
-                            assert!(
-                                pair.wait(
-                                    storage::Interest::RECORDS,
-                                    seen,
-                                    Some(Duration::from_secs(5)),
-                                )
-                                .unwrap()
-                            );
-                        }
-                    };
-                    let _ = reply.send(crate::scheduler::Bounded::Reached(reached));
-                }
-                _ => {}
-            }
-        }
-        pair
-    });
-
-    let switch_host = Mutex::new(super::reclaim::ReclaimState::default());
-    super::reclaim::reclaim_gpu(
-        std::slice::from_ref(&tx),
-        &head,
-        &binding,
-        &switch_host,
-        gpu,
-        u64::from(2 * SEGMENT_UNITS) * UNIT_BYTES,
-    )
-    .unwrap();
-    drop(tx);
-    let _pair = handler.join().unwrap();
-
-    let log = log.lock().unwrap().clone();
-    let first_end = log
-        .iter()
-        .position(|&(what, region, _)| what == "end_lends" && region == ro_num)
-        .expect("the pass ends the lends that hold the retained tail");
-    let first_bound = log
-        .iter()
-        .position(|&(what, region, _)| what == "bound" && region == ro_num)
-        .expect("the pass bounds the retained tail");
-    assert!(
-        first_end < first_bound,
-        "the lends end before the tail is bounded: {log:?}"
-    );
-    assert_eq!(
-        head.session().unwrap().1.segments[1].len(),
-        2,
-        "the two tail segments the lends held are released"
+        "writable kv rw must never receive a blocking Bound while pinned (`NoStarveWriteArena`)"
     );
 }
 
@@ -962,6 +818,8 @@ fn peer_host_reclaim_watch_relays_signals_and_routes_reclaimed_to_peer_storage_s
                 PeerReclaim::Reclaim { gpu, bytes }
             }
             super::reclaim::ReclaimSignal::LiftReclaim { gpu } => PeerReclaim::LiftReclaim { gpu },
+            // The test's server sends no hand over command.
+            _ => return,
         };
         notify(relayed);
     })
@@ -980,7 +838,11 @@ fn peer_host_reclaim_watch_relays_signals_and_routes_reclaimed_to_peer_storage_s
         let binding = Arc::downgrade(&binding);
         remote.on_reclaim(move |signal| {
             let gpu = match signal {
-                PeerReclaim::Reclaim { gpu, .. } | PeerReclaim::LiftReclaim { gpu } => gpu,
+                PeerReclaim::Reclaim { gpu, .. }
+                | PeerReclaim::LiftReclaim { gpu }
+                | PeerReclaim::DescribeRelease { gpu, .. }
+                | PeerReclaim::Release { gpu, .. }
+                | PeerReclaim::Hand { gpu, .. } => gpu,
             };
             if let Some(binding) = binding.upgrade() {
                 binding.record_peer_gpu(accepted_rank, gpu);

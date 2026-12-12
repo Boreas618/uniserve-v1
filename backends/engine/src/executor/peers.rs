@@ -629,14 +629,12 @@ fn deliver_reclaim(reclaim: &Mutex<ReclaimSink>, signal: PeerReclaim) {
         match &mut *sink {
             ReclaimSink::Pending(buffered) => {
                 buffered.push(signal);
-                None
+                return;
             }
-            ReclaimSink::Attached(callback) => Some(Arc::clone(callback)),
+            ReclaimSink::Attached(callback) => Arc::clone(callback),
         }
     };
-    if let Some(callback) = callback {
-        callback(signal);
-    }
+    callback(signal);
 }
 
 /// Per-group delivery state for unsolicited [`MainProcessResponse::ColdAdmitted`] notifications
@@ -1403,6 +1401,40 @@ fn settle(rank: u32, sinks: &LinkSinks<'_>, FromPeer { id, response }: FromPeer)
         }
         MainProcessResponse::LiftReclaim { gpu } => {
             deliver_reclaim(sinks.reclaim, PeerReclaim::LiftReclaim { gpu });
+            return;
+        }
+        MainProcessResponse::DescribeRelease { gpu, need } => {
+            deliver_reclaim(sinks.reclaim, PeerReclaim::DescribeRelease { gpu, need });
+            return;
+        }
+        MainProcessResponse::Release {
+            gpu,
+            command,
+            objects,
+        } => {
+            deliver_reclaim(
+                sinks.reclaim,
+                PeerReclaim::Release {
+                    gpu,
+                    command,
+                    objects,
+                },
+            );
+            return;
+        }
+        MainProcessResponse::Hand {
+            gpu,
+            command,
+            request,
+        } => {
+            deliver_reclaim(
+                sinks.reclaim,
+                PeerReclaim::Hand {
+                    gpu,
+                    command,
+                    request,
+                },
+            );
             return;
         }
         MainProcessResponse::ColdAdmitted {

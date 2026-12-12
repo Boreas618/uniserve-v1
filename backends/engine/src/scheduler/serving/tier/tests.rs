@@ -39,6 +39,7 @@ fn cached(
             class,
             group: GroupId(group),
             hosted: false,
+            offset: 0,
         })
         .collect()
 }

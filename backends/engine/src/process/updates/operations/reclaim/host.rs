@@ -28,11 +28,10 @@ use storage::runtime::{GroupId, HostAttachment, Medium, Open, Region};
 /// Per-group `(class, [(host, part)])` descriptors matching `HostAttachment::parts`.
 type GroupHostParts = (GroupId, Vec<(u8, Vec<(String, u32)>)>);
 
-use super::ReleaseContext;
 use super::state::{AttachedSwitchHost, ReclaimState};
 use crate::process::topology::binding::WeightBinding;
 use crate::process::updates::epoch::{self, ask};
-use crate::scheduler::{Message, TailState};
+use crate::scheduler::Message;
 use crate::storage::client::StorageClient;
 use crate::storage::pool::CacheLayout;
 use crate::storage::pool::layout::{Class as ArenaClass, Part};
@@ -236,26 +235,39 @@ pub(super) fn build_switch_host_plans(
     if missing > 0 { Err(missing) } else { Ok(plans) }
 }
 
+/// What attaching or growing a switch-time host region reads: the engine's parts, the GPU whose
+/// demand it serves, and whether the work it serves was cancelled meanwhile.
+pub(in crate::process::updates::operations) struct HostContext<'a> {
+    pub(in crate::process::updates::operations) schedulers: &'a [Sender<Message>],
+    pub(in crate::process::updates::operations) head: &'a StorageClient,
+    pub(in crate::process::updates::operations) binding: &'a WeightBinding,
+    pub(in crate::process::updates::operations) switch_host: &'a Mutex<ReclaimState>,
+    pub(in crate::process::updates::operations) config: &'a EngineConfig,
+    pub(in crate::process::updates::operations) gpu: [u8; 16],
+    pub(in crate::process::updates::operations) host_link_bps: Option<u64>,
+    pub(in crate::process::updates::operations) is_cancelled: &'a dyn Fn() -> bool,
+}
+
 /// Lazily attaches or grows temporary switch-time host regions when `kv_cache.host_tier = false`
-/// and `tail` reports missing host copies (`tail.tail_by_class`), enabling
-/// `Message::DemoteUnheld` to offload them to host DRAM. Returns the
-/// byte shortfall if this tail cannot fit, or zero when it fits.
-pub(super) fn ensure_switch_host_attached(
-    ctx: &ReleaseContext<'_>,
-    tail: &TailState,
+/// so that they hold `tail_by_class[class]` more blocks of each context class beside the
+/// `hosted_by_class` the host tier holds already. Returns the byte shortfall if they cannot fit,
+/// or zero when they fit.
+pub(in crate::process::updates::operations) fn ensure_switch_host_attached(
+    ctx: &HostContext<'_>,
+    hosted_by_class: &[u32],
     tail_by_class: &[u32],
 ) -> Result<u64> {
     if ctx.config.kv_cache.host_tier
         || !ctx.config.kv_cache.prefix_caching
         || tail_by_class.iter().all(|&count| count == 0)
-        || ctx.is_cancelled()
+        || (ctx.is_cancelled)()
     {
         return Ok(0);
     }
 
     let host_op = lock(ctx.switch_host).host_op_lock();
     let _host_guard = lock(&host_op);
-    if ctx.is_cancelled() {
+    if (ctx.is_cancelled)() {
         return Ok(0);
     }
 
@@ -267,7 +279,7 @@ pub(super) fn ensure_switch_host_attached(
         ctx.config,
         cache_layout.as_deref(),
         &open,
-        (tail_by_class, &tail.hosted_by_class),
+        (tail_by_class, hosted_by_class),
         &attached,
         budget,
     ) {

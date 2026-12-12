@@ -10,9 +10,7 @@ use storage::Key;
 use storage::runtime::{self, Completion, OwnerId};
 
 use super::super::block_tracker::Pinning;
-use super::super::handoff::{
-    AfterReturn, BlockRanges, EndingLends, ImportPhase, ImportTransfer, MoveStage,
-};
+use super::super::handoff::{AfterReturn, BlockRanges, ImportPhase, ImportTransfer, MoveStage};
 use super::super::probes::{BlockEvent, DEVICE};
 use super::super::types::Error;
 use super::super::{PendingImport, Scheduler};
@@ -1186,11 +1184,13 @@ impl Scheduler {
         // a request that only mapped a cached prefix and hit `Shortage` on its first `Grow`, so
         // `BufferPool::import` would fail looking up position 0). The refusal evicts it cleanly
         // without pinning a doomed lend lease.
+        // A hand over's lend migrates the request as a drain's does, and is refused alike.
+        let migrates = lend.drains() || self.lends_for_hand(id);
         let Some((owner, _)) = self
             .requests
             .get(&id)
             .filter(|entry| {
-                !(lend.drains()
+                !(migrates
                     && (entry.media.is_some()
                         || entry.handoff.moving
                         || !self
@@ -1201,6 +1201,7 @@ impl Scheduler {
             })
             .and_then(|entry| entry.owner)
         else {
+            self.hand_lent(id, None);
             self.take(lend.refused());
             return;
         };
@@ -1640,70 +1641,13 @@ impl Scheduler {
         });
     }
 
-    /// `Message::EndLends`: ends the drain's standing lends whose owners hold pages past `units`
-    /// of region `region`, so that a reclaim bound at `units` can be reached.
-    ///
-    /// A drain's lend keeps its owner's pages until the continuation imports them, and the
-    /// continuation's engine may wait for exactly the memory those pages hold: the two wait for
-    /// each other, and no bound past which a lend holds pages is ever reached. The reclaimer
-    /// therefore keeps on the host the published blocks past `units` first (`DemoteUnheld`
-    /// stores every one no running request holds, a lent request's included), and then has the
-    /// lends end here: the lender detaches each owner, and the pool releases its pages and slot
-    /// row ([`Self::end_own_lend`]). The continuation's import then fails, and the request
-    /// computes its positions on the engine that serves it. Only the drain's lends end: a P/D
-    /// lend's importer is not waiting for this engine's memory.
-    ///
-    /// Replies with the number of lends ended once the pool answered every `Detach`
-    /// ([`Self::detached`]), so the bound the reclaimer asks next finds the pages gone.
-    pub(in crate::scheduler) fn end_tail_lends(
-        &mut self,
-        region: u8,
-        units: u32,
-        reply: crossbeam_channel::Sender<usize>,
-    ) {
-        let arena = u32::from(region);
-        let end = u64::from(units).saturating_mul(self.part(arena));
-        let mut lent = self
-            .lifecycle
-            .draining
-            .as_ref()
-            .map_or_else(Vec::new, |drain| {
-                self.allocator.owners_past(arena, end, drain.lent.keys())
-            });
-        if lent.is_empty() {
-            let _ = reply.send(0);
-            return;
-        }
-        lent.sort_unstable();
-        tracing::info!(
-            region,
-            units,
-            lends = lent.len(),
-            "the drain's lends past a reclaim bound end, their published blocks kept on the host"
-        );
-        for &owner in &lent {
-            self.end_own_lend(owner);
-        }
-        self.handoff.ending.push(EndingLends {
-            owners: lent.iter().copied().collect(),
-            ended: lent.len(),
-            reply,
-        });
-    }
-
     /// The pool ended the standing lend of `owner`: by its importer's return
     /// (`Completion::Returned`), or by this scheduler's `Detach` of the owner. A drain no longer
     /// waits for it: the machine's rolling-wave lending drain advances, the newly unpinned tail
-    /// can be given back, and the drain may now enter its final shrink. A `Message::EndLends`
-    /// that waited for this owner's `Detach` is answered once it waits for no other.
+    /// can be given back, and the drain may now enter its final shrink. Its pages name no request
+    /// as their holder in a release plan any more.
     pub(in crate::scheduler) fn lend_ended(&mut self, owner: OwnerId) {
-        self.handoff.ending.retain_mut(|ending| {
-            if !ending.owners.remove(&owner) || !ending.owners.is_empty() {
-                return true;
-            }
-            let _ = ending.reply.send(ending.ended);
-            false
-        });
+        self.forget_lent(owner);
         let returned_request = self.lifecycle.draining.as_mut().and_then(|drain| {
             let request = drain.lent.remove(&owner);
             if request.is_some() {
@@ -1870,8 +1814,8 @@ impl Scheduler {
     }
 
     /// Returns `true` when an unsubmitted handoff import on group `index` with byte `needs` can
-    /// never fit even after all available arena growth, dual-arena expansion, eviction, and
-    /// follower abandonment have been exhausted.
+    /// never fit even after all available arena growth, dual-arena expansion and eviction have
+    /// been exhausted.
     fn import_cannot_fit_settled(
         &self,
         index: usize,
@@ -2346,8 +2290,9 @@ impl Scheduler {
         // Note: never call `yield_non_continuations_for_imports` for intra-engine `Moving`
         // imports, because `Serving` already places the moving non-continuation on the target
         // group with zero steps in flight, which would self-preempt the moving request.
+        // A pre-copy holder on a short group is the very data a continuation imports: it is kept,
+        // and the import waits for the room the leaving epoch hands over request by request.
         for index in short_handoff_groups {
-            self.abandon_followers_on_group(index);
             self.yield_non_continuations_for_imports(index);
         }
         for (index, needs) in short_single_arena {
@@ -2654,7 +2599,8 @@ impl Scheduler {
         if self.expand_for_import_shortage(&needs, &in_flight) {
             return;
         }
-        self.abandon_followers_on_group(index);
+        // The group's pre-copy holders stay: each holds what a continuation imports, so giving
+        // them up frees no room the imports need without making them copy everything again.
         if !is_move {
             self.yield_non_continuations_for_imports(index);
         }
