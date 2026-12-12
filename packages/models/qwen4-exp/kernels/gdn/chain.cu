@@ -2455,13 +2455,28 @@ struct Runner {
     const int cgrid = min(2 * nsm, T * HC);
     return go(first ? k_combine<1, true> : k_combine<1, false>, p, cgrid, COMBINE_THREADS, 0, s);
   }
-  // `down_k` (TG=3) merges all 3 row tiles of `DOWN_ROWS` (324) into one group for maximum
-  // split-K parallelism whenever the split-K partial buffer fits within `PART_BYTES`; otherwise
-  // `down_t` (TG=1) cuts the per-CTA partial footprint by 3x so `gemm()` never exceeds `PART_BYTES`.
+  // Choose between `down_k` (TG=3, one group of all three 128-row tiles) and `down_t` (TG=1,
+  // three single-tile groups) by total memory traffic of `down()` and `lowop()` within
+  // `PART_BYTES`: weight reads are identical, `xop` activation reads scale with `ngroup`, and
+  // split-K partial writes (`k_gemm`) and reads (`k_lowop` / `k_gemm_reduce`) scale with `tg`.
   int down_tg() const {
+    const int nwin = N / NWd;
     const uint64_t tg3_part_bytes =
         static_cast<uint64_t>(nsm) * 3ULL * 128ULL * static_cast<uint64_t>(NWd) * 4ULL;
-    return tg3_part_bytes <= PART_BYTES ? 3 : 1;
+    if (tg3_part_bytes > PART_BYTES) return 1;
+    const auto traffic = [&](int tg) -> uint64_t {
+      const int ngroup = ((DOWN_ROWS + 127) / 128 + tg - 1) / tg;
+      const int ncell = ngroup * nwin;
+      const uint64_t xop_bytes =
+          static_cast<uint64_t>(ngroup) * static_cast<uint64_t>(T) * HC * HIDDEN * 2ULL;
+      if (nsm <= ncell) return xop_bytes;
+      const uint64_t part_write =
+          static_cast<uint64_t>(nsm) * static_cast<uint64_t>(tg) * 128ULL * static_cast<uint64_t>(NWd) * 4ULL;
+      const uint64_t part_read =
+          static_cast<uint64_t>(nsm / ncell) * static_cast<uint64_t>(DOWN_ROWS) * static_cast<uint64_t>(T) * 4ULL;
+      return xop_bytes + part_write + part_read;
+    };
+    return traffic(3) <= traffic(1) ? 3 : 1;
   }
   int down(int which) {
     // At T <= 8 (`fuse_low`), run the small cooperative reducer so `k_up<true>` CTAs do not each
