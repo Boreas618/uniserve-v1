@@ -2287,7 +2287,15 @@ fn load_rank(
         // (`Graphs::planning_peak`), so later generations of the same shape reuse it without
         // allocating a second planning region beside serving (`Worker::measure`, `Graphs::over`,
         // `Graphs::plans`).
-        if let Some(captured_peak) = pass.reached.values().copied().max() {
+        // Eager buckets compute in the runner's region and are never walked again, so the
+        // standing region covers the captured buckets alone.
+        let captured_peak = pass
+            .plan
+            .buckets
+            .iter()
+            .filter_map(|bucket| pass.reached.get(bucket).copied())
+            .max();
+        if let Some(captured_peak) = captured_peak {
             let standing = pass.inputs.next_multiple_of(ops::allocator::ALIGNMENT) + captured_peak;
             pass.plan.region.grow_to(standing)?;
         }
@@ -2466,7 +2474,8 @@ fn load_rank(
 struct LoadPass {
     /// The region, kernels and buckets the rank's worker starts from.
     plan: LoadPlan,
-    /// The furthest byte of its allocator's addresses each walk's forward reached, by bucket.
+    /// The furthest byte of its allocator's addresses each walk's forward reached, by bucket: the
+    /// captured buckets the plan names, and the eager buckets walked after them.
     reached: std::collections::HashMap<crate::runner::buckets::Bucket, u64>,
     /// The bytes of the runner's input tensors.
     inputs: u64,
@@ -2542,17 +2551,43 @@ fn plan_load(
         model_runner.launch.predecessor.as_ref(),
     );
     let selected = crate::runner::buckets::load_plan_buckets(&all_buckets, profile);
+    // The buckets the runner computes eagerly launch the same native calls as captured ones, and
+    // their plan entries state the workspace and the device state those launches take: the call
+    // state at the start of the runner's region is the most any of its buckets states, captured
+    // or eager, and a runner that captures nothing holds one as well. One representative of each
+    // of their shape tiers is walked, the widest of each class among them, after the captured
+    // buckets; a walk also does the host work of their calls' first launches, which an eager
+    // launch would otherwise do while it serves.
+    // The buckets that settle request slots' state rings (`ModelRunner::settle`) run no model
+    // forward, so no native call of theirs states anything, and they take no idle inputs.
+    let settle = runner.settle_buckets();
+    let eager: Vec<_> = crate::runner::buckets::plan_tier_buckets(
+        &crate::runner::Forward::eager_buckets(&runner)
+            .into_iter()
+            .filter(|bucket| !settle.contains(bucket))
+            .collect::<Vec<_>>(),
+    )
+    .into_iter()
+    .filter(|bucket| !selected.contains(bucket))
+    .collect();
     let (rank, ranks) = group.map_or((model_runner.rank() as usize, 1), |group| {
         let comm = group.communicator();
         (comm.rank().max(0) as usize, comm.size().max(1) as usize)
     });
     let buckets = crate::runner::buckets::rank_sharded_order(&selected, rank, ranks);
+    let walked: Vec<_> = buckets
+        .iter()
+        .chain(&crate::runner::buckets::rank_sharded_order(
+            &eager, rank, ranks,
+        ))
+        .cloned()
+        .collect();
     let mut used = crate::runner::graphs::FirstUses::new();
     let mut reached = std::collections::HashMap::new();
     let mut planned = ops::plan::Planned::default();
     // Native plan calls inside `ops::plan` acquire `driver_gate::enter_plan` for capture
     // exclusion without holding any process-wide serialization lock across workspace growth RPCs.
-    for bucket in &buckets {
+    for bucket in &walked {
         check_slot_alive()?;
         let first = graphs.first_uses(bucket, None, kernels, &used)?;
         let cost = graphs
