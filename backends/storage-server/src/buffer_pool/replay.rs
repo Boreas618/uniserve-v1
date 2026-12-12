@@ -21,16 +21,6 @@ use super::trace::{CLOCK, COMPLETED, COMPLETION, Input, Task, frames, queue};
 use super::{BufferPool, ClientId};
 pub(crate) use hlse_core::buffer_pool::model::{SessionNames, joined, stated_request};
 
-/// The response the run recorded for an input that has one.
-fn recorded_response(input: &Input) -> Option<&Result<(), String>> {
-    match input {
-        Input::Open(_, _, response)
-        | Input::Grant(.., response)
-        | Input::Withdraw(_, _, response) => Some(response),
-        _ => None,
-    }
-}
-
 /// A response as a replay's report states it.
 fn response_shown(response: &Result<(), String>) -> String {
     match response {
@@ -203,7 +193,7 @@ pub fn replay(inputs: &Path, mut states: Option<&mut dyn Write>) -> Result<(u64,
         let response = apply(&mut pool, &mut held, input)
             .map_err(|error| format!("{}: {error}", named(&pool, &names)))?;
         // The replay's pool responds to an `Open`, a grant and a withdrawal as the run's did.
-        if let (Some(ran), Some(replayed)) = (recorded_response(input), &response)
+        if let (Some(ran), Some(replayed)) = (input.response(), &response)
             && ran != replayed
         {
             return Err(format!(
@@ -381,14 +371,14 @@ impl Grants {
                     }
                 }
             }
-            Input::Grant(region, first, run, Ok(())) => {
+            Input::Grant(region, first, run, _, Ok(())) => {
                 let mut from = *first;
                 for &(segment, units) in run {
                     self.enter(region, (segment, from, units))?;
                     from = from.saturating_add(units);
                 }
             }
-            Input::Withdraw(region, segment, Ok(())) => {
+            Input::Withdraw(region, segment, _, Ok(())) => {
                 let (space, unit_bytes, reserved) = self.region(region)?;
                 let table = self.segments.entry(space.clone()).or_default();
                 let at = table
@@ -521,7 +511,7 @@ pub(crate) fn stated_input(pool: &BufferPool, names: &SessionNames, input: &Inpu
         Input::Hold(..) => "hold".into(),
         Input::ReleaseHolds(_) => "release-holds".into(),
         Input::Grant(.., response) => format!("grant ok={}", u8::from(response.is_ok())),
-        Input::Withdraw(_, _, response) => format!("withdraw ok={}", u8::from(response.is_ok())),
+        Input::Withdraw(.., response) => format!("withdraw ok={}", u8::from(response.is_ok())),
         Input::Borrow(_, client, owner) => format!("borrow o={}.{}", session(*client), owner.0),
         Input::BorrowFollow(_, client, owner) => {
             format!("borrow-follow o={}.{}", session(*client), owner.0)

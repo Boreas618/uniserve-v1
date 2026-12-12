@@ -139,7 +139,8 @@ impl ResizeRig {
                 )
             })
             .collect();
-        pool.grant_segments(ro, 0, &ro_segs).expect("grant ro");
+        pool.grant_segments(ro, 0, &ro_segs, None)
+            .expect("grant ro");
         pool.take(
             QUEUE,
             RequestId(1),

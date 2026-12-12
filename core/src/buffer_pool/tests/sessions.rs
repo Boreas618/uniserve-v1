@@ -2206,7 +2206,7 @@ fn dual_arena_pool(
                 )
             })
             .collect();
-        pool.grant_segments(ro_num, 0, &segs).unwrap();
+        pool.grant_segments(ro_num, 0, &segs, None).unwrap();
     }
 
     let q = (SERVING, 0);
@@ -2691,11 +2691,11 @@ fn dual_arena_shared_quota_enforces_cap_persists_image_and_conserves_segments() 
     // Withdrawing an idle head before the tail would leave a gap in the successor's mapping.
     let before = pool.segments_of(ro_num);
     assert_eq!(before.len(), 2);
-    assert!(pool.withdraw_segment(ro_num, before[0].0).is_err());
+    assert!(pool.withdraw_tail(ro_num, before[0].0).is_err());
     assert_eq!(pool.segments_of(ro_num), before);
 
     for ord in (0..2).rev() {
-        pool.withdraw_segment(
+        pool.withdraw_tail(
             ro_num,
             Segment {
                 epoch: 1,
@@ -2852,7 +2852,7 @@ fn active_writer_peer_caps_shared_resize_and_drained_lender_uncaps_immediately()
         epoch: 2,
         ordinal: 1,
     };
-    pool.grant_segments_for(units_reg, 0, &[(seg1_0, 4), (seg1_1, 4)], Some(1))
+    pool.grant_segments(units_reg, 0, &[(seg1_0, 4), (seg1_1, 4)], Some(1))
         .unwrap();
 
     let mut layout2 = layout1.clone();
@@ -2860,12 +2860,11 @@ fn active_writer_peer_caps_shared_resize_and_drained_lender_uncaps_immediately()
     pool.admit(2, &layout2).unwrap();
 
     // Epoch 1 withdraws segment 1/1 (units 4..8), so Epoch 1 now maps only 4 units.
-    pool.withdraw_segment_for(units_reg, seg1_1, Some(1))
-        .unwrap();
+    pool.withdraw_segment(units_reg, seg1_1, Some(1)).unwrap();
     assert_eq!(pool.active_peer_cap(2, units_reg), Some(4));
 
     // Epoch 2 grants segment 2/1 at units 4..8 so quota has 8 units, while Epoch 1 still maps 4.
-    pool.grant_segments_for(units_reg, 4, &[(seg2_1, 4)], Some(2))
+    pool.grant_segments(units_reg, 4, &[(seg2_1, 4)], Some(2))
         .unwrap();
     assert_eq!(pool.active_peer_cap(2, units_reg), Some(4));
 
@@ -3318,7 +3317,7 @@ fn dual_arena_three_epoch_same_layout_handoff_isolates_private_rw_and_preserves_
 
     // Grant 1 shared segment (`1/0`) to `kv_ro` so `A` fits in `kv_ro` while `B` and `C` stay
     // unpublished in `kv_rw`.
-    pool.grant_segments_for(
+    pool.grant_segments(
         ro_num,
         0,
         &[(
@@ -3583,7 +3582,7 @@ fn dual_arena_three_epoch_same_layout_handoff_isolates_private_rw_and_preserves_
         }
         other => panic!("unexpected Pin [C] after Epoch 1 close: {other:?}"),
     }
-    pool.grant_segments_for(
+    pool.grant_segments(
         ro_num,
         1,
         &[(
@@ -3649,7 +3648,7 @@ fn dual_arena_three_epoch_same_layout_handoff_isolates_private_rw_and_preserves_
         Some((q3, RequestId(30), Completion::Done))
     );
     pool.end(EPOCH2);
-    pool.grant_segments_for(
+    pool.grant_segments(
         ro_num,
         2,
         &[(
@@ -3761,7 +3760,7 @@ fn dual_arena_defect_g_epoch_private_rw_isolates_reach_resize_take_and_snapshot(
     let opened1 = pool.admit(EPOCH1, &layout1).expect("epoch 1 admits");
     let rw1 = opened1[0].0;
     let ro = opened1[usize::from(ro_idx)].0;
-    pool.grant_segments_for(
+    pool.grant_segments(
         ro,
         0,
         &[(
@@ -4111,7 +4110,7 @@ fn dual_arena_immutable_cache_survives_sole_session_end_and_relaunch_pin() {
     let rw_num = opened1[0].0;
     let ro_num = opened1[usize::from(ro_idx)].0;
 
-    pool.grant_segments_for(
+    pool.grant_segments(
         ro_num,
         0,
         &[(
@@ -4298,7 +4297,7 @@ fn dual_arena_immutable_cache_survives_sole_session_end_and_relaunch_pin() {
     }
 
     // Growing `kv_ro` emits zero stale `Output::Allocate` retries from dead Engine 1.
-    pool.grant_segments_for(
+    pool.grant_segments(
         ro_num,
         1,
         &[(
@@ -4440,7 +4439,7 @@ fn dual_arena_unnamed_immutable_shrinks_and_closes_when_reclaim_withdraws_segmen
         epoch: 1,
         ordinal: 1,
     };
-    pool.grant_segments_for(ro_num, 0, &[(seg0, 1), (seg1, 1)], Some(1))
+    pool.grant_segments(ro_num, 0, &[(seg0, 1), (seg1, 1)], Some(1))
         .expect("grant ro segments 1/0 and 1/1");
 
     let q1 = (EPOCH1, 0);
@@ -4516,7 +4515,7 @@ fn dual_arena_unnamed_immutable_shrinks_and_closes_when_reclaim_withdraws_segmen
     assert!(pool.retired(rw_num));
 
     // Partial tail reclaim withdraws `seg1` while preserving `seg0` and `key(51)`.
-    pool.withdraw_segment_for(ro_num, seg1, None)
+    pool.withdraw_segment(ro_num, seg1, None)
         .expect("reclaim tail segment 1/1");
     assert_eq!(pool.segments_of(ro_num).len(), 1);
     assert!(!pool.retired(ro_num));
@@ -4537,7 +4536,7 @@ fn dual_arena_unnamed_immutable_shrinks_and_closes_when_reclaim_withdraws_segmen
     while pool.next_asked().is_some() {}
 
     // Full epoch retirement withdraws final `seg0` -> closes `kv_ro` cleanly.
-    pool.withdraw_segment_for(ro_num, seg0, None)
+    pool.withdraw_segment(ro_num, seg0, None)
         .expect("reclaim final segment 1/0");
     assert!(pool.segments_of(ro_num).is_empty());
     assert!(
@@ -4592,7 +4591,7 @@ fn dual_arena_host_load_publishes_to_immutable_arena_and_keeps_trial_isolated() 
     let opened1 = pool.admit(1, &layout1).expect("epoch 1 admits");
     let rw_num = opened1[0].0;
     let ro_num = opened1[usize::from(ro_idx)].0;
-    pool.grant_segments_for(
+    pool.grant_segments(
         ro_num,
         0,
         &[(
@@ -5009,7 +5008,7 @@ fn dual_arena_cross_ledger_compaction_and_retry_unpublished_never_orphans_ro_pag
     let opened = pool.admit(EPOCH1, &layout).expect("epoch 1 admits");
     let rw_num = opened[0].0;
     let ro_num = opened[usize::from(ro_idx)].0;
-    pool.grant_segments_for(
+    pool.grant_segments(
         ro_num,
         0,
         &[(
@@ -5289,7 +5288,7 @@ fn dual_arena_retry_unpublished_defers_while_rw_compaction_in_flight() {
     let opened = pool.admit(EPOCH1, &layout).expect("epoch 1 admits");
     let rw_num = opened[0].0;
     let ro_num = opened[usize::from(ro_idx)].0;
-    pool.grant_segments_for(
+    pool.grant_segments(
         ro_num,
         0,
         &[(
@@ -5585,7 +5584,7 @@ fn dual_arena_large_unpublished_compaction_and_retry_is_linear_and_lossless() {
     let opened = pool.admit(EPOCH1, &layout).expect("epoch 1 admits");
     let rw_num = opened[0].0;
     let ro_num = opened[usize::from(ro_idx)].0;
-    pool.grant_segments_for(
+    pool.grant_segments(
         ro_num,
         0,
         &[(
@@ -5920,7 +5919,7 @@ fn dual_arena_same_layout_owners_partitions_published_ro_from_private_rw() {
     let opened1 = pool.admit(EPOCH1, &layout1).expect("epoch 1 admits");
     let rw1 = opened1[0].0;
     let ro = opened1[usize::from(ro_idx)].0;
-    pool.grant_segments_for(
+    pool.grant_segments(
         ro,
         0,
         &[(
@@ -6417,7 +6416,7 @@ fn dual_arena_per_page_publish_pin_keeps_sibling_class_movable_and_restores_v17_
             )
         })
         .collect();
-    pool.grant_segments(ro_num, 0, &segs).unwrap();
+    pool.grant_segments(ro_num, 0, &segs, None).unwrap();
 
     let q = (SERVING, 0);
     pool.take(
@@ -6801,7 +6800,7 @@ fn dual_arena_freed_retry_unpublished_is_bounded_and_defers_to_pending_migrate()
             )
         })
         .collect();
-    pool.grant_segments(ro_num, 2, &extra_segs).unwrap();
+    pool.grant_segments(ro_num, 2, &extra_segs, None).unwrap();
     let rid = next_req();
     pool.take(
         q,
@@ -7248,7 +7247,7 @@ fn unnamed_retained_withdraw_converges_on_borrow_release_and_cancels_on_session_
             epoch: 1,
             ordinal: 1,
         };
-        pool.grant_segments_for(ro_num, 0, &[(seg0, 1), (seg1, 1)], Some(1))
+        pool.grant_segments(ro_num, 0, &[(seg0, 1), (seg1, 1)], Some(1))
             .expect("grant ro segments");
 
         let q1 = (EPOCH1, 0);
@@ -7339,7 +7338,7 @@ fn unnamed_retained_withdraw_converges_on_borrow_release_and_cancels_on_session_
 
         // Withdrawing `seg1` while borrowed cannot remove the segment yet, but records the
         // background withdrawal ceiling (`target_units = Some(1)`) on unnamed `ro_num`.
-        assert!(pool.withdraw_segment_for(ro_num, seg1, None).is_err());
+        assert!(pool.withdraw_segment(ro_num, seg1, None).is_err());
         assert_eq!(pool.region_units(ro_num), 2);
         assert!(!pool.tail_free(ro_num, seg1));
         assert_eq!(pool.tail_occupants(ro_num, seg1), [(ro_num, 1)]);
@@ -7363,7 +7362,7 @@ fn unnamed_retained_withdraw_converges_on_borrow_release_and_cancels_on_session_
         );
         assert!(pool.tail_free(ro_num, seg1));
         assert!(pool.tail_occupants(ro_num, seg1).is_empty());
-        pool.withdraw_segment_for(ro_num, seg1, None)
+        pool.withdraw_segment(ro_num, seg1, None)
             .expect("seg1 withdrawal must now succeed");
         assert_eq!(pool.segments_of(ro_num).len(), 1);
         assert!(pool.check().is_ok());
