@@ -36,7 +36,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::Endpoint;
-use crate::checkpoint::{Checkpointable, FdTable};
+use crate::checkpoint::{Checkpointable, FdTable, Inheritance};
 use crate::frame::{self, Segment};
 
 /// How a TCP connection notices a peer whose host stopped responding.
@@ -822,12 +822,33 @@ enum Listening {
 
 /// The path a listening Unix socket is bound at, removed when it is dropped: the path outlives
 /// the socket's descriptor otherwise. `None` once the socket was passed to another process, which
-/// keeps serving at the path.
-struct UnixPath(Option<PathBuf>);
+/// keeps serving at the path. A socket restored from a predecessor is removed only once its
+/// [`Inheritance`] is this process's: until then the path is the predecessor's, which serves on.
+struct UnixPath {
+    path: Option<PathBuf>,
+    /// `None` for a socket this process bound.
+    inheritance: Option<Inheritance>,
+}
+
+impl UnixPath {
+    fn bound(path: PathBuf) -> Self {
+        Self {
+            path: Some(path),
+            inheritance: None,
+        }
+    }
+}
 
 impl Drop for UnixPath {
     fn drop(&mut self) {
-        if let Some(path) = &self.0 {
+        if self
+            .inheritance
+            .as_ref()
+            .is_some_and(|inheritance| !inheritance.owns())
+        {
+            return;
+        }
+        if let Some(path) = &self.path {
             let _ = std::fs::remove_file(path);
         }
     }
@@ -845,7 +866,7 @@ impl Listener {
         let socket = match endpoint {
             Endpoint::Unix(path) => {
                 let listener = UnixListener::bind(path).map_err(failed)?;
-                Listening::Unix(listener, UnixPath(Some(path.clone())))
+                Listening::Unix(listener, UnixPath::bound(path.clone()))
             }
             Endpoint::Tcp { host, port } => {
                 Listening::Tcp(TcpListener::bind((host.as_str(), *port)).map_err(failed)?)
@@ -935,7 +956,7 @@ impl Listener {
         let endpoint = match &socket {
             Listening::Unix(listener, path) => {
                 listener.set_nonblocking(true)?;
-                Endpoint::Unix(path.0.clone().unwrap_or_default())
+                Endpoint::Unix(path.path.clone().unwrap_or_default())
             }
             Listening::Tcp(listener) => {
                 listener.set_nonblocking(true)?;
@@ -946,15 +967,16 @@ impl Listener {
     }
 }
 
+/// A restored Unix listener removes its path only once its [`Inheritance`] is this process's.
 impl Checkpointable for Listener {
     type Snapshot = ListenerSnapshot;
-    type Context = ();
+    type Context = Inheritance;
     type Error = io::Error;
 
     fn checkpoint(self, fds: &mut FdTable) -> io::Result<ListenerSnapshot> {
         let descriptor = match self.socket {
             Listening::Unix(listener, mut path) => {
-                path.0 = None;
+                path.path = None;
                 OwnedFd::from(listener)
             }
             Listening::Tcp(listener) => OwnedFd::from(listener),
@@ -966,12 +988,20 @@ impl Checkpointable for Listener {
         })
     }
 
-    fn restore(snap: ListenerSnapshot, fds: &mut FdTable, _ctx: &()) -> io::Result<Self> {
+    fn restore(
+        snap: ListenerSnapshot,
+        fds: &mut FdTable,
+        inheritance: &Inheritance,
+    ) -> io::Result<Self> {
         let descriptor = fds.take(snap.fd)?;
         let socket = match &snap.endpoint {
-            Endpoint::Unix(path) => {
-                Listening::Unix(UnixListener::from(descriptor), UnixPath(Some(path.clone())))
-            }
+            Endpoint::Unix(path) => Listening::Unix(
+                UnixListener::from(descriptor),
+                UnixPath {
+                    path: Some(path.clone()),
+                    inheritance: Some(inheritance.clone()),
+                },
+            ),
             Endpoint::Tcp { .. } => Listening::Tcp(TcpListener::from(descriptor)),
         };
         Self::listening(socket)
