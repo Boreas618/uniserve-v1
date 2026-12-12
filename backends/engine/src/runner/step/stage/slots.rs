@@ -324,7 +324,7 @@ impl Slots {
     /// # Errors
     ///
     /// [`Error::Invalid`] for no row; the driver's refusal of the masks' allocation.
-    pub(crate) fn with_rows(&self, rows: u32) -> Result<Self> {
+    pub(crate) fn with_rows(&self, background: &platform::Background, rows: u32) -> Result<Self> {
         if rows == 0 {
             return Err(Error::Invalid(
                 "slot state for buckets of no row holds no ban mask".into(),
@@ -340,7 +340,7 @@ impl Slots {
                 let bans = if rows == self.rows {
                     device.bans.clone()
                 } else {
-                    let storage = Storage::linear(device.stream.device(), bytes)?;
+                    let storage = Storage::linear(background, device.stream.device(), bytes)?;
                     // SAFETY: the tensor lies over the whole allocation, which the value keeps
                     // for as long as the graphs captured over the tensor exist.
                     tables.bans = unsafe { storage.external(0, shape, DType::U32) }?;
@@ -442,7 +442,12 @@ impl Slots {
     ///
     /// [`Error::Invalid`] for a shape that holds nothing more than these tables; the driver's
     /// refusal of the allocation or of the fills.
-    pub(crate) fn with_future(&self, width: u32, distributions: bool) -> Result<Self> {
+    pub(crate) fn with_future(
+        &self,
+        background: &platform::Background,
+        width: u32,
+        distributions: bool,
+    ) -> Result<Self> {
         if !self.holds_less(width, distributions) {
             return Err(Error::Invalid(format!(
                 "slot state of {} next input tokens a slot, {} distributions, holds what a \
@@ -471,7 +476,7 @@ impl Slots {
             Some(device) => {
                 let bytes = usize::try_from(bytes)
                     .map_err(|_| Error::Invalid("the slot state is larger than memory".into()))?;
-                let storage = Storage::linear(device.stream.device(), bytes)?;
+                let storage = Storage::linear(background, device.stream.device(), bytes)?;
                 drop(platform::fill_u8(
                     &storage.lease().slice(0, bytes as u64)?,
                     0,
@@ -648,15 +653,16 @@ impl Slots {
     /// table is held for a model whose layers read the token history `context`, and the
     /// distributions table where `distributions` states that the slots keep it.
     ///
-    /// `stream` is the stream the runner's graphs replay on, and `None` for graphs that hold
-    /// no device: the tables are then meta tensors.
+    /// `device` is the capability of the background work that builds the runner, which allocates
+    /// the tables, and the stream the runner's graphs replay on; `None` for graphs that hold no
+    /// device: the tables are then meta tensors.
     ///
     /// # Errors
     ///
     /// [`Error::Invalid`] for no slot, an empty vocabulary or no next input token; the
     /// driver's refusal of the allocation or of the fill.
     pub(crate) fn new(
-        stream: Option<Stream>,
+        device: Option<(&platform::Background, Stream)>,
         slots: u32,
         vocabulary: u32,
         rows: u32,
@@ -674,11 +680,11 @@ impl Slots {
         let shapes = shapes(slots, vocabulary, rows, width, (context, distributions));
         let (offsets, bytes) = offsets(&shapes);
 
-        let device = match stream {
-            Some(stream) => {
+        let device = match device {
+            Some((background, stream)) => {
                 let bytes = usize::try_from(bytes)
                     .map_err(|_| Error::Invalid("the slot state is larger than memory".into()))?;
-                let storage = Storage::linear(stream.device(), bytes)?;
+                let storage = Storage::linear(background, stream.device(), bytes)?;
 
                 // A slot has seen no token and holds no bias before its first request, and a
                 // fresh allocation holds what its pages held last: the zeros are written on the
@@ -1206,23 +1212,25 @@ mod tests {
     /// that keep them reads them in place, and one that reads none leaves them alone.
     #[test]
     fn a_shape_that_reads_draft_distributions_holds_a_future_that_keeps_them() {
-        let serving = Slots::new(None, 3, 40, 4, 4, (None, false)).unwrap();
-        assert!(serving.distributions().is_none());
-        assert!(!serving.holds_less(4, false));
-        assert!(serving.holds_less(2, true));
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let serving = Slots::new(None, 3, 40, 4, 4, (None, false)).unwrap();
+            assert!(serving.distributions().is_none());
+            assert!(!serving.holds_less(4, false));
+            assert!(serving.holds_less(2, true));
 
-        let reading = serving.with_future(2, true).unwrap();
-        assert_eq!(reading.future().dims()[1], 4);
-        assert_eq!(reading.distributions().unwrap().dims(), [4, 3, 40]);
-        assert_eq!(
-            serving.future_bytes(2, true) - serving.future_bytes(2, false),
-            (4 * 3 * 40 * 4_u64).next_multiple_of(ALIGNMENT)
-        );
+            let reading = serving.with_future(background, 2, true).unwrap();
+            assert_eq!(reading.future().dims()[1], 4);
+            assert_eq!(reading.distributions().unwrap().dims(), [4, 3, 40]);
+            assert_eq!(
+                serving.future_bytes(2, true) - serving.future_bytes(2, false),
+                (4 * 3 * 40 * 4_u64).next_multiple_of(ALIGNMENT)
+            );
 
-        assert!(!reading.holds_less(4, true));
-        assert!(reading.with_future(4, true).is_err());
-        assert!(reading.shared().keeping(false).distributions().is_none());
-        assert!(reading.shared().keeping(true).distributions().is_some());
+            assert!(!reading.holds_less(4, true));
+            assert!(reading.with_future(background, 4, true).is_err());
+            assert!(reading.shared().keeping(false).distributions().is_none());
+            assert!(reading.shared().keeping(true).distributions().is_some());
+        });
     }
 
     /// A shape of a wider stride holds a future of its own, which starts as a request's start
@@ -1237,7 +1245,7 @@ mod tests {
             let stream = Stream::with_least_priority(DeviceId(0)).unwrap();
             let (slots, vocabulary, rows) = (3, 40, 4);
             let mut serving = Slots::new(
-                Some(stream.clone()),
+                Some((background, stream.clone())),
                 slots,
                 vocabulary,
                 rows,
@@ -1252,7 +1260,7 @@ mod tests {
             // Each slot's next token, as a step's commit leaves it.
             serving.begin().unwrap();
             serving.write(Table::Future, 0, &[11_u32, 12, 13]).unwrap();
-            let wider = serving.with_future(4, false).unwrap();
+            let wider = serving.with_future(background, 4, false).unwrap();
             assert_eq!(wider.future().dims()[1], 4);
             let address = |slots: &Slots, table: Table| {
                 let device = slots.device.as_ref().unwrap();
