@@ -47,7 +47,7 @@ LEMMA StepRevision ==
   ASSUME NEW x, NEW inp, inp.k \in RevisionInputs
   PROVE  Step(x, inp) = RevisionStep(x, inp)
   <1>1. inp.k \notin {"adopt", "apply", "advance", "commit", "rollback", "threshold", "begin_trial",
-                       "done", "promote", "retain"}
+                       "done", "promote", "retain", "retire"}
     BY DEF RevisionInputs
   <1> QED
     BY <1>1 DEF Step, Act, RevisionInputs
@@ -76,9 +76,9 @@ LEMMA ShapeRevs ==
          /\ [x EXCEPT !.revs = v].ended = x.ended
   <1>1. [x EXCEPT !.revs = v] =
           [active |-> x.active, u |-> x.u, ended |-> x.ended, unavailable |-> x.unavailable,
-           retire |-> x.retire, recs |-> x.recs, trial |-> x.trial, cur |-> x.cur, revs |-> v,
-           asked |-> x.asked, ticket |-> x.ticket, cont |-> x.cont, retention |-> x.retention,
-           refusals |-> x.refusals]
+           retire |-> x.retire, held |-> x.held, recs |-> x.recs, trial |-> x.trial, cur |-> x.cur,
+           revs |-> v, asked |-> x.asked, ticket |-> x.ticket, cont |-> x.cont,
+           retention |-> x.retention, retirement |-> x.retirement, refusals |-> x.refusals]
     BY DEF DaemonShape
   <1> QED
     BY <1>1 DEF DaemonShape
@@ -93,9 +93,9 @@ LEMMA ShapeCur ==
          /\ [x EXCEPT !.cur = v].ended = x.ended
   <1>1. [x EXCEPT !.cur = v] =
           [active |-> x.active, u |-> x.u, ended |-> x.ended, unavailable |-> x.unavailable,
-           retire |-> x.retire, recs |-> x.recs, trial |-> x.trial, cur |-> v, revs |-> x.revs,
-           asked |-> x.asked, ticket |-> x.ticket, cont |-> x.cont, retention |-> x.retention,
-           refusals |-> x.refusals]
+           retire |-> x.retire, held |-> x.held, recs |-> x.recs, trial |-> x.trial, cur |-> v,
+           revs |-> x.revs, asked |-> x.asked, ticket |-> x.ticket, cont |-> x.cont,
+           retention |-> x.retention, retirement |-> x.retirement, refusals |-> x.refusals]
     BY DEF DaemonShape
   <1> QED
     BY <1>1 DEF DaemonShape
@@ -118,24 +118,24 @@ LEMMA ShapeFlight ==
   (* second replaces a field of a record the prover already holds field by field.              *)
   <1> DEFINE y == [x EXCEPT !.active = a]
   <1>0. y = [active |-> a, u |-> x.u, ended |-> x.ended, unavailable |-> x.unavailable,
-             retire |-> x.retire, recs |-> x.recs, trial |-> x.trial, cur |-> x.cur,
+             retire |-> x.retire, held |-> x.held, recs |-> x.recs, trial |-> x.trial, cur |-> x.cur,
              revs |-> x.revs, asked |-> x.asked, ticket |-> x.ticket, cont |-> x.cont,
-             retention |-> x.retention, refusals |-> x.refusals]
+             retention |-> x.retention, retirement |-> x.retirement, refusals |-> x.refusals]
     BY DEF DaemonShape
   <1>1. [x EXCEPT !.active = a, !.u = v] =
           [active |-> a, u |-> v, ended |-> x.ended, unavailable |-> x.unavailable,
-           retire |-> x.retire, recs |-> x.recs, trial |-> x.trial, cur |-> x.cur, revs |-> x.revs,
-           asked |-> x.asked, ticket |-> x.ticket, cont |-> x.cont, retention |-> x.retention,
-           refusals |-> x.refusals]
+           retire |-> x.retire, held |-> x.held, recs |-> x.recs, trial |-> x.trial, cur |-> x.cur,
+           revs |-> x.revs, asked |-> x.asked, ticket |-> x.ticket, cont |-> x.cont,
+           retention |-> x.retention, retirement |-> x.retirement, refusals |-> x.refusals]
     <2>1. [x EXCEPT !.active = a, !.u = v] = [y EXCEPT !.u = v]
       OBVIOUS
     <2> QED
       BY <1>0, <2>1
   <1>2. [x EXCEPT !.ended = e, !.active = a, !.u = v] =
           [active |-> a, u |-> v, ended |-> e, unavailable |-> x.unavailable,
-           retire |-> x.retire, recs |-> x.recs, trial |-> x.trial, cur |-> x.cur, revs |-> x.revs,
-           asked |-> x.asked, ticket |-> x.ticket, cont |-> x.cont, retention |-> x.retention,
-           refusals |-> x.refusals]
+           retire |-> x.retire, held |-> x.held, recs |-> x.recs, trial |-> x.trial, cur |-> x.cur,
+           revs |-> x.revs, asked |-> x.asked, ticket |-> x.ticket, cont |-> x.cont,
+           retention |-> x.retention, retirement |-> x.retirement, refusals |-> x.refusals]
     BY DEF DaemonShape
   <1> QED
     BY <1>1, <1>2 DEF DaemonShape
