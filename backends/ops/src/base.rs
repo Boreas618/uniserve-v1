@@ -7,7 +7,7 @@ use std::error::Error as StdError;
 use std::ffi::c_void;
 use std::fmt;
 use std::ptr::NonNull;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use platform::nccl::Communicator;
 use platform::{
@@ -974,9 +974,110 @@ mod allocator_tests {
 // Execution hooks and handles
 // ---------------------------------------------------------------------------
 
-/// A host rendezvous of the members of a group on one host: it returns once each of them called
-/// it.
-pub type Meet = Arc<dyn Fn() -> Result<()> + Send + Sync>;
+/// The host rendezvous of the ranks of one group that are threads of this process, before each
+/// launch that waits on its device for the group's other ranks.
+///
+/// One round of the meeting is one such launch of every rank: [`Meeting::meet`] returns on every
+/// rank once each of them has called it, so no rank's device waits in a launch for a rank whose
+/// thread has not reached it. Every rank issues the group's launches in the same order, so the
+/// `n`-th call of every rank belongs to the same launch.
+///
+/// A rank that will not come would hold the others in the meeting for good. Whoever learns that
+/// a rank stops (its epoch is cancelled, its worker retires, its device faults, its forward
+/// failed for good) ends the meeting ([`Meeting::end`]): the ranks waiting in it, and every
+/// later call, fail with the reason instead of waiting.
+pub struct Meeting {
+    /// The group's ranks in this process, which one round waits for.
+    ranks: usize,
+    state: Mutex<MeetingState>,
+    /// Notified when a round completes and when the meeting ends.
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct MeetingState {
+    /// The ranks waiting in the current round.
+    waiting: usize,
+    /// The rounds every rank has met in.
+    rounds: u64,
+    /// Why the meeting ended, once it has.
+    ended: Option<String>,
+}
+
+impl Meeting {
+    /// The meeting of a group with `ranks` ranks in this process.
+    #[must_use]
+    pub fn new(ranks: usize) -> Arc<Self> {
+        Arc::new(Self {
+            ranks,
+            state: Mutex::default(),
+            changed: Condvar::new(),
+        })
+    }
+
+    /// The ranks one round of the meeting waits for.
+    #[must_use]
+    pub fn ranks(&self) -> usize {
+        self.ranks
+    }
+
+    /// Returns once every rank of the meeting has called this for the current round.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Collective`] with the reason the meeting ended ([`Meeting::end`]), for a rank
+    /// waiting in a round that did not complete and for every call after the end.
+    pub fn meet(&self) -> Result<()> {
+        let mut state = self.state();
+        if let Some(reason) = &state.ended {
+            return Err(Self::ended(reason));
+        }
+
+        state.waiting += 1;
+        if state.waiting >= self.ranks {
+            // The last rank to arrive completes the round and wakes the others.
+            state.waiting = 0;
+            state.rounds += 1;
+            self.changed.notify_all();
+            return Ok(());
+        }
+
+        let round = state.rounds;
+        while state.rounds == round && state.ended.is_none() {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+
+        // A round that completed released this rank, whether or not the meeting ended since: the
+        // other ranks of the round launch, and so must this one.
+        if state.rounds > round {
+            return Ok(());
+        }
+        let reason = state.ended.as_deref().unwrap_or("the meeting ended");
+        Err(Self::ended(reason))
+    }
+
+    /// Ends the meeting: the ranks waiting in it and every later [`Meeting::meet`] fail with
+    /// `reason`. The first reason given is kept.
+    pub fn end(&self, reason: &str) {
+        let mut state = self.state();
+        state.ended.get_or_insert_with(|| reason.to_owned());
+        self.changed.notify_all();
+    }
+
+    fn state(&self) -> MutexGuard<'_, MeetingState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn ended(reason: &str) -> Error {
+        Error::Collective {
+            collective: "meeting",
+            problem: format!("the group's host meeting ended: {reason}"),
+        }
+    }
+}
 
 /// What execution implements to time a model's modules on the device.
 ///
@@ -1294,9 +1395,9 @@ pub struct Group {
     /// Per-slot in-use state and capture frontier nodes (`None` while free, `Some(nodes)` while
     /// a started collective owns the slot).
     end_nodes: Mutex<Vec<Option<Vec<CaptureNode>>>>,
-    /// How the group's members on this host meet before each collective launch outside a
-    /// capture ([`Group::with_meet`]); `None` for a group whose members need not.
-    meet: Option<Meet>,
+    /// Where the group's ranks in this process meet before each collective launch outside a
+    /// capture ([`Group::with_meet`]); `None` for a group with no other rank in this process.
+    meet: Option<Arc<Meeting>>,
 }
 
 impl Group {
@@ -1348,17 +1449,23 @@ impl Group {
         Ok(Stream::reserve(device, priority, count)?)
     }
 
-    /// The group whose members on this host call `meet` together before each collective launch
-    /// issued outside a capture that waits on its device for the other members (module
-    /// documentation): every launch of a group but a finish. Every member issues the group's
-    /// collectives in the same order and captures the same ones, so the `n`-th meeting of every
-    /// member is the same launch's.
+    /// The group whose ranks in this process meet in `meeting` before each collective launch
+    /// issued outside a capture that waits on its device for the other ranks
+    /// ([`crate::collective`]): every launch of a group but a finish. Every rank issues the
+    /// group's collectives in the same order and captures the same ones, so the `n`-th round of
+    /// the meeting is the same launch of every rank.
     #[must_use]
-    pub fn with_meet(self, meet: Meet) -> Self {
+    pub fn with_meet(self, meeting: Arc<Meeting>) -> Self {
         Self {
-            meet: Some(meet),
+            meet: Some(meeting),
             ..self
         }
+    }
+
+    /// The meeting of this group's ranks in this process ([`Group::with_meet`]), if it has one.
+    #[must_use]
+    pub fn meeting(&self) -> Option<&Arc<Meeting>> {
+        self.meet.as_ref()
     }
 
     /// A group over the same communicator with a side stream and events of its own, and no
@@ -1554,11 +1661,11 @@ impl Group {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Meets the other members of this group on the host before a collective launch on `stream`,
-    /// when the group states a meeting and `stream` is not being captured.
+    /// Meets the group's other ranks in this process before a collective launch on `stream`,
+    /// when the group has a meeting and `stream` is not being captured.
     pub(crate) fn meet_host(&self, stream: &Stream) -> Result<()> {
         match &self.meet {
-            Some(meet) if stream.capture_status()? == CaptureStatus::None => meet(),
+            Some(meeting) if stream.capture_status()? == CaptureStatus::None => meeting.meet(),
             _ => Ok(()),
         }
     }

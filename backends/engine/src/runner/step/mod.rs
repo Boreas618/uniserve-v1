@@ -998,9 +998,12 @@ impl ModelRunner {
             &self.store,
             Arc::new(registry::Unreachable),
         )?));
-        // A union's members meet in each step's agreement; a capture runs no exchange, and a
-        // planning walk issues none, so no forward meets the members on its own.
-        self.active.graphs.set_exchange(member.transport(), None);
+        // An exchange launch waits on its device for the same launch of every member, so the
+        // members of this process meet on the host before each one an eager forward issues. A
+        // capture launches none on a device and a planning walk issues none, so neither meets.
+        self.active
+            .graphs
+            .set_exchange(member.transport(), member.meeting());
         self.regions = Some(member.regions());
         self.union = Some(member);
         Ok(())

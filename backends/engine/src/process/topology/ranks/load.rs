@@ -3,11 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use anyhow::{Context as _, Result, bail};
 use ops::Generation;
-use ops::collective::Meet;
 use ops::family::ExpertOrder;
 use platform::{DeviceId, Stream};
 use proto::config::EngineArgs;
@@ -736,6 +735,7 @@ pub(crate) fn load_ranks_with_hook(
         };
     // One join target list for the union, which `spawn` fills with its members' workers.
     let targets: Members = Arc::default();
+    // The meeting of each collective group's ranks in this process (`ops::collective`).
     let meetings = meetings(&model_runners)?;
     // When all local ranks belong to one symmetric tensor-parallel text group (no pipeline split,
     // no sequence split and no expert union), every rank has identical model, cache layout,
@@ -1253,13 +1253,14 @@ fn check_slot_alive() -> Result<()> {
 
 /// Loads one rank onto `backing` to its division over `host`, its member of the deployment's host
 /// group, and in an expert union `union`, its member of the union's host group with the union's
-/// join targets. `meets` holds the host meeting of each of the rank's collective groups that meets
-/// ([`meetings`]). The rank's profile pass runs over `profilers` instances of its runner at once.
+/// join targets. `meets` holds the meeting of each of the rank's collective groups with the
+/// group's other ranks in this process ([`meetings`]). The rank's profile pass runs over
+/// `profilers` instances of its runner at once.
 fn load_rank(
     model_runner: ModelRunner,
     host: HostGroup,
     union: Option<(HostGroup, Members)>,
-    meets: Vec<Option<Meet>>,
+    meets: Vec<Option<Arc<ops::collective::Meeting>>>,
     (backing, profilers, profile_role): (Backing<'_>, usize, ProfileRole<SharedProfile>),
     host_share: (usize, crate::storage::derive::host::HostShare),
     weights_loaded: Option<Arc<WeightsLoadedHook>>,
@@ -1382,7 +1383,9 @@ fn load_rank(
     // Guard every created communicator immediately so any later failure or cancellation in
     // `load_rank` aborts NCCL communicators while `private` (`AccountingGuard`) is still live.
     let mut groups_guard = RankGroupsGuard::new();
-    let meet = meets.into_iter().next().flatten();
+    // The worker group's meeting, then one per block collective, in the order they form below.
+    let mut meets = meets.into_iter();
+    let meet = meets.next().flatten();
     let experts = model_runner.experts();
     let ((group_idx, group_members, block_checks), (planned, meta)) =
         std::thread::scope(|scope| -> Result<_> {
@@ -1443,7 +1446,7 @@ fn load_rank(
                     runtime,
                     &kind.collective,
                     client.is_some(),
-                    None,
+                    meets.next().flatten(),
                     least_priority,
                 )
                 .with_context(|| {
@@ -3028,15 +3031,15 @@ pub(super) fn join_hook(group: Arc<HostGroup>, targets: Members, place: usize) -
 /// for a group of one and for a start that `communicates` none. One that does not communicate
 /// states the split alone, which the runner's graphs take ([`Graphs::set_group`]).
 ///
-/// `meet` is how the group's ranks in this process meet before each collective launch outside a
-/// capture (`ops::Group::with_meet`, [`meetings`]); `None` for a group that does not meet.
+/// `meet` is where the group's ranks in this process meet before each collective launch outside
+/// a capture (`ops::Group::with_meet`, [`meetings`]); `None` for a group with no other rank here.
 pub(crate) fn group_over(
     host: &HostGroup,
     device: DeviceId,
     runtime: Option<&dyn platform::runtime::DeviceRuntime>,
     collective: &Collective,
     communicates: bool,
-    meet: Option<Meet>,
+    meet: Option<Arc<ops::collective::Meeting>>,
     least_priority: bool,
 ) -> Result<Option<Arc<ops::Group>>> {
     let communicator = communicator_over(host, device, runtime, collective, communicates)?;
@@ -3062,25 +3065,30 @@ pub(crate) fn group_over(
         .transpose()
 }
 
-/// Per rank of `model_runners`, this process's, in their order: the host meeting of each of its
-/// collective groups that meets, in the order of [`meeting_groups`], which the rank's group of
-/// that kind takes (`ops::Group::with_meet`). A meeting is a barrier of the group's ranks in this process, shared by them; a group with no
-/// other rank here meets no one (`None`).
+/// Per rank of `model_runners`, this process's, in their order: the meeting of each of its
+/// collective groups, in the order of [`collective_groups`], which the rank's group of that kind
+/// takes (`ops::Group::with_meet`). One meeting is shared by the ranks of a group that this
+/// process holds; a group with no other rank here meets no one (`None`).
 ///
-/// A group meets when one of its ranks' threads can need the process while a peer's device
-/// waits in an eager collective launch (`ops::collective`): a pipeline's stages, whose thread
-/// issues a whole stage of layers before the handoff the next stage's device waits in.
+/// Every group whose ranks launch collectives eagerly meets, whatever its kind: a tensor-parallel
+/// group, a pipeline's stages and a block's group alike. A rank's thread can queue on a lock of
+/// the whole process between two collectives, held by a kernel's first use in a thread of any
+/// epoch in the process, and that first use does not end while a peer's device waits in a
+/// collective launch (`ops::collective`). A meeting ends with the epoch of the calling thread
+/// ([`crate::parallel::meeting`]).
 ///
 /// # Errors
 ///
-/// As [`meeting_groups`].
-pub(crate) fn meetings(model_runners: &[ModelRunner]) -> Result<Vec<Vec<Option<Meet>>>> {
+/// As [`collective_groups`].
+pub(crate) fn meetings(
+    model_runners: &[ModelRunner],
+) -> Result<Vec<Vec<Option<Arc<ops::collective::Meeting>>>>> {
     let groups = model_runners
         .iter()
-        .map(meeting_groups)
+        .map(collective_groups)
         .collect::<Result<Vec<_>>>()?;
 
-    let mut meetings: Vec<Vec<Option<Meet>>> =
+    let mut meetings: Vec<Vec<Option<Arc<ops::collective::Meeting>>>> =
         groups.iter().map(|own| vec![None; own.len()]).collect();
     for (index, own) in groups.iter().enumerate() {
         for (kind, group) in own.iter().enumerate() {
@@ -3095,11 +3103,7 @@ pub(crate) fn meetings(model_runners: &[ModelRunner]) -> Result<Vec<Vec<Option<M
                 continue;
             }
 
-            let barrier = Arc::new(Barrier::new(local.len()));
-            let meeting: Meet = Arc::new(move || {
-                barrier.wait();
-                Ok(())
-            });
+            let meeting = crate::parallel::meeting(local.len());
             for member in local {
                 meetings[member][kind] = Some(Arc::clone(&meeting));
             }
@@ -3108,23 +3112,23 @@ pub(crate) fn meetings(model_runners: &[ModelRunner]) -> Result<Vec<Vec<Option<M
     Ok(meetings)
 }
 
-/// The collective groups of `model_runner`'s rank that meet on the host ([`meetings`]), in the
-/// order the rank forms them, each by its index among the deployment's groups of its kind: its
-/// worker group when it is a pipeline's (`ModelRunner::parallel_groups`), whose stages are ranks
-/// of one process (`ModelRunner::placed`). `None` for a kind the rank is in no group of, or whose
-/// group does not meet.
+/// The collective groups of `model_runner`'s rank, in the order the rank forms them
+/// ([`load_rank`]), each by its index among the deployment's groups of its kind: its worker group
+/// (`ModelRunner::parallel_groups`), then the group of each of its model's blocks along each axis
+/// (`ModelRunner::block_collectives`). `None` for a kind the rank is in no group of.
 ///
 /// # Errors
 ///
 /// A deployment whose groups the rank cannot place itself in.
-fn meeting_groups(model_runner: &ModelRunner) -> Result<Vec<Option<usize>>> {
-    let pipeline = match model_runner.pipeline_stages() > 1 {
-        true => model_runner.parallel_groups()?,
-        false => None,
-    };
-    Ok(vec![pipeline.and_then(|collective| {
-        collective.member.map(|(group, _)| group)
-    })])
+fn collective_groups(model_runner: &ModelRunner) -> Result<Vec<Option<usize>>> {
+    let member = |collective: &Collective| collective.member.map(|(group, _)| group);
+
+    let worker = model_runner.parallel_groups()?;
+    let mut groups = vec![worker.as_ref().and_then(member)];
+    for kind in model_runner.block_collectives()? {
+        groups.push(member(&kind.collective));
+    }
+    Ok(groups)
 }
 
 /// The communicator of the collective group of `collective` this rank is a member of, absent for

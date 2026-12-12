@@ -1298,63 +1298,6 @@ fn a_step_on_a_peer_host_is_ordered_by_the_serving_epochs_scheduler_node() {
     upstream.close();
 }
 
-/// The meeting of a replay's expert-union ranks before each eager exchange launch: no rank
-/// passes a round before every rank has reached it, however much earlier it arrived, and a rank
-/// that fails or a cancelled replay ends the wait of the others with an error.
-#[test]
-fn an_exchange_meeting_holds_every_rank_until_all_arrive_and_ends_when_one_fails() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::mpsc;
-    use std::time::Duration;
-
-    use super::replay::ExchangeMeeting;
-
-    // Two rounds: the expert rank arrives at once, the attention rank after its earlier work.
-    let meeting = ExchangeMeeting::new(2);
-    let passed = Arc::new(AtomicUsize::new(0));
-    let (early_tx, early_rx) = mpsc::channel::<std::result::Result<(), String>>();
-    let early = {
-        let meeting = Arc::clone(&meeting);
-        let passed = Arc::clone(&passed);
-        std::thread::spawn(move || {
-            for _ in 0..2 {
-                let met = meeting.meet();
-                passed.fetch_add(1, Ordering::AcqRel);
-                early_tx.send(met).unwrap();
-            }
-        })
-    };
-    for round in 1..=2 {
-        assert!(
-            early_rx.recv_timeout(Duration::from_millis(100)).is_err(),
-            "a rank passed round {round} of the meeting before the other rank reached it"
-        );
-        meeting
-            .meet()
-            .expect("the last rank to arrive passes at once");
-        early_rx
-            .recv_timeout(Duration::from_secs(20))
-            .expect("the waiting rank passes once every rank arrived")
-            .expect("a met round is no error");
-    }
-    early.join().unwrap();
-    assert_eq!(passed.load(Ordering::Acquire), 2);
-
-    // A rank that waits for one that failed is told so, and so is every later caller.
-    let waiting = {
-        let meeting = Arc::clone(&meeting);
-        std::thread::spawn(move || meeting.meet())
-    };
-    std::thread::sleep(Duration::from_millis(50));
-    meeting.abort("a sanitizer rank of the expert union failed");
-    let ended = waiting.join().unwrap();
-    assert_eq!(
-        ended,
-        Err("a sanitizer rank of the expert union failed".to_owned())
-    );
-    assert!(meeting.meet().is_err());
-}
-
 /// The hosts of a session agree on why a candidate was not built. When builds failed because
 /// the candidate's own storage found no room under `sanitizer_config.memory_limit`, the agreed
 /// failure states the most room any host lacked, so the next session leaves room for every
