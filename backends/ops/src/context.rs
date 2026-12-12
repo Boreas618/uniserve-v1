@@ -177,6 +177,11 @@ pub struct LaunchRecord {
     pub path: String,
     /// Bytes a compared shadow call of this launch carves from a shadow region (`ops::call`).
     pub shadow_bytes: u64,
+    /// The most page-locked bytes the comparison of this call holds at once from the staging
+    /// reserved for its diagnostic forward ([`crate::comparison::readback_bytes`]); zero for a
+    /// call no comparison compares. A measurement of the call's comparison rather than of its
+    /// launch: launch tables compare, order and hash without it.
+    pub comparison_bytes: u64,
     /// Operand/attribute fingerprint ([`crate::fingerprint`]).
     pub fingerprint: u64,
     /// Catalog pins keeping every module key named by `key` alive in the process catalog while
@@ -192,6 +197,7 @@ impl std::fmt::Debug for LaunchRecord {
             .field("key", &self.key)
             .field("path", &self.path)
             .field("shadow_bytes", &self.shadow_bytes)
+            .field("comparison_bytes", &self.comparison_bytes)
             .field("fingerprint", &self.fingerprint)
             .finish()
     }
@@ -260,6 +266,7 @@ impl LaunchRecord {
             key,
             path: path.into(),
             shadow_bytes: 0,
+            comparison_bytes: 0,
             fingerprint: 0,
             pins,
         }
@@ -270,7 +277,7 @@ impl LaunchRecord {
         operator: Cow<'static, str>,
         key: String,
         path: String,
-        shadow_bytes: u64,
+        (shadow_bytes, comparison_bytes): (u64, u64),
         fingerprint: u64,
         pins: Vec<crate::sources::KernelHandle>,
     ) -> Self {
@@ -279,6 +286,7 @@ impl LaunchRecord {
             key,
             path,
             shadow_bytes,
+            comparison_bytes,
             fingerprint,
             pins,
         }
@@ -293,6 +301,7 @@ impl LaunchRecord {
             key: self.key.clone(),
             path: String::new(),
             shadow_bytes: 0,
+            comparison_bytes: 0,
             fingerprint: 0,
             pins: self.pins.clone(),
         }

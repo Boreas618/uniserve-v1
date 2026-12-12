@@ -135,6 +135,9 @@ type Copies = Vec<ops::InputCopy>;
 pub(super) struct BucketProfile {
     pub(super) table: Option<Arc<Vec<LaunchRecord>>>,
     pub(super) shadow: Option<u64>,
+    /// The most page-locked bytes the comparison of one of the bucket's calls holds at once
+    /// ([`Graphs::comparison_staging`]).
+    pub(super) readback: Option<u64>,
     pub(super) inputs: Option<u64>,
     pub(super) peak: Option<u64>,
 }
@@ -257,6 +260,20 @@ impl Profiles {
             .unwrap_or(0)
     }
 
+    /// The most page-locked bytes the comparison of one call of any of `buckets` holds at once,
+    /// as their profile runs recorded it ([`Graphs::comparison_staging`]).
+    pub fn readback_bytes_for(&self, buckets: &[Bucket]) -> u64 {
+        buckets
+            .iter()
+            .filter_map(|bucket| {
+                self.buckets
+                    .get(bucket)
+                    .and_then(|profile| profile.readback)
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
     pub(super) fn table(&self, bucket: &Bucket) -> Option<&[LaunchRecord]> {
         self.buckets
             .get(bucket)
@@ -302,13 +319,14 @@ impl Profiles {
         &mut self,
         bucket: &Bucket,
         table: Vec<LaunchRecord>,
-        shadow: u64,
+        (shadow, readback): (u64, u64),
         inputs: u64,
         peak: u64,
     ) {
         let entry = self.buckets.entry(bucket.clone()).or_default();
         entry.table = Some(Arc::new(table));
         entry.shadow = Some(shadow);
+        entry.readback = Some(readback);
         entry.inputs = Some(inputs);
         entry.peak = Some(peak);
     }
@@ -355,6 +373,9 @@ impl Profiles {
             }
             if let Some(shadow) = incoming.shadow {
                 entry.shadow = Some(shadow);
+            }
+            if let Some(readback) = incoming.readback {
+                entry.readback = Some(readback);
             }
             if let Some(inputs) = incoming.inputs {
                 entry.inputs = Some(inputs);
@@ -1620,7 +1641,7 @@ impl Graphs {
         &self,
         bucket: &Bucket,
         (table, copies): (&[LaunchRecord], &Copies),
-        (shadow, reached): (u64, u64),
+        (shadow, reached): ((u64, u64), u64),
     ) {
         self.state.borrow_mut().profiles.record(
             bucket,
@@ -2926,7 +2947,7 @@ impl Graphs {
         runner: &dyn Forward,
         bucket: &Bucket,
         record: bool,
-    ) -> Result<(Vec<LaunchRecord>, Vec<u64>, Copies, u64)> {
+    ) -> Result<(Vec<LaunchRecord>, Vec<u64>, Copies, (u64, u64))> {
         context.reset();
         if record {
             context.record_launches();
@@ -2936,7 +2957,7 @@ impl Graphs {
 
         let (table, prints, shadow) = match record {
             true => shadowed(context.take_launches()),
-            false => (Vec::new(), Vec::new(), 0),
+            false => (Vec::new(), Vec::new(), (0, 0)),
         };
         let copies = context.take_input_copies();
         forward?;

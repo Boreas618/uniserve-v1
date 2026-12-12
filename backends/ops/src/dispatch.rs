@@ -264,7 +264,7 @@ fn reached(
                 Cow::Borrowed("launch"),
                 entry,
                 range,
-                0,
+                (0, 0),
                 crate::fingerprint::SEED,
                 vec![pin.clone()],
             ));
@@ -664,8 +664,9 @@ pub fn call<'t, O: Op>(arguments: O::Args<'t>) -> Result<()> {
     })?;
 
     // What a compared call's shadow outputs take, the tensors it writes each from an alignment
-    // boundary (only the bound of what it writes of a tensor it writes part of), is counted only
-    // when the table will hold it.
+    // boundary (only the bound of what it writes of a tensor it writes part of), and the
+    // page-locked bytes its comparison holds at once, are counted only when the table will hold
+    // them.
     let shadow = recording.then(|| {
         let bounds = arguments.extents().map(|extents| extents.bounds());
         let mut arguments = arguments.clone();
@@ -681,11 +682,22 @@ pub fn call<'t, O: Op>(arguments: O::Args<'t>) -> Result<()> {
         let whole = written
             .into_iter()
             .map(|written| crate::comparison::whole_bytes(written).ok());
-        crate::comparison::bytes(
+        let shadow = crate::comparison::bytes(
             whole
                 .zip(bounds)
                 .filter_map(|(whole, bound)| Some((whole?, bound))),
-        )
+        );
+        // A call that writes a tensor is compared: its comparison reads back the operands its
+        // spans name, one after another, and the pending differences.
+        let comparison = match shadow {
+            0 => 0,
+            _ => crate::comparison::readback_bytes(
+                arguments
+                    .extents()
+                    .map_or(0, crate::comparison::spans_read_bytes),
+            ),
+        };
+        (shadow, comparison)
     });
 
     // The call's key and the innermost range's path name the probe around its launches. Ranges
@@ -725,7 +737,7 @@ pub fn call<'t, O: Op>(arguments: O::Args<'t>) -> Result<()> {
                 &context,
                 Cow::Borrowed(O::NAME),
                 (path, identity),
-                shadow.unwrap_or(0),
+                shadow.unwrap_or((0, 0)),
             );
         } else {
             let mut state = context.state();
@@ -812,7 +824,7 @@ pub fn end_call(path: &str, identity: &str, shadow: u64) -> Result<()> {
             &context,
             Cow::Owned(operator.to_owned()),
             (path, identity),
-            shadow,
+            (shadow, 0),
         );
     }
 
@@ -830,13 +842,14 @@ pub fn end_call(path: &str, identity: &str, shadow: u64) -> Result<()> {
 }
 
 /// Adds the call of `operator`'s kernel registered at `path` as `identity` to the launch table
-/// `context` is recording, with the modules its launch reached and the bytes `shadow` its
-/// comparison's shadow outputs take.
+/// `context` is recording, with the modules its launch reached, the bytes `shadow` its
+/// comparison's shadow outputs take and the page-locked bytes `comparison` its comparison holds
+/// at once ([`crate::LaunchRecord::comparison_bytes`]).
 fn record(
     context: &Context,
     operator: Cow<'static, str>,
     (path, identity): (&str, &str),
-    shadow: u64,
+    (shadow, comparison): (u64, u64),
 ) {
     let mut state = context.state();
     let reached = state.reached.pop().unwrap_or_default();
@@ -858,7 +871,12 @@ fn record(
     }
     if let Some(launches) = state.launches.as_mut() {
         launches.push(crate::LaunchRecord::recorded(
-            operator, entry, range, shadow, print, pins,
+            operator,
+            entry,
+            range,
+            (shadow, comparison),
+            print,
+            pins,
         ));
     }
 }
@@ -1030,6 +1048,12 @@ pub(crate) mod dispatch_tests {
         assert_eq!(
             table[0].shadow_bytes,
             crate::comparison::DIFFERENCES_AREA + 3 * 50 * 2
+        );
+        // A call whose arguments name no spans reads back only its pending differences, at most
+        // the differences area, when it is compared.
+        assert_eq!(
+            table[0].comparison_bytes,
+            crate::comparison::DIFFERENCES_AREA
         );
     }
 
