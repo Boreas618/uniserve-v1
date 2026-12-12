@@ -50,6 +50,7 @@ no serving epoch is left to give room back.
 
 from __future__ import annotations
 
+import ctypes
 import os
 import shutil
 import signal
@@ -561,27 +562,28 @@ nvmlReturn_t nvmlDeviceGetFieldValues(
 
 
 def _find_real_nvml() -> str | None:
-    """Locate the host NVIDIA driver's ``libnvidia-ml.so.1``."""
-    ldconfig = shutil.which("ldconfig")
-    if ldconfig is not None:
-        result = subprocess.run(
-            [ldconfig, "-p"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        for line in result.stdout.splitlines():
-            if "libnvidia-ml.so.1" in line and "=>" in line:
-                candidate = line.split("=>", 1)[1].strip()
-                if Path(candidate).is_file():
-                    return candidate
-    for fallback in (
-        "/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1",
-        "/usr/lib64/libnvidia-ml.so.1",
-        "/lib/x86_64-linux-gnu/libnvidia-ml.so.1",
-    ):
-        if Path(fallback).is_file():
-            return fallback
+    """Locate the host NVIDIA driver's ``libnvidia-ml.so.1``: the file the
+    dynamic loader maps for that name, as ``/proc/self/maps`` names it.
+
+    The engine resolves the library by the same name through the same loader,
+    so the interposer forwards to the very file the engine would otherwise
+    load, on every architecture and whatever directories ``PATH`` lists.
+    Returns None when the loader finds no such library on this host.
+    """  # noqa: D205
+    try:
+        # Loading the library runs no NVML call: nvmlInit is never invoked here.
+        ctypes.CDLL("libnvidia-ml.so.1")
+    except OSError:
+        return None
+
+    # Each line is `address perms offset device inode path`; the path is the
+    # mapped file with its symbolic links resolved.
+    for line in Path("/proc/self/maps").read_text().splitlines():
+        fields = line.split(maxsplit=5)
+        if len(fields) < 6:
+            continue
+        if Path(fields[5]).name.startswith("libnvidia-ml.so"):
+            return fields[5]
     return None
 
 
