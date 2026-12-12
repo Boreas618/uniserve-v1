@@ -546,57 +546,59 @@ mod tests {
 
     #[test]
     fn place_many_and_release_places_coalesce_free_list_and_roll_back_on_error() {
-        let staging = Arc::new(Staging::new(
-            Transport::Mooncake,
-            Origin {
-                end: LinkEnd::Host,
-                device: None,
-                on_drop: Arc::new(|_| {}),
-            },
-        ));
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let staging = Arc::new(Staging::new(
+                Transport::Mooncake,
+                Origin {
+                    end: LinkEnd::Host,
+                    device: None,
+                    on_drop: Arc::new(|_| {}),
+                },
+            ));
 
-        let dummy_reg = |_: Transport, mapping: &Mapping, _: Option<&Hold>| {
-            Ok(RegionHandle::Mooncake(mapping.host_address()?))
-        };
+            let dummy_reg = |_: Transport, mapping: &Mapping, _: Option<&Hold>| {
+                Ok(RegionHandle::Mooncake(mapping.host_address()?))
+            };
 
-        // Allocate 64 page-aligned places in a single lock, verify disjointness and contiguity.
-        let sizes = vec![4096_u64; 64];
-        let places = staging.place_many(&sizes, dummy_reg).unwrap();
-        assert_eq!(places.len(), 64);
-        for (i, place) in places.iter().enumerate() {
-            assert_eq!(place.offset, i as u64 * ALIGNMENT);
-            assert_eq!(place.bytes, 4096);
-        }
-        let (chunk_bytes, free_after_alloc) = {
-            let state = ::service::lock(&staging.state);
-            (state[0].storage.mapping.bytes(), state[0].free.clone())
-        };
-        let expected_free = if chunk_bytes > 64 * ALIGNMENT {
-            vec![(64 * ALIGNMENT, chunk_bytes - 64 * ALIGNMENT)]
-        } else {
-            Vec::new()
-        };
-        assert_eq!(free_after_alloc, expected_free);
+            // Allocate 64 page-aligned places in a single lock, verify disjointness and contiguity.
+            let sizes = vec![4096_u64; 64];
+            let places = staging.place_many(background, &sizes, dummy_reg).unwrap();
+            assert_eq!(places.len(), 64);
+            for (i, place) in places.iter().enumerate() {
+                assert_eq!(place.offset, i as u64 * ALIGNMENT);
+                assert_eq!(place.bytes, 4096);
+            }
+            let (chunk_bytes, free_after_alloc) = {
+                let state = ::service::lock(&staging.state);
+                (state[0].storage.mapping.bytes(), state[0].free.clone())
+            };
+            let expected_free = if chunk_bytes > 64 * ALIGNMENT {
+                vec![(64 * ALIGNMENT, chunk_bytes - 64 * ALIGNMENT)]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(free_after_alloc, expected_free);
 
-        // Batch release returns all 64 places in one lock, coalescing back to the whole chunk.
-        release_places(places);
-        let free_after_release = ::service::lock(&staging.state)[0].free.clone();
-        assert_eq!(free_after_release, vec![(0, chunk_bytes)]);
+            // Batch release returns all 64 places in one lock, coalescing back to the whole chunk.
+            release_places(places);
+            let free_after_release = ::service::lock(&staging.state)[0].free.clone();
+            assert_eq!(free_after_release, vec![(0, chunk_bytes)]);
 
-        // A failing registration when a second chunk is needed rolls back earlier batch places.
-        let fail_on_new_chunk = |_: Transport, _: &Mapping, _: Option<&Hold>| {
-            Err("simulated registration failure".to_owned())
-        };
-        let err = staging
-            .place_many(&[4096, chunk_bytes + 4096], fail_on_new_chunk)
-            .err()
-            .unwrap();
-        assert!(err.contains("simulated registration failure"), "{err}");
-        assert_eq!(
-            ::service::lock(&staging.state)[0].free,
-            vec![(0, chunk_bytes)],
-            "first place in failed batch must be rolled back"
-        );
+            // A failing registration when a second chunk is needed rolls back earlier batch places.
+            let fail_on_new_chunk = |_: Transport, _: &Mapping, _: Option<&Hold>| {
+                Err("simulated registration failure".to_owned())
+            };
+            let err = staging
+                .place_many(background, &[4096, chunk_bytes + 4096], fail_on_new_chunk)
+                .err()
+                .unwrap();
+            assert!(err.contains("simulated registration failure"), "{err}");
+            assert_eq!(
+                ::service::lock(&staging.state)[0].free,
+                vec![(0, chunk_bytes)],
+                "first place in failed batch must be rolled back"
+            );
+        });
     }
 
     /// Reproduces `Staging::place_many` holding `self.state` across chunk creation/registration:
@@ -604,54 +606,65 @@ mod tests {
     /// existing chunk (`release_places` / `give_back`) must proceed immediately without blocking.
     #[test]
     fn place_many_does_not_hold_state_lock_across_chunk_creation() {
-        let staging = Arc::new(Staging::new(
-            Transport::Mooncake,
-            Origin {
-                end: LinkEnd::Host,
-                device: None,
-                on_drop: Arc::new(|_| {}),
-            },
-        ));
-        let dummy_reg = |_: Transport, mapping: &Mapping, _: Option<&Hold>| {
-            Ok(RegionHandle::Mooncake(mapping.host_address()?))
-        };
-
-        // Pre-populate chunk 0 and hold one place in it.
-        let held_places = staging.place_many(&[4096], dummy_reg).unwrap();
-        let chunk0_bytes = ::service::lock(&staging.state)[0].storage.mapping.bytes();
-
-        // Helper 1 requests a place larger than chunk 0 so it must create a new chunk. It pauses
-        // inside `register` until released by the main test thread.
-        let (in_create_tx, in_create_rx) = std::sync::mpsc::sync_channel(1);
-        let (unblock_tx, unblock_rx) = std::sync::mpsc::sync_channel(1);
-        let staging_bg = Arc::clone(&staging);
-        let creator = std::thread::spawn(move || {
-            staging_bg.place_many(&[chunk0_bytes + 4096], move |_, mapping, _| {
-                in_create_tx.send(()).unwrap();
-                unblock_rx.recv().unwrap();
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let staging = Arc::new(Staging::new(
+                Transport::Mooncake,
+                Origin {
+                    end: LinkEnd::Host,
+                    device: None,
+                    on_drop: Arc::new(|_| {}),
+                },
+            ));
+            let dummy_reg = |_: Transport, mapping: &Mapping, _: Option<&Hold>| {
                 Ok(RegionHandle::Mooncake(mapping.host_address()?))
-            })
+            };
+
+            // Pre-populate chunk 0 and hold one place in it.
+            let held_places = staging.place_many(background, &[4096], dummy_reg).unwrap();
+            let chunk0_bytes = ::service::lock(&staging.state)[0].storage.mapping.bytes();
+
+            // Helper 1 requests a place larger than chunk 0 so it must create a new chunk. It pauses
+            // inside `register` until released by the main test thread.
+            let (in_create_tx, in_create_rx) = std::sync::mpsc::sync_channel(1);
+            let (unblock_tx, unblock_rx) = std::sync::mpsc::sync_channel(1);
+            let staging_bg = Arc::clone(&staging);
+            let creator = platform::background::spawn(
+                std::thread::Builder::new(),
+                platform::Admission::Immediate,
+                move |background| {
+                    staging_bg.place_many(
+                        background,
+                        &[chunk0_bytes + 4096],
+                        move |_, mapping, _| {
+                            in_create_tx.send(()).unwrap();
+                            unblock_rx.recv().unwrap();
+                            Ok(RegionHandle::Mooncake(mapping.host_address()?))
+                        },
+                    )
+                },
+            )
+            .expect("the operating system starts a thread");
+            in_create_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("creator must reach chunk registration");
+
+            // While Helper 1 is blocked inside `create`, dropping `held_places` (calling `give_back`
+            // on `staging.state`) must complete immediately without waiting on Helper 1.
+            let (released_tx, released_rx) = std::sync::mpsc::sync_channel(1);
+            let releaser = std::thread::spawn(move || {
+                release_places(held_places);
+                let _ = released_tx.send(());
+            });
+            let release_outcome = released_rx.recv_timeout(std::time::Duration::from_millis(500));
+
+            let _ = unblock_tx.send(());
+            let created_places = creator.join().unwrap().unwrap();
+            releaser.join().unwrap();
+            release_places(created_places);
+
+            release_outcome.expect(
+                "Staging::place_many held staging.state lock across chunk creation/registration",
+            );
         });
-        in_create_rx
-            .recv_timeout(std::time::Duration::from_secs(2))
-            .expect("creator must reach chunk registration");
-
-        // While Helper 1 is blocked inside `create`, dropping `held_places` (calling `give_back`
-        // on `staging.state`) must complete immediately without waiting on Helper 1.
-        let (released_tx, released_rx) = std::sync::mpsc::sync_channel(1);
-        let releaser = std::thread::spawn(move || {
-            release_places(held_places);
-            let _ = released_tx.send(());
-        });
-        let release_outcome = released_rx.recv_timeout(std::time::Duration::from_millis(500));
-
-        let _ = unblock_tx.send(());
-        let created_places = creator.join().unwrap().unwrap();
-        releaser.join().unwrap();
-        release_places(created_places);
-
-        release_outcome.expect(
-            "Staging::place_many held staging.state lock across chunk creation/registration",
-        );
     }
 }
