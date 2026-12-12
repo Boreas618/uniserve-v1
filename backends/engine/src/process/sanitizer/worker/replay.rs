@@ -757,7 +757,19 @@ fn dispatch_host_step(
                         None => Err("its peer link does not serve here".to_owned()),
                     };
                     match asked {
-                        Ok(asked) => asked_slots.push(asked),
+                        Ok(asked) => {
+                            // The scheduler node logs the ask it enqueues and its decision
+                            // (`Route::peer_slot_ask`) under the same token.
+                            tracing::info!(
+                                epoch = epoch.1,
+                                engine = epoch.2,
+                                groups = ?ask.groups,
+                                token,
+                                "the sanitizer asked a serving epoch's scheduler node for a \
+                                 sanitizer slot"
+                            );
+                            asked_slots.push(asked);
+                        }
                         Err(reason) => {
                             dispatch_err = Some(format!(
                                 "asking the scheduler node of epoch {} of {} for the sanitizer \
