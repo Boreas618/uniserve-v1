@@ -65,6 +65,12 @@ type Entry = (StorageTag, Option<Scope>, Vec<u64>, Option<Segment>);
 pub(super) struct Tally {
     /// Where each storage of the ledger is counted.
     counted: HashMap<StorageId, Place>,
+    /// The bytes of the storages counted under each quota, the sum of its entries.
+    charged: BTreeMap<(DeploymentId, LocationId), u64>,
+    /// The bytes of each quota's storages that exactly one epoch retains or holds, by that
+    /// epoch: what ends on the quota when the epoch gives the storage up. A storage several
+    /// epochs retain is counted under none of them, since one of them leaving it frees nothing.
+    exclusive: BTreeMap<(DeploymentId, LocationId, u64), u64>,
     /// The entries of each quota by `(owner, location)`: their bytes and how many storages they
     /// count.
     quotas: BTreeMap<(DeploymentId, LocationId), BTreeMap<Entry, (u64, usize)>>,
@@ -105,9 +111,45 @@ pub(super) struct Place {
     retainers: Vec<(DeploymentId, ScopeId, u64)>,
 }
 
+impl Place {
+    /// The one epoch whose storage this is on its quota, if a single epoch retains or holds it.
+    fn exclusive(&self) -> Option<(DeploymentId, LocationId, u64)> {
+        let (owner, gpu) = self.quota;
+        match self.entry.2.as_slice() {
+            [epoch] => Some((owner, gpu, *epoch)),
+            [] => self
+                .derive_epoch
+                .map(|(deployment, epoch)| (deployment, gpu, epoch)),
+            _ => None,
+        }
+    }
+}
+
 impl Tally {
+    /// The bytes of the storages counted under the quota of `deployment` on `gpu`.
+    pub(super) fn storage_bytes(&self, deployment: DeploymentId, gpu: LocationId) -> u64 {
+        self.charged.get(&(deployment, gpu)).copied().unwrap_or(0)
+    }
+
+    /// The bytes of the storages on `gpu` that `epoch` of `deployment` alone retains or holds.
+    pub(super) fn exclusive_bytes(
+        &self,
+        deployment: DeploymentId,
+        gpu: LocationId,
+        epoch: u64,
+    ) -> u64 {
+        self.exclusive
+            .get(&(deployment, gpu, epoch))
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// Counts `storage` at `place`, where it was not counted.
     fn add(&mut self, storage: StorageId, place: Place) {
+        *self.charged.entry(place.quota).or_default() += place.bytes;
+        if let Some(key) = place.exclusive() {
+            *self.exclusive.entry(key).or_default() += place.bytes;
+        }
         let sum = self
             .quotas
             .entry(place.quota)
@@ -154,6 +196,20 @@ impl Tally {
         let Some(place) = self.counted.remove(&storage) else {
             return;
         };
+        if let Some(bytes) = self.charged.get_mut(&place.quota) {
+            *bytes -= place.bytes;
+            if *bytes == 0 {
+                self.charged.remove(&place.quota);
+            }
+        }
+        if let Some(key) = place.exclusive()
+            && let Some(bytes) = self.exclusive.get_mut(&key)
+        {
+            *bytes -= place.bytes;
+            if *bytes == 0 {
+                self.exclusive.remove(&key);
+            }
+        }
         if let Some(entries) = self.quotas.get_mut(&place.quota) {
             if let Some(sum) = entries.get_mut(&place.entry) {
                 sum.0 -= place.bytes;

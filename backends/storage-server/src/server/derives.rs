@@ -286,6 +286,9 @@ impl Server {
         let per_gpu_bytes = self.align_gpu_demands(gpu_demands)?;
         let owner = hlse_core::device_storage::WindowOwner::Proc(id);
         let caller = self.proc_caller(id);
+        for (&gpu, &bytes) in &per_gpu_bytes {
+            self.check_credit(caller, gpu, bytes)?;
+        }
         let build_operation = || super::reclaim::SuspendedOperation::Derive {
             deployment: deployment.to_owned(),
             tensors: tensors.to_vec(),
