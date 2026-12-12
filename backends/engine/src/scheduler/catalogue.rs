@@ -206,11 +206,6 @@ impl Blocks {
             .unwrap_or(0)
     }
 
-    /// Snapshot of currently published device block counts indexed by context class.
-    pub(super) fn class_counts(&self) -> &[usize] {
-        &self.class_counts
-    }
-
     /// The identity of a published block by its key, if currently tracked.
     pub(super) fn id_of(&self, key: &Key) -> Option<usize> {
         self.ids.get(key).copied()

@@ -12,7 +12,7 @@ mod text;
 
 pub(crate) use self::blocks::Partitioning;
 pub use self::layout::text_layout;
-pub(crate) use self::layout::{auto_host_budget, group_numbers, layout};
+pub(crate) use self::layout::{group_numbers, layout};
 pub(crate) use self::load::{
     Backing, Loaded, LoadedRank, Meeting, load_model_weights, load_ranks, load_ranks_with_hook,
 };

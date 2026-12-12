@@ -874,7 +874,6 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
                             past_unowned: 0,
                             past_running,
                             hosted_by_class: Vec::new(),
-                            resident_by_class: Vec::new(),
                             pending_demand: 0,
                         });
                     }
@@ -1326,7 +1325,6 @@ fn stage2_select_error_lifts_remaining_bound_siblings_and_unregisters_cancel_wai
                         past_unowned: 0,
                         past_running: usize::from(reach > kept),
                         hosted_by_class: Vec::new(),
-                        resident_by_class: Vec::new(),
                         pending_demand: 0,
                     });
                 }
@@ -1361,7 +1359,6 @@ fn stage2_select_error_lifts_remaining_bound_siblings_and_unregisters_cancel_wai
                         past_unowned: 0,
                         past_running: usize::from(reach > kept),
                         hosted_by_class: Vec::new(),
-                        resident_by_class: Vec::new(),
                         pending_demand: 0,
                     });
                 }
@@ -1680,7 +1677,6 @@ fn reclaim_harvests_unshared_ro_tail_when_rw_at_floor_and_prefix_pinned() {
                         past_unowned: 0,
                         past_running: usize::from(reach > kept),
                         hosted_by_class: Vec::new(),
-                        resident_by_class: Vec::new(),
                         pending_demand: 0,
                     });
                 }
@@ -1758,9 +1754,9 @@ fn reclaim_harvests_unshared_ro_tail_when_rw_at_floor_and_prefix_pinned() {
 }
 
 /// `build_switch_host_plans` skips planning when `host_tier = true`, when `prefix_caching = false`,
-/// or when `tail == 0`; otherwise computes canonical `host kv <class> <short>` regions sized to
-/// exact unheld tail demand, bounded strictly by `available_host_bytes`, and supports incremental
-/// growth across successive reclaim waves.
+/// or when `tail == 0`; otherwise computes canonical `host kv <class> <short>` regions whose active
+/// units are the exact unheld tail demand and whose address range is the whole host budget it is
+/// given, and supports incremental growth across successive reclaim waves.
 #[test]
 fn build_switch_host_plans_sizes_exact_unheld_tail_and_respects_budget_and_host_tier() {
     use storage::runtime::{Class, Group, GroupId, Open};
@@ -1800,7 +1796,7 @@ fn build_switch_host_plans_sizes_exact_unheld_tail_and_respects_budget_and_host_
     cfg.kv_cache.host_tier = true;
     cfg.kv_cache.prefix_caching = true;
     assert!(
-        build_switch_host_plans(&cfg, None, &open, (&[4], &[0], &[8]), &[], 1 << 30)
+        build_switch_host_plans(&cfg, None, &open, (&[4], &[0]), &[], 1 << 30)
             .unwrap()
             .is_empty()
     );
@@ -1809,7 +1805,7 @@ fn build_switch_host_plans_sizes_exact_unheld_tail_and_respects_budget_and_host_
     cfg.kv_cache.host_tier = false;
     cfg.kv_cache.prefix_caching = false;
     assert!(
-        build_switch_host_plans(&cfg, None, &open, (&[4], &[0], &[8]), &[], 1 << 30)
+        build_switch_host_plans(&cfg, None, &open, (&[4], &[0]), &[], 1 << 30)
             .unwrap()
             .is_empty()
     );
@@ -1817,16 +1813,21 @@ fn build_switch_host_plans_sizes_exact_unheld_tail_and_respects_budget_and_host_
     // `tail == 0` attaches nothing.
     cfg.kv_cache.prefix_caching = true;
     assert!(
-        build_switch_host_plans(&cfg, None, &open, (&[0], &[0], &[8]), &[], 1 << 30)
+        build_switch_host_plans(&cfg, None, &open, (&[0], &[0]), &[], 1 << 30)
             .unwrap()
             .is_empty()
     );
 
-    // Tensor parallel width = 2 ranks (`unit_bytes = 2 * 4096 = 8192`).
-    // Budget = 5 units (40960 bytes); tail = 3, resident = 8 -> plans 3 active units, limit capped
-    // to 5 affordable units, canonical name `host kv 0 <16-hex>`.
-    let plans =
-        build_switch_host_plans(&cfg, None, &open, (&[3], &[0], &[8]), &[], 5 * 8192).unwrap();
+    // A region's address range is the whole budget in its units, reserved when it is first
+    // attached, whatever the first tail: a later, larger tail of the same region grows within it.
+    // Tensor parallel width = 2 ranks (`unit_bytes = 2 * 4096 = 8192`), budget 1 GiB.
+    let first = build_switch_host_plans(&cfg, None, &open, (&[3], &[0]), &[], 1 << 30).unwrap();
+    assert_eq!(first[0].attachment.region.units, 3);
+    assert_eq!(first[0].attachment.region.limit, (1 << 30) / 8192);
+
+    // Budget = 5 units (40960 bytes); tail = 3 -> plans 3 active units within an address range
+    // of the 5 units the budget holds, canonical name `host kv 0 <16-hex>`.
+    let plans = build_switch_host_plans(&cfg, None, &open, (&[3], &[0]), &[], 5 * 8192).unwrap();
     assert_eq!(plans.len(), 1);
     let plan = &plans[0];
     assert_eq!(plan.class, 0);
@@ -1848,10 +1849,10 @@ fn build_switch_host_plans_sizes_exact_unheld_tail_and_respects_budget_and_host_
         limit_units: 5,
         unit_bytes: 8192,
     }];
-    let large = build_switch_host_plans(&cfg, None, &open, (&[4], &[3], &[8]), &existing, 5 * 8192);
+    let large = build_switch_host_plans(&cfg, None, &open, (&[4], &[3]), &existing, 5 * 8192);
     assert_eq!(large.unwrap_err(), 2 * 8192);
-    let wave2 = build_switch_host_plans(&cfg, None, &open, (&[2], &[3], &[8]), &existing, 5 * 8192)
-        .unwrap();
+    let wave2 =
+        build_switch_host_plans(&cfg, None, &open, (&[2], &[3]), &existing, 5 * 8192).unwrap();
     assert_eq!(wave2.len(), 1);
     assert!(!wave2[0].is_new);
     assert_eq!(wave2[0].attachment.region.units, 5);
@@ -1951,8 +1952,7 @@ fn multi_host_switch_host_plan_uses_member_order_and_peer_ranks_resolve_real_hos
         schedulers: vec![vec![G0]],
     };
 
-    let plans =
-        build_switch_host_plans(&cfg, None, &open, (&[2], &[0], &[8]), &[], 1 << 30).unwrap();
+    let plans = build_switch_host_plans(&cfg, None, &open, (&[2], &[0]), &[], 1 << 30).unwrap();
     assert_eq!(plans.len(), 1);
     let attach = &plans[0].attachment;
     assert_eq!(attach.region.part_bytes, 4096);
@@ -2140,18 +2140,21 @@ fn ensure_switch_host_attached_propagates_effective_limit_and_places_remote_peer
     config.parallel.worker_groups.clear();
     config.kv_cache.host_tier = false;
     config.kv_cache.prefix_caching = true;
+    // The deployment's host KV budget, one GiB, bounds the switch-time host regions together.
+    config.kv_cache.host_gib = Some(std::num::NonZeroU64::MIN);
 
-    // Seed head's `BufferPool` with a larger `limit = 32` for the canonical class-0 host region,
-    // then detach it so the pool preserves `pool_limit = 32` while the next switch-host plan only
-    // asks for `resident = 8` (`req_limit = 8`).
+    // Seed head's `BufferPool` with an address range larger than the one the plan asks for (the
+    // budget's units) for the canonical class-0 host region, then detach it so the pool
+    // preserves that larger `pool_limit` while the next switch-host plan asks for less.
     let seed_plans =
-        build_switch_host_plans(&config, None, &open, (&[4], &[0], &[32]), &[], 1 << 30).unwrap();
+        build_switch_host_plans(&config, None, &open, (&[4], &[0]), &[], 1 << 30).unwrap();
     assert_eq!(seed_plans.len(), 1);
     let canonical_name = seed_plans[0].attachment.region.name.clone();
-    let (_, _, seed_limit) = head
-        .attach_host_with_limit(seed_plans[0].attachment.clone())
-        .unwrap();
-    assert_eq!(seed_limit, 32);
+    let requested_limit = seed_plans[0].attachment.region.limit;
+    let mut seed = seed_plans[0].attachment.clone();
+    seed.region.limit = requested_limit + 7;
+    let (_, _, seed_limit) = head.attach_host_with_limit(seed).unwrap();
+    assert_eq!(seed_limit, requested_limit + 7);
     head.detach_host(canonical_name.clone()).unwrap();
 
     let seen_specs: Arc<Mutex<Vec<HostAttachment>>> = Arc::new(Mutex::new(Vec::new()));
@@ -2262,9 +2265,30 @@ fn ensure_switch_host_attached_propagates_effective_limit_and_places_remote_peer
         past_unowned: 4,
         past_running: 0,
         hosted_by_class: vec![0],
-        resident_by_class: vec![8],
         pending_demand: 0,
     };
+
+    // 0. The switch-time host regions take no more than the deployment's host KV budget: a
+    //    deployment that states no `host_gib` keeps nothing on the host and lacks every byte of
+    //    the tail (4 blocks of a 4096-byte part on each of the group's two ranks), and one whose
+    //    `host_gib` is short of the tail lacks the rest. Neither attaches a region.
+    let mut unbudgeted = config.clone();
+    unbudgeted.kv_cache.host_gib = None;
+    let unbudgeted_ctx = ReleaseContext {
+        config: &unbudgeted,
+        ..ctx
+    };
+    assert_eq!(
+        ensure_switch_host_attached(&unbudgeted_ctx, &tail, &[4]).unwrap(),
+        4 * 2 * UNIT_BYTES
+    );
+    let beyond = 200_000;
+    assert_eq!(
+        ensure_switch_host_attached(&ctx, &tail, &[beyond]).unwrap(),
+        u64::from(beyond) * 2 * UNIT_BYTES - (1 << 30)
+    );
+    assert!(!lock(&switch_host).has_attached_hosts());
+    assert!(lock(&seen_specs).is_empty());
 
     // 1. First verify an invalid empty peer endpoint is genuinely submitted to
     //    `head.place_remote(...)`, rejected by real `StorageServer`, and cleanly rolled back.
@@ -2278,8 +2302,8 @@ fn ensure_switch_host_attached_propagates_effective_limit_and_places_remote_peer
     assert_eq!(*lock(&peer_detached), vec![canonical_name.clone()]);
 
     // 2. Now return a valid peer endpoint: `spec.region.limit` sent to peer MUST be the
-    //    authoritative `effective_limit = 32` (not stale `req_limit = 8`), `spec.region.units`
-    //    MUST match `actual_units` (4), and `head.place_remote` MUST succeed cleanly.
+    //    authoritative `effective_limit` the pool preserved (not the plan's smaller one),
+    //    `spec.region.units` MUST match `actual_units` (4), and `head.place_remote` MUST succeed.
     lock(&seen_specs).clear();
     return_bad_endpoint.store(false, Ordering::Release);
     ensure_switch_host_attached(&ctx, &tail, &[4]).expect("multi-host switch attach succeeds");
@@ -2288,12 +2312,15 @@ fn ensure_switch_host_attached_propagates_effective_limit_and_places_remote_peer
     assert_eq!(specs.len(), 1);
     assert_eq!(specs[0].region.name, canonical_name);
     assert_eq!(
-        specs[0].region.limit, 32,
-        "peer AttachHost must receive authoritative effective_limit (32), never stale req_limit (8)"
+        specs[0].region.limit, seed_limit,
+        "peer AttachHost must receive the pool's authoritative limit, never the plan's"
     );
     assert_eq!(specs[0].region.units, 4);
     assert_eq!(lock(&switch_host).attached_hosts().len(), 1);
-    assert_eq!(lock(&switch_host).attached_hosts()[0].limit_units, 32);
+    assert_eq!(
+        lock(&switch_host).attached_hosts()[0].limit_units,
+        seed_limit
+    );
 
     drop(sched_tx);
     sched_thread.join().unwrap();
@@ -2409,6 +2436,8 @@ fn ensure_switch_host_attached_partial_failure_rollback_preserves_earlier_live_c
     config.parallel.worker_groups.clear();
     config.kv_cache.host_tier = false;
     config.kv_cache.prefix_caching = true;
+    // The deployment's host KV budget, one GiB, bounds the switch-time host regions together.
+    config.kv_cache.host_gib = Some(std::num::NonZeroU64::MIN);
 
     let fail_attach = Arc::new(AtomicBool::new(false));
     let fail_attach_bg = Arc::clone(&fail_attach);
@@ -2533,7 +2562,6 @@ fn ensure_switch_host_attached_partial_failure_rollback_preserves_earlier_live_c
         past_unowned: 4,
         past_running: 0,
         hosted_by_class: vec![0, 0],
-        resident_by_class: vec![8, 8],
         pending_demand: 0,
     };
     ensure_switch_host_attached(&ctx, &tail_wave1, &[4, 0])
@@ -2554,7 +2582,6 @@ fn ensure_switch_host_attached_partial_failure_rollback_preserves_earlier_live_c
         past_unowned: 4,
         past_running: 0,
         hosted_by_class: vec![4, 0],
-        resident_by_class: vec![8, 8],
         pending_demand: 0,
     };
     let err = ensure_switch_host_attached(&ctx, &tail_wave2, &[0, 3]).unwrap_err();

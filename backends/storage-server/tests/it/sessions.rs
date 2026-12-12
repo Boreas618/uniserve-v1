@@ -1342,7 +1342,8 @@ fn an_epoch_that_states_a_held_host_region_at_another_size_resizes_it() {
 
 /// A host region whose ranks lie on several hosts holds on each host only
 /// that host's parts: a session's `Open` admits nothing of it, and each part
-/// is admitted, whole, as a rank of this host takes it.
+/// is admitted, whole, as a rank of this host takes it. A part the host
+/// cannot hold is refused with the bytes the host lacks for it.
 #[test]
 fn a_host_region_is_admitted_part_by_part_as_its_ranks_take_them() {
     for refused in [true, false] {
@@ -1358,7 +1359,15 @@ fn a_host_region_is_admitted_part_by_part_as_its_ranks_take_them() {
         let mut part = rank(&server.socket, "prefill", 0, claim);
         let taken = part.host_part("host".into(), 0, 16, None);
         if refused {
-            assert_eq!(server_error(taken), ErrorKind::Resource);
+            // The region numbers 4 units of 16 bytes a part, and the host
+            // can hold none of them.
+            match taken {
+                Err(::storage::Error::Server {
+                    kind: ErrorKind::Resource,
+                    message,
+                }) => assert!(message.contains("hold by 64 bytes"), "{message}"),
+                other => panic!("expected a refusal of the part, got {other:?}"),
+            }
         } else {
             let (units, _descriptor) = taken.unwrap();
             assert_eq!(units, 4);
@@ -1923,10 +1932,21 @@ fn attach_host_part_and_detach_releases_switch_host_memory() {
 
     // Detaching session 1 keeps the region alive while session 2 still names it.
     assert!(!head1.detach_host(switch_name.clone()).unwrap());
-    let mut enlarged = attachment;
+    let mut enlarged = attachment.clone();
     enlarged.region.units = 9;
     assert_eq!(head2.attach_host(enlarged).unwrap(), (reg1, 9));
     assert_eq!(head2.region_state(switch_name.clone()).unwrap().1, Some(9));
+
+    // A request past the region's address range (12 units) is refused with the units it lacks
+    // instead of being granted in part, so the engine never stores past what it holds.
+    let mut beyond = attachment;
+    beyond.region.units = 13;
+    let refusal = head2.attach_host(beyond).unwrap_err().to_string();
+    assert!(
+        refusal.contains("grants 12 of the 13 units")
+            && refusal.contains("lacks 1 units (4096 bytes)"),
+        "a short grant must be refused with the exact units it lacks: {refusal}"
+    );
 
     // Detaching session 2 retires the region immediately and frees its host part.
     assert!(head2.detach_host(switch_name.clone()).unwrap());
@@ -1938,6 +1958,98 @@ fn attach_host_part_and_detach_releases_switch_host_memory() {
         server_error(worker1.host_part(switch_name, 0, 4096, None)),
         ErrorKind::Invalid
     );
+}
+
+/// A switch-time host region's parts span its whole address range but promise only its active
+/// prefix of host memory: a range larger than the host's memory is attached and its part created,
+/// and a growth of the prefix past what the host admits is refused with the bytes it lacks.
+#[test]
+fn switch_host_region_parts_promise_their_active_prefix_not_their_range() {
+    let server = Running::with_children(None);
+    let (_daemon, claim) = claimed(&server.socket, &[1]);
+    let mut head = engine_head(&server.socket, 1, claim);
+    let mut worker = Client::connect(
+        &server.socket,
+        Role::Worker {
+            scope: ::storage::protocol::Scope {
+                deployment: "model".to_owned(),
+                group: "text".to_owned(),
+                rank: 0,
+            },
+            generation: 1,
+            claim,
+            epoch: 1,
+        },
+    )
+    .unwrap();
+    let mut open = layout(1);
+    open.regions.remove(HOST);
+    for class in &mut open.classes {
+        class.host = None;
+    }
+    for group in &mut open.groups {
+        for regs in &mut group.regions {
+            for r in regs {
+                if usize::from(*r) > HOST {
+                    *r -= 1;
+                }
+            }
+        }
+        group.parts.clear();
+    }
+    let _ = head.open_pool(open).unwrap();
+
+    // An address range twice the host's available memory, at a MiB a unit.
+    const PART: u64 = 1 << 20;
+    let available = std::fs::read_to_string("/proc/meminfo")
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))
+        .and_then(|rest| {
+            rest.trim()
+                .trim_end_matches("kB")
+                .trim()
+                .parse::<u64>()
+                .ok()
+        })
+        .unwrap()
+        * 1024;
+    let limit = u32::try_from(2 * available / PART).unwrap();
+    let name = "host kv switch range".to_owned();
+    let attach = |units: u32| ::storage::runtime::HostAttachment {
+        region: Region {
+            name: name.clone(),
+            tier: Medium::Host,
+            space: name.clone(),
+            unit_bytes: PART,
+            part_bytes: PART,
+            reserved: 0,
+            units,
+            limit,
+            segments: Vec::new(),
+            memory: String::new(),
+        },
+        bindings: vec![(0, 1)],
+        parts: vec![(GroupId(0), vec![(0, vec![("node-0".to_owned(), 0)])])],
+    };
+
+    let (_, units, granted_limit) = head.attach_host_with_limit(attach(4)).unwrap();
+    assert_eq!((units, granted_limit), (4, limit));
+    let (part_units, _fd) = worker.host_part(name.clone(), 0, PART, None).unwrap();
+    assert_eq!(
+        part_units, limit,
+        "the part spans the region's whole address range"
+    );
+
+    let refusal = head
+        .attach_host_with_limit(attach(limit))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refusal.contains("bytes short"),
+        "a growth past the host's memory must be refused with the bytes it lacks: {refusal}"
+    );
+    assert!(head.detach_host(name).unwrap());
 }
 
 /// Reopening a retired host region (via `Request::AttachHost` or `Request::Open`) with a smaller
@@ -2028,14 +2140,15 @@ fn reopened_host_region_after_retire_preserves_pool_limit_across_smaller_reattac
 
     // 2. Next switch reopens the SAME canonical region with a smaller caller `limit = 4, units = 2`.
     //    Storage Server MUST return `BufferPool`'s authoritative limit `8` and size `HostPart` to
-    //    `8` units so sibling session 2's growth to `units = 8` never overflows the memfd.
+    //    `8` units so sibling session 2's six units, which grow the region to `units = 8`, never
+    //    overflow the memfd.
     let (reg_reopen, units_reopen, limit_reopen) = head1
         .attach_host_with_limit(make_attach(&switch_name, 2, 4, true))
         .unwrap();
     assert_eq!((reg_reopen, units_reopen, limit_reopen), (reg1, 2, 8));
 
     let (reg_sib, units_sib, limit_sib) = head2
-        .attach_host_with_limit(make_attach(&switch_name, 8, 12, true))
+        .attach_host_with_limit(make_attach(&switch_name, 6, 12, true))
         .unwrap();
     assert_eq!((reg_sib, units_sib, limit_sib), (reg1, 8, 8));
 
