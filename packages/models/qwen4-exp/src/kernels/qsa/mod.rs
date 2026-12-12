@@ -309,7 +309,6 @@ enum Field {
     TopIndices,
     TopWidth,
     Chosen,
-    SelectScratch,
     SelectMode,
     ShardAttend,
     RadixParts,
@@ -603,7 +602,7 @@ mod tests {
         for (index, stage) in stages.iter().enumerate() {
             assert_eq!(*stage as usize, index + 1);
         }
-        assert_eq!(FIELDS, 122);
+        assert_eq!(FIELDS, 121);
     }
 
     #[test]
