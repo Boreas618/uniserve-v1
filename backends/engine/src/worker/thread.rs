@@ -2675,10 +2675,13 @@ impl Thread {
         // Only retire and drain `number` on the capture thread when at least one runner has an
         // uncommitted update (preparing or trial) for `number`. A rollback targeting an already
         // committed steady generation is refused by the runners below without retiring it.
+        // A runner that switched to the generation's shape holds the trial itself: the shape's
+        // graphs are the runner's own by then and serve the generation steadily.
         let rollbackable = self.runners.iter().any(|runner| {
             runner
                 .reshaped()
                 .is_some_and(|(shaped, _)| shaped == number)
+                || runner.trial_shape() == Some(number)
                 || runner.graphs().is_rollbackable(number)
         });
         let mut rolled_back = Ok(());
