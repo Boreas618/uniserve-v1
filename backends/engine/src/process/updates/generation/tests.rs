@@ -1047,7 +1047,7 @@ fn generation_kernels_synchronizes_leader_and_peer_prepare_inside_one_boundary()
     let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
     let address = listener.endpoint().to_string();
     let op_modules = Arc::clone(&peer_modules);
-    let peer_operate: Operate = Box::new(move |operation| match operation {
+    let peer_operate: Operate = std::sync::Arc::new(move |operation| match operation {
         DataOperation::AwaitModules { generation } => op_modules
             .await_staged(generation)
             .map(OperatedReply::Bool)
@@ -1212,7 +1212,7 @@ fn peer_disconnect_unblocks_peer_modules_prepare_and_operations_immediately() {
     let address = listener.endpoint().to_string();
 
     let op_modules = Arc::clone(&peer_modules);
-    let peer_operate: Operate = Box::new(move |operation| match operation {
+    let peer_operate: Operate = std::sync::Arc::new(move |operation| match operation {
         DataOperation::AwaitModules { generation } => op_modules
             .await_staged(generation)
             .map(OperatedReply::Bool)
@@ -1305,7 +1305,7 @@ fn leader_prepare_cancel_broadcast_and_multi_peer_fail_fast() {
         let address = listener.endpoint().to_string();
 
         let op_modules = Arc::clone(&peer_modules);
-        let peer_operate: Operate = Box::new(move |operation| match operation {
+        let peer_operate: Operate = std::sync::Arc::new(move |operation| match operation {
             DataOperation::AwaitModules { generation } => op_modules
                 .await_staged(generation)
                 .map(OperatedReply::Bool)

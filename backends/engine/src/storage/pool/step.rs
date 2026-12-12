@@ -30,6 +30,70 @@ use super::layout::{CacheLayout, MAX_ALIGN};
 /// demand-page allocation and zeroing latency.
 pub(crate) const STEP_CHUNK_SLOTS: u32 = 8;
 
+/// The step-page chunks of a worker group's request slots that every rank of the group maps.
+///
+/// Each chunk is mapped and released on its own, so the mapped chunks form any set, not only a
+/// leading run: a leaving epoch gives a chunk back once the last request whose slot row lies in
+/// it left, and a new epoch maps the chunks the slot rows of its continued requests lie in. A
+/// request slot is backed when its chunk is mapped; a group of no step pages backs every slot.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StepChunks {
+    /// Request slots per chunk; `0` for a group whose ranks keep no step pages, every slot of
+    /// which is backed.
+    pub(crate) slots_per_chunk: u32,
+    /// The chunks of the group's step pages, mapped or not.
+    pub(crate) total: u32,
+    /// The chunks every rank of the group maps, by index.
+    pub(crate) mapped: std::collections::BTreeSet<u32>,
+}
+
+impl StepChunks {
+    /// The chunks of a group whose ranks keep no step pages: every slot is backed.
+    pub(crate) fn unchunked() -> Self {
+        Self::default()
+    }
+
+    /// The chunk 1-based request slot `slot` keeps its spare pages in; `None` for a group of no
+    /// step pages, or for slot `0`, which names no slot.
+    pub(crate) fn chunk_of(&self, slot: u32) -> Option<u32> {
+        (self.slots_per_chunk > 0 && slot > 0).then(|| (slot - 1) / self.slots_per_chunk)
+    }
+
+    /// Whether every rank of the group maps the spare pages of 1-based request slot `slot`.
+    pub(crate) fn backs(&self, slot: u32) -> bool {
+        self.chunk_of(slot)
+            .is_none_or(|chunk| self.mapped.contains(&chunk))
+    }
+
+    /// The leading request slots the mapped chunks back without a gap, `u32::MAX` for a group of
+    /// no step pages: the most rows the group's `slots` region may give new owners, since the
+    /// buffer pool places a new owner on any row of the region.
+    pub(crate) fn leading_slots(&self) -> u32 {
+        if self.slots_per_chunk == 0 {
+            return u32::MAX;
+        }
+        let leading = (0..self.total)
+            .take_while(|chunk| self.mapped.contains(chunk))
+            .count() as u32;
+        leading.saturating_mul(self.slots_per_chunk)
+    }
+
+    /// The chunks both `self` and `other` map: what every rank of two parts of a group maps.
+    pub(crate) fn meet(self, other: &Self) -> Self {
+        if self.slots_per_chunk == 0 {
+            return other.clone();
+        }
+        if other.slots_per_chunk == 0 {
+            return self;
+        }
+        Self {
+            slots_per_chunk: self.slots_per_chunk,
+            total: self.total.min(other.total),
+            mapped: self.mapped.intersection(&other.mapped).copied().collect(),
+        }
+    }
+}
+
 /// How many step pages the rank keeps.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StepCounts {
@@ -221,46 +285,22 @@ impl StepPages {
         lengths
     }
 
-    /// Number of leading chunks required so 1-based request slot `slot` (`1..=slots`) has all of
-    /// its spare pages across every layer field mapped.
-    pub(crate) fn chunks_for_slot(&self, slot: u32) -> usize {
+    /// Request slots per chunk; `0` when the step pages are not partitioned by slot.
+    pub(crate) fn chunk_slots(&self) -> u32 {
+        self.chunk_slots
+    }
+
+    /// The chunk 1-based request slot `slot` keeps every spare page of every layer field in;
+    /// `None` for slot `0` or for step pages of no chunk. Step pages not partitioned by slot lie
+    /// in one chunk, which every slot needs.
+    pub(crate) fn chunk_of_slot(&self, slot: u32) -> Option<usize> {
         if self.chunks.is_empty() || slot == 0 {
-            return 0;
+            return None;
         }
         if self.chunk_slots == 0 {
-            return self.chunks.len();
+            return Some(0);
         }
-        let zero_based = slot - 1;
-        ((zero_based / self.chunk_slots) as usize + 1).min(self.chunks.len())
-    }
-
-    /// Number of leading 1-based request slots covered when `mapped_chunks` leading chunks are
-    /// mapped (`u32::MAX` when unchunked and mapped).
-    pub(crate) fn mapped_slots(&self, mapped_chunks: usize) -> u32 {
-        if self.chunks.is_empty() {
-            return u32::MAX;
-        }
-        if self.chunk_slots == 0 {
-            return if mapped_chunks >= self.chunks.len() {
-                u32::MAX
-            } else {
-                0
-            };
-        }
-        self.chunks
-            .iter()
-            .take(mapped_chunks)
-            .map(|chunk| chunk.slot_count)
-            .sum()
-    }
-
-    /// Exclusive arena byte offset covered when `mapped_chunks` leading chunks are mapped.
-    #[cfg(test)]
-    pub(crate) fn mapped_end(&self, mapped_chunks: usize) -> u64 {
-        if mapped_chunks == 0 || self.chunks.is_empty() {
-            return self.range.0;
-        }
-        self.chunks[mapped_chunks.min(self.chunks.len()) - 1].end()
+        Some((((slot - 1) / self.chunk_slots) as usize).min(self.chunks.len() - 1))
     }
 
     /// The first `pages` spare pages of each layer field, `[fields, pages]` byte offsets, layer
@@ -377,12 +417,11 @@ mod tests {
         assert_eq!(pages.chunk_lengths(), vec![3 << 20]);
     }
 
-    /// Chunk-of-slots-major layout places every field of every slot inside its own 2 MiB-aligned
-    /// chunk so mapping any leading chunk prefix `[0..k)` yields a contiguous mapped VA prefix
-    /// covering all fields of slots `1..=mapped_slots` while every higher slot lies at or past
-    /// `mapped_end`.
+    /// Chunk-of-slots-major layout places every spare page of every field of a slot inside the
+    /// slot's own 2 MiB-aligned chunk, so a chunk maps and releases on its own: the pages of the
+    /// slots of each chunk lie in that chunk alone, and no two pages overlap.
     #[test]
-    fn chunked_step_pages_keep_slots_contiguous_per_chunk_and_non_overlapping() {
+    fn chunked_step_pages_keep_each_slot_inside_its_own_chunk() {
         let layout = layout();
         let slots = 20u32;
         let spares_per_slot = 3u32;
@@ -409,24 +448,21 @@ mod tests {
             pages.bytes(),
             "chunk lengths sum exactly to total reserved bytes"
         );
-        assert_eq!(pages.chunks_for_slot(0), 0);
-        assert_eq!(pages.chunks_for_slot(1), 1);
-        assert_eq!(pages.chunks_for_slot(8), 1);
-        assert_eq!(pages.chunks_for_slot(9), 2);
-        assert_eq!(pages.chunks_for_slot(16), 2);
-        assert_eq!(pages.chunks_for_slot(17), 3);
-        assert_eq!(pages.chunks_for_slot(20), 3);
+        assert_eq!(pages.chunk_of_slot(0), None);
+        assert_eq!(pages.chunk_of_slot(1), Some(0));
+        assert_eq!(pages.chunk_of_slot(8), Some(0));
+        assert_eq!(pages.chunk_of_slot(9), Some(1));
+        assert_eq!(pages.chunk_of_slot(16), Some(1));
+        assert_eq!(pages.chunk_of_slot(17), Some(2));
+        assert_eq!(pages.chunk_of_slot(20), Some(2));
 
         let spares = pages.spares(&layout, total_pages).unwrap();
         assert_eq!(spares.len(), layout.fields.len() * total_pages as usize);
-
-        // Verify alignment, non-overlap, and strict chunk containment for every (field, slot, spare).
         let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(spares.len());
         for (f, field) in layout.fields.iter().enumerate() {
             for slot_1based in 1..=slots {
                 let s = slot_1based - 1;
-                let required_chunks = pages.chunks_for_slot(slot_1based);
-                let chunk = &pages.chunks()[required_chunks - 1];
+                let chunk = &pages.chunks()[pages.chunk_of_slot(slot_1based).unwrap()];
                 for r in 0..spares_per_slot {
                     let page_idx = s * spares_per_slot + r;
                     let off = spares[f * total_pages as usize + page_idx as usize] as u64;
@@ -444,32 +480,40 @@ mod tests {
         for pair in ranges.windows(2) {
             assert!(pair[0].1 <= pair[1].0, "overlapping spare pages: {pair:?}");
         }
+    }
 
-        // Prefix mapping invariant: with `k` chunks mapped, every slot `<= mapped_slots(k)` lies
-        // strictly below `mapped_end(k)` and every slot `> mapped_slots(k)` lies at or above it.
-        for k in 1..=pages.chunks().len() {
-            let mapped_slots = pages.mapped_slots(k);
-            let mapped_end = pages.mapped_end(k);
-            for (f, field) in layout.fields.iter().enumerate() {
-                for slot_1based in 1..=slots {
-                    let s = slot_1based - 1;
-                    for r in 0..spares_per_slot {
-                        let page_idx = s * spares_per_slot + r;
-                        let off = spares[f * total_pages as usize + page_idx as usize] as u64;
-                        if slot_1based <= mapped_slots {
-                            assert!(off + field.bytes <= mapped_end);
-                        } else {
-                            assert!(off >= mapped_end);
-                        }
-                    }
-                }
-            }
-        }
+    /// A group's mapped chunks back exactly the slots that lie in them, wherever the chunks lie;
+    /// the slots a new owner may take are the leading run of mapped chunks.
+    #[test]
+    fn mapped_chunks_back_their_own_slots_and_lead_only_without_a_gap() {
+        let chunks = StepChunks {
+            slots_per_chunk: 8,
+            total: 4,
+            mapped: std::collections::BTreeSet::from([0, 2]),
+        };
+        assert!(chunks.backs(1) && chunks.backs(8));
+        assert!(!chunks.backs(9) && !chunks.backs(16));
+        assert!(chunks.backs(17) && chunks.backs(24));
+        assert!(!chunks.backs(25));
+        assert_eq!(chunks.leading_slots(), 8);
+
+        let other = StepChunks {
+            slots_per_chunk: 8,
+            total: 4,
+            mapped: std::collections::BTreeSet::from([1, 2]),
+        };
+        assert_eq!(
+            chunks.clone().meet(&other).mapped,
+            std::collections::BTreeSet::from([2])
+        );
+        assert!(StepChunks::unchunked().backs(1000));
+        assert_eq!(StepChunks::unchunked().leading_slots(), u32::MAX);
+        assert_eq!(StepChunks::unchunked().meet(&chunks), chunks);
     }
 
     /// Validates multi-layer recurrent + conv chunked step-page layout (`slots = 128`,
     /// `spares = 3`, 30×(`48 KiB` conv + `2 MiB` recurrent)): 16 VMM-aligned chunks where mapping
-    /// only chunk 0 defers 15/16 of the reserved step-page footprint.
+    /// only one chunk defers 15/16 of the reserved step-page footprint.
     #[test]
     fn multi_layer_recurrent_chunked_step_pages_bounds_initial_prefix_footprint() {
         let layout = multi_layer_recurrent_layout();

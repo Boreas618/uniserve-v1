@@ -3,6 +3,7 @@ use crate::executor::messages::{
     FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, ToPeer,
 };
 use crate::executor::peers::{Liveness, accept, register};
+use crate::storage::pool::StepChunks;
 use crate::storage::pool::info::{CacheSegment, SegmentReach};
 use std::thread::JoinHandle;
 use storage::StorageTag;
@@ -692,18 +693,17 @@ fn dual_vmm_two_phase_helper_releases_cache_lock_during_vmm_work() {
     assert_eq!(guard.rolled_back, 1);
 }
 
-/// `planned_background_step_chunks` pre-maps every trailing step-page chunk that fits in live
-/// `quota` and `free` memory (including while another epoch coexists with `room.elsewhere > 0`
-/// and when recovering from `mapped == 0`), and stops cleanly when quota or free room is
-/// exhausted.
+/// `fitting_step_chunks` picks the lowest unmapped step-page chunks, wherever the mapped ones
+/// lie, that fit together in live `quota` and `free` memory (also while another epoch coexists
+/// with `room.elsewhere > 0`), and stops cleanly when quota or free room is exhausted.
 #[test]
-fn planned_background_step_chunks_premaps_all_fitting_chunks_with_or_without_coexistence() {
+fn fitting_step_chunks_picks_the_lowest_unmapped_chunks_that_fit_with_or_without_coexistence() {
     let chunk = 1_545_601_024_u64;
     let lengths = vec![chunk; 16];
+    let unmapped_from = |first: usize| (first..lengths.len()).collect::<Vec<_>>();
 
-    // Coexisting (`elsewhere > 0`): still pre-maps chunks fitting in live `quota` and `free`
-    // (never dipping into `elsewhere` since `room.holds(next_bytes, 0)` enforces live headroom),
-    // because worker hot paths never map step pages on demand.
+    // Coexisting (`elsewhere > 0`): still maps the chunks fitting in live `quota` and `free`,
+    // never dipping into `elsewhere`, because worker hot paths never map step pages on demand.
     let coexisting_tight = Room {
         quota: 2 * chunk + chunk / 2,
         quota_deficit: 0,
@@ -711,12 +711,18 @@ fn planned_background_step_chunks_premaps_all_fitting_chunks_with_or_without_coe
         elsewhere: 20 * chunk,
     };
     assert_eq!(
-        segments::planned_background_step_chunks(1, &lengths, coexisting_tight),
-        (3, 2 * chunk)
+        segments::fitting_step_chunks(&unmapped_from(1), &lengths, coexisting_tight),
+        (vec![1, 2], 2 * chunk)
     );
     assert_eq!(
-        segments::planned_background_step_chunks(0, &lengths, coexisting_tight),
-        (2, 2 * chunk)
+        segments::fitting_step_chunks(&unmapped_from(0), &lengths, coexisting_tight),
+        (vec![0, 1], 2 * chunk)
+    );
+    // The unmapped chunks need not be a trailing run: those an epoch gave back between mapped
+    // ones are picked lowest first.
+    assert_eq!(
+        segments::fitting_step_chunks(&[1, 4, 6], &lengths, coexisting_tight),
+        (vec![1, 4], 2 * chunk)
     );
 
     let coexisting_exhausted = Room {
@@ -726,11 +732,11 @@ fn planned_background_step_chunks_premaps_all_fitting_chunks_with_or_without_coe
         elsewhere: 20 * chunk,
     };
     assert_eq!(
-        segments::planned_background_step_chunks(0, &lengths, coexisting_exhausted),
-        (0, 0)
+        segments::fitting_step_chunks(&unmapped_from(0), &lengths, coexisting_exhausted),
+        (Vec::new(), 0)
     );
 
-    // Solo (`elsewhere == 0`): maps every trailing chunk fitting in `room`, honoring `quota`,
+    // Solo (`elsewhere == 0`): maps every unmapped chunk fitting in `room`, honoring `quota`,
     // `quota_deficit`, and `free`.
     let solo_partial = Room {
         quota: 3 * chunk + chunk / 2,
@@ -739,8 +745,8 @@ fn planned_background_step_chunks_premaps_all_fitting_chunks_with_or_without_coe
         elsewhere: 0,
     };
     assert_eq!(
-        segments::planned_background_step_chunks(1, &lengths, solo_partial),
-        (4, 3 * chunk)
+        segments::fitting_step_chunks(&unmapped_from(1), &lengths, solo_partial),
+        (vec![1, 2, 3], 3 * chunk)
     );
 
     let solo_deficit = Room {
@@ -750,8 +756,8 @@ fn planned_background_step_chunks_premaps_all_fitting_chunks_with_or_without_coe
         elsewhere: 0,
     };
     assert_eq!(
-        segments::planned_background_step_chunks(1, &lengths, solo_deficit),
-        (1, 0)
+        segments::fitting_step_chunks(&unmapped_from(1), &lengths, solo_deficit),
+        (Vec::new(), 0)
     );
 
     let solo_full = Room {
@@ -761,44 +767,64 @@ fn planned_background_step_chunks_premaps_all_fitting_chunks_with_or_without_coe
         elsewhere: 0,
     };
     assert_eq!(
-        segments::planned_background_step_chunks(1, &lengths, solo_full),
-        (16, 15 * chunk)
+        segments::fitting_step_chunks(&unmapped_from(1), &lengths, solo_full),
+        (unmapped_from(1), 15 * chunk)
     );
 }
 
+/// Mapping step-page chunks asks exactly the peers holding ranks of the groups named, each to map
+/// those chunks, and succeeds once every one of them did.
 #[test]
-fn release_step_pages_fans_out_to_all_peers_and_joins_freed_devices() {
+fn map_step_chunks_asks_the_peers_of_the_groups_to_map_those_chunks() {
+    let mapped = |operation: &DataOperation| {
+        assert!(matches!(operation, DataOperation::MapStepChunks { .. }));
+        OperatedReply::Unit
+    };
+    let operated = over(
+        vec![
+            peer(1, vec![GroupId(0)], mapped),
+            peer(3, vec![GroupId(1)], mapped),
+            peer(5, vec![GroupId(1)], mapped),
+        ],
+        |binding| binding.map_step_chunks(&[GroupId(1)], &[3, 6]).unwrap(),
+    );
+    let asked = DataOperation::MapStepChunks {
+        groups: vec![GroupId(1)],
+        chunks: vec![3, 6],
+    };
+    assert_eq!(operated, [vec![], vec![asked.clone()], vec![asked]]);
+}
+
+/// Releasing step-page chunks asks exactly the peers holding ranks of the groups named, and
+/// answers with the devices each of them freed memory on and the most bytes freed on one device.
+#[test]
+fn release_step_chunks_asks_the_peers_of_the_groups_and_joins_freed_devices() {
     let released_reply = |devices: Vec<u32>, bytes: u64| {
         move |operation: &DataOperation| {
-            assert_eq!(*operation, DataOperation::ReleaseStepPages);
+            assert!(matches!(operation, DataOperation::ReleaseStepChunks { .. }));
             OperatedReply::StepReleased {
                 devices: devices.clone(),
                 bytes,
             }
         }
     };
-    let (released, bytes) = {
-        let mut out = None;
-        let operated = over(
-            vec![
-                peer(1, vec![GroupId(0)], released_reply(vec![0, 1], 24 << 30)),
-                peer(3, vec![GroupId(1)], released_reply(vec![2, 3], 24 << 30)),
-            ],
-            |binding| {
-                out = Some(binding.release_step_pages().unwrap());
-            },
-        );
-        assert_eq!(
-            operated,
-            [
-                [DataOperation::ReleaseStepPages],
-                [DataOperation::ReleaseStepPages],
-            ]
-        );
-        out.unwrap()
+    let mut out = None;
+    let operated = over(
+        vec![
+            peer(1, vec![GroupId(0)], released_reply(vec![0, 1], 3 << 20)),
+            peer(3, vec![GroupId(1)], released_reply(vec![2, 3], 5 << 20)),
+            peer(5, vec![GroupId(0)], released_reply(vec![4], 4 << 20)),
+        ],
+        |binding| out = Some(binding.release_step_chunks(&[GroupId(0)], &[2, 5]).unwrap()),
+    );
+    let asked = DataOperation::ReleaseStepChunks {
+        groups: vec![GroupId(0)],
+        chunks: vec![2, 5],
     };
-    assert_eq!(bytes, 24 << 30);
-    assert_eq!(released, vec![(Some(1), vec![0, 1]), (Some(3), vec![2, 3])]);
+    assert_eq!(operated, [vec![asked.clone()], vec![], vec![asked]]);
+    let (released, bytes) = out.unwrap();
+    assert_eq!(released, vec![(Some(1), vec![0, 1]), (Some(5), vec![4])]);
+    assert_eq!(bytes, 4 << 20);
 }
 
 /// `release_free_slabs_on_runtime` returns parked free physical slabs in `SlabPool` back to the
@@ -856,67 +882,69 @@ fn release_free_slabs_on_runtime_reclaims_parked_slabs_and_preserves_live_leases
     assert_eq!(pool.stats(dev0).free_bytes, slab_u64);
 }
 
-/// Multi-host regression for P0-1 (`WeightBinding::mapped_step_slots`):
-/// 1. Across multi-host TP peers holding the same group (`GroupId(0)`), returns the minimum
-///    mapped step-slot ceiling (`8`, not `128` or `u32::MAX`) so a quota-constrained peer never
-///    receives a batch slot past its pre-mapped chunks.
-/// 2. For a multi-host DP group whose ranks reside solely on a remote peer (`GroupId(1)`, zero
-///    local ranks on head), queries ONLY that peer and returns `0` after `release_step_pages()`
-///    (never `u32::MAX`), while returning `u32::MAX` only when every peer has no chunked step
-///    pages.
+/// The step-page chunks of a group are those every rank of it maps, wherever the ranks lie: a
+/// group spread over several peers maps the chunks all of them map, a group whose ranks all lie
+/// on one peer maps that peer's chunks (none at all, which bounds its new owners to no row), and
+/// a group whose ranks keep no step pages backs every slot.
 #[test]
-fn mapped_step_slots_fans_out_to_relevant_peers_and_takes_global_minimum() {
-    let reply_for = |slots: u32| {
+fn step_chunks_are_those_every_rank_of_the_groups_maps() {
+    let stating = |chunks: StepChunks| {
         move |operation: &DataOperation| {
-            assert!(matches!(operation, DataOperation::MappedStepSlots { .. }));
-            OperatedReply::Count(slots)
+            assert!(matches!(operation, DataOperation::StepChunks { .. }));
+            OperatedReply::StepChunks(chunks.clone())
         }
     };
+    let chunked = |mapped: &[u32]| StepChunks {
+        slots_per_chunk: 8,
+        total: 8,
+        mapped: mapped.iter().copied().collect(),
+    };
 
-    // Case 1: multi-host TP (`GroupId(0)` across peer 1 = 128 slots, peer 2 = 8 slots) plus
-    // remote-only DP (`GroupId(1)` solely on peer 3 = 0 slots after release).
-    let mut tp_min = None;
-    let mut remote_dp = None;
+    let mut spread = None;
+    let mut remote_only = None;
     let operated = over(
         vec![
-            peer(1, vec![GroupId(0)], reply_for(128)),
-            peer(4, vec![GroupId(0)], reply_for(8)),
-            peer(8, vec![GroupId(1)], reply_for(0)),
+            peer(1, vec![GroupId(0)], stating(chunked(&[0, 1, 2, 5]))),
+            peer(4, vec![GroupId(0)], stating(chunked(&[0, 1, 3, 5]))),
+            peer(8, vec![GroupId(1)], stating(chunked(&[]))),
         ],
         |binding| {
-            tp_min = Some(binding.mapped_step_slots(&[GroupId(0)]).unwrap());
-            remote_dp = Some(binding.mapped_step_slots(&[GroupId(1)]).unwrap());
+            spread = Some(binding.step_chunks(&[GroupId(0)]).unwrap());
+            remote_only = Some(binding.step_chunks(&[GroupId(1)]).unwrap());
         },
     );
-    assert_eq!(tp_min, Some(8));
-    assert_eq!(remote_dp, Some(0));
+    assert_eq!(spread, Some(chunked(&[0, 1, 5])));
+    assert_eq!(spread.map(|chunks| chunks.leading_slots()), Some(16));
+    assert_eq!(remote_only, Some(chunked(&[])));
+    assert_eq!(remote_only.map(|chunks| chunks.leading_slots()), Some(0));
     assert_eq!(
         operated,
         [
-            vec![DataOperation::MappedStepSlots {
+            vec![DataOperation::StepChunks {
                 groups: vec![GroupId(0)],
             }],
-            vec![DataOperation::MappedStepSlots {
+            vec![DataOperation::StepChunks {
                 groups: vec![GroupId(0)],
             }],
-            vec![DataOperation::MappedStepSlots {
+            vec![DataOperation::StepChunks {
                 groups: vec![GroupId(1)],
             }],
         ]
     );
 
-    // Case 2: unchunked deployment (every peer reports `u32::MAX`) stays unbounded (`u32::MAX`).
     let mut unchunked = None;
     let _ = over(
         vec![
-            peer(1, vec![GroupId(0)], reply_for(u32::MAX)),
-            peer(2, vec![GroupId(0)], reply_for(u32::MAX)),
+            peer(1, vec![GroupId(0)], stating(StepChunks::unchunked())),
+            peer(2, vec![GroupId(0)], stating(StepChunks::unchunked())),
         ],
-        |binding| {
-            unchunked = Some(binding.mapped_step_slots(&[GroupId(0)]).unwrap());
-        },
+        |binding| unchunked = Some(binding.step_chunks(&[GroupId(0)]).unwrap()),
     );
-    assert_eq!(unchunked, Some(u32::MAX));
+    assert_eq!(unchunked, Some(StepChunks::unchunked()));
+    assert_eq!(
+        unchunked.map(|chunks| chunks.leading_slots()),
+        Some(u32::MAX)
+    );
 }
 
 /// Regression for `#2211` P0-2 and P0-3a:
@@ -1126,7 +1154,7 @@ fn cross_host_and_rollback_errors_preserve_fatal_partial_unmap_over_non_fatal() 
         ],
         |binding| {
             let err = binding
-                .release_step_pages()
+                .release_step_chunks(&[GroupId(0)], &[0])
                 .expect_err("peer 2 fatal error must surface");
             assert!(
                 err.is_partial_unmap(),
