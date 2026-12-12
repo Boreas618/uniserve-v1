@@ -182,7 +182,7 @@ fn a_quiescing_control_operation_flushes_pending_table_clears_before_running() {
         &workers[0]
             .control(
                 "detaching the cache's segments",
-                Box::new(move |_| {
+                Box::new(move |_, _| {
                     control_log
                         .lock()
                         .unwrap()
@@ -288,7 +288,7 @@ fn completed_is_the_smallest_ended_sequence_over_the_ranks_and_passes_no_batch_r
     let second = route.submit(reading(2, 2)).unwrap();
     assert_eq!(in_flight.recv_timeout(LONG), Ok(2));
     let third = route.submit(reading(3, 2)).unwrap();
-    output_of(&workers[0].control("fence", Box::new(|_| Ok(()))).unwrap());
+    output_of(&workers[0].control("fence", Box::new(|_, _| Ok(()))).unwrap());
     assert_eq!(word(), 1, "completed passed a batch that has not ended");
     assert_eq!(sequences.completed(), 1);
 
@@ -898,7 +898,7 @@ fn passing_rank_waits_for_single_rank_batch_before_collective_but_not_for_anothe
     let sub3 = route.submit(alone_on(3, 0)).unwrap();
     let sub4 = route.submit(alone_on(4, 1)).unwrap();
     assert_eq!(entered_rx.recv_timeout(LONG).unwrap(), 3);
-    output_of(&workers[1].control("fence", Box::new(|_| Ok(()))).unwrap());
+    output_of(&workers[1].control("fence", Box::new(|_, _| Ok(()))).unwrap());
     assert!(
         entries(&log)
             .iter()
@@ -977,7 +977,7 @@ impl HeldArena {
             ContextLayout::appended_planes("kv", (0, 0), 1, vec![field("keys"), field("values")]);
         let layout = Arc::new(CacheLayout::new(&[keys], 64, DType::BF16).unwrap());
         assert_eq!(layout.appended().next().unwrap().1.align, PAGE_BYTES);
-        let granularity = platform::DeviceAllocation::granularity(device).unwrap() as u64;
+        let granularity = platform::DeviceAllocation::granularity(background, device).unwrap() as u64;
         let config = KvCacheConfig {
             layout,
             units: 8,
@@ -990,6 +990,7 @@ impl HeldArena {
             write_protection: proto::config::WriteProtection::Off,
         };
         let cache = KvStorage::open(
+            background,
             config,
             (device, &[], 1),
             &crate::storage::exclusive::LocalStorage::default(),
@@ -1006,7 +1007,7 @@ impl HeldArena {
 
         Self {
             stream,
-            flag: Arc::new(platform::DeviceAllocation::linear(device, 4).unwrap()),
+            flag: Arc::new(platform::DeviceAllocation::linear(background, device, 4).unwrap()),
             cache: Arc::new(Mutex::new(cache)),
             base,
         }
@@ -1036,7 +1037,7 @@ impl HeldArena {
         let mut bytes = vec![0_u8; PAGE_BYTES as usize];
         self.stream.synchronize().unwrap();
         let page = self.base.slice(index * PAGE_BYTES, PAGE_BYTES).unwrap();
-        platform::copy_to_host(&mut bytes, &page, &self.stream).unwrap();
+        platform::copy_to_host(background, &mut bytes, &page, &self.stream).unwrap();
         bytes
     }
 
@@ -1087,6 +1088,7 @@ fn carry_a_held_move(batch: ScheduleOutput) -> (Submission, bool, Vec<u8>) {
     let watermark = Watermark::new(GROUP, 1, Vec::new());
     let tables = PageTable::new(GROUP, &[(DEVICE, PAGE_BYTES)], &[0; 4]);
     let worker = Worker::spawn(
+        background,
         Some(platform::DeviceId(0)),
         vec![Box::new(runner)],
         Arc::clone(&kernels),
