@@ -359,8 +359,39 @@ struct Problem {
   int64_t input_batch_stride;
   int64_t weight_batch_stride;
   int64_t out_batch_stride;
+
+  bool operator==(const Problem& other) const {
+    return library == other.library && m == other.m && n == other.n && k == other.k &&
+           input_row_stride == other.input_row_stride &&
+           weight_row_stride == other.weight_row_stride &&
+           out_row_stride == other.out_row_stride && workspace_bytes == other.workspace_bytes &&
+           batch_count == other.batch_count && input_batch_stride == other.input_batch_stride &&
+           weight_batch_stride == other.weight_batch_stride &&
+           out_batch_stride == other.out_batch_stride;
+  }
 };
 static_assert(sizeof(Problem) == 12 * sizeof(int64_t), "a problem's bytes hold no padding");
+
+struct ProblemHash {
+  size_t operator()(const Problem& problem) const {
+    size_t hash = static_cast<size_t>(problem.library);
+    const int64_t values[] = {problem.m,
+                              problem.n,
+                              problem.k,
+                              problem.input_row_stride,
+                              problem.weight_row_stride,
+                              problem.out_row_stride,
+                              problem.workspace_bytes,
+                              problem.batch_count,
+                              problem.input_batch_stride,
+                              problem.weight_batch_stride,
+                              problem.out_batch_stride};
+    for (int64_t value : values) {
+      hash ^= static_cast<size_t>(value) + 0x9e3779b97f4a7c15ull + (hash << 6) + (hash >> 2);
+    }
+    return hash;
+  }
+};
 
 /// The key of a matmul: everything about a launch that changes cuBLASLt's
 /// choice. The rows `m` is part of it because the heuristic's result depends
@@ -423,13 +454,23 @@ size_t batched_span_bytes(int64_t batch_count, int64_t batch_stride, int64_t row
   return static_cast<size_t>((batch_elems + matrix_elems) * dtype_bytes(dtype));
 }
 
-/// Process-wide mutex serializing cold `hlse_gemm::plan` driver work (`fastest`'s `time_graphed`
-/// stream capture and cuBLASLt's one-time lazy kernel load run) across concurrent device-planning
-/// threads so `cudaStreamBeginCapture` never races another thread's cuBLASLt driver module load or
-/// duplicates an 8-candidate sweep for the same unseen shape. Never touched on hot cached launches.
+/// Process-wide mutex serializing cold `hlse_gemm::plan` GPU driver work (`fastest`'s
+/// `time_graphed` stream capture and cuBLASLt's one-time lazy kernel load run) across concurrent
+/// device-planning threads so `cudaStreamBeginCapture` never races another thread's cuBLASLt
+/// driver module load or duplicates an 8-candidate sweep for the same unseen shape. Never held
+/// across selection-table filesystem I/O (`table->find` / `table->agree`) and never touched on
+/// hot cached launches or `hlse_gemm::run`.
 std::mutex& plan_driver_mutex() {
   static std::mutex mutex;
   return mutex;
+}
+
+/// In-process cache of algorithms already timed by `fastest()` under `plan_driver_mutex()`, so
+/// sibling device-planning threads reuse the measured proposal immediately without waiting on
+/// shared-filesystem `table->agree()` I/O or duplicating an 8-candidate GPU sweep.
+std::unordered_map<Problem, cublasLtMatmulAlgo_t, ProblemHash>& proposed_algorithms() {
+  static std::unordered_map<Problem, cublasLtMatmulAlgo_t, ProblemHash> cache;
+  return cache;
 }
 
 /// The matmul cache. A matmul is built once per shape and device and then
@@ -790,17 +831,29 @@ class MatmulCache {
     }
     if (found == 0) {
       if (valid_count > 1 && sample.operation != nullptr) {
-        std::unique_lock<std::mutex> plan_lock(plan_driver_mutex(), std::defer_lock);
         if (sample.serialize_driver) {
-          plan_lock.lock();
-          found = table->find(table->handle, problem_bytes, sizeof(problem),
-                              reinterpret_cast<uint8_t*>(&algorithm), sizeof(algorithm), message);
-          if (found < 0) {
-            *error = std::string("reading the selection of the product: ") + message;
-            return false;
+          std::lock_guard<std::mutex> plan_lock(plan_driver_mutex());
+          auto& proposed_cache = proposed_algorithms();
+          auto existing = proposed_cache.find(problem);
+          if (existing != proposed_cache.end()) {
+            algorithm = existing->second;
+          } else {
+            if (sample.scratch_input != nullptr && sample.scratch_input_bytes > 0 &&
+                sample.scratch_zeroed != nullptr && !*sample.scratch_zeroed) {
+              const cudaError_t cleared =
+                  cudaMemsetAsync(sample.scratch_input, 0, sample.scratch_input_bytes, stream);
+              if (cleared != cudaSuccess) {
+                *error = std::string("zeroing the planned input: ") + cudaGetErrorString(cleared);
+                return false;
+              }
+              *sample.scratch_zeroed = true;
+            }
+            const int proposed = fastest(handle, matmul, sample, valid, valid_count, stream);
+            *timed = valid_count;
+            algorithm = valid[proposed].algo;
+            proposed_cache.emplace(problem, algorithm);
           }
-        }
-        if (found == 0) {
+        } else {
           if (sample.scratch_input != nullptr && sample.scratch_input_bytes > 0 &&
               sample.scratch_zeroed != nullptr && !*sample.scratch_zeroed) {
             const cudaError_t cleared =
@@ -814,21 +867,20 @@ class MatmulCache {
           const int proposed = fastest(handle, matmul, sample, valid, valid_count, stream);
           *timed = valid_count;
           algorithm = valid[proposed].algo;
-          if (table->agree(table->handle, problem_bytes, sizeof(problem),
-                           reinterpret_cast<uint8_t*>(&algorithm), sizeof(algorithm),
-                           message) != 0) {
-            *error = std::string("agreeing on the selection of the product: ") + message;
-            return false;
-          }
         }
       } else {
         algorithm = valid[0].algo;
-        if (table->agree(table->handle, problem_bytes, sizeof(problem),
-                         reinterpret_cast<uint8_t*>(&algorithm), sizeof(algorithm),
-                         message) != 0) {
-          *error = std::string("agreeing on the selection of the product: ") + message;
-          return false;
-        }
+      }
+      // Publish/agree outside `plan_driver_mutex()` so shared-filesystem `publish_selection` /
+      // `read_selection` I/O never stalls sibling device-planning threads.
+      if (table->agree(table->handle, problem_bytes, sizeof(problem),
+                       reinterpret_cast<uint8_t*>(&algorithm), sizeof(algorithm), message) != 0) {
+        *error = std::string("agreeing on the selection of the product: ") + message;
+        return false;
+      }
+      if (sample.serialize_driver) {
+        std::lock_guard<std::mutex> plan_lock(plan_driver_mutex());
+        proposed_algorithms()[problem] = algorithm;
       }
     }
 
@@ -1118,6 +1170,10 @@ extern "C" void hlse_unload() {
   matmuls().clear();
   handles().clear();
   loaded().clear();
+  {
+    std::lock_guard<std::mutex> plan_lock(plan_driver_mutex());
+    proposed_algorithms().clear();
+  }
   selection_table.store(nullptr, std::memory_order_release);
 }
 

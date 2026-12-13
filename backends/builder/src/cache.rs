@@ -256,6 +256,56 @@ impl Cache {
         Ok(None)
     }
 
+    /// Reads all published kernel selection files for `module` across `read_only` roots followed
+    /// by `writable`, skipping temporary staging files and any problem names for which
+    /// `should_skip` returns `true`.
+    ///
+    /// Used strictly outside quiescent serving windows to warm in-memory selection caches without
+    /// touching the filesystem inside a quiescent window.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::WorkspacePath`] when `module` is not a single path component;
+    /// [`Error::Io`] when an existing selection directory or file cannot be read.
+    pub fn read_module_selections(
+        read_only: &[PathBuf],
+        writable: &Path,
+        module: &str,
+        mut should_skip: impl FnMut(&str) -> bool,
+    ) -> Result<Vec<(String, Vec<u8>)>> {
+        validate_component(module)?;
+        let mut loaded = Vec::new();
+        for root in read_only
+            .iter()
+            .map(PathBuf::as_path)
+            .chain(std::iter::once(writable))
+        {
+            let dir = root.join(module);
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(Error::io(&dir, error)),
+            };
+            for entry in entries {
+                let entry = entry.map_err(|error| Error::io(&dir, error))?;
+                let file_name = entry.file_name();
+                let Some(name) = file_name.to_str() else {
+                    continue;
+                };
+                if name.starts_with('.') || should_skip(name) {
+                    continue;
+                }
+                let path = entry.path();
+                match std::fs::read(&path) {
+                    Ok(bytes) => loaded.push((name.to_owned(), bytes)),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(Error::io(&path, error)),
+                }
+            }
+        }
+        Ok(loaded)
+    }
+
     /// Atomically publishes `proposal` as the kernel selection `(module, name)` under `writable`
     /// via fsynced temp file + `hard_link`, returning the first-published winner's bytes.
     ///
@@ -272,8 +322,13 @@ impl Cache {
         validate_component(module)?;
         validate_component(name)?;
         let directory = writable.join(module);
-        std::fs::create_dir_all(&directory).map_err(|error| Error::io(&directory, error))?;
         let path = directory.join(name);
+        match std::fs::read(&path) {
+            Ok(existing) => return Ok(existing),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Error::io(&path, error)),
+        }
+        std::fs::create_dir_all(&directory).map_err(|error| Error::io(&directory, error))?;
         let tag = seal::unique_tag().map_err(|error| Error::io(&path, error))?;
         let staged = directory.join(format!("{TEMPORARY}{tag}"));
 
