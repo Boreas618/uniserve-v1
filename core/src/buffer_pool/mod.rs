@@ -76,9 +76,9 @@ pub use state::{
 };
 pub use types::{ClientId, Memories, QueueId, Validity};
 
-pub(crate) use invariants::sync_immutable_partners;
 #[cfg(verus_keep_ghost)]
 pub(crate) use invariants::*;
+pub(crate) use invariants::{ReadSets, sync_immutable_partners};
 #[cfg(verus_keep_ghost)]
 pub use invariants::{
     borrow_released_frame, borrower_gone_frame, borrows_preserved, borrows_unchanged_frame,
@@ -117,6 +117,8 @@ pub struct BufferPool {
     pub(crate) paging: Paging,
     /// Outbound FIFO queues for completions, task starts/stops, spans, ledger tokens, and replies.
     pub(crate) outbox: Outbox,
+    /// Derived O(1) read-set refcount indices and held-move-end recheck gate (rebuilt on restore).
+    pub(crate) read_sets: ReadSets,
     /// Zero-cost ghost ledger of block references temporarily held in local variables during
     /// multi-step transitions (always empty at public boundaries, enforced by [`Self::safe_inv`]).
     pub(crate) _ghost_held: Ghost<spec_fn(BlockId) -> nat>,
@@ -284,6 +286,19 @@ impl BufferPool {
             #[trigger] self.topology.sessions.dom_spec().contains(c) ==> self.topology.sessions.map_view()[c] != epoch
     }
 
+    /// Soundness of the O(1) read-set refcount indices and held-move-end recheck gate
+    /// ([`ReadSets`]).
+    pub open(crate) spec fn read_sets_inv(&self) -> bool {
+        read_sets_inv_fields(
+            self.store.blocks,
+            self.workload.copies,
+            self.handoffs.borrows,
+            self.paging.held_ends,
+            self.paging.ledgers,
+            self.read_sets,
+        )
+    }
+
     /// Core verified inductive invariant of [`BufferPool`]: structural well-formedness, exact
     /// 8-table refcount balance, full region unit coverage (`free ∪ held == member`), and P1/P2
     /// role isolation and integrity.
@@ -299,6 +314,7 @@ impl BufferPool {
             self.store.cache.vals_spec(),
             self.handoffs.imported_by_block.dom_spec(),
         )
+        &&& self.read_sets_inv()
     }
 
     /// Quiescent public safety invariant enforced across every external [`BufferPool`] and
@@ -383,6 +399,7 @@ impl BufferPool {
             handoffs: Handoffs::new(),
             paging: Paging::new(),
             outbox: Outbox::new(),
+            read_sets: ReadSets::new(),
             _ghost_held: Ghost(held_empty()),
             _ghost_priv: Ghost(held_empty()),
             _ghost_commit: Ghost(held_empty()),
@@ -402,6 +419,10 @@ impl BufferPool {
             reveal(non_paged_keys_wf);
             reveal(free_blocks_wf);
             reveal(extents_unheld_sound);
+            reveal(read_sets_inv_fields);
+            reveal(read_set_map_pos);
+            reveal(read_sets_sound);
+            reveal(held_ends_sound);
             res.lemma_new_refines_spec_safety();
         }
         res

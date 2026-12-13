@@ -2274,6 +2274,7 @@ impl Arenas {
             final(self).view().tag == old(self).view().tag,
             final(self).view().lessee == old(self).view().lessee,
             final(self).view().arenas.len() == old(self).view().arenas.len(),
+            final(self).view().flights == old(self).view().flights,
             final(self).spec_ledger() == old(self).spec_ledger(),
             unheld_monotone(*old(self), *final(self)),
     {

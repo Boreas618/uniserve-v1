@@ -470,6 +470,7 @@ impl Paging {
             res.places.dom_spec() =~= Set::empty(),
             res.next_set == 0,
             res.unpublished.dom_spec() =~= Set::empty(),
+            res.held_ends@ =~= Seq::empty(),
     {
         let res = Self {
             ledgers: DenseMap::new(),
@@ -750,7 +751,14 @@ impl Paging {
             final(self).next_set == old(self).next_set,
             final(self).unpublished == old(self).unpublished,
             final(self).unpublished_queues == old(self).unpublished_queues,
+            final(self).held_ends == old(self).held_ends,
             res.is_none() ==> *final(self) == *old(self),
+            !matches!(input, arena::Input::Finished(_)) ==> forall|q: LedgerId, id: u64|
+                old(self).ledgers.dom_spec().contains(q)
+                    && (#[trigger] old(self).ledgers.map_view()[q].spec_flight_set(id)).is_some()
+                    ==> final(self).ledgers.dom_spec().contains(q)
+                        && final(self).ledgers.map_view()[q].spec_flight_set(id)
+                            == old(self).ledgers.map_view()[q].spec_flight_set(id),
             forall|q: LedgerId, idx: u32, h: arena::Held|
                 final(self).ledgers.dom_spec().contains(q)
                     && (#[trigger] final(self).ledgers.map_view()[q].unheld_contains_spec(idx, h))
@@ -769,6 +777,7 @@ impl Paging {
             None => return None,
         };
         let ghost taken = ledger;
+        let ghost input_ghost = input;
         proof {
             assert(old(self).ledgers.dom_spec().contains(queue));
             assert(taken == old(self).ledgers.map_view()[queue]);
@@ -778,6 +787,7 @@ impl Paging {
             _ => false,
         };
         ledger.take(input);
+        let ghost after_take = ledger;
         let has_ret = ledger.has_retirements();
         let outputs = ledger.drain();
         let lessee = ledger.lessee();
@@ -800,6 +810,26 @@ impl Paging {
                     assert(old(self).ledgers.dom_spec().contains(q));
                 }
             };
+            if !matches!(input_ghost, arena::Input::Finished(_)) {
+                assert forall|q: LedgerId, id: u64|
+                    old(self).ledgers.dom_spec().contains(q)
+                        && (#[trigger] old(self).ledgers.map_view()[q].spec_flight_set(id)).is_some()
+                implies self.ledgers.dom_spec().contains(q)
+                    && self.ledgers.map_view()[q].spec_flight_set(id)
+                        == old(self).ledgers.map_view()[q].spec_flight_set(id)
+                by {
+                    if q == queue {
+                        arena::Arenas::lemma_take_keeps_flight_set(taken, after_take, input_ghost, id);
+                        arena::Arenas::lemma_same_flights_same_flight_set(
+                            after_take,
+                            self.ledgers.map_view()[queue],
+                            id,
+                        );
+                    } else {
+                        assert(self.ledgers.map_view()[q] == old(self).ledgers.map_view()[q]);
+                    }
+                };
+            }
         }
         Some((lessee, first_arena, outputs))
     }
@@ -819,7 +849,14 @@ impl Paging {
             final(self).next_set == old(self).next_set,
             final(self).unpublished == old(self).unpublished,
             final(self).unpublished_queues == old(self).unpublished_queues,
+            final(self).held_ends == old(self).held_ends,
             res.is_none() ==> *final(self) == *old(self),
+            forall|q: LedgerId, id: u64|
+                old(self).ledgers.dom_spec().contains(q)
+                    && (#[trigger] old(self).ledgers.map_view()[q].spec_flight_set(id)).is_some()
+                    ==> final(self).ledgers.dom_spec().contains(q)
+                        && final(self).ledgers.map_view()[q].spec_flight_set(id)
+                            == old(self).ledgers.map_view()[q].spec_flight_set(id),
             forall|q: LedgerId, idx: u32, h: arena::Held|
                 final(self).ledgers.dom_spec().contains(q)
                     && (#[trigger] final(self).ledgers.map_view()[q].unheld_contains_spec(idx, h))
@@ -843,6 +880,7 @@ impl Paging {
             assert(taken == old(self).ledgers.map_view()[queue]);
         }
         ledger.flush_retired();
+        let ghost after_flush = ledger;
         let outputs = ledger.drain();
         let lessee = ledger.lessee();
         let first_arena = ledger.first_arena();
@@ -854,6 +892,24 @@ impl Paging {
             } by {
                 if q != queue {
                     assert(old(self).ledgers.dom_spec().contains(q));
+                }
+            };
+            assert forall|q: LedgerId, id: u64|
+                old(self).ledgers.dom_spec().contains(q)
+                    && (#[trigger] old(self).ledgers.map_view()[q].spec_flight_set(id)).is_some()
+            implies self.ledgers.dom_spec().contains(q)
+                && self.ledgers.map_view()[q].spec_flight_set(id)
+                    == old(self).ledgers.map_view()[q].spec_flight_set(id)
+            by {
+                if q == queue {
+                    arena::Arenas::lemma_same_flights_same_flight_set(taken, after_flush, id);
+                    arena::Arenas::lemma_same_flights_same_flight_set(
+                        after_flush,
+                        self.ledgers.map_view()[queue],
+                        id,
+                    );
+                } else {
+                    assert(self.ledgers.map_view()[q] == old(self).ledgers.map_view()[q]);
                 }
             };
         }
@@ -946,6 +1002,7 @@ impl BufferPool {
                 self.paging.ledgers.lemma_map_view_at(i as int);
             }
             if self.paging.ledgers.val_at(i).holds_arena(arena) {
+                let ghost pre_ledgers = self.paging.ledgers;
                 let ghost pre_map = self.paging.ledgers.map_view();
                 self.paging.ledgers.swap_val(i, &mut ledger);
                 proof {
@@ -974,6 +1031,24 @@ impl BufferPool {
                         self.store.blocks@,
                         self.store.cache.vals_spec(),
                         self.handoffs.imported_by_block.dom_spec(),
+                    );
+                    assert forall|q2: LedgerId, id: u64|
+                        pre_ledgers.dom_spec().contains(q2)
+                            && (#[trigger] pre_ledgers.map_view()[q2].spec_flight_set(id)).is_some()
+                    implies self.paging.ledgers.dom_spec().contains(q2)
+                        && self.paging.ledgers.map_view()[q2].spec_flight_set(id)
+                            == pre_ledgers.map_view()[q2].spec_flight_set(id)
+                    by {
+                        arena::Arenas::lemma_same_flights_same_flight_set(pre_map[q2], post_map[q2], id);
+                    };
+                    super::lemma_held_ends_sound_ledgers_preserved(
+                        self.store.blocks,
+                        self.workload.copies,
+                        self.handoffs.borrows,
+                        self.paging.held_ends,
+                        pre_ledgers,
+                        self.paging.ledgers,
+                        self.read_sets,
                     );
                 }
             } else {
@@ -1255,6 +1330,7 @@ impl BufferPool {
                     self.paging.ledgers.lemma_map_view_at(lidx as int);
                 }
                 let ghost q = self.paging.ledgers.keys_spec()[lidx as int];
+                let ghost pre_ledgers = self.paging.ledgers;
                 let ghost pre_map = self.paging.ledgers.map_view();
                 // The ledger is changed at its place in the table and never leaves it.
                 self.paging.ledgers.swap_val(lidx, &mut ledger);
@@ -1279,6 +1355,24 @@ impl BufferPool {
                             }
                         };
                         assert(super::image::ledgers_state(post_map) =~= super::image::ledgers_state(pre_map));
+                        assert forall|q2: LedgerId, id: u64|
+                            pre_ledgers.dom_spec().contains(q2)
+                                && (#[trigger] pre_ledgers.map_view()[q2].spec_flight_set(id)).is_some()
+                        implies self.paging.ledgers.dom_spec().contains(q2)
+                            && self.paging.ledgers.map_view()[q2].spec_flight_set(id)
+                                == pre_ledgers.map_view()[q2].spec_flight_set(id)
+                        by {
+                            arena::Arenas::lemma_same_flights_same_flight_set(pre_map[q2], post_map[q2], id);
+                        };
+                        super::lemma_held_ends_sound_ledgers_preserved(
+                            self.store.blocks,
+                            self.workload.copies,
+                            self.handoffs.borrows,
+                            self.paging.held_ends,
+                            pre_ledgers,
+                            self.paging.ledgers,
+                            self.read_sets,
+                        );
                         reveal(super::extents_unheld_sound);
                         assert forall|q2: LedgerId, idx: u32, h: arena::Held|
                             post_map.dom().contains(q2)
@@ -1912,9 +2006,14 @@ impl BufferPool {
             final(self).store.blocks@ == old(self).store.blocks@,
     {
         let may_free_held = !matches!(input, arena::Input::Answered(_));
+        let may_end_flight = matches!(&input, arena::Input::Finished(_));
+        let ghost pre_ledgers_map = self.paging.ledgers;
         let ghost pre_ledgers = self.paging.ledgers.map_view();
         match self.paging.take_ledger_outputs(queue, input) {
             Some((lessee, first_arena, outputs)) => {
+                if may_end_flight && self.paging.held_ends.len() > 0 {
+                    self.read_sets.held_ends_recheck = true;
+                }
                 proof {
                     super::lemma_extents_unheld_sound_monotone_ledgers(
                         pre_ledgers,
@@ -1924,6 +2023,21 @@ impl BufferPool {
                         self.store.cache.vals_spec(),
                         self.handoffs.imported_by_block.dom_spec(),
                     );
+                    if self.read_sets.held_ends_recheck || self.paging.held_ends@.len() == 0 {
+                        reveal(super::read_sets_inv_fields);
+                        reveal(super::held_ends_sound);
+                    } else {
+                        assert(!may_end_flight);
+                        super::lemma_held_ends_sound_ledgers_preserved(
+                            self.store.blocks,
+                            self.workload.copies,
+                            self.handoffs.borrows,
+                            self.paging.held_ends,
+                            pre_ledgers_map,
+                            self.paging.ledgers,
+                            self.read_sets,
+                        );
+                    }
                 }
                 self.drain_ledger_outputs(queue, lessee, first_arena, outputs, may_free_held)
             }
@@ -1957,6 +2071,7 @@ impl BufferPool {
             final(self).paging.placing == old(self).paging.placing,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
+        let ghost pre_ledgers_map = self.paging.ledgers;
         let ghost pre_ledgers = self.paging.ledgers.map_view();
         match self.paging.flush_ledger_outputs(queue) {
             Some((lessee, first_arena, outputs)) => {
@@ -1968,6 +2083,15 @@ impl BufferPool {
                         self.store.blocks@,
                         self.store.cache.vals_spec(),
                         self.handoffs.imported_by_block.dom_spec(),
+                    );
+                    super::lemma_held_ends_sound_ledgers_preserved(
+                        self.store.blocks,
+                        self.workload.copies,
+                        self.handoffs.borrows,
+                        self.paging.held_ends,
+                        pre_ledgers_map,
+                        self.paging.ledgers,
+                        self.read_sets,
                     );
                 }
                 self.drain_ledger_outputs(queue, lessee, first_arena, outputs, true)
@@ -2044,6 +2168,7 @@ impl BufferPool {
             decreases dirty@.len() - k,
         {
             let queue = dirty[k];
+            let ghost pre_ledgers_map = self.paging.ledgers;
             let ghost pre_ledgers = self.paging.ledgers.map_view();
             if let Some((lessee, first_arena, mut outputs)) = self.paging.flush_ledger_outputs(queue) {
                 proof {
@@ -2054,6 +2179,15 @@ impl BufferPool {
                         self.store.blocks@,
                         self.store.cache.vals_spec(),
                         self.handoffs.imported_by_block.dom_spec(),
+                    );
+                    super::lemma_held_ends_sound_ledgers_preserved(
+                        self.store.blocks,
+                        self.workload.copies,
+                        self.handoffs.borrows,
+                        self.paging.held_ends,
+                        pre_ledgers_map,
+                        self.paging.ledgers,
+                        self.read_sets,
                     );
                 }
                 let tag_arena = self.upcall_arena(queue, lessee, first_arena);
@@ -2126,8 +2260,13 @@ impl BufferPool {
                     {
                         let ghost pre_rm_ledgers = self.paging.ledgers.map_view();
                         let _ = self.paging.ledgers.remove(&queue);
+                        if self.paging.held_ends.len() > 0 {
+                            self.read_sets.held_ends_recheck = true;
+                        }
                         proof {
                             reveal(super::dirty_ledgers_wf);
+                            reveal(super::read_sets_inv_fields);
+                            reveal(super::held_ends_sound);
                             assert forall|q2: LedgerId|
                                 #[trigger] self.paging.ledgers.dom_spec().contains(q2)
                                 implies self.paging.ledgers.map_view()[q2].wf()
@@ -2952,6 +3091,7 @@ impl BufferPool {
             i = i + 1;
         }
         self.clear_block_unheld(bid);
+        let ghost pre_blocks_vec = self.store.blocks;
         let ghost pre_blocks = self.store.blocks@;
         let ghost pre_host = *self;
         let mut slot = self.store.blocks[bid].take();
@@ -3010,6 +3150,15 @@ impl BufferPool {
                 self.handoffs.imported_sources.vals_spec(),
                 self.workload.owners.map_view(),
                 self.topology.sessions.map_view(),
+            );
+            super::lemma_read_sets_inv_blocks_same_set(
+                pre_blocks_vec,
+                self.store.blocks,
+                self.workload.copies,
+                self.handoffs.borrows,
+                self.paging.held_ends,
+                self.paging.ledgers,
+                self.read_sets,
             );
             reveal(super::extents_unheld_sound);
             assert forall|q: LedgerId, idx: u32, h: arena::Held|
@@ -3172,6 +3321,7 @@ impl BufferPool {
         if !self.paging.ledgers.val_at(lidx).has_publish_demand_for_page(page) {
             return;
         }
+        let ghost pre_ledgers_map = self.paging.ledgers;
         let ghost pre_ledgers = self.paging.ledgers.map_view();
         proof {
             assert(pre_ledgers.dom().contains(ro_ledger));
@@ -3202,6 +3352,32 @@ impl BufferPool {
                 self.store.blocks@,
                 self.store.cache.vals_spec(),
                 self.handoffs.imported_by_block.dom_spec(),
+            );
+            assert forall|q: LedgerId, id: u64|
+                pre_ledgers_map.dom_spec().contains(q)
+                    && (#[trigger] pre_ledgers_map.map_view()[q].spec_flight_set(id)).is_some()
+            implies self.paging.ledgers.dom_spec().contains(q)
+                && self.paging.ledgers.map_view()[q].spec_flight_set(id)
+                    == pre_ledgers_map.map_view()[q].spec_flight_set(id)
+            by {
+                if q == ro_ledger {
+                    arena::Arenas::lemma_same_flights_same_flight_set(
+                        pre_ledgers[ro_ledger],
+                        self.paging.ledgers.map_view()[ro_ledger],
+                        id,
+                    );
+                } else {
+                    assert(self.paging.ledgers.map_view()[q] == pre_ledgers[q]);
+                }
+            };
+            super::lemma_held_ends_sound_ledgers_preserved(
+                self.store.blocks,
+                self.workload.copies,
+                self.handoffs.borrows,
+                self.paging.held_ends,
+                pre_ledgers_map,
+                self.paging.ledgers,
+                self.read_sets,
             );
         }
     }
@@ -3365,6 +3541,7 @@ impl BufferPool {
             Some(pair) => pair,
             None => return,
         };
+        let ghost pre_blocks_vec = self.store.blocks;
         let ghost pre_blocks = self.store.blocks@;
         let ghost pre_host = *self;
         let mut slot = self.store.blocks[bid].take();
@@ -3480,6 +3657,15 @@ impl BufferPool {
                 self.handoffs.imported_sources.vals_spec(),
                 self.workload.owners.map_view(),
                 self.topology.sessions.map_view(),
+            );
+            super::lemma_read_sets_inv_blocks_same_set(
+                pre_blocks_vec,
+                self.store.blocks,
+                self.workload.copies,
+                self.handoffs.borrows,
+                self.paging.held_ends,
+                self.paging.ledgers,
+                self.read_sets,
             );
             reveal(super::extents_unheld_sound);
             assert forall|q: LedgerId, idx: u32, h: arena::Held|
@@ -3603,6 +3789,7 @@ impl BufferPool {
         }
         let ghost pre_places = self.paging.places.map_view();
         let _ = self.paging.places.remove(&(from.arena, from.offset));
+        let ghost pre_blocks_vec = self.store.blocks;
         let ghost pre_blocks = self.store.blocks@;
         let mut republish: Option<u8> = None;
         let mut cross_release: Option<(LedgerId, bool)> = None;
@@ -3737,6 +3924,15 @@ impl BufferPool {
                 bid,
                 (from.arena, from.offset),
                 to_place,
+            );
+            super::lemma_read_sets_inv_blocks_same_set(
+                pre_blocks_vec,
+                self.store.blocks,
+                self.workload.copies,
+                self.handoffs.borrows,
+                self.paging.held_ends,
+                self.paging.ledgers,
+                self.read_sets,
             );
         }
         self.mark_block_unheld(bid);
@@ -7533,19 +7729,70 @@ impl BufferPool {
             old(self).spec_holds_move_end(answer)
                 ==> BufferPool::spec_ledgers_and_blocks_unchanged(*old(self), *final(self)),
     {
-        let held = match &answer.input {
-            arena::Input::Finished(end) => end.ok() && self.reads_moving(answer.ledger, end.id()),
-            _ => false,
+        let held_set = match &answer.input {
+            arena::Input::Finished(end) if end.ok() => {
+                self.reads_moving_set(answer.ledger, end.id())
+            }
+            _ => None,
         };
-        if held {
+        if let Some(set) = held_set {
             if let arena::Input::Finished(end) = answer.input {
                 let id = end.id();
+                let ghost pre_self = *self;
+                let ghost pre_ends = self.paging.held_ends@;
+                let ghost pre_sets = self.read_sets.held_end_sets;
+                proof {
+                    reveal(super::read_sets_inv_fields);
+                    reveal(super::held_ends_sound);
+                }
                 self.paging.held_ends.push(HeldEnd {
                     ledger: answer.ledger,
                     owner: answer.owner,
                     id,
                     after: end.into_after(),
                 });
+                let _ = self.read_sets.held_end_sets.insert(set, ());
+                proof {
+                    reveal(super::read_sets_inv_fields);
+                    reveal(super::held_ends_sound);
+                    reveal(BufferPool::spec_reads_set);
+                    super::lemma_copies_read_set_sum_iff(pre_self, set);
+                    super::lemma_borrows_read_set_sum_iff(pre_self, set);
+                    assert(pre_self.spec_reads_set(set));
+                    assert(seq_sum(self.workload.copies.vals_spec(), super::f_copy_list_read_set_count(self.store.blocks@, set)) > 0
+                        || seq_sum(self.handoffs.borrows.vals_spec(), super::f_bid_list_set_count(self.store.blocks@, set)) > 0);
+                    if !self.read_sets.held_ends_recheck {
+                        assert forall|i: int| 0 <= i < self.paging.held_ends@.len() implies {
+                            let e = #[trigger] self.paging.held_ends@[i];
+                            &&& self.paging.ledgers.dom_spec().contains(e.ledger)
+                            &&& match self.paging.ledgers.map_view()[e.ledger].spec_flight_set(e.id) {
+                                Some(s) => {
+                                    &&& self.read_sets.held_end_sets.dom_spec().contains(s)
+                                    &&& (seq_sum(self.workload.copies.vals_spec(), super::f_copy_list_read_set_count(self.store.blocks@, s)) > 0
+                                        || seq_sum(self.handoffs.borrows.vals_spec(), super::f_bid_list_set_count(self.store.blocks@, s)) > 0)
+                                }
+                                None => false,
+                            }
+                        } by {
+                            if i < pre_ends.len() {
+                                let e = pre_ends[i];
+                                assert(self.paging.held_ends@[i] == e);
+                                assert(self.paging.ledgers.dom_spec().contains(e.ledger));
+                                if let Some(s) = self.paging.ledgers.map_view()[e.ledger].spec_flight_set(e.id) {
+                                    assert(pre_sets.dom_spec().contains(s));
+                                    assert(self.read_sets.held_end_sets.dom_spec().contains(s));
+                                }
+                            } else {
+                                assert(i == pre_ends.len());
+                                let e = self.paging.held_ends@[i];
+                                assert(e.ledger == answer.ledger && e.id == id);
+                                assert(self.paging.ledgers.dom_spec().contains(answer.ledger));
+                                assert(self.paging.ledgers.map_view()[answer.ledger].spec_flight_set(id) == Some(set));
+                                assert(self.read_sets.held_end_sets.dom_spec().contains(set));
+                            }
+                        };
+                    }
+                }
             }
             return;
         }
@@ -7580,17 +7827,40 @@ impl BufferPool {
             super::regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
             super::reclaim_frame(*old(self), *final(self)),
     {
-        if self.paging.held_ends.len() == 0 {
+        if self.paging.held_ends.len() == 0 || !self.read_sets.held_ends_recheck {
             return;
         }
         let mut held: Vec<HeldEnd> = Vec::new();
         core::mem::swap(&mut held, &mut self.paging.held_ends);
+        self.read_sets.held_end_sets = DenseMap::new();
+        self.read_sets.held_ends_recheck = true;
+        proof {
+            reveal(super::read_sets_inv_fields);
+            reveal(super::held_ends_sound);
+        }
         // Reverse once and pop from the back so held ends are processed in FIFO arrival order in
         // O(n) total work rather than shifting the vector on each step.
         super::util::vec_reverse(&mut held);
+        let mut took_any: bool = false;
         while held.len() > 0
             invariant
                 self.inv(),
+                self.read_sets.held_ends_recheck,
+                !took_any ==> (
+                    self.paging.ledgers == old(self).paging.ledgers
+                    && self.store.blocks@ == old(self).store.blocks@
+                    && self.workload.copies == old(self).workload.copies
+                    && self.handoffs.borrows == old(self).handoffs.borrows
+                    && super::held_ends_sound(
+                        self.paging.held_ends@,
+                        self.read_sets.held_end_sets,
+                        false,
+                        self.paging.ledgers.map_view(),
+                        self.store.blocks@,
+                        self.workload.copies.vals_spec(),
+                        self.handoffs.borrows.vals_spec(),
+                    )
+                ),
                 held_eq(self._ghost_held@, old(self)._ghost_held@),
                 held_eq(self._ghost_priv@, old(self)._ghost_priv@),
                 self._ghost_commit@ == old(self)._ghost_commit@,
@@ -7612,44 +7882,117 @@ impl BufferPool {
                 None => false,
             };
             if flying {
-                if self.reads_moving(end.ledger, end.id) {
+                if let Some(set) = self.reads_moving_set(end.ledger, end.id) {
+                    let ghost pre_self = *self;
+                    let ghost pre_ends = self.paging.held_ends@;
+                    let ghost pre_sets = self.read_sets.held_end_sets;
+                    proof {
+                        reveal(super::read_sets_inv_fields);
+                        reveal(super::held_ends_sound);
+                    }
                     self.paging.held_ends.push(end);
+                    let _ = self.read_sets.held_end_sets.insert(set, ());
+                    proof {
+                        reveal(super::read_sets_inv_fields);
+                        reveal(super::held_ends_sound);
+                        if !took_any {
+                            reveal(BufferPool::spec_reads_set);
+                            super::lemma_copies_read_set_sum_iff(pre_self, set);
+                            super::lemma_borrows_read_set_sum_iff(pre_self, set);
+                            assert(pre_self.spec_reads_set(set));
+                            assert(seq_sum(self.workload.copies.vals_spec(), super::f_copy_list_read_set_count(self.store.blocks@, set)) > 0
+                                || seq_sum(self.handoffs.borrows.vals_spec(), super::f_bid_list_set_count(self.store.blocks@, set)) > 0);
+                            assert forall|i: int| 0 <= i < self.paging.held_ends@.len() implies {
+                                let e = #[trigger] self.paging.held_ends@[i];
+                                &&& self.paging.ledgers.dom_spec().contains(e.ledger)
+                                &&& match self.paging.ledgers.map_view()[e.ledger].spec_flight_set(e.id) {
+                                    Some(s) => {
+                                        &&& self.read_sets.held_end_sets.dom_spec().contains(s)
+                                        &&& (seq_sum(self.workload.copies.vals_spec(), super::f_copy_list_read_set_count(self.store.blocks@, s)) > 0
+                                            || seq_sum(self.handoffs.borrows.vals_spec(), super::f_bid_list_set_count(self.store.blocks@, s)) > 0)
+                                    }
+                                    None => false,
+                                }
+                            } by {
+                                if i < pre_ends.len() {
+                                    let e = pre_ends[i];
+                                    assert(self.paging.held_ends@[i] == e);
+                                    assert(self.paging.ledgers.dom_spec().contains(e.ledger));
+                                    if let Some(s) = self.paging.ledgers.map_view()[e.ledger].spec_flight_set(e.id) {
+                                        assert(pre_sets.dom_spec().contains(s));
+                                        assert(self.read_sets.held_end_sets.dom_spec().contains(s));
+                                    }
+                                } else {
+                                    assert(i == pre_ends.len());
+                                    let e = self.paging.held_ends@[i];
+                                    assert(e == end);
+                                    assert(self.paging.ledgers.dom_spec().contains(end.ledger));
+                                    assert(self.paging.ledgers.map_view()[end.ledger].spec_flight_set(end.id) == Some(set));
+                                    assert(self.read_sets.held_end_sets.dom_spec().contains(set));
+                                }
+                            };
+                        }
+                    }
                 } else {
+                    took_any = true;
                     let ghost mid = *self;
                     let effects = self.ledger_take(
                         end.ledger,
                         arena::Input::Finished(arena::Finished::carried(end.id, end.after)),
                     );
                     self.apply(effects);
+                    self.read_sets.held_ends_recheck = true;
                     proof {
+                        reveal(super::read_sets_inv_fields);
+                        reveal(super::held_ends_sound);
                         super::invariants::lemma_keeps_outputs_trans(*old(self), mid, *self);
                     }
                 }
             }
         }
+        if !took_any || self.paging.held_ends.len() == 0 {
+            self.read_sets.held_ends_recheck = false;
+            proof {
+                reveal(super::read_sets_inv_fields);
+                reveal(super::held_ends_sound);
+            }
+        }
     }
 
-    /// Whether a copy or cross-host borrow of the pool reads the block of the move numbered `id` in
-    /// the ledger of `ledger`, while that move is in flight.
-    fn reads_moving(&self, ledger: LedgerId, id: u64) -> (yes: bool)
+    /// Returns `Some(set)` when move `id` is in flight in `ledger` for page set `set` AND a live
+    /// copy or cross-host borrow reads `set`; otherwise `None`.
+    fn reads_moving_set(&self, ledger: LedgerId, id: u64) -> (res: Option<BlockId>)
         requires
             self.inv(),
         ensures
-            yes == self.spec_reads_moving(ledger, id),
+            res.is_some() == self.spec_reads_moving(ledger, id),
+            match res {
+                Some(set) => {
+                    &&& self.paging.ledgers.dom_spec().contains(ledger)
+                    &&& self.paging.ledgers.map_view()[ledger].spec_flight_set(id) == Some(set)
+                    &&& self.spec_reads_set(set)
+                }
+                None => true,
+            },
     {
         let set = match self.paging.ledgers.get(&ledger) {
             Some(arenas) => match arenas.flight_set(id) {
                 Some(set) => set,
-                None => return false,
+                None => return None,
             },
-            None => return false,
+            None => return None,
         };
-        self.reads_set(set)
+        if self.reads_set(set) {
+            Some(set)
+        } else {
+            None
+        }
     }
 
     /// Whether a copy or cross-host borrow of the pool reads a block whose pages are page set
     /// `set`: local copies and remote borrowers read the pages their blocks stated when planned or
-    /// borrowed.
+    /// borrowed. Uses the verified O(1) incremental refcount indices unless a count overflowed
+    /// `u64::MAX`, in which case it falls back to scanning the table.
     #[verifier::spinoff_prover]
     fn reads_set(&self, set: BlockId) -> (yes: bool)
         requires
@@ -7657,12 +8000,71 @@ impl BufferPool {
         ensures
             yes == self.spec_reads_set(set),
     {
+        let copy_reads = if !self.read_sets.copy_overflowed {
+            proof {
+                reveal(super::read_sets_inv_fields);
+                reveal(super::read_sets_sound);
+            }
+            let hit = self.read_sets.copy_counts.contains_key(&set);
+            proof {
+                reveal(super::read_sets_inv_fields);
+                reveal(super::read_sets_sound);
+                reveal(super::read_set_map_pos);
+                super::lemma_copies_read_set_sum_iff(*self, set);
+                assert(super::read_set_map_count(self.read_sets.copy_counts, set)
+                    == seq_sum(
+                        self.workload.copies.vals_spec(),
+                        super::f_copy_list_read_set_count(self.store.blocks@, set),
+                    ));
+            }
+            hit
+        } else {
+            self.reads_set_scan_copies(set)
+        };
+        if copy_reads {
+            proof {
+                reveal(BufferPool::spec_reads_set);
+            }
+            return true;
+        }
+        let borrow_reads = if !self.read_sets.borrow_overflowed {
+            proof {
+                reveal(super::read_sets_inv_fields);
+                reveal(super::read_sets_sound);
+            }
+            let hit = self.read_sets.borrow_counts.contains_key(&set);
+            proof {
+                reveal(super::read_sets_inv_fields);
+                reveal(super::read_sets_sound);
+                reveal(super::read_set_map_pos);
+                super::lemma_borrows_read_set_sum_iff(*self, set);
+                assert(super::read_set_map_count(self.read_sets.borrow_counts, set)
+                    == seq_sum(
+                        self.handoffs.borrows.vals_spec(),
+                        super::f_bid_list_set_count(self.store.blocks@, set),
+                    ));
+            }
+            hit
+        } else {
+            self.reads_set_scan_borrows(set)
+        };
         proof {
             reveal(BufferPool::spec_reads_set);
+        }
+        borrow_reads
+    }
+
+    /// Overflow fallback scan of `self.workload.copies` for [`Self::reads_set`].
+    #[verifier::spinoff_prover]
+    fn reads_set_scan_copies(&self, set: BlockId) -> (yes: bool)
+        requires
+            self.inv(),
+        ensures
+            yes == self.spec_copies_read_set(set),
+    {
+        proof {
             reveal(BufferPool::spec_copies_read_set);
-            reveal(BufferPool::spec_borrows_read_set);
             self.workload.copies.lemma_wf_lens();
-            self.handoffs.borrows.lemma_wf_lens();
         }
         let mut t: usize = 0;
         while t < self.workload.copies.len()
@@ -7721,7 +8123,6 @@ impl BufferPool {
                             if let Some(paged) = &read.paged {
                                 if paged.set == set {
                                     proof {
-                                        reveal(BufferPool::spec_reads_set);
                                         reveal(BufferPool::spec_copies_read_set);
                                         assert(Self::block_has_set(
                                             self.store.blocks@,
@@ -7751,12 +8152,26 @@ impl BufferPool {
             }
             t = t + 1;
         }
+        false
+    }
+
+    /// Overflow fallback scan of `self.handoffs.borrows` for [`Self::reads_set`].
+    #[verifier::spinoff_prover]
+    fn reads_set_scan_borrows(&self, set: BlockId) -> (yes: bool)
+        requires
+            self.inv(),
+        ensures
+            yes == self.spec_borrows_read_set(set),
+    {
+        proof {
+            reveal(BufferPool::spec_borrows_read_set);
+            self.handoffs.borrows.lemma_wf_lens();
+        }
         let mut b: usize = 0;
         while b < self.handoffs.borrows.len()
             invariant
                 self.inv(),
                 self.handoffs.borrows.vals_spec().len() == self.handoffs.borrows.keys_spec().len(),
-                !self.spec_copies_read_set(set),
                 0 <= b <= self.handoffs.borrows.keys_spec().len(),
                 forall|k: int|
                     0 <= k < b ==> !Self::block_list_has_set(
@@ -7773,7 +8188,6 @@ impl BufferPool {
                     self.inv(),
                     self.handoffs.borrows.vals_spec().len()
                         == self.handoffs.borrows.keys_spec().len(),
-                    !self.spec_copies_read_set(set),
                     0 <= b < self.handoffs.borrows.keys_spec().len(),
                     *borrowed == self.handoffs.borrows.vals_spec()[b as int],
                     0 <= r <= borrowed@.len(),
@@ -7791,7 +8205,6 @@ impl BufferPool {
                         if let Some(paged) = &read.paged {
                             if paged.set == set {
                                 proof {
-                                    reveal(BufferPool::spec_reads_set);
                                     reveal(BufferPool::spec_borrows_read_set);
                                     assert(Self::block_has_set(
                                         self.store.blocks@,
@@ -8288,8 +8701,13 @@ impl BufferPool {
             {
                 let ghost pre_ledgers = self.paging.ledgers.map_view();
                 let _ = self.paging.ledgers.remove(&queue);
+                if self.paging.held_ends.len() > 0 {
+                    self.read_sets.held_ends_recheck = true;
+                }
                 proof {
                     reveal(super::dirty_ledgers_wf);
+                    reveal(super::read_sets_inv_fields);
+                    reveal(super::held_ends_sound);
                     super::lemma_extents_unheld_sound_monotone_ledgers(
                         pre_ledgers,
                         self.paging.ledgers.map_view(),
@@ -8560,8 +8978,13 @@ impl BufferPool {
         {
             let ghost pre_ledgers = self.paging.ledgers.map_view();
             let _ = self.paging.ledgers.remove(&queues[r]);
+            if self.paging.held_ends.len() > 0 {
+                self.read_sets.held_ends_recheck = true;
+            }
             proof {
                 reveal(super::dirty_ledgers_wf);
+                reveal(super::read_sets_inv_fields);
+                reveal(super::held_ends_sound);
                 super::lemma_extents_unheld_sound_monotone_ledgers(
                     pre_ledgers,
                     self.paging.ledgers.map_view(),

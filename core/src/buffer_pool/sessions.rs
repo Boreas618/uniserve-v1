@@ -4924,6 +4924,13 @@ impl BufferPool {
                             self.handoffs.imported_by_block.dom_spec(),
                         );
                     }
+                    if self.paging.held_ends.len() > 0 {
+                        self.read_sets.held_ends_recheck = true;
+                    }
+                    proof {
+                        reveal(super::read_sets_inv_fields);
+                        reveal(super::held_ends_sound);
+                    }
                     let mut ci: usize = 0;
                     while ci < shared.len()
                         invariant
@@ -4974,6 +4981,13 @@ impl BufferPool {
                             self.store.cache.vals_spec(),
                             self.handoffs.imported_by_block.dom_spec(),
                         );
+                    }
+                    if self.paging.held_ends.len() > 0 {
+                        self.read_sets.held_ends_recheck = true;
+                    }
+                    proof {
+                        reveal(super::read_sets_inv_fields);
+                        reveal(super::held_ends_sound);
                     }
                     let mut ci: usize = 0;
                     while ci < private_rw.len()

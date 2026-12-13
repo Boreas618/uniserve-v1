@@ -6,8 +6,9 @@ use crate::collections::DenseMap;
 #[cfg(verus_keep_ghost)]
 use crate::collections::{
     FifoQueue, lemma_seq_sum_at, lemma_seq_sum_concat, lemma_seq_sum_eq, lemma_seq_sum_ext,
-    lemma_seq_sum_insert, lemma_seq_sum_push, lemma_seq_sum_remove, lemma_seq_sum_reverse,
-    lemma_seq_sum_swap_remove, lemma_seq_sum_update, lemma_seq_sum_zero, seq_sum,
+    lemma_seq_sum_insert, lemma_seq_sum_pos, lemma_seq_sum_push, lemma_seq_sum_remove,
+    lemma_seq_sum_reverse, lemma_seq_sum_swap_remove, lemma_seq_sum_update, lemma_seq_sum_zero,
+    seq_sum,
 };
 #[cfg(verus_keep_ghost)]
 use crate::key::Key;
@@ -20,7 +21,7 @@ use super::BufferPool;
 #[cfg(verus_keep_ghost)]
 use super::maintenance;
 #[cfg(verus_keep_ghost)]
-use super::pages::Placing;
+use super::pages::{HeldEnd, Placing};
 #[cfg(verus_keep_ghost)]
 use super::proofs::memories_indices_wf;
 use super::region::Region;
@@ -4604,6 +4605,1146 @@ pub(crate) proof fn lemma_finished_frame_preserves(
             assert(post.store.blocks@[bid as int].is_some());
         };
     };
+}
+
+// =========================================================================
+// O(1) read-set refcount index and held-end recheck invariants & helpers
+// =========================================================================
+
+/// Cohesive derived O(1) read-set refcount indices and held-move-end recheck gate owned by
+/// [`BufferPool`]. Not part of [`super::Snapshot`] wire state; rebuilt on restore.
+pub(crate) struct ReadSets {
+    /// Page-set refcounts across all live `workload.copies` (`Copy::reads`).
+    pub(crate) copy_counts: DenseMap<BlockId, u64>,
+    /// Set if a count in [`Self::copy_counts`] would exceed `u64::MAX`, falling back to scanning
+    /// `workload.copies` until `copies` empties.
+    pub(crate) copy_overflowed: bool,
+    /// Page-set refcounts across all live `handoffs.borrows`.
+    pub(crate) borrow_counts: DenseMap<BlockId, u64>,
+    /// Set if a count in [`Self::borrow_counts`] would exceed `u64::MAX`, falling back to scanning
+    /// `handoffs.borrows` until `borrows` empties.
+    pub(crate) borrow_overflowed: bool,
+    /// Derived set of page sets (`PageTable::set`) currently awaited by at least one entry in
+    /// `paging.held_ends`.
+    pub(crate) held_end_sets: DenseMap<BlockId, ()>,
+    /// Whether `BufferPool::answer_held_ends` must re-scan `paging.held_ends`. When `false`,
+    /// `held_ends_sound` guarantees every held end is still in flight and still read, so
+    /// `answer_held_ends` returns in O(1).
+    pub(crate) held_ends_recheck: bool,
+}
+
+impl ReadSets {
+    pub(crate) fn new() -> (res: Self)
+        ensures
+            res.copy_counts.wf(),
+            res.copy_counts.dom_spec() =~= Set::empty(),
+            !res.copy_overflowed,
+            res.borrow_counts.wf(),
+            res.borrow_counts.dom_spec() =~= Set::empty(),
+            !res.borrow_overflowed,
+            res.held_end_sets.wf(),
+            res.held_end_sets.dom_spec() =~= Set::empty(),
+            !res.held_ends_recheck,
+    {
+        Self {
+            copy_counts: DenseMap::new(),
+            copy_overflowed: false,
+            borrow_counts: DenseMap::new(),
+            borrow_overflowed: false,
+            held_end_sets: DenseMap::new(),
+            held_ends_recheck: false,
+        }
+    }
+}
+
+/// Unified opaque invariant tying [`BufferPool::read_sets`] to `store.blocks`, `workload.copies`,
+/// `handoffs.borrows`, `paging.held_ends`, and `paging.ledgers`. Taking raw fields (with zero
+/// `.vals_spec()` / `.map_view()` projections at the `BufferPool::inv()` level) prevents Z3 from
+/// instantiating extra `DenseMap` axioms in unrelated pool methods.
+#[verifier::opaque]
+pub(crate) open spec fn read_sets_inv_fields(
+    blocks: Vec<Option<Block>>,
+    copies: DenseMap<(QueueId, RequestId), Vec<Copy>>,
+    borrows: DenseMap<(u64, ClientId, OwnerId), Vec<BlockId>>,
+    held_ends: Vec<HeldEnd>,
+    ledgers: DenseMap<LedgerId, super::arena::Arenas>,
+    read_sets: ReadSets,
+) -> bool {
+    &&& read_sets_sound(
+        blocks@,
+        copies.vals_spec(),
+        read_sets.copy_counts,
+        read_sets.copy_overflowed,
+        borrows.vals_spec(),
+        read_sets.borrow_counts,
+        read_sets.borrow_overflowed,
+    )
+    &&& held_ends_sound(
+        held_ends@,
+        read_sets.held_end_sets,
+        read_sets.held_ends_recheck,
+        ledgers.map_view(),
+        blocks@,
+        copies.vals_spec(),
+        borrows.vals_spec(),
+    )
+}
+
+/// Count stored in a read-set refcount index for page set `set` (`0` when absent).
+pub(crate) open spec fn read_set_map_count(m: DenseMap<BlockId, u64>, set: BlockId) -> nat {
+    if m.dom_spec().contains(set) {
+        m.map_view()[set] as nat
+    } else {
+        0nat
+    }
+}
+
+/// Every entry present in a read-set refcount index has a strictly positive count.
+#[verifier::opaque]
+pub(crate) open spec fn read_set_map_pos(m: DenseMap<BlockId, u64>) -> bool {
+    forall|set: BlockId| #[trigger] m.dom_spec().contains(set) ==> m.map_view()[set] > 0
+}
+
+/// 1 if block `bid` is live in `blocks` with page set `set`, else 0.
+pub(crate) open spec fn block_set_weight(
+    blocks: Seq<Option<Block>>,
+    bid: BlockId,
+    set: BlockId,
+) -> nat {
+    if BufferPool::block_has_set(blocks, bid, set) {
+        1nat
+    } else {
+        0nat
+    }
+}
+
+/// Weight function for summing page-set `set` occurrences in a sequence of `BlockId`s.
+pub(crate) open spec fn f_block_set_weight(
+    blocks: Seq<Option<Block>>,
+    set: BlockId,
+) -> spec_fn(BlockId) -> nat {
+    |bid: BlockId| block_set_weight(blocks, bid, set)
+}
+
+/// Number of entries in `list` whose live block in `blocks` belongs to page set `set`.
+pub(crate) open spec fn bid_list_set_count(
+    blocks: Seq<Option<Block>>,
+    list: Seq<BlockId>,
+    set: BlockId,
+) -> nat {
+    seq_sum(list, f_block_set_weight(blocks, set))
+}
+
+/// Weight function for summing page-set `set` occurrences across `handoffs.borrows`.
+pub(crate) open spec fn f_bid_list_set_count(
+    blocks: Seq<Option<Block>>,
+    set: BlockId,
+) -> spec_fn(Vec<BlockId>) -> nat {
+    |list: Vec<BlockId>| bid_list_set_count(blocks, list@, set)
+}
+
+/// Number of read-block occurrences in `c.reads` whose live block belongs to page set `set`.
+pub(crate) open spec fn copy_read_set_count(
+    blocks: Seq<Option<Block>>,
+    c: Copy,
+    set: BlockId,
+) -> nat {
+    bid_list_set_count(blocks, c.reads@, set)
+}
+
+/// Weight function for summing page-set `set` read occurrences across a task's copies.
+pub(crate) open spec fn f_copy_read_set_count(
+    blocks: Seq<Option<Block>>,
+    set: BlockId,
+) -> spec_fn(Copy) -> nat {
+    |c: Copy| copy_read_set_count(blocks, c, set)
+}
+
+/// Number of read-block occurrences across `cs` whose live block belongs to page set `set`.
+pub(crate) open spec fn copy_list_read_set_count(
+    blocks: Seq<Option<Block>>,
+    cs: Seq<Copy>,
+    set: BlockId,
+) -> nat {
+    seq_sum(cs, f_copy_read_set_count(blocks, set))
+}
+
+/// Weight function for summing page-set `set` read occurrences across `workload.copies`.
+pub(crate) open spec fn f_copy_list_read_set_count(
+    blocks: Seq<Option<Block>>,
+    set: BlockId,
+) -> spec_fn(Vec<Copy>) -> nat {
+    |cs: Vec<Copy>| copy_list_read_set_count(blocks, cs@, set)
+}
+
+/// Opaque soundness invariant linking `Workload::copy_read_sets` and `Handoffs::borrow_read_sets`
+/// to the exact reader counts of every page set `set`. When `*_overflowed` is false (all physical
+/// executions), `dom_spec().contains(set)` is equivalent to a positive reader count, enabling O(1)
+/// [`BufferPool::reads_set`].
+#[verifier::opaque]
+pub(crate) open spec fn read_sets_sound(
+    blocks: Seq<Option<Block>>,
+    copies_vals: Seq<Vec<Copy>>,
+    copy_read_sets: DenseMap<BlockId, u64>,
+    copy_read_sets_overflowed: bool,
+    borrows_vals: Seq<Vec<BlockId>>,
+    borrow_read_sets: DenseMap<BlockId, u64>,
+    borrow_read_sets_overflowed: bool,
+) -> bool {
+    &&& copy_read_sets.wf()
+    &&& read_set_map_pos(copy_read_sets)
+    &&& borrow_read_sets.wf()
+    &&& read_set_map_pos(borrow_read_sets)
+    &&& (!copy_read_sets_overflowed ==> forall|set: BlockId|
+        #[trigger] read_set_map_count(copy_read_sets, set)
+            == seq_sum(copies_vals, f_copy_list_read_set_count(blocks, set)))
+    &&& (!borrow_read_sets_overflowed ==> forall|set: BlockId|
+        #[trigger] read_set_map_count(borrow_read_sets, set)
+            == seq_sum(borrows_vals, f_bid_list_set_count(blocks, set)))
+}
+
+/// Opaque soundness invariant linking `Paging::held_ends_recheck` and `Paging::held_end_sets` to
+/// `Paging::held_ends`: whenever `held_ends_recheck == false`, every entry in `held_ends` names an
+/// in-flight move whose page set is recorded in `held_end_sets` and still read by a live copy or
+/// cross-host borrow, so `BufferPool::answer_held_ends` is a verified no-op and returns in O(1).
+#[verifier::opaque]
+pub(crate) open spec fn held_ends_sound(
+    held_ends: Seq<HeldEnd>,
+    held_end_sets: DenseMap<BlockId, ()>,
+    held_ends_recheck: bool,
+    ledgers: Map<LedgerId, super::arena::Arenas>,
+    blocks: Seq<Option<Block>>,
+    copies_vals: Seq<Vec<Copy>>,
+    borrows_vals: Seq<Vec<BlockId>>,
+) -> bool {
+    &&& held_end_sets.wf()
+    &&& (!held_ends_recheck ==> forall|i: int| 0 <= i < held_ends.len() ==> {
+        let e = #[trigger] held_ends[i];
+        &&& ledgers.dom().contains(e.ledger)
+        &&& match ledgers[e.ledger].spec_flight_set(e.id) {
+            Some(set) => {
+                &&& held_end_sets.dom_spec().contains(set)
+                &&& (seq_sum(copies_vals, f_copy_list_read_set_count(blocks, set)) > 0
+                    || seq_sum(borrows_vals, f_bid_list_set_count(blocks, set)) > 0)
+            }
+            None => false,
+        }
+    })
+}
+
+/// Positive `bid_list_set_count` is equivalent to `BufferPool::block_list_has_set`.
+pub(crate) proof fn lemma_bid_list_set_count_pos_iff(
+    blocks: Seq<Option<Block>>,
+    list: Seq<BlockId>,
+    set: BlockId,
+)
+    ensures
+        bid_list_set_count(blocks, list, set) > 0
+            <==> BufferPool::block_list_has_set(blocks, list, set),
+{
+    if bid_list_set_count(blocks, list, set) > 0 {
+        lemma_seq_sum_pos(list, f_block_set_weight(blocks, set));
+        let r = choose|r: int|
+            0 <= r < list.len() && f_block_set_weight(blocks, set)(#[trigger] list[r]) > 0;
+        assert(BufferPool::block_has_set(blocks, list[r], set));
+    }
+    if BufferPool::block_list_has_set(blocks, list, set) {
+        let r = choose|r: int|
+            0 <= r < list.len() && BufferPool::block_has_set(blocks, #[trigger] list[r], set);
+        lemma_seq_sum_at(list, r, f_block_set_weight(blocks, set));
+        assert(f_block_set_weight(blocks, set)(list[r]) == 1nat);
+    }
+}
+
+/// Positive `copy_list_read_set_count` is equivalent to `BufferPool::task_copies_read_set`.
+pub(crate) proof fn lemma_copy_list_read_set_count_pos_iff(
+    blocks: Seq<Option<Block>>,
+    cs: Seq<Copy>,
+    set: BlockId,
+)
+    ensures
+        copy_list_read_set_count(blocks, cs, set) > 0
+            <==> BufferPool::task_copies_read_set(blocks, cs, set),
+{
+    if copy_list_read_set_count(blocks, cs, set) > 0 {
+        lemma_seq_sum_pos(cs, f_copy_read_set_count(blocks, set));
+        let c = choose|c: int|
+            0 <= c < cs.len() && f_copy_read_set_count(blocks, set)(#[trigger] cs[c]) > 0;
+        lemma_bid_list_set_count_pos_iff(blocks, cs[c].reads@, set);
+        assert(BufferPool::block_list_has_set(blocks, cs[c].reads@, set));
+    }
+    if BufferPool::task_copies_read_set(blocks, cs, set) {
+        let c = choose|c: int|
+            0 <= c < cs.len() && BufferPool::block_list_has_set(blocks, (#[trigger] cs[c]).reads@, set);
+        lemma_bid_list_set_count_pos_iff(blocks, cs[c].reads@, set);
+        lemma_seq_sum_at(cs, c, f_copy_read_set_count(blocks, set));
+    }
+}
+
+/// Positive total copy read-set count is equivalent to `BufferPool::spec_copies_read_set`.
+pub(crate) proof fn lemma_copies_read_set_sum_iff(pool: BufferPool, set: BlockId)
+    requires
+        pool.workload.copies.wf(),
+    ensures
+        seq_sum(
+            pool.workload.copies.vals_spec(),
+            f_copy_list_read_set_count(pool.store.blocks@, set),
+        ) > 0 <==> pool.spec_copies_read_set(set),
+{
+    reveal(BufferPool::spec_copies_read_set);
+    pool.workload.copies.lemma_wf_lens();
+    let vals = pool.workload.copies.vals_spec();
+    let f = f_copy_list_read_set_count(pool.store.blocks@, set);
+    if seq_sum(vals, f) > 0 {
+        lemma_seq_sum_pos(vals, f);
+        let t = choose|t: int| 0 <= t < vals.len() && f(#[trigger] vals[t]) > 0;
+        lemma_copy_list_read_set_count_pos_iff(pool.store.blocks@, vals[t]@, set);
+        assert(BufferPool::task_copies_read_set(pool.store.blocks@, vals[t]@, set));
+    }
+    if pool.spec_copies_read_set(set) {
+        let t = choose|t: int|
+            0 <= t < pool.workload.copies.keys_spec().len()
+                && BufferPool::task_copies_read_set(
+                    pool.store.blocks@,
+                    (#[trigger] vals[t])@,
+                    set,
+                );
+        lemma_copy_list_read_set_count_pos_iff(pool.store.blocks@, vals[t]@, set);
+        lemma_seq_sum_at(vals, t, f);
+    }
+}
+
+/// Positive total borrow read-set count is equivalent to `BufferPool::spec_borrows_read_set`.
+pub(crate) proof fn lemma_borrows_read_set_sum_iff(pool: BufferPool, set: BlockId)
+    requires
+        pool.handoffs.borrows.wf(),
+    ensures
+        seq_sum(
+            pool.handoffs.borrows.vals_spec(),
+            f_bid_list_set_count(pool.store.blocks@, set),
+        ) > 0 <==> pool.spec_borrows_read_set(set),
+{
+    reveal(BufferPool::spec_borrows_read_set);
+    pool.handoffs.borrows.lemma_wf_lens();
+    let vals = pool.handoffs.borrows.vals_spec();
+    let f = f_bid_list_set_count(pool.store.blocks@, set);
+    if seq_sum(vals, f) > 0 {
+        lemma_seq_sum_pos(vals, f);
+        let b = choose|b: int| 0 <= b < vals.len() && f(#[trigger] vals[b]) > 0;
+        lemma_bid_list_set_count_pos_iff(pool.store.blocks@, vals[b]@, set);
+        assert(BufferPool::block_list_has_set(pool.store.blocks@, vals[b]@, set));
+    }
+    if pool.spec_borrows_read_set(set) {
+        let b = choose|b: int|
+            0 <= b < pool.handoffs.borrows.keys_spec().len()
+                && BufferPool::block_list_has_set(
+                    pool.store.blocks@,
+                    (#[trigger] vals[b])@,
+                    set,
+                );
+        lemma_bid_list_set_count_pos_iff(pool.store.blocks@, vals[b]@, set);
+        lemma_seq_sum_at(vals, b, f);
+    }
+}
+
+/// Frame helper: when `pre_blocks` and `post_blocks` agree on `block_has_set` for every block
+/// `b` and page set `set`, copy and borrow read-set sums are identical.
+pub(crate) proof fn lemma_read_set_sums_same_blocks(
+    pre_blocks: Seq<Option<Block>>,
+    post_blocks: Seq<Option<Block>>,
+    copies_vals: Seq<Vec<Copy>>,
+    borrows_vals: Seq<Vec<BlockId>>,
+    set: BlockId,
+)
+    requires
+        forall|b: BlockId|
+            BufferPool::block_has_set(post_blocks, b, set)
+                == BufferPool::block_has_set(pre_blocks, b, set),
+    ensures
+        seq_sum(copies_vals, f_copy_list_read_set_count(post_blocks, set))
+            == seq_sum(copies_vals, f_copy_list_read_set_count(pre_blocks, set)),
+        seq_sum(borrows_vals, f_bid_list_set_count(post_blocks, set))
+            == seq_sum(borrows_vals, f_bid_list_set_count(pre_blocks, set)),
+{
+    assert forall|i: int| 0 <= i < copies_vals.len() implies
+        f_copy_list_read_set_count(post_blocks, set)(#[trigger] copies_vals[i])
+            == f_copy_list_read_set_count(pre_blocks, set)(copies_vals[i])
+    by {
+        let cs = copies_vals[i]@;
+        assert forall|c: int| 0 <= c < cs.len() implies
+            f_copy_read_set_count(post_blocks, set)(#[trigger] cs[c])
+                == f_copy_read_set_count(pre_blocks, set)(cs[c])
+        by {
+            let reads = cs[c].reads@;
+            assert forall|r: int| 0 <= r < reads.len() implies
+                f_block_set_weight(post_blocks, set)(#[trigger] reads[r])
+                    == f_block_set_weight(pre_blocks, set)(reads[r])
+            by {
+                assert(BufferPool::block_has_set(post_blocks, reads[r], set)
+                    == BufferPool::block_has_set(pre_blocks, reads[r], set));
+            };
+            lemma_seq_sum_ext(
+                reads,
+                f_block_set_weight(post_blocks, set),
+                f_block_set_weight(pre_blocks, set),
+            );
+        };
+        lemma_seq_sum_ext(
+            cs,
+            f_copy_read_set_count(post_blocks, set),
+            f_copy_read_set_count(pre_blocks, set),
+        );
+    };
+    lemma_seq_sum_ext(
+        copies_vals,
+        f_copy_list_read_set_count(post_blocks, set),
+        f_copy_list_read_set_count(pre_blocks, set),
+    );
+    assert forall|i: int| 0 <= i < borrows_vals.len() implies
+        f_bid_list_set_count(post_blocks, set)(#[trigger] borrows_vals[i])
+            == f_bid_list_set_count(pre_blocks, set)(borrows_vals[i])
+    by {
+        let list = borrows_vals[i]@;
+        assert forall|r: int| 0 <= r < list.len() implies
+            f_block_set_weight(post_blocks, set)(#[trigger] list[r])
+                == f_block_set_weight(pre_blocks, set)(list[r])
+        by {
+            assert(BufferPool::block_has_set(post_blocks, list[r], set)
+                == BufferPool::block_has_set(pre_blocks, list[r], set));
+        };
+        lemma_seq_sum_ext(
+            list,
+            f_block_set_weight(post_blocks, set),
+            f_block_set_weight(pre_blocks, set),
+        );
+    };
+    lemma_seq_sum_ext(
+        borrows_vals,
+        f_bid_list_set_count(post_blocks, set),
+        f_bid_list_set_count(pre_blocks, set),
+    );
+}
+
+/// Frame lemma: [`read_sets_inv_fields`] is preserved by any in-place `store.blocks` mutation
+/// that keeps every live block's `paged.map(|p| p.set)` unchanged.
+pub(crate) proof fn lemma_read_sets_inv_blocks_same_set(
+    pre_blocks: Vec<Option<Block>>,
+    post_blocks: Vec<Option<Block>>,
+    copies: DenseMap<(QueueId, RequestId), Vec<Copy>>,
+    borrows: DenseMap<(u64, ClientId, OwnerId), Vec<BlockId>>,
+    held_ends: Vec<HeldEnd>,
+    ledgers: DenseMap<LedgerId, super::arena::Arenas>,
+    read_sets: ReadSets,
+)
+    requires
+        read_sets_inv_fields(pre_blocks, copies, borrows, held_ends, ledgers, read_sets),
+        post_blocks@.len() == pre_blocks@.len(),
+        forall|b: int| 0 <= b < pre_blocks@.len() ==> {
+            &&& (#[trigger] post_blocks@[b]).is_some() == pre_blocks@[b].is_some()
+            &&& (pre_blocks@[b].is_some() ==> {
+                &&& post_blocks@[b].unwrap().paged.is_some()
+                    == pre_blocks@[b].unwrap().paged.is_some()
+                &&& (pre_blocks@[b].unwrap().paged.is_some() ==>
+                    post_blocks@[b].unwrap().paged.unwrap().set
+                        == pre_blocks@[b].unwrap().paged.unwrap().set)
+            })
+        },
+    ensures
+        read_sets_inv_fields(post_blocks, copies, borrows, held_ends, ledgers, read_sets),
+{
+    reveal(read_sets_inv_fields);
+    reveal(read_sets_sound);
+    reveal(held_ends_sound);
+    let copies_vals = copies.vals_spec();
+    let borrows_vals = borrows.vals_spec();
+    assert forall|set: BlockId| {
+        &&& seq_sum(copies_vals, f_copy_list_read_set_count(post_blocks@, set))
+            == seq_sum(copies_vals, f_copy_list_read_set_count(pre_blocks@, set))
+        &&& seq_sum(borrows_vals, f_bid_list_set_count(post_blocks@, set))
+            == seq_sum(borrows_vals, f_bid_list_set_count(pre_blocks@, set))
+    } by {
+        assert forall|b: BlockId|
+            BufferPool::block_has_set(post_blocks@, b, set)
+                == BufferPool::block_has_set(pre_blocks@, b, set)
+        by {
+            if (b as int) < pre_blocks@.len() {
+                assert(post_blocks@[b as int].is_some() == pre_blocks@[b as int].is_some());
+            }
+        };
+        lemma_read_set_sums_same_blocks(pre_blocks@, post_blocks@, copies_vals, borrows_vals, set);
+    };
+}
+
+/// Frame lemma: [`read_sets_inv_fields`] is preserved when `store.blocks` allocates or reclaims a
+/// single slot `id` that holds zero copy references and zero borrow references (`seq_sum == 0`).
+pub(crate) proof fn lemma_read_sets_inv_blocks_unreferenced(
+    pre_blocks: Vec<Option<Block>>,
+    post_blocks: Vec<Option<Block>>,
+    id: BlockId,
+    copies: DenseMap<(QueueId, RequestId), Vec<Copy>>,
+    borrows: DenseMap<(u64, ClientId, OwnerId), Vec<BlockId>>,
+    held_ends: Vec<HeldEnd>,
+    ledgers: DenseMap<LedgerId, super::arena::Arenas>,
+    read_sets: ReadSets,
+)
+    requires
+        read_sets_inv_fields(pre_blocks, copies, borrows, held_ends, ledgers, read_sets),
+        forall|b: BlockId| b != id ==> {
+            &&& ((b as int) < post_blocks@.len() <==> (b as int) < pre_blocks@.len())
+            &&& ((b as int) < pre_blocks@.len() ==> post_blocks@[b as int] == pre_blocks@[b as int])
+        },
+        seq_sum(copies.vals_spec(), f_copy_list_refs(id)) == 0,
+        seq_sum(borrows.vals_spec(), f_vec_bid_refs(id)) == 0,
+    ensures
+        read_sets_inv_fields(post_blocks, copies, borrows, held_ends, ledgers, read_sets),
+{
+    reveal(read_sets_inv_fields);
+    reveal(read_sets_sound);
+    reveal(held_ends_sound);
+    let copies_vals = copies.vals_spec();
+    let borrows_vals = borrows.vals_spec();
+    assert forall|set: BlockId| {
+        &&& seq_sum(copies_vals, f_copy_list_read_set_count(post_blocks@, set))
+            == seq_sum(copies_vals, f_copy_list_read_set_count(pre_blocks@, set))
+        &&& seq_sum(borrows_vals, f_bid_list_set_count(post_blocks@, set))
+            == seq_sum(borrows_vals, f_bid_list_set_count(pre_blocks@, set))
+    } by {
+        assert forall|i: int| 0 <= i < copies_vals.len() implies
+            f_copy_list_read_set_count(post_blocks@, set)(#[trigger] copies_vals[i])
+                == f_copy_list_read_set_count(pre_blocks@, set)(copies_vals[i])
+        by {
+            lemma_seq_sum_at(copies_vals, i, f_copy_list_refs(id));
+            let cs = copies_vals[i]@;
+            assert(copy_list_refs(cs, id) == 0);
+            assert forall|c: int| 0 <= c < cs.len() implies
+                f_copy_read_set_count(post_blocks@, set)(#[trigger] cs[c])
+                    == f_copy_read_set_count(pre_blocks@, set)(cs[c])
+            by {
+                lemma_seq_sum_at(cs, c, f_copy_refs(id));
+                let reads = cs[c].reads@;
+                assert(bid_seq_count(reads, id) == 0);
+                assert forall|r: int| 0 <= r < reads.len() implies
+                    f_block_set_weight(post_blocks@, set)(#[trigger] reads[r])
+                        == f_block_set_weight(pre_blocks@, set)(reads[r])
+                by {
+                    lemma_seq_sum_at(reads, r, f_bid_count(id));
+                    assert(reads[r] != id);
+                };
+                lemma_seq_sum_ext(
+                    reads,
+                    f_block_set_weight(post_blocks@, set),
+                    f_block_set_weight(pre_blocks@, set),
+                );
+            };
+            lemma_seq_sum_ext(
+                cs,
+                f_copy_read_set_count(post_blocks@, set),
+                f_copy_read_set_count(pre_blocks@, set),
+            );
+        };
+        lemma_seq_sum_ext(
+            copies_vals,
+            f_copy_list_read_set_count(post_blocks@, set),
+            f_copy_list_read_set_count(pre_blocks@, set),
+        );
+        assert forall|i: int| 0 <= i < borrows_vals.len() implies
+            f_bid_list_set_count(post_blocks@, set)(#[trigger] borrows_vals[i])
+                == f_bid_list_set_count(pre_blocks@, set)(borrows_vals[i])
+        by {
+            lemma_seq_sum_at(borrows_vals, i, f_vec_bid_refs(id));
+            let list = borrows_vals[i]@;
+            assert(bid_seq_count(list, id) == 0);
+            assert forall|r: int| 0 <= r < list.len() implies
+                f_block_set_weight(post_blocks@, set)(#[trigger] list[r])
+                    == f_block_set_weight(pre_blocks@, set)(list[r])
+            by {
+                lemma_seq_sum_at(list, r, f_bid_count(id));
+                assert(list[r] != id);
+            };
+            lemma_seq_sum_ext(
+                list,
+                f_block_set_weight(post_blocks@, set),
+                f_block_set_weight(pre_blocks@, set),
+            );
+        };
+        lemma_seq_sum_ext(
+            borrows_vals,
+            f_bid_list_set_count(post_blocks@, set),
+            f_bid_list_set_count(pre_blocks@, set),
+        );
+    };
+}
+
+/// Frame lemma: [`read_sets_inv_fields`] is preserved whenever `ledgers` preserves
+/// `spec_flight_set` for every flight already in flight before the update.
+pub(crate) proof fn lemma_held_ends_sound_ledgers_preserved(
+    blocks: Vec<Option<Block>>,
+    copies: DenseMap<(QueueId, RequestId), Vec<Copy>>,
+    borrows: DenseMap<(u64, ClientId, OwnerId), Vec<BlockId>>,
+    held_ends: Vec<HeldEnd>,
+    pre_ledgers: DenseMap<LedgerId, super::arena::Arenas>,
+    post_ledgers: DenseMap<LedgerId, super::arena::Arenas>,
+    read_sets: ReadSets,
+)
+    requires
+        read_sets_inv_fields(blocks, copies, borrows, held_ends, pre_ledgers, read_sets),
+        forall|q: LedgerId, id: u64|
+            pre_ledgers.dom_spec().contains(q)
+                && (#[trigger] pre_ledgers.map_view()[q].spec_flight_set(id)).is_some()
+                ==> post_ledgers.dom_spec().contains(q)
+                    && post_ledgers.map_view()[q].spec_flight_set(id)
+                        == pre_ledgers.map_view()[q].spec_flight_set(id),
+    ensures
+        read_sets_inv_fields(blocks, copies, borrows, held_ends, post_ledgers, read_sets),
+{
+    reveal(read_sets_inv_fields);
+    reveal(held_ends_sound);
+    let pre_map = pre_ledgers.map_view();
+    let post_map = post_ledgers.map_view();
+    if !read_sets.held_ends_recheck {
+        assert forall|i: int| 0 <= i < held_ends@.len() implies {
+            let e = #[trigger] held_ends@[i];
+            &&& post_map.dom().contains(e.ledger)
+            &&& match post_map[e.ledger].spec_flight_set(e.id) {
+                Some(set) => {
+                    &&& read_sets.held_end_sets.dom_spec().contains(set)
+                    &&& (seq_sum(copies.vals_spec(), f_copy_list_read_set_count(blocks@, set)) > 0
+                        || seq_sum(borrows.vals_spec(), f_bid_list_set_count(blocks@, set)) > 0)
+                }
+                None => false,
+            }
+        } by {
+            let e = held_ends@[i];
+            assert(pre_map.dom().contains(e.ledger));
+            assert(pre_map[e.ledger].spec_flight_set(e.id).is_some());
+            assert(post_map.dom().contains(e.ledger));
+            assert(post_map[e.ledger].spec_flight_set(e.id) == pre_map[e.ledger].spec_flight_set(e.id));
+        };
+    }
+}
+
+/// Adds every paged block's page set in `list` to the incremental read-set refcount index `map`,
+/// setting `*overflowed = true` if a count would exceed `u64::MAX`.
+pub(crate) fn read_set_map_add_bids(
+    blocks: &Vec<Option<Block>>,
+    list: &Vec<BlockId>,
+    map: &mut DenseMap<BlockId, u64>,
+    overflowed: &mut bool,
+)
+    requires
+        old(map).wf(),
+        read_set_map_pos(*old(map)),
+    ensures
+        final(map).wf(),
+        read_set_map_pos(*final(map)),
+        *old(overflowed) ==> *final(overflowed),
+        !(*final(overflowed)) ==> forall|s: BlockId|
+            #[trigger] read_set_map_count(*final(map), s)
+                == read_set_map_count(*old(map), s) + bid_list_set_count(blocks@, list@, s),
+{
+    if *overflowed {
+        return;
+    }
+    let mut i: usize = 0;
+    while i < list.len()
+        invariant
+            map.wf(),
+            read_set_map_pos(*map),
+            !*overflowed,
+            0 <= i <= list@.len(),
+            forall|s: BlockId|
+                #[trigger] read_set_map_count(*map, s)
+                    == read_set_map_count(*old(map), s)
+                        + bid_list_set_count(blocks@, list@.subrange(0, i as int), s),
+        decreases list@.len() - i,
+    {
+        let bid = list[i];
+        let ghost pre_map = *map;
+        let ghost mut added: Option<BlockId> = None;
+        if bid < blocks.len() {
+            if let Some(blk) = &blocks[bid] {
+                if let Some(paged) = &blk.paged {
+                    let set = paged.set;
+                    let cur = match map.get(&set) {
+                        Some(v) => *v,
+                        None => 0u64,
+                    };
+                    if cur == u64::MAX {
+                        *overflowed = true;
+                        return;
+                    }
+                    let _ = map.insert(set, cur + 1);
+                    proof {
+                        added = Some(set);
+                    }
+                }
+            }
+        }
+        proof {
+            reveal(read_set_map_pos);
+            let sub_pre = list@.subrange(0, i as int);
+            let sub_post = list@.subrange(0, i as int + 1);
+            assert(sub_post =~= sub_pre.push(list@[i as int]));
+            assert forall|s: BlockId|
+                #[trigger] read_set_map_count(*map, s)
+                    == read_set_map_count(*old(map), s) + bid_list_set_count(blocks@, sub_post, s)
+            by {
+                lemma_seq_sum_push(sub_pre, list@[i as int], f_block_set_weight(blocks@, s));
+                assert(read_set_map_count(pre_map, s)
+                    == read_set_map_count(*old(map), s) + bid_list_set_count(blocks@, sub_pre, s));
+                match added {
+                    Some(set) => {
+                        if s == set {
+                            assert(BufferPool::block_has_set(blocks@, list@[i as int], s));
+                            assert(read_set_map_count(*map, s) == read_set_map_count(pre_map, s) + 1);
+                        } else {
+                            assert(!BufferPool::block_has_set(blocks@, list@[i as int], s));
+                            assert(read_set_map_count(*map, s) == read_set_map_count(pre_map, s));
+                        }
+                    }
+                    None => {
+                        assert(!BufferPool::block_has_set(blocks@, list@[i as int], s));
+                        assert(*map == pre_map);
+                    }
+                }
+            };
+        }
+        i = i + 1;
+    }
+    proof {
+        assert(list@.subrange(0, list@.len() as int) =~= list@);
+    }
+}
+
+/// Subtracts every paged block's page set in `list` from `map`, setting `*held_ends_recheck = true`
+/// if `overflowed` is set or if any page set tracked in `held_end_sets` drops to count 0.
+pub(crate) fn read_set_map_sub_bids(
+    blocks: &Vec<Option<Block>>,
+    list: &Vec<BlockId>,
+    map: &mut DenseMap<BlockId, u64>,
+    overflowed: bool,
+    held_end_sets: &DenseMap<BlockId, ()>,
+    held_ends_recheck: &mut bool,
+)
+    requires
+        old(map).wf(),
+        read_set_map_pos(*old(map)),
+        held_end_sets.wf(),
+        !overflowed ==> forall|s: BlockId|
+            #[trigger] read_set_map_count(*old(map), s) >= bid_list_set_count(blocks@, list@, s),
+    ensures
+        final(map).wf(),
+        read_set_map_pos(*final(map)),
+        !overflowed ==> forall|s: BlockId|
+            #[trigger] read_set_map_count(*final(map), s) + bid_list_set_count(blocks@, list@, s)
+                == read_set_map_count(*old(map), s),
+        *old(held_ends_recheck) ==> *final(held_ends_recheck),
+        !(*final(held_ends_recheck)) ==> (
+            !overflowed
+            && forall|s: BlockId|
+                #[trigger] held_end_sets.dom_spec().contains(s)
+                    && read_set_map_count(*final(map), s) == 0
+                    ==> read_set_map_count(*old(map), s) == 0
+        ),
+{
+    if overflowed {
+        *held_ends_recheck = true;
+        return;
+    }
+    let mut i: usize = 0;
+    while i < list.len()
+        invariant
+            map.wf(),
+            read_set_map_pos(*map),
+            held_end_sets.wf(),
+            !overflowed,
+            0 <= i <= list@.len(),
+            forall|s: BlockId|
+                #[trigger] read_set_map_count(*old(map), s) >= bid_list_set_count(blocks@, list@, s),
+            forall|s: BlockId|
+                #[trigger] read_set_map_count(*map, s)
+                    + bid_list_set_count(blocks@, list@.subrange(0, i as int), s)
+                    == read_set_map_count(*old(map), s),
+            *old(held_ends_recheck) ==> *held_ends_recheck,
+            !(*held_ends_recheck) ==> forall|s: BlockId|
+                #[trigger] held_end_sets.dom_spec().contains(s)
+                    && read_set_map_count(*map, s) == 0
+                    ==> read_set_map_count(*old(map), s) == 0,
+        decreases list@.len() - i,
+    {
+        let bid = list[i];
+        let ghost pre_map = *map;
+        let ghost mut removed_set: Option<BlockId> = None;
+        if bid < blocks.len() {
+            if let Some(blk) = &blocks[bid] {
+                if let Some(paged) = &blk.paged {
+                    let set = paged.set;
+                    proof {
+                        reveal(read_set_map_pos);
+                        let sub_pre = list@.subrange(0, i as int);
+                        let sub_rem = list@.subrange(i as int, list@.len() as int);
+                        assert(list@ =~= sub_pre + sub_rem);
+                        lemma_seq_sum_concat(sub_pre, sub_rem, f_block_set_weight(blocks@, set));
+                        lemma_seq_sum_at(sub_rem, 0, f_block_set_weight(blocks@, set));
+                        assert(sub_rem[0] == bid);
+                        assert(BufferPool::block_has_set(blocks@, bid, set));
+                        assert(read_set_map_count(pre_map, set) >= 1);
+                        assert(pre_map.dom_spec().contains(set));
+                    }
+                    let cur = match map.get(&set) {
+                        Some(v) => *v,
+                        None => 0u64,
+                    };
+                    if cur > 1 {
+                        let _ = map.insert(set, cur - 1);
+                    } else {
+                        let _ = map.remove(&set);
+                        if held_end_sets.contains_key(&set) {
+                            *held_ends_recheck = true;
+                        }
+                    }
+                    proof {
+                        removed_set = Some(set);
+                    }
+                }
+            }
+        }
+        proof {
+            reveal(read_set_map_pos);
+            let sub_pre = list@.subrange(0, i as int);
+            let sub_post = list@.subrange(0, i as int + 1);
+            assert(sub_post =~= sub_pre.push(list@[i as int]));
+            assert forall|s: BlockId|
+                #[trigger] read_set_map_count(*map, s) + bid_list_set_count(blocks@, sub_post, s)
+                    == read_set_map_count(*old(map), s)
+            by {
+                lemma_seq_sum_push(sub_pre, list@[i as int], f_block_set_weight(blocks@, s));
+                assert(read_set_map_count(pre_map, s) + bid_list_set_count(blocks@, sub_pre, s)
+                    == read_set_map_count(*old(map), s));
+                match removed_set {
+                    Some(set) => {
+                        if s == set {
+                            assert(BufferPool::block_has_set(blocks@, list@[i as int], s));
+                            assert(read_set_map_count(*map, s) + 1 == read_set_map_count(pre_map, s));
+                        } else {
+                            assert(!BufferPool::block_has_set(blocks@, list@[i as int], s));
+                            assert(read_set_map_count(*map, s) == read_set_map_count(pre_map, s));
+                        }
+                    }
+                    None => {
+                        assert(!BufferPool::block_has_set(blocks@, list@[i as int], s));
+                        assert(*map == pre_map);
+                    }
+                }
+            };
+        }
+        i = i + 1;
+    }
+    proof {
+        assert(list@.subrange(0, list@.len() as int) =~= list@);
+    }
+}
+
+/// Adds every copy's `reads` page sets in `copies` to `map`.
+pub(crate) fn read_set_map_add_copies(
+    blocks: &Vec<Option<Block>>,
+    copies: &Vec<Copy>,
+    map: &mut DenseMap<BlockId, u64>,
+    overflowed: &mut bool,
+)
+    requires
+        old(map).wf(),
+        read_set_map_pos(*old(map)),
+    ensures
+        final(map).wf(),
+        read_set_map_pos(*final(map)),
+        *old(overflowed) ==> *final(overflowed),
+        !(*final(overflowed)) ==> forall|s: BlockId|
+            #[trigger] read_set_map_count(*final(map), s)
+                == read_set_map_count(*old(map), s) + copy_list_read_set_count(blocks@, copies@, s),
+{
+    if *overflowed {
+        return;
+    }
+    let mut c: usize = 0;
+    while c < copies.len()
+        invariant
+            map.wf(),
+            read_set_map_pos(*map),
+            !*overflowed,
+            0 <= c <= copies@.len(),
+            forall|s: BlockId|
+                #[trigger] read_set_map_count(*map, s)
+                    == read_set_map_count(*old(map), s)
+                        + copy_list_read_set_count(blocks@, copies@.subrange(0, c as int), s),
+        decreases copies@.len() - c,
+    {
+        let ghost pre_map = *map;
+        read_set_map_add_bids(blocks, &copies[c].reads, map, overflowed);
+        if *overflowed {
+            return;
+        }
+        proof {
+            let sub_pre = copies@.subrange(0, c as int);
+            let sub_post = copies@.subrange(0, c as int + 1);
+            assert(sub_post =~= sub_pre.push(copies@[c as int]));
+            assert forall|s: BlockId|
+                #[trigger] read_set_map_count(*map, s)
+                    == read_set_map_count(*old(map), s)
+                        + copy_list_read_set_count(blocks@, sub_post, s)
+            by {
+                lemma_seq_sum_push(sub_pre, copies@[c as int], f_copy_read_set_count(blocks@, s));
+                assert(read_set_map_count(pre_map, s)
+                    == read_set_map_count(*old(map), s)
+                        + copy_list_read_set_count(blocks@, sub_pre, s));
+            };
+        }
+        c = c + 1;
+    }
+    proof {
+        assert(copies@.subrange(0, copies@.len() as int) =~= copies@);
+    }
+}
+
+/// Subtracts every copy's `reads` page sets in `copies` from `map`.
+pub(crate) fn read_set_map_sub_copies(
+    blocks: &Vec<Option<Block>>,
+    copies: &Vec<Copy>,
+    map: &mut DenseMap<BlockId, u64>,
+    overflowed: bool,
+    held_end_sets: &DenseMap<BlockId, ()>,
+    held_ends_recheck: &mut bool,
+)
+    requires
+        old(map).wf(),
+        read_set_map_pos(*old(map)),
+        held_end_sets.wf(),
+        !overflowed ==> forall|s: BlockId|
+            #[trigger] read_set_map_count(*old(map), s)
+                >= copy_list_read_set_count(blocks@, copies@, s),
+    ensures
+        final(map).wf(),
+        read_set_map_pos(*final(map)),
+        !overflowed ==> forall|s: BlockId|
+            #[trigger] read_set_map_count(*final(map), s)
+                + copy_list_read_set_count(blocks@, copies@, s)
+                == read_set_map_count(*old(map), s),
+        *old(held_ends_recheck) ==> *final(held_ends_recheck),
+        !(*final(held_ends_recheck)) ==> (
+            !overflowed
+            && forall|s: BlockId|
+                #[trigger] held_end_sets.dom_spec().contains(s)
+                    && read_set_map_count(*final(map), s) == 0
+                    ==> read_set_map_count(*old(map), s) == 0
+        ),
+{
+    if overflowed {
+        *held_ends_recheck = true;
+        return;
+    }
+    let mut c: usize = 0;
+    while c < copies.len()
+        invariant
+            map.wf(),
+            read_set_map_pos(*map),
+            held_end_sets.wf(),
+            !overflowed,
+            0 <= c <= copies@.len(),
+            forall|s: BlockId|
+                #[trigger] read_set_map_count(*old(map), s)
+                    >= copy_list_read_set_count(blocks@, copies@, s),
+            forall|s: BlockId|
+                #[trigger] read_set_map_count(*map, s)
+                    + copy_list_read_set_count(blocks@, copies@.subrange(0, c as int), s)
+                    == read_set_map_count(*old(map), s),
+            *old(held_ends_recheck) ==> *held_ends_recheck,
+            !(*held_ends_recheck) ==> forall|s: BlockId|
+                #[trigger] held_end_sets.dom_spec().contains(s)
+                    && read_set_map_count(*map, s) == 0
+                    ==> read_set_map_count(*old(map), s) == 0,
+        decreases copies@.len() - c,
+    {
+        let ghost pre_map = *map;
+        proof {
+            let sub_pre = copies@.subrange(0, c as int);
+            let sub_rem = copies@.subrange(c as int, copies@.len() as int);
+            assert(copies@ =~= sub_pre + sub_rem);
+            assert forall|s: BlockId|
+                #[trigger] read_set_map_count(pre_map, s)
+                    >= bid_list_set_count(blocks@, copies@[c as int].reads@, s)
+            by {
+                lemma_seq_sum_concat(sub_pre, sub_rem, f_copy_read_set_count(blocks@, s));
+                lemma_seq_sum_at(sub_rem, 0, f_copy_read_set_count(blocks@, s));
+                assert(sub_rem[0] == copies@[c as int]);
+                assert(read_set_map_count(pre_map, s)
+                    + copy_list_read_set_count(blocks@, sub_pre, s)
+                    == read_set_map_count(*old(map), s));
+            };
+        }
+        read_set_map_sub_bids(
+            blocks,
+            &copies[c].reads,
+            map,
+            overflowed,
+            held_end_sets,
+            held_ends_recheck,
+        );
+        proof {
+            let sub_pre = copies@.subrange(0, c as int);
+            let sub_post = copies@.subrange(0, c as int + 1);
+            assert(sub_post =~= sub_pre.push(copies@[c as int]));
+            assert forall|s: BlockId|
+                #[trigger] read_set_map_count(*map, s)
+                    + copy_list_read_set_count(blocks@, sub_post, s)
+                    == read_set_map_count(*old(map), s)
+            by {
+                lemma_seq_sum_push(sub_pre, copies@[c as int], f_copy_read_set_count(blocks@, s));
+                assert(read_set_map_count(pre_map, s)
+                    + copy_list_read_set_count(blocks@, sub_pre, s)
+                    == read_set_map_count(*old(map), s));
+            };
+        }
+        c = c + 1;
+    }
+    proof {
+        assert(copies@.subrange(0, copies@.len() as int) =~= copies@);
+    }
+}
+
+/// Helper lemma for [`BufferPool::copies_pop_first`]: re-establishes [`read_sets_sound`] and
+/// [`held_ends_sound`] after popping the leading copy from task `cidx` and subtracting its reads
+/// from `copy_read_sets`.
+pub(crate) proof fn lemma_copies_pop_first_read_sets(
+    blocks: Seq<Option<Block>>,
+    pre_copies_vals: Seq<Vec<Copy>>,
+    post_copies_vals: Seq<Vec<Copy>>,
+    cidx: int,
+    copy: Copy,
+    new_list: Vec<Copy>,
+    pre_read_sets: DenseMap<BlockId, u64>,
+    post_read_sets: DenseMap<BlockId, u64>,
+    overflowed: bool,
+    borrows_vals: Seq<Vec<BlockId>>,
+    borrow_read_sets: DenseMap<BlockId, u64>,
+    borrow_overflowed: bool,
+    held_ends: Seq<HeldEnd>,
+    held_end_sets: DenseMap<BlockId, ()>,
+    pre_recheck: bool,
+    post_recheck: bool,
+    ledgers: Map<LedgerId, super::arena::Arenas>,
+)
+    requires
+        0 <= cidx < pre_copies_vals.len(),
+        pre_copies_vals[cidx]@.len() > 0,
+        pre_copies_vals[cidx]@[0] == copy,
+        new_list@ =~= pre_copies_vals[cidx]@.remove(0),
+        post_copies_vals =~= pre_copies_vals.update(cidx, new_list),
+        post_read_sets.wf(),
+        read_set_map_pos(post_read_sets),
+        read_sets_sound(
+            blocks,
+            pre_copies_vals,
+            pre_read_sets,
+            overflowed,
+            borrows_vals,
+            borrow_read_sets,
+            borrow_overflowed,
+        ),
+        held_ends_sound(
+            held_ends,
+            held_end_sets,
+            pre_recheck,
+            ledgers,
+            blocks,
+            pre_copies_vals,
+            borrows_vals,
+        ),
+        !overflowed ==> forall|s: BlockId|
+            #[trigger] read_set_map_count(post_read_sets, s)
+                + bid_list_set_count(blocks, copy.reads@, s)
+                == read_set_map_count(pre_read_sets, s),
+        pre_recheck ==> post_recheck,
+        !post_recheck ==> (
+            !overflowed
+            && forall|s: BlockId|
+                #[trigger] held_end_sets.dom_spec().contains(s)
+                    && read_set_map_count(post_read_sets, s) == 0
+                    ==> read_set_map_count(pre_read_sets, s) == 0
+        ),
+    ensures
+        read_sets_sound(
+            blocks,
+            post_copies_vals,
+            post_read_sets,
+            overflowed,
+            borrows_vals,
+            borrow_read_sets,
+            borrow_overflowed,
+        ),
+        held_ends_sound(
+            held_ends,
+            held_end_sets,
+            post_recheck,
+            ledgers,
+            blocks,
+            post_copies_vals,
+            borrows_vals,
+        ),
+{
+    reveal(read_sets_sound);
+    reveal(held_ends_sound);
+    let pre_list = pre_copies_vals[cidx]@;
+    assert forall|set: BlockId|
+        seq_sum(post_copies_vals, f_copy_list_read_set_count(blocks, set))
+            + copy_read_set_count(blocks, copy, set)
+            == seq_sum(pre_copies_vals, f_copy_list_read_set_count(blocks, set))
+    by {
+        lemma_seq_sum_remove(pre_list, 0, f_copy_read_set_count(blocks, set));
+        assert(pre_list.remove(0) =~= new_list@);
+        assert(pre_list[0] == copy);
+        assert(copy_list_read_set_count(blocks, new_list@, set)
+            + copy_read_set_count(blocks, copy, set)
+            == copy_list_read_set_count(blocks, pre_list, set));
+        lemma_seq_sum_update(
+            pre_copies_vals,
+            cidx,
+            new_list,
+            f_copy_list_read_set_count(blocks, set),
+        );
+    };
+    if !overflowed {
+        assert forall|set: BlockId|
+            #[trigger] read_set_map_count(post_read_sets, set)
+                == seq_sum(post_copies_vals, f_copy_list_read_set_count(blocks, set))
+        by {
+            assert(read_set_map_count(pre_read_sets, set)
+                == seq_sum(pre_copies_vals, f_copy_list_read_set_count(blocks, set)));
+        };
+    }
+    if !post_recheck {
+        assert(!pre_recheck && !overflowed);
+        assert forall|i: int| 0 <= i < held_ends.len() implies {
+            let e = #[trigger] held_ends[i];
+            &&& ledgers.dom().contains(e.ledger)
+            &&& match ledgers[e.ledger].spec_flight_set(e.id) {
+                Some(set) => {
+                    &&& held_end_sets.dom_spec().contains(set)
+                    &&& (seq_sum(post_copies_vals, f_copy_list_read_set_count(blocks, set)) > 0
+                        || seq_sum(borrows_vals, f_bid_list_set_count(blocks, set)) > 0)
+                }
+                None => false,
+            }
+        } by {
+            let e = held_ends[i];
+            if let Some(set) = ledgers[e.ledger].spec_flight_set(e.id) {
+                assert(held_end_sets.dom_spec().contains(set));
+                if seq_sum(pre_copies_vals, f_copy_list_read_set_count(blocks, set)) > 0 {
+                    assert(read_set_map_count(pre_read_sets, set) > 0);
+                    assert(read_set_map_count(post_read_sets, set) > 0);
+                }
+            }
+        };
+    }
 }
 
 } // verus!

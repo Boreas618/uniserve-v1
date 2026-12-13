@@ -12,9 +12,12 @@ use crate::key::Key;
 use crate::storage::{Cause, GroupId, Medium, OwnerId, Request, RequestId, Stamps};
 
 use super::BufferPool;
-use super::invariants::sync_immutable_partners;
 #[cfg(verus_keep_ghost)]
 use super::invariants::*;
+use super::invariants::{
+    read_set_map_add_copies, read_set_map_sub_bids, read_set_map_sub_copies,
+    sync_immutable_partners,
+};
 use super::maintenance;
 #[cfg(verus_keep_ghost)]
 use super::proofs::*;
@@ -1182,9 +1185,21 @@ impl BufferPool {
     {
         let ghost pre = self.workload.copies.map_view();
         let ghost pre_vals = self.workload.copies.vals_spec();
+        let ghost pre_read_sets = self.read_sets.copy_counts;
+        let ghost pre_overflowed = self.read_sets.copy_overflowed;
         let ghost pre_gh = self._ghost_held@;
         let ghost pre_gp = self._ghost_priv@;
         let ghost ins_cs = copies;
+        proof {
+            reveal(read_sets_inv_fields);
+            reveal(read_sets_sound);
+        }
+        read_set_map_add_copies(
+            &self.store.blocks,
+            &copies,
+            &mut self.read_sets.copy_counts,
+            &mut self.read_sets.copy_overflowed,
+        );
         let _ = self.workload.copies.insert(task, copies);
         proof {
             reveal(crate::collections::dense_insert_vals_spec);
@@ -1383,6 +1398,47 @@ impl BufferPool {
             };
             lemma_fills_visible_insert(pre, self.store.cache.map_view(), self.topology.sessions.map_view(), task, ins_cs);
             assert(self.workload.copies.map_view() =~= pre.insert(task, ins_cs));
+            reveal(read_sets_inv_fields);
+            reveal(read_sets_sound);
+            reveal(held_ends_sound);
+            assert forall|set: BlockId|
+                seq_sum(self.workload.copies.vals_spec(), f_copy_list_read_set_count(self.store.blocks@, set))
+                    == seq_sum(pre_vals, f_copy_list_read_set_count(self.store.blocks@, set))
+                        + copy_list_read_set_count(self.store.blocks@, ins_cs@, set)
+            by {
+                lemma_seq_sum_push(pre_vals, ins_cs, f_copy_list_read_set_count(self.store.blocks@, set));
+            };
+            if !self.read_sets.copy_overflowed {
+                assert(!pre_overflowed);
+                assert forall|set: BlockId|
+                    #[trigger] read_set_map_count(self.read_sets.copy_counts, set)
+                        == seq_sum(self.workload.copies.vals_spec(), f_copy_list_read_set_count(self.store.blocks@, set))
+                by {
+                    assert(read_set_map_count(pre_read_sets, set)
+                        == seq_sum(pre_vals, f_copy_list_read_set_count(self.store.blocks@, set)));
+                };
+            }
+            if !self.read_sets.held_ends_recheck {
+                assert forall|i: int| 0 <= i < self.paging.held_ends@.len() implies {
+                    let e = #[trigger] self.paging.held_ends@[i];
+                    &&& self.paging.ledgers.dom_spec().contains(e.ledger)
+                    &&& match self.paging.ledgers.map_view()[e.ledger].spec_flight_set(e.id) {
+                        Some(set) => {
+                            &&& self.read_sets.held_end_sets.dom_spec().contains(set)
+                            &&& (seq_sum(self.workload.copies.vals_spec(), f_copy_list_read_set_count(self.store.blocks@, set)) > 0
+                                || seq_sum(self.handoffs.borrows.vals_spec(), f_bid_list_set_count(self.store.blocks@, set)) > 0)
+                        }
+                        None => false,
+                    }
+                } by {
+                    let e = self.paging.held_ends@[i];
+                    assert(self.paging.ledgers.dom_spec().contains(e.ledger));
+                    if let Some(set) = self.paging.ledgers.map_view()[e.ledger].spec_flight_set(e.id) {
+                        assert(seq_sum(self.workload.copies.vals_spec(), f_copy_list_read_set_count(self.store.blocks@, set))
+                            >= seq_sum(pre_vals, f_copy_list_read_set_count(self.store.blocks@, set)));
+                    }
+                };
+            }
         }
     }
 
@@ -1416,6 +1472,8 @@ impl BufferPool {
     {
         let ghost pre_copies_vals = self.workload.copies.vals_spec();
         let ghost pre_copies_map = self.workload.copies.map_view();
+        let ghost pre_read_sets = self.read_sets.copy_counts;
+        let ghost pre_recheck = self.read_sets.held_ends_recheck;
         let ghost tkey = self.workload.copies.keys_spec()[cidx as int];
         let ghost pre_list = pre_copies_vals[cidx as int]@;
         let ghost pre_gh = self._ghost_held@;
@@ -1426,6 +1484,35 @@ impl BufferPool {
         let last = copy_list.len() == 0;
         let ghost new_list = copy_list;
         self.workload.copies.swap_val(cidx, &mut copy_list);
+        proof {
+            reveal(read_sets_inv_fields);
+            reveal(read_sets_sound);
+            reveal(held_ends_sound);
+            if !self.read_sets.copy_overflowed {
+                assert forall|s: BlockId|
+                    #[trigger] read_set_map_count(self.read_sets.copy_counts, s)
+                        >= bid_list_set_count(self.store.blocks@, copy.reads@, s)
+                by {
+                    assert(read_set_map_count(self.read_sets.copy_counts, s)
+                        == seq_sum(pre_copies_vals, f_copy_list_read_set_count(self.store.blocks@, s)));
+                    lemma_seq_sum_at(
+                        pre_copies_vals,
+                        cidx as int,
+                        f_copy_list_read_set_count(self.store.blocks@, s),
+                    );
+                    lemma_seq_sum_at(pre_list, 0, f_copy_read_set_count(self.store.blocks@, s));
+                    assert(pre_list[0] == copy);
+                };
+            }
+        }
+        read_set_map_sub_bids(
+            &self.store.blocks,
+            &copy.reads,
+            &mut self.read_sets.copy_counts,
+            self.read_sets.copy_overflowed,
+            &self.read_sets.held_end_sets,
+            &mut self.read_sets.held_ends_recheck,
+        );
         proof {
             self._ghost_held = Ghost(held_map_add(pre_gh, |b: BlockId| copy_refs(copy, b)));
             self._ghost_priv = Ghost(held_map_add(pre_gp, |b: BlockId| copy_priv_write_refs(copy, b)));
@@ -1633,6 +1720,26 @@ impl BufferPool {
             old(self).workload.copies.lemma_map_view_at(cidx as int);
             lemma_fills_visible_pop(pre_copies_map, self.store.cache.map_view(), self.topology.sessions.map_view(), tkey, new_list);
             assert(self.workload.copies.map_view() =~= pre_copies_map.insert(tkey, new_list));
+            reveal(read_sets_inv_fields);
+            lemma_copies_pop_first_read_sets(
+                self.store.blocks@,
+                pre_copies_vals,
+                self.workload.copies.vals_spec(),
+                cidx as int,
+                copy,
+                new_list,
+                pre_read_sets,
+                self.read_sets.copy_counts,
+                self.read_sets.copy_overflowed,
+                self.handoffs.borrows.vals_spec(),
+                self.read_sets.borrow_counts,
+                self.read_sets.borrow_overflowed,
+                self.paging.held_ends@,
+                self.read_sets.held_end_sets,
+                pre_recheck,
+                self.read_sets.held_ends_recheck,
+                self.paging.ledgers.map_view(),
+            );
         }
         (copy, last)
     }
@@ -1669,11 +1776,63 @@ impl BufferPool {
     {
         let ghost pre_vals = self.workload.copies.vals_spec();
         let ghost pre_map = self.workload.copies.map_view();
+        let ghost pre_read_sets = self.read_sets.copy_counts;
+        let ghost pre_overflowed = self.read_sets.copy_overflowed;
+        let ghost pre_recheck = self.read_sets.held_ends_recheck;
         let ghost pre_gh = self._ghost_held@;
         let ghost pre_gp = self._ghost_priv@;
         let res = self.workload.copies.remove(&task);
+        if let Some(ref cs) = res {
+            proof {
+                reveal(crate::collections::dense_remove_vals_spec);
+                reveal(read_sets_inv_fields);
+                reveal(read_sets_sound);
+                reveal(held_ends_sound);
+                let idx = choose|idx: int|
+                    0 <= idx < pre_vals.len()
+                    && old(self).workload.copies.keys_spec()[idx] == task
+                    && pre_vals[idx] == *cs
+                    && self.workload.copies.vals_spec() =~= if idx == pre_vals.len() - 1 {
+                        pre_vals.drop_last()
+                    } else {
+                        pre_vals.update(idx, pre_vals.last()).drop_last()
+                    };
+                if !self.read_sets.copy_overflowed {
+                    assert forall|s: BlockId|
+                        #[trigger] read_set_map_count(self.read_sets.copy_counts, s)
+                            >= copy_list_read_set_count(self.store.blocks@, cs@, s)
+                    by {
+                        assert(read_set_map_count(self.read_sets.copy_counts, s)
+                            == seq_sum(pre_vals, f_copy_list_read_set_count(self.store.blocks@, s)));
+                        lemma_seq_sum_at(
+                            pre_vals,
+                            idx,
+                            f_copy_list_read_set_count(self.store.blocks@, s),
+                        );
+                    };
+                }
+            }
+            read_set_map_sub_copies(
+                &self.store.blocks,
+                cs,
+                &mut self.read_sets.copy_counts,
+                self.read_sets.copy_overflowed,
+                &self.read_sets.held_end_sets,
+                &mut self.read_sets.held_ends_recheck,
+            );
+            if self.workload.copies.len() == 0 && self.read_sets.copy_overflowed {
+                self.read_sets.copy_counts = DenseMap::new();
+                self.read_sets.copy_overflowed = false;
+                proof {
+                    reveal(read_set_map_pos);
+                }
+            }
+        }
         proof {
             reveal(crate::collections::dense_remove_vals_spec);
+            reveal(read_sets_inv_fields);
+            reveal(read_sets_sound);
+            reveal(held_ends_sound);
             if res.is_some() {
                 let cs = res.unwrap();
                 let idx = choose|idx: int|
@@ -1685,6 +1844,57 @@ impl BufferPool {
                     } else {
                         pre_vals.update(idx, pre_vals.last()).drop_last()
                     };
+                assert forall|set: BlockId|
+                    seq_sum(self.workload.copies.vals_spec(), f_copy_list_read_set_count(self.store.blocks@, set))
+                        + copy_list_read_set_count(self.store.blocks@, cs@, set)
+                        == seq_sum(pre_vals, f_copy_list_read_set_count(self.store.blocks@, set))
+                by {
+                    lemma_seq_sum_swap_remove(pre_vals, idx, f_copy_list_read_set_count(self.store.blocks@, set));
+                };
+                if !self.read_sets.copy_overflowed {
+                    if pre_overflowed {
+                        self.workload.copies.lemma_wf_lens();
+                        assert(self.workload.copies.vals_spec().len() == 0);
+                        assert forall|set: BlockId|
+                            #[trigger] read_set_map_count(self.read_sets.copy_counts, set)
+                                == seq_sum(self.workload.copies.vals_spec(), f_copy_list_read_set_count(self.store.blocks@, set))
+                        by {
+                            assert(self.read_sets.copy_counts.dom_spec() =~= Set::empty());
+                        };
+                    } else {
+                        assert forall|set: BlockId|
+                            #[trigger] read_set_map_count(self.read_sets.copy_counts, set)
+                                == seq_sum(self.workload.copies.vals_spec(), f_copy_list_read_set_count(self.store.blocks@, set))
+                        by {
+                            assert(read_set_map_count(pre_read_sets, set)
+                                == seq_sum(pre_vals, f_copy_list_read_set_count(self.store.blocks@, set)));
+                        };
+                    }
+                }
+                if !self.read_sets.held_ends_recheck {
+                    assert(!pre_recheck && !pre_overflowed);
+                    assert forall|i: int| 0 <= i < self.paging.held_ends@.len() implies {
+                        let e = #[trigger] self.paging.held_ends@[i];
+                        &&& self.paging.ledgers.dom_spec().contains(e.ledger)
+                        &&& match self.paging.ledgers.map_view()[e.ledger].spec_flight_set(e.id) {
+                            Some(set) => {
+                                &&& self.read_sets.held_end_sets.dom_spec().contains(set)
+                                &&& (seq_sum(self.workload.copies.vals_spec(), f_copy_list_read_set_count(self.store.blocks@, set)) > 0
+                                    || seq_sum(self.handoffs.borrows.vals_spec(), f_bid_list_set_count(self.store.blocks@, set)) > 0)
+                            }
+                            None => false,
+                        }
+                    } by {
+                        let e = self.paging.held_ends@[i];
+                        if let Some(set) = self.paging.ledgers.map_view()[e.ledger].spec_flight_set(e.id) {
+                            assert(self.read_sets.held_end_sets.dom_spec().contains(set));
+                            if seq_sum(pre_vals, f_copy_list_read_set_count(self.store.blocks@, set)) > 0 {
+                                assert(read_set_map_count(pre_read_sets, set) > 0);
+                                assert(read_set_map_count(self.read_sets.copy_counts, set) > 0);
+                            }
+                        }
+                    };
+                }
                 self._ghost_held = Ghost(held_map_add(pre_gh, |b: BlockId| copy_list_refs(cs@, b)));
                 self._ghost_priv = Ghost(held_map_add(pre_gp, |b: BlockId| copy_list_priv_write_refs(cs@, b)));
                 assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
