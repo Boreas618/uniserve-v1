@@ -58,8 +58,8 @@ pub(crate) use renewal::LeaseRenewer;
 
 use crate::supervision::lease::Lease;
 use crate::supervision::supervisor::{
-    LiveProcess, PreviousImage, Reaped, Requester, SpawnOutcome, Supervisor, SupervisorSnapshot,
-    claimant_from_wire, owner_to_wire,
+    ExitTargets, LiveProcess, PreviousImage, Reaped, Requester, SpawnOutcome, Supervisor,
+    SupervisorSnapshot, claimant_from_wire, owner_to_wire,
 };
 use crate::supervision::{EngineHello, Start};
 
@@ -214,7 +214,7 @@ impl Local {
 
     /// Polls supervised exits and reconciles GPU retention against the Storage Server whenever an
     /// exit leaves GPUs pinned solely by retention.
-    pub(super) fn exits(&mut self) -> Vec<(Requester, Reaped)> {
+    pub(super) fn exits(&mut self) -> Vec<(ExitTargets, Reaped)> {
         let exits = self.supervisor.exits();
         if !exits.is_empty() && self.supervisor.has_idle_retained_gpus() {
             self.reconcile_retention();
@@ -581,17 +581,22 @@ pub(crate) struct InDoubt {
     /// lease.
     #[serde(default)]
     pub(crate) expires: Option<u64>,
+    /// The leader-side requester that asked for this launch, kept in memory so an explicit stop
+    /// from another requester still reports `Downstream::Exit` to the launch's control connection.
+    #[serde(skip)]
+    pub(crate) asker: Option<Requester>,
 }
 
 impl InDoubt {
-    /// The launch `spawn` started.
-    fn of(spawn: &process::Spawn) -> Self {
+    /// The launch `spawn` started, requested by `asker` on this leader.
+    fn of(spawn: &process::Spawn, asker: Option<Requester>) -> Self {
         Self {
             host: spawn.host.clone(),
             group: spawn.group.clone(),
             rank: spawn.rank,
             generation: spawn.generation,
             expires: None,
+            asker,
         }
     }
 
@@ -930,10 +935,10 @@ impl Links {
     }
 }
 
-/// Reports one exit: to the asker of its launch, and to the updater, whose switch reads every
-/// exit of the deployment.
+/// Reports one exit: to the updater (once) and to every connected requester interested in its
+/// lifecycle (both the launch's requester and any distinct explicit stop's requester).
 fn report_exit(
-    asker: Requester,
+    targets: ExitTargets,
     reaped: Reaped,
     exits: &Sender<Reaped>,
     wake: &Sender<()>,
@@ -942,10 +947,10 @@ fn report_exit(
     let exit = reaped.exit().clone();
     let _ = exits.send(reaped);
     let _ = wake.send(());
-    if let Requester::Connection(connection) = asker
-        && let Some(peer) = peers.get_mut(&connection)
-    {
-        let _ = peer.connection.deliver(&downstream_exit(exit));
+    for connection in targets.connections() {
+        if let Some(peer) = peers.get_mut(&connection) {
+            let _ = peer.connection.deliver(&downstream_exit(exit.clone()));
+        }
     }
 }
 
@@ -1717,10 +1722,10 @@ pub(crate) fn serve_member(
         }
         // This node's exits, then the stops they ended, which the leader replies to once every
         // node replied.
-        for (asker, reaped) in local.exits() {
+        for (targets, reaped) in local.exits() {
             leader.deliver(&FromMember {
                 kind: Some(from_member::Kind::Exited(Exited {
-                    connection: asker.wire(),
+                    connection: targets.member_wire(),
                     exit: Some(reaped.into_exit()),
                 })),
             })?;

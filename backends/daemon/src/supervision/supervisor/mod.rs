@@ -186,6 +186,64 @@ impl Key {
     }
 }
 
+/// Recipients of an epoch's exit report: always the launch's requester (`launched`) so its
+/// control connection (`EngineControl::accept` / `await_started`) wakes immediately when its
+/// engine ends, plus the explicit stop's requester (`stopped`) when a different requester asked
+/// to stop it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ExitTargets {
+    pub(crate) launched: Requester,
+    pub(crate) stopped: Option<Requester>,
+}
+
+impl ExitTargets {
+    pub(crate) fn for_launch(launched: Requester) -> Self {
+        Self {
+            launched,
+            stopped: None,
+        }
+    }
+
+    pub(crate) fn for_stop(launched: Requester, stopped: Requester) -> Self {
+        Self {
+            launched,
+            stopped: (stopped != launched).then_some(stopped),
+        }
+    }
+
+    /// Distinct client connection IDs that must receive `Downstream::Exit` for this exit.
+    pub(crate) fn connections(self) -> impl Iterator<Item = u64> {
+        let first = match self.launched {
+            Requester::Connection(connection) => Some(connection),
+            Requester::Updater => None,
+        };
+        let second = match self.stopped {
+            Some(Requester::Connection(connection)) if Some(connection) != first => {
+                Some(connection)
+            }
+            _ => None,
+        };
+        first.into_iter().chain(second)
+    }
+
+    /// Wire connection ID carried in `FromMember::Exited`: preserves an explicit stopper
+    /// connection when present (the leader pairs it with the recorded launcher), otherwise
+    /// preserves the launcher connection so `Updater`-initiated stops still wake the launcher on
+    /// the leader without changing the wire format.
+    pub(crate) fn member_wire(self) -> Option<u64> {
+        match (self.stopped, self.launched) {
+            (Some(Requester::Connection(connection)), _) => Some(connection),
+            (_, Requester::Connection(connection)) => Some(connection),
+            _ => Requester::Updater.wire(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains(self, requester: Requester) -> bool {
+        self.launched == requester || self.stopped == Some(requester)
+    }
+}
+
 /// Whether an exit report came from a logical epoch ending inside a still-living shared OS
 /// process or from the OS process itself exiting and being reaped by the supervisor shell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -758,7 +816,11 @@ impl Supervisor {
         for (id, prev) in reserved {
             self.reservations.insert(id, prev);
         }
-        let retries = self.detach_broken_control(process_id, Instant::now());
+        let retries = self.detach_control(
+            process_id,
+            Instant::now(),
+            RetireReason::ControlChannelBroken,
+        );
         let mut gpus_changed = false;
         self.retry_spawns(retries, &mut gpus_changed);
         let pid = self.start_os_process(key, spawn, &launch, placement, ProcessMode::Shared)?;
@@ -1033,7 +1095,7 @@ impl Supervisor {
         };
         let now = Instant::now();
         let mut keys = Vec::new();
-        let mut broken_controls = Vec::new();
+        let mut detach_controls = Vec::new();
         for (&process_id, process) in &mut self.processes {
             let mut stop_generations = Vec::new();
             let mut idx = 0;
@@ -1100,7 +1162,10 @@ impl Supervisor {
                             keys.push(epoch_key);
                         }
                     }
-                    EpochState::Stopping { .. } => {
+                    EpochState::Stopping { report, .. } => {
+                        if *report == epoch_asker && asker != epoch_asker {
+                            *report = asker;
+                        }
                         if !keys.contains(&epoch_key) {
                             keys.push(epoch_key);
                         }
@@ -1109,25 +1174,33 @@ impl Supervisor {
                 idx += 1;
             }
 
-            let mut any_unsent = false;
-            for gen_id in stop_generations {
-                let sent = process.ready && process.send_stop_epoch(gen_id, "");
-                if !sent {
-                    any_unsent = true;
+            if !stop_generations.is_empty() {
+                if process.ready {
+                    let mut any_unsent = false;
+                    for gen_id in stop_generations {
+                        if !process.send_stop_epoch(gen_id, "") {
+                            any_unsent = true;
+                        }
+                    }
+                    if any_unsent {
+                        detach_controls.push((process_id, RetireReason::ControlChannelBroken));
+                    } else if !process.has_live_work()
+                        && process.epochs.iter().any(Epoch::is_stopping)
+                        && process.draining.is_none()
+                    {
+                        process.draining = Some(Draining::terminating(now, RetireReason::Stopped));
+                    }
+                } else {
+                    // Dedicated non-shared process or freshly spawned shared process still
+                    // awaiting `HostHello`: an explicit stop retires it as `Stopped` (never
+                    // `ControlChannelBroken`) while retrying any queued unsent sibling spawns.
+                    detach_controls.push((process_id, RetireReason::Stopped));
                 }
-            }
-            if any_unsent {
-                broken_controls.push(process_id);
-            } else if !process.has_live_work()
-                && process.epochs.iter().any(Epoch::is_stopping)
-                && process.draining.is_none()
-            {
-                process.draining = Some(Draining::terminating(now, RetireReason::Stopped));
             }
         }
         let mut retries = Vec::new();
-        for process_id in broken_controls {
-            retries.extend(self.detach_broken_control(process_id, now));
+        for (process_id, reason) in detach_controls {
+            retries.extend(self.detach_control(process_id, now, reason));
         }
         let mut gpus_changed = false;
         self.retry_spawns(retries, &mut gpus_changed);
@@ -1150,7 +1223,7 @@ impl Supervisor {
     pub(crate) fn release(&mut self, connection: u64, engine: Option<u64>) {
         let owner = engine.map(storage::Claimant::Engine);
         let now = Instant::now();
-        let mut broken_controls = Vec::new();
+        let mut detach_controls = Vec::new();
         for (&process_id, process) in &mut self.processes {
             let mut stop_epochs = Vec::new();
             let mut idx = 0;
@@ -1196,25 +1269,30 @@ impl Supervisor {
                 }
                 idx += 1;
             }
-            let mut any_unsent = false;
-            for (gen_id, reason) in stop_epochs {
-                let sent = process.ready && process.send_stop_epoch(gen_id, reason);
-                if !sent {
-                    any_unsent = true;
+            if !stop_epochs.is_empty() {
+                if process.ready {
+                    let mut any_unsent = false;
+                    for (gen_id, reason) in stop_epochs {
+                        if !process.send_stop_epoch(gen_id, reason) {
+                            any_unsent = true;
+                        }
+                    }
+                    if any_unsent {
+                        detach_controls.push((process_id, RetireReason::ControlChannelBroken));
+                    } else if !process.has_live_work()
+                        && process.epochs.iter().any(Epoch::is_stopping)
+                        && process.draining.is_none()
+                    {
+                        process.draining = Some(Draining::terminating(now, RetireReason::Stopped));
+                    }
+                } else {
+                    detach_controls.push((process_id, RetireReason::Stopped));
                 }
-            }
-            if any_unsent {
-                broken_controls.push(process_id);
-            } else if !process.has_live_work()
-                && process.epochs.iter().any(Epoch::is_stopping)
-                && process.draining.is_none()
-            {
-                process.draining = Some(Draining::terminating(now, RetireReason::Stopped));
             }
         }
         let mut retries = Vec::new();
-        for process_id in broken_controls {
-            retries.extend(self.detach_broken_control(process_id, now));
+        for (process_id, reason) in detach_controls {
+            retries.extend(self.detach_control(process_id, now, reason));
         }
         let mut gpus_changed = false;
         self.retry_spawns(retries, &mut gpus_changed);
@@ -1294,7 +1372,7 @@ impl Supervisor {
     /// Processes all incoming `FromHost` messages on `--host-control` channels, dispatches queued
     /// spawns once `HostHello` arrives, retries safe fallbacks, reaps exited OS processes, and
     /// settles stops. Never blocks.
-    pub(crate) fn exits(&mut self) -> Vec<(Requester, Reaped)> {
+    pub(crate) fn exits(&mut self) -> Vec<(ExitTargets, Reaped)> {
         let now = Instant::now();
         let mut reported = Vec::new();
         let mut retry_spawns = Vec::new();
@@ -1503,7 +1581,7 @@ impl Supervisor {
                             "a process ended"
                         );
                         self.mark_stopped_key(&epoch.key);
-                        let (_, reaped) = match reaped_code {
+                        let (launched, reaped) = match reaped_code {
                             Some(code) => epoch.key.process_reaped_code(
                                 &self.host,
                                 code,
@@ -1517,7 +1595,7 @@ impl Supervisor {
                                 retire_reason,
                             ),
                         };
-                        reported.push((report, reaped));
+                        reported.push((ExitTargets::for_stop(launched, report), reaped));
                     }
                     EpochState::Running => {
                         let epoch_reason = if !os_reason.is_empty() {
@@ -1542,7 +1620,7 @@ impl Supervisor {
                             epoch_reason,
                             drain_reason,
                         );
-                        reported.push((asker, reaped));
+                        reported.push((ExitTargets::for_launch(asker), reaped));
                     }
                     EpochState::Spawning { .. } => {}
                 }
@@ -1562,7 +1640,7 @@ impl Supervisor {
         &mut self,
         process_id: u64,
         now: Instant,
-        reported: &mut Vec<(Requester, Reaped)>,
+        reported: &mut Vec<(ExitTargets, Reaped)>,
         retry_spawns: &mut Vec<RetrySpawn>,
         gpus_changed: &mut bool,
     ) {
@@ -1839,9 +1917,9 @@ impl Supervisor {
                             "a hosted epoch exited"
                         );
                         self.mark_stopped_key(&key);
-                        let (_, reaped) =
+                        let (launched, reaped) =
                             key.epoch_exited(&self.host, exited.code, reason, retire_reason);
-                        reported.push((report_asker, reaped));
+                        reported.push((ExitTargets::for_stop(launched, report_asker), reaped));
                     }
                 }
                 None => {}
@@ -1849,15 +1927,24 @@ impl Supervisor {
         }
 
         if closed {
-            retry_spawns.extend(self.detach_broken_control(process_id, now));
+            retry_spawns.extend(self.detach_control(
+                process_id,
+                now,
+                RetireReason::ControlChannelBroken,
+            ));
         }
     }
 
-    /// Detaches a broken or unreadable `--host-control` channel on `process_id`, safely
-    /// retrying any spawns guaranteed never sent (or after confirmed OS exit) while transitioning
-    /// live in-flight `SpawnEpoch` requests to `EpochState::Stopping` with immediate lost replies
-    /// and signalling `SIGTERM` so neither in-flight spawns nor stopping epochs can wedge.
-    fn detach_broken_control(&mut self, process_id: u64, now: Instant) -> Vec<RetrySpawn> {
+    /// Detaches `--host-control` on `process_id` with typed `drain_reason`, safely retrying any
+    /// spawns guaranteed never sent (or after confirmed OS exit) while transitioning live
+    /// in-flight `SpawnEpoch` requests to `EpochState::Stopping` with immediate lost replies and
+    /// signalling `SIGTERM` so neither in-flight spawns nor stopping epochs can wedge.
+    fn detach_control(
+        &mut self,
+        process_id: u64,
+        now: Instant,
+        drain_reason: RetireReason,
+    ) -> Vec<RetrySpawn> {
         let mut retry_spawns = Vec::new();
         let mut orphaned_replies = Vec::new();
         if let Some(process) = self.processes.get_mut(&process_id) {
@@ -1953,14 +2040,12 @@ impl Supervisor {
                 && process.epochs.iter().any(Epoch::is_stopping)
                 && process.draining.is_none()
             {
-                // With `--host-control` gone, stopping/orphaned epochs can only settle when the
-                // OS process exits; signal `SIGTERM` immediately rather than waiting out
-                // `STOP_BOUND`. Record `ControlChannelBroken` — never `StickyGpuFault`.
+                // With `--host-control` detached, stopping/orphaned epochs can only settle when
+                // the OS process exits; signal `SIGTERM` immediately rather than waiting out
+                // `STOP_BOUND` and record the caller-supplied `drain_reason` (`Stopped` or
+                // `ControlChannelBroken` — never `StickyGpuFault`).
                 signal_session(process.child.id(), libc::SIGTERM);
-                process.draining = Some(Draining::terminating(
-                    now,
-                    RetireReason::ControlChannelBroken,
-                ));
+                process.draining = Some(Draining::terminating(now, drain_reason));
             }
         }
         self.spawned_replies.extend(orphaned_replies);
