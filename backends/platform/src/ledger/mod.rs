@@ -361,6 +361,17 @@ impl DeviceLedger {
         Ok(())
     }
 
+    /// Routes a dynamic registration or point-compaction input through [`Machine::take`],
+    /// draining any refusal without recording it as a `Device.tla` trace step.
+    fn take_admin(&mut self, input: DeviceInput) -> Option<Rule> {
+        self.model.take(input);
+        let mut refused = None;
+        while let Some(DeviceOutput::Refused { rule }) = self.model.next() {
+            refused = Some(rule);
+        }
+        refused
+    }
+
     /// What a refusal does to the operation it refused: the refusal itself for an enforcing
     /// ledger, nothing for a reporting one, which counted and kept it already.
     ///
@@ -417,21 +428,19 @@ impl DeviceLedger {
         address: u64,
         access: RegionAccess,
     ) -> std::result::Result<usize, Refusal> {
-        let added = match access {
-            RegionAccess::ReadWrite => self.model.add_range(true),
-            RegionAccess::ReadOnly => self.model.add_read_only_range(true),
-            RegionAccess::Guard => self.model.add_guard_range(),
+        let id = self.model.ranges_len();
+        let input = match access {
+            RegionAccess::ReadWrite => DeviceInput::AddRange { direct: true },
+            RegionAccess::ReadOnly => DeviceInput::AddReadOnlyRange { direct: true },
+            RegionAccess::Guard => DeviceInput::AddGuardRange,
         };
-        let Some(id) = added else {
-            let refusal = Refusal {
-                op: "range",
-                rule: Rule::Capacity,
-            };
+        if let Some(rule) = self.take_admin(input) {
+            let refusal = Refusal { op: "range", rule };
             self.record_refusal(refusal, || {
                 format!("range range={}", Range::Address(address))
             });
             return Err(refusal);
-        };
+        }
         ranges.insert_direct(address, id);
         Ok(id)
     }
@@ -440,14 +449,12 @@ impl DeviceLedger {
         if let Some(id) = self.streams.get_stream(handle) {
             return Ok(id);
         }
-        let Some(id) = self.model.add_stream() else {
-            let refusal = Refusal {
-                op: "stream",
-                rule: Rule::Capacity,
-            };
+        let id = self.model.streams_len();
+        if let Some(rule) = self.take_admin(DeviceInput::AddStream) {
+            let refusal = Refusal { op: "stream", rule };
             self.record_refusal(refusal, || format!("stream s={handle:#x}"));
             return Err(refusal);
-        };
+        }
         self.streams.insert_stream(handle, id);
         Ok(id)
     }
@@ -456,14 +463,12 @@ impl DeviceLedger {
         if let Some(id) = self.ranks.get(&rank) {
             return Ok(id);
         }
-        let Some(id) = self.model.add_rank() else {
-            let refusal = Refusal {
-                op: "rank",
-                rule: Rule::Capacity,
-            };
+        let id = self.model.ranks_len();
+        if let Some(rule) = self.take_admin(DeviceInput::AddRank) {
+            let refusal = Refusal { op: "rank", rule };
             self.record_refusal(refusal, || format!("rank rank={rank}"));
             return Err(refusal);
-        };
+        }
         self.ranks.insert(rank, id);
         Ok(id)
     }
@@ -509,14 +514,12 @@ impl DeviceLedger {
                 }
                 // Logical KV/state pages stay writable regardless of the surrounding arena VA's
                 // kernel-alias protection.
-                let Some(id) = self.model.add_range(false) else {
-                    let refusal = Refusal {
-                        op: "range",
-                        rule: Rule::Capacity,
-                    };
+                let id = self.model.ranges_len();
+                if let Some(rule) = self.take_admin(DeviceInput::AddRange { direct: false }) {
+                    let refusal = Refusal { op: "range", rule };
                     self.record_refusal(refusal, || format!("range range={range}"));
                     return Err(refusal);
-                };
+                }
                 ranges.insert_page(base, arena, offset, id);
                 Ok(id)
             }
@@ -527,16 +530,14 @@ impl DeviceLedger {
         if let Some(id) = self.tables.get_unit(unit_address) {
             return Ok(id);
         }
-        let Some(id) = self.model.add_unit() else {
-            let refusal = Refusal {
-                op: "unit",
-                rule: Rule::Capacity,
-            };
+        let id = self.model.units_len();
+        if let Some(rule) = self.take_admin(DeviceInput::AddUnit) {
+            let refusal = Refusal { op: "unit", rule };
             self.record_refusal(refusal, || {
                 format!("unit unit={}", Range::Address(unit_address))
             });
             return Err(refusal);
-        };
+        }
         self.tables.insert_unit(unit_address, id);
         Ok(id)
     }
@@ -552,11 +553,9 @@ impl DeviceLedger {
             return Ok(id);
         }
         let (class, slot, position) = entry;
-        let Some(id) = self.model.add_entry(stream) else {
-            let refusal = Refusal {
-                op: "entry",
-                rule: Rule::Capacity,
-            };
+        let id = self.model.entries_len();
+        if let Some(rule) = self.take_admin(DeviceInput::AddEntry { stream }) {
+            let refusal = Refusal { op: "entry", rule };
             self.record_refusal(refusal, || {
                 format!(
                     "entry s={stream_handle:#x} arena={} e={class}.{slot}.{position}",
@@ -730,7 +729,7 @@ impl DeviceLedger {
         )?;
         self.pass_to(ranges, point)?;
         self.take(ranges, "untracked-observe", DeviceInput::Observe { point })?;
-        self.model.forget_point(point);
+        let _ = self.take_admin(DeviceInput::ForgetPoint { point });
         Ok(())
     }
 
@@ -886,16 +885,16 @@ impl DeviceLedger {
                         let range_id = if let Some(&id) = table.get(&offset) {
                             id
                         } else {
-                            let Some(id) = self.model.add_range(false) else {
-                                let refusal = Refusal {
-                                    op: "range",
-                                    rule: Rule::Capacity,
-                                };
+                            let id = self.model.ranges_len();
+                            if let Some(rule) =
+                                self.take_admin(DeviceInput::AddRange { direct: false })
+                            {
+                                let refusal = Refusal { op: "range", rule };
                                 self.record_refusal(refusal, || {
                                     format!("range range={}", op.range)
                                 });
                                 return Err(refusal);
-                            };
+                            }
                             table.insert(offset, id);
                             ranges.push_range_slot(op.range);
                             id
@@ -928,7 +927,7 @@ impl DeviceLedger {
         let model_point = self.model.counts().1;
         self.take(ranges, "record", DeviceInput::Record { stream })?;
         if let Some(previous) = self.streams.record(point, model_point, stream) {
-            self.model.forget_point(previous);
+            let _ = self.take_admin(DeviceInput::ForgetPoint { point: previous });
         }
         Ok(())
     }
@@ -979,7 +978,7 @@ impl DeviceLedger {
         )?;
         self.streams
             .mark_observed_and_sweep(point, model_point, stream, |old_mp| {
-                self.model.forget_point(old_mp);
+                forget_model_point(&mut self.model, old_mp);
             });
         Ok(())
     }
@@ -988,7 +987,7 @@ impl DeviceLedger {
     /// (for example on `Event::drop`, or right after `Stream::synchronize`'s observation).
     pub fn forget_point(&mut self, point: u64) {
         if let Some(model_point) = self.streams.forget(point) {
-            self.model.forget_point(model_point);
+            let _ = self.take_admin(DeviceInput::ForgetPoint { point: model_point });
         }
     }
 
@@ -999,7 +998,7 @@ impl DeviceLedger {
     /// any race with a concurrent `synchronize`/`query` that read `point` before the overwrite.
     pub fn retire_point(&mut self, point: u64) {
         if let Some(model_point) = self.streams.retire(point) {
-            self.model.forget_point(model_point);
+            let _ = self.take_admin(DeviceInput::ForgetPoint { point: model_point });
         }
     }
 
@@ -1477,11 +1476,11 @@ impl DeviceLedger {
                     let entry_id = if positions[pos] != UNSET_ENTRY {
                         positions[pos]
                     } else {
-                        let Some(id) = self.model.add_entry(stream_id) else {
-                            let refusal = Refusal {
-                                op: "entry",
-                                rule: Rule::Capacity,
-                            };
+                        let id = self.model.entries_len();
+                        if let Some(rule) =
+                            self.take_admin(DeviceInput::AddEntry { stream: stream_id })
+                        {
+                            let refusal = Refusal { op: "entry", rule };
                             self.record_refusal(refusal, || {
                                 format!(
                                     "entry s={stream:#x} arena={} e={class}.{slot}.{position}",
@@ -1634,7 +1633,20 @@ fn format_step(input: &DeviceInput) -> String {
         DeviceInput::SetEntry { entry, unit } => format!("entry {entry} {}", optional(unit)),
         DeviceInput::GiveBack { unit } => format!("giveback {unit}"),
         DeviceInput::Grow { unit } => format!("grow {unit}"),
+        DeviceInput::ForgetPoint { point } => format!("forget {point}"),
+        DeviceInput::AddRank => "addrank".to_owned(),
+        DeviceInput::AddRange { direct } => format!("addrange {}", u8::from(direct)),
+        DeviceInput::AddReadOnlyRange { direct } => format!("addrorange {}", u8::from(direct)),
+        DeviceInput::AddGuardRange => "addguard".to_owned(),
+        DeviceInput::AddUnit => "addunit".to_owned(),
+        DeviceInput::AddEntry { stream } => format!("addentry {stream}"),
+        DeviceInput::AddStream => "addstream".to_owned(),
     }
+}
+
+fn forget_model_point(model: &mut DeviceModel, point: usize) {
+    model.take(DeviceInput::ForgetPoint { point });
+    while model.next().is_some() {}
 }
 
 /// Resolves whether the process-wide ledger is enabled from an explicit override value (e.g.

@@ -15,14 +15,29 @@ fn dynamic_growth_preserves_ordering_init_lease_and_table_rules() {
     let mut model = DeviceModel::new(0, 0, &Vec::new(), 0, &Vec::new());
 
     // Out-of-bounds stream cannot own a new table entry.
-    assert_eq!(model.add_entry(0), None);
+    assert_eq!(
+        step(&mut model, DeviceInput::AddEntry { stream: 0 }),
+        Some(Rule::Capacity)
+    );
 
-    let s0 = model.add_stream().expect("first stream");
-    let r0 = model.add_rank().expect("first rank");
-    let page = model.add_range(false).expect("page range");
-    let direct = model.add_range(true).expect("direct range");
-    let u0 = model.add_unit().expect("first unit");
-    let e0 = model.add_entry(s0).expect("entry on stream 0");
+    let s0 = model.streams_len();
+    assert_eq!(step(&mut model, DeviceInput::AddStream), None);
+    let r0 = model.ranks_len();
+    assert_eq!(step(&mut model, DeviceInput::AddRank), None);
+    let page = model.ranges_len();
+    assert_eq!(
+        step(&mut model, DeviceInput::AddRange { direct: false }),
+        None
+    );
+    let direct = model.ranges_len();
+    assert_eq!(
+        step(&mut model, DeviceInput::AddRange { direct: true }),
+        None
+    );
+    let u0 = model.units_len();
+    assert_eq!(step(&mut model, DeviceInput::AddUnit), None);
+    let e0 = model.entries_len();
+    assert_eq!(step(&mut model, DeviceInput::AddEntry { stream: s0 }), None);
     assert_eq!((s0, r0, page, direct, u0, e0), (0, 0, 0, 1, 0, 0));
 
     // Uninitialized page after Place refuses read even after a partial write.
@@ -102,7 +117,8 @@ fn dynamic_growth_preserves_ordering_init_lease_and_table_rules() {
     let p0 = model.counts().1;
     assert_eq!(step(&mut model, DeviceInput::Record { stream: s0 }), None);
 
-    let s1 = model.add_stream().expect("second stream");
+    let s1 = model.streams_len();
+    assert_eq!(step(&mut model, DeviceInput::AddStream), None);
     assert_eq!(s1, 1);
 
     // Unordered cross-stream write on s1 conflicts with s0's read/write.
@@ -154,8 +170,10 @@ fn dynamic_growth_preserves_ordering_init_lease_and_table_rules() {
     );
 
     // Dynamically added unit + table entry on s1 enforce Table and Stamp rules.
-    let u1 = model.add_unit().expect("second unit");
-    let e1 = model.add_entry(s1).expect("entry on stream 1");
+    let u1 = model.units_len();
+    assert_eq!(step(&mut model, DeviceInput::AddUnit), None);
+    let e1 = model.entries_len();
+    assert_eq!(step(&mut model, DeviceInput::AddEntry { stream: s1 }), None);
     assert_eq!(step(&mut model, DeviceInput::Map { range: direct }), None);
     let l0 = model.counts().3;
     assert_eq!(step(&mut model, DeviceInput::Grant { range: direct }), None);
@@ -215,8 +233,14 @@ fn dynamic_growth_preserves_ordering_init_lease_and_table_rules() {
         assert_eq!(step(&mut model, DeviceInput::Pass { stream: s1 }), None);
     }
     assert_eq!(step(&mut model, DeviceInput::Observe { point: p1 }), None);
-    model.forget_point(p0);
-    model.forget_point(p1);
+    assert_eq!(
+        step(&mut model, DeviceInput::ForgetPoint { point: p0 }),
+        None
+    );
+    assert_eq!(
+        step(&mut model, DeviceInput::ForgetPoint { point: p1 }),
+        None
+    );
 
     // Observing p1 ended the table-reading step on s1, the leased use, and batch 2 of r0.
     assert_eq!(step(&mut model, DeviceInput::GiveBack { unit: u1 }), None);
@@ -231,8 +255,13 @@ fn dynamic_growth_preserves_ordering_init_lease_and_table_rules() {
 #[test]
 fn read_only_and_guard_rules_enforce_dual_arena_invariants() {
     let mut model = DeviceModel::new(1, 0, &Vec::new(), 0, &Vec::new());
-    let ro_direct = model.add_read_only_range(true).expect("ro direct");
-    let guard = model.add_guard_range().expect("guard range");
+    let ro_direct = model.ranges_len();
+    assert_eq!(
+        step(&mut model, DeviceInput::AddReadOnlyRange { direct: true }),
+        None
+    );
+    let guard = model.ranges_len();
+    assert_eq!(step(&mut model, DeviceInput::AddGuardRange), None);
 
     // GuardPage permanently refuses mapping and any access.
     assert_eq!(
