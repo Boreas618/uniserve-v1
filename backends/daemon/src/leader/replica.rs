@@ -1042,6 +1042,12 @@ impl Replica {
         }
     }
 
+    /// The replica's shared request hold, used to dispatch or serialize requests against its
+    /// current serving engine.
+    pub(super) fn hold(&self) -> Arc<RequestHold> {
+        Arc::clone(&self.hold)
+    }
+
     /// Where a route naming this replica's scheduler `scheduler` sends a request.
     pub(super) fn next_target(&self, scheduler: u32) -> Next {
         Next {

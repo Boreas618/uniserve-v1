@@ -1430,9 +1430,9 @@ async fn unavailable_and_restarting_responses_follow_declared_host_responses() {
     shutdown.cancel();
 }
 
-/// Regression for `#2208` Defect 3: when a live serving engine re-announces `wire::State` with
-/// updated `EngineInfo.host_responses` (e.g., after `program_installed` or `learn_disabled`) while
-/// remaining in `EngineState::Serving`, `EngineClient::host_responses_changes()` wakes and
+/// When a live serving engine re-announces `wire::State` with updated `EngineInfo.host_responses`
+/// (e.g., after `program_installed` or `learn_disabled`) while remaining in
+/// `EngineState::Serving`, `EngineClient::host_responses_changes()` wakes and
 /// `Bridge::watch_serving` updates `ConnectionManager`'s cached `HostResponses` automatically
 /// without any per-request lock or clone in `Bridge::handle`.
 #[tokio::test(flavor = "multi_thread")]

@@ -3536,7 +3536,7 @@ async fn program_swap_rollback_never_sends_set_transfer_or_clears_decode() {
     leader.shutdown().await.unwrap();
 }
 
-/// Defect 1 regression: engines speaking a negotiated version earlier than `proto::LIVE_TRANSFER`
+/// Engines speaking a negotiated version earlier than `proto::LIVE_TRANSFER`
 /// (`proto::EPOCH_SLOTS == 44`) must NEVER be sent `Route { held: Some(_) }` or `SetTransfer`
 /// (which would pollute their prefix tables or hang waiting for an `Operated` reply that older
 /// engines never send).
@@ -3640,9 +3640,9 @@ async fn program_swap_skips_route_held_and_set_transfer_on_older_engine_interfac
     leader.shutdown().await.unwrap();
 }
 
-/// Defect 2 regression: when `Leader::submit_routed` completes `route()` before an
-/// `Effect::Program` commits, and finishes `submit()` + `wal.register_entry()` AFTER
-/// `swap_programs` committed and snapshotted `Wal`, `submit_routed` must observe the advanced
+/// When `Leader::submit_routed` completes `route()` before an `Effect::Program` commits,
+/// and finishes `submit()` + `wal.register_entry()` AFTER `swap_programs` committed and
+/// snapshotted `Wal`, `submit_routed` must observe the advanced
 /// `program_epoch`, clear any stale pre-swap `decode` target, and re-evaluate the newly admitted
 /// request under the committed schedule (sending `SetTransfer` and syncing `Wal`).
 #[tokio::test(flavor = "multi_thread")]
@@ -3730,9 +3730,9 @@ async fn program_swap_in_flight_submit_routed_closes_toctou_window() {
     leader.shutdown().await.unwrap();
 }
 
-/// Defect 3 regression: when back-to-back program swaps (`#1: Unified -> 1P1D`,
-/// `#2: 1P1D -> Unified`) overlap such that `#1`'s `Route(held)` finishes AFTER `#2` has already
-/// committed and applied `SetTransfer(keep)`, `#1` must observe the advanced `program_epoch`
+/// When back-to-back program swaps (`#1: Unified -> 1P1D`, `#2: 1P1D -> Unified`) overlap
+/// such that `#1`'s `Route(held)` finishes AFTER `#2` has already committed and applied
+/// `SetTransfer(keep)`, `#1` must observe the advanced `program_epoch`
 /// under `reevaluate_fence` and abort without sending a stale `SetTransfer(handoff)`.
 #[tokio::test(flavor = "multi_thread")]
 async fn program_swap_back_to_back_aborts_stale_route_and_never_reorders_set_transfer() {
@@ -3815,7 +3815,7 @@ async fn program_swap_back_to_back_aborts_stale_route_and_never_reorders_set_tra
     leader.shutdown().await.unwrap();
 }
 
-/// Defect 4 regression: `reevaluate_transfers` must sync `WalEntry.request.transfer` so:
+/// `reevaluate_transfers` must sync `WalEntry.request.transfer` so:
 /// 1. `2P2D -> Unified` (`keep`) followed by `MigrationCause::Drain` submits `transfer == false`;
 /// 2. `Unified -> 2P2D` (`handoff`) followed by `MigrationCause::Drain` submits `transfer == true`;
 /// 3. daemon `exec` `RequestEvents::checkpoint()` encodes the updated `transfer` flag.
@@ -4061,9 +4061,9 @@ async fn program_swap_syncs_wal_transfer_for_drain_continuation_and_checkpoint()
     leader2.shutdown().await.unwrap();
 }
 
-/// Round-2 red-team regression: `RequestEvents::migrate` must keep zero `.await` points after
-/// `client.submit()` returns so cancelling/dropping `stream.recv()` (as SSE `keep_alive` timeouts
-/// and `tokio::select!` callers routinely do) while post-swap `Route(held)` is paused can never
+/// `RequestEvents::migrate` must keep zero `.await` points after `client.submit()` returns
+/// so cancelling/dropping `stream.recv()` (as SSE `keep_alive` timeouts and `tokio::select!`
+/// callers routinely do) while post-swap `Route(held)` is paused can never
 /// abandon the newly submitted `EventStream`, leave `self.pending` populated, duplicate the
 /// continuation `Submit`, double-count `max_migrations`, or cancel background `SetTransfer`.
 #[tokio::test(flavor = "multi_thread")]
@@ -4176,7 +4176,7 @@ async fn program_swap_migrate_reevaluation_preserves_recv_cancel_safety() {
         "continuation was routed under pre-swap Unified"
     );
     tokio::task::block_in_place(|| route_arrived_rx.recv_timeout(Duration::from_secs(5)))
-        .expect("spawned reevaluate_entry paused at Route(held=0)");
+        .expect("post-swap transfer re-evaluation reached engine route request");
 
     // Cancel and drop `stream.recv()` while `Route(held)` is STILL paused (simulating SSE
     // `keep_alive` timeout or `tokio::select!` cancellation).

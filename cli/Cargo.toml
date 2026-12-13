@@ -1,7 +1,8 @@
 # The `hlse` executable, the single user-facing CLI entrypoint of an HLSE
 # deployment: `serve` (node daemon / live updates), `engine` (hidden per-epoch
-# worker process), `storage-server` (node Storage Server), and `stats` (probe
-# series reader).
+# worker process), `storage-server` (node Storage Server), `stats` (probe
+# series reader), `sysroot` (sysroot locator), and `live-gate` (live update
+# gate diagnostics).
 
 [package]
 name = "hlse-cli"
