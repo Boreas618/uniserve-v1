@@ -28,6 +28,7 @@ pub mod dual_pool;
 pub mod executor;
 pub mod fault;
 pub mod handles;
+pub mod handoff;
 #[cfg(any(test, feature = "verification"))]
 pub mod harness;
 pub mod key;

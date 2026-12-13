@@ -284,7 +284,7 @@ impl Scheduler {
         // for its own lends.
         let lent_empty = drain.lent.is_empty()
             && drain.deferred_lends.is_empty()
-            && !self.handoff.lent_requests.values().any(|lent| lent.handed);
+            && !self.handoff.handover.has_handed_lends();
         if !self.serving.drained()
             || !self.requests.waiting.is_empty()
             || !self.handoff.migrations.is_empty()
@@ -560,9 +560,6 @@ impl Scheduler {
             self.obs.send_direct(id, event);
         }
         self.abort_hands("the scheduler failed");
-        for (id, event) in self.handoff.held_terminals.drain() {
-            self.obs.send_direct(id, event);
-        }
         self.requests.clear_on_fail();
     }
 
