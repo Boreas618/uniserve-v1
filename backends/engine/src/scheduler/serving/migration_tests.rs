@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, unbounded};
+use hlse_core::Machine as _;
 use hlse_core::serving::Input;
 use proto::config::{DeviceKind, SchedulerConfig, WorkerGroupConfig};
 use proto::request::{
@@ -440,7 +441,9 @@ impl TwoGroupFixture {
                         // Pause scheduling before completing the final prefill chunk so request 1
                         // settles cleanly idle (`in_flight == 0`) with its committed blocks ready
                         // for `Input::MoveGroup`.
-                        self.sched.lifecycle.paused = true;
+                        self.sched
+                            .control
+                            .take(hlse_core::serving::ControlInput::Pause);
                     }
                     let calls = batch
                         .requests
@@ -762,7 +765,7 @@ fn group_move_lend_refusal_keeps_old_owner_and_detaches_without_leak() {
         "target group slot must remain 0"
     );
     assert!(
-        fix.sched.exec.detaching.is_empty(),
+        fix.sched.control.detaching_is_empty(),
         "no stale detaching entry may remain"
     );
     let outputs = fix.drain_outputs();
@@ -851,7 +854,7 @@ fn group_move_import_failure_after_lend_detaches_both_owners_without_leak() {
     assert_eq!(fix.sched.groups[0].held, 0, "Group 0 slot must be freed");
     assert_eq!(fix.sched.groups[1].held, 0, "Group 1 slot must be freed");
     assert!(
-        fix.sched.exec.detaching.is_empty(),
+        fix.sched.control.detaching_is_empty(),
         "exec.detaching must be completely empty after both owners detach"
     );
 }
@@ -947,7 +950,7 @@ fn cancel_mid_group_migration_during_import_reclaims_all_state_and_unblocks_same
 
     assert_eq!(fix.sched.groups[0].held, 0);
     assert_eq!(fix.sched.groups[1].held, 0);
-    assert!(fix.sched.exec.detaching.is_empty());
+    assert!(fix.sched.control.detaching_is_empty());
     for key in &committed_keys {
         assert!(
             !fix.sched.committing(key),
@@ -1131,7 +1134,7 @@ fn cancel_mid_group_migration_during_commit_releases_committing_keys_and_wakes_w
     // state leaked.
     assert_eq!(fix.sched.groups[0].held, 1);
     assert_eq!(fix.sched.groups[1].held, 0);
-    assert!(fix.sched.exec.detaching.is_empty());
+    assert!(fix.sched.control.detaching_is_empty());
 }
 
 /// Blocking Defect 2 (`HANDOFF.md:274-281`) — Part C (cancel during `Lending` stage):
@@ -1180,7 +1183,7 @@ fn cancel_mid_group_migration_during_lending_reclaims_old_owner_without_touching
     );
     assert_eq!(fix.sched.groups[0].held, 0);
     assert_eq!(fix.sched.groups[1].held, 0);
-    assert!(fix.sched.exec.detaching.is_empty());
+    assert!(fix.sched.control.detaching_is_empty());
 }
 
 /// Consolidation 3 (`HANDOFF.md:605`):
@@ -1230,7 +1233,7 @@ fn group_move_shortage_past_lease_expires_and_detaches_both_owners() {
 
     assert_eq!(fix.sched.groups[0].held, 0);
     assert_eq!(fix.sched.groups[1].held, 0);
-    assert!(fix.sched.exec.detaching.is_empty());
+    assert!(fix.sched.control.detaching_is_empty());
     assert!(
         fix.sched.handoff.imports.is_empty(),
         "expired move must leave HandoffState::imports empty"

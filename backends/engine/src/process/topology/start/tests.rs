@@ -21,6 +21,7 @@ use std::time::Instant;
 use crate::batch::{Capacity, Shape, StepMode};
 use crate::executor::peers::Liveness;
 use hlse_core::updater::FIRST_GENERATION;
+use platform::Background;
 use proto::config::EngineArgs;
 use proto::request::GenerationLimits;
 use storage::runtime::{GroupId, Open};
@@ -62,81 +63,83 @@ fn storage_launch(server: &StorageServer, launch: &EngineArgs) -> StorageLaunch 
 /// exit would prevent the next server from ever taking over the live session.
 #[test]
 fn a_quota_refusal_during_start_allows_handover_with_the_predecessor_still_serving() {
-    use crate::process::updates::operations::tests::layout as session_layout;
-    use storage::protocol::{ErrorKind, StorageTag};
-    use storage::{ClaimClient, Claimant, Client, Role, Scope};
+    platform::background::run(platform::Admission::Immediate, |background| {
+        use crate::process::updates::operations::tests::layout as session_layout;
+        use storage::protocol::{ErrorKind, StorageTag};
+        use storage::{ClaimClient, Claimant, Client, Role, Scope};
 
-    let mut server = StorageServer::start();
-    let mut daemon = ClaimClient::connect(&server.socket, DEPLOYMENT).unwrap();
-    let scope = Scope {
-        deployment: DEPLOYMENT.into(),
-        group: "text".into(),
-        rank: 0,
-    };
-    let scopes = vec![scope.clone()];
-    let claim = daemon
-        .claim(Claimant::Head, 1, scopes.clone(), vec![])
+        let mut server = StorageServer::start();
+        let mut daemon = ClaimClient::connect(&server.socket, DEPLOYMENT).unwrap();
+        let scope = Scope {
+            deployment: DEPLOYMENT.into(),
+            group: "text".into(),
+            rank: 0,
+        };
+        let scopes = vec![scope.clone()];
+        let claim = daemon
+            .claim(Claimant::Head, 1, scopes.clone(), vec![])
+            .unwrap();
+        daemon.publish(vec![1]).unwrap();
+        let serving = StorageClient::connect_head(
+            &server.socket,
+            DEPLOYMENT,
+            1,
+            1,
+            claim.0,
+            Default::default(),
+        )
         .unwrap();
-    daemon.publish(vec![1]).unwrap();
-    let serving = StorageClient::connect_head(
-        &server.socket,
-        DEPLOYMENT,
-        1,
-        1,
-        claim.0,
-        Default::default(),
-    )
-    .unwrap();
-    let _queues = serving.open(session_layout(1)).unwrap();
+        let _queues = serving.open(session_layout(1)).unwrap();
 
-    let mut target = launch();
-    target.epoch = 2;
-    let claim = daemon
-        .claim(Claimant::Head, 2, scopes.clone(), vec![])
-        .unwrap();
-    let storage = StorageLaunch {
-        socket: server.socket.to_string_lossy().into_owned(),
-        deployment: DEPLOYMENT.into(),
-        claim: claim.0,
-        tcp: None,
-        peers: Vec::new(),
-        epoch: target.epoch,
-        standby: false,
-        standby_storage: Default::default(),
-    };
-    let mut worker = Client::connect(
-        &server.socket,
-        Role::Worker {
-            scope,
-            generation: target.engine,
-            claim,
+        let mut target = launch();
+        target.epoch = 2;
+        let claim = daemon
+            .claim(Claimant::Head, 2, scopes.clone(), vec![])
+            .unwrap();
+        let storage = StorageLaunch {
+            socket: server.socket.to_string_lossy().into_owned(),
+            deployment: DEPLOYMENT.into(),
+            claim: claim.0,
+            tcp: None,
+            peers: Vec::new(),
             epoch: target.epoch,
-        },
-    )
-    .unwrap();
-    let error = super::Startup::run(&storage, &[], |startup| {
-        let head = startup.connect(&target)?;
-        let _queues = head.open(session_layout(target.epoch))?;
-        worker.reserve([1; 16], 1000, Some(700), vec![(StorageTag::Process, 701)])?;
-        anyhow::bail!("the server accepted a reservation above the deployment limit")
-    })
-    .err()
-    .unwrap();
-    assert!(
-        matches!(
-            error.downcast_ref::<storage::Error>(),
-            Some(storage::Error::Server {
-                kind: ErrorKind::Quota,
-                ..
-            })
-        ),
-        "{error:#}"
-    );
-    worker.close().unwrap();
-    daemon.claim(Claimant::Head, 1, scopes, vec![2]).unwrap();
+            standby: false,
+            standby_storage: Default::default(),
+        };
+        let mut worker = Client::connect(
+            &server.socket,
+            Role::Worker {
+                scope,
+                generation: target.engine,
+                claim,
+                epoch: target.epoch,
+            },
+        )
+        .unwrap();
+        let error = super::Startup::run(background, &storage, &[], |startup| {
+            let head = startup.connect(&target)?;
+            let _queues = head.open(session_layout(target.epoch))?;
+            worker.reserve([1; 16], 1000, Some(700), vec![(StorageTag::Process, 701)])?;
+            anyhow::bail!("the server accepted a reservation above the deployment limit")
+        })
+        .err()
+        .unwrap();
+        assert!(
+            matches!(
+                error.downcast_ref::<storage::Error>(),
+                Some(storage::Error::Server {
+                    kind: ErrorKind::Quota,
+                    ..
+                })
+            ),
+            "{error:#}"
+        );
+        worker.close().unwrap();
+        daemon.claim(Claimant::Head, 1, scopes, vec![2]).unwrap();
 
-    server.hand_over();
-    serving.close().unwrap();
+        server.hand_over();
+        serving.close().unwrap();
+    });
 }
 
 /// The modules of the built-in schedule alone: the source tree's built-in packages' module and no
@@ -153,10 +156,11 @@ fn built_in_schedule() -> super::Loading {
 }
 
 /// `launch`'s engine, started on the meta device at `server` with the built-in schedule.
-fn start_on_meta(server: &StorageServer, launch: &EngineArgs) -> Engine {
+fn start_on_meta(background: &Background, server: &StorageServer, launch: &EngineArgs) -> Engine {
     // An engine of one main process has no peer link to lose.
     let liveness = Liveness::new(Arc::new(|| {}));
     start(
+        background,
         launch,
         &storage_launch(server, launch),
         built_in_schedule(),
@@ -173,8 +177,9 @@ fn start_on_meta(server: &StorageServer, launch: &EngineArgs) -> Engine {
 /// Opens admission on `engine` as its process does when the engine is promoted: once its start
 /// ends unparked, and at each `Promote` that finds it parked, a rollback's included
 /// (`EpochLoop::open_admission`). Every start settled its memory before it parked.
-fn open_admission(engine: &Engine) {
+fn open_admission(background: &Background, engine: &Engine) {
     promote(
+        background,
         &engine.inboxes(),
         engine.execution.head.as_ref(),
         &engine.execution.binding,
@@ -192,10 +197,12 @@ fn drain_beside(engine: &Engine) {
 }
 
 /// Ends `engine`, as its process's exit does, its session included.
-fn close(engine: Engine) {
+fn close(background: &Background, engine: Engine) {
     let mut outputs = Vec::new();
     engine
-        .close(|scheduler, output| outputs.push((scheduler, output)))
+        .close(background, |scheduler, output| {
+            outputs.push((scheduler, output))
+        })
         .unwrap();
     assert!(
         outputs
@@ -256,7 +263,7 @@ fn held(server: &StorageServer, open: &Open, engine: &Engine) -> BTreeMap<String
 /// started with its admission open; the launch of the target of epoch 2, of the same layout,
 /// which states [`TARGET_ARENA_BYTES`] and parks (it succeeds epoch 1); and the layout of the
 /// reader's sessions, the serving epoch's.
-fn update(server: &StorageServer) -> (Engine, EngineArgs, Open) {
+fn update(background: &Background, server: &StorageServer) -> (Engine, EngineArgs, Open) {
     let mut serving = launch();
     serving.engine_config.device.device = proto::config::DeviceKind::Meta;
     serving.engine_config.kv_cache.arena_bytes = NonZeroU64::new(SERVING_ARENA_BYTES);
@@ -273,10 +280,10 @@ fn update(server: &StorageServer) -> (Engine, EngineArgs, Open) {
     let mut reader = serving.clone();
     reader.epoch = READER;
     reader.engine = READER;
-    let reader = layout(&reader, &loaded(&reader)).unwrap();
+    let reader = layout(&reader, &loaded(background, &reader)).unwrap();
 
-    let engine = start_on_meta(server, &serving);
-    open_admission(&engine);
+    let engine = start_on_meta(background, server, &serving);
+    open_admission(background, &engine);
     (engine, target, reader)
 }
 
@@ -301,22 +308,24 @@ fn assert_layout(serving: &Engine, target: &Engine) {
 /// which drains the serving engine beside it and ends it, keeps them.
 #[test]
 fn a_target_of_the_same_layout_resizes_the_shared_regions_once_it_is_promoted() {
-    let server = StorageServer::start();
-    let (serving, target, reader) = update(&server);
-    let before = held(&server, &reader, &serving);
-    let target = start_on_meta(&server, &target);
-    assert_layout(&serving, &target);
-    assert_eq!(held(&server, &reader, &serving), before);
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let server = StorageServer::start();
+        let (serving, target, reader) = update(background, &server);
+        let before = held(&server, &reader, &serving);
+        let target = start_on_meta(background, &server, &target);
+        assert_layout(&serving, &target);
+        assert_eq!(held(&server, &reader, &serving), before);
 
-    // The switch: the target opens admission, sized as it states.
-    open_admission(&target);
-    let ours = held(&server, &reader, &target);
+        // The switch: the target opens admission, sized as it states.
+        open_admission(background, &target);
+        let ours = held(&server, &reader, &target);
 
-    // The commit: the serving engine drains beside the target and ends.
-    drain_beside(&serving);
-    close(serving);
-    assert_eq!(held(&server, &reader, &target), ours);
-    close(target);
+        // The commit: the serving engine drains beside the target and ends.
+        drain_beside(&serving);
+        close(background, serving);
+        assert_eq!(held(&server, &reader, &target), ours);
+        close(background, target);
+    });
 }
 
 /// An update abandoned after its target started (refused, failed or cancelled before its switch)
@@ -324,15 +333,17 @@ fn a_target_of_the_same_layout_resizes_the_shared_regions_once_it_is_promoted() 
 /// it shared with the serving engine holds what it held before the target started.
 #[test]
 fn a_target_abandoned_before_its_promotion_leaves_every_shared_region_at_the_serving_size() {
-    let server = StorageServer::start();
-    let (serving, target, reader) = update(&server);
-    let before = held(&server, &reader, &serving);
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let server = StorageServer::start();
+        let (serving, target, reader) = update(background, &server);
+        let before = held(&server, &reader, &serving);
 
-    let target = start_on_meta(&server, &target);
-    assert_layout(&serving, &target);
-    close(target);
-    assert_eq!(held(&server, &reader, &serving), before);
-    close(serving);
+        let target = start_on_meta(background, &server, &target);
+        assert_layout(&serving, &target);
+        close(background, target);
+        assert_eq!(held(&server, &reader, &serving), before);
+        close(background, serving);
+    });
 }
 
 /// A rollback runs the switch back: the serving engine keeps its sizes while the target starts,
@@ -341,175 +352,183 @@ fn a_target_abandoned_before_its_promotion_leaves_every_shared_region_at_the_ser
 /// drains and ends, and they stay so.
 #[test]
 fn a_rollback_restores_the_serving_size_of_every_shared_region() {
-    let server = StorageServer::start();
-    let (serving, target, reader) = update(&server);
-    let before = held(&server, &reader, &serving);
-    let target = start_on_meta(&server, &target);
-    assert_layout(&serving, &target);
-    assert_eq!(held(&server, &reader, &serving), before);
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let server = StorageServer::start();
+        let (serving, target, reader) = update(background, &server);
+        let before = held(&server, &reader, &serving);
+        let target = start_on_meta(background, &server, &target);
+        assert_layout(&serving, &target);
+        assert_eq!(held(&server, &reader, &serving), before);
 
-    open_admission(&target);
-    held(&server, &reader, &target);
-    drain_beside(&serving);
+        open_admission(background, &target);
+        held(&server, &reader, &target);
+        drain_beside(&serving);
 
-    // The rollback: the drained serving engine is promoted again, and the target drains and ends.
-    open_admission(&serving);
-    assert_eq!(held(&server, &reader, &serving), before);
-    drain_beside(&target);
-    close(target);
-    assert_eq!(held(&server, &reader, &serving), before);
-    close(serving);
+        // The rollback: the drained serving engine is promoted again, and the target drains and
+        // ends.
+        open_admission(background, &serving);
+        assert_eq!(held(&server, &reader, &serving), before);
+        drain_beside(&target);
+        close(background, target);
+        assert_eq!(held(&server, &reader, &serving), before);
+        close(background, serving);
+    });
 }
 
 #[test]
 fn a_meta_start_builds_one_engine_whose_close_ends_the_session() {
-    let server = StorageServer::start();
-    let mut launch = launch();
-    launch.engine_config.device.device = proto::config::DeviceKind::Meta;
-    let storage = crate::storage::client::StorageLaunch {
-        socket: server.socket.to_string_lossy().into_owned(),
-        deployment: launch.deployment.clone(),
-        claim: server.claim(launch.epoch),
-        tcp: None,
-        peers: Vec::new(),
-        epoch: launch.epoch,
-        standby: false,
-        standby_storage: Default::default(),
-    };
-    // An engine of one main process has no peer link to lose.
-    let liveness = Liveness::new(Arc::new(|| {}));
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let server = StorageServer::start();
+        let mut launch = launch();
+        launch.engine_config.device.device = proto::config::DeviceKind::Meta;
+        let storage = crate::storage::client::StorageLaunch {
+            socket: server.socket.to_string_lossy().into_owned(),
+            deployment: launch.deployment.clone(),
+            claim: server.claim(launch.epoch),
+            tcp: None,
+            peers: Vec::new(),
+            epoch: launch.epoch,
+            standby: false,
+            standby_storage: Default::default(),
+        };
+        // An engine of one main process has no peer link to lose.
+        let liveness = Liveness::new(Arc::new(|| {}));
 
-    // One scheduler over the one group of the one rank, assembling batches for the start's
-    // generation.
-    let engine = start(
-        &launch,
-        &storage,
-        built_in_schedule(),
-        liveness,
-        (
-            Arc::new(crate::stats::Store::new()),
-            Arc::new(registry::Unreachable),
-        ),
-        crate::process::control::StartProgress::detached(),
-    )
-    .unwrap();
-    assert_eq!(engine.schedulers.served.kernels(), FIRST_GENERATION);
-    assert_eq!(engine.schedulers.threads.len(), 1);
-    assert_eq!(engine.execution.workers.len(), 1);
-    assert_eq!(engine.schedulers.bounds.capacities.len(), 1);
-    // The launch's model states no feature; the engine serves what its group's phases do.
-    assert!(
-        launch
-            .engine_config
-            .model
-            .generation_limits
-            .features
-            .is_empty()
-    );
-    assert_eq!(
-        engine.schedulers.bounds.limits.features,
-        proto::request::GenerationFeatures::UNDERSTANDING
-    );
-    let (open, opened) = engine.execution.head.as_ref().unwrap().session().unwrap();
-    let regions = kv_regions(&open);
-    assert_eq!(regions.len(), 2);
-    let kv = regions[0];
-    let kv_ro = regions[1];
-
-    // Check the serving engine's actual arena sizes before observing what a new
-    // session inherits. Only immutable segments pass to the successor.
-    open_admission(&engine);
-    let mut reader = launch.clone();
-    reader.epoch = READER;
-    reader.engine = READER;
-    held(
-        &server,
-        &layout(&reader, &loaded(&reader)).unwrap(),
-        &engine,
-    );
-    let mut successor = launch.clone();
-    successor.epoch = 2;
-    let next_ranks = loaded(&successor);
-    let next_open = layout(&successor, &next_ranks).unwrap();
-    let next = StorageClient::connect_head(
-        &server.socket,
-        DEPLOYMENT,
-        2,
-        2,
-        server.claim(2),
-        crate::storage::client::StorageContext::default(),
-    )
-    .unwrap();
-    let _pairs = next.open(next_open).unwrap();
-    let (_, next_opened) = next.session().unwrap();
-    let limit = open.regions[kv].limit;
-    assert_eq!(next_opened.regions[kv].1, 0);
-    assert_ne!(next_opened.regions[kv].0, opened.regions[kv].0);
-    assert_eq!(next_opened.regions[kv_ro].0, opened.regions[kv_ro].0);
-    // Epoch-private `kv_rw` stays unsegmented; shared `kv_ro` holds the granted ImmutableArena
-    // segments (`ro_units == limit - expected_rw`).
-    assert!(next_opened.segments[kv].is_empty());
-    let ro_units: u32 = next_opened.segments[kv_ro]
-        .iter()
-        .map(|(_, _, units)| units)
-        .sum();
-    let (cache_layout, unit_bytes, slots, queue_depth) = {
-        let text = next_ranks[0].text().unwrap();
-        (
-            Arc::clone(service::lock(&text.cache).layout()),
-            text.unit,
-            next_ranks[0].model_runner.slots(),
-            next_ranks[0].model_runner.queue_depth().unwrap_or(2),
+        // One scheduler over the one group of the one rank, assembling batches for the start's
+        // generation.
+        let engine = start(
+            background,
+            &launch,
+            &storage,
+            built_in_schedule(),
+            liveness,
+            (
+                Arc::new(crate::stats::Store::new()),
+                Arc::new(registry::Unreachable),
+            ),
+            crate::process::control::StartProgress::detached(),
         )
-    };
-    let least = u32::try_from(
-        cache_layout
-            .fewest_bytes()
-            .div_ceil(unit_bytes.max(1))
-            .max(1),
-    )
-    .unwrap_or(u32::MAX);
-    let warm_rw = crate::storage::pool::dual_rw_working_segments(
-        &cache_layout,
-        slots,
-        queue_depth,
-        unit_bytes,
-        limit,
-    );
-    let expected_rw = warm_rw
-        .min(crate::storage::pool::max_dual_rw_segments(limit))
-        .max(least.min(limit))
-        .min(limit);
-    let expected_ro = limit.saturating_sub(expected_rw);
-    assert_eq!(ro_units, expected_ro);
-    assert!(
-        next_opened.segments[kv_ro]
-            .iter()
-            .all(|(segment, _, _)| segment.epoch == launch.epoch)
-    );
-    next.close().unwrap();
-
-    // The close ends the epoch's session: a head of the epoch opens it again.
-    let mut outputs = Vec::new();
-    engine
-        .close(|scheduler, output| outputs.push((scheduler, output)))
         .unwrap();
-    let again = StorageClient::connect_head(
-        &server.socket,
-        DEPLOYMENT,
-        launch.epoch,
-        launch.engine,
-        storage.claim,
-        crate::storage::client::StorageContext::default(),
-    )
-    .unwrap();
-    let _pairs = again.open(open).unwrap();
-    again.close().unwrap();
-    assert!(
-        outputs.iter().all(|(scheduler, output)| *scheduler == 0
-            && !matches!(output, crate::scheduler::Output::Failed(_))),
-        "{outputs:?}"
-    );
+        assert_eq!(engine.schedulers.served.kernels(), FIRST_GENERATION);
+        assert_eq!(engine.schedulers.threads.len(), 1);
+        assert_eq!(engine.execution.workers.len(), 1);
+        assert_eq!(engine.schedulers.bounds.capacities.len(), 1);
+        // The launch's model states no feature; the engine serves what its group's phases do.
+        assert!(
+            launch
+                .engine_config
+                .model
+                .generation_limits
+                .features
+                .is_empty()
+        );
+        assert_eq!(
+            engine.schedulers.bounds.limits.features,
+            proto::request::GenerationFeatures::UNDERSTANDING
+        );
+        let (open, opened) = engine.execution.head.as_ref().unwrap().session().unwrap();
+        let regions = kv_regions(&open);
+        assert_eq!(regions.len(), 2);
+        let kv = regions[0];
+        let kv_ro = regions[1];
+
+        // Check the serving engine's actual arena sizes before observing what a new
+        // session inherits. Only immutable segments pass to the successor.
+        open_admission(background, &engine);
+        let mut reader = launch.clone();
+        reader.epoch = READER;
+        reader.engine = READER;
+        held(
+            &server,
+            &layout(&reader, &loaded(background, &reader)).unwrap(),
+            &engine,
+        );
+        let mut successor = launch.clone();
+        successor.epoch = 2;
+        let next_ranks = loaded(background, &successor);
+        let next_open = layout(&successor, &next_ranks).unwrap();
+        let next = StorageClient::connect_head(
+            &server.socket,
+            DEPLOYMENT,
+            2,
+            2,
+            server.claim(2),
+            crate::storage::client::StorageContext::default(),
+        )
+        .unwrap();
+        let _pairs = next.open(next_open).unwrap();
+        let (_, next_opened) = next.session().unwrap();
+        let limit = open.regions[kv].limit;
+        assert_eq!(next_opened.regions[kv].1, 0);
+        assert_ne!(next_opened.regions[kv].0, opened.regions[kv].0);
+        assert_eq!(next_opened.regions[kv_ro].0, opened.regions[kv_ro].0);
+        // Epoch-private `kv_rw` stays unsegmented; shared `kv_ro` holds the granted ImmutableArena
+        // segments (`ro_units == limit - expected_rw`).
+        assert!(next_opened.segments[kv].is_empty());
+        let ro_units: u32 = next_opened.segments[kv_ro]
+            .iter()
+            .map(|(_, _, units)| units)
+            .sum();
+        let (cache_layout, unit_bytes, slots, queue_depth) = {
+            let text = next_ranks[0].text().unwrap();
+            (
+                Arc::clone(service::lock(&text.cache).layout()),
+                text.unit,
+                next_ranks[0].model_runner.slots(),
+                next_ranks[0].model_runner.queue_depth().unwrap_or(2),
+            )
+        };
+        let least = u32::try_from(
+            cache_layout
+                .fewest_bytes()
+                .div_ceil(unit_bytes.max(1))
+                .max(1),
+        )
+        .unwrap_or(u32::MAX);
+        let warm_rw = crate::storage::pool::dual_rw_working_segments(
+            &cache_layout,
+            slots,
+            queue_depth,
+            unit_bytes,
+            limit,
+        );
+        let expected_rw = warm_rw
+            .min(crate::storage::pool::max_dual_rw_segments(limit))
+            .max(least.min(limit))
+            .min(limit);
+        let expected_ro = limit.saturating_sub(expected_rw);
+        assert_eq!(ro_units, expected_ro);
+        assert!(
+            next_opened.segments[kv_ro]
+                .iter()
+                .all(|(segment, _, _)| segment.epoch == launch.epoch)
+        );
+        next.close().unwrap();
+
+        // The close ends the epoch's session: a head of the epoch opens it again.
+        let mut outputs = Vec::new();
+        engine
+            .close(background, |scheduler, output| {
+                outputs.push((scheduler, output))
+            })
+            .unwrap();
+        let again = StorageClient::connect_head(
+            &server.socket,
+            DEPLOYMENT,
+            launch.epoch,
+            launch.engine,
+            storage.claim,
+            crate::storage::client::StorageContext::default(),
+        )
+        .unwrap();
+        let _pairs = again.open(open).unwrap();
+        again.close().unwrap();
+        assert!(
+            outputs.iter().all(|(scheduler, output)| *scheduler == 0
+                && !matches!(output, crate::scheduler::Output::Failed(_))),
+            "{outputs:?}"
+        );
+    });
 }
 
 /// The standby of the serving engine is another engine of the serving epoch (its own launch
@@ -517,84 +536,92 @@ fn a_meta_start_builds_one_engine_whose_close_ends_the_session() {
 /// its mutable cache and slot rows private. Each engine's close ends its own session.
 #[test]
 fn a_standby_of_the_serving_epoch_opens_a_session_of_its_own_and_maps_its_region() {
-    let server = StorageServer::start();
-    let mut launch = launch();
-    launch.engine_config.device.device = proto::config::DeviceKind::Meta;
-    let storage = crate::storage::client::StorageLaunch {
-        socket: server.socket.to_string_lossy().into_owned(),
-        deployment: launch.deployment.clone(),
-        claim: server.claim(launch.epoch),
-        tcp: None,
-        peers: Vec::new(),
-        epoch: launch.epoch,
-        standby: false,
-        standby_storage: Default::default(),
-    };
-    let session =
-        |engine: &super::Engine| engine.execution.head.as_ref().unwrap().session().unwrap();
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let server = StorageServer::start();
+        let mut launch = launch();
+        launch.engine_config.device.device = proto::config::DeviceKind::Meta;
+        let storage = crate::storage::client::StorageLaunch {
+            socket: server.socket.to_string_lossy().into_owned(),
+            deployment: launch.deployment.clone(),
+            claim: server.claim(launch.epoch),
+            tcp: None,
+            peers: Vec::new(),
+            epoch: launch.epoch,
+            standby: false,
+            standby_storage: Default::default(),
+        };
+        let session =
+            |engine: &super::Engine| engine.execution.head.as_ref().unwrap().session().unwrap();
 
-    let liveness = Liveness::new(Arc::new(|| {}));
-    let serving = start(
-        &launch,
-        &storage,
-        built_in_schedule(),
-        liveness,
-        (
-            Arc::new(crate::stats::Store::new()),
-            Arc::new(registry::Unreachable),
-        ),
-        crate::process::control::StartProgress::detached(),
-    )
-    .unwrap();
-    let (open, opened) = session(&serving);
-    let kv = kv_regions(&open)[0];
-    let kv_ro = kv_regions(&open)[1];
+        let liveness = Liveness::new(Arc::new(|| {}));
+        let serving = start(
+            background,
+            &launch,
+            &storage,
+            built_in_schedule(),
+            liveness,
+            (
+                Arc::new(crate::stats::Store::new()),
+                Arc::new(registry::Unreachable),
+            ),
+            crate::process::control::StartProgress::detached(),
+        )
+        .unwrap();
+        let (open, opened) = session(&serving);
+        let kv = kv_regions(&open)[0];
+        let kv_ro = kv_regions(&open)[1];
 
-    let mut parked = launch.clone();
-    parked.engine = launch.engine + 1;
-    parked.predecessor = Some(proto::request::wire::Predecessor {
-        epoch: launch.epoch,
-        ..Default::default()
+        let mut parked = launch.clone();
+        parked.engine = launch.engine + 1;
+        parked.predecessor = Some(proto::request::wire::Predecessor {
+            epoch: launch.epoch,
+            ..Default::default()
+        });
+        let liveness = Liveness::new(Arc::new(|| {}));
+        let standby = start(
+            background,
+            &parked,
+            &storage,
+            built_in_schedule(),
+            liveness,
+            (
+                Arc::new(crate::stats::Store::new()),
+                Arc::new(registry::Unreachable),
+            ),
+            crate::process::control::StartProgress::detached(),
+        )
+        .unwrap();
+        let (standby_open, standby_opened) = session(&standby);
+        assert_ne!(standby_open.regions[kv].name, open.regions[kv].name);
+        assert_ne!(standby_opened.regions[kv].0, opened.regions[kv].0);
+        assert_eq!(standby_open.regions[kv_ro].name, open.regions[kv_ro].name);
+        assert_eq!(standby_opened.regions[kv_ro].0, opened.regions[kv_ro].0);
+        assert!(opened.segments[kv].is_empty());
+        assert!(standby_opened.segments[kv].is_empty());
+        assert_eq!(standby_opened.segments[kv_ro], opened.segments[kv_ro]);
+        let slots = |open: &storage::runtime::Open| {
+            open.regions[usize::from(open.groups[0].slots)].name.clone()
+        };
+        assert_ne!(slots(&standby_open), slots(&open));
+
+        let mut outputs = Vec::new();
+        standby
+            .close(background, |scheduler, output| {
+                outputs.push((scheduler, output))
+            })
+            .unwrap();
+        serving
+            .close(background, |scheduler, output| {
+                outputs.push((scheduler, output))
+            })
+            .unwrap();
+        assert!(
+            outputs
+                .iter()
+                .all(|(_, output)| !matches!(output, crate::scheduler::Output::Failed(_))),
+            "{outputs:?}"
+        );
     });
-    let liveness = Liveness::new(Arc::new(|| {}));
-    let standby = start(
-        &parked,
-        &storage,
-        built_in_schedule(),
-        liveness,
-        (
-            Arc::new(crate::stats::Store::new()),
-            Arc::new(registry::Unreachable),
-        ),
-        crate::process::control::StartProgress::detached(),
-    )
-    .unwrap();
-    let (standby_open, standby_opened) = session(&standby);
-    assert_ne!(standby_open.regions[kv].name, open.regions[kv].name);
-    assert_ne!(standby_opened.regions[kv].0, opened.regions[kv].0);
-    assert_eq!(standby_open.regions[kv_ro].name, open.regions[kv_ro].name);
-    assert_eq!(standby_opened.regions[kv_ro].0, opened.regions[kv_ro].0);
-    assert!(opened.segments[kv].is_empty());
-    assert!(standby_opened.segments[kv].is_empty());
-    assert_eq!(standby_opened.segments[kv_ro], opened.segments[kv_ro]);
-    let slots = |open: &storage::runtime::Open| {
-        open.regions[usize::from(open.groups[0].slots)].name.clone()
-    };
-    assert_ne!(slots(&standby_open), slots(&open));
-
-    let mut outputs = Vec::new();
-    standby
-        .close(|scheduler, output| outputs.push((scheduler, output)))
-        .unwrap();
-    serving
-        .close(|scheduler, output| outputs.push((scheduler, output)))
-        .unwrap();
-    assert!(
-        outputs
-            .iter()
-            .all(|(_, output)| !matches!(output, crate::scheduler::Output::Failed(_))),
-        "{outputs:?}"
-    );
 }
 
 /// Regression test for Defect A: 2-hop same-layout `WriteProtection::Always` succession
@@ -603,64 +630,67 @@ fn a_standby_of_the_serving_epoch_opens_a_session_of_its_own_and_maps_its_region
 /// leaves `kv_rw` unsegmented throughout.
 #[test]
 fn dual_arena_two_hop_same_layout_succession_succeeds_without_rw_segment_collision() {
-    let server = StorageServer::start();
-    let mut epoch1_args = launch();
-    epoch1_args.engine_config.device.device = proto::config::DeviceKind::Meta;
-    epoch1_args.engine_config.kv_cache.arena_bytes = NonZeroU64::new(SERVING_ARENA_BYTES);
-    epoch1_args.engine_config.kv_cache.write_protection = proto::config::WriteProtection::Always;
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let server = StorageServer::start();
+        let mut epoch1_args = launch();
+        epoch1_args.engine_config.device.device = proto::config::DeviceKind::Meta;
+        epoch1_args.engine_config.kv_cache.arena_bytes = NonZeroU64::new(SERVING_ARENA_BYTES);
+        epoch1_args.engine_config.kv_cache.write_protection =
+            proto::config::WriteProtection::Always;
 
-    let engine1 = start_on_meta(&server, &epoch1_args);
-    open_admission(&engine1);
+        let engine1 = start_on_meta(background, &server, &epoch1_args);
+        open_admission(background, &engine1);
 
-    let (kv, kv_ro, ro_segs_1) = {
-        let (open, opened) = engine1.execution.head.as_ref().unwrap().session().unwrap();
-        let regs = kv_regions(&open);
-        assert_eq!(regs.len(), 2);
-        assert!(opened.segments[regs[0]].is_empty());
-        assert!(!opened.segments[regs[1]].is_empty());
-        (regs[0], regs[1], opened.segments[regs[1]].clone())
-    };
+        let (kv, kv_ro, ro_segs_1) = {
+            let (open, opened) = engine1.execution.head.as_ref().unwrap().session().unwrap();
+            let regs = kv_regions(&open);
+            assert_eq!(regs.len(), 2);
+            assert!(opened.segments[regs[0]].is_empty());
+            assert!(!opened.segments[regs[1]].is_empty());
+            (regs[0], regs[1], opened.segments[regs[1]].clone())
+        };
 
-    // Hop 1: Epoch 2 starts with the SAME layout beside Epoch 1, promotes, and Epoch 1 closes.
-    let mut epoch2_args = epoch1_args.clone();
-    epoch2_args.epoch = 2;
-    epoch2_args.engine = 2;
-    epoch2_args.predecessor = Some(proto::request::wire::Predecessor {
-        epoch: 1,
-        ..Default::default()
+        // Hop 1: Epoch 2 starts with the SAME layout beside Epoch 1, promotes, and Epoch 1 closes.
+        let mut epoch2_args = epoch1_args.clone();
+        epoch2_args.epoch = 2;
+        epoch2_args.engine = 2;
+        epoch2_args.predecessor = Some(proto::request::wire::Predecessor {
+            epoch: 1,
+            ..Default::default()
+        });
+        let engine2 = start_on_meta(background, &server, &epoch2_args);
+        assert_eq!(engine2.transition.shares_regions, Some(true));
+        open_admission(background, &engine2);
+        drain_beside(&engine1);
+        close(background, engine1);
+
+        {
+            let (_, opened) = engine2.execution.head.as_ref().unwrap().session().unwrap();
+            assert!(opened.segments[kv].is_empty());
+            assert_eq!(opened.segments[kv_ro], ro_segs_1);
+        }
+
+        // Hop 2: Epoch 3 starts with the SAME layout beside Epoch 2, promotes, and Epoch 2 closes.
+        let mut epoch3_args = epoch1_args.clone();
+        epoch3_args.epoch = 3;
+        epoch3_args.engine = 3;
+        epoch3_args.predecessor = Some(proto::request::wire::Predecessor {
+            epoch: 2,
+            ..Default::default()
+        });
+        let engine3 = start_on_meta(background, &server, &epoch3_args);
+        assert_eq!(engine3.transition.shares_regions, Some(true));
+        open_admission(background, &engine3);
+        drain_beside(&engine2);
+        close(background, engine2);
+
+        {
+            let (_, opened) = engine3.execution.head.as_ref().unwrap().session().unwrap();
+            assert!(opened.segments[kv].is_empty());
+            assert_eq!(opened.segments[kv_ro], ro_segs_1);
+        }
+        close(background, engine3);
     });
-    let engine2 = start_on_meta(&server, &epoch2_args);
-    assert_eq!(engine2.transition.shares_regions, Some(true));
-    open_admission(&engine2);
-    drain_beside(&engine1);
-    close(engine1);
-
-    {
-        let (_, opened) = engine2.execution.head.as_ref().unwrap().session().unwrap();
-        assert!(opened.segments[kv].is_empty());
-        assert_eq!(opened.segments[kv_ro], ro_segs_1);
-    }
-
-    // Hop 2: Epoch 3 starts with the SAME layout beside Epoch 2, promotes, and Epoch 2 closes.
-    let mut epoch3_args = epoch1_args.clone();
-    epoch3_args.epoch = 3;
-    epoch3_args.engine = 3;
-    epoch3_args.predecessor = Some(proto::request::wire::Predecessor {
-        epoch: 2,
-        ..Default::default()
-    });
-    let engine3 = start_on_meta(&server, &epoch3_args);
-    assert_eq!(engine3.transition.shares_regions, Some(true));
-    open_admission(&engine3);
-    drain_beside(&engine2);
-    close(engine2);
-
-    {
-        let (_, opened) = engine3.execution.head.as_ref().unwrap().session().unwrap();
-        assert!(opened.segments[kv].is_empty());
-        assert_eq!(opened.segments[kv_ro], ro_segs_1);
-    }
-    close(engine3);
 }
 
 /// The released Qwen3.6 checkpoint (`Qwen3_5MoeForConditionalGeneration`) whose headers the
@@ -673,86 +703,91 @@ fn qwen_vision() -> std::path::PathBuf {
 #[test]
 #[ignore = "[hw:checkpoint] reads the headers of a released Qwen3.6 checkpoint, which the repository does not hold"]
 fn a_meta_start_of_a_model_with_a_vision_tower_encodes_images_beside_its_prefills() {
-    let server = StorageServer::start();
-    // The fixture's launch, one rank of one group with prefill buckets of up to 32 tokens, over
-    // the checkpoint, with the limits of a family that takes images.
-    let mut launch = launch();
-    launch.engine_config.device.device = proto::config::DeviceKind::Meta;
-    launch.engine_config.model.model = qwen_vision().to_string_lossy().into_owned();
-    launch.engine_config.model.generation_limits = unbounded();
-    let storage = crate::storage::client::StorageLaunch {
-        socket: server.socket.to_string_lossy().into_owned(),
-        deployment: launch.deployment.clone(),
-        claim: server.claim(launch.epoch),
-        tcp: None,
-        peers: Vec::new(),
-        epoch: launch.epoch,
-        standby: false,
-        standby_storage: Default::default(),
-    };
-    let liveness = Liveness::new(Arc::new(|| {}));
-    let engine = start(
-        &launch,
-        &storage,
-        built_in_schedule(),
-        liveness,
-        (
-            Arc::new(crate::stats::Store::new()),
-            Arc::new(registry::Unreachable),
-        ),
-        crate::process::control::StartProgress::detached(),
-    )
-    .unwrap();
-
-    // The rank's one worker serves the prefills and the image encodings, which a prefill
-    // computes into its runner's content staging before its forward. A row of an encoder output
-    // is a row of features and its coordinates.
-    let feature_bytes: u32 = 2048 * 2 + 3 * 4;
-    assert_eq!(engine.execution.workers.len(), 1);
-    for function in ["prefill", "decode", "encode_image"] {
-        assert!(engine.execution.workers[0].serves(function), "{function}");
-    }
-    let (_, capacity) = &engine.schedulers.bounds.capacities[0];
-    assert!(capacity.serves("encode_image"));
-    assert_eq!(capacity.feature_bytes, feature_bytes);
-    assert_ne!(capacity.encoder_identity, "");
-
-    // The limits the engine reports: an image's grid within the widest prefill bucket, which
-    // writes it whole, and its features at that many rows.
-    assert_eq!(engine.schedulers.bounds.limits.max_vit_grid_tokens, 32);
-    assert_eq!(
-        engine.schedulers.bounds.limits.max_vision_feature_bytes,
-        32 * u64::from(feature_bytes)
-    );
-    assert_ne!(engine.schedulers.bounds.limits.encoder_cache_entries, 0);
-
-    // The session holds no encoder output: after the cache groups, the class of stored
-    // trajectories follows, and no region holds images' features.
-    {
-        let (open, _) = engine.execution.head.as_ref().unwrap().session().unwrap();
-        assert_eq!(usize::from(open.trajectory), capacity.cache_groups.len());
-        assert!(
-            open.regions
-                .iter()
-                .all(|region| !region.name.contains("encoders")),
-            "{:?}",
-            open.regions
-                .iter()
-                .map(|region| &region.name)
-                .collect::<Vec<_>>()
-        );
-    }
-
-    let mut outputs = Vec::new();
-    engine
-        .close(|scheduler, output| outputs.push((scheduler, output)))
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let server = StorageServer::start();
+        // The fixture's launch, one rank of one group with prefill buckets of up to 32 tokens, over
+        // the checkpoint, with the limits of a family that takes images.
+        let mut launch = launch();
+        launch.engine_config.device.device = proto::config::DeviceKind::Meta;
+        launch.engine_config.model.model = qwen_vision().to_string_lossy().into_owned();
+        launch.engine_config.model.generation_limits = unbounded();
+        let storage = crate::storage::client::StorageLaunch {
+            socket: server.socket.to_string_lossy().into_owned(),
+            deployment: launch.deployment.clone(),
+            claim: server.claim(launch.epoch),
+            tcp: None,
+            peers: Vec::new(),
+            epoch: launch.epoch,
+            standby: false,
+            standby_storage: Default::default(),
+        };
+        let liveness = Liveness::new(Arc::new(|| {}));
+        let engine = start(
+            background,
+            &launch,
+            &storage,
+            built_in_schedule(),
+            liveness,
+            (
+                Arc::new(crate::stats::Store::new()),
+                Arc::new(registry::Unreachable),
+            ),
+            crate::process::control::StartProgress::detached(),
+        )
         .unwrap();
-    assert!(
-        outputs
-            .iter()
-            .all(|(_, output)| !matches!(output, crate::scheduler::Output::Failed(_))),
-        "{outputs:?}"
-    );
+
+        // The rank's one worker serves the prefills and the image encodings, which a prefill
+        // computes into its runner's content staging before its forward. A row of an encoder output
+        // is a row of features and its coordinates.
+        let feature_bytes: u32 = 2048 * 2 + 3 * 4;
+        assert_eq!(engine.execution.workers.len(), 1);
+        for function in ["prefill", "decode", "encode_image"] {
+            assert!(engine.execution.workers[0].serves(function), "{function}");
+        }
+        let (_, capacity) = &engine.schedulers.bounds.capacities[0];
+        assert!(capacity.serves("encode_image"));
+        assert_eq!(capacity.feature_bytes, feature_bytes);
+        assert_ne!(capacity.encoder_identity, "");
+
+        // The limits the engine reports: an image's grid within the widest prefill bucket, which
+        // writes it whole, and its features at that many rows.
+        assert_eq!(engine.schedulers.bounds.limits.max_vit_grid_tokens, 32);
+        assert_eq!(
+            engine.schedulers.bounds.limits.max_vision_feature_bytes,
+            32 * u64::from(feature_bytes)
+        );
+        assert_ne!(engine.schedulers.bounds.limits.encoder_cache_entries, 0);
+
+        // The session holds no encoder output: after the cache groups, the class of stored
+        // trajectories follows, and no region holds images' features.
+        {
+            let (open, _) = engine.execution.head.as_ref().unwrap().session().unwrap();
+            assert_eq!(usize::from(open.trajectory), capacity.cache_groups.len());
+            assert!(
+                open.regions
+                    .iter()
+                    .all(|region| !region.name.contains("encoders")),
+                "{:?}",
+                open.regions
+                    .iter()
+                    .map(|region| &region.name)
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        let mut outputs = Vec::new();
+        engine
+            .close(background, |scheduler, output| {
+                outputs.push((scheduler, output))
+            })
+            .unwrap();
+        assert!(
+            outputs
+                .iter()
+                .all(|(_, output)| !matches!(output, crate::scheduler::Output::Failed(_))),
+            "{outputs:?}"
+        );
+    });
 }
 
 /// The launch of FastH3 (`FastVideo-FastH3-8-Step-V2`, read from its shard headers alone) served
@@ -805,65 +840,67 @@ queue_depth = 2
 #[test]
 #[ignore = "[hw:checkpoint] reads the headers of a released FastH3 checkpoint, which the repository does not hold"]
 fn a_meta_start_of_a_model_of_overwritten_contexts_lays_out_their_classes_alone() {
-    let server = StorageServer::start();
-    let launch = fast_h3_launch();
-    let engine = start_on_meta(&server, &launch);
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let server = StorageServer::start();
+        let launch = fast_h3_launch();
+        let engine = start_on_meta(background, &server, &launch);
 
-    assert_eq!(engine.execution.workers.len(), 1);
-    let (_, capacity) = &engine.schedulers.bounds.capacities[0];
-    // The video and audio latents, each a class of one request's state.
-    assert_eq!(capacity.cache_groups.len(), 2);
-    assert!(capacity.ingest_function().is_none());
-    assert!(capacity.progress_function().is_none());
-    {
-        let (open, _) = engine.execution.head.as_ref().unwrap().session().unwrap();
-        let overwritten: Vec<_> = open
-            .classes
-            .iter()
-            .filter(|class| class.context == Some(storage::runtime::Context::Overwritten))
-            .collect();
-        assert_eq!(overwritten.len(), 2);
-        assert!(open.classes.iter().all(|class| !matches!(
-            class.context,
-            Some(storage::runtime::Context::Appended { .. })
-        )));
-    }
+        assert_eq!(engine.execution.workers.len(), 1);
+        let (_, capacity) = &engine.schedulers.bounds.capacities[0];
+        // The video and audio latents, each a class of one request's state.
+        assert_eq!(capacity.cache_groups.len(), 2);
+        assert!(capacity.ingest_function().is_none());
+        assert!(capacity.progress_function().is_none());
+        {
+            let (open, _) = engine.execution.head.as_ref().unwrap().session().unwrap();
+            let overwritten: Vec<_> = open
+                .classes
+                .iter()
+                .filter(|class| class.context == Some(storage::runtime::Context::Overwritten))
+                .collect();
+            assert_eq!(overwritten.len(), 2);
+            assert!(open.classes.iter().all(|class| !matches!(
+                class.context,
+                Some(storage::runtime::Context::Appended { .. })
+            )));
+        }
 
-    let (open, opened) = engine.execution.head.as_ref().unwrap().session().unwrap();
-    let regions = kv_regions(&open);
-    assert_eq!(regions.len(), 1, "the overwritten classes' one arena");
-    let arena = regions[0];
+        let (open, opened) = engine.execution.head.as_ref().unwrap().session().unwrap();
+        let regions = kv_regions(&open);
+        assert_eq!(regions.len(), 1, "the overwritten classes' one arena");
+        let arena = regions[0];
 
-    open_admission(&engine);
-    let mut successor = launch.clone();
-    successor.epoch = 2;
-    let next_open = layout(&successor, &loaded(&successor)).unwrap();
-    let next = StorageClient::connect_head(
-        &server.socket,
-        DEPLOYMENT,
-        2,
-        2,
-        server.claim(2),
-        crate::storage::client::StorageContext::default(),
-    )
-    .unwrap();
-    let _pairs = next.open(next_open).unwrap();
-    let (_, next_opened) = next.session().unwrap();
-    let limit = open.regions[arena].limit;
-    assert_eq!(
-        next_opened.regions[arena],
-        (
-            opened.regions[arena].0,
-            limit - open.regions[arena].reserved
+        open_admission(background, &engine);
+        let mut successor = launch.clone();
+        successor.epoch = 2;
+        let next_open = layout(&successor, &loaded(background, &successor)).unwrap();
+        let next = StorageClient::connect_head(
+            &server.socket,
+            DEPLOYMENT,
+            2,
+            2,
+            server.claim(2),
+            crate::storage::client::StorageContext::default(),
         )
-    );
-    let units: u32 = next_opened.segments[arena]
-        .iter()
-        .map(|(_, _, units)| units)
-        .sum();
-    assert_eq!(units, limit);
-    next.close().unwrap();
-    close(engine);
+        .unwrap();
+        let _pairs = next.open(next_open).unwrap();
+        let (_, next_opened) = next.session().unwrap();
+        let limit = open.regions[arena].limit;
+        assert_eq!(
+            next_opened.regions[arena],
+            (
+                opened.regions[arena].0,
+                limit - open.regions[arena].reserved
+            )
+        );
+        let units: u32 = next_opened.segments[arena]
+            .iter()
+            .map(|(_, _, units)| units)
+            .sum();
+        assert_eq!(units, limit);
+        next.close().unwrap();
+        close(background, engine);
+    });
 }
 
 /// What a worker group serving `functions` states, with a prefill bucket of `tokens` tokens and
@@ -957,56 +994,58 @@ fn the_limits_an_engine_reports_are_the_lower_of_the_launch_s_and_its_groups() {
 
 #[test]
 fn shares_regions_is_none_without_device_kv_regions_and_reports_peer_segments_otherwise() {
-    use storage::Segment;
-    use storage::runtime::Opened;
+    platform::background::run(platform::Admission::Immediate, |background| {
+        use storage::Segment;
+        use storage::runtime::Opened;
 
-    let mut args = launch();
-    args.engine_config.device.device = proto::config::DeviceKind::Meta;
-    let text_open = layout(&args, &loaded(&args)).unwrap();
-    let kv = kv_regions(&text_open);
-    assert!(!kv.is_empty());
+        let mut args = launch();
+        args.engine_config.device.device = proto::config::DeviceKind::Meta;
+        let text_open = layout(&args, &loaded(background, &args)).unwrap();
+        let kv = kv_regions(&text_open);
+        assert!(!kv.is_empty());
 
-    // A session with no context class and no fixed-unit device region (such as a video
-    // deployment whose products and trajectories have `units == 0`) reports `None` so layout
-    // equality decides sharing.
-    let mut no_kv_open = text_open.clone();
-    for class in &mut no_kv_open.classes {
-        class.units = 0;
-        class.context = None;
-    }
-    assert!(kv_regions(&no_kv_open).is_empty());
+        // A session with no context class and no fixed-unit device region (such as a video
+        // deployment whose products and trajectories have `units == 0`) reports `None` so layout
+        // equality decides sharing.
+        let mut no_kv_open = text_open.clone();
+        for class in &mut no_kv_open.classes {
+            class.units = 0;
+            class.context = None;
+        }
+        assert!(kv_regions(&no_kv_open).is_empty());
 
-    let empty = Opened {
-        regions: Vec::new(),
-        segments: vec![Vec::new(); text_open.regions.len()],
-        limits: Vec::new(),
-        registers: Vec::new(),
-        session: 1,
-        version: None,
-        transports: Vec::new(),
-    };
-    assert_eq!(super::shares_regions(&no_kv_open, &empty, 2), None);
-    assert_eq!(super::shares_regions(&text_open, &empty, 2), Some(false));
+        let empty = Opened {
+            regions: Vec::new(),
+            segments: vec![Vec::new(); text_open.regions.len()],
+            limits: Vec::new(),
+            registers: Vec::new(),
+            session: 1,
+            version: None,
+            transports: Vec::new(),
+        };
+        assert_eq!(super::shares_regions(&no_kv_open, &empty, 2), None);
+        assert_eq!(super::shares_regions(&text_open, &empty, 2), Some(false));
 
-    let mut own = empty.clone();
-    own.segments[kv[0]].push((
-        Segment {
-            epoch: 2,
-            ordinal: 0,
-        },
-        0,
-        64,
-    ));
-    assert_eq!(super::shares_regions(&text_open, &own, 2), Some(false));
+        let mut own = empty.clone();
+        own.segments[kv[0]].push((
+            Segment {
+                epoch: 2,
+                ordinal: 0,
+            },
+            0,
+            64,
+        ));
+        assert_eq!(super::shares_regions(&text_open, &own, 2), Some(false));
 
-    let mut peer = empty;
-    peer.segments[kv[0]].push((
-        Segment {
-            epoch: 1,
-            ordinal: 0,
-        },
-        0,
-        64,
-    ));
-    assert_eq!(super::shares_regions(&text_open, &peer, 2), Some(true));
+        let mut peer = empty;
+        peer.segments[kv[0]].push((
+            Segment {
+                epoch: 1,
+                ordinal: 0,
+            },
+            0,
+            64,
+        ));
+        assert_eq!(super::shares_regions(&text_open, &peer, 2), Some(true));
+    });
 }

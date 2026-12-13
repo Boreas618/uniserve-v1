@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::{Result, anyhow, bail};
+use platform::Background;
 use platform::driver_gate::GroupMode;
 use proto::config::GraphOptions;
 
@@ -14,9 +15,9 @@ use crate::package::PackageModel;
 use crate::process::control::host::CancelSignal;
 use crate::process::topology::binding::Target;
 use crate::process::topology::ranks::{ModelRunner, fewest_units, load_model_weights};
-use crate::runner::Forward;
 use crate::runner::buckets::{Bucket, Buckets};
 use crate::runner::step;
+use crate::runner::{Forward, Runner as _};
 use crate::storage::allocation::Storage;
 use crate::storage::pool::{CacheRegions, KvStorage, PageTable, PendingEntry};
 
@@ -30,7 +31,7 @@ use super::memory::{
     settle_sanitizer_outside, vmm_granularity,
 };
 use super::modules::compile_and_load;
-use super::rank::{GoldenRank, collect_rank_results, reset_region, spawn_rank};
+use super::rank::{GoldenRank, collect_rank_results, reserve_staging, reset_region, spawn_rank};
 use super::replay::{StepSync, StepSyncGuard};
 
 struct Opened {
@@ -91,6 +92,10 @@ pub(super) struct Candidate {
     pub(super) replacement: Option<Replacement>,
     pub(super) pool: Option<CandidatePool>,
     pub(super) opens: u64,
+    /// The page-locked staging one step of the replacement runner carves, reserved for as long
+    /// as the candidate lives ([`super::rank::reserve_staging`]); `None` for a candidate
+    /// that steps on its rank's own runner, whose staging the rank holds.
+    pub(super) _staging: Option<platform::PinnedReservation>,
 }
 
 /// Collects canonical sorted kernel descriptor entries (`operator|entry` plus `module:<key>`)
@@ -148,6 +153,7 @@ type CandidateReplacement<M, R, G> = (M, R, Option<G>, Vec<(weights::WeightKey, 
 /// Compiles and loads replaced kernel modules across all ranks when model options and module graph
 /// structure did not change.
 pub(super) fn build_replaced_candidates(
+    background: &Background,
     ranks: &mut [GoldenRank],
     compiler: &Arc<crate::modules::kernels::Compiler>,
     generation: u64,
@@ -167,9 +173,10 @@ pub(super) fn build_replaced_candidates(
                 let compiler = Arc::clone(compiler);
                 let sources = Arc::clone(sources);
                 spawn_rank(
+                    background,
                     scope,
                     index,
-                    move || -> std::result::Result<Candidate, Failure> {
+                    move |background| -> std::result::Result<Candidate, Failure> {
                         if cancel.is_cancelled() {
                             return Err(Failure::cancelled(
                                 "sanitizer cancelled before compiling candidate modules",
@@ -189,7 +196,8 @@ pub(super) fn build_replaced_candidates(
                             .filter(|key| rank.kernels.module(key).is_none())
                             .cloned()
                             .collect();
-                        let loaded = compile_and_load(&compiler, rank.device, &missing)?;
+                        let loaded =
+                            compile_and_load(background, &compiler, rank.device, &missing)?;
                         if cancel.is_cancelled() {
                             return Err(Failure::cancelled(
                                 "sanitizer cancelled after compiling candidate modules",
@@ -220,6 +228,7 @@ pub(super) fn build_replaced_candidates(
                             replacement: None,
                             pool: None,
                             opens: 0,
+                            _staging: None,
                         })
                     },
                 )
@@ -246,11 +255,11 @@ pub(super) fn build_replaced_candidates(
 /// Opens, profiles, compiles, and remodels candidate runners across all ranks in parallel, rolling
 /// back any partial allocations or ephemeral weights if any rank fails.
 pub(super) fn build_remodeled_candidates(
+    background: &Background,
     ranks: &mut [GoldenRank],
     compiler: &Arc<crate::modules::kernels::Compiler>,
     (buckets, required_pages): (&[Bucket], Option<&[u32]>),
-    generation: u64,
-    (sources, stated): (&Arc<ops::compute::Sources>, &GraphOptions),
+    (generation, sources, stated): (u64, &Arc<ops::compute::Sources>, &GraphOptions),
     cancel: &CancelSignal,
 ) -> std::result::Result<Vec<Candidate>, Failure> {
     if cancel.is_cancelled() {
@@ -271,13 +280,13 @@ pub(super) fn build_remodeled_candidates(
             .enumerate()
             .map(|(index, rank)| {
                 let compiler = Arc::clone(compiler);
-                spawn_rank(scope, index, move || {
+                spawn_rank(background, scope, index, move |background| {
                     remodel_rank(
+                        background,
                         &compiler,
                         (buckets, required_pages),
                         (&*rank, index),
-                        generation,
-                        (sources, stated),
+                        (generation, sources, stated),
                         cancel,
                     )
                 })
@@ -306,7 +315,11 @@ pub(super) fn build_remodeled_candidates(
                     let had_replacement = candidate.replacement.is_some();
                     let had_pool = candidate.pool.is_some();
                     let _ = release_candidate_replacement(candidate.replacement.take(), |order| {
-                        forget_weights(rank, weights_beside(&order, &rank.golden_weights))
+                        forget_weights(
+                            background,
+                            rank,
+                            weights_beside(&order, &rank.golden_weights),
+                        )
                     })?;
                     restore_candidate_pool(rank, candidate.pool.take())?;
                     if had_replacement || had_pool {
@@ -316,7 +329,11 @@ pub(super) fn build_remodeled_candidates(
                 Err(_) => {
                     let partial = rank.store.abandon();
                     if !partial.is_empty() {
-                        forget_weights(rank, weights_beside(&partial, &rank.golden_weights))?;
+                        forget_weights(
+                            background,
+                            rank,
+                            weights_beside(&partial, &rank.golden_weights),
+                        )?;
                     }
                 }
             }
@@ -324,7 +341,7 @@ pub(super) fn build_remodeled_candidates(
         let failure = collect_rank_results(outcomes)
             .err()
             .unwrap_or_else(|| Failure::clean("remodeling failed"));
-        let _ = platform::reclaim::flush();
+        let _ = platform::reclaim::flush(background);
         for (client, device) in released_devices {
             let _ = settle_sanitizer_outside(client, device, "abort_remodel_activation_region");
         }
@@ -338,11 +355,11 @@ pub(super) fn build_remodeled_candidates(
 /// Gen 0 `GoldenRef`, booking exact activation memory in Storage Server `DeviceStorage`
 /// (`Item::Sanitizer`, zero headroom, zero pre-allocated diagnostic comparison region).
 fn remodel_rank(
+    background: &Background,
     compiler: &crate::modules::kernels::Compiler,
     (buckets, required_pages): (&[Bucket], Option<&[u32]>),
     (rank, index): (&GoldenRank, usize),
-    generation: u64,
-    (sources, stated): (&Arc<ops::compute::Sources>, &GraphOptions),
+    (generation, sources, stated): (u64, &Arc<ops::compute::Sources>, &GraphOptions),
     cancel: &CancelSignal,
 ) -> std::result::Result<Candidate, Failure> {
     if cancel.is_cancelled() {
@@ -359,10 +376,17 @@ fn remodel_rank(
     let experts = aimed.experts();
 
     rank.watch.phase("opening candidate model");
-    let opened = open_candidate(compiler, rank, (&aimed, &experts), generation, sources)?;
+    let opened = open_candidate(
+        background,
+        compiler,
+        rank,
+        (&aimed, &experts),
+        generation,
+        sources,
+    )?;
     let order = rank
         .store
-        .finish()
+        .finish(background)
         .map_err(|error| Failure::poisoned(format!("recording candidate weights: {error}")))?;
     let opened_at = began.elapsed();
 
@@ -371,7 +395,7 @@ fn remodel_rank(
     let width = stated.num_draft_tokens.saturating_add(1);
     rank.watch.phase("profiling candidate model");
     let profile = service::lock(&rank.runner)
-        .profile_shadow_model(&opened.model, &unserved, buckets, width)
+        .profile_shadow_model(background, &opened.model, &unserved, buckets, width)
         .map_err(|error| Failure::clean(format!("profiling candidate model: {error}")))?;
     let mut keys = profile.keys.clone();
     keys.extend(opened.keys);
@@ -386,7 +410,7 @@ fn remodel_rank(
         .cloned()
         .collect();
     rank.watch.phase("compiling and loading candidate modules");
-    let mut loaded = compile_and_load(compiler, rank.device, &missing)?;
+    let mut loaded = compile_and_load(background, compiler, rank.device, &missing)?;
     loaded.extend(opened.modules);
     let compiled_at = began.elapsed();
 
@@ -409,7 +433,7 @@ fn remodel_rank(
     let ((planned_peaks, planned_state), rank_inputs_bytes, held_state) = {
         let runner = service::lock(&rank.runner);
         let planned = runner
-            .size_shadow_workspaces(&opened.model, &kernels, buckets, width)
+            .size_shadow_workspaces(background, &opened.model, &kernels, buckets, width)
             .map_err(|error| Failure::clean(format!("sizing candidate workspaces: {error}")))?;
         (
             planned,
@@ -510,8 +534,8 @@ fn remodel_rank(
     let region_bytes = if fits {
         0
     } else {
-        let granularity =
-            vmm_granularity(rank.device).map_err(|error| Failure::clean(format!("{error:#}")))?;
+        let granularity = vmm_granularity(background, rank.device)
+            .map_err(|error| Failure::clean(format!("{error:#}")))?;
         peak.next_multiple_of(granularity)
     };
     let (shape_extra, pool_bytes) = match &planned_pool {
@@ -542,7 +566,7 @@ fn remodel_rank(
     let (range, region) = match fits {
         true => (None, None),
         false => {
-            let region = Storage::linear(rank.device, region_bytes).map_err(|error| {
+            let region = Storage::linear(background, rank.device, region_bytes).map_err(|error| {
                 if let Some(base) = prior_outside {
                     let _ = reserve_outside(client, rank.device, base);
                 }
@@ -587,6 +611,7 @@ fn remodel_rank(
             );
             let classes = config.layout.classes.len();
             let mut pred_cache = KvStorage::open(
+                background,
                 config,
                 (rank.device, &[], super::super::SANITIZER_ENGINE_ID),
                 &local_storage,
@@ -631,8 +656,8 @@ fn remodel_rank(
             .and_then(|pool| pool.cache.as_ref())
             .map(|cache| service::lock(cache));
         service::lock(&rank.runner).remodel_shadow(
-            &opened.model,
-            Arc::clone(&kernels),
+            background,
+            (&opened.model, Arc::clone(&kernels)),
             (buckets, dedicated_guard.as_deref()),
             (range, profile.inputs.max(1)),
             &profiles,
@@ -648,6 +673,18 @@ fn remodel_rank(
             }
             return Err(Failure::poisoned(format!(
                 "opening candidate runner: {error}"
+            )));
+        }
+    };
+    let staging = match reserve_staging(background, rank.device, runner.host_staging()) {
+        Ok(staging) => staging,
+        Err(error) => {
+            let _ = restore_candidate_pool(rank, pool);
+            if let Some(base) = prior_outside {
+                let _ = reserve_outside(client, rank.device, base);
+            }
+            return Err(Failure::poisoned(format!(
+                "reserving the candidate runner's staging: {error:#}"
             )));
         }
     };
@@ -675,10 +712,12 @@ fn remodel_rank(
         replacement: Some((opened.model, Arc::new(Mutex::new(*runner)), region, order)),
         pool,
         opens: opened.opens,
+        _staging: staging,
     })
 }
 
 fn open_candidate(
+    background: &Background,
     compiler: &crate::modules::kernels::Compiler,
     rank: &GoldenRank,
     (aimed, experts): (&ModelRunner, &ops::family::ExpertOrder),
@@ -690,7 +729,13 @@ fn open_candidate(
             .next(generation)
             .with_sources(Arc::clone(sources)),
     );
-    let opened = load_model_weights(aimed, rank.store.as_ref(), experts, (rank.device, &keyed));
+    let opened = load_model_weights(
+        background,
+        aimed,
+        &rank.store.bound(background),
+        experts,
+        (rank.device, &keyed),
+    );
     let error = match opened {
         Ok((model, keys)) => {
             return Ok(Opened {
@@ -721,7 +766,7 @@ fn open_candidate(
     opening.record_launches();
     {
         let _guard = opening.enter();
-        aimed.load_text(&weights::MetaWeights::new(), experts)
+        aimed.load_text(background, &weights::MetaWeights::new(), experts)
     }
     .map_err(|error| Failure::clean(format!("loading candidate meta model: {error:#}")))?;
     let open_keys: BTreeSet<ops::LaunchRecord> = opening
@@ -734,11 +779,16 @@ fn open_candidate(
         .into_iter()
         .filter(|key| keyed.module(key).is_none())
         .collect();
-    let modules = compile_and_load(compiler, rank.device, &missing)?;
+    let modules = compile_and_load(background, compiler, rank.device, &missing)?;
     let keyed = Arc::new(keyed.next(generation).with_modules(modules.clone()));
-    let (model, keys) =
-        load_model_weights(aimed, rank.store.as_ref(), experts, (rank.device, &keyed))
-            .map_err(|error| Failure::poisoned(format!("opening candidate model: {error:#}")))?;
+    let (model, keys) = load_model_weights(
+        background,
+        aimed,
+        &rank.store.bound(background),
+        experts,
+        (rank.device, &keyed),
+    )
+    .map_err(|error| Failure::poisoned(format!("opening candidate model: {error:#}")))?;
     Ok(Opened {
         model,
         keys: keys.into_iter().chain(open_keys).collect(),
@@ -751,6 +801,7 @@ fn open_candidate(
 /// order: candidate `(runner, model, region)` are dropped first so every tensor lease over
 /// ephemeral candidate weight storage is gone before `forget_weights` triggers VMM flush/free.
 pub(super) fn release_candidates(
+    background: &Background,
     ranks: &[GoldenRank],
     compiler: &crate::modules::kernels::Compiler,
     candidates: Vec<Candidate>,
@@ -766,7 +817,11 @@ pub(super) fn release_candidates(
         let had_replacement = candidate.replacement.is_some();
         let had_pool = candidate.pool.is_some();
         let _ = release_candidate_replacement(candidate.replacement, |order| {
-            forget_weights(rank, weights_beside(&order, &rank.golden_weights))
+            forget_weights(
+                background,
+                rank,
+                weights_beside(&order, &rank.golden_weights),
+            )
         })?;
         restore_candidate_pool(rank, candidate.pool)?;
         if had_replacement || had_pool {
@@ -777,17 +832,20 @@ pub(super) fn release_candidates(
         }
         rank.store.release_tables();
     }
-    release_unused_modules(compiler);
+    release_unused_modules(background, compiler);
     for (client, device) in released_devices {
         let _ = settle_sanitizer_outside(client, device, phase);
     }
     Ok(())
 }
 
-pub(super) fn release_unused_modules(compiler: &crate::modules::kernels::Compiler) {
+pub(super) fn release_unused_modules(
+    background: &Background,
+    compiler: &crate::modules::kernels::Compiler,
+) {
     let unloaded = compiler.release_unused_images();
     let released_modules = crate::modules::release_unused_modules();
-    if let Err(error) = platform::reclaim::flush() {
+    if let Err(error) = platform::reclaim::flush(background) {
         tracing::warn!(%error, "sanitizer released modules were not reclaimed");
     }
     tracing::info!(
@@ -869,6 +927,7 @@ fn weights_beside(
 }
 
 fn forget_weights(
+    background: &Background,
     rank: &GoldenRank,
     weights: Vec<weights::WeightKey>,
 ) -> std::result::Result<(), Failure> {
@@ -876,7 +935,7 @@ fn forget_weights(
         return Ok(());
     }
     let count = weights.len();
-    rank.store.forget(&weights).map_err(|error| {
+    rank.store.forget(background, &weights).map_err(|error| {
         Failure::poisoned(format!(
             "giving back {count} weights on {}: {error}",
             rank.device
@@ -889,6 +948,7 @@ fn forget_weights(
 /// `Verdict::Refused`. Allocates exact diagnostic memory through Storage Server `DeviceStorage` on
 /// demand and releases it immediately after the diagnostic finishes.
 pub(super) fn compare_operators_offline(
+    background: &Background,
     ranks: &mut [GoldenRank],
     compiler: &Arc<crate::modules::kernels::Compiler>,
     plan: &ReplayPlan,
@@ -925,37 +985,45 @@ pub(super) fn compare_operators_offline(
             .enumerate()
             .map(|(index, rank)| {
                 let compiler = Arc::clone(compiler);
-                spawn_rank(scope, index, move || -> std::result::Result<(), Failure> {
-                    if rank.differences {
-                        return Ok(());
-                    }
-                    rank.watch.phase("loading offline diagnostic kernels");
-                    let layouts = Forward::graphs(&*service::lock(&rank.runner)).written_layouts();
-                    let keys: BTreeSet<ops::LaunchRecord> = ops::comparison::profile_difference(
-                        Arc::clone(&rank.kernels),
-                        rank.model.packages(),
-                        &layouts,
-                    )
-                    .into_iter()
-                    .map(|record| record.key_only())
-                    .collect();
-                    let wanted = crate::modules::kernels::module_keys(&keys)
-                        .map_err(|error| Failure::clean(format!("{error:#}")))?;
-                    let missing: BTreeSet<builder::Key> = wanted
-                        .into_iter()
-                        .filter(|key| rank.kernels.module(key).is_none())
-                        .collect();
-                    if !missing.is_empty() {
-                        let loaded = compile_and_load(&compiler, rank.device, &missing)?;
-                        rank.kernels = Arc::new(
-                            rank.kernels
-                                .next(rank.kernels.number())
-                                .with_modules(loaded),
-                        );
-                    }
-                    rank.differences = true;
-                    Ok(())
-                })
+                spawn_rank(
+                    background,
+                    scope,
+                    index,
+                    move |background| -> std::result::Result<(), Failure> {
+                        if rank.differences {
+                            return Ok(());
+                        }
+                        rank.watch.phase("loading offline diagnostic kernels");
+                        let layouts =
+                            Forward::graphs(&*service::lock(&rank.runner)).written_layouts();
+                        let keys: BTreeSet<ops::LaunchRecord> =
+                            ops::comparison::profile_difference(
+                                Arc::clone(&rank.kernels),
+                                rank.model.packages(),
+                                &layouts,
+                            )
+                            .into_iter()
+                            .map(|record| record.key_only())
+                            .collect();
+                        let wanted = crate::modules::kernels::module_keys(&keys)
+                            .map_err(|error| Failure::clean(format!("{error:#}")))?;
+                        let missing: BTreeSet<builder::Key> = wanted
+                            .into_iter()
+                            .filter(|key| rank.kernels.module(key).is_none())
+                            .collect();
+                        if !missing.is_empty() {
+                            let loaded =
+                                compile_and_load(background, &compiler, rank.device, &missing)?;
+                            rank.kernels = Arc::new(
+                                rank.kernels
+                                    .next(rank.kernels.number())
+                                    .with_modules(loaded),
+                            );
+                        }
+                        rank.differences = true;
+                        Ok(())
+                    },
+                )
             })
             .collect();
         handles
@@ -1011,8 +1079,9 @@ pub(super) fn compare_operators_offline(
             .map(|(index, (rank, candidate))| {
                 let sync = Arc::clone(&sync);
                 let cancel = Arc::clone(cancel);
-                spawn_rank(scope, index, move || {
+                spawn_rank(background, scope, index, move |background| {
                     compare_rank_offline(
+                        background,
                         rank,
                         candidate,
                         plan,
@@ -1112,6 +1181,7 @@ pub(super) fn run_offline_step_sequence<S, C, T>(
 /// collectives via `run_shadow_eager`, returning zero operator comparisons instead of dropping out
 /// of `StepSync` and deadlocking sibling ranks.
 fn compare_rank_offline(
+    background: &Background,
     rank: &mut GoldenRank,
     candidate: &mut Candidate,
     plan: &ReplayPlan,
@@ -1126,17 +1196,28 @@ fn compare_rank_offline(
     let alloc_guard =
         StepSyncGuard::new(sync, "sanitizer rank failed preparing offline diagnostic");
     let target_bucket = &plan.buckets[plan.steps[step].bucket];
-    let comparison_region = {
+    let (comparison_staging, comparison_region) = {
         let runner = match candidate.replacement.as_ref() {
             Some((_, runner, _, _)) => service::lock(runner),
             None => service::lock(&rank.runner),
         };
-        sanitizer_comparison(
+        // The comparison's host readbacks run inside the diagnostic step, on a serving worker's
+        // thread when the step shares a serving GPU, and carve from the process's page-locked
+        // reservation. This thread reserves what one comparison of the bucket carves at once
+        // before the step is dispatched, and holds it until the comparison is dropped.
+        let staging = reserve_staging(
+            background,
+            rank.device,
+            Forward::graphs(&*runner).comparison_staging(std::slice::from_ref(target_bucket)),
+        )?;
+        let region = sanitizer_comparison(
+            background,
             rank.device,
             rank.client.as_deref(),
             Forward::graphs(&*runner),
             std::slice::from_ref(target_bucket),
-        )?
+        )?;
+        (staging, region)
     };
 
     let (comparison_storage, prior_outside) = match comparison_region {
@@ -1364,11 +1445,14 @@ fn compare_rank_offline(
     // Release temporary diagnostic comparison storage immediately and restore outside-quota bytes.
     if let Some(storage) = comparison_storage {
         drop(storage);
-        let _ = platform::reclaim::flush();
+        let _ = platform::reclaim::flush(background);
     }
     if let Some(prior) = prior_outside {
         let _ = reserve_outside(rank.client.as_deref(), rank.device, prior);
     }
+    // Every handle to the comparison, the launch's included, was dropped with the step: nothing
+    // carves its readbacks any more.
+    drop(comparison_staging);
     outcome
 }
 

@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
+use hlse_core::Machine as _;
 use hlse_core::serving::Input;
 use proto::config::{KvEventsConfig, SchedulerConfig, Tuning};
 use proto::request::{GenerationLimits, RequestId};
@@ -171,7 +172,14 @@ impl Scheduler {
         // adopted after `Input::Replace` (preserving `KvPlane.tla`'s `ps[q] = ds[q]` invariant).
         self.abort_precopy();
         self.release_all_followers();
-        let placed = std::mem::take(&mut self.exec.deferred_places);
+        self.control
+            .take(hlse_core::serving::ControlInput::TakeDeferredPlaces);
+        let mut placed = Vec::new();
+        while let Some(out) = self.control.next() {
+            if let hlse_core::serving::ControlOutput::DeliverPlace(grow) = out {
+                placed.push(grow);
+            }
+        }
         if self.serving.deciding() || !self.serving.aside().is_empty() {
             self.take(Input::Withdraw);
         }

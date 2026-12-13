@@ -71,9 +71,9 @@ mod view;
 
 use std::sync::{Arc, Mutex};
 
-use hlse_core::dual_pool::Subregion;
+use hlse_core::dual_pool::{SegmentRange, Subregion};
 use platform::private::PrivateReservation;
-use platform::{DeviceId, DeviceRange, Lease, ReadWrite, SegmentKind, Stream};
+use platform::{Background, DeviceId, DeviceRange, Lease, ReadWrite, SegmentKind, Stream};
 use proto::config::WriteProtection;
 use storage::runtime::Page;
 
@@ -143,8 +143,9 @@ struct Segments {
     segments: Vec<CacheSegment>,
     /// Epoch of this rank, used to key newly restored local mutable segments.
     own_epoch: u64,
-    /// The first segment given back in single-arena mode; the segment count while none is.
-    released_from: u32,
+    /// Authoritative contiguous mapped prefix `[0, mapped)` in single-arena mode (`dual = None`),
+    /// driven exclusively through [`hlse_core::machine::Machine::take`].
+    range: SegmentRange,
     /// The parts of the storage in address order.
     parts: Vec<SegmentPart>,
     /// The reserved length of each recurrent spare segment, which lie after the parts in address
@@ -293,7 +294,7 @@ impl Arena {
             let initial_mapped = step_layout
                 .initial_chunks
                 .map_or(total_chunks, |n| n.min(total_chunks));
-            let state = Arc::new(StepChunkState::new(initial_mapped));
+            let state = Arc::new(StepChunkState::new(total_chunks, initial_mapped));
             let chunk_lengths: Arc<[u64]> = step_layout.chunk_lengths.as_slice().into();
             Some(StepGrowHandle::new(
                 None,
@@ -328,6 +329,7 @@ impl Arena {
     /// and zeroes what was created for this rank on `stream`, which is synchronized before
     /// returning.
     pub(crate) fn open(
+        background: &Background,
         (units, unit_bytes, step_layout, spares): (u32, u64, &StepLayout, bool),
         parts: Option<&[PlaneSegment]>,
         protection: ArenaProtection,
@@ -341,7 +343,7 @@ impl Arena {
         let step_bytes = step_layout.total_bytes;
         let granularity = match protection.mode {
             WriteProtection::Off => 0,
-            WriteProtection::Always => platform::DualMapping::granularity(device)?,
+            WriteProtection::Always => platform::DualMapping::granularity(background, device)?,
         };
         let guard_bytes = match protection.mode {
             WriteProtection::Always => granularity as u64,
@@ -374,7 +376,7 @@ impl Arena {
                     // `PoisonPool`) still reserves `SPARES` unmapped virtual spare segments after
                     // its granularity-aligned backing so a shadow shape of wider stride can map
                     // temporary step pages in the same arena address range (`Arena::spare`).
-                    let gran = platform::PhysicalAllocation::granularity(device)?;
+                    let gran = platform::PhysicalAllocation::granularity(background, device)?;
                     let main_len = usize::try_from(region_bytes + step_bytes)
                         .map_err(|_| Error::Invalid("the arena exceeds addressable memory".into()))?
                         .next_multiple_of(gran);
@@ -396,13 +398,16 @@ impl Arena {
                         local: true,
                     };
                     let spare_lengths = vec![spare_len; SPARES];
-                    let (storage, created_parts) = owner.segmented(&SegmentedConfig {
-                        name: ARENA,
-                        device,
-                        parts: &[part],
-                        access: &peers,
-                        spares: &spare_lengths,
-                    })?;
+                    let (storage, created_parts) = owner.segmented(
+                        background,
+                        &SegmentedConfig {
+                            name: ARENA,
+                            device,
+                            parts: &[part],
+                            access: &peers,
+                            spares: &spare_lengths,
+                        },
+                    )?;
                     let created = match created_parts.first().copied().unwrap_or(false) {
                         true => vec![(0, region_bytes + step_bytes, false)],
                         false => Vec::new(),
@@ -445,7 +450,7 @@ impl Arena {
                         })
                         .unwrap_or_default();
                     let (storage, created) = owner
-                        .exclusive(&[config])?
+                        .exclusive(background, &[config])?
                         .pop()
                         .ok_or_else(|| Error::Invariant("the arena's storage is missing".into()))?;
                     let created = match created {
@@ -464,7 +469,8 @@ impl Arena {
                     // memory holds.
                     let spare = match spares {
                         true => {
-                            let gran = platform::PhysicalAllocation::granularity(device)?;
+                            let gran =
+                                platform::PhysicalAllocation::granularity(background, device)?;
                             let total = usize::try_from(device.total_memory()?).map_err(|_| {
                                 Error::Invalid(
                                     "the device holds more memory than is addressed".into(),
@@ -475,6 +481,7 @@ impl Arena {
                         false => 0,
                     };
                     let (storage, segments, runs, runs_rw, created, step_meta) = split(
+                        background,
                         (parts, unit_bytes, step_layout, epoch),
                         protection,
                         guard_bytes,
@@ -549,7 +556,10 @@ impl Arena {
             Some((step_part_start, mapped_step_chunks))
                 if !step_layout.chunk_lengths.is_empty() =>
             {
-                let state = Arc::new(StepChunkState::new(mapped_step_chunks));
+                let state = Arc::new(StepChunkState::new(
+                    step_layout.chunk_lengths.len(),
+                    mapped_step_chunks,
+                ));
                 let chunk_lengths: Arc<[u64]> = step_layout.chunk_lengths.as_slice().into();
                 Some(StepGrowHandle::new(
                     Some(Arc::clone(&storage)),
@@ -801,7 +811,7 @@ impl Arena {
                 if let Some(dual) = &segments.dual {
                     Cow::Owned(dual.runs_for(Subregion::Immutable))
                 } else {
-                    let held = usize::try_from(segments.released_from).unwrap_or(usize::MAX);
+                    let held = usize::try_from(segments.range.mapped()).unwrap_or(usize::MAX);
                     Cow::Borrowed(&device.runs[..held.min(device.runs.len())])
                 }
             }
@@ -851,7 +861,7 @@ impl Arena {
                 Cow::Borrowed(&segments.segments),
                 dual.pool.total_held() as u32,
             )),
-            (None, _) => Some((Cow::Borrowed(&segments.segments), segments.released_from)),
+            (None, _) => Some((Cow::Borrowed(&segments.segments), segments.range.mapped())),
         }
     }
 
@@ -881,7 +891,7 @@ impl Arena {
             .and_then(|device| device.segments.as_ref())
         {
             Some(segments) => {
-                u64::from(segments.first_unit(segments.released_from)) * self.unit_bytes
+                u64::from(segments.first_unit(segments.range.mapped())) * self.unit_bytes
             }
             None => self.region_bytes(),
         }
@@ -1002,10 +1012,11 @@ impl Arena {
     /// # Errors
     ///
     /// The driver's refusal to state the granularity.
-    pub(crate) fn spare_bytes(&self, bytes: u64) -> Result<u64> {
+    pub(crate) fn spare_bytes(&self, background: &Background, bytes: u64) -> Result<u64> {
         match &self.device {
             Some(device) => {
-                let granularity = platform::PhysicalAllocation::granularity(device.device)?;
+                let granularity =
+                    platform::PhysicalAllocation::granularity(background, device.device)?;
                 Ok(bytes.next_multiple_of(granularity as u64))
             }
             None => Ok(bytes),
@@ -1028,12 +1039,13 @@ impl Arena {
     /// bytes than they take; the driver's refusal of the storage.
     pub(crate) fn spare(
         &self,
+        background: &Background,
         bytes: u64,
         map: bool,
         reserved: Option<PrivateReservation>,
         tokens: u32,
     ) -> Result<Spare> {
-        let bytes = self.spare_bytes(bytes)?;
+        let bytes = self.spare_bytes(background, bytes)?;
         let device = match &self.device {
             Some(device) if map => device,
             _ => {
@@ -1083,7 +1095,7 @@ impl Arena {
                     reserved.bytes()
                 )));
             }
-            device.storage.create_within(index, reserved)?;
+            device.storage.create_within(background, index, reserved)?;
             platform::trace::spare(
                 true,
                 device.device.0,

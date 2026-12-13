@@ -974,7 +974,7 @@ impl Scheduler {
     /// Called when a slot row comes free: an owner's detach was answered and its stamps
     /// returned, or a lend ended. A draining scheduler attaches no owner and asks nothing.
     pub(super) fn trim_slot_rows(&mut self) {
-        if self.lifecycle.draining.is_some() {
+        if self.control.is_draining() {
             return;
         }
         let trims: Vec<(u32, u64)> = self
@@ -1042,11 +1042,7 @@ impl Scheduler {
         };
         let mut pending = self.arenas.resizing.remove(position);
         let retry_relevant = pending.reply.is_some()
-            || self
-                .lifecycle
-                .draining
-                .as_ref()
-                .is_some_and(|drain| drain.shrink)
+            || self.control.is_shrinking_drain()
             || self.arenas.bounds.iter().any(|bound| bound.arena == arena);
         if cause == runtime::Cause::Class
             && retry_relevant
@@ -1126,21 +1122,16 @@ impl Scheduler {
         if let Some(reply) = pending.reply {
             let _ = reply.send(cur_units);
         }
-        if let Some(drain) = self
-            .lifecycle
-            .draining
-            .as_mut()
-            .filter(|drain| drain.shrink)
-        {
+        if self.control.is_shrinking_drain() {
+            self.control
+                .take(hlse_core::serving::ControlInput::DrainTargetRefused { arena });
             let mut shrink_failed = false;
-            if let Some(pos) = drain.giving.iter().position(|known| *known == arena) {
-                drain.giving.remove(pos);
-            } else if let Some(pending_shrink) = drain.shrinking.as_mut()
-                && pending_shrink.contains(&arena)
-            {
-                shrink_failed = true;
-                if !drain.retry_shrink.contains(&arena) {
-                    drain.retry_shrink.push(arena);
+            while let Some(out) = self.control.next() {
+                if matches!(
+                    out,
+                    hlse_core::serving::ControlOutput::DrainShrinkRefused { .. }
+                ) {
+                    shrink_failed = true;
                 }
             }
             if shrink_failed {
@@ -1249,13 +1240,11 @@ impl Scheduler {
         // `asked` server-side via `ConvergeTarget`; reconcile the scheduler's catalogue once
         // whenever cached keys may still exist or a final drain shrink stopped short of `asked`.
         let final_drain_short = bytes > asked
-            && self.lifecycle.draining.as_ref().is_some_and(|drain| {
-                drain.shrink
-                    && drain
-                        .shrinking
-                        .as_ref()
-                        .is_some_and(|pending| pending.contains(&arena))
-            });
+            && self.control.is_shrinking_drain()
+            && self
+                .control
+                .drain_shrinking()
+                .is_some_and(|pending| pending.contains(&arena));
         if (asked < given || bytes < given)
             && is_context
             && (self.has_cached_evictables() || final_drain_short)
@@ -1281,26 +1270,17 @@ impl Scheduler {
             }
         }
 
-        if let Some(drain) = self
-            .lifecycle
-            .draining
-            .as_mut()
-            .filter(|drain| drain.shrink)
-        {
+        if self.control.is_shrinking_drain() {
+            self.control
+                .take(hlse_core::serving::ControlInput::DrainTargetResized { arena, bytes });
             let mut drain_updated = false;
-            if let Some(position) = drain.giving.iter().position(|known| *known == arena) {
-                drain.giving.remove(position);
-                drain_updated = true;
-            } else if let Some(pending_shrink) = drain.shrinking.as_mut()
-                && let Some(position) = pending_shrink.iter().position(|known| *known == arena)
-            {
-                if bytes == 0 {
-                    pending_shrink.remove(position);
-                    drain.retry_shrink.retain(|&known| known != arena);
-                } else if !drain.retry_shrink.contains(&arena) {
-                    drain.retry_shrink.push(arena);
+            while let Some(out) = self.control.next() {
+                if matches!(
+                    out,
+                    hlse_core::serving::ControlOutput::DrainShrinkUpdated { .. }
+                ) {
+                    drain_updated = true;
                 }
-                drain_updated = true;
             }
             if drain_updated {
                 if let Ok(region) = u8::try_from(arena) {

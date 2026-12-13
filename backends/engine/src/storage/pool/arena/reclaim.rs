@@ -4,7 +4,9 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-use hlse_core::dual_pool::{DualPoolInput, DualPoolOutput, DualPoolRule, Subregion};
+use hlse_core::dual_pool::{
+    DetachRequest, DualPoolInput, DualPoolOutput, DualPoolRule, SegmentRangeInput, Subregion,
+};
 use hlse_core::machine::Machine;
 
 use super::split::{
@@ -62,43 +64,44 @@ impl Arena {
         // second subregion NEVER leaves the first subregion mutated or half-detached.
         let mut planned: Vec<PlannedSubregionRelease> = Vec::with_capacity(subregions.len());
         if let Some(dual) = segments.dual.as_ref() {
-            let mut check_pool = dual.pool.clone();
+            let mut reqs = Vec::with_capacity(subregions.len());
             for &subregion in subregions {
                 let Some(sub) = subregion else {
                     return Err(Error::Invalid(format!(
                         "dual-arena release received non-dual subregion {subregion:?}"
                     )));
                 };
-                let owned_before = check_pool.owned_count(sub) as u32;
-                if first >= owned_before {
-                    continue;
-                }
-                check_pool.take(DualPoolInput::Detach {
+                reqs.push(DetachRequest {
                     subregion: sub,
                     keep_owned: first as usize,
                     bounded_mapped: bounded_mapped as usize,
                     lease_drained: true,
                     publish_drained: true,
                 });
-                let (park_tail_count, released_segs) = match check_pool.next() {
-                    Some(DualPoolOutput::Detached {
+            }
+            let previews = dual.pool.preview_detach_sequence(&reqs).map_err(|rule| {
+                detach_refused(
+                    rule,
+                    format!(
+                        "DualPool refused Detach pre-check (keep_owned={first}, \
+                         bounded_mapped={bounded_mapped}): {rule:?}"
+                    ),
+                )
+            })?;
+            for (subregion, preview) in subregions.iter().copied().zip(previews) {
+                let Some(sub) = subregion else {
+                    continue;
+                };
+                let (park_tail_count, released_segs) = match preview.output {
+                    DualPoolOutput::Detached {
                         park_tail_count,
                         release_parked_indices,
                         release_mapped_count,
                         ..
-                    }) => (
+                    } => (
                         park_tail_count,
                         release_parked_indices.len() + release_mapped_count,
                     ),
-                    Some(DualPoolOutput::Refused { rule }) => {
-                        return Err(detach_refused(
-                            rule,
-                            format!(
-                                "DualPool refused Detach({sub:?}, keep_owned={first}, \
-                                 bounded_mapped={bounded_mapped}): {rule:?}"
-                            ),
-                        ));
-                    }
                     other => {
                         return Err(Error::Invariant(format!(
                             "unexpected DualPool output for Detach pre-check: {other:?}"
@@ -108,10 +111,7 @@ impl Arena {
                 if released_segs == 0 && park_tail_count == 0 {
                     continue;
                 }
-                let mapped_after = match sub {
-                    Subregion::Immutable => check_pool.ro_held() as u32,
-                    Subregion::Mutable => check_pool.rw_held() as u32,
-                };
+                let mapped_after = preview.mapped_after as u32;
                 let (held, wait_ro) = match sub {
                     Subregion::Immutable => (
                         u64::from(first_unit_of(seg_list, mapped_after)) * unit_bytes,
@@ -139,7 +139,7 @@ impl Arena {
             }
             // Phase 1b: all subregions passed read-only validation; shrink live extents so no new
             // launch leases the retiring tail while Phase 2 observes real drains. `DualPool` stays
-            // untouched until Phase 2 commits.
+            // untouched until Phase 2 stages and commits each subregion.
             for entry in &planned {
                 if entry.wait.wait_ro {
                     self.extent.set_ro(entry.wait.held);
@@ -148,7 +148,7 @@ impl Arena {
                 }
             }
         } else {
-            let from = segments.released_from;
+            let from = segments.range.mapped();
             if first >= from {
                 tracing::info!(
                     first,
@@ -205,7 +205,7 @@ impl Arena {
         let mut previewed = Vec::with_capacity(planned.len());
 
         if let Some(dual) = &segments.dual {
-            let mut sim_pool = dual.pool.clone();
+            let mut reqs = Vec::with_capacity(planned.len());
             for entry in planned {
                 let Some(sub) = entry.subregion else {
                     return Err(Error::Invalid(format!(
@@ -218,57 +218,48 @@ impl Arena {
                 } else {
                     entry.wait.extent.is_returned(entry.wait.held)
                 };
-                let owned_before = sim_pool.owned_count(sub) as u32;
-                if entry.first >= owned_before {
-                    continue;
-                }
-                let pre_free_ids: Vec<u64> =
-                    sim_pool.free_slots().iter().map(|h| h.handle_id).collect();
-                let pre_mapped_ids: Vec<u64> = match sub {
-                    Subregion::Immutable => {
-                        sim_pool.ro_slots().iter().map(|h| h.handle_id).collect()
-                    }
-                    Subregion::Mutable => sim_pool.rw_slots().iter().map(|h| h.handle_id).collect(),
-                };
-                sim_pool.take(DualPoolInput::Detach {
+                reqs.push(DetachRequest {
                     subregion: sub,
                     keep_owned: entry.first as usize,
                     bounded_mapped: entry.bounded_mapped as usize,
                     lease_drained,
                     publish_drained,
                 });
+            }
+            let previews = dual.pool.preview_detach_sequence(&reqs).map_err(|rule| {
+                detach_refused(
+                    rule,
+                    format!(
+                        "DualPool refused Detach preview (publish_drained={publish_drained}): \
+                         {rule:?}"
+                    ),
+                )
+            })?;
+            for (entry, preview) in planned.iter().zip(previews) {
+                let Some(sub) = entry.subregion else {
+                    continue;
+                };
                 let (
                     park_tail_start,
                     park_tail_count,
                     release_parked_indices,
                     release_mapped_start,
                     release_mapped_count,
-                ) = match sim_pool.next() {
-                    Some(DualPoolOutput::Detached {
+                ) = match preview.output {
+                    DualPoolOutput::Detached {
                         park_tail_start,
                         park_tail_count,
                         release_parked_indices,
                         release_mapped_start,
                         release_mapped_count,
                         ..
-                    }) => (
+                    } => (
                         park_tail_start,
                         park_tail_count,
                         release_parked_indices,
                         release_mapped_start,
                         release_mapped_count,
                     ),
-                    Some(DualPoolOutput::Refused { rule }) => {
-                        return Err(detach_refused(
-                            rule,
-                            format!(
-                                "DualPool refused Detach({sub:?}, keep_owned={}, \
-                                 bounded_mapped={}, lease_drained={lease_drained}, \
-                                 publish_drained={publish_drained}): {rule:?}",
-                                entry.first, entry.bounded_mapped
-                            ),
-                        ));
-                    }
                     other => {
                         return Err(Error::Invariant(format!(
                             "unexpected DualPool output for Detach preview: {other:?}"
@@ -280,24 +271,15 @@ impl Arena {
                 if actual_released_segs == 0 && park_tail_count == 0 {
                     continue;
                 }
-                let mapped_after = match sub {
-                    Subregion::Immutable => sim_pool.ro_held(),
-                    Subregion::Mutable => sim_pool.rw_held(),
-                };
-                let mut parked_key_parts = Vec::with_capacity(release_parked_indices.len());
-                for &fi in &release_parked_indices {
-                    if let Some(&id) = pre_free_ids.get(fi)
-                        && let Some(meta) = dual.meta.get(&id)
-                    {
+                let mut parked_key_parts = Vec::with_capacity(preview.released_parked_ids.len());
+                for id in preview.released_parked_ids {
+                    if let Some(meta) = dual.meta.get(&id) {
                         parked_key_parts.push(meta.1);
                     }
                 }
                 let mut mapped_segments = Vec::with_capacity(release_mapped_count);
-                for offset in 0..release_mapped_count {
-                    let part_index = pre_mapped_ids
-                        .get(mapped_after + offset)
-                        .and_then(|id| dual.meta.get(id))
-                        .map(|meta| meta.1);
+                for (offset, id) in preview.released_mapped_ids.into_iter().enumerate() {
+                    let part_index = dual.meta.get(&id).map(|meta| meta.1);
                     mapped_segments.push((release_mapped_start + offset, part_index));
                 }
                 let park_tail = (park_tail_count > 0).then_some((
@@ -337,7 +319,7 @@ impl Arena {
                     entry.wait.held
                 )));
             }
-            let from = segments.released_from;
+            let from = segments.range.mapped();
             if entry.first >= from {
                 continue;
             }
@@ -364,9 +346,10 @@ impl Arena {
         Ok(previewed)
     }
 
-    /// Captures the exact `(pre_pool, post_pool, pre_meta)` snapshot for one subregion right
-    /// before out-of-lock physical VMM teardown begins so [`Self::reconcile_released`] can
-    /// rebuild `DualPool` accurately from observed `DualMapping` residency on mid-VMM failure.
+    /// Stages `DualPoolInput::BeginDetach` for one subregion right before out-of-lock physical VMM
+    /// teardown begins so [`Self::commit_single_prepared_release`] commits in place and
+    /// [`Self::reconcile_released`] reconciles in place on mid-VMM failure with zero snapshot
+    /// cloning.
     pub(crate) fn begin_subregion_release_commit(
         &mut self,
         entry: &PlannedSubregionRelease,
@@ -379,7 +362,7 @@ impl Arena {
         };
         let Some(segments) = &mut device.segments else {
             return Err(Error::Invalid(
-                "cannot snapshot detach on an unsplit arena".into(),
+                "cannot stage detach on an unsplit arena".into(),
             ));
         };
         let Some(dual) = &mut segments.dual else {
@@ -387,7 +370,7 @@ impl Arena {
         };
         let Some(sub) = entry.subregion else {
             return Err(Error::Invalid(format!(
-                "dual-arena detach snapshot received non-dual subregion {:?}",
+                "dual-arena detach stage received non-dual subregion {:?}",
                 entry.subregion
             )));
         };
@@ -396,39 +379,36 @@ impl Arena {
         } else {
             entry.wait.extent.is_returned(entry.wait.held)
         };
-        let mut post_pool = dual.pool.clone();
-        post_pool.take(DualPoolInput::Detach {
+        dual.pool.take(DualPoolInput::BeginDetach {
             subregion: sub,
             keep_owned: entry.first as usize,
             bounded_mapped: entry.bounded_mapped as usize,
             lease_drained,
             publish_drained,
         });
-        match post_pool.next() {
-            Some(DualPoolOutput::Detached { .. }) => {
-                dual.pre_detach = Some((dual.pool.clone(), post_pool, dual.meta.clone()));
-                Ok(())
-            }
+        match dual.pool.next() {
+            Some(DualPoolOutput::Detached { .. }) => Ok(()),
             Some(DualPoolOutput::Refused { rule }) => Err(detach_refused(
                 rule,
                 format!(
-                    "DualPool refused Detach({sub:?}, keep_owned={}, bounded_mapped={}): {rule:?}",
+                    "DualPool refused BeginDetach({sub:?}, keep_owned={}, bounded_mapped={}): \
+                     {rule:?}",
                     entry.first, entry.bounded_mapped
                 ),
             )),
             other => Err(Error::Invariant(format!(
-                "unexpected DualPool output for Detach snapshot: {other:?}"
+                "unexpected DualPool output for BeginDetach: {other:?}"
             ))),
         }
     }
 
     /// Phase 2b (under brief `Mutex<KvStorage>`, AFTER physical VMM teardown and Storage Server
-    /// key drop for `entry` succeeded): commits `DualPoolInput::Detach` (or `released_from`) and
-    /// clears `pre_detach`.
+    /// key drop for `entry` succeeded): commits [`DualPoolInput::CommitDetach`] (or
+    /// `SegmentRangeInput::Release`) and prunes released handle metadata.
     pub(crate) fn commit_single_prepared_release(
         &mut self,
         entry: &PlannedSubregionRelease,
-        publish_drained: bool,
+        _publish_drained: bool,
     ) -> Result<()> {
         let Some(device) = &mut self.device else {
             return Err(Error::State(
@@ -448,33 +428,14 @@ impl Arena {
                     entry.subregion
                 )));
             };
-            let lease_drained = if entry.wait.wait_ro {
-                entry.wait.extent.is_ro_returned(entry.wait.held)
-            } else {
-                entry.wait.extent.is_returned(entry.wait.held)
-            };
-            let prev_ids: Vec<u64> = dual
-                .pool
-                .ro_slots()
-                .iter()
-                .chain(dual.pool.rw_slots())
-                .chain(dual.pool.free_slots())
-                .map(|h| h.handle_id)
-                .collect();
-            dual.pool.take(DualPoolInput::Detach {
-                subregion: sub,
-                keep_owned: entry.first as usize,
-                bounded_mapped: entry.bounded_mapped as usize,
-                lease_drained,
-                publish_drained,
-            });
+            dual.pool.take(DualPoolInput::CommitDetach);
             match dual.pool.next() {
                 Some(DualPoolOutput::Detached { .. }) => {}
                 Some(DualPoolOutput::Refused { rule }) => {
                     return Err(detach_refused(
                         rule,
                         format!(
-                            "DualPool refused Detach commit ({sub:?}, keep_owned={}, \
+                            "DualPool refused CommitDetach({sub:?}, keep_owned={}, \
                              bounded_mapped={}): {rule:?}",
                             entry.first, entry.bounded_mapped
                         ),
@@ -482,30 +443,19 @@ impl Arena {
                 }
                 other => {
                     return Err(Error::Invariant(format!(
-                        "unexpected DualPool output for Detach commit: {other:?}"
+                        "unexpected DualPool output for CommitDetach: {other:?}"
                     )));
                 }
             }
-            for id in prev_ids {
-                let still_held = dual
-                    .pool
-                    .ro_slots()
-                    .iter()
-                    .chain(dual.pool.rw_slots())
-                    .chain(dual.pool.free_slots())
-                    .any(|h| h.handle_id == id);
-                if !still_held {
-                    dual.meta.remove(&id);
-                }
-            }
-            dual.pre_detach = None;
+            dual.prune_unheld_meta();
             self.sync_extents();
             return Ok(());
         }
 
-        if entry.first < segments.released_from {
-            segments.released_from = entry.first;
-        }
+        segments
+            .range
+            .take(SegmentRangeInput::Release { first: entry.first });
+        let _ = segments.range.next();
         self.sync_extents();
         Ok(())
     }
@@ -551,30 +501,38 @@ impl Arena {
             }
             held = segment + 1;
         }
-        segments.released_from = held;
+        segments
+            .range
+            .take(SegmentRangeInput::Reconcile { observed: held });
+        let _ = segments.range.next();
         self.sync_extents();
         Ok(())
     }
 
-    /// Cancels a prepared (uncommitted) release, clearing `pre_detach` and restoring live extents
-    /// to match the untouched [`DualPool`] / `released_from` state.
+    /// Cancels a prepared (uncommitted) release, aborting any staged [`DualPool`] detach and
+    /// restoring live extents to match the untouched [`DualPool`] / [`SegmentRange`] state.
     pub(crate) fn cancel_prepared_release(&mut self) {
         if let Some(device) = self.device.as_mut()
             && let Some(segments) = device.segments.as_mut()
             && let Some(dual) = segments.dual.as_mut()
+            && dual.pool.detaching().is_some()
         {
-            dual.pre_detach = None;
+            dual.pool.take(DualPoolInput::CancelDetach);
+            let _ = dual.pool.next();
         }
         self.sync_extents();
     }
 
-    /// Clears `pre_detach` after physical VMM teardown finishes following a committed release.
+    /// Ensures no staged detach remains after physical VMM teardown finishes following a committed
+    /// release.
     pub(crate) fn finish_release_vmm(&mut self) {
         if let Some(device) = self.device.as_mut()
             && let Some(segments) = device.segments.as_mut()
             && let Some(dual) = segments.dual.as_mut()
+            && dual.pool.detaching().is_some()
         {
-            dual.pre_detach = None;
+            dual.pool.take(DualPoolInput::CancelDetach);
+            let _ = dual.pool.next();
         }
     }
 
@@ -639,7 +597,7 @@ impl Arena {
                 )
             }
             _ => {
-                let from = segments.released_from;
+                let from = segments.range.mapped();
                 let count = to.map_or(segments.count(), |to| to.min(segments.count()));
                 if count <= from {
                     return Ok(None);
@@ -755,7 +713,23 @@ impl Arena {
                         validated.push((part_index, seg, run));
                     }
 
-                    let pre_pool = dual.pool.clone();
+                    if parked.is_some() {
+                        if !dual.pool.can_allocate_parked(validated.len()) {
+                            return Err(Error::Invariant(format!(
+                                "DualPool cannot allocate {} parked handles for {sub:?} \
+                                 (total_held={}, capacity={}, detaching={})",
+                                validated.len(),
+                                dual.pool.total_held(),
+                                dual.pool.capacity(),
+                                dual.pool.detaching().is_some()
+                            )));
+                        }
+                    } else if dual.pool.pending().is_some() || dual.pool.detaching().is_some() {
+                        return Err(Error::Invariant(format!(
+                            "DualPool cannot restore {sub:?} while retire/detach is active"
+                        )));
+                    }
+
                     let pre_meta = dual.meta.clone();
                     let pre_next_id = dual.next_handle_id;
 
@@ -812,7 +786,6 @@ impl Arena {
                     })();
 
                     if let Err(error) = commit_res {
-                        dual.pool = pre_pool;
                         dual.meta = pre_meta;
                         dual.next_handle_id = pre_next_id;
                         return Err(error);
@@ -831,7 +804,10 @@ impl Arena {
                         segments.count()
                     )));
                 }
-                segments.released_from = held;
+                segments
+                    .range
+                    .take(SegmentRangeInput::Restore { up_to: held });
+                let _ = segments.range.next();
             }
         }
         self.sync_extents();

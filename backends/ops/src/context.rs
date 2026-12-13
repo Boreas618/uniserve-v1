@@ -114,11 +114,7 @@ pub(crate) struct State {
     pub(crate) split: Option<(u64, u64)>,
     /// The heap of symmetric buffers of the current axis's communicator ([`Member::symmetric`]).
     pub(crate) symmetric: Option<SymmetricHeap>,
-    /// When true on a meta context, [`crate::collective::symmetric`] records `(name, reservation)`
-    /// here and returns a placeholder window rather than carving device memory immediately, so
-    /// parallel profiling threads commit every buffer in canonical sorted order after joining.
-    pub(crate) defer_symmetric: bool,
-    /// Deferred symmetric buffer reservations collected under a meta context, preserved across
+    /// Symmetric buffer reservations collected under a meta context, preserved across
     /// [`Context::reset`] and drained by [`Context::take_deferred_symmetric`].
     pub(crate) deferred_symmetric: BTreeMap<(String, Reservation, usize), SymmetricHeap>,
     /// Every axis of a forward partitioned along several ([`Context::set_axes`]), in the order
@@ -267,6 +263,11 @@ pub struct LaunchRecord {
     pub path: String,
     /// Bytes a compared shadow call of this launch carves from a shadow region (`ops::call`).
     pub shadow_bytes: u64,
+    /// The most page-locked bytes the comparison of this call holds at once from the staging
+    /// reserved for its diagnostic forward ([`crate::comparison::readback_bytes`]); zero for a
+    /// call no comparison compares. A measurement of the call's comparison rather than of its
+    /// launch: launch tables compare, order and hash without it.
+    pub comparison_bytes: u64,
     /// Operand/attribute fingerprint ([`crate::fingerprint`]).
     pub fingerprint: u64,
     /// Catalog pins keeping every module key named by `key` alive in the process catalog while
@@ -282,6 +283,7 @@ impl std::fmt::Debug for LaunchRecord {
             .field("key", &self.key)
             .field("path", &self.path)
             .field("shadow_bytes", &self.shadow_bytes)
+            .field("comparison_bytes", &self.comparison_bytes)
             .field("fingerprint", &self.fingerprint)
             .finish()
     }
@@ -350,6 +352,7 @@ impl LaunchRecord {
             key,
             path: path.into(),
             shadow_bytes: 0,
+            comparison_bytes: 0,
             fingerprint: 0,
             pins,
         }
@@ -360,7 +363,7 @@ impl LaunchRecord {
         operator: Cow<'static, str>,
         key: LaunchKey,
         path: String,
-        shadow_bytes: u64,
+        (shadow_bytes, comparison_bytes): (u64, u64),
         fingerprint: u64,
         pins: Vec<crate::sources::KernelHandle>,
     ) -> Self {
@@ -369,6 +372,7 @@ impl LaunchRecord {
             key,
             path,
             shadow_bytes,
+            comparison_bytes,
             fingerprint,
             pins,
         }
@@ -383,6 +387,7 @@ impl LaunchRecord {
             key: self.key.clone(),
             path: String::new(),
             shadow_bytes: 0,
+            comparison_bytes: 0,
             fingerprint: 0,
             pins: self.pins.clone(),
         }
@@ -867,16 +872,9 @@ impl Context {
         std::mem::take(&mut self.state().written_layouts)
     }
 
-    /// Controls whether symmetric buffer lookups under this meta context defer actual heap carving
-    /// until [`Context::take_deferred_symmetric`] and [`crate::collective::commit_symmetric`].
-    ///
-    /// Has no effect on a launching context, which always uses real carved device addresses.
-    pub fn set_defer_symmetric(&self, defer: bool) {
-        self.state().defer_symmetric = defer;
-    }
-
-    /// Drains and returns the symmetric buffer reservations recorded while deferred profiling was
-    /// active on this context, in canonical `(name, reservation)` order.
+    /// Drains and returns the symmetric buffer reservations the forwards of this meta context
+    /// recorded ([`crate::collective::symmetric`]), in canonical `(name, reservation)` order, for
+    /// [`crate::collective::commit_symmetric`] to make.
     pub fn take_deferred_symmetric(&self) -> Vec<crate::collective::DeferredSymmetric> {
         std::mem::take(&mut self.state().deferred_symmetric)
             .into_iter()
@@ -1185,7 +1183,6 @@ impl State {
             group: None,
             split: None,
             symmetric: None,
-            defer_symmetric: false,
             deferred_symmetric: BTreeMap::new(),
             axes: Vec::new(),
             exchange: None,
@@ -2228,7 +2225,7 @@ impl Drop for CudaRecording {
                 Err(_) => marks.push(Mark::Stream(stream)),
             }
         }
-        platform::reclaim::defer(move || {
+        platform::reclaim::defer(move |_background| {
             let mut waited = Ok(());
             for mark in marks {
                 let result = match mark {
@@ -2269,7 +2266,10 @@ impl CudaRecording {
     ///
     /// When the thread has no context, its context launches nothing (a meta context), another
     /// capture is in progress on the thread, `forward` fails, or the driver refuses the capture.
-    pub(crate) fn capture(forward: &mut dyn FnMut() -> tensor::Result<()>) -> Result<Self> {
+    fn capture(
+        background: &platform::Background,
+        forward: &mut dyn FnMut() -> tensor::Result<()>,
+    ) -> Result<Self> {
         let context = current("a capture")?;
         let stream = context.stream().cloned().ok_or(Error::Break(
             "a meta context records no device work to replay".into(),
@@ -2278,7 +2278,7 @@ impl CudaRecording {
         // The capture's first segment copies every offloaded layer it reads, and holds no copy
         // issued before it ([`crate::offload`]).
         context.end_offload_stretch()?;
-        let capture = Capture::begin(&stream, CaptureMode::Relaxed)?;
+        let capture = Capture::begin(background, &stream, CaptureMode::Relaxed)?;
         // The context's allocator region is every block a forward's tensors take, and the
         // destination of the input copies a replay issues before the graph.
         let began = CaptureSession::install(capture, context.allocator.region());
@@ -2322,8 +2322,8 @@ impl CudaRecording {
 
         let mut kernel_nodes = 0;
         for segment in &segments {
-            for node in segment.template.nodes()? {
-                if node.kind()? == GraphNodeKind::Kernel {
+            for node in segment.template.nodes(background)? {
+                if node.kind(background)? == GraphNodeKind::Kernel {
                     kernel_nodes += 1;
                 }
             }
@@ -2342,11 +2342,15 @@ impl CudaRecording {
     /// ([`platform::Graph::with_functions`]). The copy is not instantiated, and this recording
     /// and its executables are left as they are. Returns the copy and the number of kernel nodes
     /// whose function it replaced.
-    fn with_functions(&self, functions: &[(&Function, Retarget<'_>)]) -> Result<(Self, usize)> {
+    fn with_functions(
+        &self,
+        background: &platform::Background,
+        functions: &[(&Function, Retarget<'_>)],
+    ) -> Result<(Self, usize)> {
         let mut segments = Vec::with_capacity(self.segments.len());
         let mut replaced = 0;
         for segment in &self.segments {
-            let (template, nodes) = segment.template.with_functions(functions)?;
+            let (template, nodes) = segment.template.with_functions(background, functions)?;
             replaced += nodes;
             segments.push(Segment {
                 exec: None,
@@ -2391,23 +2395,30 @@ impl CudaRecording {
     }
 }
 
-impl Recording for CudaRecording {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-
-    fn instantiate(&mut self) -> tensor::Result<()> {
+impl CudaRecording {
+    /// Makes every segment's executable from its template ([`instantiate`]).
+    fn instantiate(&mut self, background: &platform::Background) -> Result<()> {
         // Every executable is made before any replaces the one it renews, so a refusal leaves
         // the recording as it was. An executable still in flight is released by the driver when
         // it completes.
         let mut made = Vec::with_capacity(self.segments.len());
         for segment in &self.segments {
-            made.push(segment.template.instantiate().map_err(Error::Platform)?);
+            made.push(segment.template.instantiate(background)?);
         }
         for (segment, exec) in self.segments.iter_mut().zip(made) {
             segment.exec = Some(exec);
         }
         Ok(())
+    }
+}
+
+impl Recording for CudaRecording {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
     }
 
     fn launches(&self) -> u64 {
@@ -2417,6 +2428,50 @@ impl Recording for CudaRecording {
     fn segments(&self) -> usize {
         self.segments.len()
     }
+}
+
+/// Records the device work `forward` issues on the calling thread instead of performing it, for
+/// [`tensor::backend::BackendDevice::replay`] to perform again once [`instantiate`] made it
+/// replayable: what a runner captures once per shape. Under a meta context, which launches
+/// nothing, `forward` runs and the recording holds nothing.
+///
+/// The work is recorded as the thread issues it; work other threads issue meanwhile is neither
+/// recorded nor disturbed. A capture ends in a graph whose instantiation holds the driver's
+/// resource lock, which only background work does ([`platform::Background`]).
+///
+/// # Errors
+///
+/// When the thread has no context, `forward` fails, the thread records already, or the driver
+/// refuses the capture; the thread then issues work as before.
+pub fn capture(
+    background: &platform::Background,
+    forward: &mut dyn FnMut() -> tensor::Result<()>,
+) -> Result<Box<dyn Recording>> {
+    let context = current("a capture")?;
+    if context.stream().is_none() {
+        forward().map_err(|error| Error::Break(Box::new(error)))?;
+        return Ok(Box::new(MetaRecording));
+    }
+    Ok(Box::new(CudaRecording::capture(background, forward)?))
+}
+
+/// Makes `recording` replayable: what a replay performs. Called once after the capture, and again
+/// when what the recorded work addresses was mapped anew or the way the device traces it changed,
+/// which a replay of the earlier preparation would not follow. A meta recording needs nothing.
+///
+/// # Errors
+///
+/// A recording of no device this backend captures, or the driver's refusal; the recording then
+/// stays as it was.
+pub fn instantiate(background: &platform::Background, recording: &mut dyn Recording) -> Result<()> {
+    if recording.as_any().is::<MetaRecording>() {
+        return Ok(());
+    }
+    recording
+        .as_any_mut()
+        .downcast_mut::<CudaRecording>()
+        .ok_or_else(|| Error::Break("a recording of no device this backend captures".into()))?
+        .instantiate(background)
 }
 
 /// The recording of the forward `recording` captured with each pair of `replaced` taking effect:
@@ -2433,6 +2488,7 @@ impl Recording for CudaRecording {
 /// [`Error::KernelForm`] for a pair of a native module, whose launches only a capture records;
 /// the driver's refusal of a copy.
 pub fn retarget(
+    background: &platform::Background,
     recording: &dyn Recording,
     replaced: &[(Arc<Image>, Arc<Image>)],
 ) -> Result<(Box<dyn Recording>, usize)> {
@@ -2456,7 +2512,7 @@ pub fn retarget(
         let (_, retarget) = next.retarget().ok_or_else(|| native(next))?;
         functions.push((function, retarget));
     }
-    let (copy, nodes) = recording.with_functions(&functions)?;
+    let (copy, nodes) = recording.with_functions(background, &functions)?;
     Ok((Box::new(copy), nodes))
 }
 
@@ -2501,8 +2557,8 @@ impl Recording for MetaRecording {
         self
     }
 
-    fn instantiate(&mut self) -> tensor::Result<()> {
-        Ok(())
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
     }
 
     fn launches(&self) -> u64 {

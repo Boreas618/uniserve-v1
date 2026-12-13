@@ -227,25 +227,22 @@ pub mod sanitizer {
             false
         }
 
-        /// Bytes a comparison of the call at `key` over `arguments` writing `written` carves
-        /// from the comparison region.
-        fn shadow_bytes(
+        /// Begins recording the call at `key` over `arguments` writing `written`, before it
+        /// runs: the host measures what its comparison of the call would take, and adds what the
+        /// call asks of the host while it runs, until [`Self::end_recorded`]. Recorded calls
+        /// nest as the calls do.
+        fn begin_recorded(
             &mut self,
             _handles: &Handles<ObjectEntry>,
             _key: &str,
             _arguments: &[Argument],
             _written: &[u32],
-        ) -> u64 {
-            0
+        ) {
         }
 
-        /// Records the end of a profiled call with its comparison sizing `shadow`.
-        fn end_recorded(
-            &mut self,
-            _key: &str,
-            _path: &str,
-            _shadow: u64,
-        ) -> std::result::Result<(), String> {
+        /// Ends the innermost call [`Self::begin_recorded`] began, resolved at `path`, once it
+        /// ran, stating what its comparison would take.
+        fn end_recorded(&mut self, _key: &str, _path: &str) -> std::result::Result<(), String> {
             Ok(())
         }
 

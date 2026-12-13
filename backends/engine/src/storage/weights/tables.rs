@@ -4,6 +4,7 @@
 //! (`serving`), or staged for replacement commit/rollback (`staged`), ensuring every replacement
 //! table is byte-verified against its serving counterpart before commit.
 
+use platform::Background;
 use std::sync::Arc;
 
 use service::lock;
@@ -51,7 +52,12 @@ impl WeightStore {
     /// # Errors
     ///
     /// When the stream cannot be waited for or a table cannot be read.
-    pub(super) fn equate(&self, loaded: &[Written], serving: Option<&[Written]>) -> Result<()> {
+    pub(super) fn equate(
+        &self,
+        background: &Background,
+        loaded: &[Written],
+        serving: Option<&[Written]>,
+    ) -> Result<()> {
         if !loaded.is_empty() && serving.is_some() {
             self.stream.synchronize()?;
         }
@@ -62,7 +68,7 @@ impl WeightStore {
                 .flatten()
                 .find(|held| held.key == table.key && held.length == table.length);
             let canonical = match earlier {
-                Some(held) if self.read(held)? == self.read(table)? => {
+                Some(held) if self.read(background, held)? == self.read(background, table)? => {
                     ops::fingerprint::canonical(held.storage.address())
                 }
                 _ => address,
@@ -74,10 +80,10 @@ impl WeightStore {
     }
 
     /// The bytes of `table`, read to the host on this store's stream.
-    fn read(&self, table: &Written) -> Result<Vec<u8>> {
+    fn read(&self, background: &Background, table: &Written) -> Result<Vec<u8>> {
         let mut bytes = vec![0_u8; table.length];
         let from = table.storage.lease().slice(0, table.length as u64)?;
-        platform::copy_to_host(&mut bytes, &from, &self.stream)?;
+        platform::copy_to_host(background, &mut bytes, &from, &self.stream)?;
         Ok(bytes)
     }
 
@@ -103,12 +109,17 @@ impl WeightStore {
 
     /// A table of `shape` elements, all zero, in device storage of this process that kernels
     /// may write: the device zeroes it, so no host bytes are produced or copied for it.
-    pub(super) fn table(&self, key: &WeightKey, shape: &Shape) -> Result<Tensor> {
+    pub(super) fn table(
+        &self,
+        background: &Background,
+        key: &WeightKey,
+        shape: &Shape,
+    ) -> Result<Tensor> {
         let length = usize::try_from(byte_length(key, shape)?).map_err(|_| {
             Error::Invalid(format!("{:?} elements overflow a length", shape.dims()))
         })?;
 
-        let storage = Storage::linear(self.device, length)?;
+        let storage = Storage::linear(background, self.device, length)?;
         let zeroed = storage.lease().slice(0, length as u64)?;
         platform::fill_u8(&zeroed, 0, &self.stream)?.wait()?;
 

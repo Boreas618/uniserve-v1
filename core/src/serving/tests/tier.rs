@@ -114,7 +114,7 @@ fn serving_take_budgeted_and_step_pending_bound_catalogue_tier_and_migrate_work(
         .collect();
 
     // Enqueue Catalogue with budget=0: zero blocks learned yet, pending queue non-empty.
-    s.take_budgeted(Catalogue::learned(0, blocks, tiered), 0);
+    s.take(Catalogue::learned(0, blocks, tiered).budgeted(0));
     assert!(s.has_pending());
     assert_eq!(s.contexts().shared_blocks(0).len(), 0);
     assert_eq!(s.contexts().tier_blocks().len(), 0);
@@ -122,7 +122,12 @@ fn serving_take_budgeted_and_step_pending_bound_catalogue_tier_and_migrate_work(
 
     // Step with budget=0 (clamps to 1) then budget=2 until drained.
     let mut steps = 0usize;
-    while s.step_pending(if steps == 0 { 0 } else { 2 }) {
+    while {
+        s.take(Input::StepPending {
+            budget: if steps == 0 { 0 } else { 2 },
+        });
+        s.has_pending()
+    } {
         let _ = settled(&mut s);
         steps += 1;
         assert!(steps < 16);
@@ -133,15 +138,18 @@ fn serving_take_budgeted_and_step_pending_bound_catalogue_tier_and_migrate_work(
     assert_eq!(s.contexts().tier_blocks().len(), 3);
 
     // ForgetTier with budget=1 steps incrementally across all 3 tier digests.
-    s.take_budgeted(
+    s.take(
         Input::ForgetTier {
             digests: vec![Key([10; 32]), Key([11; 32]), Key([12; 32])],
-        },
-        1,
+        }
+        .budgeted(1),
     );
     assert!(s.has_pending());
     assert_eq!(s.contexts().tier_blocks().len(), 2);
-    while s.step_pending(1) {
+    while {
+        s.take(Input::StepPending { budget: 1 });
+        s.has_pending()
+    } {
         let _ = settled(&mut s);
     }
     let _ = settled(&mut s);
@@ -184,18 +192,20 @@ fn serving_listed_budgeted_resumes_only_at_completion_and_handles_cancel() {
         (202, Key([22; 32]), 0, KeyForm::Prefix),
         (203, Key([23; 32]), 0, KeyForm::Prefix),
     ];
-    s.take_budgeted(list.listed(blocks, Vec::new()), 1);
+    s.take(list.listed(blocks, Vec::new()).budgeted(1));
     assert!(s.has_pending());
     assert_eq!(s.view(RequestId(1)), None);
     let _ = settled(&mut s);
 
     // Step 1 more item: still 1 remaining, still not resumed.
-    assert!(s.step_pending(1));
+    s.take(Input::StepPending { budget: 1 });
+    assert!(s.has_pending());
     assert_eq!(s.view(RequestId(1)), None);
     let _ = settled(&mut s);
 
     // Final slice completes and resumes request 1 cleanly.
-    assert!(!s.step_pending(1));
+    s.take(Input::StepPending { budget: 1 });
+    assert!(!s.has_pending());
     let out = settled(&mut s);
     assert!(contains(&out, |o| matches!(o, Output::Next(_))));
     assert!(s.view(RequestId(1)).is_some());
@@ -224,22 +234,26 @@ fn serving_listed_budgeted_resumes_only_at_completion_and_handles_cancel() {
             _ => None,
         })
         .expect("expected second List output");
-    s.take_budgeted(
-        list2.listed(
-            vec![
-                (204, Key([24; 32]), 0, KeyForm::Prefix),
-                (205, Key([25; 32]), 0, KeyForm::Prefix),
-            ],
-            Vec::new(),
-        ),
-        1,
+    s.take(
+        list2
+            .listed(
+                vec![
+                    (204, Key([24; 32]), 0, KeyForm::Prefix),
+                    (205, Key([25; 32]), 0, KeyForm::Prefix),
+                ],
+                Vec::new(),
+            )
+            .budgeted(1),
     );
     assert!(s.has_pending());
     s.take(Input::Cancelled {
         request: RequestId(2),
     });
     let _ = settled(&mut s);
-    while s.step_pending(1) {
+    while {
+        s.take(Input::StepPending { budget: 1 });
+        s.has_pending()
+    } {
         let _ = settled(&mut s);
     }
     let _ = settled(&mut s);
@@ -293,14 +307,15 @@ fn serving_loaded_budgeted_admits_only_at_completion() {
     assert_eq!(s.view(RequestId(2)), None);
 
     // Step Input::Loaded with budget=1: first slice loads one block without admitting request 2.
-    s.take_budgeted(load.loaded(vec![301, 302]), 1);
+    s.take(load.loaded(vec![301, 302]).budgeted(1));
     assert!(s.has_pending());
     assert_eq!(s.contexts().shared_blocks(0).len(), 1);
     assert_eq!(s.view(RequestId(2)), None);
     let _ = settled(&mut s);
 
     // Final slice loads the second block and admits request 2 with prefix 8.
-    assert!(!s.step_pending(1));
+    s.take(Input::StepPending { budget: 1 });
+    assert!(!s.has_pending());
     let out = settled(&mut s);
     assert_eq!(s.contexts().shared_blocks(0).len(), 2);
     assert!(contains(&out, |o| matches!(o, Output::Next(_))));
@@ -312,23 +327,21 @@ fn serving_run_or_enqueue_preserves_fifo_when_budget_positive() {
     let mut s = serving(2);
     let key = Key([42; 32]);
     // Queue a Catalogue adding `key` to the host tier with budget=0.
-    s.take_budgeted(
-        Catalogue::learned(0, Vec::new(), vec![(key, 0, KeyForm::Prefix)]),
-        0,
-    );
+    s.take(Catalogue::learned(0, Vec::new(), vec![(key, 0, KeyForm::Prefix)]).budgeted(0));
     assert!(s.has_pending());
     assert_eq!(s.contexts().tier_blocks().len(), 0);
     let _ = settled(&mut s);
 
     // Enqueue ForgetTier for the same `key` with budget=1: FIFO requires Catalogue to run first
     // (consuming budget=1), leaving ForgetTier queued behind it rather than overtaking it.
-    s.take_budgeted(Input::ForgetTier { digests: vec![key] }, 1);
+    s.take(Input::ForgetTier { digests: vec![key] }.budgeted(1));
     assert!(s.has_pending());
     assert_eq!(s.contexts().tier_blocks().len(), 1);
     let _ = settled(&mut s);
 
     // Next step runs ForgetTier and removes `key`, proving Catalogue ran before ForgetTier.
-    assert!(!s.step_pending(1));
+    s.take(Input::StepPending { budget: 1 });
+    assert!(!s.has_pending());
     assert_eq!(s.contexts().tier_blocks().len(), 0);
     let _ = settled(&mut s);
 }

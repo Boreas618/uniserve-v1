@@ -86,7 +86,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::FileExt;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use platform::{DeviceId, HandleType, Protection, Quiet, Stream};
+use platform::{Background, DeviceId, HandleType, Protection, Quiet, Stream};
 use serde::{Deserialize, Serialize};
 use service::lock;
 use storage::protocol::Sharing;
@@ -258,8 +258,8 @@ impl Drop for ReservedPackSlot {
         if let Some(pack) = freed_pack {
             let storage_id = pack.storage;
             drop(pack);
-            crate::reaper::run(move || {
-                let _ = platform::reclaim::flush();
+            crate::reaper::run(move |background| {
+                let _ = platform::reclaim::flush(background);
                 let _ = client.put(
                     "freeing rolled-back weight pack storage",
                     vec![storage_id],
@@ -510,6 +510,7 @@ impl WeightStore {
     /// refusal of the stack's slots or host storage.
     pub fn offload(
         &self,
+        background: &Background,
         loads: &[(WeightKey, bool, u64)],
         scope: &Scope,
     ) -> Result<Arc<HostLayers>> {
@@ -520,6 +521,7 @@ impl WeightStore {
         }
         let plan = Plan::of(loads, scope, self.granularity as u64)?;
         let layers = Arc::new(HostLayers::new(
+            background,
             plan,
             Arc::clone(&self.client),
             self.device,
@@ -568,10 +570,11 @@ impl WeightStore {
     /// cannot be released.
     pub(crate) fn with_record<T>(
         &self,
+        background: &Background,
         key: Key,
         read: impl FnOnce(&platform::Lease) -> Result<T>,
     ) -> Result<Option<T>> {
-        let Some(mapping) = self.fetch(key)? else {
+        let Some(mapping) = self.fetch(background, key)? else {
             return Ok(None);
         };
         let lease = mapping.lease()?;
@@ -580,7 +583,7 @@ impl WeightStore {
         // A read that failed may have left device work behind: its mapping goes through the
         // reclaimer, which a drop defers to, and only a completed read's goes at once.
         match &read {
-            Ok(_) => mapping.storage.release_mapping()?,
+            Ok(_) => mapping.storage.release_mapping(background)?,
             Err(_) => drop(mapping),
         }
         self.client
@@ -646,8 +649,20 @@ impl WeightStore {
     }
 
     /// Maps an allocated device descriptor writable on this store's GPU.
-    pub(crate) fn map_writable(&self, descriptor: &OwnedFd, bytes: usize) -> Result<Arc<Storage>> {
-        Storage::map_device(descriptor, bytes, self.device, &[], Protection::ReadWrite)
+    pub(crate) fn map_writable(
+        &self,
+        background: &Background,
+        descriptor: &OwnedFd,
+        bytes: usize,
+    ) -> Result<Arc<Storage>> {
+        Storage::map_device(
+            background,
+            descriptor,
+            bytes,
+            self.device,
+            &[],
+            Protection::ReadWrite,
+        )
     }
 
     /// Publishes `tensors` placed inside `storages` (read-only, retained by this rank's epoch)
@@ -683,11 +698,11 @@ impl WeightStore {
     /// # Errors
     ///
     /// When the Storage Server refuses a put: its weights are not retained, and the load fails.
-    pub fn finish(&self) -> Result<Vec<(WeightKey, bool)>> {
+    pub fn finish(&self, background: &Background) -> Result<Vec<(WeightKey, bool)>> {
         // The offloaded weights this load wrote are put before the device weights: every weight
         // of the load is retained once its order is returned.
         if let Some(layers) = self.offload.get() {
-            layers.finish()?;
+            layers.finish(background)?;
         }
 
         let (retained_packs, loaded_tables, serving_tables, order, manifest_entries, prev_manifest) = {
@@ -750,7 +765,7 @@ impl WeightStore {
             }
         }
 
-        self.equate(&loaded_tables, serving_tables.as_deref())?;
+        self.equate(background, &loaded_tables, serving_tables.as_deref())?;
         let new_manifest = self.prepare_manifest(prev_manifest, &manifest_entries)?;
 
         let superseded_manifest = {
@@ -950,7 +965,12 @@ impl WeightStore {
     /// the weight it replaces does: nothing moved, and the rank serves on. A refusal of the
     /// permission map or the driver while the weights move leaves the rank with weights of two
     /// orders, and the caller retires the rank.
-    pub fn rebind(&self, pairs: &[(WeightKey, WeightKey)], quiet: &Quiet) -> Result<usize> {
+    pub fn rebind(
+        &self,
+        background: &Background,
+        pairs: &[(WeightKey, WeightKey)],
+        quiet: &Quiet,
+    ) -> Result<usize> {
         // Validate every pair and extract the mappings under one brief lock so a refusal changes
         // nothing, then execute CUDA VMM rebinds, buffer registration, and Storage Server IPC
         // outside `self.state`.
@@ -1014,7 +1034,7 @@ impl WeightStore {
         // these mappings), admit none of its launches and drain those already admitted, then
         // quiesce its streams strictly BEFORE `Storage::rebind` unmaps and remaps any target VA
         // in place. The permits hold its launches off until every address is mapped again.
-        let remapping = notify_rebind_watchers(watchers, self.device);
+        let remapping = notify_rebind_watchers(background, watchers, self.device);
 
         let mut rebound = Vec::with_capacity(planned.len());
         let mut released = BTreeSet::new();
@@ -1030,7 +1050,7 @@ impl WeightStore {
                         ))
                     })?;
             }
-            target.storage.rebind(&source.storage, quiet)?;
+            target.storage.rebind(background, &source.storage, quiet)?;
             // The mapping the replacement was published through ends with `source`: its address
             // is one nothing reads, and the allocation lives on behind the serving address.
             // Register under `replacement_key` at the serving address and drop `source` (any
@@ -1093,7 +1113,7 @@ impl WeightStore {
     /// Unmaps the weights of `keys` and ends the rank's retention of them: a load that will
     /// not serve leaves no storage behind. The caller holds no tensor over them that a kernel
     /// may still read.
-    pub(crate) fn forget(&self, keys: &[WeightKey]) -> Result<()> {
+    pub(crate) fn forget(&self, background: &Background, keys: &[WeightKey]) -> Result<()> {
         let (released, dropped_mappings, dropped_packs, freed_ephemeral) = {
             let mut state = lock(&self.state);
 
@@ -1138,7 +1158,7 @@ impl WeightStore {
         // ephemeral Storage Server allocations backing forgotten candidate-only weights.
         if self.readonly.is_some() {
             if !freed_ephemeral.is_empty() {
-                let _ = platform::reclaim::flush();
+                let _ = platform::reclaim::flush(background);
                 self.free_storages(freed_ephemeral)?;
             }
             return Ok(());
@@ -1150,12 +1170,12 @@ impl WeightStore {
     /// Explicitly drains and frees any unpublished ephemeral Storage Server allocations held by
     /// this store, returning any transport or server error synchronously instead of deferring to
     /// background teardown in [`Drop`]. Safe to call multiple times or on retained stores.
-    pub fn close(&self) -> Result<()> {
+    pub fn close(&self, background: &Background) -> Result<()> {
         let (dropped_mappings, dropped_packs, freed_ephemeral) = self.drain_ephemeral();
         drop(dropped_mappings);
         drop(dropped_packs);
         if !freed_ephemeral.is_empty() {
-            let _ = platform::reclaim::flush();
+            let _ = platform::reclaim::flush(background);
             self.free_storages(freed_ephemeral)?;
         }
         Ok(())
@@ -1219,8 +1239,8 @@ impl Drop for WeightStore {
         drop(dropped_packs);
         if !freed_ephemeral.is_empty() {
             let client = Arc::clone(&self.client);
-            crate::reaper::run(move || {
-                let _ = platform::reclaim::flush();
+            crate::reaper::run(move |background| {
+                let _ = platform::reclaim::flush(background);
                 let _ = client.put(
                     "freeing unpublished candidate weight storages",
                     freed_ephemeral,
@@ -1231,37 +1251,75 @@ impl Drop for WeightStore {
     }
 }
 
-impl RetainedWeights for WeightStore {
+/// A [`WeightStore`] lent to a load by a thread that holds the capability of background work:
+/// what the load maps, publishes and allocates enters the driver with that thread's capability,
+/// so a load of weights runs only where such a thread lends the store ([`WeightStore::bound`]).
+///
+/// It is the store's [`RetainedWeights`]: a load passes it to `weights::CheckpointLoader` as
+/// a rank's model load does, and a caller outside the engine (a test or a tool) loads through
+/// the same implementation. It borrows the store and the capability and owns neither, so it
+/// lives no longer than the thread's lend of the capability, and the store keeps what the load
+/// mapped and published once it is dropped ([`WeightStore::finish`] ends the load).
+pub struct BoundStore<'a> {
+    pub(crate) store: &'a WeightStore,
+    pub(crate) background: &'a Background,
+}
+
+impl WeightStore {
+    /// The store as a load on the calling thread reads and publishes through it.
+    ///
+    /// `background` is the capability of the calling thread (`platform::background`): every
+    /// mapping, publication and allocation the load makes through the returned
+    /// [`BoundStore`] is a driver call admitted with it, so only a thread that holds one can
+    /// load weights, and a thread that launches online steps, which holds none, cannot. The
+    /// returned store borrows `self` and `background` for `'a` and holds nothing past that
+    /// borrow; a load may bind the store again with the same capability as often as it needs.
+    pub fn bound<'a>(&'a self, background: &'a Background) -> BoundStore<'a> {
+        BoundStore {
+            store: self,
+            background,
+        }
+    }
+}
+
+impl RetainedWeights for BoundStore<'_> {
     fn retained(&self, key: &WeightKey, shape: &Shape) -> weights::Result<Option<Tensor>> {
-        if let Some(layers) = self.offloaded(key) {
+        if let Some(layers) = self.store.offloaded(key) {
             let found = layers
                 .retained(key, shape)
                 .map_err(|error| refusal(key, error))?;
             if found.is_some() {
-                lock(&self.state).order.push((key.clone(), false));
+                lock(&self.store.state).order.push((key.clone(), false));
             }
             return Ok(found);
         }
-        self.find(key, shape).map_err(|error| refusal(key, error))
+        self.store
+            .find(self.background, key, shape)
+            .map_err(|error| refusal(key, error))
     }
 
     fn publish(&self, key: &WeightKey, shape: &Shape, bytes: &[u8]) -> weights::Result<Tensor> {
         // The bytes a load publishes are the ones it read and converted from the checkpoint,
         // except a computed weight's (one with a provenance), which no checkpoint read gave.
         if key.provenance.is_none() {
-            lock(&self.state).metrics.checkpoint_bytes += bytes.len() as u64;
+            lock(&self.store.state).metrics.checkpoint_bytes += bytes.len() as u64;
         }
-        if let Some(layers) = self.offloaded(key) {
+        if let Some(layers) = self.store.offloaded(key) {
             let tensor = layers
                 .publish(key, shape, bytes)
                 .map_err(|error| refusal(key, error))?;
-            lock(&self.state).order.push((key.clone(), false));
+            lock(&self.store.state).order.push((key.clone(), false));
             return Ok(tensor);
         }
         // A load of other weights of the stack than the ones its host storage holds would read
         // them from device storage beside it, without the slots: a rank serves the stack it
         // started with.
-        if self.offload.get().is_some_and(|layers| layers.strays(key)) {
+        if self
+            .store
+            .offload
+            .get()
+            .is_some_and(|layers| layers.strays(key))
+        {
             return Err(refusal(
                 key,
                 Error::Unsupported(
@@ -1271,14 +1329,17 @@ impl RetainedWeights for WeightStore {
                 ),
             ));
         }
-        self.publish_bytes(key, shape, bytes, None)
+        self.store
+            .publish_bytes(self.background, key, shape, bytes, None)
             .map_err(|error| refusal(key, error))
     }
 
     /// The table lives in this process alone and is not retained: the launch that fills it
     /// runs in every load.
     fn writable(&self, key: &WeightKey, shape: &Shape) -> weights::Result<Tensor> {
-        self.table(key, shape).map_err(|error| refusal(key, error))
+        self.store
+            .table(self.background, key, shape)
+            .map_err(|error| refusal(key, error))
     }
 
     fn derive(
@@ -1286,7 +1347,8 @@ impl RetainedWeights for WeightStore {
         outputs: &[(&WeightKey, &Shape)],
         write: &mut dyn FnMut(&[Tensor]) -> weights::Result<()>,
     ) -> weights::Result<Vec<Tensor>> {
-        self.derive_replacing(outputs, &[], write)
+        self.store
+            .derive_replacing(self.background, outputs, &[], write)
     }
 }
 
@@ -1299,6 +1361,7 @@ mod tests;
 /// stream scope on `device`, before an in-place `Storage::rebind` unmaps and remaps target virtual
 /// addresses. The caller holds the returned permits until every address is mapped again.
 fn notify_rebind_watchers(
+    background: &Background,
     watchers: Vec<(
         Weak<crate::process::control::host::CancelSignal>,
         Option<platform::StreamScope>,
@@ -1311,7 +1374,7 @@ fn notify_rebind_watchers(
             cancel.trigger();
             remapping.push(cancel.remap_gate().remap());
             if let Some(scope) = scope {
-                let _ = scope.quiesce(device);
+                let _ = scope.quiesce(background, device);
             }
         }
     }

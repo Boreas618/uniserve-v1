@@ -66,12 +66,13 @@ impl MediaWalk {
     /// ([`Graphs::plan`]).
     fn plan(
         &self,
+        background: &platform::Background,
         bucket: &Bucket,
         call: MediaCall,
         kernels: &Arc<ops::Generation>,
     ) -> Result<crate::runner::graphs::PlanCost> {
         *self.call.borrow_mut() = Some(call);
-        let cost = self.graphs.plan(self, bucket, kernels);
+        let cost = self.graphs.plan(background, self, bucket, kernels);
         *self.call.borrow_mut() = None;
         cost
     }
@@ -123,7 +124,6 @@ pub(super) fn profile(
     crate::modules::kernels::ensure_base();
     let context = ops::Context::meta(None);
     context.set_kernels(Arc::new(crate::modules::kernels::generation(0)));
-    context.set_defer_symmetric(true);
     context.record_launches();
     let contexts = model.contexts();
 
@@ -202,8 +202,10 @@ fn bind_meta_partition(
 }
 
 /// Plans the rank's media calls on its device at its load, before the division of the GPU's
-/// quota and with no capture of the process open.
+/// quota and with no capture of the process open: background work (`background`), which grows
+/// the planning region and releases it.
 pub(super) fn plan_load(
+    background: &platform::Background,
     model: &Arc<PackageModel>,
     (functions, captures): (&[String], &Captures),
     partitionings: &BTreeMap<String, Partitioning>,
@@ -213,6 +215,7 @@ pub(super) fn plan_load(
     let began = std::time::Instant::now();
     let sync_stream = stream.clone();
     let graphs = Graphs::load_planning(
+        background,
         stream,
         Arc::clone(kernels),
         0,
@@ -238,6 +241,7 @@ pub(super) fn plan_load(
     };
 
     plan_eager_calls(
+        background,
         &walk,
         (&meta, &contexts, &pages),
         (functions, partitionings),
@@ -246,6 +250,7 @@ pub(super) fn plan_load(
         &mut plan,
     )?;
     plan_captured_buckets(
+        background,
         &walk,
         (&contexts, &state),
         (captures, partitionings),
@@ -261,12 +266,13 @@ pub(super) fn plan_load(
     // deferred CUDA frees so the media planning region is released before quota division.
     sync_stream.synchronize()?;
     drop(walk);
-    platform::reclaim::flush()?;
+    platform::reclaim::flush(background)?;
     plan.walk = began.elapsed();
     Ok(plan)
 }
 
 fn plan_eager_calls(
+    background: &platform::Background,
     walk: &MediaWalk,
     (meta, contexts, pages): (&ops::Context, &[ContextLayout], &[Option<Tensor>]),
     (functions, partitionings): (&[String], &BTreeMap<String, Partitioning>),
@@ -287,7 +293,7 @@ fn plan_eager_calls(
             bind_partition(partitionings, &walk.graphs, &walk.model, &function)?;
             let index = u32::try_from(index).unwrap_or(u32::MAX);
             let call = lent(contexts, pages, &held, media, (&function, index));
-            plan.add(walk.plan(&media_bucket(&function, media), call, kernels)?);
+            plan.add(walk.plan(background, &media_bucket(&function, media), call, kernels)?);
             plan.calls += 1;
             seen.push(function);
         }
@@ -296,6 +302,7 @@ fn plan_eager_calls(
 }
 
 fn plan_captured_buckets(
+    background: &platform::Background,
     walk: &MediaWalk,
     (contexts, state): (&[ContextLayout], &[Option<Tensor>]),
     (captures, partitionings): (&Captures, &BTreeMap<String, Partitioning>),
@@ -330,7 +337,7 @@ fn plan_captured_buckets(
             continue;
         }
         let first = walk.graphs.first_uses(&bucket, None, kernels, &plan.used)?;
-        let cost = walk.plan(&bucket, make_call()?, kernels)?;
+        let cost = walk.plan(background, &bucket, make_call()?, kernels)?;
         plan.add(cost);
         let reached = cost.reached;
         tracing::info!(

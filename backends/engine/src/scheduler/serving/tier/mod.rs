@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
 use crossbeam_channel::Sender;
+use hlse_core::Machine as _;
 use hlse_core::contexts::KeyForm;
 use hlse_core::serving::{Catalogue, Input, Load, Store};
 use storage::Key;
@@ -481,12 +482,20 @@ impl Scheduler {
         // copies drain on the next carrier step without waiting for a decode batch.
         for &(group, class, _) in self.tier.store_copies.values() {
             if !self.tier.has_host_class(class) {
-                self.exec.pending_carriers.insert(group, true);
+                self.control
+                    .take(hlse_core::serving::ControlInput::MarkCarrier {
+                        group: u32::from(group.0),
+                        urgent: true,
+                    });
             }
         }
         for &(group, _, class, _) in self.tier.load_copies.values() {
             if !self.tier.has_host_class(class) {
-                self.exec.pending_carriers.insert(group, true);
+                self.control
+                    .take(hlse_core::serving::ControlInput::MarkCarrier {
+                        group: u32::from(group.0),
+                        urgent: true,
+                    });
             }
         }
 

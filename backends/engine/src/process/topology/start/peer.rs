@@ -32,28 +32,29 @@ use crate::profiling::counters::Counters;
 use crate::scheduler::ceilings;
 use crate::worker::Worker;
 use crate::worker::completion::Status;
+use platform::Background;
 
 /// Starts this process as a peer of its epoch's scheduler node, over `channel`, its registered
-/// connection, once its ranks (`ranks`, of `model_runner`) loaded (module documentation): it
-/// reads the session the scheduler node relays, opens the session's host regions at its own
-/// host's Storage Server (`storage`), opens, binds, spawns and warms its ranks over the relayed
-/// session, responds with what they hold, and serves the scheduler node's jobs and operations,
-/// among them the reservation of its ranks' warm processes and the segments their quotas then
-/// hold, which the scheduler node's start asks for once every rank is warm.
+/// connection, whose loss `liveness` watches, once its ranks (`ranks`, of `model_runner`) loaded
+/// (module documentation): it reads the session the scheduler node relays, opens the session's
+/// host regions at its own host's Storage Server (`storage`), opens, binds, spawns and warms its
+/// ranks over the relayed session, responds with what they hold, and serves the scheduler node's
+/// jobs and operations, among them the reservation of its ranks' warm processes and the segments
+/// their quotas then hold, which the scheduler node's start asks for once every rank is warm.
 ///
 /// The engine of a peer holds no scheduler and no session head: the scheduler node's schedulers
 /// drive its ranks, and its `session` closes the host regions' session at its host. It holds
-/// `numerics`, what its kernels compute with, as the generation its updates keep.
+/// `numerics`, what its ranks' kernels compute with, as the generation its updates keep.
 ///
 /// # Errors
 ///
 /// As [`start`]'s steps, or a session that does not arrive.
 pub(super) fn start_peer(
+    background: &Background,
     launch: &EngineArgs,
     startup: &mut Startup<'_>,
-    (model_runner, mut ranks): (&ModelRunner, Vec<LoadedRank>),
-    (mut channel, numerics): (service::Connection, Numerics),
-    liveness: Arc<Liveness>,
+    (model_runner, mut ranks, numerics): (&ModelRunner, Vec<LoadedRank>, Numerics),
+    (mut channel, liveness): (service::Connection, Arc<Liveness>),
     (store, egress, nvtx_ranges, kernel_records): (
         Arc<crate::stats::Store>,
         Arc<dyn registry::Egress>,
@@ -76,6 +77,7 @@ pub(super) fn start_peer(
         // scheduler node.
         let (probing, markers) = if launch.engine_config.device.device != DeviceKind::Meta {
             let (probing, markers) = instrument(
+                background,
                 launch,
                 model_runner,
                 crate::modules::kernels::compiler(),
@@ -87,11 +89,19 @@ pub(super) fn start_peer(
             (None, None)
         };
         let host_parts = crate::process::control::host::EpochContext::current().shared_host_parts();
-        let created = open_ranks_with(&mut ranks, &open, &opened, markers.as_ref(), &store)?;
+        let created = open_ranks_with(
+            background,
+            &mut ranks,
+            &open,
+            &opened,
+            markers.as_ref(),
+            &store,
+        )?;
         // The scheduler node states where the ranks keep their units at its own host's buffer
         // pool, naming this host's Storage Server.
         let endpoint = storage.tcp.clone().unwrap_or_default();
         let places = bind(
+            background,
             &mut ranks,
             &open,
             &opened,
@@ -105,6 +115,7 @@ pub(super) fn start_peer(
             workers,
             coupled_groups,
         } = spawn_workers(
+            background,
             &mut ranks,
             (&open, &opened),
             &|_| Ok(Vec::new()),
@@ -431,6 +442,7 @@ pub(super) fn weight_binding(
 /// A marker module that does not compile or load, or a device that cannot hold the markers'
 /// buffers.
 pub(super) fn instrument(
+    background: &Background,
     launch: &EngineArgs,
     model_runner: &ModelRunner,
     compiler: Option<&crate::modules::kernels::Compiler>,
@@ -454,12 +466,14 @@ pub(super) fn instrument(
     // A start of no device places no stamp, so its graphs carry none.
     let markers = if let Some(compiler) = compiler
         && let Some(kernels) = model_runner.compile_range_markers(
+            background,
             compiler,
             &crate::modules::sources(builtins, package, None)
                 .context("reading the range markers' kernel sources")?,
         )? {
         let sink_probing = Arc::clone(&probing);
         let markers = crate::profiling::markers::Markers::with_calibration_interval(
+            background,
             kernels,
             Arc::new(move |closed| sink_probing.close(closed)),
             launch.engine_config.worker.report_period,

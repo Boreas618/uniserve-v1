@@ -676,9 +676,10 @@ impl Serving {
     /// `Listed`, `Catalogued`, `ForgetTier`, `Migrated`, `Loaded`).
     ///
     /// At most `budget` context-layer updates run inline (`0` = enqueue without executing); any
-    /// remainder is queued internally and advanced via [`Self::step_pending`]. All other inputs
-    /// execute immediately. [`Machine::take`] delegates to `take_budgeted(input, usize::MAX)`.
-    pub fn take_budgeted(&mut self, input: Input, budget: usize)
+    /// remainder is queued internally and advanced via [`Input::StepPending`]. All other inputs
+    /// execute immediately. [`Machine::take`] delegates to `take_budgeted(input, usize::MAX)`
+    /// (unwrapping [`Input::Budgeted`] to its explicit budget).
+    pub(crate) fn take_budgeted(&mut self, input: Input, budget: usize)
         requires
             old(self).spec_inv(),
         ensures
@@ -734,6 +735,26 @@ impl Serving {
             Input::DeferShortage { request } => self.defer_shortage(request),
             Input::WakeShortage { group } => self.wake_shortage(group),
             Input::ImportSubmitted { request } => self.import_submitted(request),
+            Input::Rejoin => self.rejoin(),
+            Input::ResolveShortageStall { returning } => {
+                let _ = self.resolve_shortage_stall(returning);
+            },
+            Input::StepPending { budget: step_budget } => {
+                let _ = self.step_pending(step_budget);
+                return;
+            },
+            Input::Budgeted { work, budget: work_budget } => match work {
+                BulkInput::Learned(learned) => self.learned_budgeted(learned, work_budget),
+                BulkInput::Listed(listed) => self.listed_budgeted(listed, work_budget),
+                BulkInput::Catalogued(catalogue) => {
+                    self.catalogued_budgeted(catalogue, work_budget)
+                },
+                BulkInput::ForgetTier { digests } => {
+                    self.forget_tier_budgeted(digests, work_budget)
+                },
+                BulkInput::Migrated(migrated) => self.migrated_budgeted(migrated, work_budget),
+                BulkInput::Loaded(loaded) => self.loaded_budgeted(loaded, work_budget),
+            },
         }
         // The pending answer launches once every reservation it keeps is placed, whichever
         // input made it so: the pool's placement of its last one, or the end of a request whose
@@ -788,7 +809,7 @@ impl Serving {
     /// and its batches launch once every reservation is placed. While an answer waits for its
     /// placements no other decision is lent. The rows set aside from an earlier answer
     /// ([`Input::Defer`]) that the pool placed since form the open answer first, before the
-    /// schedule is asked ([`Serving::rejoin`]).
+    /// schedule is asked ([`Input::Rejoin`]).
     pub fn dispatch<F>(&mut self, decide: F)
     where
         F: for<'s> FnOnce(Candidates<'s, RequestId>, Candidates<'s, GroupId>) -> Answer<'s>,

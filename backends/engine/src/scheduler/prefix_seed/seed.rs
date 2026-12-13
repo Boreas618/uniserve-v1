@@ -5,6 +5,7 @@ use std::sync::mpsc;
 use std::time::Instant;
 
 use crossbeam_channel::Sender;
+use hlse_core::Machine as _;
 use hlse_core::contexts::{Chained, ContextDecl};
 use storage::Key;
 use storage::runtime::{self, Completion, OwnerId};
@@ -602,7 +603,11 @@ impl Scheduler {
         }
 
         if let Some((owner, home)) = detach_owner {
-            self.exec.detaching.insert(owner, home);
+            self.control
+                .take(hlse_core::serving::ControlInput::StartDetach {
+                    owner: owner.0,
+                    home,
+                });
             self.pair.submit(runtime::Request::Detach {
                 owner,
                 after: Vec::new(),
@@ -756,7 +761,11 @@ impl Scheduler {
                 {
                     *stage = SeedStage::Done;
                 }
-                self.exec.detaching.insert(owner, home);
+                self.control
+                    .take(hlse_core::serving::ControlInput::StartDetach {
+                        owner: owner.0,
+                        home,
+                    });
                 self.pair.submit(runtime::Request::Detach {
                     owner,
                     after: Vec::new(),
@@ -890,7 +899,11 @@ impl Scheduler {
                 && let ImportPhase::Seed { stage, .. } = entry.phase
                 && !matches!(stage, SeedStage::Done)
             {
-                self.exec.detaching.insert(entry.owner, entry.home);
+                self.control
+                    .take(hlse_core::serving::ControlInput::StartDetach {
+                        owner: entry.owner.0,
+                        home: entry.home,
+                    });
                 self.pair.submit(runtime::Request::Detach {
                     owner: entry.owner,
                     after: Vec::new(),

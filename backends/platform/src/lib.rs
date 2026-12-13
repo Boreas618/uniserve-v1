@@ -27,10 +27,10 @@
 //! | Event | [`CudaEvent`] | `cuEventDestroy` on drop |
 //! | Graph executable | [`GraphExec`] (borrowed) | by its owner |
 //! | Library loaded from a cubin or PTX image | [`Library`], [`Function`] | `cuLibraryUnload` on the last owner's drop |
-//! | Native kernel library | [`NativeLibrary`] | `dlclose` on the last owner's drop |
+//! | Native kernel library | [`NativeLibrary`] | handle closed on the last owner's drop; mapping kept resident (`RTLD_NODELETE`) until the process exits |
 //! | Device storage, mapped from a pool | [`Allocator`], [`Buffer`] | `cuMemUnmap` and `cuMemRelease` only when the pool is destroyed or shrunk; a freed block stays mapped for reuse |
 //! | Device storage, standalone | [`DeviceAllocation`], [`PeerMapping`] | deferred to the reclaimer |
-//! | Host storage | [`PinnedBuffer`] (deferred), [`HostRegistration`] (synchronous) | on drop |
+//! | Host storage | [`PinnedBuffer`], [`HostRegistration`] (which keeps the mapping it registered until unregistered) | deferred to the reclaimer |
 //! | NCCL | [`Communicator`] | explicit `try_destroy`, and only after every graph that captured one of its collectives is gone |
 //! | NVML | [`Nvml`] | `nvmlShutdown` on drop |
 //! | A share of a range of device memory | [`Lease`], [`Lender`] | the owner's release waits until no lease is held |
@@ -44,7 +44,15 @@
 //! operands of `ops` carry and a capture keeps until its last replay ended
 //! (`memory::lease`). Releasing storage never synchronizes on the dropping
 //! thread; see [`reclaim`].
+//!
+//! Every call that maps or unmaps device memory, creates, exports, imports or releases a
+//! physical allocation, registers host memory, loads a library, instantiates or captures a graph,
+//! measures a device's memory, or waits for a device or for the release thread takes a
+//! [`Background`]: the capability of a thread [`background::spawn`] started, which a thread
+//! that launches online steps does not hold, so such a call cannot sit in front of its next
+//! launch ([`background`]).
 
+pub mod background;
 mod context;
 pub mod cupti;
 mod device;
@@ -67,6 +75,7 @@ mod stream;
 mod sys;
 pub mod trace;
 
+pub use background::{Admission, Background};
 pub use context::{DeviceGuard, PrimaryContext};
 pub use device::{
     Device, DeviceAttribute, DeviceId, DevicePtr, DeviceRange, DeviceUuid, MemoryInfo,
@@ -84,13 +93,14 @@ pub use memory::allocation::{DeviceAllocation, HostRegistration, PeerMapping};
 pub use memory::allocator::{Allocator, Buffer};
 pub use memory::copy::{
     COPY_BATCH_CAPACITY, CopyBatch, CopyRecorder, Pitched, PitchedBatch, SmCopier, SmCopyBatch,
-    SmCopyDesc, copy, copy_from_host, copy_to_host, fill_rows_u32, fill_u8, fill_u32,
+    SmCopyDesc, copy, copy_from_host, copy_from_host_reserved, copy_to_host, copy_to_host_reserved,
+    fill_rows_u32, fill_u8, fill_u32,
 };
 pub use memory::lease::{
     Access, Completed, Drained, Event, EventState, Keeper, Lease, Lender, Memory, Pending,
     ReadOnly, ReadWrite, Recording, WeakLease,
 };
-pub use memory::pinned::{PinnedBuffer, warm_pinned};
+pub use memory::pinned::{PinnedBuffer, PinnedReservation, reserve_pinned};
 pub use memory::pool::{Budget, PoolKind};
 pub use memory::private;
 pub use memory::vmm::{

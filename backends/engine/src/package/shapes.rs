@@ -53,8 +53,7 @@ pub(super) fn lend_checkpoint(
 pub(super) fn cached_probe(
     (builtins, module): (&Module, Option<&Module>),
     architecture: &str,
-    (checkpoint, mesh, (blocks, unread), order): Placement<'_>,
-    load_format: &str,
+    ((checkpoint, load_format), mesh, (blocks, unread), order): Placement<'_>,
     (drafts, acceptance): (u32, &hlse::progress::Acceptance),
 ) -> weights::Result<ProbedShapes> {
     let placement = service::msgpack::encode(&(mesh, blocks))
@@ -80,8 +79,7 @@ pub(super) fn cached_probe(
         probe_shapes(
             (builtins, module),
             architecture,
-            (checkpoint, mesh, (blocks, unread), order),
-            load_format,
+            ((checkpoint, load_format), mesh, (blocks, unread), order),
             (drafts, acceptance),
         )
     })?;
@@ -198,8 +196,7 @@ fn shape_registry() -> &'static ShapeRegistry {
 fn probe_shapes(
     (builtins, module): (&Module, Option<&Module>),
     architecture: &str,
-    (checkpoint, mesh, (blocks, unread), order): Placement<'_>,
-    load_format: &str,
+    ((checkpoint, load_format), mesh, (blocks, unread), order): Placement<'_>,
     (drafts, acceptance): (u32, &hlse::progress::Acceptance),
 ) -> weights::Result<ProbedShapes> {
     // The shapes are read over the checkpoint the caller opened, composed with the base it

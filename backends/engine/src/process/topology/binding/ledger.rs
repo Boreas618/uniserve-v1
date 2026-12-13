@@ -18,6 +18,7 @@ use crate::storage::weights::WeightStore;
 use crate::worker::Result;
 
 use super::{BoundRank, KV_POOL, Rank, Work};
+use platform::Background;
 
 /// What one rank's process holds in its GPU's quota beside its pools, private allocations, and the
 /// Storage Server's storages, as `Item::Process`. The process's first rank on a device holds the
@@ -172,6 +173,7 @@ impl QuotaLedger {
     /// established (false if already reserved or rankless).
     pub(super) fn reserve_here(
         &self,
+        background: &Background,
         ranks: &[BoundRank],
         each: impl FnOnce(&str, &dyn Fn(usize, &BoundRank) -> Work<u64>) -> Result<Vec<u64>>,
     ) -> Result<bool> {
@@ -187,8 +189,8 @@ impl QuotaLedger {
                 let nvml = Arc::clone(&nvml);
                 let device = rank.device;
 
-                Box::new(move |_: &mut [Box<dyn Runner>]| {
-                    let _ = platform::reclaim::flush();
+                Box::new(move |background: &Background, _: &mut [Box<dyn Runner>]| {
+                    let _ = platform::reclaim::flush(background);
                     measure(&nvml, device)
                 })
             },
@@ -220,7 +222,7 @@ impl QuotaLedger {
                 "the serving rank settles its process's exact device storage"
             );
             if reservation.process > 0 || !platform::private::is_registered(rank.device) {
-                Self::reserve_device_process(rank, reservation.process)?;
+                Self::reserve_device_process(background, rank, reservation.process)?;
             }
         }
 
@@ -262,12 +264,16 @@ impl QuotaLedger {
             .collect())
     }
 
-    pub(super) fn settle_process(&self, ranks: &[BoundRank]) -> Result<()> {
+    pub(super) fn settle_process(
+        &self,
+        background: &Background,
+        ranks: &[BoundRank],
+    ) -> Result<()> {
         let mut reserved = lock(&self.reserved);
         if reserved.is_empty() {
             return Ok(());
         }
-        let _ = platform::reclaim::flush();
+        let _ = platform::reclaim::flush(background);
         let nvml = Nvml::init()?;
         for (device, index) in Self::first_ranks(ranks) {
             let Some(reservation) = reserved.get_mut(index) else {
@@ -276,6 +282,7 @@ impl QuotaLedger {
             if platform::private::is_registered(device) {
                 let prior = platform::private::process_bytes(device);
                 let window = platform::private::MeasuredWindow::enter(
+                    background,
                     device,
                     platform::private::StorageTag::Process,
                     prior,
@@ -295,7 +302,7 @@ impl QuotaLedger {
             } else {
                 let measured = measure(&nvml, device)?;
                 if measured < reservation.process {
-                    Self::reserve_device_process(&ranks[index], measured)?;
+                    Self::reserve_device_process(background, &ranks[index], measured)?;
                     reservation.process = measured;
                     reservation.warm = reservation.warm.min(measured);
                 }
@@ -357,10 +364,15 @@ impl QuotaLedger {
         }
     }
 
-    fn reserve_device_process(rank: &BoundRank, process: u64) -> Result<()> {
+    fn reserve_device_process(
+        background: &Background,
+        rank: &BoundRank,
+        process: u64,
+    ) -> Result<()> {
         if platform::private::is_registered(rank.device) {
             let prior = platform::private::process_bytes(rank.device);
             let window = platform::private::MeasuredWindow::enter(
+                background,
                 rank.device,
                 platform::private::StorageTag::Process,
                 prior,

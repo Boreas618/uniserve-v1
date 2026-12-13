@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use super::launch::{FunctionAttribute, LaunchConfig, build_launch_attributes};
+use crate::Background;
 use crate::driver::{self, Handle};
 use crate::sys::cuda as sys;
 use crate::{Device, Error, Result, Stream, lock, reclaim};
@@ -203,14 +204,14 @@ impl Drop for LoadedLibrary {
             return;
         }
         let (device, raw) = (self.device.clone(), self.raw as usize);
-        reclaim::defer(move || {
+        reclaim::defer(move |background| {
             if reclaim::discarding() {
                 return Ok(());
             }
             let driver = driver::driver()?;
             let _context = device.enter()?;
             let _plan = crate::driver_gate::enter_plan("cuLibraryUnload");
-            let _gate = crate::driver_gate::enter_driver_op("cuLibraryUnload");
+            let _gate = crate::driver_gate::enter_driver_op(background, "cuLibraryUnload");
             driver.check(
                 // SAFETY: the library is owned exclusively here and unloaded once on reset.
                 unsafe { driver.library_unload(raw as Handle) },
@@ -278,7 +279,7 @@ impl Library {
     /// # Errors
     ///
     /// Fails with the driver's status when `image` is empty or not a valid library for `device`.
-    pub fn load(device: &Device, image: &[u8]) -> Result<Self> {
+    pub fn load(background: &Background, device: &Device, image: &[u8]) -> Result<Self> {
         if image.is_empty() {
             return Err(Error::invalid("a library image is empty"));
         }
@@ -298,7 +299,7 @@ impl Library {
             };
 
             if is_loader {
-                match load_uncached(device, image) {
+                match load_uncached(background, device, image) {
                     Ok(loaded) => {
                         let loaded = Arc::new(loaded);
                         let mut guard = lock(&slot.state);
@@ -390,7 +391,7 @@ impl Library {
     }
 }
 
-fn load_uncached(device: &Device, image: &[u8]) -> Result<LoadedLibrary> {
+fn load_uncached(background: &Background, device: &Device, image: &[u8]) -> Result<LoadedLibrary> {
     // PTX text reaches the driver as a C string; a binary image's size comes from its ELF headers,
     // and the appended NUL lies outside them.
     let mut code = Vec::with_capacity(image.len() + 1);
@@ -402,7 +403,7 @@ fn load_uncached(device: &Device, image: &[u8]) -> Result<LoadedLibrary> {
     {
         let _context = device.enter()?;
         let _plan = crate::driver_gate::enter_plan("cuLibraryLoadData");
-        let _gate = crate::driver_gate::enter_driver_op("cuLibraryLoadData");
+        let _gate = crate::driver_gate::enter_driver_op(background, "cuLibraryLoadData");
         driver.check(
             // SAFETY: `code` is live and NUL-terminated; the driver writes the library handle.
             unsafe { driver.library_load_data(&mut raw, code.as_ptr().cast()) },
@@ -536,7 +537,12 @@ impl Function {
     ///
     /// Repeated calls setting `MaxDynamicSharedMemory` to a value already covered by the cached
     /// watermark return immediately with zero CUDA driver calls.
-    pub fn set_attribute(&self, attribute: FunctionAttribute, value: i32) -> Result<()> {
+    pub fn set_attribute(
+        &self,
+        background: &Background,
+        attribute: FunctionAttribute,
+        value: i32,
+    ) -> Result<()> {
         if matches!(attribute, FunctionAttribute::MaxDynamicSharedMemory)
             && self
                 .cached
@@ -550,7 +556,7 @@ impl Function {
         let driver = driver::driver()?;
         let _context = self.device.enter()?;
         let _plan = crate::driver_gate::enter_plan("cuFuncSetAttribute");
-        let _gate = crate::driver_gate::enter_driver_op("cuFuncSetAttribute");
+        let _gate = crate::driver_gate::enter_driver_op(background, "cuFuncSetAttribute");
         driver.check(
             // SAFETY: the function is live while its library is; `value` is passed by value.
             unsafe {

@@ -1028,12 +1028,18 @@ impl Serving {
                 } by {
                     assert(c.steps@[i] == c0.steps@[i]);
                 };
+                assert(c.n == c0.n && c.rec@ == c0.rec@ && c.state == c0.state);
+                assert(self.spec_scheduled(request) == pre.spec_scheduled(request));
+                assert(spec_runs(r, c, self.entries@[slot as int].unwrap(), self.spec_scheduled(request), 0));
             } else {
                 assert(c.steps@.len() >= c0.steps@.len());
                 if !spec_stutter(pre.contexts, taken) {
                     assert(spec_short(pre.contexts, taken, slot));
                     assert(false);
                 }
+                assert(c == c0);
+                assert(self.entries@[slot as int] == pre.entries@[slot as int]);
+                assert(self.spec_scheduled(request) == pre.spec_scheduled(request));
             }
             assert(self.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
             lemma_conclude(pre, *self, slot as int, request, Set::empty());
@@ -1350,7 +1356,7 @@ impl Serving {
     /// works in batches by group, in the order they were set aside. The scheduler judges them as
     /// they launch ([`Serving::try_launch`]). Rows the pool has not answered stay aside, and so
     /// do placed rows whose batches the scheduler has no room for.
-    pub fn rejoin(&mut self)
+    pub(crate) fn rejoin(&mut self)
         requires
             old(self).spec_inv(),
         ensures

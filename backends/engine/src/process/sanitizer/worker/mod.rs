@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use crossbeam_channel::{Receiver, Sender};
+use platform::{Admission, Background};
 
 use crate::parallel::Rendezvous;
 use crate::process::control::host::{CancelSignal, EpochContext};
@@ -388,13 +389,18 @@ pub(super) fn spawn_in_process_leader(
     let worker_cancel = Arc::clone(&cancel);
     let worker_progress = Arc::clone(&progress);
     let worker_leader_diag = Arc::clone(&leader_diag);
-    let thread = std::thread::Builder::new()
-        .name("sanitizer-worker".to_owned())
-        .spawn(move || {
+    // The worker's driver calls enter the driver's gate at once, as they did before the gate
+    // admitted calls into the slack of online steps: the sanitizer yields to serving by its
+    // least-priority streams and its lowered scheduling priority.
+    let thread = platform::background::spawn(
+        std::thread::Builder::new().name("sanitizer-worker".to_owned()),
+        Admission::Immediate,
+        move |background| {
             lower_current_thread_priority();
             let ctx = isolated_sanitizer_context(base_ctx, Arc::clone(&worker_cancel));
             let _ctx_guard = ctx.enter();
             run_leader_loop(
+                background,
                 spec,
                 req_rx,
                 evt_tx,
@@ -402,8 +408,9 @@ pub(super) fn spawn_in_process_leader(
                 worker_leader_diag,
                 worker_cancel,
             );
-        })
-        .context("spawning in-process sanitizer worker thread")?;
+        },
+    )
+    .context("spawning in-process sanitizer worker thread")?;
 
     Ok(WorkerHandle {
         tx: Some(req_tx),
@@ -426,15 +433,18 @@ pub(super) fn spawn_in_process_member(
 ) -> Result<MemberHandle> {
     let base_ctx = EpochContext::current();
     let worker_cancel = Arc::clone(&cancel);
-    let thread = std::thread::Builder::new()
-        .name(format!("sanitizer-member-{instance}"))
-        .spawn(move || {
+    // Admitted at once, as the leader's thread is (`spawn_in_process_leader`).
+    let thread = platform::background::spawn(
+        std::thread::Builder::new().name(format!("sanitizer-member-{instance}")),
+        Admission::Immediate,
+        move |background| {
             lower_current_thread_priority();
             let ctx = isolated_sanitizer_context(base_ctx, Arc::clone(&worker_cancel));
             let _ctx_guard = ctx.enter();
-            run_member_loop(spec, worker_cancel);
-        })
-        .context("spawning in-process sanitizer member thread")?;
+            run_member_loop(background, spec, worker_cancel);
+        },
+    )
+    .context("spawning in-process sanitizer member thread")?;
 
     Ok(MemberHandle {
         instance,
@@ -516,6 +526,7 @@ fn connect_leader_peers(
 }
 
 fn run_leader_loop(
+    background: &Background,
     mut spec: SanitizerSpec,
     req_rx: Receiver<SanitizerRequest>,
     evt_tx: Sender<WorkerEvent>,
@@ -538,7 +549,7 @@ fn run_leader_loop(
         }
     };
 
-    let mut session = match Session::load(&mut spec, &progress, &peers) {
+    let mut session = match Session::load(background, &mut spec, &progress, &peers) {
         Ok(session) => session,
         Err(error) => {
             let _ = evt_tx.send(WorkerEvent::Failed {
@@ -706,7 +717,7 @@ fn run_leader_loop(
     }
 }
 
-fn run_member_loop(mut spec: SanitizerSpec, cancel: Arc<CancelSignal>) {
+fn run_member_loop(background: &Background, mut spec: SanitizerSpec, cancel: Arc<CancelSignal>) {
     let progress = Arc::new(Progress::default());
     let timeout = spec.launch.engine_config.worker.join_timeout;
     let host = std::fs::read_to_string("/proc/sys/kernel/hostname")
@@ -748,7 +759,7 @@ fn run_member_loop(mut spec: SanitizerSpec, cancel: Arc<CancelSignal>) {
     };
     let peers = Peers::member(member, Arc::clone(&cancel));
 
-    let mut session = match Session::load(&mut spec, &progress, &peers) {
+    let mut session = match Session::load(background, &mut spec, &progress, &peers) {
         Ok(session) => session,
         Err(error) => {
             if let Some(member) = peers.as_member() {

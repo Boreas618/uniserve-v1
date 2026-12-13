@@ -6,6 +6,10 @@
 //! The device is GPU 0 of the process (`CUDA_VISIBLE_DEVICES`' first). [`Kernels::open`] makes
 //! the built-in kernels the process's base keyed for that device, so it comes before the profile
 //! run whose keys a generation is made of.
+//!
+//! Loading a module, allocating device memory and copying through page-locked host memory are
+//! background work: a case runs on a thread `platform::background::run` started and lends that
+//! thread's [`Background`] to the helpers here.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -13,13 +17,14 @@ use std::sync::Arc;
 
 use builder::{Jobs, Key, Target};
 use ops::Generation;
-use platform::{DeviceAllocation, DeviceId, Stream};
+use platform::{Background, DeviceAllocation, DeviceId, Stream};
 use tensor::{DType, Tensor};
 
 pub(crate) const DEVICE: DeviceId = DeviceId(0);
 
-/// A failure of the bench itself: a missing device, a module that does not compile or load.
-pub(crate) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+/// A failure of the bench itself: a missing device, a module that does not compile or load. It
+/// is `Send` so that a case's body can return it from the thread that holds its capability.
+pub(crate) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 /// The packages the device cases compute with: the tree's built-in kernels, one instance the
 /// process shares, entered by every case's forward (`ops::packages::enter`).
@@ -79,6 +84,7 @@ impl Kernels {
     /// of one implementation.
     pub(crate) fn generation(
         &mut self,
+        background: &Background,
         number: u64,
         keys: &BTreeSet<ops::LaunchRecord>,
     ) -> TestResult<Arc<Generation>> {
@@ -99,7 +105,7 @@ impl Kernels {
 
         let mut modules = Vec::with_capacity(wanted.len());
         for (key, directory) in wanted.into_iter().zip(directories) {
-            let image = ops::compute::load(&self.device, &directory)?;
+            let image = ops::compute::load(background, &self.device, &directory)?;
             modules.push((key, Arc::new(image)));
         }
         // The engine's generation serves the kernel sources of the packages the process built,
@@ -113,6 +119,7 @@ impl Kernels {
 /// Device memory holding `values` as FP32, and the retained tensor of `dims` over it. The
 /// allocation is the tensor's storage: the caller keeps it for as long as the tensor is used.
 pub(crate) fn weight(
+    background: &Background,
     stream: &Stream,
     values: &[f32],
     dims: &[usize],
@@ -121,10 +128,11 @@ pub(crate) fn weight(
         .iter()
         .flat_map(|value| value.to_ne_bytes())
         .collect();
-    let allocation = std::sync::Arc::new(DeviceAllocation::linear(DEVICE, bytes.len())?);
+    let allocation =
+        std::sync::Arc::new(DeviceAllocation::linear(background, DEVICE, bytes.len())?);
 
     // The destination is the allocation just made for exactly these bytes.
-    platform::copy_from_host(&allocation.lease(), &bytes, stream)?.wait()?;
+    platform::copy_from_host(background, &allocation.lease(), &bytes, stream)?.wait()?;
 
     let tensor = ops::retained(
         &allocation.lease(),

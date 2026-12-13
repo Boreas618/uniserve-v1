@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, anyhow};
-use platform::DeviceId;
+use platform::{Background, DeviceId};
 
 use crate::process::topology::ranks::ModelRunner;
 use crate::runner::buckets::Bucket;
@@ -18,8 +18,8 @@ use crate::storage::pool::CacheLayout;
 pub(super) const SANITIZER_UNIT: u64 = crate::storage::pool::layout::MAX_ALIGN;
 
 /// Queries hardware VMM allocation granularity on `device` from the device driver.
-pub(super) fn vmm_granularity(device: DeviceId) -> Result<usize> {
-    platform::DeviceAllocation::granularity(device)
+pub(super) fn vmm_granularity(background: &Background, device: DeviceId) -> Result<usize> {
+    platform::DeviceAllocation::granularity(background, device)
         .with_context(|| format!("reading device {}'s VMM allocation granularity", device.0))
 }
 
@@ -69,15 +69,20 @@ pub(super) fn settle_sanitizer_outside(
 /// Propagates `OutsideExceeded` (`Error::Quota`) and measurement-window failures directly to the
 /// caller instead of swallowing them, so callers never issue follow-up reservations after a
 /// failed window settlement.
-pub(super) fn settle_sanitizer_device(device: DeviceId) -> Result<()> {
+pub(super) fn settle_sanitizer_device(background: &Background, device: DeviceId) -> Result<()> {
     if !platform::private::is_registered(device) {
         return Ok(());
     }
-    platform::private::MeasuredWindow::enter(device, platform::private::StorageTag::Sanitizer, 0)
-        .and_then(|window| window.settle_current())
-        .with_context(|| {
-            format!("settling sanitizer driver storage on {device} into StorageTag::Sanitizer")
-        })?;
+    platform::private::MeasuredWindow::enter(
+        background,
+        device,
+        platform::private::StorageTag::Sanitizer,
+        0,
+    )
+    .and_then(|window| window.settle_current())
+    .with_context(|| {
+        format!("settling sanitizer driver storage on {device} into StorageTag::Sanitizer")
+    })?;
     Ok(())
 }
 
@@ -85,10 +90,13 @@ pub(super) fn settle_sanitizer_device(device: DeviceId) -> Result<()> {
 /// so per-GPU measurement windows do not serialize across ranks, propagating the caller's active
 /// [`crate::process::control::host::EpochContext`] (and isolated `PrivateScope`) to every worker
 /// and returning the first settlement error without swallowing quota or window failures.
-pub(super) fn settle_sanitizer_devices(devices: &[DeviceId]) -> Result<()> {
+pub(super) fn settle_sanitizer_devices(
+    background: &Background,
+    devices: &[DeviceId],
+) -> Result<()> {
     if devices.len() <= 1 {
         for &device in devices {
-            settle_sanitizer_device(device)?;
+            settle_sanitizer_device(background, device)?;
         }
         return Ok(());
     }
@@ -97,9 +105,10 @@ pub(super) fn settle_sanitizer_devices(devices: &[DeviceId]) -> Result<()> {
         let mut first_error: Option<anyhow::Error> = None;
         for &device in devices {
             match super::rank::spawn_scoped_with_scope(
+                background,
                 scope,
                 format!("sanitizer-settle-{}", device.0),
-                move || settle_sanitizer_device(device),
+                move |background| settle_sanitizer_device(background, device),
             ) {
                 Ok(handle) => handles.push((device, handle)),
                 Err(error) => {
@@ -108,7 +117,7 @@ pub(super) fn settle_sanitizer_devices(devices: &[DeviceId]) -> Result<()> {
                         %error,
                         "spawning sanitizer settle thread failed; settling inline"
                     );
-                    if let Err(err) = settle_sanitizer_device(device)
+                    if let Err(err) = settle_sanitizer_device(background, device)
                         && first_error.is_none()
                     {
                         first_error = Some(err);
@@ -161,6 +170,7 @@ pub(super) fn sanitizer_cache_config(
 /// `graphs.shadow_peak(buckets) == 0`; otherwise returns `(storage, bytes, prior_outside_bytes)`
 /// so the caller restores `prior_outside_bytes` after releasing the region.
 pub(super) fn sanitizer_comparison(
+    background: &Background,
     device: DeviceId,
     client: Option<&StorageClient>,
     graphs: &Graphs,
@@ -171,7 +181,7 @@ pub(super) fn sanitizer_comparison(
     if peak == 0 {
         return Ok(None);
     }
-    let granularity = vmm_granularity(device)?;
+    let granularity = vmm_granularity(background, device)?;
     let bytes = peak.next_multiple_of(granularity);
     let base = match client {
         Some(client) => client.sanitizer_usage(device)?,
@@ -181,7 +191,7 @@ pub(super) fn sanitizer_comparison(
         .checked_add(bytes as u64)
         .ok_or_else(|| anyhow!("sanitizer diagnostic reservation overflow on {device}"))?;
     reserve_outside(client, device, next)?;
-    let region = Storage::linear(device, bytes).with_context(|| {
+    let region = Storage::linear(background, device, bytes).with_context(|| {
         let _ = reserve_outside(client, device, base);
         format!("allocating the sanitizer rank's offline diagnostic region of {bytes} bytes")
     })?;

@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 
+use hlse_core::Machine as _;
 use hlse_core::contexts::{Chained, Kind, passes, prefix_hit_depth};
 use hlse_core::serving::Load;
 use proto::request::RequestId;
@@ -62,7 +63,7 @@ impl Scheduler {
                 continue;
             }
             // No load starts in a step whose decision found its group short.
-            if self.exec.shortages.contains(&home) {
+            if self.control.has_shortage(home) {
                 blocked_groups.insert(home);
                 index += 1;
                 continue;
@@ -495,7 +496,11 @@ impl Scheduler {
                 self.blocks
                     .cloning
                     .insert(number.0, (*owner, *class, *at, *key));
-                self.exec.pending_carriers.insert(*group, true);
+                self.control
+                    .take(hlse_core::serving::ControlInput::MarkCarrier {
+                        group: u32::from(group.0),
+                        urgent: true,
+                    });
                 return;
             }
             (

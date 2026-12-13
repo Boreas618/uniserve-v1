@@ -1129,8 +1129,8 @@ fn background_store_copy_piggybacks_on_active_decode_and_carries_when_idle() {
         "background Store copy must piggyback while in_flight > 0 instead of launching an empty carrier"
     );
     assert_eq!(
-        sched.exec.pending_carriers.get(&GroupId(0)),
-        Some(&false),
+        sched.control.pending_carrier(0),
+        Some(false),
         "pending_carriers must stay non-urgent while waiting for next real batch or idle"
     );
 
@@ -1145,7 +1145,7 @@ fn background_store_copy_piggybacks_on_active_decode_and_carries_when_idle() {
         "idle group must immediately launch one empty carrier batch for pending Store copy"
     );
     assert_eq!(batches[0].shape.rows, 0);
-    assert!(!sched.exec.pending_carriers.contains_key(&GroupId(0)));
+    assert!(sched.control.pending_carrier(0).is_none());
 }
 
 fn chain_for_prompt(sched: &Scheduler, prompt: &[u32]) -> hlse_core::contexts::Chained {

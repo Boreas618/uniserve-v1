@@ -691,6 +691,7 @@ impl BufferPool {
                     && self.store.valid(bid).meets(memory)
                     && !self.block_in_foreign_dual_mutable(client, bid)
                     && !self.block_in_closed_region(bid)
+                    && self.block_within_client_mapped(client, bid)
                 {
                     proof {
                         self.handoffs.imported_sources.lemma_wf_lens();
@@ -806,6 +807,7 @@ impl BufferPool {
                     && self.topology.visible(maker, client)
                     && !self.block_in_foreign_dual_mutable(client, bid)
                     && !self.block_in_closed_region(bid)
+                    && self.block_within_client_mapped(client, bid)
                 {
                     proof {
                         self.store.cache.lemma_wf_lens();
@@ -901,6 +903,7 @@ impl BufferPool {
             && self.store.valid(bid).meets(memory)
             && !self.block_in_foreign_dual_mutable(client, bid)
             && !self.block_in_closed_region(bid)
+            && self.block_within_client_mapped(client, bid)
     }
 
     /// See [`crate::storage::Request::Take`]: moves the lent owner's committed blocks of `class`

@@ -116,7 +116,7 @@ use ::storage::protocol::{
     Request, Response, Role, Rounds, Span, StorageTag, TaskFailure, TaskStatus,
 };
 use ::storage::settings::Transports;
-use platform::{DeviceId, PhysicalAllocation};
+use platform::{Admission, Background, DeviceId, PhysicalAllocation};
 use rustix::event::{PollFd, PollFlags, poll};
 
 pub use calibration::Calibration;
@@ -232,10 +232,17 @@ use crate::Error;
 /// Find the GPUs to serve (the calibrated ones), say hello on `channel`, the connection its
 /// Storage Server made for it, and run the server's tasks until it closes the connection.
 ///
+/// `background` is the capability of the process's main thread: the Transfer Server launches no
+/// online steps, so its threads' driver calls enter the gate at once ([`Admission::Immediate`]).
+///
 /// # Errors
 ///
 /// Fails when the driver does not show a calibrated GPU or the server cannot be reached.
-pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error> {
+pub fn run(
+    background: &Background,
+    channel: service::Connection,
+    options: &Options,
+) -> Result<(), Error> {
     let calibration = Arc::new(options.calibration.clone());
     let uuids: Vec<[u8; 16]> = calibration.gpus.iter().map(|context| context.gpu).collect();
     let gpus = Gpus::of(&uuids)?;
@@ -341,13 +348,14 @@ pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error>
     };
     let mut granularities: Vec<([u8; 16], u64)> = Vec::new();
     for gpu in server.gpus.iter() {
-        let gran = platform::PhysicalAllocation::granularity(gpu.device).map_err(|error| {
-            io::Error::other(format!(
-                "querying CUDA VMM allocation granularity for {} ({}): {error}",
-                gpu.device,
-                platform::DeviceUuid(gpu.uuid)
-            ))
-        })?;
+        let gran =
+            platform::PhysicalAllocation::granularity(background, gpu.device).map_err(|error| {
+                io::Error::other(format!(
+                    "querying CUDA VMM allocation granularity for {} ({}): {error}",
+                    gpu.device,
+                    platform::DeviceUuid(gpu.uuid)
+                ))
+            })?;
         if gran == 0 {
             return Err(io::Error::other(format!(
                 "CUDA reported zero VMM allocation granularity for {} ({})",
@@ -748,20 +756,24 @@ struct Helpers {
 }
 
 impl Helpers {
-    fn spawn(&mut self, work: impl FnOnce() -> Option<Done> + Send + 'static) {
+    /// Runs `work` on a helper thread of its own, with that thread's capability: a helper
+    /// creates, releases and maps storage and waits for the release thread.
+    fn spawn(&mut self, work: impl FnOnce(&Background) -> Option<Done> + Send + 'static) {
         self.reap_finished();
         let sender = self.sender.clone();
         let wake = Arc::clone(&self.wake);
-        let spawned = std::thread::Builder::new()
-            .name("hlse-transfer-helper".into())
-            .spawn(move || {
-                if let Some(done) = work() {
+        let spawned = platform::background::spawn(
+            std::thread::Builder::new().name("hlse-transfer-helper".into()),
+            Admission::Immediate,
+            move |background| {
+                if let Some(done) = work(background) {
                     // The main thread ends only with the process, so its
                     // receiver outlives every helper.
                     let _ = sender.send(done);
                     let _ = rustix::io::write(&*wake, b"x");
                 }
-            });
+            },
+        );
         match spawned {
             Ok(handle) => self.handles.push(handle),
             Err(error) => threads::fatal("starting a helper thread", &error),
@@ -833,9 +845,10 @@ impl Allocators {
             let wake = Arc::clone(&self.wake);
             let stopping = Arc::clone(&self.stopping);
             let release_gate = Arc::clone(&self.release_gate);
-            let handle = std::thread::Builder::new()
-                .name(format!("hlse-alloc-{}", device.0))
-                .spawn(move || {
+            let handle = platform::background::spawn(
+                std::thread::Builder::new().name(format!("hlse-alloc-{}", device.0)),
+                Admission::Immediate,
+                move |background| {
                     while let Ok(job) = rx.recv() {
                         if stopping.load(Ordering::Acquire) {
                             break;
@@ -857,8 +870,8 @@ impl Allocators {
                                 hold,
                             } => {
                                 let allocated = hold
-                                    .session()
-                                    .and_then(|_session| device_storage(device, bytes))
+                                    .session(background)
+                                    .and_then(|_session| device_storage(background, device, bytes))
                                     .map_err(|error| {
                                         format!("on GPU {}: {error}", platform::DeviceUuid(gpu))
                                     });
@@ -871,18 +884,18 @@ impl Allocators {
                                 hold,
                             } => {
                                 let allocated = hold
-                                    .session()
+                                    .session(background)
                                     .and_then(|_session| {
                                         let mut out = Vec::with_capacity(storages.len());
                                         for (storage, bytes) in storages {
-                                            match device_storage(device, bytes) {
+                                            match device_storage(background, device, bytes) {
                                                 Ok((fd, size, created)) => {
                                                     out.push((storage, fd, size, created));
                                                 }
                                                 Err(err) => {
                                                     for (_, _, _, created) in out {
                                                         if let Some(alloc) = created {
-                                                            let _ = alloc.release();
+                                                            let _ = alloc.release(background);
                                                         }
                                                     }
                                                     return Err(err);
@@ -900,8 +913,9 @@ impl Allocators {
                         let _ = done_tx.send(done);
                         let _ = rustix::io::write(&*wake, b"x");
                     }
-                })
-                .unwrap_or_else(|error| threads::fatal("starting a GPU allocator thread", &error));
+                },
+            )
+            .unwrap_or_else(|error| threads::fatal("starting a GPU allocator thread", &error));
             (tx, handle)
         });
         if worker.0.send(job).is_err() {
@@ -1544,7 +1558,7 @@ impl TransferServer {
                     }
                 });
                 if !removed.is_empty() {
-                    self.helpers.spawn(move || {
+                    self.helpers.spawn(move |_| {
                         drop(removed);
                         None
                     });
@@ -1665,17 +1679,23 @@ impl TransferServer {
         let network = Arc::clone(&self.network);
         let calibration = Arc::clone(&self.calibration);
         let hardware = self.gpus.remote_hardware();
-        self.helpers.spawn(move || {
-            let pieces =
-                threads::pieces(&network, &calibration, hardware, task, inbound, &cancelled).map(
-                    |mut sources| {
-                        pieces.append(&mut sources.pieces);
-                        Sources {
-                            pieces,
-                            leases: sources.leases,
-                        }
-                    },
-                );
+        self.helpers.spawn(move |background| {
+            let pieces = threads::pieces(
+                background,
+                &network,
+                &calibration,
+                hardware,
+                task,
+                inbound,
+                &cancelled,
+            )
+            .map(|mut sources| {
+                pieces.append(&mut sources.pieces);
+                Sources {
+                    pieces,
+                    leases: sources.leases,
+                }
+            });
             Some(Done::Sources {
                 task,
                 priority,
@@ -1694,7 +1714,7 @@ impl TransferServer {
             return;
         }
         let network = Arc::clone(&self.network);
-        self.helpers.spawn(move || {
+        self.helpers.spawn(move |_| {
             network.unexpose(leases);
             None
         });
@@ -1733,9 +1753,9 @@ impl TransferServer {
             .collect::<Result<Vec<_>, String>>();
         // Each range holds its GPU; the task-wide holds taken to find them go with the helper.
         let network = Arc::clone(&self.network);
-        self.helpers.spawn(move || {
-            let registered =
-                exposed.and_then(|exposed| network::register(&network, exposed, transport));
+        self.helpers.spawn(move |background| {
+            let registered = exposed
+                .and_then(|exposed| network::register(background, &network, exposed, transport));
             drop(holds);
             Some(Done::Registered {
                 request,
@@ -1778,7 +1798,7 @@ impl TransferServer {
     /// (its placement failed) is reported at once.
     fn deregister(&mut self, request: u64) {
         let exposure = self.exposures.remove(&request);
-        self.helpers.spawn(move || {
+        self.helpers.spawn(move |_| {
             drop(exposure);
             Some(Done::Deregistered {
                 request,
@@ -1938,7 +1958,7 @@ impl TransferServer {
                 .into_iter()
                 .map(|device| self.release_gate.enter(device))
                 .collect();
-            self.helpers.spawn(move || {
+            self.helpers.spawn(move |background| {
                 let _guards = guards;
                 // Release fabric-creating handles in parallel per GPU when multiple devices are
                 // present so large multi-GPU frees do not serialize across devices on one thread.
@@ -1955,7 +1975,7 @@ impl TransferServer {
                 if by_device.len() <= 1 {
                     for (_, batch) in by_device {
                         for (storage, allocation) in batch {
-                            if let Err(error) = allocation.release() {
+                            if let Err(error) = allocation.release(background) {
                                 tracing::warn!(
                                     storage,
                                     %error,
@@ -1967,17 +1987,26 @@ impl TransferServer {
                 } else {
                     std::thread::scope(|scope| {
                         for (_, batch) in by_device {
-                            scope.spawn(move || {
-                                for (storage, allocation) in batch {
-                                    if let Err(error) = allocation.release() {
-                                        tracing::warn!(
-                                            storage,
-                                            %error,
-                                            "releasing a freed storage's creating handle failed"
-                                        );
+                            let spawned = background.spawn_scoped(
+                                std::thread::Builder::new(),
+                                scope,
+                                move |background| {
+                                    for (storage, allocation) in batch {
+                                        if let Err(error) = allocation.release(background) {
+                                            tracing::warn!(
+                                                storage,
+                                                %error,
+                                                "releasing a freed storage's creating handle failed"
+                                            );
+                                        }
                                     }
-                                }
-                            });
+                                },
+                            );
+                            // A thread the system refuses drops its batch: the allocations'
+                            // releases go to the release thread, which the flush below waits for.
+                            if let Err(error) = spawned {
+                                tracing::warn!(%error, "a per-device release thread did not start");
+                            }
                         }
                     });
                 }
@@ -1985,7 +2014,7 @@ impl TransferServer {
                 // Only flush the reclaimer when this batch dropped mapped allocations whose
                 // teardowns went through `platform::reclaim`; fabric-only releases ran
                 // synchronously via `allocation.release()` above.
-                if had_mapped && let Err(error) = platform::reclaim::flush() {
+                if had_mapped && let Err(error) = platform::reclaim::flush(background) {
                     tracing::warn!(%error, "tearing down a freed storage's mappings failed");
                 }
                 Some(Done::Released { storages })
@@ -2372,16 +2401,17 @@ pub(crate) fn storage_name(end: &LinkEnd) -> String {
 /// storage grants its own GPUs access to its mapping. Of storage without a
 /// fabric handle no handle is kept: the descriptor alone keeps it.
 fn device_storage(
+    background: &Background,
     device: platform::DeviceId,
     bytes: u64,
 ) -> Result<(OwnedFd, u64, Option<PhysicalAllocation>), String> {
-    let granularity = PhysicalAllocation::granularity(device)
+    let granularity = PhysicalAllocation::granularity(background, device)
         .map_err(|error| format!("the device storage granularity: {error}"))?;
     let length = usize::try_from(bytes)
         .ok()
         .and_then(|bytes| bytes.checked_next_multiple_of(granularity))
         .ok_or_else(|| format!("{bytes} bytes overflow"))?;
-    let (created, descriptor) = PhysicalAllocation::create(device, length)
+    let (created, descriptor) = PhysicalAllocation::create(background, device, length)
         .map_err(|error| format!("creating {bytes} bytes of device storage: {error}"))?;
     let size = created.len() as u64;
     let created = created.fabric_handle().is_some().then_some(created);
