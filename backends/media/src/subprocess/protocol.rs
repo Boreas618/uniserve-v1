@@ -1,17 +1,20 @@
-//! Wire protocol envelopes (`Request`/`Response`) and `memfd` descriptor helpers for
-//! `hlse-media` subprocess IPC.
+//! Wire protocol envelopes (`Request`/`Response`), shared child CLI arguments, and `memfd`
+//! descriptor helpers for `hlse-media` subprocess IPC.
 
 use std::fs::File;
 use std::io::{self, Write as _};
-use std::os::fd::{BorrowedFd, OwnedFd};
+use std::num::NonZeroUsize;
+use std::os::fd::{BorrowedFd, OwnedFd, RawFd};
 use std::time::Duration;
 
 use proto::MappedMedia;
 use proto::media::ArtifactMedia as _;
 use serde::{Deserialize, Serialize};
 use service::Message;
+use tracing::level_filters::LevelFilter;
 
-use crate::types::{ContainerFormat, DecodedTrack};
+use crate::limits::ChildLimits;
+use crate::types::{AudioTransform, ContainerFormat, DecodedTrack, VideoClip};
 use crate::{Error, Result};
 
 /// Command-line option naming the inherited Unix socketpair descriptor.
@@ -21,17 +24,89 @@ pub const CHANNEL_OPTION: &str = "--channel";
 pub const LIFELINE_OPTION: &str = proto::LIFELINE_OPTION;
 
 /// Command-line option forwarding the per-call CPU limit in seconds (`ChildLimits::cpu_limit`).
-pub(super) const CPU_LIMIT_OPTION: &str = "--cpu-limit-secs";
+const CPU_LIMIT_OPTION: &str = "--cpu-limit-secs";
 
 /// Command-line option forwarding the per-call wall-clock deadline in milliseconds
 /// (`ChildLimits::call_deadline`).
-pub(super) const CALL_DEADLINE_OPTION: &str = "--call-deadline-ms";
+const CALL_DEADLINE_OPTION: &str = "--call-deadline-ms";
 
-/// Command-line option forwarding the maximum output buffer size in bytes (`ChildLimits::output_bytes`).
-pub(super) const OUTPUT_BYTES_OPTION: &str = "--output-bytes";
+/// Command-line option forwarding the maximum output buffer size in bytes
+/// (`ChildLimits::output_bytes`).
+const OUTPUT_BYTES_OPTION: &str = "--output-bytes";
 
 /// Command-line option forwarding FFmpeg thread concurrency (`ChildLimits::decoder_threads`).
-pub(super) const DECODER_THREADS_OPTION: &str = "--decoder-threads";
+const DECODER_THREADS_OPTION: &str = "--decoder-threads";
+
+/// Shared CLI contract between the parent supervisor (`Client::spawn_with_limits`) and the
+/// `hlse-media` child binary (`src/bin/hlse_media.rs`).
+#[derive(Clone, Debug, PartialEq, Eq, clap::Parser)]
+#[command(name = "hlse-media")]
+pub struct ChildArgs {
+    /// Inherited Unix socketpair descriptor carrying MessagePack frames (`service::Connection`).
+    #[arg(long, value_name = "FD")]
+    pub channel: RawFd,
+    /// Inherited read end of the supervisor's lifeline pipe (`--lifeline`).
+    #[arg(long, value_name = "FD")]
+    pub lifeline: RawFd,
+    /// Log level forwarded by the supervisor (`--log-level`).
+    #[arg(long, value_name = "LEVEL")]
+    pub log_level: Option<LevelFilter>,
+    /// Per-call CPU time limit in seconds forwarded from supervisor [`ChildLimits`].
+    #[arg(long, value_name = "SECONDS")]
+    pub cpu_limit_secs: Option<u64>,
+    /// Per-call wall-clock deadline in milliseconds forwarded from supervisor [`ChildLimits`].
+    #[arg(long, value_name = "MILLISECONDS")]
+    pub call_deadline_ms: Option<u64>,
+    /// Maximum single output buffer size in bytes forwarded from supervisor [`ChildLimits`].
+    #[arg(long, value_name = "BYTES")]
+    pub output_bytes: Option<usize>,
+    /// FFmpeg encoder/decoder thread concurrency forwarded from supervisor [`ChildLimits`].
+    #[arg(long, value_name = "THREADS")]
+    pub decoder_threads: Option<NonZeroUsize>,
+}
+
+impl ChildArgs {
+    /// Builds the child CLI arguments for spawning `hlse-media` under `limits`.
+    pub(super) fn for_spawn(channel: RawFd, lifeline: RawFd, limits: &ChildLimits) -> Self {
+        let call_deadline_ms = u64::try_from(limits.call_deadline.as_millis()).unwrap_or(u64::MAX);
+        Self {
+            channel,
+            lifeline,
+            log_level: None,
+            cpu_limit_secs: Some(limits.cpu_limit().as_secs()),
+            call_deadline_ms: Some(call_deadline_ms),
+            output_bytes: Some(limits.output_bytes),
+            decoder_threads: Some(limits.decoder_threads),
+        }
+    }
+
+    /// Formats the arguments for `Command::args`, matching the clap definition above.
+    pub(super) fn to_args(&self) -> Vec<String> {
+        let mut args = vec![
+            CHANNEL_OPTION.to_owned(),
+            self.channel.to_string(),
+            LIFELINE_OPTION.to_owned(),
+            self.lifeline.to_string(),
+        ];
+        if let Some(secs) = self.cpu_limit_secs {
+            args.push(CPU_LIMIT_OPTION.to_owned());
+            args.push(secs.to_string());
+        }
+        if let Some(ms) = self.call_deadline_ms {
+            args.push(CALL_DEADLINE_OPTION.to_owned());
+            args.push(ms.to_string());
+        }
+        if let Some(bytes) = self.output_bytes {
+            args.push(OUTPUT_BYTES_OPTION.to_owned());
+            args.push(bytes.to_string());
+        }
+        if let Some(threads) = self.decoder_threads {
+            args.push(DECODER_THREADS_OPTION.to_owned());
+            args.push(threads.to_string());
+        }
+        args
+    }
+}
 
 /// Upper bound on one media control frame (metadata only; bulk bytes travel in `memfd`s).
 const MAX_MESSAGE_BYTES: usize = 16 << 20;
@@ -47,7 +122,8 @@ pub enum ErrorKind {
 /// One typed codec/probe/mux/read request sent over [`service::Connection`] to `hlse-media`.
 ///
 /// Every non-zero `bytes` length corresponds to one sealed `memfd` descriptor attached via
-/// `SCM_RIGHTS` in declaration order. Zero-length inputs attach no descriptor.
+/// `SCM_RIGHTS` in declaration order. Zero-length inputs attach no descriptor. Each `hlse-media`
+/// child holds at most one open MP4 container session at a time.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Request {
     Ping,
@@ -68,42 +144,29 @@ pub enum Request {
     },
     EncodeAudioTrack {
         bytes: u64,
-        samples: usize,
+        samples: u64,
         rate: u32,
     },
     OpenContainer {
-        id: u64,
         first_unit_bytes: u64,
         frame_rate: u32,
         audio_rate: u32,
     },
     AppendContainer {
-        id: u64,
         unit_bytes: u64,
         offset: i64,
     },
     FinishContainer {
-        id: u64,
         audio_bytes: u64,
     },
-    CloseContainer {
-        id: u64,
-    },
+    CloseContainer,
     ReadAudio {
         bytes: u64,
-        native_rate: u32,
-        start: usize,
-        source_samples: usize,
-        samples: usize,
-        rate: u32,
+        transform: AudioTransform,
     },
     ReadVideo {
         bytes: u64,
-        frame_rate: u32,
-        resolution: (u32, u32),
-        frames: u32,
-        vae_frames: u32,
-        start_frame: u32,
+        clip: VideoClip,
     },
 }
 

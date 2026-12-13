@@ -63,23 +63,23 @@ fn long_lived_subprocess_roundtrips_probe_encode_mux_and_decode_over_memfd() {
         .expect("encode audio");
 
     client
-        .open_container(42, unit_a.bytes(), FRAME_RATE, AUDIO_RATE)
+        .open_container(unit_a.bytes(), FRAME_RATE, AUDIO_RATE)
         .expect("open_container");
-    // Duplicate container ID is refused before re-opening FFmpeg.
+    // Opening a second container while one is already open is refused before re-opening FFmpeg.
     assert!(matches!(
-        client.open_container(42, unit_a.bytes(), FRAME_RATE, AUDIO_RATE),
+        client.open_container(unit_a.bytes(), FRAME_RATE, AUDIO_RATE),
         Err(Error::Invalid(_))
     ));
     let offset = client
-        .append_container(42, unit_a.bytes(), 0)
+        .append_container(unit_a.bytes(), 0)
         .expect("append unit A");
     assert!(offset > 0);
     let offset = client
-        .append_container(42, unit_b.bytes(), offset)
+        .append_container(unit_b.bytes(), offset)
         .expect("append unit B");
     assert!(offset > 0);
     let mp4 = client
-        .finish_container(42, audio.bytes())
+        .finish_container(audio.bytes())
         .expect("finish_container");
     assert!(!mp4.bytes().is_empty());
 
@@ -146,7 +146,7 @@ fn long_lived_subprocess_roundtrips_probe_encode_mux_and_decode_over_memfd() {
 
     // 4. Error kinds survive the subprocess boundary without crashing the reusable child.
     assert!(matches!(
-        client.finish_container(999, &[]),
+        client.finish_container(&[]),
         Err(Error::Invalid(_))
     ));
     assert!(matches!(
@@ -197,6 +197,8 @@ fn subprocess_records_exit_reason_on_bad_channel_fd() {
     command
         .arg("--channel")
         .arg("999999")
+        .arg(proto::LIFELINE_OPTION)
+        .arg("999998")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

@@ -22,12 +22,13 @@ use crate::Progress;
 use crate::error::{Error, Result};
 use crate::hub::{Hub, HubAsset, HubSettings};
 
-/// Dispatcher executing [`Request`]s inside `hlse-download` against local directories and a
-/// cached [`Hub`] client.
+/// Dispatcher executing [`Request`]s inside `hlse-download` against local directories, a cached
+/// [`Hub`] client, and a cached [`crate::media::Client`].
 #[derive(Default)]
 pub struct Service {
     settings: Option<HubSettings>,
     hub: Mutex<Option<Arc<Hub>>>,
+    media: crate::media::Client,
 }
 
 impl Service {
@@ -42,13 +43,14 @@ impl Service {
         Self {
             settings: Some(settings),
             hub: Mutex::new(None),
+            media: crate::media::Client::new(),
         }
     }
 
     /// Returns the cached [`Hub`] client, constructing it once on first use so connection pools
     /// and TLS sessions are reused across requests.
     fn hub(&self) -> Result<Arc<Hub>> {
-        let mut slot = self.hub.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut slot = service::lock(&self.hub);
         if let Some(hub) = slot.as_ref() {
             return Ok(Arc::clone(hub));
         }
@@ -61,114 +63,101 @@ impl Service {
         Ok(hub)
     }
 
-    /// Dispatches one typed request.
-    pub async fn dispatch(&self, request: Request) -> Response {
-        let progress = Progress::new();
-        self.dispatch_with_progress(request, &progress).await
+    /// Resolves a checkpoint `locator` according to `lookup`.
+    ///
+    /// # Errors
+    ///
+    /// Returns any locator validation, cache I/O, or Hub resolution failure.
+    pub async fn resolve_checkpoint(
+        &self,
+        locator: &str,
+        lookup: Lookup,
+    ) -> Result<Option<Checkpoint>> {
+        self.resolve_checkpoint_inner(locator, lookup, &Progress::new())
+            .await
     }
 
-    async fn dispatch_with_progress(&self, request: Request, progress: &Progress) -> Response {
-        match self.dispatch_inner(request, progress).await {
-            Ok(response) => response,
-            Err(error) => Response::Error {
-                message: error.to_string(),
-            },
+    async fn resolve_checkpoint_inner(
+        &self,
+        locator: &str,
+        lookup: Lookup,
+        progress: &Progress,
+    ) -> Result<Option<Checkpoint>> {
+        match lookup {
+            Lookup::Cached => self.resolve_cached(locator),
+            Lookup::Fetched => self.resolve_fetched(locator, progress).await.map(Some),
+            // A pinned release is resolved through the Hub alone, never as a local path.
+            Lookup::Pinned => {
+                let asset = HubAsset::parse_pin(locator)?;
+                let hub = self.hub()?;
+                let snapshot = hub.snapshot_with_progress(&asset, progress).await?;
+                Ok(Some(Checkpoint {
+                    directory: snapshot.directory().to_path_buf(),
+                    files: snapshot.files().to_vec(),
+                    locked: Some(asset.locked(snapshot.commit())),
+                }))
+            }
         }
     }
 
-    async fn dispatch_inner(&self, request: Request, progress: &Progress) -> Result<Response> {
-        let (locator, lookup) = match request {
-            Request::Ping => return Ok(Response::Pong),
-            // A medium answers with its memory file beside the frame, which `serve` sends.
-            Request::FetchMedia(_) => {
-                return Ok(Response::Error {
-                    message: "a medium is fetched only on a channel (`Service::serve`)".to_owned(),
-                });
+    fn resolve_cached(&self, locator: &str) -> Result<Option<Checkpoint>> {
+        match classify_locator(locator) {
+            Locator::Local(path) => Ok(path.is_dir().then(|| Checkpoint {
+                directory: path.to_path_buf(),
+                files: Vec::new(),
+                locked: None,
+            })),
+            Locator::Hub(asset) => {
+                let hub = self.hub()?;
+                Ok(hub.try_cached_snapshot(&asset)?.map(|snapshot| Checkpoint {
+                    directory: snapshot.directory().to_path_buf(),
+                    files: snapshot.files().to_vec(),
+                    locked: Some(asset.locked(snapshot.commit())),
+                }))
             }
-            Request::ResolveCheckpoint { locator, lookup } => (locator, lookup),
-        };
+            Locator::UnsupportedScheme(scheme) => Err(Error::UnsupportedSource {
+                scheme: scheme.to_owned(),
+                locator: locator.to_owned(),
+            }),
+            Locator::Invalid(error) => Err(error),
+            Locator::Unknown => Ok(None),
+        }
+    }
 
-        let resolved = match lookup {
-            Lookup::Cached => self.resolve_cached(&locator)?,
-            Lookup::Fetched => Some(self.resolve_fetched(&locator, progress).await?),
-            // A pinned release is resolved through the Hub alone, never as a local path.
-            Lookup::Pinned => {
-                let asset = HubAsset::parse_pin(&locator)?;
+    async fn resolve_fetched(&self, locator: &str, progress: &Progress) -> Result<Checkpoint> {
+        match classify_locator(locator) {
+            Locator::Local(path) => {
+                if !path.is_dir() {
+                    return Err(Error::invalid(format!(
+                        "checkpoint directory {} does not exist",
+                        path.display()
+                    )));
+                }
+                Ok(Checkpoint {
+                    directory: path.to_path_buf(),
+                    files: Vec::new(),
+                    locked: None,
+                })
+            }
+            Locator::Hub(asset) => {
                 let hub = self.hub()?;
                 let snapshot = hub.snapshot_with_progress(&asset, progress).await?;
-                Some(Checkpoint {
+                Ok(Checkpoint {
                     directory: snapshot.directory().to_path_buf(),
                     files: snapshot.files().to_vec(),
                     locked: Some(asset.locked(snapshot.commit())),
                 })
             }
-        };
-
-        Ok(match resolved {
-            Some(checkpoint) => Response::Checkpoint(checkpoint),
-            None => Response::NotFound,
-        })
-    }
-
-    fn resolve_cached(&self, locator: &str) -> Result<Option<Checkpoint>> {
-        if let Some(path) = local_path(locator) {
-            return Ok(path.is_dir().then(|| Checkpoint {
-                directory: path.to_path_buf(),
-                files: Vec::new(),
-                locked: None,
-            }));
-        }
-        if is_hub_locator(locator) {
-            let asset = HubAsset::parse_locator(locator)?;
-            let hub = self.hub()?;
-            return Ok(hub.try_cached_snapshot(&asset)?.map(|snapshot| Checkpoint {
-                directory: snapshot.directory().to_path_buf(),
-                files: snapshot.files().to_vec(),
-                locked: Some(asset.locked(snapshot.commit())),
-            }));
-        }
-        if let Some(scheme) = uri_scheme(locator) {
-            return Err(Error::UnsupportedSource {
+            Locator::UnsupportedScheme(scheme) => Err(Error::UnsupportedSource {
                 scheme: scheme.to_owned(),
                 locator: locator.to_owned(),
-            });
+            }),
+            Locator::Invalid(error) => Err(error),
+            Locator::Unknown => Err(Error::invalid(format!(
+                "checkpoint locator `{locator}` is neither a local path nor a Hugging Face Hub \
+                 repository"
+            ))),
         }
-        Ok(None)
-    }
-
-    async fn resolve_fetched(&self, locator: &str, progress: &Progress) -> Result<Checkpoint> {
-        if let Some(path) = local_path(locator) {
-            if !path.is_dir() {
-                return Err(Error::invalid(format!(
-                    "checkpoint directory {} does not exist",
-                    path.display()
-                )));
-            }
-            return Ok(Checkpoint {
-                directory: path.to_path_buf(),
-                files: Vec::new(),
-                locked: None,
-            });
-        }
-        if is_hub_locator(locator) {
-            let asset = HubAsset::parse_locator(locator)?;
-            let hub = self.hub()?;
-            let snapshot = hub.snapshot_with_progress(&asset, progress).await?;
-            return Ok(Checkpoint {
-                directory: snapshot.directory().to_path_buf(),
-                files: snapshot.files().to_vec(),
-                locked: Some(asset.locked(snapshot.commit())),
-            });
-        }
-        if let Some(scheme) = uri_scheme(locator) {
-            return Err(Error::UnsupportedSource {
-                scheme: scheme.to_owned(),
-                locator: locator.to_owned(),
-            });
-        }
-        Err(Error::invalid(format!(
-            "checkpoint locator `{locator}` matched no supported source"
-        )))
     }
 
     /// Serves requests on `connection` until the peer closes it or `stop` fires.
@@ -190,10 +179,13 @@ impl Service {
                 Err(error) => return Err(error),
             };
             match request {
+                Request::Ping => {
+                    connection.deliver(&Response::Pong)?;
+                }
                 Request::FetchMedia(fetch) => {
                     let progress = Progress::new();
                     let Some(fetched) = runtime.block_on(heartbeating(
-                        crate::media::fetch_with_progress(&fetch, &progress),
+                        self.media.fetch(&fetch, Some(&progress)),
                         &progress,
                         &mut connection,
                         stop,
@@ -212,16 +204,23 @@ impl Service {
                         Err(message) => connection.deliver(&Response::Error { message })?,
                     }
                 }
-                request => {
+                Request::ResolveCheckpoint { locator, lookup } => {
                     let progress = Progress::new();
-                    let Some(response) = runtime.block_on(heartbeating(
-                        self.dispatch_with_progress(request, &progress),
+                    let Some(resolved) = runtime.block_on(heartbeating(
+                        self.resolve_checkpoint_inner(&locator, lookup, &progress),
                         &progress,
                         &mut connection,
                         stop,
                     ))?
                     else {
                         return Ok(());
+                    };
+                    let response = match resolved {
+                        Ok(Some(checkpoint)) => Response::Checkpoint(checkpoint),
+                        Ok(None) => Response::NotFound,
+                        Err(error) => Response::Error {
+                            message: error.to_string(),
+                        },
                     };
                     connection.deliver(&response)?;
                 }
@@ -230,34 +229,43 @@ impl Service {
     }
 }
 
-/// Extracts a local filesystem path when `locator` explicitly names one (`file://`, absolute or
-/// dot-relative path, or an existing local directory).
-fn local_path(locator: &str) -> Option<&Path> {
+/// Classification of a checkpoint locator string, evaluated in one pass without redundant
+/// filesystem probes or duplicate Hub asset parsing.
+enum Locator<'a> {
+    Local(&'a Path),
+    Hub(HubAsset),
+    UnsupportedScheme(&'a str),
+    Invalid(Error),
+    Unknown,
+}
+
+fn classify_locator(locator: &str) -> Locator<'_> {
     if let Some(rest) = locator.strip_prefix("file://") {
-        return Some(Path::new(rest));
+        return Locator::Local(Path::new(rest));
+    }
+    if let Some(rest) = locator.strip_prefix("hf://") {
+        return match HubAsset::parse(rest) {
+            Ok(asset) => Locator::Hub(asset),
+            Err(error) => Locator::Invalid(error),
+        };
+    }
+    if let Some(scheme) = uri_scheme(locator) {
+        return Locator::UnsupportedScheme(scheme);
     }
     let path = Path::new(locator);
-    if path.is_dir()
-        || locator.starts_with('/')
+    if locator.starts_with('/')
         || locator.starts_with("./")
         || locator.starts_with("../")
         || locator == "."
         || locator == ".."
+        || path.is_dir()
     {
-        return Some(path);
+        return Locator::Local(path);
     }
-    None
-}
-
-/// Whether `locator` is a valid Hugging Face Hub locator (`hf://...` or bare `<owner>/<name>`).
-fn is_hub_locator(locator: &str) -> bool {
-    if let Some(rest) = locator.strip_prefix("hf://") {
-        return HubAsset::parse(rest).is_ok();
+    match HubAsset::parse(locator) {
+        Ok(asset) => Locator::Hub(asset),
+        Err(_) => Locator::Unknown,
     }
-    if uri_scheme(locator).is_some() {
-        return false;
-    }
-    !Path::new(locator).is_dir() && HubAsset::parse(locator).is_ok()
 }
 
 /// Returns the URI scheme before `"://"` when `locator` is a valid URI.
@@ -339,41 +347,35 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn dispatch_handles_ping_local_and_rejects_invalid_locators() {
+    async fn resolve_checkpoint_handles_local_and_rejects_invalid_locators() {
         let service = Service::new();
-        assert_eq!(service.dispatch(Request::Ping).await, Response::Pong);
 
         let dir = tempfile::tempdir().unwrap();
-        let resp = service
-            .dispatch(Request::ResolveCheckpoint {
-                locator: dir.path().display().to_string(),
-                lookup: Lookup::Fetched,
-            })
-            .await;
+        let resolved = service
+            .resolve_checkpoint(&dir.path().display().to_string(), Lookup::Fetched)
+            .await
+            .unwrap();
         assert_eq!(
-            resp,
-            Response::Checkpoint(Checkpoint {
+            resolved,
+            Some(Checkpoint {
                 directory: dir.path().to_path_buf(),
                 files: Vec::new(),
                 locked: None,
             })
         );
 
-        let resp = service
-            .dispatch(Request::ResolveCheckpoint {
-                locator: "bad/../asset".to_owned(),
-                lookup: Lookup::Fetched,
-            })
-            .await;
-        assert!(matches!(resp, Response::Error { .. }));
-
-        let resp = service
-            .dispatch(Request::ResolveCheckpoint {
-                locator: "s3://unregistered-bucket/model".to_owned(),
-                lookup: Lookup::Fetched,
-            })
-            .await;
-        assert!(matches!(resp, Response::Error { .. }));
+        assert!(
+            service
+                .resolve_checkpoint("bad/../asset", Lookup::Fetched)
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            service
+                .resolve_checkpoint("s3://unregistered-bucket/model", Lookup::Fetched)
+                .await,
+            Err(Error::UnsupportedSource { scheme, .. }) if scheme == "s3"
+        ));
     }
 
     /// A pinned locator resolves only as a Hub release at a stated revision: a local directory
@@ -388,16 +390,8 @@ mod tests {
             "hf://org/model".to_owned(),
             "org/model@main".to_owned(),
         ] {
-            let resp = service
-                .dispatch(Request::ResolveCheckpoint {
-                    locator: locator.clone(),
-                    lookup: Lookup::Pinned,
-                })
-                .await;
-            assert!(
-                matches!(resp, Response::Error { .. }),
-                "{locator}: {resp:?}"
-            );
+            let resp = service.resolve_checkpoint(&locator, Lookup::Pinned).await;
+            assert!(resp.is_err(), "{locator}: {resp:?}");
         }
     }
 
@@ -411,16 +405,6 @@ mod tests {
         std::fs::create_dir_all(repository.join("refs")).unwrap();
         std::fs::write(repository.join("refs/main"), commit).unwrap();
         folder
-    }
-
-    /// The service's answer to resolving `locator` as `lookup` states.
-    async fn resolved(service: &Service, locator: &str, lookup: Lookup) -> Response {
-        service
-            .dispatch(Request::ResolveCheckpoint {
-                locator: locator.to_owned(),
-                lookup,
-            })
-            .await
     }
 
     /// A repository's folder resolves, at the commit its branch names, from the user's default
@@ -451,8 +435,11 @@ mod tests {
 
         let locked = format!("hf://Org/Model@{first}/sub");
         assert_eq!(
-            resolved(&service, "Org/Model/sub", Lookup::Cached).await,
-            Response::Checkpoint(Checkpoint {
+            service
+                .resolve_checkpoint("Org/Model/sub", Lookup::Cached)
+                .await
+                .unwrap(),
+            Some(Checkpoint {
                 directory: read.clone(),
                 files: Vec::new(),
                 locked: Some(locked.clone()),
@@ -462,12 +449,18 @@ mod tests {
         let second = "2222222222222222222222222222222222222222";
         let moved = snapshot_of(&fallback, second);
         assert!(matches!(
-            resolved(&service, "Org/Model/sub", Lookup::Cached).await,
-            Response::Checkpoint(Checkpoint { directory, .. }) if directory == moved
+            service
+                .resolve_checkpoint("Org/Model/sub", Lookup::Cached)
+                .await
+                .unwrap(),
+            Some(Checkpoint { directory, .. }) if directory == moved
         ));
         assert_eq!(
-            resolved(&service, &locked, Lookup::Pinned).await,
-            Response::Checkpoint(Checkpoint {
+            service
+                .resolve_checkpoint(&locked, Lookup::Pinned)
+                .await
+                .unwrap(),
+            Some(Checkpoint {
                 directory: read,
                 files: Vec::new(),
                 locked: Some(locked.clone()),

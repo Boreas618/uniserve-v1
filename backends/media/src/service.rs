@@ -1,6 +1,5 @@
 //! Child-side request dispatcher (`Service`) running inside the `hlse-media` subprocess.
 
-use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Write as _};
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
@@ -11,7 +10,7 @@ use proto::media::ArtifactMedia as _;
 use service::Connection;
 
 use crate::codec;
-use crate::limits::{ChildLimits, STREAM_CHUNK_BYTES, elements_within};
+use crate::limits::{CallDeadline, ChildLimits, STREAM_CHUNK_BYTES, elements_within};
 use crate::mux::Mp4Muxer;
 use crate::probe;
 use crate::read;
@@ -19,13 +18,15 @@ use crate::subprocess::{
     Request, Response, ensure_no_descriptors, error_response, extract_optional_fd,
     map_optional_payload, seal_from_writer, seal_to_memfd,
 };
-use crate::types::{AudioTransform, Rgb24Frames, VideoClip};
+use crate::types::Rgb24Frames;
 use crate::{Error, Result};
 
 /// Stateful dispatcher executing [`Request`]s inside the long-lived `hlse-media` process.
+///
+/// Each child process holds at most one open [`Mp4Muxer`] container session at a time.
 #[derive(Default)]
 pub struct Service {
-    containers: Mutex<BTreeMap<u64, Mp4Muxer>>,
+    container: Mutex<Option<Mp4Muxer>>,
     /// The CPU time each request may use, armed before it runs; `None` arms nothing.
     cpu_per_call: Option<Duration>,
     limits: ChildLimits,
@@ -103,6 +104,7 @@ impl Service {
         request: Request,
         descriptors: Vec<OwnedFd>,
     ) -> Result<(Response, Vec<OwnedFd>)> {
+        let deadline = CallDeadline::after(self.limits.call_deadline);
         match request {
             Request::Ping => {
                 ensure_no_descriptors(&descriptors)?;
@@ -128,7 +130,7 @@ impl Service {
             Request::DecodedTrack { bytes } => {
                 let mapped = map_optional_payload(bytes, descriptors)?;
                 let slice = mapped.as_ref().map_or(&[][..], |media| media.bytes());
-                let track = probe::decoded_track_with_limits(slice, &self.limits)?;
+                let track = probe::decoded_track_with_limits(slice, &self.limits, deadline)?;
                 Ok((Response::AudioTrack(track), Vec::new()))
             }
             Request::EncodeVideoUnit {
@@ -139,7 +141,7 @@ impl Service {
             } => {
                 let mapped = map_optional_payload(bytes, descriptors)?;
                 let pixels = mapped.as_ref().map_or(&[][..], |media| media.bytes());
-                let unit = codec::encode_video_unit_with_limits(
+                let unit = codec::encode_video_unit_shim(
                     Rgb24Frames {
                         pixels,
                         width,
@@ -147,8 +149,9 @@ impl Service {
                     },
                     frame_rate,
                     &self.limits,
+                    deadline,
                 )?;
-                media_reply(&unit)
+                media_reply(unit.as_slice())
             }
             Request::EncodeAudioTrack {
                 bytes,
@@ -164,8 +167,13 @@ impl Service {
                         "audio capture has invalid stereo dimensions",
                     ));
                 }
-                if samples < 1 || rate < 1 || samples > i32::MAX as usize || rate > i32::MAX as u32
-                {
+                let samples = usize::try_from(samples)
+                    .ok()
+                    .filter(|&count| count >= 1 && count <= i32::MAX as usize)
+                    .ok_or_else(|| {
+                        Error::invalid("audio track length and rate must be positive")
+                    })?;
+                if rate < 1 || rate > i32::MAX as u32 {
                     return Err(Error::invalid(
                         "audio track length and rate must be positive",
                     ));
@@ -182,134 +190,88 @@ impl Service {
                     *slot = i16::from_le_bytes(*chunk);
                 }
                 let track =
-                    codec::encode_audio_track_with_limits(&pcm, samples, rate, &self.limits)?;
-                media_reply(&track)
+                    codec::encode_audio_track_shim(&pcm, samples, rate, &self.limits, deadline)?;
+                media_reply(track.as_slice())
             }
             Request::OpenContainer {
-                id,
                 first_unit_bytes,
                 frame_rate,
                 audio_rate,
             } => {
                 let mapped = map_optional_payload(first_unit_bytes, descriptors)?;
                 let slice = mapped.as_ref().map_or(&[][..], |media| media.bytes());
-                // Check duplicate ID before opening FFmpeg / encoding the silence audio template.
-                {
-                    let containers = self
-                        .containers
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner());
-                    if containers.contains_key(&id) {
-                        return Err(Error::invalid(format!("container {id} is already open")));
-                    }
+                // Check session occupancy before opening FFmpeg / encoding the silence template.
+                if service::lock(&self.container).is_some() {
+                    return Err(Error::invalid("a container is already open"));
                 }
-                let container =
-                    Mp4Muxer::open_with_limits(slice, frame_rate, audio_rate, &self.limits)?;
-                let mut containers = self
-                    .containers
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
-                if containers.contains_key(&id) {
-                    return Err(Error::invalid(format!("container {id} is already open")));
+                let container = Mp4Muxer::open_with_limits(
+                    slice,
+                    frame_rate,
+                    audio_rate,
+                    &self.limits,
+                    deadline,
+                )?;
+                let mut slot = service::lock(&self.container);
+                if slot.is_some() {
+                    return Err(Error::invalid("a container is already open"));
                 }
-                containers.insert(id, container);
+                *slot = Some(container);
                 Ok((Response::Ok, Vec::new()))
             }
-            Request::AppendContainer {
-                id,
-                unit_bytes,
-                offset,
-            } => {
+            Request::AppendContainer { unit_bytes, offset } => {
                 let mapped = map_optional_payload(unit_bytes, descriptors)?;
                 let slice = mapped.as_ref().map_or(&[][..], |media| media.bytes());
-                let mut containers = self
-                    .containers
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
-                let container = containers
-                    .get_mut(&id)
-                    .ok_or_else(|| Error::invalid(format!("container {id} is not open")))?;
-                let next = container.append_with_limits(slice, offset, &self.limits)?;
+                let mut slot = service::lock(&self.container);
+                let container = slot
+                    .as_mut()
+                    .ok_or_else(|| Error::invalid("no container is open"))?;
+                let next = container.append_with_deadline(slice, offset, deadline)?;
                 Ok((Response::Offset { next }, Vec::new()))
             }
-            Request::FinishContainer { id, audio_bytes } => {
+            Request::FinishContainer { audio_bytes } => {
                 let mapped = map_optional_payload(audio_bytes, descriptors)?;
                 let slice = mapped.as_ref().map_or(&[][..], |media| media.bytes());
-                let container = self
-                    .containers
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .remove(&id)
-                    .ok_or_else(|| Error::invalid(format!("container {id} is not open")))?;
-                let mp4 = container.finish_with_limits(slice, &self.limits)?;
-                media_reply(&mp4)
+                let container = service::lock(&self.container)
+                    .take()
+                    .ok_or_else(|| Error::invalid("no container is open"))?;
+                let mp4 = container.finish_shim(slice, deadline)?;
+                media_reply(mp4.as_slice())
             }
-            Request::CloseContainer { id } => {
+            Request::CloseContainer => {
                 ensure_no_descriptors(&descriptors)?;
-                self.containers
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .remove(&id);
+                *service::lock(&self.container) = None;
                 Ok((Response::Ok, Vec::new()))
             }
-            Request::ReadAudio {
-                bytes,
-                native_rate,
-                start,
-                source_samples,
-                samples,
-                rate,
-            } => {
+            Request::ReadAudio { bytes, transform } => {
                 let mapped = map_optional_payload(bytes, descriptors)?;
                 let slice = mapped.as_ref().map_or(&[][..], |media| media.bytes());
-                let transform = AudioTransform {
-                    native_rate,
-                    start,
-                    source_samples,
-                    samples,
-                    rate,
-                };
                 let out_samples = elements_within::<f32>(
                     "a stereo audio track",
-                    &[samples, codec::PCM_CHANNELS as usize],
+                    &[transform.samples, codec::PCM_CHANNELS as usize],
                     self.limits.output_bytes,
                 )?;
                 let mut pcm = vec![0.0_f32; out_samples];
-                read::read_audio_with_limits(slice, &transform, &mut pcm, &self.limits)?;
+                read::read_audio_with_limits(slice, &transform, &mut pcm, &self.limits, deadline)?;
                 f32_media_reply(&pcm)
             }
-            Request::ReadVideo {
-                bytes,
-                frame_rate,
-                resolution,
-                frames,
-                vae_frames,
-                start_frame,
-            } => {
+            Request::ReadVideo { bytes, clip } => {
                 // Take the raw descriptor directly without `mmap`ping the entire container into
                 // the child's bounded `RLIMIT_AS` address space: `decode_video` reads via `pread`.
                 let file_fd = extract_optional_fd(bytes, descriptors)?
                     .ok_or_else(|| Error::invalid("reference video is empty"))?;
                 let file = File::from(file_fd);
-                let clip = VideoClip {
-                    frame_rate,
-                    resolution,
-                    frames,
-                    vae_frames,
-                    start_frame,
-                };
                 let out_bytes = elements_within::<u8>(
                     "a video clip",
                     &[
-                        frames as usize,
-                        resolution.0 as usize,
-                        resolution.1 as usize,
+                        clip.frames as usize,
+                        clip.resolution.0 as usize,
+                        clip.resolution.1 as usize,
                         3,
                     ],
                     self.limits.output_bytes,
                 )?;
                 let mut pixels = vec![0_u8; out_bytes];
-                read::read_video_with_limits(&file, &clip, &mut pixels, &self.limits)?;
+                read::read_video_with_limits(&file, &clip, &mut pixels, &self.limits, deadline)?;
                 media_reply(&pixels)
             }
         }
@@ -446,13 +408,7 @@ mod tests {
             })
         );
 
-        let (bad, _) = service.dispatch(
-            Request::FinishContainer {
-                id: 999,
-                audio_bytes: 0,
-            },
-            Vec::new(),
-        );
+        let (bad, _) = service.dispatch(Request::FinishContainer { audio_bytes: 0 }, Vec::new());
         assert!(matches!(
             bad,
             Response::Error {
@@ -480,11 +436,13 @@ mod tests {
             .send_with(
                 &Request::ReadAudio {
                     bytes: wav.len() as u64,
-                    native_rate: 16_000,
-                    start: 0,
-                    source_samples: 4,
-                    samples: 4,
-                    rate: 16_000,
+                    transform: crate::types::AudioTransform {
+                        native_rate: 16_000,
+                        start: 0,
+                        source_samples: 4,
+                        samples: 4,
+                        rate: 16_000,
+                    },
                 },
                 &[input_fd.as_fd()],
             )

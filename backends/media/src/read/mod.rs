@@ -31,15 +31,17 @@
 //! largest image the readers decode ([`crate::probe::readable`]) before any
 //! pixel is decoded. The lossless PNG decoder, with 16-bit samples reduced to 8
 //! bits as Pillow reduces them, reproduces Pillow's bytes exactly, which the
-//! tests assert; JPEG rounds differently from libjpeg-turbo by a few units per
-//! channel, which the design's numerical tolerance allows and the visual check
-//! covers. WebP and GIF have no reference fixtures here, so no equality with
+//! tests assert; JPEG decoding can differ from libjpeg-turbo by a few units per
+//! channel due to IDCT rounding, within the per-channel fixture tolerance tested
+//! in `tests/image.rs`. WebP and GIF have no reference fixtures here, so no equality with
 //! Pillow is claimed for them. Every decoder that exposes EXIF metadata (JPEG,
 //! PNG's `eXIf` chunk, WebP) has its orientation applied, all eight EXIF cases
 //! included.
 
 #[cfg(feature = "ffmpeg")]
 use crate::ffi;
+#[cfg(feature = "ffmpeg")]
+use crate::limits::CallDeadline;
 use crate::limits::{ChildLimits, elements_within};
 use crate::{Error, Result};
 
@@ -64,19 +66,19 @@ struct Rgb24 {
     pixels: Vec<u8>,
 }
 
-/// A clip's bytes per frame and in total, checked against `max_bytes`.
+/// A clip's total RGB24 byte count, checking both single-frame and full-clip extents against
+/// `max_bytes`.
 ///
 /// A clip comes from a peer, so an extent beyond what one media operation may hold must fail
 /// the request rather than overflow the arithmetic that sizes its buffers or allocate it.
-fn clip_bytes(clip: &VideoClip, max_bytes: usize) -> Result<(usize, usize)> {
+fn clip_bytes(clip: &VideoClip, max_bytes: usize) -> Result<usize> {
     let (width, height) = (clip.resolution.0 as usize, clip.resolution.1 as usize);
-    let frame = elements_within::<u8>("a reference video's frame", &[width, height, 3], max_bytes)?;
-    let total = elements_within::<u8>(
+    elements_within::<u8>("a reference video's frame", &[width, height, 3], max_bytes)?;
+    elements_within::<u8>(
         "a reference video's clip",
         &[clip.frames as usize, width, height, 3],
         max_bytes,
-    )?;
-    Ok((frame, total))
+    )
 }
 
 /// Decodes an image to RGB24 with its EXIF orientation applied, as Pillow's
@@ -306,26 +308,16 @@ fn fit_image(
     Ok(())
 }
 
-/// Decodes an audio track's kept samples at the model's rate.
-///
-/// `source` holds the container's encoded bytes; its first audio stream is read
-/// at `transform.native_rate`. The `source_samples` native samples from `start` are
-/// kept, a mono track is duplicated to stereo, and one resample brings the
-/// track to `rate`. Writes `[samples, 2]` float32, sample-major.
-///
-/// # Errors
-///
-/// [`crate::Error::Invalid`] when the transform's extent cannot be addressed, the
-/// track has no audio stream, another rate, too few samples, or resamples to
-/// another count; [`crate::Error::Codec`] when decoding fails.
-pub fn read_audio(source: &[u8], transform: &AudioTransform, out: &mut [f32]) -> Result<()> {
+/// Validates stereo audio transform extents and output buffer length, returning
+/// `(window_samples, out_samples)`.
+fn validate_audio_transform(transform: &AudioTransform, out_len: usize) -> Result<(usize, usize)> {
     let out_samples = transform.samples.checked_mul(2).ok_or_else(|| {
         Error::Invalid(format!(
             "a condition track's transform of {} samples exceeds the host's address space",
             transform.samples
         ))
     })?;
-    if out.len() != out_samples {
+    if out_len != out_samples {
         return Err(Error::Invalid(
             "a condition track's rows disagree with its transform".to_owned(),
         ));
@@ -336,22 +328,33 @@ pub fn read_audio(source: &[u8], transform: &AudioTransform, out: &mut [f32]) ->
             transform.source_samples
         ))
     })?;
+    Ok((window_samples, out_samples))
+}
 
+/// Decodes an audio track's kept samples at the model's rate.
+///
+/// `source` holds the container's encoded bytes; its first audio stream is read
+/// at `transform.native_rate`. The `source_samples` native samples from `start` are
+/// kept, a mono track is duplicated to stereo, and one resample brings the
+/// track to `rate`. Writes `[samples, 2]` float32, sample-major.
+///
+/// # Errors
+///
+/// [`crate::Error::Invalid`] when the transform's extent cannot be addressed, the
+/// track has no audio stream, another rate, unsupported channel count, too few
+/// samples, or resamples to another count; [`crate::Error::Codec`] when decoding
+/// fails.
+pub fn read_audio(source: &[u8], transform: &AudioTransform, out: &mut [f32]) -> Result<()> {
     #[cfg(feature = "ffmpeg")]
     {
-        read_audio_ffmpeg(
-            source,
-            transform,
-            out,
-            window_samples,
-            out_samples,
-            &crate::limits::ChildLimits::for_host(),
-        )
+        let limits = ChildLimits::for_host();
+        let deadline = CallDeadline::after(limits.call_deadline);
+        read_audio_with_limits(source, transform, out, &limits, deadline)
     }
     #[cfg(not(feature = "ffmpeg"))]
     {
         use proto::media::ArtifactMedia as _;
-        let _ = window_samples;
+        validate_audio_transform(transform, out.len())?;
         let mapped = crate::subprocess::shared_client().read_audio(source, *transform)?;
         let raw = mapped.bytes();
         let expected_bytes = out.len().checked_mul(size_of::<f32>()).ok_or_else(|| {
@@ -393,19 +396,20 @@ pub fn read_audio(source: &[u8], transform: &AudioTransform, out: &mut [f32]) ->
 /// [`crate::Error::Codec`] when the video cannot be demuxed or decoded.
 pub fn read_video(source: &std::fs::File, clip: &VideoClip, out: &mut [u8]) -> Result<()> {
     let limits = ChildLimits::for_host();
-    let (_, expected) = clip_bytes(clip, limits.output_bytes)?;
-    if out.len() != expected {
-        return Err(Error::Invalid(
-            "a reference video's rows disagree with its clip".to_owned(),
-        ));
-    }
     #[cfg(feature = "ffmpeg")]
     {
-        read_video_with_limits(source, clip, out, &limits)
+        let deadline = CallDeadline::after(limits.call_deadline);
+        read_video_with_limits(source, clip, out, &limits, deadline)
     }
     #[cfg(not(feature = "ffmpeg"))]
     {
         use proto::media::ArtifactMedia as _;
+        let expected = clip_bytes(clip, limits.output_bytes)?;
+        if out.len() != expected {
+            return Err(Error::Invalid(
+                "a reference video's rows disagree with its clip".to_owned(),
+            ));
+        }
         let mapped = crate::subprocess::shared_client().read_video_file(source, *clip)?;
         if mapped.bytes().len() != expected {
             return Err(Error::Invalid(format!(
@@ -423,46 +427,25 @@ pub(crate) fn read_audio_with_limits(
     source: &[u8],
     transform: &AudioTransform,
     out: &mut [f32],
-    limits: &crate::limits::ChildLimits,
+    limits: &ChildLimits,
+    deadline: CallDeadline,
 ) -> Result<()> {
-    let out_samples = transform.samples.checked_mul(2).ok_or_else(|| {
-        Error::Invalid(format!(
-            "a condition track of {} samples exceeds the host's address space",
-            transform.samples
-        ))
-    })?;
-    if out.len() != out_samples {
-        return Err(Error::Invalid(
-            "a condition track's rows disagree with its transform".to_owned(),
-        ));
-    }
-    let window_samples = transform.source_samples.checked_mul(2).ok_or_else(|| {
-        Error::Invalid(format!(
-            "a condition track's transform of {} samples exceeds the host's address space",
-            transform.source_samples
-        ))
-    })?;
-    read_audio_ffmpeg(source, transform, out, window_samples, out_samples, limits)
-}
-
-#[cfg(feature = "ffmpeg")]
-fn read_audio_ffmpeg(
-    source: &[u8],
-    transform: &AudioTransform,
-    out: &mut [f32],
-    window_samples: usize,
-    out_samples: usize,
-    limits: &crate::limits::ChildLimits,
-) -> Result<()> {
-    let decoded = ffi::decode_audio(source, limits)?;
+    let (window_samples, out_samples) = validate_audio_transform(transform, out.len())?;
+    let decoded = ffi::decode_audio(source, limits, deadline)?;
     if decoded.rate != transform.native_rate {
         return Err(Error::Invalid(format!(
             "an audio track decodes at {} Hz, its transform states {} Hz",
             decoded.rate, transform.native_rate
         )));
     }
+    if !(1..=2).contains(&decoded.channels) {
+        return Err(Error::Invalid(format!(
+            "an audio track has {} channels; only mono and stereo are supported",
+            decoded.channels
+        )));
+    }
     let stop = transform.start.checked_add(transform.source_samples);
-    if stop.is_none_or(|stop| stop > decoded.samples) || !(1..=2).contains(&decoded.channels) {
+    if stop.is_none_or(|stop| stop > decoded.samples) {
         return Err(Error::Invalid(
             "an audio track holds fewer samples than its transform keeps".to_owned(),
         ));
@@ -487,6 +470,7 @@ fn read_audio_ffmpeg(
             transform.native_rate,
             transform.rate,
             limits.output_bytes,
+            deadline,
         )?
     } else {
         planar
@@ -510,23 +494,16 @@ pub(crate) fn read_video_with_limits(
     source: &std::fs::File,
     clip: &VideoClip,
     out: &mut [u8],
-    limits: &crate::limits::ChildLimits,
+    limits: &ChildLimits,
+    deadline: CallDeadline,
 ) -> Result<()> {
-    let (_, expected) = clip_bytes(clip, limits.output_bytes)?;
+    let expected = clip_bytes(clip, limits.output_bytes)?;
     if out.len() != expected {
         return Err(Error::Invalid(
             "a reference video's rows disagree with its clip".to_owned(),
         ));
     }
-    let decoded = ffi::decode_video(
-        source,
-        clip.frame_rate,
-        clip.start_frame,
-        clip.frames,
-        clip.resolution,
-        out,
-        limits,
-    )?;
+    let decoded = ffi::decode_video(source, clip, out, limits, deadline)?;
     if decoded != clip.frames {
         return Err(Error::Invalid(format!(
             "a reference video decoded to {decoded} frames, its clip states {}",

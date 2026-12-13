@@ -288,7 +288,7 @@ pub(crate) fn lanczos_resize_in_pool(
     }
     let max_bytes = limits.output_bytes;
     let exec = Execution {
-        threads: limits.effective_threads(),
+        threads: limits.decoder_threads.get(),
         pool,
     };
     let input = elements_within::<u8>("an RGB24 image", &[width, height, 3], max_bytes)?;

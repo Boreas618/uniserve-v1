@@ -124,6 +124,39 @@ fn audio_refuses_a_track_at_another_rate_or_with_fewer_samples() {
         read_audio(&media, &AUDIO, &mut short),
         Err(Error::Invalid(_))
     ));
+
+    // A 3-channel WAV must be rejected as an unsupported channel count, not as "fewer samples".
+    let samples = 1_000usize;
+    let channels = 3u16;
+    let data_bytes = u32::try_from(samples * usize::from(channels) * 2).unwrap();
+    let mut tri = Vec::with_capacity(44 + data_bytes as usize);
+    tri.extend_from_slice(b"RIFF");
+    tri.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    tri.extend_from_slice(b"WAVEfmt ");
+    tri.extend_from_slice(&16u32.to_le_bytes());
+    tri.extend_from_slice(&1u16.to_le_bytes());
+    tri.extend_from_slice(&channels.to_le_bytes());
+    tri.extend_from_slice(&44_100u32.to_le_bytes());
+    tri.extend_from_slice(&(44_100u32 * u32::from(channels) * 2).to_le_bytes());
+    tri.extend_from_slice(&(channels * 2).to_le_bytes());
+    tri.extend_from_slice(&16u16.to_le_bytes());
+    tri.extend_from_slice(b"data");
+    tri.extend_from_slice(&data_bytes.to_le_bytes());
+    tri.resize(44 + data_bytes as usize, 0);
+    let err = read_audio(&tri, &AUDIO, &mut out).unwrap_err();
+    match err {
+        Error::Invalid(message) => {
+            assert!(
+                !message.contains("fewer samples"),
+                "3-channel audio must not misreport sample shortage: {message}"
+            );
+            assert!(
+                message.contains("channel"),
+                "expected channel-count error message, got: {message}"
+            );
+        }
+        other => panic!("expected Error::Invalid for 3-channel audio, got {other:?}"),
+    }
 }
 
 /// The samples of [`crate::stereo_wav`] in a Sun AU file: a container FFmpeg reads, but none of the

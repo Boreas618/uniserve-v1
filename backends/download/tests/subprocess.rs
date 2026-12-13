@@ -73,6 +73,8 @@ fn subprocess_records_exit_reason_on_bad_startup_arguments() {
     command
         .arg("--channel")
         .arg("999999")
+        .arg(LIFELINE_OPTION)
+        .arg("999998")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

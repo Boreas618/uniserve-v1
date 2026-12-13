@@ -8,17 +8,29 @@
 
 use crate::codec;
 #[cfg(feature = "ffmpeg")]
-use crate::ffi;
+use crate::ffi::{self, ShimBuffer};
 #[cfg(feature = "ffmpeg")]
-use crate::limits::ChildLimits;
+use crate::limits::{CallDeadline, ChildLimits};
 #[cfg(not(feature = "ffmpeg"))]
-use crate::subprocess::{Client, shared_client};
+use crate::subprocess::{ContainerLease, shared_client};
 use crate::{Error, Result};
 
-/// Fixed per-child container slot ID used when each [`Mp4Muxer`] owns its own dedicated
-/// `hlse-media` child process.
-#[cfg(not(feature = "ffmpeg"))]
-const CONTAINER_SLOT_ID: u64 = 1;
+/// Validates muxer video and audio rates and returns the one-frame silence sample count.
+fn validate_mux_rates(frame_rate: u32, audio_rate: u32) -> Result<usize> {
+    if frame_rate < 1 || audio_rate < 1 {
+        return Err(Error::invalid(
+            "media mux dimensions and rates must be positive",
+        ));
+    }
+    // The template's duration is one video frame, rounded half to even.
+    let samples = codec::audio_samples(1, frame_rate, audio_rate);
+    if samples < 1 {
+        return Err(Error::invalid(
+            "audio track length and rate must be positive",
+        ));
+    }
+    Ok(samples)
+}
 
 /// An MP4 being assembled from encoded units and one audio track.
 ///
@@ -28,15 +40,15 @@ const CONTAINER_SLOT_ID: u64 = 1;
 /// one unit's packets by the offset it is given and returns where the unit
 /// ends, the offset of the unit that follows.
 ///
-/// Without the `ffmpeg` feature, each [`Mp4Muxer`] owns its own isolated `hlse-media` child
-/// handle rather than multiplexing onto a shared global session child: a slow or crashing muxer
-/// never blocks or invalidates concurrent requests, and dropping a failed muxer never spawns a
-/// fresh child just to send `CloseContainer`.
+/// Without the `ffmpeg` feature, each [`Mp4Muxer`] leases a pooled `hlse-media` child from
+/// [`crate::subprocess::SupervisedClient`] (counted against `ChildLimits::max_processes`): a slow
+/// or crashing muxer never blocks or invalidates concurrent requests, and dropping a failed muxer
+/// releases its pool slot cleanly without spawning a child.
 pub struct Mp4Muxer {
     #[cfg(feature = "ffmpeg")]
     muxer: ffi::OpenMuxer,
     #[cfg(not(feature = "ffmpeg"))]
-    client: Option<Client>,
+    lease: Option<ContainerLease>,
     #[cfg(not(feature = "ffmpeg"))]
     active: bool,
 }
@@ -54,38 +66,28 @@ impl Mp4Muxer {
     pub fn open(first_unit: &[u8], frame_rate: u32, audio_rate: u32) -> Result<Self> {
         #[cfg(feature = "ffmpeg")]
         {
-            Self::open_with_limits(first_unit, frame_rate, audio_rate, &ChildLimits::for_host())
+            let limits = ChildLimits::for_host();
+            let deadline = CallDeadline::after(limits.call_deadline);
+            Self::open_with_limits(first_unit, frame_rate, audio_rate, &limits, deadline)
         }
         #[cfg(not(feature = "ffmpeg"))]
         {
-            if frame_rate < 1 || audio_rate < 1 {
-                return Err(Error::invalid(
-                    "media mux dimensions and rates must be positive",
-                ));
-            }
-            // The template's duration is one video frame, rounded half to even.
-            let samples = codec::audio_samples(1, frame_rate, audio_rate);
-            if samples < 1 {
-                return Err(Error::invalid(
-                    "audio track length and rate must be positive",
-                ));
-            }
-            let mut client = shared_client().take_container_client()?;
-            match client.open_container_transport(
-                CONTAINER_SLOT_ID,
-                first_unit,
-                frame_rate,
-                audio_rate,
-            ) {
-                Ok(Ok(())) => Ok(Self {
-                    client: Some(client),
+            validate_mux_rates(frame_rate, audio_rate)?;
+            let mut lease = shared_client().checkout_container()?;
+            let result = lease
+                .client_mut()?
+                .open_container(first_unit, frame_rate, audio_rate);
+            match result {
+                Ok(()) => Ok(Self {
+                    lease: Some(lease),
                     active: true,
                 }),
-                Ok(Err(domain_error)) => {
-                    shared_client().return_container_client(client);
-                    Err(domain_error)
+                Err(error) => {
+                    if lease.is_client_healthy() {
+                        lease.mark_healthy();
+                    }
+                    Err(error)
                 }
-                Err(transport_error) => Err(transport_error),
             }
         }
     }
@@ -96,22 +98,13 @@ impl Mp4Muxer {
         frame_rate: u32,
         audio_rate: u32,
         limits: &ChildLimits,
+        deadline: CallDeadline,
     ) -> Result<Self> {
-        if frame_rate < 1 || audio_rate < 1 {
-            return Err(Error::invalid(
-                "media mux dimensions and rates must be positive",
-            ));
-        }
-        let samples = codec::audio_samples(1, frame_rate, audio_rate);
-        if samples < 1 {
-            return Err(Error::invalid(
-                "audio track length and rate must be positive",
-            ));
-        }
+        let samples = validate_mux_rates(frame_rate, audio_rate)?;
         let silence = vec![0i16; samples * codec::PCM_CHANNELS as usize];
         let audio_template =
-            codec::encode_audio_track_with_limits(&silence, samples, audio_rate, limits)?;
-        let muxer = ffi::OpenMuxer::open(first_unit, &audio_template, limits)?;
+            codec::encode_audio_track_shim(&silence, samples, audio_rate, limits, deadline)?;
+        let muxer = ffi::OpenMuxer::open(first_unit, audio_template.as_slice(), limits, deadline)?;
         Ok(Self { muxer })
     }
 
@@ -127,35 +120,34 @@ impl Mp4Muxer {
     pub fn append(&mut self, unit: &[u8], offset: i64) -> Result<i64> {
         #[cfg(feature = "ffmpeg")]
         {
-            self.append_with_limits(unit, offset, &ChildLimits::for_host())
+            let deadline = CallDeadline::after(ChildLimits::for_host().call_deadline);
+            self.append_with_deadline(unit, offset, deadline)
         }
         #[cfg(not(feature = "ffmpeg"))]
         {
-            let Some(client) = self.client.as_mut() else {
+            let Some(lease) = self.lease.as_mut() else {
                 return Err(Error::Codec(
                     "media muxer child process is no longer available".to_owned(),
                 ));
             };
-            match client.append_container_transport(CONTAINER_SLOT_ID, unit, offset) {
-                Ok(domain_result) => domain_result,
-                Err(transport_error) => {
-                    // Transport failed and `client` was ended; drop it now so Drop never spawns.
-                    self.active = false;
-                    self.client = None;
-                    Err(transport_error)
-                }
+            let result = lease.client_mut()?.append_container(unit, offset);
+            if result.is_err() && !lease.is_client_healthy() {
+                // Transport failed and the child was ended; release the pool slot immediately.
+                self.active = false;
+                self.lease = None;
             }
+            result
         }
     }
 
     #[cfg(feature = "ffmpeg")]
-    pub(crate) fn append_with_limits(
+    pub(crate) fn append_with_deadline(
         &mut self,
         unit: &[u8],
         offset: i64,
-        limits: &ChildLimits,
+        deadline: CallDeadline,
     ) -> Result<i64> {
-        self.muxer.append(unit, offset, limits)
+        self.muxer.append(unit, offset, deadline)
     }
 
     /// Muxes the encoded audio track and closes the container.
@@ -166,59 +158,63 @@ impl Mp4Muxer {
     ///
     /// [`crate::Error::Invalid`] when the track has no audio or the container
     /// came out empty; [`crate::Error::Codec`] when demuxing or muxing fails.
-    pub fn finish(mut self, audio: &[u8]) -> Result<Vec<u8>> {
+    pub fn finish(self, audio: &[u8]) -> Result<Vec<u8>> {
         #[cfg(feature = "ffmpeg")]
         {
-            let _ = &mut self;
-            self.finish_with_limits(audio, &ChildLimits::for_host())
+            let deadline = CallDeadline::after(ChildLimits::for_host().call_deadline);
+            self.finish_shim(audio, deadline).map(ShimBuffer::into_vec)
         }
         #[cfg(not(feature = "ffmpeg"))]
         {
             use proto::media::ArtifactMedia as _;
-            self.active = false;
-            let Some(mut client) = self.client.take() else {
+            let mut this = self;
+            this.active = false;
+            let Some(mut lease) = this.lease.take() else {
                 return Err(Error::Codec(
                     "media muxer child process is no longer available".to_owned(),
                 ));
             };
-            match client.finish_container_transport(CONTAINER_SLOT_ID, audio) {
-                Ok(Ok(mapped)) => {
-                    let bytes = mapped.bytes().to_vec();
-                    shared_client().return_container_client(client);
-                    if bytes.is_empty() {
-                        return Err(Error::invalid("media mux produced an empty container"));
-                    }
-                    Ok(bytes)
-                }
-                Ok(Err(domain_error)) => {
-                    shared_client().return_container_client(client);
-                    Err(domain_error)
-                }
-                Err(transport_error) => Err(transport_error),
+            let result = lease.client_mut()?.finish_container(audio);
+            if lease.is_client_healthy() {
+                lease.mark_healthy();
             }
+            let mapped = result?;
+            let bytes = mapped.bytes().to_vec();
+            if bytes.is_empty() {
+                return Err(Error::invalid("media mux produced an empty container"));
+            }
+            Ok(bytes)
         }
     }
 
     #[cfg(feature = "ffmpeg")]
-    pub(crate) fn finish_with_limits(self, audio: &[u8], limits: &ChildLimits) -> Result<Vec<u8>> {
-        let bytes = self.muxer.finish(audio, limits)?;
-        if bytes.is_empty() {
+    pub(crate) fn finish_shim(
+        self,
+        audio: &[u8],
+        deadline: CallDeadline,
+    ) -> Result<ShimBuffer<u8>> {
+        let buffer = self.muxer.finish(audio, deadline)?;
+        if buffer.as_slice().is_empty() {
             return Err(Error::invalid("media mux produced an empty container"));
         }
-        Ok(bytes)
+        Ok(buffer)
     }
 }
 
 #[cfg(not(feature = "ffmpeg"))]
 impl Drop for Mp4Muxer {
     fn drop(&mut self) {
-        if let Some(mut client) = self.client.take()
+        if let Some(mut lease) = self.lease.take()
             && self.active
-            && client.is_alive()
+            && lease.is_client_healthy()
         {
             self.active = false;
-            if client.close_container(CONTAINER_SLOT_ID).is_ok() {
-                shared_client().return_container_client(client);
+            if let Ok(client) = lease.client_mut()
+                && client.is_alive()
+                && client.close_container().is_ok()
+                && client.is_healthy()
+            {
+                lease.mark_healthy();
             }
         }
     }

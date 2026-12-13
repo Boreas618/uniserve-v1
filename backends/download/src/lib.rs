@@ -14,6 +14,9 @@ pub use error::{Error, Result};
 pub use hub::{Hub, HubAsset, HubSettings, RetryConfig, Snapshot};
 pub use protocol::Service;
 
+/// `User-Agent` header sent by every HTTP client in this crate.
+pub(crate) const USER_AGENT: &str = concat!("hlse-download/", env!("CARGO_PKG_VERSION"));
+
 /// Monotonic byte/stage progress counter shared between an in-flight download or media fetch and
 /// the protocol heartbeat loop.
 ///
