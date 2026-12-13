@@ -678,10 +678,11 @@ impl ExclusiveStorage for StorageClient {
             return Ok(());
         }
 
-        // Validate retained segment epochs before allocating any local segments or touching CUDA
-        // so fresh `Allocate`/`Put` calls can never publish under a predecessor epoch and collide
-        // with a still-retained exclusive tensor (`ExclusivePutExists`).
+        // Validate retained segment epochs and intra-batch ordinal uniqueness before allocating
+        // any local segments or touching CUDA so fresh `Allocate`/`Put` calls can never publish
+        // under a predecessor epoch or duplicate an ordinal (`ExclusivePutExists` / `Repeated`).
         for &(config, _) in restores {
+            let mut batch_ordinals = BTreeSet::new();
             for &part_idx in segments {
                 let part = config.parts.get(part_idx).ok_or_else(|| {
                     Error::Invariant(format!(
@@ -698,6 +699,13 @@ impl ExclusiveStorage for StorageClient {
                         "refusing to publish fresh segment {} (part {part_idx}, ordinal {}) \
                          under foreign epoch {} from epoch {}",
                         config.name, part.segment.ordinal, part.segment.epoch, self.inner.epoch
+                    )));
+                }
+                if !batch_ordinals.insert((part.column, part.segment.ordinal)) {
+                    return Err(Error::Invariant(format!(
+                        "refusing to publish duplicate segment {}#{} / ordinal {} (part \
+                         {part_idx}) within one restore batch in epoch {}",
+                        config.name, part.column, part.segment.ordinal, self.inner.epoch
                     )));
                 }
             }
@@ -739,6 +747,21 @@ impl ExclusiveStorage for StorageClient {
         }
         if !requests.is_empty() {
             self.wait_in_flight_releases();
+            // After all deferred releases finish, `local.taken` holds the exact set of exclusive
+            // keys still retained by this rank; refuse any collision before issuing `Allocate`/`Put`
+            // so Storage Server never sees an invalid `ExclusivePutExists`.
+            let local = lock(&self.inner.local);
+            for &(plane_idx, part_idx, key) in &requests {
+                if local.taken.contains(&key) {
+                    let (config, _) = restores[plane_idx];
+                    let part = &config.parts[part_idx];
+                    return Err(Error::Invariant(format!(
+                        "refusing to publish already-retained segment {}#{}/{} (part {part_idx}, \
+                         epoch {})",
+                        config.name, part.column, part.segment.ordinal, part.segment.epoch
+                    )));
+                }
+            }
         }
         self.create_and_publish_segments(background, restores, &requests)?;
 

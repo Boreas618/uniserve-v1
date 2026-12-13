@@ -855,7 +855,16 @@ impl WeightBinding {
                             platform::reclaim::relaxed(|| {
                                 restore.run(background, &*client, &stream)
                             })?;
-                            return Ok(Some((cache, client, gauge, Some(restore))));
+                            let segment_keys = match restore.segment_keys(&*client) {
+                                Ok(keys) => keys,
+                                Err(error) => {
+                                    let _ = platform::reclaim::relaxed(|| {
+                                        restore.rollback(background, &*client)
+                                    });
+                                    return Err(error);
+                                }
+                            };
+                            return Ok(Some((cache, client, gauge, Some((restore, segment_keys)))));
                         }
                         Ok(Some((cache, client, gauge, None)))
                     })
@@ -880,7 +889,7 @@ impl WeightBinding {
                 let handles: Vec<_> = staged
                     .into_iter()
                     .filter_map(|entry| match entry {
-                        Some((_, client, _, Some(restore))) => Some((client, restore)),
+                        Some((_, client, _, Some((restore, _)))) => Some((client, restore)),
                         _ => None,
                     })
                     .map(|(client, restore)| {
@@ -930,15 +939,19 @@ impl WeightBinding {
                         let Some((cache, client, gauge, restore)) = entry else {
                             return Ok(None);
                         };
-                        if let Some(restore) = restore {
+                        if let Some((restore, segment_keys)) = restore {
                             let held = restore.count();
                             let parked = restore.parked();
                             let part_indices = restore.part_indices().to_vec();
                             let table = {
                                 let mut cache = lock(&cache);
-                                if let Err(error) =
-                                    cache.commit_wake(region, held, parked, Some(&part_indices))
-                                {
+                                if let Err(error) = cache.commit_wake(
+                                    region,
+                                    held,
+                                    parked,
+                                    Some(&part_indices),
+                                    Some(&segment_keys),
+                                ) {
                                     drop(cache);
                                     let _ = platform::reclaim::relaxed(|| {
                                         restore.rollback(background, &*client)
