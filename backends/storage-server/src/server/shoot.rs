@@ -14,7 +14,10 @@
 //! The same evidence closes the session of an engine that is gone
 //! ([`super::sessions`]): the server follows its processes without killing
 //! them ([`ShootDowns::follow`]), and a process is out once it has exited
-//! and no GPU lists it. The deadline then runs from its exit.
+//! and no GPU lists it. Both waiting for exit and waiting for GPU departure
+//! are bounded by `storage_config.shoot_down_s`: the deadline starts when the
+//! follow begins and resets on exit so a wedged or live shared process never
+//! blocks handover indefinitely.
 //!
 //! Each fence and follow is an output of the server's ledger ([`Kill`], [`Close`]), which the
 //! shoot-down holds until it ends and then consumes to report the end: the ledger alone records
@@ -23,6 +26,7 @@
 //! Processes are identified by their pidfd, never by a process id alone, so
 //! a reused id is never mistaken for a process that was shot down.
 
+use std::collections::BTreeSet;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -49,8 +53,8 @@ struct ProcessWatch {
     pidfd: Arc<OwnedFd>,
     gpus: Vec<[u8; 16]>,
     exited: bool,
-    /// When the process was killed, or for a process followed when it was seen to exit: the
-    /// deadline runs from then.
+    /// When the process was killed, or for a followed process when the follow began (reset to
+    /// exit time once the process exits so the GPU departure window gets its full deadline).
     started: Instant,
     /// Whether the server killed the process, or only follows it.
     killed: bool,
@@ -80,11 +84,29 @@ impl ProcessWatch {
         }
     }
 
-    /// Whether the watch waits on something no descriptor signals: NVML, or its deadline. A
-    /// process followed that has not exited waits on its pidfd.
-    fn polling(&self) -> bool {
-        self.end.is_none() && (self.killed || self.exited)
+    /// How long until this watch next needs a timer wakeup (`None` once ended).
+    ///
+    /// Killed or already-exited watches poll NVML / session members at [`NVML_PERIOD`]; an
+    /// unexited followed process waits on its pidfd with a single timer wakeup at `deadline` so
+    /// idle follows incur zero periodic polling while still bounding exit wait.
+    fn next_poll_delay(&self, deadline: Duration, now: Instant) -> Option<Duration> {
+        if self.end.is_some() {
+            return None;
+        }
+        if self.killed || self.exited {
+            return Some(NVML_PERIOD);
+        }
+        Some(deadline.saturating_sub(now.saturating_duration_since(self.started)))
     }
+}
+
+/// Non-blocking check whether the process behind `pidfd` has already exited (`POLLIN` ready).
+pub(super) fn pidfd_exited(pidfd: BorrowedFd<'_>) -> bool {
+    let mut fd = [PollFd::from_borrowed_fd(pidfd, PollFlags::IN)];
+    matches!(
+        poll(&mut fd, Some(&rustix::time::Timespec::default())),
+        Ok(count) if count > 0
+    )
 }
 
 /// A fence the ledger asked for: its process, and the output its end answers.
@@ -154,10 +176,11 @@ impl ShootDowns {
     }
 
     /// Applies the shoot-down deadline from `settings` to every shoot-down from now on, counted
-    /// from when its process was killed or seen to exit: the next check of one that runs reads it
-    /// too.
+    /// from when its process was killed, followed, or seen to exit: the next check of one that
+    /// runs reads it too.
     pub(super) fn configure(&mut self, settings: &::storage::ServerSettings) {
         self.deadline = settings.shoot_down();
+        self.rearm();
     }
 
     /// Kills the process behind `pidfd`, the one `kill` names, with its process group, and
@@ -181,16 +204,18 @@ impl ShootDowns {
         self.rearm();
     }
 
-    /// Follows `processes`, without killing them, until each has exited and left `gpus`; their
-    /// end answers `close`.
+    /// Follows `processes` (deduplicated by OS PID), without killing them, until each has exited
+    /// and left `gpus`; their end answers `close`.
     pub(super) fn follow(
         &mut self,
         close: Close,
         processes: Vec<(i32, Arc<OwnedFd>)>,
         gpus: Vec<[u8; 16]>,
     ) {
+        let mut seen = BTreeSet::new();
         let processes = processes
             .into_iter()
+            .filter(|(pid, _)| seen.insert(*pid))
             .map(|(pid, pidfd)| ProcessWatch::new(pid, pidfd, gpus.clone(), false))
             .collect();
         self.follows.push(Follow { close, processes });
@@ -213,21 +238,29 @@ impl ShootDowns {
             .collect()
     }
 
-    /// The timer the loop waits on while a shoot-down waits on NVML or its deadline: readable
-    /// when it is to be asked again ([`Self::advance`]).
+    /// The timer the loop waits on while any shoot-down or follow is active: readable when the
+    /// next NVML check or exit/departure deadline arrives ([`Self::advance`]).
     pub(super) fn timer(&self) -> Option<BorrowedFd<'_>> {
         self.watched()
-            .any(ProcessWatch::polling)
+            .any(|watched| watched.end.is_none())
             .then(|| self.timer.as_fd())
     }
 
-    /// Arms the timer while a shoot-down waits on NVML or its deadline, so the loop asks again.
+    /// Arms the timer for the earliest active watch delay, or disarms it once all watches end.
     fn rearm(&mut self) {
         let _ = self.timer.fired();
-        if self.watched().any(ProcessWatch::polling)
-            && let Err(error) = self.timer.arm(NVML_PERIOD)
-        {
-            tracing::error!(%error, "the shoot-downs' next question cannot be scheduled");
+        let now = Instant::now();
+        let delay = self
+            .watched()
+            .filter_map(|watched| watched.next_poll_delay(self.deadline, now))
+            .min();
+        match delay {
+            Some(delay) => {
+                if let Err(error) = self.timer.arm(delay) {
+                    tracing::error!(%error, "the shoot-downs' next question cannot be scheduled");
+                }
+            }
+            None => self.timer.disarm(),
         }
     }
 
@@ -290,11 +323,7 @@ fn step(watched: &mut ProcessWatch, deadline: Duration, nvml: &mut Option<Nvml>)
         return;
     }
     if !watched.exited {
-        let mut fd = [PollFd::new(watched.pidfd.as_ref(), PollFlags::IN)];
-        watched.exited = matches!(
-            poll(&mut fd, Some(&rustix::time::Timespec::default())),
-            Ok(count) if count > 0
-        );
+        watched.exited = pidfd_exited(watched.pidfd.as_fd());
         if watched.exited && !watched.killed {
             watched.started = Instant::now();
         }
@@ -335,12 +364,30 @@ fn step(watched: &mut ProcessWatch, deadline: Duration, nvml: &mut Option<Nvml>)
             "a process is out"
         );
         watched.end = Some(true);
-    } else if (watched.killed || watched.exited) && watched.started.elapsed() > deadline {
-        tracing::error!(
-            pid = watched.pid,
-            exited = watched.exited,
-            "a process did not leave its GPU; the GPU needs a reset"
-        );
+    } else if watched.started.elapsed() >= deadline {
+        if watched.exited {
+            tracing::error!(
+                pid = watched.pid,
+                exited = true,
+                killed = watched.killed,
+                "a process did not leave its GPU; the GPU needs a reset"
+            );
+        } else if watched.killed {
+            tracing::error!(
+                pid = watched.pid,
+                exited = false,
+                killed = true,
+                "a shot-down process did not exit by its deadline; the GPU needs a reset"
+            );
+        } else {
+            tracing::error!(
+                pid = watched.pid,
+                exited = false,
+                killed = false,
+                "a followed process did not exit by its shoot-down deadline; ending the follow \
+                 and keeping its session quarantined"
+            );
+        }
         watched.end = Some(false);
     }
 }
@@ -680,5 +727,77 @@ mod tests {
         assert_eq!(ended.len(), 1);
         assert!(matches!(ended[0], Ended::Follow(_, false)));
         assert!(shoot_downs.is_empty());
+    }
+
+    /// A non-exiting followed process must be bounded by `shoot_downs.deadline`, deduplicate
+    /// repeated `(pid, pidfd)` entries, arm the shoot-down timer, end as `Ended::Follow(_, false)`,
+    /// and empty `ShootDowns` so live handover can proceed.
+    #[test]
+    fn non_exiting_followed_process_times_out_and_empties_shootdowns() {
+        let own_pid = rustix::process::getpid();
+        let pidfd = Arc::new(
+            rustix::process::pidfd_open(own_pid, rustix::process::PidfdFlags::empty()).unwrap(),
+        );
+        let raw_pid = own_pid.as_raw_nonzero().get();
+
+        let mut shoot_downs = ShootDowns::new(Duration::from_millis(40)).unwrap();
+        shoot_downs.follow(
+            close_of_a_session(),
+            vec![
+                (raw_pid, Arc::clone(&pidfd)),
+                (raw_pid, Arc::clone(&pidfd)),
+                (raw_pid, pidfd),
+            ],
+            Vec::new(),
+        );
+        assert_eq!(shoot_downs.follows.len(), 1);
+        assert_eq!(
+            shoot_downs.follows[0].processes.len(),
+            1,
+            "duplicate PIDs for the same OS process must be deduplicated"
+        );
+        let timer = shoot_downs
+            .timer()
+            .expect("unexited follow must arm the shoot-down timer for its exit deadline");
+
+        // Wait on the timerfd until the exit deadline expires.
+        let mut fds = [PollFd::from_borrowed_fd(timer, PollFlags::IN)];
+        let ready = poll(
+            &mut fds,
+            Some(&rustix::time::Timespec {
+                tv_sec: 2,
+                tv_nsec: 0,
+            }),
+        )
+        .unwrap();
+        assert!(ready > 0, "follow exit deadline timer did not fire");
+
+        let ended = shoot_downs.advance();
+        assert_eq!(ended.len(), 1);
+        assert!(matches!(ended[0], Ended::Follow(_, false)));
+        assert!(shoot_downs.is_empty());
+        assert!(shoot_downs.timer().is_none());
+    }
+
+    /// A standalone followed process that exits cleanly before its deadline still completes as
+    /// `Ended::Follow(_, true)` and empties `ShootDowns`.
+    #[test]
+    fn exiting_followed_process_completes_as_out_and_empties_shootdowns() {
+        let mut child = Command::new("/bin/true").spawn().unwrap();
+        let raw_pid = child.id().cast_signed();
+        let pid = rustix::process::Pid::from_child(&child);
+        let pidfd = Arc::new(
+            rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).unwrap(),
+        );
+        let _ = child.wait().unwrap();
+
+        let mut shoot_downs = ShootDowns::new(Duration::from_secs(5)).unwrap();
+        shoot_downs.follow(close_of_a_session(), vec![(raw_pid, pidfd)], Vec::new());
+
+        let ended = shoot_downs.advance();
+        assert_eq!(ended.len(), 1);
+        assert!(matches!(ended[0], Ended::Follow(_, true)));
+        assert!(shoot_downs.is_empty());
+        assert!(shoot_downs.timer().is_none());
     }
 }
