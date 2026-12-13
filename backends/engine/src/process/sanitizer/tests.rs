@@ -1715,7 +1715,7 @@ fn lazy_b2_skips_only_on_exact_zero_match_and_runs_full_calibration_on_divergenc
 
 #[test]
 fn pre_resolved_toolchain_roundtrip_rebuilds_exact_identities() {
-    let mut original: builder::Toolchain = serde_json::from_value(serde_json::json!({
+    let original: builder::Toolchain = serde_json::from_value(serde_json::json!({
         "interpreter": "/opt/hlse/.venv/bin/python",
         "driver": "driver-digest",
         "drivers": {
@@ -1732,16 +1732,14 @@ fn pre_resolved_toolchain_roundtrip_rebuilds_exact_identities() {
         "installed": "installed-digest"
     }))
     .unwrap();
-    original.rebuild_identities();
     assert!(!original.identity().is_empty());
 
     let encoded = service::msgpack::encode(&original).unwrap();
-    let mut decoded: builder::Toolchain = service::msgpack::decode(&encoded).unwrap();
+    let decoded: builder::Toolchain = service::msgpack::decode(&encoded).unwrap();
     assert!(
-        decoded.identity().is_empty(),
-        "identities are skipped on wire and recomputed on receipt"
+        !decoded.identity().is_empty(),
+        "identities are recomputed automatically upon deserialization"
     );
-    decoded.rebuild_identities();
     assert_eq!(decoded.identities(), original.identities());
 }
 
