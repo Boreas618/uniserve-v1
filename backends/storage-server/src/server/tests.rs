@@ -1149,3 +1149,313 @@ fn restore_refuses_gpu_without_startup_granularity() {
         "Restore refused on missing granularity must not enqueue ReclaimQueue waiters"
     );
 }
+
+/// Disconnecting a hosted epoch's `Role::Head` without `Request::Close` while a sibling epoch
+/// remains actively connected from the same OS process must quarantine the abandoned session
+/// fail-closed (`SessionLifecycle::Closing`, never freed early) WITHOUT mounting a blocking
+/// `shootdowns.follow`, keeping `ShootDowns::prove_empty()` ready for live handover.
+///
+/// Conversely, when a standalone (or dying, `POLLHUP`) process disconnects its head without
+/// `Request::Close`, `close_session` must deduplicate its PIDs, follow it through `shootdowns`,
+/// and close the session cleanly once the process exits.
+#[test]
+fn hosted_epoch_head_disconnect_quarantines_on_live_sibling_and_follows_dying_process() {
+    use hlse_core::device_storage::{Input, ProcIdentity};
+
+    use super::succession::MustBeEmpty as _;
+
+    let empty_open = |epoch| ::storage::runtime::Open {
+        oldest: ::storage::runtime::VERSIONS.oldest(),
+        newest: Some(::storage::runtime::VERSIONS.newest()),
+        epoch,
+        trial: false,
+        regions: Vec::new(),
+        classes: Vec::new(),
+        trajectory: 0,
+        groups: Vec::new(),
+        schedulers: Vec::new(),
+    };
+
+    // --- Part 1: live shared resident host (sibling epoch still connected and healthy) ---
+    let dir = tempfile::tempdir().unwrap();
+    let (listener, _lock) = bound(&dir.path().join("storage-shared.sock"));
+    let mut server = server_on(listener);
+
+    let dep = server.store.names.deployment_id("model");
+    let scope_id = server.store.names.scope_id(&Scope {
+        deployment: "model".into(),
+        group: "text".into(),
+        rank: 0,
+    });
+    let own_pid = rustix::process::getpid();
+    let raw_pid = own_pid.as_raw_nonzero().get();
+    let pidfd = Arc::new(
+        rustix::process::pidfd_open(own_pid, rustix::process::PidfdFlags::empty()).unwrap(),
+    );
+
+    // Register daemon claimer + live serving epoch 1 (gen 1) + abandoned epoch 2 (gen 2) with
+    // two worker connections, all sharing `raw_pid`.
+    let claimer_id = 1;
+    let serving_head_id = 2;
+    let abandoned_head_id = 3;
+    let worker_a_id = 4;
+    let worker_b_id = 5;
+
+    let _ = server.take(Input::HeadConnect {
+        head: claimer_id,
+        deployment: dep,
+    });
+    let claim_secret = 101_u128;
+    let claim = Claim(claim_secret.to_le_bytes());
+    let _ = server.take(Input::Claim {
+        head: claimer_id,
+        claimant: 0,
+        scopes: vec![scope_id],
+        epoch: 1,
+        retire: Vec::new(),
+        secret: claim_secret,
+    });
+    let _ = server.take(Input::Claim {
+        head: claimer_id,
+        claimant: 0,
+        scopes: vec![scope_id],
+        epoch: 2,
+        retire: Vec::new(),
+        secret: claim_secret,
+    });
+
+    let insert_local =
+        |server: &mut Server, id: u64, role: Role, pid: i32, pidfd: Arc<std::os::fd::OwnedFd>| {
+            let (server_end, client_end) = std::os::unix::net::UnixStream::pair().unwrap();
+            let mut client = super::connections::admit_unix(server_end).unwrap();
+            client.pid = pid;
+            client.pidfd = Some(Arc::clone(&pidfd));
+            client.role = Some(role);
+            server.connections.clients.insert(id, client);
+            server.connections.peers.insert(id, (pid, pidfd));
+            client_end
+        };
+
+    let _serving_peer = insert_local(
+        &mut server,
+        serving_head_id,
+        Role::Head {
+            deployment: "model".into(),
+            epoch: 1,
+            generation: 1,
+            claim: Some(claim),
+        },
+        raw_pid,
+        Arc::clone(&pidfd),
+    );
+    let _abandoned_peer = insert_local(
+        &mut server,
+        abandoned_head_id,
+        Role::Head {
+            deployment: "model".into(),
+            epoch: 2,
+            generation: 2,
+            claim: Some(claim),
+        },
+        raw_pid,
+        Arc::clone(&pidfd),
+    );
+    let scope = Scope {
+        deployment: "model".into(),
+        group: "text".into(),
+        rank: 0,
+    };
+    let _worker_a_peer = insert_local(
+        &mut server,
+        worker_a_id,
+        Role::Worker {
+            scope: scope.clone(),
+            generation: 2,
+            claim,
+            epoch: 2,
+        },
+        raw_pid,
+        Arc::clone(&pidfd),
+    );
+    let _worker_b_peer = insert_local(
+        &mut server,
+        worker_b_id,
+        Role::Worker {
+            scope: scope.clone(),
+            generation: 2,
+            claim,
+            epoch: 2,
+        },
+        raw_pid,
+        Arc::clone(&pidfd),
+    );
+
+    let _ = server.take(Input::HeadConnect {
+        head: serving_head_id,
+        deployment: dep,
+    });
+    let _ = server.take(Input::HeadConnect {
+        head: abandoned_head_id,
+        deployment: dep,
+    });
+    for proc_id in [worker_a_id, worker_b_id] {
+        let _ = server.take(Input::LaunchProc {
+            proc_id,
+            identity: ProcIdentity {
+                deployment: dep,
+                scope: scope_id,
+                generation: 2,
+            },
+            epoch: 2,
+            token: Some(claim_secret),
+        });
+        let _ = server.take(Input::ConnectProc { proc_id });
+    }
+    let _opened = server
+        .open_session(
+            abandoned_head_id,
+            ("model", 2, 2),
+            Some(claim),
+            &empty_open(2),
+        )
+        .expect("epoch 2 session must open cleanly");
+    assert!(
+        server.sessions.session_epochs("model").contains(&2),
+        "opened epoch 2 session must be tracked by Sessions"
+    );
+    assert_eq!(
+        server.sessions.session_head_client("model", 1),
+        Some(abandoned_head_id)
+    );
+
+    // Disconnect epoch 2's head WITHOUT `Request::Close` while epoch 1's head stays live on the
+    // same OS PID.
+    server.disconnect(abandoned_head_id);
+    assert!(
+        server.shootdowns.prove_empty().is_some(),
+        "live shared resident host must NOT mount a blocking shootdowns.follow"
+    );
+    assert!(
+        server.sessions.session_epochs("model").contains(&2),
+        "abandoned session must stay quarantined (Closing), never unsafely freed"
+    );
+    assert_eq!(
+        server.sessions.session_head_client("model", 1),
+        None,
+        "quarantined session must transition out of Open into Closing"
+    );
+
+    // --- Part 2: dying / standalone process (sibling socket already hung up) ---
+    let (listener2, _lock2) = bound(&dir.path().join("storage-standalone.sock"));
+    let mut server2 = server_on(listener2);
+    let dep2 = server2.store.names.deployment_id("model");
+    let scope2 = server2.store.names.scope_id(&scope);
+
+    let mut child = std::process::Command::new("/bin/sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let child_raw_pid = child.id().cast_signed();
+    let child_pid = rustix::process::Pid::from_child(&child);
+    let child_pidfd = Arc::new(
+        rustix::process::pidfd_open(child_pid, rustix::process::PidfdFlags::empty()).unwrap(),
+    );
+
+    let _ = server2.take(Input::HeadConnect {
+        head: 1,
+        deployment: dep2,
+    });
+    let _ = server2.take(Input::Claim {
+        head: 1,
+        claimant: 0,
+        scopes: vec![scope2],
+        epoch: 1,
+        retire: Vec::new(),
+        secret: 201,
+    });
+    // Add a sibling head socket whose client peer is ALREADY dropped (`POLLHUP`), proving a
+    // simultaneously dying resident host is NOT misclassified as a live shared host.
+    let dead_sibling_peer = insert_local(
+        &mut server2,
+        2,
+        Role::Head {
+            deployment: "model".into(),
+            epoch: 1,
+            generation: 1,
+            claim: Some(Claim(201_u128.to_le_bytes())),
+        },
+        child_raw_pid,
+        Arc::clone(&child_pidfd),
+    );
+    drop(dead_sibling_peer);
+
+    let _head_peer2 = insert_local(
+        &mut server2,
+        3,
+        Role::Head {
+            deployment: "model".into(),
+            epoch: 1,
+            generation: 2,
+            claim: Some(Claim(201_u128.to_le_bytes())),
+        },
+        child_raw_pid,
+        Arc::clone(&child_pidfd),
+    );
+    let _worker_peer2 = insert_local(
+        &mut server2,
+        4,
+        Role::Worker {
+            scope,
+            generation: 2,
+            claim: Claim(201_u128.to_le_bytes()),
+            epoch: 1,
+        },
+        child_raw_pid,
+        Arc::clone(&child_pidfd),
+    );
+    let _ = server2.take(Input::HeadConnect {
+        head: 3,
+        deployment: dep2,
+    });
+    let _ = server2.take(Input::LaunchProc {
+        proc_id: 4,
+        identity: ProcIdentity {
+            deployment: dep2,
+            scope: scope2,
+            generation: 2,
+        },
+        epoch: 1,
+        token: Some(201),
+    });
+    let _ = server2.take(Input::ConnectProc { proc_id: 4 });
+    server2
+        .open_session(
+            3,
+            ("model", 1, 2),
+            Some(Claim(201_u128.to_le_bytes())),
+            &empty_open(1),
+        )
+        .expect("standalone epoch 1 session must open cleanly");
+
+    server2.disconnect(3);
+    assert!(
+        server2.shootdowns.prove_empty().is_none(),
+        "dying/standalone process without live sibling must enter shootdowns.follow"
+    );
+    assert_eq!(
+        server2.shootdowns.pending_pidfds().len(),
+        1,
+        "head and worker sharing one PID must be deduplicated into a single follow watch"
+    );
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let ended = server2.shootdowns.advance();
+    assert_eq!(ended.len(), 1);
+    server2.settle_shootdowns(ended);
+    assert!(server2.shootdowns.prove_empty().is_some());
+    assert!(
+        !server2.sessions.session_epochs("model").contains(&1),
+        "once the standalone process exited, settle_shootdowns must close its session"
+    );
+}
