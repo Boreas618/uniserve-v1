@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use hlse_core::Machine;
 use hlse_core::machine::Backend;
+use hlse_core::region_book::{RegionBook, RegionBookInput, RegionBookOutput};
 use serde::{Deserialize, Serialize};
 use storage::protocol::{BufferPoolListing, ErrorKind, Key, Lent, RetainedWeights, Segment};
 use storage::queue::Lane;
@@ -202,27 +203,9 @@ pub(super) struct Deployment {
     refused: u64,
     /// What the pool's inputs cost the thread since the account last reported.
     ledger: Ledger,
-    /// The host regions asked to retire whose blocks were still held, by name: each is reported
-    /// once the pool states it retired, or forgotten once a session names it again
-    /// ([`Pools::retire_region`]).
-    retiring: BTreeSet<String>,
-    /// Each table can have one occupied tail waiting for its units to return. Keep the segment identity so a replacement tail is never mistaken for it.
-    blocked_tails: BTreeMap<String, Segment>,
-    /// Live unit count of each active host-tier region by name, updated on `open` / `attach_host`
-    /// and cleared once the host region retires so `Request::Segments` reports the region's live
-    /// active units without requiring a redundant `AttachHost` RPC.
-    host_units: BTreeMap<String, u32>,
-    /// The epoch whose head granted each entry of the pool's tables, by the region it was granted
-    /// through and the entry's segment. A segment's name is the epoch that numbered it, which
-    /// need not be the epoch that granted it: an epoch grants again, under its predecessor's
-    /// names, the segments the predecessor gave back. An entry with no granter here was granted
-    /// by no live epoch.
-    granted: BTreeMap<(String, Segment), u64>,
-    /// The entries, by the region they were granted through and their segment, whose storage
-    /// this host's ledger held for the granting epoch at the grant: the entries this host can
-    /// judge unheld once that storage is gone. A grant for ranks on other hosts alone names
-    /// storage only their ledgers hold.
-    seen: BTreeSet<(String, Segment)>,
+    /// Verified state machine owning host-region retirement, occupied tail segments, and segment
+    /// granter/`seen` ownership for orphan reclamation.
+    regions: RegionBook,
     /// Configured sub-step time budget (`ServerSettings::transfer_chunk()`) bounding each turn's
     /// maintenance and hot-flood slice so the buffer-pool thread yields cleanly to main-loop RPCs
     /// and online traffic without hardcoded entry-count caps.
@@ -707,11 +690,7 @@ impl Deployment {
             outstanding: Outstanding::default(),
             refused: 0,
             ledger: Ledger::new(),
-            retiring: BTreeSet::new(),
-            blocked_tails: BTreeMap::new(),
-            host_units: BTreeMap::new(),
-            granted: BTreeMap::new(),
-            seen: BTreeSet::new(),
+            regions: RegionBook::new(),
             maintenance_slice,
             cold_cursor: 0,
             import_cursor: 0,
@@ -2188,16 +2167,17 @@ impl Deployment {
         };
         self.watch.acted(deployment, input);
         if granted.is_ok() {
-            for &(segment, _) in &run {
-                let entry = (region.to_owned(), segment);
-                if holders.holds(segment, epoch) {
-                    self.seen.insert(entry.clone());
-                }
-                self.granted.insert(entry, epoch);
-            }
+            let entries = run
+                .iter()
+                .map(|&(segment, _)| (segment, holders.holds(segment, epoch)))
+                .collect();
+            self.regions.take(RegionBookInput::RecordGrant {
+                region: region.to_owned(),
+                epoch,
+                entries,
+            });
         }
         granted?;
-        self.blocked_tails.remove(region);
         Ok(self.deliver(deployment))
     }
 
@@ -2221,10 +2201,10 @@ impl Deployment {
         let input = || Input::Withdraw(region.to_owned(), segment, by_epoch, withdrawn.clone());
         self.watch.acted(deployment, input);
         if withdrawn.is_ok() {
-            self.blocked_tails.remove(region);
-            let entry = (region.to_owned(), segment);
-            self.granted.remove(&entry);
-            self.seen.remove(&entry);
+            self.regions.take(RegionBookInput::RecordWithdraw {
+                region: region.to_owned(),
+                segment,
+            });
         }
         withdrawn
     }
@@ -2252,11 +2232,11 @@ impl Deployment {
             .ok_or_else(|| format!("no session of {deployment} stated a region {region}"))?;
         let (segments, peer_mapped_units, sessions) =
             self.pool.region_peer_state(caller, caller_epoch, number);
-        // Host regions carry no device segment table; surface their live active unit count via
-        // the second tuple slot so callers can detect host-region growth before invoking
-        // `attach_host`.
+        // Host regions carry no device segment table; surface their live active unit count
+        // directly from `BufferPool` so callers can detect host-region growth before invoking
+        // `attach_host`, including across a storage-server handover.
         let reported_units = if segments.is_empty() && peer_mapped_units.is_none() {
-            self.host_units.get(region).copied()
+            self.pool.host_units_of(number)
         } else {
             peer_mapped_units
         };
@@ -2289,15 +2269,17 @@ impl Deployment {
         holders: &Holders<'_>,
         except: Option<u64>,
     ) -> bool {
-        let entry = (region.to_owned(), segment);
-        if !sees && !self.seen.contains(&entry) {
-            return false;
-        }
         let granted_live = self
-            .granted
-            .get(&entry)
-            .is_some_and(|epoch| holders.live(*epoch));
-        !granted_live && !holders.held_live(segment, except)
+            .regions
+            .granter(region, segment)
+            .is_some_and(|epoch| holders.live(epoch));
+        self.regions.is_orphaned(
+            region,
+            segment,
+            sees,
+            granted_live,
+            holders.held_live(segment, except),
+        )
     }
 
     /// Withdraw only a contiguous suffix of unowned segments. A live or occupied tail blocks
@@ -2318,9 +2300,12 @@ impl Deployment {
             {
                 break;
             }
-            let granter = self.granted.get(&(region.to_owned(), segment)).copied();
+            let granter = self.regions.granter(region, segment);
             if let Err(refusal) = self.withdraw(deployment, region, segment, None) {
-                self.blocked_tails.insert(region.to_owned(), segment);
+                self.regions.take(RegionBookInput::RecordBlockedTail {
+                    region: region.to_owned(),
+                    segment,
+                });
                 let occupants = self
                     .pool
                     .region_number(region)
@@ -2453,12 +2438,9 @@ impl Deployment {
             }
         }
         // A region the session names is no longer retiring: the pool reopened it.
-        for (region, &(_, units)) in open.regions.iter().zip(&regions) {
-            self.retiring.remove(&region.name);
-            if region.tier == ::storage::runtime::Medium::Host {
-                self.host_units.insert(region.name.clone(), units);
-            }
-        }
+        self.regions.take(RegionBookInput::ReopenRegions {
+            regions: open.regions.iter().map(|r| r.name.clone()).collect(),
+        });
         let segments: Vec<::storage::runtime::Segments> = regions
             .iter()
             .map(|(number, _)| self.pool.segments_of(*number))
@@ -2547,12 +2529,10 @@ impl Deployment {
             .acted(deployment, || Input::RetireRegion(region.to_owned(), 0));
         // Evictions in a device arena would ask its allocator; a host region's give back units.
         self.deliver(deployment);
-        if retired {
-            self.retiring.remove(region);
-            self.host_units.remove(region);
-        } else {
-            self.retiring.insert(region.to_owned());
-        }
+        self.regions.take(RegionBookInput::RecordRetire {
+            region: region.to_owned(),
+            retired,
+        });
         tracing::info!(
             deployment,
             region,
@@ -2583,9 +2563,9 @@ impl Deployment {
         let limit = self.pool.limit_of(attached.0);
         self.watch
             .acted(deployment, || Input::AttachHost(client, attach.clone()));
-        self.retiring.remove(&attach.region.name);
-        self.host_units
-            .insert(attach.region.name.clone(), attached.1);
+        self.regions.take(RegionBookInput::ReopenRegions {
+            regions: vec![attach.region.name.clone()],
+        });
         self.deliver(deployment);
         tracing::info!(
             deployment,
@@ -2668,7 +2648,6 @@ impl Deployment {
             }
         }
         let active = self.pool.units_of(number);
-        self.host_units.insert(region.to_owned(), active);
         self.deliver(deployment);
         tracing::info!(
             deployment,
@@ -2743,12 +2722,10 @@ impl Deployment {
         });
         self.deliver(deployment);
         if unnamed {
-            if retired {
-                self.retiring.remove(region);
-                self.host_units.remove(region);
-            } else {
-                self.retiring.insert(region.to_owned());
-            }
+            self.regions.take(RegionBookInput::RecordRetire {
+                region: region.to_owned(),
+                retired,
+            });
         }
         tracing::info!(
             deployment,
@@ -2764,40 +2741,47 @@ impl Deployment {
     /// Collects [`Notice::HostRegionRetired`] notices for each retiring host region that is now
     /// retired and removes it from the retiring set.
     pub(super) fn take_retired(&mut self, deployment: &str) -> Vec<Notice> {
-        let pool = &self.pool;
-        // Check after the pool has processed releases, as for host region retirement.
-        // Notify once when the tail clears. The main loop then scans with the current set of holders.
-        let mut freed = false;
-        self.blocked_tails.retain(|region, segment| {
-            let Some(number) = pool.region_number(region) else {
-                return false;
-            };
-            let ready = pool.tail_free(number, *segment);
-            freed |= ready;
-            !ready
-        });
-        let done: Vec<String> = self
-            .retiring
-            .iter()
+        let mut cleared_tails = Vec::new();
+        let mut freed_tails = Vec::new();
+        for (region, segment) in self.regions.blocked_tails() {
+            match self.pool.region_number(&region) {
+                None => cleared_tails.push(region),
+                Some(number) if self.pool.tail_free(number, segment) => freed_tails.push(region),
+                Some(_) => {}
+            }
+        }
+        let retired_regions = self
+            .regions
+            .retiring_regions()
+            .into_iter()
             .filter(|region| {
-                pool.region_number(region)
-                    .is_none_or(|number| pool.retired(number))
+                self.pool
+                    .region_number(region)
+                    .is_none_or(|number| self.pool.retired(number))
             })
-            .cloned()
             .collect();
-        done.into_iter()
-            .map(|region| {
-                self.retiring.remove(&region);
-                self.host_units.remove(&region);
-                Notice::HostRegionRetired {
-                    deployment: deployment.to_owned(),
-                    region,
+        self.regions.take(RegionBookInput::Reconcile {
+            cleared_tails,
+            freed_tails,
+            retired_regions,
+        });
+        let mut notices = Vec::new();
+        while let Some(output) = self.regions.next() {
+            match output {
+                RegionBookOutput::HostRegionRetired { region } => {
+                    notices.push(Notice::HostRegionRetired {
+                        deployment: deployment.to_owned(),
+                        region,
+                    });
                 }
-            })
-            .chain(freed.then(|| Notice::TailFreed {
-                deployment: deployment.to_owned(),
-            }))
-            .collect()
+                RegionBookOutput::TailFreed => {
+                    notices.push(Notice::TailFreed {
+                        deployment: deployment.to_owned(),
+                    });
+                }
+            }
+        }
+        notices
     }
 
     /// Whether the host region `region` of this deployment's pool is retired.
@@ -3095,14 +3079,10 @@ impl Deployment {
             records,
             next: self.next,
             queues,
-            retiring: self.retiring.iter().cloned().collect(),
-            blocked_tails: self.blocked_tails.clone().into_iter().collect(),
-            granted: self
-                .granted
-                .iter()
-                .map(|(entry, epoch)| (entry.clone(), *epoch))
-                .collect(),
-            seen: self.seen.iter().cloned().collect(),
+            retiring: self.regions.retiring_regions(),
+            blocked_tails: self.regions.blocked_tails(),
+            granted: self.regions.granted_entries(),
+            seen: self.regions.seen_entries(),
             session_class_tokens: self
                 .session_class_tokens
                 .iter()
@@ -3168,10 +3148,12 @@ impl Deployment {
         hosted.outstanding = held.outstanding;
         hosted.outstanding.absorb_displaced(boundary.displaced);
         hosted.next = boundary.next;
-        hosted.retiring = boundary.retiring.into_iter().collect();
-        hosted.blocked_tails = boundary.blocked_tails.into_iter().collect();
-        hosted.granted = boundary.granted.into_iter().collect();
-        hosted.seen = boundary.seen.into_iter().collect();
+        hosted.regions.take(RegionBookInput::Restore {
+            retiring: boundary.retiring,
+            blocked_tails: boundary.blocked_tails,
+            granted: boundary.granted,
+            seen: boundary.seen,
+        });
         hosted.session_class_tokens = boundary.session_class_tokens.into_iter().collect();
         hosted.task_tokens = boundary.task_tokens.into_iter().collect();
         for queue in boundary.queues {
