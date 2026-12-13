@@ -394,14 +394,22 @@ impl Serving {
                 Some(CtxOutput::MovedGroup { from, to, copied, .. }) => {
                     self.emit(Output::Migrate(Migrate { request: id, slot, from: from as u32, to: to as u32, copied }));
                 },
-                Some(CtxOutput::Reclaimed { block, .. }) => {
+                Some(CtxOutput::Reclaimed { group, block, .. }) => {
                     drained.reclaimed = true;
-                    self.emit(Output::Reclaim(Reclaim { block, granted: true }));
+                    self.emit(Output::Reclaim(Reclaim {
+                        block,
+                        granted: true,
+                        group: Some(group),
+                    }));
                 },
-                Some(CtxOutput::Demoted { block, .. }) => {
+                Some(CtxOutput::Demoted { group, block, .. }) => {
                     // The block's copy is in the tier: its pages in the group may go.
                     drained.reclaimed = true;
-                    self.emit(Output::Reclaim(Reclaim { block, granted: true }));
+                    self.emit(Output::Reclaim(Reclaim {
+                        block,
+                        granted: true,
+                        group: Some(group),
+                    }));
                 },
                 Some(_) => {},
                 None => {},
@@ -736,8 +744,8 @@ impl Serving {
             Input::WakeShortage { group } => self.wake_shortage(group),
             Input::ImportSubmitted { request } => self.import_submitted(request),
             Input::Rejoin => self.rejoin(),
-            Input::ResolveShortageStall { returning } => {
-                let _ = self.resolve_shortage_stall(returning);
+            Input::ResolveShortageStall { returning_groups } => {
+                let _ = self.resolve_shortage_stall(&returning_groups);
             },
             Input::StepPending { budget: step_budget } => {
                 let _ = self.step_pending(step_budget);

@@ -1319,14 +1319,14 @@ impl Scheduler {
                     coalesced.freed.extend(pages);
                 }
             }
-            (Some(runtime::Request::Release { after, .. }), runtime::Completion::Done) => {
-                self.note_deferred_retire(&after);
-                coalesced.release_done = true;
+            (Some(runtime::Request::Release { owner, after, .. }), runtime::Completion::Done) => {
+                self.note_bound_deferred_retire_for_owner(owner, &after);
+                coalesced.released_owners.push(owner);
             }
             (Some(runtime::Request::Detach { owner, after }), runtime::Completion::Done) => {
-                self.note_deferred_retire(&after);
+                self.note_bound_deferred_retire_for_owner(owner, &after);
                 self.detached(owner, &after);
-                coalesced.release_done = true;
+                coalesced.released_owners.push(owner);
             }
             (request, completion) => {
                 coalesced.flush(self);
@@ -1908,7 +1908,7 @@ impl Scheduler {
 struct CoalescedCompletions {
     freed: Vec<runtime::Page>,
     empty_freed: bool,
-    release_done: bool,
+    released_owners: Vec<storage::runtime::OwnerId>,
 }
 
 impl CoalescedCompletions {
@@ -1918,9 +1918,12 @@ impl CoalescedCompletions {
             self.empty_freed = false;
             sched.handle_freed(&pages);
         }
-        if std::mem::take(&mut self.release_done) && !sched.control.is_stopped() {
+        if !self.released_owners.is_empty() && !sched.control.is_stopped() {
+            let owners = std::mem::take(&mut self.released_owners);
             sched.load_room();
-            sched.handle_release_done();
+            sched.handle_release_done(&owners);
+        } else {
+            self.released_owners.clear();
         }
     }
 }
