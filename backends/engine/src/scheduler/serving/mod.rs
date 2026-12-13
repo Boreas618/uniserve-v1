@@ -1623,6 +1623,9 @@ impl Scheduler {
                     owner,
                     after: Vec::new(),
                 });
+                if unheld_shared && let Some(home) = home {
+                    self.arenas.ro_releasing_owners.insert(owner, home);
+                }
                 match home {
                     Some(home) => {
                         self.control
@@ -1639,7 +1642,10 @@ impl Scheduler {
             // standing lend ([`HandoffState::standing`]).
             _ => self.unhold(home),
         }
-        if unheld_shared && let Some(home) = home {
+        if unheld_shared
+            && entry.handoff.lent.is_none()
+            && let Some(home) = home
+        {
             self.notify_group_ro_donor_freed(home);
         }
         if dropped_transfer {
@@ -1666,8 +1672,10 @@ impl Scheduler {
 }
 
 impl Scheduler {
-    /// Group `home` (by index) holds one owner fewer: the request left it.
-    pub(in crate::scheduler::serving) fn unhold(&mut self, home: Option<usize>) {
+    /// Decrements group `home`'s optimistic `held` owner count without signalling that the pool
+    /// freed a slot row (used when `Request::Attach` itself failed and never claimed a row in
+    /// `BufferPool`).
+    fn unwind_held(&mut self, home: Option<usize>) {
         if let Some(group) = home.and_then(|home| self.groups.get_mut(home)) {
             match group.held.checked_sub(1) {
                 Some(next) => group.held = next,
@@ -1683,6 +1691,13 @@ impl Scheduler {
                     );
                 }
             }
+        }
+    }
+
+    /// Group `home` (by index) holds one owner fewer: the request left it.
+    pub(in crate::scheduler::serving) fn unhold(&mut self, home: Option<usize>) {
+        if home.and_then(|home| self.groups.get(home)).is_some() {
+            self.unwind_held(home);
             self.slot_row_freed();
         }
     }
@@ -1817,6 +1832,9 @@ impl Scheduler {
             // The `Detach` the pool took frees its row behind the stamps it carries; one it
             // refused named no owner the pool holds, nor a row.
             let taken = matches!(completion, Completion::Done);
+            if !taken {
+                self.arenas.ro_releasing_owners.remove(owner);
+            }
             self.detached(*owner, if taken { after } else { &[] });
         }
         // A pin's or take's answer, whatever it is, ends the wait of its request's queued batches:
@@ -2594,6 +2612,7 @@ impl Scheduler {
                 self.note_standing_lend_ended(owner);
                 self.lend_ended(owner);
                 self.allocator.forget_owner(owner);
+                self.notify_all_ro_donor_freed();
                 Ok(Vec::new())
             }
             _ => Ok(Vec::new()),
@@ -2618,6 +2637,17 @@ impl Scheduler {
     /// `SetTarget`.
     pub(super) fn handle_release_done(&mut self, owners: &[OwnerId]) {
         self.wake_bounds_after_release(owners);
+        let mut unheld_groups: Vec<usize> = Vec::new();
+        for owner in owners {
+            if let Some(home) = self.arenas.ro_releasing_owners.remove(owner)
+                && !unheld_groups.contains(&home)
+            {
+                unheld_groups.push(home);
+            }
+        }
+        for home in unheld_groups {
+            self.notify_group_ro_donor_freed(home);
+        }
         self.wake_short_imports();
     }
 
@@ -2659,17 +2689,25 @@ impl Scheduler {
                 })
             });
         // Notify verified `DualExpandPolicy` when live mutable pages are freed in `rw` so a
-        // pinned `rw` donor wakes deterministically. (`ro` frees only occur from evicting
-        // already-unheld cached blocks and cannot unpin a running holder; `ro` wakes in
-        // `release_cells`/`forget` when a running request actually unholds shared blocks, and in
-        // `note_copy_released_class` when a `Store`/`Clone` copy releases its read pin.)
+        // pinned `rw` donor wakes deterministically, and when a freed page in `ro` lies past the
+        // held bound of a previous `BoundMode::Compact` refusal (for instance a retiring tail page
+        // whose `Hold::Retiring` deferred release completed after `answer_held`). Below-bound `ro`
+        // LRU frees do not clear `ro_donor_pinned`, preventing spin while a tail holder stands.
         let mut freed_arenas = Vec::new();
         for page in pages {
-            if self
-                .dual_pair(page.arena)
-                .is_some_and(|(rw, _)| page.arena == rw)
-                && !freed_arenas.contains(&page.arena)
-            {
+            let should_wake = match self.dual_pair(page.arena) {
+                Some((rw, _)) if page.arena == rw => true,
+                Some((_, ro)) if page.arena == ro => {
+                    self.arenas
+                        .compact_held
+                        .get(&ro)
+                        .is_some_and(|&(bound_bytes, _)| {
+                            page.offset.saturating_add(page.bytes) > bound_bytes
+                        })
+                }
+                _ => false,
+            };
+            if should_wake && !freed_arenas.contains(&page.arena) {
                 freed_arenas.push(page.arena);
                 self.expand_donor_freed(page.arena);
             }
@@ -2746,19 +2784,20 @@ impl Scheduler {
                     );
                 }
                 ImportPhase::Following { .. } => {
-                    self.unhold(home);
+                    self.unwind_held(home);
                     self.finish_precopy_if_ready();
                 }
                 ImportPhase::Seed { .. } => {
-                    self.unhold(home);
+                    self.unwind_held(home);
                     self.advance_prefix_seed_after_attach_failure();
                 }
-                // The return is owed until the pool answered its import: it goes out again
-                // with the next row that comes free.
+                // The return is owed until the pool answered its import: unwind the optimistic
+                // `held` increment without pretending a pool slot row came free, and re-queue the
+                // lend to retry only when a real slot row frees or admission reopens.
                 ImportPhase::Returning {
                     then: AfterReturn::Detach(lend),
                 } => {
-                    self.unhold(home);
+                    self.unwind_held(home);
                     self.handoff.pending_returns.push_front(lend);
                 }
                 // The request's owner was refused with its return on the way: the request ends
@@ -2837,7 +2876,7 @@ impl Scheduler {
             );
             self.perform();
         } else {
-            self.unhold(home);
+            self.unwind_held(home);
         }
     }
 

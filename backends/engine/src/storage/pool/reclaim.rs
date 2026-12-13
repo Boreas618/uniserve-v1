@@ -493,13 +493,15 @@ impl KvStorage {
     }
 
     /// Records the segments freshly created by [`SplitRestore::run`] into [`DualPool`] (or
-    /// single-arena `released_from`), re-tagging committed parts to this epoch's `own_epoch`.
+    /// single-arena `released_from`), re-tagging committed parts to this epoch's collision-free
+    /// `(own_epoch, ordinal)` and refreshing `device.runs` keys when `segment_keys` are supplied.
     pub(crate) fn commit_wake(
         &mut self,
         region: u8,
         held: u32,
         parked: Option<bool>,
         part_indices: Option<&[usize]>,
+        segment_keys: Option<&[Option<super::arena::SegmentKey>]>,
     ) -> Result<()> {
         let subregion = self
             .arena_subregion(region)
@@ -509,6 +511,7 @@ impl KvStorage {
             held,
             parked,
             part_indices,
+            segment_keys,
             RestoreKind::Create,
         )
     }
@@ -529,6 +532,7 @@ impl KvStorage {
             held,
             None,
             Some(part_indices),
+            None,
             RestoreKind::Import,
         )
     }

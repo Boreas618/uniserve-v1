@@ -131,6 +131,9 @@ impl Default for ArenaProtection {
     }
 }
 
+/// Storage Server tensor key and owning GPU UUID for one retained cache segment part.
+pub(crate) type SegmentKey = (storage::Key, [u8; 16]);
+
 /// The name the arena's storage is retained under at the Storage Server, within the rank's scope.
 pub(crate) const ARENA: &str = "arena";
 
@@ -174,6 +177,83 @@ impl Segments {
     /// The first unit of segment `index`.
     fn first_unit(&self, index: u32) -> u32 {
         first_unit_of(&self.segments, index)
+    }
+
+    /// Collects every `column == 0` segment ordinal currently live under `self.own_epoch`
+    /// (whether mapped in `ro_slots`, parked in `free_slots`, or borrowed/rehomed in `rw_slots`
+    /// for dual-arena mode, or within `[0..mapped)` for single-arena mode).
+    pub(super) fn live_own_ro_ordinals(&self) -> std::collections::HashSet<u32> {
+        let mut used = std::collections::HashSet::new();
+        match &self.dual {
+            Some(dual) => {
+                for &(seg, part_idx, _) in dual.meta.values() {
+                    if seg.epoch == self.own_epoch
+                        && self.parts.get(part_idx).is_some_and(|p| p.column == 0)
+                    {
+                        used.insert(seg.ordinal);
+                    }
+                }
+            }
+            None => {
+                let mapped = self.range.mapped() as usize;
+                for seg in self.segments.iter().take(mapped) {
+                    if seg.epoch == self.own_epoch {
+                        used.insert(seg.ordinal);
+                    }
+                }
+            }
+        }
+        used
+    }
+
+    /// Deterministically assigns a collision-free `self.own_epoch` ordinal for each planned
+    /// `part_idx` in `indices` during `RestoreKind::Create`:
+    ///
+    /// - For `column == 0` (`ImmutableArena` / single-arena): prefers `part_idx as u32` whenever
+    ///   it is not already held by any live `own_epoch` `column == 0` handle (nor already assigned
+    ///   earlier in this batch), and otherwise allocates the smallest unused ordinal starting at
+    ///   `self.segments.len() as u32` so it never collides with live handles, sibling parts in
+    ///   this batch, or future unmapped `0..count` slots.
+    /// - For `column != 0` (`MutableArena` `column == 3`): retains the part's own epoch-private
+    ///   ordinal (`part.segment.ordinal`, bijective with `part_idx - rw_start_index`).
+    ///
+    /// Purely a function of `(self, indices)`, so every rank in a worker group assigns identical
+    /// ordinals in lockstep (`agreed(&tables)`).
+    pub(super) fn plan_create_ordinals(&self, indices: &[usize]) -> Result<Vec<u32>> {
+        let mut used_ro = self.live_own_ro_ordinals();
+        let mut next_overflow = u32::try_from(self.segments.len())
+            .map_err(|_| Error::Invariant("segment table length exceeds u32".into()))?;
+        let mut ordinals = Vec::with_capacity(indices.len());
+        for &part_idx in indices {
+            let part = self.parts.get(part_idx).ok_or_else(|| {
+                Error::Invariant(format!(
+                    "planned restore part index {part_idx} exceeds part table length {}",
+                    self.parts.len()
+                ))
+            })?;
+            let ordinal = if part.column == 0 {
+                let preferred = u32::try_from(part_idx).map_err(|_| {
+                    Error::Invariant(format!("restored part index {part_idx} exceeds u32"))
+                })?;
+                if used_ro.insert(preferred) {
+                    preferred
+                } else {
+                    while used_ro.contains(&next_overflow) {
+                        next_overflow = next_overflow.checked_add(1).ok_or_else(|| {
+                            Error::Invariant("own-epoch segment ordinal space exhausted".into())
+                        })?;
+                    }
+                    used_ro.insert(next_overflow);
+                    let chosen = next_overflow;
+                    next_overflow = next_overflow.saturating_add(1);
+                    chosen
+                }
+            } else {
+                part.segment.ordinal
+            };
+            ordinals.push(ordinal);
+        }
+        Ok(ordinals)
     }
 }
 
