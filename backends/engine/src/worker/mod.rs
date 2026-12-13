@@ -1277,8 +1277,7 @@ impl Worker {
     ///
     /// `device` is the CUDA device the runners issue on: the worker keeps its context current on
     /// the thread and checks it for a sticky error. `None` is a worker of runners that hold no
-    /// Starts a worker for `rank` on `device` (`None` for host work or meta graphs), wired to
-    /// `telemetry`.
+    /// CUDA state (host work or meta graphs), wired to `telemetry`.
     ///
     /// From this call on the runners and the tables are the worker thread's alone.
     ///
@@ -1286,6 +1285,7 @@ impl Worker {
     ///
     /// Tables and watermark of different groups, a rank that does not report to the watermark,
     /// or a thread that cannot start.
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         background: &Background,
         device: Option<DeviceId>,

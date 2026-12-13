@@ -1,9 +1,9 @@
 //! Resident coarse-grained physical slab pool and per-epoch byte accounting.
 //!
 //! A resident engine process allocates physical VMM slabs once (sized from explicit configuration
-//! or derived from the device's VMM allocation granularity and capacity against the process's
-//! `RLIMIT_NOFILE` descriptor bound via [`align_slab_bytes`], plus exact-size segment buckets) and
-//! recycles them across epochs via [`SlabPool`]:
+//! or derived from the device's VMM allocation granularity and capacity against the effective
+//! per-device descriptor bound `min(RLIMIT_NOFILE, POSIX FD_SETSIZE)` via [`align_slab_bytes`],
+//! plus exact-size segment buckets) and recycles them across epochs via [`SlabPool`]:
 //!
 //! - Cross-layout epochs acquire physical slabs from the free list and remap them into their own
 //!   virtual ranges at `offset = 0` without calling `cuMemCreate` or `cuMemRelease`.
@@ -42,14 +42,38 @@ pub(super) fn process_fd_limit() -> Result<u128> {
     Ok(soft)
 }
 
+/// Returns the portable POSIX per-process descriptor baseline (`libc::FD_SETSIZE`, equal to Linux
+/// `INR_OPEN_CUR = 1024`).
+pub(super) fn posix_fd_baseline() -> Result<u128> {
+    u128::try_from(libc::FD_SETSIZE)
+        .ok()
+        .filter(|&bound| bound > 0)
+        .ok_or_else(|| Error::invalid("invalid POSIX FD_SETSIZE bound"))
+}
+
+/// Returns the effective per-device descriptor bound used for default VMM slab derivation: the
+/// smaller of the live process's `RLIMIT_NOFILE` soft limit and the portable POSIX descriptor
+/// baseline ([`libc::FD_SETSIZE`]).
+///
+/// Taking the minimum satisfies two invariants simultaneously:
+/// 1. When a process runs under a tighter `RLIMIT_NOFILE` than 1024, default slabs never exceed
+///    the actual process FD limit and fail `cuMemExportToShareableHandle` with `EMFILE`.
+/// 2. When a container raises `RLIMIT_NOFILE` to e.g. `1_048_576`, default slabs remain
+///    deterministic across hosts/builds (e.g. 256 MiB on 180–192 GiB GPUs) so rolling upgrades
+///    reuse predecessor `kv_ro` slabs and avoid tens of thousands of per-segment VMM IPC imports.
+pub(super) fn effective_fd_bound() -> Result<u128> {
+    Ok(process_fd_limit()?.min(posix_fd_baseline()?))
+}
+
 /// Resolves the physical slab size from the device's VMM `granularity`, total physical capacity
 /// `total_device_bytes`, and an optional explicit `configured` override:
 /// - When `configured` is `Some(bytes)`, validates that `bytes` is a positive multiple of
 ///   `granularity` and returns it verbatim.
 /// - When `configured` is `None`, derives the smallest power-of-two multiple of `granularity`
-///   (at least `granularity`) such that covering `total_device_bytes` stays within the process's
-///   soft file-descriptor limit (`getrlimit(RLIMIT_NOFILE)`), because each exported VMM physical
-///   segment (`cuMemExportToShareableHandle` / `SCM_RIGHTS`) holds one POSIX FD.
+///   (at least `granularity`) such that covering `total_device_bytes` stays within
+///   `min(getrlimit(RLIMIT_NOFILE), libc::FD_SETSIZE)`, because each exported VMM physical
+///   segment (`cuMemExportToShareableHandle` / `SCM_RIGHTS`) holds one POSIX FD and coarse slabs
+///   must stay invariant across hosts with raised `RLIMIT_NOFILE`.
 ///
 /// Uses checked `u128` arithmetic throughout so extreme capacities or granularities never
 /// overflow or wrap silently.
@@ -76,7 +100,7 @@ pub fn align_slab_bytes(
              VMM granularity"
         )));
     }
-    let fd_bound = process_fd_limit()?;
+    let fd_bound = effective_fd_bound()?;
     align_slab_bytes_for_fd_bound(granularity, total_device_bytes, fd_bound)
 }
 

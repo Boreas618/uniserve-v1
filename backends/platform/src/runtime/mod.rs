@@ -975,12 +975,29 @@ mod tests {
                 }
             }
 
-            // Live `align_slab_bytes` queries the process's `RLIMIT_NOFILE` soft limit.
-            let live_fd_bound = slab::process_fd_limit().expect("query RLIMIT_NOFILE");
+            // Tighter process limits (below `FD_SETSIZE`) scale slabs up to avoid `EMFILE`.
+            assert_eq!(
+                slab::align_slab_bytes_for_fd_bound(2 * mib, 192 * gib, 256)
+                    .expect("tight fd bound"),
+                1024 * mib
+            );
+
+            // Live `align_slab_bytes` bounds by `min(RLIMIT_NOFILE, FD_SETSIZE)` so containers
+            // with high `ulimit -n` still derive coarse 256 MiB slabs on 180–192 GiB GPUs.
+            let live_fd_bound = slab::effective_fd_bound().expect("query effective fd bound");
+            let posix_baseline = slab::posix_fd_baseline().expect("posix fd baseline");
+            assert!(live_fd_bound <= posix_baseline);
             let live_slab = align_slab_bytes(2 * mib, 192 * gib, None).expect("live derived slab");
             assert!(live_slab >= 2 * mib && live_slab.is_multiple_of(2 * mib));
             assert!((live_slab / (2 * mib)).is_power_of_two());
             assert!(u128::from(192 * gib).div_ceil(live_slab as u128) <= live_fd_bound);
+            if slab::process_fd_limit().expect("query RLIMIT_NOFILE") >= posix_baseline {
+                assert_eq!(live_slab, 256 * mib);
+                assert_eq!(
+                    align_slab_bytes(2 * mib, 180 * gib, None).expect("180 GiB derived slab"),
+                    256 * mib
+                );
+            }
 
             // Extreme capacity (`u64::MAX`) uses checked u128 math without overflow or panic.
             let extreme = align_slab_bytes(2 * mib, u64::MAX, None).expect("u64::MAX capacity");

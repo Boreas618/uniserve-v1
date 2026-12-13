@@ -899,8 +899,8 @@ mod tests {
     }
 
     /// `SlabPool` derives unconfigured slab sizes from VMM granularity and device capacity under
-    /// the live process `RLIMIT_NOFILE` handle bound, and accepts explicit granularity-aligned
-    /// overrides.
+    /// the effective handle bound `min(RLIMIT_NOFILE, POSIX FD_SETSIZE)`, and accepts explicit
+    /// granularity-aligned overrides.
     #[test]
     fn segment_granularity_aligns_explicit_and_default_slab_bytes() {
         let gib = 1u64 << 30;
@@ -909,10 +909,14 @@ mod tests {
             platform::runtime::align_slab_bytes(gran, gib, None).unwrap(),
             gran
         );
-        let default_192g = platform::runtime::align_slab_bytes(gran, 192 * gib, None).unwrap();
-        assert!(default_192g >= gran);
-        assert_eq!(default_192g % gran, 0);
-        assert!(default_192g.is_power_of_two());
+        assert_eq!(
+            platform::runtime::align_slab_bytes(gran, 180 * gib, None).unwrap(),
+            256 << 20
+        );
+        assert_eq!(
+            platform::runtime::align_slab_bytes(gran, 192 * gib, None).unwrap(),
+            256 << 20
+        );
         assert_eq!(
             platform::runtime::align_slab_bytes(gran, 192 * gib, Some(32 << 20)).unwrap(),
             32 << 20
