@@ -17,6 +17,7 @@ TypeOK ==
     /\ stepCallRegs \subseteq RegIds
     /\ inCall \in [Instances -> BOOLEAN]
     /\ htable \in [Instances -> [Handles -> SlotValues]]
+    /\ sameRoot \in [Instances -> SUBSET (Handles \X Handles)]
 
 \* R1: Handles lent for a call (and any view derived from one) exist only while the call is
 \* active, every handle names only bytes its object has, and every handle that reached the
@@ -53,7 +54,7 @@ R2_WriteAccess ==
                 lastReach.e2.present /\ lastReach.e2.access = "Write" /\ lastReach.e2.obj \notin SharedObjs)
 
 R2_NoAlias ==
-    lastReach.present /\ lastReach.twoArg /\ lastReach.h1 = lastReach.h2 =>
+    lastReach.present /\ lastReach.twoArg /\ lastReach.aliased =>
         lastReach.a1 = "Read" /\ lastReach.a2 = "Read"
 
 R2_ExclusiveWriter ==

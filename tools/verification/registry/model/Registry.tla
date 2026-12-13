@@ -77,13 +77,19 @@ NoReach ==
     [present |-> FALSE, inst |-> NONE, iface |-> NONE, twoArg |-> FALSE,
      h1 |-> NONE, a1 |-> "Read", e1 |-> NoEntry,
      h2 |-> NONE, a2 |-> "Read", e2 |-> NoEntry,
-     active |-> FALSE]
+     aliased |-> FALSE, active |-> FALSE]
 
 AccessAllows(held, req) == (req = "Read") \/ (held = "Write")
 
 \* The extent `e` lies within `outer`: it starts no earlier and ends no later
 \* (`Extent::spec_subset_of`).
 Within(e, outer) == outer[1] <= e[1] /\ e[1] + e[2] <= outer[1] + outer[2]
+
+\* Two byte extents share at least one byte (`Extent::spec_overlaps`).
+Overlaps(e1, e2) ==
+    /\ e1[2] > 0 /\ e2[2] > 0
+    /\ e1[1] < e2[1] + e2[2]
+    /\ e2[1] < e1[1] + e1[2]
 
 (***************************************************************************)
 (* Path resolution (isomorphic to core/src/registry.rs).                   *)
@@ -128,19 +134,20 @@ VARIABLES
     inCall,         \* [Instances -> BOOLEAN]: whether instance has an active call
     callTarget,     \* [Instances -> (RegIds \X Paths \X Nat) \cup {NoTarget}]
 
-    \* Per-instance handle tables and last base call observation.
+    \* Per-instance handle tables, derived root-loan pairs, and last base call observation.
     htable,         \* [Instances -> [Handles -> SlotValues]]
+    sameRoot,       \* [Instances -> SUBSET (Handles \X Handles)]: distinct live handles sharing a root lend
     lastReach,      \* raw snapshot of the most recent BaseCall in the active step, or NoReach
     lastEvent       \* tag of the most recent notable event (for non-vacuity witnesses)
 
 regVars == <<regTable, usedRegs, retiredRegs, removedEntries,
              servingReg, prevReg, trialReg, updatePhase>>
 stepVars == <<stepActive, stepReg, stepCallRegs, stepDispatches, inCall, callTarget>>
-handleVars == <<htable, lastReach>>
+handleVars == <<htable, sameRoot, lastReach>>
 vars == <<regTable, usedRegs, retiredRegs, removedEntries,
           servingReg, prevReg, trialReg, updatePhase,
           stepActive, stepReg, stepCallRegs, stepDispatches, inCall, callTarget,
-          htable, lastReach, lastEvent>>
+          htable, sameRoot, lastReach, lastEvent>>
 
 IsRemoved(c) == (c[1] \in retiredRegs) \/ (c \in removedEntries)
 
@@ -168,6 +175,7 @@ Init ==
     /\ inCall = [i \in Instances |-> FALSE]
     /\ callTarget = [i \in Instances |-> NoTarget]
     /\ htable = [i \in Instances |-> EmptyHandles]
+    /\ sameRoot = [i \in Instances |-> {}]
     /\ lastReach = NoReach
     /\ lastEvent = NONE
 
@@ -193,7 +201,7 @@ EndStep ==
     /\ stepDispatches' = {}
     /\ lastReach' = NoReach
     /\ lastEvent' = NONE
-    /\ UNCHANGED <<regVars, inCall, callTarget, htable>>
+    /\ UNCHANGED <<regVars, inCall, callTarget, htable, sameRoot>>
 
 Invoke(i, k) ==
     /\ stepActive
@@ -226,12 +234,16 @@ EndCall(i) ==
     /\ inCall' = [inCall EXCEPT ![i] = FALSE]
     /\ callTarget' = [callTarget EXCEPT ![i] = NoTarget]
     /\ IF "NoEndCallClean" \in Hazards
-       THEN UNCHANGED htable
-       ELSE htable' = [htable EXCEPT ![i] =
-                [h \in Handles |->
-                    IF htable[i][h].present /\ htable[i][h].term = "Call"
-                    THEN NoEntry
-                    ELSE htable[i][h]]]
+       THEN UNCHANGED <<htable, sameRoot>>
+       ELSE /\ htable' = [htable EXCEPT ![i] =
+                    [h \in Handles |->
+                        IF htable[i][h].present /\ htable[i][h].term = "Call"
+                        THEN NoEntry
+                        ELSE htable[i][h]]]
+            /\ sameRoot' = [sameRoot EXCEPT ![i] =
+                    {p \in sameRoot[i] :
+                        /\ ~(htable[i][p[1]].present /\ htable[i][p[1]].term = "Call")
+                        /\ ~(htable[i][p[2]].present /\ htable[i][p[2]].term = "Call")}]
     /\ lastReach' = NoReach
     /\ lastEvent' = IF \E h \in Handles : htable[i][h].present /\ htable[i][h].term = "Call"
                     THEN "EndCallCleaned"
@@ -241,6 +253,13 @@ EndCall(i) ==
 (***************************************************************************)
 (* Handle table actions (`Handles<T>` of core/src/handles.rs).             *)
 (***************************************************************************)
+
+\* Two handles alias when they are the same handle or share a root loan with overlapping byte
+\* extents (`Handles::handles_alias_spec`).
+HandlesAlias(i, h1, h2) ==
+    \/ h1 = h2
+    \/ (<<h1, h2>> \in sameRoot[i] /\ htable[i][h1].present /\ htable[i][h2].present
+        /\ Overlaps(htable[i][h1].ext, htable[i][h2].ext))
 
 \* `Handles::lend(interface, object, extent, access, term)`: the base lends the instance the bytes
 \* `ext` of object `o` with `acc` until term `t` ends. The base lends only bytes the object has,
@@ -254,22 +273,25 @@ Lend(i, h, o, ext, acc, t) ==
     /\ acc = "Write" => (~OtherHoldsWrite(i, o) \/ "DoubleWriteLend" \in Hazards)
     /\ htable' = [htable EXCEPT ![i][h] = MakeEntry(o, ObjIface[o], ext, acc, t, t)]
     /\ lastEvent' = NONE
-    /\ UNCHANGED <<regVars, stepVars, lastReach>>
+    /\ UNCHANGED <<regVars, stepVars, sameRoot, lastReach>>
 
 \* `Handles::derive(source, object, extent, access)`: a view of the source's object, its bytes
 \* `ext` within the source's and its access no more than the source's, with the source's
-\* interface and term (seL4's capability derivation).
+\* interface, term, and root loan (seL4's capability derivation).
 Derive(i, src, hNew, ext, acc) ==
     /\ inCall[i]
     /\ htable[i][src].present
     /\ ~htable[i][hNew].present
     /\ LET e == htable[i][src]
            newTerm == IF "DeriveOwned" \in Hazards THEN "Mount" ELSE e.term
+           group == {src} \cup {x \in Handles : <<src, x>> \in sameRoot[i]}
        IN
        /\ (AccessAllows(e.access, acc) \/ "DeriveEscalate" \in Hazards)
        /\ (Within(ext, e.ext) \/ "DeriveOutOfRange" \in Hazards)
        /\ htable' = [htable EXCEPT ![i][hNew] =
                 MakeEntry(e.obj, e.iface, ext, acc, newTerm, e.origin)]
+       /\ sameRoot' = [sameRoot EXCEPT ![i] =
+                @ \cup {<<hNew, x>> : x \in group} \cup {<<x, hNew>> : x \in group}]
        /\ lastEvent' = IF e.term = "Call" THEN "DeriveLent" ELSE NONE
        /\ UNCHANGED <<regVars, stepVars, lastReach>>
 
@@ -280,7 +302,7 @@ Downgrade(i, h) ==
        /\ htable' = [htable EXCEPT ![i][h] =
                 MakeEntry(e.obj, e.iface, e.ext, "Read", e.term, e.origin)]
        /\ lastEvent' = IF e.access = "Write" THEN "Downgrade" ELSE NONE
-       /\ UNCHANGED <<regVars, stepVars, lastReach>>
+       /\ UNCHANGED <<regVars, stepVars, sameRoot, lastReach>>
 
 \* `Handles::release`: the instance gives back a handle it holds until it ends; a handle lent
 \* for a call stays until the call returns.
@@ -289,6 +311,7 @@ Release(i, h) ==
     /\ htable[i][h].present
     /\ htable[i][h].term = "Mount"
     /\ htable' = [htable EXCEPT ![i][h] = NoEntry]
+    /\ sameRoot' = [sameRoot EXCEPT ![i] = {p \in @ : p[1] # h /\ p[2] # h}]
     /\ lastEvent' = "Release"
     /\ UNCHANGED <<regVars, stepVars, lastReach>>
 
@@ -304,21 +327,22 @@ BaseCall1(i, iface, h1, a1) ==
     /\ lastReach' = [present |-> TRUE, inst |-> i, iface |-> iface, twoArg |-> FALSE,
                      h1 |-> h1, a1 |-> a1, e1 |-> htable[i][h1],
                      h2 |-> h1, a2 |-> "Read", e2 |-> htable[i][h1],
-                     active |-> inCall[i]]
+                     aliased |-> FALSE, active |-> inCall[i]]
     /\ lastEvent' = IF a1 = "Write" THEN "BaseWrite" ELSE "BaseRead"
-    /\ UNCHANGED <<regVars, stepVars, htable>>
+    /\ UNCHANGED <<regVars, stepVars, htable, sameRoot>>
 
 BaseCall2(i, iface, h1, a1, h2, a2) ==
     /\ inCall[i]
     /\ HandleCheckOk(i, h1, iface, a1)
     /\ HandleCheckOk(i, h2, iface, a2)
-    /\ ((h1 = h2 => (a1 = "Read" /\ a2 = "Read")) \/ "SkipAliasCheck" \in Hazards)
+    /\ ((HandlesAlias(i, h1, h2) => (a1 = "Read" /\ a2 = "Read"))
+        \/ "SkipAliasCheck" \in Hazards)
     /\ lastReach' = [present |-> TRUE, inst |-> i, iface |-> iface, twoArg |-> TRUE,
                      h1 |-> h1, a1 |-> a1, e1 |-> htable[i][h1],
                      h2 |-> h2, a2 |-> a2, e2 |-> htable[i][h2],
-                     active |-> inCall[i]]
+                     aliased |-> HandlesAlias(i, h1, h2), active |-> inCall[i]]
     /\ lastEvent' = IF h1 = h2 /\ a1 = "Read" /\ a2 = "Read" THEN "TwoArgReadSame" ELSE NONE
-    /\ UNCHANGED <<regVars, stepVars, htable>>
+    /\ UNCHANGED <<regVars, stepVars, htable, sameRoot>>
 
 (***************************************************************************)
 (* Registry update, registration, and unregister actions.                  *)
