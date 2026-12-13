@@ -432,7 +432,9 @@ pub fn handover(inputs: &Path, every: usize, span: usize) -> Result<(u64, u64), 
                 ));
             }
             let mut successor_held = Held::default();
-            successor_held.outstanding.resume(tokens);
+            successor_held
+                .outstanding
+                .resume(&mut successor_held.gate, tokens);
             successors.push(Successor {
                 at: *at,
                 pool: restored,

@@ -1637,6 +1637,36 @@ impl Scheduler {
         for home in freed {
             self.unhold(Some(home));
         }
+        if let Some(group) = self.groups.get_mut(index)
+            && group.deferred_until > 0
+            && returned >= group.deferred_until
+        {
+            group.deferred_until = 0;
+            if !self.arenas.bounds.is_empty() {
+                self.approach_bounds(None);
+            }
+        }
+    }
+
+    /// Records that a pool `Release`, `Detach`, or `Finish` answer deferred releasing its pages
+    /// or block pins behind `after`'s in-flight batches (`BufferPool::retire`). Bounds wait for
+    /// these batches to return before sending `SetTarget` or settling `Bounded::Held`.
+    pub(in crate::scheduler) fn note_deferred_retire(&mut self, after: &[(GroupId, u64)]) {
+        for &(group, stamp) in after {
+            if let Some(index) = self.group_index(group)
+                && self.groups[index].returned() < stamp
+            {
+                self.groups[index].deferred_until = self.groups[index].deferred_until.max(stamp);
+            }
+        }
+    }
+
+    /// Whether any group still has a batch in flight behind a deferred `Release`, `Detach`, or
+    /// `Finish` stamp whose pages or block pins `BufferPool::advance` has not yet released.
+    pub(in crate::scheduler) fn has_deferred_retires(&self) -> bool {
+        self.groups
+            .iter()
+            .any(|group| group.returned() < group.deferred_until)
     }
 }
 
@@ -2240,9 +2270,10 @@ impl Scheduler {
                 self.resized(*arena, bytes, given);
             }
             (
-                runtime::Request::Release { .. } | runtime::Request::Detach { .. },
+                runtime::Request::Release { after, .. } | runtime::Request::Detach { after, .. },
                 Completion::Done,
             ) => {
+                self.note_deferred_retire(after);
                 self.handle_release_done();
             }
             (runtime::Request::SetTarget { arena, bytes }, Completion::Refused { cause }) => {
@@ -2272,6 +2303,9 @@ impl Scheduler {
                 arena,
             } => {
                 let read = service::span::now();
+                let migrate_instance = (migrate && demands.is_empty())
+                    .then(|| self.allocator.upcall_instance(arena, &demands, &held))
+                    .flatten();
                 // An empty periodic `migrate(&[])` that moves nothing is answered without
                 // snapshotting all request records and indexing owners on every step completion.
                 let answers = if migrate
@@ -2320,6 +2354,11 @@ impl Scheduler {
                     }
                 };
                 super::spans::answered(question, &demands, read);
+                if let Ok(ref reqs) = answers
+                    && migrate_instance.is_some()
+                {
+                    self.note_compact_migrate_answer(migrate_instance, reqs);
+                }
                 // When an `allocate` answer leaves demands unplaced in either half of a dual-arena
                 // pair (`[rw, ro]`), trigger free-pool expansion, same-side LRU eviction in `ro`,
                 // or cross-frontier migration immediately.
@@ -2366,9 +2405,10 @@ impl Scheduler {
                 self.handle_freed(&pages);
                 return;
             }
-            Completion::Move { page, to, .. } => {
-                self.allocator.moving(&page, &to).map(|()| Vec::new())
-            }
+            Completion::Move { page, to, .. } => self.allocator.moving(&page, &to).map(|()| {
+                self.note_compact_move(&page, &to);
+                Vec::new()
+            }),
             // The pool states places fixed before the question that follows them on the same
             // completion queue, which the loop reads in order: the allocator answers that
             // question knowing them.
@@ -2460,6 +2500,7 @@ impl Scheduler {
         }
         self.respond_to_drain();
         self.give_back();
+        self.note_compact_freed(pages);
         self.approach_bounds(Some(pages));
         if !pages.is_empty() {
             self.retry_drain_shrink();

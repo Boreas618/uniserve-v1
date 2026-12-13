@@ -1321,10 +1321,12 @@ impl Scheduler {
                     coalesced.freed.extend(pages);
                 }
             }
-            (Some(runtime::Request::Release { .. }), runtime::Completion::Done) => {
+            (Some(runtime::Request::Release { after, .. }), runtime::Completion::Done) => {
+                self.note_deferred_retire(&after);
                 coalesced.release_done = true;
             }
             (Some(runtime::Request::Detach { owner, after }), runtime::Completion::Done) => {
+                self.note_deferred_retire(&after);
                 self.detached(owner, &after);
                 coalesced.release_done = true;
             }
@@ -1498,6 +1500,7 @@ impl Scheduler {
         self.advance_demote_unheld();
         self.reply_to_demote();
         self.flush_evicts();
+        self.advance_compact_bounds(halted);
         self.pair.flush(self.executor.as_ref());
         if let Err(error) = self.pair.post() {
             self.fail(error);

@@ -4,8 +4,9 @@ use std::time::Duration;
 
 use crossbeam_channel::bounded;
 use engine::scheduler::{Bounded, Message, Output};
-use proto::request::{Event, FinishReason, MigrationCause};
-use storage::runtime::{Completion, Request};
+use hlse_core::contexts::ContextDecl;
+use proto::request::{Event, FinishReason, MigrationCause, RequestId};
+use storage::runtime::{Completion, Location, Request};
 
 use crate::harness::{BLOCK, Deployment, Harness, KV_UNIT, sharing, token};
 
@@ -165,10 +166,11 @@ fn dual_arena_pool_capacity_admits_long_prompt_and_emits_expand_arena() {
 }
 
 /// Proactive lookahead fires coarse-batch `Output::ExpandArena` requests while free pool segments
-/// remain, and once the pool is fully mapped (`free_pool == 0`), steady-state traffic recycles
-/// cold cached blocks in `ro` via LRU eviction with strictly zero `ExpandArena` emissions.
+/// remain, and once the pool is fully mapped (`free_pool == 0`), steady-state traffic moves
+/// segments only across the frontier (shifts the test carries out as the update thread does) and
+/// every request finishes.
 #[test]
-fn dual_arena_lookahead_batches_expansions_and_reaches_zero_vmm_steady_state() {
+fn dual_arena_lookahead_batches_expansions_and_serves_steady_state_within_the_pool() {
     // 64-unit shared pool: `rw = 16`, `ro = 16`, 32 unmapped free segments -> batch = 16 units,
     // low watermark = 8 units.
     let mut harness = Deployment::tokens()
@@ -243,22 +245,72 @@ fn dual_arena_lookahead_batches_expansions_and_reaches_zero_vmm_steady_state() {
     );
 
     // Steady state (`free_pool == 0`): drain any trailing outputs, then serve 6 more distinct
-    // prompts forcing LRU eviction in `ro` and verify strictly zero `ExpandArena` emissions.
+    // prompts; carry out every `rw -> ro` shift as the update thread does.
     harness.run(20);
-    let steady_start = harness.outputs().len();
+    let mut seen_outputs = harness.outputs().len();
+    let mut steady_expands = Vec::new();
     for seq in 13u64..=18 {
         let id = harness.submit(token(seq, 16, 2));
-        harness.settle(200);
-        assert!(harness.finished_with(id, FinishReason::MaxTokens));
+        for _ in 0..200 {
+            harness.step();
+            let all_outputs = harness.outputs();
+            let pending: Vec<(u8, u8, u32)> = all_outputs[seen_outputs..]
+                .iter()
+                .filter_map(|out| match out {
+                    Output::ExpandArena {
+                        target,
+                        donor,
+                        units,
+                        ..
+                    } => Some((*target, *donor, *units)),
+                    _ => None,
+                })
+                .collect();
+            seen_outputs = all_outputs.len();
+            for (target, donor, units) in pending {
+                steady_expands.push((target, donor, units));
+                // The update thread's cross-frontier shift: the donor shrinks its tail first,
+                // then the target grows by what it gave.
+                let (shrunk, grown, give) = if target == ro && donor == rw {
+                    let give = units.min(cur_rw.saturating_sub(1));
+                    cur_rw -= give;
+                    cur_ro += give;
+                    ((rw, cur_rw), (ro, cur_ro), give)
+                } else if target == rw && donor == ro {
+                    let give = units.min(cur_ro.saturating_sub(1));
+                    cur_ro -= give;
+                    cur_rw += give;
+                    ((ro, cur_ro), (rw, cur_rw), give)
+                } else {
+                    continue;
+                };
+                if give > 0 {
+                    let (tx, rx) = bounded(1);
+                    harness.apply(Message::Resize(shrunk.0, shrunk.1, tx));
+                    harness.run_until(20, |_| !rx.is_empty());
+                    let _ = rx.try_recv();
+                    let (tx, rx) = bounded(1);
+                    harness.apply(Message::Resize(grown.0, grown.1, tx));
+                    harness.run_until(20, |_| !rx.is_empty());
+                    let _ = rx.try_recv();
+                }
+            }
+            if harness.terminal(id).is_some() && harness.held() == 0 {
+                break;
+            }
+        }
+        assert!(
+            harness.finished_with(id, FinishReason::MaxTokens),
+            "steady-state req {id:?}: {:?} (rw={cur_rw}, ro={cur_ro}, expansions={steady_expands:?})",
+            harness.terminal(id)
+        );
         harness.run(12);
     }
-    let steady_expands: Vec<_> = harness.outputs()[steady_start..]
-        .iter()
-        .filter(|out| matches!(out, Output::ExpandArena { .. }))
-        .collect();
-    assert!(
-        steady_expands.is_empty(),
-        "steady state must emit zero ExpandArena requests (zero VMM calls), got: {steady_expands:?}"
+    assert_eq!(
+        cur_rw + cur_ro,
+        64,
+        "steady state moves segments across the frontier and maps none beyond the pool: \
+         {steady_expands:?}"
     );
 }
 
@@ -459,56 +511,254 @@ fn detach_host_clears_tier_state_without_vanished_livelock_and_allows_second_swi
     assert!(harness.detach_host_region("switch-host-2"));
 }
 
-/// When `free_pool == 0` and `ro` is full of unheld cached blocks (including while prior LRU
-/// evictions are still returning), concurrent publishes into `ro` must recycle `ro` in place
-/// rather than stealing segments from `rw` (`Output::ExpandArena { target: ro, donor: rw }`).
+/// The mapped units of a dual pair `[rw, ro]` sharing a fully mapped pool, and the shifts carried
+/// out between them in each direction.
+struct Frontier {
+    rw: u8,
+    ro: u8,
+    rw_mapped: u32,
+    ro_mapped: u32,
+    rw_to_ro: usize,
+    ro_to_rw: usize,
+    seen: usize,
+}
+
+impl Frontier {
+    /// Carries out every `Output::ExpandArena` emitted since the last call as the update thread
+    /// does once the pool is fully mapped: the donor shrinks its tail (`Message::Resize`, which
+    /// evicts the unheld blocks there), then the target grows by what the donor gave.
+    fn shift(&mut self, harness: &mut Harness) {
+        let pending: Vec<(u8, u8, u32)> = harness.outputs()[self.seen..]
+            .iter()
+            .filter_map(|out| match out {
+                Output::ExpandArena {
+                    target,
+                    donor,
+                    units,
+                    ..
+                } => Some((*target, *donor, *units)),
+                _ => None,
+            })
+            .collect();
+        self.seen = harness.outputs().len();
+        for (target, donor, units) in pending {
+            let (donor_units, target_units) = if target == self.ro && donor == self.rw {
+                self.rw_to_ro += 1;
+                (&mut self.rw_mapped, &mut self.ro_mapped)
+            } else if target == self.rw && donor == self.ro {
+                self.ro_to_rw += 1;
+                (&mut self.ro_mapped, &mut self.rw_mapped)
+            } else {
+                continue;
+            };
+            let give = units.min(donor_units.saturating_sub(1));
+            *donor_units -= give;
+            *target_units += give;
+            let (donor_now, target_now) = (*donor_units, *target_units);
+            for (region, units) in [(donor, donor_now), (target, target_now)] {
+                let (tx, rx) = bounded(1);
+                harness.apply(Message::Resize(region, units, tx));
+                harness.run_until(20, |_| !rx.is_empty());
+                let _ = rx.try_recv();
+            }
+        }
+    }
+
+    /// Steps `harness` until `ids` all ended, at most `steps` steps, carrying out the shifts the
+    /// scheduler asks for after each step.
+    fn serve(&mut self, harness: &mut Harness, ids: &[RequestId], steps: u64) {
+        for _ in 0..steps {
+            harness.step();
+            self.shift(harness);
+            if ids.iter().all(|&id| harness.terminal(id).is_some()) && harness.held() == 0 {
+                break;
+            }
+        }
+    }
+}
+
+/// When `free_pool == 0` and `ro` is full of unheld cached blocks, a burst of concurrent publishes
+/// into `ro` may take `rw`'s surplus (`Output::ExpandArena { target: ro, donor: rw }`) and a
+/// request short in `rw` gets segments back (`Output::ExpandArena { target: rw, donor: ro }`), both
+/// carried out by the test as the update thread does: the cached blocks no request holds give way
+/// to the running requests, and every burst request finishes rather than ending at the cache's
+/// capacity.
 #[test]
-fn dual_arena_immutable_publish_never_steals_rw_while_ro_has_unheld_blocks() {
+fn dual_arena_immutable_publish_takes_rw_surplus_without_starving_running_requests() {
+    let pool_units = 64u32;
     let mut harness = Deployment::tokens()
         .kv_units(32)
         .dual_arena(32)
-        .kv_limit(64)
+        .kv_limit(pool_units)
         .build();
     let rw = harness.region("kv-0");
     let ro = harness.region("kv-0-ro");
-    harness.apply(Message::PoolCapacity(rw, 64, 1));
+    harness.apply(Message::PoolCapacity(rw, pool_units, 1));
+    let mut frontier = Frontier {
+        rw,
+        ro,
+        rw_mapped: 32,
+        ro_mapped: 32,
+        rw_to_ro: 0,
+        ro_to_rw: 0,
+        seen: harness.outputs().len(),
+    };
 
     // Fill `ro` completely with unheld cached blocks via distinct sequential prompts.
     for seq in 1u64..=10 {
         let id = harness.submit(token(seq, 16, 4));
-        harness.settle(200);
-        assert!(harness.finished_with(id, FinishReason::MaxTokens));
+        frontier.serve(&mut harness, &[id], 200);
+        assert!(
+            harness.finished_with(id, FinishReason::MaxTokens),
+            "fill req {id:?}: {:?}",
+            harness.terminal(id)
+        );
         harness.run(12);
+        frontier.shift(&mut harness);
     }
 
-    // Burst concurrent distinct prompts so multiple publish allocations hit full `ro` back-to-back
-    // while prior `ro` evictions are still returning (`wanted.beyond(&returning)` empty).
-    let burst_start = harness.outputs().len();
+    // Burst concurrent distinct prompts so publishes into the full `ro` ask for room while the
+    // burst's requests decode in `rw`.
     let burst: Vec<_> = (20u64..=27)
         .map(|seq| harness.submit(token(seq, 16, 8)))
         .collect();
-    harness.settle(600);
+    frontier.serve(&mut harness, &burst, 600);
     for &id in &burst {
         assert!(
             harness.finished_with(id, FinishReason::MaxTokens),
-            "burst req {id:?}: {:?}",
-            harness.terminal(id)
+            "burst req {id:?}: {:?} (rw={}, ro={}, rw->ro shifts={}, ro->rw shifts={})",
+            harness.terminal(id),
+            frontier.rw_mapped,
+            frontier.ro_mapped,
+            frontier.rw_to_ro,
+            frontier.ro_to_rw
         );
     }
-
-    let rw_to_ro_expands: Vec<_> = harness.outputs()[burst_start..]
-        .iter()
-        .filter(|out| {
-            matches!(
-                out,
-                Output::ExpandArena { target, donor, .. } if *target == ro && *donor == rw
-            )
-        })
-        .collect();
-    assert!(
-        rw_to_ro_expands.is_empty(),
-        "ro with unheld/returning cached blocks must never steal from rw, got: {rw_to_ro_expands:?}"
+    assert_eq!(
+        frontier.rw_mapped + frontier.ro_mapped,
+        pool_units,
+        "the shifts map no segment beyond the pool"
     );
+}
+
+/// A running request's published blocks that left its sliding window are cached blocks no
+/// request holds, though the request that published them still runs. The read-only half gives
+/// its tail to the writable half as the update thread shrinks a donor: it asks the tail's state
+/// (`Message::InspectTail`) and resizes the half down to the units no running request's page
+/// reaches past (`Message::Resize`). That tail state does not count the request's unheld blocks
+/// as its pages, the resize evicts them, and the request decodes on to its last token with the
+/// blocks of its window kept.
+#[test]
+fn a_running_request_s_blocks_past_its_window_leave_the_read_only_tail_to_a_shrink() {
+    // The window spans two blocks; the request holds the published blocks that overlap it, at
+    // most one block more.
+    const WINDOW: usize = 2 * BLOCK as usize;
+    const HELD: usize = WINDOW / BLOCK as usize + 1;
+    // Each block is one page of one unit; the read-only half holds eight blocks, so the request
+    // fills it and then recycles it, its least recently used unheld blocks first.
+    const RO_UNITS: u32 = 8;
+    const TARGET_UNITS: u32 = RO_UNITS / 2;
+    const TOKENS: usize = 120;
+    let mut harness = Deployment::tokens()
+        .cache(&[(ContextDecl::windowed(WINDOW), BLOCK)])
+        .kv_units(16)
+        .dual_arena(RO_UNITS)
+        .kv_limit(16 + RO_UNITS)
+        .build();
+    let rw = harness.region("kv-0");
+    let ro = harness.region("kv-0-ro");
+    harness.apply(Message::PoolCapacity(rw, 16 + RO_UNITS, 1));
+
+    let id = harness.submit(token(1, 8, TOKENS));
+    let mut seen_outputs = harness.outputs().len();
+    let mut shrunk = None;
+    for _ in 0..2000 {
+        harness.step();
+        // The writable half gives the read-only half no segment, as when running requests pin
+        // its tail: the update thread cancels every such expansion with the donor pinned, and
+        // the read-only half recycles its own cached blocks.
+        let flights: Vec<_> = harness.outputs()[seen_outputs..]
+            .iter()
+            .filter_map(|out| match out {
+                Output::ExpandArena {
+                    target, flight_id, ..
+                } if *target == ro => Some(*flight_id),
+                _ => None,
+            })
+            .collect();
+        seen_outputs = harness.outputs().len();
+        for flight_id in flights {
+            harness.apply(Message::CancelExpand {
+                target: ro,
+                flight_id,
+                free_units: None,
+                donor_pinned: true,
+            });
+        }
+        if harness.terminal(id).is_some() {
+            break;
+        }
+        if shrunk.is_some() {
+            continue;
+        }
+
+        // The pages of the request's latest publishes, those its window may still hold, each
+        // the destination of a publish's move from the writable half.
+        let published: Vec<u64> = harness
+            .pool
+            .completions()
+            .iter()
+            .filter_map(|(_, _, completion)| match completion {
+                Completion::Move {
+                    page,
+                    to: Location::Page(dst),
+                    ..
+                } if page.arena == u32::from(rw) && dst.arena == u32::from(ro) => {
+                    Some(dst.offset + dst.bytes)
+                }
+                _ => None,
+            })
+            .collect();
+        let held_reach = published.iter().rev().take(HELD).max().copied();
+        let recycled = published.len() > RO_UNITS as usize + HELD;
+        if !recycled || held_reach.is_none_or(|reach| reach > u64::from(TARGET_UNITS) * KV_UNIT) {
+            continue;
+        }
+
+        // Every block past the target is one the request published and no longer holds.
+        let (inspect_tx, inspect_rx) = bounded(1);
+        harness.apply(Message::InspectTail(ro, TARGET_UNITS, inspect_tx));
+        harness.run_until(20, |_| !inspect_rx.is_empty());
+        let tail = inspect_rx.try_recv().expect("InspectTail replied");
+        assert!(
+            tail.running_reach <= TARGET_UNITS,
+            "blocks the running request no longer holds count as its pages: {tail:?}"
+        );
+        let (resize_tx, resize_rx) = bounded(1);
+        harness.apply(Message::Resize(ro, TARGET_UNITS, resize_tx));
+        harness.run_until(20, |_| !resize_rx.is_empty());
+        let reached = resize_rx.try_recv().expect("Resize replied");
+        // The segments the read-only half gave up move to the writable half.
+        let (grow_tx, grow_rx) = bounded(1);
+        harness.apply(Message::Resize(rw, 16 + RO_UNITS - reached, grow_tx));
+        harness.run_until(20, |_| !grow_rx.is_empty());
+        let _ = grow_rx.try_recv();
+        shrunk = Some(reached);
+    }
+
+    let reached = shrunk.expect("the request recycled the read-only half below the target");
+    assert!(
+        reached <= TARGET_UNITS,
+        "the read-only half kept unheld blocks past the target: {reached}"
+    );
+    assert!(
+        harness.finished_with(id, FinishReason::MaxTokens),
+        "{:?}\n{}",
+        harness.terminal(id),
+        harness.summary()
+    );
+    assert_eq!(harness.tokens(id).len(), TOKENS);
+    assert_eq!(harness.failure(), None);
 }
 
 /// When `rw` hits a shortage and `ExpandArena { target: rw, donor: ro }` returns unchanged
@@ -1513,4 +1763,517 @@ fn unsubmitted_import_times_out_at_lease_and_unblocks_waiting_requests() {
     );
     assert_eq!(dst.failure(), None);
     assert_eq!(dst.failure(), None);
+}
+
+/// While a request that already ran in the writable half has been preempted and awaits
+/// readmission, the read-only half must not take segments from the writable half's newly freed
+/// surplus (`Output::ExpandArena { target: ro, donor: rw }`): it must evict its own unheld
+/// cached blocks instead so the preempted request can resume cleanly.
+#[test]
+fn read_only_half_takes_no_writable_segment_while_a_preempted_request_waits_for_readmission() {
+    let pool_units = 28u32;
+    let mut harness = Deployment::tokens()
+        .batch(8, 128)
+        .chunk(128)
+        .kv_units(20)
+        .dual_arena(8)
+        .kv_limit(pool_units)
+        .build();
+    let rw = harness.region("kv-0");
+    let ro = harness.region("kv-0-ro");
+    harness.apply(Message::PoolCapacity(rw, pool_units, 1));
+    struct Expands {
+        rw: u8,
+        ro: u8,
+        rw_mapped: u32,
+        ro_mapped: u32,
+        rw_to_ro: usize,
+        ro_to_rw: usize,
+        seen: usize,
+    }
+    impl Expands {
+        fn drive(&mut self, harness: &mut Harness) -> usize {
+            let pending: Vec<_> = harness.outputs()[self.seen..]
+                .iter()
+                .filter_map(|out| match out {
+                    Output::ExpandArena {
+                        target,
+                        donor,
+                        units,
+                        flight_id,
+                    } => Some((*target, *donor, *units, *flight_id)),
+                    _ => None,
+                })
+                .collect();
+            self.seen = harness.outputs().len();
+            let mut rw_to_ro_now = 0usize;
+            for (target, donor, units, flight_id) in pending {
+                let donor_cur = if donor == self.rw {
+                    self.rw_mapped
+                } else {
+                    self.ro_mapped
+                };
+                let target_cur = if target == self.rw {
+                    self.rw_mapped
+                } else {
+                    self.ro_mapped
+                };
+                let want = donor_cur.saturating_sub(units).max(1);
+                let (tx, rx) = bounded(1);
+                harness.apply(Message::Resize(donor, want, tx));
+                harness.run_until(20, |_| !rx.is_empty());
+                let reached = rx.try_recv().unwrap_or(donor_cur).min(donor_cur);
+                let freed = donor_cur.saturating_sub(reached);
+                if freed == 0 {
+                    harness.apply(Message::CancelExpand {
+                        target,
+                        flight_id,
+                        free_units: None,
+                        donor_pinned: true,
+                    });
+                    continue;
+                }
+                if target == self.ro && donor == self.rw {
+                    self.rw_mapped = reached;
+                    self.ro_mapped = target_cur + freed;
+                    self.rw_to_ro += 1;
+                    rw_to_ro_now += 1;
+                } else if target == self.rw && donor == self.ro {
+                    self.ro_mapped = reached;
+                    self.rw_mapped = target_cur + freed;
+                    self.ro_to_rw += 1;
+                }
+                let (tx, rx) = bounded(1);
+                harness.apply(Message::Resize(target, target_cur + freed, tx));
+                harness.run_until(20, |_| !rx.is_empty());
+                let _ = rx.try_recv();
+            }
+            rw_to_ro_now
+        }
+    }
+    let mut expands = Expands {
+        rw,
+        ro,
+        rw_mapped: 20,
+        ro_mapped: 8,
+        rw_to_ro: 0,
+        ro_to_rw: 0,
+        seen: harness.outputs().len(),
+    };
+
+    // Fill `ro` (8/8 units) with a shared 8-block prefix that `reader` will hold throughout,
+    // pinning `ro` completely so `ro -> rw` cannot expand `rw`.
+    let seed = harness.submit(sharing(1, 100, 32, 1));
+    for _ in 0..200 {
+        harness.step();
+        let _ = expands.drive(&mut harness);
+        if harness.terminal(seed).is_some() && harness.held() == 0 {
+            break;
+        }
+    }
+    assert!(harness.finished_with(seed, FinishReason::MaxTokens));
+    harness.run(12);
+    let _ = expands.drive(&mut harness);
+    assert_eq!(expands.rw_mapped, 20);
+    assert_eq!(expands.ro_mapped, 8);
+
+    // Pin all 8 blocks of `ro` with a running reader and start the caching `publisher` first so
+    // LIFO preemption targets `no_cache_b` (submitted last) once both `no_cache_a` and `no_cache_b`
+    // are decoding. Freeing `no_cache_b`'s 12 blocks leaves large surplus in `rw` (`rw_held ~ 9`,
+    // `rw_mapped = 20`) yet still too little to readmit `no_cache_b` until `no_cache_a` finishes,
+    // while `publisher` keeps publishing blocks into full `ro`.
+    // Hold half of `ro`'s 8 cached blocks with `reader` (leaving 4 unheld cached blocks in `ro`
+    // that `ro` can evict in place instead of taking a writable segment).
+    let mut reader_req = sharing(2, 100, 16, 32);
+    reader_req.cache.write = false;
+    let reader = harness.submit(reader_req);
+    harness.run(2);
+    let _ = expands.drive(&mut harness);
+    assert_eq!(expands.rw_mapped, 20);
+    assert_eq!(expands.ro_mapped, 8);
+
+    // Submit the caching `publisher` first (so LIFO preemption targets `no_cache_b`, submitted
+    // last) together with `no_cache_a` and `no_cache_b` in one prefill batch (`3 + 28 + 41 = 72
+    // <= chunk(128)`). Giving `publisher` a 3-token prompt keeps block 0 incomplete during prefill
+    // so `ro` stays completely full (`8/8`) entering decode step 1. On decode step 1, `no_cache_a`
+    // (`28 = 7 * 4`) needs block 8 and preempts `no_cache_b` (`41 = 10 * 4 + 1`, 11 blocks),
+    // dropping `rw_held` from 20 to 10 (leaving 10 free blocks: too little to readmit `no_cache_b`
+    // yet large surplus over `rw_high`) while `publisher` completes its first 4-token block and
+    // publishes into full `ro`.
+    let publisher = harness.submit(token(3, 3, 40));
+    let mut no_cache_a = token(10, 28, 24);
+    no_cache_a.cache.write = false;
+    let mut no_cache_b = token(11, 41, 24);
+    no_cache_b.cache.write = false;
+    let ids = [
+        reader,
+        publisher,
+        harness.submit(no_cache_a),
+        harness.submit(no_cache_b),
+    ];
+
+    let mut total_preempts = 0u64;
+    let mut total_readmits = 0u64;
+    let mut active_preempted = 0u64;
+    let mut rw_to_ro_while_preempted = 0usize;
+    let mut decoded_once: Vec<RequestId> = Vec::new();
+    let mut seen_batches = harness.batches().len();
+
+    for _step in 0..2000 {
+        harness.step();
+        let rw_to_ro_delta = expands.drive(&mut harness);
+
+        // Track every preemption via scheduler reports and every readmission via a request that
+        // already decoded re-entering a prefill batch, counting `rw -> ro` shifts during any
+        // window where a preempted request awaits readmission.
+        harness.next_report();
+        let reports_preempts: u64 = harness
+            .reports()
+            .into_iter()
+            .map(|r| r.preempted_requests)
+            .sum();
+        if reports_preempts > total_preempts {
+            active_preempted = active_preempted.saturating_add(reports_preempts - total_preempts);
+            total_preempts = reports_preempts;
+        }
+
+        let batches = harness.batches();
+        for batch in &batches[seen_batches..] {
+            if batch.function == "decode" {
+                for &req in &batch.requests {
+                    if !decoded_once.contains(&req) {
+                        decoded_once.push(req);
+                    }
+                }
+            } else if batch.function == "prefill" && active_preempted > 0 {
+                let readmitted = batch
+                    .requests
+                    .iter()
+                    .filter(|req| decoded_once.contains(req))
+                    .count() as u64;
+                if readmitted > 0 {
+                    total_readmits = total_readmits.saturating_add(readmitted);
+                    active_preempted = active_preempted.saturating_sub(readmitted);
+                }
+            }
+        }
+        seen_batches = batches.len();
+
+        if active_preempted > 0 {
+            rw_to_ro_while_preempted += rw_to_ro_delta;
+        }
+        if ids.iter().all(|&id| harness.terminal(id).is_some()) && harness.held() == 0 {
+            break;
+        }
+    }
+
+    for &id in &ids {
+        assert!(
+            harness.finished_with(id, FinishReason::MaxTokens),
+            "request {id:?} did not finish cleanly: {:?}\n{}",
+            harness.terminal(id),
+            harness.summary()
+        );
+    }
+    assert!(
+        total_preempts > 0 && total_readmits > 0,
+        "test setup must preempt and readmit at least one request (total_preempts={total_preempts}, total_readmits={total_readmits}, rw={}, ro={}, rw->ro={}, ro->rw={})",
+        expands.rw_mapped,
+        expands.ro_mapped,
+        expands.rw_to_ro,
+        expands.ro_to_rw
+    );
+    assert_eq!(
+        rw_to_ro_while_preempted, 0,
+        "read-only half must not take a writable segment while a preempted request awaits readmission (total_preempts={total_preempts}, total_readmits={total_readmits}, rw={}, ro={}, rw->ro={}, ro->rw={})",
+        expands.rw_mapped, expands.ro_mapped, expands.rw_to_ro, expands.ro_to_rw
+    );
+    assert_eq!(harness.failure(), None);
+}
+
+/// Drives dual-arena `Output::ExpandArena` requests using the production donor-shrink contract:
+/// shrinking `kv_ro` uses `BoundMode::Compact` (below-bound eviction + tail compaction before
+/// giving up on pinned tail pages), while shrinking `kv_rw` inspects the tail and shrinks only
+/// unpinned tail segments.
+struct ExpandThread {
+    rw: u8,
+    ro: u8,
+    rw_mapped: u32,
+    ro_mapped: u32,
+    rw_to_ro: usize,
+    ro_to_rw: usize,
+    seen: usize,
+    log: Vec<String>,
+}
+
+impl ExpandThread {
+    fn expand(&mut self, harness: &mut Harness) {
+        let pending: Vec<_> = harness.outputs()[self.seen..]
+            .iter()
+            .filter_map(|out| match out {
+                Output::ExpandArena {
+                    target,
+                    donor,
+                    units,
+                    flight_id,
+                } => Some((*target, *donor, *units, *flight_id)),
+                _ => None,
+            })
+            .collect();
+        self.seen = harness.outputs().len();
+        for (target, donor, units, flight_id) in pending {
+            let current = if donor == self.rw {
+                self.rw_mapped
+            } else {
+                self.ro_mapped
+            };
+            let cancel = |harness: &mut Harness| {
+                harness.apply(Message::CancelExpand {
+                    target,
+                    flight_id,
+                    free_units: None,
+                    donor_pinned: true,
+                });
+            };
+            if current <= 1 {
+                self.log
+                    .push(format!("floor target={target} donor={donor}"));
+                cancel(harness);
+                continue;
+            }
+            let bound = current.saturating_sub(units).max(1);
+            let (kept, resized) = if donor == self.ro {
+                let (tx, rx) = bounded(1);
+                harness.apply(Message::Bound(
+                    donor,
+                    bound,
+                    None,
+                    engine::scheduler::BoundMode::Compact,
+                    tx,
+                ));
+                harness.run_until(400, |_| !rx.is_empty());
+                match rx.try_recv().expect("compact bound replied") {
+                    Bounded::Reached(reached) => (reached.max(bound).min(current), true),
+                    Bounded::Held { reach, .. } => {
+                        let partial = reach.max(bound).min(current);
+                        if partial < current {
+                            let (rtx, rrx) = bounded(1);
+                            harness.apply(Message::Resize(donor, partial, rtx));
+                            harness.run_until(20, |_| !rrx.is_empty());
+                            let reached = rrx.try_recv().unwrap();
+                            (reached.max(bound).min(current), true)
+                        } else {
+                            (current, false)
+                        }
+                    }
+                    Bounded::Ended(_) | Bounded::Unkept { .. } | Bounded::Short { .. } => {
+                        (current, false)
+                    }
+                }
+            } else {
+                let (tx, rx) = bounded(1);
+                harness.apply(Message::InspectTail(donor, bound, tx));
+                harness.run_until(20, |_| !rx.is_empty());
+                let tail = rx.try_recv().unwrap();
+                let achievable = bound.max(tail.running_reach).min(current);
+                if achievable >= current {
+                    self.log.push(format!(
+                        "inspect-pinned target={target} donor={donor} current={current} bound={bound} {tail:?}"
+                    ));
+                    cancel(harness);
+                    continue;
+                }
+                let (tx, rx) = bounded(1);
+                harness.apply(Message::Resize(donor, achievable, tx));
+                harness.run_until(20, |_| !rx.is_empty());
+                let reached = rx.try_recv().unwrap();
+                (reached.max(bound).min(current), true)
+            };
+            let freed = current - kept;
+            if freed == 0 {
+                self.log.push(format!(
+                    "pinned target={target} donor={donor} current={current} bound={bound} kept={kept}"
+                ));
+                if resized {
+                    let (tx, rx) = bounded(1);
+                    harness.apply(Message::Resize(donor, current, tx));
+                    harness.run_until(20, |_| !rx.is_empty());
+                }
+                cancel(harness);
+                continue;
+            }
+            if donor == self.rw {
+                self.rw_mapped = kept;
+                self.ro_mapped += freed;
+                self.rw_to_ro += 1;
+            } else {
+                self.ro_mapped = kept;
+                self.rw_mapped += freed;
+                self.ro_to_rw += 1;
+            }
+            let target_now = if target == self.rw {
+                self.rw_mapped
+            } else {
+                self.ro_mapped
+            };
+            let (tx, rx) = bounded(1);
+            harness.apply(Message::Resize(target, target_now, tx));
+            harness.run_until(20, |_| !rx.is_empty());
+            let _ = rx.try_recv();
+            self.log.push(format!(
+                "shifted target={target} donor={donor} freed={freed} rw={} ro={}",
+                self.rw_mapped, self.ro_mapped
+            ));
+        }
+    }
+}
+
+/// After an epoch succession commits with the read-only half grown almost to the whole pool and
+/// holding cached blocks whose tail is pinned by a running request, the read-only donor must evict
+/// unheld cached blocks below the bound and compact held tail pages below it (`BoundMode::Compact`)
+/// so segments return to the writable half and the running request finishes cleanly rather than
+/// hitting capacity.
+#[test]
+fn read_only_donor_evicts_and_compacts_tail_to_return_segments_to_writable_half() {
+    let pool = 24u32;
+    let mut serving = Deployment::tokens()
+        .private_writable()
+        .kv_units(pool - 1)
+        .dual_arena(1)
+        .kv_limit(pool)
+        .lease(Duration::from_secs(600))
+        .build();
+    let rw = serving.region("kv-0-e1");
+    let ro = serving.region("kv-0-ro");
+    serving.apply(Message::PoolCapacity(rw, pool, 1));
+    let mut thread = ExpandThread {
+        rw,
+        ro,
+        rw_mapped: pool - 1,
+        ro_mapped: 1,
+        rw_to_ro: 0,
+        ro_to_rw: 0,
+        seen: serving.outputs().len(),
+        log: Vec::new(),
+    };
+    let request = sharing(1, 1, 8, 60);
+    let id = serving.submit(request.clone());
+    for _ in 0..400 {
+        serving.step();
+        thread.expand(&mut serving);
+        if serving.tokens(id).len() >= 24 {
+            break;
+        }
+    }
+    let replied = serving.drain_lending(serving.now());
+    for _ in 0..200 {
+        serving.step();
+        thread.expand(&mut serving);
+        if serving.terminal(id).is_some() {
+            break;
+        }
+    }
+    let Some(Event::Migratable {
+        lend: Some(lend), ..
+    }) = serving.terminal(id)
+    else {
+        panic!("not lent: {:?}", serving.events(id));
+    };
+    let generated = serving.tokens(id);
+    let _ = replied;
+    thread.log.push(format!(
+        "epoch 1 lent {} tokens rw={} ro={}",
+        generated.len(),
+        thread.rw_mapped,
+        thread.ro_mapped
+    ));
+
+    let ro_now = thread.ro_mapped;
+    let mut target = serving.beside(
+        Deployment::tokens()
+            .private_writable()
+            .kv_units(pool - ro_now)
+            .dual_arena(ro_now)
+            .kv_limit(pool)
+            .lease(Duration::from_secs(600)),
+    );
+    let rw = target.region("kv-0-e2");
+    target.apply(Message::PoolCapacity(rw, pool, 1));
+    thread.rw = rw;
+    thread.rw_mapped = pool - ro_now;
+    thread.seen = target.outputs().len();
+    let mut continuation = request.clone();
+    continuation.cache.resume = Some(proto::request::CacheResume {
+        epoch: 1,
+        request_id: continuation.request_id.0,
+        num_computed_tokens: lend.tokens,
+    });
+    continuation.lend = Some(lend);
+    continuation.generated_token_ids = generated.clone();
+    let continued = target.submit(continuation);
+    let mut committed = false;
+    for _ in 0..4000 {
+        target.step();
+        thread.expand(&mut target);
+        if !committed && target.tokens(continued).len() >= 8 {
+            target.commit();
+            committed = true;
+        }
+        if target.terminal(continued).is_some() && target.held() == 0 {
+            break;
+        }
+    }
+    let mut tokens = generated.clone();
+    tokens.extend(target.tokens(continued));
+    thread.log.push(format!(
+        "epoch 2 continuation: {:?} tokens={} rw={} ro={}",
+        target.terminal(continued),
+        tokens.len(),
+        thread.rw_mapped,
+        thread.ro_mapped
+    ));
+
+    let ro_to_rw_before_reference = thread.ro_to_rw;
+    let mut ro_peak = thread.ro_mapped;
+    let reference = sharing(3, 1, 8, 60);
+    target.sample(reference.request_id, &tokens);
+    let id = target.submit(reference);
+    for _ in 0..4000 {
+        target.step();
+        thread.expand(&mut target);
+        ro_peak = ro_peak.max(thread.ro_mapped);
+        if target.terminal(id).is_some() && target.held() == 0 {
+            break;
+        }
+    }
+    thread.log.push(format!(
+        "epoch 2 reference: {:?} tokens={} rw={} ro={}",
+        target.terminal(id),
+        target.tokens(id).len(),
+        thread.rw_mapped,
+        thread.ro_mapped
+    ));
+    assert!(
+        target.finished_with(id, FinishReason::MaxTokens),
+        "reference request after epoch succession must finish with MaxTokens, got {:?} (tokens={}, rw={}, ro={}):\n{}",
+        target.terminal(id),
+        target.tokens(id).len(),
+        thread.rw_mapped,
+        thread.ro_mapped,
+        thread.log.join("\n")
+    );
+    assert_eq!(
+        target.tokens(id).len(),
+        60,
+        "reference request must generate all 60 tokens:\n{}",
+        thread.log.join("\n")
+    );
+    assert!(
+        thread.ro_to_rw > ro_to_rw_before_reference && thread.ro_mapped < ro_peak,
+        "read-only donor must return segments to writable half (ro_peak={ro_peak}, ro_after={}, ro_to_rw_delta={}):\n{}",
+        thread.ro_mapped,
+        thread.ro_to_rw - ro_to_rw_before_reference,
+        thread.log.join("\n")
+    );
+    assert_eq!(target.failure(), None);
 }

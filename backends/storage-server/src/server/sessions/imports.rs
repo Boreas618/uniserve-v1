@@ -61,7 +61,11 @@ pub(in crate::server::sessions) enum BorrowRelease {
 /// `Output::StopFollowRemote` (after any in-flight batch transfer finishes).
 pub(super) struct RemoteFollowState {
     endpoint: String,
-    /// Lender's ranks by region and part, learned once from `Response::Following`.
+    /// This host's endpoint as the lender's server sees it, captured at `Response::Following` and
+    /// reused when [`Event::FollowBatch`] delivers refreshed lender `ranks`.
+    here: Option<String>,
+    /// Lender's ranks by region and part, initialized from `Response::Following` and refreshed on
+    /// any [`Event::FollowBatch`] carrying updated `ranks`.
     source: Sources,
     /// Cumulative committed pages announced by `Response::Following` and `Event::FollowBatch`,
     /// indexed by `(class, position)`.
@@ -1101,9 +1105,10 @@ impl Sessions {
                 layout: rank.layout.clone(),
             })
             .collect();
-        self.persistent
-            .peer_follow_borrows
-            .insert((id, deployment.to_owned(), session, owner));
+        let key = (id, deployment.to_owned(), session, owner);
+        self.persistent.peer_follow_borrows.insert(key.clone());
+        self.follow_rank_versions
+            .insert(key, (memory, self.places_version));
         Ok(Handling::Response(
             storage::protocol::Response::Following {
                 lent: Lent {
@@ -1113,6 +1118,56 @@ impl Sessions {
             },
             Vec::new(),
         ))
+    }
+
+    /// Returns refreshed lender [`LentRank`] layouts for an active `Request::Follow` stream when
+    /// `self.places_version` has advanced since `Response::Following` or the previous batch (or
+    /// once after switchover when the process-local version cache starts empty).
+    pub(super) fn follow_batch_ranks(
+        &mut self,
+        peer: ClientId,
+        deployment: &str,
+        session: u32,
+        owner: u64,
+        blocks: &[(u8, u32, Vec<NamedPage>)],
+    ) -> Vec<LentRank> {
+        let key = (peer, deployment.to_owned(), session, owner);
+        if let Some((_, last_version)) = self.follow_rank_versions.get(&key)
+            && *last_version == self.places_version
+        {
+            return Vec::new();
+        }
+        let lender_epoch = self.session_epoch(deployment, session);
+        let memory = self
+            .follow_rank_versions
+            .get(&key)
+            .map(|(memory, _)| memory.clone())
+            .or_else(|| {
+                let first_region = blocks
+                    .iter()
+                    .find_map(|(.., pages)| pages.first().map(|(region, ..)| region.as_str()))?;
+                self.places.keys().find_map(|(dep, ep, reg, mem, _)| {
+                    (dep == deployment && *ep == lender_epoch && reg == first_region)
+                        .then(|| mem.clone())
+                })
+            });
+        let Some(memory) = memory else {
+            return Vec::new();
+        };
+        let ranks: Vec<LentRank> = self
+            .memory_ranks(deployment, lender_epoch, &memory)
+            .into_iter()
+            .map(|(region, part, rank)| LentRank {
+                region,
+                part,
+                endpoint: rank.endpoint.clone(),
+                runs: rank.runs.clone(),
+                layout: rank.layout.clone(),
+            })
+            .collect();
+        self.follow_rank_versions
+            .insert(key, (memory, self.places_version));
+        ranks
     }
 
     /// Opens the single-borrow remote follow helper for receiver follow task `task` of
@@ -1148,6 +1203,7 @@ impl Sessions {
                     (deployment, task),
                     RemoteFollowState {
                         endpoint,
+                        here: None,
                         source: BTreeMap::new(),
                         pages: BTreeMap::new(),
                         stop,
@@ -1195,6 +1251,7 @@ impl Sessions {
                 return;
             }
         };
+        state.here = here.clone();
         state.source = sources_of(lent.ranks, &endpoint, here.as_deref());
         let positions = state.announced(lent.pages);
         if !positions.is_empty() {
@@ -1203,17 +1260,22 @@ impl Sessions {
         }
     }
 
-    /// Caches newly announced remote follow pages and notifies the receiver's buffer pool.
+    /// Caches newly announced remote follow pages (refreshing `state.source` first whenever the
+    /// lender included updated `ranks`) and notifies the receiver's buffer pool.
     pub(super) fn follow_remote_batch(
         &mut self,
         deployment: String,
         task: PoolTask,
+        ranks: Vec<LentRank>,
         pages: Vec<(u8, u32, Vec<NamedPage>)>,
     ) {
         let key = (deployment.clone(), task);
         let Some(state) = self.in_flight.remote_follows.get_mut(&key) else {
             return;
         };
+        if !ranks.is_empty() {
+            state.source = sources_of(ranks, &state.endpoint, state.here.as_deref());
+        }
         let positions = state.announced(pages);
         if !positions.is_empty() {
             self.thread
@@ -1307,10 +1369,9 @@ impl Sessions {
         (session, owner): (u32, u64),
     ) -> std::result::Result<Handling, (storage::protocol::ErrorKind, String)> {
         let named = deployment.to_owned();
-        let is_follow =
-            self.persistent
-                .peer_follow_borrows
-                .remove(&(id, named.clone(), session, owner));
+        let key = (id, named.clone(), session, owner);
+        let is_follow = self.persistent.peer_follow_borrows.remove(&key);
+        self.follow_rank_versions.remove(&key);
         self.thread.send(move |pools| {
             pools.release_borrows(&named, id, (session, OwnerId(owner)));
             if !is_follow {
@@ -1825,6 +1886,7 @@ fn follow_at(
                             session: s,
                             owner: o,
                             pages,
+                            ranks,
                             ..
                         },
                         _,
@@ -1832,6 +1894,7 @@ fn follow_at(
                         notifier.send(Notice::FollowRemoteBatch {
                             deployment: deployment.clone(),
                             task,
+                            ranks,
                             pages,
                         });
                     }

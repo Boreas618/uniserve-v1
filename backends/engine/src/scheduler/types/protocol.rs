@@ -143,30 +143,37 @@ pub enum BoundMode {
     /// answers it once its region is within it, or as held as soon as no release it issued can
     /// move the region further (`serving::bounds`).
     Reclaim {
-        yields: Option<Arc<[Key]>>,
+        tail: Arc<[Key]>,
+        yields: bool,
         reservations: Reservations,
     },
+    /// A donor arena shrink that evicts unheld cached blocks below the bound and compacts
+    /// movable held tail pages below it without preempting running requests. Answers
+    /// [`Bounded::Held`] as soon as neither eviction nor compaction can make further progress.
+    Compact,
 }
 
 impl BoundMode {
     pub(in crate::scheduler) fn yields(&self) -> bool {
-        matches!(
-            self,
-            Self::Yield
-                | Self::Reclaim {
-                    yields: Some(_),
-                    ..
-                }
-        )
+        matches!(self, Self::Yield | Self::Reclaim { yields: true, .. })
     }
 
-    /// The published blocks past the bound whose holders give way, when the mode states them.
+    /// The published blocks past a reclaim bound, used by both passes to identify running
+    /// requests holding unowned read-only cached blocks past the bound.
+    pub(in crate::scheduler) fn reclaim_tail(&self) -> Option<&[Key]> {
+        match self {
+            Self::Reclaim { tail, .. } => Some(tail),
+            Self::Wait | Self::Yield | Self::Compact => None,
+        }
+    }
+
+    /// The published blocks past the bound whose holders give way, when the mode yields them.
     pub(in crate::scheduler) fn yielded_tail(&self) -> Option<&[Key]> {
         match self {
             Self::Reclaim {
-                yields: Some(tail), ..
+                tail, yields: true, ..
             } => Some(tail),
-            Self::Wait | Self::Yield | Self::Reclaim { yields: None, .. } => None,
+            Self::Wait | Self::Yield | Self::Reclaim { yields: false, .. } | Self::Compact => None,
         }
     }
 
@@ -175,7 +182,7 @@ impl BoundMode {
     pub(in crate::scheduler) fn reservations(&self) -> Option<&Reservations> {
         match self {
             Self::Reclaim { reservations, .. } => Some(reservations),
-            Self::Wait | Self::Yield => None,
+            Self::Wait | Self::Yield | Self::Compact => None,
         }
     }
 }

@@ -602,3 +602,247 @@ fn zero_page_cross_host_import_immediately_returns_lender_standing_lend() {
         "lender standing Lend must be completely released after zero-page cross-host Import"
     );
 }
+
+/// Protocol 65 (`FOLLOW_BATCH_RANKS`): when a lender updates its placed unit runs while a
+/// cross-host `Request::Follow` stream is open (for example when a dual arena grows `kv_rw` from
+/// 1 segment to 2+ segments mid-prefill), the next `Event::FollowBatch` must carry refreshed
+/// `ranks` on version `>= 65` connections, omit `ranks` on steady-state batches with no `Place`
+/// change, and omit `ranks` on version `< 65` peers for rolling-upgrade compatibility.
+#[test]
+fn follow_batch_refreshes_ranks_after_place_update_and_gates_on_protocol_version() {
+    use ::storage::protocol::{Event, FOLLOW_BATCH_RANKS, Location, UnitRun};
+
+    let lender = serving(Gpus::Hidden);
+    let claim = peer_head(&lender.socket)
+        .claim(
+            Claimant::Head,
+            0,
+            vec![scope("prefill", 0), scope("decode", 1), scope("decode", 2)],
+            Vec::new(),
+        )
+        .unwrap();
+    let mut ranks = handoff_ranks(&lender.socket, claim);
+    let prefill_region = crate::sessions::arena("prefill", 0);
+    let prefill_layout = crate::sessions::kv_layout(0, crate::sessions::HEADS);
+    let prefill_key = crate::server::key(20);
+    let run_unit = |first: u32, count: u32| UnitRun {
+        field: "arena/0".into(),
+        key: prefill_key,
+        location: Location::Host { numa_node: None },
+        first,
+        count,
+        offset: u64::from(first) * crate::sessions::PART,
+        bytes: crate::sessions::PART,
+    };
+
+    // Start with only unit 0 placed (simulating `kv_rw` shrunk to 1 segment before prefill).
+    ranks[0]
+        .0
+        .place(
+            prefill_region.clone(),
+            "gpu0".into(),
+            0,
+            vec![run_unit(0, 1)],
+            Some(prefill_layout.clone()),
+        )
+        .unwrap();
+
+    let mut engine = engine_head(&lender.socket, 0, claim);
+    let (opened, descriptors) = engine.open_pool(layout(0)).unwrap();
+    let mut schedulers = Scheduler::all(&opened, descriptors);
+    let prefill = &mut schedulers[0];
+
+    attach(prefill, 1, PREFILL);
+    assert!(allocates(prefill, 1, 4));
+    prefill.complete_batches(0, 1);
+    assert_eq!(
+        prefill.ask(Request::Commit {
+            owner: OwnerId(1),
+            class: crate::sessions::KV,
+            at: 0,
+            key: crate::server::key(41),
+            tokens: 64,
+            after: Vec::new(),
+        }),
+        Completion::Committed
+    );
+
+    // Peer 1 speaks current protocol (version >= 65).
+    let mut follower_v65 = Client::connect_peer(&lender.tcp, "model", &PEER_SECRET).unwrap();
+    let initial = follower_v65
+        .follow("model".into(), opened.session, 1)
+        .unwrap();
+    let initial_prefill = initial
+        .ranks
+        .iter()
+        .find(|r| r.region == prefill_region)
+        .expect("initial follow must include prefill rank");
+    assert_eq!(initial_prefill.runs.len(), 1);
+    assert_eq!(initial_prefill.runs[0].first, 0);
+    assert_eq!(initial_prefill.runs[0].count, 1);
+
+    // Peer 2 negotiates legacy version 64 (`FOLLOW_BATCH_RANKS - 1`) to verify wire gating.
+    let legacy_versions = service::Versions::new(VERSIONS.oldest(), FOLLOW_BATCH_RANKS - 1);
+    let legacy_hello = Hello::new(
+        legacy_versions,
+        Role::Peer {
+            deployment: "model".into(),
+        },
+    );
+    let (mut legacy_conn, answer) = hello_at(&lender, legacy_hello.clone());
+    let ServerMessage::Challenge { nonce } = answer else {
+        panic!("expected challenge for legacy peer, got {answer:?}");
+    };
+    legacy_conn
+        .send(&ClientMessage::Proof(
+            legacy_hello.proof(&PEER_SECRET, &nonce).unwrap(),
+        ))
+        .unwrap();
+    match legacy_conn.recv(PATIENCE).unwrap().unwrap() {
+        ServerMessage::Welcome(Welcome::Agreed { version: v }) => {
+            assert_eq!(v, FOLLOW_BATCH_RANKS - 1)
+        }
+        ServerMessage::Welcome(Welcome::Accepted) => {}
+        other => panic!("unexpected welcome for legacy peer: {other:?}"),
+    }
+    legacy_conn
+        .send(&ClientMessage::Request {
+            id: 1,
+            request: protocol::Request::Follow {
+                deployment: "model".into(),
+                session: opened.session,
+                owner: 1,
+            },
+        })
+        .unwrap();
+    match legacy_conn.recv(PATIENCE).unwrap().unwrap() {
+        ServerMessage::Response {
+            id: 1,
+            response: Response::Following { .. },
+        } => {}
+        other => panic!("expected Following response for legacy peer, got {other:?}"),
+    }
+
+    let next_v65 = |client: &mut Client| -> Event {
+        match client
+            .wait_next_event(None, Some(Instant::now() + PATIENCE))
+            .unwrap()
+        {
+            ::storage::client::Wait::Done((event, _)) => event,
+            other => panic!("expected peer follow event, got {other:?}"),
+        }
+    };
+    let next_legacy = |conn: &mut Connection| -> Event {
+        match conn.recv(PATIENCE).unwrap().unwrap() {
+            ServerMessage::Event(event) => event,
+            other => panic!("expected Event for legacy peer, got {other:?}"),
+        }
+    };
+
+    // Batch 1 (steady state, no Place change): both peers receive empty `ranks`.
+    assert_eq!(
+        prefill.ask(Request::Commit {
+            owner: OwnerId(1),
+            class: crate::sessions::KV,
+            at: 1,
+            key: crate::server::key(42),
+            tokens: 64,
+            after: Vec::new(),
+        }),
+        Completion::Committed
+    );
+    match next_v65(&mut follower_v65) {
+        Event::FollowBatch { pages, ranks, .. } => {
+            assert_eq!(pages.len(), 1);
+            assert!(
+                ranks.is_empty(),
+                "steady-state FollowBatch must omit ranks when places_version is unchanged"
+            );
+        }
+        other => panic!("expected FollowBatch on v65, got {other:?}"),
+    }
+    match next_legacy(&mut legacy_conn) {
+        Event::FollowBatch { pages, ranks, .. } => {
+            assert_eq!(pages.len(), 1);
+            assert!(ranks.is_empty());
+        }
+        other => panic!("expected FollowBatch on legacy peer, got {other:?}"),
+    }
+
+    // Grow prefill's placed runs from [unit 0] to [unit 0, unit 1] (simulating RoToRw mid-prefill).
+    ranks[0]
+        .0
+        .place(
+            prefill_region.clone(),
+            "gpu0".into(),
+            0,
+            vec![run_unit(0, 1), run_unit(1, 1)],
+            Some(prefill_layout),
+        )
+        .unwrap();
+
+    // Batch 2 (after Place update): v65 peer receives refreshed ranks covering unit 0 and unit 1;
+    // v64 legacy peer receives empty ranks (wire-compatible with pre-65 builds).
+    assert_eq!(
+        prefill.ask(Request::Commit {
+            owner: OwnerId(1),
+            class: crate::sessions::KV,
+            at: 2,
+            key: crate::server::key(43),
+            tokens: 64,
+            after: Vec::new(),
+        }),
+        Completion::Committed
+    );
+    match next_v65(&mut follower_v65) {
+        Event::FollowBatch { pages, ranks, .. } => {
+            assert_eq!(pages.len(), 1);
+            let refreshed = ranks
+                .iter()
+                .find(|r| r.region == prefill_region)
+                .expect("FollowBatch after Place update must include refreshed prefill rank");
+            assert_eq!(refreshed.runs.len(), 2);
+            assert_eq!((refreshed.runs[0].first, refreshed.runs[0].count), (0, 1));
+            assert_eq!((refreshed.runs[1].first, refreshed.runs[1].count), (1, 1));
+        }
+        other => panic!("expected FollowBatch with refreshed ranks on v65, got {other:?}"),
+    }
+    match next_legacy(&mut legacy_conn) {
+        Event::FollowBatch { pages, ranks, .. } => {
+            assert_eq!(pages.len(), 1);
+            assert!(
+                ranks.is_empty(),
+                "legacy v64 peer must not receive protocol-65 ranks on FollowBatch"
+            );
+        }
+        other => panic!("expected FollowBatch on legacy peer, got {other:?}"),
+    }
+
+    // Batch 3 (steady state again, no further Place change): v65 peer returns to empty `ranks`.
+    assert_eq!(
+        prefill.ask(Request::Commit {
+            owner: OwnerId(1),
+            class: crate::sessions::KV,
+            at: 3,
+            key: crate::server::key(44),
+            tokens: 64,
+            after: Vec::new(),
+        }),
+        Completion::Committed
+    );
+    match next_v65(&mut follower_v65) {
+        Event::FollowBatch { pages, ranks, .. } => {
+            assert_eq!(pages.len(), 1);
+            assert!(
+                ranks.is_empty(),
+                "FollowBatch after version sync must return to empty ranks"
+            );
+        }
+        other => panic!("expected steady-state FollowBatch on v65, got {other:?}"),
+    }
+
+    follower_v65
+        .give_back("model".into(), opened.session, 1)
+        .unwrap();
+    follower_v65.close().unwrap();
+}

@@ -104,6 +104,7 @@ pub(super) fn return_peer_borrowed_segments(
             peer_scheduler,
             peer_region,
             target_units,
+            Arc::from([]),
             Reservations::default(),
         )
     };

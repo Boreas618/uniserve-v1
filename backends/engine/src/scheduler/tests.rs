@@ -714,6 +714,55 @@ fn pin_writable_donor(sched: &mut Scheduler, outputs: &Receiver<Output>) {
     sched.lifecycle.paused = false;
 }
 
+/// The read-only half takes no segment of the writable half while a running request there waits
+/// for room, and takes the writable half's surplus once that request placed its pages: a segment
+/// shifted back to the writable half for a request that fell short stays there until the request
+/// holds it, so the two shifts never chase each other.
+#[test]
+fn read_only_half_takes_no_writable_segment_while_a_running_request_waits_for_room() {
+    let (mut sched, mut pool, outputs) = make_dual_scheduler(665, 6170);
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+    assert_eq!(sched.arenas.expand.free_units(0), Some(0));
+    while outputs.try_recv().is_ok() {}
+
+    // A request running on group 0 whose last step found no room for a page of the writable
+    // half (`ExecutionState::lacked`).
+    let waiting = hlse_core::fault::RequestId(7);
+    sched.requests.homes.insert(waiting, 0);
+    let mut lacked = serving::Places::default();
+    lacked.add((0, PAGE, PAGE), 1);
+    sched.exec.lacked.insert(waiting, lacked);
+
+    assert!(
+        !sched.grow_immutable(1, PAGE, 0),
+        "the read-only half evicts its cached blocks while a running request waits for the \
+         writable half's room"
+    );
+    assert!(
+        !std::iter::from_fn(|| outputs.try_recv().ok())
+            .any(|out| matches!(out, Output::ExpandArena { target: 1, .. })),
+        "no segment of the writable half is shifted to the read-only half"
+    );
+
+    // The request placed its pages.
+    sched.exec.lacked.remove(&waiting);
+    assert!(
+        sched.grow_immutable(1, PAGE, 0),
+        "the read-only half takes the writable half's surplus once no request waits for room"
+    );
+    assert!(
+        std::iter::from_fn(|| outputs.try_recv().ok()).any(|out| matches!(
+            out,
+            Output::ExpandArena {
+                target: 1,
+                donor: 0,
+                ..
+            }
+        )),
+        "the writable half gives the read-only half a segment"
+    );
+}
+
 struct DualSchedulerFixture {
     sched: Scheduler,
     pool: QueuePair,

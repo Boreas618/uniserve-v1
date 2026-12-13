@@ -166,6 +166,22 @@ impl Harness {
         other
     }
 
+    /// The commit of the update for which this epoch runs beside another ([`Harness::beside`]):
+    /// the epoch it ran beside closes its session, as the previous epoch's engine does once the
+    /// update committed, and this epoch serves on alone.
+    ///
+    /// # Panics
+    ///
+    /// When this epoch runs beside none, or that epoch had no session.
+    pub(crate) fn commit(&mut self) {
+        let parked = self.parked.take().expect("this epoch runs beside none");
+        assert!(
+            self.pool.close(parked.epoch),
+            "epoch {} had no session",
+            parked.epoch
+        );
+    }
+
     /// The rollback of the epoch [`Harness::beside`] opened: its session closes, and the
     /// epoch it ran beside serves again, promoted once more (its arenas resized to its own
     /// units), with whatever it knew of the shared regions when it was parked.
