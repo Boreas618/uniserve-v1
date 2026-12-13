@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Bidirectional TLC -> Rust cross-check driver for `buffer-pool` (`KvCore.tla`).
 
-Generates genuine TLC `-simulate` behaviours across all 8 `KvCore.tla` configs
+Generates genuine TLC `-simulate` behaviours across all 10 `KvCore.tla` configs
 (`MC_Core`, `MC_Copies`, `MC_Handoff`, `MC_Trial`, `MC_Tiers`, `MC_Resize`,
-`MC_Loss`, `MC_Cross`), compiles a Rust driver directly against the shipped
+`MC_Loss`, `MC_Cross`, and the handover through host memory, `MC_Swap` and
+`MC_SwapTake`), compiles a Rust driver directly against the shipped
 Verus-verified `core/src/buffer_pool/` (WITHOUT `serde`), feeds every
 TLC action step-by-step into `hlse_core::buffer_pool::BufferPool`, and at
 every settled step/burst asserts:
@@ -50,7 +51,7 @@ import cargo_driver  # noqa: E402
 import tlc_sim  # noqa: E402
 
 # ---------------------------------------------------------------------------
-# All 8 `KvCore.tla` configurations and their static layout metadata
+# All 10 `KvCore.tla` configurations and their static layout metadata
 # ---------------------------------------------------------------------------
 
 ALL_CONFIGS: tuple[str, ...] = (
@@ -62,6 +63,8 @@ ALL_CONFIGS: tuple[str, ...] = (
     "MC_Resize",
     "MC_Loss",
     "MC_Cross",
+    "MC_Swap",
+    "MC_SwapTake",
 )
 
 CONFIG_META: dict[str, dict[str, Any]] = {
@@ -251,6 +254,58 @@ CONFIG_META: dict[str, dict[str, Any]] = {
         "positions": ["p1"],
         "readers": {"ga": ["gb"]},
     },
+    # A lend of each of two epochs' owners swapped out to host memory, transferred to the other
+    # epoch's session and imported by the old owner's name; either session may end.
+    "MC_Swap": {
+        "epochs": ["e1", "e2"],
+        "trial": [],
+        "groups": [
+            {"name": "ga", "epoch": "e1", "memory": "ga", "region": "kv", "parts": ["hp"]},
+            {"name": "gb", "epoch": "e2", "memory": "gb", "region": "kv", "parts": ["hp"]},
+        ],
+        "owners": [
+            {"name": "o1", "epoch": "e1"},
+            {"name": "o2", "epoch": "e2"},
+        ],
+        "kv_regions": [
+            {"name": "kv", "units": ["u1", "u2"], "chunks": [0, 1], "init": ["u1", "u2"]},
+        ],
+        "slots": [
+            {"name": "sa", "group": "ga", "init": True},
+            {"name": "sb", "group": "gb", "init": True},
+        ],
+        "host_units": ["h1"],
+        "host_init": ["h1"],
+        "keys": [],
+        "positions": ["p1"],
+        "readers": {},
+    },
+    # A lend swapped out to host memory, taken in place or imported by another owner of its
+    # session, or borrowed by another host's server; the two groups address one device memory.
+    "MC_SwapTake": {
+        "epochs": ["e1"],
+        "trial": [],
+        "groups": [
+            {"name": "ga", "epoch": "e1", "memory": "m", "region": "kv", "parts": ["hp"]},
+            {"name": "gb", "epoch": "e1", "memory": "m", "region": "kv", "parts": ["hp"]},
+        ],
+        "owners": [
+            {"name": "o1", "epoch": "e1"},
+            {"name": "o2", "epoch": "e1"},
+        ],
+        "kv_regions": [
+            {"name": "kv", "units": ["u1", "u2"], "chunks": [0, 1], "init": ["u1", "u2"]},
+        ],
+        "slots": [
+            {"name": "sa", "group": "ga", "init": True},
+            {"name": "sb", "group": "gb", "init": True},
+        ],
+        "host_units": ["h1"],
+        "host_init": ["h1"],
+        "keys": ["k1"],
+        "positions": ["p1"],
+        "readers": {},
+    },
 }
 
 
@@ -340,6 +395,16 @@ SimReleaseBorrow      == ReadyGuard /\ (\E t \in tasks : ReleaseBorrow(t)) /\ UN
 SimBorrowerGone       == ReadyGuard /\ (\E t \in tasks : BorrowerGone(t)) /\ UNCHANGED rare
 SimRevoked            == ReadyGuard /\ (\E t \in tasks : Revoked(t)) /\ UNCHANGED rare
 SimImportEnd          == ReadyGuard /\ (\E t \in tasks, ok \in BOOLEAN : ImportEnd(t, ok)) /\ UNCHANGED rare
+SimSwapOut(o)         == ReadyGuard /\ SwapOut(o) /\ UNCHANGED rare
+SimTransfer(o, e)     == ReadyGuard /\ Transfer(o, e) /\ UNCHANGED rare
+SimImportReturn(o, l) == ReadyGuard /\ ImportReturn(o, l) /\ UNCHANGED rare
+SimTransferImport(o, ps, l) == ReadyGuard /\ TransferImport(o, ps, l) /\ UNCHANGED rare
+(* Rust `take_lent` takes a private block only once a commit left it with the lent owner (it is *)
+(* committed), which the model does not tell apart: the simulation takes shared blocks alone.  *)
+SimTake(o, l, ps)     ==
+    /\ ReadyGuard
+    /\ \A p \in ps : table[l][p].k = "shared"
+    /\ Take(o, l, ps) /\ UNCHANGED rare
 SimReplicateEnd       == ReadyGuard /\ (\E t \in tasks, ok \in BOOLEAN : ReplicateEnd(t, ok)) /\ UNCHANGED rare
 SimCommitUpdate(e)    == ReadyGuard /\ CommitUpdate(e) /\ UNCHANGED rare
 (* Rust `roll_back(epoch)` requires the trial epoch's session to be closed first. *)
@@ -403,11 +468,17 @@ SimNext ==
     \/ SimTakeReplicate
     \/ \E o \in Owners, ps \in SUBSET Positions, l \in Owners \cup {{NONE}} : SimImport(o, ps, l)
     \/ \E o \in Owners : SimBorrow(o)
+    \* Before `SimGiveBack` and `SimReleaseBorrow`, whose steps an empty import's are: TLC names a
+    \* step by the first disjunct that reaches it, and the driver drives the step it names.
+    \/ \E o, l \in Owners : SimImportReturn(o, l)
     \/ SimGiveBack
     \/ SimReleaseBorrow
     \/ SimBorrowerGone
     \/ SimRevoked
     \/ SimImportEnd
+    \/ \E o \in Owners : SimSwapOut(o)
+    \/ \E o \in Owners, e \in Epochs : SimTransfer(o, e)
+    \/ \E o, l \in Owners, ps \in SUBSET Positions : SimTransferImport(o, ps, l) \/ SimTake(o, l, ps)
     \/ SimReplicateEnd
     \/ \E e \in Epochs : SimCommitUpdate(e) \/ SimRollback(e)
     \/ \E u \in AllUnits : SimShrink(u) \/ SimGrow(u)
@@ -596,7 +667,7 @@ def main() -> int:
         "configs",
         nargs="*",
         default=[],
-        help=f"MC_* configs to cross-check (default: all 8: {', '.join(ALL_CONFIGS)}).",
+        help=f"MC_* configs to cross-check (default: all 10: {', '.join(ALL_CONFIGS)}).",
     )
     ap.add_argument("--num", type=int, default=20, help="TLC traces per config (default: 20).")
     ap.add_argument("--depth", type=int, default=30, help="Max steps per trace (default: 30).")

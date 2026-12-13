@@ -1304,15 +1304,23 @@ impl Driver {
             "SimEvict" => {
                 let k = args[0].as_str();
                 let key = key_for_tla(k);
-                // Pick any open session's queue to issue `Evict`.
-                let open_ep = self
-                    .cfg
-                    .epochs
-                    .iter()
-                    .find(|ep| self.pool.has_session(self.epoch_to_client[*ep]))
-                    .cloned()
-                    .expect("no open session for SimEvict");
-                let q = self.queue_of_epoch(&open_ep);
+                // An `Evict` reaches only the blocks of arenas its queue pair owns or leases
+                // (`evicts_block`): it is asked on the queue pair that holds the lease of the
+                // arena the key's device block lies in, as a resize of that arena is.
+                let block = prev.get("cache").tla_fn_get(k).as_str().to_owned();
+                let q = if block == "none" {
+                    let open_ep = self
+                        .cfg
+                        .epochs
+                        .iter()
+                        .find(|ep| self.pool.has_session(self.epoch_to_client[*ep]))
+                        .cloned()
+                        .expect("no open session for SimEvict");
+                    self.queue_of_epoch(&open_ep)
+                } else {
+                    let (region, _) = self.tla_unit_to_rust[block.as_str()];
+                    self.resize_queue(region)
+                };
                 let rid = self.alloc_req(q);
                 self.take_request(q, rid, Request::Evict { keys: vec![key] });
                 self.drain_outputs();
@@ -1715,6 +1723,9 @@ impl Driver {
                         "restore" => Completion::Restored,
                         "save" => Completion::Saved,
                         "store" => Completion::Stored { keys: Vec::new() },
+                        // The position names its host block from now on (or, the lend ended
+                        // meanwhile, the host block goes with the copy).
+                        "swap" => Completion::Done,
                         other => panic!("unknown copy kind {other}"),
                     }
                 };
@@ -1783,7 +1794,7 @@ impl Driver {
                 }
             }
 
-            "SimImport" => {
+            "SimImport" | "SimTransferImport" => {
                 let o = args[0].as_str();
                 let ps = args[1].as_tla_set();
                 let lender_tla = args[2].as_str();
@@ -1828,7 +1839,7 @@ impl Driver {
                 );
                 let added_tasks =
                     jval_set_diff(post.get("tasks").as_tla_set(), prev.get("tasks").as_tla_set());
-                assert_eq!(added_tasks.len(), 1, "SimImport must add 1 task");
+                assert_eq!(added_tasks.len(), 1, "{act} must add 1 task");
                 let t = added_tasks[0];
                 // The import's new blocks are placed at the units the model took, in the order of
                 // their positions; its task starts once they are.
@@ -1850,6 +1861,56 @@ impl Driver {
                 let tkey = tla_task_key(t);
                 self.active_tasks.insert(tkey, (q, rid, Vec::new()));
                 self.exp_started.push((q, rid));
+            }
+
+            "SimImportReturn" => {
+                // An import of no position from a lend of this pool (the zero-copy return): the
+                // pool answers `Imported` with no page at once and ends the lend, whose queue
+                // pair is told `Returned`, or, once the lend was transferred, the transfer.
+                let o = args[0].as_str();
+                let l = args[1].as_str();
+                let g = prev.get("ogroup").tla_fn_get(o).as_str();
+                let gm = self.cfg.groups[self.group_by_name[g]].clone();
+                let q = self.queue_of_epoch(&gm.epoch);
+                let rid = self.alloc_req(q);
+                let oid = self.tla_owner_to_rust[o];
+                let lep = &self.cfg.owner_epoch[l];
+                let lender = Lender {
+                    endpoint: None,
+                    session: self.epoch_to_client[lep],
+                    owner: self.tla_owner_to_rust[l],
+                };
+                let removed = jval_set_diff(prev.get("tasks").as_tla_set(), post.get("tasks").as_tla_set());
+                assert_eq!(removed.len(), 1, "step {step_idx} SimImportReturn ends one lend or transfer");
+                let ended_lend = removed[0].get("kind").as_str() == "lend";
+
+                self.take_request(
+                    q,
+                    rid,
+                    Request::Import {
+                        owner: oid,
+                        tables: Vec::new(),
+                        lender,
+                        follow: false,
+                        transport: TransportCode(0),
+                        trace: 0,
+                    },
+                );
+                self.drain_outputs();
+
+                if ended_lend {
+                    let lender_queue = self
+                        .lent
+                        .remove(l)
+                        .unwrap_or_else(|| panic!("missing lend of {l} at step {step_idx}"));
+                    self.exp_completions.push((
+                        lender_queue,
+                        RequestId(0),
+                        Completion::Returned { owner: self.tla_owner_to_rust[l] },
+                    ));
+                }
+                self.exp_completions
+                    .push((q, rid, Completion::Imported { pages: Vec::new() }));
             }
 
             "SimBorrow" => {
@@ -1921,6 +1982,24 @@ impl Driver {
                 assert_eq!(removed.len(), 1);
                 let t = removed[0];
                 let o = t.get("o").as_str();
+                if t.get("to").as_str() != "none" {
+                    // The importing session returns a lend transferred to it (`return_lend`): no
+                    // lend stands, so the transfer ends and its borrow lets the blocks go.
+                    let ep = &self.cfg.owner_epoch[o];
+                    let client = self.epoch_to_client[ep];
+                    let oid = self.tla_owner_to_rust[o];
+                    Machine::take(
+                        &mut self.pool,
+                        Input::ReturnTransfer { client, owner: oid },
+                    );
+                    let changed = match self.pool.next_response() {
+                        Some(Output::Changed(changed)) => changed,
+                        other => panic!("expected Changed, got {other:?}"),
+                    };
+                    assert!(changed, "step {step_idx} SimReleaseBorrow({o}) of a transfer returned false");
+                    self.drain_outputs();
+                    return;
+                }
                 let mut units: Vec<String> = t
                     .get("units")
                     .as_tla_set()
@@ -2071,6 +2150,143 @@ impl Driver {
                         self.exp_completions.push((q, rid, Completion::Failed));
                     }
                 }
+            }
+
+            "SimSwapOut" => {
+                let o = args[0].as_str();
+                let g = prev.get("ogroup").tla_fn_get(o).as_str();
+                let gm = self.cfg.groups[self.group_by_name[g]].clone();
+                let q = self.queue_of_epoch(&gm.epoch);
+                let rid = self.alloc_req(q);
+                let oid = self.tla_owner_to_rust[o];
+
+                self.take_request(
+                    q,
+                    rid,
+                    Request::SwapOut {
+                        owner: oid,
+                        reservations: Vec::new(),
+                    },
+                );
+                self.drain_outputs();
+
+                // One copy per position whose block lies on the device, in the order of the
+                // owner's table: each reads the position's device block and writes a host block.
+                let mut added: Vec<&JsonValue> =
+                    jval_set_diff(post.get("copies").as_tla_set(), prev.get("copies").as_tla_set());
+                assert!(!added.is_empty(), "SimSwapOut must add copies");
+                added.sort_by_key(|c| pos_index(&self.cfg, c.get("p").as_str()));
+                let to_pages: Vec<Page> = match self.got_completions.last() {
+                    Some((cq, crid, Completion::Copy { to, .. })) if *cq == q && *crid == rid => to.clone(),
+                    other => panic!("step {step_idx} SimSwapOut: expected Copy, got {other:?}"),
+                };
+                assert_eq!(to_pages.len(), added.len(), "step {step_idx} SimSwapOut: one host page per copy");
+                let parts_mask_val = (1u64 << gm.parts_names.len()) - 1;
+                let mut from = Vec::new();
+                for (c, to_page) in added.iter().zip(to_pages.iter()) {
+                    let cid = c.get("id").as_i64();
+                    let tla_read = c.get("read").as_str().to_owned();
+                    let tla_write = c.get("write").as_str().to_owned();
+                    let (tr, tu) = Self::unit_of_page(to_page);
+                    self.align_unit(prev, &tla_write, tr, tu, true);
+                    from.push(self.page_of(&tla_read));
+                    self.copy_map.insert(
+                        cid,
+                        (
+                            q,
+                            rid,
+                            CopyMeta {
+                                kind: "swap".to_owned(),
+                                owner: o.to_owned(),
+                                pos: c.get("p").as_str().to_owned(),
+                                key: "none".to_owned(),
+                                fill: false,
+                                group: g.to_owned(),
+                                tla_read,
+                                tla_write,
+                            },
+                        ),
+                    );
+                }
+                self.exp_completions.push((
+                    q,
+                    rid,
+                    Completion::Copy {
+                        group: gm.gid,
+                        keys: Vec::new(),
+                        from,
+                        to: to_pages.clone(),
+                        encodings: None,
+                        parts: vec![parts_mask_val; to_pages.len()],
+                    },
+                ));
+            }
+
+            "SimTransfer" => {
+                let o = args[0].as_str();
+                let e = args[1].as_str();
+                let ep = &self.cfg.owner_epoch[o];
+                let client = self.epoch_to_client[ep];
+                let to = self.epoch_to_client[e];
+                let oid = self.tla_owner_to_rust[o];
+                Machine::take(
+                    &mut self.pool,
+                    Input::TransferLend {
+                        client,
+                        owner: oid,
+                        to,
+                    },
+                );
+                let moved = match self.pool.next_response() {
+                    Some(Output::Changed(moved)) => moved,
+                    other => panic!("expected Changed, got {other:?}"),
+                };
+                assert!(moved, "step {step_idx} SimTransfer({o}, {e}) returned false");
+                self.drain_outputs();
+
+                // The lend ends as an importer's return ends it: the queue pair that lent the
+                // owner is told so.
+                let lender = self
+                    .lent
+                    .remove(o)
+                    .unwrap_or_else(|| panic!("missing lend of {o} at step {step_idx}"));
+                self.exp_completions
+                    .push((lender, RequestId(0), Completion::Returned { owner: oid }));
+            }
+
+            "SimTake" => {
+                let o = args[0].as_str();
+                let l = args[1].as_str();
+                let mut ps: Vec<String> = args[2].as_tla_set().iter().map(|p| p.as_str().to_owned()).collect();
+                ps.sort_by_key(|p| pos_index(&self.cfg, p));
+                let oep = &self.cfg.owner_epoch[o];
+                let q = self.queue_of_epoch(oep);
+                let rid = self.alloc_req(q);
+                let oid = self.tla_owner_to_rust[o];
+                let lep = &self.cfg.owner_epoch[l];
+                let lid = self.tla_owner_to_rust[l];
+                let at = pos_index(&self.cfg, &ps[0]);
+                self.take_request(
+                    q,
+                    rid,
+                    Request::Take {
+                        owner: oid,
+                        session: self.epoch_to_client[lep],
+                        lent: lid,
+                        class: 0,
+                        at,
+                        count: ps.len() as u32,
+                    },
+                );
+                self.drain_outputs();
+                let blocks: Vec<Vec<Page>> = ps
+                    .iter()
+                    .map(|p| {
+                        let u = prev.get("table").tla_fn_get(l).tla_fn_get(p).get("u").as_str().to_owned();
+                        vec![self.page_of(&u)]
+                    })
+                    .collect();
+                self.exp_completions.push((q, rid, Completion::Taken { blocks }));
             }
 
             "SimReplicateEnd" => {
@@ -2466,6 +2682,7 @@ impl Driver {
                 self.lent.retain(|_, q| q.0 != client);
                 self.pending_replicates.retain(|(_, _, _, q, _)| q.0 != client);
 
+                // A session's close ends the transfers to it: their borrows let the blocks go.
                 Machine::take(
                     &mut self.pool,
                     Input::Close {
@@ -2493,7 +2710,9 @@ impl Driver {
             !lost.contains(ep) && st.get("trial").tla_fn_get(ep).as_str() != "rolled"
         };
         if self.cfg.host_region == Some(r) {
-            return self.cfg.epochs.iter().any(|ep| is_open_epoch(ep));
+            // Host regions stay open across session closes (`end_budgeted` closes only
+            // unshared `Medium::Device` regions so host-tier blocks persist across epochs).
+            return true;
         }
         self.cfg
             .groups
@@ -2955,6 +3174,24 @@ impl Driver {
                         pstr.join(","),
                     )
                 }
+                // A swap copy writes the lent owner's host block in the group's host parts: its
+                // memory is the first of them.
+                "swap" => {
+                    let mut pbits: Vec<u8> = gm
+                        .parts_names
+                        .iter()
+                        .map(|p| self.tla_part_to_bit[p])
+                        .collect();
+                    pbits.sort_unstable();
+                    (
+                        self.owner_str(c.get("o").as_str()),
+                        pos_index(&self.cfg, c.get("p").as_str()).to_string(),
+                        0u8,
+                        pbits.first().map_or("-".to_owned(), |b| format!("m{b}")),
+                        "-".to_owned(),
+                        String::new(),
+                    )
+                }
                 other => panic!("unexpected copy kind {other}"),
             };
             format!(
@@ -3041,6 +3278,19 @@ impl Driver {
             }
         }
 
+        // A lend's host blocks are its owner's table's in the Rust pool: their memories are stated.
+        for t in st.get("tasks").as_tla_set() {
+            if t.get("kind").as_str() == "lend" {
+                let o = t.get("o").as_str();
+                let ep = &self.cfg.owner_epoch[o];
+                if is_open_epoch(ep) && st.get("ostate").tla_fn_get(o).as_str() == "live" {
+                    for u in t.get("units").as_tla_set() {
+                        valid_units.insert(u.as_str().to_owned());
+                    }
+                }
+            }
+        }
+
         // `valid` lines for all units referenced by owner tables, deferred commits, and cache
         for u in valid_units {
             let mut bits: Vec<u8> = st
@@ -3075,8 +3325,47 @@ impl Driver {
                     let o = t.get("o").as_str();
                     let ep = &self.cfg.owner_epoch[o];
                     if is_open_epoch(ep) && st.get("ostate").tla_fn_get(o).as_str() == "live" {
-                        lines.push(format!("lent o={}", self.owner_str(o)));
+                        // The host blocks a swap gave the lend, by position.
+                        let mut line = format!("lent o={}", self.owner_str(o));
+                        let mut places: Vec<(u32, String)> = t
+                            .get("places")
+                            .as_tla_set()
+                            .iter()
+                            .map(|pr| {
+                                let a = pr.as_arr();
+                                (pos_index(&self.cfg, a[0].as_str()), self.unit_str(a[1].as_str()))
+                            })
+                            .collect();
+                        places.sort_by_key(|(pi, _)| *pi);
+                        for (pi, us) in &places {
+                            line.push_str(&format!(" p{pi}={us}"));
+                        }
+                        lines.push(line);
                     }
+                }
+                "borrow" if t.get("to").as_str() != "none" => {
+                    // A lend transferred to an importing session: the session and the blocks by
+                    // position.
+                    let o = t.get("o").as_str();
+                    let mut line = format!(
+                        "borrow o={} s={}",
+                        self.owner_str(o),
+                        self.epoch_str(t.get("to").as_str())
+                    );
+                    let mut places: Vec<(u32, String)> = t
+                        .get("places")
+                        .as_tla_set()
+                        .iter()
+                        .map(|pr| {
+                            let a = pr.as_arr();
+                            (pos_index(&self.cfg, a[0].as_str()), self.unit_str(a[1].as_str()))
+                        })
+                        .collect();
+                    places.sort_by_key(|(pi, _)| *pi);
+                    for (pi, us) in &places {
+                        line.push_str(&format!(" p{pi}={us}"));
+                    }
+                    lines.push(line);
                 }
                 "borrow" => {
                     let o = t.get("o").as_str();
