@@ -1114,7 +1114,10 @@ fn shared_host_region_prefetch_uses_exact_class_tokens_and_retire_clears_host_un
         pair,
         completed: opened.registers[0].completed[0] as usize,
     };
-    assert_eq!(hosted.host_units.get("shared-host"), Some(&8));
+    assert_eq!(
+        hosted.segments(DEPLOYMENT, "shared-host", None, 1).unwrap(),
+        (Vec::new(), Some(8), 0)
+    );
 
     let k = keys(5, 0x51);
     let run_prefetch =
@@ -1199,14 +1202,24 @@ fn shared_host_region_prefetch_uses_exact_class_tokens_and_retire_clears_host_un
     assert_eq!(run_prefetch(&mut successor, &mut engine, 5, 0, k[3]), 16);
     assert_eq!(run_prefetch(&mut successor, &mut engine, 6, 2, k[4]), 128);
 
-    // Closing the session and retiring the host region synchronously removes `host_units`.
+    // Handover preserves live host units via `BufferPool::host_units_of`.
+    assert_eq!(
+        successor
+            .segments(DEPLOYMENT, "shared-host", None, 1)
+            .unwrap(),
+        (Vec::new(), Some(8), 0)
+    );
+    // Closing the session and retiring the host region synchronously clears live host units.
     let (closed, _) = successor.close(DEPLOYMENT, client);
     assert!(closed);
     settle(&mut successor, 40);
     assert!(successor.retire_region(DEPLOYMENT, "shared-host"));
-    assert!(
-        !successor.host_units.contains_key("shared-host"),
-        "synchronous retire_region must remove retired host region from host_units"
+    assert_eq!(
+        successor
+            .segments(DEPLOYMENT, "shared-host", None, 1)
+            .unwrap(),
+        (Vec::new(), None, 0),
+        "synchronous retire_region must stop reporting retired host region units"
     );
 }
 

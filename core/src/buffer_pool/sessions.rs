@@ -1722,6 +1722,22 @@ impl BufferPool {
         }
     }
 
+    /// The active unit count of host-tier region `region` while it is present and not retired;
+    /// `None` for device regions, unknown region numbers, or retired host regions.
+    pub fn host_units_of(&self, region: u8) -> Option<u32>
+        requires
+            self.inv(),
+    {
+        if (region as usize) < self.topology.regions.len()
+            && medium_eq(self.topology.regions[region as usize].tier, Medium::Host)
+            && !self.retired(region)
+        {
+            Some(self.topology.regions[region as usize].units())
+        } else {
+            None
+        }
+    }
+
     /// The limit of the numbering a layout's region `stated` is opened with.
     fn stated_limit(&self, stated: &crate::storage::Region) -> u32
         requires
