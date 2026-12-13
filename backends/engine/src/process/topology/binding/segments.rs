@@ -1082,7 +1082,7 @@ impl WeightBinding {
                         };
                         let restore = {
                             let cache = lock(&cache);
-                            cache.prepare_wake(region, Some(to))?
+                            cache.prepare_import(region, to)?
                         };
                         if let Some(restore) = restore {
                             let part_indices = restore.part_indices().to_vec();
@@ -1097,8 +1097,7 @@ impl WeightBinding {
                                 if held > current {
                                     let added = (held - current) as usize;
                                     let imported = &part_indices[..added.min(part_indices.len())];
-                                    if let Err(error) =
-                                        cache.commit_wake(region, held, None, Some(imported))
+                                    if let Err(error) = cache.commit_import(region, held, imported)
                                     {
                                         drop(cache);
                                         let _ = platform::reclaim::relaxed(|| {

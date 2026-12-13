@@ -678,6 +678,31 @@ impl ExclusiveStorage for StorageClient {
             return Ok(());
         }
 
+        // Validate retained segment epochs before allocating any local segments or touching CUDA
+        // so fresh `Allocate`/`Put` calls can never publish under a predecessor epoch and collide
+        // with a still-retained exclusive tensor (`ExclusivePutExists`).
+        for &(config, _) in restores {
+            for &part_idx in segments {
+                let part = config.parts.get(part_idx).ok_or_else(|| {
+                    Error::Invariant(format!(
+                        "restore_many for {} referenced out-of-bounds part {part_idx} (parts={})",
+                        config.name,
+                        config.parts.len()
+                    ))
+                })?;
+                if part.kind == platform::SegmentKind::Guard || !part.is_retained() {
+                    continue;
+                }
+                if part.segment.epoch != self.inner.epoch {
+                    return Err(Error::Invariant(format!(
+                        "refusing to publish fresh segment {} (part {part_idx}, ordinal {}) \
+                         under foreign epoch {} from epoch {}",
+                        config.name, part.segment.ordinal, part.segment.epoch, self.inner.epoch
+                    )));
+                }
+            }
+        }
+
         let mut local_txn = restore_local_segments_with(
             restores,
             segments,
