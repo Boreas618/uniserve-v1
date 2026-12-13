@@ -13,15 +13,15 @@
 
 use std::any::Any;
 use std::os::fd::OwnedFd;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use platform::private::{self, PrivateAllocation, PrivateReservation};
 use platform::runtime::{DeviceRuntime, EpochId, SlabLease};
 use platform::{
-    Background, DeviceAllocation, DeviceId, DeviceRange, DualMapping, DualView, Event,
-    HostRegistration, Lease, LocalAllocation, PeerMapping, PendingRelease, PhysicalAllocation,
-    Protection, Quiet, ReadWrite, Reclaim, SegmentKind, Stream, StreamFence,
+    Background, DetachedReleaseUnmap, DeviceAllocation, DeviceId, DeviceRange, DualMapping,
+    DualView, Event, HostRegistration, Lease, LocalAllocation, PeerMapping, PendingRelease,
+    PhysicalAllocation, Protection, Quiet, ReadWrite, Reclaim, SegmentKind, Stream, StreamFence,
 };
 use storage::Key;
 use tensor::{DType, Shape, Tensor};
@@ -154,6 +154,89 @@ fn drain_registrations(
     Ok(began.elapsed())
 }
 
+/// Acquires `mapping`, waiting on `unmap_done` only while any target slot in `indices` is still
+/// executing an out-of-lock [`DetachedStorageUnmap`] (zero wait for disjoint VA slots).
+fn lock_when_slots_ready<'a>(
+    mapping: &'a Mutex<DualMapping<SegmentPayload>>,
+    unmap_done: &Condvar,
+    indices: &[usize],
+) -> MutexGuard<'a, DualMapping<SegmentPayload>> {
+    let mut guard = lock(mapping);
+    while guard.has_unmapping_slots(indices) {
+        guard = unmap_done
+            .wait(guard)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+    guard
+}
+
+/// Detached VMM unmap work minted by [`Storage::detach_release_segments`].
+///
+/// Holds an `Arc<Storage>` so the owning [`DualMapping`] cannot drop while out-of-lock
+/// `cuMemUnmap` is running. Calling [`Self::execute_and_release`] outside all mapping, VMM-gate,
+/// and structural locks executes per-segment `cuMemUnmap`, clears the per-slot unmap barrier (or
+/// poisons failed slots), wakes any slot waiters, retires detached payloads, and queues
+/// `cuMemRelease` on `cuda-reclaim`.
+#[must_use]
+pub(crate) struct DetachedStorageUnmap {
+    storage: Arc<Storage>,
+    detached: Option<DetachedReleaseUnmap<SegmentPayload>>,
+}
+
+impl DetachedStorageUnmap {
+    fn empty(storage: Arc<Storage>) -> Self {
+        Self {
+            storage,
+            detached: None,
+        }
+    }
+
+    /// Executes per-segment `cuMemUnmap` outside all locks, updates the owning [`DualMapping`]'s
+    /// slot barriers, retires payloads, and queues `cuMemRelease` on `cuda-reclaim`.
+    pub(crate) fn execute_and_release(mut self, reclaim: &Reclaim) -> Result<PendingRelease<()>> {
+        let Some(detached) = self.detached.take() else {
+            return Ok(PendingRelease::ready(()));
+        };
+        let mut executed = detached.execute(reclaim);
+        if let Kind::Segmented {
+            mapping,
+            unmap_done,
+            ..
+        } = &self.storage.kind
+        {
+            lock(mapping)
+                .finish_detached_unmap(&executed.clean_indices, &executed.poisoned_indices);
+            unmap_done.notify_all();
+        }
+        for mut payload in executed.payloads {
+            payload.retire(&mut executed.released);
+        }
+        Ok(executed.released.release()?)
+    }
+}
+
+impl Drop for DetachedStorageUnmap {
+    fn drop(&mut self) {
+        let Some(detached) = self.detached.take() else {
+            return;
+        };
+        let poisoned = detached.indices();
+        // Dropping `detached` quarantines its physical handles; permanently poison every
+        // unexecuted slot and wake waiters so no thread can hang after an unwind.
+        drop(detached);
+        if !poisoned.is_empty()
+            && let Kind::Segmented {
+                mapping,
+                unmap_done,
+                ..
+            } = &self.storage.kind
+        {
+            lock(mapping).finish_detached_unmap(&[], &poisoned);
+            unmap_done.notify_all();
+        }
+    }
+}
+
 /// One allocation owned by the worker: device storage, or a mapping of storage another process
 /// created.
 pub struct Storage {
@@ -190,6 +273,9 @@ enum Kind {
         /// VMM slot table carrying per-segment [`SegmentPayload`] (slab leases, private
         /// reservations, and `DeviceBufferRegistry` bindings) directly on each physical handle.
         mapping: Box<Mutex<DualMapping<SegmentPayload>>>,
+        /// Wakes callers waiting to map into VA slots currently executing an out-of-lock
+        /// [`DetachedStorageUnmap`].
+        unmap_done: Condvar,
         /// Explicit host [`DeviceRuntime`] supplying pooled VMM slabs for
         /// [`Storage::create_segment_local_pooled`]; `None` outside a hosted `Process`.
         runtime: Option<Arc<dyn DeviceRuntime>>,
@@ -809,6 +895,7 @@ impl Storage {
                 range,
                 view,
                 mapping: Box::new(Mutex::new(mapping)),
+                unmap_done: Condvar::new(),
                 runtime,
                 cancel,
             },
@@ -1068,6 +1155,7 @@ impl Storage {
             device,
             view,
             mapping,
+            unmap_done,
             ..
         } = &self.kind
         else {
@@ -1085,7 +1173,8 @@ impl Storage {
             return Err(Error::Invalid(format!("segment {index} is already mapped")));
         }
         let (created, descriptor) = PhysicalAllocation::create(background, *device, reserved)?;
-        lock(mapping).map_created_segment(background, index, created)?;
+        lock_when_slots_ready(mapping, unmap_done, &[index])
+            .map_created_segment(background, index, created)?;
         Ok(descriptor)
     }
 
@@ -1102,6 +1191,7 @@ impl Storage {
             device,
             view,
             mapping,
+            unmap_done,
             ..
         } = &self.kind
         else {
@@ -1125,7 +1215,15 @@ impl Storage {
         }
         let reservation = private::reserve(*device, bytes as u64, private::NvmlPresence::Counted)
             .map_err(map_private_reserve_error)?;
-        Self::create_segment_reserved(background, *device, mapping, index, bytes, reservation)
+        Self::create_segment_reserved(
+            background,
+            *device,
+            mapping,
+            unmap_done,
+            index,
+            bytes,
+            reservation,
+        )
     }
 
     /// Creates the storage of segment `index` of `mapping` over `reservation`, the bytes its
@@ -1136,6 +1234,7 @@ impl Storage {
         background: &Background,
         device: DeviceId,
         mapping: &Mutex<DualMapping<SegmentPayload>>,
+        unmap_done: &Condvar,
         index: usize,
         bytes: usize,
         reservation: PrivateReservation,
@@ -1147,7 +1246,7 @@ impl Storage {
                 return Err(map_private_reserve_error(error));
             }
         };
-        lock(mapping)
+        lock_when_slots_ready(mapping, unmap_done, &[index])
             .map_local_segment(background, index, local)
             .map_err(map_private_reserve_error)
     }
@@ -1176,6 +1275,7 @@ impl Storage {
         let Kind::Segmented {
             device,
             mapping,
+            unmap_done,
             runtime,
             ..
         } = &self.kind
@@ -1209,7 +1309,7 @@ impl Storage {
                     slab: Some((lease, reservation)),
                     buffer: None,
                 };
-                return match lock(mapping)
+                return match lock_when_slots_ready(mapping, unmap_done, &[index])
                     .map_allocation_segments_with(background, vec![(index, allocs, Some(payload))])
                 {
                     Ok(()) => Ok(()),
@@ -1246,6 +1346,7 @@ impl Storage {
             device,
             view,
             mapping,
+            unmap_done,
             ..
         } = &self.kind
         else {
@@ -1274,7 +1375,15 @@ impl Storage {
                 "segment {index} cannot map {bytes} bytes within {reserved} reserved bytes"
             )));
         }
-        Self::create_segment_reserved(background, *device, mapping, index, bytes, reservation)
+        Self::create_segment_reserved(
+            background,
+            *device,
+            mapping,
+            unmap_done,
+            index,
+            bytes,
+            reservation,
+        )
     }
 
     /// Maps each segment of `imports`, an `(index, descriptor)` of storage another process created
@@ -1288,10 +1397,14 @@ impl Storage {
         if imports.is_empty() {
             return Ok(());
         }
+        let indices: Vec<usize> = imports.iter().map(|&(index, _)| index).collect();
         match &self.kind {
-            Kind::Segmented { mapping, .. } => {
-                Ok(lock(mapping).import_segments(background, imports)?)
-            }
+            Kind::Segmented {
+                mapping,
+                unmap_done,
+                ..
+            } => Ok(lock_when_slots_ready(mapping, unmap_done, &indices)
+                .import_segments(background, imports)?),
             _ => Err(Error::Invariant("the storage is not segmented".into())),
         }
     }
@@ -1326,6 +1439,29 @@ impl Storage {
             payload.retire(&mut released);
         }
         Ok(released.release()?)
+    }
+
+    /// Detaches every segment authorized by `permit` from [`DualMapping`] and [`DualView`] in
+    /// host memory without executing `cuMemUnmap`, returning a [`DetachedStorageUnmap`] that runs
+    /// `cuMemUnmap` and queues `cuMemRelease` outside all mapping, VMM-gate, and structural locks.
+    pub(crate) fn detach_release_segments(
+        self: &Arc<Self>,
+        permit: PreparedUnmap<'_>,
+    ) -> Result<DetachedStorageUnmap> {
+        permit.verify_owner(self)?;
+        if permit.indices.is_empty() {
+            return Ok(DetachedStorageUnmap::empty(Arc::clone(self)));
+        }
+        let detached = match &self.kind {
+            Kind::Segmented { mapping, .. } => {
+                lock(mapping).detach_release_segments(permit.fence, &permit.indices)?
+            }
+            _ => return Err(Error::Invariant("the storage is not segmented".into())),
+        };
+        Ok(DetachedStorageUnmap {
+            storage: Arc::clone(self),
+            detached: Some(detached),
+        })
     }
 
     /// Zeroes contiguous mapped segments `[start, start + count)` on `stream` and awaits
@@ -1486,13 +1622,18 @@ impl Storage {
         if count == 0 {
             return Ok(());
         }
+        let dst_indices: Vec<usize> = (dst_start..dst_start.saturating_add(count)).collect();
         let (mut commit, pending) = match &self.kind {
-            Kind::Segmented { mapping, .. } => {
-                let mut guard = lock(mapping);
+            Kind::Segmented {
+                mapping,
+                unmap_done,
+                ..
+            } => {
+                let mut guard = lock_when_slots_ready(mapping, unmap_done, &dst_indices);
                 let commit = guard
                     .move_segments_range_commit(background, fence, src_start, dst_start, count);
                 let reregister_indices: Vec<usize> = if commit.result.is_ok() {
-                    (dst_start..dst_start.saturating_add(count)).collect()
+                    dst_indices
                 } else {
                     commit.intact_indices.clone()
                 };
@@ -1580,12 +1721,15 @@ impl Storage {
         if parked_indices.is_empty() {
             return Ok(());
         }
+        let dst_indices: Vec<usize> = (start..start.saturating_add(parked_indices.len())).collect();
         let pending = match &self.kind {
-            Kind::Segmented { mapping, .. } => {
-                let mut guard = lock(mapping);
+            Kind::Segmented {
+                mapping,
+                unmap_done,
+                ..
+            } => {
+                let mut guard = lock_when_slots_ready(mapping, unmap_done, &dst_indices);
                 guard.map_parked_indices(background, start, parked_indices)?;
-                let dst_indices: Vec<usize> =
-                    (start..start.saturating_add(parked_indices.len())).collect();
                 pending_reregister_for(&guard, &dst_indices)
             }
             _ => {

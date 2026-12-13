@@ -52,7 +52,7 @@ mod transport;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 
 use anyhow::Context as _;
 use platform::private::StorageAccounting;
@@ -197,6 +197,35 @@ struct StorageClientInner {
     /// (`dual_region_states_versioned`) so concurrent RPC callers cannot stamp an older session
     /// count with a newer mirror version.
     dual_sessions_seq: Mutex<u64>,
+    /// Count of out-of-lock deferred segment key releases currently executing `cuMemUnmap`,
+    /// `cuMemRelease`, and `Request::Retain`. Retained segment restores/imports wait until this
+    /// reaches zero so newly published part keys never collide with still-retiring keys.
+    in_flight_releases: (Mutex<usize>, Condvar),
+}
+
+/// RAII guard tracking one in-flight deferred segment release on [`StorageClientInner`].
+pub(super) struct InFlightReleaseGuard {
+    inner: Arc<StorageClientInner>,
+}
+
+impl InFlightReleaseGuard {
+    pub(super) fn enter(client: &StorageClient) -> Self {
+        let mut count = lock(&client.inner.in_flight_releases.0);
+        *count += 1;
+        Self {
+            inner: Arc::clone(&client.inner),
+        }
+    }
+}
+
+impl Drop for InFlightReleaseGuard {
+    fn drop(&mut self) {
+        let mut count = lock(&self.inner.in_flight_releases.0);
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.inner.in_flight_releases.1.notify_all();
+        }
+    }
 }
 
 /// Fast local bookkeeping held beside the full-duplex transport; NEVER locked across RPCs.
@@ -383,6 +412,7 @@ impl StorageClient {
                 cancel: context.cancel,
                 sanitizer_accounting: Mutex::new(BTreeMap::new()),
                 dual_sessions_seq: Mutex::new(0),
+                in_flight_releases: (Mutex::new(0), Condvar::new()),
             }),
         })
     }
@@ -406,6 +436,18 @@ impl StorageClient {
     /// Whether this client's transport was aborted for epoch cancellation/shutdown.
     pub(crate) fn is_aborted(&self) -> bool {
         self.inner.transport.is_aborted()
+    }
+
+    /// Waits for any in-flight deferred segment key releases on this client to finish `cuMemRelease`
+    /// and `Request::Retain` before re-creating or re-importing retained segment keys.
+    pub(super) fn wait_in_flight_releases(&self) {
+        let (lock_count, cvar) = &self.inner.in_flight_releases;
+        let mut count = lock(lock_count);
+        while *count > 0 {
+            count = cvar
+                .wait(count)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
     }
 
     /// Returns the host-owned [`DeviceBufferRegistry`] shared by all co-resident epochs bound to

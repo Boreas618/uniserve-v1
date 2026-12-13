@@ -1837,6 +1837,75 @@ fn a_peer_link_that_closes_under_an_operation_releases_the_structural_lock() {
     });
 }
 
+/// Disjoint worker groups (such as independent DP ranks) acquire independent structural locks so
+/// a long operation on group 0 never stalls group 1, while same-group and whole-epoch operations
+/// still serialize cleanly in canonical ascending `GroupId` order.
+#[test]
+fn restructuring_groups_allows_disjoint_groups_concurrently_without_deadlock() {
+    const GROUP_A: GroupId = GroupId(0);
+    const GROUP_B: GroupId = GroupId(1);
+    let (entered_tx, entered_rx) = crossbeam_channel::bounded::<()>(1);
+    let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(1);
+
+    let layout_peer = |mapped: u32| {
+        move |operation: &DataOperation| match operation {
+            DataOperation::DualLayout { .. } => {
+                OperatedReply::DualLayout(Some(mutable_layout(mapped, 4)))
+            }
+            other => panic!("unexpected operation {other:?}"),
+        }
+    };
+
+    over(
+        vec![
+            peer(1, vec![GROUP_A], layout_peer(4)),
+            peer(2, vec![GROUP_B], layout_peer(6)),
+        ],
+        |binding| {
+            std::thread::scope(|scope| {
+                // Hold GROUP_A's structural lock until `release_tx` fires.
+                let holder_a = scope.spawn(|| {
+                    let _held = binding.restructuring_groups(&[GROUP_A]);
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                });
+                entered_rx.recv_timeout(LONG).unwrap();
+
+                // Disjoint GROUP_B acquires its own structural lock and runs immediately.
+                let (b_tx, b_rx) = crossbeam_channel::bounded(1);
+                scope.spawn(move || {
+                    let _held = binding.restructuring_groups(&[GROUP_B]);
+                    b_tx.send(binding.dual_layout(&[GROUP_B], 0)).unwrap();
+                });
+                let layout_b = b_rx
+                    .recv_timeout(LONG)
+                    .expect("disjoint group must not wait behind GROUP_A")
+                    .unwrap();
+                assert_eq!(layout_b, Some(mutable_layout(6, 4)));
+
+                // A whole-epoch `restructuring()` waits for GROUP_A without deadlocking.
+                let (all_tx, all_rx) = crossbeam_channel::bounded(1);
+                scope.spawn(move || {
+                    let _held = binding.restructuring();
+                    all_tx.send(()).unwrap();
+                });
+                assert!(
+                    all_rx
+                        .recv_timeout(std::time::Duration::from_millis(50))
+                        .is_err(),
+                    "whole-epoch lock must wait while GROUP_A is held"
+                );
+
+                release_tx.send(()).unwrap();
+                holder_a.join().unwrap();
+                all_rx
+                    .recv_timeout(LONG)
+                    .expect("whole-epoch lock proceeds once GROUP_A releases");
+            });
+        },
+    );
+}
+
 /// A release that one host fails is undone on the hosts where it succeeded: their ranks create
 /// again the segments past those every rank owned before it, and the release's error is returned
 /// once the hosts state the same dual layout again. When the layouts still differ after the
