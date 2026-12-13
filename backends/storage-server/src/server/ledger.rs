@@ -29,7 +29,7 @@ use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::sync::Arc;
 
 use ::storage::protocol::{
-    Claimant, ErrorKind, Key, Location, Mode, Scope, Sharing, StorageRecord, TensorRecord,
+    Claimant, ErrorKind, Key, Location, Mode, Role, Scope, Sharing, StorageRecord, TensorRecord,
 };
 use hlse_core::device_storage::{
     Allocate, AllocateBatch, ClaimantId, Close, DeploymentId, GetMode, Kill, LocationId, Output,
@@ -944,6 +944,66 @@ impl Server {
         gpus.into_iter().collect()
     }
 
+    /// Whether `pid` (still running according to `pidfd`) is a live shared resident engine host
+    /// actively serving another engine session `(deployment, epoch, generation) != engine`.
+    ///
+    /// Both `!pidfd_exited(pidfd)` and a non-hung-up sibling socket (`!(POLLHUP | POLLERR)`) are
+    /// required so a dying resident host whose kernel teardown is still closing descriptors is
+    /// still followed through [`ShootDowns::follow`] rather than quarantined prematurely.
+    fn is_live_shared_host(
+        &self,
+        pid: i32,
+        pidfd: BorrowedFd<'_>,
+        engine: &super::sessions::Engine,
+    ) -> bool {
+        if super::shoot::pidfd_exited(pidfd) {
+            return false;
+        }
+        self.connections.clients.values().any(|client| {
+            if client.pidfd.is_none() || client.pid != pid {
+                return false;
+            }
+            let sibling = match &client.role {
+                Some(Role::Head {
+                    deployment,
+                    epoch,
+                    generation,
+                    ..
+                }) => {
+                    *epoch > 0
+                        && (deployment.as_str(), *epoch, *generation)
+                            != (engine.0.as_str(), engine.1, engine.2)
+                }
+                Some(Role::Worker {
+                    scope,
+                    epoch,
+                    generation,
+                    ..
+                }) => {
+                    (scope.deployment.as_str(), *epoch, *generation)
+                        != (engine.0.as_str(), engine.1, engine.2)
+                }
+                _ => false,
+            };
+            if !sibling {
+                return false;
+            }
+            let mut fd = [rustix::event::PollFd::new(
+                &client.connection,
+                rustix::event::PollFlags::HUP | rustix::event::PollFlags::ERR,
+            )];
+            let hung_up = matches!(
+                rustix::event::poll(&mut fd, Some(&rustix::time::Timespec::default())),
+                Ok(count)
+                    if count > 0
+                        && fd[0]
+                            .revents()
+                            .intersects(rustix::event::PollFlags::HUP | rustix::event::PollFlags::ERR)
+            );
+            !hung_up
+        })
+    }
+
     /// Closes the session `close` names: at once when its opener closed it, or once the
     /// engine's processes and its opener are out of every GPU when its opener's connection
     /// closed ([`super::shoot::ShootDowns::follow`]).
@@ -959,9 +1019,12 @@ impl Server {
             self.report(close.closed());
             return;
         }
+        let mut seen_pids = BTreeSet::new();
         let mut processes = Vec::new();
         for proc_id in close.procs().iter().chain([&close.head()]) {
-            if let Some((pid, pidfd)) = self.connections.peers.get(proc_id) {
+            if let Some((pid, pidfd)) = self.connections.peers.get(proc_id)
+                && seen_pids.insert(*pid)
+            {
                 processes.push((*pid, std::sync::Arc::clone(pidfd)));
             }
         }
@@ -969,6 +1032,28 @@ impl Server {
             // Nothing of the engine's is left to leave a GPU.
             self.close_engine(&engine);
             self.report(close.closed());
+            return;
+        }
+        let shared_pids: Vec<i32> = processes
+            .iter()
+            .filter(|(pid, pidfd)| self.is_live_shared_host(*pid, pidfd.as_fd(), &engine))
+            .map(|(pid, _)| *pid)
+            .collect();
+        if !shared_pids.is_empty() {
+            // A resident engine host continues serving sibling epochs indefinitely, so waiting on
+            // its OS pidfd to exit would block live handover forever. Quarantine this session
+            // fail-closed (never freeing its buffer-pool mappings early) without mounting a
+            // blocking `shootdowns.follow`.
+            tracing::error!(
+                deployment = engine.0,
+                epoch,
+                generation,
+                ?shared_pids,
+                "an epoch head disconnected without Close while its OS process still serves a \
+                 sibling epoch; keeping its buffer-pool session quarantined without blocking \
+                 shootdowns"
+            );
+            self.sessions.mark_engine_gone(&engine);
             return;
         }
         let gpus: Vec<[u8; 16]> = close

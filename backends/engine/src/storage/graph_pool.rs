@@ -100,10 +100,29 @@ struct Reservation {
 impl Budget for Reservation {
     fn reserve(&self, device: DeviceId, pool: PoolKind, bytes: u64) -> platform::Result<()> {
         let index = pool.index();
+        let rank_shutting_down = || {
+            self.client.is_aborted()
+                || self
+                    .client
+                    .cancel()
+                    .is_some_and(|cancel| cancel.is_cancelled())
+        };
         // Hold `self.mapped` across the outbound reservation RPC so concurrent pool updates
         // reach Storage Server in strict linearizable order and an earlier total can never
         // overwrite a newer one.
         let mut mapped = lock(&self.mapped);
+        // When `VirtualPool::drop` runs on `cuda-reclaim` after its epoch was cancelled or its
+        // rank client transport was aborted, every CUDA `cuMemUnmap`/`cuMemRelease` has already
+        // succeeded and Storage Server clears all reservations of this rank on `DisconnectProc`.
+        // Reporting an expected transport-abort error here would poison process-wide
+        // `platform::reclaim::FAILURES` and cause failed-start teardown (`Startup::run`) to skip
+        // `head.close()`.
+        if bytes == 0 && rank_shutting_down() {
+            mapped[index] = 0;
+            self.usage.mapped[index].store(0, Ordering::Relaxed);
+            return Ok(());
+        }
+
         let prev = mapped[index];
         mapped[index] = bytes;
         let sum: u64 = mapped.iter().sum();
@@ -115,6 +134,10 @@ impl Budget for Reservation {
             limit,
             vec![(StorageTag::GraphPool, sum)],
         ) {
+            if bytes == 0 && rank_shutting_down() {
+                self.usage.mapped[index].store(0, Ordering::Relaxed);
+                return Ok(());
+            }
             mapped[index] = prev;
             return Err(platform::Error::Refused {
                 operation: "reserve",
@@ -552,5 +575,120 @@ impl Drop for GraphPool {
                  lease returns"
             );
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_reservation_budget(
+    client: Arc<StorageClient>,
+    device: u32,
+    total: u64,
+    limit: u64,
+    mapped_graphs: u64,
+) -> Arc<dyn Budget> {
+    let usage = Arc::new(Usage {
+        device,
+        limit: AtomicU64::new(limit),
+        mapped: std::array::from_fn(|index| {
+            AtomicU64::new(if index == PoolKind::Graph.index() {
+                mapped_graphs
+            } else {
+                0
+            })
+        }),
+    });
+    let mut initial = [0_u64; PoolKind::ALL.len()];
+    initial[PoolKind::Graph.index()] = mapped_graphs;
+    Arc::new(Reservation {
+        client,
+        total,
+        mapped: Mutex::new(initial),
+        usage,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::process::control::host::CancelSignal;
+    use crate::storage::client::{StorageContext, StorageLaunch};
+    use storage::{ClaimClient, Claimant, Scope};
+    use testkit::serving::{DEPLOYMENT, StorageServer};
+
+    /// Releasing a dropped pool's budget (`bytes == 0`) on a rank client whose epoch was
+    /// cancelled/aborted must succeed (so `VirtualPool::drop` on `cuda-reclaim` does not poison
+    /// `platform::reclaim::FAILURES`), while raises (`bytes > 0`) on the aborted rank must still
+    /// fail.
+    #[test]
+    fn cancelled_rank_budget_release_succeeds_while_raises_still_fail() {
+        let server = StorageServer::start();
+        let mut daemon = ClaimClient::connect(&server.socket, DEPLOYMENT).unwrap();
+        let scope = Scope {
+            deployment: DEPLOYMENT.into(),
+            group: "text".into(),
+            rank: 0,
+        };
+        let claim = daemon
+            .claim(Claimant::Head, 1, vec![scope], Vec::new())
+            .unwrap();
+        let launch = StorageLaunch {
+            socket: server.socket.to_string_lossy().into_owned(),
+            deployment: DEPLOYMENT.into(),
+            claim: claim.0,
+            tcp: None,
+            peers: Vec::new(),
+            epoch: 1,
+            standby: false,
+            standby_storage: Default::default(),
+        };
+        let cancel = Arc::new(CancelSignal::new().unwrap());
+        let client = StorageClient::connect_rank(
+            &launch,
+            "text",
+            0,
+            1,
+            StorageContext::new(None, None, Some(Arc::clone(&cancel))),
+        )
+        .unwrap();
+
+        let usage = Arc::new(Usage {
+            device: 0,
+            limit: AtomicU64::new(4096),
+            mapped: std::array::from_fn(|index| {
+                AtomicU64::new(if index == PoolKind::Graph.index() {
+                    4096
+                } else {
+                    0
+                })
+            }),
+        });
+        let mut initial = [0_u64; PoolKind::ALL.len()];
+        initial[PoolKind::Graph.index()] = 4096;
+        let reservation = Reservation {
+            client,
+            total: 8192,
+            mapped: Mutex::new(initial),
+            usage: Arc::clone(&usage),
+        };
+
+        // Trigger epoch cancellation, which aborts the rank client's transport via `on_cancel`.
+        cancel.trigger();
+        assert!(reservation.client.is_aborted());
+
+        reservation
+            .reserve(DeviceId(0), PoolKind::Graph, 0)
+            .expect("zeroing a cancelled rank's graph-pool budget on drop must not fail");
+        assert_eq!(
+            usage.mapped[PoolKind::Graph.index()].load(Ordering::Relaxed),
+            0
+        );
+
+        let raise_err = reservation
+            .reserve(DeviceId(0), PoolKind::Graph, 4096)
+            .expect_err("raising a cancelled rank's graph-pool budget must still fail");
+        assert!(
+            matches!(raise_err, platform::Error::Refused { .. }),
+            "unexpected raise error: {raise_err:?}"
+        );
     }
 }
