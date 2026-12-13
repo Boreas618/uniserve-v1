@@ -519,13 +519,21 @@ impl Serving {
         }
     }
 
+    /// Number of entries currently parked waiting for room after a shortage (`O(1)`).
+    pub fn shortage_waiting(&self) -> (res: usize)
+        requires
+            self.wf(),
+    {
+        self.shortage_waiting
+    }
+
     /// Breaks a mutual shortage-wait stall: when nothing is returning, no running request is
     /// unparked and ready, and at least one parked request holding committed positions shares its
     /// group with another live request, wakes all shortage-parked requests so relief can preempt a
     /// holder instead of sleeping indefinitely. One pass over the slots counts each group's live
     /// requests (up to two: the holder and one more) and collects the groups of the parked
     /// holders, so the whole check is linear in the slots.
-    pub fn resolve_shortage_stall(&mut self, returning: bool) -> (woke: bool)
+    pub(crate) fn resolve_shortage_stall(&mut self, returning: bool) -> (woke: bool)
         requires
             old(self).spec_inv(),
         ensures

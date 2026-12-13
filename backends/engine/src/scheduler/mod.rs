@@ -1587,6 +1587,7 @@ impl Scheduler {
             | Input::Withdraw
             | Input::Invalidate
             | Input::WakeShortage { .. }
+            | Input::ResolveShortageStall { .. }
             | Input::Lent(_)
             | Input::Imported(_)
             | Input::Returned(_)
@@ -1608,7 +1609,10 @@ impl Scheduler {
             | Input::Demote { .. }
             | Input::Stored(_)
             | Input::Prefetch { .. }
-            | Input::SetPublishing { .. } => {}
+            | Input::SetPublishing { .. }
+            | Input::Rejoin
+            | Input::StepPending { .. }
+            | Input::Budgeted { .. } => {}
         }
         if self.blocks.cache_reporter.enabled {
             match &input {
@@ -1640,9 +1644,15 @@ impl Scheduler {
             Input::Grown(_)
             | Input::Defer { .. }
             | Input::DeferShortage { .. }
-            | Input::WakeShortage { .. } => cost::Operation::Grown,
+            | Input::WakeShortage { .. }
+            | Input::Rejoin
+            | Input::ResolveShortageStall { .. } => cost::Operation::Grown,
             Input::Finished(_) => cost::Operation::Finish,
-            Input::Learned(_) | Input::Listed(_) | Input::Catalogued(_) => cost::Operation::Learn,
+            Input::Learned(_)
+            | Input::Listed(_)
+            | Input::Catalogued(_)
+            | Input::StepPending { .. }
+            | Input::Budgeted { .. } => cost::Operation::Learn,
             Input::Preempt { .. } => cost::Operation::Preempt,
             Input::Resume { .. } => cost::Operation::Resume,
             Input::Drain { .. }
