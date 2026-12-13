@@ -604,10 +604,7 @@ impl Communicator {
         let needed = elements_bytes(count, dtype)?;
         require_room(byte_len(send)?, needed, "send")?;
         require_room(byte_len(recv)?, needed, "recv")?;
-        // NCCL launches on `stream`, which the driver accepts only with the
-        // stream's context current on the calling thread; entering it here is
-        // what lets any thread issue a collective.
-        let _guard = self.context.enter()?;
+        let (_capture_gate, _guard) = self.enter_nccl_call(stream, "ncclAllReduce")?;
 
         let raw = self.lifecycle.live_raw("ncclAllReduce")?;
         let api = api()?;
@@ -656,10 +653,7 @@ impl Communicator {
             ranks_bytes(count, dtype, self.size)?,
             "recv",
         )?;
-        // NCCL launches on `stream`, which the driver accepts only with the
-        // stream's context current on the calling thread; entering it here is
-        // what lets any thread issue a collective.
-        let _guard = self.context.enter()?;
+        let (_capture_gate, _guard) = self.enter_nccl_call(stream, "ncclAllGather")?;
 
         let raw = self.lifecycle.live_raw("ncclAllGather")?;
         let api = api()?;
@@ -695,10 +689,7 @@ impl Communicator {
         let needed = ranks_bytes(count, dtype, self.size)?;
         require_room(byte_len(send)?, needed, "send")?;
         require_room(byte_len(recv)?, needed, "recv")?;
-        // NCCL launches on `stream`, which the driver accepts only with the
-        // stream's context current on the calling thread; entering it here is
-        // what lets any thread issue a collective.
-        let _guard = self.context.enter()?;
+        let (_capture_gate, _guard) = self.enter_nccl_call(stream, "ncclAlltoAll")?;
 
         let raw = self.lifecycle.live_raw("ncclAlltoAll")?;
         let api = api()?;
@@ -736,10 +727,7 @@ impl Communicator {
         let needed = elements_bytes(count, dtype)?;
         require_room(byte_len(send)?, needed, "send")?;
         require_room(byte_len(recv)?, needed, "recv")?;
-        // NCCL launches on `stream`, which the driver accepts only with the
-        // stream's context current on the calling thread; entering it here is
-        // what lets any thread issue a collective.
-        let _guard = self.context.enter()?;
+        let (_capture_gate, _guard) = self.enter_nccl_call(stream, "ncclBroadcast")?;
 
         let raw = self.lifecycle.live_raw("ncclBroadcast")?;
         let api = api()?;
@@ -775,10 +763,7 @@ impl Communicator {
         self.ready(stream, "ncclSend")?;
         self.require_rank(peer, "peer")?;
         require_room(byte_len(data)?, elements_bytes(count, dtype)?, "data")?;
-        // NCCL launches on `stream`, which the driver accepts only with the
-        // stream's context current on the calling thread; entering it here is
-        // what lets any thread issue a collective.
-        let _guard = self.context.enter()?;
+        let (_capture_gate, _guard) = self.enter_nccl_call(stream, "ncclSend")?;
 
         let raw = self.lifecycle.live_raw("ncclSend")?;
         let api = api()?;
@@ -811,10 +796,7 @@ impl Communicator {
         self.ready(stream, "ncclRecv")?;
         self.require_rank(peer, "peer")?;
         require_room(byte_len(data)?, elements_bytes(count, dtype)?, "data")?;
-        // NCCL launches on `stream`, which the driver accepts only with the
-        // stream's context current on the calling thread; entering it here is
-        // what lets any thread issue a collective.
-        let _guard = self.context.enter()?;
+        let (_capture_gate, _guard) = self.enter_nccl_call(stream, "ncclRecv")?;
 
         let raw = self.lifecycle.live_raw("ncclRecv")?;
         let api = api()?;
@@ -830,6 +812,40 @@ impl Communicator {
             )
         };
         self.lifecycle.check_status(api, status, "ncclRecv", raw)
+    }
+
+    /// Enters the communicator's device context and, when `stream` is actively capturing, acquires
+    /// `GATE Side B` (`driver_gate::try_enter_capture_nccl`) so background graph capture never
+    /// touches `ncclComm_t` concurrently with foreground `GroupMode::GraphSubmit` /
+    /// `GraphExec::launch` (`GATE Side A`).
+    fn enter_nccl_call(
+        &self,
+        stream: &Stream,
+        call: &'static str,
+    ) -> Result<(
+        Option<crate::driver_gate::DriverOpGuard>,
+        crate::DeviceGuard,
+    )> {
+        let capture_gate = match stream.capture_status()? {
+            crate::CaptureStatus::None => None,
+            crate::CaptureStatus::Active => Some(
+                crate::driver_gate::try_enter_capture_nccl(call).map_err(|err| {
+                    Error::invalid(format!(
+                        "{call} on a capturing stream requires an active platform::Capture \
+                         scope ({err:?})"
+                    ))
+                })?,
+            ),
+            crate::CaptureStatus::Invalidated => {
+                return Err(Error::invalid(format!(
+                    "{call} refused on an invalidated capturing stream"
+                )));
+            }
+        };
+        // NCCL launches on `stream`, which the driver accepts only with the stream's context
+        // current on the calling thread; entering it here lets any thread issue a collective.
+        let guard = self.context.enter()?;
+        Ok((capture_gate, guard))
     }
 
     /// Fails unless `stream` belongs to this communicator's device.
@@ -1046,6 +1062,18 @@ pub fn group<R>(submit: impl FnOnce() -> Result<R>) -> Result<R> {
             }
         }
     }
+
+    let _capture_gate = if crate::driver_gate::in_capture() {
+        Some(
+            crate::driver_gate::try_enter_capture_nccl("ncclGroup").map_err(|err| {
+                Error::invalid(format!(
+                    "ncclGroup during stream capture violated lock order ({err:?})"
+                ))
+            })?,
+        )
+    } else {
+        None
+    };
 
     let api = api()?;
     // SAFETY: group calls take no arguments and nest per thread.

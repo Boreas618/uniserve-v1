@@ -47,10 +47,10 @@ impl Drop for OwnedAllocationHandle {
         // `cuMemRelease` holds the driver's resource lock: it runs on the release thread.
         reclaim::defer(move |background| {
             let driver = driver()?;
-            let _op = crate::driver_gate::enter_driver_op(background, "cuMemRelease");
+            let op = crate::driver_gate::enter_driver_op(background, "cuMemRelease");
             // SAFETY: this wrapper owned one `cuMemRelease` reference exclusively, and
             // `cuMemRelease` requires no current context.
-            driver.check(unsafe { driver.mem_release(raw) }, "cuMemRelease")
+            driver.check(unsafe { driver.mem_release(&op, raw) }, "cuMemRelease")
         });
     }
 }
@@ -95,10 +95,10 @@ impl Drop for ReservedAddress {
         // `cuMemAddressFree` holds the driver's resource lock: it runs on the release thread.
         reclaim::defer(move |background| {
             let driver = driver()?;
-            let _op = crate::driver_gate::enter_driver_op(background, "cuMemAddressFree");
+            let op = crate::driver_gate::enter_driver_op(background, "cuMemAddressFree");
             // SAFETY: this reservation was never mapped or was unmapped before dropping.
             driver.check(
-                unsafe { driver.mem_address_free(address, bytes) },
+                unsafe { driver.mem_address_free(&op, address, bytes) },
                 "cuMemAddressFree",
             )
         });
@@ -219,9 +219,9 @@ fn fabric_usable(background: &Background, device: DeviceId) -> Result<bool> {
     let mut handle = 0;
 
     let status = {
-        let _op = crate::driver_gate::enter_driver_op(background, "cuMemCreate");
+        let op = crate::driver_gate::enter_driver_op(background, "cuMemCreate");
         // SAFETY: the driver reads the properties and writes one handle.
-        unsafe { driver.mem_create(&mut handle, granularity, &properties, 0) }
+        unsafe { driver.mem_create(&op, &mut handle, granularity, &properties, 0) }
     };
     if status != sys::CUDA_SUCCESS {
         if is_fabric_unsupported_status(status) {
@@ -233,10 +233,10 @@ fn fabric_usable(background: &Background, device: DeviceId) -> Result<bool> {
     let owned = unsafe { OwnedAllocationHandle::from_raw(handle) };
     let raw = owned.into_raw();
     {
-        let _op = crate::driver_gate::enter_driver_op(background, "cuMemRelease");
+        let op = crate::driver_gate::enter_driver_op(background, "cuMemRelease");
         driver.check(
             // SAFETY: transfers ownership of the unmapped probe allocation to `cuMemRelease`.
-            unsafe { driver.mem_release(raw) },
+            unsafe { driver.mem_release(&op, raw) },
             "cuMemRelease",
         )?;
     }

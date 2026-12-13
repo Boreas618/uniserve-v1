@@ -299,7 +299,9 @@ impl RankTopology {
         let (Some(group), Some(stream)) = (&self.group, stream) else {
             return Ok(());
         };
-        let communicator = group.communicator();
+        let communicator = group.communicator_for(stream).map_err(|error| {
+            Error::Invalid(format!("acquiring communicator for moves: {error}"))
+        })?;
         for planned in moves {
             let (name, peer, sends) = match planned {
                 Move::Send { buffer, to } => (buffer, *to, true),

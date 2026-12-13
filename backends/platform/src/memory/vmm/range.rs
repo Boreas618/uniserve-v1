@@ -76,12 +76,12 @@ impl VirtualRange {
         properties: &sys::CUmemAllocationProp,
     ) -> Result<u64> {
         let driver = driver()?;
-        let _op = crate::driver_gate::enter_driver_op(background, "cuMemCreate");
+        let op = crate::driver_gate::enter_driver_op(background, "cuMemCreate");
         let mut handle = 0;
         driver.check(
             // SAFETY: the driver reads the borrowed properties and writes one handle
             // to the local `handle`.
-            unsafe { driver.mem_create(&mut handle, bytes, properties, 0) },
+            unsafe { driver.mem_create(&op, &mut handle, bytes, properties, 0) },
             "cuMemCreate",
         )?;
         self.handles.push(handle);
@@ -212,10 +212,10 @@ impl VirtualRange {
         let driver = driver()?;
         let address = self.address + offset as u64;
         {
-            let _op = crate::driver_gate::enter_driver_op(background, "cuMemMap");
+            let op = crate::driver_gate::enter_driver_op(background, "cuMemMap");
             driver.check(
                 // SAFETY: the target lies inside the reserved range, unmapped so far.
-                unsafe { driver.mem_map(address, bytes, 0, handle, 0) },
+                unsafe { driver.mem_map(&op, address, bytes, 0, handle, 0) },
                 "cuMemMap",
             )?;
         }
@@ -329,10 +329,13 @@ impl VirtualRange {
         let mut unmap_err = None;
         for &(address, bytes, tag) in &spans {
             let status = {
-                let _op = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
+                let op = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
                 // SAFETY: this range owns the mapped segment `[address, address + bytes)` and all
                 // users drained it under `quiet`.
-                driver.check(unsafe { driver.mem_unmap(address, bytes) }, "cuMemUnmap")
+                driver.check(
+                    unsafe { driver.mem_unmap(&op, address, bytes) },
+                    "cuMemUnmap",
+                )
             };
             match status {
                 Ok(()) => unmapped[tag] = true,
@@ -379,12 +382,13 @@ impl VirtualRange {
             self.address,
             self.reserved,
             &self.mapped,
-            |span_addr, span_bytes| {
+            |op, span_addr, span_bytes| {
                 driver.check(
                     // SAFETY: `[span_addr, span_addr + span_bytes)` is a complete `cuMemMap`
                     // mapping of this range and `descriptors` stays live for the call.
                     unsafe {
                         driver.mem_set_access(
+                            op,
                             span_addr,
                             span_bytes,
                             descriptors.as_ptr(),
@@ -455,27 +459,27 @@ impl VirtualRange {
                     if reclaim::discarding() {
                         return result;
                     }
-                    let _op = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
+                    let op = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
                     // SAFETY: each segment was mapped by this range.
-                    let status = unsafe { driver.mem_unmap(segment, bytes) };
+                    let status = unsafe { driver.mem_unmap(&op, segment, bytes) };
                     result = result.and(driver.check(status, "cuMemUnmap"));
                 }
                 if address != 0 {
                     if reclaim::discarding() {
                         return result;
                     }
-                    let _op = crate::driver_gate::enter_driver_op(background, "cuMemAddressFree");
+                    let op = crate::driver_gate::enter_driver_op(background, "cuMemAddressFree");
                     // SAFETY: the range was reserved by this owner.
-                    let status = unsafe { driver.mem_address_free(address, reserved) };
+                    let status = unsafe { driver.mem_address_free(&op, address, reserved) };
                     result = result.and(driver.check(status, "cuMemAddressFree"));
                 }
                 for handle in handles {
                     if reclaim::discarding() {
                         return result;
                     }
-                    let _op = crate::driver_gate::enter_driver_op(background, "cuMemRelease");
+                    let op = crate::driver_gate::enter_driver_op(background, "cuMemRelease");
                     // SAFETY: each handle is one reference owned by this range.
-                    let status = unsafe { driver.mem_release(handle) };
+                    let status = unsafe { driver.mem_release(&op, handle) };
                     result = result.and(driver.check(status, "cuMemRelease"));
                 }
                 // Decrement `created_bytes` only after `cuMemRelease` has executed,
@@ -539,20 +543,20 @@ fn grant_spans_with(
     address: u64,
     reserved: usize,
     mapped: &[(u64, usize)],
-    mut apply: impl FnMut(u64, usize) -> Result<()>,
+    mut apply: impl FnMut(&crate::driver_gate::DriverOpGuard, u64, usize) -> Result<()>,
 ) -> Result<()> {
     if mapped.is_empty() {
         if reserved == 0 {
             return Ok(());
         }
-        let _op = crate::driver_gate::enter_driver_op(background, "cuMemSetAccess");
-        return apply(address, reserved);
+        let op = crate::driver_gate::enter_driver_op(background, "cuMemSetAccess");
+        return apply(&op, address, reserved);
     }
     let mut spans: Vec<(u64, usize)> = mapped.iter().copied().filter(|&(_, len)| len > 0).collect();
     spans.sort_unstable_by_key(|&(addr, _)| addr);
     for (addr, len) in spans {
-        let _op = crate::driver_gate::enter_driver_op(background, "cuMemSetAccess");
-        apply(addr, len)?;
+        let op = crate::driver_gate::enter_driver_op(background, "cuMemSetAccess");
+        apply(&op, addr, len)?;
     }
     Ok(())
 }
@@ -572,11 +576,13 @@ pub(super) fn grant_devices(
     }
     let descriptors = build_access_descriptors(devices, protection)?;
     let driver = driver()?;
-    let _op = crate::driver_gate::enter_driver_op(background, "cuMemSetAccess");
+    let op = crate::driver_gate::enter_driver_op(background, "cuMemSetAccess");
     driver.check(
         // SAFETY: the caller guarantees `[address, address + bytes)` is a complete `cuMemMap`
         // mapping and `descriptors` stays live for the call.
-        unsafe { driver.mem_set_access(address, bytes, descriptors.as_ptr(), descriptors.len()) },
+        unsafe {
+            driver.mem_set_access(&op, address, bytes, descriptors.as_ptr(), descriptors.len())
+        },
         "cuMemSetAccess",
     )
 }
@@ -592,11 +598,11 @@ pub(super) fn create_local_allocation(
     let driver = driver()?;
     let properties =
         sys::CUmemAllocationProp::device(device.handle()?, sys::CU_MEM_HANDLE_TYPE_NONE);
-    let _op = crate::driver_gate::enter_driver_op(background, "cuMemCreate");
+    let op = crate::driver_gate::enter_driver_op(background, "cuMemCreate");
     let mut handle = 0;
     driver.check(
         // SAFETY: the driver reads `properties` and writes one fresh handle to `handle`.
-        unsafe { driver.mem_create(&mut handle, bytes, &properties, 0) },
+        unsafe { driver.mem_create(&op, &mut handle, bytes, &properties, 0) },
         "cuMemCreate",
     )?;
     // SAFETY: `cuMemCreate` created a fresh unmapped allocation owned exclusively here.
@@ -624,7 +630,7 @@ mod tests {
             let mapped = vec![(seg_c, 4 * g), (seg_a, 0), (seg_b, 3 * g), (seg_a, 2 * g)];
 
             let mut visited = Vec::new();
-            grant_spans_with(background, 0, 0, &mapped, |addr, len| {
+            grant_spans_with(background, 0, 0, &mapped, |_op, addr, len| {
                 visited.push((addr, len));
                 Ok(())
             })
@@ -637,7 +643,7 @@ mod tests {
             // Error on span 2 (`seg_b`) must short-circuit immediately without touching `seg_c`, and
             // leave `driver_gate` unlocked for subsequent foreground graph launches.
             let mut attempted = Vec::new();
-            let err = grant_spans_with(background, 0, 0, &mapped, |addr, len| {
+            let err = grant_spans_with(background, 0, 0, &mapped, |_op, addr, len| {
                 attempted.push((addr, len));
                 if attempted.len() == 2 {
                     return Err(Error::invalid("injected cuMemSetAccess failure"));
@@ -653,7 +659,7 @@ mod tests {
             // Empty `mapped` grants the whole `[address, address + reserved)` span when non-empty,
             // and invokes nothing when `reserved == 0`.
             let mut fallback = Vec::new();
-            grant_spans_with(background, seg_a, 4 * g, &[], |addr, len| {
+            grant_spans_with(background, seg_a, 4 * g, &[], |_op, addr, len| {
                 fallback.push((addr, len));
                 Ok(())
             })
@@ -661,7 +667,7 @@ mod tests {
             assert_eq!(fallback, vec![(seg_a, 4 * g)]);
 
             fallback.clear();
-            grant_spans_with(background, seg_a, 0, &[], |addr, len| {
+            grant_spans_with(background, seg_a, 0, &[], |_op, addr, len| {
                 fallback.push((addr, len));
                 Ok(())
             })
@@ -680,7 +686,7 @@ mod tests {
         let (in_span_tx, in_span_rx) = mpsc::sync_channel(1);
         let (release_span_tx, release_span_rx) = mpsc::sync_channel(1);
         let holder_check = crate::background::spawn_immediate(move |background| {
-            grant_spans_with(background, 0, 0, &[(base, span_bytes)], |_, _| {
+            grant_spans_with(background, 0, 0, &[(base, span_bytes)], |_, _, _| {
                 in_span_tx.send(()).unwrap();
                 release_span_rx.recv().unwrap();
                 Ok(())
@@ -720,7 +726,7 @@ mod tests {
             let mut signaled = false;
             while !bg_stop.load(Ordering::Acquire) {
                 bg_spans.store(0, Ordering::Release);
-                grant_spans_with(background, 0, 0, &mapped, |_, _| {
+                grant_spans_with(background, 0, 0, &mapped, |_, _, _| {
                     bg_in_span.fetch_add(1, Ordering::AcqRel);
                     if bg_in_launch.load(Ordering::Acquire) > 0 {
                         bg_overlap.store(true, Ordering::Release);

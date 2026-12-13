@@ -38,11 +38,11 @@ impl Drop for GreenContext {
         let (raw, primary) = (self.raw as usize, self.primary.clone());
         crate::reclaim::defer(move |background| {
             let driver = driver()?;
-            let _gate = crate::driver_gate::enter_driver_op(background, "cuGreenCtxDestroy");
+            let gate = crate::driver_gate::enter_driver_op(background, "cuGreenCtxDestroy");
             // SAFETY: `raw` was created by `cuGreenCtxCreate` and is destroyed once here after
             // every stream referencing its `Arc<GreenContext>` has been destroyed, while
             // `primary` keeps the device's primary context alive.
-            unsafe { driver.green_ctx_destroy(raw as Handle) };
+            unsafe { driver.green_ctx_destroy(&gate, raw as Handle) };
             drop(primary);
             Ok(())
         });

@@ -125,9 +125,9 @@ impl Drop for LinearMemory {
                 return Ok(());
             }
             in_context(context.raw(), |driver| {
-                let _gate = crate::driver_gate::enter_driver_op(background, "cuMemFree_v2");
+                let gate = crate::driver_gate::enter_driver_op(background, "cuMemFree_v2");
                 // SAFETY: the allocation is owned and freed once.
-                driver.check(unsafe { driver.mem_free(address) }, "cuMemFree_v2")
+                driver.check(unsafe { driver.mem_free(&gate, address) }, "cuMemFree_v2")
             })
         });
     }
@@ -150,11 +150,11 @@ impl DeviceAllocation {
 
         let mut address = 0;
         {
-            let _gate = crate::driver_gate::enter_driver_op(background, "cuMemAlloc_v2");
+            let gate = crate::driver_gate::enter_driver_op(background, "cuMemAlloc_v2");
             driver.check(
                 // SAFETY: the driver writes the base of a new allocation to the local
                 // `address`, in the context the guard made current.
-                unsafe { driver.mem_alloc(&mut address, bytes) },
+                unsafe { driver.mem_alloc(&gate, &mut address, bytes) },
                 "cuMemAlloc_v2",
             )?;
         }
@@ -467,12 +467,12 @@ impl HostRegistration {
         prefault_host_range(pointer.as_ptr(), bytes, read_only);
 
         {
-            let _gate = crate::driver_gate::enter_driver_op(background, "cuMemHostRegister_v2");
+            let gate = crate::driver_gate::enter_driver_op(background, "cuMemHostRegister_v2");
             driver.check(
                 // SAFETY: the caller guarantees `[pointer, pointer + bytes)` is mapped and stays
                 // mapped until unregistered. Pinning the whole range in one `cuMemHostRegister_v2`
                 // call preserves the single-UVA-allocation contract of `DeviceRange`.
-                unsafe { driver.mem_host_register(pointer.as_ptr().cast(), bytes, flags) },
+                unsafe { driver.mem_host_register(&gate, pointer.as_ptr().cast(), bytes, flags) },
                 "cuMemHostRegister_v2",
             )?;
         }
@@ -509,11 +509,11 @@ impl Drop for HostRegistration {
         let (context, pointer) = (self.context.clone(), self.pointer.as_ptr() as usize);
         reclaim::defer(move |background| {
             let unregistered = in_context(context.raw(), |driver| {
-                let _gate = crate::driver_gate::enter_driver_op(background, "cuMemHostUnregister");
+                let gate = crate::driver_gate::enter_driver_op(background, "cuMemHostUnregister");
                 // SAFETY: `pointer` was registered by this owner, and `mapping` keeps it mapped
                 // until after this call.
                 driver.check(
-                    unsafe { driver.mem_host_unregister(pointer as *mut c_void) },
+                    unsafe { driver.mem_host_unregister(&gate, pointer as *mut c_void) },
                     "cuMemHostUnregister",
                 )
             });
