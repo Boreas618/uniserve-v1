@@ -628,6 +628,10 @@ def fp8_product(root, codes, x_scale, weight, scale, bias, dtype):
             k,
             n,
             workspace_bytes,
+            1,  # batch_count
+            0,  # input_batch_stride
+            0,  # weight_batch_stride
+            0,  # out_batch_stride
             1.0,
         )
 

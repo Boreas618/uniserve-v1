@@ -353,6 +353,7 @@ def test_trtllm_bf16q_unit_fp8kv_matches_reference(
     ).to(torch.bfloat16)
     out = torch.empty_like(query)
     workspace = torch.zeros(32 * 1024 * 1024, dtype=torch.uint8, device="cuda")
+    state = torch.zeros(1024 * 1024, dtype=torch.uint8, device="cuda")
     page_table = (
         torch.tensor(table_rows, dtype=torch.int64, device="cuda")
         .to(torch.uint32)
@@ -369,6 +370,7 @@ def test_trtllm_bf16q_unit_fp8kv_matches_reference(
         0,
         0,
         workspace.data_ptr(),
+        state.data_ptr(),
         page_table.data_ptr(),
         seq_lens_t.data_ptr(),
         0,
@@ -392,6 +394,7 @@ def test_trtllm_bf16q_unit_fp8kv_matches_reference(
         window - 1 if window > 0 else -1,
         1,
         workspace.numel(),
+        state.numel(),
         HLSE_DTYPE_BF16,
         HLSE_DTYPE_F8E4M3,
         HLSE_DTYPE_BF16,
