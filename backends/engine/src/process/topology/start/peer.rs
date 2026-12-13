@@ -359,7 +359,10 @@ pub(super) fn start_peer(
 /// tiers, while co-resident replacements bound decode/verify tiers to the predecessor's observed
 /// concurrency and warm sampled decode graphs only when the predecessor served sampled traffic.
 pub(super) fn warmup_profile(launch: &EngineArgs) -> crate::runner::buckets::WarmupProfile {
-    crate::runner::buckets::WarmupProfile::from_predecessor(launch.predecessor.as_ref())
+    crate::runner::buckets::WarmupProfile::from_predecessor(
+        launch.predecessor.as_ref(),
+        launch.engine_config.kv_cache.block_tokens(),
+    )
 }
 
 /// Captures every bucket of every worker's runners, each worker's on its capture thread, and

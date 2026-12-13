@@ -2752,6 +2752,7 @@ fn plan_load(
     let all_buckets = crate::runner::Forward::buckets(&runner);
     let profile = crate::runner::buckets::WarmupProfile::from_predecessor(
         model_runner.launch.predecessor.as_ref(),
+        model_runner.page_tokens(),
     );
     let selected = crate::runner::buckets::load_plan_buckets(&all_buckets, profile);
     // The buckets the runner computes eagerly launch the same native calls as captured ones, and

@@ -113,12 +113,32 @@ impl ModelRunner {
     /// `device` during in-process layout switches (`tp4 <-> dp4 / dep4 / tep4`), matching the
     /// peer-access set the Transfer Server grants on retained device allocations.
     ///
-    /// Granting all served peer GPUs in the same `cuMemSetAccess` call (single driver call per
-    /// segment) lets [`platform::runtime::CopyEngine`] submit cross-GPU `LocalCopy` spans through
-    /// batched `cuMemcpyBatchAsync_v2` / `cuMemcpy3DBatchAsync_v2` rather than falling back to
-    /// serial unbatched `cuMemcpyPeerAsync` / `cuMemcpy3DPeerAsync` loops.
-    pub(crate) fn kv_peers(&self, device: DeviceId) -> Result<Vec<DeviceId>> {
-        self.peers(device)
+    /// Unions this rank's `launch.devices` with all devices hosted by the resident `runtime` so
+    /// single-GPU data-parallel replicas (`dp4`, where each replica's `launch.devices` names only
+    /// its own GPU) still grant peer VMM access to sibling GPUs in the same resident process.
+    /// Granting all served peer GPUs in the same `cuMemSetAccess` call lets
+    /// [`platform::runtime::CopyEngine`] submit cross-GPU `LocalCopy` spans through batched SM
+    /// copy kernels rather than falling back to serial unbatched `cuMemcpyPeerAsync` loops.
+    pub(crate) fn kv_peers(
+        &self,
+        device: DeviceId,
+        runtime: Option<&dyn platform::runtime::DeviceRuntime>,
+    ) -> Result<Vec<DeviceId>> {
+        let mut served: Vec<DeviceId> = self
+            .launch
+            .devices
+            .iter()
+            .filter_map(|&ordinal| i32::try_from(ordinal).ok())
+            .map(DeviceId)
+            .collect();
+        if let Some(runtime) = runtime {
+            for &dev in runtime.devices() {
+                if !served.contains(&dev) {
+                    served.push(dev);
+                }
+            }
+        }
+        Storage::peers(device, &served).context("reading which served devices reach the rank's")
     }
 
     /// The bytes of each allocation of the rank's cache planes on `device`, matching the resident
