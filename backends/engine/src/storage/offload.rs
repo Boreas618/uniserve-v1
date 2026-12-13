@@ -586,14 +586,14 @@ impl HostLayers {
         Ok((storages, held))
     }
 
-    /// Builds an [`ops::offload::Stack`] over `(storages, held)` without touching any lock or
+    /// Builds an [`ops::offload::OffloadedLayers`] over `(storages, held)` without touching any lock or
     /// global registry: per layer, one copy per contiguous run of weights in host storage.
     fn build_stack(
         plan: &Plan,
         slots: &Arc<Storage>,
         storages: &[Arc<Storage>],
         held: &HashMap<WeightKey, (usize, u64)>,
-    ) -> Result<ops::offload::Stack> {
+    ) -> Result<ops::offload::OffloadedLayers> {
         let mut layers: Vec<Vec<(u64, u64, u64)>> = vec![Vec::new(); plan.layers.len()];
         for key in &plan.order {
             let place = plan.place(key)?;
@@ -637,7 +637,7 @@ impl HostLayers {
         let held_leases = std::iter::once(slots.lease())
             .chain(storages.iter().map(Storage::lease))
             .collect();
-        Ok(ops::offload::Stack::new(
+        Ok(ops::offload::OffloadedLayers::new(
             slots.address(),
             plan.extent,
             plan.slots,

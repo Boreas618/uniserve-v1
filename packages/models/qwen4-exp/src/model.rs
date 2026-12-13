@@ -1,7 +1,7 @@
 //! The model: open, declare, next, forward.
 
 use hlse::compute::collective;
-use hlse::context::{self, Slice};
+use hlse::context::{self, AxisRange};
 use layers::nn::{
     Columns, Embedding, Head, HyperConnection, HyperStreams, MtpStepInputs, Rotary, kv_split,
     ngram_context, sample, token_history,
@@ -10,7 +10,7 @@ use layers::ops::MATRICES;
 use layers::prelude::*;
 use layers::step::{VERIFY, greedy, next_step};
 
-use crate::attention::Placement;
+use crate::attention::AttentionMetadata;
 use crate::config::{Config, LayerType, TextConfig};
 use crate::fused::{FUSED_SPAN, FUSED_STEP_TOKENS};
 use crate::layer::{DecoderLayer, LayerContexts};
@@ -63,7 +63,7 @@ pub struct Qwen4Exp {
     /// the drafter shares.
     rope: Rotary,
     /// The key/value heads slice this rank keeps of every attention layer.
-    kv_heads: Slice,
+    kv_heads: AxisRange,
     /// The tensor split the rank's gated delta layers split their heads over.
     tensor: Split,
     /// The element type of the activations the recurrent contexts keep.
@@ -163,7 +163,7 @@ impl Qwen4Exp {
                     &columns,
                     context.as_ref(),
                     contexts,
-                    (fused, Placement::step(&unbound)),
+                    (fused, AttentionMetadata::step(&unbound)),
                 )
                 .map_err(|error| {
                     Error::new(format!(
@@ -241,7 +241,7 @@ impl Model for Qwen4Exp {
             text.attention.num_attention_heads,
             text.attention.num_key_value_heads,
         )?;
-        let kv_heads = Slice::of(kv, text.attention.num_key_value_heads);
+        let kv_heads = AxisRange::of(kv, text.attention.num_key_value_heads);
 
         // The drafter reads the model's embedding and head; it is loaded only when the
         // deployment drafts, its contexts declared whenever the checkpoint carries it.

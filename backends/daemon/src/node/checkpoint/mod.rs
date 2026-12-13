@@ -39,7 +39,7 @@ use super::switchover::{adopt_replicas, read_config, replica_options};
 #[cfg(test)]
 use super::switchover::{adopted_epoch, resolved_adopted_processes};
 pub use succession::OPTION;
-use succession::{Predecessor, Refusal, Sent, Successor};
+use succession::{CheckpointError, Predecessor, Sent, Successor};
 
 /// The image a succession starts as the daemon's successor.
 pub(crate) struct Target {
@@ -234,12 +234,12 @@ pub(crate) fn clone_previous_image(
 /// What a daemon proposes to its successor before anything crosses: everything the successor
 /// checks it goes on with, so that one that would not refuses while the daemon serves on.
 #[derive(Debug, Serialize, Deserialize)]
-pub(crate) enum Proposal {
+pub(crate) enum CheckpointOffer {
     Leader(LeaderProposal),
     Member(MemberProposal),
 }
 
-/// A leader's proposal ([`Proposal`]).
+/// A leader's proposal ([`CheckpointOffer`]).
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct LeaderProposal {
     /// The format of the boundary's handoff ([`Handoff`]).
@@ -258,7 +258,7 @@ pub(crate) struct LeaderProposal {
     address: AdminConfig,
 }
 
-/// A member's proposal ([`Proposal`]).
+/// A member's proposal ([`CheckpointOffer`]).
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct MemberProposal {
     /// The format of the boundary's handoff ([`MemberHandoff`]).
@@ -748,7 +748,7 @@ pub(crate) async fn exec(
     let serving = leader.serving_config();
     let node = crate::config::leader_host(&serving);
     let options = config.unwrap_or_else(|| serving.clone());
-    let proposal = Proposal::Leader(LeaderProposal {
+    let proposal = CheckpointOffer::Leader(LeaderProposal {
         format: FORMATS.newest(),
         versions: proto::ENGINE_INTERFACE,
         spoken: spoken_versions(&daemon, &engines),
@@ -962,7 +962,7 @@ pub(crate) async fn exec(
                 encode_ms = t_encode.elapsed().as_secs_f64() * 1e3;
                 Ok((encoded, fds.borrowed()?))
             })
-            .map_err(|error| Refusal {
+            .map_err(|error| CheckpointError {
                 error,
                 storage: None,
             })
@@ -989,7 +989,7 @@ pub(crate) async fn exec(
                 }
                 succession::end(0)
             }
-            Err(Refusal { error, storage }) => {
+            Err(CheckpointError { error, storage }) => {
                 // A boundary that never left leaves the storage server in the successor, which gives
                 // it back once told this daemon goes on.
                 let storage = storage.map(|s| *s).or_else(|| successor.abandon(&node));
@@ -1269,7 +1269,7 @@ pub(crate) fn exec_member(
         Err(error) => return failed_renewing(local, renewer, command, error),
     };
     let node = identity.host.clone();
-    let proposal = Proposal::Member(MemberProposal {
+    let proposal = CheckpointOffer::Member(MemberProposal {
         format: FORMATS.newest(),
         versions: proto::ENGINE_INTERFACE,
         storage: local.claims.version(),
@@ -1360,7 +1360,7 @@ pub(crate) fn exec_member(
     let crossed = service::msgpack::encode(&checkpoint)
         .context("encoding the member checkpoint")
         .and_then(|encoded| Ok((encoded, fds.borrowed()?)))
-        .map_err(|error| Refusal {
+        .map_err(|error| CheckpointError {
             error,
             storage: None,
         })
@@ -1377,7 +1377,7 @@ pub(crate) fn exec_member(
             }
             succession::end(0)
         }
-        Err(Refusal { error, storage }) => (
+        Err(CheckpointError { error, storage }) => (
             error,
             storage.map(|s| *s).or_else(|| successor.abandon(&node)),
         ),
@@ -1454,7 +1454,7 @@ pub(crate) async fn succeed(
     let proposal = predecessor.proposal();
     let proposal = predecessor.require(proposal);
     match proposal {
-        Proposal::Leader(proposal) => {
+        CheckpointOffer::Leader(proposal) => {
             let accepted = async {
                 let config = accepts(&proposal)?;
                 let moved = bind_moved_client_listener(&proposal.address, &config).await?;
@@ -1500,7 +1500,7 @@ pub(crate) async fn succeed(
             predecessor.serve();
             Ok(ResumedNode::Leader(Box::new(resumed)))
         }
-        Proposal::Member(proposal) => {
+        CheckpointOffer::Member(proposal) => {
             let config = predecessor.require(accepts_member(&proposal));
             let accepted_reply = predecessor.accept();
             predecessor.require(accepted_reply);

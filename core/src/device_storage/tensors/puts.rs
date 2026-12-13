@@ -11,7 +11,7 @@ broadcast use {
 };
 
 /// The id the tensor of put `t` takes in `s`: its key at its storage's location.
-pub(crate) open spec fn put_id(s: DeviceStorageSpec, t: Put) -> TensorId {
+pub(crate) open spec fn put_id(s: SpecDeviceStorage, t: Put) -> TensorId {
     (t.key, s.storages[t.storage].location)
 }
 
@@ -26,7 +26,7 @@ pub(crate) open spec fn holds_tensor(tens: Map<TensorId, SpecTensor>, s: Storage
 }
 
 /// Tensor `id` once `p` put it with put `pt` (`spec_put_tensors` at an id the put names).
-pub(crate) open spec fn put_tensor_value(pre: DeviceStorageSpec, p: ProcId, id: TensorId, pt: SpecPut) -> SpecTensor {
+pub(crate) open spec fn put_tensor_value(pre: SpecDeviceStorage, p: ProcId, id: TensorId, pt: SpecPut) -> SpecTensor {
     let st = pre.procs[p];
     let ret = pre.retainer_of(p);
     if !pre.tensors.contains_key(id) {
@@ -62,7 +62,7 @@ pub(crate) open spec fn put_tensor_value(pre: DeviceStorageSpec, p: ProcId, id: 
 /// besides its tensors' storages, is an allocation `p` holds and has not put yet, and `named`
 /// lists once each storage the puts lie in or `listed` names.
 pub(crate) open spec fn puts_checked(
-    sv: DeviceStorageSpec,
+    sv: SpecDeviceStorage,
     p: ProcId,
     d: DeploymentId,
     given: Seq<Put>,
@@ -92,7 +92,7 @@ pub(crate) open spec fn puts_checked(
 /// The puts of `given` as the spec reads them (`puts_view`): one per id, each the put of its
 /// index, meeting `spec_put`'s guards.
 pub(crate) proof fn lemma_puts_view(
-    pre: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
     p: ProcId,
     d: DeploymentId,
     given: Seq<Put>,
@@ -165,7 +165,7 @@ pub(crate) proof fn lemma_puts_view(
 
 /// The tensors once every put's tensor was put are those `spec_put_tensors` states.
 pub(crate) proof fn lemma_put_tensors(
-    pre: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
     p: ProcId,
     puts: Map<TensorId, SpecPut>,
     tens: Map<TensorId, SpecTensor>,
@@ -185,7 +185,7 @@ pub(crate) proof fn lemma_put_tensors(
 /// are allocations becoming retained, and the storages replaced copies left are retained
 /// storages the put does not name.
 pub(crate) open spec fn put_storages_facts(
-    pre: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
     puts: Map<TensorId, SpecPut>,
     listed: Set<StorageId>,
     target: Map<StorageId, SpecStorage>,
@@ -207,7 +207,7 @@ pub(crate) open spec fn put_storages_facts(
 
 /// The storages a put names and leaves meet `put_storages_facts`.
 pub(crate) proof fn lemma_put_storages(
-    pre: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
     p: ProcId,
     d: DeploymentId,
     given: Seq<Put>,
@@ -280,7 +280,7 @@ pub(crate) proof fn lemma_put_storages(
 
 /// Every storage retained before a put holds a tensor after it, or a replaced copy left it.
 pub(crate) proof fn lemma_put_retained(
-    pre: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
     p: ProcId,
     puts: Map<TensorId, SpecPut>,
     vacated: Seq<StorageId>,
@@ -309,7 +309,7 @@ pub(crate) proof fn lemma_put_retained(
 /// The storages once a put's named storages were retained or freed, and the storages replaced
 /// copies left were freed when empty, are those `spec_settled` states.
 pub(crate) proof fn lemma_put_settled(
-    pre: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
     tens: Map<TensorId, SpecTensor>,
     target: Map<StorageId, SpecStorage>,
     post: Map<StorageId, SpecStorage>,
@@ -352,9 +352,9 @@ pub(crate) proof fn lemma_storage_bytes_bounded(m: DeviceStorage, d: DeploymentI
 
 /// `released_ok` depends on which storages a state holds alone.
 pub(crate) proof fn lemma_released_same_dom(
-    pre: DeviceStorageSpec,
-    before: DeviceStorageSpec,
-    after: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    before: SpecDeviceStorage,
+    after: SpecDeviceStorage,
     rel: Seq<StorageId>,
     len0: nat,
 )
@@ -722,7 +722,7 @@ impl DeviceStorage {
         t: &Put,
         p: ProcId,
         ret: Retainer,
-        Ghost(pre): Ghost<DeviceStorageSpec>,
+        Ghost(pre): Ghost<SpecDeviceStorage>,
     ) -> (vacated: Option<StorageId>)
         requires
             old(self).wf_struct(),
@@ -737,7 +737,7 @@ impl DeviceStorage {
             pre.tensors.contains_key(x) ==> old(self).spec_view().tensors[x] == pre.tensors[x],
         ensures
             final(self).wf_struct(),
-            final(self).spec_view() == (DeviceStorageSpec {
+            final(self).spec_view() == (SpecDeviceStorage {
                 tensors: old(self).spec_view().tensors.insert(x, put_tensor_value(pre, p, x, put_spec(*t))),
                 ..old(self).spec_view()
             }),
@@ -792,7 +792,7 @@ impl DeviceStorage {
             self.ensure_location(x.1);
             self.insert_tensor(x, rec);
             proof {
-                assert(self.spec_view() =~~= DeviceStorageSpec {
+                assert(self.spec_view() =~~= SpecDeviceStorage {
                     tensors: cur.tensors.insert(x, put_tensor_value(pre, p, x, put_spec(*t))),
                     ..cur
                 });
@@ -812,7 +812,7 @@ impl DeviceStorage {
             let ghost removed = self.spec_view();
             proof {
                 assert(removed.tensors =~= cur.tensors.remove(x));
-                assert(removed == (DeviceStorageSpec { tensors: removed.tensors, ..cur }));
+                assert(removed == (SpecDeviceStorage { tensors: removed.tensors, ..cur }));
             }
             vec_set_insert(&mut rec.retainers, ret);
             let mut vacated: Option<StorageId> = None;
@@ -834,7 +834,7 @@ impl DeviceStorage {
                 let v = put_tensor_value(pre, p, x, put_spec(*t));
                 assert(self.spec_view().tensors =~= removed.tensors.insert(x, v));
                 assert(self.spec_view().tensors =~= cur.tensors.insert(x, v));
-                assert(self.spec_view() == (DeviceStorageSpec { tensors: self.spec_view().tensors, ..removed }));
+                assert(self.spec_view() == (SpecDeviceStorage { tensors: self.spec_view().tensors, ..removed }));
             }
             vacated
         }
@@ -965,7 +965,7 @@ impl DeviceStorage {
                 ep == pre.procs[proc_id].epoch,
                 0 <= k <= tensors@.len(),
                 done == ids@.subrange(0, k as int).to_set(),
-                self.spec_view() == (DeviceStorageSpec { tensors: self.spec_view().tensors, ..pre }),
+                self.spec_view() == (SpecDeviceStorage { tensors: self.spec_view().tensors, ..pre }),
                 forall|y: TensorId| #[trigger] self.spec_view().tensors.contains_key(y) <==> (pre.tensors.contains_key(y) || done.contains(y)),
                 forall|y: TensorId| #[trigger] self.spec_view().tensors.contains_key(y) ==> self.spec_view().tensors[y] == (
                     if done.contains(y) { put_tensor_value(pre, proc_id, y, puts[y]) } else { pre.tensors[y] }),
@@ -1102,9 +1102,9 @@ impl DeviceStorage {
             invariant
                 self.wf_struct(),
                 pre == old(self).spec_view(),
-                self.spec_view() == (DeviceStorageSpec { storages: self.spec_view().storages, ..mid }),
+                self.spec_view() == (SpecDeviceStorage { storages: self.spec_view().storages, ..mid }),
                 mid.tensors == spec_put_tensors(pre, proc_id, puts),
-                mid == (DeviceStorageSpec { tensors: mid.tensors, ..pre }),
+                mid == (SpecDeviceStorage { tensors: mid.tensors, ..pre }),
                 put_storages_facts(pre, puts, listed, target, named@, vacated@),
                 0 <= n <= named@.len(),
                 seq_unique(named@),
@@ -1209,7 +1209,7 @@ impl DeviceStorage {
             invariant
                 self.wf_struct(),
                 pre == old(self).spec_view(),
-                self.spec_view() == (DeviceStorageSpec { storages: self.spec_view().storages, ..mid }),
+                self.spec_view() == (SpecDeviceStorage { storages: self.spec_view().storages, ..mid }),
                 mid.tensors == spec_put_tensors(pre, proc_id, puts),
                 put_storages_facts(pre, puts, listed, target, named@, vacated@),
                 0 <= v <= vacated@.len(),

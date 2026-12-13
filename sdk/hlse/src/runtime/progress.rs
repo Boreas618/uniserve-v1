@@ -88,7 +88,7 @@
 //!
 //! Every step ends with [`Commit`], on the step's stream after its forward: it applies what the
 //! function stated to the slots' progress, the rotation of each slot's state ring included, and
-//! the base then moves the entries the commit names ([`CompactEntries`] over every appended
+//! the base then moves the entries the commit names ([`CompactCache`] over every appended
 //! context), so the next step's [`PrepareInputs`] reads the committed progress without the host
 //! taking part.
 //!
@@ -515,7 +515,7 @@ define_prepare_schema! {
 /// verification's history stays on the device however many of its drafts stand.
 ///
 /// A path that is a prefix of its row's tokens is already in place. A compacted path moves after
-/// the commit: the base calls [`CompactEntries`] over every appended context with `cache_into`
+/// the commit: the base calls [`CompactCache`] over every appended context with `cache_into`
 /// and `cache_from`, and [`CommitEntries`] writes the standing drafts of the fields whose writer
 /// keeps them ([`KeptEntries`], a path in place included) from the step's entries, so the slot's
 /// `a` positions after its former length hold the path's entries. The state after the path's
@@ -627,9 +627,9 @@ define_commit_schema! {
 /// appended context, each view with the slots its layer's tokens write under its context's own
 /// page table: one call serves the commit's moves in every context, and a step whose paths all
 /// stand as prefixes (every `into[j]` −1, as in a chain) moves nothing.
-pub struct CompactEntries;
+pub struct CompactCache;
 
-/// Authoritative argument schema of [`CompactEntries`], shared between the guest
+/// Authoritative argument schema of [`CompactCache`], shared between the guest
 /// ([`CompactEntriesArgs`]) and the host (`ops::progress::CompactEntriesArgs`).
 #[derive(Clone, Debug)]
 pub struct CompactEntriesFields<R, W> {
@@ -679,10 +679,10 @@ impl<R, W> CompactEntriesFields<R, W> {
     }
 }
 
-/// The guest arguments of [`CompactEntries`].
+/// The guest arguments of [`CompactCache`].
 pub type CompactEntriesArgs<'a> = CompactEntriesFields<&'a Tensor, &'a mut Tensor>;
 
-impl Op for CompactEntries {
+impl Op for CompactCache {
     const NAME: &'static str = crate::abi::OP_COMPACT_ENTRIES;
     type Args<'a> = CompactEntriesArgs<'a>;
 
@@ -761,7 +761,7 @@ impl Op for CompactEntries {
 ///
 /// The base calls it after [`Commit`] for a step of a stride above one, once for each appended
 /// context that stores a field in E4M3 and whose writer keeps the drafts ([`KeptEntries`]), over
-/// the views of those fields; [`CompactEntries`] moves the entries of the context's other fields.
+/// the views of those fields; [`CompactCache`] moves the entries of the context's other fields.
 pub struct CommitEntries;
 
 /// Authoritative argument schema of [`CommitEntries`], shared between the guest
@@ -906,7 +906,7 @@ impl Op for CommitEntries {
 /// rows it writes and the rank's kernels alone, the same for every step, so the base asks once
 /// for each appended context that stores a field in E4M3, when it builds the step runner and
 /// before its first step: for a context whose writer keeps none, it allocates no step entries and
-/// calls no [`CommitEntries`], and [`CompactEntries`] moves the field's entries as it moves the
+/// calls no [`CommitEntries`], and [`CompactCache`] moves the field's entries as it moves the
 /// others'.
 ///
 /// The package that registers the field's writer (the paged-attention kernels' `KvWrite`)
@@ -1423,7 +1423,7 @@ mod tests {
 
         // The count of views and the views written, the count of slots columns and the columns,
         // then the rows and two token columns.
-        let list = CompactEntries::arguments(&mut arguments);
+        let list = CompactCache::arguments(&mut arguments);
         let runs = [
             Run::Integer(2),
             Run::Write(2),
@@ -1432,7 +1432,7 @@ mod tests {
         ];
         assert_eq!(described(&list), expected(&runs));
 
-        let read = CompactEntries::from_arguments(list).unwrap();
+        let read = CompactCache::from_arguments(list).unwrap();
         let views: Vec<u32> = read.views.iter().map(|view| view.handle()).collect();
         assert_eq!(views, [1, 2]);
         let slots: Vec<u32> = read.slots.iter().map(|slots| slots.handle()).collect();
@@ -1456,7 +1456,7 @@ mod tests {
             Arg::Read(into),
             Arg::Read(from),
         ];
-        assert!(CompactEntries::from_arguments(list).is_err());
+        assert!(CompactCache::from_arguments(list).is_err());
     }
 
     #[test]
@@ -1475,7 +1475,7 @@ mod tests {
             Arg::Read(into),
             Arg::Read(from),
         ];
-        assert!(CompactEntries::from_arguments(list).is_err());
+        assert!(CompactCache::from_arguments(list).is_err());
     }
 
     #[test]

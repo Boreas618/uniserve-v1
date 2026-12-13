@@ -75,11 +75,11 @@ fn two_requests(tokens: u32) -> Scheduler {
         call_window: 1,
     };
     let mut sched = Scheduler::new(2, budget, 2);
-    sched.take(SchedInput::Demand {
+    sched.take(SchedInput::PendingPositions {
         request: RequestId(1),
         pending: 3,
     });
-    sched.take(SchedInput::Demand {
+    sched.take(SchedInput::PendingPositions {
         request: RequestId(2),
         pending: 2,
     });

@@ -35,7 +35,7 @@ use crate::kernels::{
     AttnOverlapSelectTopkCandidatesArgs, AttnOverlapSelectTopkFullBlockMaxArgs,
     AttnOverlapWeightsProj, AttnOverlapWeightsProjArgs, Compress, CompressArgs,
     IndexScoreCandidates, IndexScoreCandidatesArgs, IndexScoreFull, IndexScoreFullArgs,
-    IndexScoreFullBlockMax, IndexScoreFullBlockMaxArgs, Place, REINDEX_MAX_ROWS, RopeHeads,
+    IndexScoreFullBlockMax, IndexScoreFullBlockMaxArgs, KvPlacement, REINDEX_MAX_ROWS, RopeHeads,
     RopeHeadsArgs, RopeHeadsIndex, RopeHeadsIndexArgs, Rotation, SelectCandidateBlocks,
     SelectCandidateBlocksArgs, SelectCandidateBlocksBlockMax, SelectCandidateBlocksBlockMaxArgs,
     SelectTopkAndBlocks, SelectTopkAndBlocksArgs, SelectTopkCandidates, SelectTopkCandidatesArgs,
@@ -461,7 +461,7 @@ impl Attention {
     pub fn forward_quantized_local<F>(
         &self,
         input: &NormQuant,
-        batch: &mut Lent<'_>,
+        batch: &mut AttentionMetadata<'_>,
         before_out: F,
         publish: bool,
     ) -> Result<Partial>
@@ -786,9 +786,9 @@ fn split_compress_planes(planes: &mut [Tensor], s: SourceRows) -> (&mut Tensor, 
 fn launch_serial_compress(
     compressor: &Compressor,
     projections: &Tensor,
-    batch: &Lent<'_>,
+    batch: &AttentionMetadata<'_>,
     rotation: Rotation<'_>,
-    place: Place<'_>,
+    place: KvPlacement<'_>,
 ) -> Result<()> {
     let mut planes = batch.planes.borrow_mut();
     let s = compressor.rows;
@@ -812,7 +812,7 @@ fn can_aux_compress(
     sm100: bool,
     compressor: &Compressor,
     projections: &Tensor,
-    batch: &Lent<'_>,
+    batch: &AttentionMetadata<'_>,
     rotation: Rotation<'_>,
 ) -> bool {
     if !sm100 || projections.is_empty() {
@@ -862,7 +862,7 @@ impl Indexer {
     fn select<F>(
         &self,
         inputs: (&Tensor, &Tensor, &Tensor),
-        batch: &mut Lent<'_>,
+        batch: &mut AttentionMetadata<'_>,
         target: (Rotation<'_>, SourceRows),
         comp_proj: Option<(&Compressor, &Tensor)>,
         early: Option<EarlyWeights<'_>>,
@@ -1538,7 +1538,7 @@ impl Indexer {
 
 /// What a layer reads and carries across one forward step: positions, offsets, page tables,
 /// cache slots, all 16 planes, rotary tables, and sparse indexer selection/dedup caches.
-pub struct Lent<'a> {
+pub struct AttentionMetadata<'a> {
     pub positions: &'a Tensor,
     pub offsets: &'a Tensor,
     pub tables: Tensor,
@@ -1550,9 +1550,9 @@ pub struct Lent<'a> {
     pub dedup: Option<(usize, usize, Tensor, Tensor)>,
 }
 
-impl Lent<'_> {
-    pub fn place(&self) -> Place<'_> {
-        Place {
+impl AttentionMetadata<'_> {
+    pub fn place(&self) -> KvPlacement<'_> {
+        KvPlacement {
             tables: &self.tables,
             slots: &self.slots,
             positions: self.positions,

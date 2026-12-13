@@ -5,7 +5,7 @@ Generates genuine TLC simulated behaviours across all four `GraphLease.tla`
 configurations (`MC_GraphLease`, `MC_Lifecycle`, `MC_Capture`, `MC_Gate`),
 compiles `scripts/driver.rs` against shipped `hlse-core` via Cargo, replays
 every action into `GraphLifecycle`, `CaptureCoordinator`, and the production
-`BipartiteGate` + `ThreadLockState` transitions, and asserts exact post-state
+`GroupMutex` + `ThreadLockState` transitions, and asserts exact post-state
 agreement at every step.
 
 Usage:

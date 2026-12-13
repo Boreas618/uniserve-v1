@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use hlse::checkpoint::Weights;
-use hlse::context::{Context, Slice};
+use hlse::context::{AxisRange, Context};
 use hlse::kernel::call;
 use hlse::mesh::{DeviceMesh, Parallel, Split};
 use hlse::tensor::{DType, Tensor};
@@ -142,15 +142,15 @@ impl GatedDeltaConfig {
     /// The convolution channels a rank of the tensor split `tensor` holds, in the order its
     /// input projection concatenates them: its slices of the query, the key and the value
     /// channels, each the rank's heads' channels of the model's.
-    pub fn channel_slices(&self, tensor: Split) -> [Slice; 3] {
+    pub fn channel_slices(&self, tensor: Split) -> [AxisRange; 3] {
         let (keys, values) = (
             self.key_heads * self.key_dim,
             self.value_heads * self.value_dim,
         );
         [
-            Slice::of(tensor, keys),
-            Slice::of(tensor, keys),
-            Slice::of(tensor, values),
+            AxisRange::of(tensor, keys),
+            AxisRange::of(tensor, keys),
+            AxisRange::of(tensor, values),
         ]
     }
 
@@ -162,7 +162,7 @@ impl GatedDeltaConfig {
     /// computes them.
     pub fn context(&self, layers: usize, tensor: Split, dtype: DType) -> Context {
         let parts = tensor.parts.max(1) as usize;
-        let heads = Slice::of(tensor, self.value_heads);
+        let heads = AxisRange::of(tensor, self.value_heads);
         let matrices = if self.axes == axes::VALUE_KEY {
             [heads.count, self.value_dim, self.key_dim]
         } else {

@@ -72,11 +72,11 @@ fn two_requests() -> Scheduler {
     };
     let mut scheduler = Scheduler::new(1, budget, 2);
 
-    scheduler.take(Input::Demand {
+    scheduler.take(Input::PendingPositions {
         request: RequestId(1),
         pending: 2,
     });
-    scheduler.take(Input::Demand {
+    scheduler.take(Input::PendingPositions {
         request: RequestId(2),
         pending: 1,
     });
@@ -239,7 +239,7 @@ fn a_report_the_scheduler_did_not_ask_for_changes_nothing() {
     assert!(scheduler.is_ready(RequestId(2)));
     assert_eq!(scheduler.runnable(), (vec![RequestId(2)], vec![0]));
 
-    scheduler.take(Input::Demand {
+    scheduler.take(Input::PendingPositions {
         request: RequestId(1),
         pending: 1,
     });
@@ -264,7 +264,7 @@ fn a_recorded_run_replays_to_the_same_outputs() {
     // no step, and one asking two launches under step 0.
     let started = || {
         let mut scheduler = Scheduler::new(1, budget, 2);
-        scheduler.take(Input::Demand {
+        scheduler.take(Input::PendingPositions {
             request: RequestId(1),
             pending: 2,
         });
@@ -304,7 +304,7 @@ fn a_recorded_run_replays_to_the_same_outputs() {
         vec![
             Input::Tick { now: 1 },
             finished(0, 0),
-            Input::Demand {
+            Input::PendingPositions {
                 request: RequestId(1),
                 pending: 1,
             },
@@ -345,7 +345,7 @@ fn a_request_waits_for_its_window_and_for_the_model_to_state_its_next_step() {
     };
     let mut scheduler = Scheduler::new(1, budget, 4);
 
-    scheduler.take(Input::Demand {
+    scheduler.take(Input::PendingPositions {
         request: RequestId(1),
         pending: 3,
     });
@@ -362,7 +362,7 @@ fn a_request_waits_for_its_window_and_for_the_model_to_state_its_next_step() {
 
     // The model states the next step while the first is in flight, but the request's window
     // holds one step: the decision does not lend it until the first lands.
-    scheduler.take(Input::Demand {
+    scheduler.take(Input::PendingPositions {
         request: RequestId(1),
         pending: 1,
     });
@@ -388,11 +388,11 @@ fn scheduler_queue_depth_two_pipelining_and_isolation() {
         },
         4,
     );
-    sched.take(Input::Demand {
+    sched.take(Input::PendingPositions {
         request: RequestId(1),
         pending: 4,
     });
-    sched.take(Input::Demand {
+    sched.take(Input::PendingPositions {
         request: RequestId(2),
         pending: 2,
     });
@@ -406,7 +406,7 @@ fn scheduler_queue_depth_two_pipelining_and_isolation() {
     assert!(sched.check_invariants().is_ok());
 
     // The model states request 1's next step while its first is in flight: it is lent again.
-    sched.take(Input::Demand {
+    sched.take(Input::PendingPositions {
         request: RequestId(1),
         pending: 2,
     });
@@ -444,11 +444,11 @@ fn scheduler_queue_depth_two_pipelining_and_isolation() {
 
     // A third request is ready on group 1. Group 0 is full and is not lent; request 2, whose
     // step runs on the full group 0, is not lent either.
-    sched.take(Input::Demand {
+    sched.take(Input::PendingPositions {
         request: RequestId(3),
         pending: 1,
     });
-    sched.take(Input::Demand {
+    sched.take(Input::PendingPositions {
         request: RequestId(2),
         pending: 1,
     });
@@ -486,7 +486,7 @@ fn scheduler_queue_depth_two_pipelining_and_isolation() {
         request: RequestId(3),
     });
     assert_eq!(sched.pending(RequestId(3)), None);
-    sched.take(Input::Demand {
+    sched.take(Input::PendingPositions {
         request: RequestId(3),
         pending: 3,
     });
@@ -509,7 +509,7 @@ fn scheduler_tracks_more_than_256_concurrent_requests_accurately() {
     let mut sched = Scheduler::new(2, budget, 1);
     let total: u64 = 300;
     for id in 1..=total {
-        sched.take(Input::Demand {
+        sched.take(Input::PendingPositions {
             request: RequestId(id),
             pending: 1,
         });
@@ -535,7 +535,7 @@ fn scheduler_tracks_more_than_256_concurrent_requests_accurately() {
     // Restate the scheduled requests and pass over all others once more: request 2 (smallest
     // unscheduled ready id) stalls, whereas request 1 was just scheduled so it does not.
     for &(id, _) in &picked {
-        sched.take(Input::Demand {
+        sched.take(Input::PendingPositions {
             request: id,
             pending: 1,
         });
