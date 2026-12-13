@@ -453,7 +453,14 @@ impl Server {
         if let Some(err) = self.outside_bound_refusal(owner, gpu, location, outside_limit, items) {
             return Err(err);
         }
-        if ((raises_bytes > 0 && self.must_queue_on(location, owner)) || physical_shortfall > 0)
+        let transient_staging =
+            Self::is_transient_transfer_staging(owner, limit, outside_limit, items);
+        let queue_blocked = if transient_staging {
+            self.window_or_overrun_blocks(location, owner)
+        } else {
+            self.must_queue_on(location, owner)
+        };
+        if ((raises_bytes > 0 && queue_blocked) || physical_shortfall > 0)
             && let Some(held) = self.try_enqueue_admission(
                 (id, request_id),
                 owner,
