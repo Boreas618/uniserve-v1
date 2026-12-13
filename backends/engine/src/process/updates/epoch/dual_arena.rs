@@ -432,9 +432,9 @@ pub(crate) struct ExpandRequest {
 ///   with monotonic mirror versions so [`hlse_core::dual_pool::DualExpandPolicy`] never observes
 ///   phantom `free_units` or stale out-of-order snapshots.
 /// - If the dual-arena free pool holds parked handles, batch-maps them into `target` in one
-///   coalesced VMM call (`map_free_segments_versioned`, 0 `unmap`, 0 `fill_u8`, 0 stream wait),
-///   refreshes `Place` on local and peer ranks, and notifies the scheduler via `Message::PoolFree`
-///   + `Message::Resize`.
+///   coalesced VMM call (`map_free_segments_versioned`, 0 `unmap`, zeroing mapped segments before
+///   exposing them), refreshes `Place` on local and peer ranks, and notifies the scheduler via
+///   `Message::PoolFree` + `Message::Resize`.
 /// - Once the free pool is empty and another live session shares either side of the dual-arena
 ///   pair, cancels the in-flight expansion locally via `Message::CancelExpand` carrying the exact
 ///   `flight_id` (zero `BufferPool` round-trip and zero `Request::Lease`, so a peer epoch's
@@ -442,8 +442,9 @@ pub(crate) struct ExpandRequest {
 /// - Otherwise, inspects `donor` and shrinks any unpinned tail immediately via [`bound_region_tail`]
 ///   (zero empirical wait or minimum batch constant, driven solely by scheduler replies), shifts
 ///   whole freed tail segments across the frontier via non-blocking off-worker
-///   `migrate_dual_segments_versioned` (one coalesced `move_segments_range`, 0 `fill_u8`, 0
-///   stream wait), refreshes `Place`, and updates both regions via `Message::Resize`. If pinned
+///   `migrate_dual_segments_versioned` (one coalesced `move_segments_range` + zeroing newly
+///   mapped segments before exposing them), refreshes `Place`, and updates both regions via
+///   `Message::Resize`. If pinned
 ///   pages or the 1-segment floor prevent freeing a whole segment, settles locally via
 ///   `Message::CancelExpand { flight_id, donor_pinned: true }` so
 ///   [`hlse_core::dual_pool::DualExpandPolicy`] marks the donor pinned cleanly until `DonorFreed`

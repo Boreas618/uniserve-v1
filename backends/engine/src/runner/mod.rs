@@ -110,7 +110,7 @@ use self::graphs::Graphs;
 use crate::batch::{BatchOutput, CallOutput, CallStatus, ErrorCode, ScheduleOutput};
 use crate::error::Result;
 use crate::error::Waker;
-use crate::storage::pool::{BlockCopy, PageTable};
+use crate::storage::pool::{BlockCopy, NumericalFaultContext, PageTable};
 
 pub use crate::error::RunnerId;
 
@@ -893,6 +893,17 @@ pub trait Runner: Forward {
     fn maps(&mut self, region: u8) -> bool {
         let _ = region;
         false
+    }
+
+    /// Cold-path single-shot forensic snapshot invoked strictly after a completed step observes
+    /// [`ErrorCode::NumericalFault`]. Never called on healthy batches.
+    fn diagnose_numerical_fault(
+        &mut self,
+        background: &platform::Background,
+        tables: &PageTable,
+        ctx: &NumericalFaultContext<'_>,
+    ) {
+        let _ = (background, tables, ctx);
     }
 
     /// Issues `copies`, whose runs all lie in regions the runner maps ([`Runner::maps`]), on the

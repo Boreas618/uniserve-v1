@@ -1052,7 +1052,7 @@ fn dual_arena_always_mode_publishes_via_sm_copier_and_migrates_2mib_on_gpu() {
             .begin_migrate_segments(hlse_core::dual_pool::MigrateDir::RoToRw, 1)
             .unwrap();
         cache.wait_dual_retire_drained().unwrap();
-        let (ro, rw) = cache.complete_dual_retire(background).unwrap();
+        let (ro, rw) = cache.complete_dual_retire(background, &stream).unwrap();
         assert_eq!((ro, rw), (3, 5));
         let mig_rw_off = mut_base + 4 * granularity;
         let mig_pat = vec![0x77u8; 4096];
@@ -1066,8 +1066,14 @@ fn dual_arena_always_mode_publishes_via_sm_copier_and_migrates_2mib_on_gpu() {
             .begin_migrate_segments(hlse_core::dual_pool::MigrateDir::RwToRo, 1)
             .unwrap();
         cache.wait_dual_retire_drained().unwrap();
-        let (ro, rw) = cache.complete_dual_retire(background).unwrap();
+        let (ro, rw) = cache.complete_dual_retire(background, &stream).unwrap();
         assert_eq!((ro, rw), (4, 4));
+        // Recycled physical handle migrated back into `ImmutableArena` must be zeroed so stale
+        // `MutableArena` bit patterns (`0x77`) cannot survive across handle reuse.
+        assert_eq!(
+            read_arena_bytes(background, &cache, 3 * granularity, 4096, &stream),
+            vec![0u8; 4096]
+        );
         let mig_ro_dst = Page {
             arena: 1,
             offset: 3 * granularity,

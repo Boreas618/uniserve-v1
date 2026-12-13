@@ -101,6 +101,7 @@ pub(crate) use self::segments::PlaneSegment;
 pub use self::step::StepCounts;
 use self::step::StepPages;
 use self::sync::ApplyScratch;
+pub use self::sync::NumericalFaultContext;
 use self::tables::DeviceTables;
 pub use self::tables::{BlockCopy, PageMove, PageTable, PendingEntry};
 use self::trace::TraceState;

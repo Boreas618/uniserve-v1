@@ -19,9 +19,9 @@ use std::time::{Duration, Instant};
 use platform::private::{self, PrivateAllocation, PrivateReservation};
 use platform::runtime::{DeviceRuntime, EpochId, SlabLease};
 use platform::{
-    Background, DeviceAllocation, DeviceId, DeviceRange, DualMapping, DualView, HostRegistration,
-    Lease, LocalAllocation, PeerMapping, PendingRelease, PhysicalAllocation, Protection, Quiet,
-    ReadWrite, Reclaim, SegmentKind, StreamFence,
+    Background, DeviceAllocation, DeviceId, DeviceRange, DualMapping, DualView, Event,
+    HostRegistration, Lease, LocalAllocation, PeerMapping, PendingRelease, PhysicalAllocation,
+    Protection, Quiet, ReadWrite, Reclaim, SegmentKind, Stream, StreamFence,
 };
 use storage::Key;
 use tensor::{DType, Shape, Tensor};
@@ -1328,14 +1328,70 @@ impl Storage {
         Ok(released.release()?)
     }
 
+    /// Zeroes contiguous mapped segments `[start, start + count)` on `stream` and awaits
+    /// completion before returning, using [`Self::write_lease_at`] for hardware read-only
+    /// [`SegmentKind::DualReadOnly`] segments and [`Self::lease`] for [`SegmentKind::ReadWrite`]
+    /// segments.
+    ///
+    /// Guarantees recycled physical HBM handles (from `ParkRange`, `SplitRestore` with
+    /// `park_into_free`, or `MoveRange`) never carry stale bit patterns (such as prior FP32
+    /// recurrent state forming BF16 NaNs) into newly mapped pages before any kernel or transfer
+    /// reads them.
+    fn zero_segments(self: &Arc<Self>, start: usize, count: usize, stream: &Stream) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let view = match &self.kind {
+            Kind::Segmented { view, .. } => view,
+            _ => {
+                return Err(Error::Invariant(
+                    "segment zeroing requires a dual-segmented storage".into(),
+                ));
+            }
+        };
+        let mut filled = Event::recording(stream);
+        for index in start..start.saturating_add(count) {
+            let offset = view.segment_offset(index).ok_or_else(|| {
+                Error::Invariant(format!("segment {index} missing offset during zeroing"))
+            })? as u64;
+            let length = view.segment_reserved(index).ok_or_else(|| {
+                Error::Invariant(format!(
+                    "segment {index} missing reserved length during zeroing"
+                ))
+            })? as u64;
+            let kind = view.segment_kind(index).ok_or_else(|| {
+                Error::Invariant(format!("segment {index} missing kind during zeroing"))
+            })?;
+            match kind {
+                SegmentKind::DualReadOnly => {
+                    let write = self.write_lease_at(offset, length)?;
+                    filled.join(platform::fill_u8(&write, 0, stream)?)?;
+                }
+                SegmentKind::ReadWrite => {
+                    let range = self.lease().slice(offset, length)?;
+                    filled.join(platform::fill_u8(&range, 0, stream)?)?;
+                }
+                SegmentKind::Guard => {
+                    return Err(Error::Invariant(format!(
+                        "refusing to zero guard segment {index}"
+                    )));
+                }
+            }
+        }
+        filled.wait()?;
+        Ok(())
+    }
+
     /// Executes a verified [`hlse_core::dual_pool::DualPoolOutput::MapFree`] VMM mapping outside
-    /// `Mutex<KvStorage>`. Only parked (already-fenced) handles are mapped here; retiring outputs
-    /// (`MoveRange` / `ParkRange`) are refused and must pass through
-    /// [`Self::apply_dual_retire_output`] with a [`StreamFence`].
+    /// `Mutex<KvStorage>` and zeroes every newly mapped segment on `stream` before exposing them.
+    /// Only parked (already-fenced) handles are mapped here; retiring outputs (`MoveRange` /
+    /// `ParkRange`) are refused and must pass through [`Self::apply_dual_retire_output`] with a
+    /// [`StreamFence`].
     pub(crate) fn apply_dual_map_free(
         self: &Arc<Self>,
         background: &Background,
         output: &hlse_core::dual_pool::DualPoolOutput,
+        stream: &Stream,
     ) -> Result<()> {
         use hlse_core::dual_pool::DualPoolOutput;
         match output {
@@ -1343,7 +1399,21 @@ impl Storage {
                 dst_start,
                 parked_indices,
                 ..
-            } => self.map_parked_indices(background, *dst_start, parked_indices),
+            } => {
+                self.map_parked_indices(background, *dst_start, parked_indices)?;
+                if let Err(error) = self.zero_segments(*dst_start, parked_indices.len(), stream) {
+                    let _ = StreamFence::synchronize_stream(background, stream);
+                    return Err(crate::error::rollback_error(
+                        true,
+                        format!(
+                            "zeroing newly mapped free-pool segments [{}..{}) failed ({error})",
+                            dst_start,
+                            dst_start.saturating_add(parked_indices.len()),
+                        ),
+                    ));
+                }
+                Ok(())
+            }
             other => Err(Error::Invariant(format!(
                 "DualPoolOutput {other:?} is not a MapFree VMM operation"
             ))),
@@ -1352,12 +1422,14 @@ impl Storage {
 
     /// Executes a verified retiring [`hlse_core::dual_pool::DualPoolOutput`] (`MoveRange` or
     /// `ParkRange`) outside `Mutex<KvStorage>`, draining all in-process `LocalCopy` leases and
-    /// verifying `fence` before issuing `cuMemUnmap`.
+    /// verifying `fence` before issuing `cuMemUnmap`. For `MoveRange`, zeroes every newly mapped
+    /// destination segment on `stream` before returning.
     pub(crate) fn apply_dual_retire_output(
         self: &Arc<Self>,
         background: &Background,
         output: &hlse_core::dual_pool::DualPoolOutput,
         fence: &StreamFence,
+        stream: &Stream,
     ) -> Result<()> {
         use hlse_core::dual_pool::DualPoolOutput;
         match output {
@@ -1368,7 +1440,19 @@ impl Storage {
                 ..
             } => {
                 let permit = self.prepare_unmap_range(*src_start, *count, false, fence)?;
-                self.move_segments_range(background, permit, *dst_start)
+                self.move_segments_range(background, permit, *dst_start)?;
+                if let Err(error) = self.zero_segments(*dst_start, *count, stream) {
+                    let _ = StreamFence::synchronize_stream(background, stream);
+                    return Err(crate::error::rollback_error(
+                        true,
+                        format!(
+                            "zeroing newly migrated segments [{}..{}) failed ({error})",
+                            dst_start,
+                            dst_start.saturating_add(*count),
+                        ),
+                    ));
+                }
+                Ok(())
             }
             DualPoolOutput::ParkRange {
                 src_start,

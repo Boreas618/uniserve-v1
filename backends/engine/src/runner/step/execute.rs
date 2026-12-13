@@ -1421,6 +1421,19 @@ impl Runner for ModelRunner {
         cached.get()
     }
 
+    fn diagnose_numerical_fault(
+        &mut self,
+        background: &platform::Background,
+        tables: &PageTable,
+        ctx: &crate::storage::pool::NumericalFaultContext<'_>,
+    ) {
+        if let Some(hook) = self.page_work.as_mut()
+            && let Err(error) = hook(PageWork::DiagnoseNumericalFault(background, tables, ctx))
+        {
+            tracing::warn!(%error, "NumericalFault forensic snapshot hook failed");
+        }
+    }
+
     fn copy(&mut self, copies: &[BlockCopy]) -> crate::runner::CopyWork {
         let mut copied = Event::empty();
         let mut deferred = Vec::new();
@@ -1887,17 +1900,12 @@ impl ModelRunner {
         buckets: &[Bucket],
         width: u32,
     ) -> Result<ShadowProfile> {
-        let mut profiled = self.shadow_shape(
-            model,
-            buckets,
-            (background, false),
-            None,
-            |inputs_bytes| {
+        let mut profiled =
+            self.shadow_shape(model, buckets, (background, false), None, |inputs_bytes| {
                 self.active
                     .graphs
                     .measuring(Arc::clone(kernels), inputs_bytes)
-            },
-        )?;
+            })?;
         let distributed = model.keeps_distributions();
         profiled.active.slots = match profiled.active.slots.holds_less(width, distributed) {
             true => profiled
@@ -1948,17 +1956,12 @@ impl ModelRunner {
         buckets: &[Bucket],
         width: u32,
     ) -> Result<(std::collections::HashMap<Bucket, u64>, u64)> {
-        let mut profiled = self.shadow_shape(
-            model,
-            buckets,
-            (background, false),
-            None,
-            |inputs_bytes| {
+        let mut profiled =
+            self.shadow_shape(model, buckets, (background, false), None, |inputs_bytes| {
                 self.active
                     .graphs
                     .measuring_workspaces(Arc::clone(kernels), inputs_bytes)
-            },
-        )?;
+            })?;
         let distributed = model.keeps_distributions();
         profiled.active.slots = match profiled.active.slots.holds_less(width, distributed) {
             true => profiled
