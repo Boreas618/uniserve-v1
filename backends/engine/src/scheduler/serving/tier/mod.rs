@@ -1,7 +1,8 @@
 //! Host-tier prefix caching: catalogue listing, loading, storing, demotion, and switch-host detach.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 use hlse_core::Machine as _;
@@ -79,23 +80,95 @@ pub(super) struct QueuedDemote {
     pub(super) key: Key,
 }
 
-/// In-flight `DemoteUnheld` offload tracking: feeds superseded/sub-block reclaims and unheld full
-/// block demotions incrementally within existing ring (`Pair::max_evict_keys` /
-/// `Pair::max_store_keys`) and `copy_budget` limits, and replies with [`DemotedUnheld`] once all
-/// queued and issued host stores settle.
+/// Adaptive doubling + linear rate-fit quantum for incremental background slices.
+///
+/// Starts at `1`, doubles while well within budget (`O(log N)` clock reads), and caps the next
+/// quantum by the live observed item rate (`done / elapsed`) multiplied by `remaining` so a
+/// slice adapts to CPU speed, DRAM contention, and per-item cost without overshooting `deadline`
+/// or introducing hard-coded magic chunk sizes.
+pub(in crate::scheduler) fn next_slice_quantum(
+    current: usize,
+    done: usize,
+    elapsed: Duration,
+    remaining: Duration,
+) -> usize {
+    let doubled = current.saturating_mul(2).max(1);
+    let elapsed_ns = elapsed.as_nanos();
+    if elapsed_ns == 0 || done == 0 {
+        return doubled;
+    }
+    let fit = (done as u128).saturating_mul(remaining.as_nanos()) / elapsed_ns;
+    let fit = usize::try_from(fit).unwrap_or(usize::MAX);
+    doubled.min(fit).max(1)
+}
+
+/// Incremental `Message::TailDemand` scan advanced post-dispatch within the measured online step
+/// budget so large reclaim tails never starve online decode batches.
+pub(in crate::scheduler) struct PendingTailDemand {
+    pub(in crate::scheduler) blocks: Arc<[storage::protocol::CachedBlock]>,
+    pub(in crate::scheduler) cursor: usize,
+    pub(in crate::scheduler) seen: HashSet<Key, FastBuildHasher>,
+    pub(in crate::scheduler) counts: Vec<u32>,
+    pub(in crate::scheduler) last_group: Option<(GroupId, usize)>,
+    pub(in crate::scheduler) reply: Sender<Vec<u32>>,
+}
+
+/// Stage of one group's incremental `Completion::Listing` reconciliation.
+enum ListingStage {
+    /// Scanning `keys[cursor..]` for `group` (learning device/host blocks and recording `held`).
+    ScanKeys {
+        cursor: usize,
+        held: HashSet<Key, FastBuildHasher>,
+    },
+    /// Scanning `Contexts::shared` backwards (`cursor` down to `0`) to forget blocks with
+    /// `id < started_block_id` that are absent from `held` and were not committing at arrival.
+    Forget {
+        cursor: usize,
+        held: HashSet<Key, FastBuildHasher>,
+        forgotten: usize,
+    },
+}
+
+/// Incremental `Completion::Listing` (`Listing::Catalogue` or `Listing::Shrunk`) advanced
+/// post-dispatch within the measured online step budget.
+pub(in crate::scheduler) struct PendingListing {
+    keys: Vec<ListingKey>,
+    /// `None` for `Listing::Shrunk`; `Some((forget, asked, seed))` for `Listing::Catalogue`.
+    catalogue: Option<(bool, Instant, Option<u64>)>,
+    /// Monotonic `Catalogue::next_id()` captured when `Completion::Listing` arrived: any block
+    /// with `id >= started_block_id` was published after the snapshot and is never forgotten.
+    started_block_id: usize,
+    /// Keys whose `Request::Commit` was in flight when `Completion::Listing` arrived, protecting
+    /// them from `forget_unlisted` even if their `Completion::Committed` lands mid-scan.
+    committing_at_start: HashSet<Key, FastBuildHasher>,
+    group: usize,
+    stage: ListingStage,
+    all_held: HashSet<Key, FastBuildHasher>,
+    total_learned: usize,
+}
+
+/// In-flight `DemoteUnheld` offload tracking: classifies tail blocks and feeds superseded/sub-block
+/// reclaims and unheld full-block demotions incrementally within existing ring
+/// (`Pair::max_evict_keys` / `Pair::max_store_keys`), `copy_budget`, calibrated host-link
+/// bandwidth, and measured online step duration, replying with [`DemotedUnheld`] once all queued
+/// and issued host stores settle.
 pub(in crate::scheduler) struct DemoteUnheld {
     pub(super) reply: Sender<DemotedUnheld>,
     /// The reservations the engine made for the host copies of this region's tail: the stores
     /// this demotion issues take their units from the one of their class.
     pub(super) reservations: Reservations,
+    /// Unclassified tail blocks awaiting incremental classification into `queued_reclaims`,
+    /// `queued_demotes`, or `pending` (`None` once every block has been classified).
+    pub(super) unclassified: Option<(Arc<[storage::protocol::CachedBlock]>, usize)>,
     /// Pending host-store keys awaited by this region's `DemoteUnheld`, mapped to the exact
     /// `Contexts` block on this region to demote once the store of the key settles.
     pub(super) pending: HashMap<Key, QueuedDemote, FastBuildHasher>,
     /// Remaining superseded checkpoints and sub-block tail blocks queued for incremental
-    /// `Input::Reclaim` slices bounded by `Pair::max_evict_keys()`.
+    /// `Input::Reclaim` slices bounded by `Pair::max_evict_keys()` and the online step budget.
     pub(super) queued_reclaims: VecDeque<usize>,
     /// Remaining live unheld full blocks queued per `(group, class)` for incremental
-    /// `Input::Demote` waves bounded by `copy_budget` and `Pair::max_store_keys()`.
+    /// `Input::Demote` waves bounded by `copy_budget`, calibrated link physics, and the online
+    /// step budget.
     pub(super) queued_demotes: BTreeMap<(GroupId, u8), VecDeque<QueuedDemote>>,
     /// Why a live device block was not saved, the first cause met; with one the caller must not
     /// shrink this region.
@@ -285,6 +358,12 @@ pub(in crate::scheduler) struct TierState {
     /// Active `Message::DemoteUnheld` offload state, keyed by device region number so concurrent
     /// per-region demotions on multi-group schedulers never clobber one another.
     pub(in crate::scheduler) demoting_unheld: HashMap<u8, DemoteUnheld>,
+    /// Incremental `Message::TailDemand` scans deferred out of `apply()` while online requests
+    /// are active so large reclaim tails never block online batch dispatch.
+    pub(in crate::scheduler) pending_tail_demands: VecDeque<PendingTailDemand>,
+    /// Incremental `Completion::Listing` reconciliations (`Listing::Catalogue` / `Listing::Shrunk`)
+    /// deferred out of the pre-dispatch completion drain while online requests are active.
+    pub(in crate::scheduler) pending_listings: VecDeque<PendingListing>,
 }
 
 impl TierState {
@@ -316,6 +395,8 @@ impl TierState {
             pending_detaches: Vec::new(),
             demoting: None,
             demoting_unheld: HashMap::new(),
+            pending_tail_demands: VecDeque::new(),
+            pending_listings: VecDeque::new(),
         }
     }
 
@@ -452,7 +533,11 @@ impl Scheduler {
         let list = match entry {
             Some(Listing::Arrival(list)) => list,
             Some(Listing::Shrunk) => {
-                self.forget_shrunk(completion);
+                if self.online_step_time().is_some() {
+                    self.enqueue_pending_listing(completion, None);
+                } else {
+                    self.forget_shrunk(completion);
+                }
                 return false;
             }
             Some(Listing::Catalogue {
@@ -460,12 +545,17 @@ impl Scheduler {
                 asked,
                 seed,
             }) => {
-                self.catalogued(completion, forget, asked);
-                if let Some(seed_id) = seed {
-                    self.on_prefix_seed_listed(seed_id);
+                let first_known = !std::mem::replace(&mut self.tier.catalogue_known, true);
+                if !first_known && self.online_step_time().is_some() {
+                    self.enqueue_pending_listing(completion, Some((forget, asked, seed)));
+                } else {
+                    self.catalogued(completion, forget, asked);
+                    if let Some(seed_id) = seed {
+                        self.on_prefix_seed_listed(seed_id);
+                    }
                 }
                 // The first catalogue answered, refused or not, admits the waiting requests.
-                return !std::mem::replace(&mut self.tier.catalogue_known, true);
+                return first_known;
             }
             None => return false,
         };
@@ -846,12 +936,44 @@ impl Scheduler {
             );
         }
 
-        // A detached class cannot accept stores. Complete its pending demotions
-        // with a failure and keep their device blocks available to the serving epoch.
+        // A detached class cannot accept stores. Fail any already-queued buckets of detached
+        // classes immediately and complete non-paced demotions synchronously; online-paced
+        // unclassified demotions settle on the next post-dispatch background slice.
         if !self.tier.demoting_unheld.is_empty() {
-            self.advance_demote_unheld();
-            self.flush_evicts();
-            self.reply_to_demote();
+            let mut regions_to_check = Vec::new();
+            let TierState {
+                hosted,
+                switch_hosted,
+                closed,
+                demoting_unheld,
+                ..
+            } = &mut self.tier;
+            let stores_class = |class: u8| {
+                hosted.contains(&class)
+                    || (switch_hosted.contains(&class) && !closed.contains(&class))
+            };
+            for (&region, demote) in demoting_unheld.iter_mut() {
+                let detached_keys: Vec<(GroupId, u8)> = demote
+                    .queued_demotes
+                    .keys()
+                    .copied()
+                    .filter(|&(_, class)| !stores_class(class))
+                    .collect();
+                if !detached_keys.is_empty() {
+                    demote.unkept.get_or_insert(KeepFailure::NoHostTier);
+                    for bucket_key in detached_keys {
+                        demote.queued_demotes.remove(&bucket_key);
+                    }
+                    regions_to_check.push(region);
+                }
+            }
+            if self.online_step_time().is_none() {
+                self.advance_demote_unheld(None, &mut || false);
+                self.flush_evicts();
+            }
+            if !regions_to_check.is_empty() || self.online_step_time().is_none() {
+                self.reply_to_demote();
+            }
         }
     }
 
@@ -1229,6 +1351,407 @@ impl Scheduler {
     /// arrival ([`Scheduler::learn_catalogue`]), so no other arrival waits for a listing.
     pub(super) fn lists_first(&self) -> bool {
         self.tier.relist
+    }
+
+    /// Shortest positive measured GPU step duration across served shapes while online requests are
+    /// active (`None` when idle or before any step has been measured).
+    pub(in crate::scheduler) fn online_step_time(&self) -> Option<Duration> {
+        if self.requests.is_empty() {
+            return None;
+        }
+        self.exec
+            .step_times
+            .values()
+            .copied()
+            .filter(|&micros| micros > 0)
+            .min()
+            .map(Duration::from_micros)
+    }
+
+    /// Wall-clock deadline for one turn's post-dispatch background maintenance, derived strictly
+    /// from [`Self::online_step_time`]: at most half of one measured GPU step (`step_time / 2`)
+    /// from `step_start`, so worst-case pre-dispatch completion work (`<= step_time / 2`) plus
+    /// post-dispatch staging (`<= step_time / 2`) stays within one normal online step time.
+    /// Returns `None` when idle or unmeasured so background work runs at full ring speed.
+    pub(in crate::scheduler) fn background_deadline(&self, step_start: Instant) -> Option<Instant> {
+        let step_time = self.online_step_time()?;
+        Some(step_start + step_time / 2)
+    }
+
+    /// Effective per-group host-store wave byte cap (`None` = ring-bounded only):
+    /// - Explicit `copy_budget > 0` always governs.
+    /// - When `copy_budget == 0` and online requests are active with a measured step time and
+    ///   calibrated `host_link_bytes_per_second`, caps each wave to the exact bytes the host link
+    ///   transfers during one measured GPU step (`bps * step_time`), preventing multi-gigabyte
+    ///   `Request::Store` bursts from stalling online traffic or the buffer pool.
+    /// - When idle or uncalibrated, returns `None` (full ring capacity).
+    pub(in crate::scheduler) fn effective_copy_budget(&self) -> Option<u64> {
+        if self.policy.budget.copy_budget > 0 {
+            return Some(self.policy.budget.copy_budget);
+        }
+        let step_time = self.online_step_time()?;
+        let bps = self.tier.host_link_bytes_per_second.filter(|&b| b > 0)?;
+        let bytes = u128::from(bps).saturating_mul(step_time.as_nanos()) / 1_000_000_000u128;
+        Some(u64::try_from(bytes).unwrap_or(u64::MAX).max(1))
+    }
+
+    /// Whether any deferred background maintenance (`TailDemand`, `Completion::Listing`, or
+    /// `DemoteUnheld`) has work immediately ready to advance on the next scheduler step.
+    pub(in crate::scheduler) fn has_ready_background(&self) -> bool {
+        !self.tier.pending_tail_demands.is_empty()
+            || !self.tier.pending_listings.is_empty()
+            || self.has_ready_demote_unheld()
+    }
+
+    /// Advances deferred background maintenance strictly after online batch dispatch and ring
+    /// posting, bounded by [`Self::background_deadline`] and yielding immediately when
+    /// `should_yield()` reports an inbox message or a new buffer-pool completion signal arrives.
+    /// Returns `true` if any work emitted new queue-pair requests requiring `flush` + `post`.
+    pub(in crate::scheduler) fn advance_background(
+        &mut self,
+        step_start: Instant,
+        should_yield: &mut dyn FnMut() -> bool,
+    ) -> bool {
+        if !self.has_ready_background() {
+            return false;
+        }
+        let deadline = self.background_deadline(step_start);
+        if let Some(limit) = deadline
+            && (Instant::now() >= limit || should_yield() || self.pair.signals() != self.seen)
+        {
+            return false;
+        }
+        let mut posted_work = false;
+        if !self.tier.pending_tail_demands.is_empty() {
+            self.advance_tail_demands(deadline, should_yield);
+        }
+        if !self.tier.pending_listings.is_empty()
+            && deadline.is_none_or(|limit| Instant::now() < limit)
+            && !should_yield()
+            && self.pair.signals() == self.seen
+        {
+            posted_work |= self.advance_pending_listings(deadline, should_yield);
+        }
+        if self.has_ready_demote_unheld()
+            && deadline.is_none_or(|limit| Instant::now() < limit)
+            && !should_yield()
+            && self.pair.signals() == self.seen
+        {
+            posted_work |= self.advance_demote_unheld(deadline, should_yield);
+        }
+        self.reply_to_demote();
+        posted_work
+    }
+
+    /// Enqueues a `Completion::Listing` (`Listing::Catalogue` or `Listing::Shrunk`) for
+    /// incremental post-dispatch reconciliation while online requests are active.
+    fn enqueue_pending_listing(
+        &mut self,
+        completion: Completion,
+        catalogue: Option<(bool, Instant, Option<u64>)>,
+    ) {
+        let Completion::Listing { keys } = completion else {
+            if let Some((_, _, seed)) = catalogue {
+                tracing::warn!(
+                    scheduler = self.policy.index,
+                    ?completion,
+                    "the buffer pool did not list its catalogue: the scheduler's groups know only \
+                     the blocks they publish"
+                );
+                if let Some(seed_id) = seed {
+                    self.on_prefix_seed_listed(seed_id);
+                }
+            }
+            return;
+        };
+        let started_block_id = self.blocks.catalogue.next_id();
+        let committing_at_start: HashSet<Key, FastBuildHasher> =
+            self.blocks.publishes.committing_keys().collect();
+        self.tier.pending_listings.push_back(PendingListing {
+            keys,
+            catalogue,
+            started_block_id,
+            committing_at_start,
+            group: 0,
+            stage: ListingStage::ScanKeys {
+                cursor: 0,
+                held: HashSet::with_hasher(FastBuildHasher),
+            },
+            all_held: HashSet::with_hasher(FastBuildHasher),
+            total_learned: 0,
+        });
+    }
+
+    /// Advances queued `PendingListing` reconciliations in adaptive doubling + rate-fit quanta
+    /// bounded by `deadline` and `should_yield()`. Returns `true` if any `perform` / `flush`
+    /// emitted queue-pair requests.
+    fn advance_pending_listings(
+        &mut self,
+        deadline: Option<Instant>,
+        should_yield: &mut dyn FnMut() -> bool,
+    ) -> bool {
+        let mut emitted = false;
+        let tables = self.catalogue_tables();
+        let slice_start = Instant::now();
+        let mut done_total = 0usize;
+        let mut quantum = 1usize;
+
+        while let Some(mut pending) = self.tier.pending_listings.pop_front() {
+            let group_count = self.groups.len();
+            let mut yielded = false;
+
+            while pending.group < group_count {
+                if let Some(limit) = deadline {
+                    let now = Instant::now();
+                    if now >= limit || should_yield() || self.pair.signals() != self.seen {
+                        yielded = true;
+                        break;
+                    }
+                    if done_total > 0 {
+                        quantum = next_slice_quantum(
+                            quantum,
+                            done_total,
+                            now.saturating_duration_since(slice_start),
+                            limit.saturating_duration_since(now),
+                        );
+                    }
+                }
+
+                let group = pending.group;
+                let is_shrunk = pending.catalogue.is_none();
+                let forget = pending.catalogue.is_none_or(|(f, _, _)| f);
+                let bit = self.listing_bit(group);
+                let has_retries = !is_shrunk && self.has_evict_retries();
+
+                match &mut pending.stage {
+                    ListingStage::ScanKeys { cursor, held } => {
+                        let remaining_keys = pending.keys.len().saturating_sub(*cursor);
+                        let take = if deadline.is_some() {
+                            quantum.min(remaining_keys)
+                        } else {
+                            remaining_keys
+                        };
+                        let end = *cursor + take;
+                        let now = Instant::now();
+                        let mut blocks = Vec::new();
+                        let mut tiered = Vec::new();
+
+                        for &(key, class, tokens, _, held_mask, hosts) in
+                            &pending.keys[*cursor..end]
+                        {
+                            if !is_shrunk {
+                                let cidx = usize::from(class);
+                                let loadable = hosts & bit != 0
+                                    && tables.class_hosted[cidx]
+                                    && usize::from(tokens) >= tables.block_size;
+                                if loadable && let Some(context) = tables.class_to_ctx[cidx] {
+                                    let digest = hlse_core::key::Key(key.0);
+                                    if !self.serving.contexts().has_tier_block(&digest) {
+                                        let form = if tables.class_overwritten[cidx] {
+                                            KeyForm::Snapshot
+                                        } else if tables
+                                            .ctx_by_content
+                                            .get(context)
+                                            .copied()
+                                            .unwrap_or(false)
+                                        {
+                                            KeyForm::Content
+                                        } else {
+                                            KeyForm::Prefix
+                                        };
+                                        tiered.push((digest, context, form));
+                                    }
+                                    self.tier.offered.insert(key);
+                                }
+                            }
+                            if held_mask & bit == 0 {
+                                continue;
+                            }
+                            if forget {
+                                held.insert(key);
+                            }
+                            if is_shrunk {
+                                pending.all_held.insert(key);
+                                continue;
+                            }
+                            if has_retries {
+                                self.clear_evict_retry_key(&key);
+                            }
+                            let cidx = usize::from(class);
+                            let Some(context) = tables.class_to_ctx[cidx] else {
+                                continue;
+                            };
+                            let is_tail = usize::from(tokens) < tables.block_size;
+                            let form = if tables.class_overwritten[cidx] {
+                                KeyForm::Snapshot
+                            } else if is_tail {
+                                KeyForm::Tail
+                            } else if tables.ctx_by_content.get(context).copied().unwrap_or(false) {
+                                KeyForm::Content
+                            } else {
+                                KeyForm::Prefix
+                            };
+                            let digest = hlse_core::key::Key(key.0);
+                            if let Some(shared) =
+                                self.serving.contexts().shared_entry(group, &digest)
+                                && let Some(existing_id) = shared.id
+                                && shared.ctx == context
+                                && shared.form == form
+                                && self.blocks.catalogue.id_of(&key) == Some(existing_id)
+                            {
+                                if is_tail {
+                                    self.blocks.catalogue.mark_tail(existing_id);
+                                }
+                                continue;
+                            }
+                            let block_id = self.blocks.catalogue.identity_at(key, class, now);
+                            if is_tail {
+                                self.blocks.catalogue.mark_tail(block_id);
+                            }
+                            blocks.push((block_id, digest, context, form));
+                        }
+
+                        *cursor = end;
+                        done_total = done_total.saturating_add(take.max(1));
+
+                        let delta = blocks.len() + tiered.len();
+                        if delta > 0
+                            && let Ok(group_u32) = u32::try_from(group)
+                        {
+                            pending.total_learned = pending.total_learned.saturating_add(delta);
+                            self.take(Catalogue::learned(group_u32, blocks, tiered));
+                            self.perform();
+                            emitted = true;
+                        }
+
+                        if *cursor >= pending.keys.len() {
+                            if forget {
+                                let held_set =
+                                    std::mem::replace(held, HashSet::with_hasher(FastBuildHasher));
+                                let count = self.serving.contexts().shared_block_count(group);
+                                pending.stage = ListingStage::Forget {
+                                    cursor: count,
+                                    held: held_set,
+                                    forgotten: 0,
+                                };
+                            } else {
+                                pending.group += 1;
+                                pending.stage = ListingStage::ScanKeys {
+                                    cursor: 0,
+                                    held: HashSet::with_hasher(FastBuildHasher),
+                                };
+                            }
+                        }
+                    }
+                    ListingStage::Forget {
+                        cursor,
+                        held,
+                        forgotten,
+                    } => {
+                        let cur_len = self.serving.contexts().shared_block_count(group);
+                        *cursor = (*cursor).min(cur_len);
+                        let take = if deadline.is_some() {
+                            quantum.min(*cursor)
+                        } else {
+                            *cursor
+                        };
+                        let start = *cursor - take;
+                        let mut gone: Vec<(usize, bool)> = Vec::new();
+                        {
+                            let contexts = self.serving.contexts();
+                            for idx in (start..*cursor).rev() {
+                                let Some((digest, shared)) = contexts.shared_block_at(group, idx)
+                                else {
+                                    continue;
+                                };
+                                let Some(id) = shared.id else {
+                                    continue;
+                                };
+                                if id >= pending.started_block_id
+                                    || self.blocks.evicts.vanished.contains(&id)
+                                {
+                                    continue;
+                                }
+                                let key = Key(digest.0);
+                                if !held.contains(&key)
+                                    && !pending.committing_at_start.contains(&key)
+                                    && !self.committing(&key)
+                                {
+                                    gone.push((id, contexts.has_tier_block(&digest)));
+                                }
+                            }
+                        }
+                        *cursor = start;
+                        done_total = done_total.saturating_add(take.max(1));
+
+                        if !gone.is_empty() {
+                            for (block, is_tiered) in gone {
+                                if !self.blocks.evicts.vanished.insert(block) {
+                                    continue;
+                                }
+                                *forgotten += 1;
+                                if is_tiered {
+                                    self.take(Input::Demote { block });
+                                } else {
+                                    self.take(Input::Reclaim { block });
+                                }
+                            }
+                            self.perform();
+                            emitted = true;
+                        }
+
+                        if *cursor == 0 {
+                            if *forgotten > 0 {
+                                tracing::info!(
+                                    group,
+                                    forgotten = *forgotten,
+                                    "blocks the machine knows are no longer in the pool: \
+                                     the machine forgets them"
+                                );
+                            }
+                            pending.group += 1;
+                            pending.stage = ListingStage::ScanKeys {
+                                cursor: 0,
+                                held: HashSet::with_hasher(FastBuildHasher),
+                            };
+                        }
+                    }
+                }
+            }
+
+            if yielded {
+                self.tier.pending_listings.push_front(pending);
+                break;
+            }
+
+            // Completed all groups for this listing.
+            match pending.catalogue {
+                Some((forget, asked, seed)) => {
+                    if pending.total_learned > 0
+                        && !self.arenas.overwritten.is_empty()
+                        && !self.requests.is_empty()
+                    {
+                        self.blocks.shared_snapshot_anchors_dirty = true;
+                    }
+                    tracing::info!(
+                        scheduler = self.policy.index,
+                        listed = pending.keys.len(),
+                        learned = pending.total_learned,
+                        forget,
+                        ms = asked.elapsed().as_secs_f64() * 1e3,
+                        "the scheduler learned the buffer pool's catalogue"
+                    );
+                    if let Some(seed_id) = seed {
+                        self.on_prefix_seed_listed(seed_id);
+                    }
+                }
+                None => {
+                    self.finish_forget_shrunk(&pending.all_held);
+                    emitted = true;
+                }
+            }
+        }
+        emitted
     }
 
     /// Total device bytes of one block of context class `class`.
