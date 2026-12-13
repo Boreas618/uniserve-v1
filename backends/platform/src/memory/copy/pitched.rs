@@ -2,7 +2,8 @@
 //! as one `cuMemcpy3DBatchAsync` call between device memory and as one
 //! `cuMemcpy2DAsync` per layer with a page-locked end.
 
-use super::{require_batch_stream, trace_copy_ends};
+use super::{COPY_BATCH_CAPACITY, require_batch_stream, trace_copy_ends};
+use crate::Background;
 use crate::driver::{Handle, driver};
 use crate::memory::lease::{Access, Event, Lease, Memory, ReadOnly, Recording};
 use crate::sys::cuda as sys;
@@ -221,12 +222,18 @@ impl<A: Access> Pitched<A> {
 /// `cuMemcpy3DBatchAsync_v2` call, those with a page-locked end as one
 /// `cuMemcpy2DAsync_v2` per layer. The same ordering rules as
 /// [`CopyBatch`](super::CopyBatch) apply.
-#[derive(Clone, Debug, Default)]
-pub struct PitchedBatch {
-    copies: Vec<Pitched>,
+#[derive(Clone, Debug)]
+pub struct PitchedBatch<A: Access = ReadOnly> {
+    copies: Vec<Pitched<A>>,
 }
 
-impl PitchedBatch {
+impl<A: Access> Default for PitchedBatch<A> {
+    fn default() -> Self {
+        Self { copies: Vec::new() }
+    }
+}
+
+impl<A: Access> PitchedBatch<A> {
     /// An empty batch.
     pub fn new() -> Self {
         Self::default()
@@ -239,7 +246,7 @@ impl PitchedBatch {
     ///
     /// [`Error::InvalidArgument`] for a copy of no byte, overlapping rows or layers, or an
     /// operand that reaches past its lease.
-    pub fn push(&mut self, copy: Pitched) -> Result<()> {
+    pub fn push(&mut self, copy: Pitched<A>) -> Result<()> {
         copy.validate()?;
         self.copies.push(copy);
         Ok(())
@@ -253,21 +260,32 @@ impl PitchedBatch {
         self.copies.is_empty()
     }
 
-    pub fn copies(&self) -> &[Pitched] {
+    pub fn copies(&self) -> &[Pitched<A>] {
         &self.copies
     }
 
     /// Submits every copy on `stream`, behind the work the stream holds; an
     /// empty batch submits nothing. The copies between device memory are one
-    /// `cuMemcpy3DBatchAsync_v2` call; a copy with a page-locked end is one
-    /// `cuMemcpy2DAsync_v2` per layer, reading its source in stream order. The
-    /// returned work holds every copy's leases.
+    /// `cuMemcpy3DBatchAsync_v2` call per [`COPY_BATCH_CAPACITY`] copies; a copy
+    /// with a page-locked end is one `cuMemcpy2DAsync_v2` per layer, reading its
+    /// source in stream order. The returned work holds every copy's leases.
     ///
     /// # Errors
     ///
     /// [`Error::Capturing`] on a capturing stream, [`Error::InvalidArgument`] on the legacy
     /// NULL stream; the driver's refusal, after which the copies submitted before it stay held.
     pub fn submit(&self, stream: &Stream) -> Result<Event<Recording>> {
+        self.submit_with(stream, 0, None)
+    }
+
+    /// Submits every copy on `stream` with explicit `CUDA_MEMCPY3D_BATCH_OP::flags` and optional
+    /// background [`crate::driver_gate`] pacing (used by [`crate::runtime::CopyEngine`]).
+    pub(crate) fn submit_with(
+        &self,
+        stream: &Stream,
+        flags: u32,
+        background: Option<&Background>,
+    ) -> Result<Event<Recording>> {
         let mut issued = Event::recording(stream);
         if self.is_empty() {
             return Ok(issued);
@@ -275,23 +293,27 @@ impl PitchedBatch {
         require_batch_stream(stream, PITCHED_BATCH_CALL)?;
         let _scope = stream.enter()?;
 
-        let (devices, hosts): (Vec<&Pitched>, Vec<&Pitched>) =
+        let (devices, hosts): (Vec<&Pitched<A>>, Vec<&Pitched<A>>) =
             self.copies.iter().partition(|copy| copy.between_devices());
         for copy in hosts {
             trace_copy_ends(stream, &copy.destination, &copy.source, false)?;
             issued.hold(copy.destination.clone());
             issued.hold(copy.source.clone());
+            let _gate =
+                background.map(|bg| crate::driver_gate::enter_driver_op(bg, PITCHED_ENTRY_CALL));
             // SAFETY: both operands lie inside their leases, which `issued` holds.
             unsafe { submit_layers(copy, stream) }?;
         }
-        if !devices.is_empty() {
-            for copy in &devices {
+        for chunk in devices.chunks(COPY_BATCH_CAPACITY) {
+            for copy in chunk {
                 trace_copy_ends(stream, &copy.destination, &copy.source, false)?;
                 issued.hold(copy.destination.clone());
                 issued.hold(copy.source.clone());
             }
+            let _gate =
+                background.map(|bg| crate::driver_gate::enter_driver_op(bg, PITCHED_BATCH_CALL));
             // SAFETY: every operand is device memory inside its lease, held by `issued`.
-            unsafe { submit_pitched_batch(&devices, stream) }?;
+            unsafe { submit_pitched_batch(chunk, flags, stream) }?;
         }
         Ok(issued)
     }
@@ -305,7 +327,7 @@ const PITCHED_ENTRY_CALL: &str = "cuMemcpy2DAsync_v2";
 ///
 /// # Safety
 /// As for [`PitchedBatch::submit`]; the stream's context is current.
-unsafe fn submit_layers(copy: &Pitched, stream: &Stream) -> Result<()> {
+unsafe fn submit_layers<A: Access>(copy: &Pitched<A>, stream: &Stream) -> Result<()> {
     let driver = driver()?;
 
     // A row's stride in each operand, as the batched call's operands measure
@@ -317,7 +339,7 @@ unsafe fn submit_layers(copy: &Pitched, stream: &Stream) -> Result<()> {
     };
     for layer in 0..copy.depth {
         let source = copy.source.address() + (layer * copy.source_layer * source_pitch) as u64;
-        let destination = copy.destination.address()
+        let destination = copy.destination.raw_address()
             + (layer * copy.destination_layer * destination_pitch) as u64;
 
         let parameters = sys::CUDA_MEMCPY2D {
@@ -348,7 +370,11 @@ const PITCHED_BATCH_CALL: &str = "cuMemcpy3DBatchAsync_v2";
 ///
 /// # Safety
 /// As for [`PitchedBatch::submit`]; the stream's context is current.
-unsafe fn submit_pitched_batch(copies: &[&Pitched], stream: &Stream) -> Result<()> {
+unsafe fn submit_pitched_batch<A: Access>(
+    copies: &[&Pitched<A>],
+    flags: u32,
+    stream: &Stream,
+) -> Result<()> {
     let driver = driver()?;
 
     let mut operations: Vec<sys::CUDA_MEMCPY3D_BATCH_OP> = copies
@@ -356,7 +382,7 @@ unsafe fn submit_pitched_batch(copies: &[&Pitched], stream: &Stream) -> Result<(
         .map(|copy| sys::CUDA_MEMCPY3D_BATCH_OP {
             src: copy.operand(copy.source.address(), copy.source_pitch, copy.source_layer),
             dst: copy.operand(
-                copy.destination.address(),
+                copy.destination.raw_address(),
                 copy.destination_pitch,
                 copy.destination_layer,
             ),
@@ -366,7 +392,7 @@ unsafe fn submit_pitched_batch(copies: &[&Pitched], stream: &Stream) -> Result<(
                 depth: copy.depth,
             },
             srcAccessOrder: sys::CU_MEMCPY_SRC_ACCESS_ORDER_STREAM,
-            flags: 0,
+            flags,
         })
         .collect();
 

@@ -214,6 +214,11 @@ pub struct Lease<A: Access = ReadOnly> {
     /// Whether this lease pins a segmented virtual-address reservation rather than a single
     /// monolithically mapped region ([`Lease::reservation`]).
     reservation: bool,
+    /// Bitmask of local CUDA device ordinals (`0..64`) granted VMM access to the backing range's
+    /// virtual address (`cuMemSetAccess`), allowing cross-device copy engines to submit batched
+    /// `cuMemcpyBatchAsync_v2` / `cuMemcpy3DBatchAsync_v2` reads directly from a peer device's
+    /// stream without unbatched per-op `cuMemcpyPeerAsync` calls.
+    peer_mask: u64,
     _access: PhantomData<A>,
 }
 
@@ -226,6 +231,7 @@ impl<A: Access> Clone for Lease<A> {
             memory: self.memory,
             symmetric: self.symmetric,
             reservation: self.reservation,
+            peer_mask: self.peer_mask,
             _access: PhantomData,
         }
     }
@@ -279,6 +285,29 @@ impl<A: Access> Lease<A> {
         }
     }
 
+    /// Tags this lease with the VMM peer-access device bitmask of its backing mapping.
+    ///
+    /// Callers must pass only devices that actually received `cuMemSetAccess` access to this
+    /// lease's virtual address range.
+    #[must_use]
+    pub fn with_peer_mask(mut self, mask: u64) -> Self {
+        self.peer_mask = mask;
+        self
+    }
+
+    /// Compact bitmask of local CUDA devices granted VMM access to this lease's address range.
+    #[must_use]
+    pub fn peer_mask(&self) -> u64 {
+        self.peer_mask
+    }
+
+    /// Whether `device` was granted VMM access to this lease's address range (`cuMemSetAccess`).
+    #[must_use]
+    pub fn is_accessible_from(&self, device: DeviceId) -> bool {
+        u32::try_from(device.0)
+            .is_ok_and(|ordinal| ordinal < 64 && (self.peer_mask & (1u64 << ordinal)) != 0)
+    }
+
     /// The range's length in bytes.
     pub fn bytes(&self) -> u64 {
         self.range.bytes() as u64
@@ -325,6 +354,7 @@ impl<A: Access> Lease<A> {
             memory: self.memory,
             symmetric: self.symmetric,
             reservation: keep_reservation,
+            peer_mask: self.peer_mask,
             _access: PhantomData,
         })
     }
@@ -342,6 +372,7 @@ impl<A: Access> Lease<A> {
             || self.id() != next.id()
             || self.memory != next.memory
             || self.symmetric != next.symmetric
+            || self.peer_mask != next.peer_mask
         {
             return None;
         }
@@ -367,6 +398,7 @@ impl<A: Access> Lease<A> {
             memory: self.memory,
             symmetric: self.symmetric,
             reservation: false,
+            peer_mask: self.peer_mask,
             _access: PhantomData,
         })
     }
@@ -384,6 +416,7 @@ impl<A: Access> Lease<A> {
             || self.id() != next.id()
             || self.memory != next.memory
             || self.symmetric != next.symmetric
+            || self.peer_mask != next.peer_mask
         {
             return None;
         }
@@ -408,6 +441,7 @@ impl<A: Access> Lease<A> {
             memory: self.memory,
             symmetric: self.symmetric,
             reservation: false,
+            peer_mask: self.peer_mask,
             _access: PhantomData,
         })
     }
@@ -432,6 +466,21 @@ impl<A: Access> Lease<A> {
 }
 
 impl Lease<ReadOnly> {
+    /// Converts a slice of CUDA [`DeviceId`]s granted VMM access to a mapping into a compact
+    /// bitmask for [`Lease::with_peer_mask`]. Devices outside `0..64` are conservatively omitted.
+    #[must_use]
+    pub fn peer_mask_from_devices(devices: &[DeviceId]) -> u64 {
+        let mut mask = 0u64;
+        for &device in devices {
+            if let Ok(ordinal) = u32::try_from(device.0)
+                && ordinal < 64
+            {
+                mask |= 1u64 << ordinal;
+            }
+        }
+        mask
+    }
+
     /// A lease of `range` that shares `owner`.
     ///
     /// # Safety
@@ -447,6 +496,7 @@ impl Lease<ReadOnly> {
             memory: Memory::Device,
             symmetric: false,
             reservation: false,
+            peer_mask: 0,
             _access: PhantomData,
         }
     }
@@ -476,6 +526,7 @@ impl Lease<ReadOnly> {
             memory: Memory::Device,
             symmetric: false,
             reservation: true,
+            peer_mask: 0,
             _access: PhantomData,
         }
     }
@@ -497,6 +548,7 @@ impl Lease<ReadOnly> {
             memory: Memory::PageLocked,
             symmetric: false,
             reservation: false,
+            peer_mask: 0,
             _access: PhantomData,
         }
     }
@@ -511,6 +563,7 @@ impl Lease<ReadOnly> {
             memory: Memory::Device,
             symmetric: false,
             reservation: false,
+            peer_mask: 0,
             _access: PhantomData,
         }
     }
@@ -595,6 +648,7 @@ impl Lease<ReadWrite> {
             memory: Memory::Device,
             symmetric: false,
             reservation: false,
+            peer_mask: 0,
             _access: PhantomData,
         }
     }
@@ -784,6 +838,13 @@ impl Event<Recording> {
     /// Holds an already type-erased lease handle (for crate-internal batched copies).
     pub(crate) fn hold_erased(&mut self, held: HeldLease) {
         self.inner.leases.push(held);
+    }
+
+    /// Transfers every lease held by this recording into the caller's own stream-synchronized
+    /// guard (such as [`crate::runtime`]'s `DrainOnError`), leaving this recording empty so its
+    /// drop records no redundant stream point.
+    pub(crate) fn take_leases(&mut self) -> Vec<HeldLease> {
+        std::mem::take(&mut self.inner.leases)
     }
 
     /// Takes over the leases of `other`, work issued on the same stream: both return behind one
@@ -1370,9 +1431,10 @@ impl DeviceAllocation {
     /// handle and its last lease are gone.
     pub fn lease(self: &Arc<Self>) -> Lease {
         let range = DeviceRange::from(&**self);
+        let peer_mask = Lease::peer_mask_from_devices(self.access());
         // SAFETY: the allocation keeps its bytes mapped until it drops, which the shared handle
         // defers until the lease's last copy is gone.
-        unsafe { Lease::new(Arc::clone(self), range) }
+        unsafe { Lease::new(Arc::clone(self), range) }.with_peer_mask(peer_mask)
     }
 }
 
@@ -1876,5 +1938,47 @@ mod tests {
             status.success(),
             "reservation_lease_live_device_ledger_child failed: {status}"
         );
+    }
+
+    #[test]
+    fn peer_mask_propagates_through_slicing_and_guards_coalescing() {
+        let mask_013 = Lease::peer_mask_from_devices(&[
+            DeviceId(0),
+            DeviceId(1),
+            DeviceId(3),
+            DeviceId(64),
+            DeviceId(-1),
+        ]);
+        assert_eq!(mask_013, (1u64 << 0) | (1u64 << 1) | (1u64 << 3));
+
+        let owner = Arc::new(0_u8);
+        let range = DeviceRange::new(DevicePtr::from_address(0x4000_0000), 0x4000);
+        // SAFETY: synthetic host owner for pure-CPU metadata test; never dereferenced.
+        let base = unsafe { Lease::new(Arc::clone(&owner), range) }.with_peer_mask(mask_013);
+        assert!(base.is_accessible_from(DeviceId(0)));
+        assert!(base.is_accessible_from(DeviceId(1)));
+        assert!(!base.is_accessible_from(DeviceId(2)));
+        assert!(base.is_accessible_from(DeviceId(3)));
+        assert!(!base.is_accessible_from(DeviceId(64)));
+
+        let first = base.slice(0, 0x1000).expect("first slice");
+        let second = base.slice(0x1000, 0x1000).expect("second slice");
+        assert_eq!(first.peer_mask(), mask_013);
+        assert_eq!(second.peer_mask(), mask_013);
+
+        let merged = first
+            .merge_contiguous(&second)
+            .expect("identical peer masks must coalesce");
+        assert_eq!(merged.bytes(), 0x2000);
+        assert_eq!(merged.peer_mask(), mask_013);
+
+        let extended = first
+            .extend_same_owner(&second, 0x2000)
+            .expect("identical peer masks must extend");
+        assert_eq!(extended.peer_mask(), mask_013);
+
+        let restricted = second.with_peer_mask(Lease::peer_mask_from_devices(&[DeviceId(0)]));
+        assert!(first.merge_contiguous(&restricted).is_none());
+        assert!(first.extend_same_owner(&restricted, 0x2000).is_none());
     }
 }
