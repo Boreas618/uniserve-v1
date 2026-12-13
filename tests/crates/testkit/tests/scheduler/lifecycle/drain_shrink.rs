@@ -552,6 +552,7 @@ fn a_drain_s_reply_waits_until_the_importer_returns_its_lend() {
         BoundMode::Reclaim {
             tail: std::sync::Arc::from([]),
             yields: false,
+            await_lends: false,
             reservations: Reservations::default(),
         },
         reply,

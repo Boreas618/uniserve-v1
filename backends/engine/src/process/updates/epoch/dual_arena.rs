@@ -1383,6 +1383,7 @@ pub(in crate::process::updates) fn bound_region_tail(
                     units,
                     reach,
                     requests,
+                    ..
                 } => {
                     let kept_segs = reserved
                         .saturating_add(reach)
@@ -1436,6 +1437,7 @@ pub(in crate::process::updates) fn bound_region_tail(
                     units,
                     reach,
                     requests,
+                    ..
                 }) => {
                     let kept_segs = reserved
                         .saturating_add(reach)

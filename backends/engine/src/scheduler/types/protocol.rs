@@ -155,6 +155,7 @@ pub enum BoundMode {
     Reclaim {
         tail: Arc<[Key]>,
         yields: bool,
+        await_lends: bool,
         reservations: Reservations,
     },
     /// A donor arena shrink that evicts unheld cached blocks below the bound and compacts
@@ -166,6 +167,18 @@ pub enum BoundMode {
 impl BoundMode {
     pub(in crate::scheduler) fn yields(&self) -> bool {
         matches!(self, Self::Yield | Self::Reclaim { yields: true, .. })
+    }
+
+    /// Whether a reclaim bound may perform a one-shot wait under its armed allocator bound for
+    /// active same-epoch P/D handoff lends on the arena before settling [`Bounded::Held`].
+    pub(in crate::scheduler) fn awaits_lends(&self) -> bool {
+        matches!(
+            self,
+            Self::Reclaim {
+                await_lends: true,
+                ..
+            }
+        )
     }
 
     /// The published blocks past a reclaim bound, used by both passes to identify running
@@ -337,12 +350,16 @@ pub enum Bounded {
     Reached(u32),
     /// The deadline passed, or no release a reclaim bound issued can move its region further and
     /// what remains needs a release from outside it. The reply states the units held,
-    /// the units its pages reach, and how many running requests hold pages past the bound (the
-    /// rest are cached blocks a request still maps, or pages the pool stated without an owner).
+    /// the units its pages reach, how many running requests hold pages past the bound (the
+    /// rest are cached blocks a request still maps, or pages the pool stated without an owner),
+    /// and how many active same-epoch non-drain P/D handoff lends stand on the region's arena
+    /// (excluding cross-epoch drain lends, and `0` after a yielding bound already waited once
+    /// for its snapshot).
     Held {
         units: u32,
         reach: u32,
         requests: usize,
+        lends: usize,
     },
     /// A drain, or a later `Resize` or `Bound` of the region, ended the bound first: the units
     /// the region holds.

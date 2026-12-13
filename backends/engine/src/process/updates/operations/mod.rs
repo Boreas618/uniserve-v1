@@ -488,6 +488,7 @@ pub(crate) fn shrink_for_limits(
                     units,
                     reach,
                     requests,
+                    ..
                 }) => bail!(
                     "region {number} still holds {units} units after {} s, the update's preparation \
                      bound: its pages reach unit {reach}, {} units ({} bytes of each device) past \

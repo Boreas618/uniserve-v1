@@ -1063,6 +1063,7 @@ fn a_bound_past_its_deadline_states_what_holds_the_units_past_it() {
             units: held,
             reach: reached,
             requests,
+            ..
         } => {
             assert_eq!(held, 256);
             assert!(reached >= reach, "{reached} < {reach}");
@@ -1163,6 +1164,7 @@ fn requests_that_give_way_for_a_reclaim_bound_resume_only_once_it_ends() {
         BoundMode::Reclaim {
             tail: tail.into(),
             yields: true,
+            await_lends: false,
             reservations: Reservations::default(),
         },
         reply,
@@ -1230,6 +1232,7 @@ fn bound_reclaim(harness: &mut Harness, units: u32) -> Receiver<Bounded> {
         BoundMode::Reclaim {
             tail: std::sync::Arc::from([]),
             yields: false,
+            await_lends: false,
             reservations: Reservations::default(),
         },
         reply,

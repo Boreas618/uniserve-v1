@@ -1007,8 +1007,8 @@ impl Server {
         if self.derives.prove_empty().is_none() {
             blockers.push("derives".to_owned());
         }
-        if self.sessions.prove_empty().is_none() {
-            blockers.push("sessions".to_owned());
+        if let Some(detail) = self.sessions.in_flight_summary() {
+            blockers.push(detail);
         }
         if self.kv_storage.prove_empty().is_none() {
             blockers.push("kv_storage".to_owned());

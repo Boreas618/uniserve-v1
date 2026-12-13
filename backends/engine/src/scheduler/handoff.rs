@@ -498,6 +498,18 @@ impl PendingImport {
     }
 }
 
+/// Active lend metadata stored in [`HandoffState::standing`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct StandingLend {
+    /// Index of the worker group whose slot row the pool keeps until the lend ends.
+    pub(super) home: usize,
+    /// Whether this lend was issued for a cross-epoch drain (`true`) rather than a same-epoch
+    /// P/D handoff (`false`). Reclaim bounds wait only on same-epoch P/D handoff lends so
+    /// cross-epoch drain lends borrowed by a successor waiting on this GPU can never AB-BA
+    /// deadlock reclaim.
+    pub(super) drain: bool,
+}
+
 /// Cross-epoch handoff, pre-copy, in-place adoption, prefix seeding, and cross-group move state.
 pub(super) struct HandoffState {
     /// `Migratable` terminals waiting for their owner's commits to finish before leaving.
@@ -513,7 +525,7 @@ pub(super) struct HandoffState {
     /// its importer returns it, its lease passes, or this scheduler detaches the owner. These
     /// rows count in [`Scheduler::group_slot_demand`], so no owner is attached to a row the pool
     /// has not freed.
-    pub(super) standing: HashMap<OwnerId, usize>,
+    pub(super) standing: HashMap<OwnerId, StandingLend>,
     /// Verified request-granular handover & terminal-holding state machine (`core/src/handoff.rs`).
     pub(super) handover: hlse_core::handoff::RequestHandover,
     /// Pure I/O reply channels for active handovers (state lives strictly in `handover`).
@@ -696,7 +708,7 @@ impl Scheduler {
             .handoff
             .standing
             .values()
-            .filter(|&&home| home == index)
+            .filter(|entry| entry.home == index)
             .count();
         u32::try_from(rows).unwrap_or(u32::MAX)
     }

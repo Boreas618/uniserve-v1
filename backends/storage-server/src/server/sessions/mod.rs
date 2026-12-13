@@ -452,6 +452,49 @@ impl MustBeEmpty for SessionsInFlight {
     }
 }
 
+impl SessionsInFlight {
+    /// Read-only diagnostic listing every non-empty in-flight sub-table blocking switchover
+    /// quiescence, or `None` when completely empty.
+    fn summary(&self) -> Option<String> {
+        let Self {
+            running,
+            lost,
+            lost_here,
+            pending_plans,
+            measuring_peers,
+            peer_weights,
+            remote_follows,
+            probing_quarantined,
+        } = self;
+        let mut parts = Vec::new();
+        if !running.is_empty() {
+            parts.push(format!("running={}", running.len()));
+        }
+        if !lost.is_empty() {
+            parts.push(format!("lost={}", lost.len()));
+        }
+        if !lost_here.is_empty() {
+            parts.push(format!("lost_here={}", lost_here.len()));
+        }
+        if !pending_plans.is_empty() {
+            parts.push(format!("pending_plans={}", pending_plans.len()));
+        }
+        if !measuring_peers.is_empty() {
+            parts.push(format!("measuring_peers={}", measuring_peers.len()));
+        }
+        if *peer_weights > 0 {
+            parts.push(format!("peer_weights={peer_weights}"));
+        }
+        if !remote_follows.is_empty() {
+            parts.push(format!("remote_follows={}", remote_follows.len()));
+        }
+        if !probing_quarantined.is_empty() {
+            parts.push(format!("probing_quarantined={}", probing_quarantined.len()));
+        }
+        (!parts.is_empty()).then(|| format!("sessions({})", parts.join(",")))
+    }
+}
+
 /// Process-local helper release handles retained for a quarantined task so its `lend-borrow` or
 /// `lend-follow` thread exits cleanly (sending `Request::Return` and closing its socket) once
 /// peer stop proof confirms every lost remote part stopped.
@@ -903,6 +946,11 @@ impl Sessions {
     /// boundary.
     pub(in crate::server) fn prove_empty(&self) -> Option<EmptyWitness<SessionsInFlight>> {
         self.in_flight.prove_empty()
+    }
+
+    /// Read-only diagnostic naming which [`SessionsInFlight`] fields are currently non-empty.
+    pub(in crate::server) fn in_flight_summary(&self) -> Option<String> {
+        self.in_flight.summary()
     }
 
     /// Descriptor of the quarantine stop-proof probe timer when at least one quarantined task is

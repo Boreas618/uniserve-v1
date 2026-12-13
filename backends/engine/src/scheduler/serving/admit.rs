@@ -1439,7 +1439,7 @@ impl Scheduler {
         // candidates, so active traffic on another DP group never masks a stalled group.
         if self.serving.shortage_waiting() > 0 {
             let returning_groups: Vec<u32> = (0..self.groups.len())
-                .filter(|&index| self.returning_for_group(index))
+                .filter(|&index| self.group_room_pending(index))
                 .map(|index| index as u32)
                 .collect();
             let before = self.serving.shortage_waiting();
