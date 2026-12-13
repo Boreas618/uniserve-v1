@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use proto::replay::{ReplayBatch, ReplayFilter, ReplayKind, ReplayRow, TARGET_CALIBRATION_ROWS};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
 /// Default host-RAM byte ceiling of the in-memory replay ring (64 MiB, exact byte accounting).
 pub const DEFAULT_REPLAY_BUFFER_BYTES: usize = 64 << 20;
@@ -216,6 +217,135 @@ impl RecordedRow {
             Self::Owned(row) => window_row(row, budget),
             Self::Ref(row) => row.materialize_window(budget),
         }
+    }
+
+    /// Cheap length signature `(kind_tag, prefix, step, followup)` matching what a replay computes.
+    ///
+    /// Two rows can share identical replay content only when their shapes match, so rows whose
+    /// shape is unique within a batch need zero backing-token reads during deduplication.
+    fn content_shape(&self) -> (u8, usize, usize, usize) {
+        let kind_tag = match self.kind() {
+            ReplayKind::Prefill => 0,
+            ReplayKind::Decode => 1,
+        };
+        match self {
+            Self::Owned(row) => (
+                kind_tag,
+                row.prefix_tokens.len(),
+                row.step_tokens.len(),
+                row.followup_tokens.len(),
+            ),
+            Self::Ref(r) => {
+                let total = r.source.total_len();
+                let prefix = r.prefix_len.min(total);
+                let step_start = r.step_start.min(total);
+                let step = step_start.saturating_add(r.step_len).min(total) - step_start;
+                let followup = r.followup_len();
+                (kind_tag, prefix, step, followup)
+            }
+        }
+    }
+
+    /// Content SHA-256 of `(kind, prefix_tokens, step_tokens, followup_tokens)`, matching
+    /// `sanitizer::replay::hash_row`. Streams `WalRowRef` ranges in bounded chunks using `scratch`
+    /// so long-context rows never allocate a second copy of their prompt.
+    fn content_digest(&self, scratch: &mut Vec<u32>) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update([match self.kind() {
+            ReplayKind::Prefill => 0,
+            ReplayKind::Decode => 1,
+        }]);
+        match self {
+            Self::Owned(row) => {
+                for slice in [&row.prefix_tokens, &row.step_tokens, &row.followup_tokens] {
+                    hasher.update((slice.len() as u64).to_le_bytes());
+                    for &token in slice {
+                        hasher.update(token.to_le_bytes());
+                    }
+                }
+            }
+            Self::Ref(r) => {
+                let step_end = r.step_start.saturating_add(r.step_len);
+                let followup_len = r.followup_len();
+                hash_source_range(&mut hasher, r.source.as_ref(), 0, r.prefix_len, scratch);
+                hash_source_range(
+                    &mut hasher,
+                    r.source.as_ref(),
+                    r.step_start,
+                    r.step_len,
+                    scratch,
+                );
+                hash_source_range(
+                    &mut hasher,
+                    r.source.as_ref(),
+                    step_end,
+                    followup_len,
+                    scratch,
+                );
+            }
+        }
+        hasher.finalize().into()
+    }
+}
+
+fn hash_source_range(
+    hasher: &mut Sha256,
+    source: &dyn TokenRangeSource,
+    start: usize,
+    len: usize,
+    scratch: &mut Vec<u32>,
+) {
+    const CHUNK_TOKENS: usize = 4096;
+    let total = source.total_len();
+    let clamped_start = start.min(total);
+    let actual_len = clamped_start.saturating_add(len).min(total) - clamped_start;
+    hasher.update((actual_len as u64).to_le_bytes());
+    let mut offset = 0usize;
+    while offset < actual_len {
+        let take = (actual_len - offset).min(CHUNK_TOKENS);
+        scratch.clear();
+        source.copy_range(clamped_start + offset, take, scratch);
+        for &token in scratch.iter() {
+            hasher.update(token.to_le_bytes());
+        }
+        offset += take;
+    }
+}
+
+/// Deduplicates `eligible` by replay content `(kind, prefix, step, followup)` (keeping the first
+/// occurrence of each distinct content) whenever `eligible` contains at least two distinct replay
+/// contents.
+///
+/// Heterogeneous serving traffic frequently mixes long-context user prompts with repeated
+/// identical short probes (such as 1-token health checks). Keeping every duplicate copy of a short
+/// probe crowds out distinct long-context requests, inflates bisection count and KV footprint, and
+/// dilutes `eps_nat_mean` across the duplicate rows. Purely homogeneous traffic (`<= 1` distinct
+/// content across all rows) is kept intact so uniform-prompt workloads still exercise multi-row
+/// batching and `B/2 + B/2` self-calibration.
+fn deduplicate_heterogeneous<'a>(eligible: &[&'a RecordedRow]) -> Vec<&'a RecordedRow> {
+    if eligible.len() <= 1 {
+        return eligible.to_vec();
+    }
+    let mut shape_counts: HashMap<(u8, usize, usize, usize), usize> =
+        HashMap::with_capacity(eligible.len());
+    for &row in eligible {
+        *shape_counts.entry(row.content_shape()).or_insert(0) += 1;
+    }
+
+    let mut seen_digests: HashSet<[u8; 32]> = HashSet::new();
+    let mut scratch = Vec::new();
+    let mut distinct = Vec::with_capacity(eligible.len());
+    for &row in eligible {
+        if shape_counts[&row.content_shape()] == 1
+            || seen_digests.insert(row.content_digest(&mut scratch))
+        {
+            distinct.push(row);
+        }
+    }
+    if distinct.len() >= 2 {
+        distinct
+    } else {
+        eligible.to_vec()
     }
 }
 
@@ -1351,11 +1481,11 @@ fn assemble_requests(
         },
     };
     let &(seq, _) = rows.first()?;
-    let rows: Vec<&RecordedRow> = rows
-        .into_iter()
-        .take(MAX_STAGED_ROWS)
-        .map(|(_, row)| row)
-        .collect();
+    let all_rows: Vec<&RecordedRow> = rows.into_iter().map(|(_, row)| row).collect();
+    // Deduplicate heterogeneous traffic before enforcing `MAX_STAGED_ROWS` so a burst of repeated
+    // identical short health probes never crowds out distinct user requests recorded just before.
+    let mut rows = deduplicate_heterogeneous(&all_rows);
+    rows.truncate(MAX_STAGED_ROWS);
     select_candidate(seq, &rows, filter, 2).map(|(_, batch)| batch)
 }
 
@@ -1371,12 +1501,13 @@ fn select_candidate(
     filter: &ReplayFilter,
     min_rows: usize,
 ) -> Option<(u8, ReplayBatch)> {
+    let working = deduplicate_heterogeneous(eligible);
     // A multi-row batch exercises multi-row tiling; a single row is the fallback of a general
     // snapshot alone.
     let min_multi = min_rows.max(2);
     let mut verbatim_refs = Vec::new();
     let mut verbatim_tokens = 0usize;
-    for &row in eligible {
+    for &row in &working {
         let row_tokens = row.total_tokens();
         if verbatim_tokens.saturating_add(row_tokens) <= filter.max_total_tokens {
             verbatim_tokens = verbatim_tokens.saturating_add(row_tokens);
@@ -1395,8 +1526,8 @@ fn select_candidate(
             },
         ));
     }
-    if eligible.len() >= min_multi
-        && let Some(windowed) = window_batch(seq, eligible, filter)
+    if working.len() >= min_multi
+        && let Some(windowed) = window_batch(seq, &working, filter)
         && windowed.rows.len() >= min_multi
     {
         return Some((2, windowed));
@@ -1416,7 +1547,7 @@ fn select_candidate(
             },
         ));
     }
-    window_batch(seq, eligible, filter).map(|windowed| (0, windowed))
+    window_batch(seq, &working, filter).map(|windowed| (0, windowed))
 }
 
 /// Builds a bounded multi-row real prefix window from oversized `eligible` rows so long-context
@@ -2316,5 +2447,76 @@ mod tests {
         assert_eq!(batches.len(), 1);
         assert_eq!(batches[0].rows.len(), 1);
         assert_eq!(batches[0].rows[0].request_id, 7);
+    }
+
+    #[test]
+    fn heterogeneous_batch_deduplicates_repeated_probes_and_windows_distinct_long_requests() {
+        // Reproduce a live heterogeneous batch: 16 distinct ~5K-token user requests plus 47
+        // identical 1-token health probes (`[50572]`). Without heterogeneous deduplication, greedy
+        // verbatim selection packs 1 long request + 47 identical probes into a 48-row batch and
+        // never windows the other 15 distinct long requests.
+        let buf = ReplayBuffer::default();
+        let mut rows = Vec::new();
+        for id in 1..=16_u64 {
+            let prefix: Vec<u32> = (0..5000_u32).map(|k| (id as u32) * 10_000 + k).collect();
+            rows.push(row(id, &prefix, &[99_000 + id as u32], ReplayKind::Prefill));
+        }
+        for probe in 0..47_u64 {
+            rows.push(row(100 + probe, &[], &[50_572], ReplayKind::Prefill));
+        }
+        buf.record_batch(rows)
+            .expect("heterogeneous batch fits in 64 MiB ring");
+
+        let filter = ReplayFilter {
+            max_total_tokens: 8192,
+            max_row_tokens: Some(131_072),
+            max_batches: 4,
+            exclude_multimodal: true,
+        };
+        let batches = buf.calibration_snapshot(&filter);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(
+            batches[0].rows.len(),
+            TARGET_CALIBRATION_ROWS,
+            "calibration snapshot must window TARGET_CALIBRATION_ROWS distinct long requests rather \
+             than flooding with 47 identical 1-token probes"
+        );
+        let ids: Vec<u64> = batches[0].rows.iter().map(|r| r.request_id).collect();
+        assert_eq!(ids, vec![1, 2, 3, 4]);
+        assert!(batches[0].total_tokens() <= filter.max_total_tokens);
+    }
+
+    #[test]
+    fn cold_start_batch_with_two_real_requests_and_repeated_probes_collapses_duplicates() {
+        // Reproduce cold-start `seq = 0`: 1x 5437-token prompt, 1x 19-token prompt, and 47x
+        // identical 1-token `[50572]` health probes. Deduplication collapses the 47 duplicate
+        // probes to 1, leaving 3 distinct rows (never 49 rows).
+        let buf = ReplayBuffer::default();
+        let long_prefix: Vec<u32> = (1..=5436_u32).collect();
+        let short_prefix: Vec<u32> = (1..=18_u32).collect();
+        let mut rows = vec![
+            row(1, &long_prefix, &[5437], ReplayKind::Prefill),
+            row(2, &short_prefix, &[19], ReplayKind::Prefill),
+        ];
+        for probe in 0..47_u64 {
+            rows.push(row(100 + probe, &[], &[50_572], ReplayKind::Prefill));
+        }
+        buf.record_batch(rows).expect("cold-start batch fits");
+
+        let filter = ReplayFilter {
+            max_total_tokens: 8192,
+            max_row_tokens: Some(131_072),
+            max_batches: 4,
+            exclude_multimodal: true,
+        };
+        let batches = buf.calibration_snapshot(&filter);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].rows.len(), 3);
+        let probe_rows = batches[0]
+            .rows
+            .iter()
+            .filter(|r| r.prefix_tokens.is_empty() && r.step_tokens == [50_572])
+            .count();
+        assert_eq!(probe_rows, 1);
     }
 }
