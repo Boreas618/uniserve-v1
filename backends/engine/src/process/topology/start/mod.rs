@@ -1052,6 +1052,7 @@ pub(crate) fn start(
             watermarks,
             workers,
             coupled_groups,
+            union_leases,
         } = spawn_workers(
             background,
             &mut ranks,
@@ -1100,8 +1101,48 @@ pub(crate) fn start(
         // now construct `Route` so its `StageColdInstall` handshake completes against live peer
         // upstream loops before any batch or cold capture can be submitted.
         let mut route = Route::new(watermarks, workers.clone(), remotes.clone())?;
+        let mut coupled_set: std::collections::BTreeSet<GroupId> =
+            std::collections::BTreeSet::new();
         for coupled in coupled_groups {
+            coupled_set.extend(coupled.iter().copied());
             route.add_coupled_groups(coupled);
+        }
+        for holder in union_leases {
+            route.add_extra_collective_lease(holder);
+        }
+        if let Some(client) = crate::process::control::host::current_collective_lease() {
+            let parallel = &launch.engine_config.parallel;
+            if let Ok((group_ids, _)) = crate::process::topology::ranks::group_numbers(
+                &parallel.worker_groups,
+                parallel.data_parallel_size.get(),
+            ) {
+                for (group_id, group_cfg) in group_ids.into_iter().zip(&parallel.worker_groups) {
+                    if coupled_set.contains(&group_id) {
+                        continue;
+                    }
+                    let mut gpus: std::collections::BTreeSet<(String, u32)> =
+                        std::collections::BTreeSet::new();
+                    for rank in &group_cfg.ranks {
+                        if let Some(dev) = rank.device.cuda_ordinal() {
+                            let host = if rank.host.is_empty() {
+                                parallel.engine_host.clone()
+                            } else {
+                                rank.host.clone()
+                            };
+                            gpus.insert((host, dev));
+                        }
+                    }
+                    if gpus.len() >= 2 {
+                        route.set_collective_lease(
+                            group_id,
+                            client.holder(gpus.into_iter().collect()),
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(cancel) = crate::process::control::host::current_cancel() {
+            route.set_cancel(cancel);
         }
         let route = Arc::new(route);
 

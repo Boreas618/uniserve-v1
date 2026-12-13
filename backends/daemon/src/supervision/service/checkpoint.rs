@@ -188,6 +188,7 @@ impl LeaderService {
             switchover: _,
             next_member_exec: _,
             member_exec: _,
+            collective_arbiter: _,
         } = self;
         let listener = listener.checkpoint(&mut fds)?;
         let node_lease = joins.as_ref().map_or(node_lease, |joins| joins.lease);
@@ -476,6 +477,7 @@ pub(crate) fn restore(
                     switchover: None,
                     next_member_exec: 1,
                     member_exec: None,
+                    collective_arbiter: collective::CollectiveArbiter::default(),
                 },
                 stop,
             )

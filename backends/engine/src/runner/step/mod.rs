@@ -1720,19 +1720,25 @@ impl ModelRunner {
             // The member took part in the step already, and issues nothing for it.
             return Ok(Event::pending(BatchOutput::default(), Vec::new(), Vec::new()).wait()?);
         };
-        let launched = self.run_agreed_join(agreed)?;
-        let end = self.active.graphs.observe()?;
+        let result = (|| -> Result<Event<Completed, BatchOutput>> {
+            let launched = self.run_agreed_join(agreed)?;
+            let end = self.active.graphs.observe()?;
 
-        Ok(end.map(|()| BatchOutput {
-            calls: Vec::new(),
-            timing: TimingCounters {
-                queued_us: 0,
-                device_us: launched.elapsed().as_micros() as u64,
-                copy_us: 0,
-                host_us: launched.duration_since(started).as_micros() as u64,
-            },
-            forward_stats: None,
-        }))
+            Ok(end.map(|()| BatchOutput {
+                calls: Vec::new(),
+                timing: TimingCounters {
+                    queued_us: 0,
+                    device_us: launched.elapsed().as_micros() as u64,
+                    copy_us: 0,
+                    host_us: launched.duration_since(started).as_micros() as u64,
+                },
+                forward_stats: None,
+            }))
+        })();
+        if let Some(member) = self.union.as_mut() {
+            member.release_step_lease();
+        }
+        result
     }
 
     /// The appended contexts of a forward: every attention group's page-table rows of the

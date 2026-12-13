@@ -36,6 +36,7 @@
 //! start loads ranks and opens a session with the node's Storage Server; a test's builds fakes,
 //! and everything above that seam is the same code.
 pub(in crate::process) mod account;
+pub(crate) mod collective_lease;
 pub(in crate::process) mod daemon;
 pub(crate) mod host;
 pub(crate) mod jobs;
@@ -622,6 +623,10 @@ impl EpochLoop {
     ) -> Result<Self> {
         let links = links::ControlLinks::new(requests, window, agreed, process, inbox.0.clone())?;
         let mut ctx = host::EpochContext::current();
+        if let Some(client) = links.collective_lease_client() {
+            ctx.collective_lease = Some(client);
+        }
+        ctx.host_name = Some(launch.engine_config.parallel.engine_host.clone());
         let runtime = ctx.runtime.clone();
         let cancel = match ctx.cancel.clone() {
             Some(cancel) => cancel,
@@ -1014,6 +1019,7 @@ impl EpochLoop {
                 if link == self.links.process_link {
                     tracing::warn!("the daemon closed this engine's process interface");
                     self.links.process.close();
+                    self.links.disconnect_collective_lease();
                     self.end_when_unserved();
                 } else {
                     tracing::info!(
