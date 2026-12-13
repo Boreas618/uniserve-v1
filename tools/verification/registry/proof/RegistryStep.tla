@@ -281,7 +281,7 @@ LEMMA StepBaseCall2 ==
   <1>3. R2_WriteAccess'
     BY DEF IndInv, TypeOK, HandleInv, BaseCall2, HandleCheckOk, AccessAllows, R2_WriteAccess
   <1>4. R2_NoAlias'
-    BY DEF BaseCall2, R2_NoAlias
+    BY Assumptions DEF BaseCall2, R2_NoAlias, Design
   <1>5. HandleInv'
     BY <1>2, <1>3, <1>4 DEF IndInv, HandleInv, BaseCall2, stepVars, R2_ExclusiveWriter,
            R1_ExtentWithin
