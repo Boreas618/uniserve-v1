@@ -27,7 +27,7 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use crate::Background;
 use crate::driver::{driver, in_context};
@@ -274,8 +274,13 @@ struct DomainPool {
     /// [`PinnedReservation`], a slab is absent from this list so no concurrent reservation can
     /// alias or fragment it.
     idle_slabs: Vec<Arc<Slab>>,
-    /// Serializes `reserve_pinned` slab checkout and allocation within this NUMA domain without
-    /// holding the global `DOMAINS` mutex across `cuMemHostAlloc`.
+    /// Weak references to every live reservation slab (both idle and currently checked out) in
+    /// this NUMA domain so [`warm_in`] counts resident slabs already owned by an active serving
+    /// predecessor instead of allocating duplicate slabs during hot-update preparation.
+    known_slabs: Vec<Weak<Slab>>,
+    /// Serializes slow-path `cuMemHostAlloc` slab allocation within this NUMA domain without
+    /// blocking warm `checkout_in` fast paths or holding the global `DOMAINS` mutex across
+    /// `cuMemHostAlloc`.
     warm_lock: Arc<Mutex<()>>,
 }
 
@@ -284,6 +289,7 @@ impl Default for DomainPool {
         Self {
             general_slabs: Vec::new(),
             idle_slabs: Vec::new(),
+            known_slabs: Vec::new(),
             warm_lock: Arc::new(Mutex::new(())),
         }
     }
@@ -344,6 +350,17 @@ fn take_fitting_idle_slab(
     Some(slab)
 }
 
+/// Rounds a reservation's aligned byte requirement up to the next power-of-two backing slab
+/// class (at least `MIN_BACKING_SLAB_BYTES`), matching [`PinnedBuffer::new`]. Power-of-two slab
+/// classes prevent small per-layout `host_staging()` deltas or epoch-lifetime `InputBuffer::grow`
+/// carves from shrinking an idle slab's `largest_free_run()` below `aligned` and stranding it.
+fn reservation_slab_bytes(aligned: usize) -> Result<usize> {
+    aligned
+        .max(MIN_BACKING_SLAB_BYTES)
+        .checked_next_power_of_two()
+        .ok_or_else(|| Error::invalid("pinned slab size overflows address space"))
+}
+
 /// Checks out an exclusive backing slab for a reservation of `bytes` (rounded up to the slab
 /// alignment) on `device` in NUMA domain `key`, allocating a fresh slab through `allocate` only
 /// when no idle slab currently holds a contiguous free span of `aligned` bytes.
@@ -360,7 +377,17 @@ fn checkout_in(
     let aligned = bytes
         .checked_next_multiple_of(SLAB_ALIGNMENT)
         .ok_or_else(|| Error::invalid("pinned reservation size overflows"))?;
-    let warm_lock = Arc::clone(&lock(domains).entry(key).or_default().warm_lock);
+
+    // Fast path: check out an already-idle slab directly under `domains` without acquiring
+    // `warm_lock`, so serving workers never stall behind a preparing epoch's `cuMemHostAlloc`.
+    let warm_lock = {
+        let mut guard = lock(domains);
+        let pool = guard.entry(key).or_default();
+        if let Some(slab) = take_fitting_idle_slab(&mut pool.idle_slabs, device, aligned) {
+            return Ok((Some(slab), aligned));
+        }
+        Arc::clone(&pool.warm_lock)
+    };
     let _warm_guard = lock(&warm_lock);
 
     {
@@ -372,12 +399,15 @@ fn checkout_in(
         }
     }
 
-    let slab_bytes = aligned
-        .max(MIN_BACKING_SLAB_BYTES)
-        .checked_next_multiple_of(SLAB_ALIGNMENT)
-        .ok_or_else(|| Error::invalid("pinned slab size overflows address space"))?;
+    let slab_bytes = reservation_slab_bytes(aligned)?;
     let slab = allocate(device, key, slab_bytes)?;
     slab.preferred_device.store(device.0, Ordering::Relaxed);
+    {
+        let mut guard = lock(domains);
+        let pool = guard.entry(key).or_default();
+        pool.known_slabs.retain(|weak| weak.strong_count() > 0);
+        pool.known_slabs.push(Arc::downgrade(&slab));
+    }
     Ok((Some(slab), aligned))
 }
 
@@ -386,6 +416,61 @@ fn checkout_in(
 fn checkin_in(domains: &Mutex<BTreeMap<DomainKey, DomainPool>>, key: DomainKey, slab: Arc<Slab>) {
     let mut guard = lock(domains);
     guard.entry(key).or_default().idle_slabs.push(slab);
+}
+
+/// Ensures at least `count` usable resident slabs (idle with `largest_free_run() >= aligned`, or
+/// currently checked out with `capacity >= aligned`) tagged for `device` in NUMA domain `key`
+/// exist, allocating only the missing slabs through `allocate`.
+fn warm_in(
+    domains: &Mutex<BTreeMap<DomainKey, DomainPool>>,
+    device: DeviceId,
+    key: DomainKey,
+    count: usize,
+    bytes: usize,
+    mut allocate: impl FnMut(DeviceId, DomainKey, usize) -> Result<Arc<Slab>>,
+) -> Result<()> {
+    if count == 0 || bytes == 0 {
+        return Ok(());
+    }
+    let aligned = bytes
+        .checked_next_multiple_of(SLAB_ALIGNMENT)
+        .ok_or_else(|| Error::invalid("pinned reservation size overflows"))?;
+    let slab_bytes = reservation_slab_bytes(aligned)?;
+    let warm_lock = Arc::clone(&lock(domains).entry(key).or_default().warm_lock);
+    let _warm_guard = lock(&warm_lock);
+
+    let have = {
+        let mut guard = lock(domains);
+        guard.get_mut(&key).map_or(0, |pool| {
+            pool.known_slabs.retain(|weak| weak.strong_count() > 0);
+            pool.known_slabs
+                .iter()
+                .filter_map(Weak::upgrade)
+                .filter(|slab| {
+                    if slab.preferred_device.load(Ordering::Relaxed) != device.0
+                        || slab.capacity < aligned
+                    {
+                        return false;
+                    }
+                    // An idle slab whose largest contiguous free run shrank below `aligned`
+                    // (e.g. due to a long-lived `PinnedBuffer` still carved from it) cannot
+                    // satisfy a future `checkout_in` and must not be counted as ready.
+                    let is_idle = pool.idle_slabs.iter().any(|idle| Arc::ptr_eq(idle, slab));
+                    !is_idle || slab.largest_free_run() >= aligned
+                })
+                .count()
+        })
+    };
+    let missing = count.saturating_sub(have);
+    for _ in 0..missing {
+        let slab = allocate(device, key, slab_bytes)?;
+        slab.preferred_device.store(device.0, Ordering::Relaxed);
+        let mut guard = lock(domains);
+        let pool = guard.entry(key).or_default();
+        pool.known_slabs.push(Arc::downgrade(&slab));
+        pool.idle_slabs.push(slab);
+    }
+    Ok(())
 }
 
 /// Page-locked host storage exclusively reserved for `device` in its NUMA domain's pool
@@ -572,6 +657,28 @@ pub fn reserve_pinned(
         key,
         aligned,
         slab,
+    })
+}
+
+/// Pre-allocates up to `count` process-lifetime idle slabs of at least `bytes` bytes tagged for
+/// `device` in its NUMA domain's pool so subsequent [`reserve_pinned`] calls on the serving
+/// critical path check out warm slabs without invoking `cuMemHostAlloc`.
+///
+/// # Errors
+///
+/// When the driver refuses the page-locked storage.
+pub fn warm_pinned(
+    background: &Background,
+    device: DeviceId,
+    count: usize,
+    bytes: usize,
+) -> Result<()> {
+    if count == 0 || bytes == 0 {
+        return Ok(());
+    }
+    let key = domain_key(device);
+    warm_in(&DOMAINS, device, key, count, bytes, |device, key, bytes| {
+        allocate_cuda_slab(background, device, key, bytes)
     })
 }
 
@@ -1053,5 +1160,184 @@ mod tests {
         ));
 
         let _ = (outer.take_slab(), inner.take_slab());
+    }
+
+    #[test]
+    fn warm_in_preallocates_per_device_slabs_idempotently_for_concurrent_checkouts() {
+        let domains: Mutex<BTreeMap<DomainKey, DomainPool>> = Mutex::new(BTreeMap::new());
+        let key = DomainKey::NumaNode(0);
+        let step_bytes = 64 * 1024;
+        let mut allocs = 0usize;
+
+        // Warm 3 slabs each for two devices sharing NUMA node 0.
+        for dev in [DeviceId(0), DeviceId(1)] {
+            warm_in(&domains, dev, key, 3, step_bytes, |_, _, bytes| {
+                allocs += 1;
+                Ok(mock_slab(bytes))
+            })
+            .expect("initial warm succeeds");
+        }
+        assert_eq!(allocs, 6);
+
+        // Re-warming with the same count and size is a zero-allocation no-op.
+        for dev in [DeviceId(0), DeviceId(1)] {
+            warm_in(&domains, dev, key, 3, step_bytes, |_, _, _| {
+                unreachable!("idempotent warm must not allocate")
+            })
+            .expect("idempotent warm succeeds");
+        }
+
+        // All 6 concurrent reservations check out cleanly with zero driver allocations.
+        let mut held = Vec::new();
+        for dev in [DeviceId(0), DeviceId(1)] {
+            for _ in 0..3 {
+                let res = mock_reservation(&domains, dev, key, step_bytes, |_, _, _| {
+                    unreachable!("warmed pool must serve concurrent checkouts without allocating")
+                });
+                held.push(res);
+            }
+        }
+
+        // While all 3 slabs per device are checked out by a serving predecessor, a preparing
+        // successor requesting the same count/size must reuse those resident slabs (0 new allocs),
+        // while a strictly larger size beyond existing slab capacity still allocates fresh slabs.
+        for dev in [DeviceId(0), DeviceId(1)] {
+            warm_in(&domains, dev, key, 3, step_bytes, |_, _, _| {
+                unreachable!("checked-out resident slabs must satisfy warm_in without duplicating")
+            })
+            .expect("warm beside checked-out slabs succeeds");
+        }
+        warm_in(
+            &domains,
+            DeviceId(0),
+            key,
+            2,
+            MIN_BACKING_SLAB_BYTES * 2,
+            |_, _, bytes| {
+                allocs += 1;
+                Ok(mock_slab(bytes))
+            },
+        )
+        .expect("larger reservation size allocates fresh slabs");
+        assert_eq!(allocs, 8);
+
+        for res in held {
+            let _ = res.take_slab();
+        }
+    }
+
+    #[test]
+    fn checkout_fast_path_never_blocks_behind_concurrent_warm_allocation() {
+        use std::sync::mpsc;
+
+        let domains: Mutex<BTreeMap<DomainKey, DomainPool>> = Mutex::new(BTreeMap::new());
+        let key = DomainKey::NumaNode(0);
+        let step_bytes = 64 * 1024;
+
+        // Pre-seed one idle slab for device 0 on NUMA node 0.
+        warm_in(&domains, DeviceId(0), key, 1, step_bytes, |_, _, bytes| {
+            Ok(mock_slab(bytes))
+        })
+        .expect("seed dev 0");
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        std::thread::scope(|scope| {
+            let domains_ref = &domains;
+            // Device 1 enters a blocking allocation inside `warm_in` (holding `warm_lock`).
+            let warmer = scope.spawn(move || {
+                warm_in(
+                    domains_ref,
+                    DeviceId(1),
+                    key,
+                    1,
+                    step_bytes,
+                    |_, _, bytes| {
+                        entered_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                        Ok(mock_slab(bytes))
+                    },
+                )
+                .expect("dev 1 warm succeeds");
+            });
+
+            entered_rx.recv().unwrap();
+            // Device 0's serving checkout must complete immediately from `idle_slabs` without
+            // waiting on device 1's `warm_lock`.
+            let (slab, aligned) =
+                checkout_in(domains_ref, DeviceId(0), key, step_bytes, |_, _, _| {
+                    unreachable!("fast path must hit idle_slabs without allocating")
+                })
+                .expect("dev 0 fast checkout succeeds");
+            assert_eq!(aligned, step_bytes);
+            assert!(slab.is_some());
+
+            release_tx.send(()).unwrap();
+            warmer.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn power_of_two_slabs_tolerate_persistent_carve_and_warm_skips_shrunk_idle_slabs() {
+        let domains: Mutex<BTreeMap<DomainKey, DomainPool>> = Mutex::new(BTreeMap::new());
+        let key = DomainKey::NumaNode(0);
+        // 3 MiB reservation rounds up to a 4 MiB power-of-two backing slab, leaving 1 MiB of
+        // headroom so a persistent 64 KiB carve (such as `InputBuffer::grow`) cannot strand it.
+        let req_bytes = 3 * 1024 * 1024;
+        let mut alloc_sizes = Vec::new();
+        warm_in(&domains, DeviceId(0), key, 1, req_bytes, |_, _, bytes| {
+            alloc_sizes.push(bytes);
+            Ok(mock_slab(bytes))
+        })
+        .expect("initial warm succeeds");
+        assert_eq!(alloc_sizes, vec![4 * 1024 * 1024]);
+
+        // Check out, carve a persistent 64 KiB buffer that outlives the reservation, and check in.
+        let (slab, _) = checkout_in(&domains, DeviceId(0), key, req_bytes, |_, _, _| {
+            unreachable!("warmed 4 MiB slab must satisfy 3 MiB checkout")
+        })
+        .expect("first checkout succeeds");
+        let slab = slab.unwrap();
+        let off = slab.try_alloc(64 * 1024).expect("carve 64 KiB");
+        let held_buf = PinnedBuffer::from_slab(Arc::clone(&slab), off, 64 * 1024, 64 * 1024);
+        checkin_in(&domains, key, slab);
+
+        // Even with 64 KiB persistently held, 3 MiB + 256 KiB still fits with zero allocations.
+        let (slab2, _) = checkout_in(
+            &domains,
+            DeviceId(0),
+            key,
+            req_bytes + 256 * 1024,
+            |_, _, _| unreachable!("4 MiB slab with 64 KiB held still fits 3.25 MiB"),
+        )
+        .expect("second checkout succeeds");
+        checkin_in(&domains, key, slab2.unwrap());
+
+        // If a carve shrinks the idle slab's `largest_free_run()` below `req_bytes`, `warm_in`
+        // must not count that stranded idle slab as ready and must allocate a fresh one.
+        let (slab3, _) = checkout_in(&domains, DeviceId(0), key, req_bytes, |_, _, _| {
+            unreachable!("fits before big carve")
+        })
+        .expect("third checkout succeeds");
+        let slab3 = slab3.unwrap();
+        let big_off = slab3.try_alloc(2 * 1024 * 1024).expect("carve 2 MiB");
+        let held_big = PinnedBuffer::from_slab(
+            Arc::clone(&slab3),
+            big_off,
+            2 * 1024 * 1024,
+            2 * 1024 * 1024,
+        );
+        checkin_in(&domains, key, slab3);
+
+        warm_in(&domains, DeviceId(0), key, 1, req_bytes, |_, _, bytes| {
+            alloc_sizes.push(bytes);
+            Ok(mock_slab(bytes))
+        })
+        .expect("warm replaces stranded idle slab");
+        assert_eq!(alloc_sizes, vec![4 * 1024 * 1024, 4 * 1024 * 1024]);
+
+        drop(held_big);
+        drop(held_buf);
     }
 }
