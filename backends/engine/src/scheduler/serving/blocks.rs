@@ -2281,7 +2281,7 @@ impl Scheduler {
                 // again, while the group's pre-copy holders keep what continuations import.
                 if !is_move
                     && self.is_cross_epoch_request(req_id)
-                    && self.demand_room(&needs, &in_flight)
+                    && self.demand_room(&needs, &in_flight, None)
                 {
                     continue;
                 }
@@ -2664,7 +2664,10 @@ impl Scheduler {
         // them up frees no room the imports need without making them copy everything again. A
         // continuation of the leaving epoch asks it for exactly the bytes the import lacks and
         // stays parked until the answer wakes it.
-        if !is_move && self.is_cross_epoch_request(req_id) && self.demand_room(&needs, &in_flight) {
+        if !is_move
+            && self.is_cross_epoch_request(req_id)
+            && self.demand_room(&needs, &in_flight, Some(&needs))
+        {
             return;
         }
         if !is_move {

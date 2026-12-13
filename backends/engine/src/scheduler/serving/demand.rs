@@ -48,28 +48,42 @@ impl Scheduler {
     }
 
     /// Asks the engine head for the bytes each arena of `needs` lacks: an arena's need less its
-    /// capacity, what it holds and what the imports in `in_flight` reserve of it, summed per
-    /// arena asked ([`Self::demand_arena`]). An arena with a demand already unanswered asks
+    /// capacity, what it holds and what the imports in `in_flight` reserve of it, or the exact
+    /// slab-aware `shortage` bytes when raw free capacity sits in incompatible slab sizes, summed
+    /// per arena asked ([`Self::demand_arena`]). An arena with a demand already unanswered asks
     /// nothing more until the answer, and one refused asks nothing before its next resize.
     ///
-    /// Returns whether a demand for an arena of `needs` waits for its answer, which judges the
-    /// need again ([`Self::answered`]).
-    pub(super) fn demand_room(
+    /// Returns whether a demand for an arena that lacks room waits for its answer, which judges
+    /// the need again ([`Self::answered`]).
+    pub(in crate::scheduler) fn demand_room(
         &mut self,
         needs: &HashMap<u32, u64>,
         in_flight: &HashMap<u32, u64>,
+        shortage: Option<&HashMap<u32, u64>>,
     ) -> bool {
         let mut gaps: BTreeMap<u32, u64> = BTreeMap::new();
         for (&arena, &need) in needs {
             let (held, capacity) = self.allocator.usage(arena);
             let reserved = in_flight.get(&arena).copied().unwrap_or(0);
             let room = capacity.saturating_sub(held).saturating_sub(reserved);
-            let gap = need.saturating_sub(room);
+            let short_bytes = shortage
+                .and_then(|map| map.get(&arena).copied())
+                .unwrap_or(0);
+            let gap = need.saturating_sub(room).max(short_bytes);
             if gap == 0 {
                 continue;
             }
             let gaps = gaps.entry(self.demand_arena(arena)).or_default();
             *gaps = gaps.saturating_add(gap);
+        }
+        if let Some(short) = shortage {
+            for (&arena, &short_bytes) in short {
+                if short_bytes == 0 || needs.contains_key(&arena) {
+                    continue;
+                }
+                let gaps = gaps.entry(self.demand_arena(arena)).or_default();
+                *gaps = gaps.saturating_add(short_bytes);
+            }
         }
 
         let mut waiting = false;

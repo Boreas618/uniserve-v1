@@ -3835,6 +3835,332 @@ impl BufferPool {
         }
     }
 
+    /// Preempts every local `Import` or `Follow` task reading lent owner `(client, owner)` that is
+    /// still parked waiting for allocator page placement (`waits_placing`).
+    ///
+    /// A parked import has never entered `outbox.started`, yet its `copies` and `imports` entries
+    /// hold references to `(client, owner)` that would otherwise force `SwapOut` to fail with
+    /// `Cause::Copy`, creating a circular deadlock when `SwapOut` is needed to free the very GPU
+    /// segments the parked import is waiting on. Cancelling the unstarted placement drops its
+    /// `placing`, `copies`, `imports`, `responses`, `traces`, and (for follows) `follows` entries,
+    /// clears `Owner::moving`, and answers the caller (`Completion::Shortage` for one-shot imports,
+    /// `Completion::Followed { done: true }` for follows) so it retries cleanly once segments free.
+    /// Any late allocator answer for a removed placement set is released harmlessly by `placed()`
+    /// or ignored by `short()`. Actively running (`!waits_placing`) copies already hold all their
+    /// destination pages and are left untouched so `lend_read` continues to return `Cause::Copy`.
+    #[verifier::spinoff_prover]
+    pub(crate) fn cancel_placing_reads(&mut self, client: ClientId, owner: OwnerId)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            held_eq(final(self)._ghost_priv@, old(self)._ghost_priv@),
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).workload.copies.dom_spec().subset_of(old(self).workload.copies.dom_spec()),
+    {
+        let mut tasks: Vec<(QueueId, RequestId)> = Vec::new();
+        let mut ii: usize = 0;
+        while ii < self.handoffs.imports.len()
+            invariant
+                self.inv(),
+                *self == *old(self),
+                0 <= ii <= self.handoffs.imports.keys_spec().len(),
+            decreases self.handoffs.imports.keys_spec().len() - ii,
+        {
+            let task = *self.handoffs.imports.key_at(ii);
+            let imp = self.handoffs.imports.val_at(ii);
+            if imp.lender.endpoint.is_none()
+                && imp.lender.session == client
+                && imp.lender.owner.0 == owner.0
+                && self.waits_placing(task)
+            {
+                tasks.push(task);
+            }
+            ii = ii + 1;
+        }
+        let mut ti: usize = 0;
+        while ti < tasks.len()
+            invariant
+                self.inv(),
+                held_eq(self._ghost_held@, old(self)._ghost_held@),
+                held_eq(self._ghost_priv@, old(self)._ghost_priv@),
+                self._ghost_commit@ == old(self)._ghost_commit@,
+                keeps_outputs(*old(self), *self),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
+                self.workload.copies.dom_spec().subset_of(old(self).workload.copies.dom_spec()),
+                0 <= ti <= tasks@.len(),
+            decreases tasks@.len() - ti,
+        {
+            self.cancel_placing_import(tasks[ti]);
+            ti = ti + 1;
+        }
+    }
+
+    /// Drops one unstarted (`waits_placing`) local import or follow task, reclaiming its unplaced
+    /// blocks and copy references, clearing `Owner::moving`, and answering its queue pair.
+    #[verifier::spinoff_prover]
+    fn cancel_placing_import(&mut self, task: (QueueId, RequestId))
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            held_eq(final(self)._ghost_priv@, old(self)._ghost_priv@),
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).workload.copies.dom_spec().subset_of(old(self).workload.copies.dom_spec()),
+    {
+        let imp_client = task.0.0;
+        let mut sets: Vec<u64> = Vec::new();
+        let mut pi: usize = 0;
+        while pi < self.paging.placing.len()
+            invariant
+                self.inv(),
+                *self == *old(self),
+                0 <= pi <= self.paging.placing.keys_spec().len(),
+            decreases self.paging.placing.keys_spec().len() - pi,
+        {
+            let p = self.paging.placing.val_at(pi);
+            if p.queue.0 == task.0.0 && p.queue.1 == task.0.1 && p.request.0 == task.1.0 {
+                sets.push(*self.paging.placing.key_at(pi));
+            }
+            pi = pi + 1;
+        }
+        let mut si: usize = 0;
+        while si < sets.len()
+            invariant
+                self.inv(),
+                held_eq(self._ghost_held@, old(self)._ghost_held@),
+                held_eq(self._ghost_priv@, old(self)._ghost_priv@),
+                self._ghost_commit@ == old(self)._ghost_commit@,
+                keeps_outputs(*old(self), *self),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
+                self.workload.copies == old(self).workload.copies,
+                0 <= si <= sets@.len(),
+            decreases sets@.len() - si,
+        {
+            let ghost pre_rm = *self;
+            if let Some(placing) = self.placing_remove(sets[si]) {
+                let ghost after_rm = self._ghost_held@;
+                proof {
+                    assert forall|bid: BlockId| #[trigger] held_at(old(self)._ghost_priv@, bid)
+                        <= held_at(old(self)._ghost_held@, bid)
+                    by {
+                        assert(block_roles_ok_fields(
+                            pre_rm.store.cache.vals_spec(),
+                            pre_rm.workload.owners.vals_spec(),
+                            pre_rm.workload.groups.vals_spec(),
+                            pre_rm.store.holds.vals_spec(),
+                            pre_rm.workload.copies.vals_spec(),
+                            pre_rm.handoffs.imported_sources.vals_spec(),
+                            pre_rm._ghost_held@,
+                            pre_rm._ghost_priv@,
+                            pre_rm._ghost_commit@,
+                            bid,
+                        ));
+                    };
+                    assert forall|bid: BlockId| #[trigger] held_at(old(self)._ghost_commit@, bid)
+                        <= held_at(old(self)._ghost_held@, bid)
+                    by {
+                        assert(block_roles_ok_fields(
+                            pre_rm.store.cache.vals_spec(),
+                            pre_rm.workload.owners.vals_spec(),
+                            pre_rm.workload.groups.vals_spec(),
+                            pre_rm.store.holds.vals_spec(),
+                            pre_rm.workload.copies.vals_spec(),
+                            pre_rm.handoffs.imported_sources.vals_spec(),
+                            pre_rm._ghost_held@,
+                            pre_rm._ghost_priv@,
+                            pre_rm._ghost_commit@,
+                            bid,
+                        ));
+                    };
+                }
+                let mut b: usize = 0;
+                while b < placing.blocks.len()
+                    invariant
+                        self.inv(),
+                        held_eq(self._ghost_priv@, old(self)._ghost_priv@),
+                        self._ghost_commit@ == old(self)._ghost_commit@,
+                        keeps_outputs(*old(self), *self),
+                        self.workload.now == old(self).workload.now,
+                        self.topology.regions@.len() == old(self).topology.regions@.len(),
+                        self.workload.copies == old(self).workload.copies,
+                        0 <= b <= placing.blocks@.len(),
+                        forall|bid: BlockId| #[trigger] held_at(old(self)._ghost_priv@, bid)
+                            <= held_at(old(self)._ghost_held@, bid),
+                        forall|bid: BlockId| #[trigger] held_at(old(self)._ghost_commit@, bid)
+                            <= held_at(old(self)._ghost_held@, bid),
+                        forall|bid: BlockId| #[trigger] held_at(after_rm, bid)
+                            == held_at(old(self)._ghost_held@, bid) + placing_refs(placing, bid),
+                        forall|bid: BlockId| #[trigger] held_at(self._ghost_held@, bid)
+                            + seq_sum(placing.blocks@.subrange(0, b as int), f_placing_block_refs(bid))
+                            == held_at(after_rm, bid),
+                    decreases placing.blocks@.len() - b,
+                {
+                    let bid = placing.blocks[b].0;
+                    proof {
+                        assert(placing.blocks@ =~= placing.blocks@.subrange(0, b as int)
+                            + placing.blocks@.subrange(b as int, placing.blocks@.len() as int));
+                        lemma_seq_sum_concat(
+                            placing.blocks@.subrange(0, b as int),
+                            placing.blocks@.subrange(b as int, placing.blocks@.len() as int),
+                            f_placing_block_refs(bid),
+                        );
+                        lemma_placing_blocks_suffix_step(placing.blocks@, b as int);
+                        assert(held_at(self._ghost_held@, bid) >= 1);
+                    }
+                    self.reclaim(bid);
+                    proof {
+                        assert(placing.blocks@.subrange(0, b + 1).drop_last()
+                            =~= placing.blocks@.subrange(0, b as int));
+                        assert(placing.blocks@.subrange(0, b + 1).last() == placing.blocks@[b as int]);
+                        assert forall|bid2: BlockId| #[trigger] held_at(self._ghost_held@, bid2)
+                            + seq_sum(placing.blocks@.subrange(0, b + 1), f_placing_block_refs(bid2))
+                            == held_at(after_rm, bid2)
+                        by {
+                            lemma_seq_sum_push(
+                                placing.blocks@.subrange(0, b as int),
+                                placing.blocks@[b as int],
+                                f_placing_block_refs(bid2),
+                            );
+                        };
+                    }
+                    b = b + 1;
+                }
+                proof {
+                    assert(placing.blocks@.subrange(0, placing.blocks@.len() as int) =~= placing.blocks@);
+                }
+            }
+            si = si + 1;
+        }
+        let ghost pre_copies_gh = self._ghost_held@;
+        let ghost pre_copies_gp = self._ghost_priv@;
+        let ghost pre_copies_gc = self._ghost_commit@;
+        proof {
+            assert forall|b: BlockId| #[trigger] held_at(pre_copies_gp, b) <= held_at(pre_copies_gh, b)
+            by {
+                assert(block_roles_ok_fields(
+                    self.store.cache.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
+                    pre_copies_gh,
+                    pre_copies_gp,
+                    pre_copies_gc,
+                    b,
+                ));
+            };
+            assert forall|b: BlockId| #[trigger] held_at(pre_copies_gc, b) <= held_at(pre_copies_gh, b)
+            by {
+                assert(block_roles_ok_fields(
+                    self.store.cache.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
+                    pre_copies_gh,
+                    pre_copies_gp,
+                    pre_copies_gc,
+                    b,
+                ));
+            };
+        }
+        if let Some(copies) = self.copies_remove(task) {
+            let mut rest = copies;
+            let ghost orig_copies = rest@;
+            super::util::vec_reverse(&mut rest);
+            proof {
+                super::lemma_copy_list_refs_reverse(orig_copies, rest@);
+                super::lemma_copy_list_write_refs_reverse(orig_copies, rest@);
+            }
+            while rest.len() > 0
+                invariant
+                    self.inv(),
+                    keeps_outputs(*old(self), *self),
+                    self.workload.now == old(self).workload.now,
+                    self.topology.regions@.len() == old(self).topology.regions@.len(),
+                    self.workload.copies.dom_spec().subset_of(old(self).workload.copies.dom_spec()),
+                    self._ghost_commit@ == pre_copies_gc,
+                    forall|b: BlockId| #[trigger] held_at(pre_copies_gp, b) <= held_at(pre_copies_gh, b),
+                    forall|b: BlockId| #[trigger] held_at(pre_copies_gc, b) <= held_at(pre_copies_gh, b),
+                    forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b)
+                        == held_at(pre_copies_gh, b) + copy_list_refs(rest@, b),
+                    forall|b: BlockId| #[trigger] held_at(self._ghost_priv@, b)
+                        == held_at(pre_copies_gp, b) + copy_list_priv_write_refs(rest@, b),
+                decreases rest@.len(),
+            {
+                let ghost pre_rest = rest@;
+                if let Some(copy) = rest.pop() {
+                    proof {
+                        assert(pre_rest.drop_last() =~= rest@);
+                        assert(pre_rest.last() == copy);
+                        assert forall|b: BlockId|
+                            copy_list_refs(pre_rest, b)
+                                == copy_list_refs(rest@, b) + super::copy_refs(copy, b)
+                            && copy_list_priv_write_refs(pre_rest, b)
+                                == copy_list_priv_write_refs(rest@, b) + copy_priv_write_refs(copy, b)
+                            && copy_list_priv_write_refs(rest@, b) <= copy_list_refs(rest@, b)
+                        by {
+                            crate::collections::lemma_seq_sum_le(
+                                rest@,
+                                f_copy_priv_write_refs(b),
+                                f_copy_refs(b),
+                            );
+                        };
+                    }
+                    self.drop_copy(imp_client, copy);
+                }
+            }
+        }
+        if let Some(imp) = self.imports_remove(task) {
+            let _ = self.responses_remove(task);
+            let _ = self.traces_remove(task);
+            if let Some(oidx) = self.workload.owners_find(imp_client, imp.owner) {
+                self.owner_set_moving(oidx, false);
+            }
+            if imp.follow {
+                let _ = self.follows_remove(task);
+                let mut unused_rollback: Vec<Page> = Vec::new();
+                self.flush_rollback_pages(None, &mut unused_rollback);
+                self.complete(
+                    task.0,
+                    task.1,
+                    Completion::Followed {
+                        blocks: Vec::new(),
+                        pages: Vec::new(),
+                        done: true,
+                    },
+                );
+            } else {
+                let mut rollback_pages: Vec<Page> = Vec::new();
+                self.flush_rollback_pages(Some(task.0), &mut rollback_pages);
+                self.complete(
+                    task.0,
+                    task.1,
+                    Completion::Shortage {
+                        owner: Some(imp.owner),
+                        rollback_pages,
+                    },
+                );
+            }
+        } else {
+            let mut unused_rollback: Vec<Page> = Vec::new();
+            self.flush_rollback_pages(None, &mut unused_rollback);
+        }
+    }
+
     /// Takes private block `bid` out of the owner's table at `(class, position)`, where it still
     /// is, and drops the table's reference to it.
     #[verifier::spinoff_prover]

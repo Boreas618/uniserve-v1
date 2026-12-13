@@ -632,7 +632,8 @@ impl Scheduler {
             let demanding = self.succeeding() && {
                 let needs = wanted.bytes();
                 let in_flight = self.in_flight_import_needs();
-                self.demand_room(&needs, &in_flight)
+                let shortage = lack.bytes();
+                self.demand_room(&needs, &in_flight, Some(&shortage))
             };
             let expanding = lack
                 .bytes()

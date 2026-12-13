@@ -651,6 +651,7 @@ impl BufferPool {
         if self.handoffs.lends_find(client, owner).is_none() {
             return Err(Cause::Owner);
         }
+        self.cancel_placing_reads(client, owner);
         if self.lend_read(client, owner) {
             return Err(Cause::Copy);
         }
@@ -696,6 +697,7 @@ impl BufferPool {
 
         // Every host block first, all or none: a host region short of room for one copy leaves
         // the owner as it was.
+        let ghost pre_swap_copies = self.workload.copies;
         let mut taken: Vec<BlockId> = Vec::new();
         let mut ti: usize = 0;
         while ti < items.len()
@@ -705,7 +707,8 @@ impl BufferPool {
                 super::keeps_outputs(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
-                self.workload.copies == old(self).workload.copies,
+                self.workload.copies == pre_swap_copies,
+                !self.workload.copies.dom_spec().contains((queue, id)),
                 0 <= ti <= items@.len(),
                 forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b)
                     == held_at(old(self)._ghost_held@, b) + bid_seq_count(taken@, b),
