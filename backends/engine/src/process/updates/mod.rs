@@ -1616,4 +1616,133 @@ mod program_occupancy_tests {
         assert!(!missing.error.is_empty());
         assert_ne!(missing.error, second.error);
     }
+
+    /// Regression for rollback `Promote` vs stale drain `Output::Shrunk` /
+    /// `Output::VacantStepChunks` (`commit.rs:1250` `a page table entry names a page past the
+    /// arena's held extent`):
+    /// 1. `dispatch_open_admission` on `Lane::Serial` MUST wait on `scheduler_barriers()` so any
+    ///    pre-Promote `Lane::Scheduler` release completes before `epoch::promote` opens admission.
+    /// 2. Stale `Output::Shrunk` and `Output::VacantStepChunks` arriving once `Promote` begins
+    ///    (`is_promoting()`) or while `Serving` MUST be ignored rather than unmapping segments
+    ///    from the promoted epoch.
+    #[test]
+    fn promote_drains_queued_scheduler_releases_and_ignores_stale_drain_shrinks() {
+        let (mut main, _daemon_requests, _daemon_process) = test_epoch_loop();
+        let done = main.jobs.completions();
+
+        // Enter `Lifecycle::Draining` directly via `EpochControl` (without schedulers, a full
+        // `Command::Drain` would complete immediately to `Parked`).
+        let drain_outputs = main.step_control(hlse_core::epoch::EpochInput::Drain { epoch: 122 });
+        assert!(matches!(
+            drain_outputs.as_slice(),
+            [hlse_core::epoch::EpochOutput::StartDrain { .. }]
+        ));
+        assert_eq!(
+            main.control.lifecycle(),
+            hlse_core::epoch::Lifecycle::Draining
+        );
+        assert!(!main.control.is_promoting());
+
+        // Hold `Lane::Scheduler(0)` behind a deterministic gate simulating an in-flight
+        // pre-Promote `epoch::release`.
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+        let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+        main.dispatch(SilentJob::on(Lane::Scheduler(0), move |_| {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        }));
+        entered_rx
+            .recv_timeout(LONG)
+            .expect("pre-promote scheduler-lane release started");
+
+        // Rollback `Promote` arrives while `Lane::Scheduler(0)` is still executing the pre-Promote
+        // release.
+        main.command(Command {
+            kind: Some(command::Kind::Promote(proto::process::Promote {
+                recompute: true,
+                grow: false,
+            })),
+        });
+        assert!(main.control.is_promoting());
+
+        // `dispatch_open_admission` on `Lane::Serial` must remain blocked on
+        // `scheduler_barriers()` until the pre-Promote `Lane::Scheduler(0)` release completes.
+        assert!(
+            done.recv_timeout(std::time::Duration::from_millis(50))
+                .is_err(),
+            "Promote must wait for pre-Promote Lane::Scheduler releases before opening admission"
+        );
+
+        // Connect a live StorageServer head (with no open session) so any dispatched
+        // `epoch::release(region=99)` would immediately fault with `FaultKind::Release`.
+        let server = testkit::serving::StorageServer::start();
+        let head = crate::storage::client::StorageClient::connect_head(
+            &server.socket,
+            testkit::serving::DEPLOYMENT,
+            1,
+            1,
+            server.claim(1),
+            crate::storage::client::StorageContext::default(),
+        )
+        .expect("connect test head");
+        main.engine.as_mut().unwrap().execution.head = Some(head);
+
+        // Stale drain `Output::Shrunk` and `Output::VacantStepChunks` arriving while
+        // `is_promoting()` is true must be ignored (zero `epoch::release` dispatched).
+        main.shrunk(0, 99, 0);
+        main.release_vacant_chunks(0, storage::runtime::GroupId(0), vec![0]);
+
+        // Unblock the pre-Promote `Lane::Scheduler(0)` release: `Promote` must now complete and
+        // transition to `Lifecycle::Serving`.
+        release_tx.send(()).unwrap();
+        let opened = done
+            .recv_timeout(LONG)
+            .expect("Promote completes after scheduler barrier clears");
+        platform::background::run(platform::Admission::Immediate, |bg| {
+            opened.apply(&mut main, bg)
+        });
+        assert_eq!(
+            main.control.lifecycle(),
+            hlse_core::epoch::Lifecycle::Serving
+        );
+        assert!(!main.control.is_promoting());
+
+        // Stale drain `Output::Shrunk` and `Output::VacantStepChunks` arriving while `Serving`
+        // must also be ignored.
+        main.shrunk(0, 99, 0);
+        main.release_vacant_chunks(0, storage::runtime::GroupId(0), vec![0]);
+        for barrier in main.jobs.scheduler_barriers() {
+            barrier
+                .recv_timeout(LONG)
+                .expect("scheduler lane barrier drains");
+        }
+        assert!(
+            done.try_recv().is_err(),
+            "stale shrunk/vacant-chunk outputs must not dispatch release jobs"
+        );
+        assert_eq!(
+            main.control.lifecycle(),
+            hlse_core::epoch::Lifecycle::Serving
+        );
+
+        // Positive control: during an active drain (`Lifecycle::Draining && !is_promoting()`),
+        // `shrunk` DOES dispatch `epoch::release` onto `Lane::Scheduler(0)` (which fails on the
+        // unopened test session and transitions `EpochControl` to `Failed`).
+        let _ = main.step_control(hlse_core::epoch::EpochInput::Drain { epoch: 123 });
+        assert_eq!(
+            main.control.lifecycle(),
+            hlse_core::epoch::Lifecycle::Draining
+        );
+        main.shrunk(0, 99, 0);
+        let release_done = done
+            .recv_timeout(LONG)
+            .expect("active drain shrunk dispatches epoch::release");
+        platform::background::run(platform::Admission::Immediate, |bg| {
+            release_done.apply(&mut main, bg)
+        });
+        assert_eq!(
+            main.control.lifecycle(),
+            hlse_core::epoch::Lifecycle::Failed
+        );
+    }
 }

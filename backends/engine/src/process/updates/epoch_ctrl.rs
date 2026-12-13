@@ -893,11 +893,19 @@ impl EpochLoop {
         let binding = Arc::clone(&engine.execution.binding);
         let route = engine.execution.groups.clone();
         let cancel = Arc::clone(&self.cancel);
+        let barriers = self.jobs.scheduler_barriers();
         let promoted = Instant::now();
         self.storage.promoted = Some(promoted);
         self.dispatch(FnJob::new(
             Lane::Serial,
             move |background| {
+                // Drain every scheduler-lane job queued before `Promote` (in particular, any
+                // drain-time `epoch::release` or vacant step-chunk release) so none can withdraw
+                // or unmap segments or step pages after `epoch::promote` resizes the regions and
+                // opens admission.
+                for barrier in barriers {
+                    let _ = barrier.recv();
+                }
                 // The operations thread takes the opening after the jobs queued before it.
                 let queued_ms = promoted.elapsed().as_secs_f64() * 1e3;
                 // Register this epoch's multi-GPU collective leases with the leader daemon before
@@ -1538,6 +1546,21 @@ impl EpochLoop {
     /// withdrawn and released on `Lane::Scheduler(scheduler)` on every rank that maps it, the
     /// peers' included, and the daemon is told once per host whose devices gave memory back.
     pub(in crate::process) fn shrunk(&mut self, scheduler: usize, region: u8, units: u32) {
+        // `Output::Shrunk` is emitted exclusively by a shrinking drain (`scheduler/arenas.rs`).
+        // Once `Promote` starts reopening admission (`is_promoting()`) or the epoch leaves
+        // `Lifecycle::Draining`, any buffered drain shrink output is stale and must not unmap
+        // segments from the promoted epoch.
+        if self.control.lifecycle() != Lifecycle::Draining || self.control.is_promoting() {
+            tracing::info!(
+                scheduler,
+                region,
+                units,
+                lifecycle = ?self.control.lifecycle(),
+                promoting = self.control.is_promoting(),
+                "ignoring stale drain shrink output outside active drain"
+            );
+            return;
+        }
         // An engine with no session head of its own holds no segment to release.
         let Some((engine, head)) = self
             .engine
