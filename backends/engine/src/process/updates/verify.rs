@@ -103,6 +103,7 @@ pub(super) fn verify(
     agreement(probing, &outcome);
 
     if let sanitizer::Verdict::Refused(reason) = &outcome.verdict {
+        metrics.log_refusal_diagnostics(&format!("candidate generation {generation}"));
         sanitizer.discard(generation);
         let operator = match operator {
             Some(check) => match (&check.refused, &check.worst) {

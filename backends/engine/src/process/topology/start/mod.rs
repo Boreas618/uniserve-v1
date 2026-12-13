@@ -1159,6 +1159,9 @@ pub(crate) fn start(
                     ref reordered,
                 } = succession
                 {
+                    metrics.log_refusal_diagnostics(&format!(
+                        "overlapped epoch succession against {predecessor}"
+                    ));
                     bail!(
                         "{}",
                         crate::process::updates::format_succession_refusal(

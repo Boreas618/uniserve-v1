@@ -587,15 +587,18 @@ impl EpochLoop {
         // A refusal across parallel layouts names the order of the reductions beside the bounds
         // it failed, the cause its record states.
         match verdict {
-            sanitizer::Verdict::Refused(reason) => Err(SuccessionRefusal {
-                reason: format_succession_refusal(
-                    predecessor,
-                    &metrics,
-                    &reason,
-                    reordered.as_deref(),
-                ),
-                sticky_fault: metrics.poison_tampered_bytes > 0,
-            }),
+            sanitizer::Verdict::Refused(reason) => {
+                metrics.log_refusal_diagnostics(&format!("epoch succession against {predecessor}"));
+                Err(SuccessionRefusal {
+                    reason: format_succession_refusal(
+                        predecessor,
+                        &metrics,
+                        &reason,
+                        reordered.as_deref(),
+                    ),
+                    sticky_fault: metrics.poison_tampered_bytes > 0,
+                })
+            }
             sanitizer::Verdict::Admitted => {
                 self.sanitizer.succession_calibration = super::verify::calibration_sample(&metrics);
                 Ok(())

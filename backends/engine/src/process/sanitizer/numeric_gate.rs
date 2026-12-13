@@ -43,6 +43,31 @@ pub(crate) const CATASTROPHIC_JS_CAP: f64 = 0.25;
 /// Number of top-probability tokens recorded per row for `Model::forward` agreement probes.
 const AGREEMENT_TOP: usize = 5;
 
+/// Number of highest-JSD distinct scored rows retained for post-refusal diagnostics.
+const WORST_ROWS_KEEP: usize = 3;
+
+/// Per-row diagnostic entry for the highest-diverging scored logits rows, retained in
+/// [`GateTally`] and logged strictly on [`Verdict::Refused`] so refusals distinguish
+/// committed-token vs rejected-draft spikes (`t_in_stride` vs `accepted_len`) and single-row
+/// outliers vs bulk drift (`js_p50` / `js_p95`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct WorstRow {
+    pub(crate) step_label: String,
+    pub(crate) slot: u32,
+    /// 1-based predicted position (`RowPlace::position`).
+    pub(crate) pos: u32,
+    /// 0-based token index within a decode/verification stride (`0` for prefill or root decode;
+    /// `1..stride` for speculative draft positions).
+    pub(crate) t_in_stride: u32,
+    /// Tokens committed by this slot in this decode/verification step (`1..=stride` when
+    /// speculative `lengths` readback is present; `None` for prefill or non-speculative steps).
+    /// A row with `t_in_stride >= accepted_len` is a rejected draft rolled back by `commit`.
+    pub(crate) accepted_len: Option<u32>,
+    pub(crate) js: f64,
+    pub(crate) l_inf: f64,
+    pub(crate) flipped: bool,
+}
+
 /// Natural FP / MoE-routing JSD noise baseline measured on pinned Gen 0 `GoldenRef` via
 /// matched-sample bisections of real batches, with the sample it was measured on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -121,6 +146,15 @@ pub(crate) struct GateMetrics {
     pub(crate) poison_tampering: Option<PoisonTampering>,
     /// Scored step with the largest JSD: `(step_index, label, step_max_jsd)`.
     pub(crate) worst_step: Option<(usize, String, f64)>,
+    /// Median (p50) per-row JSD across scored rows (telemetry / refusal diagnostics only).
+    #[serde(default)]
+    pub(crate) js_p50: f64,
+    /// 95th-percentile (p95) per-row JSD across scored rows (telemetry / refusal diagnostics only).
+    #[serde(default)]
+    pub(crate) js_p95: f64,
+    /// Up to [`WORST_ROWS_KEEP`] distinct highest-JSD scored rows (logged strictly on refusal).
+    #[serde(default)]
+    pub(crate) worst_rows: Vec<WorstRow>,
 }
 
 impl GateMetrics {
@@ -133,6 +167,53 @@ impl GateMetrics {
                 self.calibration_placements as u64,
             )
         })
+    }
+
+    /// Formats the retained worst scored rows for refusal-only diagnostics.
+    pub(crate) fn format_worst_rows(&self) -> String {
+        if self.worst_rows.is_empty() {
+            return String::from("none");
+        }
+        self.worst_rows
+            .iter()
+            .map(|row| {
+                let accepted = row
+                    .accepted_len
+                    .map_or_else(|| String::from("none"), |len| len.to_string());
+                format!(
+                    "(slot={} pos={} t_in_stride={} accepted_len={} js={:.6} l_inf={:.6} flip={} \
+                     step={:?})",
+                    row.slot,
+                    row.pos,
+                    row.t_in_stride,
+                    accepted,
+                    row.js,
+                    row.l_inf,
+                    row.flipped,
+                    row.step_label
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" | ")
+    }
+
+    /// Emits rejection-only per-row diagnostics (`worst 3 rows` + `p50`/`p95` JSD) without adding
+    /// any logging or formatting overhead on the normal admitted/serving path.
+    pub(crate) fn log_refusal_diagnostics(&self, context: &str) {
+        tracing::warn!(
+            context,
+            rows = self.rows,
+            diverged_rows = self.diverged_rows,
+            d_max = self.d_max,
+            d_mean = self.d_mean,
+            js_p50 = self.js_p50,
+            js_p95 = self.js_p95,
+            eps_nat_max = self.eps_nat_max,
+            eps_nat_mean = self.eps_nat_mean,
+            l_inf = self.l_inf,
+            worst_rows = %self.format_worst_rows(),
+            "sanitizer refusal per-row diagnostics"
+        );
     }
 }
 
@@ -158,6 +239,104 @@ struct RowScratch {
 /// comparison (`None` on empty, mismatched lengths, or any non-finite logit).
 /// A pair of logits rows a tally compares: the reference's, then the candidate's.
 type RowPair<'a> = (&'a [f32], &'a [f32]);
+
+/// Per-row coordinates tracked alongside [`RowPair`] to populate [`WorstRow`] diagnostics.
+#[derive(Clone, Copy)]
+struct RowMeta {
+    slot: u32,
+    pos: u32,
+    t_in_stride: u32,
+    accepted_len: Option<u32>,
+}
+
+/// Returns `(slot, plan_position_1based, t_in_stride)` for every active logits row emitted by
+/// `step` under `bucket`, aligned 1-to-1 with `StepOutputs::places` and `StepOutputs::logits`.
+fn step_row_coords(
+    step: &ReplayStep,
+    bucket: &crate::runner::buckets::Bucket,
+) -> Vec<(u32, u32, u32)> {
+    let rows = &step.columns.rows;
+    let offset = |row: u32| rows.query_offsets[row as usize] as usize;
+    let decode = bucket.is_decode();
+    let mut coords = Vec::with_capacity(step.active_logits_rows(bucket));
+    for call in &rows.calls {
+        if decode {
+            let start = offset(call.rows.start);
+            let end = offset(call.rows.end);
+            for token in start..end {
+                let pos = rows
+                    .positions
+                    .get(token)
+                    .copied()
+                    .and_then(|p| u32::try_from(p).ok())
+                    .map_or(0, |p| p.saturating_add(1));
+                coords.push((call.slot, pos, (token - start) as u32));
+            }
+        } else {
+            for row in call.rows.clone() {
+                let token = offset(row + 1).saturating_sub(1);
+                let pos = rows
+                    .positions
+                    .get(token)
+                    .copied()
+                    .and_then(|p| u32::try_from(p).ok())
+                    .map_or(0, |p| p.saturating_add(1));
+                coords.push((call.slot, pos, 0));
+            }
+        }
+    }
+    coords
+}
+
+/// First planned 0-based position of `slot` in `step`, used to seed `accepted_len` on a slot's
+/// first decode step when preceding unscored prefill steps carry no `lengths` readback.
+fn first_slot_position(step: &ReplayStep, slot: u32) -> Option<u32> {
+    let rows = &step.columns.rows;
+    let call = rows.calls.iter().find(|call| call.slot == slot)?;
+    let start = *rows.query_offsets.get(call.rows.start as usize)? as usize;
+    let pos = *rows.positions.get(start)?;
+    u32::try_from(pos).ok()
+}
+
+/// Computes each slot's committed token delta (`accepted_len`) for a decode/verification step from
+/// `prev_lengths` and `next.lengths`.
+fn step_slot_accepted_lengths(
+    step: &ReplayStep,
+    bucket: &crate::runner::buckets::Bucket,
+    next: &StepOutputs,
+    prev_lengths: &BTreeMap<u32, u32>,
+) -> BTreeMap<u32, u32> {
+    let mut accepted = BTreeMap::new();
+    if !bucket.is_decode() || next.lengths.is_empty() {
+        return accepted;
+    }
+    for (&slot_i32, &cur_len) in step.columns.slots.iter().zip(&next.lengths) {
+        let Ok(slot) = u32::try_from(slot_i32) else {
+            continue;
+        };
+        let prev = prev_lengths
+            .get(&slot)
+            .copied()
+            .or_else(|| first_slot_position(step, slot));
+        if let Some(delta) = prev.and_then(|prev| cur_len.checked_sub(prev)) {
+            accepted.insert(slot, delta);
+        }
+    }
+    accepted
+}
+
+/// Updates `prev_lengths` with the committed per-slot lengths reported after `step`.
+fn record_slot_lengths(
+    step: &ReplayStep,
+    outputs: &StepOutputs,
+    prev_lengths: &mut BTreeMap<u32, u32>,
+) {
+    for (&slot_i32, &len) in step.columns.slots.iter().zip(&outputs.lengths) {
+        if let Ok(slot) = u32::try_from(slot_i32) {
+            prev_lengths.insert(slot, len);
+        }
+    }
+}
 
 /// A reference's logits rows by slot and absolute position: for each, every context the
 /// reference computed it in, with the row ([`placed_rows`]).
@@ -187,7 +366,11 @@ fn by_step_order<'a>(
     (plan, plan_scored): (&ReplayPlan, &[(usize, &ReplayStep)]),
     (ref_scored, candidate): (&[&'a StepOutputs], &'a SuiteOutputs),
     tally: &mut GateTally,
-    (step_works, row_tasks): (&mut Vec<StepWork>, &mut Vec<RowPair<'a>>),
+    (step_works, row_tasks, row_meta): (
+        &mut Vec<StepWork>,
+        &mut Vec<RowPair<'a>>,
+        &mut Vec<RowMeta>,
+    ),
 ) {
     let other_steps = "the predecessor's reference states no speculative decoding and replayed \
                        other steps than the target (another speculative configuration): update \
@@ -201,16 +384,26 @@ fn by_step_order<'a>(
         return;
     }
     let mut diverged = BTreeSet::new();
-    for (&(index, step), &kept) in plan_scored.iter().zip(ref_scored) {
-        let expected_rows = step.active_logits_rows(&plan.buckets[step.bucket]);
-        tally.expected_rows += expected_rows;
+    let mut prev_lengths = BTreeMap::new();
+    let mut scored_cursor = 0_usize;
+    for (index, step) in plan.steps.iter().enumerate() {
         let next = &candidate.steps[index];
+        if !step.scored {
+            record_slot_lengths(step, next, &mut prev_lengths);
+            continue;
+        }
+        let kept = ref_scored[scored_cursor];
+        scored_cursor += 1;
+        let bucket = &plan.buckets[step.bucket];
+        let expected_rows = step.active_logits_rows(bucket);
+        tally.expected_rows += expected_rows;
         if kept.rows != expected_rows {
             step_works.push(StepWork {
                 index,
                 label: other_steps.into(),
                 kind: StepKind::Malformed,
             });
+            record_slot_lengths(step, next, &mut prev_lengths);
             continue;
         }
         let valid_shape = expected_rows > 0
@@ -224,11 +417,14 @@ fn by_step_order<'a>(
                 label: step.label.clone(),
                 kind: StepKind::Malformed,
             });
+            record_slot_lengths(step, next, &mut prev_lengths);
             continue;
         }
         let width = kept.logits.len() / expected_rows;
 
-        let slots = step.logits_slots(&plan.buckets[step.bucket]);
+        let slots = step.logits_slots(bucket);
+        let coords = step_row_coords(step, bucket);
+        let accepted = step_slot_accepted_lengths(step, bucket, next, &prev_lengths);
         let compared = |row: usize| slots.get(row).is_none_or(|slot| !diverged.contains(slot));
         let rows: Vec<usize> = (0..kept.rows).filter(|&row| compared(row)).collect();
         tally.diverged_rows += kept.rows - rows.len();
@@ -238,6 +434,16 @@ fn by_step_order<'a>(
             let lo = row_idx * width;
             let hi = (row_idx + 1) * width;
             row_tasks.push((&kept.logits[lo..hi], &next.logits[lo..hi]));
+            let (slot, pos, t_in_stride) = coords
+                .get(row_idx)
+                .copied()
+                .unwrap_or_else(|| (slots.get(row_idx).copied().unwrap_or(0), 0, 0));
+            row_meta.push(RowMeta {
+                slot,
+                pos,
+                t_in_stride,
+                accepted_len: accepted.get(&slot).copied(),
+            });
         }
         step_works.push(StepWork {
             index,
@@ -275,6 +481,7 @@ fn by_step_order<'a>(
                 diverged.insert(*slot as u32);
             }
         }
+        record_slot_lengths(step, next, &mut prev_lengths);
     }
 }
 
@@ -450,6 +657,9 @@ pub(crate) struct GateTally {
     pub(crate) suite_mismatch: bool,
     pub(crate) poison_tampered_bytes: usize,
     pub(crate) poison_tampering: Option<PoisonTampering>,
+    /// Up to [`WORST_ROWS_KEEP`] distinct highest-JSD scored rows for refusal-only diagnostics.
+    #[serde(default)]
+    pub(crate) worst_rows: Vec<WorstRow>,
 }
 
 impl GateTally {
@@ -474,6 +684,7 @@ impl GateTally {
         let mut tally = Self::default();
         let mut step_works: Vec<StepWork> = Vec::new();
         let mut row_tasks: Vec<RowPair<'_>> = Vec::new();
+        let mut row_meta: Vec<RowMeta> = Vec::new();
         let plan_scored: Vec<(usize, &ReplayStep)> = plan
             .steps
             .iter()
@@ -530,7 +741,7 @@ impl GateTally {
                     (plan, &plan_scored),
                     (&ref_scored, candidate),
                     &mut tally,
-                    (&mut step_works, &mut row_tasks),
+                    (&mut step_works, &mut row_tasks, &mut row_meta),
                 );
                 continue;
             }
@@ -543,9 +754,18 @@ impl GateTally {
                 continue;
             };
 
-            for (ordinal, &(index, step)) in plan_scored.iter().enumerate() {
-                let active = step.active_logits_rows(&plan.buckets[step.bucket]);
+            let mut prev_lengths = BTreeMap::new();
+            let mut ordinal = 0_usize;
+            for (index, step) in plan.steps.iter().enumerate() {
                 let next = &candidate.steps[index];
+                if !step.scored {
+                    record_slot_lengths(step, next, &mut prev_lengths);
+                    continue;
+                }
+                let step_ordinal = ordinal;
+                ordinal += 1;
+                let bucket = &plan.buckets[step.bucket];
+                let active = step.active_logits_rows(bucket);
                 let valid_shape = active > 0
                     && next.rows == active
                     && next.places.len() == active
@@ -558,9 +778,12 @@ impl GateTally {
                         label: step.label.clone(),
                         kind: StepKind::Malformed,
                     });
+                    record_slot_lengths(step, next, &mut prev_lengths);
                     continue;
                 }
                 let width = next.logits.len() / active;
+                let coords = step_row_coords(step, bucket);
+                let accepted = step_slot_accepted_lengths(step, bucket, next, &prev_lengths);
 
                 // A row the reference computed at the same slot and position is expected; it is
                 // compared when the reference computed it in the same context, and diverged
@@ -573,15 +796,23 @@ impl GateTally {
                         continue;
                     };
                     tally.expected_rows += 1;
+                    let meta = RowMeta {
+                        slot: place.slot,
+                        pos: place.position,
+                        t_in_stride: coords.get(row).map_or(0, |&(_, _, t)| t),
+                        accepted_len: accepted.get(&place.slot).copied(),
+                    };
                     match kept.iter().find(|(context, _)| *context == place.context) {
                         Some(&(_, logits)) if logits.len() == width => {
                             let lo = row * width;
                             row_tasks.push((logits, &next.logits[lo..lo + width]));
+                            row_meta.push(meta);
                             compared += 1;
                         }
                         Some(_) => {
                             // The same prediction with logits of another width: malformed.
                             row_tasks.push((&[], &next.logits[row * width..(row + 1) * width]));
+                            row_meta.push(meta);
                             compared += 1;
                         }
                         None => tally.diverged_rows += 1,
@@ -599,7 +830,7 @@ impl GateTally {
                 // Draft mismatches, where the reference ran this very step (the same predictions
                 // in the same order) and its chosen tokens agree: a speculative deployment's
                 // proposals for the slots' next steps.
-                if let Some(kept) = ref_scored.get(ordinal)
+                if let Some(kept) = ref_scored.get(step_ordinal)
                     && kept.places == next.places
                     && kept.chosen == next.chosen
                 {
@@ -616,6 +847,7 @@ impl GateTally {
                         })
                         .sum::<usize>();
                 }
+                record_slot_lengths(step, next, &mut prev_lengths);
             }
         }
 
@@ -678,7 +910,10 @@ impl GateTally {
                 StepKind::Rows { start, len } => {
                     let mut step_max_js = 0.0_f64;
                     let mut step_non_finite = false;
-                    for &(rel, row) in &row_results[start..start + len] {
+                    for (&meta, &(rel, row)) in row_meta[start..start + len]
+                        .iter()
+                        .zip(&row_results[start..start + len])
+                    {
                         tally.l_inf = combine(tally.l_inf, rel);
                         match row {
                             Some(row) => {
@@ -686,11 +921,33 @@ impl GateTally {
                                 tally.l1.push(row.l1);
                                 tally.flips += usize::from(row.flipped);
                                 step_max_js = step_max_js.max(row.js);
+                                if tally.qualifies_worst_row(row.js) {
+                                    tally.note_worst_row(WorstRow {
+                                        step_label: step.label.clone(),
+                                        slot: meta.slot,
+                                        pos: meta.pos,
+                                        t_in_stride: meta.t_in_stride,
+                                        accepted_len: meta.accepted_len,
+                                        js: row.js,
+                                        l_inf: rel,
+                                        flipped: row.flipped,
+                                    });
+                                }
                             }
                             None => {
                                 tally.non_finite_rows += 1;
                                 tally.l_inf = f64::NAN;
                                 step_non_finite = true;
+                                tally.note_worst_row(WorstRow {
+                                    step_label: step.label.clone(),
+                                    slot: meta.slot,
+                                    pos: meta.pos,
+                                    t_in_stride: meta.t_in_stride,
+                                    accepted_len: meta.accepted_len,
+                                    js: f64::NAN,
+                                    l_inf: f64::NAN,
+                                    flipped: false,
+                                });
                             }
                         }
                     }
@@ -796,11 +1053,41 @@ impl GateTally {
         }
     }
 
+    fn qualifies_worst_row(&self, js: f64) -> bool {
+        js.is_nan()
+            || self.worst_rows.len() < WORST_ROWS_KEEP
+            || self
+                .worst_rows
+                .last()
+                .is_none_or(|tail| !tail.js.is_nan() && js > tail.js)
+    }
+
+    fn note_worst_row(&mut self, candidate: WorstRow) {
+        if let Some(existing) = self.worst_rows.iter_mut().find(|held| {
+            held.slot == candidate.slot
+                && held.pos == candidate.pos
+                && held.t_in_stride == candidate.t_in_stride
+                && held.step_label == candidate.step_label
+        }) {
+            if worst_row_order(&candidate, existing).is_lt() {
+                *existing = candidate;
+                self.worst_rows.sort_by(worst_row_order);
+            }
+            return;
+        }
+        self.worst_rows.push(candidate);
+        self.worst_rows.sort_by(worst_row_order);
+        self.worst_rows.truncate(WORST_ROWS_KEEP);
+    }
+
     /// Merges another host's tally in rank order.
     pub(crate) fn merge(&mut self, later: Self) {
         self.l_inf = combine(self.l_inf, later.l_inf);
         if let Some(step) = later.worst_step {
             self.note_step(step);
+        }
+        for row in later.worst_rows {
+            self.note_worst_row(row);
         }
         self.js.extend(later.js);
         self.l1.extend(later.l1);
@@ -880,23 +1167,28 @@ impl GateTally {
     /// Reduces a candidate-vs-`GoldenRef` tally into [`GateMetrics`] under `calibration` and
     /// `tolerance` (`alpha`).
     pub(crate) fn into_metrics(
-        self,
+        mut self,
         calibration: CalibrationBaseline,
         tolerance: f64,
     ) -> GateMetrics {
         let rows = self.js.len();
         let incomplete =
             rows == 0 || (self.expected_rows > 0 && rows + self.diverged_rows < self.expected_rows);
-        let (d_max, d_mean, l1_mean) =
+        let (d_max, d_mean, l1_mean, js_p50, js_p95) =
             if self.non_finite_rows > 0 || self.suite_mismatch || incomplete {
-                (f64::NAN, f64::NAN, f64::NAN)
+                (f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN)
             } else {
                 let count = rows as f64;
-                (
-                    self.js.iter().copied().fold(0.0, f64::max),
-                    self.js.iter().sum::<f64>() / count,
-                    self.l1.iter().sum::<f64>() / count,
-                )
+                let d_max = self.js.iter().copied().fold(0.0, f64::max);
+                let d_mean = self.js.iter().sum::<f64>() / count;
+                let l1_mean = self.l1.iter().sum::<f64>() / count;
+                let (js_p50, js_p95) = if d_max == 0.0 {
+                    (0.0, 0.0)
+                } else {
+                    self.js.sort_unstable_by(f64::total_cmp);
+                    (self.js[(rows - 1) / 2], self.js[((rows - 1) * 95) / 100])
+                };
+                (d_max, d_mean, l1_mean, js_p50, js_p95)
             };
         let max_bound =
             (tolerance * calibration.eps_nat_max.max(EPS_MIN_NATS)).min(CATASTROPHIC_JS_CAP);
@@ -923,6 +1215,42 @@ impl GateTally {
             poison_tampered_bytes: self.poison_tampered_bytes,
             poison_tampering: self.poison_tampering,
             worst_step: self.worst_step,
+            js_p50,
+            js_p95,
+            worst_rows: self.worst_rows,
+        }
+    }
+}
+
+/// Deterministic descending severity ordering for [`WorstRow`]: `NaN` first, then descending JSD,
+/// descending `l_inf`, and ascending `(slot, pos, t_in_stride, step_label)`.
+fn worst_row_order(a: &WorstRow, b: &WorstRow) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a.js.is_nan(), b.js.is_nan()) {
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        (true, true) => (a.slot, a.pos, a.t_in_stride, &a.step_label).cmp(&(
+            b.slot,
+            b.pos,
+            b.t_in_stride,
+            &b.step_label,
+        )),
+        (false, false) => {
+            b.js.total_cmp(&a.js)
+                .then_with(|| match (a.l_inf.is_nan(), b.l_inf.is_nan()) {
+                    (true, false) => Ordering::Less,
+                    (false, true) => Ordering::Greater,
+                    (true, true) => Ordering::Equal,
+                    (false, false) => b.l_inf.total_cmp(&a.l_inf),
+                })
+                .then_with(|| {
+                    (a.slot, a.pos, a.t_in_stride, &a.step_label).cmp(&(
+                        b.slot,
+                        b.pos,
+                        b.t_in_stride,
+                        &b.step_label,
+                    ))
+                })
         }
     }
 }

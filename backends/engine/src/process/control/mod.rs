@@ -2371,6 +2371,7 @@ mod tests {
                 poison_tampered_bytes,
                 poison_tampering: None,
                 worst_step: Some((0, "followup decode 3 of 1 (1@57)".to_owned(), 0.084237)),
+                ..GateMetrics::default()
             }),
             verdict: Verdict::Refused(if poison_tampered_bytes > 0 {
                 format!("poison_tampered_bytes {poison_tampered_bytes} > 0")
