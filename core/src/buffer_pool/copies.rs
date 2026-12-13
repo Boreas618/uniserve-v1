@@ -4052,7 +4052,12 @@ impl BufferPool {
                         Some(source) if source.client == client => {
                             Held::Shared(self.swap_source(source, cp.write))
                         }
-                        _ => Held::Private(cp.write),
+                        _ => {
+                            if cp.reads.len() > 0 && self.store.committed(cp.reads[0]) {
+                                self.set_block_committed(cp.write);
+                            }
+                            Held::Private(cp.write)
+                        }
                     };
                     self.attach_finished_held(client, owner, class, at, held);
                 }

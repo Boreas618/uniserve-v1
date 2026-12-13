@@ -449,6 +449,12 @@ pub enum Output {
         /// window passes it; a duplicate snapshot's cell names the group's block, whose content
         /// it holds.
         published: Vec<(usize, usize, BlockKey)>,
+        /// Private blocks (`(context, index)`) newly filled by this step while shared cache
+        /// publication is suppressed (`no_write` or `!publishing`) on a continuing request
+        /// (`!done`): they stay `Cell::Own` and never enter the shared prefix cache, yet their
+        /// bytes are finalized (`Request::Seal`) so pre-copy `Follow` and in-place `Take` can
+        /// read them.
+        sealed: Vec<(usize, usize)>,
         /// Cells the request no longer holds (`(context, index)`) whose pages the buffer pool
         /// holds for the request whatever it answers, which it releases.
         released: Vec<(usize, usize)>,
@@ -1176,6 +1182,7 @@ impl Clone for Output {
                 committed_pos,
                 done,
                 published,
+                sealed,
                 released,
                 dropped,
             } => Self::Committed {
@@ -1183,6 +1190,7 @@ impl Clone for Output {
                 committed_pos: *committed_pos,
                 done: *done,
                 published: published.clone(),
+                sealed: sealed.clone(),
                 released: released.clone(),
                 dropped: dropped.clone(),
             },

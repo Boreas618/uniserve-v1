@@ -157,6 +157,12 @@ fn fields(input: &Input) -> Option<Value> {
             key,
             ..
         } => json!({ "k": "commit", "o": owner(o.0), "c": class, "at": at, "key": key.hex() }),
+        Request::Seal {
+            owner: o,
+            class,
+            at,
+            ..
+        } => json!({ "k": "seal", "o": owner(o.0), "c": class, "at": at }),
         Request::Release {
             owner: o,
             class,

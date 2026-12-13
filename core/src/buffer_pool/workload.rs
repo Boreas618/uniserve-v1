@@ -401,7 +401,7 @@ impl BufferPool {
                     assert(blocks@.subrange(0, blocks@.len() as int) =~= blocks@);
                 }
             }
-            Deferred::Commit { block, .. } => {
+            Deferred::Commit { block, .. } | Deferred::Seal { block, .. } => {
                 self.disown_block(block);
                 proof {
                     self._ghost_commit = Ghost(held_dec(pre_gc, block, 1));
@@ -2041,6 +2041,28 @@ impl BufferPool {
                         Ok(None)
                     }
                 },
+            },
+            Request::Seal {
+                owner,
+                class,
+                at,
+                after,
+            } => match self.committed(queue, owner, class, at, &after) {
+                Err(cause) => Err(cause),
+                Ok(block) => {
+                    let seal = Deferred::Seal {
+                        queue,
+                        request: id,
+                        owner,
+                        class,
+                        at,
+                        block,
+                        rest: Vec::new(),
+                    };
+                    self.defer(queue.0, after, seal);
+                    self.notify_committed(queue.0, owner);
+                    Ok(None)
+                }
             },
             Request::Evict { .. }
             | Request::EvictHost { .. }

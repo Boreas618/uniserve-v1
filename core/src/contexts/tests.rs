@@ -2919,3 +2919,127 @@ fn adopted_duplicate_commit_counts_as_shared_holder_and_releases_on_preempt_and_
     assert_eq!(m.unheld_named_count(0, 0), 3);
     m.check().unwrap();
 }
+
+/// A non-publishing continuation (`no_write = true`) suppresses prefix-cache publication
+/// (`published` empty, catalogue untouched) while emitting `sealed` for every newly filled full
+/// private block on continuing steps, without duplicating already-filled blocks or emitting
+/// `sealed` when the request finishes (`done == true`).
+#[test]
+fn no_write_request_emits_sealed_for_newly_filled_blocks_without_publishing() {
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1, comp(1));
+    let r = match take(
+        &mut m,
+        Input::AddRequest(NewRequest {
+            home: 0,
+            prompt: vec![10, 20, 30, 40, 50],
+            inputs: Vec::new(),
+            salt: Vec::new(),
+            skip_reading_prefix_cache: true,
+            no_write: true,
+            chain: None,
+        }),
+    )
+    .as_slice()
+    {
+        [Output::Added { request }] => *request,
+        other => panic!("expected Added, got {other:?}"),
+    };
+    assert_eq!(admit_request(&mut m, r), (0, Vec::new()));
+
+    // Step 1 fills positions 0..4 (blocks 0 and 1): `published` is empty, `sealed` lists (0, 0)
+    // and (0, 1), and the shared catalogue remains empty.
+    let top = pick(&mut m, r, 4);
+    place(&mut m, r, top);
+    forward(&mut m, r, Vec::new());
+    match take(
+        &mut m,
+        Input::Commit {
+            request: r,
+            snapshots: Vec::new(),
+            adopted: Vec::new(),
+        },
+    )
+    .into_iter()
+    .next()
+    {
+        Some(Output::Committed {
+            committed_pos,
+            done,
+            published,
+            sealed,
+            ..
+        }) => {
+            assert_eq!(committed_pos, 4);
+            assert!(!done);
+            assert!(published.is_empty());
+            assert_eq!(sealed, vec![(0, 0), (0, 1)]);
+        }
+        other => panic!("expected Committed, got {other:?}"),
+    }
+    assert!(catalogue(&m, 0).is_empty());
+    assert_eq!(cell(&m, r, 0, 0), Cell::Own);
+    assert_eq!(cell(&m, r, 0, 1), Cell::Own);
+
+    // Step 2 commits position 5 (partial block 2): no new full block crosses a boundary, so
+    // `sealed` is empty and blocks 0..2 are not emitted again.
+    let top = pick(&mut m, r, 1);
+    place(&mut m, r, top);
+    forward(&mut m, r, vec![60]);
+    match take(
+        &mut m,
+        Input::Commit {
+            request: r,
+            snapshots: Vec::new(),
+            adopted: Vec::new(),
+        },
+    )
+    .into_iter()
+    .next()
+    {
+        Some(Output::Committed {
+            committed_pos,
+            done,
+            published,
+            sealed,
+            ..
+        }) => {
+            assert_eq!(committed_pos, 5);
+            assert!(!done);
+            assert!(published.is_empty());
+            assert!(sealed.is_empty());
+        }
+        other => panic!("expected Committed, got {other:?}"),
+    }
+
+    // Step 3 fills block 2 (position 6) and continues: `sealed` lists only `(0, 2)`.
+    let top = pick(&mut m, r, 1);
+    place(&mut m, r, top);
+    forward(&mut m, r, vec![70]);
+    match take(
+        &mut m,
+        Input::Commit {
+            request: r,
+            snapshots: Vec::new(),
+            adopted: Vec::new(),
+        },
+    )
+    .into_iter()
+    .next()
+    {
+        Some(Output::Committed {
+            committed_pos,
+            done,
+            published,
+            sealed,
+            ..
+        }) => {
+            assert_eq!(committed_pos, 6);
+            assert!(!done);
+            assert!(published.is_empty());
+            assert_eq!(sealed, vec![(0, 2)]);
+        }
+        other => panic!("expected Committed, got {other:?}"),
+    }
+    assert!(catalogue(&m, 0).is_empty());
+    m.check().unwrap();
+}

@@ -1759,7 +1759,8 @@ impl BufferPool {
                 0 <= gi < self.workload.groups.vals_spec().len()
                     && 0 <= di < (#[trigger] self.workload.groups.vals_spec()[gi]).deferred@.len()
                 ==> match (#[trigger] self.workload.groups.vals_spec()[gi].deferred@[di]).1 {
-                    Deferred::Commit { block, .. } => deferred_commits.dom_spec().contains(block),
+                    Deferred::Commit { block, .. }
+                    | Deferred::Seal { block, .. } => deferred_commits.dom_spec().contains(block),
                     _ => true,
                 },
         ensures
@@ -1773,7 +1774,8 @@ impl BufferPool {
                     0 <= gi < self.workload.groups.vals_spec().len()
                         && 0 <= di < (#[trigger] self.workload.groups.vals_spec()[gi]).deferred@.len()
                     ==> match (#[trigger] self.workload.groups.vals_spec()[gi].deferred@[di]).1 {
-                        Deferred::Commit { block, .. } => block != bid,
+                        Deferred::Commit { block, .. }
+                        | Deferred::Seal { block, .. } => block != bid,
                         _ => true,
                     },
             },
@@ -1787,7 +1789,8 @@ impl BufferPool {
                     0 <= gi < self.workload.groups.vals_spec().len()
                         && 0 <= di < (#[trigger] self.workload.groups.vals_spec()[gi]).deferred@.len()
                     ==> match (#[trigger] self.workload.groups.vals_spec()[gi].deferred@[di]).1 {
-                        Deferred::Commit { block, .. } => deferred_commits.dom_spec().contains(block),
+                        Deferred::Commit { block, .. }
+                        | Deferred::Seal { block, .. } => deferred_commits.dom_spec().contains(block),
                         _ => true,
                     },
                 0 <= i <= in_place@.len(),
@@ -1880,7 +1883,8 @@ impl BufferPool {
                     0 <= gi < self.workload.groups.vals_spec().len()
                         && 0 <= di < (#[trigger] self.workload.groups.vals_spec()[gi]).deferred@.len()
                     ==> match (#[trigger] self.workload.groups.vals_spec()[gi].deferred@[di]).1 {
-                        Deferred::Commit { block, .. } => deferred_commits.dom_spec().contains(block),
+                        Deferred::Commit { block, .. }
+                        | Deferred::Seal { block, .. } => deferred_commits.dom_spec().contains(block),
                         _ => true,
                     },
                 0 <= oi <= self.workload.owners.keys_spec().len(),
@@ -1907,7 +1911,8 @@ impl BufferPool {
                             0 <= gi < self.workload.groups.vals_spec().len()
                                 && 0 <= di < (#[trigger] self.workload.groups.vals_spec()[gi]).deferred@.len()
                             ==> match (#[trigger] self.workload.groups.vals_spec()[gi].deferred@[di]).1 {
-                                Deferred::Commit { block, .. } => deferred_commits.dom_spec().contains(block),
+                                Deferred::Commit { block, .. }
+                                | Deferred::Seal { block, .. } => deferred_commits.dom_spec().contains(block),
                                 _ => true,
                             },
                         0 <= c <= tables@.len(),
@@ -1931,7 +1936,8 @@ impl BufferPool {
                                 0 <= gi < self.workload.groups.vals_spec().len()
                                     && 0 <= di < (#[trigger] self.workload.groups.vals_spec()[gi]).deferred@.len()
                                 ==> match (#[trigger] self.workload.groups.vals_spec()[gi].deferred@[di]).1 {
-                                    Deferred::Commit { block, .. } => deferred_commits.dom_spec().contains(block),
+                                    Deferred::Commit { block, .. }
+                                    | Deferred::Seal { block, .. } => deferred_commits.dom_spec().contains(block),
                                     _ => true,
                                 },
                             0 <= k <= table@.len(),
@@ -5448,8 +5454,37 @@ impl BufferPool {
         }
     }
 
+    /// Whether `reads` is non-empty and every local source block it names holds finalized
+    /// (committed or shared) bytes.
+    fn reads_all_committed(&self, reads: &[BlockId]) -> bool
+        requires
+            self.inv(),
+    {
+        if reads.is_empty() {
+            return false;
+        }
+        let mut i: usize = 0;
+        while i < reads.len()
+            invariant
+                self.inv(),
+                0 <= i <= reads@.len(),
+            decreases reads@.len() - i,
+        {
+            let rb = reads[i];
+            if !self.store.committed(rb)
+                && self.store.cached(rb).is_none()
+                && self.handoffs.imported_source_key(rb).is_none()
+            {
+                return false;
+            }
+            i = i + 1;
+        }
+        true
+    }
+
     /// Mounts freshly copied private/live block `write_id` into `owner`'s table as `Held::Private`
-    /// and appends its stated pages to `runs`.
+    /// and appends its stated pages to `runs`. When `committed` is true, preserves `Block::committed`
+    /// so subsequent handovers (`Owners`, `Follow`, `Take`) can stream or adopt the full block.
     fn mount_imported_private_copy(
         &mut self,
         client: ClientId,
@@ -5457,6 +5492,7 @@ impl BufferPool {
         class: u8,
         at: u32,
         write_id: BlockId,
+        committed: bool,
         runs: &mut Vec<crate::storage::Page>,
     )
         requires
@@ -5490,6 +5526,9 @@ impl BufferPool {
                         == old(self).store.blocks@[b as int].unwrap().has_storage_spec()
                 },
     {
+        if committed {
+            self.set_block_committed(write_id);
+        }
         let stated = self.block_stated(write_id);
         let mut pi: usize = 0;
         while pi < stated.len()
@@ -5556,6 +5595,7 @@ impl BufferPool {
         (client, owner, class, at): (ClientId, OwnerId, u8, u32),
         write_id: BlockId,
         source_opt: Option<ImportSourceKey>,
+        committed: bool,
         runs: &mut Vec<crate::storage::Page>,
     )
         requires
@@ -5610,6 +5650,7 @@ impl BufferPool {
                 class,
                 at,
                 write_id,
+                committed,
                 runs,
             );
         }
@@ -5863,11 +5904,14 @@ impl BufferPool {
                                 assert(copy_list_priv_write_refs(copies@.subrange(0, ci as int), write_id) == 0);
                                 assert(held_at(self._ghost_priv@, write_id) >= 1);
                             }
+                            let committed = importing.follow
+                                || self.reads_all_committed(copies[ci].reads.as_slice());
                             let before = runs.len();
                             self.mount_imported_copy_slot(
                                 (client, importing.owner, class, at),
                                 write_id,
                                 source_opt,
+                                committed,
                                 &mut runs,
                             );
                             if runs.len() > before {

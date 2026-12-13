@@ -825,10 +825,11 @@ impl Scheduler {
             precopy_targets: Vec::new(),
             options_dirty: true,
         };
-        let states_admission = layout
+        let agreed_runtime = layout
             .versions()
-            .and_then(|offered| opened.agreed_version(offered))
-            .is_some_and(|agreed| agreed >= runtime::ADMISSION);
+            .and_then(|offered| opened.agreed_version(offered));
+        let states_admission = agreed_runtime.is_some_and(|agreed| agreed >= runtime::ADMISSION);
+        let can_seal = agreed_runtime.is_some_and(|agreed| agreed >= runtime::SEAL);
         let mut scheduler = Self {
             policy,
             requests: RequestRegistry::default(),
@@ -836,7 +837,7 @@ impl Scheduler {
             blocks: BlockTracker::new(kv_events),
             arenas,
             tier: TierState::new(hosted),
-            handoff: HandoffState::new(opened.transports.clone(), opened.session),
+            handoff: HandoffState::new(opened.transports.clone(), opened.session, can_seal),
             obs: Observability::new(output, published, store, probing),
             lifecycle: LifecycleState::default(),
             groups: workers,

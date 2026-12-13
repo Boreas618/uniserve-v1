@@ -2468,6 +2468,7 @@ fn stamped(request: &Request) -> bool {
         Request::Release { .. }
             | Request::Detach { .. }
             | Request::Commit { .. }
+            | Request::Seal { .. }
             | Request::Lend { .. }
             | Request::Replicate { .. }
             | Request::Finish { .. }

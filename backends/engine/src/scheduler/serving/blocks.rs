@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
 use hlse_core::Machine as _;
-use hlse_core::serving::{Input, Map, Publish, Reclaim, Release};
+use hlse_core::serving::{Input, Map, Publish, Reclaim, Release, Seal};
 use proto::request::RequestId;
 use storage::Key;
 use storage::runtime::{self, Completion, OwnerId};
@@ -162,6 +162,49 @@ impl Scheduler {
             return;
         }
         self.blocks.publishes.insert(publish, blocks);
+    }
+
+    /// `Seal`: finalizes newly filled private blocks of a non-publishing request (`no_write = true`
+    /// or `!publishing`) via `Request::Seal` so handover (`Owners`, `Follow`, `Take`) can stream or
+    /// adopt them without writing to the shared prefix cache.
+    pub(super) fn seal_blocks(&mut self, seal: Seal) {
+        if !self.handoff.can_seal {
+            return;
+        }
+        let id = seal.request();
+        let Some(owner) = self
+            .requests
+            .get(&id)
+            .and_then(|entry| entry.owner)
+            .map(|(owner, _)| owner)
+        else {
+            return;
+        };
+        let mut in_place = self.handoff.in_place.remove(&owner);
+        for (context, index) in seal.blocks() {
+            let Some(&class) = self.arenas.contexts.get(*context) else {
+                continue;
+            };
+            let at = self.position(class, *index);
+            // A block taken in place from a lent owner is already committed on the predecessor.
+            if in_place
+                .as_mut()
+                .is_some_and(|taken| taken.remove_pos(class, at))
+            {
+                continue;
+            }
+            self.pair.submit(runtime::Request::Seal {
+                owner,
+                class,
+                at,
+                after: Vec::new(),
+            });
+        }
+        if let Some(remaining) = in_place
+            && !remaining.is_empty()
+        {
+            self.handoff.in_place.insert(owner, remaining);
+        }
     }
 
     /// Increments the O(1) in-flight commit count for `key`.

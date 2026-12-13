@@ -10,7 +10,8 @@ use crate::{Error, Result};
 pub use hlse_core::storage::{
     ADMISSION, Cause, Class, Completion, Context, Demand, GROUPS, Group, GroupId, Groups,
     HostAttachment, Lender, Location, Medium, Open, Opened, OwnerId, Page, Region, Registers,
-    Request, RequestId, Segments, Stamps, TransportCode, VERSIONS, Versions, WireError, number,
+    Request, RequestId, SEAL, Segments, Stamps, TransportCode, VERSIONS, Versions, WireError,
+    number,
 };
 
 impl From<WireError> for Error {

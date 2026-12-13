@@ -333,7 +333,7 @@ impl Serving {
                 Some(CtxOutput::Picked { base, top, reserve, .. }) => {
                     drained.picked.push((base, top, reserve));
                 },
-                Some(CtxOutput::Committed { published, released, dropped, .. }) => {
+                Some(CtxOutput::Committed { published, sealed, released, dropped, .. }) => {
                     // Every block and snapshot the commit took goes to the pool's commit under
                     // its key, duplicates of blocks the group holds included: the pool keeps
                     // whichever copy it still holds, and a duplicate block stays the request's
@@ -341,6 +341,11 @@ impl Serving {
                     // for a block the pool may no longer hold.
                     if published.len() > 0 {
                         self.emit(Output::Publish(Publish { request: id, slot, group, blocks: published, tokens: None }));
+                    }
+                    // Private blocks newly filled while shared cache publication is suppressed
+                    // are sealed in place without entering the shared prefix cache.
+                    if sealed.len() > 0 {
+                        self.emit(Output::Seal(Seal { request: id, slot, group, blocks: sealed }));
                     }
                     // Only the cells whose pages the pool holds whatever it answers are released.
                     // The commit can land before the pool's answer to the request's unplaced

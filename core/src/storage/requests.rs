@@ -409,18 +409,29 @@ impl Request {
         }
     }
 
-    /// Appends the wire record of a session's admission (`Request::Admission`) under `id`.
+    /// Appends the wire record of a session's admission (`Request::Admission`) or private block
+    /// finalization (`Request::Seal`) under `id`.
     pub(super) fn encode_admission(&self, id: RequestId, record: &mut Vec<u8>)
         requires
             spec_request_wire_valid(*self),
-            matches!(*self, Self::Admission {.. }),
+            matches!(*self, Self::Admission {.. } | Self::Seal {.. }),
         ensures
             final(record)@ =~= old(record)@ + spec_encode_request(id, *self),
     {
         push_u64_le(record, id.0);
-        if let Self::Admission { open } = self {
-            record.push(33);
-            record.push(if *open { 1 } else { 0 });
+        match self {
+            Self::Admission { open } => {
+                record.push(33);
+                record.push(if *open { 1 } else { 0 });
+            }
+            Self::Seal { owner, class, at, after } => {
+                record.push(34);
+                push_u64_le(record, owner.0);
+                record.push(*class);
+                push_u32_le(record, *at);
+                push_stamps(record, after);
+            }
+            _ => {}
         }
     }
 
@@ -551,8 +562,44 @@ impl Request {
             | Self::Owners
             | Self::Take {.. }
             | Self::SwapOut {.. } => self.encode_part_d(id, record),
-            Self::Admission {.. } => self.encode_admission(id, record),
+            Self::Admission {.. } | Self::Seal {.. } => self.encode_admission(id, record),
         }
+    }
+
+    pub(super) fn decode_seal(
+        Ghost(id): Ghost<RequestId>,
+        reader: &mut Reader<'_>,
+    ) -> (res: Result<DecodedRequest, WireError>)
+        requires
+            old(reader).wf(),
+        ensures
+            final(reader).wf(),
+            final(reader).buf == old(reader).buf,
+            match res {
+                Ok(decoded) => decoded.spec_wire_valid()
+                    && spec_u64_to_le_bytes(id.0) + seq![34u8] + old(reader).rem()
+                        =~= decoded.spec_encode(id) + final(reader).rem(),
+                Err(_) => true,
+            },
+    {
+        let owner = OwnerId(reader.long()?);
+        let class = reader.byte()?;
+        let at = reader.word()?;
+        let ghost mid = reader.rem();
+        proof {
+            assert(old(reader).rem() =~= spec_u64_to_le_bytes(owner.0) + seq![class]
+                + spec_u32_to_le_bytes(at) + mid);
+        }
+        let after = reader.stamps()?;
+        proof {
+            assert(mid =~= spec_encode_stamps(after@) + reader.rem());
+        }
+        Ok(DecodedRequest::Ready(Self::Seal {
+            owner,
+            class,
+            at,
+            after,
+        }))
     }
 
     pub(super) fn decode_commit(
@@ -1549,11 +1596,13 @@ impl Request {
             Self::decode_reserved_swap(Ghost(id), &mut reader)?
         } else if tag == 33 {
             DecodedRequest::Ready(Self::Admission { open: reader.flag()? })
+        } else if tag == 34 {
+            Self::decode_seal(Ghost(id), &mut reader)?
         } else {
             return Err(wire_err_u8(
                 "request variant ",
                 tag,
-                " is of no version this build speaks (21 to 24)",
+                " is of no version this build speaks (21 to 25)",
             ));
         };
         reader.end()?;

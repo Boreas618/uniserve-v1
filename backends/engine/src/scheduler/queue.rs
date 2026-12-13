@@ -154,7 +154,7 @@ fn describe_request(request: &runtime::Request, allow_stamp: bool) -> EntryMeta 
         runtime::Request::Detach { owner, .. } => RequestKind::Detach { owner: owner.0 },
         runtime::Request::Release { .. } => RequestKind::Release,
         runtime::Request::Lend { .. } => RequestKind::Lend,
-        runtime::Request::Commit { .. } => RequestKind::Commit,
+        runtime::Request::Commit { .. } | runtime::Request::Seal { .. } => RequestKind::Commit,
         runtime::Request::Grow { .. } => RequestKind::Grow,
         runtime::Request::Evict { .. } => RequestKind::Evict,
         runtime::Request::SetTarget { .. } => RequestKind::SetTarget,
@@ -1690,6 +1690,7 @@ impl Pair {
             runtime::Request::Detach { .. }
             | runtime::Request::Release { .. }
             | runtime::Request::Commit { .. }
+            | runtime::Request::Seal { .. }
             | runtime::Request::Lend { .. }
             | runtime::Request::Reply { .. }
             | runtime::Request::Moved { .. }

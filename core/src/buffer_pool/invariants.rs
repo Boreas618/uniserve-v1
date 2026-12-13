@@ -499,6 +499,7 @@ pub(crate) open spec fn deferred_work_weight(work: Deferred) -> nat {
     match work {
         Deferred::Release { .. } => 1,
         Deferred::Commit { rest, .. } => 1 + rest@.len(),
+        Deferred::Seal { rest, .. } => 1 + rest@.len(),
         Deferred::Lend { rest, .. } => 1 + rest@.len(),
         Deferred::Finish { rest, .. } => 1 + rest@.len(),
         Deferred::Replicate { rest, .. } => 1 + rest@.len(),
@@ -666,7 +667,9 @@ pub(crate) open spec fn f_owner_refs(bid: BlockId) -> spec_fn(Owner) -> nat {
 pub(crate) open spec fn deferred_refs(w: Deferred, bid: BlockId) -> nat {
     match w {
         Deferred::Release { blocks } => bid_seq_count(blocks@, bid),
-        Deferred::Commit { block, .. } => if block == bid { 1nat } else { 0nat },
+        Deferred::Commit { block, .. } | Deferred::Seal { block, .. } => {
+            if block == bid { 1nat } else { 0nat }
+        },
         Deferred::Replicate { block, .. } => if block == bid { 1nat } else { 0nat },
         Deferred::Lend { .. } | Deferred::Finish { .. } => 0nat,
     }
@@ -1089,7 +1092,9 @@ pub(crate) open spec fn f_owner_shared_refs(bid: BlockId) -> spec_fn(Owner) -> n
 /// Deferred commit reference to `bid` in one `Deferred` work item.
 pub(crate) open spec fn deferred_commit_refs(d: Deferred, bid: BlockId) -> nat {
     match d {
-        Deferred::Commit { block, .. } => if block == bid { 1nat } else { 0nat },
+        Deferred::Commit { block, .. } | Deferred::Seal { block, .. } => {
+            if block == bid { 1nat } else { 0nat }
+        },
         _ => 0nat,
     }
 }
@@ -1608,7 +1613,8 @@ pub(crate) open spec fn deferred_item_wf(
     d: Deferred,
 ) -> bool {
     match d {
-        Deferred::Commit { queue, owner, class, at, block, .. } => {
+        Deferred::Commit { queue, owner, class, at, block, .. }
+        | Deferred::Seal { queue, owner, class, at, block, .. } => {
             &&& (block as int) < blocks.len()
             &&& blocks[block as int].is_some()
             &&& blocks[block as int].unwrap().valid.nonempty_spec()
@@ -2021,7 +2027,8 @@ pub(crate) proof fn lemma_owner_table_insert_commits(
         let d = post.workload.groups.vals_spec()[gi].deferred@[di].1;
         assert(deferred_item_wf(pre_owners, pre_owners_map, pre.store.blocks@, d));
         match d {
-            Deferred::Commit { queue, owner: oid, class: c2, at: at2, block: b2, .. } => {
+            Deferred::Commit { queue, owner: oid, class: c2, at: at2, block: b2, .. }
+            | Deferred::Seal { queue, owner: oid, class: c2, at: at2, block: b2, .. } => {
                 if seq_sum(post.workload.owners.vals_spec(), f_owner_priv_refs(b2)) > 0 {
                     // A deferred commit of `b2` is itself a commit reference to `b2`.
                     assert(block_roles_ok_fields(

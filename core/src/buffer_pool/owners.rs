@@ -920,7 +920,8 @@ impl BufferPool {
                         let d = self.workload.groups.vals_spec()[gi].deferred@[di].1;
                         assert(deferred_item_wf(pre_owners, pre_owners_map, self.store.blocks@, d));
                         match d {
-                            Deferred::Commit { queue, owner: oid, class: c2, at: at2, block: b2, .. } => {
+                            Deferred::Commit { queue, owner: oid, class: c2, at: at2, block: b2, .. }
+                            | Deferred::Seal { queue, owner: oid, class: c2, at: at2, block: b2, .. } => {
                                 if seq_sum(self.workload.owners.vals_spec(), f_owner_priv_refs(b2)) > 0 {
                                     assert(block_roles_ok_fields(
                                         self.store.cache.vals_spec(),
@@ -3301,7 +3302,8 @@ impl BufferPool {
                     let d = self.workload.groups.vals_spec()[gi].deferred@[di].1;
                     assert(deferred_item_wf(pre_owners, pre_owners_map, self.store.blocks@, d));
                     match d {
-                        Deferred::Commit { queue: dq, owner: oid, class: c2, at: at2, block: b2, .. } => {
+                        Deferred::Commit { queue: dq, owner: oid, class: c2, at: at2, block: b2, .. }
+                        | Deferred::Seal { queue: dq, owner: oid, class: c2, at: at2, block: b2, .. } => {
                             if seq_sum(self.workload.owners.vals_spec(), f_owner_priv_refs(b2)) > 0 {
                                 assert(block_roles_ok_fields(
                                     self.store.cache.vals_spec(),

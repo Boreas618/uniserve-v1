@@ -785,6 +785,8 @@ struct CommitEnv<'a> {
     /// The committed position past which the walk takes the blocks it hands the pool
     /// (`commit_from`); the committed positions `n` for a context it does not walk.
     from: usize,
+    /// The request's committed position before this step landed (`p.n`).
+    n: usize,
     kept: usize,
     suppress_publish: bool,
     _pre: Ghost<Contexts>,
@@ -796,6 +798,7 @@ struct CommitEnv<'a> {
 struct CommitOut {
     map: DenseMap<Key, Shared>,
     published: Vec<(usize, usize, BlockKey)>,
+    sealed: Vec<(usize, usize)>,
     released: Vec<(usize, usize)>,
     inserted: DenseMap<Key, ()>,
 }
@@ -1148,6 +1151,7 @@ impl Contexts {
         let mut out = CommitOut {
             map: DenseMap::new(),
             published: Vec::new(),
+            sealed: Vec::new(),
             released: Vec::new(),
             inserted: DenseMap::new(),
         };
@@ -1294,6 +1298,7 @@ impl Contexts {
                     computation,
                     b,
                     from: if decl.window == 0 && req.published < n { req.published } else { n },
+                    n,
                     kept,
                     suppress_publish,
                     _pre: Ghost(pre),
@@ -1322,6 +1327,7 @@ impl Contexts {
                     computation,
                     b,
                     from: n,
+                    n,
                     kept,
                     suppress_publish,
                     _pre: Ghost(pre),
@@ -1376,6 +1382,7 @@ impl Contexts {
         self.unheld_named.set_and_swap(g, &mut group.unheld);
         self.holders = Ghost(self.holders@.update(g as int, group.holders@));
         let published = out.published;
+        let sealed = if done { Vec::new() } else { out.sealed };
         let mut released = out.released;
 
         if done {
@@ -1608,6 +1615,7 @@ impl Contexts {
             committed_pos: kept,
             done,
             published,
+            sealed,
             released,
             dropped,
         });
@@ -2208,8 +2216,13 @@ proof fn lemma_commit_tail_count(
                     }
                 } else {
                     // Still reserved and not filled, filled by an earlier commit (a
-                    // duplicate), or filled by a request that writes nothing: it stays
-                    // private.
+                    // duplicate), or filled while publication is suppressed: it stays
+                    // private. Newly filled suppressed blocks are sealed privately so
+                    // pre-copy follow and in-place take can read their finalized bytes
+                    // without polluting the shared prefix cache.
+                    if suppress_publish && (k + 1) * b > env.n && (k + 1) * b <= kept {
+                        out.sealed.push((c, k));
+                    }
                     proof {
                         assert(!commit_full(pre, p, c as int, k as int));
                         lemma_map_at_advance(pre, p, snaps, m0, c as int, k as int, c as int, k as int + 1);

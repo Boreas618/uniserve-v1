@@ -999,7 +999,9 @@ fn check_groups(
         {
             match &deferred[d].1 {
                 Deferred::Release { blocks } => check_block_ids(blocks, block_table)?,
-                Deferred::Commit { block, .. } => check_block_id(*block, block_table)?,
+                Deferred::Commit { block, .. } | Deferred::Seal { block, .. } => {
+                    check_block_id(*block, block_table)?
+                }
                 Deferred::Replicate { block, .. } => check_block_id(*block, block_table)?,
                 Deferred::Lend { .. } | Deferred::Finish { .. } => {}
             }
@@ -3124,6 +3126,23 @@ impl BufferPool {
                         tokens: *tokens,
                         rest: rest.clone(),
                     },
+                    Deferred::Seal {
+                        queue,
+                        request,
+                        owner,
+                        class,
+                        at,
+                        block,
+                        rest,
+                    } => Deferred::Seal {
+                        queue: *queue,
+                        request: *request,
+                        owner: *owner,
+                        class: *class,
+                        at: *at,
+                        block: remap(*block)?,
+                        rest: rest.clone(),
+                    },
                     Deferred::Lend {
                         queue,
                         request,
@@ -3572,6 +3591,19 @@ impl Snapshot {
                  {format} cannot state"
             ));
         }
+        if format < TRANSFERS
+            && self.groups.iter().any(|(_, group)| {
+                group
+                    .deferred
+                    .iter()
+                    .any(|(_, work)| matches!(work, Deferred::Seal { .. }))
+            })
+        {
+            return Err(format!(
+                "a private block seal waits for a stamp, which an image of format {format} cannot \
+                 state"
+            ));
+        }
         if format < HELD_ENDS
             && self
                 .held_ends
@@ -3693,7 +3725,9 @@ impl Snapshot {
                             *bid = remap(*bid)?;
                         }
                     }
-                    Deferred::Commit { block, .. } | Deferred::Replicate { block, .. } => {
+                    Deferred::Commit { block, .. }
+                    | Deferred::Seal { block, .. }
+                    | Deferred::Replicate { block, .. } => {
                         *block = remap(*block)?;
                     }
                     Deferred::Lend { .. } | Deferred::Finish { .. } => {}

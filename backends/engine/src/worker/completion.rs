@@ -801,6 +801,20 @@ fn same_request_ignoring_stamps(lhs: &Request, rhs: &Request) -> bool {
                 ..
             } if a_o == b_o && a_c == b_c && a_at == b_at && a_k == b_k && a_t == b_t
         ),
+        Request::Seal {
+            owner: a_o,
+            class: a_c,
+            at: a_at,
+            ..
+        } => matches!(
+            rhs,
+            Request::Seal {
+                owner: b_o,
+                class: b_c,
+                at: b_at,
+                ..
+            } if a_o == b_o && a_c == b_c && a_at == b_at
+        ),
         Request::Lend {
             owner: a_o,
             lease: a_l,
@@ -867,6 +881,7 @@ fn stamps(request: &Request) -> Option<&storage::runtime::Stamps> {
         Request::Detach { after, .. }
         | Request::Release { after, .. }
         | Request::Commit { after, .. }
+        | Request::Seal { after, .. }
         | Request::Lend { after, .. }
         | Request::Replicate { after, .. }
         | Request::Moved { after, .. }
@@ -896,6 +911,7 @@ fn stamps_mut(request: &mut Request) -> Option<&mut storage::runtime::Stamps> {
         Request::Detach { after, .. }
         | Request::Release { after, .. }
         | Request::Commit { after, .. }
+        | Request::Seal { after, .. }
         | Request::Lend { after, .. }
         | Request::Replicate { after, .. }
         | Request::Moved { after, .. }
