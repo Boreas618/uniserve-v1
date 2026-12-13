@@ -574,8 +574,6 @@ pub enum Output {
 pub enum ExpandFlightId {
     /// Flight issued by the verified `DualExpandPolicy` state machine.
     Policy(u64),
-    /// Epoch-private `kv_rw` quota-growth flight issued while sibling `kv_ro` is shared.
-    PrivateQuota(u64),
 }
 
 /// What a kernel generation's graphs bound a scheduler's steps to (`Message::SetGraphs`): the

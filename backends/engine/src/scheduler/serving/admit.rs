@@ -1404,11 +1404,18 @@ impl Scheduler {
             self.answer_opened();
             return false;
         }
-        // Break a mutual shortage-wait stall before asking `Serving` for ready candidates.
+        // Break a mutual shortage-wait stall per DP group before asking `Serving` for ready
+        // candidates, so active traffic on another DP group never masks a stalled group.
         if self.serving.shortage_waiting() > 0 {
-            self.take(Input::ResolveShortageStall {
-                returning: self.returning(),
-            });
+            let returning_groups: Vec<u32> = (0..self.groups.len())
+                .filter(|&index| self.returning_for_group(index))
+                .map(|index| index as u32)
+                .collect();
+            let before = self.serving.shortage_waiting();
+            self.take(Input::ResolveShortageStall { returning_groups });
+            if self.serving.shortage_waiting() < before {
+                self.requests.mark_records_full_resync();
+            }
             self.perform();
         }
         let (active_requests, groups) = self.serving.candidates();

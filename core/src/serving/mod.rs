@@ -555,10 +555,11 @@ pub enum Input {
     /// Promotes placed deferred rows (`aside`) back into the open answer and launches them once
     /// ready.
     Rejoin,
-    /// Breaks a mutual shortage-wait stall when nothing is returning, no running request is
-    /// unparked and ready, and at least one parked holder shares its group with another live
-    /// request.
-    ResolveShortageStall { returning: bool },
+    /// Breaks a mutual shortage-wait stall per worker group: for each group not listed in
+    /// `returning_groups` where no running request is unparked and ready and at least one parked
+    /// holder shares its group with another live request, wakes that group's shortage-parked
+    /// requests.
+    ResolveShortageStall { returning_groups: Vec<GroupId> },
     /// Advances queued internal bulk catalogue/tier work (`Learned`, `Listed`, `Catalogued`,
     /// `ForgetTier`, `Migrated`, `Loaded`) by at most `budget.max(1)` items in FIFO order.
     StepPending { budget: usize },
@@ -763,11 +764,13 @@ pub struct Store {
     demote: bool,
 }
 
-/// The answer to [`Input::Reclaim`]: whether the pool may free the shared block.
+/// The answer to [`Input::Reclaim`]: whether the pool may free the shared block, and the worker
+/// group whose device copy was forgotten when granted.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Reclaim {
     block: usize,
     granted: bool,
+    group: Option<usize>,
 }
 
 /// What a request's client is told.
@@ -1362,6 +1365,10 @@ impl Reclaim {
 
     pub fn granted(&self) -> bool {
         self.granted
+    }
+
+    pub fn group(&self) -> Option<usize> {
+        self.group
     }
 }
 

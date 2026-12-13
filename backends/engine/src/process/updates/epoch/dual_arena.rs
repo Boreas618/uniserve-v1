@@ -2136,7 +2136,7 @@ mod tests {
                     target: rw_num,
                     donor: ro_num,
                     units: SEG_UNITS,
-                    flight_id: crate::scheduler::ExpandFlightId::PrivateQuota(1),
+                    flight_id: crate::scheduler::ExpandFlightId::Policy(1),
                 },
             )
             .unwrap();
@@ -2148,7 +2148,7 @@ mod tests {
                     msg,
                     Message::CancelExpand {
                         target,
-                        flight_id: crate::scheduler::ExpandFlightId::PrivateQuota(1),
+                        flight_id: crate::scheduler::ExpandFlightId::Policy(1),
                         ..
                     } if target == rw_num
                 ) {
@@ -2176,7 +2176,7 @@ mod tests {
                     target: rw_num,
                     donor: ro_num,
                     units: SEG_UNITS,
-                    flight_id: crate::scheduler::ExpandFlightId::PrivateQuota(2),
+                    flight_id: crate::scheduler::ExpandFlightId::Policy(2),
                 },
             );
             assert!(err.is_err());
@@ -2188,7 +2188,7 @@ mod tests {
                     msg,
                     Message::CancelExpand {
                         target,
-                        flight_id: crate::scheduler::ExpandFlightId::PrivateQuota(2),
+                        flight_id: crate::scheduler::ExpandFlightId::Policy(2),
                         ..
                     } if target == rw_num
                 ) {

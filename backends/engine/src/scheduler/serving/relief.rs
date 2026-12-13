@@ -871,7 +871,7 @@ impl Scheduler {
             growing,
             import_deadlock,
             alone,
-            returning: self.returning(),
+            returning: self.returning_for_group(index),
         });
         let mut lent: Vec<(RequestId, Places)> = plan
             .victims
@@ -996,7 +996,7 @@ impl Scheduler {
                     return;
                 }
             };
-            if alone && !growing && !self.returning() && !free_holds {
+            if alone && !growing && !self.returning_for_group(index) && !free_holds {
                 if decoding {
                     self.end_at_capacity(id);
                 } else {
@@ -1792,23 +1792,40 @@ impl Scheduler {
             .map_err(super::super::Error::Schedule)
     }
 
-    /// Whether room may still return to the scheduler's arenas: a batch is in flight, behind
-    /// which the pages a release gave up retire; the pool owes a response, a release's or a
-    /// placement's among them; an eviction was granted and has not reached the pool, as the
-    /// page reserve's wait behind the releases being stamped (`Pair::evicting`); or blocks the
-    /// pool kept wait to be evicted again ([`Scheduler::kept`]). Each ends: the batches return,
-    /// the pool answers, the evictions are written, the kept blocks' releases retire.
+    /// Whether room may still return to worker group `index`'s arenas: a batch is in flight or
+    /// queued on `index`; the pool owes a response to a non-follow request targeting `index`; an
+    /// eviction, move, empty carrier, kept-block retry, or eviction demotion targeting `index` is
+    /// still in flight. Scoped per DP group so active traffic on another DP group never masks a
+    /// shortage stall on `index`.
+    pub(super) fn returning_for_group(&self, index: usize) -> bool {
+        let Some(group) = self.groups.get(index) else {
+            return false;
+        };
+        let group_id = group.id();
+        let key_in_group = |key: &storage::Key| self.blocks.evicts.key_in_group(key, index);
+        group.in_flight > 0
+            || !group.queued.is_empty()
+            || self.pair.owes_for_group(group_id, key_in_group)
+            || self.pair.evicting_for_group(key_in_group)
+            || self.pair.has_moves_for_group(group_id)
+            || self
+                .control
+                .pending_carrier(u32::from(group_id.0))
+                .is_some()
+            || self.blocks.evicts.pending_evicts_for_group(index)
+            || self.blocks.evicts.kept_for_group(index)
+            || self.tier.eviction_demotes.iter().any(|key| {
+                self.tier
+                    .storing
+                    .get(key)
+                    .is_none_or(|storing| storing.bucket.group == group_id)
+            })
+    }
+
+    /// Whether room may still return to any worker group's arenas.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn returning(&self) -> bool {
-        self.groups
-            .iter()
-            .any(|group| group.in_flight > 0 || !group.queued.is_empty())
-            || self.pair.owes()
-            || self.pair.evicting()
-            || self.pair.has_moves()
-            || self.control.has_pending_carriers()
-            || !self.blocks.evicts.pending_evicts.is_empty()
-            || !self.blocks.evicts.kept.is_empty()
-            || !self.tier.eviction_demotes.is_empty()
+        (0..self.groups.len()).any(|index| self.returning_for_group(index))
     }
 
     /// Whether the free slots of group `index`'s arenas hold the pages of a `top`-position
