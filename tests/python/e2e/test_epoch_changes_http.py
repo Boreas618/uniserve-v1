@@ -825,10 +825,16 @@ def test_a_target_continues_a_request_from_its_predecessors_device_blocks(
         host_hits = _counters(server)["host_hits"]
         assert host_hits == counters["host_hits"], (host_hits, counters)
         streaming.join()
-        reference, reference_usage = _ask(server)
+        # Verify the predecessor's cached prompt survives on the committed
+        # target before `_ask(server)` runs a second full 16,384-token count:
+        # under BufferPool R4, duplicate commits remain private until the
+        # request ends, so 5 (CACHED_PROMPT) + 256 (streaming) + 257
+        # (reference) = 518 blocks exceeds the 3 GiB (512-block) cache
+        # capacity and legitimately LRU-evicts the oldest unheld prompt.
         cached_response, after = _found(
             server, lambda: _chat(server, CACHED_PROMPT)
         )
+        reference, reference_usage = _ask(server)
 
     assert len(streaming.tokens) > streaming.marked, (
         "the stream ended before the target served"
