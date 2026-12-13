@@ -2450,10 +2450,11 @@ fn detach_host_waits_for_in_flight_load_and_guards_load_room() {
         NonZeroU32::new(16).unwrap(),
         Vec::new(),
     ));
-    // `Pair::post` serializes `Request::Load` one at a time against the completion ring budget:
-    // first answer `Attach` to receive class 0's `Request::Load`, then reply `Shortage` so class
-    // 0 parks in `loading.short` and `Pair::post` immediately dispatches class 1's `Request::Load`.
+    // `Pair::post` may batch both `Request::Load`s together or dispatch class 1 after class 0
+    // completes: capture class 0 (and class 1 if already batched), then answer class 0 with
+    // `Shortage` so class 0 parks in `loading.short` while class 1 remains in flight.
     let mut load_0_id = None;
+    let mut load_1_id = None;
     for _ in 0..4 {
         sched.step();
         for (id, req) in drain_requests(&mut pool) {
@@ -2464,6 +2465,9 @@ fn detach_host_waits_for_in_flight_load_and_guards_load_room() {
                 PoolRequest::Load { class: 0, .. } => {
                     load_0_id = Some(id);
                 }
+                PoolRequest::Load { class: 1, .. } => {
+                    load_1_id = Some(id);
+                }
                 _ => {}
             }
         }
@@ -2473,8 +2477,8 @@ fn detach_host_waits_for_in_flight_load_and_guards_load_room() {
     }
     let load_0_id = load_0_id.expect("class-0 Request::Load submitted");
 
-    // Put class 0 into `loading.short` via `Completion::Shortage`; `Pair::post` now releases
-    // class 1's queued `Request::Load` in flight.
+    // Put class 0 into `loading.short` via `Completion::Shortage`; if class 1 was still queued,
+    // `Pair::post` now releases it in flight.
     push_completion(
         &mut pool,
         load_0_id,
@@ -2484,10 +2488,12 @@ fn detach_host_waits_for_in_flight_load_and_guards_load_room() {
         },
     );
     sched.step();
-    let load_1_id = drain_requests(&mut pool)
-        .into_iter()
-        .find_map(|(id, req)| matches!(req, PoolRequest::Load { class: 1, .. }).then_some(id))
-        .expect("class-1 Request::Load submitted after class-0 Shortage");
+    for (id, req) in drain_requests(&mut pool) {
+        if matches!(req, PoolRequest::Load { class: 1, .. }) {
+            load_1_id = Some(id);
+        }
+    }
+    let load_1_id = load_1_id.expect("class-1 Request::Load submitted");
     assert!(
         !sched.tier.loading.is_empty() && !sched.tier.loading[0].short.is_empty(),
         "class-0 load should wait in loading.short after Shortage"
@@ -4323,7 +4329,7 @@ fn cancel_expand_after_host_load_shortage_resubmits_stalled_loads() {
         NonZeroU32::new(16).unwrap(),
         Vec::new(),
     ));
-    let mut load_id = None;
+    let mut load_ids = Vec::new();
     for _ in 0..4 {
         sched.step();
         for (id, req) in drain_requests(&mut pool) {
@@ -4332,49 +4338,46 @@ fn cancel_expand_after_host_load_shortage_resubmits_stalled_loads() {
                     push_completion(&mut pool, id, Completion::Attached { slot: 0 });
                 }
                 PoolRequest::Load { class: 0, .. } => {
-                    load_id = Some(id);
+                    load_ids.push(id);
                 }
                 _ => {}
             }
         }
-        if load_id.is_some() {
+        if !load_ids.is_empty() {
             break;
         }
     }
-    let load_id = load_id.expect("initial host Request::Load submitted");
+    assert!(!load_ids.is_empty(), "initial host Request::Load submitted");
 
-    // Answer block 0's `Request::Load` with `Shortage`: `relieve` emits `ExpandArena` (target 0,
-    // donor 1), parks block 0 in `loading.short`, and `Pair::post` dispatches block 1's queued
-    // `Request::Load`. Answer block 1 with `Shortage` too so zero `Request::Load`s remain in
-    // flight (the exact stalled state where all loads await `load_room()`).
-    push_completion(
-        &mut pool,
-        load_id,
-        Completion::Shortage {
-            owner: None,
-            rollback_pages: Vec::new(),
-        },
-    );
-    sched.step();
-    if let Some(load_1_id) = drain_requests(&mut pool).into_iter().find_map(|(id, req)| {
-        matches!(
-            req,
-            PoolRequest::Load {
-                class: 0,
-                at: 1,
-                ..
-            }
-        )
-        .then_some(id)
-    }) {
+    // Answer every submitted class-0 `Request::Load` (whether batched together or dispatched
+    // sequentially) with `Shortage` so `relieve` emits `ExpandArena` (target 0, donor 1) and all
+    // blocks wait in `loading.short` with zero `Request::Load`s left in flight.
+    for id in load_ids {
         push_completion(
             &mut pool,
-            load_1_id,
+            id,
             Completion::Shortage {
                 owner: None,
                 rollback_pages: Vec::new(),
             },
         );
+    }
+    sched.step();
+    let more_loads: Vec<_> = drain_requests(&mut pool)
+        .into_iter()
+        .filter_map(|(id, req)| matches!(req, PoolRequest::Load { class: 0, .. }).then_some(id))
+        .collect();
+    if !more_loads.is_empty() {
+        for id in more_loads {
+            push_completion(
+                &mut pool,
+                id,
+                Completion::Shortage {
+                    owner: None,
+                    rollback_pages: Vec::new(),
+                },
+            );
+        }
         sched.step();
         let _ = drain_requests(&mut pool);
     }
@@ -7862,11 +7865,14 @@ fn dual_hold_shrink_with_preempted_sibling_parks_shortage_without_spin_and_wakes
     sched.pair.flush(sched.executor.as_ref());
     flush_stamped(&mut sched, &stamped);
     for (id, req) in drain_requests(&mut pool) {
-        if matches!(
-            req,
-            PoolRequest::Detach { .. } | PoolRequest::Release { .. }
-        ) {
-            push_completion(&mut pool, id, Completion::Freed { pages: Vec::new() });
+        match req {
+            PoolRequest::Detach { .. } | PoolRequest::Release { .. } => {
+                push_completion(&mut pool, id, Completion::Freed { pages: Vec::new() });
+            }
+            PoolRequest::Commit { .. } | PoolRequest::Seal { .. } => {
+                push_completion(&mut pool, id, Completion::Committed);
+            }
+            _ => {}
         }
     }
     sched.step();
