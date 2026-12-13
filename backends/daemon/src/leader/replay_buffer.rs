@@ -219,10 +219,13 @@ impl RecordedRow {
         }
     }
 
-    /// Cheap length signature `(kind_tag, prefix, step, followup)` matching what a replay computes.
+    /// Single-snapshot length signature `(kind_tag, prefix, step, followup)` matching what a
+    /// replay computes.
     ///
-    /// Two rows can share identical replay content only when their shapes match, so rows whose
-    /// shape is unique within a batch need zero backing-token reads during deduplication.
+    /// Reads `source.total_len()` at most once for `WalRowRef` so concurrent WAL token growth
+    /// during an in-flight request never produces inconsistent lengths between shape counting and
+    /// hashing. Two rows can share identical replay content only when their shapes match, so rows
+    /// whose snapshotted shape is unique within a batch need zero backing-token reads.
     fn content_shape(&self) -> (u8, usize, usize, usize) {
         let kind_tag = match self.kind() {
             ReplayKind::Prefill => 0,
@@ -239,22 +242,22 @@ impl RecordedRow {
                 let total = r.source.total_len();
                 let prefix = r.prefix_len.min(total);
                 let step_start = r.step_start.min(total);
-                let step = step_start.saturating_add(r.step_len).min(total) - step_start;
-                let followup = r.followup_len();
+                let step_end = step_start.saturating_add(r.step_len).min(total);
+                let step = step_end - step_start;
+                let followup = total.saturating_sub(step_end).min(MAX_FOLLOWUP_TOKENS);
                 (kind_tag, prefix, step, followup)
             }
         }
     }
 
-    /// Content SHA-256 of `(kind, prefix_tokens, step_tokens, followup_tokens)`, matching
-    /// `sanitizer::replay::hash_row`. Streams `WalRowRef` ranges in bounded chunks using `scratch`
-    /// so long-context rows never allocate a second copy of their prompt.
-    fn content_digest(&self, scratch: &mut Vec<u32>) -> [u8; 32] {
+    /// Content SHA-256 of `(kind, prefix_tokens, step_tokens, followup_tokens)` using the
+    /// single-snapshot lengths in `shape`, matching `sanitizer::replay::hash_row`. Streams
+    /// `WalRowRef` ranges in bounded chunks using `scratch` so long-context rows never allocate a
+    /// second copy of their prompt or re-read concurrently growing `source.total_len()`.
+    fn content_digest(&self, shape: (u8, usize, usize, usize), scratch: &mut Vec<u32>) -> [u8; 32] {
+        let (kind_tag, prefix_len, step_len, followup_len) = shape;
         let mut hasher = Sha256::new();
-        hasher.update([match self.kind() {
-            ReplayKind::Prefill => 0,
-            ReplayKind::Decode => 1,
-        }]);
+        hasher.update([kind_tag]);
         match self {
             Self::Owned(row) => {
                 for slice in [&row.prefix_tokens, &row.step_tokens, &row.followup_tokens] {
@@ -265,14 +268,13 @@ impl RecordedRow {
                 }
             }
             Self::Ref(r) => {
-                let step_end = r.step_start.saturating_add(r.step_len);
-                let followup_len = r.followup_len();
-                hash_source_range(&mut hasher, r.source.as_ref(), 0, r.prefix_len, scratch);
+                let step_end = r.step_start.saturating_add(step_len);
+                hash_source_range(&mut hasher, r.source.as_ref(), 0, prefix_len, scratch);
                 hash_source_range(
                     &mut hasher,
                     r.source.as_ref(),
                     r.step_start,
-                    r.step_len,
+                    step_len,
                     scratch,
                 );
                 hash_source_range(
@@ -296,19 +298,19 @@ fn hash_source_range(
     scratch: &mut Vec<u32>,
 ) {
     const CHUNK_TOKENS: usize = 4096;
-    let total = source.total_len();
-    let clamped_start = start.min(total);
-    let actual_len = clamped_start.saturating_add(len).min(total) - clamped_start;
-    hasher.update((actual_len as u64).to_le_bytes());
+    hasher.update((len as u64).to_le_bytes());
     let mut offset = 0usize;
-    while offset < actual_len {
-        let take = (actual_len - offset).min(CHUNK_TOKENS);
+    while offset < len {
+        let take = (len - offset).min(CHUNK_TOKENS);
         scratch.clear();
-        source.copy_range(clamped_start + offset, take, scratch);
+        source.copy_range(start.saturating_add(offset), take, scratch);
+        if scratch.is_empty() {
+            break;
+        }
         for &token in scratch.iter() {
             hasher.update(token.to_le_bytes());
         }
-        offset += take;
+        offset += scratch.len();
     }
 }
 
@@ -326,18 +328,22 @@ fn deduplicate_heterogeneous<'a>(eligible: &[&'a RecordedRow]) -> Vec<&'a Record
     if eligible.len() <= 1 {
         return eligible.to_vec();
     }
+    // Snapshot every row's shape once before counting so concurrently growing WAL backing logs
+    // cannot shift a row's key between pass 1 and pass 2.
+    let shapes: Vec<(u8, usize, usize, usize)> =
+        eligible.iter().map(|row| row.content_shape()).collect();
     let mut shape_counts: HashMap<(u8, usize, usize, usize), usize> =
-        HashMap::with_capacity(eligible.len());
-    for &row in eligible {
-        *shape_counts.entry(row.content_shape()).or_insert(0) += 1;
+        HashMap::with_capacity(shapes.len());
+    for &shape in &shapes {
+        *shape_counts.entry(shape).or_insert(0) += 1;
     }
 
     let mut seen_digests: HashSet<[u8; 32]> = HashSet::new();
     let mut scratch = Vec::new();
     let mut distinct = Vec::with_capacity(eligible.len());
-    for &row in eligible {
-        if shape_counts[&row.content_shape()] == 1
-            || seen_digests.insert(row.content_digest(&mut scratch))
+    for (&row, &shape) in eligible.iter().zip(&shapes) {
+        if shape_counts.get(&shape).copied().unwrap_or(0) <= 1
+            || seen_digests.insert(row.content_digest(shape, &mut scratch))
         {
             distinct.push(row);
         }
@@ -2518,5 +2524,71 @@ mod tests {
             .filter(|r| r.prefix_tokens.is_empty() && r.step_tokens == [50_572])
             .count();
         assert_eq!(probe_rows, 1);
+    }
+
+    #[test]
+    fn deduplicate_heterogeneous_handles_concurrently_growing_wal_sources() {
+        // Reproduces live in-flight WAL token growth between shape counting and deduplication:
+        // `total_len()` advances on every call (as a streaming request generates follow-up tokens).
+        // Single-snapshot shape capture must never panic with "no entry found for key".
+        struct GrowingSource {
+            tokens: Vec<u32>,
+            visible: AtomicUsize,
+        }
+        impl TokenRangeSource for GrowingSource {
+            fn total_len(&self) -> usize {
+                let prev = self.visible.fetch_add(1, Ordering::Relaxed);
+                prev.min(self.tokens.len())
+            }
+            fn copy_range(&self, start: usize, len: usize, out: &mut Vec<u32>) {
+                let end = start.saturating_add(len).min(self.tokens.len());
+                let start = start.min(end);
+                out.extend_from_slice(&self.tokens[start..end]);
+            }
+        }
+
+        let buf = ReplayBuffer::default();
+        for id in 1..=4_u64 {
+            let source = Arc::new(GrowingSource {
+                tokens: (0..20_u32).map(|k| (id as u32) * 100 + k).collect(),
+                visible: AtomicUsize::new(10),
+            });
+            buf.record_request_ref(WalRowRef {
+                request_id: id,
+                source,
+                prefix_len: 9,
+                step_start: 9,
+                step_len: 1,
+                seed: Some(id),
+                kind: ReplayKind::Decode,
+                has_multimodal: false,
+            });
+        }
+        for probe in 0..8_u64 {
+            let source = Arc::new(GrowingSource {
+                tokens: vec![50_572, 1, 2, 3, 4],
+                visible: AtomicUsize::new(1),
+            });
+            buf.record_request_ref(WalRowRef {
+                request_id: 100 + probe,
+                source,
+                prefix_len: 0,
+                step_start: 0,
+                step_len: 1,
+                seed: Some(probe),
+                kind: ReplayKind::Decode,
+                has_multimodal: false,
+            });
+        }
+        buf.flush();
+
+        let batches = buf.calibration_snapshot(&ReplayFilter::default());
+        assert_eq!(batches.len(), 1);
+        assert!(batches[0].rows.len() >= TARGET_CALIBRATION_ROWS);
+        assert!(
+            batches[0].rows.len() <= 5,
+            "duplicate growing probes must collapse rather than panic or flood: got {} rows",
+            batches[0].rows.len()
+        );
     }
 }
