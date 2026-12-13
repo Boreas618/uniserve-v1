@@ -1,8 +1,8 @@
 //! Diagnostic operator-level shadow comparison for sanitizer localization on [`Runtime`].
 //!
-//! Normal serving forwards check only `Compare::is_active()` (a single relaxed atomic load).
-//! When comparison is active, lock acquisition follows a strict total order:
-//! `Runtime` -> `Compare`.
+//! Normal serving forwards check only `Compare::is_active()` and `Compare::is_recording()` (two
+//! relaxed atomic loads). When comparison is active or a call is recorded, lock acquisition
+//! follows a strict total order: `Runtime` -> `Compare`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -26,6 +26,23 @@ pub(crate) struct Compare {
     active: AtomicBool,
     replaced: Mutex<Option<Weak<dyn Replaced>>>,
     scratch: Mutex<SavedBuffers>,
+    /// The calls a profile run is recording now, innermost last
+    /// ([`sanitizer::CompareHook::begin_recorded`]), with what comparing each takes so far.
+    recorded: Mutex<Vec<Recorded>>,
+    /// Whether `recorded` holds a call: what a host call checks, one relaxed load, before it adds
+    /// the read-backs it would make to the innermost one.
+    recording: AtomicBool,
+}
+
+/// What the comparison of a recorded call takes: `shadow`, the bytes its shadow outputs carve
+/// from the comparison region ([`::ops::comparison::bytes`]), and `read`, the most bytes one
+/// read-back this host makes in comparing it stages at once from the page-locked staging reserved
+/// for the diagnostic forward. Each read-back returns its staging before the next one carves, so
+/// the call's reads take their largest, not their sum.
+#[derive(Clone, Copy)]
+struct Recorded {
+    shadow: u64,
+    read: u64,
 }
 
 impl Compare {
@@ -38,6 +55,8 @@ impl Compare {
             active: AtomicBool::new(false),
             replaced: Mutex::new(replaced),
             scratch: Mutex::new((Vec::new(), Vec::new())),
+            recorded: Mutex::new(Vec::new()),
+            recording: AtomicBool::new(false),
         }
     }
 
@@ -53,11 +72,19 @@ impl Compare {
         lock(&self.replaced).clone()
     }
 
+    /// Whether a profile run is recording a call ([`Self::record_overwritten_field`]).
+    pub(crate) fn is_recording(&self) -> bool {
+        self.recording.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn clear(&self) {
         self.active.store(false, Ordering::Relaxed);
         let mut scratch = lock(&self.scratch);
         scratch.0.clear();
         scratch.1.clear();
+        // A call a trap unwound never ended its recording; the step that ran it is over.
+        lock(&self.recorded).clear();
+        self.recording.store(false, Ordering::Relaxed);
     }
 
     #[cfg(test)]
@@ -73,7 +100,11 @@ impl Compare {
     #[cfg(test)]
     pub(crate) fn is_clean(&self) -> bool {
         let scratch = lock(&self.scratch);
-        !self.is_active() && scratch.0.is_empty() && scratch.1.is_empty()
+        !self.is_active()
+            && !self.is_recording()
+            && scratch.0.is_empty()
+            && scratch.1.is_empty()
+            && lock(&self.recorded).is_empty()
     }
 
     fn upgrade_replaced(&self) -> Option<Arc<dyn Replaced>> {
@@ -95,6 +126,44 @@ impl Compare {
         active && (self.reruns() || self.has_replaced(key))
     }
 
+    /// Begins recording a call whose comparison takes `recorded` before it runs.
+    fn begin_recorded(&self, recorded: Recorded) {
+        lock(&self.recorded).push(recorded);
+        self.recording.store(true, Ordering::Relaxed);
+    }
+
+    /// Ends recording the innermost call being recorded, and returns what its comparison takes,
+    /// or `None` when no call is being recorded. The comparison of the call that encloses it is
+    /// active while this call runs, so it makes this call's read-backs too and its read covers
+    /// them.
+    fn end_recorded(&self) -> Option<Recorded> {
+        let mut recorded = lock(&self.recorded);
+        let ended = recorded.pop()?;
+        match recorded.last_mut() {
+            Some(outer) => outer.read = outer.read.max(ended.read),
+            None => self.recording.store(false, Ordering::Relaxed),
+        }
+        Some(ended)
+    }
+
+    /// Adds to the innermost call being recorded the read-backs [`Self::save_overwritten_field`]
+    /// makes when the call's comparison lends it the field whose page columns are `pages`,
+    /// `kept` and `token_pages`: each column, read one after another.
+    pub(super) fn record_overwritten_field(
+        &self,
+        (pages, kept, token_pages): (&Tensor, &Tensor, Option<&Tensor>),
+    ) {
+        let read = [Some(pages), Some(kept), token_pages]
+            .into_iter()
+            .flatten()
+            .map(column_bytes)
+            .max()
+            .unwrap_or(0);
+        if let Some(call) = lock(&self.recorded).last_mut() {
+            call.read = call.read.max(read);
+        }
+    }
+
     pub(super) fn save_overwritten_field(
         &self,
         overwritten: &[Overwritten],
@@ -111,18 +180,18 @@ impl Compare {
             .ok_or_else(|| format!("field `{name}`: a state of no whole-byte elements"))?;
         let arena_bytes = (arena.elem_count() * element) as u64;
         let state_bytes = (elements * element) as u64;
+        let stream = ::ops::comparison::current()
+            .map(|(_, stream)| stream)
+            .ok_or_else(|| format!("field `{name}`: a comparison lends no stream"))?;
         let mut held = Vec::new();
         for column in [Some(pages), Some(kept), token_pages].into_iter().flatten() {
             held.extend(
-                named_pages(column, state_bytes, arena_bytes)
+                named_pages(column, state_bytes, arena_bytes, &stream)
                     .map_err(|error| format!("field `{name}`: {error}"))?,
             );
         }
         held.sort_unstable();
         held.dedup();
-        let stream = ::ops::comparison::current()
-            .map(|(_, stream)| stream)
-            .ok_or_else(|| format!("field `{name}`: a comparison lends no stream"))?;
         let snapshot = page_snapshot(arena, &held, elements, &stream)
             .map_err(|error| format!("field `{name}`: keeping the states: {error}"))?;
         lock(&self.scratch).1.push((arena.clone(), held, snapshot));
@@ -408,19 +477,24 @@ impl sanitizer::CompareHook for SanitizerCompare {
         ::ops::recording()
     }
 
-    fn shadow_bytes(
+    fn begin_recorded(
         &mut self,
         handles: &Handles<ObjectEntry>,
         key: &str,
         arguments: &[Argument],
         written: &[u32],
-    ) -> u64 {
+    ) {
         let runtime = lock(&self.runtime);
-        shadow_bytes(&runtime, handles, (key, arguments), written)
+        let measured = measure(&runtime, handles, (key, arguments), written);
+        self.compare.begin_recorded(measured);
     }
 
-    fn end_recorded(&mut self, _key: &str, path: &str, shadow: u64) -> Result<(), String> {
-        ::ops::end_call(path, ::ops::PACKAGE, shadow).map_err(|error| error.to_string())
+    fn end_recorded(&mut self, _key: &str, path: &str) -> Result<(), String> {
+        let Recorded { shadow, read } = self
+            .compare
+            .end_recorded()
+            .ok_or_else(|| format!("the call at `{path}` ends a recording it never began"))?;
+        ::ops::end_call(path, ::ops::PACKAGE, (shadow, read)).map_err(|error| error.to_string())
     }
 
     fn compares(&mut self, key: &str) -> bool {
@@ -512,16 +586,26 @@ pub(crate) fn parts(
     Ok(written.iter().copied().zip(spans).collect())
 }
 
-fn shadow_bytes(
+/// What the comparison of the call at `key` over `arguments` writing `written` takes, measured
+/// before the call runs from the shapes of its arguments, as [`Compare::lend_module`] lends it:
+/// the shadow outputs of what it writes, and, of its read-backs, the operands its spans read
+/// ([`::ops::comparison::spans_read_bytes`]) and the slots of each index plane it writes whose
+/// rows no span states ([`plane_spans`]), read one after another. The page columns of a field the
+/// call asks for while it runs join it then ([`Compare::record_overwritten_field`]).
+fn measure(
     runtime: &Runtime,
     handles: &Handles<ObjectEntry>,
     (key, arguments): (&str, &[Argument]),
     written: &[u32],
-) -> u64 {
-    let bounds: Vec<(u32, u64)> = match module_extents(runtime, handles, key, arguments) {
-        Ok(Some((tensors, extents))) => tensors.into_iter().zip(extents.bounds()).collect(),
-        Ok(None) | Err(_) => Vec::new(),
-    };
+) -> Recorded {
+    let (bounds, mut read): (Vec<(u32, u64)>, u64) =
+        match module_extents(runtime, handles, key, arguments) {
+            Ok(Some((tensors, extents))) => (
+                tensors.into_iter().zip(extents.bounds()).collect(),
+                ::ops::comparison::spans_read_bytes(&*extents),
+            ),
+            Ok(None) | Err(_) => (Vec::new(), 0),
+        };
     let stated = |handle: u32| {
         bounds
             .iter()
@@ -534,11 +618,17 @@ fn shadow_bytes(
         let (elements, dtype, bound) = match slot_ref(handles, handle) {
             Some(Slot::Declared { shape, dtype }) => (shape.iter().product(), *dtype, None),
             _ => match runtime.tensor(handles, handle) {
-                Ok(tensor) => (
-                    tensor.elem_count(),
-                    tensor.dtype(),
-                    stated(handle).or_else(|| plane_bound(runtime, handles, handle, tensor)),
-                ),
+                Ok(tensor) => {
+                    let bound = stated(handle);
+                    if bound.is_none() {
+                        read = read.max(plane_read(runtime, handles, handle, tensor));
+                    }
+                    (
+                        tensor.elem_count(),
+                        tensor.dtype(),
+                        bound.or_else(|| plane_bound(runtime, handles, handle, tensor)),
+                    )
+                }
                 Err(_) => continue,
             },
         };
@@ -546,7 +636,10 @@ fn shadow_bytes(
             lent.push((elements as u64 * width, bound));
         }
     }
-    ::ops::comparison::bytes(lent)
+    Recorded {
+        shadow: ::ops::comparison::bytes(lent),
+        read,
+    }
 }
 
 fn page_copies(
@@ -612,10 +705,13 @@ fn state_elements(
         .ok_or_else(|| format!("tensor {present} is the half of no context keeping `{field}`"))
 }
 
-fn named_pages(column: &Tensor, bytes: u64, arena_bytes: u64) -> Result<Vec<u64>, String> {
-    let mut pages: Vec<u64> = column
-        .to_device(&Device::Cpu)
-        .and_then(|column| column.to_vec1::<i64>())
+fn named_pages(
+    column: &Tensor,
+    bytes: u64,
+    arena_bytes: u64,
+    stream: &platform::Stream,
+) -> Result<Vec<u64>, String> {
+    let mut pages: Vec<u64> = read_column(column, stream)
         .map_err(|error| format!("reading the pages: {error}"))?
         .into_iter()
         .filter_map(|page| u64::try_from(page).ok())
@@ -653,27 +749,47 @@ fn page_scatter(
     Ok(())
 }
 
+/// The page-locked bytes [`read_column`] stages to read `column`: its `i64` elements, and none
+/// for a column in host memory, which is read where it is.
+fn column_bytes(column: &Tensor) -> u64 {
+    match column.device() {
+        Device::Cpu => 0,
+        _ => (column.elem_count() * std::mem::size_of::<i64>()) as u64,
+    }
+}
+
+/// Reads `column`, a column of `i64`, behind the work `stream` holds. A column on the device,
+/// which must be contiguous, is copied through [`column_bytes`] of the page-locked memory the
+/// process reserved before it compares ([`platform::copy_to_host_reserved`]), never growing it, so
+/// a host call makes no driver call; the copy returns that memory once it is done.
+fn read_column(column: &Tensor, stream: &platform::Stream) -> Result<Vec<i64>, String> {
+    if matches!(column.device(), Device::Cpu) {
+        return column.to_vec1::<i64>().map_err(|error| error.to_string());
+    }
+    if column.dtype() != DType::I64 || !column.is_contiguous() {
+        return Err(format!(
+            "a column of {:?} elements that is not a contiguous column of i64",
+            column.dtype()
+        ));
+    }
+    let mut host = vec![0_i64; column.elem_count()];
+    if host.is_empty() {
+        return Ok(host);
+    }
+    let from = tensor_span(column, 0, column_bytes(column))?;
+    platform::copy_to_host_reserved(bytemuck::cast_slice_mut(&mut host), &from, stream)
+        .map_err(|error| error.to_string())?;
+    Ok(host)
+}
+
 fn active_plane_slots(
     slots: &Tensor,
     ratio: usize,
     total_rows: usize,
     stream: &platform::Stream,
 ) -> Result<Vec<usize>, String> {
-    let count = slots.elem_count();
-    if count == 0 {
-        return Ok(Vec::new());
-    }
-    let raw: Vec<i64> = if !matches!(slots.device(), Device::Cpu) {
-        let mut host = vec![0_i64; count];
-        let from = tensor_span(slots, 0, (count * std::mem::size_of::<i64>()) as u64)?;
-        platform::copy_to_host(bytemuck::cast_slice_mut(&mut host), &from, stream)
-            .map_err(|error| error.to_string())?;
-        host
-    } else {
-        slots
-            .to_vec1::<i64>()
-            .map_err(|error| format!("reading index_keys slots: {error}"))?
-    };
+    let raw =
+        read_column(slots, stream).map_err(|error| format!("reading index_keys slots: {error}"))?;
 
     let step = ratio.max(1);
     let mut unique: Vec<usize> = raw
@@ -739,6 +855,14 @@ fn module_extents(
     Ok(Some((written, extents)))
 }
 
+/// The elements of one row of `plane`, a tensor a call writes, when its comparison lends only the
+/// rows its index plane's slots name ([`plane_spans`]): a contiguous tensor of rows that are not
+/// empty.
+fn plane_row(plane: &Tensor) -> Option<usize> {
+    let row_elems = *plane.dims().last()?;
+    (plane.is_contiguous() && row_elems > 0).then_some(row_elems)
+}
+
 fn plane_bound(
     runtime: &Runtime,
     handles: &Handles<ObjectEntry>,
@@ -746,10 +870,23 @@ fn plane_bound(
     plane: &Tensor,
 ) -> Option<u64> {
     let (slots, _) = runtime.index_plane(handles, handle)?;
-    let row_elems = *plane.dims().last()?;
+    let row_elems = plane_row(plane)?;
     let width = ::ops::abi::bytes(plane.dtype())?;
-    (plane.is_contiguous() && row_elems > 0)
-        .then(|| slots.elem_count() as u64 * row_elems as u64 * width)
+    Some(slots.elem_count() as u64 * row_elems as u64 * width)
+}
+
+/// The page-locked bytes the comparison of a call writing `plane` at `handle` stages to read the
+/// slots of the plane's rows ([`plane_spans`]): none for a tensor that is no index plane.
+fn plane_read(
+    runtime: &Runtime,
+    handles: &Handles<ObjectEntry>,
+    handle: u32,
+    plane: &Tensor,
+) -> u64 {
+    match runtime.index_plane(handles, handle) {
+        Some((slots, _)) if plane_row(plane).is_some() => column_bytes(slots),
+        _ => 0,
+    }
 }
 
 fn plane_spans(
@@ -762,12 +899,9 @@ fn plane_spans(
     let Some((slots, ratio)) = runtime.index_plane(handles, handle).cloned() else {
         return Ok(None);
     };
-    let Some(&row_elems) = plane.dims().last() else {
+    let Some(row_elems) = plane_row(plane) else {
         return Ok(None);
     };
-    if !plane.is_contiguous() || row_elems == 0 {
-        return Ok(None);
-    }
     let width = ::ops::abi::bytes(plane.dtype())
         .ok_or_else(|| format!("plane dtype {:?} has no whole-byte width", plane.dtype()))?;
     let row_bytes = row_elems as u64 * width;

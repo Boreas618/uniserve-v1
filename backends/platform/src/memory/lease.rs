@@ -25,9 +25,12 @@
 use std::any::Any;
 use std::fmt;
 use std::marker::PhantomData;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
-use crate::{DeviceAllocation, DevicePtr, DeviceRange, Error, PinnedBuffer, Point, Result, Stream};
+use crate::{
+    Background, DeviceAllocation, DeviceId, DevicePtr, DeviceRange, Error, PinnedBuffer, Point,
+    Result, Stream, lock,
+};
 
 /// The owner a lease shares.
 type Owner = Arc<dyn Any + Send + Sync>;
@@ -151,6 +154,35 @@ impl CopyDst {
             _owner: self.owner,
         }
     }
+
+    /// Merges two adjacent contiguous destinations `[A, B)` and `[B, C)` sharing the same backing
+    /// owner, memory kind, and [`crate::regions`] `PermissionMap` region into `[A, C)`.
+    pub(crate) fn merge_contiguous(&self, next: &Self) -> Option<Self> {
+        if !Arc::ptr_eq(&self.owner, &next.owner) || self.memory != next.memory {
+            return None;
+        }
+        let self_region = crate::regions::lookup(self.address());
+        if self_region != crate::regions::lookup(next.address()) {
+            return None;
+        }
+        let end = self.address().checked_add(self.bytes())?;
+        if end != next.address() {
+            return None;
+        }
+        let combined = self.range.bytes().checked_add(next.range.bytes())?;
+        let merged_end = self.address().checked_add(combined as u64)?;
+        if let Some((start, bytes, _)) = self_region
+            && merged_end > start.saturating_add(bytes)
+        {
+            return None;
+        }
+        Some(Self {
+            traced: self.traced.clone(),
+            owner: Arc::clone(&self.owner),
+            range: DeviceRange::new(self.range.ptr(), combined),
+            memory: self.memory,
+        })
+    }
 }
 
 impl fmt::Debug for CopyDst {
@@ -271,10 +303,11 @@ impl<A: Access> Lease<A> {
 
     fn narrow_impl(&self, address: u64, bytes: u64, trace_direct: bool) -> Result<Self> {
         let base = self.range.ptr().address();
-        let in_bounds = address >= base
-            && address
-                .checked_add(bytes)
-                .is_some_and(|end| end <= base + self.bytes());
+        let limit = base
+            .checked_add(self.bytes())
+            .ok_or_else(|| Error::invalid("a lease's range past the address space"))?;
+        let in_bounds =
+            address >= base && address.checked_add(bytes).is_some_and(|end| end <= limit);
         if !in_bounds {
             return Err(Error::invalid(format!(
                 "{bytes} bytes at {address:#x} lie outside the lease of {} bytes at {base:#x}",
@@ -602,7 +635,7 @@ impl sealed::EventState for Recording {
             Ok(point) => crate::reclaim::park(vec![point], leases),
             Err(_) => {
                 let stream = self.stream.clone();
-                crate::reclaim::defer(move || {
+                crate::reclaim::defer(move |_background| {
                     let waited = stream.synchronize();
                     // The leases return only once the work was observed ended; a failed wait
                     // leaves its end unknowable, and they are quarantined for the process's life.
@@ -1061,13 +1094,19 @@ struct Backing {
 /// team or pool allocator): every minted [`Lease`] then transitively keeps that backing alive
 /// even if the lender or its outer owner is dropped while leases are still live, making
 /// use-after-free unrepresentable without permanently leaking memory once the last lease drops.
-pub struct Lender(Arc<Backing>);
+pub struct Lender {
+    backing: Arc<Backing>,
+    /// When bound to a [`crate::regions::Region`], identifies `(device, region_id)` so
+    /// [`Lender::drained`] produces a [`Drained`] proof tied to that exact region.
+    region: Option<(DeviceId, u64)>,
+}
 
 impl fmt::Debug for Lender {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("Lender")
-            .field("leases", &(Arc::strong_count(&self.0) - 1))
+            .field("leases", &(Arc::strong_count(&self.backing) - 1))
+            .field("region", &self.region)
             .finish()
     }
 }
@@ -1078,17 +1117,126 @@ impl Default for Lender {
     }
 }
 
-/// The completion that no lease of an owner's memory is held: every lease it lent was dropped
-/// and returned, the reclaimer having returned those parked behind points the device had not
-/// passed. Only a lender whose lease count has reached zero ([`Lender::drained`]) can construct
-/// one, so neither callers outside this crate nor arbitrary code inside it can forge a drained
-/// proof without draining the lender:
+/// The completion that no lease of a specific mapped [`crate::regions::Region`] is held: every
+/// lease its single bound lender lent was dropped and returned, the reclaimer having returned
+/// those parked behind points the device had not passed (or no lender was ever bound to the
+/// region before it was closed for unmapping).
+///
+/// Neither callers outside this crate nor arbitrary code inside it can forge a drained proof or
+/// apply one region's proof to another region:
 ///
 /// ```compile_fail,E0423
 /// let drained = platform::Drained(());
 /// ```
 #[derive(Debug)]
-pub struct Drained(());
+pub struct Drained {
+    device: DeviceId,
+    region: u64,
+}
+
+impl Drained {
+    pub(crate) fn device(&self) -> DeviceId {
+        self.device
+    }
+
+    pub(crate) fn region(&self) -> u64 {
+        self.region
+    }
+}
+
+/// Single-shot lease guard paired 1-to-1 with a [`crate::regions::Region`] at `Region::map` time.
+///
+/// Guarantees that at most one active [`Lender`] (and its minted [`Lease`]s) can ever exist for
+/// that region at a time, and observes when zero leases remain so [`Region::retire_and_unmap`]
+/// produces a genuine [`Drained`] proof bound to `(device, region)` rather than bypassing drain.
+pub(crate) struct RegionLeaseGuard {
+    device: DeviceId,
+    region: u64,
+    state: Mutex<RegionLeaseState>,
+}
+
+enum RegionLeaseState {
+    /// No [`Lender`] was ever bound to this region.
+    Unlent,
+    /// A single [`Lender`] was bound; every [`Lease`] and the lender itself hold `Arc<Backing>`.
+    Bound(Weak<Backing>),
+    /// The region was observed drained and closed against any future lender binding.
+    Closed,
+}
+
+impl RegionLeaseGuard {
+    pub(crate) fn new(device: DeviceId, region: u64) -> Arc<Self> {
+        Arc::new(Self {
+            device,
+            region,
+            state: Mutex::new(RegionLeaseState::Unlent),
+        })
+    }
+
+    /// Binds a [`Lender`] to this region while keeping `backing` alive for the lender and every
+    /// [`Lease`] it mints.
+    ///
+    /// Fails if an active lender or any lease from a prior lender is still alive, or if the
+    /// region has already been observed drained.
+    pub(crate) fn bind_lender<T: Any + Send + Sync>(&self, backing: T) -> Result<Lender> {
+        let mut state = lock(&self.state);
+        match &*state {
+            RegionLeaseState::Unlent => {}
+            RegionLeaseState::Bound(weak) if weak.strong_count() == 0 => {}
+            RegionLeaseState::Bound(weak) => {
+                return Err(Error::Leased {
+                    what: "region lender",
+                    leases: weak.strong_count(),
+                });
+            }
+            RegionLeaseState::Closed => {
+                return Err(Error::invalid("cannot bind a lender to a drained region"));
+            }
+        }
+        let lender = Lender::for_region(self.device, self.region, backing);
+        *state = RegionLeaseState::Bound(Arc::downgrade(&lender.backing));
+        Ok(lender)
+    }
+
+    /// Observes that zero leases of this region remain and closes it against future lender
+    /// bindings, returning a [`Drained`] proof bound to `(device, region)`.
+    ///
+    /// - If no lender was ever bound (`Unlent`), transitions to `Closed` immediately.
+    /// - If a lender was bound (`Bound(weak)`), transitions to `Closed` only when
+    ///   `weak.strong_count() == 0`.
+    /// - Never blocks on the reclaimer (this runs on `Drop` and synchronous rollback paths without
+    ///   a [`Background`] capability); refuses with [`Error::Leased`] if the bound lender or any
+    ///   lease (including one still parked on the reclaimer) remains alive. Callers holding a
+    ///   [`Background`] capability that need to wait for deferred releases use [`Lender::drained`].
+    pub(crate) fn observe_drained(&self) -> Result<Drained> {
+        let mut state = lock(&self.state);
+        match &*state {
+            RegionLeaseState::Unlent => {
+                *state = RegionLeaseState::Closed;
+                Ok(Drained {
+                    device: self.device,
+                    region: self.region,
+                })
+            }
+            RegionLeaseState::Bound(weak) => {
+                let remaining = weak.strong_count();
+                if remaining == 0 {
+                    *state = RegionLeaseState::Closed;
+                    Ok(Drained {
+                        device: self.device,
+                        region: self.region,
+                    })
+                } else {
+                    Err(Error::Leased {
+                        what: "region",
+                        leases: remaining,
+                    })
+                }
+            }
+            RegionLeaseState::Closed => Err(Error::invalid("region was already observed drained")),
+        }
+    }
+}
 
 impl Lender {
     /// A lender of no lease yet.
@@ -1106,9 +1254,21 @@ impl Lender {
     /// let _ = platform::Lender::keeping(Rc::new(0u8));
     /// ```
     pub fn keeping<T: Any + Send + Sync>(backing: T) -> Self {
-        Self(Arc::new(Backing {
-            _value: Box::new(backing),
-        }))
+        Self {
+            backing: Arc::new(Backing {
+                _value: Box::new(backing),
+            }),
+            region: None,
+        }
+    }
+
+    fn for_region<T: Any + Send + Sync>(device: DeviceId, region: u64, backing: T) -> Self {
+        Self {
+            backing: Arc::new(Backing {
+                _value: Box::new(backing),
+            }),
+            region: Some((device, region)),
+        }
     }
 
     /// A lease of `range`, which this lender's owner lends.
@@ -1119,7 +1279,7 @@ impl Lender {
     /// them to any other use until [`Lender::idle`] states that no lease of it is held.
     pub unsafe fn lease(&self, range: DeviceRange) -> Lease {
         // SAFETY: forwarded from the caller, whose release asks `idle` first.
-        unsafe { Lease::new(Arc::clone(&self.0), range) }
+        unsafe { Lease::new(Arc::clone(&self.backing), range) }
     }
 
     /// A lease of `range`, device memory that other ranks read and write too (a communicator's
@@ -1132,7 +1292,7 @@ impl Lender {
     /// As [`Lender::lease`].
     pub unsafe fn lease_symmetric(&self, range: DeviceRange) -> Lease {
         // SAFETY: forwarded from the caller, whose release asks `idle` first.
-        let mut lease = unsafe { Lease::new(Arc::clone(&self.0), range) };
+        let mut lease = unsafe { Lease::new(Arc::clone(&self.backing), range) };
         lease.symmetric = true;
         lease
     }
@@ -1151,7 +1311,7 @@ impl Lender {
     pub unsafe fn lease_foreign(&self, pointer: *mut std::ffi::c_void, bytes: usize) -> Lease {
         let range = DeviceRange::new(DevicePtr::from_address(pointer as u64), bytes);
         // SAFETY: forwarded from the caller, whose release asks `idle` first.
-        unsafe { Lease::new(Arc::clone(&self.0), range) }
+        unsafe { Lease::new(Arc::clone(&self.backing), range) }
     }
 
     /// Whether no lease of this lender is held, once every lease dropped so far was returned: a
@@ -1161,20 +1321,27 @@ impl Lender {
     /// # Errors
     ///
     /// [`crate::reclaim::flush`]'s: the reclaimer thread exited, or a deferred release failed.
-    pub fn idle(&self) -> Result<bool> {
-        crate::reclaim::flush()?;
+    pub fn idle(&self, background: &Background) -> Result<bool> {
+        crate::reclaim::flush(background)?;
         Ok(self.leases() == 0)
     }
 
-    /// The completion that no lease of this lender is held, once every lease dropped so far was
-    /// returned (as [`Lender::idle`]): what an owner gives the region permission map to unmap the
-    /// memory it lends ([`Drained`]). `None` while a lease is held.
+    /// The completion that no lease of this region-bound lender is held, once every lease dropped
+    /// so far was returned (as [`Lender::idle`]): what an owner gives the region permission map
+    /// to unmap the memory it lends ([`Drained`]). `None` while a lease is held.
     ///
     /// # Errors
     ///
-    /// As [`Lender::idle`].
-    pub fn drained(&self) -> Result<Option<Drained>> {
-        Ok(self.idle()?.then_some(Drained(())))
+    /// [`Error::InvalidArgument`] if this lender is not bound to a mapped region (e.g., created
+    /// with [`Lender::new`] or [`Lender::keeping`] instead of [`crate::Buffer::lender_keeping`]);
+    /// otherwise as [`Lender::idle`].
+    pub fn drained(&self, background: &Background) -> Result<Option<Drained>> {
+        let Some((device, region)) = self.region else {
+            return Err(Error::invalid(
+                "a lender not bound to a mapped region cannot mint a Drained proof",
+            ));
+        };
+        Ok(self.idle(background)?.then_some(Drained { device, region }))
     }
 
     /// As [`Lender::idle`], as the precondition of the release of `what`.
@@ -1182,8 +1349,8 @@ impl Lender {
     /// # Errors
     ///
     /// [`Error::Leased`] while a lease is held; as [`Lender::idle`].
-    pub fn require_idle(&self, what: &'static str) -> Result<()> {
-        match self.idle()? {
+    pub fn require_idle(&self, background: &Background, what: &'static str) -> Result<()> {
+        match self.idle(background)? {
             true => Ok(()),
             false => Err(Error::Leased {
                 what,
@@ -1194,7 +1361,7 @@ impl Lender {
 
     /// The leases of this lender held now, without waiting for those being returned.
     pub fn leases(&self) -> usize {
-        Arc::strong_count(&self.0) - 1
+        Arc::strong_count(&self.backing) - 1
     }
 }
 
@@ -1258,17 +1425,19 @@ mod tests {
     /// A lender is idle once every lease it made was dropped.
     #[test]
     fn a_lender_is_idle_once_its_leases_are_gone() {
-        let lender = Lender::new();
-        let range = DeviceRange::new(DevicePtr::from_address(0x3000), 64);
-        // SAFETY: nothing reads the range; the test only checks the lender's count.
-        let lease = unsafe { lender.lease(range) };
-        let narrowed = lease.narrow(0x3000, 16).unwrap();
-        assert_eq!(lender.leases(), 2);
+        crate::background::run(crate::Admission::Immediate, |background| {
+            let lender = Lender::new();
+            let range = DeviceRange::new(DevicePtr::from_address(0x3000), 64);
+            // SAFETY: nothing reads the range; the test only checks the lender's count.
+            let lease = unsafe { lender.lease(range) };
+            let narrowed = lease.narrow(0x3000, 16).unwrap();
+            assert_eq!(lender.leases(), 2);
 
-        drop(lease);
-        assert_eq!(lender.leases(), 1);
-        drop(narrowed);
-        assert!(lender.idle().unwrap());
+            drop(lease);
+            assert_eq!(lender.leases(), 1);
+            drop(narrowed);
+            assert!(lender.idle(background).unwrap());
+        })
     }
 
     /// A lease of a symmetric buffer states it, and so does every lease narrowed or sliced from
@@ -1409,28 +1578,55 @@ mod tests {
         Ok(())
     }
 
-    /// `Drained` is minted exclusively by `Lender::drained()` once every active `Lease` has been
-    /// dropped and reclaimed; while any lease remains held, `drained()` returns `None`.
+    /// `Drained` is minted exclusively by a region-bound `Lender::drained()` once every active
+    /// `Lease` has been dropped and reclaimed; unbound lenders cannot forge `Drained`, and while
+    /// any lease remains held, `drained()` returns `None`.
     #[test]
     fn drained_proof_is_minted_only_after_all_leases_drop() -> Result<()> {
+        crate::background::run(crate::Admission::Immediate, |background| {
+            let unbound = Lender::new();
+            assert!(
+                unbound.drained(background).is_err(),
+                "unbound lender must not mint a region Drained proof"
+            );
+
+            let guard = RegionLeaseGuard::new(DeviceId(0), 7);
+            let lender = guard.bind_lender(())?;
+            assert!(
+                guard.bind_lender(()).is_err(),
+                "cannot bind a second lender while the first is live"
+            );
+            let drained = lender
+                .drained(background)?
+                .expect("idle region-bound lender");
+            assert_eq!(drained.device(), DeviceId(0));
+            assert_eq!(drained.region(), 7);
+
+            let range = DeviceRange::new(DevicePtr::from_address(0x4000), 128);
+            // SAFETY: synthetic address used strictly to verify Lender/Lease/Drained refcounting.
+            let lease_a = unsafe { lender.lease(range) };
+            let lease_b = lease_a.clone();
+            assert_eq!(lender.leases(), 2);
+            assert!(lender.drained(background)?.is_none());
+
+            drop(lease_a);
+            assert_eq!(lender.leases(), 1);
+            assert!(lender.drained(background)?.is_none());
+
+            drop(lease_b);
+            assert_eq!(lender.leases(), 0);
+            assert!(lender.drained(background)?.is_some());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn narrow_rejects_overflowing_lease_end() {
         let lender = Lender::new();
-        assert!(lender.drained()?.is_some());
-
-        let range = DeviceRange::new(DevicePtr::from_address(0x4000), 128);
-        // SAFETY: synthetic address used strictly to verify Lender/Lease/Drained refcounting.
-        let lease_a = unsafe { lender.lease(range) };
-        let lease_b = lease_a.clone();
-        assert_eq!(lender.leases(), 2);
-        assert!(lender.drained()?.is_none());
-
-        drop(lease_a);
-        assert_eq!(lender.leases(), 1);
-        assert!(lender.drained()?.is_none());
-
-        drop(lease_b);
-        assert_eq!(lender.leases(), 0);
-        assert!(lender.drained()?.is_some());
-        Ok(())
+        let range = DeviceRange::new(DevicePtr::from_address(u64::MAX - 15), 32);
+        // SAFETY: synthetic address used strictly to test checked arithmetic in narrow_impl.
+        let lease = unsafe { lender.lease(range) };
+        assert!(lease.slice(0, 16).is_err());
     }
 
     /// A reservation lease keeps its owner alive across clones and reservation narrowings, refuses
@@ -1552,7 +1748,7 @@ mod tests {
 
         // 4. Shrinking `ImmutableArena` (`ro_held: 1 -> 0`) unmaps segment 0 and later remaps it
         //    while `reservation`, `graph_view_k`, and `graph_view_v` remain live: 0 refusals.
-        seg0_region.release_owned().expect("release seg0");
+        seg0_region.retire_and_unmap().expect("release seg0");
         trace::release(Range::Address(base));
         trace::unmap(Range::Address(base));
 
@@ -1647,11 +1843,11 @@ mod tests {
             "expected unmap Rule::Leased, got {leased_err:?}"
         );
         drop(direct_narrow);
-        direct_region.release_owned().expect("release direct");
+        direct_region.retire_and_unmap().expect("release direct");
 
         // Clean teardown of remapped seg0 while graph views still outlive it.
         seg0_remapped
-            .release_owned()
+            .retire_and_unmap()
             .expect("release remapped seg0");
         trace::release(Range::Address(base));
         trace::unmap(Range::Address(base));

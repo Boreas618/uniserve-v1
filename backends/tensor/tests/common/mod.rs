@@ -348,34 +348,4 @@ impl BackendStorage for HostStorage {
             .conv2d(layout, cpu(kernel)?, kernel_layout, params)?;
         Ok(self.on_same_device(storage))
     }
-
-    fn avg_pool2d(
-        &self,
-        layout: &Layout,
-        kernel_size: (usize, usize),
-        stride: (usize, usize),
-    ) -> Result<Box<dyn BackendStorage>> {
-        let storage = self.storage.avg_pool2d(layout, kernel_size, stride)?;
-        Ok(self.on_same_device(storage))
-    }
-
-    fn max_pool2d(
-        &self,
-        layout: &Layout,
-        kernel_size: (usize, usize),
-        stride: (usize, usize),
-    ) -> Result<Box<dyn BackendStorage>> {
-        let storage = self.storage.max_pool2d(layout, kernel_size, stride)?;
-        Ok(self.on_same_device(storage))
-    }
-
-    fn upsample_nearest2d(
-        &self,
-        layout: &Layout,
-        height: usize,
-        width: usize,
-    ) -> Result<Box<dyn BackendStorage>> {
-        let storage = self.storage.upsample_nearest2d(layout, height, width)?;
-        Ok(self.on_same_device(storage))
-    }
 }

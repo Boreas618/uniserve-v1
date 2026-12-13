@@ -18,9 +18,6 @@ use super::super::Scheduler;
 use super::Loading;
 use super::reserve::Places;
 
-/// The fewest unheld blocks a shortage's relief lends the schedule's `preempt`.
-const RELIEF_WINDOW: usize = 64;
-
 /// One page size of a shortage's record (`Scheduler::record_shortage`): its arena and page
 /// bytes, the step's pages and those with the next step's beside them, the built-in
 /// allocator's vacancy for it, and the pages the allocator places now and after its moves.
@@ -56,6 +53,22 @@ impl std::fmt::Debug for ShortSize<'_> {
             .field("after_moves", &self.after_moves)
             .finish()
     }
+}
+
+/// Collected candidate cache blocks and their per-size page footprints for one shortage wave.
+struct ReliefBlocks {
+    entries: Vec<(usize, Block)>,
+    pages: HashMap<usize, Places>,
+}
+
+/// Borrowed inputs for applying a shortage wave's schedule-chosen victims.
+struct ReliefApply<'a> {
+    lack: &'a Places,
+    target: &'a Places,
+    loads: &'a HashMap<RequestId, (Places, bool)>,
+    lent: &'a [(RequestId, Places)],
+    ids: &'a [usize],
+    block_pages: &'a HashMap<usize, Places>,
 }
 
 /// The bytes [`Scheduler::holds_alone`] describes each arena at.
@@ -203,7 +216,7 @@ impl Scheduler {
         //    Query each distinct `(page_bytes, align)` in its own `room_readonly` call: inside a
         //    single `room_readonly` call, multiple rooms on the same `arena` share `Promised` free
         //    cells serially, so passing `enough: u64::MAX` for multiple page shapes on a shared
-        //    hybrid arena (e.g. KV + GDN/Mamba state) would let the first shape claim every free
+        //    hybrid arena (e.g. KV + recurrent state) would let the first shape claim every free
         //    cell and starve later shapes to 0. Joint byte conservation across all shapes is
         //    already bounded by `joint_byte_blocks` above.
         if size_shapes.is_empty() {
@@ -321,24 +334,18 @@ impl Scheduler {
         Ok(slot_blocks)
     }
 
-    /// Where context `context` (of class `class`) of a request on `group` keeps its pages and how
-    /// many it takes, as [`Scheduler::needs`] counts them for a request that writes the cache:
-    /// `(arena, bytes of one block, blocks taken whatever the length, most blocks it grows to)`.
-    /// An appended context takes no fixed block and grows with the request, to its window's blocks
-    /// and one more when it has a window (`u64::MAX` when it has none); an overwritten context
-    /// takes its live page, its checkpoint and one per step in flight, and does not grow. `None`
-    /// for a context the group keeps no pages of.
-    fn context_pages(
+    /// Authoritative fixed and maximum appended block bounds `(fixed, max_appended)` for `context`
+    /// of class `class` on `group`, parameterized by whether the request `writes` the prefix cache.
+    fn context_block_bounds(
         &self,
         group: &super::super::WorkerGroup,
         context: usize,
         class: u8,
-    ) -> Option<(u32, u64, u64, u64)> {
+        writes: bool,
+    ) -> Option<(u64, u64)> {
         let shape = self.arenas.layout_classes.get(usize::from(class))?;
-        let &region = group.regions(class).first()?;
-        let bytes = self.class_block_bytes(class);
         let block = self.arenas.block_size.max(1);
-        let (fixed, most) = match shape.context {
+        let bounds = match shape.context {
             Some(runtime::Context::Appended { .. }) => {
                 let window = self.arenas.windows.get(context).copied().unwrap_or(0);
                 if window == 0 {
@@ -347,9 +354,27 @@ impl Scheduler {
                     (0, (window.div_ceil(block) + 1) as u64)
                 }
             }
-            Some(runtime::Context::Overwritten) => (2 + group.capacity.call_window as u64, 0),
+            Some(runtime::Context::Overwritten) if writes => {
+                (2 + group.capacity.call_window as u64, 0)
+            }
+            Some(runtime::Context::Overwritten) => (2, 0),
             None => (0, 0),
         };
+        Some(bounds)
+    }
+
+    /// Where context `context` (of class `class`) of a request on `group` keeps its pages and how
+    /// many it takes, as [`Scheduler::needs`] counts them for a request that writes the cache:
+    /// `(arena, bytes of one block, blocks taken whatever the length, most blocks it grows to)`.
+    fn context_pages(
+        &self,
+        group: &super::super::WorkerGroup,
+        context: usize,
+        class: u8,
+    ) -> Option<(u32, u64, u64, u64)> {
+        let &region = group.regions(class).first()?;
+        let bytes = self.class_block_bytes(class);
+        let (fixed, most) = self.context_block_bounds(group, context, class, true)?;
         Some((self.arena(region), bytes, fixed, most))
     }
 
@@ -592,41 +617,9 @@ impl Scheduler {
 
         // In dual-arena mode (`[rw, ro]`), request expansion from the shared free pool or donor
         // arena whenever `rw` runs short of the target pages before preempting running requests.
-        let unheld_bytes: u64 = self
-            .arenas
-            .contexts
-            .iter()
-            .enumerate()
-            .filter_map(|(ctx, &class)| {
-                let count = self.evictable_unheld_named_count(index, ctx) as u64;
-                let bytes = self.class_block_bytes(class);
-                (bytes > 0).then_some(count.saturating_mul(bytes))
-            })
-            .fold(0, u64::saturating_add);
-        for (arena, bytes) in target.bytes() {
-            if let Some((rw, ro)) = self.dual_pair(arena)
-                && arena == rw
-            {
-                let free_pool = match self.free_pool_bytes(rw, ro) {
-                    Ok(bytes) => bytes,
-                    Err(error) => {
-                        self.fail(error);
-                        return;
-                    }
-                };
-                let can_grow_private = match self.can_grow_mutable_under_shared_ro(rw) {
-                    Ok(v) => v,
-                    Err(error) => {
-                        self.fail(error);
-                        return;
-                    }
-                };
-                let (ro_held, ro_size) = self.allocator.usage(ro);
-                let ro_reclaimable = ro_size.saturating_sub(ro_held).saturating_add(unheld_bytes);
-                if free_pool > 0 || (ro_size > 0 && ro_reclaimable > 0) || can_grow_private {
-                    self.request_arena_expansion(rw, bytes, 0);
-                }
-            }
+        if let Err(error) = self.expand_dual_mutable_for_shortage(index, &target) {
+            self.fail(error);
+            return;
         }
 
         // While this epoch takes requests over from a leaving epoch, the bytes a growing step
@@ -666,35 +659,13 @@ impl Scheduler {
                 (request, (placed, loading.yielding))
             })
             .collect();
-        // The prefilling requests of the group whose prompt its arenas do not hold even alone at
-        // the bytes they hold now: a request the relief counts as oversized.
-        let prefilling: Vec<(RequestId, usize, bool)> = self
-            .requests
-            .homes
-            .iter()
-            .filter(|&(_, &home)| home == index)
-            .filter_map(|(&request, _)| {
-                let view = self.serving.view(request)?;
-                let writes = self
-                    .requests
-                    .get(&request)
-                    .is_none_or(|entry| entry.binding.writes);
-                (view.computed < view.prompt).then_some((request, view.prompt, writes))
-            })
-            .collect();
-        let mut oversized_prompts = HashSet::new();
-        for (request, prompt, writes) in prefilling {
-            match self.holds_alone(index, prompt, writes, Extent::Now) {
-                Ok(true) => {}
-                Ok(false) => {
-                    oversized_prompts.insert(request);
-                }
-                Err(error) => {
-                    self.fail(error);
-                    return;
-                }
+        let oversized_prompts = match self.oversized_prefills_in(index) {
+            Ok(set) => set,
+            Err(error) => {
+                self.fail(error);
+                return;
             }
-        }
+        };
         // The places a running request's pages hold across committed and placed in-flight steps.
         let held_places = |request: RequestId| {
             let held_pos = self
@@ -728,10 +699,6 @@ impl Scheduler {
             self.adjust_credited(index, id, &Places::default(), &lack);
             return;
         }
-        // Alone: no other request of the group holds pages it could give way with. A preempted
-        // request keeps its slot (`WorkerGroup::held` counts it) but holds no page, and resumes
-        // only beside what the group owes ([`Scheduler::readmit`]), so it does not keep a request
-        // that the whole cache cannot hold from ending.
         let preempted = self.serving.preempted();
         let alone = !self.requests.homes.iter().any(|(&request, &home)| {
             home == index && request != id && !preempted.contains(&request)
@@ -743,7 +710,6 @@ impl Scheduler {
                 return;
             }
         };
-        let preempted_now = self.resumable_preempted();
         let is_continuation = |req: RequestId| {
             self.requests
                 .get(&req)
@@ -752,7 +718,7 @@ impl Scheduler {
         let import_deadlock = self.serving.has_pending_imports();
 
         // Classify the shortage arena role (`Mutable` unless every lacking page targets `ro`) and
-        // the group's cached-block arena role (`Immutable` when dual `ro` exists).
+        // each context class's authoritative cached-block arena role.
         let shortage_only_immutable = !target.is_empty()
             && target
                 .bytes()
@@ -763,46 +729,13 @@ impl Scheduler {
         } else {
             ArenaRole::Mutable
         };
-        let mut class_cache_roles: HashMap<u8, ArenaRole> = HashMap::new();
-        for &class in &self.arenas.contexts {
-            let dual_ro = if let Some(r) = self
-                .groups
-                .get(index)
-                .and_then(|g| g.regions(class).first().copied())
-            {
-                let primary = self.arena(r);
-                if let Some((rw, ro)) = self.dual_pair(primary)
-                    && primary == rw
-                {
-                    let free_pool = match self.free_pool_bytes(rw, ro) {
-                        Ok(bytes) => bytes,
-                        Err(error) => {
-                            self.fail(error);
-                            return;
-                        }
-                    };
-                    let holds_unheld = match self.dual_mutable_holds_unheld_cache(index, rw, ro) {
-                        Ok(v) => v,
-                        Err(error) => {
-                            self.fail(error);
-                            return;
-                        }
-                    };
-                    ((free_pool > 0 || self.allocator.bytes(ro) > 0) && !holds_unheld)
-                        .then_some((rw, ro))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            let role = if dual_ro.is_some() {
-                ArenaRole::Immutable
-            } else {
-                ArenaRole::Mutable
-            };
-            class_cache_roles.insert(class, role);
-        }
+        let class_cache_roles = match self.group_class_cache_roles(index) {
+            Ok(roles) => roles,
+            Err(error) => {
+                self.fail(error);
+                return;
+            }
+        };
         let group_cache_role = if class_cache_roles
             .values()
             .any(|&role| role == ArenaRole::Immutable)
@@ -812,9 +745,222 @@ impl Scheduler {
             ArenaRole::Mutable
         };
 
-        // Gather all active running requests and active loads on `index` with their authoritative
-        // `held_rw` counts, then delegate victim filtering and dual-arena isolation to
-        // `core::serving::plan_shortage_relief`.
+        let (candidates, mut candidate_places) =
+            self.collect_relief_victims(index, &loads, &oversized_prompts, held_places);
+        let plan = plan_shortage_relief(&ShortageContext {
+            short_req: id,
+            short_is_continuation: is_continuation(id),
+            shortage_role,
+            cache_role: group_cache_role,
+            candidates: &candidates,
+            growing,
+            import_deadlock,
+            alone,
+            returning: self.returning_for_group(index),
+        });
+        let mut lent: Vec<(RequestId, Places)> = plan
+            .victims
+            .into_iter()
+            .filter_map(|req| candidate_places.remove(&req).map(|places| (req, places)))
+            .collect();
+        lent.sort_unstable_by_key(|(request, _)| request.0);
+
+        let ReliefBlocks {
+            entries: blocks,
+            pages: block_pages,
+        } = match self.collect_relief_blocks(index, shortage_role, &class_cache_roles, &target) {
+            Ok(collected) => collected,
+            Err(error) => {
+                self.fail(error);
+                return;
+            }
+        };
+        // Nothing gives way. With growth outstanding the request waits for the room it brings.
+        // Otherwise a request alone on its group has the whole cache, and what it lacks is held
+        // outside it (another epoch's memory, which no growth is coming from): a decoding one
+        // ends where the cache is full, and a prompt is refused for size, rather than wait for
+        // room nothing will free.
+        if lent.is_empty() && blocks.is_empty() {
+            let free_holds = match self.free_holds(index, top, writes) {
+                Ok(v) => v,
+                Err(error) => {
+                    self.fail(error);
+                    return;
+                }
+            };
+            if alone && !growing && !self.returning_for_group(index) && !free_holds {
+                if decoding {
+                    self.end_at_capacity(id);
+                } else {
+                    self.refuse(
+                        id,
+                        format!(
+                            "the arenas of worker group {index} hold no room for a \
+                             {top}-position context, nothing gives way and no growth is \
+                             outstanding: {:?}",
+                            runtime::Cause::Size
+                        ),
+                    );
+                    self.perform();
+                }
+            } else {
+                self.take(Input::DeferShortage { request: id });
+                self.perform();
+            }
+            return;
+        }
+
+        let views = lent
+            .iter()
+            .map(|(request, _)| View::new(*request, Some(index)))
+            .collect();
+        let (ids, lent_blocks): (Vec<usize>, Vec<Block>) = blocks.into_iter().unzip();
+        self.sync_schedule_inputs();
+        let positions = u32::try_from(top).unwrap_or(u32::MAX);
+        let victims =
+            match self
+                .schedule
+                .preempt(views, lent_blocks, Shortage::new(index, positions))
+            {
+                Ok(victims) => victims,
+                Err(fault) => return self.schedule_failed(fault),
+            };
+        self.control
+            .take(hlse_core::serving::ControlInput::RecordShortage { group: index });
+
+        self.apply_relief_victims(
+            index,
+            id,
+            (top, decoding, alone),
+            &mut freed,
+            ReliefApply {
+                lack: &lack,
+                target: &target,
+                loads: &loads,
+                lent: &lent,
+                ids: &ids,
+                block_pages: &block_pages,
+            },
+            victims,
+        );
+    }
+
+    /// Authoritative cache arena role for context `class` on group `index`: `Immutable` when the
+    /// class uses a dual-arena `[rw, ro]` pair whose immutable half exists or can grow from the
+    /// free pool and `rw` holds no unheld cached blocks; `Mutable` otherwise.
+    fn class_cache_role(&self, index: usize, class: u8) -> Result<ArenaRole, super::super::Error> {
+        let Some(region) = self
+            .groups
+            .get(index)
+            .and_then(|group| group.regions(class).first().copied())
+        else {
+            return Ok(ArenaRole::Mutable);
+        };
+        let primary = self.arena(region);
+        let Some((rw, ro)) = self.dual_pair(primary).filter(|&(rw, _)| primary == rw) else {
+            return Ok(ArenaRole::Mutable);
+        };
+        let free_pool = self.free_pool_bytes(rw, ro)?;
+        let holds_unheld = self.dual_mutable_holds_unheld_cache(index, rw, ro)?;
+        if (free_pool > 0 || self.allocator.bytes(ro) > 0) && !holds_unheld {
+            Ok(ArenaRole::Immutable)
+        } else {
+            Ok(ArenaRole::Mutable)
+        }
+    }
+
+    /// Computes [`Self::class_cache_role`] for every context class of group `index`.
+    fn group_class_cache_roles(
+        &self,
+        index: usize,
+    ) -> Result<HashMap<u8, ArenaRole>, super::super::Error> {
+        let mut roles = HashMap::new();
+        for &class in &self.arenas.contexts {
+            if let std::collections::hash_map::Entry::Vacant(slot) = roles.entry(class) {
+                slot.insert(self.class_cache_role(index, class)?);
+            }
+        }
+        Ok(roles)
+    }
+
+    /// Requests dual-arena `rw` expansion from the shared free pool, donor `ro`, or epoch-private
+    /// quota whenever a shortage targets a mutable half of a dual-arena pair.
+    fn expand_dual_mutable_for_shortage(
+        &mut self,
+        index: usize,
+        target: &Places,
+    ) -> Result<(), super::super::Error> {
+        let unheld_bytes: u64 = self
+            .arenas
+            .contexts
+            .iter()
+            .enumerate()
+            .filter_map(|(ctx, &class)| {
+                let count = self.evictable_unheld_named_count(index, ctx) as u64;
+                let bytes = self.class_block_bytes(class);
+                (bytes > 0).then_some(count.saturating_mul(bytes))
+            })
+            .fold(0, u64::saturating_add);
+        for (arena, bytes) in target.bytes() {
+            if let Some((rw, ro)) = self.dual_pair(arena)
+                && arena == rw
+            {
+                let free_pool = self.free_pool_bytes(rw, ro)?;
+                let can_grow_private = self.can_grow_mutable_under_shared_ro(rw)?;
+                let (ro_held, ro_size) = self.allocator.usage(ro);
+                let ro_reclaimable = ro_size.saturating_sub(ro_held).saturating_add(unheld_bytes);
+                if free_pool > 0 || (ro_size > 0 && ro_reclaimable > 0) || can_grow_private {
+                    self.expand_arena(rw, bytes);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Prefilling requests on group `index` whose prompt its arenas do not hold even alone at the
+    /// bytes currently mapped.
+    fn oversized_prefills_in(
+        &mut self,
+        index: usize,
+    ) -> Result<HashSet<RequestId>, super::super::Error> {
+        let prefilling: Vec<(RequestId, usize, bool)> = self
+            .requests
+            .homes
+            .iter()
+            .filter(|&(_, &home)| home == index)
+            .filter_map(|(&request, _)| {
+                let view = self.serving.view(request)?;
+                let writes = self
+                    .requests
+                    .get(&request)
+                    .is_none_or(|entry| entry.binding.writes);
+                (view.computed < view.prompt).then_some((request, view.prompt, writes))
+            })
+            .collect();
+        let mut oversized = HashSet::new();
+        for (request, prompt, writes) in prefilling {
+            if !self.holds_alone(index, prompt, writes, Extent::Now)? {
+                oversized.insert(request);
+            }
+        }
+        Ok(oversized)
+    }
+
+    /// Gathers active running requests and active host loads on group `index` as preemption
+    /// candidates for `core::serving::plan_shortage_relief`.
+    fn collect_relief_victims(
+        &self,
+        index: usize,
+        loads: &HashMap<RequestId, (Places, bool)>,
+        oversized_prompts: &HashSet<RequestId>,
+        held_places: impl Fn(RequestId) -> Places,
+    ) -> (Vec<ReliefCandidate>, HashMap<RequestId, Places>) {
+        let preempted_now = self.resumable_preempted();
+        let is_continuation = |req: RequestId| {
+            self.requests
+                .get(&req)
+                .is_some_and(|entry| entry.input.lend.is_some())
+        };
         let mut candidate_places: HashMap<RequestId, Places> = HashMap::new();
         let mut candidates: Vec<ReliefCandidate> = Vec::new();
         for (&request, &home) in &self.requests.homes {
@@ -825,9 +971,6 @@ impl Scheduler {
             {
                 continue;
             }
-            // A continuation already knows its source position before its
-            // pages have landed. It cannot release that many pages here,
-            // or finish a preemption while the import waits for space.
             if self
                 .requests
                 .get(&request)
@@ -855,7 +998,7 @@ impl Scheduler {
             });
             candidate_places.insert(request, places);
         }
-        for (&request, (placed, yielding)) in &loads {
+        for (&request, (placed, yielding)) in loads {
             if *yielding || candidate_places.contains_key(&request) {
                 continue;
             }
@@ -869,30 +1012,18 @@ impl Scheduler {
             });
             candidate_places.insert(request, placed.clone());
         }
-        let plan = plan_shortage_relief(&ShortageContext {
-            short_req: id,
-            short_is_continuation: is_continuation(id),
-            shortage_role,
-            cache_role: group_cache_role,
-            candidates: &candidates,
-            growing,
-            import_deadlock,
-            alone,
-            returning: self.returning(),
-        });
-        let mut lent: Vec<(RequestId, Places)> = plan
-            .victims
-            .into_iter()
-            .filter_map(|req| candidate_places.remove(&req).map(|places| (req, places)))
-            .collect();
-        lent.sort_unstable_by_key(|(request, _)| request.0);
-        // The blocks lent to the schedule: a bounded window of those no request of the group
-        // holds, oldest release first, of each class holding pages of a size the relief
-        // targets. A block a request holds is never granted, so the window holds only blocks
-        // that can give way; it spans twice the blocks the class needs for its most lacking
-        // size and at least [`RELIEF_WINDOW`], so the schedule's order chooses among more than it
-        // takes while its work stays independent of the published blocks' count. Each block's
-        // time is when it was released.
+        (candidates, candidate_places)
+    }
+
+    /// Collects unheld published blocks eligible to relieve `target` on group `index`, bounded by
+    /// the class's lacking count and the configured step call budget (`policy.budget.calls`).
+    fn collect_relief_blocks(
+        &mut self,
+        index: usize,
+        shortage_role: ArenaRole,
+        class_cache_roles: &HashMap<u8, ArenaRole>,
+        target: &Places,
+    ) -> Result<ReliefBlocks, super::super::Error> {
         let mut classes: Vec<u8> = self.arenas.contexts.clone();
         classes.sort_unstable();
         classes.dedup();
@@ -925,13 +1056,7 @@ impl Scheduler {
             };
             if let Some((rw, ro)) = dual {
                 let (ro_held, ro_size) = self.allocator.usage(ro);
-                let free_pool = match self.free_pool_bytes(rw, ro) {
-                    Ok(bytes) => bytes,
-                    Err(error) => {
-                        self.fail(error);
-                        return;
-                    }
-                };
+                let free_pool = self.free_pool_bytes(rw, ro)?;
                 if free_pool > 0 || (self.arenas.expand.is_expanding(rw) && ro_size > ro_held) {
                     continue;
                 }
@@ -949,7 +1074,7 @@ impl Scheduler {
             if unheld_for_class == 0 {
                 continue;
             }
-            let mut window = needed.saturating_mul(2).max(RELIEF_WINDOW);
+            let mut window = needed.max(self.policy.budget.calls);
             if self.groups.len() <= 1 {
                 window = window.min(unheld_for_class);
             }
@@ -986,73 +1111,37 @@ impl Scheduler {
                 block_pages.insert(id, places.clone());
             }
         }
-        // Nothing gives way. With growth outstanding the request waits for the room it brings.
-        // Otherwise a request alone on its group has the whole cache, and what it lacks is held
-        // outside it (another epoch's memory, which no growth is coming from): a decoding one
-        // ends where the cache is full, and a prompt is refused for size, rather than wait for
-        // room nothing will free.
-        if lent.is_empty() && blocks.is_empty() {
-            // A shortage answered before the arena grew, which finds room now, asks again; so
-            // does one while room is returning: pages a release gave up wait for the batches it
-            // was stamped behind, and blocks the pool kept wait for their release's retirement
-            // ([`Scheduler::returning`]). The request is decided once nothing returns.
-            let free_holds = match self.free_holds(index, top, writes) {
-                Ok(v) => v,
-                Err(error) => {
-                    self.fail(error);
-                    return;
-                }
-            };
-            if alone && !growing && !self.returning() && !free_holds {
-                if decoding {
-                    self.end_at_capacity(id);
-                } else {
-                    self.refuse(
-                        id,
-                        format!(
-                            "the arenas of worker group {index} hold no room for a \
-                             {top}-position context, nothing gives way and no growth is \
-                             outstanding: {:?}",
-                            runtime::Cause::Size
-                        ),
-                    );
-                    self.perform();
-                }
-            } else {
-                // Park `id` inside `Serving` until arena growth, freed pages, or a completed
-                // batch wakes it so doomed shortage retries cannot saturate
-                // `max_num_batched_tokens` and starve ready decodes.
-                self.take(Input::DeferShortage { request: id });
-                self.perform();
-            }
-            return;
-        }
+        Ok(ReliefBlocks {
+            entries: blocks,
+            pages: block_pages,
+        })
+    }
 
-        let views = lent
-            .iter()
-            .map(|(request, _)| View::new(*request, Some(index)))
-            .collect();
-        let (ids, lent_blocks): (Vec<usize>, Vec<Block>) = blocks.into_iter().unzip();
-        self.sync_schedule_inputs();
-        let positions = u32::try_from(top).unwrap_or(u32::MAX);
-        let victims =
-            match self
-                .schedule
-                .preempt(views, lent_blocks, Shortage::new(index, positions))
-            {
-                Ok(victims) => victims,
-                Err(fault) => return self.schedule_failed(fault),
-            };
-        self.control
-            .take(hlse_core::serving::ControlInput::RecordShortage { group: index });
-
+    /// Executes the schedule's chosen block evictions and request preemptions for a shortage wave.
+    fn apply_relief_victims(
+        &mut self,
+        index: usize,
+        id: RequestId,
+        (top, decoding, alone): (usize, bool, bool),
+        freed: &mut Places,
+        apply: ReliefApply<'_>,
+        victims: Vec<Result<usize, usize>>,
+    ) {
+        let ReliefApply {
+            lack,
+            target,
+            loads,
+            lent,
+            ids,
+            block_pages,
+        } = apply;
         let mut evicted = false;
         let mut preempted = false;
         let mut yielding = false;
         let mut self_gave_way = false;
         let mut newly_freed = Places::default();
         for victim in victims {
-            if freed.covers(&target) {
+            if freed.covers(target) {
                 break;
             }
             match victim {
@@ -1061,9 +1150,7 @@ impl Scheduler {
                     else {
                         continue;
                     };
-                    // A block holding no page of a size still lacking frees no room the step
-                    // needs.
-                    if !freed.relieved_by(places, &target) {
+                    if !freed.relieved_by(places, target) {
                         continue;
                     }
                     match self.evict_or_demote_block(ids[position]) {
@@ -1077,9 +1164,7 @@ impl Scheduler {
                     }
                 }
                 Ok(position) => {
-                    // A running request gives way for what the step lacks, never for the
-                    // reserve: the cached blocks before it already freed what they could.
-                    if freed.covers(&lack) {
+                    if freed.covers(lack) {
                         break;
                     }
                     if let Some((request, places)) = lent.get(position) {
@@ -1098,7 +1183,6 @@ impl Scheduler {
                                 .take(hlse_core::serving::ControlInput::MarkYielding { request });
                             yielding = true;
                         }
-                        // The short request giving way itself needs no room any more.
                         if request == id {
                             self_gave_way = true;
                             break;
@@ -1108,10 +1192,7 @@ impl Scheduler {
                 }
             }
         }
-        // Share the places reclaimed or preempted in this wave with concurrent unanswered
-        // `Grow`s on the same group, deducting what `id` itself needs to retry so concurrent
-        // shortages neither cascade-evict nor double-count a small eviction.
-        if !newly_freed.is_empty() || freed.covers(&lack) {
+        if !newly_freed.is_empty() || freed.covers(lack) {
             let consumed = if self_gave_way {
                 Places::default()
             } else {
@@ -1121,8 +1202,6 @@ impl Scheduler {
         }
         if !evicted && !preempted && !yielding {
             self.take(Input::DeferShortage { request: id });
-            // What holds the group's memory when nothing gives way: the arenas' bytes held
-            // against their sizes, the requests the group holds and the published blocks.
             let arenas: Vec<(u32, u64, u64)> = self
                 .context_arenas()
                 .into_iter()
@@ -1140,8 +1219,6 @@ impl Scheduler {
                 ?arenas,
                 "a shortage found nothing that gives way"
             );
-            // A bound outstanding on the group's arenas returns their room to the request at its
-            // deadline at the latest ([`Scheduler::expire_bounds`]): the request waits for it.
             if alone && decoding && !self.bounded(index) {
                 self.end_at_capacity(id);
                 return;
@@ -1160,7 +1237,7 @@ impl Scheduler {
         let shape = self.arenas.layout_classes.get(usize::from(class))?;
         let mut places = Places::default();
         for &(bytes, align) in &shape.pages {
-            places.add((arena, bytes, align), 1);
+            places.add((arena, bytes, align.max(1)), 1);
         }
         Some(places)
     }
@@ -1375,38 +1452,14 @@ impl Scheduler {
         let mut classes: Vec<u8> = self.arenas.contexts.clone();
         classes.sort_unstable();
         classes.dedup();
-        let mut unheld: Vec<usize> = Vec::new();
+        let mut unheld: Vec<(usize, Option<Places>)> = Vec::new();
         for class in classes {
-            // In dual-arena mode (`[rw, ro]`), published blocks live in `ro`, not `rw`: evicting
-            // them frees zero bytes in `rw` while destroying the preempted request's own published
-            // prefix in `ro` (which otherwise lets it resume with a prefix hit instead of
-            // recomputing its entire history in `rw`).
-            let dual_immutable = if let Some(r) = self
-                .groups
-                .get(index)
-                .and_then(|g| g.regions(class).first().copied())
-            {
-                let primary = self.arena(r);
-                if let Some((rw, ro)) = self.dual_pair(primary)
-                    && primary == rw
-                {
-                    match self.dual_mutable_holds_unheld_cache(index, rw, ro) {
-                        Ok(holds_unheld) => !holds_unheld,
-                        Err(error) => {
-                            self.fail(error);
-                            return;
-                        }
-                    }
-                } else {
-                    false
+            let cache_role = match self.class_cache_role(index, class) {
+                Ok(role) => role,
+                Err(error) => {
+                    self.fail(error);
+                    return;
                 }
-            } else {
-                false
-            };
-            let cache_role = if dual_immutable {
-                ArenaRole::Immutable
-            } else {
-                ArenaRole::Mutable
             };
             if !reclaim_unheld_after_preempt_allowed(cache_role) {
                 continue;
@@ -1437,31 +1490,11 @@ impl Scheduler {
                             .is_some_and(|storing| storing.store.demotes())
                 },
             );
-            unheld.extend(oldest.into_iter().map(|(block, _)| block));
+            unheld.extend(oldest.into_iter().map(|(block, _)| (block, None)));
         }
-        // One machine pass for every block: hosted non-superseded full blocks demote to host,
-        // while unhosted / superseded / tail blocks reclaim directly.
-        let mut demote_keys = Vec::new();
-        for &block in &unheld {
-            if let Some(key) = self.can_demote_on_evict(block) {
-                if self.tier.storing.contains_key(&key) {
-                    self.tier.eviction_demotes.insert(key);
-                } else {
-                    self.tier.offered.insert(key);
-                    self.take(Input::Demote { block });
-                    demote_keys.push(key);
-                }
-            } else {
-                self.take(Input::Reclaim { block });
-            }
+        if !unheld.is_empty() {
+            let _ = self.submit_block_evictions(unheld, None);
         }
-        self.perform();
-        for key in demote_keys {
-            if self.tier.storing.contains_key(&key) {
-                self.tier.eviction_demotes.insert(key);
-            }
-        }
-        self.flush_stores();
     }
 
     /// Whether `id` is currently waiting for an emitted host-tier `Load` (queued or in flight) or
@@ -1550,13 +1583,34 @@ impl Scheduler {
         }
         let preemptible = self.serving.preemptible();
         let yielding = self.all_yielding();
+        let mut touched_bounds = false;
         for request in yielding {
             if self.serving.view(request).is_none() || self.serving.preempted().contains(&request) {
+                if self
+                    .arenas
+                    .bounds
+                    .iter()
+                    .any(|bound| bound.yielding.contains(&request))
+                {
+                    touched_bounds = true;
+                }
                 self.remove_yielding(request);
                 continue;
             }
             if !preemptible.contains(&request) || self.has_in_flight_pins(request) {
                 continue;
+            }
+            let owner = self
+                .requests
+                .get(&request)
+                .and_then(|entry| entry.owner.map(|(owner, _)| owner));
+            for bound in &mut self.arenas.bounds {
+                if bound.yielding.contains(&request) {
+                    touched_bounds = true;
+                    if let Some(owner) = owner {
+                        bound.yielded_owners.insert(owner);
+                    }
+                }
             }
             self.remove_yielding(request);
             // The places its pages hold, which its preemption gives back.
@@ -1580,6 +1634,9 @@ impl Scheduler {
         }
         self.perform();
         self.flush_evicts();
+        if touched_bounds {
+            self.wake_idle_reclaim_bounds();
+        }
     }
 
     /// Preempts or marks yielding every running non-continuation (`lend.is_none()`) on group
@@ -1686,20 +1743,10 @@ impl Scheduler {
         (step, wanted): (&Places, &Places),
         (room, after_moves, vacancy): (&Places, &Places, Option<&[Vacancy]>),
     ) {
-        let now = self.clock.now();
-        let should_warn = match self.obs.shortage_warned.get(&id) {
-            Some(&(at, _)) => {
-                now.saturating_duration_since(at) >= std::time::Duration::from_secs(1)
-            }
-            None => true,
-        };
-        if !should_warn {
-            if let Some((_, suppressed)) = self.obs.shortage_warned.get_mut(&id) {
-                *suppressed = suppressed.saturating_add(1);
-            }
-            if !tracing::enabled!(tracing::Level::DEBUG) {
-                return;
-            }
+        let edge = (index, top);
+        let should_warn = self.obs.shortage_warned.get(&id) != Some(&edge);
+        if !should_warn && !tracing::enabled!(tracing::Level::DEBUG) {
+            return;
         }
         let pages: Vec<ShortSize<'_>> = wanted
             .iter()
@@ -1720,17 +1767,12 @@ impl Scheduler {
             .sum();
         let held_blocks = self.blocks.catalogue.len().saturating_sub(unheld);
         if should_warn {
-            let suppressed = self
-                .obs
-                .shortage_warned
-                .insert(id, (now, 0))
-                .map_or(0, |(_, count)| count);
+            self.obs.shortage_warned.insert(id, edge);
             tracing::warn!(
                 request = id.0,
                 group = index,
                 top,
                 answer,
-                suppressed,
                 // Per page size ([`ShortSize`]).
                 ?pages,
                 // The page sizes the allocator's last answer placed nowhere: the class that lacked.
@@ -1799,23 +1841,40 @@ impl Scheduler {
             .map_err(super::super::Error::Schedule)
     }
 
-    /// Whether room may still return to the scheduler's arenas: a batch is in flight, behind
-    /// which the pages a release gave up retire; the pool owes a response, a release's or a
-    /// placement's among them; an eviction was granted and has not reached the pool, as the
-    /// page reserve's wait behind the releases being stamped (`Pair::evicting`); or blocks the
-    /// pool kept wait to be evicted again ([`Scheduler::kept`]). Each ends: the batches return,
-    /// the pool answers, the evictions are written, the kept blocks' releases retire.
+    /// Whether room may still return to worker group `index`'s arenas: a batch is in flight or
+    /// queued on `index`; the pool owes a response to a non-follow request targeting `index`; an
+    /// eviction, move, empty carrier, kept-block retry, or eviction demotion targeting `index` is
+    /// still in flight. Scoped per DP group so active traffic on another DP group never masks a
+    /// shortage stall on `index`.
+    pub(super) fn returning_for_group(&self, index: usize) -> bool {
+        let Some(group) = self.groups.get(index) else {
+            return false;
+        };
+        let group_id = group.id();
+        let key_in_group = |key: &storage::Key| self.blocks.evicts.key_in_group(key, index);
+        group.in_flight > 0
+            || !group.queued.is_empty()
+            || self.pair.owes_for_group(group_id, key_in_group)
+            || self.pair.evicting_for_group(key_in_group)
+            || self.pair.has_moves_for_group(group_id)
+            || self
+                .control
+                .pending_carrier(u32::from(group_id.0))
+                .is_some()
+            || self.blocks.evicts.pending_evicts_for_group(index)
+            || self.blocks.evicts.kept_for_group(index)
+            || self.tier.eviction_demotes.iter().any(|key| {
+                self.tier
+                    .storing
+                    .get(key)
+                    .is_none_or(|storing| storing.bucket.group == group_id)
+            })
+    }
+
+    /// Whether room may still return to any worker group's arenas.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn returning(&self) -> bool {
-        self.groups
-            .iter()
-            .any(|group| group.in_flight > 0 || !group.queued.is_empty())
-            || self.pair.owes()
-            || self.pair.evicting()
-            || self.pair.has_moves()
-            || self.control.has_pending_carriers()
-            || !self.blocks.evicts.pending_evicts.is_empty()
-            || !self.blocks.evicts.kept.is_empty()
-            || !self.tier.eviction_demotes.is_empty()
+        (0..self.groups.len()).any(|index| self.returning_for_group(index))
     }
 
     /// Whether the free slots of group `index`'s arenas hold the pages of a `top`-position
@@ -1916,38 +1975,18 @@ impl Scheduler {
     fn needs_places(&self, index: usize, top: usize, writes: bool) -> Option<Places> {
         let group = self.groups.get(index)?;
         let block = self.arenas.block_size.max(1);
+        let all_blocks = top.div_ceil(block) as u64;
         let mut needs = Places::default();
         for (context, &class) in self.arenas.contexts.iter().enumerate() {
-            let Some(shape) = self.arenas.layout_classes.get(usize::from(class)) else {
+            let Some((fixed, most)) = self.context_block_bounds(group, context, class, writes)
+            else {
                 continue;
             };
             let Some(places) = self.class_places(index, class) else {
                 continue;
             };
-            let blocks = match shape.context {
-                Some(runtime::Context::Appended { .. }) => {
-                    let window = self.arenas.windows.get(context).copied().unwrap_or(0);
-                    let all = top.div_ceil(block);
-                    if window == 0 {
-                        all
-                    } else {
-                        all.min(window.div_ceil(block) + 1)
-                    }
-                }
-                // The live page and the one checkpoint the request holds at a time: the one its
-                // admission mapped, or the one its last commit took, which gives up the
-                // checkpoints taken before it to the cache (`Contexts` `Commit`). A request that
-                // writes also holds the checkpoint each step in flight writes where it crosses a
-                // block's end, in a page the step's `Grow` placed: at most one per step, and at
-                // most `call_window` steps in flight. A prompt's length therefore adds no page of
-                // an overwritten context.
-                Some(runtime::Context::Overwritten) if writes => {
-                    2 + group.capacity.call_window as usize
-                }
-                Some(runtime::Context::Overwritten) => 2,
-                None => 0,
-            };
-            needs.add_all(&places, blocks as u64);
+            let blocks = fixed.saturating_add(all_blocks.min(most));
+            needs.add_all(&places, blocks);
         }
         Some(needs)
     }

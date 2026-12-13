@@ -29,7 +29,7 @@ use builder::{Build, Cache, Jobs, Key, Target};
 use hlse::compute::Properties;
 use ops::compute::{KernelCatalog, KernelHandle, StagedArtifact};
 use ops::{Image, LaunchRecord};
-use platform::{DeviceId, TensorFormat};
+use platform::{Background, DeviceId, TensorFormat};
 use proto::config::EngineArgs;
 
 /// Terminal state of an in-flight [`SingleFlight`] build slot.
@@ -654,18 +654,6 @@ pub(crate) fn detached_meta_generation(number: u64) -> ops::Generation {
     scope.generation(number)
 }
 
-/// Generation `number` of the calling thread's entered [`ops::SourceScope`], failing fast when
-/// no scope is entered instead of silently falling back to [`meta_build`] or compiling
-/// `packages/builtins`.
-pub(crate) fn require_generation(number: u64) -> Result<ops::Generation> {
-    let scope = ops::current_scope().context(
-        "modules::kernels::generation requires an entered ops::SourceScope; \
-         enter the slot's SourceScope (or call engine::modules::meta_generation explicitly in \
-         standalone tests)",
-    )?;
-    Ok(generation_in(&scope, number))
-}
-
 /// Generation `number` of the calling thread's entered [`ops::SourceScope`].
 ///
 /// Calling this without an entered [`ops::SourceScope`] always fails fast (in both production
@@ -673,7 +661,14 @@ pub(crate) fn require_generation(number: u64) -> Result<ops::Generation> {
 /// `packages/builtins`. Standalone tests that intentionally run outside a slot scope must call
 /// [`meta_generation`] explicitly or enter their own [`ops::SourceScope`].
 pub fn generation(number: u64) -> ops::Generation {
-    require_generation(number).unwrap_or_else(|error| panic!("{error:#}"))
+    let Some(scope) = ops::current_scope() else {
+        panic!(
+            "modules::kernels::generation requires an entered ops::SourceScope; \
+             enter the slot's SourceScope (or call engine::modules::meta_generation explicitly in \
+             standalone tests)"
+        );
+    };
+    generation_in(&scope, number)
 }
 
 /// Single-flight initialization of a process-wide shared [`Arc<T>`] stored in `slot`: fast-path
@@ -951,33 +946,24 @@ pub(crate) fn missing_module(error: &dyn std::fmt::Display) -> bool {
 /// How `ops::Error::MissingModule`'s message begins.
 const MISSING_MODULE: &str = "the generation loaded no module ";
 
-/// Extracts the module-key tokens from a launch table entry (`"<path> <kernel_id> <key>..."`).
-pub(crate) fn launch_entry_keys(entry: &str) -> impl Iterator<Item = &str> {
-    entry.split(' ').skip(2)
-}
-
-/// The keys of the modules the calls of `keys` reached: each entry of a launch table is the path
-/// the call resolved to, its kernel's identity and the key of every module its launch reached
-/// (`ops::call`).
+/// The keys of the modules the calls of `records` reached.
 ///
 /// # Errors
 ///
-/// An entry that names no registered kernel, or a module key that does not read.
+/// An entry that names no registered kernel.
 pub(crate) fn module_keys<'a>(
     records: impl IntoIterator<Item = &'a LaunchRecord>,
 ) -> Result<BTreeSet<Key>> {
     let mut modules = BTreeSet::new();
     for record in records {
-        if !record.key.contains(' ') {
+        if record.key.kernel_id.is_none() {
             bail!(
                 "a launch of `{}` at `{}` names no registered kernel",
                 record.operator,
                 record.key
             );
         }
-        for word in launch_entry_keys(&record.key) {
-            modules.insert(Key::parse(word)?);
-        }
+        modules.extend(record.key.module_keys.iter().cloned());
     }
     Ok(modules)
 }
@@ -1041,24 +1027,19 @@ impl Compiler {
     /// Loads any uncached modules in `prepared` into their device's primary context, records them
     /// in the process catalog, and returns every `(Key, Arc<Image>)` requested.
     ///
-    /// When [`PreparedModules::needs_load`] is false, this returns the cached images without
-    /// calling CUDA.
+    /// Finishes loading `prepared` onto its device: loads any newly staged modules and installs
+    /// them into the process catalog. When [`PreparedModules::needs_load`] is false, returns the
+    /// cached images without calling CUDA.
+    ///
+    /// Takes `&PreparedModules` so retry loops (such as OOM reclaim retry) reuse the staged
+    /// artifacts without cloning on each attempt.
     ///
     /// # Errors
     ///
     /// A module the device refuses to load.
-    pub(crate) fn finish_load(&self, prepared: PreparedModules) -> Result<Vec<(Key, Arc<Image>)>> {
-        self.finish_load_ref(&prepared)
-    }
-
-    /// Borrowing counterpart of [`Self::finish_load`], usable inside retry loops (such as OOM
-    /// reclaim retry) without cloning `PreparedModules` on every attempt.
-    ///
-    /// # Errors
-    ///
-    /// A module the device refuses to load.
-    pub(crate) fn finish_load_ref(
+    pub(crate) fn finish_load(
         &self,
+        background: &Background,
         prepared: &PreparedModules,
     ) -> Result<Vec<(Key, Arc<Image>)>> {
         let device_id = prepared.device;
@@ -1075,7 +1056,7 @@ impl Compiler {
         let mut loaded_now = Vec::with_capacity(prepared.staged.len());
         for (key, entry, _) in &prepared.staged {
             let (directory, module) = entry.as_ref();
-            let image = ops::compute::load_staged(&device, module)
+            let image = ops::compute::load_staged(background, &device, module)
                 .with_context(|| format!("loading module {key} from {}", directory.display()))?;
             loaded_now.push((key.clone(), Arc::new(image)));
         }
@@ -1126,6 +1107,7 @@ impl Compiler {
     /// does not load.
     pub(crate) fn images<S: AsRef<str>, F: AsRef<[builder::File<S>]>>(
         &self,
+        background: &Background,
         device: DeviceId,
         source: &hlse::compute::Source<S, F>,
         variants: &[Vec<hlse::compute::Constant<S>>],
@@ -1154,7 +1136,7 @@ impl Compiler {
             .iter()
             .map(|(entry, _)| {
                 let (directory, module) = entry.as_ref();
-                let image = ops::compute::load_staged(&device, module)
+                let image = ops::compute::load_staged(background, &device, module)
                     .with_context(|| format!("loading the module in {}", directory.display()))?;
                 Ok(Arc::new(image))
             })
@@ -2046,17 +2028,16 @@ mod tests {
     }
 
     #[test]
-    fn require_generation_fails_fast_without_scope_and_preserves_entered_build() {
-        // Without an entered SourceScope, `require_generation` must fail fast immediately
-        // instead of silently falling back to `meta_build()` or compiling `packages/builtins`.
-        let err = super::require_generation(1).expect_err("missing SourceScope must fail fast");
+    fn generation_fails_fast_without_scope_and_preserves_entered_build() {
+        // Without an entered SourceScope, `generation` must fail fast immediately instead of
+        // silently falling back to `meta_build()` or compiling `packages/builtins`.
         assert!(
-            format!("{err:#}").contains("ops::SourceScope"),
-            "error must name missing SourceScope, got: {err:#}"
+            std::panic::catch_unwind(|| super::generation(1)).is_err(),
+            "missing SourceScope must fail fast"
         );
 
-        // With an entered SourceScope carrying a real device Build, `require_generation`
-        // preserves that exact Build and Sources (never substituting `meta_build()`).
+        // With an entered SourceScope carrying a real device Build, `generation` preserves that
+        // exact Build and Sources (never substituting `meta_build()`).
         let sources = Arc::new(ops::compute::Sources::of([(
             "test-pkg",
             "op/k.cu",
@@ -2069,7 +2050,7 @@ mod tests {
         );
         let entered = scope.enter();
 
-        let prod_gen = super::require_generation(7).expect("entered SourceScope succeeds");
+        let prod_gen = super::generation(7);
         assert_eq!(prod_gen.number(), 7);
         assert!(prod_gen.sources().file("test-pkg", "op/k.cu").is_ok());
 
@@ -2101,7 +2082,7 @@ mod tests {
 
         drop(entered);
         assert!(
-            super::require_generation(7).is_err(),
+            std::panic::catch_unwind(|| super::generation(7)).is_err(),
             "leaving SourceScope must restore fail-fast behavior"
         );
     }

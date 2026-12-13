@@ -21,6 +21,7 @@ use crate::process::control::jobs::{ControlHandle, FnJob, Lane, SilentJob};
 use crate::process::control::reports;
 use crate::process::ingress::{HandlerPool, chat, router};
 use crate::process::topology::{binding, ranks, shapes};
+use platform::Background;
 
 /// Builds candidate runner options and scheduling bounds for a generation's `stated` graph options
 /// when they differ from `serving`. Runs on the preparation worker thread because
@@ -108,7 +109,10 @@ pub(super) struct PrepareInputs {
 }
 
 /// Builds, verifies, compiles, and stages a candidate generation beside live serving.
-pub(super) fn prepare_generation(inputs: PrepareInputs) -> Result<(Prepared, Vec<String>)> {
+pub(super) fn prepare_generation(
+    background: &Background,
+    inputs: PrepareInputs,
+) -> Result<(Prepared, Vec<String>)> {
     let PrepareInputs {
         generation,
         stated_graphs,
@@ -134,10 +138,6 @@ pub(super) fn prepare_generation(inputs: PrepareInputs) -> Result<(Prepared, Vec
         markers,
     } = inputs;
 
-    // Loads staged CUDA modules on the operations thread inside a single batch boundary so no
-    // NCCL collective is in flight on any rank during `cuLibraryLoadData` /
-    // `cuKernelGetFunction`. Routing through the control thread serializes the boundary with
-    // `Drain` and refuses to pause if the engine began draining or discarded the update.
     // Gives back the epoch's own KV cache tail, its running requests giving way to the host
     // where they hold it, until each device has room for what the generation maps there, the
     // peers' devices among them (`generation::make_room`), on the operations thread, where the
@@ -152,7 +152,7 @@ pub(super) fn prepare_generation(inputs: PrepareInputs) -> Result<(Prepared, Vec
         let answer = move |made| {
             let _ = reply.send(made);
         };
-        if !room_control.post(move |proc| proc.own_room(devices_bound, answer)) {
+        if !room_control.post(move |proc, _| proc.own_room(devices_bound, answer)) {
             bail!("the control thread ended before making room for the generation");
         }
         replied.recv().map_err(|_| {
@@ -162,12 +162,17 @@ pub(super) fn prepare_generation(inputs: PrepareInputs) -> Result<(Prepared, Vec
     // The epoch's sanitizer verifies the generation with storage of its own outside every quota,
     // and takes the room a raise of it lacks from the same tail, on one device as on several.
     let sanitizer_room = super::sanitizer_room(control.clone());
-    let boundary = move |job: Box<dyn FnOnce() -> Result<()> + Send>| -> Result<()> {
+
+    // Loads staged CUDA modules on the operations thread inside a single batch boundary so no
+    // NCCL collective is in flight on any rank during `cuLibraryLoadData` /
+    // `cuKernelGetFunction`. Routing through the control thread serializes the boundary with
+    // `Drain` and refuses to pause if the engine began draining or discarded the update.
+    let boundary = move |job: generation::BoundaryJob| -> Result<()> {
         if alone {
-            return service::logging::timed("load", job);
+            return service::logging::timed("load", || job(background));
         }
         let (reply, replied) = crossbeam_channel::bounded(1);
-        if !control.post(move |proc| proc.load_modules(generation, job, reply)) {
+        if !control.post(move |proc, _| proc.load_modules(generation, job, reply)) {
             bail!("the control thread ended before loading modules");
         }
         replied
@@ -244,6 +249,7 @@ pub(super) fn prepare_generation(inputs: PrepareInputs) -> Result<(Prepared, Vec
     // rank's model, and the preparation is the only one that opens any while it runs.
     let opened_before = binding.opens();
     generation::kernels(
+        background,
         &workers,
         (generation, options.as_ref()),
         &binding,
@@ -339,7 +345,7 @@ pub(super) struct ProgramSwap {
 pub(super) fn apply_program_swap(
     schedulers: &[Sender<crate::scheduler::Message>],
     chat: &chat::ChatEngine,
-    router: &std::sync::Mutex<router::Router>,
+    router: &router::Router,
     handlers: &HandlerPool,
     program: reports::ProgramReady,
     queued: Instant,
@@ -361,7 +367,7 @@ pub(super) fn apply_program_swap(
         // The requests that arrive from here on are routed and handled by the program's
         // instances, prepared beside serving.
         service::logging::timed("adopt", || {
-            let replaced = service::lock(router).install(routed);
+            let replaced = router.install(routed);
             crate::reaper::reap(replaced);
             handlers.install(hosts);
             chat.adopt_processor(
@@ -396,6 +402,7 @@ pub(super) enum CommitOutcome {
 /// `Item::Process` reservation across local and peer ranks (releasing any co-resident same-PID
 /// over-charge before KV growth), and refreshes the unaccounted-memory baseline.
 pub(in crate::process) fn settle_retired_predecessor(
+    background: &Background,
     schedulers: &[Sender<crate::scheduler::Message>],
     binding: &binding::WeightBinding,
     predecessor: u64,
@@ -405,7 +412,7 @@ pub(in crate::process) fn settle_retired_predecessor(
             for scheduler in schedulers {
                 let _ = scheduler.send(crate::scheduler::Message::Relist);
             }
-            if let Err(error) = binding.settle_process_all() {
+            if let Err(error) = binding.settle_process_all(background) {
                 tracing::warn!(
                     predecessor,
                     error = %format!("{error:#}"),
@@ -463,7 +470,7 @@ struct GrowStep {
 pub(super) fn dispatch_grow_round(proc: &mut EpochLoop, mut state: GrowState) {
     proc.dispatch(FnJob::new(
         Lane::Serial,
-        move || -> Result<GrowStep> {
+        move |background| -> Result<GrowStep> {
             // A round creates segments and grows the dual arenas from the layouts it reads, with
             // no wait on running requests: it holds the structural lock throughout.
             let binding = Arc::clone(&state.binding);
@@ -471,7 +478,7 @@ pub(super) fn dispatch_grow_round(proc: &mut EpochLoop, mut state: GrowState) {
             let mut predecessor_retired = false;
             if state.first_round {
                 if let Some(predecessor) = state.relist
-                    && settle_retired_predecessor(&state.schedulers, &state.binding, predecessor)
+                    && settle_retired_predecessor(background, &state.schedulers, &state.binding, predecessor)
                 {
                     state.relist = None;
                     predecessor_retired = true;
@@ -502,7 +509,7 @@ pub(super) fn dispatch_grow_round(proc: &mut EpochLoop, mut state: GrowState) {
                 });
             }
 
-            match epoch::grow_round(
+            match epoch::grow_round(background,
                 &state.schedulers,
                 &state.head,
                 &state.binding,
@@ -516,7 +523,7 @@ pub(super) fn dispatch_grow_round(proc: &mut EpochLoop, mut state: GrowState) {
                     //    after `grow_round` already returned `created == 0`.
                     let consumed_retrigger_gen = state.grow_retrigger.swap(0, Ordering::AcqRel);
                     let retired_now = state.relist.is_some_and(|predecessor| {
-                        settle_retired_predecessor(&state.schedulers, &state.binding, predecessor)
+                        settle_retired_predecessor(background, &state.schedulers, &state.binding, predecessor)
                     });
                     if retired_now {
                         state.relist = None;
@@ -553,7 +560,7 @@ pub(super) fn dispatch_grow_round(proc: &mut EpochLoop, mut state: GrowState) {
                 }
             }
         },
-        move |outcome: Result<GrowStep>, proc: &mut EpochLoop| match outcome {
+        move |outcome: Result<GrowStep>, proc: &mut EpochLoop, _| match outcome {
             Ok(GrowStep {
                 predecessor_retired,
                 consumed_retrigger_gen,
@@ -576,7 +583,7 @@ pub(super) fn dispatch_grow_round(proc: &mut EpochLoop, mut state: GrowState) {
                                 let schedulers = next.schedulers;
                                 let head = next.head;
                                 let binding = next.binding;
-                                proc.dispatch(SilentJob::serial(move || {
+                                proc.dispatch(SilentJob::serial(move |_| {
                                     let _held = binding.restructuring();
                                     let _ =
                                         epoch::state_growth(&schedulers, &head, &binding, false);

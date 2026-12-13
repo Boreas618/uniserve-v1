@@ -40,13 +40,6 @@ use crate::seal;
 /// The directory of the sources' directory that holds every object.
 const OBJECTS: &str = "objects";
 
-/// The trees this process verified, each by its digest and the directory placed in it: a tree is
-/// never removed, and once sealed changes only by a writer that adds paths to it, so a tree
-/// verified once is not read again to decide whether to write it. Every engine reads a tree
-/// again, verified, before it builds from it.
-static VERIFIED: std::sync::OnceLock<std::sync::Mutex<super::BoundedLruSet<(String, PathBuf)>>> =
-    std::sync::OnceLock::new();
-
 /// A copy of a source: each file's absolute path on the host that read it, to the SHA-256 of its
 /// bytes, the name of its object.
 pub type Tree = BTreeMap<String, [u8; 32]>;
@@ -118,7 +111,9 @@ impl Store {
         let directory = self.sources.join(OBJECTS);
         std::fs::create_dir_all(&directory)
             .with_context(|| format!("creating {}", directory.display()))?;
-        let staged = directory.join(format!(".{}.{}", hex(digest), seal::unique_tag()));
+        let tag = seal::unique_tag()
+            .with_context(|| format!("generating staging tag for {}", path.display()))?;
+        let staged = directory.join(format!(".{}.{tag}", hex(digest)));
         let written = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -351,26 +346,7 @@ pub fn held(digest: &str, directory: &Path) -> anyhow::Result<bool> {
     if digest.is_empty() {
         return Ok(false);
     }
-    let store = Store::host()?;
-    let key = (digest.to_owned(), directory.to_owned());
-    let verified = VERIFIED.get_or_init(|| {
-        std::sync::Mutex::new(super::BoundedLruSet::with_byte_budget(
-            super::verified_cache_byte_budget(),
-        ))
-    });
-    if service::lock(verified).contains_and_touch(&key) {
-        if store.tree_path(digest).is_file() {
-            return Ok(true);
-        }
-        service::lock(verified).remove(&key);
-    }
-    let holds = store.held(digest, directory)?;
-    if holds {
-        let entry_bytes =
-            std::mem::size_of::<(String, PathBuf)>() + key.0.capacity() + key.1.as_os_str().len();
-        service::lock(verified).insert(key, entry_bytes);
-    }
-    Ok(holds)
+    Store::host()?.held(digest, directory)
 }
 
 /// Writes this host's copy of the source of digest `digest` of the root package `directory`,

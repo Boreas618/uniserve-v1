@@ -1,4 +1,4 @@
-use hlse_core::executor::{BatchSeq, Position, Rank, Sequencer, Unit, Watermark, merge};
+use hlse_core::executor::{BatchSeq, TableRow, Rank, Sequencer, Unit, Watermark, merge};
 
 fn json_batches(batches: &[Batch]) -> String {
     let items: Vec<String> = batches
@@ -95,7 +95,7 @@ struct GroupTrace {
     /// Per release handed (by its stamp job's index among the table jobs), each rank's stamp.
     stamps: BTreeMap<usize, Vec<BatchSeq>>,
     /// Per release handed, its position, unit and the last batch handed before it.
-    releases: BTreeMap<usize, (Position, Unit, BatchSeq)>,
+    releases: BTreeMap<usize, (TableRow, Unit, BatchSeq)>,
     /// The number of table jobs handed, and how many each rank applied.
     tables: usize,
     applied: Vec<usize>,
@@ -104,7 +104,7 @@ struct GroupTrace {
     events: Vec<String>,
 }
 
-fn position_name(p: Position) -> &'static str {
+fn position_name(p: TableRow) -> &'static str {
     ["p1", "p2"][p as usize]
 }
 
@@ -148,14 +148,14 @@ impl GroupTrace {
     }
 
     /// `Allocate(p, u)`: the map of `u` at `p` is handed.
-    fn allocate(&mut self, p: Position, u: Unit) {
+    fn allocate(&mut self, p: TableRow, u: Unit) {
         self.tables += 1;
         self.record("Allocate", &format!(r#""p":"{}","u":"{}""#, position_name(p), unit_name(u)));
     }
 
     /// `Release(p)`: the release of `p`, holding `u`, is handed to every rank to stamp behind the
     /// last batch handed.
-    fn release(&mut self, p: Position, u: Unit) {
+    fn release(&mut self, p: TableRow, u: Unit) {
         self.tables += 1;
         self.releases.insert(self.tables, (p, u, self.sequencer.last()));
         self.stamps.insert(self.tables, Vec::new());
@@ -225,7 +225,7 @@ impl GroupTrace {
     }
 
     /// `Take(q)`: the pool takes the release of `p` with stamp `s` once the word reached it.
-    fn take(&mut self, p: Position, u: Unit, s: BatchSeq) {
+    fn take(&mut self, p: TableRow, u: Unit, s: BatchSeq) {
         assert!(self.word.word() >= s, "take before the word reached the stamp");
         self.record("Take", &format!(r#""p":"{}","u":"{}","s":{s}"#, position_name(p), unit_name(u)));
     }

@@ -94,7 +94,7 @@ impl ConnectionManager {
             dial: Some(asked?),
         };
 
-        let connected = tokio::time::timeout(timeout.min(DIAL_TIMEOUT), connect(address)).await;
+        let connected = tokio::time::timeout(timeout, connect(address)).await;
         let stream = match connected {
             Ok(Ok(stream)) => stream,
             Ok(Err(error)) => {

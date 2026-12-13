@@ -2244,3 +2244,97 @@ fn attach_shortage_during_handoff_adopting_and_returning_clears_imports_and_held
         )));
     }
 }
+
+#[test]
+fn returning_for_group_isolates_dp_groups_and_ignores_streaming_follows() {
+    let mut fix = TwoGroupFixture::new(None);
+    assert!(!fix.sched.returning_for_group(0));
+    assert!(!fix.sched.returning_for_group(1));
+
+    // 1. Active in-flight batch + pending carrier on group 1 must NOT make group 0 report
+    // `returning_for_group(0) == true`.
+    fix.sched.groups[1].in_flight = 1;
+    fix.sched
+        .control
+        .take(hlse_core::serving::ControlInput::MarkCarrier {
+            group: 1,
+            urgent: true,
+        });
+    assert!(
+        !fix.sched.returning_for_group(0),
+        "group 1 in-flight batch/carrier must not mask a shortage stall on group 0"
+    );
+    assert!(fix.sched.returning_for_group(1));
+    fix.sched.groups[1].in_flight = 0;
+    fix.sched
+        .control
+        .take(hlse_core::serving::ControlInput::ClearCarrier { group: 1 });
+
+    // 2. Group-1-only eviction must NOT mark group 0 as returning.
+    let key_g1 = storage::Key([0x77; 32]);
+    fix.sched.blocks.evicts.record_group(key_g1, 1);
+    fix.sched.blocks.evicts.pending_evicts.push(key_g1);
+    assert!(
+        !fix.sched.returning_for_group(0),
+        "group 1 pending eviction must not mark group 0 as returning"
+    );
+    assert!(fix.sched.returning_for_group(1));
+    fix.sched.blocks.evicts.clear_retry_key(&key_g1);
+    assert!(!fix.sched.returning_for_group(1));
+
+    // 3. An outstanding `Grow` on group 1 must NOT mark group 0 as returning, while an open
+    // streaming `Import { follow: true }` on group 0 must ALSO leave
+    // `returning_for_group(0) == false` because a passive streaming follow never returns room.
+    let owner_g1 = OwnerId(901);
+    fix.sched.pair.submit(PoolRequest::Attach {
+        owner: owner_g1,
+        group: GroupId(1),
+    });
+    fix.sched
+        .pair
+        .submit_grows(GroupId(1), 0, vec![(owner_g1, vec![(0, 16)])]);
+    fix.sched.pair.post().expect("post group 1 grow");
+    assert!(
+        !fix.sched.returning_for_group(0),
+        "group 1 outstanding Grow must not mark group 0 as returning"
+    );
+    assert!(fix.sched.returning_for_group(1));
+
+    let owner_g0 = OwnerId(902);
+    fix.sched.pair.submit(PoolRequest::Attach {
+        owner: owner_g0,
+        group: GroupId(0),
+    });
+    fix.sched.pair.post().expect("post group 0 attach");
+    let reqs = fix.drain_pool_requests();
+    for (pid, req) in reqs {
+        if let PoolRequest::Attach { owner, .. } = req
+            && owner == owner_g0
+        {
+            fix.push_completion(pid, Completion::Attached { slot: 0 });
+        }
+    }
+    fix.sched.step();
+    assert!(!fix.sched.returning_for_group(0));
+
+    fix.sched.pair.submit(PoolRequest::Import {
+        owner: owner_g0,
+        lender: storage::runtime::Lender {
+            endpoint: None,
+            session: 1,
+            owner: OwnerId(1),
+        },
+        tables: vec![(0, 0, 1)],
+        follow: true,
+        transport: storage::runtime::TransportCode(0),
+        trace: 0,
+    });
+    fix.sched
+        .pair
+        .post()
+        .expect("post group 0 streaming follow");
+    assert!(
+        !fix.sched.returning_for_group(0),
+        "long-lived streaming Import {{ follow: true }} on group 0 must not block preemption"
+    );
+}

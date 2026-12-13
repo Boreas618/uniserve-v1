@@ -239,10 +239,14 @@ pub enum PageWork<'a> {
         &'a mut Option<Event<platform::Pending>>,
     ),
     /// The copies of blocks that start with the next batch ([`PageTable::start_copy`]): each
-    /// from its first page to its second. The hook joins the pending work of every copy it
-    /// issued (their leases and the points behind them) into the given pending work, also when
-    /// it fails after issuing part of them.
-    Copies(&'a [BlockCopy], &'a mut Event<platform::Pending>),
+    /// from its first page to its second. Intra-arena device copies issue immediately into the
+    /// given pending work; host-tier copies may be handed off as [`crate::runner::DeferredCopy`]
+    /// closures to execute off `hlse.worker.execute` on the rank's copy lander.
+    Copies(
+        &'a [BlockCopy],
+        &'a mut Event<platform::Pending>,
+        &'a mut Vec<crate::runner::DeferredCopy>,
+    ),
     /// What the forward of the batch reads: its state restores are resolved through the tables,
     /// each a checkpoint's pages and the live pages of the request that continues from it, and
     /// refused where an entry is missing or the live pages are read-only; each checkpoint is
@@ -780,6 +784,7 @@ impl ModelRunner {
     /// layers over `config`'s page size and slots, or a state lent exactly when the model keeps
     /// none; the refusals of the slot state's allocation and of the sampler.
     pub(crate) fn new(
+        background: &platform::Background,
         model: Arc<crate::package::PackageModel>,
         config: StepConfig,
         graphs: Graphs,
@@ -814,7 +819,7 @@ impl ModelRunner {
 
         let vocabulary = model.vocabulary();
         let slots = Slots::new(
-            stream.clone(),
+            stream.clone().map(|stream| (background, stream)),
             config.slots,
             vocabulary,
             layout.logits() as u32,
@@ -912,11 +917,11 @@ impl ModelRunner {
     ///
     /// [`Error::Invalid`] for a model without a content-keyed context; the driver's refusal of the
     /// allocation.
-    pub(crate) fn set_content(&mut self) -> Result<()> {
+    pub(crate) fn set_content(&mut self, background: &platform::Background) -> Result<()> {
         let content = ContentState::new(
             &self.active.model,
             self.active.layout.tokens(),
-            self.stream.as_ref(),
+            self.stream.as_ref().map(|stream| (background, stream)),
         )?;
 
         let function = content.function().to_owned();
@@ -1027,10 +1032,11 @@ impl ModelRunner {
     /// graphs `graphs` makes for the bytes of its input tensors: its config with the phases its
     /// buckets serve, its buckets (their capacity classes for a member of an expert union), its
     /// input layout, its ban masks, its samplers and the content staging, each of the serving
-    /// shape's that the options leave as they are shared. On the `device`, what differs is
-    /// allocated on the runner's stream; otherwise it is made of meta tensors, for a measurement.
-    /// `pages` is the storage booked on the device for the step pages a shape on the device
-    /// holds of its own ([`ModelRunner::shape_state`]), `None` for a measurement.
+    /// shape's that the options leave as they are shared. Background work (`background`): on the
+    /// `device`, what differs is allocated on the runner's stream; otherwise it is made of meta
+    /// tensors, for a measurement, and step pages of its own are laid out, not mapped. `pages` is
+    /// the storage booked on the device for the step pages a shape on the device holds of its own
+    /// ([`ModelRunner::shape_state`]), `None` for a measurement.
     ///
     /// `model` is the serving model, or the model a generation of other options loads. Every
     /// shape computes over the runner's views of the recurrent state and its slots' progress.
@@ -1043,14 +1049,14 @@ impl ModelRunner {
         &self,
         options: &GraphOptions,
         model: &Arc<crate::package::PackageModel>,
-        device: bool,
+        (background, device): (&platform::Background, bool),
         pages: Option<PrivateReservation>,
         graphs: impl FnOnce(u64) -> Result<Graphs>,
     ) -> Result<Form> {
         self.shape_buckets(
             (options.buckets.clone(), options.candidates),
             model,
-            device,
+            (background, device),
             pages,
             None,
             graphs,
@@ -1061,7 +1067,7 @@ impl ModelRunner {
         &self,
         (configured_buckets, candidates): (Buckets, u32),
         model: &Arc<crate::package::PackageModel>,
-        device: bool,
+        (background, device): (&platform::Background, bool),
         pages: Option<PrivateReservation>,
         alt_cache: Option<&crate::storage::pool::KvStorage>,
         graphs: impl FnOnce(u64) -> Result<Graphs>,
@@ -1099,12 +1105,15 @@ impl ModelRunner {
 
         let stream = if device { self.stream.as_ref() } else { None };
         let serving = match device {
-            true => self.active.slots.with_rows(layout.logits() as u32)?,
+            true => self
+                .active
+                .slots
+                .with_rows(background, layout.logits() as u32)?,
             false => self
                 .active
                 .slots
                 .shared()
-                .with_rows(layout.logits() as u32)?,
+                .with_rows(background, layout.logits() as u32)?,
         };
         // A shape whose rows continue from more next input tokens than the slots' future holds
         // (a generation that starts speculating, or speculates over more drafts), or whose
@@ -1114,7 +1123,7 @@ impl ModelRunner {
         let width = layout.width() as u32;
         let distributed = model.keeps_distributions();
         let slots = match serving.holds_less(width, distributed) {
-            true => serving.with_future(width, distributed)?,
+            true => serving.with_future(background, width, distributed)?,
             false => serving.keeping(distributed),
         };
         if config.candidates > model.vocabulary() {
@@ -1128,7 +1137,13 @@ impl ModelRunner {
             .active
             .content
             .as_ref()
-            .map(|content| content.with_tokens(model, layout.tokens(), stream))
+            .map(|content| {
+                content.with_tokens(
+                    model,
+                    layout.tokens(),
+                    stream.map(|stream| (background, stream)),
+                )
+            })
             .transpose()?;
 
         let graphs = graphs(layout.bytes())?;
@@ -1145,8 +1160,10 @@ impl ModelRunner {
         // steps), bind its natively-sized step pages directly; otherwise take from `self.arena`
         // (mapping a spare segment when the shape steps through more than the arena laid out).
         let state = match alt_cache {
-            Some(cache) => plan::wiring::state(cache, &config, stream, None)?,
-            None => self.shape_state(&config, device, pages)?,
+            Some(cache) => {
+                plan::wiring::state(cache, &config, stream.map(|s| (background, s)), None)?
+            }
+            None => self.shape_state(background, &config, device, pages)?,
         };
 
         let policy = Policy::new(

@@ -25,8 +25,10 @@ pub(super) struct Stated<'a> {
 }
 
 /// `tensor`, lent to an operator that takes it when it is bound, or as no tensor.
-pub(super) fn lent(tensor: Option<&Tensor>) -> Result<ops::progress::Lent> {
-    Ok(ops::progress::Lent(tensor.map(ops::operand).transpose()?))
+pub(super) fn lent(tensor: Option<&Tensor>) -> Result<ops::progress::OptionalOperand> {
+    Ok(ops::progress::OptionalOperand(
+        tensor.map(ops::operand).transpose()?,
+    ))
 }
 
 /// The successor of each token of a strided step in its row's tree, `[rows · stride]` U32: the
@@ -248,7 +250,7 @@ fn compact_strided_entries(
         }
     }
     if !views.is_empty() {
-        ops::call::<ops::progress::CompactEntries>(ops::progress::CompactEntriesArgs {
+        ops::call::<ops::progress::CompactCache>(ops::progress::CompactEntriesArgs {
             views,
             slots,
             rows: ops::operand(progress)?,
@@ -272,8 +274,11 @@ pub(crate) mod readback {
     //! The memory is a set of turns, one per step whose outputs are issued and not yet read. A turn is
     //! taken when a step issues its copy and given back when the host has read it; a step that finds
     //! every turn taken gets a new one. The turns are therefore as many as the most steps of the
-    //! runner ever in flight at once, which the scheduler's queue depth bounds, and none is allocated
-    //! on the step path once the runner has served its largest outputs.
+    //! runner ever in flight at once, which the scheduler's queue depth bounds. A turn's memory is
+    //! carved, exactly the size of the outputs it reads back, from the page-locked memory the rank
+    //! reserved for its steps ([`platform::PinnedBuffer::carve`]): a step calls no driver, and the
+    //! reservation covers the largest outputs a step of the runner reads back
+    //! (`Graphs::outputs_bytes`) for each step in flight.
 
     use std::sync::{Arc, Mutex};
 
@@ -448,7 +453,9 @@ pub(crate) mod readback {
 
         let held = memory.as_ref().map_or(0, |buf| (ops.buffer_len)(buf));
         if bytes > held {
-            let grown = Arc::new(alloc(bytes.next_power_of_two())?);
+            // Exactly the step's outputs: the turn holds the largest outputs it read back, which
+            // the rank's page-locked reservation for its steps covers ([`Readback`]).
+            let grown = Arc::new(alloc(bytes)?);
             let replaced = {
                 let mut guard = lock(state);
                 (ops.install)(&mut guard, turn, Arc::clone(&grown))
@@ -533,20 +540,24 @@ pub(crate) mod readback {
 
         /// Issues the copy of `outputs`, device tensors in contiguous memory, to a free turn on
         /// `stream`, behind everything the stream holds, and records the turn's event behind it.
+        /// A turn that holds less than the outputs takes memory of `most()` bytes, the most a step
+        /// of the runner reads back, or of the outputs when they are more, carved from the rank's
+        /// page-locked reservation.
         ///
-        /// Both `PinnedBuffer::new` (which may enter `driver_gate` for `cuMemHostAlloc`) and
-        /// `CopyBatch::submit` / `Event::record` run **strictly outside `readback`'s mutex**, so
-        /// lander-thread `Release::drop` calls never contend behind CUDA driver operations.
+        /// Both the carve and `CopyBatch::submit` / `Event::record` run **strictly outside
+        /// `readback`'s mutex**, so lander-thread `Release::drop` calls never contend behind them.
         ///
         /// # Errors
         ///
-        /// [`Error::Invariant`] for an output that is not a contiguous device tensor; the driver's
-        /// refusal of the allocation, the copy or the event. Any failure releases the claimed turn
+        /// [`Error::Invariant`] for an output that is not a contiguous device tensor;
+        /// [`platform::Error::PinnedReserve`] when the reservation holds no room for a turn's
+        /// memory; the driver's refusal of the copy or the event. Any failure releases the claimed turn
         /// slot automatically.
         pub(crate) fn issue(
             readback: &Mutex<Self>,
             outputs: &[Tensor],
             stream: &Stream,
+            most: impl FnOnce() -> u64,
         ) -> Result<Pending> {
             // Where each output lies in the turn (computed completely outside the mutex).
             let mut layout = Vec::with_capacity(outputs.len());
@@ -586,10 +597,13 @@ pub(crate) mod readback {
                     install: Self::install_turn_memory,
                     release: Self::release,
                 },
-                // `PinnedBuffer` sub-allocates from the process-lifetime pinned slab pool (growing
-                // via `cuMemHostAlloc` under `driver_gate` only when the slab pool expands),
-                // strictly outside `readback`'s mutex.
-                |alloc_bytes| Ok(PinnedBuffer::new(device, alloc_bytes)?),
+                // Carved from the rank's page-locked reservation, which calls no driver, strictly
+                // outside `readback`'s mutex: the most a step reads back (`most`), so a turn is
+                // carved once and replaced only when a later shape reads back more.
+                |alloc_bytes| {
+                    let most = usize::try_from(most()).unwrap_or(usize::MAX);
+                    Ok(PinnedBuffer::carve(device, alloc_bytes.max(most))?)
+                },
                 |memory| {
                     // The destinations are disjoint ranges of the claimed turn, which no copy in
                     // flight writes (`taken == true`). Each source is read in stream order behind

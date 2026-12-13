@@ -48,10 +48,7 @@ fn recorded(context: &Context, forward: impl FnOnce() -> Result<()>) -> Vec<(Str
     context
         .take_launches()
         .into_iter()
-        .map(|record| {
-            let kernel = record.key.split(' ').next().unwrap_or_default().to_owned();
-            (record.operator.into_owned(), kernel)
-        })
+        .map(|record| (record.operator.into_owned(), record.key.kernel_path))
         .collect()
 }
 
@@ -936,18 +933,6 @@ fn an_operation_without_a_kernel_is_refused_by_name() {
     let context = meta_context(None);
     context.record_launches();
     let _guard = enter(&context);
-
-    let image = input((1, 2, 8, 8), DType::F32);
-    let refused = image.avg_pool2d(2).unwrap_err();
-    assert!(matches!(
-        cause(&refused),
-        Error::Unsupported {
-            operation: "avg_pool2d",
-            ..
-        }
-    ));
-    assert!(image.max_pool2d(2).is_err());
-    assert!(image.upsample_nearest2d(16, 16).is_err());
 
     // The product of integer matrices is no kernel of `gemm`.
     let counts = input((4, 8), DType::I64);

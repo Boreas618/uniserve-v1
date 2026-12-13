@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::fd::OwnedFd;
 
-use platform::DeviceId;
+use platform::{Background, DeviceId};
 use service::lock;
 use storage::protocol::{
     ErrorKind, Priority, Request, Response, Rounds, Sharing, Span, TaskStatus, TensorListing,
@@ -192,7 +192,7 @@ impl StorageClient {
         }
     }
 
-    /// Allocates a batch of storages atomically at `location` (Protocol v53+).
+    /// Allocates a batch of storages atomically at `location`.
     pub(crate) fn allocate_batch(
         &self,
         what: &str,
@@ -836,6 +836,7 @@ impl StorageClient {
     /// Storage Server via `put_raw(storages, [])` (`put-frees-named`).
     pub(super) fn create_and_publish_segments(
         &self,
+        background: &Background,
         planes: &[(&SegmentedConfig<'_>, &Storage)],
         requests: &[(usize, usize, Key)],
     ) -> Result<()> {
@@ -843,7 +844,7 @@ impl StorageClient {
             return Ok(());
         }
 
-        let mut txn = SegmentAllocationTxn::new(self, planes, requests.len());
+        let mut txn = SegmentAllocationTxn::new(self, background, planes, requests.len());
         let staged: Result<()> = (|| {
             let mut granted_by_plane: Vec<Vec<(usize, OwnedFd)>> =
                 (0..planes.len()).map(|_| Vec::new()).collect();
@@ -955,7 +956,7 @@ impl StorageClient {
                     .iter()
                     .map(|(part_idx, descriptor)| (*part_idx, descriptor))
                     .collect();
-                planes[plane_idx].1.import_segments(&imports)?;
+                planes[plane_idx].1.import_segments(background, &imports)?;
                 txn.record_mapped(plane_idx, granted.iter().map(|(part_idx, _)| *part_idx));
             }
             Ok(())
@@ -976,6 +977,9 @@ impl StorageClient {
 /// `put_raw(storages, [])` (`put-frees-named`) after unmapping any imported segments.
 pub(super) struct SegmentAllocationTxn<'a> {
     client: &'a StorageClient,
+    /// The capability of the thread that runs the transaction, which a rollback unmaps with,
+    /// on a drop too.
+    background: &'a Background,
     planes: &'a [(&'a SegmentedConfig<'a>, &'a Storage)],
     storages: Vec<u64>,
     tensors: Vec<TensorRecord>,
@@ -986,11 +990,13 @@ pub(super) struct SegmentAllocationTxn<'a> {
 impl<'a> SegmentAllocationTxn<'a> {
     pub(super) fn new(
         client: &'a StorageClient,
+        background: &'a Background,
         planes: &'a [(&'a SegmentedConfig<'a>, &'a Storage)],
         capacity: usize,
     ) -> Self {
         Self {
             client,
+            background,
             planes,
             storages: Vec::with_capacity(capacity),
             tensors: Vec::with_capacity(capacity),
@@ -1075,19 +1081,23 @@ impl<'a> SegmentAllocationTxn<'a> {
     /// unpublished storages have no other owner that could free them later; the failure is
     /// logged.
     fn undo(&mut self, mut unmap_failed: impl FnMut(usize, Error)) {
+        let background = self.background;
         let mut returned = Vec::with_capacity(self.mapped_by_plane.len());
         for (plane_idx, undo_indices) in self.mapped_by_plane.iter_mut().enumerate() {
             if undo_indices.is_empty() {
                 continue;
             }
             let indices = std::mem::take(undo_indices);
-            match self.planes[plane_idx].1.release_segments(&indices) {
+            match self.planes[plane_idx]
+                .1
+                .release_segments(background, &indices)
+            {
                 Ok(completion) => returned.push(completion),
                 Err(undo) => unmap_failed(indices.len(), undo),
             }
         }
 
-        if let Err(error) = await_returned(returned) {
+        if let Err(error) = await_returned(background, returned) {
             tracing::warn!(
                 %error,
                 "the handles of a cache plane's unpublished segments were not released"

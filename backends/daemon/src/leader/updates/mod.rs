@@ -146,7 +146,11 @@ type Built = Arc<std::sync::Mutex<Option<Program>>>;
 
 /// How long the retention of closed epochs' weights may take: each engine's stop, then each
 /// host's retention.
-const RETAIN_BOUND: Duration = Duration::from_secs(660);
+/// Upper bound for waiting on weight retention to settle: derived at compile time from
+/// `effects::KEEP_BOUND` (per-host weight retention) plus `effects::STOP_BOUND` (engine stop).
+const RETAIN_BOUND: Duration = Duration::from_secs(
+    crate::updates::effects::KEEP_BOUND.as_secs() + crate::updates::effects::STOP_BOUND.as_secs(),
+);
 
 /// Whether `program` asks an engine of a program update's: a replica's serving engine or its
 /// parked standby, as opposed to a promoted standby's.

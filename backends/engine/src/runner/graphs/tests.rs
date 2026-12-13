@@ -338,8 +338,8 @@ pub(crate) fn modules(
 ) -> Vec<(builder::Key, Arc<Image>)> {
     keys.iter()
         .filter(|record| operator.is_none_or(|operator| record.operator.as_ref() == operator))
-        .flat_map(|record| record.key.split(' ').skip(2))
-        .map(|word| (builder::Key::parse(word).unwrap(), Arc::clone(kernel)))
+        .flat_map(|record| record.key.module_keys.iter())
+        .map(|key| (key.clone(), Arc::clone(kernel)))
         .collect()
 }
 
@@ -377,6 +377,7 @@ fn replacing(
 /// runner ran, and installed in the runner's graphs. Returns, for each bucket, whether it was
 /// captured, and whether a planning walk preceded the capture.
 fn captured_beside(
+    background: &platform::Background,
     runner: &TinyRunner,
     buckets: &[Bucket],
     serving: Option<&Generation>,
@@ -409,7 +410,7 @@ fn captured_beside(
         let graph = capture.then(|| {
             instance
                 .graphs()
-                .capture(&*instance, bucket, kernels)
+                .capture(background, &*instance, bucket, kernels)
                 .unwrap()
         });
 
@@ -423,7 +424,7 @@ fn captured_beside(
 }
 
 /// A runner serving generation 1 with both buckets captured, and that generation.
-fn captured() -> (TinyRunner, Arc<Generation>) {
+fn captured(background: &platform::Background) -> (TinyRunner, Arc<Generation>) {
     // The keys come from a profile run, which needs no kernel: the first runner states them and
     // the second serves a generation that holds them.
     let profiled = TinyRunner::new(Arc::new(crate::modules::kernels::meta_generation(0)));
@@ -432,7 +433,7 @@ fn captured() -> (TinyRunner, Arc<Generation>) {
 
     let runner = TinyRunner::new(Arc::clone(&serving));
     runner.graphs.profile_run(&runner).unwrap();
-    captured_beside(&runner, &runner.buckets(), None, &serving);
+    captured_beside(background, &runner, &runner.buckets(), None, &serving);
     (runner, serving)
 }
 
@@ -440,6 +441,7 @@ fn captured() -> (TinyRunner, Arc<Generation>) {
 /// way a worker and its capture thread do; returns the buckets in the order they were examined
 /// and each one's examination.
 fn prepared(
+    background: &platform::Background,
     runner: &TinyRunner,
     serving: &Generation,
     next: &Arc<Generation>,
@@ -448,7 +450,7 @@ fn prepared(
         .graphs
         .prepare(runner.buckets(), Arc::clone(next))
         .unwrap();
-    let examined = captured_beside(runner, &buckets, Some(serving), next);
+    let examined = captured_beside(background, runner, &buckets, Some(serving), next);
     (buckets, examined)
 }
 
@@ -670,212 +672,233 @@ fn a_planning_region_holds_the_forwards_of_the_buckets_it_plans_alone() {
 
 #[test]
 fn a_capture_records_the_profile_run_s_launches_and_the_forward_s_input_copies() {
-    let (runner, _) = captured();
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let (runner, _) = captured(background);
 
-    for (bucket, bytes) in [(Bucket::decode(4, true), 16), (Bucket::decode(2, true), 8)] {
-        let copies = runner.graphs.input_copies(&bucket).unwrap();
-        assert_eq!(copies.len(), 1);
+        for (bucket, bytes) in [(Bucket::decode(4, true), 16), (Bucket::decode(2, true), 8)] {
+            let copies = runner.graphs.input_copies(&bucket).unwrap();
+            assert_eq!(copies.len(), 1);
 
-        // The one host value is the first copy of the forward: offset zero of the values.
-        assert_eq!((copies[0].offset(), copies[0].bytes()), (0, bytes));
-    }
+            // The one host value is the first copy of the forward: offset zero of the values.
+            assert_eq!((copies[0].offset(), copies[0].bytes()), (0, bytes));
+        }
 
-    assert_eq!(
-        runner.graphs.buckets(),
-        [Bucket::decode(2, true), Bucket::decode(4, true)]
-    );
+        assert_eq!(
+            runner.graphs.buckets(),
+            [Bucket::decode(2, true), Bucket::decode(4, true)]
+        );
+    });
 }
 
 #[test]
 fn a_capture_whose_launches_differ_from_the_profile_run_is_refused() {
-    let runner = TinyRunner::new(Arc::new(crate::modules::kernels::meta_generation(0)));
-    runner.graphs.profile_run(&runner).unwrap();
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let runner = TinyRunner::new(Arc::new(crate::modules::kernels::meta_generation(0)));
+        runner.graphs.profile_run(&runner).unwrap();
 
-    // The forward the capture runs is not the one the profile run stated keys for.
-    let instance = runner.capturer(runner.graphs.beside().unwrap()).unwrap();
-    let bucket = Bucket::decode(2, true);
-    let kernels = generation_of(&runner, 1);
-    instance
-        .graphs()
-        .examine(&*instance, &bucket, None, None, &kernels)
-        .unwrap();
-    runner.model.deep.store(true, Ordering::Relaxed);
-    let Err(refused) = instance.graphs().capture(&*instance, &bucket, &kernels) else {
-        panic!("a capture whose launches differ from the profile run's is refused");
-    };
+        // The forward the capture runs is not the one the profile run stated keys for.
+        let instance = runner.capturer(runner.graphs.beside().unwrap()).unwrap();
+        let bucket = Bucket::decode(2, true);
+        let kernels = generation_of(&runner, 1);
+        instance
+            .graphs()
+            .examine(&*instance, &bucket, None, None, &kernels)
+            .unwrap();
+        runner.model.deep.store(true, Ordering::Relaxed);
+        let Err(refused) = instance
+            .graphs()
+            .capture(background, &*instance, &bucket, &kernels)
+        else {
+            panic!("a capture whose launches differ from the profile run's is refused");
+        };
 
-    assert!(matches!(refused, Error::Invariant(_)), "{refused}");
+        assert!(matches!(refused, Error::Invariant(_)), "{refused}");
+    });
 }
 
 #[test]
 fn prepare_inputs_writes_each_replay_s_host_values_where_the_input_copies_read() {
-    let (mut runner, _) = captured();
-    let bucket = Bucket::decode(4, true);
-    let copy = runner.graphs.input_copies(&bucket).unwrap()[0].clone();
-    let (offset, bytes) = (copy.offset(), copy.bytes());
-    assert_eq!(offset, 0);
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let (mut runner, _) = captured(background);
+        let bucket = Bucket::decode(4, true);
+        let copy = runner.graphs.input_copies(&bucket).unwrap()[0].clone();
+        let (offset, bytes) = (copy.offset(), copy.bytes());
+        assert_eq!(offset, 0);
 
-    for bound in [32_u32, 48] {
-        let chosen = runner
-            .prepare_inputs(&batch(&[5, 6, 7], bound), &tables())
-            .unwrap();
-        assert_eq!(chosen, bucket);
+        for bound in [32_u32, 48] {
+            let chosen = runner
+                .prepare_inputs(&batch(&[5, 6, 7], bound), &tables())
+                .unwrap();
+            assert_eq!(chosen, bucket);
 
-        // The forward's host value for this replay: the step's bound, once per token of the
-        // bucket, at the offset the capture's input copy reads.
-        let expected: Vec<u8> = std::iter::repeat_n(bound as f32, ROWS)
-            .flat_map(f32::to_ne_bytes)
-            .collect();
-        assert_eq!(prepared_values(&runner.graphs, bytes as usize), expected);
-    }
+            // The forward's host value for this replay: the step's bound, once per token of the
+            // bucket, at the offset the capture's input copy reads.
+            let expected: Vec<u8> = std::iter::repeat_n(bound as f32, ROWS)
+                .flat_map(f32::to_ne_bytes)
+                .collect();
+            assert_eq!(prepared_values(&runner.graphs, bytes as usize), expected);
+        }
+    });
 }
 
 #[test]
 fn a_matching_step_is_prepared_only_when_it_launches_what_its_graph_captured() {
-    let (runner, _) = captured();
-    let bucket = Bucket::decode(4, true);
-    let prepared = |runner: &TinyRunner| runner.graphs.state.borrow().prepared.is_some();
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let (runner, _) = captured(background);
+        let bucket = Bucket::decode(4, true);
+        let prepared = |runner: &TinyRunner| runner.graphs.state.borrow().prepared.is_some();
 
-    // The same launches over the same operands, whatever the step's host values: prepared, with
-    // this step's values where the capture's copy reads them.
-    runner.bound.set(40);
-    assert!(runner.graphs.prepare_matching(&runner, &bucket).unwrap());
-    let bytes = runner.graphs.input_copies(&bucket).unwrap()[0].bytes();
-    let expected: Vec<u8> = std::iter::repeat_n(40_f32, ROWS)
-        .flat_map(f32::to_ne_bytes)
-        .collect();
-    assert_eq!(prepared_values(&runner.graphs, bytes as usize), expected);
-    runner.graphs.state.borrow_mut().prepared = None;
+        // The same launches over the same operands, whatever the step's host values: prepared, with
+        // this step's values where the capture's copy reads them.
+        runner.bound.set(40);
+        assert!(runner.graphs.prepare_matching(&runner, &bucket).unwrap());
+        let bytes = runner.graphs.input_copies(&bucket).unwrap()[0].bytes();
+        let expected: Vec<u8> = std::iter::repeat_n(40_f32, ROWS)
+            .flat_map(f32::to_ne_bytes)
+            .collect();
+        assert_eq!(prepared_values(&runner.graphs, bytes as usize), expected);
+        runner.graphs.state.borrow_mut().prepared = None;
 
-    // The same launch table over another operand, and another launch table: nothing prepared.
-    runner.model.regain.store(true, Ordering::Relaxed);
-    assert!(!runner.graphs.prepare_matching(&runner, &bucket).unwrap());
-    assert!(!prepared(&runner));
-    runner.model.regain.store(false, Ordering::Relaxed);
-    runner.model.deep.store(true, Ordering::Relaxed);
-    assert!(!runner.graphs.prepare_matching(&runner, &bucket).unwrap());
-    assert!(!prepared(&runner));
-    runner.model.deep.store(false, Ordering::Relaxed);
+        // The same launch table over another operand, and another launch table: nothing prepared.
+        runner.model.regain.store(true, Ordering::Relaxed);
+        assert!(!runner.graphs.prepare_matching(&runner, &bucket).unwrap());
+        assert!(!prepared(&runner));
+        runner.model.regain.store(false, Ordering::Relaxed);
+        runner.model.deep.store(true, Ordering::Relaxed);
+        assert!(!runner.graphs.prepare_matching(&runner, &bucket).unwrap());
+        assert!(!prepared(&runner));
+        runner.model.deep.store(false, Ordering::Relaxed);
 
-    // A bucket with no graph prepares nothing.
-    assert!(
-        !runner
-            .graphs
-            .prepare_matching(&runner, &Bucket::decode(8, true))
-            .unwrap()
-    );
-    assert!(!prepared(&runner));
+        // A bucket with no graph prepares nothing.
+        assert!(
+            !runner
+                .graphs
+                .prepare_matching(&runner, &Bucket::decode(8, true))
+                .unwrap()
+        );
+        assert!(!prepared(&runner));
+    });
 }
 
 #[test]
 fn a_step_runs_the_smallest_bucket_that_holds_it() {
-    let (mut runner, _) = captured();
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let (mut runner, _) = captured(background);
 
-    let small = runner
-        .prepare_inputs(&batch(&[1, 2], 16), &tables())
-        .unwrap();
-    assert_eq!(small, Bucket::decode(2, true));
+        let small = runner
+            .prepare_inputs(&batch(&[1, 2], 16), &tables())
+            .unwrap();
+        assert_eq!(small, Bucket::decode(2, true));
 
-    let large = runner
-        .prepare_inputs(&batch(&[1, 2, 3], 16), &tables())
-        .unwrap();
-    assert_eq!(large, Bucket::decode(4, true));
+        let large = runner
+            .prepare_inputs(&batch(&[1, 2, 3], 16), &tables())
+            .unwrap();
+        assert_eq!(large, Bucket::decode(4, true));
 
-    // A batch no bucket holds is an error, and so is another computation's.
-    assert!(
-        runner
-            .prepare_inputs(&batch(&[1, 2, 3, 4, 5], 16), &tables())
-            .is_err()
-    );
-    let sampled = BatchShape::decode(2, false);
-    assert_eq!(runner.graphs.select(|bucket| bucket.holds(&sampled)), None);
+        // A batch no bucket holds is an error, and so is another computation's.
+        assert!(
+            runner
+                .prepare_inputs(&batch(&[1, 2, 3, 4, 5], 16), &tables())
+                .is_err()
+        );
+        let sampled = BatchShape::decode(2, false);
+        assert_eq!(runner.graphs.select(|bucket| bucket.holds(&sampled)), None);
+    });
 }
 
 #[test]
 fn graphs_with_no_device_replay_nothing() {
-    let (mut runner, _) = captured();
-    let bucket = runner
-        .prepare_inputs(&batch(&[1, 2], 16), &tables())
-        .unwrap();
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let (mut runner, _) = captured(background);
+        let bucket = runner
+            .prepare_inputs(&batch(&[1, 2], 16), &tables())
+            .unwrap();
 
-    assert!(matches!(
-        runner.graphs.replay(&bucket),
-        Err(Error::State(_))
-    ));
-    assert!(runner.graphs.enter().is_err());
+        assert!(matches!(
+            runner.graphs.replay(&bucket),
+            Err(Error::State(_))
+        ));
+        assert!(runner.graphs.enter().is_err());
+    });
 }
 
 #[test]
 fn a_changed_kernel_is_captured_again_beside_the_serving_graph_and_planned_first() {
-    let (runner, serving) = captured();
-    let next = replacing(&runner, &serving, 2, "elementwise_binary");
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let (runner, serving) = captured(background);
+        let next = replacing(&runner, &serving, 2, "elementwise_binary");
 
-    // Both buckets launch the normalization, whose kernel is another: each is captured again,
-    // and the first planned first, since the new kernel is a native entry nothing has used.
-    let (buckets, examined) = prepared(&runner, &serving, &next);
-    assert_eq!(buckets.len(), 2);
-    // Every bucket is captured again; the new image is planned before its first capture, and
-    // the buckets after it launch it as one that ran.
-    assert!(examined.iter().all(|&(capture, _)| capture));
-    assert_eq!(examined.first(), Some(&(true, true)));
+        // Both buckets launch the normalization, whose kernel is another: each is captured again,
+        // and the first planned first, since the new kernel is a native entry nothing has used.
+        let (buckets, examined) = prepared(background, &runner, &serving, &next);
+        assert_eq!(buckets.len(), 2);
+        // Every bucket is captured again; the new image is planned before its first capture, and
+        // the buckets after it launch it as one that ran.
+        assert!(examined.iter().all(|&(capture, _)| capture));
+        assert_eq!(examined.first(), Some(&(true, true)));
 
-    // The serving generation serves whole until the switch, and the replaced graphs stay
-    // beside the new ones until the commit.
-    assert_eq!(runner.graphs.generation(), 1);
-    runner.graphs.switch(2).unwrap();
-    assert_eq!(runner.graphs.generation(), 2);
-    assert_eq!(runner.graphs.state.borrow().graphs.len(), 4);
+        // The serving generation serves whole until the switch, and the replaced graphs stay
+        // beside the new ones until the commit.
+        assert_eq!(runner.graphs.generation(), 1);
+        runner.graphs.switch(2).unwrap();
+        assert_eq!(runner.graphs.generation(), 2);
+        assert_eq!(runner.graphs.state.borrow().graphs.len(), 4);
 
-    runner.graphs.commit(2).unwrap();
-    assert_eq!(runner.graphs.state.borrow().graphs.len(), 2);
-    assert_eq!(runner.graphs.buckets().len(), 2);
+        runner.graphs.commit(2).unwrap();
+        assert_eq!(runner.graphs.state.borrow().graphs.len(), 2);
+        assert_eq!(runner.graphs.buckets().len(), 2);
+    });
 }
 
 #[test]
 fn a_generation_that_changes_no_launched_kernel_keeps_every_graph() {
-    let (runner, serving) = captured();
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let (runner, serving) = captured(background);
 
-    // Another module that no call of the runner reaches.
-    let unlaunched = builder::Key::parse(&"0".repeat(64)).unwrap();
-    let next = Arc::new(
-        serving
-            .next(2)
-            .with_modules([(unlaunched, unlaunched_kernel())]),
-    );
+        // Another module that no call of the runner reaches.
+        let unlaunched = builder::Key::parse(&"0".repeat(64)).unwrap();
+        let next = Arc::new(
+            serving
+                .next(2)
+                .with_modules([(unlaunched, unlaunched_kernel())]),
+        );
 
-    let (_, examined) = prepared(&runner, &serving, &next);
-    assert!(examined.iter().all(|&(capture, plan)| !capture && !plan));
-    runner.graphs.switch(2).unwrap();
-    assert_eq!(runner.graphs.generation(), 2);
+        let (_, examined) = prepared(background, &runner, &serving, &next);
+        assert!(examined.iter().all(|&(capture, plan)| !capture && !plan));
+        runner.graphs.switch(2).unwrap();
+        assert_eq!(runner.graphs.generation(), 2);
 
-    // The buckets serve from the graphs they had.
-    let shape = BatchShape::decode(2, true);
-    assert_eq!(
-        runner.graphs.select(|bucket| bucket.holds(&shape)),
-        Some(Bucket::decode(2, true))
-    );
-    assert_eq!(runner.graphs.state.borrow().graphs.len(), 2);
-    runner.graphs.commit(2).unwrap();
+        // The buckets serve from the graphs they had.
+        let shape = BatchShape::decode(2, true);
+        assert_eq!(
+            runner.graphs.select(|bucket| bucket.holds(&shape)),
+            Some(Bucket::decode(2, true))
+        );
+        assert_eq!(runner.graphs.state.borrow().graphs.len(), 2);
+        runner.graphs.commit(2).unwrap();
+    });
 }
 
 #[test]
 fn a_changed_launch_table_is_captured_again() {
-    let (runner, serving) = captured();
-    let next = Arc::new(serving.next(2));
-    let bucket = Bucket::decode(4, true);
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let (runner, serving) = captured(background);
+        let next = Arc::new(serving.next(2));
+        let bucket = Bucket::decode(4, true);
 
-    // The forward itself launches differently for the new generation, under the same kernels:
-    // the bucket is captured again, and planned by nothing, since the device ran each of its
-    // native kernels' first use when the rank's planning walks planned them.
-    runner.model.deep.store(true, Ordering::Relaxed);
-    let (_, examined) = prepared(&runner, &serving, &next);
-    assert!(examined.iter().all(|&(capture, plan)| capture && !plan));
+        // The forward itself launches differently for the new generation, under the same kernels:
+        // the bucket is captured again, and planned by nothing, since the device ran each of its
+        // native kernels' first use when the rank's planning walks planned them.
+        runner.model.deep.store(true, Ordering::Relaxed);
+        let (_, examined) = prepared(background, &runner, &serving, &next);
+        assert!(examined.iter().all(|&(capture, plan)| capture && !plan));
 
-    // The serving graph is untouched until the switch, and the new one serves after it.
-    let before = runner.graphs.launch_table(&bucket).unwrap();
-    runner.graphs.switch(2).unwrap();
-    let after = runner.graphs.launch_table(&bucket).unwrap();
-    assert_eq!(after.len(), before.len() + 1);
+        // The serving graph is untouched until the switch, and the new one serves after it.
+        let before = runner.graphs.launch_table(&bucket).unwrap();
+        runner.graphs.switch(2).unwrap();
+        let after = runner.graphs.launch_table(&bucket).unwrap();
+        assert_eq!(after.len(), before.len() + 1);
+    });
 }
 
 /// A bucket switches to the prepared generation ahead of the others once its capture is
@@ -884,95 +907,101 @@ fn a_changed_launch_table_is_captured_again() {
 /// graphs of one generation.
 #[test]
 fn a_bucket_switches_ahead_of_the_others_within_its_batches_stamp() {
-    let (mut runner, serving) = captured();
-    let next = replacing(&runner, &serving, 2, "elementwise_binary");
-    let (large, small) = (Bucket::decode(4, true), Bucket::decode(2, true));
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let (mut runner, serving) = captured(background);
+        let next = replacing(&runner, &serving, 2, "elementwise_binary");
+        let (large, small) = (Bucket::decode(4, true), Bucket::decode(2, true));
 
-    // Nothing switches before its capture is installed.
-    let buckets = runner
-        .graphs
-        .prepare(runner.buckets(), Arc::clone(&next))
-        .unwrap();
-    assert!(
+        // Nothing switches before its capture is installed.
+        let buckets = runner
+            .graphs
+            .prepare(runner.buckets(), Arc::clone(&next))
+            .unwrap();
+        assert!(
+            runner
+                .graphs
+                .switch_buckets(2, std::slice::from_ref(&large))
+                .is_err()
+        );
+        captured_beside(background, &runner, &buckets, Some(&serving), &next);
+
+        // The large bucket switches; the small one serves its kept graph.
         runner
             .graphs
             .switch_buckets(2, std::slice::from_ref(&large))
-            .is_err()
-    );
-    captured_beside(&runner, &buckets, Some(&serving), &next);
+            .unwrap();
+        assert_eq!(replayed(&mut runner, 3, 2), (large.clone(), Some(2)));
+        assert_eq!(replayed(&mut runner, 2, 2), (small.clone(), Some(1)));
 
-    // The large bucket switches; the small one serves its kept graph.
-    runner
-        .graphs
-        .switch_buckets(2, std::slice::from_ref(&large))
-        .unwrap();
-    assert_eq!(replayed(&mut runner, 3, 2), (large.clone(), Some(2)));
-    assert_eq!(replayed(&mut runner, 2, 2), (small.clone(), Some(1)));
+        // A batch stamped with the kept generation replays the kept graph of a switched bucket.
+        assert_eq!(replayed(&mut runner, 3, 1), (large.clone(), Some(1)));
 
-    // A batch stamped with the kept generation replays the kept graph of a switched bucket.
-    assert_eq!(replayed(&mut runner, 3, 1), (large.clone(), Some(1)));
-
-    // Whole, the bucket switched ahead replays the new generation's graph, and the one no rank
-    // switched yet is held on its kept graph until it switches.
-    runner.graphs.switch(2).unwrap();
-    assert_eq!(replayed(&mut runner, 3, 2), (large, Some(2)));
-    assert_eq!(replayed(&mut runner, 2, 2), (small.clone(), Some(1)));
-    runner
-        .graphs
-        .switch_buckets(2, std::slice::from_ref(&small))
-        .unwrap();
-    assert_eq!(replayed(&mut runner, 2, 2), (small, Some(2)));
+        // Whole, the bucket switched ahead replays the new generation's graph, and the one no rank
+        // switched yet is held on its kept graph until it switches.
+        runner.graphs.switch(2).unwrap();
+        assert_eq!(replayed(&mut runner, 3, 2), (large, Some(2)));
+        assert_eq!(replayed(&mut runner, 2, 2), (small.clone(), Some(1)));
+        runner
+            .graphs
+            .switch_buckets(2, std::slice::from_ref(&small))
+            .unwrap();
+        assert_eq!(replayed(&mut runner, 2, 2), (small, Some(2)));
+    });
 }
 
 /// A rollback while buckets serve from the prepared generation returns every bucket to its kept
 /// graph from the next step on, whatever the step's stamp, and releases the rolled-back graphs.
 #[test]
 fn after_a_rollback_no_step_replays_the_rolled_back_generation() {
-    let (mut runner, serving) = captured();
-    let next = replacing(&runner, &serving, 2, "elementwise_binary");
-    let (buckets, _) = prepared(&runner, &serving, &next);
-    runner.graphs.switch_buckets(2, &buckets).unwrap();
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let (mut runner, serving) = captured(background);
+        let next = replacing(&runner, &serving, 2, "elementwise_binary");
+        let (buckets, _) = prepared(background, &runner, &serving, &next);
+        runner.graphs.switch_buckets(2, &buckets).unwrap();
 
-    runner.graphs.rollback(2).unwrap();
-    for rows in [2, 3] {
-        for stamp in [1, 2] {
-            assert_eq!(replayed(&mut runner, rows, stamp).1, Some(1));
+        runner.graphs.rollback(2).unwrap();
+        for rows in [2, 3] {
+            for stamp in [1, 2] {
+                assert_eq!(replayed(&mut runner, rows, stamp).1, Some(1));
+            }
         }
-    }
-    assert!(
-        runner
-            .graphs
-            .state
-            .borrow()
-            .graphs
-            .keys()
-            .all(|(_, generation)| *generation == 1)
-    );
+        assert!(
+            runner
+                .graphs
+                .state
+                .borrow()
+                .graphs
+                .keys()
+                .all(|(_, generation)| *generation == 1)
+        );
+    });
 }
 
 #[test]
 fn a_rollback_on_trial_serves_the_kept_generation_again() {
-    let (runner, serving) = captured();
-    let bucket = Bucket::decode(4, true);
-    let kept = runner.graphs.launch_table(&bucket).unwrap();
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let (runner, serving) = captured(background);
+        let bucket = Bucket::decode(4, true);
+        let kept = runner.graphs.launch_table(&bucket).unwrap();
 
-    runner.model.deep.store(true, Ordering::Relaxed);
-    let next = replacing(&runner, &serving, 2, "elementwise_binary");
-    prepared(&runner, &serving, &next);
-    runner.graphs.switch(2).unwrap();
-    assert_ne!(runner.graphs.launch_table(&bucket).unwrap(), kept);
+        runner.model.deep.store(true, Ordering::Relaxed);
+        let next = replacing(&runner, &serving, 2, "elementwise_binary");
+        prepared(background, &runner, &serving, &next);
+        runner.graphs.switch(2).unwrap();
+        assert_ne!(runner.graphs.launch_table(&bucket).unwrap(), kept);
 
-    // A commit names the generation on trial, and so does a rollback.
-    assert!(runner.graphs.commit(1).is_err());
-    assert!(runner.graphs.rollback(1).is_err());
+        // A commit names the generation on trial, and so does a rollback.
+        assert!(runner.graphs.commit(1).is_err());
+        assert!(runner.graphs.rollback(1).is_err());
 
-    runner.graphs.rollback(2).unwrap();
-    assert_eq!(runner.graphs.generation(), 1);
-    assert_eq!(runner.graphs.launch_table(&bucket).unwrap(), kept);
+        runner.graphs.rollback(2).unwrap();
+        assert_eq!(runner.graphs.generation(), 1);
+        assert_eq!(runner.graphs.launch_table(&bucket).unwrap(), kept);
 
-    // Nothing of the rolled-back generation is left to commit or roll back.
-    assert!(runner.graphs.commit(2).is_err());
-    assert!(runner.graphs.rollback(2).is_err());
+        // Nothing of the rolled-back generation is left to commit or roll back.
+        assert!(runner.graphs.commit(2).is_err());
+        assert!(runner.graphs.rollback(2).is_err());
+    });
 }
 
 /// The expert load of [`ROUTED`]: `HIDDEN` I64 counters at an address nothing reads.
@@ -992,37 +1021,42 @@ fn expert_load() -> ops::moe::ExpertLoad {
 /// and the others none.
 #[test]
 fn a_generation_examines_a_bucket_under_the_expert_load_its_graph_counts() {
-    let profiled = TinyRunner::new(Arc::new(crate::modules::kernels::meta_generation(0)));
-    profiled.graphs.profile_run(&profiled).unwrap();
-    let serving = generation_of(&profiled, 1);
-    let next = Arc::new(serving.next(2));
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let profiled = TinyRunner::new(Arc::new(crate::modules::kernels::meta_generation(0)));
+        profiled.graphs.profile_run(&profiled).unwrap();
+        let serving = generation_of(&profiled, 1);
+        let next = Arc::new(serving.next(2));
 
-    for counts in [true, false] {
-        let runner = TinyRunner::new(Arc::clone(&serving));
-        if counts {
-            runner.graphs.lend_expert_load(expert_load());
-        }
-        runner.graphs.profile_run(&runner).unwrap();
+        for counts in [true, false] {
+            let runner = TinyRunner::new(Arc::clone(&serving));
+            if counts {
+                runner.graphs.lend_expert_load(expert_load());
+            }
+            runner.graphs.profile_run(&runner).unwrap();
 
-        // Each bucket captured under the load the graphs lend, as the launching context captures.
-        for bucket in runner.buckets() {
-            let graph = runner.graphs.capture(&runner, &bucket, &serving).unwrap();
-            runner.graphs.install(&bucket, 1, Some(graph)).unwrap();
-        }
+            // Each bucket captured under the load the graphs lend, as the launching context captures.
+            for bucket in runner.buckets() {
+                let graph = runner
+                    .graphs
+                    .capture(background, &runner, &bucket, &serving)
+                    .unwrap();
+                runner.graphs.install(&bucket, 1, Some(graph)).unwrap();
+            }
 
-        let instance = runner.capturer(runner.graphs.beside().unwrap()).unwrap();
-        for bucket in runner.buckets() {
-            let held = runner.graphs.served_launches(&bucket);
-            let changed = instance
-                .graphs()
-                .examine(&*instance, &bucket, held.as_ref(), Some(&serving), &next)
-                .unwrap();
-            assert!(
-                !changed,
-                "bucket {bucket} is examined as changed (load counted: {counts})"
-            );
+            let instance = runner.capturer(runner.graphs.beside().unwrap()).unwrap();
+            for bucket in runner.buckets() {
+                let held = runner.graphs.served_launches(&bucket);
+                let changed = instance
+                    .graphs()
+                    .examine(&*instance, &bucket, held.as_ref(), Some(&serving), &next)
+                    .unwrap();
+                assert!(
+                    !changed,
+                    "bucket {bucket} is examined as changed (load counted: {counts})"
+                );
+            }
         }
-    }
+    });
 }
 
 /// A release the process's reclaimer runs (`platform::reclaim`) that blocks until `go` is sent,
@@ -1032,7 +1066,7 @@ fn blocked_release() -> (std::sync::mpsc::Sender<()>, Arc<AtomicBool>) {
     let (go, wait) = std::sync::mpsc::channel::<()>();
     let done = Arc::new(AtomicBool::new(false));
     let returned = Arc::clone(&done);
-    platform::reclaim::defer(move || {
+    platform::reclaim::defer(move |_| {
         let _ = wait.recv_timeout(std::time::Duration::from_secs(5));
         returned.store(true, Ordering::Release);
         Ok(())
@@ -1046,92 +1080,98 @@ fn blocked_release() -> (std::sync::mpsc::Sender<()>, Arc<AtomicBool>) {
 /// its commit for good.
 #[test]
 fn a_commit_or_rollback_does_not_wait_for_the_process_s_deferred_releases() {
-    let (runner, serving) = captured();
-    let next = replacing(&runner, &serving, 2, "elementwise_binary");
-    prepared(&runner, &serving, &next);
-    runner.graphs.switch(2).unwrap();
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let (runner, serving) = captured(background);
+        let next = replacing(&runner, &serving, 2, "elementwise_binary");
+        prepared(background, &runner, &serving, &next);
+        runner.graphs.switch(2).unwrap();
 
-    let (go, released) = blocked_release();
-    runner.graphs.commit(2).unwrap();
-    assert!(!released.load(Ordering::Acquire));
-    go.send(()).unwrap();
-    assert_eq!(runner.graphs.generation(), 2);
+        let (go, released) = blocked_release();
+        runner.graphs.commit(2).unwrap();
+        assert!(!released.load(Ordering::Acquire));
+        go.send(()).unwrap();
+        assert_eq!(runner.graphs.generation(), 2);
 
-    let later = replacing(&runner, &next, 3, "elementwise_binary");
-    prepared(&runner, &next, &later);
-    runner.graphs.switch(3).unwrap();
+        let later = replacing(&runner, &next, 3, "elementwise_binary");
+        prepared(background, &runner, &next, &later);
+        runner.graphs.switch(3).unwrap();
 
-    let (go, released) = blocked_release();
-    runner.graphs.rollback(3).unwrap();
-    assert!(!released.load(Ordering::Acquire));
-    go.send(()).unwrap();
-    assert_eq!(runner.graphs.generation(), 2);
+        let (go, released) = blocked_release();
+        runner.graphs.rollback(3).unwrap();
+        assert!(!released.load(Ordering::Acquire));
+        go.send(()).unwrap();
+        assert_eq!(runner.graphs.generation(), 2);
+    });
 }
 
 #[test]
 fn a_prepared_generation_is_rolled_back_without_touching_the_serving_one() {
-    let (runner, serving) = captured();
-    let next = replacing(&runner, &serving, 2, "elementwise_binary");
-    let buckets = runner
-        .graphs
-        .prepare(runner.buckets(), Arc::clone(&next))
-        .unwrap();
-    captured_beside(&runner, &buckets[..1], Some(&serving), &next);
-
-    // One update at a time.
-    assert!(
-        runner
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let (runner, serving) = captured(background);
+        let next = replacing(&runner, &serving, 2, "elementwise_binary");
+        let buckets = runner
             .graphs
             .prepare(runner.buckets(), Arc::clone(&next))
-            .is_err()
-    );
-    assert_eq!(runner.graphs.pending(), buckets[1..]);
+            .unwrap();
+        captured_beside(background, &runner, &buckets[..1], Some(&serving), &next);
 
-    runner.graphs.rollback(2).unwrap();
-    assert_eq!(runner.graphs.generation(), 1);
-    assert!(runner.graphs.pending().is_empty());
-    assert!(runner.graphs.switch(2).is_err());
+        // One update at a time.
+        assert!(
+            runner
+                .graphs
+                .prepare(runner.buckets(), Arc::clone(&next))
+                .is_err()
+        );
+        assert_eq!(runner.graphs.pending(), buckets[1..]);
 
-    // The next update starts from the serving generation.
-    let again = replacing(&runner, &serving, 3, "elementwise_binary");
-    assert_eq!(
-        runner.graphs.prepare(runner.buckets(), again).unwrap(),
-        buckets
-    );
+        runner.graphs.rollback(2).unwrap();
+        assert_eq!(runner.graphs.generation(), 1);
+        assert!(runner.graphs.pending().is_empty());
+        assert!(runner.graphs.switch(2).is_err());
+
+        // The next update starts from the serving generation.
+        let again = replacing(&runner, &serving, 3, "elementwise_binary");
+        assert_eq!(
+            runner.graphs.prepare(runner.buckets(), again).unwrap(),
+            buckets
+        );
+    });
 }
 
 #[test]
 fn a_generation_missing_a_launched_kernel_is_refused() {
-    let (runner, serving) = captured();
-    let next = Arc::new(crate::modules::kernels::meta_generation(2));
-    let buckets = runner
-        .graphs
-        .prepare(runner.buckets(), Arc::clone(&next))
-        .unwrap();
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let (runner, serving) = captured(background);
+        let next = Arc::new(crate::modules::kernels::meta_generation(2));
+        let buckets = runner
+            .graphs
+            .prepare(runner.buckets(), Arc::clone(&next))
+            .unwrap();
 
-    // The bucket it is examined at is refused, and the generation cannot be switched to.
-    let instance = runner.capturer(runner.graphs.beside().unwrap()).unwrap();
-    let held = runner.graphs.served_launches(&buckets[0]);
-    let refused = instance
-        .graphs()
-        .examine(
-            &*instance,
-            &buckets[0],
-            held.as_ref(),
-            Some(&serving),
-            &next,
-        )
-        .and_then(|_| {
-            runner
-                .graphs
-                .first_uses(&buckets[0], Some(&serving), &next, &FirstUses::default())
-        })
-        .unwrap_err();
-    // Nothing of the generation is installed.
-    assert!(matches!(refused, Error::Interface(_)), "{refused}");
-    let mut examined = buckets;
-    examined.sort();
-    assert_eq!(runner.graphs.pending(), examined);
+        // The bucket it is examined at is refused, and the generation cannot be switched to.
+        let instance = runner.capturer(runner.graphs.beside().unwrap()).unwrap();
+        let held = runner.graphs.served_launches(&buckets[0]);
+        let refused = instance
+            .graphs()
+            .examine(
+                &*instance,
+                &buckets[0],
+                held.as_ref(),
+                Some(&serving),
+                &next,
+            )
+            .and_then(|_| {
+                runner
+                    .graphs
+                    .first_uses(&buckets[0], Some(&serving), &next, &FirstUses::default())
+            })
+            .unwrap_err();
+        // Nothing of the generation is installed.
+        assert!(matches!(refused, Error::Interface(_)), "{refused}");
+        let mut examined = buckets;
+        examined.sort();
+        assert_eq!(runner.graphs.pending(), examined);
+    });
 }
 
 /// A generation switched to whole before every bucket it captures again was installed and
@@ -1140,44 +1180,58 @@ fn a_generation_missing_a_launched_kernel_is_refused() {
 /// the ones still held.
 #[test]
 fn a_switch_holds_the_buckets_still_captured_on_the_kept_generation() {
-    let (mut runner, serving) = captured();
-    let next = replacing(&runner, &serving, 2, "elementwise_binary");
-    let (large, small) = (Bucket::decode(4, true), Bucket::decode(2, true));
-    runner
-        .graphs
-        .prepare(vec![large.clone(), small.clone()], Arc::clone(&next))
-        .unwrap();
-    captured_beside(&runner, std::slice::from_ref(&large), Some(&serving), &next);
-
-    // On trial, the bucket whose capture is not installed and the one not switched ahead both
-    // serve from the kept generation's graphs.
-    runner.graphs.switch(2).unwrap();
-    assert_eq!(runner.graphs.generation(), 2);
-    assert_eq!(runner.graphs.pending(), std::slice::from_ref(&small));
-    assert_eq!(replayed(&mut runner, 3, 2), (large.clone(), Some(1)));
-    assert_eq!(replayed(&mut runner, 2, 2), (small.clone(), Some(1)));
-
-    // The installed bucket switches; the other cannot before its capture is installed, and
-    // neither can the trial commit.
-    runner
-        .graphs
-        .switch_buckets(2, std::slice::from_ref(&large))
-        .unwrap();
-    assert_eq!(replayed(&mut runner, 3, 2), (large.clone(), Some(2)));
-    assert!(
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let (mut runner, serving) = captured(background);
+        let next = replacing(&runner, &serving, 2, "elementwise_binary");
+        let (large, small) = (Bucket::decode(4, true), Bucket::decode(2, true));
         runner
             .graphs
-            .switch_buckets(2, std::slice::from_ref(&small))
-            .is_err()
-    );
-    assert!(runner.graphs.commit(2).is_err());
+            .prepare(vec![large.clone(), small.clone()], Arc::clone(&next))
+            .unwrap();
+        captured_beside(
+            background,
+            &runner,
+            std::slice::from_ref(&large),
+            Some(&serving),
+            &next,
+        );
 
-    // Its capture installed during the trial, the commit switches it.
-    captured_beside(&runner, std::slice::from_ref(&small), Some(&serving), &next);
-    assert_eq!(replayed(&mut runner, 2, 2), (small.clone(), Some(1)));
-    runner.graphs.commit(2).unwrap();
-    assert_eq!(replayed(&mut runner, 2, 2), (small, Some(2)));
-    assert_eq!(replayed(&mut runner, 3, 2), (large, Some(2)));
+        // On trial, the bucket whose capture is not installed and the one not switched ahead both
+        // serve from the kept generation's graphs.
+        runner.graphs.switch(2).unwrap();
+        assert_eq!(runner.graphs.generation(), 2);
+        assert_eq!(runner.graphs.pending(), std::slice::from_ref(&small));
+        assert_eq!(replayed(&mut runner, 3, 2), (large.clone(), Some(1)));
+        assert_eq!(replayed(&mut runner, 2, 2), (small.clone(), Some(1)));
+
+        // The installed bucket switches; the other cannot before its capture is installed, and
+        // neither can the trial commit.
+        runner
+            .graphs
+            .switch_buckets(2, std::slice::from_ref(&large))
+            .unwrap();
+        assert_eq!(replayed(&mut runner, 3, 2), (large.clone(), Some(2)));
+        assert!(
+            runner
+                .graphs
+                .switch_buckets(2, std::slice::from_ref(&small))
+                .is_err()
+        );
+        assert!(runner.graphs.commit(2).is_err());
+
+        // Its capture installed during the trial, the commit switches it.
+        captured_beside(
+            background,
+            &runner,
+            std::slice::from_ref(&small),
+            Some(&serving),
+            &next,
+        );
+        assert_eq!(replayed(&mut runner, 2, 2), (small.clone(), Some(1)));
+        runner.graphs.commit(2).unwrap();
+        assert_eq!(replayed(&mut runner, 2, 2), (small, Some(2)));
+        assert_eq!(replayed(&mut runner, 3, 2), (large, Some(2)));
+    });
 }
 
 /// A generation whose forward of a bucket launches the same calls with the same operands keeps
@@ -1185,52 +1239,55 @@ fn a_switch_holds_the_buckets_still_captured_on_the_kept_generation() {
 /// though its launch table is the same.
 #[test]
 fn a_bucket_is_captured_again_when_a_launch_reads_another_tensor() {
-    let (runner, serving) = captured();
-    let next = Arc::new(serving.next(2));
-    let instance = runner.capturer(runner.graphs.beside().unwrap()).unwrap();
-    let examine = |bucket: &Bucket| {
-        let held = runner.graphs.served_launches(bucket);
-        instance
-            .graphs()
-            .examine(&*instance, bucket, held.as_ref(), Some(&serving), &next)
-            .unwrap()
-    };
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let (runner, serving) = captured(background);
+        let next = Arc::new(serving.next(2));
+        let instance = runner.capturer(runner.graphs.beside().unwrap()).unwrap();
+        let examine = |bucket: &Bucket| {
+            let held = runner.graphs.served_launches(bucket);
+            instance
+                .graphs()
+                .examine(&*instance, bucket, held.as_ref(), Some(&serving), &next)
+                .unwrap()
+        };
 
-    for bucket in runner.buckets() {
-        assert!(!examine(&bucket), "{bucket}");
-    }
+        for bucket in runner.buckets() {
+            assert!(!examine(&bucket), "{bucket}");
+        }
 
-    runner.model.regain.store(true, Ordering::Relaxed);
-    for bucket in runner.buckets() {
-        let table = runner.graphs.served_launches(&bucket).unwrap().table;
-        let (launches, _) = instance
-            .graphs()
-            .forward_launches(&*instance, &bucket, &next)
-            .unwrap();
-        assert_eq!(launches.table, table, "{bucket}");
-        assert!(examine(&bucket), "{bucket}");
-    }
+        runner.model.regain.store(true, Ordering::Relaxed);
+        for bucket in runner.buckets() {
+            let table = runner.graphs.served_launches(&bucket).unwrap().table;
+            let (launches, _) = instance
+                .graphs()
+                .forward_launches(&*instance, &bucket, &next)
+                .unwrap();
+            assert_eq!(launches.table, table, "{bucket}");
+            assert!(examine(&bucket), "{bucket}");
+        }
+    });
 }
 
 /// The buckets a generation examines come most replayed first: what its switch reaches first.
 #[test]
 fn a_generation_examines_the_most_replayed_bucket_first() {
-    let (runner, serving) = captured();
-    runner
-        .graphs
-        .state
-        .borrow_mut()
-        .uses
-        .insert(Bucket::decode(2, true), 7);
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let (runner, serving) = captured(background);
+        {
+            let mut state = runner.graphs.state.borrow_mut();
+            let bid = state.intern_bucket(&Bucket::decode(2, true));
+            state.uses.insert(bid, 7);
+        }
 
-    let order = runner
-        .graphs
-        .prepare(
-            runner.buckets(),
-            replacing(&runner, &serving, 2, "elementwise_binary"),
-        )
-        .unwrap();
-    assert_eq!(order, [Bucket::decode(2, true), Bucket::decode(4, true)]);
+        let order = runner
+            .graphs
+            .prepare(
+                runner.buckets(),
+                replacing(&runner, &serving, 2, "elementwise_binary"),
+            )
+            .unwrap();
+        assert_eq!(order, [Bucket::decode(2, true), Bucket::decode(4, true)]);
+    });
 }
 
 #[test]
@@ -1407,10 +1464,11 @@ fn union_launch_barrier_keys_by_agreed_round_and_ignores_pre_agreement_batch_abo
     // Give the fast expert rank time to park at the barrier, then run a driver op on the
     // attention rank: this would deadlock if the expert rank already held `driver_gate`.
     std::thread::sleep(Duration::from_millis(5));
-    {
-        let _instantiate = platform::driver_gate::enter_driver_op("test_instantiate");
+    // The driver op runs on a thread of background work, as an instantiation does.
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let _instantiate = platform::driver_gate::enter_driver_op(background, "test_instantiate");
         instantiated.store(true, Ordering::Release);
-    }
+    });
     let attn_barrier = attention.launch_barrier().expect("union barrier attached");
     let attn_step = attention.state.borrow_mut().align_step.take().unwrap();
     let permit = attn_barrier
@@ -1489,10 +1547,11 @@ fn media_launch_barriers_align_lazy_instantiation_abort_before_replay_and_close_
     });
 
     std::thread::sleep(Duration::from_millis(5));
-    {
-        let _instantiate = platform::driver_gate::enter_driver_op("test_instantiate");
+    // The driver op runs on a thread of background work, as an instantiation does.
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let _instantiate = platform::driver_gate::enter_driver_op(background, "test_instantiate");
         instantiated.store(true, Ordering::Release);
-    }
+    });
     let local_barrier = rank0.launch_barrier().expect("active media barrier");
     let local_step = rank0.state.borrow_mut().align_step.take().unwrap();
     let permit = local_barrier
@@ -1540,287 +1599,320 @@ fn media_launch_barriers_align_lazy_instantiation_abort_before_replay_and_close_
 
 #[test]
 fn evict_unused_and_model_switch_refreshes_stale_profile_on_demand() {
-    let (runner, serving) = captured();
-    let buckets = runner.buckets();
-    assert!(
-        buckets.len() >= 2,
-        "test runner must hold at least 2 buckets"
-    );
-    let active = buckets[0].clone();
-    let unused = buckets[1].clone();
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let (runner, serving) = captured(background);
+        let buckets = runner.buckets();
+        assert!(
+            buckets.len() >= 2,
+            "test runner must hold at least 2 buckets"
+        );
+        let active = buckets[0].clone();
+        let unused = buckets[1].clone();
 
-    // Idle runner (`all uses == 0`) evicts nothing.
-    assert!(runner.graphs.evict_unused().is_empty());
+        // Idle runner (`all uses == 0`) evicts nothing.
+        assert!(runner.graphs.evict_unused().is_empty());
 
-    // Record active replay on `active` so `unused` is eligible for pre-update eviction.
-    runner
-        .graphs
-        .state
-        .borrow_mut()
-        .uses
-        .insert(active.clone(), 12);
-    let evicted = runner.graphs.evict_unused();
-    assert!(evicted.contains(&unused));
-    assert!(!evicted.contains(&active));
-    assert_eq!(runner.graphs.needs_capture(&unused), Some(serving.number()));
+        // Record active replay on `active` so `unused` is eligible for pre-update eviction.
+        {
+            let mut state = runner.graphs.state.borrow_mut();
+            let bid = state.intern_bucket(&active);
+            state.uses.insert(bid, 12);
+        }
+        let evicted = runner.graphs.evict_unused();
+        assert!(evicted.contains(&unused));
+        assert!(!evicted.contains(&active));
+        assert_eq!(runner.graphs.needs_capture(&unused), Some(serving.number()));
 
-    // Simulate a replaced-model generation whose `unused` cached profile held an old-package
-    // kernel key absent from `next`: commit prunes the stale profile and on-demand capture
-    // re-profiles `unused` against the active model without error.
-    let stale_parsed = builder::Key::parse(&"1".repeat(64)).unwrap();
-    let stale_key = format!("all_reduce_add_rms_norm package {stale_parsed}");
-    let serving_with_stale = Arc::new(
-        serving
-            .next(serving.number())
-            .with_modules([(stale_parsed, unlaunched_kernel())]),
-    );
-    runner
-        .graphs
-        .state
-        .borrow_mut()
-        .generations
-        .insert(serving.number(), Arc::clone(&serving_with_stale));
-    runner
-        .graphs
-        .state
-        .borrow_mut()
-        .profiles
-        .buckets
-        .get_mut(&unused)
-        .and_then(|profile| profile.table.as_mut().map(Arc::make_mut))
-        .unwrap()
-        .push(ops::LaunchRecord::new(
+        // Simulate a replaced-model generation whose `unused` cached profile held an old-package
+        // kernel key absent from `next`: commit prunes the stale profile and on-demand capture
+        // re-profiles `unused` against the active model without error.
+        let stale_parsed = builder::Key::parse(&"1".repeat(64)).unwrap();
+        let stale_key = ops::LaunchKey::registered(
             "all_reduce_add_rms_norm",
-            stale_key.clone(),
-            "",
-        ));
-
-    let next = Arc::new(serving.next(serving.number() + 1));
-    let prepared = runner
-        .graphs
-        .prepare(vec![active.clone()], Arc::clone(&next))
-        .unwrap();
-    assert_eq!(prepared, vec![active.clone()]);
-    let beside = runner.capturer(runner.graphs.beside().unwrap()).unwrap();
-    let graph = beside.graphs().capture(&*beside, &active, &next).unwrap();
-    runner
-        .graphs
-        .install(&active, next.number(), Some(graph))
-        .unwrap();
-    runner
-        .graphs
-        .switch_buckets(next.number(), std::slice::from_ref(&active))
-        .unwrap();
-    runner.graphs.switch(next.number()).unwrap();
-    runner.graphs.commit(next.number()).unwrap();
-
-    // Commit pruned the stale profile of `unused`; `Graphs::keys()` no longer contains `stale_key`.
-    assert!(
-        !runner
+            "package",
+            vec![stale_parsed.clone()],
+        );
+        let serving_with_stale = Arc::new(
+            serving
+                .next(serving.number())
+                .with_modules([(stale_parsed, unlaunched_kernel())]),
+        );
+        runner
             .graphs
-            .keys()
-            .iter()
-            .any(|record| record.key == stale_key)
-    );
+            .state
+            .borrow_mut()
+            .generations
+            .insert(serving.number(), Arc::clone(&serving_with_stale));
+        runner
+            .graphs
+            .state
+            .borrow_mut()
+            .profiles
+            .buckets
+            .get_mut(&unused)
+            .and_then(|profile| profile.table.as_mut().map(Arc::make_mut))
+            .unwrap()
+            .push(ops::LaunchRecord::new(
+                "all_reduce_add_rms_norm",
+                stale_key.clone(),
+                "",
+            ));
 
-    // On-demand capture of `unused` under `next` refreshes its profile and succeeds.
-    let renewed = runner.capturer(runner.graphs.beside().unwrap()).unwrap();
-    renewed
-        .graphs()
-        .refresh_profile_if_stale(&*renewed, &unused, None, &next)
-        .unwrap();
-    let _first = renewed
-        .graphs()
-        .first_uses(&unused, None, &next, &FirstUses::default())
-        .unwrap();
-    let on_demand = renewed.graphs().capture(&*renewed, &unused, &next).unwrap();
-    runner
-        .graphs
-        .install_on_demand(&unused, next.number(), on_demand)
-        .unwrap();
-    assert_eq!(runner.graphs.needs_capture(&unused), None);
+        let next = Arc::new(serving.next(serving.number() + 1));
+        let prepared = runner
+            .graphs
+            .prepare(vec![active.clone()], Arc::clone(&next))
+            .unwrap();
+        assert_eq!(prepared, vec![active.clone()]);
+        let beside = runner.capturer(runner.graphs.beside().unwrap()).unwrap();
+        let graph = beside
+            .graphs()
+            .capture(background, &*beside, &active, &next)
+            .unwrap();
+        runner
+            .graphs
+            .install(&active, next.number(), Some(graph))
+            .unwrap();
+        runner
+            .graphs
+            .switch_buckets(next.number(), std::slice::from_ref(&active))
+            .unwrap();
+        runner.graphs.switch(next.number()).unwrap();
+        runner.graphs.commit(next.number()).unwrap();
 
-    // A generation genuinely missing a kernel launched by the current model is still refused.
-    let missing_gen = Arc::new(crate::modules::kernels::meta_generation(next.number() + 1));
-    renewed
-        .graphs()
-        .refresh_profile_if_stale(&*renewed, &unused, Some(&next), &missing_gen)
-        .unwrap();
-    let err = renewed
-        .graphs()
-        .first_uses(&unused, Some(&next), &missing_gen, &FirstUses::default())
-        .unwrap_err();
-    assert!(matches!(err, Error::Interface(_)), "{err}");
+        // Commit pruned the stale profile of `unused`; `Graphs::keys()` no longer contains `stale_key`.
+        assert!(
+            !runner
+                .graphs
+                .keys()
+                .iter()
+                .any(|record| record.key == stale_key)
+        );
+
+        // On-demand capture of `unused` under `next` refreshes its profile and succeeds.
+        let renewed = runner.capturer(runner.graphs.beside().unwrap()).unwrap();
+        renewed
+            .graphs()
+            .refresh_profile_if_stale(&*renewed, &unused, None, &next)
+            .unwrap();
+        let _first = renewed
+            .graphs()
+            .first_uses(&unused, None, &next, &FirstUses::default())
+            .unwrap();
+        let on_demand = renewed
+            .graphs()
+            .capture(background, &*renewed, &unused, &next)
+            .unwrap();
+        runner
+            .graphs
+            .install_on_demand(&unused, next.number(), on_demand)
+            .unwrap();
+        assert_eq!(runner.graphs.needs_capture(&unused), None);
+
+        // A generation genuinely missing a kernel launched by the current model is still refused.
+        let missing_gen = Arc::new(crate::modules::kernels::meta_generation(next.number() + 1));
+        renewed
+            .graphs()
+            .refresh_profile_if_stale(&*renewed, &unused, Some(&next), &missing_gen)
+            .unwrap();
+        let err = renewed
+            .graphs()
+            .first_uses(&unused, Some(&next), &missing_gen, &FirstUses::default())
+            .unwrap_err();
+        assert!(matches!(err, Error::Interface(_)), "{err}");
+    });
 }
 
 #[test]
 fn evict_unused_matching_preserves_unmatched_unused_graphs() {
-    let (runner, serving) = captured();
-    let buckets = runner.buckets();
-    assert!(
-        buckets.len() >= 2,
-        "test runner must hold at least 2 buckets"
-    );
-    let active = buckets[0].clone();
-    let unused = buckets[1].clone();
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let (runner, serving) = captured(background);
+        let buckets = runner.buckets();
+        assert!(
+            buckets.len() >= 2,
+            "test runner must hold at least 2 buckets"
+        );
+        let active = buckets[0].clone();
+        let unused = buckets[1].clone();
 
-    runner
-        .graphs
-        .state
-        .borrow_mut()
-        .uses
-        .insert(active.clone(), 5);
+        {
+            let mut state = runner.graphs.state.borrow_mut();
+            let bid = state.intern_bucket(&active);
+            state.uses.insert(bid, 5);
+        }
 
-    // Predicate rejecting all buckets must leave every unused graph hot and instantiated.
-    assert!(runner.graphs.evict_unused_matching(|_| false).is_empty());
-    assert_eq!(runner.graphs.needs_capture(&unused), None);
-    assert_eq!(runner.graphs.needs_capture(&active), None);
+        // Predicate rejecting all buckets must leave every unused graph hot and instantiated.
+        assert!(runner.graphs.evict_unused_matching(|_| false).is_empty());
+        assert_eq!(runner.graphs.needs_capture(&unused), None);
+        assert_eq!(runner.graphs.needs_capture(&active), None);
 
-    // Matching only `unused` evicts it while leaving `active` and any other unmatched buckets hot.
-    let evicted = runner.graphs.evict_unused_matching(|b| b == &unused);
-    assert_eq!(evicted, vec![unused.clone()]);
-    assert_eq!(runner.graphs.needs_capture(&unused), Some(serving.number()));
-    assert_eq!(runner.graphs.needs_capture(&active), None);
+        // Matching only `unused` evicts it while leaving `active` and any other unmatched buckets hot.
+        let evicted = runner.graphs.evict_unused_matching(|b| b == &unused);
+        assert_eq!(evicted, vec![unused.clone()]);
+        assert_eq!(runner.graphs.needs_capture(&unused), Some(serving.number()));
+        assert_eq!(runner.graphs.needs_capture(&active), None);
+    });
 }
 
 #[test]
 fn region_bytes_for_matches_full_region_bytes_and_prepare_clears_prior_state_on_error() {
-    let (runner, _) = captured();
-    let buckets = runner.buckets();
-    let profiles = runner.graphs.profiles();
-    assert_eq!(
-        profiles.region_bytes_for(INPUTS, &buckets),
-        profiles.region_bytes(INPUTS),
-        "region_bytes_for over all buckets must match region_bytes without extra alignment drift"
-    );
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let (runner, _) = captured(background);
+        let buckets = runner.buckets();
+        let profiles = runner.graphs.profiles();
+        assert_eq!(
+            profiles.region_bytes_for(INPUTS, &buckets),
+            profiles.region_bytes(INPUTS),
+            "region_bytes_for over all buckets must match region_bytes without extra alignment drift"
+        );
 
-    // Prepare a valid bucket, then fail `prepare_inputs` for a subsequent call: stale prepared
-    // state must be cleared rather than surviving across the error.
-    let valid = &buckets[0];
-    runner
-        .graphs
-        .prepare_inputs(&runner, valid, |_| Ok(()))
-        .unwrap();
-    let err = runner
-        .graphs
-        .prepare_inputs(&runner, valid, |_| Err(Error::State("stage failed")))
-        .unwrap_err();
-    assert!(matches!(err, Error::State(_)));
-    assert!(
-        runner.graphs.take_prepared(valid).is_err(),
-        "a failing prepare_inputs must clear any previously prepared bucket"
-    );
+        // Prepare a valid bucket, then fail `prepare_inputs` for a subsequent call: stale prepared
+        // state must be cleared rather than surviving across the error.
+        let valid = &buckets[0];
+        runner
+            .graphs
+            .prepare_inputs(&runner, valid, |_| Ok(()))
+            .unwrap();
+        let err = runner
+            .graphs
+            .prepare_inputs(&runner, valid, |_| Err(Error::State("stage failed")))
+            .unwrap_err();
+        assert!(matches!(err, Error::State(_)));
+        assert!(
+            runner.graphs.take_prepared(valid).is_err(),
+            "a failing prepare_inputs must clear any previously prepared bucket"
+        );
+    });
 }
 
 #[test]
 fn profiles_adopt_merges_partial_bucket_metadata_and_round_trips() {
-    let (runner, _) = captured();
-    let buckets = runner.buckets();
-    let original = runner.graphs.profiles();
-    let b0 = &buckets[0];
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let (runner, _) = captured(background);
+        let buckets = runner.buckets();
+        let original = runner.graphs.profiles();
+        let b0 = &buckets[0];
 
-    // Adopting a partial profile carrying a higher peak updates that bucket's peak while
-    // retaining the existing profile table and other buckets' recorded peaks/shadows.
-    let mut partial = super::Profiles::default();
-    let boosted = original.peak_for(std::slice::from_ref(b0)) + 4096;
-    partial.plan_peaks(&std::collections::HashMap::from([(b0.clone(), boosted)]), 0);
-    runner.graphs.adopt_profiles(&partial);
+        // Adopting a partial profile carrying a higher peak updates that bucket's peak while
+        // retaining the existing profile table and other buckets' recorded peaks/shadows.
+        let mut partial = super::Profiles::default();
+        let boosted = original.peak_for(std::slice::from_ref(b0)) + 4096;
+        partial.plan_peaks(&std::collections::HashMap::from([(b0.clone(), boosted)]), 0);
+        runner.graphs.adopt_profiles(&partial);
 
-    let merged = runner.graphs.profiles();
-    assert_eq!(merged.peak_for(std::slice::from_ref(b0)), boosted);
-    assert!(
-        merged.table(b0).is_some(),
-        "adopting peak-only updates must preserve the bucket's profiled table"
-    );
-    assert_eq!(
-        merged.region_bytes_for(INPUTS, &buckets),
-        merged.region_bytes(INPUTS)
-    );
+        let merged = runner.graphs.profiles();
+        assert_eq!(merged.peak_for(std::slice::from_ref(b0)), boosted);
+        assert!(
+            merged.table(b0).is_some(),
+            "adopting peak-only updates must preserve the bucket's profiled table"
+        );
+        assert_eq!(
+            merged.region_bytes_for(INPUTS, &buckets),
+            merged.region_bytes(INPUTS)
+        );
+    });
 }
 
 #[test]
 fn on_demand_install_enforces_deterministic_lru_bound_and_allows_reinstall() {
-    let mut profiled = TinyRunner::new(Arc::new(crate::modules::kernels::meta_generation(0)));
-    profiled.buckets.push(Bucket::decode(1, true));
-    profiled.graphs.profile_run(&profiled).unwrap();
-    let kernels = generation_of(&profiled, 1);
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let mut profiled = TinyRunner::new(Arc::new(crate::modules::kernels::meta_generation(0)));
+        profiled.buckets.push(Bucket::decode(1, true));
+        profiled.graphs.profile_run(&profiled).unwrap();
+        let kernels = generation_of(&profiled, 1);
 
-    let mut runner = TinyRunner::new(Arc::clone(&kernels));
-    runner.buckets.push(Bucket::decode(1, true));
-    runner.graphs.profile_run(&runner).unwrap();
-    let buckets = runner.buckets();
-    assert!(buckets.len() >= 3);
-    let (b1, b2, b3) = (&buckets[0], &buckets[1], &buckets[2]);
-    runner.graphs.set_max_resident_graphs(Some(2));
+        let mut runner = TinyRunner::new(Arc::clone(&kernels));
+        runner.buckets.push(Bucket::decode(1, true));
+        runner.graphs.profile_run(&runner).unwrap();
+        let buckets = runner.buckets();
+        assert!(buckets.len() >= 3);
+        let (b1, b2, b3) = (&buckets[0], &buckets[1], &buckets[2]);
+        runner.graphs.set_max_resident_graphs(Some(2));
 
-    let g1 = runner.graphs.capture(&runner, b1, &kernels).unwrap();
-    let g2 = runner.graphs.capture(&runner, b2, &kernels).unwrap();
-    let g3 = runner.graphs.capture(&runner, b3, &kernels).unwrap();
+        let g1 = runner
+            .graphs
+            .capture(background, &runner, b1, &kernels)
+            .unwrap();
+        let g2 = runner
+            .graphs
+            .capture(background, &runner, b2, &kernels)
+            .unwrap();
+        let g3 = runner
+            .graphs
+            .capture(background, &runner, b3, &kernels)
+            .unwrap();
 
-    runner.graphs.install_on_demand(b1, 1, g1).unwrap();
-    runner.graphs.install_on_demand(b2, 1, g2).unwrap();
-    assert_eq!(runner.graphs.captured_count(), 2);
+        runner.graphs.install_on_demand(b1, 1, g1).unwrap();
+        runner.graphs.install_on_demand(b2, 1, g2).unwrap();
+        assert_eq!(runner.graphs.captured_count(), 2);
 
-    // Installing a 3rd bucket exceeds the cap of 2 and deterministically evicts the oldest (`b1`).
-    runner.graphs.install_on_demand(b3, 1, g3).unwrap();
-    assert_eq!(runner.graphs.captured_count(), 2);
-    assert_eq!(runner.graphs.needs_capture(b1), Some(1));
-    assert_eq!(runner.graphs.needs_capture(b2), None);
-    assert_eq!(runner.graphs.needs_capture(b3), None);
+        // Installing a 3rd bucket exceeds the cap of 2 and deterministically evicts the oldest (`b1`).
+        runner.graphs.install_on_demand(b3, 1, g3).unwrap();
+        assert_eq!(runner.graphs.captured_count(), 2);
+        assert_eq!(runner.graphs.needs_capture(b1), Some(1));
+        assert_eq!(runner.graphs.needs_capture(b2), None);
+        assert_eq!(runner.graphs.needs_capture(b3), None);
 
-    // Re-installing the evicted bucket succeeds cleanly and evicts the next-oldest (`b2`).
-    let g1_again = runner.graphs.capture(&runner, b1, &kernels).unwrap();
-    runner.graphs.install_on_demand(b1, 1, g1_again).unwrap();
-    assert_eq!(runner.graphs.captured_count(), 2);
-    assert_eq!(runner.graphs.needs_capture(b1), None);
-    assert_eq!(runner.graphs.needs_capture(b2), Some(1));
-    assert_eq!(runner.graphs.needs_capture(b3), None);
+        // Re-installing the evicted bucket succeeds cleanly and evicts the next-oldest (`b2`).
+        let g1_again = runner
+            .graphs
+            .capture(background, &runner, b1, &kernels)
+            .unwrap();
+        runner.graphs.install_on_demand(b1, 1, g1_again).unwrap();
+        assert_eq!(runner.graphs.captured_count(), 2);
+        assert_eq!(runner.graphs.needs_capture(b1), None);
+        assert_eq!(runner.graphs.needs_capture(b2), Some(1));
+        assert_eq!(runner.graphs.needs_capture(b3), None);
 
-    // Steady-state LRU eviction of launched graphs drains `GraphLifecycle::stream_queue` and
-    // returns dropped graphs' leases so `lifecycle.graphs` stays strictly bounded without
-    // requiring any `commit()` call.
-    for round in 0..64 {
-        let bucket = &buckets[round % 3];
-        if runner.graphs.needs_capture(bucket).is_some() {
-            let captured = runner.graphs.capture(&runner, bucket, &kernels).unwrap();
-            runner
-                .graphs
-                .install_on_demand(bucket, 1, captured)
-                .unwrap();
+        // Steady-state LRU eviction of launched graphs drains `GraphLifecycle::stream_queue` and
+        // returns dropped graphs' leases so `lifecycle.graphs` stays strictly bounded without
+        // requiring any `commit()` call.
+        for round in 0..64 {
+            let bucket = &buckets[round % 3];
+            if runner.graphs.needs_capture(bucket).is_some() {
+                let captured = runner
+                    .graphs
+                    .capture(background, &runner, bucket, &kernels)
+                    .unwrap();
+                runner
+                    .graphs
+                    .install_on_demand(bucket, 1, captured)
+                    .unwrap();
+            }
+            let mut state = runner.graphs.state.borrow_mut();
+            if let Some(bid) = state.lookup_bucket(bucket)
+                && let Some(&gid) = state.lifecycle.active().get(&(bid, 1))
+                && state
+                    .lifecycle
+                    .graphs()
+                    .get(&gid)
+                    .is_some_and(|r| !r.launched)
+            {
+                let _ = super::update::lc_launch(&mut state.lifecycle, gid);
+            }
         }
-        let mut state = runner.graphs.state.borrow_mut();
-        if let Some(bid) = state.lookup_bucket(bucket)
-            && let Some(&gid) = state.lifecycle.active().get(&(bid, 1))
-            && state
-                .lifecycle
-                .graphs()
-                .get(&gid)
-                .is_some_and(|r| !r.launched)
-        {
-            let _ = super::update::lc_launch(&mut state.lifecycle, gid);
-        }
-    }
-    let next_bucket = &buckets[64 % 3];
-    let captured = runner
-        .graphs
-        .capture(&runner, next_bucket, &kernels)
-        .unwrap();
-    runner
-        .graphs
-        .install_on_demand(next_bucket, 1, captured)
-        .unwrap();
-    let state = runner.graphs.state.borrow();
-    assert_eq!(state.graphs.len(), 2);
-    assert!(
-        state.lifecycle.stream_queue().is_empty(),
-        "steady-state LRU eviction must drain stream_queue instead of leaking: len={}",
-        state.lifecycle.stream_queue().len()
-    );
-    assert!(
-        state.lifecycle.graphs().len() <= 2,
-        "retired graph records must not accumulate across LRU evictions: len={}",
-        state.lifecycle.graphs().len()
-    );
+        let next_bucket = &buckets[64 % 3];
+        let captured = runner
+            .graphs
+            .capture(background, &runner, next_bucket, &kernels)
+            .unwrap();
+        runner
+            .graphs
+            .install_on_demand(next_bucket, 1, captured)
+            .unwrap();
+        let state = runner.graphs.state.borrow();
+        assert_eq!(state.graphs.len(), 2);
+        assert!(
+            state.lifecycle.stream_queue().is_empty(),
+            "steady-state LRU eviction must drain stream_queue instead of leaking: len={}",
+            state.lifecycle.stream_queue().len()
+        );
+        assert!(
+            state.lifecycle.graphs().len() <= 2,
+            "retired graph records must not accumulate across LRU evictions: len={}",
+            state.lifecycle.graphs().len()
+        );
+    });
 }
 
 #[test]
@@ -1923,182 +2015,187 @@ fn faulted_front_stream_point_freezes_queue_without_returning_faulted_graph_leas
 
 #[test]
 fn plan_instantiate_executes_off_worker_in_deterministic_order_and_guards_renewals() {
-    let (runner, serving) = captured();
-    let buckets = runner.buckets();
-    assert!(
-        buckets.len() >= 2,
-        "test runner must hold at least 2 captured buckets"
-    );
-    let gen_num = serving.number();
-    let meta_backend = match ops::meta() {
-        Device::Backend(backend) => backend,
-        Device::Cpu => panic!("ops::meta() must return a backend device"),
-    };
-
-    // Attach real uninstantiated `MetaRecording` executables to every captured graph, marking the
-    // last bucket `at_first_replay = true` so we verify eager warm-up filtering.
-    let deferred_bucket = buckets.last().unwrap().clone();
-    {
-        let mut state = runner.graphs.state.borrow_mut();
-        for bucket in &buckets {
-            let graph = state.graphs.get_mut(&(bucket.clone(), gen_num)).unwrap();
-            let recording = meta_backend.capture(&mut || Ok(())).unwrap();
-            graph.executable = Some(super::capture::Executable::new(recording, Vec::new()));
-            graph.at_first_replay = *bucket == deferred_bucket;
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let (runner, serving) = captured(background);
+        let buckets = runner.buckets();
+        assert!(
+            buckets.len() >= 2,
+            "test runner must hold at least 2 captured buckets"
+        );
+        let gen_num = serving.number();
+        // Attach real uninstantiated `MetaRecording` executables to every captured graph, marking the
+        // last bucket `at_first_replay = true` so we verify eager warm-up filtering.
+        let deferred_bucket = buckets.last().unwrap().clone();
+        {
+            // A capture under a meta context records nothing: its recording is a meta one.
+            let meta = ops::Context::meta(None);
+            let _meta = meta.enter();
+            let mut state = runner.graphs.state.borrow_mut();
+            for bucket in &buckets {
+                let graph = state.graphs.get_mut(&(bucket.clone(), gen_num)).unwrap();
+                let recording = ops::capture(background, &mut || Ok(())).unwrap();
+                graph.executable = Some(super::capture::Executable::new(recording, Vec::new()));
+                graph.at_first_replay = *bucket == deferred_bucket;
+            }
         }
-    }
 
-    let device = platform::DeviceId(9_300);
-    let plans = runner.graphs.plan_instantiate_on(device).unwrap();
-    let mut expected_buckets: Vec<Bucket> = buckets
-        .iter()
-        .filter(|bucket| **bucket != deferred_bucket)
-        .cloned()
-        .collect();
-    expected_buckets.sort();
-    assert_eq!(plans.len(), expected_buckets.len());
+        let device = platform::DeviceId(9_300);
+        let plans = runner.graphs.plan_instantiate_on(device).unwrap();
+        let mut expected_buckets: Vec<Bucket> = buckets
+            .iter()
+            .filter(|bucket| **bucket != deferred_bucket)
+            .cloned()
+            .collect();
+        expected_buckets.sort();
+        assert_eq!(plans.len(), expected_buckets.len());
 
-    // Execute every plan off-worker on a separate OS thread (compile-time proof that
-    // `PendingInstantiation` and `InstantiatedGraph` are `Send`), leaving `Graphs` untouched until
-    // `install_instantiated` runs.
-    let built = std::thread::spawn(move || {
-        plans
+        // Execute every plan off-worker on a separate background thread (compile-time proof that
+        // `PendingInstantiation` and `InstantiatedGraph` are `Send`), leaving `Graphs` untouched until
+        // `install_instantiated` runs.
+        let built = std::thread::scope(|scope| {
+            background
+                .spawn_in(scope, move |background| {
+                    plans
+                        .into_iter()
+                        .map(|plan| plan.execute(background))
+                        .collect::<Result<Vec<_>>>()
+                })
+                .join()
+        })
+        .expect("off-worker instantiation thread must not panic")
+        .unwrap();
+
+        // Before install, the runner's originals remain uninstantiated (abort-safe).
+        assert!(runner.graphs.resident().is_empty());
+
+        runner.graphs.install_instantiated(built);
+
+        // Every non-deferred bucket is now instantiated and reported by `resident()`, while the
+        // `at_first_replay` bucket remains uninstantiated.
+        let resident_buckets: Vec<Bucket> = runner
+            .graphs
+            .resident()
             .into_iter()
-            .map(super::update::PendingInstantiation::execute)
-            .collect::<Result<Vec<_>>>()
-    })
-    .join()
-    .expect("off-worker instantiation thread must not panic")
-    .unwrap();
+            .map(|(bucket, _)| bucket)
+            .collect();
+        assert_eq!(resident_buckets, expected_buckets);
+        {
+            let state = runner.graphs.state.borrow();
+            let deferred = state
+                .graphs
+                .get(&(deferred_bucket.clone(), gen_num))
+                .unwrap();
+            assert!(deferred.executable.as_ref().unwrap().renewed().is_none());
+        }
 
-    // Before install, the runner's originals remain uninstantiated (abort-safe).
-    assert!(runner.graphs.resident().is_empty());
+        // Idempotent once current: planning again produces no work.
+        assert!(
+            runner
+                .graphs
+                .plan_instantiate_on(device)
+                .unwrap()
+                .is_empty()
+        );
 
-    runner.graphs.install_instantiated(built);
+        // Simulate a concurrent newer renewal already installed on the worker (`renewals = Some(r + 1)`)
+        // and verify that an older off-worker batch (`renewals = Some(r)`) cannot regress `renewed()`
+        // or overwrite recorded `costs.bytes`.
+        let current = crate::profiling::graph_renewals();
+        let newer = current + 1;
+        let first_bucket = expected_buckets[0].clone();
+        {
+            let mut state = runner.graphs.state.borrow_mut();
+            let graph = state
+                .graphs
+                .get_mut(&(first_bucket.clone(), gen_num))
+                .unwrap();
+            graph.costs.bytes = Some(4096);
+            graph.executable.as_mut().unwrap().set_renewed(None);
+        }
+        let stale_plans = runner.graphs.plan_instantiate_on(device).unwrap();
+        assert_eq!(stale_plans.len(), 1);
+        let stale_built: Vec<_> = stale_plans
+            .into_iter()
+            .map(|plan| plan.execute(background).unwrap())
+            .collect();
 
-    // Every non-deferred bucket is now instantiated and reported by `resident()`, while the
-    // `at_first_replay` bucket remains uninstantiated.
-    let resident_buckets: Vec<Bucket> = runner
-        .graphs
-        .resident()
-        .into_iter()
-        .map(|(bucket, _)| bucket)
-        .collect();
-    assert_eq!(resident_buckets, expected_buckets);
-    {
-        let state = runner.graphs.state.borrow();
-        let deferred = state
-            .graphs
-            .get(&(deferred_bucket.clone(), gen_num))
-            .unwrap();
-        assert!(deferred.executable.as_ref().unwrap().renewed().is_none());
-    }
+        // Advance the worker's installed renewal ahead of `stale_built` before installing `stale_built`.
+        {
+            let mut state = runner.graphs.state.borrow_mut();
+            let graph = state
+                .graphs
+                .get_mut(&(first_bucket.clone(), gen_num))
+                .unwrap();
+            graph.executable.as_mut().unwrap().set_renewed(Some(newer));
+        }
+        runner.graphs.install_instantiated(stale_built);
 
-    // Idempotent once current: planning again produces no work.
-    assert!(
-        runner
-            .graphs
-            .plan_instantiate_on(device)
-            .unwrap()
-            .is_empty()
-    );
-
-    // Simulate a concurrent newer renewal already installed on the worker (`renewals = Some(r + 1)`)
-    // and verify that an older off-worker batch (`renewals = Some(r)`) cannot regress `renewed()`
-    // or overwrite recorded `costs.bytes`.
-    let current = crate::profiling::graph_renewals();
-    let newer = current + 1;
-    let first_bucket = expected_buckets[0].clone();
-    {
-        let mut state = runner.graphs.state.borrow_mut();
-        let graph = state
-            .graphs
-            .get_mut(&(first_bucket.clone(), gen_num))
-            .unwrap();
-        graph.costs.bytes = Some(4096);
-        graph.executable.as_mut().unwrap().set_renewed(None);
-    }
-    let stale_plans = runner.graphs.plan_instantiate_on(device).unwrap();
-    assert_eq!(stale_plans.len(), 1);
-    let stale_built: Vec<_> = stale_plans
-        .into_iter()
-        .map(|plan| plan.execute().unwrap())
-        .collect();
-
-    // Advance the worker's installed renewal ahead of `stale_built` before installing `stale_built`.
-    {
-        let mut state = runner.graphs.state.borrow_mut();
-        let graph = state
-            .graphs
-            .get_mut(&(first_bucket.clone(), gen_num))
-            .unwrap();
-        graph.executable.as_mut().unwrap().set_renewed(Some(newer));
-    }
-    runner.graphs.install_instantiated(stale_built);
-
-    {
-        let state = runner.graphs.state.borrow();
-        let graph = state.graphs.get(&(first_bucket, gen_num)).unwrap();
-        assert_eq!(graph.executable.as_ref().unwrap().renewed(), Some(newer));
-        assert_eq!(graph.costs.bytes, Some(4096));
-    }
+        {
+            let state = runner.graphs.state.borrow();
+            let graph = state.graphs.get(&(first_bucket, gen_num)).unwrap();
+            assert_eq!(graph.executable.as_ref().unwrap().renewed(), Some(newer));
+            assert_eq!(graph.costs.bytes, Some(4096));
+        }
+    });
 }
 
 #[test]
 fn replay_preparation_failure_preserves_align_step_and_wakes_union_peer() {
-    use std::sync::Barrier;
+    platform::background::run(platform::Admission::Immediate, |background| {
+        use std::sync::Barrier;
 
-    use super::LaunchBarrier;
+        use super::LaunchBarrier;
 
-    let (runner, _) = captured();
-    let bucket = Bucket::decode(4, true);
-    let generation = runner.graphs.generation();
-    let key = (bucket.clone(), generation);
+        let (runner, _) = captured(background);
+        let bucket = Bucket::decode(4, true);
+        let generation = runner.graphs.generation();
+        let key = (bucket.clone(), generation);
 
-    let barrier = Arc::new(LaunchBarrier::new(2));
-    runner.graphs.set_union_launch_barrier(Arc::clone(&barrier));
-    runner.graphs.mark_step(99);
-    runner.graphs.set_align_step(17);
+        let barrier = Arc::new(LaunchBarrier::new(2));
+        runner.graphs.set_union_launch_barrier(Arc::clone(&barrier));
+        runner.graphs.mark_step(99);
+        runner.graphs.set_align_step(17);
 
-    // Every fallible replay preparation helper (`replay_needs_refresh`, `replay`) must leave
-    // `align_step` intact on error so `abort_pending_launch(None)` wakes a sibling rank already
-    // waiting on the union barrier.
-    assert!(
-        runner
-            .graphs
-            .replay_needs_refresh(&(Bucket::decode(8, true), generation))
-            .is_err()
-    );
-    assert_eq!(runner.graphs.state.borrow().align_step, Some(17));
-    assert!(runner.graphs.replay_needs_refresh(&key).is_err());
-    assert_eq!(runner.graphs.state.borrow().align_step, Some(17));
-    assert!(runner.graphs.prepare_graph_copies(0, &key, 0).is_err());
-    assert_eq!(runner.graphs.state.borrow().align_step, Some(17));
-    assert!(runner.graphs.replay(&bucket).is_err());
-    assert_eq!(runner.graphs.state.borrow().align_step, Some(17));
+        // Every fallible replay preparation helper (`replay_needs_refresh`, `replay`) must leave
+        // `align_step` intact on error so `abort_pending_launch(None)` wakes a sibling rank already
+        // waiting on the union barrier.
+        assert!(
+            runner
+                .graphs
+                .replay_needs_refresh(&(Bucket::decode(8, true), generation))
+                .is_err()
+        );
+        assert_eq!(runner.graphs.state.borrow().align_step, Some(17));
+        assert!(runner.graphs.replay_needs_refresh(&key).is_err());
+        assert_eq!(runner.graphs.state.borrow().align_step, Some(17));
+        assert!(runner.graphs.prepare_graph_copies(0, &key, 0).is_err());
+        assert_eq!(runner.graphs.state.borrow().align_step, Some(17));
+        assert!(runner.graphs.replay(&bucket).is_err());
+        assert_eq!(runner.graphs.state.borrow().align_step, Some(17));
 
-    // Synchronize the peer thread right before it enters `barrier.enter(17)`, then invoke
-    // `abort_pending_launch(None)` (the union-barrier / no-batch-step error path) and verify
-    // the peer wakes immediately with `Err` and round 18 still succeeds.
-    let peer_ready = Arc::new(Barrier::new(2));
-    let peer_barrier = Arc::clone(&barrier);
-    let ready_clone = Arc::clone(&peer_ready);
-    let peer = std::thread::spawn(move || {
-        ready_clone.wait();
-        peer_barrier.enter(17).is_err()
+        // Synchronize the peer thread right before it enters `barrier.enter(17)`, then invoke
+        // `abort_pending_launch(None)` (the union-barrier / no-batch-step error path) and verify
+        // the peer wakes immediately with `Err` and round 18 still succeeds.
+        let peer_ready = Arc::new(Barrier::new(2));
+        let peer_barrier = Arc::clone(&barrier);
+        let ready_clone = Arc::clone(&peer_ready);
+        let peer = std::thread::spawn(move || {
+            ready_clone.wait();
+            peer_barrier.enter(17).is_err()
+        });
+
+        peer_ready.wait();
+        runner.graphs.abort_pending_launch(None);
+        assert_eq!(runner.graphs.state.borrow().align_step, None);
+        assert!(
+            peer.join().unwrap(),
+            "abort_pending_launch(None) must wake union peer when replay preparation fails"
+        );
+
+        let b0 = Arc::clone(&barrier);
+        let b1 = Arc::clone(&barrier);
+        let next_peer = std::thread::spawn(move || b1.enter(18).is_ok());
+        assert!(b0.enter(18).is_ok());
+        assert!(next_peer.join().unwrap());
     });
-
-    peer_ready.wait();
-    runner.graphs.abort_pending_launch(None);
-    assert_eq!(runner.graphs.state.borrow().align_step, None);
-    assert!(
-        peer.join().unwrap(),
-        "abort_pending_launch(None) must wake union peer when replay preparation fails"
-    );
-
-    let b0 = Arc::clone(&barrier);
-    let b1 = Arc::clone(&barrier);
-    let next_peer = std::thread::spawn(move || b1.enter(18).is_ok());
-    assert!(b0.enter(18).is_ok());
-    assert!(next_peer.join().unwrap());
 }

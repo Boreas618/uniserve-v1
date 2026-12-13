@@ -69,8 +69,8 @@
 //! Each rank of a tensor-parallel group keeps its own part of a context: an attention layer's
 //! keys and values of the heads it holds, a recurrent layer's state of its heads and channels.
 //! Which ranges of the model's axes a rank's entry holds is a fact of the model alone, which a
-//! model states per field by [`Context::shard`] (DTensor's `Shard(dim)`): one dimension of the
-//! field's entry concatenates [`Slice`]s of the model's global axes. From it the base moves a
+//! model states per field by [`Context::shard`] (DTensor's `ShardConfig(dim)`): one dimension of the
+//! field's entry concatenates [`AxisRange`]s of the model's global axes. From it the base moves a
 //! request's pages between replicas of other tensor-parallel layouts (a handoff from a prefill
 //! replica, a migration to a target of another layout), each range of each axis from a rank that
 //! holds it. A field the model states no shard of moves only between replicas of one layout.
@@ -114,7 +114,7 @@ pub struct Context {
     /// How each field is split over the tensor-parallel group, in the fields' order
     /// ([`Context::shard`]); `None` for a field the model states no split of.
     #[serde(default)]
-    shards: Vec<Option<Shard>>,
+    shards: Vec<Option<ShardConfig>>,
     /// What earlier steps wrote: read-only in a forward.
     #[serde(skip, default = "Tensor::unbound")]
     past: Tensor,
@@ -210,7 +210,7 @@ impl Context {
     /// slice that reaches past its axis, or slices whose counts do not sum to the extent of
     /// dimension `dim`.
     #[must_use]
-    pub fn shard(mut self, name: &str, dim: usize, slices: &[Slice]) -> Self {
+    pub fn shard(mut self, name: &str, dim: usize, slices: &[AxisRange]) -> Self {
         let index = self
             .fields
             .iter()
@@ -243,7 +243,7 @@ impl Context {
             dims[dim]
         );
 
-        self.shards[index] = Some(Shard {
+        self.shards[index] = Some(ShardConfig {
             dim,
             slices: slices.to_vec(),
         });
@@ -489,7 +489,7 @@ impl Context {
     /// How each field is split over the tensor-parallel group, in the fields' order
     /// ([`Self::shard`]): `None` for a field the model states no split of, and for every field
     /// of a declaration that states none.
-    pub fn shard_of(&self, field: usize) -> Option<&Shard> {
+    pub fn shard_of(&self, field: usize) -> Option<&ShardConfig> {
         self.shards.get(field)?.as_ref()
     }
 }
@@ -497,13 +497,13 @@ impl Context {
 /// A range of one of the model's global axes, of `extent` entries: entries `start .. start +
 /// count` (a rank's key/value heads of an attention layer's, its channels of a projection's).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Slice {
+pub struct AxisRange {
     pub extent: usize,
     pub start: usize,
     pub count: usize,
 }
 
-impl Slice {
+impl AxisRange {
     /// The whole of an axis of `extent` entries.
     pub fn whole(extent: usize) -> Self {
         Self {
@@ -524,13 +524,13 @@ impl Slice {
     }
 }
 
-/// How one field of a context is split over the tensor-parallel group (DTensor's `Shard(dim)`):
+/// How one field of a context is split over the tensor-parallel group (DTensor's `ShardConfig(dim)`):
 /// dimension `dim` of the field's entry concatenates `slices`, each a range of one global axis,
 /// in order ([`Context::shard`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Shard {
+pub struct ShardConfig {
     pub dim: usize,
-    pub slices: Vec<Slice>,
+    pub slices: Vec<AxisRange>,
 }
 
 /// The byte alignment of every page of an overwritten context's field in the device arena
@@ -876,9 +876,9 @@ mod tests {
             "window",
             1,
             &[
-                Slice::of(Split { parts: 2, index: 1 }, 64),
-                Slice::of(Split { parts: 2, index: 1 }, 64),
-                Slice::of(Split { parts: 2, index: 1 }, 128),
+                AxisRange::of(Split { parts: 2, index: 1 }, 64),
+                AxisRange::of(Split { parts: 2, index: 1 }, 64),
+                AxisRange::of(Split { parts: 2, index: 1 }, 128),
             ],
         );
 
@@ -888,17 +888,17 @@ mod tests {
         assert_eq!(
             shard.slices,
             [
-                Slice {
+                AxisRange {
                     extent: 64,
                     start: 32,
                     count: 32
                 },
-                Slice {
+                AxisRange {
                     extent: 64,
                     start: 32,
                     count: 32
                 },
-                Slice {
+                AxisRange {
                     extent: 128,
                     start: 64,
                     count: 64
@@ -913,7 +913,7 @@ mod tests {
     /// context declares.
     #[test]
     fn a_shard_that_does_not_cover_its_dimension_is_refused() {
-        let heads = |count| Slice {
+        let heads = |count| AxisRange {
             extent: 8,
             start: 0,
             count,

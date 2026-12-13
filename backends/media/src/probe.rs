@@ -166,7 +166,9 @@ pub fn probe_container(
 pub fn decoded_track(encoded: &[u8]) -> Result<DecodedTrack> {
     #[cfg(feature = "ffmpeg")]
     {
-        decoded_track_with_limits(encoded, &crate::limits::ChildLimits::for_host())
+        let limits = crate::limits::ChildLimits::for_host();
+        let deadline = crate::limits::CallDeadline::after(limits.call_deadline);
+        decoded_track_with_limits(encoded, &limits, deadline)
     }
     #[cfg(not(feature = "ffmpeg"))]
     {
@@ -178,8 +180,9 @@ pub fn decoded_track(encoded: &[u8]) -> Result<DecodedTrack> {
 pub(crate) fn decoded_track_with_limits(
     encoded: &[u8],
     limits: &crate::limits::ChildLimits,
+    deadline: crate::limits::CallDeadline,
 ) -> Result<DecodedTrack> {
-    ffi::count_audio_samples(encoded, limits)
+    ffi::count_audio_samples(encoded, limits, deadline)
 }
 
 #[cfg(test)]

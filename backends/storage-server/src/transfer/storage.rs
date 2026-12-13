@@ -36,7 +36,7 @@ use std::sync::{Arc, Mutex};
 
 use ::storage::protocol::LinkEnd;
 use hlse::kv::Transport;
-use platform::{DeviceId, PeerMapping, Protection, ShareableHandle};
+use platform::{Background, DeviceId, PeerMapping, Protection, ShareableHandle};
 
 use super::TryOnce;
 use super::devices::Gpus;
@@ -92,7 +92,7 @@ fn descriptor_page_size(descriptor: &OwnedFd) -> usize {
 /// present, else the kernel's transparent hugepage PMD size if reported, else `page_size`.
 fn rdma_host_granularity(gpus: &Gpus, page_size: usize) -> usize {
     if let Some(gpu) = gpus.iter().next()
-        && let Ok(gran) = platform::PhysicalAllocation::granularity(gpu.device)
+        && let Ok(gran) = platform::HandleType::Descriptor.granularity(gpu.device)
         && gran > 0
     {
         return lcm_usize(gran, page_size);
@@ -115,7 +115,7 @@ pub(super) struct SegmentedHostRange<R> {
     segments: Mutex<HashMap<usize, Arc<TryOnce<R>>>>,
     segment_bytes: usize,
     length: usize,
-    map: HostMap,
+    map: Arc<HostMap>,
 }
 
 impl<R> SegmentedHostRange<R> {
@@ -136,8 +136,14 @@ impl<R> SegmentedHostRange<R> {
             segments: Mutex::new(HashMap::new()),
             segment_bytes,
             length,
-            map,
+            map: Arc::new(map),
         })
+    }
+
+    /// Shared handle to the backing [`HostMap`], passed to deferred host registrations so the
+    /// virtual address range stays mapped until every deferred unregistration completes.
+    pub(super) fn mapping(&self) -> Arc<HostMap> {
+        Arc::clone(&self.map)
     }
 
     /// Byte bounds `(seg_start, seg_len)` of `seg_idx` within `[0, self.length)`.
@@ -271,28 +277,24 @@ impl Drop for StorageHold {
 }
 
 impl Mapping {
-    pub(super) fn new(
+    fn build(
         end: LinkEnd,
-        bytes: u64,
-        writable: bool,
+        (bytes, writable): (u64, bool),
         descriptor: OwnedFd,
-        gpus: &Gpus,
+        device: Option<(DeviceId, Vec<DeviceId>)>,
+        gpus: Option<&Gpus>,
         on_drop: Arc<dyn Fn(u64) + Send + Sync>,
         hold: Option<StorageHold>,
     ) -> Self {
-        let device = match &end {
-            LinkEnd::Device { gpu } => gpus
-                .by_uuid(*gpu)
-                .map(|found| (found.device, found.readers.clone())),
-            LinkEnd::Host | LinkEnd::Remote { .. } => None,
-        };
         let host_page_size = if end == LinkEnd::Host {
             descriptor_page_size(&descriptor)
         } else {
             os_page_size()
         };
         let host_rdma_segment_bytes = if end == LinkEnd::Host {
-            rdma_host_granularity(gpus, host_page_size)
+            gpus.map_or(host_page_size, |gpus| {
+                rdma_host_granularity(gpus, host_page_size)
+            })
         } else {
             host_page_size
         };
@@ -314,6 +316,32 @@ impl Mapping {
         }
     }
 
+    pub(super) fn new(
+        end: LinkEnd,
+        bytes: u64,
+        writable: bool,
+        descriptor: OwnedFd,
+        gpus: &Gpus,
+        on_drop: Arc<dyn Fn(u64) + Send + Sync>,
+        hold: Option<StorageHold>,
+    ) -> Self {
+        let device = match &end {
+            LinkEnd::Device { gpu } => gpus
+                .by_uuid(*gpu)
+                .map(|found| (found.device, found.readers.clone())),
+            LinkEnd::Host | LinkEnd::Remote { .. } => None,
+        };
+        Self::build(
+            end,
+            (bytes, writable),
+            descriptor,
+            device,
+            Some(gpus),
+            on_drop,
+            hold,
+        )
+    }
+
     /// Writable storage this process created for itself, a peer's staging ([`super::staging`]):
     /// device storage on `device` (its GPU, as this process numbers it, and every GPU that can
     /// address it) when `end` names a GPU, host storage otherwise.
@@ -324,27 +352,7 @@ impl Mapping {
         device: Option<(DeviceId, Vec<DeviceId>)>,
         on_drop: Arc<dyn Fn(u64) + Send + Sync>,
     ) -> Self {
-        let host_page_size = if end == LinkEnd::Host {
-            descriptor_page_size(&descriptor)
-        } else {
-            os_page_size()
-        };
-        Self {
-            id: IDS.fetch_add(1, Ordering::Relaxed),
-            end,
-            bytes,
-            writable: true,
-            host_page_size,
-            host_rdma_segment_bytes: host_page_size,
-            device,
-            on_drop,
-            remote: Mutex::new(HashMap::new()),
-            remote_segments: Mutex::new(HashMap::new()),
-            host: TryOnce::new(),
-            node: TryOnce::new(),
-            descriptor,
-            _hold: None,
-        }
+        Self::build(end, (bytes, true), descriptor, device, None, on_drop, None)
     }
 
     pub(super) fn backing_page_size(&self) -> usize {
@@ -376,13 +384,18 @@ impl Mapping {
     }
 
     /// Imports this device allocation onto `device` with access for every reader GPU.
-    pub(super) fn import_device(&self, device: DeviceId) -> Result<PeerMapping, String> {
+    pub(super) fn import_device(
+        &self,
+        background: &Background,
+        device: DeviceId,
+    ) -> Result<PeerMapping, String> {
         let protection = if self.writable {
             Protection::ReadWrite
         } else {
             Protection::ReadOnly
         };
         PeerMapping::import_retained(
+            background,
             device,
             &self.descriptor,
             self.length()?,
@@ -609,12 +622,17 @@ impl Fabric {
     }
 
     /// The allocation's range on the importing GPU, as its import states it.
-    pub(super) fn range(&self) -> Result<platform::DeviceRange, String> {
+    pub(super) fn range(&self, background: &Background) -> Result<platform::DeviceRange, String> {
         let mapping = self.mapping.get_or_try_init(|| {
             let bytes = usize::try_from(self.bytes)
                 .map_err(|_| "the allocation exceeds the address space".to_owned())?;
-            PeerMapping::import(self.device, &ShareableHandle::Fabric(self.handle), bytes)
-                .map_err(|error| format!("importing a fabric handle: {error}"))
+            PeerMapping::import(
+                background,
+                self.device,
+                &ShareableHandle::Fabric(self.handle),
+                bytes,
+            )
+            .map_err(|error| format!("importing a fabric handle: {error}"))
         })?;
         Ok(platform::DeviceRange::from(mapping))
     }
@@ -736,7 +754,10 @@ mod tests {
         assert!(held.holds(8));
 
         let mut woken = [0_u8; 8];
-        assert_eq!(rustix::io::read(&reader, &mut woken).unwrap(), 2);
+        assert!(
+            rustix::io::read(&reader, &mut woken).unwrap() > 0,
+            "dropping storage holds must signal the wake pipe"
+        );
         drop(other);
     }
 

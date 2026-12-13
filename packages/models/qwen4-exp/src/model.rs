@@ -1,16 +1,16 @@
 //! The model: open, declare, next, forward.
 
 use hlse::compute::collective;
-use hlse::context::{self, Slice};
+use hlse::context::{self, AxisRange};
 use layers::nn::{
-    Columns, DraftStep, Embedding, Head, HyperConnection, HyperStreams, Rotary, kv_split,
+    Columns, Embedding, Head, HyperConnection, HyperStreams, MtpStepInputs, Rotary, kv_split,
     ngram_context, sample, token_history,
 };
 use layers::ops::MATRICES;
 use layers::prelude::*;
 use layers::step::{VERIFY, greedy, next_step};
 
-use crate::attention::Placement;
+use crate::attention::AttentionMetadata;
 use crate::config::{Config, LayerType, TextConfig};
 use crate::fused::{FUSED_SPAN, FUSED_STEP_TOKENS};
 use crate::layer::{DecoderLayer, LayerContexts};
@@ -63,7 +63,7 @@ pub struct Qwen4Exp {
     /// the drafter shares.
     rope: Rotary,
     /// The key/value heads slice this rank keeps of every attention layer.
-    kv_heads: Slice,
+    kv_heads: AxisRange,
     /// The tensor split the rank's gated delta layers split their heads over.
     tensor: Split,
     /// The element type of the activations the recurrent contexts keep.
@@ -163,7 +163,7 @@ impl Qwen4Exp {
                     &columns,
                     context.as_ref(),
                     contexts,
-                    (fused, Placement::step(&unbound)),
+                    (fused, AttentionMetadata::step(&unbound)),
                 )
                 .map_err(|error| {
                     Error::new(format!(
@@ -241,7 +241,7 @@ impl Model for Qwen4Exp {
             text.attention.num_attention_heads,
             text.attention.num_key_value_heads,
         )?;
-        let kv_heads = Slice::of(kv, text.attention.num_key_value_heads);
+        let kv_heads = AxisRange::of(kv, text.attention.num_key_value_heads);
 
         // The drafter reads the model's embedding and head; it is loaded only when the
         // deployment drafts, its contexts declared whenever the checkpoint carries it.
@@ -293,8 +293,14 @@ impl Model for Qwen4Exp {
                             .attention_layers_context(1, self.kv_heads, self.dtype),
                         drafts,
                     ),
-                    self.config
-                        .rings_context(1, crate::mtp::RING_CAPACITY, self.dtype),
+                    self.config.rings_context(
+                        1,
+                        crate::mtp::ring_capacity(
+                            drafts,
+                            self.config.indexer.indexer_compress_ratio,
+                        ),
+                        self.dtype,
+                    ),
                 )
             }),
         }
@@ -368,41 +374,22 @@ impl Model for Qwen4Exp {
             entry_fused,
             symmetric,
         };
-        let (tokens, commit) = match verify {
-            true => {
-                let (commit, committed) = mtp.chain().accept(
-                    &chosen,
-                    batch.ids,
-                    batch.parents,
-                    batch.offsets,
-                    batch.draws,
-                )?;
-                drop(chosen);
-                (committed, Some(commit))
-            }
-            false => (chosen, None),
+        let inputs = MtpStepInputs {
+            is_verify: verify,
+            ids: batch.ids,
+            following: batch.following,
+            logits: batch.logits,
+            parents: batch.parents,
+            positions: batch.positions,
+            entry_rope: rope_refs,
+            offsets: batch.offsets,
+            draws: batch.draws,
         };
-        let proposal = mtp.chain().propose(
-            &drafter,
-            &DraftStep {
-                following: batch.following,
-                logits: batch.logits,
-                positions: batch.positions,
-                entry_rope: rope_refs,
-                offsets: batch.offsets,
-                hidden: &streams,
-                chosen: &tokens,
-                commit: commit.as_ref(),
-            },
-            &mut contexts,
-        )?;
+        let outputs = mtp
+            .chain()
+            .finish_step(&drafter, &inputs, streams, chosen, &mut contexts)?;
         drop(entry_rope);
-
-        let outputs = Outputs::tokens(tokens).propose(proposal).hidden(streams);
-        Ok(match commit {
-            Some(commit) => outputs.commit(commit),
-            None => outputs,
-        })
+        Ok(outputs)
     }
 
     /// The logits of `rows`, rows of the streams `[rows, C · H]` the forward returns, normalized

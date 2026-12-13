@@ -74,10 +74,13 @@ use reports::{starting, weight_reports};
 use super::ingress::chat;
 use super::topology::start::{self, Engine};
 use super::updates::{epoch, generation, operations};
+use platform::Background;
 
 /// Builds the started epoch from the launch: the binary's rank start, or a test's fakes. It
 /// runs on a thread of its own while the control thread serves.
-pub type Start = Box<dyn FnOnce(&EngineArgs) -> Result<Engine> + Send>;
+/// The start runs on the epoch's start thread, which lends it its capability of background work:
+/// a start loads, maps and captures.
+pub type Start = Box<dyn FnOnce(&Background, &EngineArgs) -> Result<Engine> + Send>;
 
 /// Reports startup stage transitions from the rank-start thread back to [`EpochLoop`] and carries
 /// a non-blocking cancellation receiver that closes immediately when the epoch ends or cancels.
@@ -176,6 +179,7 @@ pub fn run(launch: EngineArgs) -> Result<()> {
 /// handshake, enters an isolated [`host::EpochContext`] binding `source_scope`, `cancel`, and
 /// `runtime`, and drives [`EpochLoop::serve`] to completion.
 pub(super) fn run_epoch(
+    background: &Background,
     launch: EngineArgs,
     preconnected: (Option<Connection>, Option<Connection>),
     mut ctx: host::EpochContext,
@@ -302,7 +306,7 @@ pub(super) fn run_epoch(
     let start_egress: Arc<dyn registry::Egress> =
         Arc::clone(&main.links.egress_relay) as Arc<dyn registry::Egress>;
     let start_progress = main.start_progress();
-    let start: Start = Box::new(move |launch| {
+    let start: Start = Box::new(move |background, launch| {
         let ctx = host::EpochContext::current();
         start_progress.stage("loading_schedule");
         // Load the schedule wasm module on a background thread while the ranks initialize their
@@ -333,6 +337,7 @@ pub(super) fn run_epoch(
             .context("starting the device slices' build")?;
 
         start::start(
+            background,
             launch,
             &storage,
             (schedule, slices),
@@ -342,7 +347,10 @@ pub(super) fn run_epoch(
         )
     });
 
-    match main.serve(start, filed) {
+    let served = main.serve(background, start, filed);
+    // Every rank of the epoch is released by now: the epoch's accounting guards retire last.
+    host::EpochContext::current().retire_accounting(background);
+    match served {
         Ok(()) => {
             tracing::info!(engine = engine_id, epoch, "epoch shut down cleanly");
             host::EpochExit {
@@ -500,7 +508,15 @@ pub fn serve(
     launch: EngineArgs,
     start: Start,
 ) -> std::result::Result<(), Failed> {
-    EpochLoop::new(requests, window, agreed, process, launch)?.serve(start, Vec::new())
+    // This thread is the epoch's control thread, which holds the capability of the epoch's
+    // background work on the thread the platform starts for it.
+    platform::background::run(platform::Admission::Immediate, |background| {
+        EpochLoop::new(requests, window, agreed, process, launch)?.serve(
+            background,
+            start,
+            Vec::new(),
+        )
+    })
 }
 
 /// The control thread's state, touched on that thread only.
@@ -511,6 +527,10 @@ pub(crate) struct EpochLoop {
     /// pools, and completion channel watched by `EpochLoop::serve`.
     pub(in crate::process) jobs: JobQueue,
     pub(in crate::process) launch: EngineArgs,
+    /// Shared immutable snapshot of `launch.engine_config`, refreshed whenever `launch.engine_config`
+    /// mutates (`sync_engine_config`) so high-rate ingress and routing paths clone an `Arc` instead
+    /// of deep-copying the full configuration on every request.
+    pub(in crate::process) engine_config: Arc<proto::config::EngineConfig>,
     /// Verified control state machine owning lifecycle, generation/program update state,
     /// promotion/drain generation gating, KV growth coordination, predecessor relist tracking,
     /// and prepared-expert byte accounting.
@@ -638,11 +658,13 @@ impl EpochLoop {
         let telemetry =
             telemetry::Telemetry::new(store, watchdog_timeout, report_period, join_timeout)?;
         let (start_cancel_tx, start_cancel_rx) = crossbeam_channel::bounded(0);
+        let engine_config = Arc::new(launch.engine_config.clone());
 
         Ok(Self {
             inbox,
             jobs,
             launch,
+            engine_config,
             control: EpochControl::new(),
             engine: None,
             peer_liveness,
@@ -667,6 +689,11 @@ impl EpochLoop {
             start_done: None,
             announced_handler_metadata: 0,
         })
+    }
+
+    /// Refreshes the shared `Arc<EngineConfig>` snapshot after mutating `self.launch.engine_config`.
+    pub(in crate::process) fn sync_engine_config(&mut self) {
+        self.engine_config = Arc::new(self.launch.engine_config.clone());
     }
 
     /// Applies `input` to the verified [`EpochControl`] state machine and drains its directives.
@@ -768,6 +795,7 @@ impl EpochLoop {
     /// for, then loads nothing.
     fn serve(
         mut self,
+        background: &Background,
         start: Start,
         filed: Vec<proto::process::Command>,
     ) -> std::result::Result<(), Failed> {
@@ -804,7 +832,7 @@ impl EpochLoop {
                 "start",
                 FnJob::new(
                     Lane::Detached("start"),
-                    move || {
+                    move |background| {
                         struct NotifyOnExit(Option<Sender<()>>);
                         impl Drop for NotifyOnExit {
                             fn drop(&mut self) {
@@ -821,11 +849,11 @@ impl EpochLoop {
                                     open_predecessor_processor(&chat, modules);
                                 });
                             }
-                            start(&launch)
+                            start(background, &launch)
                         });
                         *service::lock(&start_result) = Some(outcome);
                     },
-                    |(), proc| {
+                    |(), proc, _| {
                         proc.start_done = None;
                         if let Some(handle) = proc.start_handle.take() {
                             let _ = handle.join();
@@ -854,7 +882,7 @@ impl EpochLoop {
         loop {
             self.retune();
             if let Some(ending) = self.take_ending() {
-                return self.end(ending);
+                return self.end(background, ending);
             }
 
             // Sleep until the earliest stall deadline or the metrics second.
@@ -892,7 +920,7 @@ impl EpochLoop {
                     1 => match ready.recv(&completed) {
                         Ok(done) => {
                             let work = account::Work::completion(done.kind());
-                            done.apply(&mut self);
+                            done.apply(&mut self, background);
                             work
                         }
                         Err(_) => account::Work::closed("completion"),
@@ -1164,9 +1192,9 @@ impl EpochLoop {
         let binding = Arc::clone(&engine.execution.binding);
         self.dispatch(SilentJob::on(
             Lane::Detached("map-step-chunks"),
-            move || {
+            move |background| {
                 let groups = [group];
-                if let Err(error) = binding.map_step_chunks(&groups, &chunks) {
+                if let Err(error) = binding.map_step_chunks(background, &groups, &chunks) {
                     tracing::warn!(
                         scheduler,
                         group = group.0,
@@ -1217,18 +1245,18 @@ impl EpochLoop {
         let cancel = Arc::clone(&self.cancel);
         self.dispatch(FnJob::new(
             Lane::Detached("release-step-chunks"),
-            move || {
+            move |background| {
                 if cancel.is_cancelled() {
                     return None;
                 }
                 let groups = [group];
-                let released = binding.release_step_chunks(&groups, &chunks);
+                let released = binding.release_step_chunks(background, &groups, &chunks);
                 if let Ok(mapped) = binding.step_chunks(&groups) {
                     let _ = inbox.send(crate::scheduler::Message::StepChunks(group, mapped));
                 }
                 Some((released, chunks))
             },
-            move |released, proc: &mut EpochLoop| match released {
+            move |released, proc: &mut EpochLoop, _| match released {
                 Some((Ok((devices, bytes)), chunks)) => {
                     tracing::info!(
                         scheduler,
@@ -1288,7 +1316,7 @@ impl EpochLoop {
             return;
         };
         let binding = Arc::clone(&engine.execution.binding);
-        self.dispatch(SilentJob::serial(move || binding.state_ledger(&ended)));
+        self.dispatch(SilentJob::serial(move |_| binding.state_ledger(&ended)));
     }
 
     /// Dispatches `job` onto its declared [`Lane`], failing the epoch if the lane ended or a
@@ -1331,7 +1359,11 @@ impl EpochLoop {
     /// failure (such as a candidate sanitizer numerical refusal or recoverable start/promotion
     /// failure), and bypassing blocking teardown on a sticky/wedged fault so [`host::Process`]
     /// exits immediately without hanging on wedged device or collective threads ([`Failed`]).
-    pub(in crate::process) fn end(mut self, ending: Result<()>) -> std::result::Result<(), Failed> {
+    pub(in crate::process) fn end(
+        mut self,
+        background: &Background,
+        ending: Result<()>,
+    ) -> std::result::Result<(), Failed> {
         self.cancel.trigger();
         self.start_cancel_tx = None;
         self.telemetry.next_start_progress = None;
@@ -1476,7 +1508,7 @@ impl EpochLoop {
         // their events are written before the engine states that it stopped (on a non-sticky
         // failure `EpochLoop::fail` already broadcast `EngineState::Failed` and `self.lose()`).
         let closed = self.engine.take().map_or(Ok(()), |engine| {
-            engine.close(|_, output| {
+            engine.close(background, |_, output| {
                 if orderly && let Output::Events(events) = output {
                     self.events(events);
                 }
@@ -1578,82 +1610,13 @@ impl EpochLoop {
         let Some(kind) = command.kind else {
             return;
         };
-        match &kind {
-            Kind::HandleBytes(req) => tracing::debug!(
-                front,
-                id = req.id,
-                connection = req.connection,
-                input_len = req.input.len(),
-                stats_len = req.stats_json.len(),
-                slots = req.slots.len(),
-                "an engine command (HandleBytes)"
-            ),
-            Kind::FormatEvents(req) => tracing::debug!(
-                front,
-                id = req.id,
-                session_len = req.session.len(),
-                events = req.events.len(),
-                "an engine command (FormatEvents)"
-            ),
-            Kind::Route(req) => tracing::debug!(
-                front,
-                id = req.id,
-                slots = req.slots.len(),
-                held = ?req.held,
-                "an engine command (Route)"
-            ),
-            Kind::RouteBatch(req) => tracing::debug!(
-                front,
-                id = req.id,
-                slots = req.slots.len(),
-                items = req.items.len(),
-                "an engine command (RouteBatch)"
-            ),
-            Kind::SetTransfer(req) => tracing::debug!(
-                front,
-                id = req.id,
-                handoff = req.handoff.len(),
-                keep = req.keep.len(),
-                "an engine command (SetTransfer)"
-            ),
-            Kind::Notify(req) => tracing::debug!(
-                front,
-                id = req.id,
-                events_len = req.events_json.len(),
-                "an engine command (Notify)"
-            ),
-            Kind::FetchResponse(response) => tracing::debug!(
-                front,
-                id = response.id,
-                correlation_id = response.correlation_id,
-                rows_len = response.rows.len(),
-                "an engine command (FetchResponse)"
-            ),
-            Kind::MediaFetched(fetched) => tracing::debug!(
-                front,
-                id = fetched.id,
-                correlation_id = fetched.correlation_id,
-                "an engine command (MediaFetched)"
-            ),
-            // The daemon calls the controllers every period while the deployment serves.
-            Kind::TuneControllers(req) => tracing::debug!(
-                front,
-                id = req.id,
-                judged = req.trial.is_some(),
-                "an engine command (TuneControllers)"
-            ),
-            // The leader daemon hands the deployment's series every second.
-            Kind::Series(series) => tracing::trace!(
-                front,
-                id = series.id,
-                metrics = series.metrics.len(),
-                "an engine command (Series)"
-            ),
-            _ => tracing::info!(front, command = ?kind, "an engine command"),
-        }
         match kind {
-            Kind::Shutdown(_) => self.request_orderly(),
+            Kind::Shutdown(ref req) => {
+                tracing::info!(front, command = ?req, "an engine command");
+                self.request_orderly();
+            }
             Kind::Attach(attach) => {
+                tracing::info!(front, command = ?attach, "an engine command");
                 // The attach waits on another daemon, which welcomes this engine or closes the
                 // connection; it waits on a thread of its own, so that no operation waits behind
                 // it. When a cross-host leader handover names a new process socket, connect it
@@ -1668,7 +1631,7 @@ impl EpochLoop {
                 self.attach_requested(front);
                 let job = FnJob::new(
                     Lane::Detached("attach"),
-                    move || {
+                    move |_| {
                         let process = (!process_addr.is_empty()).then(|| {
                             daemon::attach_process(&process_addr, &deployment, engine, agreed)
                         });
@@ -1680,7 +1643,7 @@ impl EpochLoop {
                         };
                         (requests, attached, process)
                     },
-                    move |(address, result, process), proc| {
+                    move |(address, result, process), proc, _| {
                         proc.attached(front, &address, result, process);
                     },
                 );
@@ -1690,6 +1653,7 @@ impl EpochLoop {
                 }
             }
             Kind::PrepareExperts(prepare) => {
+                tracing::info!(front, command = ?prepare, "an engine command");
                 let orders = prepare
                     .order
                     .into_iter()
@@ -1701,12 +1665,17 @@ impl EpochLoop {
                     Ok(RankOperation::PrepareExperts { orders }),
                 );
             }
-            Kind::StartExperts(start) => self.start_experts(front, start.id),
+            Kind::StartExperts(start) => {
+                tracing::info!(front, command = ?start, "an engine command");
+                self.start_experts(front, start.id);
+            }
             Kind::AbortExperts(abort) => {
+                tracing::info!(front, command = ?abort, "an engine command");
                 let _ = self.step_control(EpochInput::ClearPreparedExperts);
                 self.on_ranks(front, abort.id, Ok(RankOperation::AbortExperts));
             }
             Kind::LoadAdapter(load) => {
+                tracing::info!(front, command = ?load, "an engine command");
                 let operation = RankOperation::LoadAdapter {
                     slot: load.slot,
                     path: PathBuf::from(load.path),
@@ -1714,33 +1683,147 @@ impl EpochLoop {
                 self.on_ranks(front, load.id, Ok(operation));
             }
             Kind::UnloadAdapter(unload) => {
+                tracing::info!(front, command = ?unload, "an engine command");
                 let operation = RankOperation::UnloadAdapter { slot: unload.slot };
                 self.on_ranks(front, unload.id, Ok(operation));
             }
-            Kind::ReadSpans(read) => self.read_spans(front, read.id, read.since),
-            Kind::FetchResponse(response) => self.fetch_response(front, response),
+            Kind::ReadSpans(read) => {
+                tracing::info!(front, command = ?read, "an engine command");
+                self.read_spans(front, read.id, read.since);
+            }
+            Kind::FetchResponse(response) => {
+                tracing::debug!(
+                    front,
+                    id = response.id,
+                    correlation_id = response.correlation_id,
+                    rows_len = response.rows.len(),
+                    "an engine command (FetchResponse)"
+                );
+                self.fetch_response(front, response);
+            }
             // An answer of media reaches its handler with them (`input`); this one came with none.
-            Kind::MediaFetched(fetched) => self.media_fetched(front, fetched, Vec::new()),
-            Kind::HandleBytes(handle) => self.handle_bytes(front, handle),
-            Kind::FormatEvents(format) => self.format_events(front, format),
-            Kind::Route(route) => self.route(front, route),
-            Kind::RouteBatch(batch) => self.route_batch(front, batch),
-            Kind::Notify(notify) => self.notify(front, notify),
-            Kind::FormatJob(format) => self.format_job(front, format),
-            Kind::ApplyProgram(program) => self.apply_program(front, program),
-            Kind::TuneControllers(tune) => self.tune_controllers(front, tune),
-            Kind::ReadTargetLost(read) => self.read_target_lost(front, read.id),
-            Kind::ReadAddedWeights(read) => self.read_added_weights(front, read),
+            Kind::MediaFetched(fetched) => {
+                tracing::debug!(
+                    front,
+                    id = fetched.id,
+                    correlation_id = fetched.correlation_id,
+                    "an engine command (MediaFetched)"
+                );
+                self.media_fetched(front, fetched, Vec::new());
+            }
+            Kind::HandleBytes(handle) => {
+                tracing::debug!(
+                    front,
+                    id = handle.id,
+                    connection = handle.connection,
+                    input_len = handle.input.len(),
+                    stats_len = handle.stats_json.len(),
+                    slots = handle.slots.len(),
+                    "an engine command (HandleBytes)"
+                );
+                self.handle_bytes(front, handle);
+            }
+            Kind::FormatEvents(format) => {
+                tracing::debug!(
+                    front,
+                    id = format.id,
+                    session_len = format.session.len(),
+                    events = format.events.len(),
+                    "an engine command (FormatEvents)"
+                );
+                self.format_events(front, format);
+            }
+            Kind::Route(route) => {
+                tracing::debug!(
+                    front,
+                    id = route.id,
+                    slots = route.slots.len(),
+                    held = ?route.held,
+                    "an engine command (Route)"
+                );
+                self.route(front, route);
+            }
+            Kind::RouteBatch(batch) => {
+                tracing::debug!(
+                    front,
+                    id = batch.id,
+                    slots = batch.slots.len(),
+                    items = batch.items.len(),
+                    "an engine command (RouteBatch)"
+                );
+                self.route_batch(front, batch);
+            }
+            Kind::Notify(notify) => {
+                tracing::debug!(
+                    front,
+                    id = notify.id,
+                    events_len = notify.events_json.len(),
+                    "an engine command (Notify)"
+                );
+                self.notify(front, notify);
+            }
+            Kind::FormatJob(format) => {
+                tracing::info!(front, command = ?format, "an engine command");
+                self.format_job(front, format);
+            }
+            Kind::ApplyProgram(program) => {
+                tracing::info!(front, command = ?program, "an engine command");
+                self.apply_program(front, program);
+            }
+            // The daemon calls the controllers every period while the deployment serves.
+            Kind::TuneControllers(tune) => {
+                tracing::debug!(
+                    front,
+                    id = tune.id,
+                    judged = tune.trial.is_some(),
+                    "an engine command (TuneControllers)"
+                );
+                self.tune_controllers(front, tune);
+            }
+            Kind::ReadTargetLost(read) => {
+                tracing::info!(front, command = ?read, "an engine command");
+                self.read_target_lost(front, read.id);
+            }
+            Kind::ReadAddedWeights(read) => {
+                tracing::info!(front, command = ?read, "an engine command");
+                self.read_added_weights(front, read);
+            }
+            // The leader daemon hands the deployment's series every second.
             Kind::Series(series) => {
+                tracing::trace!(
+                    front,
+                    id = series.id,
+                    metrics = series.metrics.len(),
+                    "an engine command (Series)"
+                );
                 let id = series.id;
                 self.telemetry.store.feed(series, registry::clock::now());
                 self.operated(front, id, Ok(None));
             }
-            Kind::Tune(tune) => self.tune(front, &tune),
-            Kind::HoldSanitizer(hold) => self.hold_sanitizer(front, &hold),
-            Kind::SetTransfer(set_transfer) => self.set_transfer(front, set_transfer),
-            Kind::ResizeCache(resize) => self.resize_cache(front, &resize),
+            Kind::Tune(tune) => {
+                tracing::info!(front, command = ?tune, "an engine command");
+                self.tune(front, &tune);
+            }
+            Kind::HoldSanitizer(hold) => {
+                tracing::info!(front, command = ?hold, "an engine command");
+                self.hold_sanitizer(front, &hold);
+            }
+            Kind::SetTransfer(set_transfer) => {
+                tracing::debug!(
+                    front,
+                    id = set_transfer.id,
+                    handoff = set_transfer.handoff.len(),
+                    keep = set_transfer.keep.len(),
+                    "an engine command (SetTransfer)"
+                );
+                self.set_transfer(front, set_transfer);
+            }
+            Kind::ResizeCache(resize) => {
+                tracing::info!(front, command = ?resize, "an engine command");
+                self.resize_cache(front, &resize);
+            }
             Kind::CommitExperts(commit) => {
+                tracing::info!(front, command = ?commit, "an engine command");
                 let _ = self.step_control(EpochInput::ClearPreparedExperts);
                 let order: BTreeMap<String, Vec<u32>> = commit
                     .order
@@ -1763,13 +1846,14 @@ impl EpochLoop {
                     Lane::Serial,
                     front,
                     commit.id,
-                    move || {
-                        operations::commit_experts(&schedulers, &binding, &order)
+                    move |background| {
+                        operations::commit_experts(background, &schedulers, &binding, &order)
                             .map(|reports| Some(weight_reports(reports)))
                     },
                 ));
             }
-            Kind::FlushCache(_) => {
+            Kind::FlushCache(ref flush) => {
+                tracing::info!(front, command = ?flush, "an engine command");
                 if self.control.is_boundary_blocked() {
                     tracing::warn!(refusal = lifecycle::BOUNDARY_REFUSAL, "a flush is refused");
                     return;
@@ -1778,7 +1862,7 @@ impl EpochLoop {
                     return;
                 };
                 let schedulers = engine.inboxes();
-                self.dispatch(SilentJob::serial(move || {
+                self.dispatch(SilentJob::serial(move |_| {
                     if let Err(error) = operations::flush(&schedulers) {
                         tracing::warn!(error = %format!("{error:#}"), "a flush failed");
                     }
@@ -1835,7 +1919,7 @@ impl EpochLoop {
         if targets.is_empty() {
             return self.operated(front, req.id, Ok(None));
         }
-        self.dispatch(OperatedJob::new(Lane::WorkPool, front, req.id, move || {
+        self.dispatch(OperatedJob::new(Lane::WorkPool, front, req.id, move |_| {
             let mut replies = Vec::with_capacity(targets.len());
             for (inbox, handoff, keep) in targets {
                 let (reply, answered) = crossbeam_channel::bounded(1);
@@ -1872,6 +1956,7 @@ impl EpochLoop {
             return;
         }
         self.launch.engine_config.apply_tuning(&tuning);
+        self.sync_engine_config();
         if let Some(sanitizer) = &self.sanitizer.handle {
             sanitizer.apply_engine_config(&self.launch.engine_config);
         }
@@ -1881,7 +1966,7 @@ impl EpochLoop {
             }
             engine.observability.apply_tuning(&tuning);
         }
-        self.telemetry.record_tuning(tuning, Instant::now());
+        self.telemetry.record_tuning(tuning);
     }
 }
 
@@ -1893,54 +1978,63 @@ mod tests {
 
     #[test]
     fn end_cleanly_joins_readers_and_shuts_down_links() {
-        let (engine_requests, daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
-        let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
-        let main = EpochLoop::new(
-            Connection::new(engine_requests).unwrap(),
-            std::num::NonZeroU32::MIN,
-            proto::Version(proto::ENGINE_INTERFACE.newest()),
-            Connection::new(engine_process).unwrap(),
-            testkit::serving::launch(),
-        )
-        .unwrap();
-        assert_eq!(main.links.readers.len(), 2);
-        assert!(main.end(Ok(())).is_ok(), "clean end succeeds");
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let (engine_requests, daemon_requests) =
+                std::os::unix::net::UnixStream::pair().unwrap();
+            let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
+            let main = EpochLoop::new(
+                Connection::new(engine_requests).unwrap(),
+                std::num::NonZeroU32::MIN,
+                proto::Version(proto::ENGINE_INTERFACE.newest()),
+                Connection::new(engine_process).unwrap(),
+                testkit::serving::launch(),
+            )
+            .unwrap();
+            assert_eq!(main.links.readers.len(), 2);
+            assert!(main.end(background, Ok(())).is_ok(), "clean end succeeds");
 
-        let mut daemon = Connection::new(daemon_requests).unwrap();
-        let frame = daemon
-            .recv::<wire::FromEngine>(std::time::Duration::from_secs(1))
-            .unwrap()
-            .expect("Stopped state announced before closing");
-        assert!(matches!(
-            frame.kind,
-            Some(from_engine::Kind::State(state))
-                if state.state == wire::EngineState::Stopped as i32
-        ));
+            let mut daemon = Connection::new(daemon_requests).unwrap();
+            let frame = daemon
+                .recv::<wire::FromEngine>(std::time::Duration::from_secs(1))
+                .unwrap()
+                .expect("Stopped state announced before closing");
+            assert!(matches!(
+                frame.kind,
+                Some(from_engine::Kind::State(state))
+                    if state.state == wire::EngineState::Stopped as i32
+            ));
+        })
     }
 
     #[test]
     fn end_on_sticky_fault_returns_failed_without_blocking() {
-        let (engine_requests, _daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
-        let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
-        let mut main = EpochLoop::new(
-            Connection::new(engine_requests).unwrap(),
-            std::num::NonZeroU32::MIN,
-            proto::Version(proto::ENGINE_INTERFACE.newest()),
-            Connection::new(engine_process).unwrap(),
-            testkit::serving::launch(),
-        )
-        .unwrap();
-        main.sticky_fault = true;
-        let failed = main
-            .end(Err(anyhow::anyhow!("simulated sticky device fault")))
-            .expect_err("fault end returns Err(Failed)");
-        assert!(failed.sticky_fault);
-        assert!(
-            failed
-                .error
-                .to_string()
-                .contains("simulated sticky device fault")
-        );
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let (engine_requests, _daemon_requests) =
+                std::os::unix::net::UnixStream::pair().unwrap();
+            let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
+            let mut main = EpochLoop::new(
+                Connection::new(engine_requests).unwrap(),
+                std::num::NonZeroU32::MIN,
+                proto::Version(proto::ENGINE_INTERFACE.newest()),
+                Connection::new(engine_process).unwrap(),
+                testkit::serving::launch(),
+            )
+            .unwrap();
+            main.sticky_fault = true;
+            let failed = main
+                .end(
+                    background,
+                    Err(anyhow::anyhow!("simulated sticky device fault")),
+                )
+                .expect_err("fault end returns Err(Failed)");
+            assert!(failed.sticky_fault);
+            assert!(
+                failed
+                    .error
+                    .to_string()
+                    .contains("simulated sticky device fault")
+            );
+        })
     }
 
     /// A sticky fault ends the control thread without waiting for a sanitizer run that does not
@@ -1949,55 +2043,61 @@ mod tests {
     /// `sanitizer_config.timeout`.
     #[test]
     fn end_on_sticky_fault_cancels_a_live_sanitizer_run_without_waiting_for_it() {
-        let (engine_requests, _daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
-        let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
-        let mut launch = testkit::serving::launch();
-        let sanitizer_timeout = std::time::Duration::from_secs(20);
-        launch.engine_config.sanitizer.timeout = sanitizer_timeout;
-        let mut main = EpochLoop::new(
-            Connection::new(engine_requests).unwrap(),
-            std::num::NonZeroU32::MIN,
-            proto::Version(proto::ENGINE_INTERFACE.newest()),
-            Connection::new(engine_process).unwrap(),
-            launch.clone(),
-        )
-        .unwrap();
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let (engine_requests, _daemon_requests) =
+                std::os::unix::net::UnixStream::pair().unwrap();
+            let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
+            let mut launch = testkit::serving::launch();
+            let sanitizer_timeout = std::time::Duration::from_secs(20);
+            launch.engine_config.sanitizer.timeout = sanitizer_timeout;
+            let mut main = EpochLoop::new(
+                Connection::new(engine_requests).unwrap(),
+                std::num::NonZeroU32::MIN,
+                proto::Version(proto::ENGINE_INTERFACE.newest()),
+                Connection::new(engine_process).unwrap(),
+                launch.clone(),
+            )
+            .unwrap();
 
-        let storage = crate::storage::client::StorageLaunch {
-            socket: "/tmp/test-storage.sock".to_owned(),
-            deployment: launch.deployment.clone(),
-            claim: [0; 16],
-            tcp: None,
-            peers: Vec::new(),
-            epoch: launch.epoch,
-            standby: false,
-            standby_storage: proto::request::StandbyStorage::Auto,
-        };
-        let sanitizer = crate::process::sanitizer::Sanitizer::spawn(
-            launch.clone(),
-            storage,
-            launch.engine_config.graph_options(),
-            None,
-        );
-        let run_cancel = sanitizer.begin_unfinished_run_for_test(1);
-        main.sanitizer.handle = Some(Arc::clone(&sanitizer));
-        main.sticky_fault = true;
+            let storage = crate::storage::client::StorageLaunch {
+                socket: "/tmp/test-storage.sock".to_owned(),
+                deployment: launch.deployment.clone(),
+                claim: [0; 16],
+                tcp: None,
+                peers: Vec::new(),
+                epoch: launch.epoch,
+                standby: false,
+                standby_storage: proto::request::StandbyStorage::Auto,
+            };
+            let sanitizer = crate::process::sanitizer::Sanitizer::spawn(
+                launch.clone(),
+                storage,
+                launch.engine_config.graph_options(),
+                None,
+            );
+            let run_cancel = sanitizer.begin_unfinished_run_for_test(1);
+            main.sanitizer.handle = Some(Arc::clone(&sanitizer));
+            main.sticky_fault = true;
 
-        let began = std::time::Instant::now();
-        let failed = main
-            .end(Err(anyhow::anyhow!("simulated sticky device fault")))
-            .expect_err("fault end returns Err(Failed)");
-        let elapsed = began.elapsed();
+            let began = std::time::Instant::now();
+            let failed = main
+                .end(
+                    background,
+                    Err(anyhow::anyhow!("simulated sticky device fault")),
+                )
+                .expect_err("fault end returns Err(Failed)");
+            let elapsed = began.elapsed();
 
-        assert!(failed.sticky_fault);
-        assert!(
-            run_cancel.is_cancelled(),
-            "the sticky end cancels the sanitizer's live run"
-        );
-        assert!(
-            elapsed < sanitizer_timeout,
-            "the sticky end waited {elapsed:?} for a sanitizer run that never unwinds"
-        );
+            assert!(failed.sticky_fault);
+            assert!(
+                run_cancel.is_cancelled(),
+                "the sticky end cancels the sanitizer's live run"
+            );
+            assert!(
+                elapsed < sanitizer_timeout,
+                "the sticky end waited {elapsed:?} for a sanitizer run that never unwinds"
+            );
+        })
     }
 
     /// Receiving `Input::Terminate` (`StopEpoch` / `SIGTERM`) while rank startup is still running
@@ -2038,7 +2138,7 @@ mod tests {
             }
         }
 
-        let start: Start = Box::new(move |_| {
+        let start: Start = Box::new(move |_, _| {
             let _guard = UnwindFlag(unwound_start);
             let _ = entered_tx.send(());
             let err = rank0
@@ -2055,7 +2155,11 @@ mod tests {
             Err(anyhow::anyhow!("{err}"))
         });
 
-        let serve_thread = std::thread::spawn(move || main.serve(start, Vec::new()));
+        let serve_thread = std::thread::spawn(move || {
+            platform::background::run(platform::Admission::Immediate, |background| {
+                main.serve(background, start, Vec::new())
+            })
+        });
         entered_rx
             .recv_timeout(std::time::Duration::from_secs(2))
             .expect("start thread entered startup");
@@ -2179,84 +2283,87 @@ mod tests {
     /// serving epochs inside the same resident `Process` stay alive without interruption.
     #[test]
     fn sanitizer_numerical_refusal_closes_candidate_engine_cleanly_without_sticky_fault() {
-        let (engine_requests, daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
-        let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
-        let mut launch = testkit::serving::launch();
-        launch.epoch = 4;
-        launch.predecessor = Some(wire::Predecessor {
-            epoch: 3,
-            ..Default::default()
-        });
-        let mut main = EpochLoop::new(
-            Connection::new(engine_requests).unwrap(),
-            std::num::NonZeroU32::MIN,
-            proto::Version(proto::ENGINE_INTERFACE.newest()),
-            Connection::new(engine_process).unwrap(),
-            launch.clone(),
-        )
-        .unwrap();
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let (engine_requests, daemon_requests) =
+                std::os::unix::net::UnixStream::pair().unwrap();
+            let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
+            let mut launch = testkit::serving::launch();
+            launch.epoch = 4;
+            launch.predecessor = Some(wire::Predecessor {
+                epoch: 3,
+                ..Default::default()
+            });
+            let mut main = EpochLoop::new(
+                Connection::new(engine_requests).unwrap(),
+                std::num::NonZeroU32::MIN,
+                proto::Version(proto::ENGINE_INTERFACE.newest()),
+                Connection::new(engine_process).unwrap(),
+                launch.clone(),
+            )
+            .unwrap();
 
-        let closed = Arc::new(AtomicBool::new(false));
-        let closed_session = Arc::clone(&closed);
-        main.engine = Some(started_test_engine(
-            &launch.engine_config,
-            Box::new(move || {
-                closed_session.store(true, Ordering::Release);
-                Ok(())
-            }),
-        ));
+            let closed = Arc::new(AtomicBool::new(false));
+            let closed_session = Arc::clone(&closed);
+            main.engine = Some(started_test_engine(
+                &launch.engine_config,
+                Box::new(move || {
+                    closed_session.store(true, Ordering::Release);
+                    Ok(())
+                }),
+            ));
 
-        main.sanitized(Ok(Some(sanitizer_refusal(0))));
-        let ending = main.take_ending().expect("refusal sets ending error");
-        let failed = main
-            .end(ending)
-            .expect_err("refused candidate returns Err(Failed)");
-        assert!(
-            !failed.sticky_fault,
-            "numerical sanitizer refusal must not set sticky_fault"
-        );
-        assert!(
-            failed.engine.is_none(),
-            "non-sticky candidate failure must close and release its Engine"
-        );
-        assert!(
-            closed.load(Ordering::Acquire),
-            "Engine::close must run and release session resources on non-sticky refusal"
-        );
-        assert!(failed.error.to_string().contains("d_mean 0.011508"));
-        // The refusal states the real requests its bounds rest on and the rows they were placed
-        // in to reach the width the bound is designed for.
-        assert!(
-            failed
-                .error
-                .to_string()
-                .contains("calibration used 2 real requests placed in 4 batch rows"),
-            "{}",
-            failed.error
-        );
+            main.sanitized(Ok(Some(sanitizer_refusal(0))));
+            let ending = main.take_ending().expect("refusal sets ending error");
+            let failed = main
+                .end(background, ending)
+                .expect_err("refused candidate returns Err(Failed)");
+            assert!(
+                !failed.sticky_fault,
+                "numerical sanitizer refusal must not set sticky_fault"
+            );
+            assert!(
+                failed.engine.is_none(),
+                "non-sticky candidate failure must close and release its Engine"
+            );
+            assert!(
+                closed.load(Ordering::Acquire),
+                "Engine::close must run and release session resources on non-sticky refusal"
+            );
+            assert!(failed.error.to_string().contains("d_mean 0.011508"));
+            // The refusal states the real requests its bounds rest on and the rows they were placed
+            // in to reach the width the bound is designed for.
+            assert!(
+                failed
+                    .error
+                    .to_string()
+                    .contains("calibration used 2 real requests placed in 4 batch rows"),
+                "{}",
+                failed.error
+            );
 
-        let mut daemon = Connection::new(daemon_requests).unwrap();
-        let mut saw_failed = false;
-        loop {
-            match daemon.recv::<wire::FromEngine>(std::time::Duration::from_secs(1)) {
-                Ok(Some(frame)) => {
-                    if let Some(from_engine::Kind::State(state)) = frame.kind {
-                        assert_ne!(
-                            state.state,
-                            wire::EngineState::Stopped as i32,
-                            "non-sticky failure must not overwrite EngineState::Failed with Stopped"
-                        );
-                        if state.state == wire::EngineState::Failed as i32 {
-                            saw_failed = true;
+            let mut daemon = Connection::new(daemon_requests).unwrap();
+            let mut saw_failed = false;
+            loop {
+                match daemon.recv::<wire::FromEngine>(std::time::Duration::from_secs(1)) {
+                    Ok(Some(frame)) => {
+                        if let Some(from_engine::Kind::State(state)) = frame.kind {
+                            assert_ne!(
+                                state.state,
+                                wire::EngineState::Stopped as i32,
+                                "non-sticky failure must not overwrite EngineState::Failed with Stopped"
+                            );
+                            if state.state == wire::EngineState::Failed as i32 {
+                                saw_failed = true;
+                            }
                         }
                     }
+                    Ok(None) => break,
+                    Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                    Err(error) => panic!("unexpected daemon recv error: {error}"),
                 }
-                Ok(None) => break,
-                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
-                Err(error) => panic!("unexpected daemon recv error: {error}"),
             }
-        }
-        assert!(saw_failed, "daemon front must receive EngineState::Failed");
+            assert!(saw_failed, "daemon front must receive EngineState::Failed");
+        })
     }
 
     /// Candidate-epoch sanitizer refusal caused by bystander memory tampering
@@ -2265,43 +2372,46 @@ mod tests {
     /// sibling epochs.
     #[test]
     fn sanitizer_poison_tampering_refusal_escalates_to_sticky_fault() {
-        let (engine_requests, _daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
-        let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
-        let mut launch = testkit::serving::launch();
-        launch.epoch = 4;
-        launch.predecessor = Some(wire::Predecessor {
-            epoch: 3,
-            ..Default::default()
-        });
-        let mut main = EpochLoop::new(
-            Connection::new(engine_requests).unwrap(),
-            std::num::NonZeroU32::MIN,
-            proto::Version(proto::ENGINE_INTERFACE.newest()),
-            Connection::new(engine_process).unwrap(),
-            launch.clone(),
-        )
-        .unwrap();
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let (engine_requests, _daemon_requests) =
+                std::os::unix::net::UnixStream::pair().unwrap();
+            let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
+            let mut launch = testkit::serving::launch();
+            launch.epoch = 4;
+            launch.predecessor = Some(wire::Predecessor {
+                epoch: 3,
+                ..Default::default()
+            });
+            let mut main = EpochLoop::new(
+                Connection::new(engine_requests).unwrap(),
+                std::num::NonZeroU32::MIN,
+                proto::Version(proto::ENGINE_INTERFACE.newest()),
+                Connection::new(engine_process).unwrap(),
+                launch.clone(),
+            )
+            .unwrap();
 
-        let closed = Arc::new(AtomicBool::new(false));
-        let closed_session = Arc::clone(&closed);
-        main.engine = Some(started_test_engine(
-            &launch.engine_config,
-            Box::new(move || {
-                closed_session.store(true, Ordering::Release);
-                Ok(())
-            }),
-        ));
+            let closed = Arc::new(AtomicBool::new(false));
+            let closed_session = Arc::clone(&closed);
+            main.engine = Some(started_test_engine(
+                &launch.engine_config,
+                Box::new(move || {
+                    closed_session.store(true, Ordering::Release);
+                    Ok(())
+                }),
+            ));
 
-        main.sanitized(Ok(Some(sanitizer_refusal(4))));
-        let ending = main
-            .take_ending()
-            .expect("poison refusal sets ending error");
-        let failed = main
-            .end(ending)
-            .expect_err("poison refusal returns Err(Failed)");
-        assert!(failed.sticky_fault);
-        assert!(failed.engine.is_some());
-        assert!(!closed.load(Ordering::Acquire));
+            main.sanitized(Ok(Some(sanitizer_refusal(4))));
+            let ending = main
+                .take_ending()
+                .expect("poison refusal sets ending error");
+            let failed = main
+                .end(background, ending)
+                .expect_err("poison refusal returns Err(Failed)");
+            assert!(failed.sticky_fault);
+            assert!(failed.engine.is_some());
+            assert!(!closed.load(Ordering::Acquire));
+        })
     }
 
     /// When orderly `Engine::close` fails while tearing down a non-sticky candidate failure,
@@ -2309,38 +2419,41 @@ mod tests {
     /// be reclaimed cleanly.
     #[test]
     fn failed_teardown_of_non_sticky_candidate_escalates_to_sticky_fault() {
-        let (engine_requests, _daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
-        let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
-        let mut launch = testkit::serving::launch();
-        launch.epoch = 4;
-        launch.predecessor = Some(wire::Predecessor {
-            epoch: 3,
-            ..Default::default()
-        });
-        let mut main = EpochLoop::new(
-            Connection::new(engine_requests).unwrap(),
-            std::num::NonZeroU32::MIN,
-            proto::Version(proto::ENGINE_INTERFACE.newest()),
-            Connection::new(engine_process).unwrap(),
-            launch.clone(),
-        )
-        .unwrap();
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let (engine_requests, _daemon_requests) =
+                std::os::unix::net::UnixStream::pair().unwrap();
+            let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
+            let mut launch = testkit::serving::launch();
+            launch.epoch = 4;
+            launch.predecessor = Some(wire::Predecessor {
+                epoch: 3,
+                ..Default::default()
+            });
+            let mut main = EpochLoop::new(
+                Connection::new(engine_requests).unwrap(),
+                std::num::NonZeroU32::MIN,
+                proto::Version(proto::ENGINE_INTERFACE.newest()),
+                Connection::new(engine_process).unwrap(),
+                launch.clone(),
+            )
+            .unwrap();
 
-        main.engine = Some(started_test_engine(
-            &launch.engine_config,
-            Box::new(|| Err(anyhow::anyhow!("simulated storage session close failure"))),
-        ));
+            main.engine = Some(started_test_engine(
+                &launch.engine_config,
+                Box::new(|| Err(anyhow::anyhow!("simulated storage session close failure"))),
+            ));
 
-        main.sanitized(Ok(Some(sanitizer_refusal(0))));
-        let ending = main.take_ending().expect("refusal sets ending error");
-        let failed = main
-            .end(ending)
-            .expect_err("teardown failure returns Err(Failed)");
-        assert!(
-            failed.sticky_fault,
-            "failed Engine::close teardown must escalate to sticky_fault"
-        );
-        assert!(failed.engine.is_none());
+            main.sanitized(Ok(Some(sanitizer_refusal(0))));
+            let ending = main.take_ending().expect("refusal sets ending error");
+            let failed = main
+                .end(background, ending)
+                .expect_err("teardown failure returns Err(Failed)");
+            assert!(
+                failed.sticky_fault,
+                "failed Engine::close teardown must escalate to sticky_fault"
+            );
+            assert!(failed.engine.is_none());
+        })
     }
 
     /// Losing a peer link during multi-host candidate startup (`Lifecycle::Starting`) is a
@@ -2387,7 +2500,7 @@ mod tests {
             }
         }
 
-        let start: Start = Box::new(move |_| {
+        let start: Start = Box::new(move |_, _| {
             let _guard = UnwindFlag(unwound_start);
             let _ = entered_tx.send(());
             let err = rank0
@@ -2396,7 +2509,11 @@ mod tests {
             Err(err.into())
         });
 
-        let control = std::thread::spawn(move || main.serve(start, Vec::new()));
+        let control = std::thread::spawn(move || {
+            platform::background::run(platform::Admission::Immediate, |background| {
+                main.serve(background, start, Vec::new())
+            })
+        });
         entered_rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("startup thread entered collective");
@@ -2456,13 +2573,17 @@ mod tests {
 
         let (entered_tx, entered_rx) = crossbeam_channel::bounded::<()>(1);
         let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(1);
-        let start: Start = Box::new(move |_| {
+        let start: Start = Box::new(move |_, _| {
             let _ = entered_tx.send(());
             let _ = release_rx.recv();
             Err(anyhow::anyhow!("wedged start released"))
         });
 
-        let control = std::thread::spawn(move || main.serve(start, Vec::new()));
+        let control = std::thread::spawn(move || {
+            platform::background::run(platform::Admission::Immediate, |background| {
+                main.serve(background, start, Vec::new())
+            })
+        });
         entered_rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("startup thread entered");
@@ -2596,7 +2717,7 @@ mod tests {
 
         let (advance_tx, advance_rx) = crossbeam_channel::bounded::<()>(1);
         let (cancelled_tx, cancelled_rx) = crossbeam_channel::bounded::<bool>(1);
-        let start: Start = Box::new(move |_| {
+        let start: Start = Box::new(move |_, _| {
             progress.stage("meeting_peers");
             advance_rx.recv().unwrap();
             progress.stage("loading_ranks");
@@ -2608,7 +2729,11 @@ mod tests {
             Err(anyhow::anyhow!("cancelled during test start"))
         });
 
-        let control_thread = std::thread::spawn(move || main.serve(start, Vec::new()));
+        let control_thread = std::thread::spawn(move || {
+            platform::background::run(platform::Admission::Immediate, |background| {
+                main.serve(background, start, Vec::new())
+            })
+        });
         let mut daemon = Connection::new(daemon_requests).unwrap();
 
         let recv_starting = |daemon: &mut Connection| -> wire::State {

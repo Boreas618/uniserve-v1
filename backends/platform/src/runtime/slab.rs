@@ -1,9 +1,9 @@
 //! Resident coarse-grained physical slab pool and per-epoch byte accounting.
 //!
 //! A resident engine process allocates physical VMM slabs once (sized from explicit configuration
-//! or derived from the device's VMM allocation granularity and capacity against the POSIX
-//! `FD_SETSIZE` handle bound via [`align_slab_bytes`], plus exact-size segment buckets) and
-//! recycles them across epochs via [`SlabPool`]:
+//! or derived from the device's VMM allocation granularity and capacity against the effective
+//! per-device descriptor bound `min(RLIMIT_NOFILE, POSIX FD_SETSIZE)` via [`align_slab_bytes`],
+//! plus exact-size segment buckets) and recycles them across epochs via [`SlabPool`]:
 //!
 //! - Cross-layout epochs acquire physical slabs from the free list and remap them into their own
 //!   virtual ranges at `offset = 0` without calling `cuMemCreate` or `cuMemRelease`.
@@ -13,6 +13,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, Weak};
 
+use crate::Background;
 use crate::memory::vmm::PhysicalAllocation;
 use crate::{DeviceId, Error, Result, lock};
 
@@ -20,14 +21,59 @@ use crate::{DeviceId, Error, Result, lock};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct EpochId(pub u64);
 
+/// Queries the current process's soft file-descriptor limit (`getrlimit(RLIMIT_NOFILE)`).
+pub(super) fn process_fd_limit() -> Result<u128> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid mutable `libc::rlimit` passed to `getrlimit(2)`.
+    let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) };
+    if rc != 0 {
+        return Err(Error::invalid(format!(
+            "getrlimit(RLIMIT_NOFILE) failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let soft = u128::from(limit.rlim_cur);
+    if soft == 0 {
+        return Err(Error::invalid("process RLIMIT_NOFILE soft limit is zero"));
+    }
+    Ok(soft)
+}
+
+/// Returns the portable POSIX per-process descriptor baseline (`libc::FD_SETSIZE`, equal to Linux
+/// `INR_OPEN_CUR = 1024`).
+pub(super) fn posix_fd_baseline() -> Result<u128> {
+    u128::try_from(libc::FD_SETSIZE)
+        .ok()
+        .filter(|&bound| bound > 0)
+        .ok_or_else(|| Error::invalid("invalid POSIX FD_SETSIZE bound"))
+}
+
+/// Returns the effective per-device descriptor bound used for default VMM slab derivation: the
+/// smaller of the live process's `RLIMIT_NOFILE` soft limit and the portable POSIX descriptor
+/// baseline ([`libc::FD_SETSIZE`]).
+///
+/// Taking the minimum satisfies two invariants simultaneously:
+/// 1. When a process runs under a tighter `RLIMIT_NOFILE` than 1024, default slabs never exceed
+///    the actual process FD limit and fail `cuMemExportToShareableHandle` with `EMFILE`.
+/// 2. When a container raises `RLIMIT_NOFILE` to e.g. `1_048_576`, default slabs remain
+///    deterministic across hosts/builds (e.g. 256 MiB on 180–192 GiB GPUs) so rolling upgrades
+///    reuse predecessor `kv_ro` slabs and avoid tens of thousands of per-segment VMM IPC imports.
+pub(super) fn effective_fd_bound() -> Result<u128> {
+    Ok(process_fd_limit()?.min(posix_fd_baseline()?))
+}
+
 /// Resolves the physical slab size from the device's VMM `granularity`, total physical capacity
 /// `total_device_bytes`, and an optional explicit `configured` override:
 /// - When `configured` is `Some(bytes)`, validates that `bytes` is a positive multiple of
 ///   `granularity` and returns it verbatim.
 /// - When `configured` is `None`, derives the smallest power-of-two multiple of `granularity`
-///   (at least `granularity`) such that covering `total_device_bytes` stays within the POSIX
-///   standard per-process descriptor bound [`libc::FD_SETSIZE`] (`1024`), because each exported
-///   VMM physical segment (`cuMemExportToShareableHandle` / `SCM_RIGHTS`) holds one POSIX FD.
+///   (at least `granularity`) such that covering `total_device_bytes` stays within
+///   `min(getrlimit(RLIMIT_NOFILE), libc::FD_SETSIZE)`, because each exported VMM physical
+///   segment (`cuMemExportToShareableHandle` / `SCM_RIGHTS`) holds one POSIX FD and coarse slabs
+///   must stay invariant across hosts with raised `RLIMIT_NOFILE`.
 ///
 /// Uses checked `u128` arithmetic throughout so extreme capacities or granularities never
 /// overflow or wrap silently.
@@ -35,7 +81,8 @@ pub struct EpochId(pub u64);
 /// # Errors
 ///
 /// Returns [`Error::InvalidArgument`] when `granularity == 0`, when `configured` is zero or not a
-/// multiple of `granularity`, or when the derived slab size overflows `usize`.
+/// multiple of `granularity`, when `RLIMIT_NOFILE` cannot be queried or is zero, or when the
+/// derived slab size overflows `usize`.
 pub fn align_slab_bytes(
     granularity: usize,
     total_device_bytes: u64,
@@ -53,14 +100,25 @@ pub fn align_slab_bytes(
              VMM granularity"
         )));
     }
-    let fd_bound = u128::try_from(libc::FD_SETSIZE)
-        .ok()
-        .filter(|&bound| bound > 0)
-        .ok_or_else(|| Error::invalid("invalid POSIX FD_SETSIZE bound"))?;
+    let fd_bound = effective_fd_bound()?;
+    align_slab_bytes_for_fd_bound(granularity, total_device_bytes, fd_bound)
+}
+
+pub(super) fn align_slab_bytes_for_fd_bound(
+    granularity: usize,
+    total_device_bytes: u64,
+    fd_bound: u128,
+) -> Result<usize> {
+    if granularity == 0 {
+        return Err(Error::invalid("slab VMM granularity must be positive"));
+    }
+    if fd_bound == 0 {
+        return Err(Error::invalid(
+            "slab file-descriptor bound must be positive",
+        ));
+    }
     let gran = granularity as u128;
-    let gran_capacity = gran
-        .checked_mul(fd_bound)
-        .ok_or_else(|| Error::invalid("slab granularity overflows FD capacity"))?;
+    let gran_capacity = gran.saturating_mul(fd_bound);
     let min_multiple = u128::from(total_device_bytes)
         .div_ceil(gran_capacity)
         .max(1);
@@ -129,18 +187,23 @@ enum SlabBackend {
 }
 
 impl SlabBackend {
-    fn allocate_slab(&self, device: DeviceId, bytes: usize) -> Result<PhysicalSlab> {
+    fn allocate_slab(
+        &self,
+        background: &Background,
+        device: DeviceId,
+        bytes: usize,
+    ) -> Result<PhysicalSlab> {
         match self {
             Self::Cuda => Ok(PhysicalSlab::cuda(PhysicalAllocation::create_private(
-                device, bytes,
+                background, device, bytes,
             )?)),
             Self::Simulated { .. } => Ok(PhysicalSlab::simulated(device, bytes)),
         }
     }
 
-    fn granularity(&self, device: DeviceId) -> Result<usize> {
+    fn granularity(&self, background: &Background, device: DeviceId) -> Result<usize> {
         match self {
-            Self::Cuda => PhysicalAllocation::granularity(device),
+            Self::Cuda => PhysicalAllocation::granularity(background, device),
             Self::Simulated { granularity, .. } => Ok(*granularity),
         }
     }
@@ -442,11 +505,15 @@ impl SlabPool {
         }
     }
 
-    fn resolve_device_params(&self, device: DeviceId) -> Result<(usize, usize)> {
+    fn resolve_device_params(
+        &self,
+        background: &Background,
+        device: DeviceId,
+    ) -> Result<(usize, usize)> {
         if let Some(&params) = lock(&self.pool).device_params.get(&device) {
             return Ok(params);
         }
-        let granularity = self.backend.granularity(device)?;
+        let granularity = self.backend.granularity(background, device)?;
         if granularity == 0 {
             return Err(Error::invalid(format!(
                 "{device} reported zero VMM granularity"
@@ -462,12 +529,22 @@ impl SlabPool {
             .or_insert((granularity, default_slab_bytes)))
     }
 
-    fn allocate_fresh(&self, device: DeviceId, slab_bytes: usize) -> Result<PhysicalSlab> {
-        self.backend.allocate_slab(device, slab_bytes)
+    fn allocate_fresh(
+        &self,
+        background: &Background,
+        device: DeviceId,
+        slab_bytes: usize,
+    ) -> Result<PhysicalSlab> {
+        self.backend.allocate_slab(background, device, slab_bytes)
     }
 
-    fn validate_bucket_size(&self, device: DeviceId, slab_bytes: usize) -> Result<(usize, usize)> {
-        let (granularity, default_slab_bytes) = self.resolve_device_params(device)?;
+    fn validate_bucket_size(
+        &self,
+        background: &Background,
+        device: DeviceId,
+        slab_bytes: usize,
+    ) -> Result<(usize, usize)> {
+        let (granularity, default_slab_bytes) = self.resolve_device_params(background, device)?;
         if slab_bytes == 0 || !slab_bytes.is_multiple_of(granularity) {
             return Err(Error::invalid(format!(
                 "slab size {slab_bytes} is not a positive multiple of the {granularity}-byte \
@@ -479,6 +556,7 @@ impl SlabPool {
 
     fn preallocate_sized(
         &self,
+        background: &Background,
         device: DeviceId,
         slab_bytes: usize,
         target_slabs: usize,
@@ -486,7 +564,8 @@ impl SlabPool {
         if target_slabs == 0 {
             return Ok(0);
         }
-        let (granularity, default_slab_bytes) = self.validate_bucket_size(device, slab_bytes)?;
+        let (granularity, default_slab_bytes) =
+            self.validate_bucket_size(background, device, slab_bytes)?;
         // Reserve the deficit under `pool` so concurrent `preallocate_sized` calls targeting the
         // same `(device, slab_bytes)` never double-allocate while still performing driver calls
         // outside the mutex.
@@ -539,7 +618,7 @@ impl SlabPool {
         // cold-start driver calls.
         let mut created = Vec::with_capacity(to_create);
         for _ in 0..to_create {
-            created.push(self.allocate_fresh(device, slab_bytes)?);
+            created.push(self.allocate_fresh(background, device, slab_bytes)?);
         }
 
         let count = created.len();
@@ -575,24 +654,30 @@ impl SlabPool {
     }
 
     /// Default adaptive coarse slab size in bytes configured for `device`.
-    pub fn slab_bytes(&self, device: DeviceId) -> Result<usize> {
-        Ok(self.resolve_device_params(device)?.1)
+    pub fn slab_bytes(&self, background: &Background, device: DeviceId) -> Result<usize> {
+        Ok(self.resolve_device_params(background, device)?.1)
     }
 
     /// Pre-allocates enough default-sized coarse slabs on `device` to cover at least
     /// `target_bytes`, returning how many new slabs were created.
-    pub fn preallocate(&self, device: DeviceId, target_bytes: usize) -> Result<usize> {
+    pub fn preallocate(
+        &self,
+        background: &Background,
+        device: DeviceId,
+        target_bytes: usize,
+    ) -> Result<usize> {
         if target_bytes == 0 {
             return Ok(0);
         }
-        let slab_bytes = self.slab_bytes(device)?;
+        let slab_bytes = self.slab_bytes(background, device)?;
         let target_slabs = target_bytes.div_ceil(slab_bytes);
-        self.preallocate_sized(device, slab_bytes, target_slabs)
+        self.preallocate_sized(background, device, slab_bytes, target_slabs)
     }
 
     /// Acquires exactly `count` default-sized coarse slabs on `device` for `epoch`.
     pub fn acquire_slabs(
         &self,
+        background: &Background,
         epoch: EpochId,
         device: DeviceId,
         count: usize,
@@ -607,8 +692,8 @@ impl SlabPool {
                 pool: Arc::downgrade(&self.pool),
             });
         }
-        let slab_bytes = self.slab_bytes(device)?;
-        self.acquire_sized(epoch, device, slab_bytes, count)
+        let slab_bytes = self.slab_bytes(background, device)?;
+        self.acquire_sized(background, epoch, device, slab_bytes, count)
     }
 
     /// Acquires exactly `count` slabs of exact granularity-aligned size `slab_bytes` on `device`
@@ -616,6 +701,7 @@ impl SlabPool {
     /// segment size with zero `cuMemCreate`/`cuMemRelease` on reuse).
     pub fn acquire_sized(
         &self,
+        background: &Background,
         epoch: EpochId,
         device: DeviceId,
         slab_bytes: usize,
@@ -631,7 +717,8 @@ impl SlabPool {
                 pool: Arc::downgrade(&self.pool),
             });
         }
-        let (granularity, default_slab_bytes) = self.validate_bucket_size(device, slab_bytes)?;
+        let (granularity, default_slab_bytes) =
+            self.validate_bucket_size(background, device, slab_bytes)?;
 
         // Phase 1: satisfy as much as possible from the matching size bucket's free list with zero
         // driver calls.
@@ -669,7 +756,7 @@ impl SlabPool {
             };
             let mut fresh = Vec::with_capacity(missing);
             for _ in 0..missing {
-                fresh.push(self.allocate_fresh(device, slab_bytes)?);
+                fresh.push(self.allocate_fresh(background, device, slab_bytes)?);
             }
             let fresh_count = fresh.len();
             let fresh_bytes: u64 = fresh.iter().map(|slab| slab.bytes() as u64).sum();
@@ -806,87 +893,104 @@ mod tests {
 
     #[test]
     fn retiring_private_slabs_returns_their_bytes_without_refilling_the_free_list() {
-        let pool = SlabPool::simulated(GRAN, 64 << 30, Some(4 * GRAN));
-        let scope = crate::private::PrivateScope::new();
-        let _entered = scope.enter();
-        let bytes = (2 * GRAN) as u64;
-        let reservation =
-            crate::private::reserve(DEV0, bytes, crate::private::NvmlPresence::Excluded).unwrap();
-        let private = pool.acquire_sized(EpochId(1), DEV0, GRAN, 2).unwrap();
-        let resident = pool.acquire_sized(EpochId(2), DEV0, GRAN, 1).unwrap();
-        let mut batch = crate::ReleasedSegments::empty();
-        batch.retire_private(private, reservation);
-        assert_eq!(scope.reserved_bytes(DEV0), bytes);
-        batch.release().unwrap().wait().unwrap();
-        assert_eq!(scope.reserved_bytes(DEV0), 0);
-        assert_eq!(pool.epoch_bytes(EpochId(1), DEV0), 0);
-        assert_eq!(
-            pool.stats(DEV0).total_physical_bytes,
-            resident.total_bytes()
-        );
-        assert_eq!(pool.stats(DEV0).free_bytes, 0);
-        drop(resident);
-        assert_eq!(pool.stats(DEV0).free_bytes, GRAN as u64);
+        crate::background::run(crate::Admission::Immediate, |background| {
+            let pool = SlabPool::simulated(GRAN, 64 << 30, Some(4 * GRAN));
+            let scope = crate::private::PrivateScope::new();
+            let _entered = scope.enter();
+            let bytes = (2 * GRAN) as u64;
+            let reservation =
+                crate::private::reserve(DEV0, bytes, crate::private::NvmlPresence::Excluded)
+                    .unwrap();
+            let private = pool
+                .acquire_sized(background, EpochId(1), DEV0, GRAN, 2)
+                .unwrap();
+            let resident = pool
+                .acquire_sized(background, EpochId(2), DEV0, GRAN, 1)
+                .unwrap();
+            let mut batch = crate::ReleasedSegments::empty();
+            batch.retire_private(private, reservation);
+            assert_eq!(scope.reserved_bytes(DEV0), bytes);
+            batch.release().unwrap().wait(background).unwrap();
+            assert_eq!(scope.reserved_bytes(DEV0), 0);
+            assert_eq!(pool.epoch_bytes(EpochId(1), DEV0), 0);
+            assert_eq!(
+                pool.stats(DEV0).total_physical_bytes,
+                resident.total_bytes()
+            );
+            assert_eq!(pool.stats(DEV0).free_bytes, 0);
+            drop(resident);
+            assert_eq!(pool.stats(DEV0).free_bytes, GRAN as u64);
+        });
     }
 
     #[test]
     fn release_free_reclaims_largest_buckets_first_and_preserves_live_leases() {
-        let pool = SlabPool::simulated(GRAN, 64 << 30, Some(4 * GRAN));
+        crate::background::run(crate::Admission::Immediate, |background| {
+            let pool = SlabPool::simulated(GRAN, 64 << 30, Some(4 * GRAN));
 
-        // Populate two distinct size buckets on DEV0 and one bucket on DEV1.
-        let small = pool.acquire_sized(EpochId(1), DEV0, GRAN, 2).unwrap();
-        let large = pool.acquire_sized(EpochId(1), DEV0, 4 * GRAN, 2).unwrap();
-        let active = pool.acquire_sized(EpochId(2), DEV0, 4 * GRAN, 1).unwrap();
-        let other_dev = pool.acquire_sized(EpochId(1), DEV1, 4 * GRAN, 1).unwrap();
+            // Populate two distinct size buckets on DEV0 and one bucket on DEV1.
+            let small = pool
+                .acquire_sized(background, EpochId(1), DEV0, GRAN, 2)
+                .unwrap();
+            let large = pool
+                .acquire_sized(background, EpochId(1), DEV0, 4 * GRAN, 2)
+                .unwrap();
+            let active = pool
+                .acquire_sized(background, EpochId(2), DEV0, 4 * GRAN, 1)
+                .unwrap();
+            let other_dev = pool
+                .acquire_sized(background, EpochId(1), DEV1, 4 * GRAN, 1)
+                .unwrap();
 
-        // Return epoch 1's slabs to the free lists while keeping epoch 2's lease active.
-        drop(small);
-        drop(large);
-        drop(other_dev);
+            // Return epoch 1's slabs to the free lists while keeping epoch 2's lease active.
+            drop(small);
+            drop(large);
+            drop(other_dev);
 
-        let before = pool.stats(DEV0);
-        assert_eq!(before.total_slabs, 5);
-        assert_eq!(before.free_slabs, 4);
-        assert_eq!(before.leased_slabs, 1);
-        assert_eq!(before.free_bytes, (2 * GRAN + 8 * GRAN) as u64);
-        assert_eq!(before.driver_releases, 0);
+            let before = pool.stats(DEV0);
+            assert_eq!(before.total_slabs, 5);
+            assert_eq!(before.free_slabs, 4);
+            assert_eq!(before.leased_slabs, 1);
+            assert_eq!(before.free_bytes, (2 * GRAN + 8 * GRAN) as u64);
+            assert_eq!(before.driver_releases, 0);
 
-        // Zero target is a no-op.
-        assert_eq!(pool.release_free(DEV0, 0), 0);
-        assert_eq!(pool.stats(DEV0).driver_releases, 0);
+            // Zero target is a no-op.
+            assert_eq!(pool.release_free(DEV0, 0), 0);
+            assert_eq!(pool.stats(DEV0).driver_releases, 0);
 
-        // Request 5 * GRAN: must drain the two 4 * GRAN slabs first (8 * GRAN >= 5 * GRAN),
-        // leaving both 1 * GRAN slabs warm and DEV1 completely untouched.
-        let freed = pool.release_free(DEV0, (5 * GRAN) as u64);
-        assert_eq!(freed, (8 * GRAN) as u64);
+            // Request 5 * GRAN: must drain the two 4 * GRAN slabs first (8 * GRAN >= 5 * GRAN),
+            // leaving both 1 * GRAN slabs warm and DEV1 completely untouched.
+            let freed = pool.release_free(DEV0, (5 * GRAN) as u64);
+            assert_eq!(freed, (8 * GRAN) as u64);
 
-        let mid = pool.stats(DEV0);
-        assert_eq!(mid.total_slabs, 3);
-        assert_eq!(mid.free_slabs, 2);
-        assert_eq!(mid.leased_slabs, 1);
-        assert_eq!(mid.free_bytes, (2 * GRAN) as u64);
-        assert_eq!(mid.leased_bytes, (4 * GRAN) as u64);
-        assert_eq!(mid.driver_releases, 2);
-        assert_eq!(pool.stats(DEV1).free_slabs, 1);
+            let mid = pool.stats(DEV0);
+            assert_eq!(mid.total_slabs, 3);
+            assert_eq!(mid.free_slabs, 2);
+            assert_eq!(mid.leased_slabs, 1);
+            assert_eq!(mid.free_bytes, (2 * GRAN) as u64);
+            assert_eq!(mid.leased_bytes, (4 * GRAN) as u64);
+            assert_eq!(mid.driver_releases, 2);
+            assert_eq!(pool.stats(DEV1).free_slabs, 1);
 
-        // Because `generation` was preserved, dropping the active lease recycles its slab back
-        // into the free list rather than releasing it to the driver.
-        drop(active);
-        let after_return = pool.stats(DEV0);
-        assert_eq!(after_return.leased_slabs, 0);
-        assert_eq!(after_return.free_slabs, 3);
-        assert_eq!(after_return.free_bytes, (6 * GRAN) as u64);
-        assert_eq!(after_return.driver_releases, 2);
+            // Because `generation` was preserved, dropping the active lease recycles its slab back
+            // into the free list rather than releasing it to the driver.
+            drop(active);
+            let after_return = pool.stats(DEV0);
+            assert_eq!(after_return.leased_slabs, 0);
+            assert_eq!(after_return.free_slabs, 3);
+            assert_eq!(after_return.free_bytes, (6 * GRAN) as u64);
+            assert_eq!(after_return.driver_releases, 2);
 
-        // `release_all_free` drains all remaining parked slabs on DEV0 without affecting DEV1.
-        let freed_rest = pool.release_all_free(DEV0);
-        assert_eq!(freed_rest, (6 * GRAN) as u64);
-        let final_dev0 = pool.stats(DEV0);
-        assert_eq!(final_dev0.total_slabs, 0);
-        assert_eq!(final_dev0.free_slabs, 0);
-        assert_eq!(final_dev0.total_physical_bytes, 0);
-        assert_eq!(final_dev0.driver_releases, 5);
-        assert_eq!(pool.stats(DEV1).free_slabs, 1);
-        assert_eq!(pool.stats(DEV1).driver_releases, 0);
+            // `release_all_free` drains all remaining parked slabs on DEV0 without affecting DEV1.
+            let freed_rest = pool.release_all_free(DEV0);
+            assert_eq!(freed_rest, (6 * GRAN) as u64);
+            let final_dev0 = pool.stats(DEV0);
+            assert_eq!(final_dev0.total_slabs, 0);
+            assert_eq!(final_dev0.free_slabs, 0);
+            assert_eq!(final_dev0.total_physical_bytes, 0);
+            assert_eq!(final_dev0.driver_releases, 5);
+            assert_eq!(pool.stats(DEV1).free_slabs, 1);
+            assert_eq!(pool.stats(DEV1).driver_releases, 0);
+        })
     }
 }

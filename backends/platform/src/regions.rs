@@ -14,6 +14,7 @@
 //! The map is always on: it takes one step per mapping, retirement, unmap and remap, and none per
 //! launch.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -21,6 +22,7 @@ use hlse_core::machine::Machine;
 pub(crate) use hlse_core::regions::RegionAccess;
 use hlse_core::regions::{PermissionMap, RegionInput, RegionOutput, RegionState};
 
+use crate::memory::lease::RegionLeaseGuard;
 use crate::trace::{RefusalLog, Refused};
 use crate::{DeviceId, Drained, Error, Protection, Quiet, Result, lock};
 
@@ -41,6 +43,9 @@ pub(crate) struct DeviceRegions {
 #[derive(Default)]
 struct DeviceRegionsState {
     map: PermissionMap,
+    /// Per-region single-shot lease guards keyed by region id; kept in `DeviceRegionsState` so
+    /// `Region` stays 16 bytes (`Option<Region>` preserves its `Arc` niche).
+    guards: HashMap<u64, Arc<RegionLeaseGuard>>,
     /// Operations taken and refused on this device since creation or last reset.
     inputs: u64,
     refusals: RefusalLog,
@@ -78,6 +83,7 @@ impl DeviceRegions {
     pub(crate) fn take_stats_and_clear(&self) -> (u64, RefusalLog) {
         let mut state = lock(&self.state);
         state.map = PermissionMap::default();
+        state.guards.clear();
         let inputs = std::mem::take(&mut state.inputs);
         let refusals = std::mem::take(&mut state.refusals);
         (inputs, refusals)
@@ -118,6 +124,26 @@ impl DeviceRegionsState {
             quiet.device()
         );
         Err(self.refuse("quiesce", "Device".to_owned(), input))
+    }
+
+    /// Refuses a [`Drained`] proof whose observed `(device, region)` does not match `region`.
+    fn check_drained(&mut self, region: &Region, drained: &Drained) -> Result<()> {
+        if drained.device() == region.owner.device && drained.region() == region.id {
+            return Ok(());
+        }
+        self.inputs += 1;
+        let rule = if drained.device() != region.owner.device {
+            "Device"
+        } else {
+            "Region"
+        };
+        let input = format!(
+            "Drain {{ region: {}, drained of: ({}, {}) }}",
+            region.id,
+            drained.device(),
+            drained.region()
+        );
+        Err(self.refuse("drain", rule.to_owned(), input))
     }
 }
 
@@ -179,18 +205,18 @@ fn describe(input: RegionInput) -> &'static str {
     }
 }
 
-/// Sentinel `Region::id` marking a region disarmed after `unmap`, `release_owned`, `leak`, or
-/// `Drop`. Keeping `Region` to `(Arc<DeviceRegions>, u64)` preserves `Option<Region>` at 16 bytes
-/// via `Arc`'s `NonNull` niche.
+/// Sentinel `Region::id` marking a region disarmed after `unmap` or `leak`.
 const DISARMED_ID: u64 = u64::MAX;
 
 /// One region of the process's device, as the permission map numbers it. The owner that mapped
 /// it holds it, and asks through it for every later operation.
 ///
-/// Dropping an active `Region` without calling [`Region::unmap`] or [`Region::release_owned`]
-/// (for example on an early error unwind before the driver mapped the range) automatically
-/// retires, drains, and unmaps the entry so its VA range is never stranded in its device's
-/// [`DeviceRegions`].
+/// Every transition to [`RegionState::Drained`] and [`RegionInput::Unmap`] passes exclusively
+/// through [`Region::unmap`] with a verified [`Drained`] proof matching this region's
+/// `(device, id)`. Dropping an active `Region` without calling [`Region::unmap`],
+/// [`Region::retire_and_unmap`], or [`Region::leak`] never forges `Drain`/`Unmap`: it records a
+/// conformance refusal and leaves the region permanently occupied in [`DeviceRegions`] so its
+/// virtual address range cannot be reused over potentially live device memory.
 pub(crate) struct Region {
     owner: Arc<DeviceRegions>,
     id: u64,
@@ -213,45 +239,43 @@ impl Drop for Region {
             return;
         }
         let id = std::mem::replace(&mut self.id, DISARMED_ID);
-        let removed = {
-            let mut state = lock(&self.owner.state);
-            let Some(region) = state.map.region(id) else {
-                return;
-            };
-            match region.state {
-                RegionState::Mapped => {
-                    let _ = state.take(RegionInput::Retire { region: id });
-                }
-                RegionState::Quiet => {
-                    let _ = state.take(RegionInput::Resume { region: id });
-                    let _ = state.take(RegionInput::Retire { region: id });
-                }
-                RegionState::Suspended => {
-                    let _ = state.take(RegionInput::Restore { region: id });
-                    let _ = state.take(RegionInput::Resume { region: id });
-                    let _ = state.take(RegionInput::Retire { region: id });
-                }
-                RegionState::Retiring => {}
-                RegionState::Drained => {
-                    let _ = state.take(RegionInput::Unmap { region: id });
-                    return;
-                }
-            }
-            let _ = state.take(RegionInput::Drain { region: id });
-            let ok = state.take(RegionInput::Unmap { region: id }).is_ok();
-            ok.then_some((region.start, region.end - region.start, region.access))
-        };
-        if let Some((start, bytes, access)) = removed {
-            crate::trace::on_region_unmap(start, bytes, access);
+        let mut state = lock(&self.owner.state);
+        if state.map.region(id).is_some() {
+            state.inputs += 1;
+            let _ = state.refuse(
+                "drop",
+                "UndrainedDrop".to_owned(),
+                format!("Drop {{ region: {id} }}"),
+            );
         }
     }
 }
 
 impl Region {
-    /// Disarms automatic [`Drop`] cleanup so a region whose unmap was refused stays permanently
-    /// marked occupied in its [`DeviceRegions`], preventing VA reuse over live device memory.
+    /// Disarms [`Drop`] refusal recording so a region whose unmap was already refused stays
+    /// permanently marked occupied in its [`DeviceRegions`], preventing VA reuse over live device
+    /// memory.
     pub(crate) fn leak(mut self) {
         self.id = DISARMED_ID;
+    }
+
+    /// Returns this region's single-shot [`RegionLeaseGuard`] so an owning [`crate::Buffer`] can
+    /// bind at most one active [`crate::Lender`] whose [`Drained`] proof matches this region.
+    pub(crate) fn lease_guard(&self) -> Arc<RegionLeaseGuard> {
+        let mut state = lock(&self.owner.state);
+        let device = self.owner.device;
+        let id = self.id;
+        Arc::clone(
+            state
+                .guards
+                .entry(id)
+                .or_insert_with(|| RegionLeaseGuard::new(device, id)),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bind_lender_for_test(&self) -> Result<crate::Lender> {
+        self.lease_guard().bind_lender(())
     }
 
     #[cfg(test)]
@@ -263,9 +287,9 @@ impl Region {
     }
 
     /// Verifies that every region in `regions` can be retired and unmapped via
-    /// [`Self::release_owned`] without mutating any state. When any region is not eligible (for
-    /// example `Quiet`, `Suspended`, or unknown), records the refusal and returns
-    /// [`Error::Refused`] before any driver unmap runs.
+    /// [`Self::retire_and_unmap`] without mutating any state. When any region is not eligible (for
+    /// example unknown or already `Drained`), records the refusal and returns [`Error::Refused`]
+    /// before any driver unmap runs.
     pub(crate) fn check_releasable(regions: &[&Self]) -> Result<()> {
         let mut guards = lock_owners(regions);
         for &region in regions {
@@ -301,11 +325,16 @@ impl Region {
     ) -> Result<Self> {
         let bytes = u64::try_from(bytes).map_err(|_| Error::invalid("a region past u64 bytes"))?;
         let owner = crate::context::device_state(device).regions();
-        let id = owner.take(RegionInput::Map {
-            start,
-            bytes,
-            access,
-        })?;
+        let id = {
+            let mut state = lock(&owner.state);
+            let id = state.take(RegionInput::Map {
+                start,
+                bytes,
+                access,
+            })?;
+            state.guards.insert(id, RegionLeaseGuard::new(device, id));
+            id
+        };
         if access == RegionAccess::Guard {
             crate::trace::declare_guard(start, bytes);
         }
@@ -325,24 +354,32 @@ impl Region {
             .map(drop)
     }
 
-    /// Asks to unmap the retired region, of which `drained` states no lease is held, before the
-    /// driver unmaps it. A refused region stays held, and its owner keeps it mapped.
+    /// Asks to unmap the retired region, consuming `drained` after verifying that `drained` was
+    /// observed for this exact `(device, region)` pair, before the driver unmaps it.
+    ///
+    /// This is the sole entry point that feeds [`RegionInput::Drain`] and [`RegionInput::Unmap`]
+    /// into [`PermissionMap`]. A refused region stays held, and its owner keeps it mapped.
     ///
     /// # Errors
     ///
-    /// [`Error::Refused`] for a region not retired; the region is returned with the error.
+    /// [`Error::Refused`] when `drained` names another device or region, or when the region is
+    /// not retired; the region is returned with the error.
     pub(crate) fn unmap(mut self, drained: Drained) -> std::result::Result<(), (Self, Error)> {
-        let _ = drained;
         let granted = {
             let mut state = lock(&self.owner.state);
-            let span = state
-                .map
-                .region(self.id)
-                .map(|region| (region.start, region.end - region.start, region.access));
-            state
-                .take(RegionInput::Drain { region: self.id })
-                .and_then(|_| state.take(RegionInput::Unmap { region: self.id }))
-                .map(|_| span)
+            state.check_drained(&self, &drained).and_then(|()| {
+                let span = state
+                    .map
+                    .region(self.id)
+                    .map(|region| (region.start, region.end - region.start, region.access));
+                state
+                    .take(RegionInput::Drain { region: self.id })
+                    .and_then(|_| state.take(RegionInput::Unmap { region: self.id }))
+                    .map(|_| {
+                        state.guards.remove(&self.id);
+                        span
+                    })
+            })
         };
         match granted {
             Ok(span) => {
@@ -356,41 +393,40 @@ impl Region {
         }
     }
 
-    /// Retires and unmaps the region whose owner's last share was dropped: every lease of a
-    /// region holds a share of its owner, so its drop is the evidence that no lease is held.
+    /// Retires (if not already `Retiring`), observes zero live leases through this region's
+    /// [`RegionLeaseGuard`] to mint a verified [`Drained`] proof, and unmaps via [`Region::unmap`].
     ///
-    /// Executes the state check, optional `Retire`, `Drain`, and `Unmap` under a single
-    /// per-device lock acquisition to eliminate TOCTOU races.
+    /// Unlike an unchecked bypass, this refuses with [`Error::Leased`] if any bound [`crate::Lender`]
+    /// or [`crate::Lease`] is still alive, and always routes `RegionInput::Drain` + `Unmap`
+    /// through [`Region::unmap`] with a real [`Drained`] proof.
     ///
     /// # Errors
     ///
-    /// As [`Region::retire`] and [`Region::unmap`].
-    pub(crate) fn release_owned(mut self) -> std::result::Result<(), (Self, Error)> {
-        let granted = {
+    /// [`Error::Refused`] if retirement or unmap is refused; [`Error::Leased`] if a bound lender
+    /// or lease is still live.
+    pub(crate) fn retire_and_unmap(self) -> std::result::Result<(), (Self, Error)> {
+        let retired = {
             let mut state = lock(&self.owner.state);
-            let region = state.map.region(self.id);
-            let span = region.map(|r| (r.start, r.end - r.start, r.access));
-            let retired = region.is_some_and(|r| r.state == RegionState::Retiring);
-            let retired_ok = if retired {
-                Ok(self.id)
-            } else {
-                state.take(RegionInput::Retire { region: self.id })
-            };
-            retired_ok
-                .and_then(|_| state.take(RegionInput::Drain { region: self.id }))
-                .and_then(|_| state.take(RegionInput::Unmap { region: self.id }))
-                .map(|_| span)
-        };
-        match granted {
-            Ok(span) => {
-                self.id = DISARMED_ID;
-                if let Some((start, bytes, access)) = span {
-                    crate::trace::on_region_unmap(start, bytes, access);
-                }
+            let already_retiring = state
+                .map
+                .region(self.id)
+                .is_some_and(|r| r.state == RegionState::Retiring);
+            if already_retiring {
                 Ok(())
+            } else {
+                state
+                    .take(RegionInput::Retire { region: self.id })
+                    .map(drop)
             }
-            Err(error) => Err((self, error)),
+        };
+        if let Err(error) = retired {
+            return Err((self, error));
         }
+        let drained = match self.lease_guard().observe_drained() {
+            Ok(drained) => drained,
+            Err(error) => return Err((self, error)),
+        };
+        self.unmap(drained)
     }
 
     /// Asks to replace the region's backing or access permission at its addresses (a weight rebind
@@ -577,129 +613,229 @@ mod tests {
 
     #[test]
     fn an_unmap_needs_a_retirement_and_a_drain_and_a_refusal_is_counted() {
+        crate::background::run(crate::Admission::Immediate, |background| {
+            let scope = TestDeviceScope::new();
+            let _entered = scope.enter();
+            let device = DeviceId(0);
+
+            let region = Region::map(device, 0x10_0000, 0x1000, RegionAccess::ReadWrite).unwrap();
+            // Addresses a held region covers are refused.
+            assert!(Region::map(device, 0x10_0800, 0x1000, RegionAccess::ReadWrite).is_err());
+
+            let lender = region.bind_lender_for_test().unwrap();
+            let (region, error) = region
+                .unmap(lender.drained(background).unwrap().expect("idle lender"))
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                Error::Refused {
+                    operation: "drain",
+                    ..
+                }
+            ));
+
+            region.retire().unwrap();
+            region
+                .unmap(lender.drained(background).unwrap().expect("idle lender"))
+                .unwrap();
+            // The addresses are free once the region was unmapped.
+            Region::map(device, 0x10_0800, 0x1000, RegionAccess::ReadWrite)
+                .unwrap()
+                .retire_and_unmap()
+                .unwrap();
+
+            let (inputs, refusals, refused) = conformance();
+            assert_eq!(inputs, 10);
+            assert_eq!(refusals, 2);
+            assert!(refused.iter().any(|entry| entry.operation == "drain"));
+        })
+    }
+
+    #[test]
+    fn unmap_refuses_drained_proof_from_other_region_or_device() {
+        crate::background::run(crate::Admission::Immediate, |background| {
+            let scope = TestDeviceScope::new();
+            let _entered = scope.enter();
+            let d0 = DeviceId(0);
+            let d1 = DeviceId(1);
+
+            let a = Region::map(d0, 0x10_0000, 0x1000, RegionAccess::ReadWrite).unwrap();
+            let b = Region::map(d0, 0x20_0000, 0x1000, RegionAccess::ReadWrite).unwrap();
+            let c = Region::map(d1, 0x10_0000, 0x1000, RegionAccess::ReadWrite).unwrap();
+
+            let lender_a = a.bind_lender_for_test().unwrap();
+            let lender_b = b.bind_lender_for_test().unwrap();
+            let lender_c = c.bind_lender_for_test().unwrap();
+
+            a.retire().unwrap();
+            b.retire().unwrap();
+            c.retire().unwrap();
+
+            // Proof from sibling region `b` on same device must be refused with rule `Region`.
+            let (a, err) = a
+                .unmap(lender_b.drained(background).unwrap().expect("idle b"))
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                Error::Refused {
+                    operation: "drain",
+                    ref rule,
+                } if rule == "Region"
+            ));
+
+            // Proof from `c` on another device must be refused with rule `Device`.
+            let (a, err) = a
+                .unmap(lender_c.drained(background).unwrap().expect("idle c"))
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                Error::Refused {
+                    operation: "drain",
+                    ref rule,
+                } if rule == "Device"
+            ));
+
+            // Each region still unmaps cleanly with its own verified proof.
+            a.unmap(lender_a.drained(background).unwrap().expect("idle a"))
+                .unwrap();
+            b.unmap(lender_b.drained(background).unwrap().expect("idle b"))
+                .unwrap();
+            c.unmap(lender_c.drained(background).unwrap().expect("idle c"))
+                .unwrap();
+        })
+    }
+
+    #[test]
+    fn retire_and_unmap_refuses_while_bound_lender_or_lease_is_live() {
         let scope = TestDeviceScope::new();
         let _entered = scope.enter();
         let device = DeviceId(0);
 
-        let region = Region::map(device, 0x10_0000, 0x1000, RegionAccess::ReadWrite).unwrap();
-        // Addresses a held region covers are refused.
-        assert!(Region::map(device, 0x10_0800, 0x1000, RegionAccess::ReadWrite).is_err());
+        let region = Region::map(device, 0x30_0000, 0x1000, RegionAccess::ReadWrite).unwrap();
+        let lender = region.bind_lender_for_test().unwrap();
+        // SAFETY: synthetic address used strictly to verify lease-guard refcounting.
+        let lease = unsafe {
+            lender.lease(crate::DeviceRange::new(
+                crate::DevicePtr::from_address(0x30_0000),
+                0x1000,
+            ))
+        };
 
-        let lender = crate::Lender::new();
-        let (region, error) = region
-            .unmap(lender.drained().unwrap().expect("idle lender"))
-            .unwrap_err();
-        assert!(matches!(
-            error,
-            Error::Refused {
-                operation: "drain",
-                ..
-            }
-        ));
+        // While lender and lease are live, retire_and_unmap must refuse without unmapping.
+        let (region, err) = region.retire_and_unmap().unwrap_err();
+        assert!(matches!(err, Error::Leased { .. }));
+        assert!(Region::map(device, 0x30_0000, 0x1000, RegionAccess::ReadWrite).is_err());
 
-        region.retire().unwrap();
-        region
-            .unmap(lender.drained().unwrap().expect("idle lender"))
-            .unwrap();
-        // The addresses are free once the region was unmapped.
-        Region::map(device, 0x10_0800, 0x1000, RegionAccess::ReadWrite)
+        // Dropping the lender while a lease survives still refuses.
+        drop(lender);
+        let (region, err) = region.retire_and_unmap().unwrap_err();
+        assert!(matches!(err, Error::Leased { .. }));
+
+        // Once the last lease drops, retire_and_unmap observes zero leases and succeeds.
+        drop(lease);
+        region.retire_and_unmap().unwrap();
+        Region::map(device, 0x30_0000, 0x1000, RegionAccess::ReadWrite)
             .unwrap()
-            .release_owned()
+            .retire_and_unmap()
             .unwrap();
-
-        let (inputs, refusals, refused) = conformance();
-        assert_eq!(inputs, 10);
-        assert_eq!(refusals, 2);
-        assert!(refused.iter().any(|entry| entry.operation == "drain"));
     }
 
     #[test]
     fn rebind_many_authorizes_all_and_resumes_after_partial_refusal() {
-        let scope = TestDeviceScope::new();
-        let _entered = scope.enter();
-        let device = DeviceId(0);
-        let other = DeviceId(1);
-        let a = Region::map(device, 0x400_0000, 0x20_0000, RegionAccess::ReadWrite).unwrap();
-        let b = Region::map(device, 0x600_0000, 0x20_0000, RegionAccess::ReadWrite).unwrap();
+        crate::background::run(crate::Admission::Immediate, |background| {
+            let scope = TestDeviceScope::new();
+            let _entered = scope.enter();
+            let device = DeviceId(0);
+            let other = DeviceId(1);
+            let a = Region::map(device, 0x400_0000, 0x20_0000, RegionAccess::ReadWrite).unwrap();
+            let b = Region::map(device, 0x600_0000, 0x20_0000, RegionAccess::ReadWrite).unwrap();
 
-        let quiet = crate::quiesce(device).unwrap();
-        let wrong_quiet = crate::quiesce(other).unwrap();
+            let quiet = crate::quiesce(background, device).unwrap();
+            let wrong_quiet = crate::quiesce(background, other).unwrap();
 
-        // Wrong-device quiet is refused before the replacement closure runs.
-        let mut called = false;
-        let err = Region::rebind_many(&[&a, &b], &wrong_quiet, RegionAccess::ReadOnly, || {
-            called = true;
-            Ok(())
-        })
-        .unwrap_err();
-        assert!(!called);
-        assert!(matches!(
-            err,
-            Error::Refused {
-                operation: "quiesce",
-                ..
-            }
-        ));
+            // Wrong-device quiet is refused before the replacement closure runs.
+            let mut called = false;
+            let err = Region::rebind_many(&[&a, &b], &wrong_quiet, RegionAccess::ReadOnly, || {
+                called = true;
+                Ok(())
+            })
+            .unwrap_err();
+            assert!(!called);
+            assert!(matches!(
+                err,
+                Error::Refused {
+                    operation: "quiesce",
+                    ..
+                }
+            ));
 
-        // Multi-region rebind authorizes both, updates access, and resumes them to Mapped.
-        Region::rebind_many(&[&a, &b], &quiet, RegionAccess::ReadOnly, || {
-            called = true;
-            Ok(())
-        })
-        .unwrap();
-        assert!(called);
-        assert_eq!(
-            lookup_on(device, 0x400_0400),
-            Some((0x400_0000, 0x20_0000, RegionAccess::ReadOnly))
-        );
-
-        // If the second region cannot quiesce (already retired), `replace` does not run and the
-        // first region is reverted and resumed back to Mapped rather than stranded in Quiet.
-        b.retire().unwrap();
-        called = false;
-        let err = Region::rebind_many(&[&a, &b], &quiet, RegionAccess::ReadWrite, || {
-            called = true;
-            Ok(())
-        })
-        .unwrap_err();
-        assert!(!called);
-        assert!(matches!(
-            err,
-            Error::Refused {
-                operation: "quiesce",
-                ..
-            }
-        ));
-        assert_eq!(
-            lookup_on(device, 0x400_0400),
-            Some((0x400_0000, 0x20_0000, RegionAccess::ReadOnly))
-        );
-
-        // `a` was resumed to Mapped, so a subsequent rebind and release succeed.
-        Region::rebind_many(&[&a], &quiet, RegionAccess::ReadWrite, || Ok(())).unwrap();
-        assert_eq!(
-            lookup_on(device, 0x400_0400),
-            Some((0x400_0000, 0x20_0000, RegionAccess::ReadWrite))
-        );
-        a.release_owned().unwrap();
-        let lender = crate::Lender::new();
-        b.unmap(lender.drained().unwrap().expect("idle lender"))
+            // Multi-region rebind authorizes both, updates access, and resumes them to Mapped.
+            Region::rebind_many(&[&a, &b], &quiet, RegionAccess::ReadOnly, || {
+                called = true;
+                Ok(())
+            })
             .unwrap();
+            assert!(called);
+            assert_eq!(
+                lookup_on(device, 0x400_0400),
+                Some((0x400_0000, 0x20_0000, RegionAccess::ReadOnly))
+            );
+
+            // If the second region cannot quiesce (already retired), `replace` does not run and the
+            // first region is reverted and resumed back to Mapped rather than stranded in Quiet.
+            b.retire().unwrap();
+            called = false;
+            let err = Region::rebind_many(&[&a, &b], &quiet, RegionAccess::ReadWrite, || {
+                called = true;
+                Ok(())
+            })
+            .unwrap_err();
+            assert!(!called);
+            assert!(matches!(
+                err,
+                Error::Refused {
+                    operation: "quiesce",
+                    ..
+                }
+            ));
+            assert_eq!(
+                lookup_on(device, 0x400_0400),
+                Some((0x400_0000, 0x20_0000, RegionAccess::ReadOnly))
+            );
+
+            // `a` was resumed to Mapped, so a subsequent rebind and release succeed.
+            Region::rebind_many(&[&a], &quiet, RegionAccess::ReadWrite, || Ok(())).unwrap();
+            assert_eq!(
+                lookup_on(device, 0x400_0400),
+                Some((0x400_0000, 0x20_0000, RegionAccess::ReadWrite))
+            );
+            a.retire_and_unmap().unwrap();
+            let lender = b.bind_lender_for_test().unwrap();
+            b.unmap(lender.drained(background).unwrap().expect("idle lender"))
+                .unwrap();
+        })
     }
 
     #[test]
-    fn dropping_active_region_releases_va_range_for_reuse() {
+    fn dropping_active_region_keeps_va_occupied_and_records_refusal() {
         let scope = TestDeviceScope::new();
         let _entered = scope.enter();
         let device = DeviceId(0);
         {
-            let _leaked_on_error =
+            let _dropped_without_drain =
                 Region::map(device, 0x60_0000, 0x20_0000, RegionAccess::ReadWrite).unwrap();
             assert!(Region::map(device, 0x60_0000, 0x20_0000, RegionAccess::ReadWrite).is_err());
         }
-        // `Drop` cleaned up the active region, so remapping the same VA succeeds.
-        let reused = Region::map(device, 0x60_0000, 0x20_0000, RegionAccess::ReadWrite).unwrap();
-        reused.release_owned().unwrap();
+        // Dropping an active region without a verified `Drained` proof must NOT bypass Drain/Unmap:
+        // its VA stays permanently occupied and conformance records `UndrainedDrop`.
+        assert!(Region::map(device, 0x60_0000, 0x20_0000, RegionAccess::ReadWrite).is_err());
+        let (_, refusals, refused) = conformance();
+        assert!(refusals >= 1);
+        assert!(
+            refused
+                .iter()
+                .any(|entry| entry.operation == "drop" && entry.rule == "UndrainedDrop")
+        );
     }
 
     #[test]
@@ -714,7 +850,7 @@ mod tests {
         assert!(Region::check_releasable(&[&a, &stale]).is_err());
         // `a` was not mutated by the failed check on `stale`, so `a` can still be checked & released.
         Region::check_releasable(&[&a]).unwrap();
-        a.release_owned().unwrap();
+        a.retire_and_unmap().unwrap();
 
         // Leaking an active region disarms Drop so its VA stays permanently occupied.
         b.leak();

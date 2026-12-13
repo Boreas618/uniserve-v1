@@ -105,12 +105,18 @@ fn rank_client(server: &StorageServer) -> (Client, Arc<StorageClient>) {
 struct Unloaded;
 
 impl ModelLoad for Unloaded {
-    fn load(&self, _: &Target, _: &dyn weights::RetainedWeights) -> Result<(), String> {
+    fn load(
+        &self,
+        _: &platform::Background,
+        _: &Target,
+        _: &dyn weights::RetainedWeights,
+    ) -> Result<(), String> {
         Err("the test loads no model".to_owned())
     }
 
     fn model(
         &self,
+        _: &platform::Background,
         _: &Target,
         _: &dyn weights::RetainedWeights,
     ) -> Result<crate::runner::model::Model, String> {
@@ -154,7 +160,7 @@ fn filled(value: f32) -> Vec<u8> {
 }
 
 /// The bytes of `tensor` read back from `device`.
-fn device_bytes(tensor: &Tensor, device: DeviceId) -> Vec<u8> {
+fn device_bytes(background: &platform::Background, tensor: &Tensor, device: DeviceId) -> Vec<u8> {
     let operand = ops::operand(tensor).unwrap();
     let length = operand.byte_len().unwrap() as usize;
     let mut bytes = vec![0_u8; length];
@@ -166,7 +172,7 @@ fn device_bytes(tensor: &Tensor, device: DeviceId) -> Vec<u8> {
         .unwrap()
         .narrow(operand.address(), length as u64)
         .unwrap();
-    platform::copy_to_host(&mut bytes, &from, &stream).unwrap();
+    platform::copy_to_host(background, &mut bytes, &from, &stream).unwrap();
     bytes
 }
 
@@ -193,7 +199,7 @@ struct Bench {
 }
 
 impl Bench {
-    fn open() -> Self {
+    fn open(background: &platform::Background) -> Self {
         let device = DeviceId(0);
         let server = StorageServer::with_transfer_server(helper());
         let (head, client) = rank_client(&server);
@@ -203,16 +209,18 @@ impl Bench {
         let shape = Shape::from((ROWS, COLUMNS));
         let shared = key(directory.path(), "model.safetensors", "model.embed.weight");
         let dropped = key(directory.path(), "model.safetensors", "model.mtp.weight");
-        weights.publish(&shared, &shape, &filled(1.0)).unwrap();
-        let dropped_tensor = weights.publish(&dropped, &shape, &filled(2.0)).unwrap();
-        let serving = weights.finish().unwrap();
+        let bound = weights.bound(background);
+        bound.publish(&shared, &shape, &filled(1.0)).unwrap();
+        let dropped_tensor = bound.publish(&dropped, &shape, &filled(2.0)).unwrap();
+        let serving = weights.finish(background).unwrap();
 
         // Generation 2's load adds a weight of its own beside the shared one.
         let added = key(directory.path(), "model.safetensors", "model.draft.weight");
-        weights.publish(&added, &shape, &filled(3.0)).unwrap();
-        weights.finish().unwrap();
+        bound.publish(&added, &shape, &filled(3.0)).unwrap();
+        weights.finish(background).unwrap();
 
         let mut pool = GraphPool::open(
+            background,
             Arc::clone(&client),
             (device, &[]),
             0.5,
@@ -221,7 +229,10 @@ impl Bench {
         )
         .unwrap();
         let region = pool.region(RunnerId(0)).unwrap();
-        drop(pool.open_region(RunnerId(0), 2, 4 * MIB).unwrap());
+        drop(
+            pool.open_region(background, RunnerId(0), 2, 4 * MIB)
+                .unwrap(),
+        );
         let graphs = Arc::new(Mutex::new(pool));
 
         let target = Target::of(
@@ -280,33 +291,38 @@ impl Bench {
 #[test]
 #[ignore = "[hw:gpu1] requires a GPU"]
 fn a_commit_keeps_what_a_kept_graph_holds_until_it_lets_go() {
-    let bench = Bench::open();
-    let device = DeviceId(0);
-    let mapped = bench.mapped();
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let bench = Bench::open(background);
+        let device = DeviceId(0);
+        let mapped = bench.mapped();
 
-    bench.binding.commit_regions(2).unwrap();
-    bench.binding.commit_models(2).unwrap();
-    platform::reclaim::flush().unwrap();
+        bench.binding.commit_regions(background, 2).unwrap();
+        bench.binding.commit_models(background, 2).unwrap();
+        platform::reclaim::flush(background).unwrap();
 
-    // The weight the kept graph reads keeps its mapping and its bytes; the region it addresses
-    // stays mapped, retiring.
-    assert_eq!(device_bytes(&bench.dropped, device), filled(2.0));
-    assert_eq!(bench.mapped(), mapped);
-    assert_eq!(service::lock(&bench.graphs).retiring(), 1);
+        // The weight the kept graph reads keeps its mapping and its bytes; the region it addresses
+        // stays mapped, retiring.
+        assert_eq!(
+            device_bytes(background, &bench.dropped, device),
+            filled(2.0)
+        );
+        assert_eq!(bench.mapped(), mapped);
+        assert_eq!(service::lock(&bench.graphs).retiring(), 1);
 
-    // The graph lets go: the region goes back at the pool's next operation.
-    let Bench {
-        graphs,
-        region,
-        dropped,
-        ..
-    } = bench;
-    let kept = region.bytes();
-    drop((region, dropped));
-    let mut pool = service::lock(&graphs);
-    pool.reap().unwrap();
-    assert_eq!(pool.retiring(), 0);
-    assert_eq!(pool.mapped(), mapped - kept);
+        // The graph lets go: the region goes back at the pool's next operation.
+        let Bench {
+            graphs,
+            region,
+            dropped,
+            ..
+        } = bench;
+        let kept = region.bytes();
+        drop((region, dropped));
+        let mut pool = service::lock(&graphs);
+        pool.reap(background).unwrap();
+        assert_eq!(pool.retiring(), 0);
+        assert_eq!(pool.mapped(), mapped - kept);
+    });
 }
 
 /// A generation a device did not discard may still be held there: its region and the weights its
@@ -314,22 +330,29 @@ fn a_commit_keeps_what_a_kept_graph_holds_until_it_lets_go() {
 #[test]
 #[ignore = "[hw:gpu1] requires a GPU"]
 fn a_failed_discard_keeps_the_generation_s_region_and_models() {
-    let bench = Bench::open();
-    let device = DeviceId(0);
-    let (mapped, retained_before) = (bench.mapped(), retained(&bench.client, device));
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let bench = Bench::open(background);
+        let device = DeviceId(0);
+        let (mapped, retained_before) = (bench.mapped(), retained(&bench.client, device));
 
-    // A worker that takes no job any longer refuses the generation's release.
-    let node = crate::process::updates::operations::tests::Node::start();
-    node.workers[0].close_queue();
-    let failed = crate::process::updates::generation::discard(&node.workers, &bench.binding, 2);
-    assert!(failed.is_err());
-    platform::reclaim::flush().unwrap();
-    assert_eq!(bench.mapped(), mapped);
-    assert_eq!(retained(&bench.client, device), retained_before);
+        // A worker that takes no job any longer refuses the generation's release.
+        let node = crate::process::updates::operations::tests::Node::start(background);
+        node.workers[0].close_queue();
+        let failed = crate::process::updates::generation::discard(
+            background,
+            &node.workers,
+            &bench.binding,
+            2,
+        );
+        assert!(failed.is_err());
+        platform::reclaim::flush(background).unwrap();
+        assert_eq!(bench.mapped(), mapped);
+        assert_eq!(retained(&bench.client, device), retained_before);
 
-    // Every device took it: the region and the added weight go back.
-    crate::process::updates::generation::discard(&[], &bench.binding, 2).unwrap();
-    platform::reclaim::flush().unwrap();
-    assert!(bench.mapped() < mapped);
-    assert!(retained(&bench.client, device) < retained_before);
+        // Every device took it: the region and the added weight go back.
+        crate::process::updates::generation::discard(background, &[], &bench.binding, 2).unwrap();
+        platform::reclaim::flush(background).unwrap();
+        assert!(bench.mapped() < mapped);
+        assert!(retained(&bench.client, device) < retained_before);
+    });
 }

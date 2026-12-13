@@ -1,11 +1,10 @@
 //! Stream-ordered batched intra-GPU SM copy kernel and reusable staging copier.
 //!
-//! On GB200 driver 580.82.07, intra-GPU `cuMemcpyBatchAsync_v2` falls back to SM execution with
-//! ~4.1 us per-entry driver serialization overhead and interferes with concurrent compute and
-//! NVLink P2P traffic. A single stream-ordered batched SM copy kernel (`batched_sm_copy`) moves
-//! multi-block device batches at ~4.8–5.1 TB/s HBM3e bidirectional bandwidth (~26 us for 61.4 MiB)
-//! with zero driver serialization per block, zero extra power throttling, zero P2P interference,
-//! and full static CUDA graph compatibility.
+//! Intra-GPU `cuMemcpyBatchAsync_v2` can incur per-entry driver serialization overhead and contend
+//! with concurrent compute and NVLink P2P traffic. A single stream-ordered batched SM copy kernel
+//! (`batched_sm_copy`) moves multi-block intra-GPU batches at device HBM bandwidth with zero
+//! per-block driver serialization, zero P2P copy-engine interference, and full static CUDA graph
+//! compatibility.
 //!
 //! Cross-GPU NVLink P2P copies remain on hardware copy engines (`CopyBatch` /
 //! `cuMemcpyBatchAsync_v2`).
@@ -16,6 +15,7 @@
 //! launch so a write through a dual-mapped `rw` alias can never overlap a subsequent kernel read
 //! through its `ro` alias on the same stream.
 
+use crate::Background;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -254,18 +254,26 @@ impl SmCopier {
     ///
     /// Fails if the driver cannot query device attributes, load [`BATCHED_SM_COPY_PTX`], or
     /// allocate the pinned host staging ring.
-    pub fn new(device: DeviceId) -> Result<Self> {
-        Self::create(device, None)
+    pub fn new(background: &Background, device: DeviceId) -> Result<Self> {
+        Self::create(background, device, None)
     }
 
     /// Creates a copier on `device` with an explicit `ring_bytes` descriptor staging ring.
-    pub fn with_host_ring(device: DeviceId, ring_bytes: usize) -> Result<Self> {
-        Self::create(device, Some(ring_bytes))
+    pub fn with_host_ring(
+        background: &Background,
+        device: DeviceId,
+        ring_bytes: usize,
+    ) -> Result<Self> {
+        Self::create(background, device, Some(ring_bytes))
     }
 
-    fn create(device: DeviceId, ring_bytes: Option<usize>) -> Result<Self> {
+    fn create(
+        background: &Background,
+        device: DeviceId,
+        ring_bytes: Option<usize>,
+    ) -> Result<Self> {
         let handle = Device::new(device)?;
-        let library = Library::load(&handle, BATCHED_SM_COPY_PTX)?;
+        let library = Library::load(background, &handle, BATCHED_SM_COPY_PTX)?;
         let kernel = library.kernel(KERNEL_NAME)?;
         let blocks_per_sm = kernel
             .max_active_blocks_per_multiprocessor(THREADS_PER_BLOCK, 0)
@@ -278,7 +286,7 @@ impl SmCopier {
                 std::mem::size_of::<SmCopyDesc>()
             )));
         }
-        let host_ring = Arc::new(PinnedBuffer::new(device, ring_bytes)?);
+        let host_ring = Arc::new(PinnedBuffer::new(background, device, ring_bytes)?);
         Ok(Self {
             device,
             kernel,

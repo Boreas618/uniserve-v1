@@ -9,6 +9,7 @@ use crate::process::control::host::current_cancel;
 use crate::process::topology::binding::WeightBinding;
 use crate::scheduler::{self, Message};
 use crate::storage::client::StorageClient;
+use platform::Background;
 
 /// The session the head opened: its layout, and the buffer pool's response with each region's
 /// segment table as the Storage Server holds it.
@@ -222,6 +223,7 @@ pub(in crate::process::updates) fn unshared_kv_units(
 ///
 /// When the head opened no session, or a scheduler has stopped.
 pub(in crate::process::updates) fn ask_resizes(
+    background: &Background,
     schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
@@ -301,7 +303,7 @@ pub(in crate::process::updates) fn ask_resizes(
         .any(|chunks| chunks.leading_slots() == 0)
     {
         binding
-            .grow_step_pages()
+            .grow_step_pages(background)
             .context("pre-mapping step pages before slot resize")?;
         for (chunks, (_, _, _, groups)) in chunks_by_region.iter_mut().zip(&slot_regions) {
             *chunks = binding.step_chunks(groups)?;

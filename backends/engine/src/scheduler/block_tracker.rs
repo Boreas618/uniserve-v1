@@ -278,12 +278,54 @@ pub(super) struct EvictionQueue {
     /// Keys the buffer pool kept while an in-flight batch held their releasing stamp; re-submitted
     /// once a batch completes or pages are freed.
     pub(super) kept: Vec<Key>,
+    /// Per-key bitmask of worker group indices (`1u64 << group_idx`) whose device copy was
+    /// forgotten by `Serving` and queued for eviction, so DP-group shortage checks only treat
+    /// evictions belonging to their own group as returning room. Keys without an entry fall back
+    /// conservatively to matching every group.
+    key_groups: HashMap<Key, u64, FastBuildHasher>,
     /// Machine identities of blocks whose device copies the pool no longer holds (another session
     /// evicted them): their reclaim forgets them without an `Evict`.
     pub(super) vanished: HashSet<usize, FastBuildHasher>,
 }
 
 impl EvictionQueue {
+    /// Records that a granted reclaim for `key` freed a device block in worker group `group_idx`.
+    pub(super) fn record_group(&mut self, key: Key, group_idx: usize) {
+        if group_idx < u64::BITS as usize {
+            *self.key_groups.entry(key).or_insert(0) |= 1u64 << group_idx;
+        } else {
+            // More than 64 DP groups on one scheduler: fall back conservatively to all groups.
+            self.key_groups.remove(&key);
+        }
+    }
+
+    /// Whether an in-flight eviction or retry for `key` may free pages in worker group `group_idx`.
+    pub(super) fn key_in_group(&self, key: &Key, group_idx: usize) -> bool {
+        match self.key_groups.get(key) {
+            Some(&mask) if group_idx < u64::BITS as usize => (mask & (1u64 << group_idx)) != 0,
+            _ => true,
+        }
+    }
+
+    /// Whether any queued eviction in `pending_evicts` may free pages in worker group `group_idx`.
+    pub(super) fn pending_evicts_for_group(&self, group_idx: usize) -> bool {
+        self.pending_evicts
+            .iter()
+            .any(|key| self.key_in_group(key, group_idx))
+    }
+
+    /// Whether any kept eviction retry in `kept` may free pages in worker group `group_idx`.
+    pub(super) fn kept_for_group(&self, group_idx: usize) -> bool {
+        self.kept
+            .iter()
+            .any(|key| self.key_in_group(key, group_idx))
+    }
+
+    /// Clears recorded group attribution for a key whose device eviction settled.
+    pub(super) fn clear_evicted(&mut self, key: &Key) {
+        self.key_groups.remove(key);
+    }
+
     /// Drops any pending or kept eviction entries for `keys` (for example after a catalogue
     /// listing or shrink confirms the pool already dropped or freshly holds them).
     pub(super) fn clear_retries<S: std::hash::BuildHasher>(&mut self, keys: &HashSet<Key, S>) {
@@ -292,12 +334,16 @@ impl EvictionQueue {
         }
         self.pending_evicts.retain(|key| !keys.contains(key));
         self.kept.retain(|key| !keys.contains(key));
+        for key in keys {
+            self.key_groups.remove(key);
+        }
     }
 
     /// Single-key variant of [`Self::clear_retries`] for `Completion::Committed` and `Duplicate`.
     pub(super) fn clear_retry_key(&mut self, key: &Key) {
         self.pending_evicts.retain(|k| k != key);
         self.kept.retain(|k| k != key);
+        self.key_groups.remove(key);
     }
 }
 

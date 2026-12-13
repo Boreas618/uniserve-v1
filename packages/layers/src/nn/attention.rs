@@ -6,7 +6,7 @@ use std::ops::Range;
 use hlse::Result;
 use hlse::checkpoint::Weights;
 use hlse::compute::collective;
-use hlse::context::{Context, Slice};
+use hlse::context::{AxisRange, Context};
 use hlse::kernel::call;
 use hlse::mesh::{Axis, DeviceMesh, Parallel, Projection, Split};
 use hlse::tensor::{DType, Tensor};
@@ -50,15 +50,15 @@ impl AttentionConfig {
     /// Key/value head slice held by a rank under `split`, or an empty slice when the split is
     /// invalid (for context declaration before layer construction refuses it).
     #[must_use]
-    pub fn kv_slice_or_empty(self, split: Split) -> Slice {
+    pub fn kv_slice_or_empty(self, split: Split) -> AxisRange {
         let total = self.num_key_value_heads;
         kv_split(split, self.num_attention_heads, total).map_or(
-            Slice {
+            AxisRange {
                 extent: total,
                 start: 0,
                 count: 0,
             },
-            |kv| Slice::of(kv, total),
+            |kv| AxisRange::of(kv, total),
         )
     }
 }
@@ -97,9 +97,9 @@ impl Heads {
     /// # Errors
     ///
     /// As [`kv_split`].
-    pub fn kv_slice(self, split: Split) -> Result<Slice> {
+    pub fn kv_slice(self, split: Split) -> Result<AxisRange> {
         let kv = kv_split(split, self.heads, self.kv_heads)?;
-        Ok(Slice::of(kv, self.kv_heads))
+        Ok(AxisRange::of(kv, self.kv_heads))
     }
 }
 
@@ -144,7 +144,12 @@ pub fn kv_split(split: Split, heads: usize, kv_heads: usize) -> Result<Split> {
 /// attends. Both are split over the tensor-parallel group by their heads (`Context::shard`):
 /// `heads` is the rank's slice of the layer's key/value heads, the one its projections compute,
 /// which other ranks also hold when the group outnumbers the heads ([`kv_split`]).
-pub fn attention_context(layers: usize, heads: Slice, head_dim: usize, dtype: DType) -> Context {
+pub fn attention_context(
+    layers: usize,
+    heads: AxisRange,
+    head_dim: usize,
+    dtype: DType,
+) -> Context {
     let entry = [heads.count, head_dim];
     Context::append(layers, &[(KEYS, dtype, &entry), (VALUES, dtype, &entry)])
         .shard(KEYS, 0, &[heads])
@@ -173,7 +178,7 @@ pub enum Rotation {
 /// layout, `span` a row when strided (0 packed); `slots` names each query token's cache slot in
 /// the layer, which the layer writes its key and value at where the row's table gives the
 /// token's position (`PagedAttentionArgs::slots`).
-pub struct Placement<'a> {
+pub struct AttentionMetadata<'a> {
     /// `[rows]` U32: the keys each row holds once the step's are written.
     pub lengths: &'a Tensor,
     /// `[rows + 1]` U32: where each row's queries begin, with the total after the last.
@@ -542,7 +547,7 @@ impl Attention {
         rope: Option<(&Tensor, &Tensor)>,
         context: &mut Context,
         layer: usize,
-        placement: &Placement<'_>,
+        placement: &AttentionMetadata<'_>,
     ) -> Result<Partial> {
         let mut out = Tensor::temporary(&[x.len(), self.output.features()], x.dtype());
         let over = self.attend_into(x, rope, context, layer, Some(placement), &mut out)?;
@@ -651,7 +656,7 @@ impl Attention {
         rope: Option<(&Tensor, &Tensor)>,
         context: &mut Context,
         layer: usize,
-        placement: Option<&Placement<'_>>,
+        placement: Option<&AttentionMetadata<'_>>,
         out: &mut Tensor,
     ) -> Result<Option<Axis>> {
         let Heads {
@@ -949,7 +954,7 @@ mod tests {
                 );
                 assert_eq!(
                     model.kv_slice(split).unwrap(),
-                    Slice {
+                    AxisRange {
                         extent: 4,
                         start,
                         count
@@ -1066,7 +1071,7 @@ mod tests {
         assert_eq!(config.kv_heads(rank(2, 0)).unwrap(), 2);
         assert_eq!(
             config.kv_slice_or_empty(rank(2, 1)),
-            Slice {
+            AxisRange {
                 extent: 4,
                 start: 2,
                 count: 2

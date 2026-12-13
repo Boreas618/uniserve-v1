@@ -144,14 +144,14 @@ pub(super) enum Waiter {
 
 impl Waiter {
     /// GPU location this waiter is queued on.
-    fn location(&self) -> LocationId {
+    fn location(&self) -> Option<LocationId> {
         match self {
             Self::Allocate { location, .. }
             | Self::AllocateBatch { location, .. }
             | Self::Quota { location, .. }
             | Self::Reclaim { location, .. }
-            | Self::Sibling { location, .. } => *location,
-            Self::Operation { members, .. } => members.keys().next().copied().unwrap_or(0),
+            | Self::Sibling { location, .. } => Some(*location),
+            Self::Operation { members, .. } => members.keys().next().copied(),
         }
     }
 
@@ -1514,7 +1514,9 @@ impl Server {
             gpus.insert(ov.gpu);
         }
         for entry in self.reclaim.pending.values() {
-            gpus.insert(entry.waiter.location());
+            if let Some(loc) = entry.waiter.location() {
+                gpus.insert(loc);
+            }
         }
         for loc in gpus {
             self.on_gpu_space_freed(loc);
@@ -1709,7 +1711,7 @@ impl Server {
         };
         Ok(Handling::Response(
             Response::WindowSettled(Usage {
-                quotas: self.quotas_for(Some(id), &[gpu], deployment.as_deref()),
+                quotas: self.quotas(&[gpu], deployment.as_deref()),
                 host: self.host_report(id).map_err(resource)?,
                 tasks: Vec::new(),
             }),
@@ -2445,7 +2447,7 @@ impl Server {
         bytes: u64,
         waiter: Waiter,
     ) -> Option<Handling> {
-        let gpu = waiter.location();
+        let gpu = waiter.location()?;
         let id = self.reclaim.next_req;
         self.reclaim.next_req += 1;
         self.reclaim.pending.insert(
@@ -3560,9 +3562,10 @@ impl Server {
         };
         // A target whose pass failed was not found exhausted: the refusal states the failure.
         let failed_passes = match reason {
-            ReclaimRefusal::Exhausted => self
-                .reclaim
-                .failures_on(entry.waiter.location())
+            ReclaimRefusal::Exhausted => entry
+                .waiter
+                .location()
+                .and_then(|loc| self.reclaim.failures_on(loc))
                 .map(|causes| format!("a reclaimable epoch's reclaim failed: {causes}")),
             _ => None,
         };
@@ -3577,7 +3580,9 @@ impl Server {
                 (primary_entry, location)
             }
             _ => {
-                let loc = entry.waiter.location();
+                let Some(loc) = entry.waiter.location() else {
+                    return;
+                };
                 (entry, loc)
             }
         };

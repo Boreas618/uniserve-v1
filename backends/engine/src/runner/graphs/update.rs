@@ -115,12 +115,18 @@ type Templates = (Box<dyn Recording>, Vec<Arc<ops::Image>>, ImagePairs);
 /// memory a planning walk's plan entries' runs write in ([`Graphs::plan`]), which no replay reads.
 /// A rank's load makes it growing, for its planning pass (`Graphs::load_planning`): when a plan
 /// entry's run needs more scratch than the region holds, it states the exact byte count it needs
-/// (`ops::plan::NEED_SCRATCH`) and the region grows to that exact size, so it ends as large as
+/// (`ops::plan::NEED_SCRATCH`), and the region grows to that exact size, so it ends as large as
 /// the largest single plan entry run needs (at least the walk's input tensors), and is measured
 /// with the process before the division of the GPU's quota counts it. The rank's worker then keeps
 /// it, settled, for every later walk ([`PlanningRegion::settle`]). A planning walk takes the
 /// region's turn for its whole use and returns it only once the device passed the runs it wrote
 /// there, so no two planning walks use it at once.
+///
+/// Growing allocates device memory, which only background work does ([`platform::Background`]),
+/// and a plan entry asks for scratch from inside the walk's forward, which holds no capability.
+/// So the entry's request is refused and recorded ([`PlanningRegion::take_wanted`]); the walk's
+/// caller, background work, grows the region to the recorded size and walks the bucket again
+/// ([`Graphs::plan`]).
 pub(crate) struct PlanningRegion {
     device: platform::DeviceId,
     /// The memory itself: replaced by a larger allocation while the region grows, between two
@@ -128,25 +134,38 @@ pub(crate) struct PlanningRegion {
     memory: std::sync::Mutex<PrivateAllocation>,
     /// Whether a walk grows the region: during the load's planning pass alone.
     grows: std::sync::atomic::AtomicBool,
+    /// The largest scratch a plan entry asked for past the region's bytes while it grows, which
+    /// the walk's caller grows the region to before it walks again; zero when none asked.
+    wanted: std::sync::atomic::AtomicU64,
     /// Held by the planning walk in the region, so no two use it at once.
     pub(super) turn: std::sync::Mutex<()>,
 }
 
 impl PlanningRegion {
-    /// A settled region of `bytes` bytes of `device`'s memory.
-    pub(super) fn new(device: platform::DeviceId, bytes: usize) -> Result<Self> {
+    /// A settled region of `bytes` bytes of `device`'s memory, which background work
+    /// (`background`) allocates.
+    pub(super) fn new(
+        background: &platform::Background,
+        device: platform::DeviceId,
+        bytes: usize,
+    ) -> Result<Self> {
         Ok(Self {
             device,
-            memory: std::sync::Mutex::new(private::allocate(device, bytes)?),
+            memory: std::sync::Mutex::new(private::allocate(background, device, bytes)?),
             grows: std::sync::atomic::AtomicBool::new(false),
+            wanted: std::sync::atomic::AtomicU64::new(0),
             turn: std::sync::Mutex::new(()),
         })
     }
 
     /// A region of `bytes` bytes of `device`'s memory to begin with, which walks grow
     /// ([`PlanningRegion::settle`]).
-    pub(super) fn growing(device: platform::DeviceId, bytes: usize) -> Result<Self> {
-        let region = Self::new(device, bytes)?;
+    pub(super) fn growing(
+        background: &platform::Background,
+        device: platform::DeviceId,
+        bytes: usize,
+    ) -> Result<Self> {
+        let region = Self::new(background, device, bytes)?;
         region
             .grows
             .store(true, std::sync::atomic::Ordering::Release);
@@ -161,11 +180,21 @@ impl PlanningRegion {
 
     /// Grows the region while it grows to at least `wanted` bytes, the exact size of the
     /// allocation that replaces it; a no-op when the region already holds `wanted` bytes, and
-    /// refuses once settled (`PlanningRegion::settle`).
-    pub(crate) fn grow_to(&self, wanted: u64) -> Result<()> {
+    /// refuses once settled (`PlanningRegion::settle`). Background work (`background`), which
+    /// allocates; no walk uses the region meanwhile (its turn).
+    pub(crate) fn grow_to(&self, background: &platform::Background, wanted: u64) -> Result<()> {
         let _turn = service::lock(&self.turn);
-        self.grown(wanted)?;
-        Ok(())
+        self.grow(background, wanted)
+    }
+
+    /// The scratch a plan entry asked for past the region while it grows, which the caller of
+    /// the walk that asked grows the region to ([`PlanningRegion::grow`]) before walking again;
+    /// `None` when no entry asked since the last call.
+    pub(super) fn take_wanted(&self) -> Option<u64> {
+        match self.wanted.swap(0, std::sync::atomic::Ordering::AcqRel) {
+            0 => None,
+            wanted => Some(wanted),
+        }
     }
 
     /// The bytes of the region.
@@ -178,35 +207,51 @@ impl PlanningRegion {
         service::lock(&self.memory).lease()
     }
 
-    /// Grows the region, while it grows, to `wanted` bytes, the exact size of the allocation
-    /// that replaces it, and returns the lease of its memory; a settled region smaller than
-    /// `wanted` refuses. The caller holds the region's
-    /// turn, and the device ran every run enqueued in the memory replaced: a lease of that memory
-    /// a tensor of the walk holds keeps it until the walk ends.
-    fn grown(&self, wanted: u64) -> ops::Result<Lease> {
-        let mut memory = service::lock(&self.memory);
+    /// The lease of the region's memory when it holds `wanted` bytes, for a plan entry's run.
+    /// A region that holds fewer refuses: a settled one was sized for every walk it serves (the
+    /// load's planning pass, or a shape's measure, `Graphs::over`), and a growing one records
+    /// `wanted` for the walk's caller to grow it to ([`PlanningRegion::take_wanted`]), since the
+    /// walk holds no capability to allocate.
+    fn scratch(&self, wanted: u64) -> ops::Result<Lease> {
+        let memory = service::lock(&self.memory);
         let held = memory.bytes() as u64;
         if wanted <= held {
             return Ok(memory.lease());
         }
+        if self.grows.load(std::sync::atomic::Ordering::Acquire) {
+            self.wanted
+                .fetch_max(wanted, std::sync::atomic::Ordering::AcqRel);
+        }
+        Err(ops::Error::OutOfMemory {
+            needed: wanted,
+            used: 0,
+            capacity: held,
+        })
+    }
 
-        // A settled region was sized for every walk it serves (the load's planning pass, or a
-        // shape's measure, `Graphs::over`): a walk that reaches past it is refused rather than
-        // given less scratch memory than its operands take.
+    /// Grows the region, while it grows, to `wanted` bytes, the exact size of the allocation
+    /// that replaces it; a no-op when it holds `wanted` bytes, and a settled region smaller than
+    /// `wanted` refuses. The caller holds the region's turn, and the device ran every run
+    /// enqueued in the memory replaced: a lease of that memory a tensor of a walk holds keeps it
+    /// until the walk ends.
+    pub(super) fn grow(&self, background: &platform::Background, wanted: u64) -> Result<()> {
+        let mut memory = service::lock(&self.memory);
+        let held = memory.bytes() as u64;
+        if wanted <= held {
+            return Ok(());
+        }
         if !self.grows.load(std::sync::atomic::Ordering::Acquire) {
             return Err(ops::Error::OutOfMemory {
                 needed: wanted,
                 used: 0,
                 capacity: held,
-            });
+            }
+            .into());
         }
-        let bytes = usize::try_from(wanted).map_err(|_| ops::Error::OutOfMemory {
-            needed: wanted,
-            used: held,
-            capacity: usize::MAX as u64,
-        })?;
-        *memory = private::allocate(self.device, bytes)?;
-        Ok(memory.lease())
+        let bytes = usize::try_from(wanted)
+            .map_err(|_| Error::Invalid("a planning region past the address space".into()))?;
+        *memory = private::allocate(background, self.device, bytes)?;
+        Ok(())
     }
 }
 
@@ -218,9 +263,8 @@ pub(super) struct WalkScratch {
 
 impl ops::plan::Scratch for WalkScratch {
     fn lease(&self, needed: u64) -> ops::Result<Lease> {
-        // The walk holds the region's turn and waited for every run it enqueued before this call
-        // (`ops::plan::Planner`), so nothing on the device writes the memory a growth replaces.
-        self.region.grown(needed)
+        // A growth is the walk's caller's, between two walks ([`PlanningRegion::scratch`]).
+        self.region.scratch(needed)
     }
 }
 
@@ -380,7 +424,7 @@ impl ExecutionCounts {
             for record in table.into_iter().flatten() {
                 let launch = KernelLaunch {
                     operator: record.operator.as_ref().to_owned(),
-                    kernel: record.key.clone(),
+                    kernel: record.key.to_string(),
                 };
                 *self.kernels.entry(launch).or_default() += forwards;
             }
@@ -422,14 +466,17 @@ pub(super) struct State {
     /// Phase-2 activation (`activate_staged_on_demand`) or discard (`discard_staged_on_demand`).
     /// Never replayed until activated so cross-host groups never split between graph and eager.
     pub(super) staged_cold: HashMap<(Bucket, u64), Graph>,
-    /// The replays of each bucket since the graphs were made: what orders a generation's
-    /// captures, the most used bucket first ([`Graphs::prepare`]).
-    pub(super) uses: HashMap<Bucket, u64>,
+    /// The replays of each bucket since the graphs were made, indexed by interned [`BucketId`]:
+    /// what orders a generation's captures, the most used bucket first ([`Graphs::prepare`]).
+    pub(super) uses: HashMap<BucketId, u64>,
     /// Monotonic logical clock incremented on every replay and on-demand graph install to order
     /// deterministic LRU eviction identically across TP ranks.
     pub(super) lru_tick: u64,
-    /// Last logical tick at which each bucket was installed or replayed.
-    pub(super) last_used: HashMap<Bucket, u64>,
+    /// Last logical tick at which each interned [`BucketId`] was installed or replayed.
+    pub(super) last_used: HashMap<BucketId, u64>,
+    /// Cached count of distinct buckets holding at least one graph at or below `serving`, kept in
+    /// sync whenever `graphs` or `serving` mutates so [`Graphs::captured_count`] is O(1).
+    pub(super) captured_serving_count: usize,
     /// Optional steady-state cap on resident serving graphs; when exceeded by `install_on_demand`
     /// in `Phase::Steady`, the least-recently-used serving graph is deterministically evicted and
     /// parked behind a non-blocking stream event.
@@ -596,10 +643,14 @@ pub struct Graph {
     pub(super) executable: Option<Executable>,
     /// What the capture cost.
     pub(super) costs: Costs,
-    /// Whether the graph is instantiated at its first replay alone, which a start's
+    /// Whether the graph is instantiated only once a step wants to replay it, which a start's
     /// instantiation ([`Graphs::instantiate`]) and the standing update room leave out
     /// ([`Graphs::install_at_first_replay`]).
     pub(super) at_first_replay: bool,
+    /// Whether a step wanted to replay the graph while its executable was not current and ran
+    /// its forward eagerly instead: the background instantiates it then
+    /// ([`Graphs::plan_instantiate`]) even when it is instantiated at first replay alone.
+    pub(super) wanted: bool,
 }
 
 /// Off-worker plan for instantiating one serving graph without calling CUDA, NVML, or Storage
@@ -632,9 +683,13 @@ impl PendingInstantiation {
     /// # Errors
     ///
     /// When the driver refuses instantiation or device memory cannot be sampled.
-    pub(crate) fn execute(mut self) -> Result<InstantiatedGraph> {
+    pub(crate) fn execute(
+        mut self,
+        background: &platform::Background,
+    ) -> Result<InstantiatedGraph> {
         let mut costs = Costs::default();
-        self.executable.refresh_costs(self.device, &mut costs)?;
+        self.executable
+            .refresh_costs(background, self.device, &mut costs)?;
         Ok(InstantiatedGraph {
             key: self.key,
             executable: self.executable,
@@ -674,10 +729,13 @@ impl RetargetPlan {
     /// # Errors
     ///
     /// Returns any CUDA driver error from cloning or retargeting the template graph.
-    pub(crate) fn build_template(self) -> Result<(Graph, usize, Option<platform::DeviceId>)> {
+    pub(crate) fn build_template(
+        self,
+        background: &platform::Background,
+    ) -> Result<(Graph, usize, Option<platform::DeviceId>)> {
         let (executable, nodes) = match self.templates {
             Some((recording, kernels, pairs)) => {
-                let (retargeted, nodes) = ops::retarget(&*recording, &pairs)?;
+                let (retargeted, nodes) = ops::retarget(background, &*recording, &pairs)?;
                 (Some(Executable::new(retargeted, kernels)), nodes)
             }
             None => (None, 0),
@@ -696,18 +754,29 @@ impl RetargetPlan {
             executable,
             costs: self.costs,
             at_first_replay: false,
+            wanted: false,
         };
         if self.pre_instantiate
             && instantiate_on.is_none()
             && let Some(executable) = graph.executable.as_mut()
         {
-            executable.refresh()?;
+            executable.refresh(background)?;
         }
         Ok((graph, nodes, instantiate_on))
     }
 }
 
 impl Graph {
+    /// Whether the background instantiates the graph's executable ahead of its replay and it is
+    /// not current: a graph instantiated at first replay alone only once a step wanted it.
+    fn instantiated_ahead(&self) -> bool {
+        (!self.at_first_replay || self.wanted)
+            && self
+                .executable
+                .as_ref()
+                .is_some_and(Executable::needs_refresh)
+    }
+
     /// Instantiates the graph's executable on `device`, off the thread that replays it: a graph
     /// captured beside serving for a bucket that serves is then replayed after the switch with
     /// its launch alone. `bytes` is the device memory the instantiation of the bucket's serving
@@ -721,6 +790,7 @@ impl Graph {
     /// When the device refuses the instantiation; the graph then stays uninstantiated.
     pub(crate) fn instantiate(
         &mut self,
+        background: &platform::Background,
         device: platform::DeviceId,
         bytes: Option<u64>,
     ) -> Result<()> {
@@ -730,13 +800,13 @@ impl Graph {
         if let Some(known) = bytes {
             let first = executable.renewed().is_none();
             let began = std::time::Instant::now();
-            if executable.refresh()? && first {
+            if executable.refresh(background)? && first {
                 self.costs.instantiate = began.elapsed();
                 self.costs.bytes = Some(known);
             }
             return Ok(());
         }
-        executable.refresh_costs(device, &mut self.costs)
+        executable.refresh_costs(background, device, &mut self.costs)
     }
 
     /// What the capture of this graph cost.
@@ -759,18 +829,11 @@ impl Graph {
             .table
             .iter()
             .map(|record| {
-                let key = record
-                    .key
-                    .split(' ')
-                    .map(|word| {
-                        builder::Key::parse(word)
-                            .ok()
-                            .and_then(|key| replaced.get(&key))
-                            .map_or_else(|| word.to_owned(), |key| key.as_str().to_owned())
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                LaunchRecord::new(record.operator.clone(), key, record.path.clone())
+                LaunchRecord::new(
+                    record.operator.clone(),
+                    record.key.retargeted(replaced),
+                    record.path.clone(),
+                )
             })
             .collect();
         let templates = match &self.executable {
@@ -812,14 +875,11 @@ fn retargeted_pairs(
 ) -> Result<Option<ImagePairs>> {
     let mut pairs: ImagePairs = Vec::new();
     for record in &graph.table {
-        for word in record.key.split(' ').skip(2) {
-            let Some((key, next_key)) = builder::Key::parse(word)
-                .ok()
-                .and_then(|key| replaced.get(&key).map(|next_key| (key, next_key)))
-            else {
+        for key in &record.key.module_keys {
+            let Some(next_key) = replaced.get(key) else {
                 continue;
             };
-            let kept = graph.kernels.module(&key).ok_or_else(|| {
+            let kept = graph.kernels.module(key).ok_or_else(|| {
                 Error::Invariant(format!("bucket {bucket}'s graph holds no module {key}"))
             })?;
             let image = next.module(next_key).ok_or_else(|| {
@@ -931,15 +991,21 @@ impl Graphs {
     /// load as it stands, so the graphs they capture count into the same counters. A planning walk
     /// and a shadow probe step count nothing.
     ///
+    /// Background work of the runner's load (`background`), which allocates the counters.
+    ///
     /// # Errors
     ///
     /// The driver's refusal of the counters' memory, or a layer of no expert.
-    pub fn set_expert_load(&self, layers: &BTreeMap<String, u32>) -> Result<()> {
+    pub fn set_expert_load(
+        &self,
+        background: &platform::Background,
+        layers: &BTreeMap<String, u32>,
+    ) -> Result<()> {
         let Some(cuda) = &self.device else {
             return Ok(());
         };
 
-        let (counters, load) = Counters::new(layers, &cuda.stream)?;
+        let (counters, load) = Counters::new(background, layers, &cuda.stream)?;
         self.lend_expert_load(load);
         *cuda.load.borrow_mut() = Some(counters);
         Ok(())
@@ -1197,10 +1263,11 @@ impl Graphs {
                     )));
                 }
             }
+            let installed_bid = state.intern_bucket(bucket);
             record_installed_graph(&mut state, bucket.clone(), number, graph);
             state.lru_tick = state.lru_tick.saturating_add(1);
             let tick = state.lru_tick;
-            state.last_used.insert(bucket.clone(), tick);
+            state.last_used.insert(installed_bid, tick);
 
             if state.lifecycle.phase() == Phase::Steady
                 && let Some(cap) = state.max_resident_graphs
@@ -1211,8 +1278,14 @@ impl Graphs {
                         .keys()
                         .filter(|(b, g)| *g == serving && b != bucket)
                         .min_by(|(a, _), (b, _)| {
-                            let ta = state.last_used.get(a).copied().unwrap_or(0);
-                            let tb = state.last_used.get(b).copied().unwrap_or(0);
+                            let ta = state
+                                .lookup_bucket(a)
+                                .and_then(|id| state.last_used.get(&id).copied())
+                                .unwrap_or(0);
+                            let tb = state
+                                .lookup_bucket(b)
+                                .and_then(|id| state.last_used.get(&id).copied())
+                                .unwrap_or(0);
                             ta.cmp(&tb).then_with(|| a.cmp(b))
                         })
                         .map(|(b, _)| b.clone());
@@ -1244,12 +1317,13 @@ impl Graphs {
                             LifecycleInput::ReturnLeases { graph: gid },
                         );
                     }
-                    state.last_used.remove(&victim);
+                    state.last_used.remove(&vbid);
                     if let Some(evicted) = state.graphs.remove(&(victim.clone(), serving)) {
                         state.evicted_ready.push((serving, victim));
                         parked_evicted.push((evicted, launched));
                     }
                 }
+                state.refresh_captured_count();
                 if self.device.is_none() {
                     while state.pass_one_stream_item() {}
                 }
@@ -1279,7 +1353,7 @@ impl Graphs {
                     .record_stream_drain_point(drain_point);
                 platform::reclaim::park(vec![reclaim_point], graphs);
             } else {
-                crate::reaper::run(move || {
+                crate::reaper::run(move |_| {
                     drop(graphs);
                     crate::heap::release();
                 });
@@ -1308,24 +1382,17 @@ impl Graphs {
     #[cfg(test)]
     pub(crate) fn record_replay(&self, bucket: &Bucket) {
         let mut state = self.state.borrow_mut();
-        *state.uses.entry(bucket.clone()).or_default() += 1;
+        let bid = state.intern_bucket(bucket);
+        *state.uses.entry(bid).or_default() += 1;
         state.lru_tick = state.lru_tick.saturating_add(1);
         let tick = state.lru_tick;
-        state.last_used.insert(bucket.clone(), tick);
+        state.last_used.insert(bid, tick);
     }
 
     /// Number of distinct buckets currently holding at least one graph at or below the serving
     /// generation.
     pub(crate) fn captured_count(&self) -> usize {
-        let state = self.state.borrow();
-        let serving = state.serving.number();
-        let distinct: BTreeSet<&Bucket> = state
-            .graphs
-            .keys()
-            .filter(|(_, generation)| *generation <= serving)
-            .map(|(bucket, _)| bucket)
-            .collect();
-        distinct.len()
+        self.state.borrow().captured_serving_count
     }
 
     /// Whether any on-demand cold bucket captured during preparation has not yet been replaced by
@@ -1337,7 +1404,12 @@ impl Graphs {
     /// Snapshot of cumulative replay counts by bucket for prioritizing hot buckets across shape
     /// updates.
     pub(crate) fn uses_snapshot(&self) -> HashMap<Bucket, u64> {
-        self.state.borrow().uses.clone()
+        let state = self.state.borrow();
+        state
+            .uses
+            .iter()
+            .filter_map(|(&bid, &count)| state.ids.get(bid).map(|b| (b.clone(), count)))
+            .collect()
     }
 
     /// What generation `next`, of the serving modules byte for byte and other kernel sources,
@@ -1537,6 +1609,7 @@ impl Graphs {
             cuda.launching.set_kernels(Arc::clone(&next));
         }
         state.serving = next;
+        state.refresh_captured_count();
         Ok(())
     }
 
@@ -1601,6 +1674,7 @@ impl Graphs {
                 evicted_graphs.push(graph);
             }
         }
+        state.refresh_captured_count();
         let stale_staged: Vec<(Bucket, u64)> = state
             .staged_cold
             .keys()
@@ -1745,6 +1819,7 @@ impl Graphs {
                 dropped_graphs.push(graph);
             }
         }
+        state.refresh_captured_count();
         let stale_staged: Vec<(Bucket, u64)> = state
             .staged_cold
             .keys()
@@ -1783,7 +1858,7 @@ impl Graphs {
             .into_iter()
             .filter_map(|bucket| {
                 let launches = self.served_launches(&bucket)?;
-                let uses = self.state.borrow().uses.get(&bucket).copied().unwrap_or(0);
+                let uses = self.state.borrow().uses_of(&bucket);
                 Some((bucket, launches, uses))
             })
             .collect()
@@ -1809,9 +1884,13 @@ impl Graphs {
         buckets
     }
 
-    /// Builds off-worker [`PendingInstantiation`] plans for every graph held by these graphs that
-    /// is eligible for eager warm-up instantiation (`!at_first_replay`) and currently needs
-    /// instantiation or renewal. Performs zero CUDA, NVML, or Storage Server calls.
+    /// Builds off-worker [`PendingInstantiation`] plans for every graph held by these graphs
+    /// whose executable is not current ([`Executable::needs_refresh`]) and that is instantiated
+    /// ahead of its replay: every graph but those instantiated at first replay alone
+    /// ([`Graphs::install_at_first_replay`]), and those too once a step wanted them. Performs
+    /// zero CUDA, NVML, or Storage Server calls, so the thread that launches steps makes the
+    /// plans and installs what the background instantiated ([`Graphs::install_instantiated`]);
+    /// a step meanwhile runs the bucket's forward eagerly ([`Graphs::launch_step`]).
     ///
     /// Graphs that hold no device return an empty plan.
     ///
@@ -1835,13 +1914,8 @@ impl Graphs {
         let mut keys: Vec<(Bucket, u64)> = state
             .graphs
             .iter()
-            .filter_map(|(key, graph)| {
-                if graph.at_first_replay {
-                    return None;
-                }
-                let executable = graph.executable.as_ref()?;
-                executable.needs_refresh().then(|| key.clone())
-            })
+            .filter(|(_, graph)| graph.instantiated_ahead())
+            .map(|(key, _)| key.clone())
             .collect();
         keys.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
 
@@ -1911,17 +1985,33 @@ impl Graphs {
     /// # Errors
     ///
     /// When the driver refuses an instantiation or the device's memory cannot be read.
-    pub fn instantiate(&self) -> Result<()> {
+    pub fn instantiate(&self, background: &platform::Background) -> Result<()> {
         let plans = self.plan_instantiate()?;
         if plans.is_empty() {
             return Ok(());
         }
         let mut done = Vec::with_capacity(plans.len());
         for plan in plans {
-            done.push(plan.execute()?);
+            done.push(plan.execute(background)?);
         }
         self.install_instantiated(done);
         Ok(())
+    }
+
+    /// Whether a graph these graphs hold waits for the background to instantiate it
+    /// ([`Graphs::plan_instantiate`]): one instantiated ahead of its replay whose executable is
+    /// not current, after the process's renewal number moved ([`crate::profiling::graph_renewals`])
+    /// or once a step wanted a graph instantiated at first replay alone. A comparison of
+    /// numbers, which the thread that launches steps makes after a step to hand the plans to the
+    /// background; it calls no driver.
+    pub(crate) fn wants_instantiation(&self) -> bool {
+        self.device.is_some()
+            && self
+                .state
+                .borrow()
+                .graphs
+                .values()
+                .any(Graph::instantiated_ahead)
     }
 
     /// Evicts serving graphs that have never been replayed (`uses == 0`) while the runner is
@@ -1956,7 +2046,7 @@ impl Graphs {
                 if *generation != serving {
                     return None;
                 }
-                if state.uses.get(bucket).copied().unwrap_or(0) > 0 {
+                if state.uses_of(bucket) > 0 {
                     return None;
                 }
                 if !predicate(bucket) {
@@ -1989,12 +2079,15 @@ impl Graphs {
                 evicted.push(bucket);
             }
         }
+        if !dropped.is_empty() {
+            state.refresh_captured_count();
+        }
         drop(state);
         if !dropped.is_empty() {
             // Evicted unused graphs were never launched (`!rec.launched`), so deferring their
             // `cuGraphExecDestroy` / capture-arena teardown to the low-priority reaper thread
             // prevents `hlse.worker.prepare` from burning tens of milliseconds on the worker loop.
-            crate::reaper::run(move || {
+            crate::reaper::run(move |_| {
                 drop(dropped);
                 crate::heap::release();
             });
@@ -2075,6 +2168,15 @@ impl Graphs {
         self.state.borrow().profiles.diagnostic_bytes_for(buckets)
     }
 
+    /// The most page-locked bytes one diagnostic forward of any of `buckets` holds at once from
+    /// the staging its thread reserves before it (`platform::reserve_pinned`): the comparison of
+    /// one call at a time, the call whose comparison holds the most
+    /// ([`ops::LaunchRecord::comparison_bytes`]), as the profile run of each bucket recorded it.
+    /// Zero for buckets no profile ran.
+    pub(crate) fn comparison_staging(&self, buckets: &[Bucket]) -> u64 {
+        self.state.borrow().profiles.readback_bytes_for(buckets)
+    }
+
     /// The bytes of the values area of one slot of the input buffer: what the host values of
     /// any profiled forward take there, each copy at the most its alignment adds to it
     /// ([`input_bound`]). A forward of no more copies and no more bytes than a profiled one
@@ -2087,6 +2189,39 @@ impl Graphs {
         let adopted = state.profiles.input_peak;
 
         bound.max(held).max(self.profile.input_peak()).max(adopted)
+    }
+
+    /// The most bytes of outputs one step of these graphs reads back to the host: what the
+    /// profile runs of its buckets, captured and eager, returned at most ([`Profiles`]), and the
+    /// outputs of every held graph, each output from an [`ALIGNMENT`] boundary as the runner's
+    /// readback lays them out.
+    pub(crate) fn outputs_bytes(&self) -> u64 {
+        let state = self.state.borrow();
+        let captured = state
+            .graphs
+            .values()
+            .map(|graph| super::outputs_bytes(&graph.outputs))
+            .max()
+            .unwrap_or(0);
+        captured.max(state.profiles.outputs)
+    }
+
+    /// The page-locked bytes one step of these graphs carves at most from the memory the rank
+    /// reserved for its steps: an eager run's staging ([`Graphs::run_eager`], at least
+    /// [`Graphs::input_peak`]) and an input slot taken while every slot is still read
+    /// ([`Graphs::replay`]). Zero for graphs that hold no device.
+    pub(crate) fn host_staging(&self, eager: u64) -> u64 {
+        if self.device.is_none() {
+            return 0;
+        }
+        let staging = self.eager_staging(eager);
+        let slot = self
+            .state
+            .borrow()
+            .buffer
+            .as_ref()
+            .map_or(0, InputBuffer::staging_bytes);
+        staging + slot
     }
 
     /// The launch table of `bucket`: its serving graph's when it is captured, otherwise its
@@ -2157,14 +2292,18 @@ impl Graphs {
         })?;
         let key = (bucket.clone(), generation);
 
-        // Validate graph/executable presence and complete all fallible host preparation (lazy
-        // executable refresh, backend lookup, copy batch validation/slicing, and region/arena
+        // Validate graph/executable presence and complete all fallible host preparation
+        // (executable currency, backend lookup, copy batch validation/slicing, and region/arena
         // lease acquisition) BEFORE consuming `(step, align_step)` and entering the collective
         // launch barrier, so any local error preserves `align_step` for `abort_pending_launch`
         // and wakes sibling ranks instead of stranding them in NCCL while leaving zero stale H2D
-        // writes on `cuda.stream`.
+        // writes on `cuda.stream`. A step never instantiates: its caller replays only a bucket
+        // whose executable is current ([`Graphs::is_current`]), and runs it eagerly otherwise.
         if self.replay_needs_refresh(&key)? {
-            self.refresh_for_replay(cuda.stream.device(), &key)?;
+            self.want(&key);
+            return Err(Error::State(
+                "the bucket's executable is not current: the background instantiates it",
+            ));
         }
         let backend = backend(&cuda.stream)?;
         let copy_batch = self.prepare_graph_copies(slot, &key, copy_bytes)?;
@@ -2196,9 +2335,12 @@ impl Graphs {
     /// [`super::barrier::LaunchBarrier::enter_consensus`].
     ///
     /// When `force_eager` is `false` and `bucket` has an installed graph for the batch's generation
-    /// stamp, this rank votes [`super::barrier::StepExecution::GraphLaunch`] (refreshing any
-    /// invalidated executable before entering the barrier); otherwise it votes
-    /// [`super::barrier::StepExecution::Eager`]. If any local rank in the collective barrier votes
+    /// stamp whose executable is current, this rank votes
+    /// [`super::barrier::StepExecution::GraphLaunch`]; otherwise it votes
+    /// [`super::barrier::StepExecution::Eager`]. A step never instantiates an executable: one
+    /// that is not current (never instantiated, or stale after a renewal) is marked wanted and
+    /// the background instantiates it ([`Graphs::plan_instantiate`]), while this step and those
+    /// before the background installs it run eagerly. If any local rank in the collective barrier votes
     /// eager (for example while its background cold capture is still in flight), every rank runs
     /// eager together under `CAPTURE_PLAN_GATE (Side B) -> GATE (Side A)` without aborting or
     /// splitting collective modes.
@@ -2220,7 +2362,8 @@ impl Graphs {
         if let Some(key) = &replay_key
             && self.replay_needs_refresh(key)?
         {
-            self.refresh_for_replay(cuda.stream.device(), key)?;
+            self.want(key);
+            replay_key = None;
         }
         // Complete all fallible preparation for BOTH graph replay and eager fallback BEFORE
         // entering `enter_consensus`, because consensus can downgrade `GraphLaunch -> Eager` and
@@ -2350,22 +2493,34 @@ impl Graphs {
         (state.step.take(), state.align_step.take())
     }
 
-    /// Instantiates or renews `key`'s executable BEFORE entering the collective launch barrier;
-    /// `Graph::instantiate` coordinates with live serving collectives through
-    /// `driver_gate::enter_driver_op`.
-    fn refresh_for_replay(&self, device: platform::DeviceId, key: &(Bucket, u64)) -> Result<()> {
-        let mut state = self.state.borrow_mut();
-        let graph = state.graphs.get_mut(key).ok_or_else(|| {
-            Error::Invariant(format!(
-                "bucket {} has no graph of generation {} to replay",
-                key.0, key.1
-            ))
-        })?;
-        let executable = graph
-            .executable
-            .as_mut()
-            .ok_or(Error::State("the graph holds no executable to replay"))?;
-        executable.refresh_costs(device, &mut graph.costs)
+    /// Marks `key`'s graph wanted by a step that found its executable not current, so the
+    /// background instantiates it ([`Graphs::wants_instantiation`]).
+    fn want(&self, key: &(Bucket, u64)) {
+        if let Some(graph) = self.state.borrow_mut().graphs.get_mut(key) {
+            graph.wanted = true;
+        }
+    }
+
+    /// Whether `bucket`'s graph of the batch's generation stamp can be replayed now: installed,
+    /// holding an executable that is current. A step that finds it is not replays nothing and
+    /// runs the bucket's forward eagerly; the graph is then marked wanted, so the background
+    /// instantiates it ([`Graphs::wants_instantiation`]).
+    pub(crate) fn is_current(&self, bucket: &Bucket) -> bool {
+        let key = {
+            let state = self.state.borrow();
+            let Some((generation, _)) = state.chosen(bucket, state.stamp) else {
+                return false;
+            };
+            (bucket.clone(), generation)
+        };
+        match self.replay_needs_refresh(&key) {
+            Ok(false) => true,
+            Ok(true) => {
+                self.want(&key);
+                false
+            }
+            Err(_) => false,
+        }
     }
 
     /// Issues staged H2D input copies, launches the captured executable under `launch_permit`,
@@ -2380,7 +2535,7 @@ impl Graphs {
         launch_permit: Option<super::barrier::LaunchPermit>,
     ) -> Result<Vec<Tensor>> {
         let mut state = self.state.borrow_mut();
-        let bid = state.lookup_bucket(&key.0);
+        let bid = state.intern_bucket(&key.0);
         let State {
             lifecycle,
             graphs,
@@ -2417,8 +2572,7 @@ impl Graphs {
         cuda.done.record(&cuda.stream)?;
         // Record the first launch of this graph handle in `GraphLifecycle` so `evict_unused` sees
         // accurate `rec.launched` state without growing `stream_queue` per step.
-        if let Some(bid) = bid
-            && let Some(&gid) = lifecycle.active().get(&(bid, key.1))
+        if let Some(&gid) = lifecycle.active().get(&(bid, key.1))
             && lifecycle
                 .graphs()
                 .get(&gid)
@@ -2426,9 +2580,9 @@ impl Graphs {
         {
             let _ = lc_launch(lifecycle, gid);
         }
-        *uses.entry(key.0.clone()).or_default() += 1;
+        *uses.entry(bid).or_default() += 1;
         *lru_tick = lru_tick.saturating_add(1);
-        last_used.insert(key.0.clone(), *lru_tick);
+        last_used.insert(bid, *lru_tick);
         counts.record_replay(key.0, key.1, executable.kernel_nodes());
         let outputs = graph.outputs.clone();
         state.drain_completed_stream_points();
@@ -2481,7 +2635,7 @@ impl Graphs {
         // A stable sort keeps the given order among buckets of as many replays.
         order.sort_by_key(|bucket| {
             let served = state.served(bucket).is_some();
-            let uses = state.uses.get(bucket).copied().unwrap_or(0);
+            let uses = state.uses_of(bucket);
             (served, std::cmp::Reverse(uses))
         });
 
@@ -2513,7 +2667,7 @@ pub(super) fn same_launches(left: &[LaunchRecord], right: &[LaunchRecord]) -> bo
 }
 
 /// Whether `next` launches the call under `key` with another kernel than `serving`.
-fn kernel_changed(key: &str, serving: &Generation, next: &Generation) -> bool {
+fn kernel_changed(key: &ops::LaunchKey, serving: &Generation, next: &Generation) -> bool {
     let (held, new) = (serving.images(key), next.images(key));
     held.len() != new.len()
         || held
@@ -2626,6 +2780,7 @@ fn record_installed_graph(state: &mut State, bucket: Bucket, number: u64, graph:
         .note_input_bound(&bucket, input_bound(&graph.copies));
     state.profiles.ensure_table(&bucket, || graph.table.clone());
     state.graphs.insert((bucket, number), graph);
+    state.refresh_captured_count();
 }
 
 impl State {
@@ -2645,6 +2800,7 @@ impl State {
             uses: HashMap::new(),
             lru_tick: 0,
             last_used: HashMap::new(),
+            captured_serving_count: 0,
             max_resident_graphs: None,
             evicted_ready: Vec::new(),
             buffer,
@@ -2654,6 +2810,23 @@ impl State {
             counts: ExecutionCounts::default(),
             stream_drains: StreamDrainQueue::new(),
         }
+    }
+
+    pub(super) fn uses_of(&self, bucket: &Bucket) -> u64 {
+        self.lookup_bucket(bucket)
+            .and_then(|bid| self.uses.get(&bid).copied())
+            .unwrap_or(0)
+    }
+
+    pub(super) fn refresh_captured_count(&mut self) {
+        let serving = self.serving.number();
+        let distinct: BTreeSet<&Bucket> = self
+            .graphs
+            .keys()
+            .filter(|(_, generation)| *generation <= serving)
+            .map(|(bucket, _)| bucket)
+            .collect();
+        self.captured_serving_count = distinct.len();
     }
 
     /// Number of entries currently in `lifecycle.stream_queue` not yet covered by a queued
@@ -2879,18 +3052,21 @@ pub(crate) fn input_bound(copies: &[ops::InputCopy]) -> u64 {
         .sum()
 }
 
-/// The launch table of the forward `recorded` states, the fingerprint of each entry, and the
-/// most one of its launches carves from a shadow region when it is compared: its outputs and the
-/// operands it writes in place. A graph break carves nothing.
-pub(super) fn shadowed(recorded: Vec<LaunchRecord>) -> (Vec<LaunchRecord>, Vec<u64>, u64) {
+/// The launch table of the forward `recorded` states, the fingerprint of each entry, and, of the
+/// launches compared one at a time, the most one carves from a shadow region (its outputs and
+/// the operands it writes in place) and the most page-locked bytes one's comparison holds at once
+/// ([`LaunchRecord::comparison_bytes`]). A graph break carves nothing.
+pub(super) fn shadowed(recorded: Vec<LaunchRecord>) -> (Vec<LaunchRecord>, Vec<u64>, (u64, u64)) {
     let mut most = 0;
+    let mut readback = 0;
     let mut table = Vec::with_capacity(recorded.len());
     let mut prints = Vec::with_capacity(recorded.len());
 
     for record in recorded {
         most = most.max(record.shadow_bytes);
+        readback = readback.max(record.comparison_bytes);
         prints.push(record.fingerprint);
         table.push(LaunchRecord::new(record.operator, record.key, record.path));
     }
-    (table, prints, most)
+    (table, prints, (most, readback))
 }

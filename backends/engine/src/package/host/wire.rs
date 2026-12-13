@@ -845,6 +845,7 @@ impl Tracer for CallTracer {
     }
 
     fn end_call(&mut self, _key: &str, path: &str) -> Result<(), String> {
-        ::ops::end_call(path, ::ops::PACKAGE, 0).map_err(super::record_ops_error)
+        // A call no comparison hook records is compared by none, so its comparison takes nothing.
+        ::ops::end_call(path, ::ops::PACKAGE, (0, 0)).map_err(super::record_ops_error)
     }
 }

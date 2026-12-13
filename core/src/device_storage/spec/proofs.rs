@@ -13,7 +13,7 @@ broadcast use {
 };
 
 pub(crate) proof fn lemma_worker_keys_iff(
-    s: DeviceStorageSpec,
+    s: SpecDeviceStorage,
     d: DeploymentId,
     g: LocationId,
     k: (ScopeId, EpochId, ItemId),
@@ -96,8 +96,8 @@ pub(crate) proof fn lemma_worker_keys_iff(
 /// Usage comparison helper: when storages, worker_res, and ts_res are pointwise `<=`,
 /// total `usage(d, g)` is `<=`.
 pub(crate) proof fn lemma_usage_monotone(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     d: DeploymentId,
     g: LocationId,
 )
@@ -163,8 +163,8 @@ pub(crate) proof fn lemma_usage_monotone(
 }
 
 pub(crate) proof fn lemma_worker_res_le_if_values_bound(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     d: DeploymentId,
     g: LocationId,
     sc: ScopeId,
@@ -187,8 +187,8 @@ pub(crate) proof fn lemma_worker_res_le_if_values_bound(
 }
 
 pub(crate) proof fn lemma_same_usage_if_same_res_and_sto(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     d: DeploymentId,
     g: LocationId,
 )
@@ -215,8 +215,8 @@ pub(crate) proof fn lemma_same_usage_if_same_res_and_sto(
 /// reservations are unchanged, every process connected after the step was connected before it
 /// with the same identity, epoch and reservations, and `d`'s storages at `g` only shrink.
 pub(crate) proof fn lemma_usage_le_frame(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     d: DeploymentId,
     g: LocationId,
 )
@@ -309,7 +309,7 @@ pub(crate) proof fn lemma_set_sum_zero_extend<K>(a: Set<K>, b: Set<K>, f: spec_f
 }
 
 /// A deployment no process, lost reservation or storage names holds nothing on any device.
-pub(crate) proof fn lemma_device_part_zero(s: DeviceStorageSpec, d: DeploymentId, g: LocationId)
+pub(crate) proof fn lemma_device_part_zero(s: SpecDeviceStorage, d: DeploymentId, g: LocationId)
     requires
         !s.holders().contains(d),
     ensures
@@ -351,7 +351,7 @@ pub(crate) proof fn lemma_device_part_zero(s: DeviceStorageSpec, d: DeploymentId
 
 /// What the ledger counts on `g` does not grow across a step where nothing any deployment holds
 /// there, nor the Transfer Server's reservations there, grows.
-pub(crate) proof fn lemma_device_usage_le(pre: DeviceStorageSpec, post: DeviceStorageSpec, g: LocationId)
+pub(crate) proof fn lemma_device_usage_le(pre: SpecDeviceStorage, post: SpecDeviceStorage, g: LocationId)
     requires
         forall|d: DeploymentId| #[trigger] post.shrinks_at(pre, d, g),
     ensures
@@ -378,15 +378,15 @@ pub(crate) proof fn lemma_device_usage_le(pre: DeviceStorageSpec, post: DeviceSt
 /// Changing only the tensors and the storages keeps every deployment's reservations (inside and
 /// outside its quota) and the Transfer Server's reservations unchanged.
 pub(crate) proof fn lemma_res_unchanged_by_sto(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     d: DeploymentId,
     g: LocationId,
 )
     requires
         pre.proc_inv(),
         pre.dep_and_quota_inv(),
-        post == (DeviceStorageSpec { tensors: post.tensors, storages: post.storages, ..pre }),
+        post == (SpecDeviceStorage { tensors: post.tensors, storages: post.storages, ..pre }),
     ensures
         post.worker_bytes(d, g) == pre.worker_bytes(d, g),
         post.worker_outside_bytes(d, g) == pre.worker_outside_bytes(d, g),
@@ -457,7 +457,7 @@ pub(crate) proof fn lemma_res_unchanged_by_sto(
 }
 
 /// What a GPU counts is at least the size of any storage on it.
-pub(crate) proof fn lemma_storage_device_member(pre: DeviceStorageSpec, s: StorageId)
+pub(crate) proof fn lemma_storage_device_member(pre: SpecDeviceStorage, s: StorageId)
     requires
         pre.spec_inv(),
         pre.storages.contains_key(s),
@@ -476,8 +476,8 @@ pub(crate) proof fn lemma_storage_device_member(pre: DeviceStorageSpec, s: Stora
 /// Changing only the tensors and the storages, with only deployment `d`'s storage bytes at `g`
 /// changing by `new_b - old_b`, changes `device_usage(g)` by the same difference.
 pub(crate) proof fn lemma_device_usage_one_dep(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     d: DeploymentId,
     g: LocationId,
     old_b: nat,
@@ -485,7 +485,7 @@ pub(crate) proof fn lemma_device_usage_one_dep(
 )
     requires
         pre.spec_inv(),
-        post == (DeviceStorageSpec { tensors: post.tensors, storages: post.storages, ..pre }),
+        post == (SpecDeviceStorage { tensors: post.tensors, storages: post.storages, ..pre }),
         post.storage_bytes(d, g) + old_b == pre.storage_bytes(d, g) + new_b,
         forall|dd: DeploymentId| dd != d ==> #[trigger] post.storage_bytes(dd, g) == pre.storage_bytes(dd, g),
     ensures
@@ -515,8 +515,8 @@ pub(crate) proof fn lemma_device_usage_one_dep(
 /// Two states with the same processes, lost reservations, storages and Transfer Server
 /// reservations count the same bytes on `g`.
 pub(crate) proof fn lemma_same_device_usage(
-    a: DeviceStorageSpec,
-    b: DeviceStorageSpec,
+    a: SpecDeviceStorage,
+    b: SpecDeviceStorage,
     g: LocationId,
 )
     requires
@@ -552,7 +552,7 @@ pub(crate) proof fn lemma_same_device_usage(
 /// A step keeps `device_bound` when it keeps every GPU's room and, at every GPU but `grown`,
 /// nothing any deployment holds grows; at `grown`, if any, the step states the GPU's room holds
 /// what the ledger counts there.
-pub(crate) proof fn lemma_device_kept(pre: DeviceStorageSpec, post: DeviceStorageSpec, grown: Option<LocationId>)
+pub(crate) proof fn lemma_device_kept(pre: SpecDeviceStorage, post: SpecDeviceStorage, grown: Option<LocationId>)
     requires
         pre.spec_inv(),
         post.dep_and_quota_inv(),
@@ -579,19 +579,19 @@ pub(crate) proof fn lemma_device_kept(pre: DeviceStorageSpec, post: DeviceStorag
 }
 
 /// A step that leaves `lost` unchanged keeps `no_lost_outside`.
-pub(crate) proof fn lemma_no_lost_outside_kept(pre: DeviceStorageSpec, post: DeviceStorageSpec)
+pub(crate) proof fn lemma_no_lost_outside_kept(pre: SpecDeviceStorage, post: SpecDeviceStorage)
     requires
         pre.spec_inv(),
         post.lost == pre.lost,
     ensures
         post.no_lost_outside(),
 {
-    reveal(DeviceStorageSpec::no_lost_outside);
+    reveal(SpecDeviceStorage::no_lost_outside);
 }
 
 /// A step that keeps `outside_limits` unchanged and never grows `worker_outside_bytes` on any GPU
 /// keeps `outside_bound`.
-pub(crate) proof fn lemma_outside_shrunk(pre: DeviceStorageSpec, post: DeviceStorageSpec)
+pub(crate) proof fn lemma_outside_shrunk(pre: SpecDeviceStorage, post: SpecDeviceStorage)
     requires
         pre.spec_inv(),
         post.dep_and_quota_inv(),
@@ -601,8 +601,8 @@ pub(crate) proof fn lemma_outside_shrunk(pre: DeviceStorageSpec, post: DeviceSto
     ensures
         post.outside_bound(),
 {
-    reveal(DeviceStorageSpec::outside_bound);
-    reveal(DeviceStorageSpec::outside_limits_map_inv);
+    reveal(SpecDeviceStorage::outside_bound);
+    reveal(SpecDeviceStorage::outside_limits_map_inv);
     assert forall|d: DeploymentId, g: LocationId| #[trigger] post.outside_fits(d, g) by {
         if post.outside_limits.contains_key((d, g)) {
             assert(post.gpu_locations.contains(g));
@@ -614,7 +614,7 @@ pub(crate) proof fn lemma_outside_shrunk(pre: DeviceStorageSpec, post: DeviceSto
 
 /// A step that leaves processes, lost reservations, and outside-quota limits unchanged keeps
 /// `outside_bound` and `no_lost_outside`.
-pub(crate) proof fn lemma_outside_unchanged(pre: DeviceStorageSpec, post: DeviceStorageSpec)
+pub(crate) proof fn lemma_outside_unchanged(pre: SpecDeviceStorage, post: SpecDeviceStorage)
     requires
         pre.spec_inv(),
         post.dep_and_quota_inv(),
@@ -626,8 +626,8 @@ pub(crate) proof fn lemma_outside_unchanged(pre: DeviceStorageSpec, post: Device
         post.outside_bound(),
         post.no_lost_outside(),
 {
-    reveal(DeviceStorageSpec::outside_bound);
-    reveal(DeviceStorageSpec::no_lost_outside);
+    reveal(SpecDeviceStorage::outside_bound);
+    reveal(SpecDeviceStorage::no_lost_outside);
     assert forall|d: DeploymentId, g: LocationId| #[trigger] post.outside_fits(d, g) by {
         if post.outside_limits.contains_key((d, g)) {
             assert forall|sc: ScopeId, ep: EpochId, it: ItemId|
@@ -660,8 +660,8 @@ pub(crate) proof fn lemma_outside_unchanged(pre: DeviceStorageSpec, post: Device
 /// `SetOutsideLimit(d, g, b)` keeps the invariant: it updates `(d, g)`'s outside-quota cap when
 /// current outside-quota usage fits (or clears it for `b == 0`), and changes nothing else.
 pub(crate) proof fn lemma_step_set_outside_limit_preserves(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     deployment: DeploymentId,
     gpu: LocationId,
     bytes: nat,
@@ -676,13 +676,13 @@ pub(crate) proof fn lemma_step_set_outside_limit_preserves(
         spec_retired_step(pre, post),
 {
     assert(post.dep_and_quota_inv()) by {
-        reveal(DeviceStorageSpec::outside_limits_map_inv);
+        reveal(SpecDeviceStorage::outside_limits_map_inv);
     };
     assert(post.proc_inv());
     assert(post.tensor_inv());
     assert(post.reserved_live());
     assert(post.no_lost_outside()) by {
-        reveal(DeviceStorageSpec::no_lost_outside);
+        reveal(SpecDeviceStorage::no_lost_outside);
     };
     assert forall|d: DeploymentId, g: LocationId| #[trigger] post.shrinks_at(pre, d, g) && post.usage(d, g) == pre.usage(d, g) by {
         assert(post.storages_of(d, g) =~= pre.storages_of(d, g));
@@ -696,7 +696,7 @@ pub(crate) proof fn lemma_step_set_outside_limit_preserves(
         assert(pre.fits(d, g));
     };
     assert(post.outside_bound()) by {
-        reveal(DeviceStorageSpec::outside_bound);
+        reveal(SpecDeviceStorage::outside_bound);
         assert forall|d: DeploymentId, g: LocationId| #[trigger] post.outside_fits(d, g) by {
             assert(post.shrinks_at(pre, d, g));
             if (d, g) != (deployment, gpu) {
@@ -710,8 +710,8 @@ pub(crate) proof fn lemma_step_set_outside_limit_preserves(
 /// `Calibrate(g, b)` keeps the invariant: it sets the room of a GPU that had none, at no less
 /// than what the ledger counts there, and changes nothing else.
 pub(crate) proof fn lemma_step_calibrate_preserves(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     gpu: LocationId,
     bytes: nat,
 )
@@ -750,15 +750,15 @@ pub(crate) proof fn lemma_step_calibrate_preserves(
 }
 
 /// Initiation: `spec_init(s) ==> spec_inv(s)`.
-pub proof fn lemma_spec_init_implies_inv(s: DeviceStorageSpec)
+pub proof fn lemma_spec_init_implies_inv(s: SpecDeviceStorage)
     requires
         spec_init(s),
     ensures
         s.spec_inv(),
 {
-    reveal(DeviceStorageSpec::outside_bound);
-    reveal(DeviceStorageSpec::outside_limits_map_inv);
-    reveal(DeviceStorageSpec::no_lost_outside);
+    reveal(SpecDeviceStorage::outside_bound);
+    reveal(SpecDeviceStorage::outside_limits_map_inv);
+    reveal(SpecDeviceStorage::no_lost_outside);
     assert forall|d: DeploymentId, g: LocationId| s.gpu_locations.contains(g) implies s.fits(d, g) by {};
     assert forall|g: LocationId| #[trigger] s.device_fits(g) by {};
     assert forall|d: DeploymentId, g: LocationId| #[trigger] s.outside_fits(d, g) by {};
@@ -766,7 +766,7 @@ pub proof fn lemma_spec_init_implies_inv(s: DeviceStorageSpec)
 
 /// Safety implication: `spec_inv(s)` implies all state safety invariants S1, S2 (`OneWriter`,
 /// `PublishedReadable`), S3 (`ReservedLive`), S4 (`TaskEnd`), `OutsideBound`, and `NoLostOutside`.
-pub proof fn lemma_spec_inv_implies_safety(s: DeviceStorageSpec)
+pub proof fn lemma_spec_inv_implies_safety(s: SpecDeviceStorage)
     requires
         s.spec_inv(),
     ensures
@@ -807,8 +807,8 @@ pub proof fn lemma_spec_inv_implies_safety(s: DeviceStorageSpec)
 
 /// Helper lemma: `spec_dropped` + `spec_settled` preserves `tensor_inv` and shrinks `storages_of`.
 pub(crate) proof fn lemma_drop_settle_preserves_tensor_inv(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     gone: spec_fn((TensorKey, LocationId), SpecTensor, Retainer) -> bool,
 )
     requires
@@ -838,8 +838,8 @@ pub(crate) proof fn lemma_drop_settle_preserves_tensor_inv(
 /// the settle keeps unchanged, and a retained storage the settle keeps holds a copy. The storages
 /// left are some of those before, unchanged.
 pub(crate) proof fn lemma_drop_settle_tensor_inv(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     gone: spec_fn((TensorKey, LocationId), SpecTensor, Retainer) -> bool,
 )
     requires
@@ -879,8 +879,8 @@ pub(crate) proof fn lemma_drop_settle_tensor_inv(
 }
 
 pub(crate) proof fn lemma_step_claim_preserves(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     head: HeadId,
     claimant: ClaimantId,
     scopes: Set<ScopeId>,
@@ -944,7 +944,7 @@ pub(crate) proof fn lemma_step_claim_preserves(
     lemma_device_kept(pre, post, None);
     lemma_outside_shrunk(pre, post);
     assert(post.no_lost_outside()) by {
-        reveal(DeviceStorageSpec::no_lost_outside);
+        reveal(SpecDeviceStorage::no_lost_outside);
         assert forall|r: Retainer, slot: (LocationId, ItemId)|
             #[trigger] post.lost.contains_key(r) && #[trigger] post.lost[r].contains_key(slot)
         implies !item_outside(slot.1) by {
@@ -994,8 +994,8 @@ pub(crate) proof fn lemma_step_claim_preserves(
 }
 
 pub(crate) proof fn lemma_step_unclaim_or_keep_weights_preserves(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
 )
     requires
         pre.spec_inv(),
@@ -1048,7 +1048,7 @@ pub(crate) proof fn lemma_step_unclaim_or_keep_weights_preserves(
     lemma_device_kept(pre, post, None);
     lemma_outside_shrunk(pre, post);
     assert(post.no_lost_outside()) by {
-        reveal(DeviceStorageSpec::no_lost_outside);
+        reveal(SpecDeviceStorage::no_lost_outside);
         assert forall|r: Retainer, slot: (LocationId, ItemId)|
             #[trigger] post.lost.contains_key(r) && #[trigger] post.lost[r].contains_key(slot)
         implies !item_outside(slot.1) by {
@@ -1059,13 +1059,13 @@ pub(crate) proof fn lemma_step_unclaim_or_keep_weights_preserves(
 
 /// Freeing a process's pending allocations keeps the invariant: no tensor lies in them, and a
 /// quota only shrinks.
-pub(crate) proof fn lemma_drop_allocated_preserves(pre: DeviceStorageSpec, proc_id: ProcId)
+pub(crate) proof fn lemma_drop_allocated_preserves(pre: SpecDeviceStorage, proc_id: ProcId)
     requires
         pre.spec_inv(),
     ensures
-        (DeviceStorageSpec { storages: spec_drop_allocated(pre.storages, proc_id), ..pre }).spec_inv(),
+        (SpecDeviceStorage { storages: spec_drop_allocated(pre.storages, proc_id), ..pre }).spec_inv(),
 {
-    let post = DeviceStorageSpec { storages: spec_drop_allocated(pre.storages, proc_id), ..pre };
+    let post = SpecDeviceStorage { storages: spec_drop_allocated(pre.storages, proc_id), ..pre };
     assert forall|s: StorageId| #[trigger] post.storages.contains_key(s) implies
         pre.storages.contains_key(s) && post.storages[s] == pre.storages[s]
     by {};
@@ -1092,8 +1092,8 @@ pub(crate) proof fn lemma_drop_allocated_preserves(pre: DeviceStorageSpec, proc_
 }
 
 pub(crate) proof fn lemma_step_disconnect_preserves(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     proc_id: ProcId,
 )
     requires
@@ -1104,14 +1104,14 @@ pub(crate) proof fn lemma_step_disconnect_preserves(
         spec_scoped_step(pre, post),
         spec_retired_step(pre, post),
 {
-    let mid = DeviceStorageSpec { storages: spec_drop_allocated(pre.storages, proc_id), ..pre };
+    let mid = SpecDeviceStorage { storages: spec_drop_allocated(pre.storages, proc_id), ..pre };
     lemma_drop_allocated_preserves(pre, proc_id);
     lemma_step_close_preserves(mid, post, proc_id);
 }
 
 pub(crate) proof fn lemma_step_close_preserves(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     proc_id: ProcId,
 )
     requires
@@ -1138,7 +1138,7 @@ pub(crate) proof fn lemma_step_close_preserves(
     assert(post.tensor_inv());
     assert(post.reserved_live());
     assert(post.no_lost_outside()) by {
-        reveal(DeviceStorageSpec::no_lost_outside);
+        reveal(SpecDeviceStorage::no_lost_outside);
         assert forall|r: Retainer, slot: (LocationId, ItemId)|
             #[trigger] post.lost.contains_key(r) && #[trigger] post.lost[r].contains_key(slot)
         implies !item_outside(slot.1) by {
@@ -1223,8 +1223,8 @@ pub(crate) proof fn lemma_step_close_preserves(
 }
 
 pub(crate) proof fn lemma_step_put_preserves(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     proc_id: ProcId,
     puts: Map<(TensorKey, LocationId), SpecPut>,
     named: Set<StorageId>,
@@ -1362,8 +1362,8 @@ pub(crate) proof fn lemma_step_put_preserves(
 }
 
 pub(crate) proof fn lemma_step_get_or_promote_preserves(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
 )
     requires
         pre.spec_inv(),
@@ -1411,19 +1411,19 @@ pub(crate) proof fn lemma_step_get_or_promote_preserves(
                             if q != p {
                                 assert(t0.wrote.contains(q));
                                 assert(t0.writer == Some(q));
-                                if !(pre.procs.contains_key(q) && pre.procs[q].shoot == ShootState::Done) {
+                                if !(pre.procs.contains_key(q) && pre.procs[q].shoot == RevocationState::Done) {
                                     let f_ids = found.filter(|fid: (TensorKey, LocationId)|
                                         pre.tensors.contains_key(fid)
                                         && pre.tensors[fid].access == TensorAccess::Private
                                         && match pre.tensors[fid].writer {
                                             Some(w) => w != p
-                                                && !(pre.procs.contains_key(w) && pre.procs[w].shoot == ShootState::Done),
+                                                && !(pre.procs.contains_key(w) && pre.procs[w].shoot == RevocationState::Done),
                                             None => false,
                                         });
                                     assert(f_ids.contains(id));
                                     assert(pre.write_victims(p, found).contains(q));
                                 }
-                                assert(pre.procs[q].shoot == ShootState::Done);
+                                assert(pre.procs[q].shoot == RevocationState::Done);
                                 assert(!pre.procs[q].alive);
                             }
                         };
@@ -1470,10 +1470,10 @@ pub(crate) proof fn lemma_step_get_or_promote_preserves(
                 assert(t0.wrote.contains(q));
                 if post.procs[q].alive && t0.writer == Some(q) {
                     let f_ids = ids.filter(|fid: (TensorKey, LocationId)| match pre.tensors[fid].writer {
-                        Some(w) => w != p && !(pre.procs.contains_key(w) && pre.procs[w].shoot == ShootState::Done),
+                        Some(w) => w != p && !(pre.procs.contains_key(w) && pre.procs[w].shoot == RevocationState::Done),
                         None => false,
                     });
-                    if !(pre.procs.contains_key(q) && pre.procs[q].shoot == ShootState::Done) {
+                    if !(pre.procs.contains_key(q) && pre.procs[q].shoot == RevocationState::Done) {
                         assert(f_ids.contains(id));
                         assert(spec_promote_victims(pre, p, ids).contains(q));
                     }
@@ -1508,8 +1508,8 @@ pub(crate) proof fn lemma_step_get_or_promote_preserves(
 }
 
 pub(crate) proof fn lemma_step_reserve_preserves(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     proc_id: ProcId,
     gpu: LocationId,
     limit: Option<nat>,
@@ -1542,7 +1542,7 @@ pub(crate) proof fn lemma_step_reserve_preserves(
     assert(post.tensor_inv());
     assert(post.reserved_live());
     assert(post.no_lost_outside()) by {
-        reveal(DeviceStorageSpec::no_lost_outside);
+        reveal(SpecDeviceStorage::no_lost_outside);
         assert forall|r: Retainer, slot: (LocationId, ItemId)|
             #[trigger] post.lost.contains_key(r) && #[trigger] post.lost[r].contains_key(slot)
         implies !item_outside(slot.1) by {
@@ -1631,13 +1631,13 @@ pub(crate) proof fn lemma_step_reserve_preserves(
             };
             lemma_same_usage_if_same_res_and_sto(pre, post, dd, g);
             assert(pre.fits(dd, g));
-            reveal(DeviceStorageSpec::outside_bound);
+            reveal(SpecDeviceStorage::outside_bound);
             assert(pre.outside_fits(dd, g));
         }
     };
     assert(post.outside_bound()) by {
-        reveal(DeviceStorageSpec::outside_bound);
-        reveal(DeviceStorageSpec::outside_limits_map_inv);
+        reveal(SpecDeviceStorage::outside_bound);
+        reveal(SpecDeviceStorage::outside_limits_map_inv);
         assert forall|dd: DeploymentId, g: LocationId| #[trigger] post.outside_fits(dd, g) by {
             if post.outside_limits.contains_key((dd, g)) {
                 assert(post.gpu_locations.contains(g));
@@ -1649,8 +1649,8 @@ pub(crate) proof fn lemma_step_reserve_preserves(
 }
 
 pub(crate) proof fn lemma_step_ts_reserve_or_reset_preserves(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
 )
     requires
         pre.spec_inv(),
@@ -1718,7 +1718,7 @@ pub(crate) proof fn lemma_step_ts_reserve_or_reset_preserves(
     }
 }
 
-proof fn lemma_step_misc_finish(pre: DeviceStorageSpec, post: DeviceStorageSpec)
+proof fn lemma_step_misc_finish(pre: SpecDeviceStorage, post: SpecDeviceStorage)
     requires
         pre.spec_inv(),
         post.dep_and_quota_inv(),
@@ -1802,8 +1802,8 @@ proof fn lemma_step_misc_finish(pre: DeviceStorageSpec, post: DeviceStorageSpec)
 }
 
 pub(crate) proof fn lemma_step_misc_preserves(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
 )
     requires
         pre.spec_inv(),
@@ -1835,8 +1835,8 @@ pub(crate) proof fn lemma_step_misc_preserves(
 /// and satisfies all action safety properties S2 (`Scoped`), S3 (`HandsOver`), S5 (`Retired`),
 /// and S6 (`PriorityOrder`).
 pub proof fn lemma_spec_next_preserves_inv_and_safety(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
 )
     requires
         pre.spec_inv(),
@@ -1955,7 +1955,7 @@ pub proof fn lemma_spec_next_preserves_inv_and_safety(
 /// S7 `SessionScoped`: only `OpenSession` adds a session, which it opens for a connected head of
 /// the session's deployment under that deployment's current claim, for an epoch the claim holds;
 /// every other step keeps the sessions or ends or closes some.
-pub(crate) proof fn lemma_next_session_scoped(pre: DeviceStorageSpec, post: DeviceStorageSpec)
+pub(crate) proof fn lemma_next_session_scoped(pre: SpecDeviceStorage, post: SpecDeviceStorage)
     requires
         spec_next(pre, post),
     ensures
@@ -1987,7 +1987,7 @@ pub(crate) proof fn lemma_next_session_scoped(pre: DeviceStorageSpec, post: Devi
         assert(post.sessions.dom().subset_of(pre.sessions.dom()));
     } else if exists|p: ProcId| spec_fenced(pre, post, p) {
         let p = choose|p: ProcId| spec_fenced(pre, post, p);
-        let mid = choose|mid: DeviceStorageSpec|
+        let mid = choose|mid: SpecDeviceStorage|
             spec_proc_died(pre, mid, p) && #[trigger] spec_shoot_done(mid, post, p);
         assert(post.sessions == pre.sessions);
     } else {

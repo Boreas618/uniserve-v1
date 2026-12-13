@@ -3,7 +3,6 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 use proto::admin::{NodeUsage, ServingState, UpdateReport};
 use serde::Serialize;
@@ -13,9 +12,6 @@ use tracing::warn;
 use crate::leader::Leader;
 use crate::observation::record::Recorder;
 use crate::observation::{Fields, Kind, Labels};
-
-/// How often the leader samples its gauges: the store's fine bucket width.
-pub(crate) const PERIOD: Duration = Duration::from_secs(1);
 
 /// The label of a `log` event's writer.
 const SOURCE: &str = "source";
@@ -153,7 +149,7 @@ pub(crate) fn watch(leader: &Arc<Leader>, recorder: Recorder, stop: &Cancellatio
         if let Some(leader) = weak.upgrade() {
             sample_deployment(&leader, &recorder);
         }
-        let mut ticks = tokio::time::interval(PERIOD);
+        let mut ticks = tokio::time::interval(recorder.store().fine_width_duration());
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Consume the immediate first tick so storage sampling runs after startup settles.
         ticks.tick().await;
@@ -310,7 +306,12 @@ fn record_storage_reports(recorder: &Recorder, reports: anyhow::Result<Vec<NodeU
                 store.mark_stale(gauge, began, |_| true);
             }
         }
-        Err(error) => warn!("the nodes' storage was not read: {error:#}"),
+        Err(error) => {
+            warn!("the nodes' storage was not read: {error:#}");
+            for gauge in STORAGE_GAUGES {
+                store.mark_stale(gauge, began, |_| true);
+            }
+        }
     }
 }
 
@@ -380,6 +381,8 @@ fn storage(node: &NodeUsage, set: &impl Fn(&str, &Labels, f64)) {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     #[test]

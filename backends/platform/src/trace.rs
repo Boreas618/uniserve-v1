@@ -307,7 +307,7 @@ pub fn check_device_interface() -> crate::Result<()> {
 /// record: a report that is lost, or a reader that starts after the process did (a daemon's next
 /// image), loses nothing the next report states.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Conformance {
+pub struct MonitorStats {
     /// The checker's name: `device_model` for the live ledger over the Verus `DeviceModel`,
     /// `permission_map` for the region permission map over the Verus `PermissionMap`.
     pub checker: &'static str,
@@ -379,9 +379,9 @@ impl RefusalLog {
 /// What each checker of this process's device interface found since the process started: the
 /// region permission map, which is always on, and the live device ledger when the process checks
 /// the device interface. The process's metrics report states it once a period.
-pub fn conformance() -> Vec<Conformance> {
+pub fn conformance() -> Vec<MonitorStats> {
     let (inputs, refusals, refused) = crate::regions::conformance();
-    let permissions = Conformance {
+    let permissions = MonitorStats {
         checker: "permission_map",
         inputs,
         refusals,
@@ -399,7 +399,7 @@ pub fn conformance() -> Vec<Conformance> {
         return vec![permissions];
     };
 
-    let device = Conformance {
+    let device = MonitorStats {
         checker: "device_model",
         inputs: ledger.inputs(),
         refusals: ledger.refusals(),

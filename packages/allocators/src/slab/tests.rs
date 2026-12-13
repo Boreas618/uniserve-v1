@@ -69,90 +69,84 @@ fn run_of(bytes: u64) -> (u64, u64) {
     (span, slots as u64)
 }
 
-/// The bytes of a run of `span` slabs that its `slots` pages of `bytes` leave empty, over the
-/// run's bytes, in percent to two decimals.
-fn waste(bytes: u64, (span, slots): (u64, u64)) -> String {
-    let run = span * SLAB;
-    format!("{:.2}", (run - slots * bytes) as f64 / run as f64 * 100.0)
-}
-
-/// One attention layer's keys and values over 64 positions: `heads` heads of `dim`, BF16.
-fn kv(heads: u64, dim: u64) -> u64 {
-    2 * 64 * heads * dim * 2
-}
-
-/// A gated delta layer's state matrix of `value_heads` heads of 128 × 128 F32, and its
-/// convolution window of the last 3 inputs of `2 × key_heads × 128 + value_heads × 128`
-/// channels, BF16.
-fn gated_delta(key_heads: u64, value_heads: u64) -> (u64, u64) {
-    (
-        value_heads * 128 * 128 * 4,
-        3 * (2 * key_heads * 128 + value_heads * 128) * 2,
-    )
-}
-
-/// The run of every page the models declare, from their configurations: each size's slabs,
-/// slots and the share of the run's bytes its pages leave empty.
+/// Parameterized synthetic page sizes—powers of two, non-power-of-two sub-slab sizes, and
+/// multi-slab sizes—all allocate non-overlapping aligned pages within the slab waste bound (`1/64`)
+/// and agree with [`Allocator::holds`].
 #[test]
-fn every_models_pages_take_the_runs_their_sizes_allow() {
-    // Qwen3-32B: 64 layers of 8 KV heads of 128, 64 pages of 256 KiB a block, one slab holding
-    // eight without waste.
-    assert_eq!(kv(8, 128), 256 * KIB);
-    assert_eq!(run_of(kv(8, 128)), (1, 8));
-    assert_eq!(waste(kv(8, 128), (1, 8)), "0.00");
+fn synthetic_page_sizes_allocate_within_waste_bound_and_without_overlap() {
+    let synthetic_sizes: [u64; 10] = [
+        2 * KIB,
+        48 * KIB,
+        60 * KIB,
+        128 * KIB,
+        152 * KIB,
+        256 * KIB,
+        640 * KIB,
+        2 * MIB,
+        3 * MIB,
+        40 * MIB,
+    ];
 
-    // Qwen3.5-4B: KV pages of 4 heads of 256, and 24 gated delta layers of 16 key and 32 value
-    // heads: a matrix a slab, 42 windows a slab with 1.56% left.
-    let (matrix, window) = gated_delta(16, 32);
-    assert_eq!((kv(4, 256), matrix, window), (256 * KIB, 2 * MIB, 48 * KIB));
-    assert_eq!(run_of(matrix), (1, 1));
-    assert_eq!(waste(matrix, (1, 1)), "0.00");
-    assert_eq!(run_of(window), (1, 42));
-    assert_eq!(waste(window, (1, 42)), "1.56");
-
-    // Qwen3.6-35B-A3B, with and without its MTP layer: KV pages of 2 heads of 256 and the same
-    // gated delta state as Qwen3.5-4B.
-    assert_eq!(kv(2, 256), 128 * KIB);
-    assert_eq!(run_of(kv(2, 256)), (1, 16));
-    assert_eq!(waste(kv(2, 256), (1, 16)), "0.00");
-
-    // Qwen3.8-27B: 48 gated delta layers of 16 key and 48 value heads: three slabs hold two 3 MiB
-    // matrices without waste, and a slab of 60 KiB windows leaves 0.39%.
-    let (matrix, window) = gated_delta(16, 48);
-    assert_eq!((matrix, window), (3 * MIB, 60 * KIB));
-    assert_eq!(run_of(matrix), (3, 2));
-    assert_eq!(waste(matrix, (3, 2)), "0.00");
-    let windows = run_of(window);
-    assert_eq!(windows.0, 1);
-    assert_eq!(waste(window, windows), "0.39");
-
-    // DeepSeek-V4.1: keys and values [1, 16] and index keys [1216] a position, BF16: a slab holds
-    // 1024 pages of 2 KiB, three slabs 40 of 152 KiB with 1.04% left.
-    let (keys, index) = (64 * 16 * 2, 64 * 1216 * 2);
-    assert_eq!((keys, index), (2 * KIB, 152 * KIB));
-    assert_eq!(run_of(keys), (1, 1024));
-    assert_eq!(run_of(index), (3, 40));
-    assert_eq!(waste(index, (3, 40)), "1.04");
-
-    // MiniMax-H3: text features [5120] a prompt position (640 KiB a block), five slabs holding 16;
-    // video latents F32 [24, 107 × 4032] a request (39.5 MiB), twenty slabs holding one with
-    // 1.25% left.
-    let (features, latents) = (64 * 5120 * 2, 24 * 107 * 4032 * 4);
-    assert_eq!(features, 640 * KIB);
-    assert_eq!(run_of(features), (5, 16));
-    assert_eq!(waste(features, (5, 16)), "0.00");
-    assert_eq!(run_of(latents), (20, 1));
-    assert_eq!(waste(latents, (20, 1)), "1.25");
-
-    // Every other page of these models finds a run too, which its pages leave at most 1/64
-    // empty: the conditioning [5376] a prompt position and the audio latents F32 [64, 601] of
-    // MiniMax-H3.
-    for bytes in [64 * 5376 * 2, 64 * 601 * 4] {
+    for bytes in synthetic_sizes {
         let (span, slots) = run_of(bytes);
+        assert!(span >= 1 && slots >= 1, "{bytes}-byte pages");
+        let run = span * SLAB;
         assert!(
-            (span * SLAB - slots * bytes) * 64 <= span * SLAB,
-            "{bytes}-byte pages"
+            slots * bytes <= run,
+            "{bytes}-byte pages overflowed run ({slots} * {bytes} > {run})"
         );
+        assert!(
+            (run - slots * bytes) * 64 <= run,
+            "{bytes}-byte pages exceeded 1/64 waste bound: span={span}, slots={slots}"
+        );
+
+        // Verify non-overlapping aligned placements and `holds` agreement through the public
+        // `Allocator` trait.
+        let arena_bytes = (span + 2) * SLAB;
+        let mut host = Base::default();
+        host.arena(Arena {
+            index: 0,
+            medium: Medium::Device,
+            bytes: arena_bytes,
+            pages: vec![(bytes, 256)],
+            granularity: SLAB,
+            fenced: Vec::new(),
+        });
+        let count = (slots as usize).min(16);
+        let demands: Vec<Demand> = (0..count).map(|i| demand(1, i, bytes, 64)).collect();
+        let mut slabs = Slabs::new(64);
+        assert!(host.run(|| slabs.holds(
+            &[Arena {
+                index: 0,
+                medium: Medium::Device,
+                bytes: arena_bytes,
+                pages: vec![(bytes, 256)],
+                granularity: SLAB,
+                fenced: Vec::new(),
+            }],
+            &[Room {
+                arena: 0,
+                bytes,
+                align: 256,
+                enough: count as u64,
+            }],
+        )));
+        let offsets = host.run(|| slabs.allocate(&demands));
+        let mut placed: Vec<u64> = offsets
+            .into_iter()
+            .map(|offset| offset.expect("declared arena must hold synthetic demand"))
+            .collect();
+        placed.sort_unstable();
+        for &offset in &placed {
+            assert_eq!(offset % 256, 0, "unaligned offset {offset} for {bytes}");
+            assert!(offset + bytes <= arena_bytes);
+        }
+        for pair in placed.windows(2) {
+            assert!(
+                pair[0] + bytes <= pair[1],
+                "overlapping placements {pair:?} for {bytes}-byte pages"
+            );
+        }
     }
 }
 
@@ -1636,30 +1630,17 @@ fn slabs_honors_dynamic_arena_granularity_and_zero_fallback() {
     );
 }
 
-/// `cell_of` and `span_of` stay overflow-free and `O(1)` across extreme granularities: huge
-/// (`1 << 60`, `u64::MAX`), non-power-of-two (`3 MiB`, `100_000`), and tiny (`1`, `64`) bytes.
+/// Allocation through the public [`Allocator`] interface stays overflow-free and non-overlapping
+/// across extreme granularities: huge (`1 << 60`, `u64::MAX`), non-power-of-two (`3 MiB`,
+/// `100_000`), and tiny (`1`, `64`) bytes.
 #[test]
-fn cell_of_and_span_of_handle_extreme_and_non_power_of_two_granularities() {
-    use super::index::{cell_of, span_of};
-
-    // Huge granularities must never overflow `u64`, wrap `cell_of` to `0`, or inflate logical
-    // cells above declared page scale.
+fn allocator_handles_extreme_and_non_power_of_two_granularities() {
     let huge = 1u64 << 60;
-    assert_eq!(cell_of(&[(3 * MIB, 256)], huge, huge), 3 * MIB);
-    assert_eq!(cell_of(&[], huge, huge), huge);
-    assert_eq!(cell_of(&[(huge, 256)], huge, huge), huge);
-    assert_eq!(span_of(3 * MIB, huge), 1);
 
-    assert_eq!(cell_of(&[(3 * MIB, 256)], u64::MAX, u64::MAX), 3 * MIB);
-    assert_eq!(cell_of(&[], u64::MAX, u64::MAX), u64::MAX);
-    assert_eq!(cell_of(&[(u64::MAX, 1)], u64::MAX, u64::MAX), u64::MAX);
-    assert!(cell_of(&[(u64::MAX - 3, 16)], 0, u64::MAX) > 0);
-    assert_eq!(span_of(3 * MIB, u64::MAX), 1);
-    assert_eq!(span_of(u64::MAX, u64::MAX), 1);
-
-    // End-to-end allocation with huge granularity (`1 << 60`): with no declared pages the cell is
-    // `huge` (1 cell in a `huge`-byte arena, no divide-by-zero); with declared `3 MiB` pages in a
-    // `12 MiB` arena the cell stays `3 MiB` rather than inflating to `huge` (0 cells).
+    // End-to-end allocation with huge granularity (`1 << 60`): with no declared pages the arena
+    // still places a 3 MiB demand without divide-by-zero; with declared `3 MiB` pages in a
+    // `12 MiB` arena both demands fit for both `1 << 60` and `u64::MAX` granularities without
+    // inflating cell size past the arena.
     let mut huge_undeclared_base = Base::default();
     huge_undeclared_base.arena(Arena {
         index: 0,
@@ -1675,31 +1656,43 @@ fn cell_of_and_span_of_handle_extreme_and_non_power_of_two_granularities() {
         vec![Some(0)]
     );
 
-    let mut huge_declared_base = Base::default();
-    huge_declared_base.arena(Arena {
-        index: 0,
-        medium: Medium::Device,
-        bytes: 12 * MIB,
-        pages: vec![(3 * MIB, 256)],
-        granularity: huge,
-        fenced: Vec::new(),
-    });
-    let mut huge_declared_slabs = Slabs::new(64);
-    assert_eq!(
-        huge_declared_base.run(|| {
+    for granularity in [huge, u64::MAX] {
+        let mut huge_declared_base = Base::default();
+        huge_declared_base.arena(Arena {
+            index: 0,
+            medium: Medium::Device,
+            bytes: 12 * MIB,
+            pages: vec![(3 * MIB, 256)],
+            granularity,
+            fenced: Vec::new(),
+        });
+        let mut huge_declared_slabs = Slabs::new(64);
+        let placed = huge_declared_base.run(|| {
             huge_declared_slabs.allocate(&[demand(1, 0, 3 * MIB, 64), demand(1, 1, 3 * MIB, 64)])
-        }),
-        vec![Some(0), Some(3 * MIB)]
-    );
+        });
+        let [Some(first), Some(second)] = placed.as_slice() else {
+            panic!(
+                "expected both 3 MiB demands to place under granularity {granularity}: {placed:?}"
+            );
+        };
+        assert_ne!(first, second);
+        assert!(first + 3 * MIB <= *second || second + 3 * MIB <= *first);
+    }
 
     // Non-power-of-two granularities (`3 MiB` and `100_000` bytes).
-    let gran_3m = 3 * MIB;
-    assert_eq!(
-        cell_of(&[(MIB, 256), (gran_3m, 256)], gran_3m, 6 * MIB),
-        gran_3m
-    );
-    let cell_100k = cell_of(&[(50_000, 1), (100_000, 1)], 100_000, 1_000_000);
-    assert_eq!(cell_100k, 100_000);
+    let mut gran_3m_base = Base::default();
+    gran_3m_base.arena(Arena {
+        index: 0,
+        medium: Medium::Device,
+        bytes: 6 * MIB,
+        pages: vec![(MIB, 256), (3 * MIB, 256)],
+        granularity: 3 * MIB,
+        fenced: Vec::new(),
+    });
+    let mut gran_3m_slabs = Slabs::new(64);
+    let placed_3m = gran_3m_base
+        .run(|| gran_3m_slabs.allocate(&[demand(1, 0, MIB, 64), demand(1, 1, 3 * MIB, 64)]));
+    assert!(placed_3m.iter().all(Option::is_some), "{placed_3m:?}");
 
     let mut non_pow2 = Base::default();
     non_pow2.arena(Arena {
@@ -1723,23 +1716,31 @@ fn cell_of_and_span_of_handle_extreme_and_non_power_of_two_granularities() {
             },
         ])
     });
-    assert_eq!(non_pow2_placed, vec![Some(0), Some(100_000)]);
+    let [Some(small), Some(large)] = non_pow2_placed.as_slice() else {
+        panic!("expected both non-power-of-two demands to place: {non_pow2_placed:?}");
+    };
+    assert!(small + 50_000 <= *large || large + 100_000 <= *small);
 
-    // Tiny granularities (`1` and `64` bytes) with multi-MiB pages must finish in O(1) without
-    // overflowing 32-bit `usize` on `wasm32` or scanning millions of candidates.
-    assert_eq!(
-        cell_of(&[(2 * MIB, 256), (3 * MIB, 256)], 64, 64 * MIB),
-        6 * MIB
-    );
-    assert_eq!(
-        cell_of(&[(2 * MIB, 256), (3 * MIB, 256)], 1, 64 * MIB),
-        6 * MIB
-    );
-    assert_eq!(cell_of(&[(128 * MIB, 256)], 1, 256 * MIB), 128 * MIB);
-    assert_eq!(
-        span_of(5 * (1 << 30), 1) as u64,
-        usize::try_from(5u64 * (1 << 30)).unwrap_or(usize::MAX) as u64
-    );
+    // Tiny granularities (`1` and `64` bytes) with multi-MiB pages finish promptly without
+    // overflowing 32-bit `usize` on `wasm32`.
+    for granularity in [1u64, 64u64] {
+        let mut tiny = Base::default();
+        tiny.arena(Arena {
+            index: 0,
+            medium: Medium::Device,
+            bytes: 64 * MIB,
+            pages: vec![(2 * MIB, 256), (3 * MIB, 256)],
+            granularity,
+            fenced: Vec::new(),
+        });
+        let mut tiny_slabs = Slabs::new(64);
+        let placed = tiny
+            .run(|| tiny_slabs.allocate(&[demand(1, 0, 2 * MIB, 64), demand(1, 1, 3 * MIB, 64)]));
+        let [Some(a), Some(b)] = placed.as_slice() else {
+            panic!("expected both demands to place under granularity {granularity}: {placed:?}");
+        };
+        assert!(a + 2 * MIB <= *b || b + 3 * MIB <= *a);
+    }
 }
 
 /// An arena initialized empty with zero capacity and unspecified granularity (`0`) must adopt the

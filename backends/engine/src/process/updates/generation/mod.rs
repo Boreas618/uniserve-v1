@@ -74,9 +74,10 @@ use platform::private::{NvmlPresence, PrivateReservation};
 
 use crate::executor::Route;
 use crate::process::topology::binding::WeightBinding;
+use platform::Background;
 
 /// Runs a job inside one batch boundary of every scheduler, with no batch in flight.
-pub(crate) type Boundary<'a> = &'a dyn Fn(Box<dyn FnOnce() -> Result<()> + Send>) -> Result<()>;
+pub(crate) type Boundary<'a> = &'a dyn Fn(BoundaryJob) -> Result<()>;
 
 /// Gives back the epoch's own KV cache tail until each device (by GPU UUID) has room in its
 /// quota for the bytes there (`EpochLoop::own_room`), its running requests giving way to the
@@ -86,6 +87,10 @@ pub(crate) type OwnRoom<'a> = &'a dyn Fn(BTreeMap<[u8; 16], u64>) -> Result<()>;
 /// Each worker's runners' shapes under a generation's graph options, in the workers' order
 /// ([`Worker::measure`]); empty for a generation of the serving options.
 pub(crate) type Shapes = Vec<Vec<Option<Measured>>>;
+
+/// Work a generation's preparation hands to the batch boundary of every scheduler (module loads
+/// and peer preparation), run there on a thread that holds the background capability.
+pub(crate) type BoundaryJob = Box<dyn FnOnce(&Background) -> Result<()> + Send>;
 
 /// A generation's graph options where they differ from the serving ones: as the daemon states
 /// them, which every peer's process is told with what it measures, and as this process's runners
@@ -224,6 +229,7 @@ fn submit_prepare(
 /// Executes [`ReadyToPrepare`] on the local workers inside a quiescent batch boundary, recording
 /// the instant module loading completed in `loaded_at`.
 fn run_local_prepare(
+    background: &Background,
     workers: &[Arc<Worker>],
     generation: u64,
     compiler: Option<&'static crate::modules::kernels::Compiler>,
@@ -239,7 +245,7 @@ fn run_local_prepare(
             sources,
             recapture,
         } => {
-            let installed = finish_prepared(compiler, prepared)?;
+            let installed = finish_prepared(background, compiler, prepared)?;
             *lock(loaded_at) = Some(Instant::now());
             let nexts = build_nexts(&held, installed, &superseded, generation, sources.as_ref());
             let changes = build_in_place_changes(workers.len(), plan, recapture);
@@ -306,6 +312,7 @@ fn run_local_prepare(
 /// not prepare the generation: what was prepared is given back on every device, and serving is
 /// untouched.
 pub(crate) fn kernels(
+    background: &Background,
     workers: &[Arc<Worker>],
     (generation, options): (u64, Option<&Options>),
     binding: &Arc<WeightBinding>,
@@ -314,7 +321,7 @@ pub(crate) fn kernels(
     (boundary, room): (Boundary<'_>, OwnRoom<'_>),
 ) -> Result<(Option<Arc<ops::compute::Sources>>, bool)> {
     let began = Instant::now();
-    let staged = stage_kernels(workers, (generation, options), binding, markers);
+    let staged = stage_kernels(background, workers, (generation, options), binding, markers);
     let staged_at = began.elapsed();
     let staged = match staged {
         Ok(staged) => staged,
@@ -346,7 +353,7 @@ pub(crate) fn kernels(
         if binding.has_peers() {
             if binding.await_peer_modules(generation)? {
                 let peer_binding = Arc::clone(binding);
-                if let Err(error) = boundary(Box::new(move || {
+                if let Err(error) = boundary(Box::new(move |_| {
                     peer_binding
                         .load_peer_modules(generation)
                         .map_err(anyhow::Error::from)
@@ -361,7 +368,7 @@ pub(crate) fn kernels(
             }
             if binding.await_peer_prepare(generation)? {
                 let peer_binding = Arc::clone(binding);
-                if let Err(error) = boundary(Box::new(move || {
+                if let Err(error) = boundary(Box::new(move |_| {
                     peer_binding
                         .prepare_peer_workers(generation)
                         .map_err(anyhow::Error::from)
@@ -381,7 +388,7 @@ pub(crate) fn kernels(
         if peer_modules.is_none() {
             binding.cancel_peer_prepare(generation, &format!("{error:#}"));
         }
-        if let Err(released) = binding.release_models(generation) {
+        if let Err(released) = binding.release_models(background, generation) {
             tracing::warn!(%released, generation, "a generation's models were not given back");
         }
         error
@@ -416,9 +423,9 @@ pub(crate) fn kernels(
                 let stage_ctx = slot_ctx.clone();
                 let staged_result = peer_modules.stage_and_wait(
                     generation,
-                    Box::new(move || {
+                    Box::new(move |background| {
                         let _slot_guard = stage_ctx.enter();
-                        let loaded = finish_prepared(compiler, prepared)?;
+                        let loaded = finish_prepared(background, compiler, prepared)?;
                         let _ = tx.send(loaded);
                         Ok(())
                     }),
@@ -442,7 +449,7 @@ pub(crate) fn kernels(
                 let (tx, rx) = crossbeam_channel::bounded(1);
                 let peer_binding = peers_need_load.then(|| Arc::clone(binding));
                 let load_ctx = slot_ctx.clone();
-                boundary(Box::new(move || {
+                boundary(Box::new(move |background| {
                     let _slot_guard = load_ctx.enter();
                     let loaded = match peer_binding {
                         Some(peer_binding) => std::thread::scope(|scope| {
@@ -451,14 +458,14 @@ pub(crate) fn kernels(
                                     .load_peer_modules(generation)
                                     .map_err(anyhow::Error::from)
                             });
-                            let local = finish_prepared(compiler, prepared);
+                            let local = finish_prepared(background, compiler, prepared);
                             let peers = peers
                                 .join()
                                 .map_err(|_| anyhow!("loading peer modules panicked"))?;
                             peers?;
                             local
                         })?,
-                        None => finish_prepared(compiler, prepared)?,
+                        None => finish_prepared(background, compiler, prepared)?,
                     };
                     let _ = tx.send(loaded);
                     Ok(())
@@ -470,6 +477,7 @@ pub(crate) fn kernels(
             let nexts = build_nexts(&held, installed, &superseded, generation, sources.as_ref());
             // Off-boundary weight loading, room and regions for the reshaped generation.
             let changes = prepare_shapes(
+                background,
                 workers,
                 binding,
                 peer_modules.map(Arc::as_ref),
@@ -493,7 +501,7 @@ pub(crate) fn kernels(
                         .map_err(|error| given_back(error.into()))?
                     {
                         let peer_binding = Arc::clone(binding);
-                        boundary(Box::new(move || {
+                        boundary(Box::new(move |_| {
                             peer_binding
                                 .load_peer_modules(generation)
                                 .map_err(anyhow::Error::from)
@@ -502,7 +510,7 @@ pub(crate) fn kernels(
                     }
                 }
             }
-            let installed = match finish_prepared(compiler, prepared) {
+            let installed = match finish_prepared(background, compiler, prepared) {
                 Ok(installed) => installed,
                 Err(error) => {
                     if let Some(peer_modules) = peer_modules {
@@ -515,6 +523,7 @@ pub(crate) fn kernels(
             // Off-boundary weight loading, room and regions before joining Phase 2's quiescent
             // boundary.
             let changes = prepare_shapes(
+                background,
                 workers,
                 binding,
                 peer_modules.map(Arc::as_ref),
@@ -532,7 +541,7 @@ pub(crate) fn kernels(
                     .map_err(|error| given_back(error.into()))?
                 {
                     let peer_binding = Arc::clone(binding);
-                    boundary(Box::new(move || {
+                    boundary(Box::new(move |_| {
                         peer_binding
                             .load_peer_modules(generation)
                             .map_err(anyhow::Error::from)
@@ -564,9 +573,16 @@ pub(crate) fn kernels(
     let local_workers = workers.to_vec();
     let local_loaded = Arc::clone(&loaded_at_slot);
     let local_ctx = slot_ctx.clone();
-    let run_prepare: Box<dyn FnOnce() -> Result<()> + Send> = Box::new(move || {
+    let run_prepare: BoundaryJob = Box::new(move |background| {
         let _slot_guard = local_ctx.enter();
-        run_local_prepare(&local_workers, generation, compiler, ready, &local_loaded)
+        run_local_prepare(
+            background,
+            &local_workers,
+            generation,
+            compiler,
+            ready,
+            &local_loaded,
+        )
     });
 
     let prepared_result = if let Some(peer_modules) = peer_modules {
@@ -580,7 +596,7 @@ pub(crate) fn kernels(
             Ok(peers_need_prepare) => {
                 let peer_binding = peers_need_prepare.then(|| Arc::clone(binding));
                 let boundary_ctx = slot_ctx;
-                boundary(Box::new(move || {
+                boundary(Box::new(move |background| {
                     let _slot_guard = boundary_ctx.enter();
                     match peer_binding {
                         Some(peer_binding) => std::thread::scope(|scope| {
@@ -589,14 +605,14 @@ pub(crate) fn kernels(
                                     .prepare_peer_workers(generation)
                                     .map_err(anyhow::Error::from)
                             });
-                            let local = run_prepare();
+                            let local = run_prepare(background);
                             let peers = peers
                                 .join()
                                 .map_err(|_| anyhow!("preparing peer workers panicked"))?;
                             local?;
                             peers
                         }),
-                        None => run_prepare(),
+                        None => run_prepare(background),
                     }
                 }))
             }
@@ -609,7 +625,7 @@ pub(crate) fn kernels(
     };
 
     if let Err(failure) = prepared_result {
-        if let Err(error) = discard(workers, binding, generation) {
+        if let Err(error) = discard(background, workers, binding, generation) {
             tracing::warn!(%error, generation, "a preparation that failed was not given back");
         }
         return Err(given_back(failure));
@@ -648,6 +664,7 @@ struct Staged {
 /// kernel preparation on this process. A model this loaded is held by `binding` for the
 /// generation, which gives it back with the generation.
 fn stage_kernels(
+    background: &Background,
     workers: &[Arc<Worker>],
     (generation, options): (u64, Option<&Options>),
     binding: &WeightBinding,
@@ -656,10 +673,10 @@ fn stage_kernels(
     // A region of a generation before this one that a peer's process could not give back as its
     // rollback was told, since its ranks still addressed it, is given back now.
     binding
-        .release_regions_before(generation)
+        .release_regions_before(background, generation)
         .context("giving back the regions of earlier generations")?;
     binding
-        .release_models_before(generation)
+        .release_models_before(background, generation)
         .context("giving back the models of earlier generations")?;
     let held = serving_kernels(workers)?;
     let launched = launched(workers)?;
@@ -679,6 +696,7 @@ fn stage_kernels(
     let plan = match options {
         None => Plan::Kernels,
         Some(options) if options.reshapes => Plan::Shapes(measure(
+            background,
             workers,
             binding,
             Some(&held),
@@ -688,6 +706,7 @@ fn stage_kernels(
         Some(options) => match sourced(&held, &serving_keys, (generation, options), &sources)? {
             Some(plan) => plan,
             None => match remodel(
+                background,
                 workers,
                 binding,
                 &held,
@@ -696,6 +715,7 @@ fn stage_kernels(
             )? {
                 Some(plan) => plan,
                 None => Plan::Shapes(measure(
+                    background,
                     workers,
                     binding,
                     Some(&held),
@@ -705,7 +725,7 @@ fn stage_kernels(
             },
         },
     };
-    let staged = stage_modules(workers, (&held, &serving_keys), &plan, moved);
+    let staged = stage_modules(background, workers, (&held, &serving_keys), &plan, moved);
     // The modules the serving generations hold for launches the generation no longer makes: the
     // generation is made without them.
     let staged = staged.and_then(|staged| {
@@ -722,7 +742,7 @@ fn stage_kernels(
             .transpose()
     });
     if staged.is_err()
-        && let Err(released) = binding.release_models(generation)
+        && let Err(released) = binding.release_models(background, generation)
     {
         tracing::warn!(%released, generation, "a generation's models were not given back");
     }
@@ -782,7 +802,7 @@ pub(crate) fn same_modules(
 /// generation's kernel sources do not hold.
 fn sourced(
     held: &[Arc<ops::Generation>],
-    entries: &BTreeMap<String, BTreeSet<String>>,
+    entries: &BTreeMap<String, BTreeSet<ops::LaunchKey>>,
     (generation, options): (u64, &Options),
     sources: &Option<Arc<ops::compute::Sources>>,
 ) -> Result<Option<Plan>> {
@@ -829,6 +849,7 @@ fn sourced(
 ///
 /// A model the ranks cannot load, or a forward of it that fails: the model is given back.
 fn remodel(
+    background: &Background,
     workers: &[Arc<Worker>],
     binding: &WeightBinding,
     held: &[Arc<ops::Generation>],
@@ -849,37 +870,38 @@ fn remodel(
             None => Arc::clone(serving),
         })
         .collect();
-    let models = match binding.load_models(workers, generation, &options.runners, &keyed) {
-        Ok(models) => models,
-        Err(error) if crate::modules::kernels::missing_module(&error) => {
-            tracing::info!(
-                generation,
-                %error,
-                "the generation's model open requires an unloaded module: staging it in shapes \
-                 of its own"
-            );
-            return Ok(None);
-        }
-        Err(error) => {
-            return Err(error).context("loading the model the generation serves with");
-        }
-    };
+    let models =
+        match binding.load_models(background, workers, generation, &options.runners, &keyed) {
+            Ok(models) => models,
+            Err(error) if crate::modules::kernels::missing_module(&error) => {
+                tracing::info!(
+                    generation,
+                    %error,
+                    "the generation's model open requires an unloaded module: staging it in shapes \
+                     of its own"
+                );
+                return Ok(None);
+            }
+            Err(error) => {
+                return Err(error).context("loading the model the generation serves with");
+            }
+        };
     // A video pipeline's runners reopen their pipelines in shapes of their own: only a causal
     // language model computes another model's forwards in the serving shapes' graphs.
     if models.iter().flatten().any(|model| model.text().is_none()) {
         drop(models);
         binding
-            .release_models(generation)
+            .release_models(background, generation)
             .context("giving back the model the shapes load again")?;
         return Ok(None);
     }
     // A generation whose probes move, or that CUPTI samples otherwise, captures every bucket
     // again.
     let every = moved || options.recapture;
-    let profiles = match profile(workers, &models, every, sources.as_ref()) {
+    let profiles = match profile(background, workers, &models, every, sources.as_ref()) {
         Ok(profiles) => profiles,
         Err(error) => {
-            if let Err(released) = binding.release_models(generation) {
+            if let Err(released) = binding.release_models(background, generation) {
                 tracing::warn!(%released, generation, "a generation's models were not given back");
             }
             return Err(error);
@@ -901,7 +923,7 @@ fn remodel(
     );
     drop(profiles);
     binding
-        .release_models(generation)
+        .release_models(background, generation)
         .context("giving back the model the shapes load again")?;
     Ok(None)
 }
@@ -914,12 +936,17 @@ type PreparedWorkerModules =
 /// calling thread's [`EpochContext`](crate::process::control::host::EpochContext) (including its
 /// [`ops::SourceScope`] and `DeviceRuntime`) into every spawned child thread so kernel resolution
 /// and model opening never lose their bound slot scope.
-fn map_in_slot<I, R, F>(items: I, panic_label: &str, work: F) -> Result<Vec<R>>
+fn map_in_slot<I, R, F>(
+    background: &Background,
+    items: I,
+    panic_label: &str,
+    work: F,
+) -> Result<Vec<R>>
 where
     I: IntoIterator,
     I::Item: Send,
     R: Send,
-    F: Fn(usize, I::Item) -> Result<R> + Sync,
+    F: Fn(&Background, usize, I::Item) -> Result<R> + Sync,
 {
     let slot_ctx = crate::process::control::host::EpochContext::current();
     std::thread::scope(|scope| {
@@ -928,7 +955,12 @@ where
             .enumerate()
             .map(|(rank, item)| {
                 let work = &work;
-                slot_ctx.spawn_scoped(scope, move || work(rank, item))
+                let slot_ctx = slot_ctx.clone();
+                // Each item's work runs with a capability of its own, admitted as the caller's.
+                background.spawn_in(scope, move |background| {
+                    let _ctx = slot_ctx.enter();
+                    work(background, rank, item)
+                })
             })
             .collect();
         handles
@@ -948,8 +980,12 @@ where
 /// generation changes no kernel: it lacks no module, places the probes where the serving one does,
 /// and changes no shape or model.
 fn stage_modules(
+    background: &Background,
     workers: &[Arc<Worker>],
-    (held, serving_keys): (&[Arc<ops::Generation>], &BTreeMap<String, BTreeSet<String>>),
+    (held, serving_keys): (
+        &[Arc<ops::Generation>],
+        &BTreeMap<String, BTreeSet<ops::LaunchKey>>,
+    ),
     plan: &Plan,
     moved: bool,
 ) -> Result<Option<PreparedWorkerModules>> {
@@ -974,17 +1010,13 @@ fn stage_modules(
     let mut wanted: BTreeSet<builder::Key> = BTreeSet::new();
     for (operator, entries) in &keys {
         for entry in entries {
-            // A registered kernel's call names the path it resolved to, its identity and the
-            // keys of its modules, separated by spaces (`ops::call`).
-            if !entry.contains(' ') {
+            if entry.kernel_id.is_none() {
                 bail!(
                     "the generation launches `{operator}` `{entry}`, which no registered kernel \
                      computes"
                 );
             }
-            for word in entry.split(' ').skip(2) {
-                wanted.insert(builder::Key::parse(word)?);
-            }
+            wanted.extend(entry.module_keys.iter().cloned());
         }
     }
     // A generation of other kernel sources launches the modules of the replaced keys in place of
@@ -1006,9 +1038,10 @@ fn stage_modules(
     // staging devices concurrently so single-flight coalescing shares host work across ranks.
     let compiler = crate::modules::kernels::compiler();
     let prepared = map_in_slot(
+        background,
         workers.iter().zip(held),
         "staging modules",
-        |_rank, (worker, kernels)| {
+        |_, _rank, (worker, kernels)| {
             let lacking: BTreeSet<builder::Key> = wanted
                 .iter()
                 .filter(|key| kernels.module(key).is_none())
@@ -1040,15 +1073,17 @@ fn stage_modules(
 ///
 /// A worker whose profile failed, or that closed.
 pub(crate) fn profile(
+    background: &Background,
     workers: &[Arc<Worker>],
     models: &[Option<Model>],
     moved: bool,
     sources: Option<&Arc<ops::compute::Sources>>,
 ) -> Result<Vec<Vec<Option<Profiled>>>> {
     map_in_slot(
+        background,
         workers.iter().zip(models),
         "profiling runners",
-        |rank, (worker, model)| {
+        |_, rank, (worker, model)| {
             match model {
                 Some(model) => worker.profile(model, moved, sources.cloned()),
                 None => Ok(Vec::new()),
@@ -1066,21 +1101,24 @@ type DeviceModules = Vec<(builder::Key, Arc<ops::Image>)>;
 /// Finishes CUDA loading for every device's [`PreparedModules`] in parallel across devices
 /// (no-op for entries whose modules were already in the process cache).
 fn finish_prepared(
+    background: &Background,
     compiler: Option<&'static crate::modules::kernels::Compiler>,
     prepared: Vec<Option<(platform::DeviceId, crate::modules::kernels::PreparedModules)>>,
 ) -> Result<Vec<DeviceModules>> {
     let Some(compiler) = compiler else {
         return Ok(vec![Vec::new(); prepared.len()]);
     };
-    let finish_one = |device: platform::DeviceId,
+    let finish_one = |background: &Background,
+                      device: platform::DeviceId,
                       staged: crate::modules::kernels::PreparedModules| {
         if !staged.needs_load() {
-            return compiler.finish_load(staged).with_context(|| {
+            return compiler.finish_load(background, &staged).with_context(|| {
                 format!("loading the generation's modules on device {}", device.0)
             });
         }
         let prior = platform::private::process_bytes(device);
         let window = platform::private::MeasuredWindow::enter(
+            background,
             device,
             platform::private::StorageTag::Process,
             prior,
@@ -1092,7 +1130,7 @@ fn finish_prepared(
             )
         })?;
         let loaded = compiler
-            .finish_load(staged)
+            .finish_load(background, &staged)
             .with_context(|| format!("loading the generation's modules on device {}", device.0))?;
         let _ = window.settle().with_context(|| {
             format!(
@@ -1106,14 +1144,44 @@ fn finish_prepared(
         return prepared
             .into_iter()
             .map(|entry| match entry {
-                Some((device, staged)) => finish_one(device, staged),
+                Some((device, staged)) => finish_one(background, device, staged),
                 None => Ok(Vec::new()),
             })
             .collect();
     }
-    map_in_slot(prepared, "loading modules", |_rank, entry| match entry {
-        Some((device, staged)) => finish_one(device, staged),
-        None => Ok(Vec::new()),
+    // Each device loads on a thread of its own, with a capability of its own admitted as this
+    // thread's is, inside this thread's epoch context.
+    let slot_ctx = crate::process::control::host::EpochContext::current();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = prepared
+            .into_iter()
+            .enumerate()
+            .map(|(rank, entry)| {
+                let slot_ctx = slot_ctx.clone();
+                let finish_one = &finish_one;
+                let handle = background.spawn_scoped(
+                    std::thread::Builder::new(),
+                    scope,
+                    move |background| {
+                        let _ctx = slot_ctx.enter();
+                        match entry {
+                            Some((device, staged)) => finish_one(background, device, staged),
+                            None => Ok(Vec::new()),
+                        }
+                    },
+                );
+                (rank, handle)
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|(rank, handle)| {
+                handle
+                    .map_err(|error| anyhow!("starting the module load of worker {rank}: {error}"))?
+                    .join()
+                    .map_err(|_| anyhow!("loading modules for worker {rank} panicked"))?
+            })
+            .collect()
     })
 }
 
@@ -1128,21 +1196,28 @@ fn finish_prepared(
 /// Options a runner cannot serve in place, a model the drafts cannot load, or a worker that
 /// closed.
 pub(crate) fn measure(
+    background: &Background,
     workers: &[Arc<Worker>],
     binding: &WeightBinding,
     held: Option<&[Arc<ops::Generation>]>,
     options: &GraphOptions,
     sources: Option<&Arc<ops::compute::Sources>>,
 ) -> Result<Shapes> {
-    map_in_slot(workers.iter(), "measuring runners", |rank, worker| {
-        let serving = held.and_then(|generations| generations.get(rank));
-        measure_one(worker, binding, serving, options, sources)
-            .with_context(|| format!("measuring the shapes of worker {rank}'s runners"))
-    })
+    map_in_slot(
+        background,
+        workers.iter(),
+        "measuring runners",
+        |background, rank, worker| {
+            let serving = held.and_then(|generations| generations.get(rank));
+            measure_one(background, worker, binding, serving, options, sources)
+                .with_context(|| format!("measuring the shapes of worker {rank}'s runners"))
+        },
+    )
 }
 
 /// One worker's part of [`measure`].
 fn measure_one(
+    background: &Background,
     worker: &Arc<Worker>,
     binding: &WeightBinding,
     serving: Option<&Arc<ops::Generation>>,
@@ -1159,6 +1234,7 @@ fn measure_one(
     });
     let model = binding
         .meta_models(
+            background,
             std::slice::from_ref(worker),
             options,
             keyed.as_ref().map(std::slice::from_ref),
@@ -1188,6 +1264,7 @@ fn measure_one(
 ///
 /// What a worker's sizing refuses.
 fn size(
+    background: &Background,
     workers: &[Arc<Worker>],
     options: &GraphOptions,
     (models, nexts): (
@@ -1196,18 +1273,23 @@ fn size(
     ),
 ) -> Result<Shapes> {
     let work: Vec<_> = workers.iter().zip(models).zip(nexts).collect();
-    map_in_slot(work, "sizing runners", |rank, ((worker, model), next)| {
-        worker
-            .size(options, model.clone(), Arc::clone(next))
-            .with_context(|| format!("sizing the shapes of worker {rank}'s runners"))
-    })
+    map_in_slot(
+        background,
+        work,
+        "sizing runners",
+        |_, rank, ((worker, model), next)| {
+            worker
+                .size(options, model.clone(), Arc::clone(next))
+                .with_context(|| format!("sizing the shapes of worker {rank}'s runners"))
+        },
+    )
 }
 
 /// The keys a generation's devices launch: `serving`'s, and those of every shape of `shapes`.
 fn shaped_keys(
-    serving: &BTreeMap<String, BTreeSet<String>>,
+    serving: &BTreeMap<String, BTreeSet<ops::LaunchKey>>,
     shapes: &Shapes,
-) -> BTreeMap<String, BTreeSet<String>> {
+) -> BTreeMap<String, BTreeSet<ops::LaunchKey>> {
     let mut keys = serving.clone();
     for measured in shapes.iter().flatten().flatten() {
         for record in &measured.keys {
@@ -1234,6 +1316,7 @@ fn shaped_keys(
 /// A model the ranks cannot load or whose forward fails, the room's refusal, or a region or step
 /// pages the device or its quota cannot hold.
 fn prepare_shapes(
+    background: &Background,
     workers: &[Arc<Worker>],
     binding: &WeightBinding,
     peer_modules: Option<&PeerModules>,
@@ -1243,10 +1326,10 @@ fn prepare_shapes(
 ) -> Result<Vec<Change>> {
     let sized = (|| -> Result<_> {
         let models = binding
-            .load_models(workers, generation, &options.runners, nexts)
+            .load_models(background, workers, generation, &options.runners, nexts)
             .context("loading the model the generation serves with")?;
-        let shapes = size(workers, &options.runners, (&models, nexts))?;
-        let needed = own_bytes(workers, &shapes)?;
+        let shapes = size(background, workers, &options.runners, (&models, nexts))?;
+        let needed = own_bytes(background, workers, &shapes)?;
         Ok((models, shapes, needed))
     })();
     let (models, shapes, needed) = match sized {
@@ -1259,8 +1342,16 @@ fn prepare_shapes(
         }
     };
 
-    let mapped = make_room(binding, peer_modules, generation, needed, room)
-        .and_then(|()| regions(workers, binding, generation, options, (&shapes, models)));
+    let mapped = make_room(binding, peer_modules, generation, needed, room).and_then(|()| {
+        regions(
+            background,
+            workers,
+            binding,
+            generation,
+            options,
+            (&shapes, models),
+        )
+    });
     match mapped {
         Ok(reshapes) => Ok(reshapes
             .into_iter()
@@ -1357,6 +1448,7 @@ fn make_room(
 /// A region or step pages the device or its quota cannot hold: the regions mapped and the
 /// storage booked before it are given back.
 fn regions(
+    background: &Background,
     workers: &[Arc<Worker>],
     binding: &WeightBinding,
     generation: u64,
@@ -1400,9 +1492,10 @@ fn regions(
                 let runner = binding
                     .runner_of(worker, shape.region_base)
                     .unwrap_or_else(|| RunnerId(u32::try_from(index).unwrap_or(u32::MAX)));
-                let opened = binding.open_region(worker, runner, generation, shape.peak);
+                let opened =
+                    binding.open_region(background, worker, runner, generation, shape.peak);
                 if let Err(error) = &opened
-                    && let Err(released) = binding.release_regions(generation)
+                    && let Err(released) = binding.release_regions(background, generation)
                 {
                     tracing::warn!(%error, %released, generation, "a region was not given back");
                 }
@@ -1417,7 +1510,7 @@ fn regions(
             };
             let booked = book_pages(worker, shape.pages);
             if let Err(error) = &booked
-                && let Err(released) = binding.release_regions(generation)
+                && let Err(released) = binding.release_regions(background, generation)
             {
                 tracing::warn!(%error, %released, generation, "a region was not given back");
             }
@@ -1429,7 +1522,7 @@ fn regions(
             })?;
             let allocations = book_pages(worker, shape.private);
             if let Err(error) = &allocations
-                && let Err(released) = binding.release_regions(generation)
+                && let Err(released) = binding.release_regions(background, generation)
             {
                 tracing::warn!(%error, %released, generation, "a region was not given back");
             }
@@ -1470,13 +1563,17 @@ fn regions(
 /// # Errors
 ///
 /// The driver's refusal to name a device or its granularity.
-fn own_bytes(workers: &[Arc<Worker>], shapes: &Shapes) -> Result<BTreeMap<[u8; 16], u64>> {
+fn own_bytes(
+    background: &Background,
+    workers: &[Arc<Worker>],
+    shapes: &Shapes,
+) -> Result<BTreeMap<[u8; 16], u64>> {
     let mut needed = BTreeMap::new();
     for (worker, measured) in workers.iter().zip(shapes) {
         let Some(device) = worker.device() else {
             continue;
         };
-        let granularity = platform::PhysicalAllocation::granularity(device)? as u64;
+        let granularity = platform::PhysicalAllocation::granularity(background, device)? as u64;
         let bytes: u64 = measured
             .iter()
             .flatten()
@@ -1519,7 +1616,7 @@ fn launched(workers: &[Arc<Worker>]) -> Result<Vec<Vec<BTreeSet<LaunchRecord>>>>
     workers
         .iter()
         .map(|worker| {
-            let launched = worker.call("reading the kernels the rank launches", |runners| {
+            let launched = worker.call("reading the kernels the rank launches", |_, runners| {
                 Ok(runners
                     .iter()
                     .map(|runner| runner.graphs().keys())
@@ -1533,8 +1630,10 @@ fn launched(workers: &[Arc<Worker>]) -> Result<Vec<Vec<BTreeSet<LaunchRecord>>>>
 /// Every launch entry of `launched` ([`launched`]), by operator: what every device's forwards
 /// launch. A generation of other graph options adds its shapes' entries ([`shaped_keys`]), and
 /// one of another model its profiles'.
-fn by_operator(launched: &[Vec<BTreeSet<LaunchRecord>>]) -> BTreeMap<String, BTreeSet<String>> {
-    let mut keys: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+fn by_operator(
+    launched: &[Vec<BTreeSet<LaunchRecord>>],
+) -> BTreeMap<String, BTreeSet<ops::LaunchKey>> {
+    let mut keys: BTreeMap<String, BTreeSet<ops::LaunchKey>> = BTreeMap::new();
     for record in launched.iter().flatten().flatten() {
         keys.entry(record.operator.clone().into_owned())
             .or_default()
@@ -1672,7 +1771,7 @@ fn serving_kernels(workers: &[Arc<Worker>]) -> Result<Vec<Arc<ops::Generation>>>
     workers
         .iter()
         .map(|worker| {
-            let kernels = worker.call("reading the generation the rank serves", |runners| {
+            let kernels = worker.call("reading the generation the rank serves", |_, runners| {
                 runners
                     .first()
                     .map(|runner| runner.graphs().kernels())
@@ -1715,10 +1814,6 @@ pub(super) fn ended(submitted: Vec<crate::worker::Result<Submission>>, what: &st
 /// Maximum age (in generation numbers) kept for terminal unconsumed `PeerModules` entries so
 /// repeated cancellations or early finishes never grow the map without bound.
 const PEER_MODULES_RETENTION: u64 = 64;
-
-/// Work a peer's preparation thread stages for its operations thread to run inside one of the
-/// scheduler node's batch boundaries.
-type BoundaryWork = Box<dyn FnOnce() -> Result<()> + Send>;
 
 /// The bytes each GPU of this process, by UUID, needs room for in the deployment's quota.
 type Needed = BTreeMap<[u8; 16], u64>;
@@ -2009,9 +2104,9 @@ impl<T> StageTable<T> {
 /// ended, and it raises no quota before the room is made.
 #[derive(Default)]
 pub(crate) struct PeerModules {
-    load: StageTable<BoundaryWork>,
+    load: StageTable<BoundaryJob>,
     room: StageTable<Needed>,
-    prepare: StageTable<BoundaryWork>,
+    prepare: StageTable<BoundaryJob>,
 }
 
 impl PeerModules {
@@ -2046,7 +2141,7 @@ impl PeerModules {
 
     /// Publishes Phase 1 `load` for generation `generation` and waits until the scheduler node
     /// executes it inside a batch boundary (`DataOperation::LoadModules`) or cancels it.
-    pub(crate) fn stage_and_wait(&self, generation: u64, load: BoundaryWork) -> Result<()> {
+    pub(crate) fn stage_and_wait(&self, generation: u64, load: BoundaryJob) -> Result<()> {
         self.load
             .stage_and_wait(generation, load, "loading modules")
     }
@@ -2083,7 +2178,7 @@ impl PeerModules {
     pub(crate) fn stage_prepare_and_wait(
         &self,
         generation: u64,
-        prepare: BoundaryWork,
+        prepare: BoundaryJob,
     ) -> Result<()> {
         self.prepare
             .stage_and_wait(generation, prepare, "preparing workers")
@@ -2096,7 +2191,7 @@ impl PeerModules {
     pub(crate) fn stage_combined_and_wait(
         &self,
         generation: u64,
-        prepare: BoundaryWork,
+        prepare: BoundaryJob,
     ) -> Result<()> {
         // Stage Phase 2 before waking Phase 1 so the scheduler node's immediate `AwaitRoom` and
         // `AwaitPrepare` find their entries ready without extra waiting.
@@ -2120,8 +2215,9 @@ impl PeerModules {
     }
 
     /// Executes Phase 1 staged CUDA module load for `generation`.
-    pub(crate) fn run_load(&self, generation: u64) -> Result<()> {
-        self.load.run(generation, "loading modules", |load| load())
+    pub(crate) fn run_load(&self, background: &Background, generation: u64) -> Result<()> {
+        self.load
+            .run(generation, "loading modules", |load| load(background))
     }
 
     /// Waits on the peer's operations thread until the preparation of `generation` asked for room
@@ -2150,9 +2246,11 @@ impl PeerModules {
 
     /// Executes Phase 2 staged worker preparation (and any combined CUDA module load) for
     /// `generation`.
-    pub(crate) fn run_prepare(&self, generation: u64) -> Result<()> {
+    pub(crate) fn run_prepare(&self, background: &Background, generation: u64) -> Result<()> {
         self.prepare
-            .run(generation, "preparing workers", |prepare| prepare())
+            .run(generation, "preparing workers", |prepare| {
+                prepare(background)
+            })
     }
 
     /// Cancels any pending staged work or room request for `generation`, waking both the

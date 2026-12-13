@@ -1,4 +1,4 @@
-//! Compact 16-plane KV context descriptors (`SourceRows`, `Place`), key commit, fused Q/KV commit,
+//! Compact 16-plane KV context descriptors (`SourceRows`, `KvPlacement`), key commit, fused Q/KV commit,
 //! and compression.
 
 use hlse::compute::{self, Arg, Constant, Grid, Value};
@@ -104,14 +104,14 @@ pub(super) fn shared_stride(planes: &[&Tensor]) -> Result<usize> {
 
 /// What a layer's programs read of the step's place in the context.
 #[derive(Clone, Copy)]
-pub struct Place<'a> {
+pub struct KvPlacement<'a> {
     pub tables: &'a Tensor,
     pub slots: &'a Tensor,
     pub positions: &'a Tensor,
     pub offsets: &'a Tensor,
 }
 
-impl<'a> Place<'a> {
+impl<'a> KvPlacement<'a> {
     pub(super) fn params(&self) -> [Param<'a>; 4] {
         [
             Param::Read("tables_ptr", self.tables),
@@ -167,7 +167,7 @@ pub struct CommitArgs<'a> {
     pub win_plane: &'a mut Tensor,
     pub pool_kv_plane: &'a mut Tensor,
     pub pool_sc_plane: &'a mut Tensor,
-    pub place: Place<'a>,
+    pub place: KvPlacement<'a>,
     pub window: usize,
     pub ratio: usize,
 }
@@ -219,7 +219,7 @@ impl Op for Commit {
             win_plane: win_plane.write()?,
             pool_kv_plane: pool_kv_plane.write()?,
             pool_sc_plane: pool_sc_plane.write()?,
-            place: Place::from_arguments([tables, slots, positions, offsets])?,
+            place: KvPlacement::from_arguments([tables, slots, positions, offsets])?,
             window: window.integer()?,
             ratio: ratio.integer()?,
         })
@@ -274,7 +274,7 @@ pub struct CompressArgs<'a> {
     pub src_plane: &'a mut Tensor,
     pub pool_kv_plane: &'a Tensor,
     pub pool_sc_plane: &'a Tensor,
-    pub place: Place<'a>,
+    pub place: KvPlacement<'a>,
     pub source: SourceRows,
     pub eps: f32,
 }
@@ -338,7 +338,7 @@ impl Op for Compress {
             src_plane: src_plane.write()?,
             pool_kv_plane: pool_kv_plane.read()?,
             pool_sc_plane: pool_sc_plane.read()?,
-            place: Place::from_arguments([tables, slots, positions, offsets])?,
+            place: KvPlacement::from_arguments([tables, slots, positions, offsets])?,
             source: SourceRows::from_arguments([
                 ratio,
                 src_plane_id,
@@ -470,7 +470,7 @@ pub struct SplitQKvNormCommitArgs<'a> {
     pub kv_norm: &'a Tensor,
     pub projections: &'a Tensor,
     pub rotation: Rotation<'a>,
-    pub place: Place<'a>,
+    pub place: KvPlacement<'a>,
     pub window: usize,
     pub ratio: usize,
     pub eps: f32,
@@ -549,7 +549,7 @@ impl Op for SplitQKvNormCommit {
             kv_norm: kv_norm.read()?,
             projections: projections.read()?,
             rotation: Rotation::from_arguments([freq, has_yarn, factor, low, high])?,
-            place: Place::from_arguments([tables, slots, positions, offsets])?,
+            place: KvPlacement::from_arguments([tables, slots, positions, offsets])?,
             window: window.integer()?,
             ratio: ratio.integer()?,
             eps: eps.float()?,

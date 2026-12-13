@@ -135,6 +135,9 @@ type Copies = Vec<ops::InputCopy>;
 pub(super) struct BucketProfile {
     pub(super) table: Option<Arc<Vec<LaunchRecord>>>,
     pub(super) shadow: Option<u64>,
+    /// The most page-locked bytes the comparison of one of the bucket's calls holds at once
+    /// ([`Graphs::comparison_staging`]).
+    pub(super) readback: Option<u64>,
     pub(super) inputs: Option<u64>,
     pub(super) peak: Option<u64>,
 }
@@ -159,6 +162,10 @@ pub struct Profiles {
     /// runner holds zeroed at its region's start for as long as it lives
     /// ([`ops::compute::state`]). A meta profile run consults no plan entry and states none.
     pub(super) state: u64,
+    /// The most bytes of outputs a profiled forward of a bucket returned, each output from an
+    /// [`ALIGNMENT`] boundary as a step's readback lays them out: what one step of the runner
+    /// reads back at most, captured or eager ([`Graphs::outputs_bytes`]).
+    pub(super) outputs: u64,
 }
 
 impl Profiles {
@@ -253,6 +260,20 @@ impl Profiles {
             .unwrap_or(0)
     }
 
+    /// The most page-locked bytes the comparison of one call of any of `buckets` holds at once,
+    /// as their profile runs recorded it ([`Graphs::comparison_staging`]).
+    pub fn readback_bytes_for(&self, buckets: &[Bucket]) -> u64 {
+        buckets
+            .iter()
+            .filter_map(|bucket| {
+                self.buckets
+                    .get(bucket)
+                    .and_then(|profile| profile.readback)
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
     pub(super) fn table(&self, bucket: &Bucket) -> Option<&[LaunchRecord]> {
         self.buckets
             .get(bucket)
@@ -298,13 +319,14 @@ impl Profiles {
         &mut self,
         bucket: &Bucket,
         table: Vec<LaunchRecord>,
-        shadow: u64,
+        (shadow, readback): (u64, u64),
         inputs: u64,
         peak: u64,
     ) {
         let entry = self.buckets.entry(bucket.clone()).or_default();
         entry.table = Some(Arc::new(table));
         entry.shadow = Some(shadow);
+        entry.readback = Some(readback);
         entry.inputs = Some(inputs);
         entry.peak = Some(peak);
     }
@@ -339,6 +361,7 @@ impl Profiles {
 
     pub(super) fn adopt(&mut self, other: &Self) {
         self.peak = self.peak.max(other.peak);
+        self.outputs = self.outputs.max(other.outputs);
         self.input_peak = self.input_peak.max(other.input_peak);
         self.state = self.state.max(other.state);
         self.written_layouts
@@ -350,6 +373,9 @@ impl Profiles {
             }
             if let Some(shadow) = incoming.shadow {
                 entry.shadow = Some(shadow);
+            }
+            if let Some(readback) = incoming.readback {
+                entry.readback = Some(readback);
             }
             if let Some(inputs) = incoming.inputs {
                 entry.inputs = Some(inputs);
@@ -651,8 +677,9 @@ impl Graphs {
     /// forward reads them, then the `inputs` bytes of the runner's input tensors, and the rest
     /// is the allocator's. `values` is the profile run's
     /// [`Graphs::input_peak`], the bytes of host values one replay copies, and `slots` the slots
-    /// its input buffer starts with, which takes one more whenever every slot is still read by a
-    /// replay's copies in flight.
+    /// its input buffer starts with, which takes one more, carved from the rank's page-locked
+    /// reservation, whenever every slot is still read by a replay's copies in flight. Background
+    /// work (`background`), which allocates the slots.
     ///
     /// `region` is the region's lease: every input tensor, every tensor a forward allocates and
     /// every graph captured over them holds it, so the region stays mapped at its address for as
@@ -663,6 +690,7 @@ impl Graphs {
     /// When the region cannot hold the input tensors, or the page-locked input buffer cannot be
     /// allocated.
     pub fn new(
+        background: &platform::Background,
         stream: Stream,
         kernels: Arc<Generation>,
         region: Lease,
@@ -671,26 +699,27 @@ impl Graphs {
         slots: usize,
     ) -> Result<Self> {
         Self::new_with_markers(
+            background,
             stream,
             kernels,
             region,
             (state, inputs),
-            values,
-            slots,
+            (values, slots),
             None,
         )
     }
 
     /// Graphs that capture and replay on `stream` with `kernels`, wired to the slot's range
     /// `markers` (when present) and unregistering `stream` from `markers` when the final owner of
-    /// this serving stream drops.
+    /// this serving stream drops. `(values, slots)` is the input buffer as [`Graphs::new`] takes
+    /// it: the bytes of host values one replay copies and the slots it starts with.
     pub(crate) fn new_with_markers(
+        background: &platform::Background,
         stream: Stream,
         kernels: Arc<Generation>,
         region: Lease,
         (state, inputs): (u64, u64),
-        values: u64,
-        slots: usize,
+        (values, slots): (u64, usize),
         markers: Option<Arc<crate::profiling::markers::Markers>>,
     ) -> Result<Self> {
         let device = stream.device();
@@ -699,7 +728,7 @@ impl Graphs {
         let split = split_region(&region, state, inputs)?;
         zero_state(split.state.as_ref(), &stream)?;
 
-        let buffer = InputBuffer::pinned(device, inputs, values, slots)?;
+        let buffer = InputBuffer::pinned(background, device, inputs, values, slots)?;
         let preparing = Context::meta(Some(addresses(&split.allocator)));
         let stream_owner = markers.as_ref().map(|m| {
             Arc::new(update::StreamGuard::new(
@@ -820,7 +849,7 @@ impl Graphs {
     ///
     /// When the stream, a group's side stream, the page-locked input buffer or the planning walk's
     /// device memory cannot be created.
-    pub fn planning(&self, captured: &[Bucket]) -> Result<Self> {
+    pub fn planning(&self, background: &platform::Background, captured: &[Bucket]) -> Result<Self> {
         let Some(cuda) = &self.device else {
             return self.beside();
         };
@@ -831,9 +860,9 @@ impl Graphs {
         // Planning walks run at least priority so native shape-tuning kernels yield to live
         // serving compute (`serving_priority`).
         let stream = Stream::with_least_priority(cuda.stream.device())?;
-        let buffer = InputBuffer::pinned(cuda.stream.device(), self.inputs, values, 1)?;
+        let buffer = InputBuffer::pinned(background, cuda.stream.device(), self.inputs, values, 1)?;
 
-        let memory = self.planning_region(captured)?;
+        let memory = self.planning_region(background, captured)?;
         let planning = Self::build_cuda(
             cuda.launching.beside(stream.clone())?,
             stream,
@@ -880,7 +909,11 @@ impl Graphs {
     /// # Errors
     ///
     /// Graphs that hold no device, or memory that cannot be allocated.
-    fn planning_region(&self, captured: &[Bucket]) -> Result<Arc<update::PlanningRegion>> {
+    fn planning_region(
+        &self,
+        background: &platform::Background,
+        captured: &[Bucket],
+    ) -> Result<Arc<update::PlanningRegion>> {
         let cuda = self.cuda()?;
         let mut held = cuda.planning.borrow_mut();
         if let Some(region) = held.as_ref() {
@@ -889,6 +922,7 @@ impl Graphs {
 
         let bytes = self.planning_peak(captured);
         let region = Arc::new(update::PlanningRegion::new(
+            background,
             cuda.stream.device(),
             usize::try_from(bytes)
                 .map_err(|_| Error::Invalid("a region past the address space".into()))?,
@@ -924,6 +958,7 @@ impl Graphs {
     /// When the stream's device names no GPU ordinal, or the page-locked input buffer or the
     /// region cannot be allocated.
     pub(crate) fn load_planning(
+        background: &platform::Background,
         stream: Stream,
         kernels: Arc<Generation>,
         inputs: u64,
@@ -939,6 +974,7 @@ impl Graphs {
             None => {
                 let bytes = inputs.next_multiple_of(ALIGNMENT).max(ALIGNMENT);
                 Arc::new(update::PlanningRegion::growing(
+                    background,
                     device,
                     usize::try_from(bytes)
                         .map_err(|_| Error::Invalid("a region past the address space".into()))?,
@@ -948,7 +984,7 @@ impl Graphs {
 
         // The launching context launches nothing: it holds the runner's splits and groups, which
         // each walk's planning context takes, over no memory of its own.
-        let buffer = InputBuffer::pinned(device, inputs, profiles.input_peak, 1)?;
+        let buffer = InputBuffer::pinned(background, device, inputs, profiles.input_peak, 1)?;
         let mut cuda = Self::build_cuda(
             Context::new(
                 ordinal,
@@ -1082,6 +1118,7 @@ impl Graphs {
     /// shape's own planning region cannot be allocated.
     pub fn over(
         &self,
+        background: &platform::Background,
         kernels: Arc<Generation>,
         region: Option<Lease>,
         inputs: u64,
@@ -1102,7 +1139,8 @@ impl Graphs {
             }
         };
         let region = region.unwrap_or_else(|| cuda.region.clone());
-        let buffer = InputBuffer::pinned(cuda.stream.device(), inputs, values, self.slots)?;
+        let buffer =
+            InputBuffer::pinned(background, cuda.stream.device(), inputs, values, self.slots)?;
         let preparing = Context::meta(Some(addresses(&split.allocator)));
         let launching = cuda.launching.over(split.allocator)?;
         launching.set_kernels(Arc::clone(&kernels));
@@ -1123,6 +1161,7 @@ impl Graphs {
         let standing = match held {
             Some(held) => Some(held),
             None if planning > 0 => Some(Arc::new(update::PlanningRegion::new(
+                background,
                 cuda.stream.device(),
                 usize::try_from(planning)
                     .map_err(|_| Error::Invalid("a region past the address space".into()))?,
@@ -1488,15 +1527,10 @@ impl Graphs {
         self.profile_buckets(runner, &buckets)
     }
 
-    /// Controls whether symmetric buffer lookups during profile runs on these graphs' meta profile
-    /// context defer actual heap carving until [`Graphs::take_deferred_profile_symmetric`] and
-    /// [`ops::collective::commit_symmetric`].
-    pub(crate) fn set_defer_profile_symmetric(&self, defer: bool) {
-        self.profile.set_defer_symmetric(defer);
-    }
-
-    /// Drains and returns the deferred symmetric buffer reservations collected during profile runs
-    /// on these graphs' meta profile context.
+    /// Drains and returns the symmetric buffer reservations the profile runs on these graphs'
+    /// meta profile context recorded: a profile run makes no buffer (`ops::collective::symmetric`),
+    /// so its caller, background work, makes them in canonical order
+    /// ([`ops::collective::commit_symmetric`]).
     pub(crate) fn take_deferred_profile_symmetric(
         &self,
     ) -> Vec<ops::collective::DeferredSymmetric> {
@@ -1522,9 +1556,14 @@ impl Graphs {
     /// it writes ([`Graphs::written_layouts`]), whose differences a per-operator comparison
     /// computes.
     fn profile(&self, runner: &dyn Forward, bucket: &Bucket) -> Result<Vec<LaunchRecord>> {
-        self.profile_with(bucket, runner.packages(), || {
-            runner.forward(bucket).map(|_| ())
-        })
+        let table = self.profile_with(bucket, runner.packages(), || {
+            let outputs = runner.forward(bucket)?;
+            let bytes = outputs_bytes(&outputs);
+            let mut state = self.state.borrow_mut();
+            state.profiles.outputs = state.profiles.outputs.max(bytes);
+            Ok(())
+        })?;
+        Ok(table)
     }
 
     /// Profiles `bucket` by running `run` under the meta profile context, which the generation
@@ -1595,6 +1634,7 @@ impl Graphs {
         state.generations.clear();
         state.generations.insert(number, Arc::clone(&serving));
         state.serving = serving;
+        state.refresh_captured_count();
         state.lifecycle = hlse_core::graph_lease::GraphLifecycle::new(number);
         state.profiles = profiles;
     }
@@ -1606,7 +1646,7 @@ impl Graphs {
         &self,
         bucket: &Bucket,
         (table, copies): (&[LaunchRecord], &Copies),
-        (shadow, reached): (u64, u64),
+        (shadow, reached): ((u64, u64), u64),
     ) {
         self.state.borrow_mut().profiles.record(
             bucket,
@@ -1926,12 +1966,60 @@ impl Graphs {
         outputs
     }
 
+    /// The page-locked bytes an eager run asked for `bytes` of staging carves ([`Graphs::run_eager`]):
+    /// at least what any profiled forward of these graphs copies from the host
+    /// ([`Graphs::input_peak`]), in whole [`ALIGNMENT`] units.
+    pub(crate) fn eager_staging(&self, bytes: u64) -> u64 {
+        bytes
+            .max(self.input_peak())
+            .max(ALIGNMENT)
+            .checked_next_multiple_of(ALIGNMENT)
+            .unwrap_or(u64::MAX)
+    }
+
+    /// The host bytes an eager run of `compute` stages ([`Graphs::run_eager`]): `compute` runs
+    /// once under the meta context that states a forward's host values ([`Graphs::prepare_inputs`]),
+    /// which launches and copies nothing, and the bytes are where its last host-to-device copy
+    /// ends, as an eager run lays its copies out in the staging. A measurement of the exact
+    /// request a later eager run of the same shapes makes, which calls no driver.
+    ///
+    /// # Errors
+    ///
+    /// What `compute` refuses.
+    pub(crate) fn eager_inputs<T, E>(
+        &self,
+        packages: Arc<dyn ops::Packages>,
+        compute: impl FnOnce() -> std::result::Result<T, E>,
+    ) -> Result<u64>
+    where
+        Error: From<E>,
+    {
+        let kernels = Arc::clone(&self.state.borrow().serving);
+        self.preparing.set_kernels(kernels);
+        self.preparing.reset();
+        let ran = computing(Some(&self.preparing), packages, compute).map_err(Error::from);
+        let copies = self.preparing.take_input_copies();
+        ran?;
+        Ok(copies
+            .iter()
+            .map(|copy| copy.offset().saturating_add(copy.bytes()))
+            .max()
+            .unwrap_or(0))
+    }
+
     /// Runs an uncaptured closure eagerly under this graph runner's launching context and stream
     /// (falling back to direct execution when these graphs hold no device), with `packages`, the
     /// modules of the model the runner computes with, entered ([`computing`]). Every eager run is
     /// lent a page-locked staging buffer sized to at least `staging_bytes` and [`Graphs::input_peak`]
-    /// (aligned to [`ALIGNMENT`]), sub-allocated from the pinned slab pool in O(1) and protected by a
-    /// stream-ordered event so this call returns asynchronously without synchronizing the stream.
+    /// (aligned to [`ALIGNMENT`]), protected by a stream-ordered event so this call returns
+    /// asynchronously without synchronizing the stream. An eager run is a step's, so the buffer is
+    /// a completed earlier run's or one carved from the page-locked memory the rank reserved for
+    /// its steps ([`platform::PinnedBuffer::carve`]): it calls no driver.
+    ///
+    /// # Errors
+    ///
+    /// What the forward fails with, [`platform::Error::PinnedReserve`] when the reservation holds
+    /// no room for the staging, or the driver's refusal of a launch or an event.
     pub fn run_eager<T, E>(
         &self,
         packages: Arc<dyn ops::Packages>,
@@ -1944,15 +2032,12 @@ impl Graphs {
         let Ok(cuda) = self.cuda() else {
             return computing(None, packages, f).map_err(Error::from);
         };
-        // Reclaim completed staging buffers in O(1) (returning unneeded slices straight back to
-        // the pinned slab pool without `cuMemFreeHost`) and reuse a completed buffer that fits;
-        // when every retained buffer is still in flight on `cuda.stream`, allocate a fresh pinned
-        // buffer without blocking the worker thread.
-        let profiled_floor = usize::try_from(self.input_peak()).unwrap_or(usize::MAX);
-        let staging_bytes = staging_bytes
-            .max(profiled_floor)
-            .max(ALIGNMENT as usize)
-            .next_multiple_of(ALIGNMENT as usize);
+        // Reclaim completed staging buffers (returning unneeded slices straight back to the
+        // reserved pool) and reuse a completed buffer that fits; when every retained buffer is
+        // still in flight on `cuda.stream`, carve a fresh one from the reservation without
+        // blocking the worker thread.
+        let staging_bytes =
+            usize::try_from(self.eager_staging(staging_bytes as u64)).unwrap_or(usize::MAX);
         let mut reused: Option<Arc<platform::PinnedBuffer>> = None;
         {
             let mut staging = self.eager_staging.borrow_mut();
@@ -1972,7 +2057,7 @@ impl Graphs {
         }
         let buf = match reused {
             Some(held) => held,
-            None => Arc::new(platform::PinnedBuffer::new(
+            None => Arc::new(platform::PinnedBuffer::carve(
                 cuda.stream.device(),
                 staging_bytes,
             )?),
@@ -1986,8 +2071,8 @@ impl Graphs {
         cuda.launching.reset();
         let held = self.launch_leases(cuda)?;
         // Protect eager launches inside `run_eager` against concurrent `cuLibraryLoadData` and
-        // stream capture strictly AFTER `PinnedBuffer::new` (which may allocate via `enter_driver_op`)
-        // without consuming `state.align_step` (which belongs to the main step launch).
+        // stream capture without consuming `state.align_step` (which belongs to the main step
+        // launch).
         let _eager_scope =
             platform::driver_gate::GroupHold::enter(platform::driver_gate::GroupMode::Eager);
         let out = computing(Some(&cuda.launching), packages, f).map_err(Error::from);
@@ -2069,10 +2154,20 @@ impl Graphs {
             let counters = held.load.borrow_mut().take();
             *cuda.load.borrow_mut() = counters;
         }
-        let mut held = from.state.borrow_mut();
+        let held = &mut *from.state.borrow_mut();
         held.settle();
+        let ids = &held.ids;
+        let transferred_uses: Vec<(Bucket, u64)> = held
+            .uses
+            .drain()
+            .filter_map(|(bid, count)| ids.get(bid).map(|b| (b.clone(), count)))
+            .collect();
         let mut state = self.state.borrow_mut();
-        state.uses = std::mem::take(&mut held.uses);
+        state.uses.clear();
+        for (bucket, count) in transferred_uses {
+            let bid = state.intern_bucket(&bucket);
+            state.uses.insert(bid, count);
+        }
         state.counts.take_settled_from(&mut held.counts);
     }
 
@@ -2225,6 +2320,7 @@ impl Graphs {
     /// driver refuses a wait.
     pub fn plan(
         &self,
+        background: &platform::Background,
         runner: &dyn Forward,
         bucket: &Bucket,
         kernels: &Arc<Generation>,
@@ -2235,7 +2331,7 @@ impl Graphs {
             ))?,
             None => return Ok(PlanCost::default()),
         };
-        self.walk(runner, bucket, kernels, &region, || {
+        self.walk(background, runner, bucket, kernels, &region, || {
             runner.forward(bucket).map(drop)
         })
     }
@@ -2256,10 +2352,11 @@ impl Graphs {
     /// When the planning region cannot be allocated, or the forward or a plan entry fails.
     pub(crate) fn plan_shadow_bucket(
         &self,
+        background: &platform::Background,
         runner: &dyn Forward,
         bucket: &Bucket,
         kernels: &Arc<Generation>,
-        forward: impl FnOnce() -> Result<()>,
+        forward: impl FnMut() -> Result<()>,
     ) -> Result<PlanCost> {
         let Some(cuda) = &self.device else {
             return Ok(PlanCost::default());
@@ -2271,6 +2368,7 @@ impl Graphs {
                 None => {
                     let bytes = self.inputs.next_multiple_of(ALIGNMENT).max(ALIGNMENT);
                     let region = Arc::new(update::PlanningRegion::growing(
+                        background,
                         cuda.stream.device(),
                         usize::try_from(bytes).map_err(|_| {
                             Error::Invalid("a region past the address space".into())
@@ -2281,19 +2379,47 @@ impl Graphs {
                 }
             }
         };
-        self.walk(runner, bucket, kernels, &region, forward)
+        self.walk(background, runner, bucket, kernels, &region, forward)
     }
 
-    /// One planning walk of `bucket` under `kernels` in `region` ([`Graphs::plan`]): `forward`
+    /// The planning walk of `bucket` under `kernels` in `region` ([`Graphs::plan`]): `forward`
     /// computes the bucket's forward under the walk's planning context. The input tensors these
     /// graphs held before the walk are theirs again after it.
+    ///
+    /// A plan entry that asks a growing region for more scratch than it holds is refused, since
+    /// the walk's forward holds no capability to allocate, and the region records the exact
+    /// bytes asked for ([`update::PlanningRegion::take_wanted`]). This background work then
+    /// grows the region to them and walks the bucket again; every such round grows the region
+    /// past what an entry was refused, so the walks end once no entry asks for more.
     fn walk(
+        &self,
+        background: &platform::Background,
+        runner: &dyn Forward,
+        bucket: &Bucket,
+        kernels: &Arc<Generation>,
+        region: &Arc<update::PlanningRegion>,
+        mut forward: impl FnMut() -> Result<()>,
+    ) -> Result<PlanCost> {
+        loop {
+            let walked = self.walk_once(runner, bucket, kernels, region, &mut forward);
+            let Some(wanted) = region.take_wanted() else {
+                return walked;
+            };
+            // The walk returned its turn once the device passed every run it wrote in the
+            // region, so the growth replaces memory nothing on the device writes.
+            let _turn = service::lock(&region.turn);
+            region.grow(background, wanted)?;
+        }
+    }
+
+    /// One walk of [`Graphs::walk`] in `region` as it stands.
+    fn walk_once(
         &self,
         runner: &dyn Forward,
         bucket: &Bucket,
         kernels: &Arc<Generation>,
         region: &Arc<update::PlanningRegion>,
-        forward: impl FnOnce() -> Result<()>,
+        forward: &mut dyn FnMut() -> Result<()>,
     ) -> Result<PlanCost> {
         let cuda = self.cuda()?;
         let began = std::time::Instant::now();
@@ -2364,6 +2490,7 @@ impl Graphs {
     /// the driver refuses the capture.
     pub fn capture(
         &self,
+        background: &platform::Background,
         runner: &dyn Forward,
         bucket: &Bucket,
         kernels: &Arc<Generation>,
@@ -2372,6 +2499,13 @@ impl Graphs {
         // then known, and the capture is checked against them like any other.
         if !self.state.borrow().profiles.has_table(bucket) {
             self.profile(runner, bucket)?;
+        }
+        // A profile run records the symmetric buffers its forward reaches and makes none; the
+        // captured forward launches over them, so the capture makes what the bucket's profile
+        // runs recorded first, in canonical order.
+        let deferred = self.profile.take_deferred_symmetric();
+        if !deferred.is_empty() {
+            ops::collective::commit_symmetric(background, deferred)?;
         }
 
         let slot = self.fill_slot(|columns| runner.idle_inputs(bucket, columns))?;
@@ -2392,10 +2526,11 @@ impl Graphs {
                 executable: None,
                 costs: Costs::default(),
                 at_first_replay: false,
+                wanted: false,
             });
         };
 
-        self.capture_cuda(cuda, runner, bucket, kernels, slot)
+        self.capture_cuda(background, cuda, runner, bucket, kernels, slot)
     }
 
     /// Records `bucket`'s CUDA graph on `cuda`'s capturing stream, with the launch table, the
@@ -2403,6 +2538,7 @@ impl Graphs {
     /// table against the bucket's profile.
     fn capture_cuda(
         &self,
+        background: &platform::Background,
         cuda: &Cuda,
         runner: &dyn Forward,
         bucket: &Bucket,
@@ -2414,9 +2550,8 @@ impl Graphs {
         cuda.launching.reset();
         cuda.launching.record_launches();
 
-        // The device's backend records the forward's launches on the capturing stream, the
+        // The operator library records the forward's launches on the capturing stream, the
         // launching context's, and takes its graph breaks.
-        let backend = backend(&cuda.stream)?;
         let began = Instant::now();
         let captured = computing(Some(&cuda.launching), runner.packages(), || {
             // The memory trace names the arena views this capture takes by the graph.
@@ -2426,7 +2561,7 @@ impl Graphs {
                 bucket,
                 kernels.number(),
             );
-            capture::capture(&*backend, || {
+            capture::capture(background, || {
                 // A captured forward carries the range markers of the modules it enters and the
                 // probes of the kernels its generation places, which every replay then runs; the
                 // process's markers are a profiler only while the stream captures.
@@ -2449,8 +2584,8 @@ impl Graphs {
 
         self.check_profile(bucket, &table)?;
 
-        // The recording is instantiated at the bucket's first replay ([`Graphs::replay`]), which
-        // states the instantiation's costs.
+        // The recording is instantiated by background work before the bucket replays
+        // ([`Graphs::plan_instantiate`]), which states the instantiation's costs.
         let executable = Executable::new(recording, kernels_of(kernels, &table)?);
         let costs = Costs {
             capture,
@@ -2468,6 +2603,7 @@ impl Graphs {
             executable: Some(executable),
             costs,
             at_first_replay: false,
+            wanted: false,
         })
     }
 
@@ -2595,6 +2731,7 @@ impl Graphs {
     /// [`Self::run_shadow_eager`].
     pub(crate) fn capture_shadow_bucket(
         &self,
+        background: &platform::Background,
         runner: &dyn Forward,
         bucket: &Bucket,
         kernels: Arc<Generation>,
@@ -2615,9 +2752,8 @@ impl Graphs {
         cuda.launching.reset();
         cuda.launching.record_launches();
 
-        let backend = backend(&cuda.stream)?;
         let captured = computing(Some(&cuda.launching), runner.packages(), || {
-            capture::capture(&*backend, capture_fn)
+            capture::capture(background, capture_fn)
         });
         let (table, _, _) = shadowed(cuda.launching.take_launches());
         let copies = cuda.launching.take_input_copies();
@@ -2628,7 +2764,7 @@ impl Graphs {
         released?;
 
         let mut executable = Executable::new(recording, kernels_of(&kernels, &table)?);
-        let _ = executable.refresh()?;
+        let _ = executable.refresh(background)?;
         self.shadow_graphs.borrow_mut().insert(
             key,
             ShadowGraph {
@@ -2670,10 +2806,13 @@ impl Graphs {
     /// synchronizes the sanitizer stream once, and checks sticky device errors.
     pub(crate) fn run_shadow_graphed<T>(
         &self,
+        background: &platform::Background,
         runner: &dyn Forward,
         (bucket, kernels): (&Bucket, Arc<Generation>),
-        fill: impl FnOnce(&mut [u8]) -> Result<()>,
-        prepare_forward: impl FnOnce() -> Result<()>,
+        (fill, prepare_forward): (
+            impl FnOnce(&mut [u8]) -> Result<()>,
+            impl FnOnce() -> Result<()>,
+        ),
         dispatch_launch: impl FnOnce(
             Stream,
             platform::driver_gate::GroupMode,
@@ -2702,10 +2841,10 @@ impl Graphs {
             let mut graphs = self.shadow_graphs.borrow_mut();
             if let Some(graph) = graphs.get_mut(&key) {
                 if let Some(exec) = Arc::get_mut(&mut graph.executable) {
-                    let _ = exec.refresh()?;
+                    let _ = exec.refresh(background)?;
                 } else {
                     let mut cloned = graph.executable.clone_for_instantiation()?;
-                    let _ = cloned.refresh()?;
+                    let _ = cloned.refresh(background)?;
                     graph.executable = Arc::new(cloned);
                 }
             }
@@ -2825,7 +2964,7 @@ impl Graphs {
         runner: &dyn Forward,
         bucket: &Bucket,
         record: bool,
-    ) -> Result<(Vec<LaunchRecord>, Vec<u64>, Copies, u64)> {
+    ) -> Result<MetaForward> {
         context.reset();
         if record {
             context.record_launches();
@@ -2835,7 +2974,7 @@ impl Graphs {
 
         let (table, prints, shadow) = match record {
             true => shadowed(context.take_launches()),
-            false => (Vec::new(), Vec::new(), 0),
+            false => (Vec::new(), Vec::new(), (0, 0)),
         };
         let copies = context.take_input_copies();
         forward?;
@@ -2934,6 +3073,26 @@ impl Graphs {
             profiled.len()
         )))
     }
+}
+
+/// What a meta forward of a bucket states ([`Graphs::meta_forward`]): its launch table, the
+/// fingerprint of each entry, its input copies, and, of its calls compared one at a time, the
+/// most one carves from a shadow region and the most page-locked bytes one's comparison holds.
+type MetaForward = (Vec<LaunchRecord>, Vec<u64>, Copies, (u64, u64));
+
+/// The bytes a step's readback takes for `outputs`: each output's bytes from an [`ALIGNMENT`]
+/// boundary, as the readback lays them out one after another.
+pub(super) fn outputs_bytes(outputs: &[Tensor]) -> u64 {
+    outputs
+        .iter()
+        .map(|output| {
+            output
+                .dtype()
+                .storage_bytes(output.elem_count())
+                .and_then(|bytes| (bytes as u64).checked_next_multiple_of(ALIGNMENT))
+                .unwrap_or(u64::MAX)
+        })
+        .fold(0, u64::saturating_add)
 }
 
 /// Fails with the sticky error of `stream`'s device when one was raised: a kernel that faulted

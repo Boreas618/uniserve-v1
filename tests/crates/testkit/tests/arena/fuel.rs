@@ -8,7 +8,7 @@ use hlse::objects::Scheduler;
 
 use crate::replay::{Model, replay};
 use crate::trace::{self, SEEDS};
-use crate::{ARENA, SLAB, measures};
+use crate::{ARENA, INTERVAL, assert_valid_replay, replayed};
 
 /// The base's answers to the allocator's base functions: the comparison's arena, which holds no
 /// page before the allocator names it.
@@ -35,9 +35,20 @@ impl Scheduler for Host {
 /// registry as a scheduler calls it.
 struct Hosted {
     registry: registry::Registry,
+    /// When true, scale each call's fuel by `items.div_ceil(FETCH_SIZE).max(1)` matching the
+    /// scheduler's production fuel contract (`backends/engine/src/scheduler/allocator.rs`).
+    scale_fuel: bool,
 }
 
 impl Hosted {
+    fn arm_fuel(&mut self, items: usize) {
+        if self.scale_fuel {
+            let budgets = (items as u64).div_ceil(FETCH_SIZE).max(1);
+            self.registry
+                .set_fuel(registry::Budget::SCHEDULE.fuel.saturating_mul(budgets));
+        }
+    }
+
     /// The reply of the call of `method` just made, once the call's lent handles ended.
     fn reply<R>(&mut self, method: u32, reply: registry::Result<R>) -> R {
         self.registry.end_call();
@@ -50,6 +61,7 @@ impl hlse::Checkpointable for Hosted {}
 
 impl Allocator for Hosted {
     fn allocate(&mut self, demands: &[Demand]) -> Vec<Option<u64>> {
+        self.arm_fuel(demands.len());
         let method = abi::allocator::ALLOCATE;
         let reply = self
             .registry
@@ -58,6 +70,7 @@ impl Allocator for Hosted {
     }
 
     fn deallocate(&mut self, pages: &[Page]) {
+        self.arm_fuel(pages.len());
         let method = abi::allocator::DEALLOCATE;
         let reply: registry::Result<()> =
             self.registry
@@ -66,6 +79,7 @@ impl Allocator for Hosted {
     }
 
     fn migrate(&mut self, unplaced: &[Demand]) -> Vec<Move> {
+        self.arm_fuel(unplaced.len());
         let method = abi::allocator::MIGRATE;
         let reply = self
             .registry
@@ -98,10 +112,15 @@ fn the_built_in_allocator_answers_every_call_within_a_schedules_fuel() {
         &trace::shifting(SEEDS[0]),
         &Model::qwen36(),
         ARENA,
-        &mut Hosted { registry },
+        &mut Hosted {
+            registry,
+            scale_fuel: true,
+        },
     );
 
-    assert_eq!(measures_of, measures(SLAB[0]));
+    let native = replayed(SEEDS[0], &mut allocators::slab::Slabs::new(INTERVAL));
+    assert_valid_replay("slab-wasm", SEEDS[0], &measures_of);
+    assert_eq!(measures_of, native);
 }
 
 /// The items a scheduler gives one schedule's fuel for: an allocator call runs within
@@ -162,7 +181,10 @@ fn a_migration_that_empties_no_window_answers_within_its_fuel() {
     };
     let registry = registry::Registry::with_builtins(builtins, None, objects, unbounded)
         .expect("the built-in packages instantiate");
-    let mut hosted = Hosted { registry };
+    let mut hosted = Hosted {
+        registry,
+        scale_fuel: false,
+    };
 
     let demand = |bytes: u64| Demand {
         request: hlse::request::Request::new(hlse::request::RequestId(1), None),

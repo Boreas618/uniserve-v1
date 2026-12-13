@@ -4,7 +4,11 @@
 //! replays, switched to bucket by bucket and whole, and rolled back.
 //!
 //! Every case needs GPU 0; the cases that launch kernels compile their modules through the
-//! tree's compile environment. Run them on a GPU host:
+//! tree's compile environment. A case runs on a thread `platform::background::run` started:
+//! its loads, allocations, captures and instantiations take that thread's capability, and the
+//! thread that captures beside the replays holds one of its own (`Background::spawn_in`). A
+//! replay takes none and replays only an instantiated graph, so a case instantiates the graphs
+//! it installed (`Graphs::instantiate`) before it replays them. Run them on a GPU host:
 //!
 //! ```text
 //! cargo test -p engine --test graphs_device -- --ignored --test-threads 1
@@ -29,7 +33,7 @@ use engine::worker::{Error, Result};
 use ops::Generation;
 use ops::gemm::WeightOrder;
 use ops::{ExpertExchange, ForwardBatch};
-use platform::{DeviceAllocation, Stream};
+use platform::{Background, DeviceAllocation, Stream};
 use storage::runtime::GroupId;
 use tensor::{DType, Device, Tensor};
 
@@ -90,10 +94,12 @@ impl Tiny {
     }
 
     /// The model over weights on the device.
-    fn on_device(stream: &Stream) -> TestResult<Self> {
-        let (table_memory, table) = device::weight(stream, &table_values(), &[VOCABULARY, HIDDEN])?;
-        let (gain_memory, gain) = device::weight(stream, &[0.5; HIDDEN], &[HIDDEN])?;
-        let (head_memory, head) = device::weight(stream, &head_values(), &[VOCABULARY, HIDDEN])?;
+    fn on_device(background: &Background, stream: &Stream) -> TestResult<Self> {
+        let (table_memory, table) =
+            device::weight(background, stream, &table_values(), &[VOCABULARY, HIDDEN])?;
+        let (gain_memory, gain) = device::weight(background, stream, &[0.5; HIDDEN], &[HIDDEN])?;
+        let (head_memory, head) =
+            device::weight(background, stream, &head_values(), &[VOCABULARY, HIDDEN])?;
 
         Ok(Self {
             table,
@@ -399,7 +405,8 @@ struct Bench {
 }
 
 impl Bench {
-    fn open() -> TestResult<Self> {
+    /// The bench, its graphs captured and instantiated with `background` before any step.
+    fn open(background: &Background) -> TestResult<Self> {
         // The profile run states the keys and the peaks before anything touches the device,
         // under the base keyed for it.
         let mut kernels = Kernels::open()?;
@@ -410,18 +417,20 @@ impl Bench {
         };
         profiled.graphs.profile_run(&profiled)?;
 
-        let serving = kernels.generation(1, &profiled.graphs.keys())?;
+        let serving = kernels.generation(background, 1, &profiled.graphs.keys())?;
 
         let stream = Stream::with_least_priority(DEVICE)?;
         let region = std::sync::Arc::new(DeviceAllocation::linear(
+            background,
             DEVICE,
             profiled.graphs.peak() as usize,
         )?);
         let range = region.lease();
 
         let runner = TinyRunner {
-            model: Arc::new(Tiny::on_device(&stream)?),
+            model: Arc::new(Tiny::on_device(background, &stream)?),
             graphs: Graphs::new(
+                background,
                 stream.clone(),
                 Arc::clone(&serving),
                 range,
@@ -435,9 +444,11 @@ impl Bench {
         runner.graphs.adopt_profiles(&profiled.graphs.profiles());
         let mut used = FirstUses::new();
         for bucket in runner.buckets() {
-            let graph = beside(&runner, &bucket, None, &serving, &mut used)?;
+            let graph = beside(background, &runner, &bucket, None, &serving, &mut used)?;
             runner.graphs.install(&bucket, 1, graph)?;
         }
+        // A worker's warm-up ends with the instantiation of every graph it captured.
+        runner.graphs.instantiate(background)?;
 
         Ok(Self {
             runner,
@@ -462,16 +473,23 @@ impl Bench {
 /// planning instance plans it when it launches a native kernel whose first use `used` does
 /// not hold, and the capture instance captures it. `None` for a bucket that keeps its graph.
 fn beside(
+    background: &Background,
     runner: &dyn Runner,
     bucket: &Bucket,
     serving: Option<&Generation>,
     kernels: &Arc<Generation>,
     used: &mut FirstUses,
 ) -> Result<Option<Graph>> {
-    let (capture, planning) = instances(runner)?;
+    let (capture, planning) = instances(background, runner)?;
     let held = serving.and_then(|_| runner.graphs().served_launches(bucket));
     let examination = examined(&*capture, bucket, (held.as_ref(), serving), kernels, used)?;
-    capture_examined(&*capture, &*planning, bucket, examination, kernels)
+    capture_examined(
+        background,
+        (&*capture, &*planning),
+        bucket,
+        examination,
+        kernels,
+    )
 }
 
 /// What a capture thread finds of `bucket` for generation `kernels` beside `serving`, whose graph
@@ -498,18 +516,21 @@ fn examined(
 }
 
 /// The capture and planning instances of `runner`'s forward, as its worker makes them.
-fn instances(runner: &dyn Runner) -> Result<(Box<dyn Forward>, Box<dyn Forward>)> {
+fn instances(
+    background: &Background,
+    runner: &dyn Runner,
+) -> Result<(Box<dyn Forward>, Box<dyn Forward>)> {
     let graphs = runner.graphs();
     Ok((
         runner.capturer(graphs.beside()?)?,
-        runner.capturer(graphs.planning(&runner.buckets())?)?,
+        runner.capturer(graphs.planning(background, &runner.buckets())?)?,
     ))
 }
 
 /// The graph `examination` (whether to capture, whether to plan first) asks of `bucket`.
 fn capture_examined(
-    capture: &dyn Forward,
-    planning: &dyn Forward,
+    background: &Background,
+    (capture, planning): (&dyn Forward, &dyn Forward),
     bucket: &Bucket,
     (capture_it, plan): Examination,
     kernels: &Arc<Generation>,
@@ -518,9 +539,13 @@ fn capture_examined(
         return Ok(None);
     }
     if plan {
-        planning.graphs().plan(planning, bucket, kernels)?;
+        planning
+            .graphs()
+            .plan(background, planning, bucket, kernels)?;
     }
-    let graph = capture.graphs().capture(capture, bucket, kernels)?;
+    let graph = capture
+        .graphs()
+        .capture(background, capture, bucket, kernels)?;
     Ok(Some(graph))
 }
 
@@ -617,88 +642,95 @@ impl Runner for Copies {
 #[test]
 #[ignore = "[hw:gpu1] requires a GPU"]
 fn a_replay_copies_its_columns_and_its_host_values_to_the_device() -> TestResult {
-    let stream = Stream::with_least_priority(DEVICE)?;
-    let region = std::sync::Arc::new(DeviceAllocation::linear(DEVICE, 1 << 20)?);
-    let range = region.lease();
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let stream = Stream::with_least_priority(DEVICE)?;
+        let region = std::sync::Arc::new(DeviceAllocation::linear(background, DEVICE, 1 << 20)?);
+        let range = region.lease();
 
-    // Three slots and five replays: a slot is taken again once the stream passed its copies.
-    let mut runner = Copies {
-        graphs: Graphs::new(
-            stream,
-            Arc::new(engine::modules::meta_generation(1)),
-            range,
-            (0, COLUMN),
-            COLUMN,
-            3,
-        )?,
-        value: Cell::new(0.0),
-    };
-    let bucket = runner.buckets()[0].clone();
-    let graph = beside(
-        &runner,
-        &bucket,
-        None,
-        &Arc::new(engine::modules::meta_generation(1)),
-        &mut FirstUses::new(),
-    )?;
-    runner.graphs.install(&bucket, 1, graph)?;
+        // Three slots and five replays: a slot is taken again once the stream passed its copies.
+        let mut runner = Copies {
+            graphs: Graphs::new(
+                background,
+                stream,
+                Arc::new(engine::modules::meta_generation(1)),
+                range,
+                (0, COLUMN),
+                COLUMN,
+                3,
+            )?,
+            value: Cell::new(0.0),
+        };
+        let bucket = runner.buckets()[0].clone();
+        let graph = beside(
+            background,
+            &runner,
+            &bucket,
+            None,
+            &Arc::new(engine::modules::meta_generation(1)),
+            &mut FirstUses::new(),
+        )?;
+        runner.graphs.install(&bucket, 1, graph)?;
+        runner.graphs.instantiate(background)?;
 
-    // The graph launches no kernel and has one input copy: the host value.
-    assert!(runner.graphs.launch_table(&bucket).unwrap().is_empty());
-    assert_eq!(runner.graphs.input_copies(&bucket).unwrap().len(), 1);
+        // The graph launches no kernel and has one input copy: the host value.
+        assert!(runner.graphs.launch_table(&bucket).unwrap().is_empty());
+        assert_eq!(runner.graphs.input_copies(&bucket).unwrap().len(), 1);
 
-    for step in 0..5_u32 {
-        let ids: Vec<u32> = (0..ROWS as u32).map(|row| 10 * step + row).collect();
-        let prepared = runner.prepare_inputs(&batch(&ids, 100 + step), &tables())?;
-        let outputs = runner.graphs.replay(&prepared)?;
+        for step in 0..5_u32 {
+            let ids: Vec<u32> = (0..ROWS as u32).map(|row| 10 * step + row).collect();
+            let prepared = runner.prepare_inputs(&batch(&ids, 100 + step), &tables())?;
+            let outputs = runner.graphs.replay(&prepared)?;
 
-        runner.graphs.wait()?;
-        let _guard = runner.graphs.enter()?;
-        assert_eq!(outputs[0].to_vec1::<f32>()?, [(100 + step) as f32; ROWS]);
-        assert_eq!(outputs[1].to_vec1::<u32>()?, ids);
-    }
-    Ok(())
+            runner.graphs.wait()?;
+            let _guard = runner.graphs.enter()?;
+            assert_eq!(outputs[0].to_vec1::<f32>()?, [(100 + step) as f32; ROWS]);
+            assert_eq!(outputs[1].to_vec1::<u32>()?, ids);
+        }
+        Ok(())
+    })
 }
 
 #[test]
 #[ignore = "[hw:gpu1] requires a GPU"]
 fn a_replay_computes_what_the_eager_forward_and_the_host_formula_compute() -> TestResult {
-    let mut bench = Bench::open()?;
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let mut bench = Bench::open(background)?;
 
-    // The capture launched the profile run's keys, or it would have been refused; the launch
-    // tables of the two are the same launches.
-    for bucket in bench.runner.buckets() {
-        let captured = bench.runner.graphs.launch_table(&bucket).unwrap();
-        assert!(!captured.is_empty());
-    }
-
-    // Every forward counts each launch of its table under its operator and key, a replay and
-    // an eager forward of one bucket alike.
-    let mut launched = std::collections::BTreeMap::new();
-    bench.runner.graphs.take_kernels();
-    for (ids, bound) in [(vec![3_u32, 7, 11, 2], 32_u32), (vec![5, 9], 48)] {
-        let replayed = bench.step(&ids, bound)?;
-
-        // The same step run eagerly, with no graph.
-        let bucket = bench
-            .runner
-            .prepare_inputs(&batch(&ids, bound), &tables())?;
-        let outputs = bench.runner.graphs.eager(&bench.runner, &bucket)?;
-        let eager = bench.runner.read(&outputs, ids.len())?;
-        assert_eq!(replayed, eager);
-
-        assert!(close(&replayed, &host_logits(&ids, bound)?));
-        for record in bench.runner.graphs.launch_table(&bucket).unwrap() {
-            let launch = proto::report::KernelLaunch {
-                operator: record.operator.into_owned(),
-                kernel: record.key,
-            };
-            *launched.entry(launch).or_insert(0_u64) += 2;
+        // The capture launched the profile run's keys, or it would have been refused; the
+        // launch tables of the two are the same launches.
+        for bucket in bench.runner.buckets() {
+            let captured = bench.runner.graphs.launch_table(&bucket).unwrap();
+            assert!(!captured.is_empty());
         }
-    }
-    assert_eq!(bench.runner.graphs.take_kernels(), launched);
-    assert!(bench.runner.graphs.take_kernels().is_empty());
-    Ok(())
+
+        // Every forward counts each launch of its table under its operator and key, a replay
+        // and an eager forward of one bucket alike.
+        let mut launched = std::collections::BTreeMap::new();
+        bench.runner.graphs.take_kernels();
+        for (ids, bound) in [(vec![3_u32, 7, 11, 2], 32_u32), (vec![5, 9], 48)] {
+            let replayed = bench.step(&ids, bound)?;
+
+            // The same step run eagerly, with no graph.
+            let bucket = bench
+                .runner
+                .prepare_inputs(&batch(&ids, bound), &tables())?;
+            let outputs = bench.runner.graphs.eager(&bench.runner, &bucket)?;
+            let eager = bench.runner.read(&outputs, ids.len())?;
+            assert_eq!(replayed, eager);
+
+            assert!(close(&replayed, &host_logits(&ids, bound)?));
+            for record in bench.runner.graphs.launch_table(&bucket).unwrap() {
+                let launch = proto::report::KernelLaunch {
+                    operator: record.operator.into_owned(),
+                    kernel: record.key.to_string(),
+                };
+                *launched.entry(launch).or_insert(0_u64) += 2;
+            }
+        }
+        assert_eq!(bench.runner.graphs.take_kernels(), launched);
+        assert!(bench.runner.graphs.take_kernels().is_empty());
+        Ok(())
+    })
 }
 
 /// A graph keeps the memory it captured: once its owner let go of the runner's region, the
@@ -707,36 +739,38 @@ fn a_replay_computes_what_the_eager_forward_and_the_host_formula_compute() -> Te
 #[test]
 #[ignore = "[hw:gpu1] requires a GPU"]
 fn a_region_outlives_its_graphs() -> TestResult {
-    let bench = Bench::open()?;
-    let Bench {
-        mut runner,
-        region,
-        stream,
-        ..
-    } = bench;
-    let ids = [3_u32, 7, 11, 2];
-    let bucket = runner.prepare_inputs(&batch(&ids, 32), &tables())?;
-    runner.graphs.replay(&bucket)?;
-    stream.synchronize()?;
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let bench = Bench::open(background)?;
+        let Bench {
+            mut runner,
+            region,
+            stream,
+            ..
+        } = bench;
+        let ids = [3_u32, 7, 11, 2];
+        let bucket = runner.prepare_inputs(&batch(&ids, 32), &tables())?;
+        runner.graphs.replay(&bucket)?;
+        stream.synchronize()?;
 
-    // The owner lets go of the region; the graphs and the tensors over it hold its lease.
-    let weak = std::sync::Arc::downgrade(&region);
-    drop(region);
-    platform::reclaim::flush()?;
-    assert!(weak.upgrade().is_some());
+        // The owner lets go of the region; the graphs and the tensors over it hold its lease.
+        let weak = std::sync::Arc::downgrade(&region);
+        drop(region);
+        platform::reclaim::flush(background)?;
+        assert!(weak.upgrade().is_some());
 
-    // The graphs are dropped: once the device passed their last replay, their leases return
-    // and the region is freed. (That the return waits for the replay is the recording's own
-    // test, `ops/tests/lease.rs`.)
-    let bucket = runner.prepare_inputs(&batch(&ids, 32), &tables())?;
-    runner.graphs.replay(&bucket)?;
-    drop(runner);
+        // The graphs are dropped: once the device passed their last replay, their leases return
+        // and the region is freed. (That the return waits for the replay is the recording's own
+        // test, `ops/tests/lease.rs`.)
+        let bucket = runner.prepare_inputs(&batch(&ids, 32), &tables())?;
+        runner.graphs.replay(&bucket)?;
+        drop(runner);
 
-    // Once the device passed the replay, the graphs' leases return and the region is freed.
-    stream.synchronize()?;
-    platform::reclaim::flush()?;
-    assert!(weak.upgrade().is_none());
-    Ok(())
+        // Once the device passed the replay, the graphs' leases return and the region is freed.
+        stream.synchronize()?;
+        platform::reclaim::flush(background)?;
+        assert!(weak.upgrade().is_none());
+        Ok(())
+    })
 }
 
 /// A generation of the same modules loaded again holds other kernels under every key: every
@@ -747,104 +781,122 @@ fn a_region_outlives_its_graphs() -> TestResult {
 #[ignore = "[hw:gpu1] requires a GPU"]
 fn a_generation_is_captured_beside_the_steps_switched_bucket_by_bucket_and_rolled_back()
 -> TestResult {
-    let mut bench = Bench::open()?;
-    let ids = [4_u32, 8, 15, 16];
-    let served = bench.step(&ids, 24)?;
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let mut bench = Bench::open(background)?;
+        let ids = [4_u32, 8, 15, 16];
+        let served = bench.step(&ids, 24)?;
 
-    let keys = bench.runner.graphs.keys();
-    let next = bench.kernels.generation(2, &keys)?;
-    let buckets = bench
-        .runner
-        .graphs
-        .prepare(bench.runner.buckets(), Arc::clone(&next))?;
-    assert_eq!(buckets.len(), 2);
+        let keys = bench.runner.graphs.keys();
+        let next = bench.kernels.generation(background, 2, &keys)?;
+        let buckets = bench
+            .runner
+            .graphs
+            .prepare(bench.runner.buckets(), Arc::clone(&next))?;
+        assert_eq!(buckets.len(), 2);
 
-    // The capture thread's work, on a thread of its own, while this one replays steps.
-    let (capture, planning) = instances(&bench.runner)?;
-    let held: Vec<_> = buckets
-        .iter()
-        .map(|bucket| bench.runner.graphs.served_launches(bucket))
-        .collect();
-    let serving = Arc::clone(&bench.serving);
-    // The capture thread holds the device's record of first uses while it captures.
-    let mut used = std::mem::take(&mut bench.used);
-    let (buckets_ref, held, next_ref, used_ref) = (&buckets, &held, &next, &mut used);
-    let captured = std::thread::scope(|scope| -> TestResult<Vec<(Examination, Option<Graph>)>> {
-        // The instances move to the capture thread, as a worker's do.
-        let thread = scope.spawn(move || -> Result<Vec<(Examination, Option<Graph>)>> {
-            let context = platform::PrimaryContext::retain(DEVICE)?;
-            let _current = context.enter()?;
+        // The capture thread's work, on a thread of its own with a capability of its own, while
+        // this one replays steps.
+        let (capture, planning) = instances(background, &bench.runner)?;
+        let held: Vec<_> = buckets
+            .iter()
+            .map(|bucket| bench.runner.graphs.served_launches(bucket))
+            .collect();
+        let serving = Arc::clone(&bench.serving);
+        // The capture thread holds the device's record of first uses while it captures.
+        let mut used = std::mem::take(&mut bench.used);
+        let (buckets_ref, held, next_ref, used_ref) = (&buckets, &held, &next, &mut used);
+        let captured =
+            std::thread::scope(|scope| -> TestResult<Vec<(Examination, Option<Graph>)>> {
+                // The instances move to the capture thread, as a worker's do.
+                let thread = background.spawn_in(
+                    scope,
+                    move |background| -> Result<Vec<(Examination, Option<Graph>)>> {
+                        let context = platform::PrimaryContext::retain(DEVICE)?;
+                        let _current = context.enter()?;
 
-            let mut graphs = Vec::new();
-            for (bucket, held) in buckets_ref.iter().zip(held) {
-                let examination = examined(
-                    &*capture,
-                    bucket,
-                    (held.as_ref(), Some(&serving)),
-                    next_ref,
-                    used_ref,
-                )?;
-                let graph = capture_examined(&*capture, &*planning, bucket, examination, next_ref)?;
-                graphs.push((examination, graph));
-            }
-            Ok(graphs)
-        });
+                        let mut graphs = Vec::new();
+                        for (bucket, held) in buckets_ref.iter().zip(held) {
+                            let examination = examined(
+                                &*capture,
+                                bucket,
+                                (held.as_ref(), Some(&serving)),
+                                next_ref,
+                                used_ref,
+                            )?;
+                            let graph = capture_examined(
+                                background,
+                                (&*capture, &*planning),
+                                bucket,
+                                examination,
+                                next_ref,
+                            )?;
+                            graphs.push((examination, graph));
+                        }
+                        Ok(graphs)
+                    },
+                );
 
-        while !thread.is_finished() {
-            assert_eq!(bench.step(&ids, 24)?, served);
+                while !thread.is_finished() {
+                    assert_eq!(bench.step(&ids, 24)?, served);
+                }
+                Ok(thread.join().expect("the capture thread")?)
+            })?;
+
+        bench.used = used;
+        for (index, (bucket, (examination, graph))) in buckets.iter().zip(captured).enumerate() {
+            assert_eq!(examination, (true, index == 0), "{bucket}");
+            bench.runner.graphs.install(bucket, 2, graph)?;
         }
-        Ok(thread.join().expect("the capture thread")?)
-    })?;
+        // The new graphs are instantiated before a step replays them, as the capture thread
+        // instantiates them beside serving.
+        bench.runner.graphs.instantiate(background)?;
 
-    bench.used = used;
-    for (index, (bucket, (examination, graph))) in buckets.iter().zip(captured).enumerate() {
-        assert_eq!(examination, (true, index == 0), "{bucket}");
-        bench.runner.graphs.install(bucket, 2, graph)?;
-    }
+        // One bucket switches ahead of the other: a step stamped with the new generation
+        // replays its new graph, and computes what the kept one computed.
+        let large = Bucket::step(
+            "decode",
+            engine::batch::StepMode::DECODE_GREEDY,
+            ROWS as u32,
+            ROWS as u32,
+        );
+        bench.runner.graphs.switch_buckets(2, &[large])?;
+        bench.runner.graphs.stamp(2);
+        assert_eq!(bench.step(&ids, 24)?, served);
+        assert_eq!(bench.step(&ids[..2], 24)?, served[..2]);
 
-    // One bucket switches ahead of the other: a step stamped with the new generation replays
-    // its new graph, and computes what the kept one computed.
-    let large = Bucket::step(
-        "decode",
-        engine::batch::StepMode::DECODE_GREEDY,
-        ROWS as u32,
-        ROWS as u32,
-    );
-    bench.runner.graphs.switch_buckets(2, &[large])?;
-    bench.runner.graphs.stamp(2);
-    assert_eq!(bench.step(&ids, 24)?, served);
-    assert_eq!(bench.step(&ids[..2], 24)?, served[..2]);
+        // Whole, then rolled back: the kept graphs serve again.
+        bench.runner.graphs.switch(2)?;
+        assert_eq!(bench.runner.graphs.generation(), 2);
+        assert_eq!(bench.step(&ids, 24)?, served);
+        bench.runner.graphs.rollback(2)?;
+        bench.runner.graphs.stamp(1);
+        assert_eq!(bench.runner.graphs.generation(), 1);
+        assert_eq!(bench.step(&ids, 24)?, served);
 
-    // Whole, then rolled back: the kept graphs serve again.
-    bench.runner.graphs.switch(2)?;
-    assert_eq!(bench.runner.graphs.generation(), 2);
-    assert_eq!(bench.step(&ids, 24)?, served);
-    bench.runner.graphs.rollback(2)?;
-    bench.runner.graphs.stamp(1);
-    assert_eq!(bench.runner.graphs.generation(), 1);
-    assert_eq!(bench.step(&ids, 24)?, served);
-
-    // The next update is committed: the replaced graphs go and the new ones serve.
-    let again = bench.kernels.generation(3, &keys)?;
-    for bucket in bench
-        .runner
-        .graphs
-        .prepare(bench.runner.buckets(), Arc::clone(&again))?
-    {
-        let graph = beside(
-            &bench.runner,
-            &bucket,
-            Some(&bench.serving),
-            &again,
-            &mut bench.used,
-        )?;
-        bench.runner.graphs.install(&bucket, 3, graph)?;
-    }
-    bench.runner.graphs.switch(3)?;
-    bench.runner.graphs.stamp(3);
-    bench.runner.graphs.commit(3)?;
-    assert_eq!(bench.step(&ids, 24)?, served);
-    Ok(())
+        // The next update is committed: the replaced graphs go and the new ones serve.
+        let again = bench.kernels.generation(background, 3, &keys)?;
+        for bucket in bench
+            .runner
+            .graphs
+            .prepare(bench.runner.buckets(), Arc::clone(&again))?
+        {
+            let graph = beside(
+                background,
+                &bench.runner,
+                &bucket,
+                Some(&bench.serving),
+                &again,
+                &mut bench.used,
+            )?;
+            bench.runner.graphs.install(&bucket, 3, graph)?;
+        }
+        bench.runner.graphs.instantiate(background)?;
+        bench.runner.graphs.switch(3)?;
+        bench.runner.graphs.stamp(3);
+        bench.runner.graphs.commit(3)?;
+        assert_eq!(bench.step(&ids, 24)?, served);
+        Ok(())
+    })
 }
 
 /// A generation that adds a bucket under the serving kernels: the new bucket runs the product's
@@ -855,37 +907,45 @@ fn a_generation_is_captured_beside_the_steps_switched_bucket_by_bucket_and_rolle
 #[test]
 #[ignore = "[hw:gpu1] requires a GPU"]
 fn a_generation_captures_a_bucket_it_adds_without_a_planning_walk() -> TestResult {
-    let mut bench = Bench::open()?;
-    let next = Arc::new(bench.serving.next(2));
-    let added = Bucket::step("decode", engine::batch::StepMode::DECODE_GREEDY, 3, 3);
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let mut bench = Bench::open(background)?;
+        let next = Arc::new(bench.serving.next(2));
+        let added = Bucket::step("decode", engine::batch::StepMode::DECODE_GREEDY, 3, 3);
 
-    let (capture, planning) = instances(&bench.runner)?;
-    let examination = examined(
-        &*capture,
-        &added,
-        (None, Some(&bench.serving)),
-        &next,
-        &mut bench.used,
-    )?;
-    assert_eq!(examination, (true, false));
-    let graph = capture_examined(&*capture, &*planning, &added, examination, &next)?;
-    assert!(graph.is_some());
+        let (capture, planning) = instances(background, &bench.runner)?;
+        let examination = examined(
+            &*capture,
+            &added,
+            (None, Some(&bench.serving)),
+            &next,
+            &mut bench.used,
+        )?;
+        assert_eq!(examination, (true, false));
+        let graph = capture_examined(
+            background,
+            (&*capture, &*planning),
+            &added,
+            examination,
+            &next,
+        )?;
+        assert!(graph.is_some());
 
-    // A bucket the serving generation captured, of unchanged launches and kernels, is kept.
-    let kept = Bucket::step(
-        "decode",
-        engine::batch::StepMode::DECODE_GREEDY,
-        ROWS as u32,
-        ROWS as u32,
-    );
-    let held = bench.runner.graphs.served_launches(&kept);
-    let examination = examined(
-        &*capture,
-        &kept,
-        (held.as_ref(), Some(&bench.serving)),
-        &next,
-        &mut bench.used,
-    )?;
-    assert_eq!(examination, (false, false));
-    Ok(())
+        // A bucket the serving generation captured, of unchanged launches and kernels, is kept.
+        let kept = Bucket::step(
+            "decode",
+            engine::batch::StepMode::DECODE_GREEDY,
+            ROWS as u32,
+            ROWS as u32,
+        );
+        let held = bench.runner.graphs.served_launches(&kept);
+        let examination = examined(
+            &*capture,
+            &kept,
+            (held.as_ref(), Some(&bench.serving)),
+            &next,
+            &mut bench.used,
+        )?;
+        assert_eq!(examination, (false, false));
+        Ok(())
+    })
 }

@@ -59,7 +59,6 @@ another verified it.
 
 from __future__ import annotations
 
-import ast
 import concurrent.futures
 import dataclasses
 import fcntl
@@ -342,117 +341,26 @@ def _pin(name: str, stated: dict[str, Any], machine: str) -> Pin | None:
     """The pin a data file states for ``machine``, or ``None`` when it states
     its files per machine and none for this one.
     """  # noqa: D205
-    listing = f"{name}.sha256"
+    published_manifest = stated.get("manifest")
+    listing = "" if published_manifest is not None else f"{name}.sha256"
     machines = stated.get("machine")
     if machines is not None:
         if machine not in machines:
             return None
         stated = {**stated, **machines[machine]}
-        listing = f"{name}.{machine}.sha256"
+        if published_manifest is None:
+            listing = f"{name}.{machine}.sha256"
     return Pin(
         name=name,
         sha256=stated["sha256"],
         origin=_origin(stated["origin"]),
-        manifest=stated.get("manifest"),
+        manifest=published_manifest,
         packages=tuple(stated.get("packages", ())),
         listing=listing,
         include=tuple(stated.get("include", ())),
         library=stated.get("library"),
         compile=dict(stated.get("compile", {})),
     )
-
-
-def _ast_string_value(expr: ast.expr | None) -> str | None:
-    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
-        return expr.value
-    # Extract the static default from `os.environ.get("ENV_VAR", "default")`
-    # without consulting the host environment so pinned metadata stays pure.
-    if (
-        isinstance(expr, ast.Call)
-        and isinstance(expr.func, ast.Attribute)
-        and expr.func.attr == "get"
-        and len(expr.args) == 2
-        and isinstance(expr.args[0], ast.Constant)
-        and isinstance(expr.args[0].value, str)
-        and isinstance(expr.args[1], ast.Constant)
-        and isinstance(expr.args[1].value, str)
-    ):
-        return expr.args[1].value
-    return None
-
-
-def _ast_string_constants(
-    source: Path, class_name: str | None = None
-) -> dict[str, str]:
-    """Read top-level or class-level string constants from a Python file.
-
-    Uses AST parsing to avoid importing modules (such as ``flashinfer``) whose
-    top-level package pulls in runtime dependencies outside the minimal compile
-    environment.
-    """
-    tree = ast.parse(source.read_text(), filename=str(source))
-    nodes = tree.body
-    if class_name is not None:
-        nodes = []
-        for item in tree.body:
-            if isinstance(item, ast.ClassDef) and item.name == class_name:
-                nodes = item.body
-                break
-    values: dict[str, str] = {}
-    for stmt in nodes:
-        name: str | None = None
-        value: ast.expr | None = None
-        if isinstance(stmt, ast.AnnAssign) and isinstance(
-            stmt.target, ast.Name
-        ):
-            name, value = stmt.target.id, stmt.value
-        elif (
-            isinstance(stmt, ast.Assign)
-            and len(stmt.targets) == 1
-            and isinstance(stmt.targets[0], ast.Name)
-        ):
-            name, value = stmt.targets[0].id, stmt.value
-        resolved = _ast_string_value(value)
-        if name is not None and resolved is not None:
-            values[name] = resolved
-    return values
-
-
-def _flashinfer_trtllm_pins() -> dict[str, Pin]:
-    """Resolve trtllm-gen artifact pins from locked ``flashinfer-python``."""
-    artifacts = installed("flashinfer-python", "flashinfer/artifacts.py")
-    loader = installed("flashinfer-python", "flashinfer/jit/cubin_loader.py")
-    repo = _ast_string_constants(loader).get("FLASHINFER_CUBINS_REPOSITORY")
-    if not repo:
-        raise FetchError(
-            f"{loader} does not define FLASHINFER_CUBINS_REPOSITORY"
-        )
-    if not repo.endswith("/"):
-        repo += "/"
-    paths = _ast_string_constants(artifacts, "ArtifactPath")
-    hashes = _ast_string_constants(artifacts, "CheckSumHash")
-    resolved: dict[str, Pin] = {}
-    for pin_name, attr in (
-        ("trtllm-gen-fmha", "TRTLLM_GEN_FMHA"),
-        ("trtllm-gen-bmm", "TRTLLM_GEN_BMM"),
-    ):
-        rel = paths.get(attr)
-        digest = hashes.get(attr)
-        if not rel or not digest:
-            raise FetchError(
-                f"{artifacts} does not define ArtifactPath.{attr} / "
-                f"CheckSumHash.{attr}"
-            )
-        base = repo + rel.lstrip("/")
-        if not base.endswith("/"):
-            base += "/"
-        resolved[pin_name] = Pin(
-            name=pin_name,
-            sha256=digest,
-            origin=Files(base),
-            manifest="checksums.txt",
-        )
-    return resolved
 
 
 @functools.cache
@@ -462,9 +370,7 @@ def pins() -> dict[str, Pin]:
         name: _pin(name, stated, platform.machine())
         for name, stated in _declared().items()
     }
-    resolved = {name: one for name, one in found.items() if one is not None}
-    resolved.update(_flashinfer_trtllm_pins())
-    return resolved
+    return {name: one for name, one in found.items() if one is not None}
 
 
 def pin(name: str) -> Pin:

@@ -12,7 +12,7 @@ pub(crate) mod device {
     use ::storage::protocol::Location;
     use ::storage::runtime::{Completion, Lender, OwnerId, Request};
     use ::storage::{Claim, Claimant, Sharing};
-    use platform::{DeviceAllocation, DeviceId};
+    use platform::{Background, DeviceAllocation, DeviceId};
 
     use crate::server::{
         Running, engine_head, key, memfd, peer_head, scope, tensor, transfer_child,
@@ -86,6 +86,7 @@ pub(crate) mod device {
 
     /// Places rank `number` of `group` on `gpu` at the server on `socket`.
     fn device_rank(
+        background: &Background,
         socket: &Path,
         claim: Claim,
         (group, number, memory, part): (&str, u32, &str, u32),
@@ -95,10 +96,11 @@ pub(crate) mod device {
         let mut client = rank(socket, group, number, claim);
         // A retained allocation is a whole number of the device's multiples of the allocation
         // granularity; the units lie at its start.
-        let granularity = DeviceAllocation::granularity(gpu).unwrap();
+        let granularity = DeviceAllocation::granularity(background, gpu).unwrap();
         let bytes = (kv_bytes() as usize).div_ceil(granularity) * granularity;
         let name = 40 + number as u8 + if group == "decode" { 10 } else { 0 };
         let storage = publish_device(
+            background,
             &mut client,
             vec![whole(
                 tensor(key(name), "kv", 0, 0, Sharing::Private),
@@ -133,9 +135,9 @@ pub(crate) mod device {
 
     /// Whether the decode ranks' GPU storage holds the two pages in `units`, each rank its own
     /// head, with the planes' flags set.
-    fn assert_imported(decode: &[&DeviceRank], units: &[u32]) {
+    fn assert_imported(background: &Background, decode: &[&DeviceRank], units: &[u32]) {
         for (head, rank) in decode.iter().enumerate() {
-            let held = device_bytes(rank.storage.device());
+            let held = device_bytes(background, rank.storage.device());
             assert_eq!(
                 held[..kv_bytes() as usize],
                 pages(units, (head as u32, 1)),
@@ -164,14 +166,14 @@ pub(crate) mod device {
     /// Two replicas of one engine on one server: the prefill rank on the first GPU, the two
     /// decode ranks on the next two. The decode scheduler imports the two pages the prefill
     /// scheduler lent on this host's Transfer Server.
-    fn on_one_host() {
-        import_on_one_host(&gpu_server(&[], None));
+    fn on_one_host(background: &Background) {
+        import_on_one_host(background, &gpu_server(&[], None));
     }
 
     /// The scenario of [`on_one_host`] on `server`, whose Transfer Server copies on the GPUs the
     /// driver shows; the trace's case replays it (`super::super::trace`). The import ends the
     /// lend: another import of it fails at once.
-    pub(crate) fn import_on_one_host(server: &Running) {
+    pub(crate) fn import_on_one_host(background: &Background, server: &Running) {
         let [first, second, third] = gpus::<3>();
         let claim = peer_head(&server.socket)
             .claim(
@@ -182,6 +184,7 @@ pub(crate) mod device {
             )
             .unwrap();
         let prefill = device_rank(
+            background,
             &server.socket,
             claim,
             ("prefill", 0, "gpu0", 0),
@@ -190,6 +193,7 @@ pub(crate) mod device {
         );
         let decode = [
             device_rank(
+                background,
                 &server.socket,
                 claim,
                 ("decode", 1, "gpu1", 0),
@@ -197,6 +201,7 @@ pub(crate) mod device {
                 (0, 1),
             ),
             device_rank(
+                background,
                 &server.socket,
                 claim,
                 ("decode", 2, "gpu1", 1),
@@ -209,10 +214,14 @@ pub(crate) mod device {
         let (opened, descriptors) = engine.open_pool(layout(0)).unwrap();
         let mut schedulers = Scheduler::all(&opened, descriptors);
         let lender = lend_two_pages(&mut schedulers, &opened, |units| {
-            upload(prefill.storage.device(), &pages(units, (0, HEADS)));
+            upload(
+                background,
+                prefill.storage.device(),
+                &pages(units, (0, HEADS)),
+            );
         });
         let units = imported_units(schedulers[1].ask(import(lender.clone(), Transport::Nixl)));
-        assert_imported(&[&decode[0], &decode[1]], &units);
+        assert_imported(background, &[&decode[0], &decode[1]], &units);
 
         let mut again = import(lender, Transport::Nixl);
         if let Request::Import { tables, .. } = &mut again {
@@ -224,23 +233,27 @@ pub(crate) mod device {
     #[test]
     #[ignore = "[hw:gpu4] requires three CUDA devices whose copy engines address each other"]
     fn an_import_reads_lent_pages_from_one_gpu_into_two_and_reshards_them() {
-        on_one_host();
+        platform::background::run(platform::Admission::Immediate, |background| {
+            on_one_host(background);
+        });
     }
 
     /// A rank of `group` on `gpu` holding a hybrid model's units (`hybrid_kv_layout`): its head
     /// `part` of the attention pages and its own bytes of each recurrent-state block, placed in
     /// its group's `memory` as part `part`.
     fn hybrid_rank(
+        background: &Background,
         socket: &Path,
         claim: Claim,
         (group, number, memory, part): (&str, u32, &str, u32),
         gpu: DeviceId,
     ) -> DeviceRank {
         let mut client = rank(socket, group, number, claim);
-        let granularity = DeviceAllocation::granularity(gpu).unwrap();
+        let granularity = DeviceAllocation::granularity(background, gpu).unwrap();
         let bytes = (kv_bytes() as usize).div_ceil(granularity) * granularity;
         let name = 60 + number as u8 + if group == "decode" { 10 } else { 0 };
         let storage = publish_device(
+            background,
             &mut client,
             vec![whole(
                 tensor(key(name), "kv", 0, 0, Sharing::Private),
@@ -274,122 +287,152 @@ pub(crate) mod device {
     #[test]
     #[ignore = "[hw:gpu4] requires four CUDA devices whose copy engines address each other"]
     fn an_import_copies_a_lent_recurrent_state_block_from_the_rank_of_its_part() {
-        let [first, second, third, fourth] = gpus::<4>();
-        let server = gpu_server(&[], None);
-        let claim = peer_head(&server.socket)
-            .claim(
-                Claimant::Head,
-                0,
-                vec![
-                    scope("prefill", 0),
-                    scope("prefill", 3),
-                    scope("decode", 1),
-                    scope("decode", 2),
-                ],
-                Vec::new(),
-            )
-            .unwrap();
-        let lenders = [
-            hybrid_rank(&server.socket, claim, ("prefill", 0, "gpu0", 0), first),
-            hybrid_rank(&server.socket, claim, ("prefill", 3, "gpu0", 1), second),
-        ];
-        let importers = [
-            hybrid_rank(&server.socket, claim, ("decode", 1, "gpu1", 0), third),
-            hybrid_rank(&server.socket, claim, ("decode", 2, "gpu1", 1), fourth),
-        ];
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let [first, second, third, fourth] = gpus::<4>();
+            let server = gpu_server(&[], None);
+            let claim = peer_head(&server.socket)
+                .claim(
+                    Claimant::Head,
+                    0,
+                    vec![
+                        scope("prefill", 0),
+                        scope("prefill", 3),
+                        scope("decode", 1),
+                        scope("decode", 2),
+                    ],
+                    Vec::new(),
+                )
+                .unwrap();
+            let lenders = [
+                hybrid_rank(
+                    background,
+                    &server.socket,
+                    claim,
+                    ("prefill", 0, "gpu0", 0),
+                    first,
+                ),
+                hybrid_rank(
+                    background,
+                    &server.socket,
+                    claim,
+                    ("prefill", 3, "gpu0", 1),
+                    second,
+                ),
+            ];
+            let importers = [
+                hybrid_rank(
+                    background,
+                    &server.socket,
+                    claim,
+                    ("decode", 1, "gpu1", 0),
+                    third,
+                ),
+                hybrid_rank(
+                    background,
+                    &server.socket,
+                    claim,
+                    ("decode", 2, "gpu1", 1),
+                    fourth,
+                ),
+            ];
 
-        let mut engine = engine_head(&server.socket, 0, claim);
-        let (opened, descriptors) = engine.open_pool(hybrid_layout(0)).unwrap();
-        let mut schedulers = Scheduler::all(&opened, descriptors);
-        schedulers[0].contexts(vec![KV, STATE]);
+            let mut engine = engine_head(&server.socket, 0, claim);
+            let (opened, descriptors) = engine.open_pool(hybrid_layout(0)).unwrap();
+            let mut schedulers = Scheduler::all(&opened, descriptors);
+            schedulers[0].contexts(vec![KV, STATE]);
 
-        // The prefill's owner holds two pages and the state block, which its ranks wrote, each
-        // part of the block its own bytes, and lends them.
-        attach(&mut schedulers[0], 1, PREFILL);
-        let placed = schedulers[0]
-            .grow(1, PREFILL, 1, 128)
-            .expect("the arena has room");
-        let pages: Vec<u32> = placed
-            .iter()
-            .filter(|(of, ..)| *of == KV)
-            .flat_map(|(.., pages)| pages.iter().map(unit))
-            .collect();
-        // The state's live page, at position 0 (the grow also places the checkpoints of the
-        // block boundaries it crosses, which the import does not bring).
-        let states: Vec<u32> = placed
-            .iter()
-            .filter(|(of, at, _)| *of == STATE && *at == 0)
-            .flat_map(|(.., pages)| pages.iter().map(unit))
-            .collect();
-        let [state] = states[..] else {
-            panic!("the state's live page is one page: {states:?}");
-        };
-        let block = |part: u32| -> Vec<u8> {
-            (0..STATE_BYTES)
-                .map(|byte| state_byte(part, byte))
-                .collect()
-        };
-        // A rank's bytes: its head of the pages, and its part of the state block in its unit.
-        let held = |part: u32, units: &[u32], state: u32| -> Vec<u8> {
-            let file = memfd(&vec![0; kv_bytes() as usize]);
-            write_pages(&file, units, (part, 1));
-            let mut bytes = read(&file, 0, kv_bytes() as usize);
-            let at = (u64::from(state) * PART) as usize;
-            bytes[at..at + STATE_BYTES as usize].copy_from_slice(&block(part));
-            bytes
-        };
-        for (part, lender) in (0..).zip(&lenders) {
-            upload(lender.storage.device(), &held(part, &pages, state));
-        }
-        let lend = Request::Lend {
-            owner: OwnerId(1),
-            lease: 60_000_000_000,
-            after: Vec::new(),
-        };
-        assert_eq!(schedulers[0].ask(lend), Completion::Done);
-        let lender = Lender {
-            endpoint: None,
-            session: opened.session,
-            owner: OwnerId(1),
-        };
-        attach_decode(&mut schedulers[1]);
+            // The prefill's owner holds two pages and the state block, which its ranks wrote, each
+            // part of the block its own bytes, and lends them.
+            attach(&mut schedulers[0], 1, PREFILL);
+            let placed = schedulers[0]
+                .grow(1, PREFILL, 1, 128)
+                .expect("the arena has room");
+            let pages: Vec<u32> = placed
+                .iter()
+                .filter(|(of, ..)| *of == KV)
+                .flat_map(|(.., pages)| pages.iter().map(unit))
+                .collect();
+            // The state's live page, at position 0 (the grow also places the checkpoints of the
+            // block boundaries it crosses, which the import does not bring).
+            let states: Vec<u32> = placed
+                .iter()
+                .filter(|(of, at, _)| *of == STATE && *at == 0)
+                .flat_map(|(.., pages)| pages.iter().map(unit))
+                .collect();
+            let [state] = states[..] else {
+                panic!("the state's live page is one page: {states:?}");
+            };
+            let block = |part: u32| -> Vec<u8> {
+                (0..STATE_BYTES)
+                    .map(|byte| state_byte(part, byte))
+                    .collect()
+            };
+            // A rank's bytes: its head of the pages, and its part of the state block in its unit.
+            let held = |part: u32, units: &[u32], state: u32| -> Vec<u8> {
+                let file = memfd(&vec![0; kv_bytes() as usize]);
+                write_pages(&file, units, (part, 1));
+                let mut bytes = read(&file, 0, kv_bytes() as usize);
+                let at = (u64::from(state) * PART) as usize;
+                bytes[at..at + STATE_BYTES as usize].copy_from_slice(&block(part));
+                bytes
+            };
+            for (part, lender) in (0..).zip(&lenders) {
+                upload(
+                    background,
+                    lender.storage.device(),
+                    &held(part, &pages, state),
+                );
+            }
+            let lend = Request::Lend {
+                owner: OwnerId(1),
+                lease: 60_000_000_000,
+                after: Vec::new(),
+            };
+            assert_eq!(schedulers[0].ask(lend), Completion::Done);
+            let lender = Lender {
+                endpoint: None,
+                session: opened.session,
+                owner: OwnerId(1),
+            };
+            attach_decode(&mut schedulers[1]);
 
-        let import = Request::Import {
-            owner: OwnerId(2),
-            tables: vec![(KV, 0, 2), (STATE, 0, 1)],
-            lender,
-            follow: false,
-            transport: ::storage::runtime::transport_code(Transport::Nixl),
-            trace: 0,
-        };
-        let Completion::Imported { pages } = schedulers[1].ask(import) else {
-            panic!("the import failed");
-        };
-        let imported = pages
-            .iter()
-            .find(|page| page.bytes == STATE_BYTES)
-            .map(unit)
-            .expect("the import holds the state block");
-        let kv: Vec<u32> = pages
-            .iter()
-            .filter(|page| page.bytes == PART)
-            .map(unit)
-            .collect();
-        for (part, importer) in (0..).zip(&importers) {
-            let bytes = device_bytes(importer.storage.device());
-            assert_eq!(
-                bytes[..kv_bytes() as usize],
-                held(part, &kv, imported),
-                "decode part {part} holds its head of the pages and the lender's part {part} of \
-                 the block"
-            );
-        }
+            let import = Request::Import {
+                owner: OwnerId(2),
+                tables: vec![(KV, 0, 2), (STATE, 0, 1)],
+                lender,
+                follow: false,
+                transport: ::storage::runtime::transport_code(Transport::Nixl),
+                trace: 0,
+            };
+            let Completion::Imported { pages } = schedulers[1].ask(import) else {
+                panic!("the import failed");
+            };
+            let imported = pages
+                .iter()
+                .find(|page| page.bytes == STATE_BYTES)
+                .map(unit)
+                .expect("the import holds the state block");
+            let kv: Vec<u32> = pages
+                .iter()
+                .filter(|page| page.bytes == PART)
+                .map(unit)
+                .collect();
+            for (part, importer) in (0..).zip(&importers) {
+                let bytes = device_bytes(background, importer.storage.device());
+                assert_eq!(
+                    bytes[..kv_bytes() as usize],
+                    held(part, &kv, imported),
+                    "decode part {part} holds its head of the pages and the lender's part {part} of \
+                     the block"
+                );
+            }
+        });
     }
 
     /// The prefill replica's engine and rank on one server, its rank on the first GPU; the decode
     /// replica's engine and its two ranks on another, on the next two GPUs. The decode server's
     /// Transfer Server reads the prefill server's GPU storage over `transport`.
-    fn across_servers(transport: Transport) {
+    fn across_servers(background: &Background, transport: Transport) {
         let [first, second, third] = gpus::<3>();
         let lending = gpu_server(&[transport], None);
         let importing = gpu_server(&[transport], None);
@@ -405,6 +448,7 @@ pub(crate) mod device {
             )
             .unwrap();
         let prefill = device_rank(
+            background,
             &lending.socket,
             lending_claim,
             ("prefill", 0, "gpu0", 0),
@@ -413,6 +457,7 @@ pub(crate) mod device {
         );
         let decode = [
             device_rank(
+                background,
                 &importing.socket,
                 importing_claim,
                 ("decode", 1, "gpu1", 0),
@@ -420,6 +465,7 @@ pub(crate) mod device {
                 (0, 1),
             ),
             device_rank(
+                background,
                 &importing.socket,
                 importing_claim,
                 ("decode", 2, "gpu1", 1),
@@ -437,12 +483,16 @@ pub(crate) mod device {
 
         let mut both = [lending_schedulers.remove(0), importing_schedulers.remove(1)];
         let mut lender = lend_two_pages(&mut both, &lending_opened, |units| {
-            upload(prefill.storage.device(), &pages(units, (0, HEADS)));
+            upload(
+                background,
+                prefill.storage.device(),
+                &pages(units, (0, HEADS)),
+            );
         });
         lender.endpoint = Some(lending.tcp.clone());
         let [_lending_scheduler, mut decode_scheduler] = both;
         let units = imported_units(decode_scheduler.ask(import(lender, transport)));
-        assert_imported(&[&decode[0], &decode[1]], &units);
+        assert_imported(background, &[&decode[0], &decode[1]], &units);
         assert!(matches!(
             decode_scheduler.ask(Request::Release {
                 owner: OwnerId(2),
@@ -458,13 +508,17 @@ pub(crate) mod device {
     #[test]
     #[ignore = "[hw:gpu4] requires three CUDA devices, the NIXL package and a usable RDMA port"]
     fn an_import_reads_a_lend_in_another_server_s_gpu_through_nixl() {
-        across_servers(Transport::Nixl);
+        platform::background::run(platform::Admission::Immediate, |background| {
+            across_servers(background, Transport::Nixl);
+        });
     }
 
     #[test]
     #[ignore = "[hw:gpu4] requires three CUDA devices, Mooncake Transfer Engine and a usable RDMA port"]
     fn an_import_reads_a_lend_in_another_server_s_gpu_through_the_transfer_engine() {
-        across_servers(Transport::Mooncake);
+        platform::background::run(platform::Admission::Immediate, |background| {
+            across_servers(background, Transport::Mooncake);
+        });
     }
 
     /// The environment variable that names the second host of the cases across two hosts: any
@@ -504,47 +558,54 @@ pub(crate) mod device {
     #[test]
     #[ignore = "[hw:helper] the second host's half of the handoff cases across two hosts, invoked by an_import_reads_a_lend_on_another_host_through_nixl"]
     fn the_lending_half_of_a_handoff_across_hosts() {
-        use std::io::{Read as _, Write as _};
+        platform::background::run(platform::Admission::Immediate, |background| {
+            use std::io::{Read as _, Write as _};
 
-        let [first] = gpus::<1>();
-        // This host as the first host reached it, its ssh connection's server address.
-        let connection = std::env::var("SSH_CONNECTION")
-            .expect("the lending half runs over the first host's ssh connection");
-        let this_host = connection
-            .split_whitespace()
-            .nth(2)
-            .expect("an ssh connection states its server's address")
-            .to_owned();
-        let transports = peer_transports();
-        let lending = gpu_server(&transports, Some(&this_host));
-        let claim = peer_head(&lending.socket)
-            .claim(Claimant::Head, 0, vec![scope("prefill", 0)], Vec::new())
+            let [first] = gpus::<1>();
+            // This host as the first host reached it, its ssh connection's server address.
+            let connection = std::env::var("SSH_CONNECTION")
+                .expect("the lending half runs over the first host's ssh connection");
+            let this_host = connection
+                .split_whitespace()
+                .nth(2)
+                .expect("an ssh connection states its server's address")
+                .to_owned();
+            let transports = peer_transports();
+            let lending = gpu_server(&transports, Some(&this_host));
+            let claim = peer_head(&lending.socket)
+                .claim(Claimant::Head, 0, vec![scope("prefill", 0)], Vec::new())
+                .unwrap();
+            let prefill = device_rank(
+                background,
+                &lending.socket,
+                claim,
+                ("prefill", 0, "gpu0", 0),
+                first,
+                (0, HEADS),
+            );
+            let mut engine = engine_head(&lending.socket, 0, claim);
+            let (opened, descriptors) = engine.open_pool(layout(0)).unwrap();
+            let mut schedulers = Scheduler::all(&opened, descriptors);
+            let lender = lend_pages(&mut schedulers[0], &opened, |units| {
+                upload(
+                    background,
+                    prefill.storage.device(),
+                    &pages(units, (0, HEADS)),
+                );
+            });
+
+            let mut out = std::io::stdout().lock();
+            writeln!(
+                out,
+                "lent {} {} {}",
+                lending.tcp, lender.session, lender.owner.0
+            )
             .unwrap();
-        let prefill = device_rank(
-            &lending.socket,
-            claim,
-            ("prefill", 0, "gpu0", 0),
-            first,
-            (0, HEADS),
-        );
-        let mut engine = engine_head(&lending.socket, 0, claim);
-        let (opened, descriptors) = engine.open_pool(layout(0)).unwrap();
-        let mut schedulers = Scheduler::all(&opened, descriptors);
-        let lender = lend_pages(&mut schedulers[0], &opened, |units| {
-            upload(prefill.storage.device(), &pages(units, (0, HEADS)));
+            out.flush().unwrap();
+            drop(out);
+            let mut rest = Vec::new();
+            std::io::stdin().read_to_end(&mut rest).unwrap();
         });
-
-        let mut out = std::io::stdout().lock();
-        writeln!(
-            out,
-            "lent {} {} {}",
-            lending.tcp, lender.session, lender.owner.0
-        )
-        .unwrap();
-        out.flush().unwrap();
-        drop(out);
-        let mut rest = Vec::new();
-        std::io::stdin().read_to_end(&mut rest).unwrap();
     }
 
     /// The second host's half, run there over ssh, which ends with its standard input.
@@ -644,7 +705,7 @@ pub(crate) mod device {
     /// The decode replica's engine and its two ranks on this host's first two GPUs; the prefill
     /// replica's engine and rank on the second host ([`lending_host`]). This host's Transfer
     /// Server reads the second host's GPU storage over `transport` through their RDMA ports.
-    fn across_hosts(transport: Transport) {
+    fn across_hosts(background: &Background, transport: Transport) {
         let [first, second] = gpus::<2>();
         let importing = gpu_server(&[transport], Some(&toward_peer()));
         let claim = peer_head(&importing.socket)
@@ -657,6 +718,7 @@ pub(crate) mod device {
             .unwrap();
         let decode = [
             device_rank(
+                background,
                 &importing.socket,
                 claim,
                 ("decode", 1, "gpu1", 0),
@@ -664,6 +726,7 @@ pub(crate) mod device {
                 (0, 1),
             ),
             device_rank(
+                background,
                 &importing.socket,
                 claim,
                 ("decode", 2, "gpu1", 1),
@@ -680,19 +743,23 @@ pub(crate) mod device {
         let started = std::time::Instant::now();
         let units = imported_units(decode_scheduler.ask(import(lender, transport)));
         eprintln!("{transport:?} read across hosts in {:?}", started.elapsed());
-        assert_imported(&[&decode[0], &decode[1]], &units);
+        assert_imported(background, &[&decode[0], &decode[1]], &units);
         drop(lending);
     }
 
     #[test]
     #[ignore = "[hw:mnnvl-2node] requires a second host (HLSE_PEER_HOST), two CUDA devices on each, NIXL and RDMA ports"]
     fn an_import_reads_a_lend_on_another_host_through_nixl() {
-        across_hosts(Transport::Nixl);
+        platform::background::run(platform::Admission::Immediate, |background| {
+            across_hosts(background, Transport::Nixl);
+        });
     }
 
     #[test]
     #[ignore = "[hw:mnnvl-2node] requires a second host (HLSE_PEER_HOST), two CUDA devices on each, Mooncake Transfer Engine and RDMA ports"]
     fn an_import_reads_a_lend_on_another_host_through_the_transfer_engine() {
-        across_hosts(Transport::Mooncake);
+        platform::background::run(platform::Admission::Immediate, |background| {
+            across_hosts(background, Transport::Mooncake);
+        });
     }
 }

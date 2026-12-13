@@ -2,8 +2,8 @@
 //!
 //! Each storage managed by [`DeviceStorage`] is a single [`ObjectType::Page`] resource drawn from
 //! the quota of its location (`location as QuotaId`), with per-deployment and calibrated whole-GPU
-//! byte budgets continuing to be enforced by [`DeviceStorageSpec::quota_bound`] and
-//! [`DeviceStorageSpec::device_bound`] (property S1).
+//! byte budgets continuing to be enforced by [`SpecDeviceStorage::quota_bound`] and
+//! [`SpecDeviceStorage::device_bound`] (property S1).
 //!
 //! Ownership of a storage maps directly to the ledger's fractional permission algebra:
 //! - A pending allocation (`StorageState::Allocating`) or an unowned private storage (`writer ==
@@ -27,7 +27,7 @@
 //! 1. **Layer 1 (`StorageSlot` map -> `ledger::model::View`)**: characterizes the ledger view,
 //!    proves `slots_inv ==> model::inv`, proves the nine atomic ledger steps, and composes them
 //!    into a general multi-storage transition theorem ([`lemma_slots_transition`]).
-//! 2. **Layer 2 (`DeviceStorageSpec` + `StorageLedger` -> `StorageSlot` map)**: projects every
+//! 2. **Layer 2 (`SpecDeviceStorage` + `StorageLedger` -> `StorageSlot` map)**: projects every
 //!    `DeviceStorage` state into its permission shapes, proves every operation of `spec_next` and
 //!    every `DeviceStorage::take` step refines `model::reachable`, and lifts the ledger's
 //!    isolation, reclamation, and fencing theorems onto `DeviceStorage`.
@@ -2592,11 +2592,11 @@ pub proof fn lemma_unlent_resize_free_draw(
 }
 
 // ===========================================================================
-// Layer 2: DeviceStorageSpec + StorageLedger -> StorageSlot map
+// Layer 2: SpecDeviceStorage + StorageLedger -> StorageSlot map
 // ===========================================================================
 
 /// Whether storage `sto` in `s` holds a `TensorAccess::Private` tensor.
-pub open spec fn is_private_storage(s: DeviceStorageSpec, sto: StorageId) -> bool {
+pub open spec fn is_private_storage(s: SpecDeviceStorage, sto: StorageId) -> bool {
     exists|id: TensorId|
         #[trigger] s.tensors.contains_key(id)
         && s.tensors[id].storage == sto
@@ -2604,7 +2604,7 @@ pub open spec fn is_private_storage(s: DeviceStorageSpec, sto: StorageId) -> boo
 }
 
 /// The unique `TensorAccess::Private` tensor lying in `sto` (unique under `s.tensor_inv()`).
-pub open spec fn private_tensor_of(s: DeviceStorageSpec, sto: StorageId) -> TensorId {
+pub open spec fn private_tensor_of(s: SpecDeviceStorage, sto: StorageId) -> TensorId {
     choose|id: TensorId|
         #[trigger] s.tensors.contains_key(id)
         && s.tensors[id].storage == sto
@@ -2617,7 +2617,7 @@ pub open spec fn all_epochs() -> Set<EpochId> {
 }
 
 /// The set of epochs retaining at least one tensor lying in `sto`.
-pub open spec fn storage_epochs(s: DeviceStorageSpec, sto: StorageId) -> Set<EpochId> {
+pub open spec fn storage_epochs(s: SpecDeviceStorage, sto: StorageId) -> Set<EpochId> {
     all_epochs().filter(
         |ep: EpochId|
             exists|id: TensorId, r: Retainer|
@@ -2629,7 +2629,7 @@ pub open spec fn storage_epochs(s: DeviceStorageSpec, sto: StorageId) -> Set<Epo
 }
 
 /// Permission shape of storage `sto` in `s`.
-pub open spec fn storage_shape(s: DeviceStorageSpec, sto: StorageId) -> StorageShape {
+pub open spec fn storage_shape(s: SpecDeviceStorage, sto: StorageId) -> StorageShape {
     let rec = s.storages[sto];
     let shape = match rec.state {
         StorageState::Allocating(_) => SlotShape::Idle,
@@ -2656,12 +2656,12 @@ pub open spec fn storage_shape(s: DeviceStorageSpec, sto: StorageId) -> StorageS
 }
 
 /// Map of permission shapes for every storage currently held by `s`.
-pub open spec fn storage_shapes(s: DeviceStorageSpec) -> Map<StorageId, StorageShape> {
+pub open spec fn storage_shapes(s: SpecDeviceStorage) -> Map<StorageId, StorageShape> {
     Map::new(s.storages.dom(), |sto: StorageId| storage_shape(s, sto))
 }
 
 /// Ghost history tracking the live permission-ledger loan generations for each [`DeviceStorage`]
-/// storage. Coupled to [`DeviceStorageSpec`] by [`track_inv`], this Abadi-Lamport history
+/// storage. Coupled to [`SpecDeviceStorage`] by [`track_inv`], this Abadi-Lamport history
 /// variable preserves monotonic loan generations across retain/unretain and writer-handover
 /// cycles without adding runtime fields to [`DeviceStorage`].
 pub ghost struct StorageLedger {
@@ -2676,8 +2676,8 @@ impl StorageLedger {
     }
 }
 
-/// Coupling invariant relating a [`DeviceStorageSpec`] state `s` to its ghost ledger state `h`.
-pub open spec fn track_inv(s: DeviceStorageSpec, h: StorageLedger) -> bool {
+/// Coupling invariant relating a [`SpecDeviceStorage`] state `s` to its ghost ledger state `h`.
+pub open spec fn track_inv(s: SpecDeviceStorage, h: StorageLedger) -> bool {
     slots_inv(h.slots, h.next) && matches_all(h.slots, storage_shapes(s))
 }
 
@@ -2687,7 +2687,7 @@ pub open spec fn abstraction(h: StorageLedger) -> View {
 }
 
 /// Exact number of fresh ledger loan generations needed to refine a step from `h_pre` to `post`.
-pub open spec fn step_loan_budget(h_pre: StorageLedger, post: DeviceStorageSpec) -> nat {
+pub open spec fn step_loan_budget(h_pre: StorageLedger, post: SpecDeviceStorage) -> nat {
     total_update_gens(h_pre.slots, storage_shapes(post))
 }
 
@@ -2697,7 +2697,7 @@ pub open spec fn initial_quotas() -> Map<QuotaId, Quota> {
 }
 
 /// Storages of `Private` tensors currently written by `proc_id`.
-pub open spec fn writer_storages(s: DeviceStorageSpec, proc_id: ProcId) -> Set<StorageId> {
+pub open spec fn writer_storages(s: SpecDeviceStorage, proc_id: ProcId) -> Set<StorageId> {
     s.storages.dom().filter(
         |sto: StorageId|
             s.storages[sto].state == StorageState::Retained
@@ -2706,15 +2706,15 @@ pub open spec fn writer_storages(s: DeviceStorageSpec, proc_id: ProcId) -> Set<S
     )
 }
 
-/// Storages of `Private` tensors whose current writer has finished fencing (`ShootState::Done`,
+/// Storages of `Private` tensors whose current writer has finished fencing (`RevocationState::Done`,
 /// implying `!alive` by `proc_inv`).
-pub open spec fn fenced_writer_storages(s: DeviceStorageSpec) -> Set<StorageId> {
+pub open spec fn fenced_writer_storages(s: SpecDeviceStorage) -> Set<StorageId> {
     s.storages.dom().filter(
         |sto: StorageId|
             s.storages[sto].state == StorageState::Retained
             && is_private_storage(s, sto)
             && match s.tensors[private_tensor_of(s, sto)].writer {
-                Some(w) => s.procs.contains_key(w) && s.procs[w].shoot == ShootState::Done,
+                Some(w) => s.procs.contains_key(w) && s.procs[w].shoot == RevocationState::Done,
                 None => false,
             },
     )
@@ -2725,7 +2725,7 @@ pub open spec fn fenced_writer_storages(s: DeviceStorageSpec) -> Set<StorageId> 
 // ---------------------------------------------------------------------------
 
 /// Under `tensor_inv`, a `Private` tensor is the unique tensor in its storage.
-proof fn lemma_private_storage_unique(s: DeviceStorageSpec, sto: StorageId, id: TensorId)
+proof fn lemma_private_storage_unique(s: SpecDeviceStorage, sto: StorageId, id: TensorId)
     requires
         s.tensor_inv(),
         s.tensors.contains_key(id),
@@ -2743,7 +2743,7 @@ proof fn lemma_private_storage_unique(s: DeviceStorageSpec, sto: StorageId, id: 
 }
 
 /// Under `tensor_inv`, a storage containing any `Shared` tensor is not private.
-proof fn lemma_shared_storage_non_private(s: DeviceStorageSpec, sto: StorageId, id: TensorId)
+proof fn lemma_shared_storage_non_private(s: SpecDeviceStorage, sto: StorageId, id: TensorId)
     requires
         s.tensor_inv(),
         s.tensors.contains_key(id),
@@ -2828,8 +2828,8 @@ proof fn lemma_injective_map_len_le_next(epochs: Map<EpochId, Generation>, next:
 /// Helper: shows `step_loan_budget(h_pre, post) == 0` whenever every surviving storage requires 0
 /// fresh generations.
 proof fn lemma_zero_loan_budget(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     h_pre: StorageLedger,
 )
     requires
@@ -2868,11 +2868,11 @@ proof fn lemma_same_shape_zero_gens(slot: StorageSlot, shape: StorageShape)
 }
 
 /// Core Layer-2 simulation bridge: given structural location/sharing preservation across a
-/// `DeviceStorageSpec` step, invokes [`lemma_slots_transition`] to produce `h_post` refining the
+/// `SpecDeviceStorage` step, invokes [`lemma_slots_transition`] to produce `h_post` refining the
 /// step into `model::reachable`.
 proof fn lemma_spec_transition(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     h_pre: StorageLedger,
     fenced: Set<StorageId>,
 ) -> (h_post: StorageLedger)
@@ -2955,7 +2955,7 @@ proof fn lemma_spec_transition(
 
 /// Initial-state refinement: `spec_init(s)` refines `model::initial(initial_quotas())` under
 /// [`StorageLedger::empty`].
-pub proof fn lemma_init_refines(s: DeviceStorageSpec)
+pub proof fn lemma_init_refines(s: SpecDeviceStorage)
     requires
         spec_init(s),
     ensures
@@ -2987,9 +2987,9 @@ pub proof fn lemma_init_refines(s: DeviceStorageSpec)
     assert(m =~= init);
 }
 
-/// Invariant bridge: any tracked [`DeviceStorageSpec`] satisfying `spec_inv` and `track_inv`
+/// Invariant bridge: any tracked [`SpecDeviceStorage`] satisfying `spec_inv` and `track_inv`
 /// induces a valid permission-ledger state (`model::inv`).
-pub proof fn lemma_abstraction_inv(s: DeviceStorageSpec, h: StorageLedger)
+pub proof fn lemma_abstraction_inv(s: SpecDeviceStorage, h: StorageLedger)
     requires
         s.spec_inv(),
         track_inv(s, h),
@@ -3029,8 +3029,8 @@ pub proof fn lemma_machine_storage_ids_bounded(m: DeviceStorage)
 /// Stuttering refinement: any step that leaves both `storages` and `tensors` unchanged refines
 /// zero ledger steps (0 generations, `h_post == h_pre`).
 pub proof fn lemma_unchanged_storages_tensors_refines(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     h_pre: StorageLedger,
 ) -> (h_post: StorageLedger)
     requires
@@ -3070,8 +3070,8 @@ pub proof fn lemma_unchanged_storages_tensors_refines(
 /// `KeepWeights`, `Unretain`): consumes 0 generations and returns dropped shares / frees emptied
 /// storages.
 proof fn lemma_drop_settle_refines(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     h_pre: StorageLedger,
     gone: spec_fn((TensorKey, LocationId), SpecTensor, Retainer) -> bool,
 ) -> (h_post: StorageLedger)
@@ -3167,8 +3167,8 @@ proof fn lemma_drop_settle_refines(
 /// Refinement of `spec_claim`: drops retired/unclaimed retainers and settles emptied storages
 /// (0 generations).
 pub proof fn lemma_claim_refines(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     h_pre: StorageLedger,
     head: HeadId,
     claimant: ClaimantId,
@@ -3215,8 +3215,8 @@ pub proof fn lemma_claim_refines(
 
 /// Refinement of `spec_unclaim` (0 generations).
 pub proof fn lemma_unclaim_refines(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     h_pre: StorageLedger,
     head: HeadId,
     epoch: EpochId,
@@ -3242,8 +3242,8 @@ pub proof fn lemma_unclaim_refines(
 
 /// Refinement of `spec_keep_weights` (0 generations).
 pub proof fn lemma_keep_weights_refines(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     h_pre: StorageLedger,
     head: HeadId,
     epochs: Set<EpochId>,
@@ -3269,8 +3269,8 @@ pub proof fn lemma_keep_weights_refines(
 
 /// Refinement of `spec_unretain` (0 generations).
 pub proof fn lemma_unretain_refines(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     h_pre: StorageLedger,
     proc_id: ProcId,
     dropped: Set<(TensorKey, LocationId)>,
@@ -3296,8 +3296,8 @@ pub proof fn lemma_unretain_refines(
 /// Refinement of `spec_retain`: adds `proc_id`'s retainer on listed tensors, drops it elsewhere,
 /// and settles emptied storages.
 pub proof fn lemma_retain_refines(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     h_pre: StorageLedger,
     proc_id: ProcId,
     keys: Set<(TensorKey, LocationId)>,
@@ -3350,8 +3350,8 @@ pub proof fn lemma_retain_refines(
 
 /// Refinement of `spec_allocate`: draws one fresh unlent `Idle` storage (0 generations).
 pub proof fn lemma_allocate_refines(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     h_pre: StorageLedger,
     proc_id: ProcId,
     storage: StorageId,
@@ -3389,8 +3389,8 @@ pub proof fn lemma_allocate_refines(
 
 /// Refinement of `spec_allocate_batch`: draws a fresh batch of `Idle` storages (0 generations).
 pub proof fn lemma_allocate_batch_refines(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     h_pre: StorageLedger,
     proc_id: ProcId,
     location: LocationId,
@@ -3428,8 +3428,8 @@ pub proof fn lemma_allocate_batch_refines(
 /// Refinement of `spec_allocated`: lends `Access::Whole` (`Term::Completion`) on `storage` to its
 /// requesting worker (exact budget = 1 generation).
 pub proof fn lemma_allocated_refines(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     h_pre: StorageLedger,
     storage: StorageId,
     observed: nat,
@@ -3493,8 +3493,8 @@ pub proof fn lemma_allocated_refines(
 /// Refinement of `spec_allocated_batch`: lends `Access::Whole` (`Term::Completion`) on every
 /// storage in `batch` to its requesting worker (exact budget = `batch.dom().len()`).
 pub proof fn lemma_allocated_batch_refines(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     h_pre: StorageLedger,
     batch: Map<StorageId, nat>,
 ) -> (h_post: StorageLedger)
@@ -3599,8 +3599,8 @@ proof fn lemma_set_sum_indicator<K>(all: Set<K>, sub: Set<K>)
 
 /// Refinement of `spec_unallocate`: frees one pending storage (0 generations).
 pub proof fn lemma_unallocate_refines(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     h_pre: StorageLedger,
     storage: StorageId,
 ) -> (h_post: StorageLedger)
@@ -3636,8 +3636,8 @@ pub proof fn lemma_unallocate_refines(
 
 /// Refinement of `spec_unallocate_batch`: frees a pending batch (0 generations).
 pub proof fn lemma_unallocate_batch_refines(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     h_pre: StorageLedger,
     storages: Set<StorageId>,
 ) -> (h_post: StorageLedger)
@@ -3674,8 +3674,8 @@ pub proof fn lemma_unallocate_batch_refines(
 /// Refinement of `spec_disconnect_proc`: returns and frees all un-put `Allocated(Proc(proc_id))`
 /// storages held by the disconnecting worker (0 generations).
 pub proof fn lemma_disconnect_proc_refines(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     h_pre: StorageLedger,
     proc_id: ProcId,
 ) -> (h_post: StorageLedger)
@@ -3711,8 +3711,8 @@ pub proof fn lemma_disconnect_proc_refines(
 
 /// Refinement of `spec_move_begin`: draws fresh `Idle` target storages (0 generations).
 pub proof fn lemma_move_begin_refines(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     h_pre: StorageLedger,
     head: HeadId,
     targets: Map<StorageId, (StorageId, LocationId, Option<LocationId>)>,
@@ -3748,8 +3748,8 @@ pub proof fn lemma_move_begin_refines(
 
 /// Refinement of `spec_derive`: draws one fresh `Idle` derivation storage (0 generations).
 pub proof fn lemma_derive_refines(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     h_pre: StorageLedger,
     proc_id: ProcId,
     storage: StorageId,
@@ -3791,8 +3791,8 @@ pub proof fn lemma_derive_refines(
 /// Refinement of `spec_release_write`: voluntarily returns the worker's `Access::Whole` loans
 /// (`Step::Return`, 0 generations).
 pub proof fn lemma_release_write_refines(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     h_pre: StorageLedger,
     proc_id: ProcId,
     keys: Set<TensorKey>,
@@ -3878,8 +3878,8 @@ pub proof fn lemma_release_write_refines(
 /// end every `Access::Whole` loan held by `proc_id` via `Step::End { status: Some(0) }` (0
 /// generations).
 pub proof fn lemma_shoot_done_refines(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     h_pre: StorageLedger,
     proc_id: ProcId,
 ) -> (h_post: StorageLedger)
@@ -3963,8 +3963,8 @@ pub proof fn lemma_shoot_done_refines(
 /// Refinement of `spec_fenced`: `Die(proc_id)` followed by `ShootDone(proc_id)` ends every
 /// `Access::Whole` loan of `proc_id` via `Step::End { status: Some(0) }` (0 generations).
 pub proof fn lemma_fenced_refines(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     h_pre: StorageLedger,
     proc_id: ProcId,
 ) -> (h_post: StorageLedger)
@@ -3982,7 +3982,7 @@ pub proof fn lemma_fenced_refines(
                 ==> (h_pre.slots.contains_key(x) && slot_has_loan(h_pre.slots[x], g))
                     || h_pre.next <= g,
 {
-    let mid = choose|mid: DeviceStorageSpec|
+    let mid = choose|mid: SpecDeviceStorage|
         spec_proc_died(pre, mid, proc_id) && #[trigger] spec_shoot_done(mid, post, proc_id);
     assert(mid.storages == pre.storages && mid.tensors == pre.tensors);
     assert(post.storages == pre.storages);
@@ -4053,8 +4053,8 @@ pub proof fn lemma_fenced_refines(
 /// `GetMode::Write`, lends `Access::Whole` to `proc_id` (ending any fenced dead prior writer's
 /// loan via `Step::End { status: Some(0) }`).
 pub proof fn lemma_get_refines(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     h_pre: StorageLedger,
     proc_id: ProcId,
     keys: Set<(TensorKey, LocationId)>,
@@ -4103,8 +4103,8 @@ pub proof fn lemma_get_refines(
 /// Refinement of `spec_promote`: lends `Access::Whole` to the promoted standby worker (ending any
 /// fenced dead prior writer's loan via `Step::End { status: Some(0) }`).
 pub proof fn lemma_promote_refines(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     h_pre: StorageLedger,
     proc_id: ProcId,
     ids: Set<(TensorKey, LocationId)>,
@@ -4153,8 +4153,8 @@ pub proof fn lemma_promote_refines(
 /// returns/commits/publishes `Shared` allocations and lends epoch shares, deduplicates existing
 /// `Shared` tensors, and frees unsettled allocations.
 pub proof fn lemma_put_refines(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     h_pre: StorageLedger,
     proc_id: ProcId,
     puts: Map<(TensorKey, LocationId), SpecPut>,
@@ -4221,8 +4221,8 @@ pub proof fn lemma_put_refines(
 /// Refinement of `spec_relocate`: returns shares and frees `source`, publishes `target` (or frees
 /// it if all copies merged), and adds merged epoch shares to surviving `Shared` storages.
 pub proof fn lemma_relocate_refines(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     h_pre: StorageLedger,
     source: StorageId,
     target: StorageId,
@@ -4298,8 +4298,8 @@ pub proof fn lemma_relocate_refines(
 /// Refinement of `spec_derived`: either frees the failed derivation storage (0 generations), or
 /// commits/publishes the derived storage as `Shared` and lends its worker's epoch share.
 pub proof fn lemma_derived_refines(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     h_pre: StorageLedger,
     storage: StorageId,
     observed: Option<nat>,
@@ -4362,8 +4362,8 @@ pub proof fn lemma_derived_refines(
 /// refines a valid sequence of permission-ledger steps (`model::reachable`) preserving
 /// [`track_inv`] and [`model::inv`].
 pub proof fn lemma_spec_next_refines(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     h_pre: StorageLedger,
 ) -> (h_post: StorageLedger)
     requires
@@ -4590,8 +4590,8 @@ pub proof fn lemma_spec_next_refines(
 /// Every [`spec_take`] input transition is either a stuttering no-op (`post == pre`) or a step of
 /// [`spec_next`].
 pub(crate) proof fn lemma_spec_take_implies_next(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     input: Input,
 )
     requires
@@ -4851,8 +4851,8 @@ pub proof fn lemma_machine_step_refines(
 /// Helper: across all 41 actions of `spec_next`, any storage whose `size` changes between `pre`
 /// and `post` must be in `StorageState::Allocating(_)` in `pre`.
 proof fn lemma_size_change_requires_allocating(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     s: StorageId,
 )
     requires
@@ -4945,8 +4945,8 @@ proof fn lemma_size_change_requires_allocating(
 /// `can_free(m, s)`). Combined with [`lemma_unlent_resize_free_draw`], resizing an unlent storage
 /// refines `Free -> Draw` with no loan revocation.
 pub proof fn theorem_size_update_before_first_loan(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     h_pre: StorageLedger,
     s: StorageId,
 )
@@ -4994,7 +4994,7 @@ pub proof fn theorem_size_update_before_first_loan(
 ///   `Access::Whole` on the storage.
 /// - Every `Allocating` storage or unowned `Private` storage has zero live fragments and satisfies
 ///   `can_free`.
-pub proof fn theorem_device_storage_isolation(s: DeviceStorageSpec, h: StorageLedger)
+pub proof fn theorem_device_storage_isolation(s: SpecDeviceStorage, h: StorageLedger)
     requires
         s.spec_inv(),
         track_inv(s, h),
@@ -5193,8 +5193,8 @@ pub proof fn theorem_device_storage_isolation(s: DeviceStorageSpec, h: StorageLe
 /// immediately, `g` is dead in `h_post` and in EVERY future reachable ledger state, and any late
 /// `Act`/`Return`/`End` under `g` is refused with zero effect.
 pub proof fn theorem_device_storage_fencing_ends_loan(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     h_pre: StorageLedger,
     proc_id: ProcId,
     id: TensorId,
@@ -5303,8 +5303,8 @@ pub proof fn theorem_device_storage_fencing_ends_loan(
 /// Companion to [`theorem_device_storage_fencing_ends_loan`] for the combined `Die + ShootDone`
 /// input `Input::Fenced { exited: true }`.
 pub proof fn theorem_device_storage_fenced_ends_loan(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     h_pre: StorageLedger,
     proc_id: ProcId,
     id: TensorId,
@@ -5319,7 +5319,7 @@ pub proof fn theorem_device_storage_fenced_ends_loan(
         track_inv(post, h_post),
         model::reachable(abstraction(h_pre), abstraction(h_post)),
         !post.procs[proc_id].alive,
-        post.procs[proc_id].shoot == ShootState::Done,
+        post.procs[proc_id].shoot == RevocationState::Done,
         ({
             let sto = pre.tensors[id].storage;
             let g = h_pre.slots[sto].state->loan;
@@ -5340,10 +5340,10 @@ pub proof fn theorem_device_storage_fenced_ends_loan(
             }
         }),
 {
-    let mid = choose|mid: DeviceStorageSpec|
+    let mid = choose|mid: SpecDeviceStorage|
         spec_proc_died(pre, mid, proc_id) && #[trigger] spec_shoot_done(mid, post, proc_id);
     assert(!mid.procs[proc_id].alive);
-    assert(!post.procs[proc_id].alive && post.procs[proc_id].shoot == ShootState::Done);
+    assert(!post.procs[proc_id].alive && post.procs[proc_id].shoot == RevocationState::Done);
     let sto = pre.tensors[id].storage;
     assert(pre.tensors[id].access == TensorAccess::Private);
     lemma_private_storage_unique(pre, sto, id);
@@ -5407,8 +5407,8 @@ pub proof fn theorem_device_storage_fenced_ends_loan(
 ///   remains dead across every future reachable ledger state `m_future`, and any late action or
 ///   completion under `g` is refused and leaves the ledger unchanged.
 pub proof fn theorem_device_storage_reclamation(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     h_pre: StorageLedger,
 ) -> (h_post: StorageLedger)
     requires

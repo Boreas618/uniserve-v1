@@ -7,8 +7,8 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use qwen36::{Qwen36, Qwen36State};
 use hlse::prelude::*;
+use qwen36::{Qwen36, Qwen36State};
 
 /// The rows of the decode batch whose forward traps.
 const ROWS: usize = 8;

@@ -38,7 +38,7 @@ pub(crate) struct DeviceState {
     private: Arc<DeviceEntry>,
     created_bytes: AtomicU64,
     probed_handle_type: Mutex<Option<HandleType>>,
-    background_green_ctx: Mutex<Option<Option<Arc<GreenContext>>>>,
+    background_green_ctx: Mutex<Option<Arc<GreenContext>>>,
     libraries: DeviceLibraryCache,
 }
 
@@ -115,7 +115,7 @@ impl DeviceState {
         &self.probed_handle_type
     }
 
-    pub(crate) fn background_green_ctx(&self) -> &Mutex<Option<Option<Arc<GreenContext>>>> {
+    pub(crate) fn background_green_ctx(&self) -> &Mutex<Option<Arc<GreenContext>>> {
         &self.background_green_ctx
     }
 
@@ -719,7 +719,7 @@ mod tests {
         assert_eq!(refusals, 1);
         assert_eq!(refused.len(), 1);
 
-        remapped.release_owned().unwrap();
+        remapped.retire_and_unmap().unwrap();
         // Dropping pre-reset `region` and `res` after table reset must remain clean no-ops and
         // never underflow the reset `DeviceEntry`'s atomic counters.
         drop(region);
@@ -763,7 +763,7 @@ mod tests {
                 crate::regions::lookup(0x20_0000),
                 Some((0x20_0000, 0x1000, crate::regions::RegionAccess::ReadOnly))
             );
-            region_b.release_owned().unwrap();
+            region_b.retire_and_unmap().unwrap();
         }
 
         // `scope_a` state is completely untouched by `scope_b`.
@@ -774,6 +774,6 @@ mod tests {
             crate::regions::lookup(0x20_0000),
             Some((0x20_0000, 0x1000, crate::regions::RegionAccess::ReadWrite))
         );
-        region_a.release_owned().unwrap();
+        region_a.retire_and_unmap().unwrap();
     }
 }

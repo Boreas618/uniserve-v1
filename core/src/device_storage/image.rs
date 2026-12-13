@@ -48,12 +48,12 @@ pub(crate) open spec fn outside_list_view(v: Seq<((DeploymentId, LocationId), u6
 }
 
 /// The state of `DeviceStorage.tla` an image states: the machine's state over the image's lists.
-pub closed spec fn image_state(image: Image) -> DeviceStorageSpec {
+pub closed spec fn image_state(image: Image) -> SpecDeviceStorage {
     let dm = kv_map(image.deployments@);
     let pm = kv_map(image.procs@);
     let lm = kv_map(image.limits@);
     let lostm = kv_map(image.lost@);
-    DeviceStorageSpec {
+    SpecDeviceStorage {
         heads: kv_map(image.heads@),
         deployments: Map::new(dm.dom(), |d: DeploymentId| dm[d].spec_view()),
         procs: Map::new(pm.dom(), |p: ProcId| pm[p].spec_view()),
@@ -396,7 +396,7 @@ pub(crate) fn tensor_wf_ok(t: &TensorRecord) -> (res: bool)
 }
 
 /// The tensor invariant (`tensor_inv`) of the spec at tensor `id`.
-pub(crate) open spec fn tensor_ok_at(s: DeviceStorageSpec, id: TensorId) -> bool {
+pub(crate) open spec fn tensor_ok_at(s: SpecDeviceStorage, id: TensorId) -> bool {
     let t = s.tensors[id];
     &&& !t.retainers.is_empty()
     &&& forall|r: Retainer| #[trigger] t.retainers.contains(r) ==> r.0 == t.publisher.0
@@ -823,8 +823,8 @@ impl DeviceStorage {
                     && self.devices.outside_limits.keys_spec()[m] == k;
                 assert(sv.gpu_locations.contains(self.devices.outside_limits.keys_spec()[m].1));
             };
-            reveal(DeviceStorageSpec::outside_limits_map_inv);
-            assert(DeviceStorageSpec::outside_limits_map_inv(sv.outside_limits, sv.gpu_locations));
+            reveal(SpecDeviceStorage::outside_limits_map_inv);
+            assert(SpecDeviceStorage::outside_limits_map_inv(sv.outside_limits, sv.gpu_locations));
         }
         true
     }
@@ -847,14 +847,14 @@ impl DeviceStorage {
                 forall|j: int| 0 <= j < i ==> {
                     let st = (#[trigger] self.procs@[j]).1;
                     &&& st.lifecycle != ProcLifecycle::Idle
-                    &&& (st.shoot == ShootState::Done ==> !st.alive)
+                    &&& (st.shoot == RevocationState::Done ==> !st.alive)
                     &&& (st.reservations@.len() > 0 ==> st.lifecycle == ProcLifecycle::Connected)
                 },
             decreases self.procs@.len() - i,
         {
             let st = &self.procs[i].1;
             if matches!(st.lifecycle, ProcLifecycle::Idle)
-                || (matches!(st.shoot, ShootState::Done) && st.alive)
+                || (matches!(st.shoot, RevocationState::Done) && st.alive)
                 || (st.reservations.len() > 0 && !matches!(st.lifecycle, ProcLifecycle::Connected)) {
                 return false;
             }
@@ -865,7 +865,7 @@ impl DeviceStorage {
             assert forall|p: ProcId| #[trigger] sv.procs.contains_key(p) implies {
                 let st = sv.procs[p];
                 &&& st.lifecycle != ProcLifecycle::Idle
-                &&& (st.shoot == ShootState::Done ==> !st.alive)
+                &&& (st.shoot == RevocationState::Done ==> !st.alive)
                 &&& forall|slot: (LocationId, ItemId)| #[trigger] st.reservations.contains_key(slot) ==> st.reservations[slot] > 0
             } by {
                 let j = lemma_kv_index(self.procs@, p);
@@ -1063,8 +1063,8 @@ impl DeviceStorage {
             i += 1;
         }
         proof {
-            reveal(DeviceStorageSpec::no_lost_outside);
-            reveal(DeviceStorageSpec::outside_bound);
+            reveal(SpecDeviceStorage::no_lost_outside);
+            reveal(SpecDeviceStorage::outside_bound);
             lemma_kv_dom_finite(self.lost@);
             assert forall|r: Retainer, slot: (LocationId, ItemId)|
                 #[trigger] sv.lost.contains_key(r) && #[trigger] sv.lost[r].contains_key(slot)

@@ -198,7 +198,6 @@ fn dual_plan_restore_parts_skips_retained_parked_and_foreign_slots() {
             next_handle_id: 1,
             rw_warm_segments: super::split::max_dual_rw_segments(capacity as u32),
             rw_demand_segments: 0,
-            pre_detach: None,
         };
         let rw_start = shell.pool.rw_start_index();
         for i in 0..ro_seed {
@@ -493,6 +492,106 @@ fn dual_plan_restore_parts_skips_retained_parked_and_foreign_slots() {
         .map(|s| s.ordinal)
         .collect();
     assert_eq!(after_grows, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(
+        shell.mapped_immutable_count(),
+        2,
+        "only the 2 ro_slots handles are mapped; rw-borrowed [2, 3] and parked [4..8] must stay past mapped"
+    );
+
+    // Case 7 (rank-3 #380 regression): after `RoToRw` migrates segment `2` into `rw_slots` and
+    // rehomes it to `Mutable`, Round 1 parks `3` into `free_slots` and `MapFree(Mutable, 1)`
+    // routes `3` to `rw_slots`; Round 2 parks `4` into `free_slots` and `MapFree(Immutable, 1)`
+    // routes `4` to `ro_slots[2]`. `table_segments_for(Immutable)` MUST expose exact `ro_slots`
+    // VA order `[0, 1, 4]` within `[0..mapped]` (never `[0, 1, 3]` or `[0, 1, 2]`), so
+    // `grant_held` never poisons `BufferPool::segments` with parked or `rw_slots`-routed segments
+    // that later get detached from the Storage Server.
+    let mut shell = make_shell(10, 3, 1);
+    shell.pool.take(DualPoolInput::BeginRetire {
+        kind: RetireKind::Migrate(MigrateDir::RoToRw),
+        count: 1,
+    });
+    let _ = shell.pool.next();
+    shell.pool.take(DualPoolInput::ObserveLeaseDrain);
+    let _ = shell.pool.next();
+    shell.pool.take(DualPoolInput::ObservePublishDrain);
+    let _ = shell.pool.next();
+    shell.pool.take(DualPoolInput::CompleteRetire);
+    let _ = shell.pool.next();
+    shell.pool.take(DualPoolInput::Rehome {
+        target: Subregion::Mutable,
+    });
+    let _ = shell.pool.next();
+    assert_eq!(shell.mapped_immutable_count(), 2);
+
+    // Round 1: park `3` in `free_slots`, verify `mapped` stays 2, then map `3` into `rw_slots`.
+    let (parts1, park1) = shell.plan_restore_parts(Subregion::Immutable, 1);
+    assert_eq!(parts1, vec![3]);
+    assert_eq!(park1, Some(true));
+    let h3 = shell.alloc_handle(Subregion::Immutable, all_ro10[3], 3, None);
+    shell.pool.take(DualPoolInput::AllocateParked {
+        handle: h3,
+        front: true,
+    });
+    let _ = shell.pool.next();
+    assert_eq!(shell.mapped_immutable_count(), 2);
+    let parked_table = shell.table_segments_for(Subregion::Immutable, &all_ro10, 3);
+    assert_eq!(
+        parked_table[..shell.mapped_immutable_count() as usize]
+            .iter()
+            .map(|s| s.ordinal)
+            .collect::<Vec<_>>(),
+        vec![0, 1]
+    );
+
+    shell.pool.take(DualPoolInput::MapFree {
+        target: Subregion::Mutable,
+        count: 1,
+    });
+    let _ = shell.pool.next();
+    assert_eq!(
+        shell.mapped_immutable_count(),
+        2,
+        "segment 3 routed to rw_slots must not advance mapped_immutable_count"
+    );
+
+    // Round 2: park `4` in `free_slots` and pre-map `4` into `ro_slots[2]`.
+    let (parts2, park2) = shell.plan_restore_parts(Subregion::Immutable, 1);
+    assert_eq!(parts2, vec![4]);
+    assert_eq!(park2, Some(true));
+    let h4 = shell.alloc_handle(Subregion::Immutable, all_ro10[4], 4, None);
+    shell.pool.take(DualPoolInput::AllocateParked {
+        handle: h4,
+        front: true,
+    });
+    let _ = shell.pool.next();
+    assert_eq!(shell.mapped_immutable_count(), 2);
+
+    shell.pool.take(DualPoolInput::MapFree {
+        target: Subregion::Immutable,
+        count: 1,
+    });
+    let _ = shell.pool.next();
+
+    assert_eq!(shell.mapped_immutable_count(), 3);
+    let post_map_table = shell.table_segments_for(Subregion::Immutable, &all_ro10, 3);
+    assert_eq!(
+        post_map_table[..shell.mapped_immutable_count() as usize]
+            .iter()
+            .map(|s| s.ordinal)
+            .collect::<Vec<_>>(),
+        vec![0, 1, 4],
+        "mapped ro_slots prefix must be [0, 1, 4] in exact VA slot order, excluding rw-borrowed 3"
+    );
+    // `3` remains in `[mapped..owned]` until rehomed to `Mutable`.
+    assert_eq!(shell.pool.owned_count(Subregion::Immutable), 4);
+    assert_eq!(post_map_table[3].ordinal, 3);
+    assert_eq!(
+        post_map_table.len()
+            + shell
+                .table_segments_for(Subregion::Mutable, &all_ro10, 3)
+                .len(),
+        10
+    );
 }
 
 /// Step-page chunks map and release on their own, in any order: `Arena::classify_range` accepts
@@ -500,70 +599,72 @@ fn dual_plan_restore_parts_skips_retained_parked_and_foreign_slots() {
 /// released chunk maps again at the same addresses.
 #[test]
 fn step_chunks_map_and_release_independently_in_any_order() {
-    use proto::config::WriteProtection;
+    platform::background::run(platform::Admission::Immediate, |background| {
+        use proto::config::WriteProtection;
 
-    use super::StepLayout;
+        use super::StepLayout;
 
-    let chunk = super::super::layout::MAX_ALIGN;
-    let step_layout = StepLayout {
-        total_bytes: 4 * chunk,
-        chunk_lengths: vec![chunk; 4],
-        initial_chunks: Some(1),
-    };
-    let arena = Arena::meta_with_step_layout(
-        4,
-        chunk,
-        &step_layout,
-        ArenaProtection {
-            mode: WriteProtection::Always,
-            initial_rw_segments: None,
-            rw_warm_segments: None,
-            defer_shared_prefix: None,
-        },
-    )
-    .unwrap();
-    let step_start = arena.step_va_start();
-    let extent = arena.extent();
-    let handle = arena.step_grow_handle().unwrap();
-    let at = |index: u64| step_start + index * chunk;
+        let chunk = super::super::layout::MAX_ALIGN;
+        let step_layout = StepLayout {
+            total_bytes: 4 * chunk,
+            chunk_lengths: vec![chunk; 4],
+            initial_chunks: Some(1),
+        };
+        let arena = Arena::meta_with_step_layout(
+            4,
+            chunk,
+            &step_layout,
+            ArenaProtection {
+                mode: WriteProtection::Always,
+                initial_rw_segments: None,
+                rw_warm_segments: None,
+                defer_shared_prefix: None,
+            },
+        )
+        .unwrap();
+        let step_start = arena.step_va_start();
+        let extent = arena.extent();
+        let handle = arena.step_grow_handle().unwrap();
+        let at = |index: u64| step_start + index * chunk;
 
-    assert_eq!(handle.mapped(), vec![0]);
-    assert_eq!(extent.step_end(), at(1));
+        assert_eq!(handle.mapped(), vec![0]);
+        assert_eq!(extent.step_end(), at(1));
 
-    // Chunk 2 maps without chunk 1: its bytes are reachable, chunk 1's are not.
-    assert_eq!(handle.map(&[2], None).unwrap(), 1);
-    assert_eq!(handle.mapped(), vec![0, 2]);
-    assert_eq!(extent.step_end(), at(3));
-    assert_eq!(arena.classify_range(at(2), chunk), Some(false));
-    assert_eq!(
-        arena.classify_range(at(1), chunk),
-        None,
-        "unmapped chunk 1 is refused"
-    );
-    assert_eq!(
-        arena.classify_range(at(1), 2 * chunk),
-        None,
-        "a range across an unmapped chunk is refused"
-    );
+        // Chunk 2 maps without chunk 1: its bytes are reachable, chunk 1's are not.
+        assert_eq!(handle.map(background, &[2], None).unwrap(), 1);
+        assert_eq!(handle.mapped(), vec![0, 2]);
+        assert_eq!(extent.step_end(), at(3));
+        assert_eq!(arena.classify_range(at(2), chunk), Some(false));
+        assert_eq!(
+            arena.classify_range(at(1), chunk),
+            None,
+            "unmapped chunk 1 is refused"
+        );
+        assert_eq!(
+            arena.classify_range(at(1), 2 * chunk),
+            None,
+            "a range across an unmapped chunk is refused"
+        );
 
-    // Chunk 0 releases while chunk 2 stays: the bound stays at chunk 2's end.
-    assert_eq!(handle.release(&[0]).unwrap(), (1, chunk));
-    assert_eq!(handle.mapped(), vec![2]);
-    assert_eq!(handle.mapped_bytes(), chunk);
-    assert_eq!(extent.step_end(), at(3));
-    assert_eq!(arena.classify_range(at(0), chunk), None);
-    assert_eq!(arena.classify_range(at(2), chunk), Some(false));
+        // Chunk 0 releases while chunk 2 stays: the bound stays at chunk 2's end.
+        assert_eq!(handle.release(background, &[0]).unwrap(), (1, chunk));
+        assert_eq!(handle.mapped(), vec![2]);
+        assert_eq!(handle.mapped_bytes(), chunk);
+        assert_eq!(extent.step_end(), at(3));
+        assert_eq!(arena.classify_range(at(0), chunk), None);
+        assert_eq!(arena.classify_range(at(2), chunk), Some(false));
 
-    // Releasing it again releases nothing; it maps again at the same addresses.
-    assert_eq!(handle.release(&[0]).unwrap(), (0, 0));
-    assert_eq!(handle.map(&[0, 3], None).unwrap(), 2);
-    assert_eq!(handle.mapped(), vec![0, 2, 3]);
-    assert_eq!(extent.step_end(), at(4));
+        // Releasing it again releases nothing; it maps again at the same addresses.
+        assert_eq!(handle.release(background, &[0]).unwrap(), (0, 0));
+        assert_eq!(handle.map(background, &[0, 3], None).unwrap(), 2);
+        assert_eq!(handle.mapped(), vec![0, 2, 3]);
+        assert_eq!(extent.step_end(), at(4));
 
-    // Releasing the highest chunk lowers the bound to the next mapped one.
-    assert_eq!(handle.release(&[3, 2]).unwrap(), (2, 2 * chunk));
-    assert_eq!(handle.mapped(), vec![0]);
-    assert_eq!(extent.step_end(), at(1));
+        // Releasing the highest chunk lowers the bound to the next mapped one.
+        assert_eq!(handle.release(background, &[3, 2]).unwrap(), (2, 2 * chunk));
+        assert_eq!(handle.mapped(), vec![0]);
+        assert_eq!(extent.step_end(), at(1));
+    });
 }
 
 /// A step-chunk release waits for the launches leased before it, and for them alone: a launch
@@ -599,9 +700,14 @@ fn a_step_chunk_release_waits_for_the_launches_before_it_alone() {
     let before = extent.lease().unwrap();
     let (done_tx, done_rx) = crossbeam_channel::bounded(1);
     let releasing = handle.clone();
-    let releaser = std::thread::spawn(move || {
-        let _ = done_tx.send(releasing.release(&[1]));
-    });
+    let releaser = platform::background::spawn(
+        std::thread::Builder::new(),
+        platform::Admission::Immediate,
+        move |background| {
+            let _ = done_tx.send(releasing.release(background, &[1]));
+        },
+    )
+    .expect("the operating system starts a thread");
     assert!(
         matches!(
             done_rx.recv_timeout(Duration::from_millis(50)),
@@ -643,7 +749,6 @@ fn dual_shell_table_segments_budgets_working_set_rw_and_expands_on_live_demand()
         next_handle_id: 1,
         rw_warm_segments: 17,
         rw_demand_segments: 0,
-        pre_detach: None,
     };
     let all_ro: Vec<CacheSegment> = (0..capacity as u32)
         .map(|ordinal| CacheSegment {
@@ -789,7 +894,6 @@ fn dual_prepare_and_commit_keep_pool_live_prefix_unchanged_until_commit() {
         next_handle_id: 1,
         rw_warm_segments: super::split::max_dual_rw_segments(6),
         rw_demand_segments: 0,
-        pre_detach: None,
     };
     let rw_start = shell.pool.rw_start_index();
     for (i, &seg) in all_ro.iter().take(2).enumerate() {
@@ -914,6 +1018,7 @@ fn dual_prepare_and_commit_keep_pool_live_prefix_unchanged_until_commit() {
     drop(guard);
     assert!(gate_b.try_lock().is_ok());
 }
+
 
 /// First-principles dual-arena working-set sizing (`dual_rw_working_segments`): derives `kv_rw`
 /// directly from `CacheLayout` page sizes, active `slots`, `queue_depth`, and `seg_bytes` without
@@ -1185,7 +1290,6 @@ fn dual_reconcile_preserves_free_slots_and_metadata_across_partial_release_failu
             next_handle_id: 1,
             rw_warm_segments: super::split::max_dual_rw_segments(6),
             rw_demand_segments: 0,
-            pre_detach: None,
         };
         let rw_start = shell.pool.rw_start_index();
         for (i, &seg) in all_ro.iter().take(4).enumerate() {
@@ -1237,22 +1341,19 @@ fn dual_reconcile_preserves_free_slots_and_metadata_across_partial_release_failu
         shell.pool.take(DualPoolInput::CompleteRetire);
         let _ = shell.pool.next();
 
-        // Preview Detach(Mutable, keep_owned = 0) on `post_pool` while keeping live `shell.pool`
-        // uncommitted (matching the new preview-execute-commit order in `SplitRelease::run`).
-        let pre_pool = shell.pool.clone();
-        let pre_ro = pre_pool.ro_slots().to_vec();
-        let pre_rw = pre_pool.rw_slots().to_vec();
-        let pre_free = pre_pool.free_slots().to_vec();
-        let pre_meta = shell.meta.clone();
-        let mut post_pool = pre_pool.clone();
-        post_pool.take(DualPoolInput::Detach {
+        // Stage BeginDetach(Mutable, keep_owned = 0) on live `shell.pool` while keeping slots
+        // uncommitted (matching the staged preview-execute-commit order in `SplitRelease::run`).
+        let pre_ro = shell.pool.ro_slots().to_vec();
+        let pre_rw = shell.pool.rw_slots().to_vec();
+        let pre_free = shell.pool.free_slots().to_vec();
+        shell.pool.take(DualPoolInput::BeginDetach {
             subregion: Subregion::Mutable,
             keep_owned: 0,
             bounded_mapped: 0,
             lease_drained: true,
             publish_drained: true,
         });
-        let (release_parked_indices, park_tail_count) = match post_pool.next() {
+        let (release_parked_indices, park_tail_count) = match shell.pool.next() {
             Some(DualPoolOutput::Detached {
                 release_parked_indices,
                 park_tail_count,
@@ -1262,7 +1363,6 @@ fn dual_reconcile_preserves_free_slots_and_metadata_across_partial_release_failu
         };
         assert_eq!(release_parked_indices.len(), 1);
         assert_eq!(park_tail_count, 1);
-        shell.pre_detach = Some((pre_pool, post_pool, pre_meta));
         (shell, pre_ro, pre_rw, pre_free)
     };
 
@@ -1337,7 +1437,6 @@ fn plan_unpark_restores_exact_borrowed_handles_bit_for_bit() {
         next_handle_id: 1,
         rw_warm_segments: 5,
         rw_demand_segments: 0,
-        pre_detach: None,
     };
     let rw_start = shell.pool.rw_start_index();
     for i in 0..4 {
@@ -1604,7 +1703,6 @@ fn dual_shell_relocate_plans_aliases_keeps_extent_during_phase_2_and_unaliases_i
         next_handle_id: 1,
         rw_warm_segments: 6,
         rw_demand_segments: 0,
-        pre_detach: None,
     };
     let rw_start = shell.pool.rw_start_index();
 

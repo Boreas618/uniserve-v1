@@ -12,6 +12,7 @@ use super::slab::SlabPool;
 use super::{
     CopyEngine, CopyPriority, CopyTicket, DeviceHealth, DeviceKind, DeviceRuntime, RuntimeConfig,
 };
+use crate::Background;
 use crate::driver::driver;
 use crate::memory::copy::COPY_BATCH_CAPACITY;
 use crate::memory::lease::{Access, Event, HeldLease};
@@ -57,19 +58,22 @@ pub(super) fn issue_ops_for_pitched<A: Access>(
     issue_ops
 }
 
-/// RAII guard that synchronizes every CUDA stream that already received asynchronous DMA in the
-/// current [`CudaCopyBackend::submit_chunks`] call if a later device or chunk fails before a
-/// [`CopyTicket`] can be returned. Prevents GPU use-after-free when the caller tears down source
-/// or destination buffers on error.
+/// RAII guard over one [`CudaCopyBackend::submit_batch`] call: it holds every operand lease the
+/// call submitted and every stream that already received asynchronous DMA. If a later device or
+/// chunk fails before a [`CopyTicket`] can be returned, its drop parks the leases behind a point
+/// recorded on each of those streams ([`reclaim::park`]), so no source or destination buffer is
+/// torn down while queued DMA still addresses it, and the failing thread waits for nothing.
 struct DrainOnError {
     streams: Vec<Stream>,
+    held: Vec<HeldLease>,
     armed: bool,
 }
 
 impl DrainOnError {
-    fn new() -> Self {
+    fn new(leases: usize) -> Self {
         Self {
             streams: Vec::new(),
+            held: Vec::with_capacity(leases),
             armed: true,
         }
     }
@@ -81,9 +85,11 @@ impl DrainOnError {
         }
     }
 
-    fn disarm(&mut self) {
+    /// The call returns its ticket: hands the leases over to it.
+    fn disarm(mut self) -> Vec<HeldLease> {
         self.armed = false;
         self.streams.clear();
+        std::mem::take(&mut self.held)
     }
 }
 
@@ -92,8 +98,12 @@ impl Drop for DrainOnError {
         if !self.armed {
             return;
         }
-        for stream in &self.streams {
-            let _ = stream.synchronize();
+        let held = std::mem::take(&mut self.held);
+        let points: Result<Vec<Point>> = self.streams.iter().map(Point::record).collect();
+        match points {
+            Ok(points) => reclaim::park(points, held),
+            // No point records behind work a faulted stream holds: what it uses is kept.
+            Err(_) => reclaim::quarantine(held),
         }
     }
 }
@@ -166,7 +176,7 @@ impl CudaCopyBackend {
         &self,
         ops: Vec<(DeviceId, DeviceId, Pitched<A>)>,
         priority: CopyPriority,
-        held_leases: &mut Vec<HeldLease>,
+        background: Option<&Background>,
         drain: &mut DrainOnError,
     ) -> Result<Vec<Point>> {
         let mut by_dst: BTreeMap<DeviceId, Vec<(DeviceId, Pitched<A>)>> = BTreeMap::new();
@@ -214,12 +224,12 @@ impl CudaCopyBackend {
             // Hold every operand's lease before submitting DMA so `drain` (dropped before
             // `held_leases`) synchronizes any partial failure while all leases remain live.
             for op in same_linear.iter().chain(&same_strided) {
-                held_leases.push(op.source.clone().into_held());
-                held_leases.push(op.destination.clone().into_held());
+                drain.held.push(op.source.clone().into_held());
+                drain.held.push(op.destination.clone().into_held());
             }
             for (_, op) in peer_linear.iter().chain(&peer_strided) {
-                held_leases.push(op.source.clone().into_held());
-                held_leases.push(op.destination.clone().into_held());
+                drain.held.push(op.source.clone().into_held());
+                drain.held.push(op.destination.clone().into_held());
             }
 
             // Register `stream` before the first driver copy so any mid-batch or later-device
@@ -236,6 +246,8 @@ impl CudaCopyBackend {
                     flags: batch_flags,
                     ..Default::default()
                 };
+                let _gate = background
+                    .map(|bg| crate::driver_gate::enter_driver_op(bg, "cuMemcpyBatchAsync_v2"));
                 drv.check(
                     // SAFETY: every operand lies inside its validated `Lease` held by `held_leases`
                     // until the returned `CopyTicket` completes; `_scope` holds `dst_device`'s
@@ -267,6 +279,8 @@ impl CudaCopyBackend {
                         flags: batch_flags,
                     })
                     .collect();
+                let _gate = background
+                    .map(|bg| crate::driver_gate::enter_driver_op(bg, "cuMemcpy3DBatchAsync_v2"));
                 drv.check(
                     // SAFETY: every strided operand lies inside its validated `Lease` held by
                     // `held_leases` until completion; `_scope` holds `dst_device`'s context.
@@ -287,6 +301,8 @@ impl CudaCopyBackend {
             for (src_device, op) in peer_linear {
                 let bytes = op.total_bytes();
                 let src_ctx = self.context_for(src_device)?;
+                let _gate = background
+                    .map(|bg| crate::driver_gate::enter_driver_op(bg, "cuMemcpyPeerAsync"));
                 drv.check(
                     // SAFETY: both peer operands lie inside validated `Lease`s held by
                     // `held_leases` until `CopyTicket` completes; both contexts are retained.
@@ -340,6 +356,8 @@ impl CudaCopyBackend {
                     Depth: op.depth,
                     ..Default::default()
                 };
+                let _gate = background
+                    .map(|bg| crate::driver_gate::enter_driver_op(bg, "cuMemcpy3DPeerAsync"));
                 drv.check(
                     // SAFETY: both strided peer operands lie inside validated `Lease`s held by
                     // `held_leases` until completion; both contexts are retained.
@@ -354,23 +372,59 @@ impl CudaCopyBackend {
         Ok(points)
     }
 
-    /// Submits already-coalesced `ops` directly onto the destination device copy streams and
-    /// returns a [`CopyTicket`] holding all operand leases behind every touched destination
-    /// stream's completion point.
-    pub(super) fn submit_batch<A: Access>(
+    /// Submits already-coalesced, row-sliced background `ops` in bounded [`COPY_BATCH_CAPACITY`]
+    /// waves, gating driver submission calls through [`crate::driver_gate::enter_driver_op`] and
+    /// draining each intermediate wave outside `driver_gate` so copy-engine pushbuffers never
+    /// stall online serving steps.
+    pub(super) fn submit_background<A: Access>(
+        &self,
+        background: &Background,
+        ops: Vec<(DeviceId, DeviceId, Pitched<A>)>,
+    ) -> Result<(CopyTicket, u64)> {
+        if ops.is_empty() {
+            return Ok((CopyTicket::completed(), 0));
+        }
+        let waves = super::partition_background_waves(ops);
+        let wave_count = waves.len();
+        for (idx, wave) in waves.into_iter().enumerate() {
+            let mut drain = DrainOnError::new(wave.len() * 2);
+            let points = self.submit_chunk(
+                wave,
+                CopyPriority::Background,
+                Some(background),
+                &mut drain,
+            )?;
+            let is_last = idx + 1 == wave_count;
+            if is_last {
+                let held_leases = drain.disarm();
+                return Ok((
+                    CopyTicket::from_event(Event::pending_erased((), held_leases, points)),
+                    wave_count as u64,
+                ));
+            }
+            // Wait outside `driver_gate` while `drain` still pins every operand lease so the GPU
+            // copy-engine pushbuffer drains cleanly before submitting the next wave.
+            for point in points {
+                point.wait()?;
+            }
+            let _ = drain.disarm();
+        }
+        Ok((CopyTicket::completed(), wave_count as u64))
+    }
+
+    /// Submits already-coalesced critical `ops` directly onto the destination device critical copy
+    /// streams and returns a [`CopyTicket`] holding all operand leases behind every touched
+    /// destination stream's completion point.
+    pub(super) fn submit_critical<A: Access>(
         &self,
         ops: Vec<(DeviceId, DeviceId, Pitched<A>)>,
-        priority: CopyPriority,
     ) -> Result<CopyTicket> {
         if ops.is_empty() {
             return Ok(CopyTicket::completed());
         }
-        // Declaration order is load-bearing: `drain` drops BEFORE `held_leases` on any error path
-        // so already-queued DMA synchronizes while every lease remains live.
-        let mut held_leases: Vec<HeldLease> = Vec::with_capacity(ops.len() * 2);
-        let mut drain = DrainOnError::new();
-        let points = self.submit_chunk(ops, priority, &mut held_leases, &mut drain)?;
-        drain.disarm();
+        let mut drain = DrainOnError::new(ops.len() * 2);
+        let points = self.submit_chunk(ops, CopyPriority::Critical, None, &mut drain)?;
+        let held_leases = drain.disarm();
         Ok(CopyTicket::from_event(Event::pending_erased(
             (),
             held_leases,
@@ -470,7 +524,7 @@ impl CudaRuntime {
     ///
     /// Fails with [`crate::Error::InvalidArgument`] when `config.devices` is empty, or if
     /// primary-context retention, peer-access enablement, or slab preallocation fails.
-    pub fn open(config: &RuntimeConfig) -> Result<Self> {
+    pub fn open(background: &Background, config: &RuntimeConfig) -> Result<Self> {
         let devices = normalize_cuda_devices(&config.devices)?;
         let mut contexts = BTreeMap::new();
         for &device in &devices {
@@ -482,7 +536,7 @@ impl CudaRuntime {
 
         let slabs = SlabPool::cuda(config.slab_bytes);
         for &(device, target_bytes) in &config.preallocate_bytes {
-            slabs.preallocate(device, target_bytes)?;
+            slabs.preallocate(background, device, target_bytes)?;
         }
 
         let copies = CopyEngine::cuda(Arc::clone(&contexts));
@@ -535,14 +589,15 @@ impl DeviceRuntime for CudaRuntime {
             return DeviceHealth::StickyFault { device, message };
         }
         if PrimaryContext::is_reset() {
-            let device = self.devices.first().copied().unwrap_or(DeviceId(0));
+            // `normalize_cuda_devices` guarantees `self.devices` is non-empty.
+            let device = self.devices[0];
             return DeviceHealth::StickyFault {
                 device,
                 message: "CUDA primary contexts have already been reset".to_owned(),
             };
         }
-        // Snapshot both startup-retained and lazily touched contexts so `devices: []` openings
-        // still detect sticky device faults on any GPU used by the copy engine.
+        // Snapshot both startup-retained and lazily touched contexts so any GPU used by the copy
+        // engine is checked for sticky device faults.
         let contexts: Vec<(DeviceId, PrimaryContext)> = lock(&self.contexts)
             .iter()
             .map(|(&device, ctx)| (device, ctx.clone()))
@@ -564,8 +619,8 @@ impl DeviceRuntime for CudaRuntime {
         device.total_memory()
     }
 
-    fn granularity(&self, device: DeviceId) -> Result<usize> {
-        PhysicalAllocation::granularity(device)
+    fn granularity(&self, background: &Background, device: DeviceId) -> Result<usize> {
+        PhysicalAllocation::granularity(background, device)
     }
 
     fn slab_pool(&self) -> &SlabPool {
@@ -586,17 +641,17 @@ impl DeviceRuntime for CudaRuntime {
         enable_local_peer_access(&contexts)
     }
 
-    fn shutdown(&self) -> Result<()> {
+    fn shutdown(&self, background: &Background) -> Result<()> {
         if self.shut_down.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
         self.copies.clear();
         self.slabs.clear();
-        reclaim::flush()
+        reclaim::flush(background)
     }
 
-    unsafe fn reset_devices_on_exit(&self) -> Result<Vec<DeviceId>> {
-        let _ = self.shutdown();
+    unsafe fn reset_devices_on_exit(&self, background: &Background) -> Result<Vec<DeviceId>> {
+        let _ = self.shutdown(background);
         let _ = reclaim::discard();
         // SAFETY: forwarded from caller's contract that no active slot or device thread remains.
         unsafe { PrimaryContext::reset_all() }
@@ -609,15 +664,17 @@ mod tests {
 
     #[test]
     fn cuda_runtime_rejects_empty_device_list_for_eager_and_deferred_open() {
-        let empty = RuntimeConfig::default();
-        assert!(matches!(
-            CudaRuntime::open(&empty),
-            Err(crate::Error::InvalidArgument(_))
-        ));
-        assert!(matches!(
-            CudaRuntime::open_deferred(&empty),
-            Err(crate::Error::InvalidArgument(_))
-        ));
+        crate::background::run(crate::Admission::Immediate, |background| {
+            let empty = RuntimeConfig::default();
+            assert!(matches!(
+                CudaRuntime::open(background, &empty),
+                Err(crate::Error::InvalidArgument(_))
+            ));
+            assert!(matches!(
+                CudaRuntime::open_deferred(&empty),
+                Err(crate::Error::InvalidArgument(_))
+            ));
+        })
     }
 
     #[test]

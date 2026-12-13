@@ -54,7 +54,7 @@ use crate::kernel::Arg;
 
 /// One copy that fills part of a layer's slot: `bytes` from the registered host address `source`
 /// to byte `offset` of the layer's address range. The source names a place in host memory the
-/// stack's owner leases ([`Stack::new`]), through whose lease the copy reads it.
+/// stack's owner leases ([`OffloadedLayers::new`]), through whose lease the copy reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Copy {
     pub source: u64,
@@ -72,7 +72,7 @@ struct Part {
 
 /// A layer stack whose weights lie in host memory and stream through device slots.
 #[derive(Debug)]
-pub struct Stack {
+pub struct OffloadedLayers {
     /// The first byte of layer 0's address range.
     base: u64,
     /// The bytes of each layer's address range, and of each slot.
@@ -88,7 +88,7 @@ pub struct Stack {
     held: Vec<Lease>,
 }
 
-impl Stack {
+impl OffloadedLayers {
     /// The stack of `layers`, each the copies that fill its slot, whose address ranges lie
     /// `extent` bytes apart from `base` and map `slots` physical slots in turn. `held` are the
     /// leases of that address range and of the host memory the copies read.
@@ -225,7 +225,7 @@ impl Stack {
 }
 
 /// The stacks installed in this process, which every launching context consults.
-static STACKS: RwLock<Vec<Arc<Stack>>> = RwLock::new(Vec::new());
+static STACKS: RwLock<Vec<Arc<OffloadedLayers>>> = RwLock::new(Vec::new());
 
 /// The number of stacks in [`STACKS`]: a launch with none installed reads no lock.
 static INSTALLED: AtomicUsize = AtomicUsize::new(0);
@@ -234,7 +234,7 @@ static INSTALLED: AtomicUsize = AtomicUsize::new(0);
 /// its addresses stream its layers from then on.
 #[must_use = "the stack is installed only until the value drops"]
 pub struct Installed {
-    stack: Arc<Stack>,
+    stack: Arc<OffloadedLayers>,
 }
 
 impl std::fmt::Debug for Installed {
@@ -252,7 +252,7 @@ impl std::fmt::Debug for Installed {
 ///
 /// The caller keeps the host memory of every copy registered, and the stack's address range
 /// mapped, until the returned value drops and every launch that read the stack has completed.
-pub fn install(stack: Stack) -> Installed {
+pub fn install(stack: OffloadedLayers) -> Installed {
     let stack = Arc::new(stack);
     let mut stacks = STACKS.write().unwrap_or_else(PoisonError::into_inner);
     stacks.retain(|installed| installed.base != stack.base);
@@ -309,13 +309,13 @@ fn release_raw(base: u64, stream_raw: usize) {
 /// The layers of installed stacks a launch of `arguments` reads, each once, in the order its
 /// arguments name them: the tensors it reads, the addresses it is lent and the addresses of a
 /// native call's structure.
-pub(crate) fn reads(arguments: &[Arg<'_>]) -> Vec<(Arc<Stack>, usize)> {
+pub(crate) fn reads(arguments: &[Arg<'_>]) -> Vec<(Arc<OffloadedLayers>, usize)> {
     if INSTALLED.load(Ordering::Acquire) == 0 {
         return Vec::new();
     }
     let stacks = STACKS.read().unwrap_or_else(PoisonError::into_inner);
 
-    let mut found: Vec<(Arc<Stack>, usize)> = Vec::new();
+    let mut found: Vec<(Arc<OffloadedLayers>, usize)> = Vec::new();
     let mut note = |address: u64| {
         for stack in stacks.iter() {
             if let Some(layer) = stack.layer_of(address)
@@ -480,7 +480,7 @@ pub(crate) struct Streaming {
     slots: usize,
     /// Weak identity of the stack instance currently streamed so hot-replacing a stack at the
     /// same `base` resets the ring cleanly.
-    stack: Weak<Stack>,
+    stack: Weak<OffloadedLayers>,
     /// Whether `stack.held` leases have already been retained in the current capture stretch.
     held_captured: bool,
     /// The stream every copy of the context runs on.
@@ -517,7 +517,7 @@ impl Drop for Streaming {
 }
 
 impl Streaming {
-    fn new(stack: &Arc<Stack>, compute: &Stream) -> Result<Self> {
+    fn new(stack: &Arc<OffloadedLayers>, compute: &Stream) -> Result<Self> {
         let slots = stack.slots();
         let event = || CudaEvent::new(EventFlags::default());
         Ok(Self {
@@ -539,8 +539,8 @@ impl Streaming {
         })
     }
 
-    /// Whether this streaming state belongs to the exact same [`Stack`] instance.
-    fn matches(&self, stack: &Arc<Stack>) -> bool {
+    /// Whether this streaming state belongs to the exact same [`OffloadedLayers`] instance.
+    fn matches(&self, stack: &Arc<OffloadedLayers>) -> bool {
         self.stack
             .upgrade()
             .is_some_and(|current| Arc::ptr_eq(&current, stack))
@@ -558,7 +558,7 @@ impl Streaming {
     }
 
     /// Makes `layer`'s slot hold it before the next launch on `compute`, copying ahead.
-    fn before(&mut self, stack: &Stack, layer: usize, compute: &Stream) -> Result<()> {
+    fn before(&mut self, stack: &OffloadedLayers, layer: usize, compute: &Stream) -> Result<()> {
         if !self.held_captured {
             for lease in &stack.held {
                 hold(lease)?;
@@ -648,7 +648,7 @@ impl Streaming {
 /// hot-replaced stack takes the same base address.
 fn state<'a>(
     states: &'a mut Vec<Streaming>,
-    stack: &Arc<Stack>,
+    stack: &Arc<OffloadedLayers>,
     compute: &Stream,
 ) -> Result<&'a mut Streaming> {
     let index = match states.iter().position(|state| state.base == stack.base) {
@@ -683,7 +683,7 @@ fn state<'a>(
 /// stream, whose streaming of each stack is among `states`.
 pub(crate) fn before(
     states: &mut Vec<Streaming>,
-    reads: &[(Arc<Stack>, usize)],
+    reads: &[(Arc<OffloadedLayers>, usize)],
     compute: &Stream,
 ) -> Result<()> {
     for (stack, layer) in reads {
@@ -695,7 +695,7 @@ pub(crate) fn before(
 /// Records that the launch just queued on `compute` read every layer of `reads`.
 pub(crate) fn after(
     states: &mut Vec<Streaming>,
-    reads: &[(Arc<Stack>, usize)],
+    reads: &[(Arc<OffloadedLayers>, usize)],
     compute: &Stream,
 ) -> Result<()> {
     for (stack, layer) in reads {
@@ -826,14 +826,14 @@ mod tests {
             offset: 0,
             bytes: 32,
         });
-        assert!(Stack::new(1 << 40, 1 << 21, 4, layers, held()).is_err());
+        assert!(OffloadedLayers::new(1 << 40, 1 << 21, 4, layers, held()).is_err());
     }
 
     /// A stack whose address range lies in no lease is refused.
     #[test]
     fn a_stack_outside_its_leases_is_refused() {
-        assert!(Stack::new(1 << 41, 1 << 21, 4, vec![vec![]; 8], held()).is_err());
-        assert!(Stack::new(1 << 40, 1 << 21, 4, vec![vec![]; 17], held()).is_err());
+        assert!(OffloadedLayers::new(1 << 41, 1 << 21, 4, vec![vec![]; 8], held()).is_err());
+        assert!(OffloadedLayers::new(1 << 40, 1 << 21, 4, vec![vec![]; 17], held()).is_err());
     }
 
     /// A launch's address names its layer by the layer's range; addresses outside every range
@@ -841,7 +841,7 @@ mod tests {
     #[test]
     fn an_address_names_the_layer_whose_range_holds_it() {
         let layers = vec![vec![]; 8];
-        let stack = Stack::new(1 << 40, 1 << 21, 4, layers, held()).unwrap();
+        let stack = OffloadedLayers::new(1 << 40, 1 << 21, 4, layers, held()).unwrap();
         assert_eq!(stack.layer_of(1 << 40), Some(0));
         assert_eq!(stack.layer_of((1 << 40) + 3 * (1 << 21) + 4096), Some(3));
         assert_eq!(stack.layer_of((1 << 40) + 8 * (1 << 21)), None);
@@ -850,11 +850,11 @@ mod tests {
 
     #[test]
     fn a_stack_of_fewer_layers_than_slots_or_zero_slots_is_refused() {
-        assert!(Stack::new(1 << 40, 1 << 21, 0, vec![vec![]; 4], held()).is_err());
-        assert!(Stack::new(1 << 40, 1 << 21, 4, vec![vec![]; 3], held()).is_err());
+        assert!(OffloadedLayers::new(1 << 40, 1 << 21, 0, vec![vec![]; 4], held()).is_err());
+        assert!(OffloadedLayers::new(1 << 40, 1 << 21, 4, vec![vec![]; 3], held()).is_err());
         // Small stacks stream cleanly with 1 or 2 slots.
         assert_eq!(
-            Stack::new(1 << 40, 1 << 21, 1, vec![vec![]; 2], held())
+            OffloadedLayers::new(1 << 40, 1 << 21, 1, vec![vec![]; 2], held())
                 .unwrap()
                 .slots(),
             1
@@ -906,6 +906,6 @@ mod tests {
         };
         let mut layers = vec![vec![]; 8];
         layers[2].push(copy);
-        assert!(Stack::new(1 << 40, 1 << 21, 4, layers, held()).is_err());
+        assert!(OffloadedLayers::new(1 << 40, 1 << 21, 4, layers, held()).is_err());
     }
 }

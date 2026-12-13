@@ -648,14 +648,8 @@ pub fn pin_keys<'a>(keys: impl IntoIterator<Item = &'a Key>) -> Vec<KernelHandle
     CATALOG.pin_keys(keys)
 }
 
-/// Pins every existing catalog entry named by a launch table entry
-/// (`"<path> <identity> <key>..."`), without creating entries for synthetic/unknown keys.
-pub(crate) fn pin_launch_entry(entry: &str) -> Vec<KernelHandle> {
-    let keys: Vec<Key> = entry
-        .split(' ')
-        .skip(2)
-        .filter_map(|word| Key::parse(word).ok())
-        .collect();
+/// Pins every existing catalog entry named in `keys` without creating entries for unknown keys.
+pub(crate) fn pin_launch_keys(keys: &[Key]) -> Vec<KernelHandle> {
     if keys.is_empty() {
         return Vec::new();
     }
@@ -824,13 +818,7 @@ impl SourceScope {
     /// scope's build and kernel sources. Re-entrant: nesting restores the previous scope on drop.
     #[must_use = "the scope remains active only while the returned ScopeGuard is held"]
     pub fn enter(&self) -> ScopeGuard {
-        let token = ACTIVE_SCOPE.with(|cell| {
-            let mut state = cell.borrow_mut();
-            state.next_token = state.next_token.wrapping_add(1);
-            let token = state.next_token;
-            state.stack.push((token, self.clone()));
-            token
-        });
+        let token = crate::tls_stack::push(&ACTIVE_SCOPE, self.clone());
         ScopeGuard {
             token,
             _not_send: PhantomData,
@@ -838,20 +826,11 @@ impl SourceScope {
     }
 }
 
-#[derive(Default)]
-struct ScopeStack {
-    next_token: u64,
-    stack: Vec<(u64, SourceScope)>,
-}
-
 thread_local! {
     /// Active epoch slot [`SourceScope`] stack bound on the current thread via
     /// [`SourceScope::enter`].
-    static ACTIVE_SCOPE: RefCell<ScopeStack> = const {
-        RefCell::new(ScopeStack {
-            next_token: 0,
-            stack: Vec::new(),
-        })
+    static ACTIVE_SCOPE: RefCell<crate::tls_stack::ThreadStack<SourceScope>> = const {
+        RefCell::new(crate::tls_stack::ThreadStack::new())
     };
 }
 
@@ -863,22 +842,13 @@ pub struct ScopeGuard {
 
 impl Drop for ScopeGuard {
     fn drop(&mut self) {
-        let _ = ACTIVE_SCOPE.try_with(|cell| {
-            if let Ok(mut state) = cell.try_borrow_mut()
-                && let Some(pos) = state.stack.iter().rposition(|(t, _)| *t == self.token)
-            {
-                state.stack.remove(pos);
-            }
-        });
+        crate::tls_stack::remove(&ACTIVE_SCOPE, self.token);
     }
 }
 
 /// Returns a clone of the [`SourceScope`] currently entered on the calling thread, if any.
 pub fn current_scope() -> Option<SourceScope> {
-    ACTIVE_SCOPE
-        .try_with(|cell| cell.borrow().stack.last().map(|(_, s)| s.clone()))
-        .ok()
-        .flatten()
+    crate::tls_stack::with_top(&ACTIVE_SCOPE, SourceScope::clone)
 }
 
 /// The kernels one runner may launch: the compiled modules and sources its package calls reach.
@@ -1111,38 +1081,32 @@ impl Generation {
         self.number
     }
 
-    /// Whether every module the launch entry `key` names is loaded in this
-    /// generation: the entry of a call ([`crate::call`]) is the path it resolved to, its kernel's
-    /// identity and the key of every module its launch reached. A kernel of the deployment's
-    /// module (identity [`crate::PACKAGE`]) is the module's, registered at any path of any
-    /// operator, the operators the module itself declares among them, so its entry is held once
-    /// its modules are, as is a direct compiled module launch (`"launch module <key>"`); an entry
-    /// of any other identity is not held.
-    pub fn contains(&self, key: &str) -> bool {
-        self.resolves(key)
+    /// Whether every module the launch descriptor `key` names is loaded in this generation: a
+    /// package kernel (`kernel_id == Some(crate::PACKAGE)`) or direct compiled module launch
+    /// (`kernel_id == Some("module")`) is held once every key in `key.module_keys` is loaded;
+    /// any other identity is not held.
+    pub fn contains(&self, key: &crate::LaunchKey) -> bool {
+        key.resolves_in_generation()
             && key
-                .split(' ')
-                .skip(2)
-                .all(|word| Key::parse(word).is_ok_and(|key| self.modules.contains_key(&key)))
+                .module_keys
+                .iter()
+                .all(|module_key| self.modules.contains_key(module_key))
     }
 
-    /// The loaded images a launch with the launch entry `key` runs: the modules
-    /// the entry names that this generation loaded, in the entry's order.
-    pub fn images(&self, key: &str) -> Vec<Arc<Image>> {
-        if !self.resolves(key) {
+    /// The loaded images a launch with descriptor `key` runs: the modules `key.module_keys` names
+    /// that this generation loaded, in the descriptor's order.
+    pub fn images(&self, key: &crate::LaunchKey) -> Vec<Arc<Image>> {
+        if !key.resolves_in_generation() {
             return Vec::new();
         }
-        key.split(' ')
-            .skip(2)
-            .filter_map(|word| Key::parse(word).ok())
-            .filter_map(|key| self.modules.get(&key).map(|(image, _)| Arc::clone(image)))
+        key.module_keys
+            .iter()
+            .filter_map(|module_key| {
+                self.modules
+                    .get(module_key)
+                    .map(|(image, _)| Arc::clone(image))
+            })
             .collect()
-    }
-
-    /// Whether the launch entry `key` resolves to a package kernel or a direct compiled module
-    /// launch (`"launch module <key>"`): the entries a generation's modules serve.
-    fn resolves(&self, key: &str) -> bool {
-        matches!(key.split(' ').nth(1), Some(crate::PACKAGE | "module"))
     }
 
     /// The generation numbered `number` with this one's build, sources, and modules: what an
@@ -1394,14 +1358,38 @@ mod generation_tests {
     #[test]
     fn a_generation_holds_the_kernels_of_the_deployment_module() {
         let generation = Generation::new(1);
-        let unloaded = "a".repeat(64);
+        let unloaded = builder::Key::parse(&"a".repeat(64)).unwrap();
 
-        assert!(generation.contains("hc_expand package"));
-        assert!(generation.contains("range_marker/attention package"));
-        assert!(!generation.contains(&format!("hc_expand package {unloaded}")));
-        assert!(!generation.contains(&format!("launch module {unloaded}")));
-        assert!(!generation.contains("hc_expand built-in"));
-        assert!(generation.images("hc_expand package").is_empty());
+        assert!(generation.contains(&crate::LaunchKey::registered(
+            "hc_expand",
+            "package",
+            Vec::new()
+        )));
+        assert!(generation.contains(&crate::LaunchKey::registered(
+            "range_marker/attention",
+            "package",
+            Vec::new()
+        )));
+        assert!(!generation.contains(&crate::LaunchKey::registered(
+            "hc_expand",
+            "package",
+            vec![unloaded.clone()]
+        )));
+        assert!(!generation.contains(&crate::LaunchKey::direct_module(unloaded)));
+        assert!(!generation.contains(&crate::LaunchKey::registered(
+            "hc_expand",
+            "built-in",
+            Vec::new()
+        )));
+        assert!(
+            generation
+                .images(&crate::LaunchKey::registered(
+                    "hc_expand",
+                    "package",
+                    Vec::new()
+                ))
+                .is_empty()
+        );
     }
 
     /// Two concurrent epoch slots holding distinct `Build` and `Sources` scopes never overwrite

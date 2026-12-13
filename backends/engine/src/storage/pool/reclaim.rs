@@ -281,8 +281,11 @@ impl KvStorage {
 
     /// Convenience single-threaded retire completion for direct GPU unit tests.
     #[cfg(test)]
-    pub(crate) fn complete_dual_retire(&mut self) -> Result<(u32, u32)> {
-        self.arena.complete_dual_retire()
+    pub(crate) fn complete_dual_retire(
+        &mut self,
+        background: &platform::Background,
+    ) -> Result<(u32, u32)> {
+        self.arena.complete_dual_retire(background)
     }
 
     /// Cancels an active two-phase dual-arena retire before VMM remapping and restores extents.
@@ -340,10 +343,11 @@ impl KvStorage {
         region: u8,
     ) -> Option<(crate::storage::pool::info::CacheTable, u64)> {
         let subregion = self.arena_subregion(region)?;
-        let (segments, held) = self.arena.subregion_segments(subregion)?;
+        let (segments, held, mapped) = self.arena.subregion_segments(subregion)?;
         let table = crate::storage::pool::info::CacheTable {
             segments: segments.into_owned(),
             held,
+            mapped,
         };
         Some((table, self.arena.unit_bytes()))
     }

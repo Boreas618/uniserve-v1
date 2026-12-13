@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{Scope, ScopedJoinHandle};
 
 use anyhow::{Context as _, Result, anyhow};
-use platform::{DeviceId, PinnedBuffer, Stream};
+use platform::{Background, DeviceId, PinnedBuffer, PinnedReservation, Stream};
 
 use crate::package::PackageModel;
 use crate::process::control::host::CancelSignal;
@@ -31,29 +31,35 @@ use super::memory::{
 
 /// Spawns a scoped child thread named `name` that captures and enters the parent thread's active
 /// [`crate::process::control::host::EpochContext`] (propagating isolated `ops::SourceScope`,
-/// `platform::StreamScope`, `platform::private::PrivateScope`, and `CancelSignal`).
+/// `platform::StreamScope`, `platform::private::PrivateScope`, and `CancelSignal`) and runs
+/// `work` with a capability of its own, admitted as the parent's `background` is: a rank's work
+/// maps, measures and releases device storage on its own thread.
 pub(super) fn spawn_scoped_with_scope<'scope, T: Send + 'scope>(
+    background: &Background,
     scope: &'scope Scope<'scope, '_>,
     name: String,
-    work: impl FnOnce() -> T + Send + 'scope,
+    work: impl FnOnce(&Background) -> T + Send + 'scope,
 ) -> std::io::Result<ScopedJoinHandle<'scope, T>> {
     let host_ctx = crate::process::control::host::EpochContext::current();
-    std::thread::Builder::new()
-        .name(name)
-        .spawn_scoped(scope, move || {
+    background.spawn_scoped(
+        std::thread::Builder::new().name(name),
+        scope,
+        move |background| {
             let _ctx_guard = host_ctx.enter();
-            work()
-        })
+            work(background)
+        },
+    )
 }
 
 /// Spawns a scoped rank worker thread (`sanitizer-rank-{index}`) that inherits and enters the
-/// parent thread's active [`ops::SourceScope`].
+/// parent thread's active [`ops::SourceScope`], with a capability admitted as `background` is.
 pub(super) fn spawn_rank<'scope, T: Send + 'scope>(
+    background: &Background,
     scope: &'scope Scope<'scope, '_>,
     index: usize,
-    work: impl FnOnce() -> T + Send + 'scope,
+    work: impl FnOnce(&Background) -> T + Send + 'scope,
 ) -> std::io::Result<ScopedJoinHandle<'scope, T>> {
-    spawn_scoped_with_scope(scope, format!("sanitizer-rank-{index}"), work)
+    spawn_scoped_with_scope(background, scope, format!("sanitizer-rank-{index}"), work)
 }
 
 /// Reusable page-locked host readback buffer for one sanitizer rank so every replay step issues a
@@ -73,7 +79,11 @@ impl PinnedReadback {
     }
 
     /// Returns a page-locked buffer holding at least `bytes`, growing geometrically on demand.
-    pub(super) fn ensure(&mut self, bytes: usize) -> crate::error::Result<Arc<PinnedBuffer>> {
+    pub(super) fn ensure(
+        &mut self,
+        background: &Background,
+        bytes: usize,
+    ) -> crate::error::Result<Arc<PinnedBuffer>> {
         let needed = bytes.max(4096);
         if let Some(buffer) = &self.buffer
             && buffer.len() >= needed
@@ -81,7 +91,7 @@ impl PinnedReadback {
             return Ok(Arc::clone(buffer));
         }
         let alloc = needed.next_power_of_two();
-        let buffer = Arc::new(PinnedBuffer::new(self.device, alloc)?);
+        let buffer = Arc::new(PinnedBuffer::new(background, self.device, alloc)?);
         self.buffer = Some(Arc::clone(&buffer));
         Ok(buffer)
     }
@@ -119,6 +129,11 @@ pub(super) struct GoldenRank {
     pub(super) watch: Arc<Watch>,
     /// Reusable page-locked host staging for batched async replay step readback.
     pub(super) readback: PinnedReadback,
+    /// The page-locked staging one step of the rank's runner carves from the process's
+    /// reservation ([`crate::runner::Runner::host_staging`]), reserved for as long as the rank
+    /// lives: a replay or diagnostic step may run on a serving worker's thread, which carves and
+    /// allocates none, so the room it carves is held here beside the serving batches' own.
+    pub(super) _staging: Option<PinnedReservation>,
     /// Cached `GoldenRef` full-batch outputs on the active `CalibratedPlan`; `None` on ranks that
     /// compute no logits (non-final pipeline stages or dedicated expert ranks).
     pub(super) golden_outputs: Option<SuiteOutputs>,
@@ -166,6 +181,8 @@ pub(super) struct SanitizerRankMemory {
     pub(super) region_bytes: usize,
     /// The stream the runner computes on.
     pub(super) stream: Stream,
+    /// The page-locked staging one step of the runner carves ([`reserve_staging`]).
+    pub(super) staging: Option<PinnedReservation>,
 }
 
 /// Opens every rank loaded onto [`crate::process::topology::ranks::Backing::Sanitizer`], each on a
@@ -174,9 +191,9 @@ pub(super) struct SanitizerRankMemory {
 /// exact profiled peak for `selected_buckets` rounded only to hardware VMM granularity, and its
 /// runner over that arena with its rank's communicators, expert union and content context.
 pub(super) fn open_sanitizer_ranks(
+    background: &Background,
     ranks: &mut [LoadedRank],
-    selected_slots: u32,
-    arena_placed_bytes: u64,
+    (selected_slots, arena_placed_bytes): (u32, u64),
     selected_buckets: &[Bucket],
     baselines: &[u64],
     cancel: &CancelSignal,
@@ -184,22 +201,34 @@ pub(super) fn open_sanitizer_ranks(
     if cancel.is_cancelled() {
         anyhow::bail!("sanitizer cancelled before opening ranks");
     }
+    if baselines.len() != ranks.len() {
+        anyhow::bail!(
+            "sanitizer baseline count ({}) does not match rank count ({})",
+            baselines.len(),
+            ranks.len()
+        );
+    }
     let outcomes: Vec<Result<SanitizerRankMemory>> = std::thread::scope(|scope| {
         let spawned: Vec<_> = ranks
             .iter_mut()
+            .zip(baselines.iter().copied())
             .enumerate()
-            .map(|(index, rank)| {
-                let baseline = baselines.get(index).copied().unwrap_or(0);
-                spawn_scoped_with_scope(scope, format!("sanitizer-open-{index}"), move || {
-                    open_sanitizer_rank(
-                        rank,
-                        selected_slots,
-                        arena_placed_bytes,
-                        selected_buckets,
-                        baseline,
-                        cancel,
-                    )
-                })
+            .map(|(index, (rank, baseline))| {
+                spawn_scoped_with_scope(
+                    background,
+                    scope,
+                    format!("sanitizer-open-{index}"),
+                    move |background| {
+                        open_sanitizer_rank(
+                            background,
+                            rank,
+                            (selected_slots, arena_placed_bytes),
+                            selected_buckets,
+                            baseline,
+                            cancel,
+                        )
+                    },
+                )
             })
             .collect();
         spawned
@@ -227,21 +256,26 @@ pub(super) fn open_sanitizer_ranks(
                 }
             })
             .collect();
-        run_rank_tasks(items, "open-abort", |(rank, memory)| {
-            if let Some(memory) = &memory {
-                let _ = memory.stream.synchronize();
-            }
-            let Loaded::Text(text) = &mut rank.loaded;
-            if let Some(mut runner) = text.runner.take() {
-                let member = runner.leave_union();
-                drop(runner);
-                if let Some(member) = member {
-                    let _ = member.release();
+        run_rank_tasks(
+            background,
+            items,
+            "open-abort",
+            |background, (rank, memory)| {
+                if let Some(memory) = &memory {
+                    let _ = memory.stream.synchronize();
                 }
-            }
-            drop(memory);
-        });
-        let _ = platform::reclaim::flush();
+                let Loaded::Text(text) = &mut rank.loaded;
+                if let Some(mut runner) = text.runner.take() {
+                    let member = runner.leave_union();
+                    drop(runner);
+                    if let Some(member) = member {
+                        let _ = member.release(background);
+                    }
+                }
+                drop(memory);
+            },
+        );
+        let _ = platform::reclaim::flush(background);
         return Err(first_error.unwrap_or_else(|| anyhow!("opening sanitizer ranks failed")));
     }
     outcomes.into_iter().collect()
@@ -249,9 +283,9 @@ pub(super) fn open_sanitizer_ranks(
 
 /// One rank of [`open_sanitizer_ranks`].
 fn open_sanitizer_rank(
+    background: &Background,
     rank: &mut LoadedRank,
-    selected_slots: u32,
-    arena_placed_bytes: u64,
+    (selected_slots, arena_placed_bytes): (u32, u64),
     selected_buckets: &[Bucket],
     baseline: u64,
     cancel: &CancelSignal,
@@ -312,6 +346,7 @@ fn open_sanitizer_rank(
         client.and_then(|c| c.cancel().cloned()),
     );
     let mut cache = KvStorage::open(
+        background,
         cache_config,
         (device, &[], super::super::SANITIZER_ENGINE_ID),
         &local_storage,
@@ -335,14 +370,15 @@ fn open_sanitizer_rank(
     // granularity (zero headroom and no inflation from unselected ReplayBuffer batches).
     let inputs = step::ModelRunner::input_bytes(&config, text.model.as_ref())?;
     let graph_peak = text.profiles.region_bytes_for(inputs, selected_buckets);
-    let granularity = vmm_granularity(device)?;
+    let granularity = vmm_granularity(background, device)?;
     let region_bytes = (graph_peak as usize).max(1).next_multiple_of(granularity);
     let slot_bytes = step::ModelRunner::slot_bytes(&config, text.model.as_ref())?;
     booked = booked.saturating_add((region_bytes as u64).saturating_add(slot_bytes));
     reserve_outside(client, device, booked)?;
-    let region = Storage::linear(device, region_bytes)
+    let region = Storage::linear(background, device, region_bytes)
         .context("allocating the sanitizer rank's activation region")?;
     let graphs = Graphs::new(
+        background,
         stream.clone(),
         Arc::clone(kernels),
         region.lease(),
@@ -361,6 +397,7 @@ fn open_sanitizer_rank(
         None => None,
     };
     let runner = model_runner.runner(
+        background,
         Arc::clone(&text.model),
         config.clone(),
         graphs,
@@ -377,7 +414,7 @@ fn open_sanitizer_rank(
     text.cache = cache;
     let runner = text.runner.insert(runner);
     if text.has_content {
-        runner.set_content()?;
+        runner.set_content(background)?;
     }
     runner.set_partitionings(model_runner.partitionings(&text.block_axes));
     Forward::graphs(runner).adopt_profiles(&text.profiles);
@@ -395,16 +432,20 @@ fn open_sanitizer_rank(
         "sanitizer rank opened with exact PoisonPool arena and activation region"
     );
 
+    let staging = reserve_staging(background, device, runner.host_staging())?;
+
     Ok(SanitizerRankMemory {
         region,
         region_bytes,
         stream,
+        staging,
     })
 }
 
 /// Initializes each opened rank's `PoisonPool` page tables in parallel and wraps it into a
 /// [`GoldenRank`].
 pub(super) fn init_golden_ranks(
+    background: &Background,
     loaded: &mut [LoadedRank],
     memories: Vec<SanitizerRankMemory>,
     watches: Vec<Arc<Watch>>,
@@ -417,7 +458,7 @@ pub(super) fn init_golden_ranks(
             .zip(watches)
             .enumerate()
             .map(|(index, ((rank, memory), watch))| {
-                spawn_rank(scope, index, move || -> Result<GoldenRank> {
+                spawn_rank(background, scope, index, move |_| -> Result<GoldenRank> {
                     let device = rank
                         .model_runner
                         .device()
@@ -463,6 +504,7 @@ pub(super) fn init_golden_ranks(
                         differences: false,
                         watch,
                         readback: PinnedReadback::new(device),
+                        _staging: memory.staging,
                         golden_outputs: None,
                         golden_poison: None,
                     })
@@ -496,33 +538,38 @@ pub(super) fn init_golden_ranks(
                 }
             })
             .collect();
-        run_rank_tasks(items, "init-abort", |(loaded_rank, rank)| match rank {
-            Some(rank) => {
-                let _ = rank.stream.synchronize();
-                let member = service::lock(&rank.runner).leave_union();
-                drop(rank.runner);
-                drop(rank.model);
-                drop(rank.cache);
-                drop(rank.region);
-                drop(rank.readback);
-                drop(rank.store);
-                if let Some(member) = member {
-                    let _ = member.release();
-                }
-                drop(rank.stream);
-            }
-            None => {
-                let Loaded::Text(text) = &mut loaded_rank.loaded;
-                if let Some(mut runner) = text.runner.take() {
-                    let member = runner.leave_union();
-                    drop(runner);
+        run_rank_tasks(
+            background,
+            items,
+            "init-abort",
+            |background, (loaded_rank, rank)| match rank {
+                Some(rank) => {
+                    let _ = rank.stream.synchronize();
+                    let member = service::lock(&rank.runner).leave_union();
+                    drop(rank.runner);
+                    drop(rank.model);
+                    drop(rank.cache);
+                    drop(rank.region);
+                    drop(rank.readback);
+                    drop(rank.store);
                     if let Some(member) = member {
-                        let _ = member.release();
+                        let _ = member.release(background);
+                    }
+                    drop(rank.stream);
+                }
+                None => {
+                    let Loaded::Text(text) = &mut loaded_rank.loaded;
+                    if let Some(mut runner) = text.runner.take() {
+                        let member = runner.leave_union();
+                        drop(runner);
+                        if let Some(member) = member {
+                            let _ = member.release(background);
+                        }
                     }
                 }
-            }
-        });
-        let _ = platform::reclaim::flush();
+            },
+        );
+        let _ = platform::reclaim::flush(background);
         return Err(first_error.unwrap_or_else(|| anyhow!("initializing sanitizer ranks failed")));
     }
     outcomes.into_iter().collect()
@@ -531,14 +578,16 @@ pub(super) fn init_golden_ranks(
 /// Tears down every rank's GPU resources in parallel because `UnionMember::release` and
 /// `ops::Group::destroy` (`ncclCommDestroy`) are collective across ranks.
 ///
-/// Returns each rank's isolated [`crate::storage::client::AccountingGuard`] so the caller drops
-/// them LAST, after image/module release, scoped stream quiesce, and deferred VMM unmap flush.
+/// Returns each rank's isolated [`crate::storage::client::AccountingGuard`] so the caller retires
+/// them LAST ([`crate::storage::client::AccountingGuard::retire`]), after image/module release,
+/// scoped stream quiesce, and deferred VMM unmap flush.
 pub(super) fn teardown_ranks(
+    background: &Background,
     ranks: Vec<GoldenRank>,
     poisoned: bool,
 ) -> Vec<Arc<crate::storage::client::AccountingGuard>> {
     let guards = Mutex::new(Vec::with_capacity(ranks.len()));
-    run_rank_tasks(ranks, "teardown", |mut rank| {
+    run_rank_tasks(background, ranks, "teardown", |background, mut rank| {
         let device = rank.device;
         if !poisoned {
             let _ = rank.stream.synchronize();
@@ -562,7 +611,7 @@ pub(super) fn teardown_ranks(
 
         if !poisoned {
             if let Some(member) = member
-                && let Err(error) = member.release()
+                && let Err(error) = member.release(background)
             {
                 tracing::warn!(
                     device = device.0,
@@ -572,7 +621,7 @@ pub(super) fn teardown_ranks(
             }
             for group in groups {
                 if let Some(group) = Arc::into_inner(group)
-                    && let Err(error) = group.destroy()
+                    && let Err(error) = group.destroy(background)
                 {
                     tracing::warn!(
                         device = device.0,
@@ -589,7 +638,7 @@ pub(super) fn teardown_ranks(
             drop(member);
             for group in groups {
                 if let Some(group) = Arc::into_inner(group)
-                    && let Err(error) = group.abort()
+                    && let Err(error) = group.abort(background)
                 {
                     tracing::warn!(
                         device = device.0,
@@ -614,8 +663,15 @@ pub(super) fn teardown_ranks(
 
 /// Executes `work` over every item in `items` on one scoped rank thread per item, always dropping
 /// the queue mutex guard before invoking `work` so collective calls across ranks run concurrently
-/// without serializing or deadlocking on the work queue mutex.
-pub(super) fn run_rank_tasks<T: Send>(items: Vec<T>, verb: &str, work: impl Fn(T) + Sync) {
+/// without serializing or deadlocking on the work queue mutex. Each rank thread runs its item with
+/// a capability of its own admitted as `background` is; an item no thread could be started for
+/// runs on the calling thread with `background`.
+pub(super) fn run_rank_tasks<T: Send>(
+    background: &Background,
+    items: Vec<T>,
+    verb: &str,
+    work: impl Fn(&Background, T) + Sync,
+) {
     let pending = Mutex::new(VecDeque::from(items));
     std::thread::scope(|scope| {
         let count = service::lock(&pending).len();
@@ -623,11 +679,11 @@ pub(super) fn run_rank_tasks<T: Send>(items: Vec<T>, verb: &str, work: impl Fn(T
         for index in 0..count {
             let pending = &pending;
             let work = &work;
-            match spawn_rank(scope, index, move || {
+            match spawn_rank(background, scope, index, move |background| {
                 // Bind outside `if let` so the temporary `MutexGuard` drops before `work` runs.
                 let next = service::lock(pending).pop_front();
                 if let Some(item) = next {
-                    work(item);
+                    work(background, item);
                 }
             }) {
                 Ok(handle) => handles.push(handle),
@@ -645,12 +701,36 @@ pub(super) fn run_rank_tasks<T: Send>(items: Vec<T>, verb: &str, work: impl Fn(T
             let Some(item) = next else {
                 break;
             };
-            work(item);
+            work(background, item);
         }
         for handle in handles {
             let _ = handle.join();
         }
     });
+}
+
+/// Reserves `bytes` of page-locked staging on `device`'s NUMA domain for what a sanitizer rank
+/// carves from the process's reservation ([`platform::PinnedBuffer::carve`]): one step of a
+/// runner ([`crate::runner::Runner::host_staging`]) or one comparison of a diagnostic step
+/// ([`crate::runner::graphs::Graphs::comparison_staging`]). Whichever thread runs the step or
+/// the comparison, a serving worker's included, carves within this room and allocates none.
+/// `None` for nothing to carve.
+///
+/// # Errors
+///
+/// A staging past the address space, or the driver's refusal of page-locked storage.
+pub(super) fn reserve_staging(
+    background: &Background,
+    device: DeviceId,
+    bytes: u64,
+) -> Result<Option<PinnedReservation>> {
+    if bytes == 0 {
+        return Ok(None);
+    }
+    let bytes = usize::try_from(bytes).context("a sanitizer staging past the address space")?;
+    let reserved = platform::reserve_pinned(background, device, bytes)
+        .with_context(|| format!("reserving {bytes} bytes of page-locked staging on {device}"))?;
+    Ok(Some(reserved))
 }
 
 pub(super) fn reset_region(region: &Arc<Storage>, stream: &Stream) -> Result<()> {
@@ -676,9 +756,11 @@ mod tests {
 
         // If any worker held the `pending` mutex guard across `work`, the remaining ranks could
         // never pop their item and reach `barrier.wait()`, deadlocking immediately.
-        run_rank_tasks((0..RANKS).collect(), "test", |_| {
-            barrier.wait();
-            done.fetch_add(1, Ordering::Relaxed);
+        platform::background::run(platform::Admission::Immediate, |background| {
+            run_rank_tasks(background, (0..RANKS).collect(), "test", |_, _| {
+                barrier.wait();
+                done.fetch_add(1, Ordering::Relaxed);
+            });
         });
         assert_eq!(done.load(Ordering::Relaxed), RANKS);
     }

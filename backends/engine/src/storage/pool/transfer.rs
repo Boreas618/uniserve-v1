@@ -2,7 +2,8 @@
 //! transfers.
 
 use platform::{
-    CopyBatch, Event, Lease, Pending, Pitched, PitchedBatch, ReadWrite, SmCopyBatch, Stream,
+    Background, CopyBatch, Event, Lease, Pending, Pitched, PitchedBatch, ReadWrite, SmCopyBatch,
+    Stream,
 };
 use storage::runtime::Page;
 
@@ -214,6 +215,7 @@ impl KvStorage {
     /// mapped with other bytes of a unit.
     pub(crate) fn map_host_parts(
         &mut self,
+        background: &Background,
         (mapped, client): (&HostParts, &StorageClient),
         (regions, part): (&[Option<HostRegionSpec<'_>>], u32),
         stream: Stream,
@@ -221,7 +223,13 @@ impl KvStorage {
         let device = self.arena.device_id().ok_or(Error::State(
             "the arena holds no device to copy host pages with",
         ))?;
-        let mut host = HostCache::map((mapped, client), device, (regions, part), stream)?;
+        let mut host = HostCache::map(
+            background,
+            (mapped, client),
+            device,
+            (regions, part),
+            stream,
+        )?;
         if let Some(stated) = &self.regions {
             host.numbered(&stated.host);
         }
@@ -416,22 +424,24 @@ impl KvStorage {
             if batch.is_empty() && !scaled {
                 continue;
             }
-            for (from, to) in copies {
-                if (is_device(from.arena) && is_device(to.arena)) == inside {
-                    platform::trace::try_issue(
-                        on.raw(),
-                        self.traced_page(from),
-                        (false, false),
-                        false,
-                        0,
-                    )?;
-                    platform::trace::try_issue(
-                        on.raw(),
-                        self.traced_page(to),
-                        (true, true),
-                        false,
-                        0,
-                    )?;
+            if platform::trace::wants("issue") {
+                for (from, to) in copies {
+                    if (is_device(from.arena) && is_device(to.arena)) == inside {
+                        platform::trace::try_issue(
+                            on.raw(),
+                            self.traced_page(from),
+                            (false, false),
+                            false,
+                            0,
+                        )?;
+                        platform::trace::try_issue(
+                            on.raw(),
+                            self.traced_page(to),
+                            (true, true),
+                            false,
+                            0,
+                        )?;
+                    }
                 }
             }
             let result = (|| -> Result<Event<Pending>> {
@@ -464,5 +474,226 @@ impl KvStorage {
             }
         }
         Ok(events)
+    }
+
+    /// Partitions `copies` into intra-arena device copies (which execute ordered on the batch's
+    /// compute stream) and host-tier copies (which execute on the independent host copy stream
+    /// without ordering against batch forwards).
+    pub(crate) fn split_copy_pages(
+        &self,
+        copies: &[(Page, Page)],
+    ) -> Result<(PageCopies, PageCopies)> {
+        let regions = self.regions.as_ref().ok_or(Error::State(
+            "the regions of the arena's memory are not stated: no copy names its pages",
+        ))?;
+        let arena_rw = u32::from(regions.arena);
+        let arena_ro = regions.arena_ro.map(u32::from);
+        let is_device = |arena: u32| arena == arena_rw || arena_ro == Some(arena);
+
+        let mut device = Vec::new();
+        let mut host = Vec::new();
+        for &(from, to) in copies {
+            if is_device(from.arena) && is_device(to.arena) {
+                device.push((from, to));
+            } else {
+                host.push((from, to));
+            }
+        }
+        Ok((device, host))
+    }
+
+    /// Resolves leases, scale transfers, and the copy stream for one chunk of host-tier `copies`
+    /// under `&self` so the caller can release `Mutex<KvStorage>` before issuing CUDA `cuMemcpyAsync`
+    /// calls on the host copy stream.
+    pub(crate) fn prepare_host_copy_chunk(
+        &self,
+        copies: &[(Page, Page)],
+        fallback_stream: &Stream,
+    ) -> Result<Option<PreparedHostCopy>> {
+        if copies.is_empty() {
+            return Ok(None);
+        }
+        if self.arena.device_id().is_none() {
+            return Err(Error::Invalid(
+                "an arena's copies are issued on a stream exactly when it is on a device".into(),
+            ));
+        }
+        let regions = self.regions.as_ref().ok_or(Error::State(
+            "the regions of the arena's memory are not stated: no copy names its pages",
+        ))?;
+        let arena_rw = u32::from(regions.arena);
+        let arena_ro = regions.arena_ro.map(u32::from);
+        let is_device = |arena: u32| arena == arena_rw || arena_ro == Some(arena);
+        let hosted_class = |arena: u32| -> Option<usize> {
+            let region = u8::try_from(arena).ok()?;
+            regions.host.iter().position(|held| *held == Some(region))
+        };
+
+        let place_src = |page: &Page| -> Result<Lease> {
+            if is_device(page.arena) {
+                let unified = self.arena.translate_page(page, Some(arena_rw), arena_ro)?;
+                return self.arena.range(unified, page.bytes);
+            }
+            let host = self.host.as_ref().ok_or(Error::State(
+                "the arena maps no host tier to copy host pages through",
+            ))?;
+            host.address(page)
+        };
+
+        let mut batch = CopyBatch::new();
+        let mut scales = PitchedBatch::new();
+        for (from, to) in copies {
+            let block = match (is_device(from.arena), is_device(to.arena)) {
+                (true, false) => hosted_class(to.arena).map(|class| (class, from, to, true)),
+                (false, true) => hosted_class(from.arena).map(|class| (class, to, from, false)),
+                _ => None,
+            };
+            let scaled = block.and_then(|(class, device, host, stored)| {
+                match self.config.layout.classes.get(class)? {
+                    layout::Class::Appended(appended) if appended.scaled().next().is_some() => {
+                        Some((class, appended, device, host, stored))
+                    }
+                    _ => None,
+                }
+            });
+
+            let Some((class, appended, device, host, stored)) = scaled else {
+                if from.bytes != to.bytes {
+                    return Err(Error::Invalid(format!(
+                        "a copy of {} bytes into {}",
+                        from.bytes, to.bytes
+                    )));
+                }
+                if self.arena.is_dual() && arena_ro == Some(to.arena) {
+                    let unified = self.arena.translate_page(to, Some(arena_rw), arena_ro)?;
+                    batch.push(
+                        self.arena.write_lease_at(unified, to.bytes)?,
+                        place_src(from)?,
+                    )?;
+                } else {
+                    batch.push(place_src(to)?, place_src(from)?)?;
+                }
+                continue;
+            };
+
+            let host_bytes = self.config.layout.classes[class].host_bytes();
+            if device.bytes != appended.block_bytes() || host.bytes != host_bytes {
+                return Err(Error::Invalid(format!(
+                    "a copy between a block of {} bytes and a host unit of {} bytes of class {class}, \
+                     whose blocks take {} bytes and their host copies {host_bytes}",
+                    device.bytes,
+                    host.bytes,
+                    appended.block_bytes()
+                )));
+            }
+            let pages = Page {
+                bytes: device.bytes,
+                ..*host
+            };
+            let (pages_to, pages_from) = match stored {
+                true => (&pages, device),
+                false => (device, &pages),
+            };
+            if self.arena.is_dual() && arena_ro == Some(pages_to.arena) {
+                let unified = self
+                    .arena
+                    .translate_page(pages_to, Some(arena_rw), arena_ro)?;
+                batch.push(
+                    self.arena.write_lease_at(unified, pages_to.bytes)?,
+                    place_src(pages_from)?,
+                )?;
+            } else {
+                batch.push(place_src(pages_to)?, place_src(pages_from)?)?;
+            }
+
+            let unified = self
+                .arena
+                .translate_page(device, Some(arena_rw), arena_ro)?;
+            let per_page = self.per_page(u8::try_from(class).unwrap_or(u8::MAX))?;
+            for rows in appended.scale_rows(unified) {
+                let (first, stride) = rows.plane;
+                let Some(plane) = per_page.scale_rows(rows.part, (first, stride, rows.rows))?
+                else {
+                    continue;
+                };
+                let (at, pitch) = rows.host;
+                let unit = place_src(&Page {
+                    arena: host.arena,
+                    offset: host.offset + at,
+                    bytes: (rows.rows - 1) * pitch + 4,
+                })?;
+                let (plane_pitch, unit_pitch) = (4 * stride as usize, pitch as usize);
+                let ((destination, destination_pitch), (source, source_pitch)) = match stored {
+                    true => ((unit, unit_pitch), (plane, plane_pitch)),
+                    false => ((plane, plane_pitch), (unit, unit_pitch)),
+                };
+                scales.push(Pitched {
+                    destination,
+                    destination_pitch,
+                    destination_layer: 1,
+                    source,
+                    source_pitch,
+                    source_layer: 1,
+                    width: 4,
+                    height: rows.rows as usize,
+                    depth: 1,
+                })?;
+            }
+        }
+
+        if batch.is_empty() && scales.is_empty() {
+            return Ok(None);
+        }
+
+        let stream = match &self.host {
+            Some(host) => host.stream().clone(),
+            None => fallback_stream.clone(),
+        };
+        let traced = if platform::trace::wants("issue") {
+            copies
+                .iter()
+                .map(|(from, to)| (self.traced_page(from), self.traced_page(to)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        Ok(Some(PreparedHostCopy {
+            batch,
+            scales,
+            stream,
+            traced,
+        }))
+    }
+}
+
+/// Source/destination page pairs queued for a block-copy transfer.
+pub(crate) type PageCopies = Vec<(Page, Page)>;
+
+/// One resolved chunk of host-tier block copies ready to submit outside `Mutex<KvStorage>`.
+pub(crate) struct PreparedHostCopy {
+    batch: CopyBatch,
+    scales: PitchedBatch,
+    stream: Stream,
+    traced: Vec<(platform::trace::Range, platform::trace::Range)>,
+}
+
+impl PreparedHostCopy {
+    /// Submits the resolved host-tier chunk onto its copy stream and returns the recorded
+    /// completion [`Event<Pending>`] holding all operand leases.
+    pub(crate) fn submit(self) -> Result<Event<Pending>> {
+        for (from, to) in self.traced {
+            platform::trace::try_issue(self.stream.raw(), from, (false, false), false, 0)?;
+            platform::trace::try_issue(self.stream.raw(), to, (true, true), false, 0)?;
+        }
+        let (started, ended) = crate::profiling::copies::take_pair();
+        started.record(&self.stream)?;
+        let mut submitted = self.batch.submit(&self.stream)?;
+        if !self.scales.is_empty() {
+            submitted.join(self.scales.submit(&self.stream)?)?;
+        }
+        ended.record(&self.stream)?;
+        crate::profiling::copies::record(started, ended);
+        Ok(submitted.record()?)
     }
 }

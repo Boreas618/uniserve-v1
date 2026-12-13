@@ -122,7 +122,7 @@ mod spec;
 mod spec {
     /// Erased placeholders for `Ghost<...>` helper signatures outside Verus.
     pub(crate) struct SpecProc;
-    pub(crate) struct DeviceStorageSpec;
+    pub(crate) struct SpecDeviceStorage;
 }
 mod tensors;
 #[cfg(test)]
@@ -144,7 +144,7 @@ pub use image::image_state;
 pub use ledger::*;
 #[cfg(verus_keep_ghost)]
 pub use ops::*;
-pub use queries::{Device, Quota};
+pub use queries::{DeviceUsage, QuotaUsage};
 pub use reclaim::{
     OverrunEntry, PendingEntry, PendingId, ReclaimDemand, ReclaimImage, ReclaimInput,
     ReclaimOutput, ReclaimQueue, ReclaimRefusal, WindowOwner,

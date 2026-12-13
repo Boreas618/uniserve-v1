@@ -435,13 +435,34 @@ impl UnionMember {
         Self(member)
     }
 
-    /// Releases the member's transport, collectively over the union (`Member::release`).
+    /// Releases the member's transport, collectively over the union (`Member::release`):
+    /// background work of the worker's retirement (`background`).
     ///
     /// # Errors
     ///
     /// As `Member::release`.
-    pub(crate) fn release(self) -> Result<()> {
-        self.0.release()
+    pub(crate) fn release(self, background: &platform::Background) -> Result<()> {
+        self.0.release(background)
+    }
+}
+
+/// Off-thread host-tier copy submission run on the rank's copy lander (`worker-{rank}-copies`)
+/// so bulk D2H/H2D page copies never execute CUDA submission loops on `hlse.worker.execute`.
+pub type DeferredCopy = Box<dyn FnOnce() -> Result<Event<Pending>> + Send>;
+
+/// Pending device work and optional off-thread host-tier submission tasks returned by [`Runner::copy`].
+pub struct CopyWork {
+    pub pending: Event<Pending, Result<()>>,
+    pub deferred: Vec<DeferredCopy>,
+}
+
+impl CopyWork {
+    /// Copy work that completes entirely from `pending` with no deferred host-tier submissions.
+    pub fn immediate(pending: Event<Pending, Result<()>>) -> Self {
+        Self {
+            pending,
+            deferred: Vec::new(),
+        }
     }
 }
 
@@ -514,14 +535,44 @@ pub trait Runner: Forward {
     /// Captures what the runner captures itself, on the worker's thread at its warm-up, before
     /// the capture thread is handed the buckets the runner states ([`Forward::buckets`]): every
     /// rank of a group calls it at the same point of its start, so an eager forward it runs
-    /// meets its group's collectives. The default captures nothing.
+    /// meets its group's collectives. The worker calls it again as background work between
+    /// batches whenever [`Runner::wants_warm`] says a step wanted a capture: a capture holds the
+    /// driver's resource lock, so a step makes none. The default captures nothing.
     ///
     /// # Errors
     ///
     /// What fails the warm-up; a runner that computes a bucket it could not capture eagerly
     /// returns none.
-    fn warm(&mut self) -> Result<()> {
+    fn warm(&mut self, background: &platform::Background) -> Result<()> {
+        let _ = background;
         Ok(())
+    }
+
+    /// Whether a step wanted a capture only [`Runner::warm`] makes: a comparison the worker
+    /// makes after a batch, calling no driver, to schedule `warm` as background work. The
+    /// default wants none.
+    fn wants_warm(&self) -> bool {
+        false
+    }
+
+    /// The page-locked host bytes one step of the runner carves at most from the memory its
+    /// rank reserved for its steps ([`platform::PinnedBuffer::carve`]), from what the runner's
+    /// load made known: a step allocates no page-locked memory, so the rank reserves this once
+    /// for each step its worker keeps in flight ([`platform::warm_pinned`]) before it serves. By
+    /// default what the runner's graphs carve ([`Graphs::host_staging`]).
+    fn host_staging(&self) -> u64 {
+        self.graphs().host_staging(0)
+    }
+
+    /// The page-locked host bytes the step of `batch` carves beyond what [`Runner::host_staging`]
+    /// states, measured for this batch's requests: what depends on a request's own content (an
+    /// image's frame), which the rank's load cannot know. The worker reserves them with its
+    /// capability before the batch's first turn, and only the batch waits for that reservation.
+    /// The method reads the batch alone and calls no driver. None by default: a step whose
+    /// staging the runner's load states carves within [`Runner::host_staging`].
+    fn staging(&self, batch: &ScheduleOutput) -> u64 {
+        let _ = batch;
+        0
     }
 
     /// The forward of the runner's shape under `options` over graphs that hold no device, and
@@ -540,11 +591,12 @@ pub trait Runner: Forward {
     /// Options the runner cannot serve in place. The default measures nothing.
     fn measure(
         &self,
+        background: &platform::Background,
         options: &GraphOptions,
         model: Option<&model::Model>,
         kernels: &std::sync::Arc<ops::Generation>,
     ) -> Result<Option<Measure>> {
-        let _ = (options, model, kernels);
+        let _ = (background, options, model, kernels);
         Ok(None)
     }
 
@@ -561,11 +613,12 @@ pub trait Runner: Forward {
     /// Options the runner cannot serve in place. The default sizes nothing.
     fn size(
         &self,
+        background: &platform::Background,
         options: &GraphOptions,
         model: Option<&model::Model>,
         kernels: &std::sync::Arc<ops::Generation>,
     ) -> Result<Option<Measure>> {
-        let _ = (options, model, kernels);
+        let _ = (background, options, model, kernels);
         Ok(None)
     }
 
@@ -603,13 +656,16 @@ pub trait Runner: Forward {
     /// Builds the capture-thread `(capture, planning)` pair for the prepared shape together with
     /// the shape's captured bucket list, using one isolated Wasm instance shared solely within
     /// the serial capture/planning pair and disjoint from the serving worker thread.
-    fn reshaped_capture_pair(&self) -> Result<(Pair, Vec<buckets::Bucket>)> {
+    fn reshaped_capture_pair(
+        &self,
+        background: &platform::Background,
+    ) -> Result<(Pair, Vec<buckets::Bucket>)> {
         let (_, graphs) = self
             .reshaped()
             .ok_or(crate::error::Error::State("the runner prepares no shape"))?;
         let capture = self.reshaped_capturer(graphs.beside()?)?;
         let all_buckets = capture.buckets();
-        let planning = self.reshaped_capturer(graphs.planning(&all_buckets)?)?;
+        let planning = self.reshaped_capturer(graphs.planning(background, &all_buckets)?)?;
         Ok(((capture, planning), all_buckets))
     }
 
@@ -625,13 +681,18 @@ pub trait Runner: Forward {
     ///
     /// What allocating the instances' own tensors, or instantiating the model's runner policy,
     /// fails with.
-    fn instances(&self, model: &model::Model) -> Result<Option<Pair>> {
-        let _ = model;
+    fn instances(
+        &self,
+        background: &platform::Background,
+        model: &model::Model,
+    ) -> Result<Option<Pair>> {
+        let _ = (background, model);
         Ok(None)
     }
 
     /// Prepares one two-phase hot-update resource (`spec`, either a replacement model or a
-    /// replacement graph shape) for generation `number` alongside the runner's serving state.
+    /// replacement graph shape) for generation `number` alongside the runner's serving state:
+    /// background work (`background`), which allocates and writes the resource's device state.
     /// Returns whether this runner prepared the resource (`false` when the resource does not
     /// apply to this runner).
     ///
@@ -639,8 +700,13 @@ pub trait Runner: Forward {
     ///
     /// Another resource of the same kind is already held, options cannot be served in place, or
     /// allocation/instantiation fails.
-    fn prepare_resource(&mut self, number: u64, spec: PrepareSpec<'_>) -> Result<bool> {
-        let _ = (number, spec);
+    fn prepare_resource(
+        &mut self,
+        background: &platform::Background,
+        number: u64,
+        spec: PrepareSpec<'_>,
+    ) -> Result<bool> {
+        let _ = (background, number, spec);
         Ok(false)
     }
 
@@ -838,13 +904,14 @@ pub trait Runner: Forward {
 
     /// Issues `copies`, whose runs all lie in regions the runner maps ([`Runner::maps`]), on the
     /// rank's copy stream, each from its first run to its second, beside the batch the worker
-    /// runs next, whose end does not wait for them. Returns the pending work of every copy issued,
-    /// whose value states whether all of `copies` were: when one could not be issued, the worker
-    /// reports every one of `copies` failed (`Finish { ok: false }`) once whatever was issued
-    /// ended.
+    /// runs next, whose end does not wait for them. Returns the pending work of every copy issued
+    /// immediately plus any deferred host-tier submission closures to execute off the online
+    /// worker thread on the copy lander (`worker-{rank}-copies`). When any immediate or deferred
+    /// copy fails, the worker reports every one of `copies` failed (`Finish { ok: false }`) once
+    /// whatever was issued ended.
     ///
     /// The default refuses every copy: a runner that maps no region is passed none.
-    fn copy(&mut self, copies: &[BlockCopy]) -> Event<Pending, Result<()>> {
+    fn copy(&mut self, copies: &[BlockCopy]) -> CopyWork {
         let issued = match copies.first() {
             Some(copy) => Err(crate::error::Error::Unsupported(format!(
                 "this runner holds no request memory to run the copies of request {}",
@@ -852,7 +919,7 @@ pub trait Runner: Forward {
             ))),
             None => Ok(()),
         };
-        Event::pending(issued, Vec::new(), Vec::new())
+        CopyWork::immediate(Event::pending(issued, Vec::new(), Vec::new()))
     }
 
     /// Makes the live blocks of `slot` (or every active slot when `slot` is `None`) hold the

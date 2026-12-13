@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 
+use crate::Background;
 use crate::driver::{ContextScope, Handle, driver, in_context};
 use crate::sys::cuda as sys;
 use crate::{DeviceId, Error, Event, Lease, PrimaryContext, Recording, Result, lock};
@@ -32,13 +33,19 @@ impl Drop for GreenContext {
         if crate::reclaim::discarding() {
             return;
         }
-        if let Ok(driver) = driver() {
-            let _gate = crate::driver_gate::enter_driver_op("cuGreenCtxDestroy");
-            // SAFETY: `self.raw` was created by `cuGreenCtxCreate` and is destroyed once here
-            // after every stream referencing this `Arc<GreenContext>` has been destroyed, while
-            // `self.primary` keeps the device's primary context alive.
-            unsafe { driver.green_ctx_destroy(self.raw) };
-        }
+        // `cuGreenCtxDestroy` holds the driver's resource lock: it runs on the release thread,
+        // which keeps the primary context alive until then.
+        let (raw, primary) = (self.raw as usize, self.primary.clone());
+        crate::reclaim::defer(move |background| {
+            let driver = driver()?;
+            let _gate = crate::driver_gate::enter_driver_op(background, "cuGreenCtxDestroy");
+            // SAFETY: `raw` was created by `cuGreenCtxCreate` and is destroyed once here after
+            // every stream referencing its `Arc<GreenContext>` has been destroyed, while
+            // `primary` keeps the device's primary context alive.
+            unsafe { driver.green_ctx_destroy(raw as Handle) };
+            drop(primary);
+            Ok(())
+        });
     }
 }
 
@@ -78,24 +85,30 @@ const fn background_green_ctx_sm_count(
     }
 }
 
-/// Resolves or creates the cached minimum-partition background Green Context for `device`,
-/// returning `Ok(None)` when the driver or GPU does not support Green Context SM partitioning.
-fn background_green_context(device: DeviceId) -> Result<Option<Arc<GreenContext>>> {
+/// Resolves or creates the cached minimum-partition background Green Context for `device`.
+///
+/// Never caches negative probe results: if the driver or GPU does not support Green Context SM
+/// partitioning or creation fails, returns an explicit error instead of latching `None`.
+fn background_green_context(
+    background: &Background,
+    device: DeviceId,
+) -> Result<Arc<GreenContext>> {
     let state = crate::context::device_state(device);
     if let Some(cached) = lock(state.background_green_ctx()).as_ref() {
-        return Ok(cached.clone());
+        return Ok(Arc::clone(cached));
     }
 
     let driver = driver()?;
     if !driver.supports_green_context() {
-        *lock(state.background_green_ctx()) = Some(None);
-        return Ok(None);
+        return Err(Error::invalid(
+            "CUDA driver does not support Green Context SM partitioning",
+        ));
     }
 
     let primary = PrimaryContext::retain(device)?;
     let dev_handle = device.handle()?;
     let created = {
-        let _gate = crate::driver_gate::enter_driver_op("cuGreenCtxCreate");
+        let _gate = crate::driver_gate::enter_driver_op(background, "cuGreenCtxCreate");
         driver
             .create_green_context_sm_partition(dev_handle, background_green_ctx_sm_count)
             .map(|(raw, sm_count)| {
@@ -105,11 +118,16 @@ fn background_green_context(device: DeviceId) -> Result<Option<Arc<GreenContext>
                     primary,
                 })
             })
+            .ok_or_else(|| {
+                Error::invalid(format!(
+                    "device {device} cannot partition a background Green Context"
+                ))
+            })?
     };
 
     let mut slot = lock(state.background_green_ctx());
-    let entry = slot.get_or_insert_with(|| created.clone());
-    Ok(entry.clone())
+    let entry = slot.get_or_insert(created);
+    Ok(Arc::clone(entry))
 }
 
 /// What keeps a stream's (and its events') CUDA context alive.
@@ -684,7 +702,7 @@ impl StreamScope {
     /// # Errors
     ///
     /// A device fault reported while recording or waiting on a point.
-    pub fn quiesce(&self, device: DeviceId) -> Result<Quiet> {
+    pub fn quiesce(&self, _background: &Background, device: DeviceId) -> Result<Quiet> {
         let Some(registry) = self.inner.find_device_registry(device) else {
             return Ok(Quiet { device });
         };
@@ -741,11 +759,11 @@ impl Quiet {
 ///
 /// A device fault reported for a point: whether the device ran the work is then unknown, and no
 /// observation is made.
-pub fn quiesce(device: DeviceId) -> Result<Quiet> {
+pub fn quiesce(background: &Background, device: DeviceId) -> Result<Quiet> {
     StreamScope {
         inner: active_scope(),
     }
-    .quiesce(device)
+    .quiesce(background, device)
 }
 
 #[cfg(test)]
@@ -805,12 +823,12 @@ mod idle_pool_tests {
     fn stream_priority_hierarchy_preserves_four_tiers() {
         use super::{serving_priority_for_range, transfer_priority_for_range};
 
-        // GB200 / Hopper 6-level range `[-5, 0]`: side=-5 < serving=-4 < transfer=-1 < sanitizer=0.
-        let gb200_serving = serving_priority_for_range(0, -5);
-        let gb200_transfer = transfer_priority_for_range(0, -5);
-        assert_eq!(gb200_serving, -4);
-        assert_eq!(gb200_transfer, -1);
-        assert!(-5 < gb200_serving && gb200_serving < gb200_transfer && gb200_transfer < 0);
+        // 6-level range `[-5, 0]`: side=-5 < serving=-4 < transfer=-1 < sanitizer=0.
+        let six_serving = serving_priority_for_range(0, -5);
+        let six_transfer = transfer_priority_for_range(0, -5);
+        assert_eq!(six_serving, -4);
+        assert_eq!(six_transfer, -1);
+        assert!(-5 < six_serving && six_serving < six_transfer && six_transfer < 0);
 
         // 4-level range `[-3, 0]`: side=-3 < serving=-2 < transfer=-1 < sanitizer=0.
         let four_serving = serving_priority_for_range(0, -3);
@@ -842,10 +860,9 @@ mod idle_pool_tests {
     fn background_green_ctx_sm_count_aligns_and_guards_serving_capacity() {
         use super::background_green_ctx_sm_count;
 
-        // GB200 (148 SMs, min=8, align=8) and H100 (132 SMs, min=8, align=8).
+        // Representative SM layouts with 8-SM and 4-SM minimum partition alignment.
         assert_eq!(background_green_ctx_sm_count(148, 8, 8), Some(8));
         assert_eq!(background_green_ctx_sm_count(132, 8, 8), Some(8));
-        // A100 (108 SMs, min=4, align=2).
         assert_eq!(background_green_ctx_sm_count(108, 4, 2), Some(4));
         // Unaligned minimum rounds up to coscheduling alignment.
         assert_eq!(background_green_ctx_sm_count(148, 6, 8), Some(8));
@@ -1081,7 +1098,7 @@ impl Stream {
 
     /// Returns the live-serving stream priority for `device`: strictly above `least` (background
     /// work) and one step below `greatest` (collective side streams) when the device supports at
-    /// least three priority levels (e.g. `-4` on GB200's `[-5, 0]` range).
+    /// least three priority levels (e.g. `-4` on a 6-level `[-5, 0]` range).
     ///
     /// # Errors
     ///
@@ -1105,8 +1122,8 @@ impl Stream {
     }
 
     /// Returns the highest CUDA stream priority `device`'s primary context offers (the
-    /// numerically lowest value of `cuCtxGetStreamPriorityRange`, e.g. `-5` on GB200), reserved
-    /// for short collective side streams and control markers ([`Self::with_side_priority`]).
+    /// numerically lowest value of `cuCtxGetStreamPriorityRange`, e.g. `-5` on a `[-5, 0]` range),
+    /// reserved for short collective side streams and control markers ([`Self::with_side_priority`]).
     ///
     /// # Errors
     ///
@@ -1117,9 +1134,8 @@ impl Stream {
     }
 
     /// Creates a non-blocking stream at [`Self::side_priority`] (the numerically lowest priority
-    /// `device`'s primary context offers, e.g. `-5` on GB200): work queued on it is scheduled
-    /// ahead of live serving and background streams, as short collective side streams and control
-    /// markers require.
+    /// `device`'s primary context offers): work queued on it is scheduled ahead of live serving
+    /// and background streams, as short collective side streams and control markers require.
     pub fn with_side_priority(device: DeviceId) -> Result<Self> {
         let priority = Self::side_priority(device)?;
         Self::with_priority(device, priority)
@@ -1127,8 +1143,7 @@ impl Stream {
 
     /// Returns the background transfer / weight-load / KV-offload stream priority for `device`:
     /// strictly below [`Self::serving_priority`] and strictly above [`Self::sanitizer_priority`]
-    /// when the device supports at least four priority levels (e.g. `-1` on GB200's `[-5, 0]`
-    /// range).
+    /// when the device supports at least four priority levels (e.g. `-1` on a `[-5, 0]` range).
     ///
     /// # Errors
     ///
@@ -1151,7 +1166,7 @@ impl Stream {
     }
 
     /// Returns the colocated sanitizer stream priority for `device` (strictly the `least` priority
-    /// reported by `cuCtxGetStreamPriorityRange`, e.g. `0` on GB200).
+    /// reported by `cuCtxGetStreamPriorityRange`).
     ///
     /// # Errors
     ///
@@ -1187,40 +1202,46 @@ impl Stream {
         Self::with_priority(device, least)
     }
 
-    /// Creates a non-blocking, least-priority stream inside a dedicated `8-SM` background CUDA
-    /// Green Context on `device` for pure non-capture background compute (such as co-resident
-    /// weight conversion waves). Gracefully falls back to [`Self::with_least_priority`] when the
-    /// driver or GPU does not support Green Context SM partitioning.
+    /// Creates a non-blocking, least-priority stream inside a dedicated minimum-partition
+    /// background CUDA Green Context on `device` for pure non-capture background compute (such as
+    /// co-resident weight conversion waves).
+    ///
+    /// The partition's SM count is computed dynamically from the hardware's minimum SM partition
+    /// and coscheduling alignment rules (`background_green_ctx_sm_count`), capped at half of the
+    /// device's SMs so serving capacity is preserved.
     ///
     /// Streams returned by this method must never be used for CUDA graph capture
-    /// (`Capture::begin` rejects them so serving graphs cannot be bound to an 8-SM partition).
+    /// (`Capture::begin` rejects them so serving graphs cannot be bound to a background partition).
     ///
     /// # Errors
     ///
-    /// When the device's priority range cannot be queried or stream creation fails.
-    pub fn with_background_green_context(device: DeviceId) -> Result<Self> {
+    /// Returns an error if the driver or device does not support Green Context SM partitioning,
+    /// if the device's priority range cannot be queried, or if `cuGreenCtxStreamCreate` fails.
+    /// Callers that wish to run on an ordinary primary-context background stream when Green
+    /// Contexts are unavailable must handle the error explicitly.
+    pub fn with_background_green_context(
+        background: &Background,
+        device: DeviceId,
+    ) -> Result<Self> {
         let (least, _) = Self::priority_range(device)?;
-        if let Some(green) = background_green_context(device)?
-            && let Ok(driver) = driver()
-            // SAFETY: `green.raw` is a live `CUgreenCtx` retained by `green` and
-            // `CU_STREAM_NON_BLOCKING` is required by `cuGreenCtxStreamCreate`.
-            && let Ok(raw) = unsafe {
-                driver.green_ctx_stream_create(green.raw, sys::CU_STREAM_NON_BLOCKING, least)
-            }
-        {
-            let scope = active_scope();
-            let context = green.primary.raw();
-            let retention = Retention::Green { green };
-            let live = scope.register(device, raw, retention.clone());
-            return Ok(Self {
-                raw,
-                device,
-                context,
-                _created: OwnedStream::new(live, Arc::downgrade(&scope)),
-                retention,
-            });
-        }
-        Self::with_priority(device, least)
+        let green = background_green_context(background, device)?;
+        let driver = driver()?;
+        // SAFETY: `green.raw` is a live `CUgreenCtx` retained by `green` and
+        // `CU_STREAM_NON_BLOCKING` is required by `cuGreenCtxStreamCreate`.
+        let raw = unsafe {
+            driver.green_ctx_stream_create(green.raw, sys::CU_STREAM_NON_BLOCKING, least)
+        }?;
+        let scope = active_scope();
+        let context = green.primary.raw();
+        let retention = Retention::Green { green };
+        let live = scope.register(device, raw, retention.clone());
+        Ok(Self {
+            raw,
+            device,
+            context,
+            _created: OwnedStream::new(live, Arc::downgrade(&scope)),
+            retention,
+        })
     }
 
     /// Returns whether this stream runs inside a background CUDA Green Context partition.
@@ -1383,7 +1404,9 @@ impl Stream {
         }
     }
 
-    /// Blocks the calling thread until all work queued on the stream completes.
+    /// Blocks the calling thread until all work queued on the stream completes. The caller names
+    /// the stream, whose work it issued itself, so the wait needs no [`Background`]; a wait for
+    /// every stream of a device takes one ([`quiesce`]).
     pub fn synchronize(&self) -> Result<()> {
         let driver = driver()?;
         // The memory trace states the wait as a point behind everything queued, observed.
@@ -1624,7 +1647,7 @@ impl Drop for EventHandle {
         let retention = self._retention.clone();
         // Defer `cuEventDestroy_v2` to the reclaimer thread so dropping an event under a caller
         // lock or on a capturing thread never blocks or interacts with active graph capture.
-        crate::reclaim::defer(move || {
+        crate::reclaim::defer(move |_background| {
             let _keep_context = retention;
             if crate::reclaim::discarding() {
                 return Ok(());
@@ -1917,70 +1940,72 @@ mod tests {
     /// serving epoch's streams.
     #[test]
     fn stream_scope_isolates_quiesce_and_thread_binding_per_epoch_on_same_gpu() {
-        let dev0 = DeviceId(0);
-        let epoch_a = StreamScope::new();
-        let epoch_b = StreamScope::new();
+        crate::background::run(crate::Admission::Immediate, |background| {
+            let dev0 = DeviceId(0);
+            let epoch_a = StreamScope::new();
+            let epoch_b = StreamScope::new();
 
-        let reg_a = epoch_a.inner.device_registry(dev0);
-        let reg_b = epoch_b.inner.device_registry(dev0);
+            let reg_a = epoch_a.inner.device_registry(dev0);
+            let reg_b = epoch_b.inner.device_registry(dev0);
 
-        let stream_a = reg_a.register_raw(0x1111 as Handle, 0xAAAA as Handle);
-        let stream_b = reg_b.register_raw(0x2222 as Handle, 0xBBBB as Handle);
+            let stream_a = reg_a.register_raw(0x1111 as Handle, 0xAAAA as Handle);
+            let stream_b = reg_b.register_raw(0x2222 as Handle, 0xBBBB as Handle);
 
-        // Nested `StreamScope::enter` binds and restores thread-local scope cleanly.
-        assert!(current_stream_scope().is_none());
-        {
-            let _guard_a = epoch_a.enter();
-            assert!(Arc::ptr_eq(
-                &current_stream_scope().unwrap().inner,
-                &epoch_a.inner
-            ));
+            // Nested `StreamScope::enter` binds and restores thread-local scope cleanly.
+            assert!(current_stream_scope().is_none());
             {
-                let _guard_b = epoch_b.enter();
+                let _guard_a = epoch_a.enter();
                 assert!(Arc::ptr_eq(
                     &current_stream_scope().unwrap().inner,
-                    &epoch_b.inner
+                    &epoch_a.inner
+                ));
+                {
+                    let _guard_b = epoch_b.enter();
+                    assert!(Arc::ptr_eq(
+                        &current_stream_scope().unwrap().inner,
+                        &epoch_b.inner
+                    ));
+                }
+                assert!(Arc::ptr_eq(
+                    &current_stream_scope().unwrap().inner,
+                    &epoch_a.inner
                 ));
             }
-            assert!(Arc::ptr_eq(
-                &current_stream_scope().unwrap().inner,
-                &epoch_a.inner
-            ));
-        }
-        assert!(current_stream_scope().is_none());
+            assert!(current_stream_scope().is_none());
 
-        // Quiescing epoch A on `dev0` sees ONLY `stream_a` and never touches `stream_b`, even
-        // while `epoch_b` has an active pinned stream on the exact same `DeviceId(0)`.
-        let mut seen_a = Vec::new();
-        reg_a
-            .quiesce_with(
-                |pinned| {
-                    seen_a.extend_from_slice(pinned);
-                    Ok(())
-                },
-                |()| Ok(()),
-            )
-            .unwrap();
-        assert_eq!(seen_a, vec![(stream_a, 0x1111 as Handle, 0xAAAA as Handle)]);
+            // Quiescing epoch A on `dev0` sees ONLY `stream_a` and never touches `stream_b`, even
+            // while `epoch_b` has an active pinned stream on the exact same `DeviceId(0)`.
+            let mut seen_a = Vec::new();
+            reg_a
+                .quiesce_with(
+                    |pinned| {
+                        seen_a.extend_from_slice(pinned);
+                        Ok(())
+                    },
+                    |()| Ok(()),
+                )
+                .unwrap();
+            assert_eq!(seen_a, vec![(stream_a, 0x1111 as Handle, 0xAAAA as Handle)]);
 
-        let mut seen_b = Vec::new();
-        reg_b
-            .quiesce_with(
-                |pinned| {
-                    seen_b.extend_from_slice(pinned);
-                    Ok(())
-                },
-                |()| Ok(()),
-            )
-            .unwrap();
-        assert_eq!(seen_b, vec![(stream_b, 0x2222 as Handle, 0xBBBB as Handle)]);
+            let mut seen_b = Vec::new();
+            reg_b
+                .quiesce_with(
+                    |pinned| {
+                        seen_b.extend_from_slice(pinned);
+                        Ok(())
+                    },
+                    |()| Ok(()),
+                )
+                .unwrap();
+            assert_eq!(seen_b, vec![(stream_b, 0x2222 as Handle, 0xBBBB as Handle)]);
 
-        // Unregistering epoch A's stream leaves epoch B untouched, and `epoch_a.quiesce(dev0)`
-        // returns `Quiet` immediately with zero driver calls.
-        reg_a.unregister(stream_a);
-        assert_eq!(epoch_a.quiesce(dev0).unwrap().device(), dev0);
-        assert_eq!(lock(&reg_b.state).len(), 1);
-        reg_b.unregister(stream_b);
+            // Unregistering epoch A's stream leaves epoch B untouched, and `epoch_a.quiesce(dev0)`
+            // returns `Quiet` immediately with zero driver calls.
+            reg_a.unregister(stream_a);
+            assert_eq!(epoch_a.quiesce(background, dev0).unwrap().device(), dev0);
+            assert_eq!(lock(&reg_b.state).len(), 1);
+            reg_b.unregister(stream_b);
+        })
     }
 
     /// Verifies that an error inside the `record` callback releases all stream pins via

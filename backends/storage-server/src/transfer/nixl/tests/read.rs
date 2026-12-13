@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use ::storage::settings::Transports;
 use platform::{
-    DeviceAllocation, DeviceId, DeviceRange, DualMapping, Lease, PeerMapping, Protection,
-    SegmentKind, Stream,
+    Admission, Background, DeviceAllocation, DeviceId, DeviceRange, DualMapping, Lease,
+    PeerMapping, Protection, SegmentKind, Stream,
 };
 use rustix::mm::{MapFlags, ProtFlags};
 
@@ -94,13 +94,27 @@ fn expected_destination() -> Vec<u8> {
 #[test]
 #[ignore = "[hw:gpu1-rdma] requires a CUDA device, a usable RDMA port and NIXL"]
 fn a_read_moves_device_storage_into_device_storage_of_another_agent() {
-    exchange(Source::Device, Destination::Device, Transports::Selected);
+    platform::background::run(Admission::Immediate, |background| {
+        exchange(
+            background,
+            Source::Device,
+            Destination::Device,
+            Transports::Selected,
+        );
+    });
 }
 
 #[test]
 #[ignore = "[hw:gpu1-rdma] requires a CUDA device, a usable RDMA port and NIXL"]
 fn a_read_moves_host_storage_into_device_storage_of_another_agent() {
-    exchange(Source::Host, Destination::Device, Transports::Selected);
+    platform::background::run(Admission::Immediate, |background| {
+        exchange(
+            background,
+            Source::Host,
+            Destination::Device,
+            Transports::Selected,
+        );
+    });
 }
 
 /// As [`a_read_moves_device_storage_into_device_storage_of_another_agent`], through the network
@@ -108,7 +122,14 @@ fn a_read_moves_host_storage_into_device_storage_of_another_agent() {
 #[test]
 #[ignore = "[hw:gpu1-rdma] requires a CUDA device, a usable RDMA port and NIXL"]
 fn an_rdma_read_moves_device_storage_into_device_storage_of_another_agent() {
-    exchange(Source::Device, Destination::Device, Transports::Rdma);
+    platform::background::run(Admission::Immediate, |background| {
+        exchange(
+            background,
+            Source::Device,
+            Destination::Device,
+            Transports::Rdma,
+        );
+    });
 }
 
 /// As [`a_read_moves_host_storage_into_device_storage_of_another_agent`], through the network
@@ -116,7 +137,14 @@ fn an_rdma_read_moves_device_storage_into_device_storage_of_another_agent() {
 #[test]
 #[ignore = "[hw:gpu1-rdma] requires a CUDA device, a usable RDMA port and NIXL"]
 fn an_rdma_read_moves_host_storage_into_device_storage_of_another_agent() {
-    exchange(Source::Host, Destination::Device, Transports::Rdma);
+    platform::background::run(Admission::Immediate, |background| {
+        exchange(
+            background,
+            Source::Host,
+            Destination::Device,
+            Transports::Rdma,
+        );
+    });
 }
 
 /// After a READ into host storage, the destination deregisters and unmaps
@@ -129,7 +157,14 @@ fn an_rdma_read_moves_host_storage_into_device_storage_of_another_agent() {
 #[test]
 #[ignore = "[hw:gpu1-rdma] requires a CUDA device, a usable RDMA port and NIXL"]
 fn an_rdma_read_into_host_storage_mapped_again_at_a_released_address_lands_there() {
-    exchange(Source::Host, Destination::HostRemap, Transports::Rdma);
+    platform::background::run(Admission::Immediate, |background| {
+        exchange(
+            background,
+            Source::Host,
+            Destination::HostRemap,
+            Transports::Rdma,
+        );
+    });
 }
 
 /// As [`an_rdma_read_into_host_storage_mapped_again_at_a_released_address_lands_there`],
@@ -138,7 +173,14 @@ fn an_rdma_read_into_host_storage_mapped_again_at_a_released_address_lands_there
 #[test]
 #[ignore = "[hw:gpu1-rdma] requires a CUDA device, a usable RDMA port and NIXL"]
 fn an_rdma_read_into_device_storage_mapped_again_at_a_released_address_lands_there() {
-    exchange(Source::Host, Destination::DeviceRemap, Transports::Rdma);
+    platform::background::run(Admission::Immediate, |background| {
+        exchange(
+            background,
+            Source::Host,
+            Destination::DeviceRemap,
+            Transports::Rdma,
+        );
+    });
 }
 
 /// Host storage the source maps read-only, registered for reads alone, is
@@ -149,7 +191,14 @@ fn an_rdma_read_into_device_storage_mapped_again_at_a_released_address_lands_the
 #[test]
 #[ignore = "[hw:gpu1-rdma] requires a CUDA device, a usable RDMA port and NIXL with read-only registration"]
 fn an_rdma_read_moves_read_only_host_storage_into_device_storage_of_another_agent() {
-    exchange(Source::HostReadOnly, Destination::Device, Transports::Rdma);
+    platform::background::run(Admission::Immediate, |background| {
+        exchange(
+            background,
+            Source::HostReadOnly,
+            Destination::Device,
+            Transports::Rdma,
+        );
+    });
 }
 
 /// The storage a source registers, kept until its registration dropped.
@@ -162,7 +211,12 @@ enum Kept {
 /// Has a source agent register `source` and a destination agent READ its spans into
 /// `destination`, both agents over the host's usable RDMA ports with `transports`; the source's
 /// region and metadata pass to the destination as a Transfer Server's own channel passes them.
-fn exchange(source: Source, destination: Destination, transports: Transports) {
+fn exchange(
+    background: &Background,
+    source: Source,
+    destination: Destination,
+    transports: Transports,
+) {
     let device = device();
     let backend = Backend::of_host(transports).unwrap();
     let source_agent = Agent::new("source", &backend).unwrap();
@@ -171,8 +225,9 @@ fn exchange(source: Source, destination: Destination, transports: Transports) {
     let bytes: Vec<u8> = (0..REGION_BYTES).map(source_byte).collect();
     let (kept, segment, access) = match source {
         Source::Device => {
-            let allocation = DeviceAllocation::exportable(device, REGION_BYTES, &[]).unwrap();
-            upload(device, &allocation, &bytes);
+            let allocation =
+                DeviceAllocation::exportable(background, device, REGION_BYTES, &[]).unwrap();
+            upload(background, device, &allocation, &bytes);
             (Kept::Device(allocation), Segment::Device, Access::ReadWrite)
         }
         Source::Host => (Kept::Host(bytes), Segment::Host, Access::ReadWrite),
@@ -202,10 +257,12 @@ fn exchange(source: Source, destination: Destination, transports: Transports) {
         .unwrap();
     assert_eq!(peer, "source");
     match destination {
-        Destination::Device => read_into_device(device, &destination_agent, &peer, region),
+        Destination::Device => {
+            read_into_device(background, device, &destination_agent, &peer, region)
+        }
         Destination::HostRemap => read_into_host_mapped_again(&destination_agent, &peer, region),
         Destination::DeviceRemap => {
-            read_into_device_mapped_again(device, &destination_agent, &peer, region);
+            read_into_device_mapped_again(background, device, &destination_agent, &peer, region);
         }
     }
     drop(registration);
@@ -216,10 +273,17 @@ fn exchange(source: Source, destination: Destination, transports: Transports) {
 /// Transfer Server maps it: from the allocation's POSIX descriptor into a range of its own. The
 /// bytes are written through the creating allocation and read back through it, so they cross
 /// the mapping.
-fn read_into_device(device: DeviceId, agent: &Agent, peer: &str, source: Region) {
-    let allocation = DeviceAllocation::retainable(device, REGION_BYTES, &[]).unwrap();
-    let descriptor = allocation.export_descriptor().unwrap().unwrap();
+fn read_into_device(
+    background: &Background,
+    device: DeviceId,
+    agent: &Agent,
+    peer: &str,
+    source: Region,
+) {
+    let allocation = DeviceAllocation::retainable(background, device, REGION_BYTES, &[]).unwrap();
+    let descriptor = allocation.export_descriptor(background).unwrap().unwrap();
     let mapping = PeerMapping::import_retained(
+        background,
         device,
         &descriptor,
         allocation.len(),
@@ -228,7 +292,7 @@ fn read_into_device(device: DeviceId, agent: &Agent, peer: &str, source: Region)
     )
     .unwrap();
     let before: Vec<u8> = (0..REGION_BYTES).map(destination_byte).collect();
-    upload(device, &allocation, &before);
+    upload(background, device, &allocation, &before);
     let destination = Region {
         segment: Segment::Device,
         address: mapping.address(),
@@ -240,7 +304,7 @@ fn read_into_device(device: DeviceId, agent: &Agent, peer: &str, source: Region)
     let _registration = unsafe { agent.register(destination, Access::ReadWrite) }.unwrap();
 
     read_spans(agent, peer, source, destination);
-    assert_expected(&download(device, &allocation, REGION_BYTES));
+    assert_expected(&download(background, device, &allocation, REGION_BYTES));
 }
 
 /// READs [`SPANS`] of `source` into `destination` and waits for them.
@@ -307,16 +371,25 @@ fn read_into_host_mapped_again(agent: &Agent, peer: &str, source: Region) {
 /// The `DeviceRemap` destination: one segment of a reserved range mapped
 /// from one allocation, then, after its release, from another, each
 /// registered under a key of its own and READ into.
-fn read_into_device_mapped_again(device: DeviceId, agent: &Agent, peer: &str, source: Region) {
-    let granularity = DeviceAllocation::granularity(device).unwrap();
+fn read_into_device_mapped_again(
+    background: &Background,
+    device: DeviceId,
+    agent: &Agent,
+    peer: &str,
+    source: Region,
+) {
+    let granularity = DeviceAllocation::granularity(background, device).unwrap();
     let length = REGION_BYTES.next_multiple_of(granularity);
-    let mut range = DualMapping::reserve(device, &[(length, SegmentKind::ReadWrite)], &[]).unwrap();
+    let mut range =
+        DualMapping::reserve(background, device, &[(length, SegmentKind::ReadWrite)], &[]).unwrap();
     let before: Vec<u8> = (0..REGION_BYTES).map(destination_byte).collect();
     for key in [DESTINATION_KEY, DESTINATION_KEY + 1] {
-        let allocation = DeviceAllocation::retainable(device, length, &[]).unwrap();
-        upload(device, &allocation, &before);
-        let descriptor = allocation.export_descriptor().unwrap().unwrap();
-        range.import_segments(&[(0, &descriptor)]).unwrap();
+        let allocation = DeviceAllocation::retainable(background, device, length, &[]).unwrap();
+        upload(background, device, &allocation, &before);
+        let descriptor = allocation.export_descriptor(background).unwrap().unwrap();
+        range
+            .import_segments(background, &[(0, &descriptor)])
+            .unwrap();
         let destination = Region {
             segment: Segment::Device,
             address: range.kernel_address(),
@@ -327,9 +400,9 @@ fn read_into_device_mapped_again(device: DeviceId, agent: &Agent, peer: &str, so
         // dropped, and the host reads the bytes only after the READ.
         let registration = unsafe { agent.register(destination, Access::ReadWrite) }.unwrap();
         read_spans(agent, peer, source, destination);
-        assert_expected(&download(device, &allocation, REGION_BYTES));
+        assert_expected(&download(background, device, &allocation, REGION_BYTES));
         drop(registration);
-        range.release_segment(0).unwrap();
+        range.release_segment(background, 0).unwrap();
     }
 }
 
@@ -349,21 +422,26 @@ where
 }
 
 /// Copies `bytes` to the start of `storage` on `device` and waits for the copy.
-fn upload<O: ?Sized>(device: DeviceId, storage: &O, bytes: &[u8])
+fn upload<O: ?Sized>(background: &Background, device: DeviceId, storage: &O, bytes: &[u8])
 where
     for<'a> DeviceRange: From<&'a O>,
 {
     let stream = Stream::with_least_priority(device).unwrap();
     // SAFETY: the storage holds `bytes.len()` bytes and outlives the wait below.
     let to = unsafe { lease_of(storage, bytes.len()) };
-    platform::copy_from_host(&to, bytes, &stream)
+    platform::copy_from_host(background, &to, bytes, &stream)
         .unwrap()
         .wait()
         .unwrap();
 }
 
 /// Copies the first `len` bytes of `storage` on `device` to the host.
-fn download<O: ?Sized>(device: DeviceId, storage: &O, len: usize) -> Vec<u8>
+fn download<O: ?Sized>(
+    background: &Background,
+    device: DeviceId,
+    storage: &O,
+    len: usize,
+) -> Vec<u8>
 where
     for<'a> DeviceRange: From<&'a O>,
 {
@@ -371,7 +449,7 @@ where
     // SAFETY: the storage holds `len` bytes for the call, which returns once the copy ended.
     let from = unsafe { lease_of(storage, len) };
     let mut bytes = vec![0_u8; len];
-    platform::copy_to_host(&mut bytes, &from, &stream).unwrap();
+    platform::copy_to_host(background, &mut bytes, &from, &stream).unwrap();
     bytes
 }
 
@@ -432,55 +510,58 @@ impl Drop for HostMapping {
 #[test]
 #[ignore = "[hw:gpu1-rdma] requires a CUDA device, a usable RDMA port and NIXL with read-only registration"]
 fn device_storage_registered_for_reads_alone_is_read_and_never_written() {
-    let device = device();
-    let backend = Backend::of_host(Transports::Rdma).unwrap();
-    let owner = Agent::new("owner", &backend).unwrap();
-    let other = Agent::new("other", &backend).unwrap();
+    platform::background::run(Admission::Immediate, |background| {
+        let device = device();
+        let backend = Backend::of_host(Transports::Rdma).unwrap();
+        let owner = Agent::new("owner", &backend).unwrap();
+        let other = Agent::new("other", &backend).unwrap();
 
-    let bytes: Vec<u8> = (0..REGION_BYTES).map(source_byte).collect();
-    let allocation = DeviceAllocation::exportable(device, REGION_BYTES, &[]).unwrap();
-    upload(device, &allocation, &bytes);
-    let region = Region {
-        segment: Segment::Device,
-        address: allocation.address(),
-        len: REGION_BYTES,
-        key: SOURCE_KEY,
-    };
-    // SAFETY: the allocation outlives the registration, and only the other agent's operations
-    // touch it while it is registered.
-    let registration = unsafe { owner.register(region, Access::Read) }.unwrap();
-    let peer = other.load_peer(&owner.metadata().unwrap()).unwrap();
-    read_into_device(device, &other, &peer, region);
+        let bytes: Vec<u8> = (0..REGION_BYTES).map(source_byte).collect();
+        let allocation =
+            DeviceAllocation::exportable(background, device, REGION_BYTES, &[]).unwrap();
+        upload(background, device, &allocation, &bytes);
+        let region = Region {
+            segment: Segment::Device,
+            address: allocation.address(),
+            len: REGION_BYTES,
+            key: SOURCE_KEY,
+        };
+        // SAFETY: the allocation outlives the registration, and only the other agent's operations
+        // touch it while it is registered.
+        let registration = unsafe { owner.register(region, Access::Read) }.unwrap();
+        let peer = other.load_peer(&owner.metadata().unwrap()).unwrap();
+        read_into_device(background, device, &other, &peer, region);
 
-    // The other agent's WRITE from storage of its own into the region.
-    let written: Vec<u8> = vec![0x5a; REGION_BYTES];
-    let local = DeviceAllocation::exportable(device, REGION_BYTES, &[]).unwrap();
-    upload(device, &local, &written);
-    let source = Region {
-        segment: Segment::Device,
-        address: local.address(),
-        len: REGION_BYTES,
-        key: DESTINATION_KEY + 10,
-    };
-    // SAFETY: the allocation outlives the registration; the host reads it only after the
-    // WRITE's end.
-    let _local = unsafe { other.register(source, Access::ReadWrite) }.unwrap();
-    let span = CopyDesc {
-        source,
-        destination: region,
-    };
-    let wrote = other
-        .write(&peer, &[span])
-        .and_then(|mut transfer| transfer.wait(Instant::now(), Duration::from_secs(10)));
-    assert!(
-        wrote.is_err(),
-        "a WRITE into storage registered for reads alone completed"
-    );
-    assert!(
-        download(device, &allocation, REGION_BYTES) == bytes,
-        "a WRITE changed storage registered for reads alone"
-    );
-    drop(registration);
+        // The other agent's WRITE from storage of its own into the region.
+        let written: Vec<u8> = vec![0x5a; REGION_BYTES];
+        let local = DeviceAllocation::exportable(background, device, REGION_BYTES, &[]).unwrap();
+        upload(background, device, &local, &written);
+        let source = Region {
+            segment: Segment::Device,
+            address: local.address(),
+            len: REGION_BYTES,
+            key: DESTINATION_KEY + 10,
+        };
+        // SAFETY: the allocation outlives the registration; the host reads it only after the
+        // WRITE's end.
+        let _local = unsafe { other.register(source, Access::ReadWrite) }.unwrap();
+        let span = CopyDesc {
+            source,
+            destination: region,
+        };
+        let wrote = other
+            .write(&peer, &[span])
+            .and_then(|mut transfer| transfer.wait(Instant::now(), Duration::from_secs(10)));
+        assert!(
+            wrote.is_err(),
+            "a WRITE into storage registered for reads alone completed"
+        );
+        assert!(
+            download(background, device, &allocation, REGION_BYTES) == bytes,
+            "a WRITE changed storage registered for reads alone"
+        );
+        drop(registration);
+    });
 }
 
 /// Once its owner deregisters a region, as a Transfer Server undoes an exposure's
@@ -489,48 +570,50 @@ fn device_storage_registered_for_reads_alone_is_read_and_never_written() {
 #[test]
 #[ignore = "[hw:gpu1-rdma] requires a CUDA device, a usable RDMA port and NIXL"]
 fn a_deregistered_region_is_read_no_more() {
-    let device = device();
-    let backend = Backend::of_host(Transports::Rdma).unwrap();
-    let owner = Agent::new("owner", &backend).unwrap();
-    let other = Agent::new("other", &backend).unwrap();
+    platform::background::run(Admission::Immediate, |background| {
+        let device = device();
+        let backend = Backend::of_host(Transports::Rdma).unwrap();
+        let owner = Agent::new("owner", &backend).unwrap();
+        let other = Agent::new("other", &backend).unwrap();
 
-    let bytes: Vec<u8> = (0..REGION_BYTES).map(source_byte).collect();
-    let source = HostMapping::of(&bytes, None, ProtFlags::READ | ProtFlags::WRITE);
-    let region = Region {
-        segment: Segment::Host,
-        address: source.address,
-        len: REGION_BYTES,
-        key: SOURCE_KEY,
-    };
-    // SAFETY: the mapping outlives the registration, and only the other agent's READs touch it
-    // while it is registered.
-    let registration = unsafe { owner.register(region, Access::Read) }.unwrap();
-    let peer = other.load_peer(&owner.metadata().unwrap()).unwrap();
-    read_into_device(device, &other, &peer, region);
-    drop(registration);
+        let bytes: Vec<u8> = (0..REGION_BYTES).map(source_byte).collect();
+        let source = HostMapping::of(&bytes, None, ProtFlags::READ | ProtFlags::WRITE);
+        let region = Region {
+            segment: Segment::Host,
+            address: source.address,
+            len: REGION_BYTES,
+            key: SOURCE_KEY,
+        };
+        // SAFETY: the mapping outlives the registration, and only the other agent's READs touch it
+        // while it is registered.
+        let registration = unsafe { owner.register(region, Access::Read) }.unwrap();
+        let peer = other.load_peer(&owner.metadata().unwrap()).unwrap();
+        read_into_device(background, device, &other, &peer, region);
+        drop(registration);
 
-    let before: Vec<u8> = (0..REGION_BYTES).map(destination_byte).collect();
-    let local = DeviceAllocation::exportable(device, REGION_BYTES, &[]).unwrap();
-    upload(device, &local, &before);
-    let destination = Region {
-        segment: Segment::Device,
-        address: local.address(),
-        len: REGION_BYTES,
-        key: DESTINATION_KEY + 10,
-    };
-    // SAFETY: the allocation outlives the registration; the host reads it only after the READ's
-    // end.
-    let _local = unsafe { other.register(destination, Access::ReadWrite) }.unwrap();
-    let span = CopyDesc {
-        source: region,
-        destination,
-    };
-    let read = other
-        .read(&peer, &[span])
-        .and_then(|mut transfer| transfer.wait(Instant::now(), Duration::from_secs(10)));
-    assert!(read.is_err(), "a READ of a deregistered region completed");
-    assert!(
-        download(device, &local, REGION_BYTES) == before,
-        "a READ of a deregistered region wrote its destination"
-    );
+        let before: Vec<u8> = (0..REGION_BYTES).map(destination_byte).collect();
+        let local = DeviceAllocation::exportable(background, device, REGION_BYTES, &[]).unwrap();
+        upload(background, device, &local, &before);
+        let destination = Region {
+            segment: Segment::Device,
+            address: local.address(),
+            len: REGION_BYTES,
+            key: DESTINATION_KEY + 10,
+        };
+        // SAFETY: the allocation outlives the registration; the host reads it only after the READ's
+        // end.
+        let _local = unsafe { other.register(destination, Access::ReadWrite) }.unwrap();
+        let span = CopyDesc {
+            source: region,
+            destination,
+        };
+        let read = other
+            .read(&peer, &[span])
+            .and_then(|mut transfer| transfer.wait(Instant::now(), Duration::from_secs(10)));
+        assert!(read.is_err(), "a READ of a deregistered region completed");
+        assert!(
+            download(background, device, &local, REGION_BYTES) == before,
+            "a READ of a deregistered region wrote its destination"
+        );
+    });
 }

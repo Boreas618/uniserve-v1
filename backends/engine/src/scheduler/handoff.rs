@@ -553,6 +553,9 @@ pub(super) struct HandoffState {
     pub(super) prefix_pin: Option<prefix_seed::PrefixPin>,
     /// Active target-side cross-layout shared-prefix seeding (`Message::SeedSharedPrefixes`).
     pub(super) prefix_seed: Option<prefix_seed::PrefixSeed>,
+    /// Monotonic generation id assigned to each `PrefixSeed` so stale post-seed `Request::List`
+    /// replies from an earlier aborted seed cannot complete a newer seed.
+    prefix_seed_seq: u64,
     /// Transports the session's Storage Server uses to cross hosts during handoffs.
     pub(super) transports: Vec<runtime::TransportCode>,
     /// Scheduler's session identifier with the buffer pool.
@@ -582,9 +585,16 @@ impl HandoffState {
             abandoned_follows: HashSet::new(),
             prefix_pin: None,
             prefix_seed: None,
+            prefix_seed_seq: 0,
             transports,
             session,
         }
+    }
+
+    /// Allocates a fresh non-zero generation id for a target-side `PrefixSeed`.
+    pub(super) fn next_prefix_seed_id(&mut self) -> u64 {
+        self.prefix_seed_seq = self.prefix_seed_seq.wrapping_add(1).max(1);
+        self.prefix_seed_seq
     }
 
     /// Whether any streaming follower holder currently lives in `imports`.

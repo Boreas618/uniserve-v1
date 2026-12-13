@@ -1,7 +1,7 @@
 //! The model: open, declare, next, forward.
 
 use layers::nn::{
-    DraftStep, Embedding, GatedDeltaConfig, Head, Partial, Pipeline, RmsNorm, Rotary,
+    Embedding, GatedDeltaConfig, Head, MtpStepInputs, Partial, Pipeline, RmsNorm, Rotary,
     attention_context, sample,
 };
 use layers::prelude::*;
@@ -58,10 +58,10 @@ pub struct Qwen36 {
     /// What the drafter's attention keeps on this rank (its slice of the key/value heads, their
     /// width and element type), when the checkpoint carries a drafter: the draft cache is
     /// declared from it whether or not the drafter is loaded.
-    draft_kv: Option<(Slice, usize, DType)>,
+    draft_kv: Option<(AxisRange, usize, DType)>,
     /// The attention layers this rank holds, the key/value heads it keeps of each (its slice of
     /// the layer's) and their width, of which `state` declares the appended context.
-    kv: (usize, Slice, usize),
+    kv: (usize, AxisRange, usize),
     /// The gated delta layers' config, their count on this rank and the tensor split, from which
     /// `state` declares their context, and the element type of their convolution windows.
     gated_delta: ((GatedDeltaConfig, usize, Split), DType),
@@ -283,35 +283,22 @@ impl Model for Qwen36 {
             head: &self.lm_head,
             rope: &self.rope,
         };
-        let (tokens, commit) = match is_verify {
-            true => {
-                let (commit, committed) =
-                    mtp.chain().accept(&chosen, ids, parents, offsets, draws)?;
-                drop(chosen);
-                (committed, Some(commit))
-            }
-            false => (chosen, None),
+        let inputs = MtpStepInputs {
+            is_verify,
+            ids,
+            following,
+            logits,
+            parents,
+            positions,
+            entry_rope: (&cos, &sin),
+            offsets,
+            draws,
         };
-        let proposal = mtp.chain().propose(
-            &drafter,
-            &DraftStep {
-                following,
-                logits,
-                positions,
-                entry_rope: (&cos, &sin),
-                offsets,
-                hidden: &normalized,
-                chosen: &tokens,
-                commit: commit.as_ref(),
-            },
-            mtp_ctx,
-        )?;
+        let outputs = mtp
+            .chain()
+            .finish_step(&drafter, &inputs, normalized, chosen, mtp_ctx)?;
         drop((cos, sin));
-        let outputs = Outputs::tokens(tokens).propose(proposal).hidden(normalized);
-        Ok(match commit {
-            Some(commit) => outputs.commit(commit),
-            None => outputs,
-        })
+        Ok(outputs)
     }
 
     /// The head's logits of normalized hidden rows, as the forward projects its chosen rows.

@@ -43,6 +43,7 @@ use proto::config::{WorkerGroupConfig, WriteProtection};
 use storage::runtime::Segments;
 
 use super::model::ModelRunner;
+use platform::Background;
 
 /// What a profile run states of a rank's runner, which the division sizes the rank's pools by.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -156,15 +157,16 @@ impl ModelRunner {
     /// When the driver cannot state the device's VMM allocation granularity.
     pub(crate) fn segment_granularity(
         &self,
+        background: &Background,
         device: DeviceId,
         runtime: Option<&dyn platform::runtime::DeviceRuntime>,
     ) -> Result<u64> {
         if let Some(runtime) = runtime
-            && let Ok(bytes) = runtime.slab_pool().slab_bytes(device)
+            && let Ok(bytes) = runtime.slab_pool().slab_bytes(background, device)
         {
             return Ok(bytes as u64);
         }
-        granularity(device)
+        granularity(background, device)
     }
 
     /// The layout of the rank's arena for `model` (step 5): the pages of every context the model
@@ -289,7 +291,8 @@ impl ModelRunner {
     }
 
     /// The request slots and the units of the cache planes on `device` (steps 11-12 and 14-15)
-    /// with the units of them the rank's start creates: `(slots, (units, first))`.
+    /// with the units of them the rank's start creates: `(slots, (units, first))`. The division
+    /// takes the quota of `device` that `client`, the rank's Storage Server client, states.
     ///
     /// `regions` are the `(name, bytes)` of the rank's regions that do not grow with the request
     /// slots, made at its start: its graph pool ([`Self::pools`]) and, on a rank that encodes
@@ -322,14 +325,15 @@ impl ModelRunner {
     /// create, and planes that do not split are none.
     pub(crate) fn divide(
         &self,
-        client: &StorageClient,
-        device: DeviceId,
+        background: &Background,
+        (client, device): (&StorageClient, DeviceId),
         host: &HostGroup,
         model: &crate::package::PackageModel,
         layout: &Arc<CacheLayout>,
         regions: &[(&'static str, u64)],
     ) -> Result<(u32, (u32, u32))> {
-        let granularity = self.segment_granularity(device, client.runtime().map(|r| r.as_ref()))?;
+        let granularity =
+            self.segment_granularity(background, device, client.runtime().map(|r| r.as_ref()))?;
         let (share, _) = self.fractions()?;
         let (_, alone) = unreserved(client, device, share)?;
 
@@ -809,8 +813,8 @@ pub(crate) fn pool_granularity(device: DeviceId) -> Result<u64> {
 
 /// The size and alignment unit of the exportable allocations of `device`, which a pool's mapping
 /// and a segment's every part take whole.
-pub(crate) fn granularity(device: DeviceId) -> Result<u64> {
-    let granularity = platform::DeviceAllocation::granularity(device)
+pub(crate) fn granularity(background: &Background, device: DeviceId) -> Result<u64> {
+    let granularity = platform::DeviceAllocation::granularity(background, device)
         .with_context(|| format!("reading device {}'s allocation granularity", device.0))?;
     Ok(granularity as u64)
 }
@@ -895,27 +899,29 @@ mod tests {
     }
 
     /// `SlabPool` derives unconfigured slab sizes from VMM granularity and device capacity under
-    /// the POSIX `FD_SETSIZE` handle bound, and accepts explicit granularity-aligned overrides.
+    /// the effective handle bound `min(RLIMIT_NOFILE, POSIX FD_SETSIZE)`, and accepts explicit
+    /// granularity-aligned overrides.
     #[test]
     fn segment_granularity_aligns_explicit_and_default_slab_bytes() {
         let gib = 1u64 << 30;
+        let gran = GRANULARITY as usize;
         assert_eq!(
-            platform::runtime::align_slab_bytes(GRANULARITY as usize, gib, None).unwrap(),
-            GRANULARITY as usize
+            platform::runtime::align_slab_bytes(gran, gib, None).unwrap(),
+            gran
         );
         assert_eq!(
-            platform::runtime::align_slab_bytes(GRANULARITY as usize, 192 * gib, None).unwrap(),
+            platform::runtime::align_slab_bytes(gran, 180 * gib, None).unwrap(),
             256 << 20
         );
         assert_eq!(
-            platform::runtime::align_slab_bytes(GRANULARITY as usize, 192 * gib, Some(32 << 20))
-                .unwrap(),
+            platform::runtime::align_slab_bytes(gran, 192 * gib, None).unwrap(),
+            256 << 20
+        );
+        assert_eq!(
+            platform::runtime::align_slab_bytes(gran, 192 * gib, Some(32 << 20)).unwrap(),
             32 << 20
         );
-        assert!(
-            platform::runtime::align_slab_bytes(GRANULARITY as usize, 192 * gib, Some(3 << 20))
-                .is_err()
-        );
+        assert!(platform::runtime::align_slab_bytes(gran, 192 * gib, Some(3 << 20)).is_err());
     }
 
     /// A unit of the arena costs its bytes and the written flags of its pages; the start makes

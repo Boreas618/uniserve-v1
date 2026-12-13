@@ -128,8 +128,12 @@ pub struct ExpandFlight {
     pub target: Subregion,
     pub donor: Subregion,
     pub units: u32,
-    /// `true` when expansion draws from unmapped `free_pool`, `false` for cross-frontier shift.
+    /// `true` when expansion draws from unmapped `free_pool`, `false` for cross-frontier shift or
+    /// epoch-private quota allocation.
     pub from_free: bool,
+    /// `true` when expansion allocates new epoch-private `MutableArena` (`kv_rw`) segments from
+    /// GPU quota while sibling `kv_ro` is shared across coexisting sessions (`ro_sessions > 1`).
+    pub private_quota: bool,
 }
 
 /// Rule violated by a refused [`ExpandInput`].
@@ -150,6 +154,9 @@ pub enum ExpandRule {
     /// Cross-frontier migration attempted while multiple sessions share `kv_ro` or `kv_rw`
     /// (`ExpandSingleSession`).
     SharedSession,
+    /// Epoch-private `kv_rw` quota growth under shared `kv_ro` hit GPU quota exhaustion
+    /// (`NoQuotaExhaustedSpin`); waits for real capacity growth or `ro_sessions <= 1`.
+    QuotaExhausted,
     /// Neither free pool nor donor has units available.
     NoRoom,
     /// Cross-frontier donor's tail was pinned by running requests (`NoPinnedDonorSpin`); waits for
@@ -173,6 +180,9 @@ pub struct DualPairState {
     pub quantum_units: u32,
     /// Total physical segments (`ro + rw + free`) backing this dual-arena pool.
     pub pool_units: u32,
+    /// Session numbering ceiling (in segments) up to which epoch-private `kv_rw` may grow from
+    /// GPU quota (`>= pool_units`).
+    pub pool_ceiling_units: u32,
     /// Highest monotonic mirror version applied to `pool_units` (`0` before any update).
     pub pool_version: u64,
     /// Currently mapped segments in `MutableArena` (`kv_rw`).
@@ -195,6 +205,10 @@ pub struct DualPairState {
     pub rw_donor_pinned: bool,
     /// Event-driven pinned-donor bit for `ImmutableArena` as donor (`RoToRw` returned unchanged).
     pub ro_donor_pinned: bool,
+    /// Event-driven quota-exhausted bit for epoch-private `kv_rw` quota growth under shared
+    /// `kv_ro` (`NoQuotaExhaustedSpin`): never cleared by `DonorFreed`, unchanged capacity
+    /// snapshots, or redundant `SetSessions(rw, 1)` while `ro_sessions > 1`.
+    pub rw_quota_exhausted: bool,
     /// Highest monotonic expansion flight sequence issued for this pair (`0` before first flight).
     pub flight_seq: u64,
     pub in_flight: Option<ExpandFlight>,
@@ -205,6 +219,7 @@ impl DualPairState {
         &&& self.rw_arena != self.ro_arena
         &&& self.quantum_units >= 1
         &&& (self.rw_mapped as int) + (self.ro_mapped as int) <= (self.pool_units as int)
+        &&& self.pool_units <= self.pool_ceiling_units
         &&& match self.in_flight {
             None => true,
             Some(f) => {
@@ -212,7 +227,9 @@ impl DualPairState {
                 &&& f.id <= self.flight_seq
                 &&& f.units > 0
                 &&& f.target != f.donor
-                &&& (!f.from_free ==> (self.rw_sessions <= 1 && self.ro_sessions <= 1))
+                &&& !(f.from_free && f.private_quota)
+                &&& ((!f.from_free && !f.private_quota) ==> (self.rw_sessions <= 1 && self.ro_sessions <= 1))
+                &&& (f.private_quota ==> (matches!(f.target, Subregion::Mutable) && self.rw_sessions <= 1))
             }
         }
     }
@@ -242,6 +259,7 @@ pub enum ExpandInput {
         rw_mapped: u32,
         ro_mapped: u32,
         pool_units: u32,
+        pool_ceiling_units: u32,
         quantum_units: u32,
     },
     /// Update total physical pool capacity (`Message::PoolCapacity` / `Message::PoolFree`).
@@ -289,6 +307,7 @@ pub enum ExpandOutput {
         donor_arena: u32,
         units: u32,
         from_free: bool,
+        private_quota: bool,
     },
     /// Input refused without emitting an expansion.
     Refused { rule: ExpandRule },
@@ -521,6 +540,45 @@ impl DualExpandPolicy {
         }
     }
 
+    /// Whether epoch-private `kv_rw` quota growth under shared `kv_ro` is currently marked
+    /// exhausted for `arena`'s pair.
+    pub fn rw_quota_exhausted(&self, arena: u32) -> (exhausted: bool)
+        requires
+            self.inv(),
+    {
+        match self.find_pair(arena) {
+            Some(i) => self.pairs[i].rw_quota_exhausted,
+            None => false,
+        }
+    }
+
+    /// Whether writable dual-arena `arena` (`kv_rw`) can currently request epoch-private
+    /// quota-backed segment creation while sibling `kv_ro` is shared (`ro_sessions > 1`).
+    pub fn can_grow_private_quota(&self, arena: u32) -> (ok: bool)
+        requires
+            self.inv(),
+    {
+        if self.draining {
+            return false;
+        }
+        match self.find_pair(arena) {
+            Some(i) => {
+                let p = self.pairs[i];
+                p.rw_arena == arena
+                    && p.rw_sessions <= 1
+                    && p.ro_sessions > 1
+                    && p.in_flight.is_none()
+                    && !p.rw_resizing
+                    && !p.ro_resizing
+                    && !p.rw_bounded
+                    && !p.ro_bounded
+                    && !p.rw_quota_exhausted
+                    && p.pool_units < p.pool_ceiling_units
+            }
+            None => false,
+        }
+    }
+
     pub fn is_draining(&self) -> (d: bool)
         requires
             self.inv(),
@@ -542,6 +600,7 @@ impl DualExpandPolicy {
         self.outputs.push_back(ExpandOutput::Refused { rule });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn register_pair(
         &mut self,
         rw_arena: u32,
@@ -549,6 +608,7 @@ impl DualExpandPolicy {
         rw_mapped: u32,
         ro_mapped: u32,
         pool_units: u32,
+        pool_ceiling_units: u32,
         quantum_units: u32,
     )
         requires
@@ -585,11 +645,17 @@ impl DualExpandPolicy {
         if self.find_pair(rw_arena).is_some() || self.find_pair(ro_arena).is_some() {
             return self.refuse(ExpandRule::InvalidPair);
         }
+        let eff_ceiling = if pool_ceiling_units < pool_units {
+            pool_units
+        } else {
+            pool_ceiling_units
+        };
         self.pairs.push(DualPairState {
             rw_arena,
             ro_arena,
             quantum_units,
             pool_units,
+            pool_ceiling_units: eff_ceiling,
             pool_version: 0,
             rw_mapped,
             ro_mapped,
@@ -603,6 +669,7 @@ impl DualExpandPolicy {
             ro_bounded: false,
             rw_donor_pinned: false,
             ro_donor_pinned: false,
+            rw_quota_exhausted: false,
             flight_seq: 0,
             in_flight: None,
         });
@@ -655,8 +722,15 @@ impl DualExpandPolicy {
         } else {
             pool_units
         };
+        let prev_pool = p.pool_units;
         p.pool_version = version;
         p.pool_units = eff_pool;
+        if eff_pool > p.pool_ceiling_units {
+            p.pool_ceiling_units = eff_pool;
+        }
+        if eff_pool > prev_pool {
+            p.rw_quota_exhausted = false;
+        }
         if eff_pool > p.rw_mapped + p.ro_mapped {
             p.rw_donor_pinned = false;
             p.ro_donor_pinned = false;
@@ -714,7 +788,8 @@ impl DualExpandPolicy {
             None => return self.refuse(ExpandRule::UnknownPair),
         };
         let mut p = self.pairs[idx];
-        if p.rw_arena == arena {
+        let is_rw_arena = p.rw_arena == arena;
+        if is_rw_arena {
             if version <= p.rw_sessions_version {
                 return self.refuse(ExpandRule::StaleVersion);
             }
@@ -724,13 +799,17 @@ impl DualExpandPolicy {
             if version <= p.ro_sessions_version {
                 return self.refuse(ExpandRule::StaleVersion);
             }
+            let prev_ro_sessions = p.ro_sessions;
             p.ro_sessions_version = version;
             p.ro_sessions = sessions;
+            if prev_ro_sessions > 1 && sessions <= 1 {
+                p.rw_quota_exhausted = false;
+            }
         }
-        // If session count rose above 1, cancel any cross-frontier in-flight record to keep `wf`.
+        // If session count rose above 1, cancel any incompatible in-flight record to keep `wf`.
         if sessions > 1 {
             if let Some(f) = p.in_flight {
-                if !f.from_free {
+                if !f.from_free && (is_rw_arena || !f.private_quota) {
                     p.in_flight = None;
                 }
             }
@@ -822,6 +901,82 @@ impl DualExpandPolicy {
         self.pairs.set(idx, p);
     }
 
+    fn apply_resized_pair(
+        mut p: DualPairState,
+        is_rw: bool,
+        units: u32,
+        given_units: u32,
+    ) -> (out: DualPairState)
+        requires
+            p.wf(),
+        ensures
+            out.wf(),
+            out.rw_arena == p.rw_arena,
+            out.ro_arena == p.ro_arena,
+            if is_rw { out.rw_mapped == units } else { out.ro_mapped == units },
+    {
+        if is_rw {
+            p.rw_mapped = units;
+        } else {
+            p.ro_mapped = units;
+        }
+        // Maintain conservation if pool_units has not yet received a matching PoolCapacity update.
+        let sum = (p.rw_mapped as u64) + (p.ro_mapped as u64);
+        if sum > (p.pool_units as u64) {
+            if sum <= (u32::MAX as u64) {
+                p.pool_units = sum as u32;
+            } else {
+                // Clamp the peer's tracked view to prevent u32 overflow while preserving `wf`.
+                if is_rw {
+                    p.ro_mapped = u32::MAX - p.rw_mapped;
+                } else {
+                    p.rw_mapped = u32::MAX - p.ro_mapped;
+                }
+                p.pool_units = u32::MAX;
+            }
+        }
+        if p.pool_units > p.pool_ceiling_units {
+            p.pool_ceiling_units = p.pool_units;
+        }
+        if let Some(f) = p.in_flight {
+            let matches_target = match f.target {
+                Subregion::Mutable => is_rw,
+                Subregion::Immutable => !is_rw,
+            };
+            if matches_target {
+                p.in_flight = None;
+                if f.private_quota {
+                    p.rw_quota_exhausted = units <= given_units;
+                } else if !f.from_free {
+                    if units <= given_units {
+                        // Donor tail remained pinned: mark donor pinned so shortage relief falls
+                        // back to preemption deterministically without spinning.
+                        match f.donor {
+                            Subregion::Mutable => p.rw_donor_pinned = true,
+                            Subregion::Immutable => p.ro_donor_pinned = true,
+                        }
+                    } else {
+                        match f.donor {
+                            Subregion::Mutable => p.rw_donor_pinned = false,
+                            Subregion::Immutable => p.ro_donor_pinned = false,
+                        }
+                    }
+                }
+            }
+        }
+        // If `arena` itself grew, it is no longer pinned as a future donor, and `rw` growth clears
+        // `rw_quota_exhausted`.
+        if units > given_units {
+            if is_rw {
+                p.rw_donor_pinned = false;
+                p.rw_quota_exhausted = false;
+            } else {
+                p.ro_donor_pinned = false;
+            }
+        }
+        p
+    }
+
     fn resized(&mut self, arena: u32, units: u32, given_units: u32)
         requires
             old(self).inv(),
@@ -855,61 +1010,10 @@ impl DualExpandPolicy {
             Some(i) => i,
             None => return self.refuse(ExpandRule::UnknownPair),
         };
-        let mut p = self.pairs[idx];
+        let p = self.pairs[idx];
         let is_rw = p.rw_arena == arena;
-        if is_rw {
-            p.rw_mapped = units;
-        } else {
-            p.ro_mapped = units;
-        }
-        // Maintain conservation if pool_units has not yet received a matching PoolCapacity update.
-        let sum = (p.rw_mapped as u64) + (p.ro_mapped as u64);
-        if sum > (p.pool_units as u64) {
-            if sum <= (u32::MAX as u64) {
-                p.pool_units = sum as u32;
-            } else {
-                // Clamp the peer's tracked view to prevent u32 overflow while preserving `wf`.
-                if is_rw {
-                    p.ro_mapped = u32::MAX - p.rw_mapped;
-                } else {
-                    p.rw_mapped = u32::MAX - p.ro_mapped;
-                }
-                p.pool_units = u32::MAX;
-            }
-        }
-        if let Some(f) = p.in_flight {
-            let matches_target = match f.target {
-                Subregion::Mutable => is_rw,
-                Subregion::Immutable => !is_rw,
-            };
-            if matches_target {
-                p.in_flight = None;
-                if !f.from_free {
-                    if units <= given_units {
-                        // Donor tail remained pinned: mark donor pinned so shortage relief falls
-                        // back to preemption deterministically without spinning.
-                        match f.donor {
-                            Subregion::Mutable => p.rw_donor_pinned = true,
-                            Subregion::Immutable => p.ro_donor_pinned = true,
-                        }
-                    } else {
-                        match f.donor {
-                            Subregion::Mutable => p.rw_donor_pinned = false,
-                            Subregion::Immutable => p.ro_donor_pinned = false,
-                        }
-                    }
-                }
-            }
-        }
-        // If `arena` itself grew, it is no longer pinned as a future donor.
-        if units > given_units {
-            if is_rw {
-                p.rw_donor_pinned = false;
-            } else {
-                p.ro_donor_pinned = false;
-            }
-        }
-        self.pairs.set(idx, p);
+        let updated = Self::apply_resized_pair(p, is_rw, units, given_units);
+        self.pairs.set(idx, updated);
     }
 
     fn donor_freed(&mut self, arena: u32)
@@ -932,9 +1036,13 @@ impl DualExpandPolicy {
                         let pre_p = #[trigger] old(self).spec_pairs()[k];
                         let post_p = final(self).spec_pairs()[k];
                         if pre_p.rw_arena == arena {
-                            !post_p.rw_donor_pinned && post_p.ro_donor_pinned == pre_p.ro_donor_pinned
+                            !post_p.rw_donor_pinned
+                                && post_p.ro_donor_pinned == pre_p.ro_donor_pinned
+                                && post_p.rw_quota_exhausted == pre_p.rw_quota_exhausted
                         } else if pre_p.ro_arena == arena {
-                            !post_p.ro_donor_pinned && post_p.rw_donor_pinned == pre_p.rw_donor_pinned
+                            !post_p.ro_donor_pinned
+                                && post_p.rw_donor_pinned == pre_p.rw_donor_pinned
+                                && post_p.rw_quota_exhausted == pre_p.rw_quota_exhausted
                         } else {
                             post_p == pre_p
                         }
@@ -999,7 +1107,9 @@ impl DualExpandPolicy {
             return self.refuse(ExpandRule::StaleVersion);
         };
         p.in_flight = None;
-        if donor_pinned {
+        if f.private_quota {
+            p.rw_quota_exhausted = true;
+        } else if donor_pinned {
             match f.donor {
                 Subregion::Mutable => p.rw_donor_pinned = true,
                 Subregion::Immutable => p.ro_donor_pinned = true,
@@ -1027,12 +1137,20 @@ impl DualExpandPolicy {
             // Every emitted Expand satisfies single-session, non-draining, and hysteresis safety.
             final(self).spec_outputs().len() == old(self).spec_outputs().len() + 1,
             match final(self).spec_outputs().last() {
-                ExpandOutput::Expand { flight_id, target_arena: t, donor_arena: d, units: u, from_free } => {
+                ExpandOutput::Expand {
+                    flight_id,
+                    target_arena: t,
+                    donor_arena: d,
+                    units: u,
+                    from_free,
+                    private_quota,
+                } => {
                     &&& !old(self).spec_draining()
                     &&& flight_id >= 1
                     &&& t == target_arena
                     &&& t != d
                     &&& u >= 1
+                    &&& !(from_free && private_quota)
                     &&& exists|i: int| 0 <= i < old(self).spec_pairs().len() && {
                         let p = #[trigger] old(self).spec_pairs()[i];
                         &&& (p.rw_arena == t || p.ro_arena == t)
@@ -1040,9 +1158,10 @@ impl DualExpandPolicy {
                         &&& flight_id == p.flight_seq + 1
                         &&& !p.rw_resizing && !p.ro_resizing
                         &&& !p.rw_bounded && !p.ro_bounded
-                        &&& (!from_free ==> (p.rw_sessions <= 1 && p.ro_sessions <= 1))
-                        &&& (!from_free && t == p.rw_arena ==> !p.ro_donor_pinned)
-                        &&& (!from_free && t == p.ro_arena ==> !p.rw_donor_pinned)
+                        &&& ((!from_free && !private_quota) ==> (p.rw_sessions <= 1 && p.ro_sessions <= 1))
+                        &&& (private_quota ==> (t == p.rw_arena && p.rw_sessions <= 1 && p.ro_sessions > 1 && !p.rw_quota_exhausted && p.pool_units < p.pool_ceiling_units))
+                        &&& (!from_free && !private_quota && t == p.rw_arena ==> !p.ro_donor_pinned)
+                        &&& (!from_free && !private_quota && t == p.ro_arena ==> !p.rw_donor_pinned)
                     }
                 }
                 ExpandOutput::Refused { .. } => true,
@@ -1075,56 +1194,68 @@ impl DualExpandPolicy {
             (Subregion::Immutable, Subregion::Mutable, p.rw_arena, p.rw_mapped, p.rw_donor_pinned)
         };
         let free = p.free_units();
-        if free == 0 && donor_units == 0 {
-            return self.refuse(ExpandRule::NoRoom);
-        }
         let from_free = free > 0;
-        let mut rw_max_shift: u32 = donor_units;
+        let mut private_quota = false;
+        let mut cap: u32 = free;
         if !from_free {
-            // ExpandSingleSession: cross-frontier shift strictly forbidden while shared across
-            // multiple open sessions.
             if p.rw_sessions > 1 || p.ro_sessions > 1 {
-                return self.refuse(ExpandRule::SharedSession);
-            }
-            // NoPinnedDonorSpin: donor tail is pinned until a concrete DonorFreed / capacity event.
-            if donor_pinned {
-                return self.refuse(ExpandRule::DonorPinned);
-            }
-            // Unified memory: `ro` takes `rw`'s surplus before it evicts a cached block, the
-            // surplus being what `rw` maps beyond its held units, its step reserve and a one-quantum
-            // hysteresis band retained after shrinking (so `RwToRo` and `RoToRw` shifts never chase
-            // each other across integer-unit rounding boundaries).
-            if !is_rw {
-                let headroom = rw_headroom_units(rw_reserve_units, p.quantum_units);
-                let rw_keep: u64 =
-                    (rw_held_units as u64) + (headroom as u64) + (p.quantum_units as u64);
-                let rw_high: u64 = rw_keep + (p.quantum_units as u64);
-                if (p.rw_mapped as u64) < rw_high {
-                    return self.refuse(ExpandRule::InsufficientRwHeadroom);
-                }
-                // Clamp the shift to `rw_mapped - rw_keep` so `kv_rw` always retains
-                // `rw_held_units + headroom + quantum_units` after shrinking, leaving a full
-                // one-quantum non-overlapping hysteresis band above `RoToRw`'s `headroom` trigger.
-                let avail: u64 = (p.rw_mapped as u64) - rw_keep;
-                rw_max_shift = if avail > (donor_units as u64) {
-                    donor_units
+                // Under shared `kv_ro` (`ro_sessions > 1`), cross-frontier migration is strictly
+                // forbidden by `ExpandSingleSession`, while epoch-private `kv_rw` (`rw_sessions <= 1`)
+                // may allocate unallocated numbering below `pool_ceiling_units` from GPU quota until
+                // `rw_quota_exhausted` (`NoQuotaExhaustedSpin`).
+                if is_rw && p.rw_sessions <= 1 && p.ro_sessions > 1 {
+                    if p.rw_quota_exhausted {
+                        return self.refuse(ExpandRule::QuotaExhausted);
+                    }
+                    if p.pool_units < p.pool_ceiling_units {
+                        private_quota = true;
+                        cap = p.pool_ceiling_units - p.pool_units;
+                    } else {
+                        return self.refuse(ExpandRule::SharedSession);
+                    }
                 } else {
-                    avail as u32
-                };
-                if rw_max_shift == 0 {
-                    return self.refuse(ExpandRule::InsufficientRwHeadroom);
+                    return self.refuse(ExpandRule::SharedSession);
+                }
+            } else {
+                if donor_units == 0 {
+                    return self.refuse(ExpandRule::NoRoom);
+                }
+                // NoPinnedDonorSpin: donor tail is pinned until a concrete DonorFreed / capacity event.
+                if donor_pinned {
+                    return self.refuse(ExpandRule::DonorPinned);
+                }
+                // Unified memory: `ro` takes `rw`'s surplus before it evicts a cached block, the
+                // surplus being what `rw` maps beyond its held units, its step reserve and a one-quantum
+                // hysteresis band retained after shrinking (so `RwToRo` and `RoToRw` shifts never chase
+                // each other across integer-unit rounding boundaries).
+                if !is_rw {
+                    let headroom = rw_headroom_units(rw_reserve_units, p.quantum_units);
+                    let rw_keep: u64 =
+                        (rw_held_units as u64) + (headroom as u64) + (p.quantum_units as u64);
+                    let rw_high: u64 = rw_keep + (p.quantum_units as u64);
+                    if (p.rw_mapped as u64) < rw_high {
+                        return self.refuse(ExpandRule::InsufficientRwHeadroom);
+                    }
+                    // Clamp the shift to `rw_mapped - rw_keep` so `kv_rw` always retains
+                    // `rw_held_units + headroom + quantum_units` after shrinking, leaving a full
+                    // one-quantum non-overlapping hysteresis band above `RoToRw`'s `headroom` trigger.
+                    let avail: u64 = (p.rw_mapped as u64) - rw_keep;
+                    let rw_max_shift = if avail > (donor_units as u64) {
+                        donor_units
+                    } else {
+                        avail as u32
+                    };
+                    if rw_max_shift == 0 {
+                        return self.refuse(ExpandRule::InsufficientRwHeadroom);
+                    }
+                    cap = rw_max_shift;
+                } else {
+                    cap = donor_units;
                 }
             }
         }
 
         let aligned = round_up_to_quantum(missing_units, p.quantum_units);
-        let cap = if from_free {
-            free
-        } else if is_rw {
-            donor_units
-        } else {
-            rw_max_shift
-        };
         if p.flight_seq == u64::MAX {
             return self.refuse(ExpandRule::StaleVersion);
         }
@@ -1137,6 +1268,7 @@ impl DualExpandPolicy {
             donor: donor_side,
             units,
             from_free,
+            private_quota,
         });
         self.pairs.set(idx, p);
         self.outputs.push_back(ExpandOutput::Expand {
@@ -1145,6 +1277,7 @@ impl DualExpandPolicy {
             donor_arena,
             units,
             from_free,
+            private_quota,
         });
     }
 }
@@ -1172,12 +1305,20 @@ impl Machine for DualExpandPolicy {
                     }))
                 &&& post.spec_outputs().len() == pre.spec_outputs().len() + 1
                 &&& match post.spec_outputs().last() {
-                    ExpandOutput::Expand { flight_id, target_arena: t, donor_arena: d, units: u, from_free } => {
+                    ExpandOutput::Expand {
+                        flight_id,
+                        target_arena: t,
+                        donor_arena: d,
+                        units: u,
+                        from_free,
+                        private_quota,
+                    } => {
                         &&& !pre.spec_draining()
                         &&& flight_id >= 1
                         &&& t == target_arena
                         &&& t != d
                         &&& u >= 1
+                        &&& !(from_free && private_quota)
                         &&& exists|i: int| 0 <= i < pre.spec_pairs().len() && {
                             let p = #[trigger] pre.spec_pairs()[i];
                             &&& (p.rw_arena == t || p.ro_arena == t)
@@ -1185,9 +1326,10 @@ impl Machine for DualExpandPolicy {
                             &&& flight_id == p.flight_seq + 1
                             &&& !p.rw_resizing && !p.ro_resizing
                             &&& !p.rw_bounded && !p.ro_bounded
-                            &&& (!from_free ==> (p.rw_sessions <= 1 && p.ro_sessions <= 1))
-                                &&& (!from_free && t == p.rw_arena ==> !p.ro_donor_pinned)
-                            &&& (!from_free && t == p.ro_arena ==> !p.rw_donor_pinned)
+                            &&& ((!from_free && !private_quota) ==> (p.rw_sessions <= 1 && p.ro_sessions <= 1))
+                            &&& (private_quota ==> (t == p.rw_arena && p.rw_sessions <= 1 && p.ro_sessions > 1 && !p.rw_quota_exhausted && p.pool_units < p.pool_ceiling_units))
+                            &&& (!from_free && !private_quota && t == p.rw_arena ==> !p.ro_donor_pinned)
+                            &&& (!from_free && !private_quota && t == p.ro_arena ==> !p.rw_donor_pinned)
                         }
                     }
                     ExpandOutput::Refused { .. } => true,
@@ -1204,6 +1346,7 @@ impl Machine for DualExpandPolicy {
                 rw_mapped,
                 ro_mapped,
                 pool_units,
+                pool_ceiling_units: _,
                 quantum_units,
             } => {
                 &&& post.spec_draining() == pre.spec_draining()
@@ -1385,9 +1528,13 @@ impl Machine for DualExpandPolicy {
                             let pre_p = #[trigger] pre.spec_pairs()[k];
                             let post_p = post.spec_pairs()[k];
                             if pre_p.rw_arena == arena {
-                                !post_p.rw_donor_pinned && post_p.ro_donor_pinned == pre_p.ro_donor_pinned
+                                !post_p.rw_donor_pinned
+                                    && post_p.ro_donor_pinned == pre_p.ro_donor_pinned
+                                    && post_p.rw_quota_exhausted == pre_p.rw_quota_exhausted
                             } else if pre_p.ro_arena == arena {
-                                !post_p.ro_donor_pinned && post_p.rw_donor_pinned == pre_p.rw_donor_pinned
+                                !post_p.ro_donor_pinned
+                                    && post_p.rw_donor_pinned == pre_p.rw_donor_pinned
+                                    && post_p.rw_quota_exhausted == pre_p.rw_quota_exhausted
                             } else {
                                 post_p == pre_p
                             }
@@ -1433,6 +1580,7 @@ impl Machine for DualExpandPolicy {
                 rw_mapped,
                 ro_mapped,
                 pool_units,
+                pool_ceiling_units,
                 quantum_units,
             } => self.register_pair(
                 rw_arena,
@@ -1440,6 +1588,7 @@ impl Machine for DualExpandPolicy {
                 rw_mapped,
                 ro_mapped,
                 pool_units,
+                pool_ceiling_units,
                 quantum_units,
             ),
             ExpandInput::SetPoolCapacity { rw_arena, pool_units, version } => {
@@ -1490,6 +1639,7 @@ mod tests {
             rw_mapped: 16,
             ro_mapped: 48,
             pool_units: 64,
+            pool_ceiling_units: 64,
             quantum_units: 16,
         });
         assert!(drain(&mut pol).is_empty());
@@ -1550,6 +1700,7 @@ mod tests {
                 donor_arena: 1,
                 units: 16,
                 from_free: false,
+                private_quota: false,
             }]
         );
         pol.take(ExpandInput::Resized {
@@ -1586,6 +1737,7 @@ mod tests {
                 donor_arena: 1,
                 units: 16,
                 from_free: false,
+                private_quota: false,
             }]
         );
     }
@@ -1657,6 +1809,7 @@ mod tests {
             rw_mapped: 16,
             ro_mapped: 48,
             pool_units: 64,
+            pool_ceiling_units: 64,
             quantum_units: 16,
         });
         assert!(drain(&mut pol).is_empty());
@@ -1753,6 +1906,7 @@ mod tests {
                 donor_arena: 1,
                 units: 16,
                 from_free: false,
+                private_quota: false,
             }]
         );
         assert_eq!(pol.active_flight_id(0), Some(1));
@@ -1796,6 +1950,7 @@ mod tests {
                 donor_arena: 1,
                 units: 16,
                 from_free: false,
+                private_quota: false,
             }]
         );
         pol.take(ExpandInput::CancelInFlight {
@@ -1832,6 +1987,7 @@ mod tests {
             rw_mapped: 8,
             ro_mapped: 8,
             pool_units: 16,
+            pool_ceiling_units: 16,
             quantum_units: 0,
         });
         assert_eq!(
@@ -1853,6 +2009,7 @@ mod tests {
             rw_mapped: 200,
             ro_mapped: 800,
             pool_units: 1000,
+            pool_ceiling_units: 1000,
             quantum_units: 16,
         });
         let mut rw_mapped = 200u32;
@@ -1914,6 +2071,7 @@ mod tests {
             rw_mapped: 100,
             ro_mapped: 900,
             pool_units: 1000,
+            pool_ceiling_units: 1000,
             quantum_units: 16,
         });
         clamped.take(ExpandInput::RequestExpand {
@@ -1930,6 +2088,7 @@ mod tests {
                 donor_arena: 0,
                 units: 22,
                 from_free: false,
+                private_quota: false,
             }]
         );
 
@@ -1945,6 +2104,7 @@ mod tests {
             rw_mapped: 6,
             ro_mapped: 138,
             pool_units: 144,
+            pool_ceiling_units: 144,
             quantum_units: 1,
         });
         hyst.take(ExpandInput::RequestExpand {
@@ -1973,7 +2133,133 @@ mod tests {
                 donor_arena: 0,
                 units: 1,
                 from_free: false,
+                private_quota: false,
             }]
         );
+    }
+
+    #[test]
+    fn private_quota_under_shared_ro_never_spins_on_donor_freed_or_redundant_mirrors() {
+        let mut pol = DualExpandPolicy::new();
+        pol.take(ExpandInput::RegisterPair {
+            rw_arena: 0,
+            ro_arena: 1,
+            rw_mapped: 5,
+            ro_mapped: 376,
+            pool_units: 381,
+            pool_ceiling_units: 429,
+            quantum_units: 1,
+        });
+        pol.take(ExpandInput::SetSessions {
+            arena: 1,
+            sessions: 2,
+            version: 1,
+        });
+        assert!(drain(&mut pol).is_empty());
+        assert!(pol.can_grow_private_quota(0));
+
+        // 1. Shared `kv_ro` expansion remains strictly refused by `SharedSession`.
+        pol.take(ExpandInput::RequestExpand {
+            target_arena: 1,
+            missing_units: 1,
+            rw_held_units: 0,
+            rw_reserve_units: 0,
+        });
+        assert_eq!(
+            drain(&mut pol),
+            vec![ExpandOutput::Refused {
+                rule: ExpandRule::SharedSession
+            }]
+        );
+
+        // 2. Epoch-private `kv_rw` emits ONE `private_quota: true` flight below ceiling.
+        pol.take(ExpandInput::RequestExpand {
+            target_arena: 0,
+            missing_units: 1,
+            rw_held_units: 5,
+            rw_reserve_units: 1,
+        });
+        assert_eq!(
+            drain(&mut pol),
+            vec![ExpandOutput::Expand {
+                flight_id: 1,
+                target_arena: 0,
+                donor_arena: 1,
+                units: 1,
+                from_free: false,
+                private_quota: true,
+            }]
+        );
+
+        // 3. Cancellation on GPU quota exhaustion marks `rw_quota_exhausted`.
+        pol.take(ExpandInput::CancelInFlight {
+            arena: 0,
+            flight_id: 1,
+            donor_pinned: false,
+        });
+        assert!(drain(&mut pol).is_empty());
+        assert!(pol.rw_quota_exhausted(0));
+        assert!(!pol.can_grow_private_quota(0));
+
+        // 4. `DonorFreed`, unchanged `SetPoolCapacity`, and redundant `SetSessions(rw, 1)` while
+        // `ro_sessions == 2` must NEVER clear `rw_quota_exhausted` (eliminating 1500/s spin).
+        pol.take(ExpandInput::DonorFreed { arena: 0 });
+        pol.take(ExpandInput::DonorFreed { arena: 1 });
+        pol.take(ExpandInput::SetPoolCapacity {
+            rw_arena: 0,
+            pool_units: 381,
+            version: 2,
+        });
+        pol.take(ExpandInput::SetSessions {
+            arena: 0,
+            sessions: 1,
+            version: 2,
+        });
+        assert!(drain(&mut pol).is_empty());
+        assert!(pol.rw_quota_exhausted(0));
+        pol.take(ExpandInput::RequestExpand {
+            target_arena: 0,
+            missing_units: 1,
+            rw_held_units: 5,
+            rw_reserve_units: 1,
+        });
+        assert_eq!(
+            drain(&mut pol),
+            vec![ExpandOutput::Refused {
+                rule: ExpandRule::QuotaExhausted
+            }]
+        );
+
+        // 5. Real pool capacity increase OR `ro_sessions` dropping to 1 clears exhaustion.
+        pol.take(ExpandInput::SetPoolCapacity {
+            rw_arena: 0,
+            pool_units: 382,
+            version: 3,
+        });
+        assert!(!pol.rw_quota_exhausted(0));
+        pol.take(ExpandInput::SetPoolCapacity {
+            rw_arena: 0,
+            pool_units: 381,
+            version: 4,
+        });
+        pol.take(ExpandInput::RequestExpand {
+            target_arena: 0,
+            missing_units: 1,
+            rw_held_units: 5,
+            rw_reserve_units: 1,
+        });
+        let _ = drain(&mut pol);
+        pol.take(ExpandInput::CancelInFlight {
+            arena: 0,
+            flight_id: 2,
+            donor_pinned: false,
+        });
+        assert!(pol.rw_quota_exhausted(0));
+        pol.take(ExpandInput::SetSessions {
+            arena: 1,
+            sessions: 1,
+            version: 5,
+        });
+        assert!(!pol.rw_quota_exhausted(0));
     }
 }

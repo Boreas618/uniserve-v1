@@ -78,6 +78,7 @@ const RESERVED_SWAP_OUT: u32 = 23;
 
 /// The engine's parts a hand over command reads.
 pub(crate) struct Parts<'a> {
+    pub(crate) background: &'a platform::Background,
     pub(crate) schedulers: &'a [Sender<Message>],
     pub(crate) head: &'a StorageClient,
     pub(crate) binding: &'a WeightBinding,
@@ -493,6 +494,7 @@ fn give_back(
         wait: epoch::TailWait::Immediate,
     };
     epoch::return_peer_borrowed_tail(
+        parts.background,
         parts.schedulers,
         parts.head,
         parts.binding,
@@ -651,7 +653,9 @@ fn fence(parts: &Parts<'_>, region: &Region, segment: usize) -> Result<()> {
 pub(crate) fn describe_release(parts: &Parts<'_>, gpu: [u8; 16], need: u64) -> Result<()> {
     // Physical memory the process keeps parked for reuse holds no object of any plan: it goes
     // back to the driver at once.
-    let parked = parts.binding.release_free_slabs_for_gpu(gpu, u64::MAX);
+    let parked = parts
+        .binding
+        .release_free_slabs_for_gpu(parts.background, gpu, u64::MAX);
     // Plans are stated and released one at a time over every GPU: a release changes the objects
     // a later plan starts with, and a region's release acts on every GPU it spans.
     let serial = Arc::clone(&lock(parts.plans).releasing);
@@ -1188,12 +1192,15 @@ fn release_segments(parts: &Parts<'_>, gpu: [u8; 16], region: &Region, from: usi
         layout.safe_keep_owned(first, bounded_mapped)
     });
     parts.binding.release_segments_bounded(
+        parts.background,
         &region.groups,
         region.number,
         keep_owned,
         bounded_mapped,
     )?;
-    let _ = parts.binding.release_free_slabs_for_gpu(gpu, u64::MAX);
+    let _ = parts
+        .binding
+        .release_free_slabs_for_gpu(parts.background, gpu, u64::MAX);
     parts
         .binding
         .place_peers(parts.head, Some(&region.groups))?;
@@ -1397,6 +1404,7 @@ fn reserve_host<'a>(
     let info = reclaim::gpu_reclaim_info(parts.head, parts.binding, gpu)?;
     let never = || false;
     let host = HostContext {
+        background: parts.background,
         schedulers: parts.schedulers,
         head: parts.head,
         binding: parts.binding,

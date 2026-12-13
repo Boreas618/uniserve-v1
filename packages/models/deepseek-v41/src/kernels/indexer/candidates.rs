@@ -6,7 +6,7 @@ use hlse::tensor::{DType, Tensor};
 use hlse::{Result, register};
 
 use super::sources::{INDEX_SCORE_SM100, RADIX_TOPK_CUDA};
-use crate::kernels::kv::{Place, SourceRows, page_stride};
+use crate::kernels::kv::{KvPlacement, SourceRows, page_stride};
 use crate::kernels::{Param, device_sms, is_sm10x, launch, warps};
 
 /// The arguments of [`IndexScoreCandidates`].
@@ -16,7 +16,7 @@ pub struct IndexScoreCandidatesArgs<'a> {
     pub weights: &'a Tensor,
     pub candidates: &'a Tensor,
     pub src_plane: &'a Tensor,
-    pub place: Place<'a>,
+    pub place: KvPlacement<'a>,
     pub source: SourceRows,
     pub topk: usize,
     pub block_size: usize,
@@ -79,7 +79,7 @@ impl Op for IndexScoreCandidates {
             weights: weights.read()?,
             candidates: candidates.read()?,
             src_plane: src_plane.read()?,
-            place: Place::from_arguments([tables, slots, positions, offsets])?,
+            place: KvPlacement::from_arguments([tables, slots, positions, offsets])?,
             source: SourceRows::from_arguments([
                 ratio,
                 src_plane_id,
@@ -353,7 +353,7 @@ impl Kernel<IndexScoreCandidates> for IndexScoreCandidatesKernel {
 pub struct SelectTopkCandidatesArgs<'a> {
     pub scores: &'a Tensor,
     pub candidates: &'a Tensor,
-    pub place: Place<'a>,
+    pub place: KvPlacement<'a>,
     pub source: SourceRows,
     pub block_size: usize,
     pub out: &'a mut Tensor,
@@ -395,7 +395,7 @@ impl Op for SelectTopkCandidates {
         Ok(SelectTopkCandidatesArgs {
             scores: scores.read()?,
             candidates: candidates.read()?,
-            place: Place::from_arguments([tables, slots, positions, offsets])?,
+            place: KvPlacement::from_arguments([tables, slots, positions, offsets])?,
             source: SourceRows::from_arguments([
                 ratio,
                 src_plane_id,
@@ -414,7 +414,7 @@ impl Op for SelectTopkCandidates {
 fn launch_select_topk_candidates(
     scores: &Tensor,
     candidates: &Tensor,
-    place: Place<'_>,
+    place: KvPlacement<'_>,
     source: SourceRows,
     q_offset: usize,
     block_size: usize,
@@ -476,7 +476,7 @@ pub struct IndexScoreCandidatesShardedArgs<'a> {
     pub weights: &'a Tensor,
     pub candidates: &'a Tensor,
     pub src_plane: &'a Tensor,
-    pub place: Place<'a>,
+    pub place: KvPlacement<'a>,
     pub source: SourceRows,
     pub q_offset: usize,
     pub q_count: usize,
@@ -546,7 +546,7 @@ impl Op for IndexScoreCandidatesSharded {
             weights: weights.read()?,
             candidates: candidates.read()?,
             src_plane: src_plane.read()?,
-            place: Place::from_arguments([tables, slots, positions, offsets])?,
+            place: KvPlacement::from_arguments([tables, slots, positions, offsets])?,
             source: SourceRows::from_arguments([
                 ratio,
                 src_plane_id,
@@ -578,7 +578,7 @@ impl Kernel<IndexScoreCandidatesSharded> for IndexScoreCandidatesShardedKernel {
 pub struct SelectTopkCandidatesShardedArgs<'a> {
     pub scores: &'a Tensor,
     pub candidates: &'a Tensor,
-    pub place: Place<'a>,
+    pub place: KvPlacement<'a>,
     pub source: SourceRows,
     pub q_offset: usize,
     pub block_size: usize,
@@ -627,7 +627,7 @@ impl Op for SelectTopkCandidatesSharded {
         Ok(SelectTopkCandidatesShardedArgs {
             scores: scores.read()?,
             candidates: candidates.read()?,
-            place: Place::from_arguments([tables, slots, positions, offsets])?,
+            place: KvPlacement::from_arguments([tables, slots, positions, offsets])?,
             source: SourceRows::from_arguments([
                 ratio,
                 src_plane_id,

@@ -1,12 +1,6 @@
-//! KVGuard's defects whose act reaches a ledger of the core as an input, each written as the
-//! base code that commits it: the ledger refuses the act, or the act ends only the actor's own
-//! share, and nothing else changes.
-//!
-//! The buffer pool is the ledger of KV blocks on the serving path: every block an engine
-//! allocates, releases, publishes, loads, evicts or lends is a request on its queue pair. The
-//! context machine is the core's ledger of a request's positions, not yet on the serving path;
-//! its tests establish the part of a pending defect's expected outcome the core already builds.
-//! Test names start with the defect's identifier in KVGuard's Table 1 (arXiv:2611.06138).
+//! KV-cache ownership invariants enforced by ledger refusal: each test submits an invalid
+//! block or position act to `hlse_core`'s buffer pool, serving, or context machines and asserts
+//! that the machine refuses it or ends only the actor's own reference without corrupting state.
 
 mod support;
 
@@ -21,12 +15,12 @@ use support::{
     mapped_prefix, place, publish, serving, settled, step,
 };
 
-/// B0: a block was released, and reused, while a step in flight still read it, because the
-/// release's stamps omitted that step. In the serving machine a release is an effect the core
-/// issues, not one base code states: a request that ends while a step of it runs on the device
-/// has its positions released only once that step's launch ended.
+/// A block must not be released and reused while an in-flight step still reads it. In the
+/// serving machine a release is an effect the core issues, not one base code states: a request
+/// that ends while a step of it runs on the device has its positions released only once that
+/// step's launch ended.
 #[test]
-fn b00_positions_a_launched_step_still_reads_are_released_only_once_it_ended() {
+fn positions_a_launched_step_still_reads_are_released_only_once_it_ended() {
     let mut machine = serving();
     let arrived = arrive(&mut machine, RequestId(1), &[1, 2, 3, 4, 5]);
     let _ = answer_next(&mut machine, arrived, 5);
@@ -56,13 +50,12 @@ fn b00_positions_a_launched_step_still_reads_are_released_only_once_it_ended() {
     );
 }
 
-/// B6, B13 and B24: positions counted as computed, or read, although no completed write put
-/// their content there (a load never issued, a previous occupant's window, a context the load
-/// did not restore). In the serving machine a request maps only shared blocks a finished step
-/// of an earlier request wrote and the pool published in every context: an admission while that
-/// step runs maps nothing, and one after it maps the published prefix.
+/// Positions must count as computed or readable only once a completed write put their content
+/// there. In the serving machine a request maps only shared blocks a finished step of an earlier
+/// request wrote and the pool published in every context: an admission while that step runs maps
+/// nothing, and one after it maps the published prefix.
 #[test]
-fn b06_positions_count_as_computed_only_once_a_finished_step_wrote_them() {
+fn positions_count_as_computed_only_once_a_finished_step_wrote_them() {
     let prompt: Vec<u32> = (1..=9).collect();
     let mut machine = serving();
     let arrived = arrive(&mut machine, RequestId(1), &prompt);
@@ -87,11 +80,11 @@ fn b06_positions_count_as_computed_only_once_a_finished_step_wrote_them() {
     );
 }
 
-/// B5: a resumable request grows past its maximum length, taking positions beyond its table.
-/// The context machine reserves a request's positions only within its length: a step past it
-/// is refused and changes nothing.
+/// A request must not reserve positions beyond its declared length. The context machine
+/// reserves a request's positions only within its length: a step past it is refused and changes
+/// nothing.
 #[test]
-fn b05_positions_past_a_request_s_length_are_refused() {
+fn positions_past_a_request_s_length_are_refused() {
     let declarations = vec![ContextDecl::new("kv", Kind::Append, 0, false)];
     let mut machine = Contexts::new(2, 4, 4, 2, declarations, 1, Key([1; 32]));
     step(
@@ -139,11 +132,12 @@ fn refused(cause: Cause) -> Option<Completion> {
     Some(Completion::Refused { cause })
 }
 
-/// B4: a store job that names blocks a request never held. A commit names the block it
-/// publishes by the owner's position, and a position the owner does not hold is refused; a store
-/// to the host names blocks by key, and a key no committed block holds stores nothing.
+/// Publishing or storing blocks an owner does not hold must be refused. A commit names the
+/// block it publishes by the owner's position, and a position the owner does not hold is
+/// refused; a store to the host names blocks by key, and a key no committed block holds stores
+/// nothing.
 #[test]
-fn b04_publishing_or_storing_a_block_the_owner_does_not_hold_changes_nothing() {
+fn publishing_or_storing_a_block_the_owner_does_not_hold_changes_nothing() {
     let mut pool = Pool::new();
     pool.attach(1);
     let before = pool.observed();
@@ -160,11 +154,10 @@ fn b04_publishing_or_storing_a_block_the_owner_does_not_hold_changes_nothing() {
     assert_eq!(pool.observed(), before);
 }
 
-/// B11: freeing a block the prefix cache still holds as if it were the request's own. A
-/// release ends only the releasing owner's reference: the block stays cached and readable by its
-/// key, and no allocation hands it out.
+/// Releasing a block held in the prefix cache ends only the releasing owner's reference: the
+/// block stays cached and readable by its key, and no allocation hands it out.
 #[test]
-fn b11_releasing_a_cached_block_ends_only_the_owner_s_reference() {
+fn releasing_a_cached_block_ends_only_the_owner_s_reference() {
     let mut pool = Pool::new();
     pool.attach(1);
     pool.attach(2);
@@ -203,12 +196,11 @@ fn b11_releasing_a_cached_block_ends_only_the_owner_s_reference() {
     );
 }
 
-/// B12: a request's new block placed at a position its table already maps, or on a page another
-/// block holds, so that one physical block is named twice. A step names positions, not blocks:
-/// growing through positions the owner holds places no block again. An allocator that answers
-/// the offset of a page the arena holds is refused it, and the block finds no room.
+/// A physical block must never be placed where a block is already held. A step names positions,
+/// not blocks: growing through positions the owner holds places no block again. An allocator that
+/// answers the offset of a page the arena holds is refused it, and the block finds no room.
 #[test]
-fn b12_a_block_is_never_placed_where_a_block_is_held() {
+fn a_block_is_never_placed_where_a_block_is_held() {
     let mut pool = Pool::new();
     pool.attach(1);
     pool.attach(2);
@@ -236,10 +228,9 @@ fn b12_a_block_is_never_placed_where_a_block_is_held() {
     assert_eq!(pool.observed(), before);
 }
 
-/// B16: a page freed by two calls of one free group. The second release finds the position
-/// empty and is refused.
+/// A second release of an already-released block finds the position empty and is refused.
 #[test]
-fn b16_a_second_release_of_a_block_is_refused() {
+fn a_second_release_of_a_block_is_refused() {
     let mut pool = Pool::new();
     pool.attach(1);
     pool.allocate(1, 2);
@@ -251,10 +242,9 @@ fn b16_a_second_release_of_a_block_is_refused() {
     assert_eq!(pool.observed(), before);
 }
 
-/// B17: evicting the device prefix a parked fetch still targets. A block an owner holds is not
-/// evicted.
+/// Eviction must leave blocks held by any owner in place.
 #[test]
-fn b17_eviction_leaves_a_held_block_in_place() {
+fn eviction_leaves_a_held_block_in_place() {
     let mut pool = Pool::new();
     pool.attach(1);
     pool.attach(2);
@@ -278,10 +268,10 @@ fn b17_eviction_leaves_a_held_block_in_place() {
     assert_eq!(pool.observed(), before);
 }
 
-/// B21: handing pages to a cross-replica transfer before the load that writes them ended. An
-/// owner a load still writes for is not lent; once the load's finish takes effect it is.
+/// An owner whose blocks are still being written by a load must not be lent for cross-replica
+/// transfer until the load finishes.
 #[test]
-fn b21_an_owner_a_load_still_writes_is_not_lent() {
+fn an_owner_a_load_still_writes_is_not_lent() {
     let mut pool = Pool::new();
     pool.attach(1);
     pool.allocate(1, 1);
@@ -343,10 +333,9 @@ fn b21_an_owner_a_load_still_writes_is_not_lent() {
     assert_eq!(pool.ask(lend), Some(Completion::Done));
 }
 
-/// B23: a cleanup that frees slot `-1`, outside the slots the request holds. A release past the
-/// owner's blocks is refused.
+/// A release past the owner's held blocks is refused.
 #[test]
-fn b23_a_release_past_the_owner_s_blocks_is_refused() {
+fn a_release_past_the_owner_s_blocks_is_refused() {
     let mut pool = Pool::new();
     pool.attach(1);
     pool.allocate(1, 1);

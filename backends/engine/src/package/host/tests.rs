@@ -631,6 +631,193 @@ fn the_present_half_of_a_context_lends_the_bases_control_data_read_only() {
     service::lock(&host).end_lending(objects.handles_mut());
 }
 
+/// A profile run states, for the diagnostic forwards of each bucket, the page-locked bytes the
+/// package host's comparison of one of the bucket's calls reads back at once
+/// (`Graphs::comparison_staging`): the slots of an index plane the call writes, eight bytes a
+/// token, or a page column of the field of an overwritten context the call asks for while it
+/// runs, eight bytes a state row, in whole units of 256 bytes. Both reads here are larger than
+/// the differences area of 4096 pairs of 8 bytes, which a comparison reads after them.
+#[test]
+fn a_profile_run_states_the_read_backs_of_the_package_hosts_comparisons() {
+    use registry::sanitizer::CompareHook;
+
+    use crate::runner::buckets::Bucket;
+
+    let meta = |dims: &[usize], dtype| ops::meta_tensor(dims, dtype).unwrap();
+    // The step's state rows, whose page column of a field is read as 72 000 bytes, and the
+    // tokens whose slots of the index plane are read as 48 000 bytes.
+    let rows = 9_000;
+    let tokens = 6_000;
+    let batch = ops::ForwardBatch {
+        token_ids: None,
+        token_history: None,
+        positions: meta(&[tokens], DType::I32),
+        seq_lens: meta(&[rows], DType::U32),
+        query_offsets: meta(&[rows + 1], DType::U32),
+        queries: meta(&[rows], DType::U32),
+        logits_rows: meta(&[rows], DType::U32),
+        decode: false,
+        page_size: 4,
+        num_tokens: tokens as u32,
+        max_kv_len: 4,
+        content: None,
+        live_tokens: None,
+        state_offsets: Some(meta(&[rows + 1], DType::U32)),
+        state_lens: Some(meta(&[rows], DType::U32)),
+        state_pages: Some(meta(&[1, rows], DType::I64)),
+        checkpoints: Some(meta(&[rows], DType::U32)),
+        checkpoint_pages: Some(meta(&[1, rows], DType::I64)),
+        token_pages: None,
+        parents: None,
+        draws: None,
+        following: None,
+        draft: None,
+        draft_rows: None,
+    };
+    // One layer of index keys of 64 BF16 elements kept once every two of a page's four
+    // positions: two entries fill the page's 256-byte part alone, so the keys are a contiguous
+    // plane whose rows the tokens' slots name.
+    let field = crate::storage::context::StateField {
+        name: "keys".to_owned(),
+        dtype: DType::BF16,
+        dims: vec![1, 64],
+    };
+    let keys =
+        crate::storage::context::ContextLayout::appended_planes("index", (0, 0), 1, vec![field])
+            .strides(vec![2]);
+    let arena = crate::storage::pool::meta_arena(
+        &[keys],
+        (4, DType::BF16),
+        (rows as u32, 1),
+        Default::default(),
+    )
+    .unwrap();
+    let mut blocks = arena.blocks(0).unwrap().part(0..rows, 0..0).unwrap();
+    blocks.slots = Some(meta(&[1, tokens], DType::I64));
+    let view = arena.view();
+
+    let (mut objects, host) = rank_objects();
+    let (keys_present, keys_identity, state_present, state_identity, output) = {
+        let mut host = service::lock(&host);
+        let keys = host.lend(
+            objects.handles_mut(),
+            Runtime::present(&ops::meta()).unwrap(),
+            registry::Access::Write,
+        );
+        let state = host.lend(
+            objects.handles_mut(),
+            Runtime::present(&ops::meta()).unwrap(),
+            registry::Access::Write,
+        );
+        let output = host.lend(
+            objects.handles_mut(),
+            meta(&[4], DType::F32),
+            registry::Access::Write,
+        );
+        let identity = |handle| registry::koid(objects.handles(), handle).unwrap();
+        (keys, identity(keys), state, identity(state), output)
+    };
+    // The overwritten context keeps one field of eight BF16 elements in each state row's page.
+    let overwritten = vec![super::Overwritten {
+        present: state_identity,
+        row: 0,
+        fields: vec!["state".to_owned()],
+        elements: vec![8],
+        dtypes: vec![DType::BF16],
+    }];
+    let mut hook = super::compare::SanitizerCompare {
+        runtime: std::sync::Arc::clone(&host),
+        compare: service::lock(&host).compare(),
+    };
+
+    // A package's call of a kernel as the registry makes it while a profile run records: the
+    // call begins, the comparison hook records it until it ran, and the hook ends it.
+    let record_call = |objects: &mut registry::Objects,
+                       hook: &mut super::compare::SanitizerCompare,
+                       (key, written): (&str, u32),
+                       run: &mut dyn FnMut(&mut registry::Objects)| {
+        ops::begin_call(key).unwrap();
+        let arguments = [registry::Argument::Write(written)];
+        hook.begin_recorded(objects.handles(), key, &arguments, &[written]);
+        run(objects);
+        hook.end_recorded(key, key).unwrap();
+    };
+
+    let graphs = crate::runner::graphs::Graphs::meta(
+        std::sync::Arc::new(crate::modules::kernels::meta_generation(1)),
+        0,
+    );
+    let packages = crate::runner::graphs::tests::packages;
+    let (plane, state) = (Bucket::decode(2, true), Bucket::decode(4, true));
+    Runtime::with_step(
+        &host,
+        &batch,
+        vec![(keys_identity, &blocks, vec!["keys".to_owned()])],
+        None,
+        (Some(&view), overwritten),
+        None,
+        || {
+            // A call writes the plane of index keys the step lends the package.
+            graphs
+                .profile_with(&plane, packages(), || {
+                    let (lent, _): (Vec<u32>, Vec<u64>) = call(
+                        &mut objects,
+                        (keys_present, TENSOR),
+                        <dyn hlse::objects::Tensor>::CONTEXT_PAGES,
+                        &(0u64, "keys"),
+                    )
+                    .unwrap()
+                    .unwrap();
+                    record_call(
+                        &mut objects,
+                        &mut hook,
+                        ("plane_writer/decode", lent[0]),
+                        &mut |_| {},
+                    );
+                    Ok(())
+                })
+                .unwrap();
+
+            // A call asks for the field of the overwritten context while it runs.
+            graphs
+                .profile_with(&state, packages(), || {
+                    let ask = &mut |objects: &mut registry::Objects| {
+                        let _: (Vec<u32>, Vec<u64>) = call(
+                            objects,
+                            (state_present, TENSOR),
+                            <dyn hlse::objects::Tensor>::CONTEXT_FIELD,
+                            &(0u64, "state"),
+                        )
+                        .unwrap()
+                        .unwrap();
+                    };
+                    record_call(
+                        &mut objects,
+                        &mut hook,
+                        ("field_reader/decode", output),
+                        ask,
+                    );
+                    Ok(())
+                })
+                .unwrap();
+        },
+    );
+    service::lock(&host).end_lending(objects.handles_mut());
+
+    let units = |bytes: usize| (bytes as u64).next_multiple_of(256);
+    let slots = units(tokens * std::mem::size_of::<i64>());
+    let pages = units(rows * std::mem::size_of::<i64>());
+    assert_eq!(
+        graphs.comparison_staging(std::slice::from_ref(&plane)),
+        slots
+    );
+    assert_eq!(
+        graphs.comparison_staging(std::slice::from_ref(&state)),
+        pages
+    );
+    assert_eq!(graphs.comparison_staging(&[plane, state]), pages.max(slots));
+}
+
 /// Open-time derived weights computed via `Tensor::new` and kernel launches are retained by
 /// canonical provenance (input weights, dead intermediate temporaries, and kernel sources):
 /// a second open (even with a different toolchain string, as across a sysroot move) maps the
@@ -639,409 +826,416 @@ fn the_present_half_of_a_context_lends_the_bases_control_data_read_only() {
 /// plus narrowed multi-step writes match `MetaWeights` key-for-key.
 #[test]
 fn derived_open_weights_are_retained_by_provenance_and_reused_across_opens() {
-    use std::collections::{BTreeMap, HashMap};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
+    platform::background::run(platform::Admission::Immediate, |background| {
+        use std::collections::{BTreeMap, HashMap};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
 
-    use builder::Build;
-    use hlse::abi::Argument;
-    use ops::compute::Sources;
-    use safetensors::tensor::{Dtype as SafeDtype, TensorView};
-    use weights::{Checkpoint, CheckpointLoader, RetainedWeights, Shape, WeightKey};
+        use builder::Build;
+        use hlse::abi::Argument;
+        use ops::compute::Sources;
+        use safetensors::tensor::{Dtype as SafeDtype, TensorView};
+        use weights::{Checkpoint, CheckpointLoader, RetainedWeights, Shape, WeightKey};
 
-    #[derive(Default)]
-    struct CacheStore {
-        retained: Mutex<HashMap<String, Tensor>>,
-        derived_keys: Mutex<Vec<WeightKey>>,
-        derive_misses: AtomicUsize,
-        writable_calls: AtomicUsize,
-    }
-
-    impl RetainedWeights for CacheStore {
-        fn retained(&self, key: &WeightKey, _shape: &Shape) -> weights::Result<Option<Tensor>> {
-            Ok(self.retained.lock().unwrap().get(&key.to_string()).cloned())
+        #[derive(Default)]
+        struct CacheStore {
+            retained: Mutex<HashMap<String, Tensor>>,
+            derived_keys: Mutex<Vec<WeightKey>>,
+            derive_misses: AtomicUsize,
+            writable_calls: AtomicUsize,
         }
 
-        fn publish(
-            &self,
-            key: &WeightKey,
-            shape: &Shape,
-            _bytes: &[u8],
-        ) -> weights::Result<Tensor> {
-            let tensor = ops::meta_tensor(shape.clone(), key.dtype)?;
-            self.retained
-                .lock()
-                .unwrap()
-                .insert(key.to_string(), tensor.clone());
-            Ok(tensor)
-        }
+        impl RetainedWeights for CacheStore {
+            fn retained(&self, key: &WeightKey, _shape: &Shape) -> weights::Result<Option<Tensor>> {
+                Ok(self.retained.lock().unwrap().get(&key.to_string()).cloned())
+            }
 
-        fn writable(&self, key: &WeightKey, shape: &Shape) -> weights::Result<Tensor> {
-            self.writable_calls.fetch_add(1, Ordering::Relaxed);
-            Ok(ops::meta_tensor(shape.clone(), key.dtype)?)
-        }
+            fn publish(
+                &self,
+                key: &WeightKey,
+                shape: &Shape,
+                _bytes: &[u8],
+            ) -> weights::Result<Tensor> {
+                let tensor = ops::meta_tensor(shape.clone(), key.dtype)?;
+                self.retained
+                    .lock()
+                    .unwrap()
+                    .insert(key.to_string(), tensor.clone());
+                Ok(tensor)
+            }
 
-        fn derive(
-            &self,
-            outputs: &[(&WeightKey, &Shape)],
-            write: &mut dyn FnMut(&[Tensor]) -> weights::Result<()>,
-        ) -> weights::Result<Vec<Tensor>> {
-            let cache = self.retained.lock().unwrap();
-            let mut hits = Vec::with_capacity(outputs.len());
-            let mut all_hit = true;
-            for (key, _) in outputs {
-                if let Some(tensor) = cache.get(&key.to_string()).cloned() {
-                    hits.push(tensor);
-                } else {
-                    all_hit = false;
-                    break;
+            fn writable(&self, key: &WeightKey, shape: &Shape) -> weights::Result<Tensor> {
+                self.writable_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(ops::meta_tensor(shape.clone(), key.dtype)?)
+            }
+
+            fn derive(
+                &self,
+                outputs: &[(&WeightKey, &Shape)],
+                write: &mut dyn FnMut(&[Tensor]) -> weights::Result<()>,
+            ) -> weights::Result<Vec<Tensor>> {
+                let cache = self.retained.lock().unwrap();
+                let mut hits = Vec::with_capacity(outputs.len());
+                let mut all_hit = true;
+                for (key, _) in outputs {
+                    if let Some(tensor) = cache.get(&key.to_string()).cloned() {
+                        hits.push(tensor);
+                    } else {
+                        all_hit = false;
+                        break;
+                    }
                 }
-            }
-            if all_hit {
-                return Ok(hits);
-            }
-            drop(cache);
+                if all_hit {
+                    return Ok(hits);
+                }
+                drop(cache);
 
-            self.derive_misses.fetch_add(1, Ordering::Relaxed);
-            let mut fresh = Vec::with_capacity(outputs.len());
-            for (key, shape) in outputs {
-                fresh.push(ops::meta_tensor((*shape).clone(), key.dtype)?);
-            }
-            write(&fresh)?;
+                self.derive_misses.fetch_add(1, Ordering::Relaxed);
+                let mut fresh = Vec::with_capacity(outputs.len());
+                for (key, shape) in outputs {
+                    fresh.push(ops::meta_tensor((*shape).clone(), key.dtype)?);
+                }
+                write(&fresh)?;
 
-            let mut cache = self.retained.lock().unwrap();
-            let mut recorded = self.derived_keys.lock().unwrap();
-            for ((key, _), tensor) in outputs.iter().zip(&fresh) {
-                cache.insert(key.to_string(), tensor.clone());
-                recorded.push((*key).clone());
+                let mut cache = self.retained.lock().unwrap();
+                let mut recorded = self.derived_keys.lock().unwrap();
+                for ((key, _), tensor) in outputs.iter().zip(&fresh) {
+                    cache.insert(key.to_string(), tensor.clone());
+                    recorded.push((*key).clone());
+                }
+                Ok(fresh)
             }
-            Ok(fresh)
         }
-    }
 
-    let dir = tempfile::tempdir().unwrap();
-    let w_bytes: Vec<u8> = [1.0f32, 2.0, 3.0, 4.0]
-        .iter()
-        .flat_map(|v| v.to_le_bytes())
-        .collect();
-    let tensors = BTreeMap::from([(
-        "layer.weight".to_owned(),
-        TensorView::new(SafeDtype::F32, vec![2, 2], &w_bytes).unwrap(),
-    )]);
-    safetensors::serialize_to_file(&tensors, None, &dir.path().join("model.safetensors")).unwrap();
-    let checkpoint = Checkpoint::open(dir.path()).unwrap();
-
-    let run_open = |store: &dyn RetainedWeights, toolchain: &str, pack_src: &str| {
-        let build = Build::new(toolchain, "test-arch", "test-gpu");
-        let sources = Sources::of([
-            ("test-pkg", "pack.cu", pack_src),
-            ("test-pkg", "tmp.cu", "extern \"C\" void tmp() {}"),
-        ]);
-        let ctx = ops::Context::meta(None);
-        ctx.set_kernels(Arc::new(
-            ops::Generation::new(1)
-                .with_build(Arc::new(build))
-                .with_sources(Arc::new(sources)),
-        ));
-        ctx.record_launches();
-        let _guard = ctx.enter();
-
-        let loader = CheckpointLoader::new(&checkpoint, store, None);
-        let stats_store = std::sync::Arc::new(crate::stats::Store::new());
-        let (mut objects, host) = super::runtime_objects(
-            Runtime::new(Files::at(dir.path().to_path_buf())),
-            &stats_store,
-            std::sync::Arc::new(registry::Unreachable),
-        );
-        let instance = objects.instantiate().unwrap();
-        objects.enter(instance);
-        let device = objects.startup("Device").unwrap();
-
-        // SAFETY: `loader` outlives all calls before `end_lending`.
-        service::lock(&host).opening = Some(super::Opening {
-            loader: Some(std::ptr::from_ref(&loader).cast::<weights::CheckpointLoader<'static>>()),
-            ..super::Opening::default()
-        });
-        let weight = service::lock(&host)
-            .checkpoint_tensor(
-                objects.handles_mut(),
-                "layer.weight",
-                (0, Split::WHOLE),
-                DType::F32,
-                ROW_MAJOR,
-            )
+        let dir = tempfile::tempdir().unwrap();
+        let w_bytes: Vec<u8> = [1.0f32, 2.0, 3.0, 4.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let tensors = BTreeMap::from([(
+            "layer.weight".to_owned(),
+            TensorView::new(SafeDtype::F32, vec![2, 2], &w_bytes).unwrap(),
+        )]);
+        safetensors::serialize_to_file(&tensors, None, &dir.path().join("model.safetensors"))
             .unwrap();
+        let checkpoint = Checkpoint::open(dir.path()).unwrap();
 
-        const TMP_FILES: &[hlse::compute::File] = &[hlse::compute::File {
-            path: "tmp.cu",
-            package: "test-pkg",
-            file: "tmp.cu",
-        }];
-        const PACK_FILES: &[hlse::compute::File] = &[hlse::compute::File {
-            path: "pack.cu",
-            package: "test-pkg",
-            file: "pack.cu",
-        }];
-        let compile_src =
-            |objects: &mut registry::Objects, files: &'static [hlse::compute::File]| -> u32 {
-                let payload = hlse::abi::encode(&(
-                    hlse::compute::Source::Cuda {
-                        files,
-                        module: "build",
-                    },
-                    Vec::<(&str, hlse::compute::Value)>::new(),
-                ))
+        let run_open = |store: &dyn RetainedWeights, toolchain: &str, pack_src: &str| {
+            let build = Build::new(toolchain, "test-arch", "test-gpu");
+            let sources = Sources::of([
+                ("test-pkg", "pack.cu", pack_src),
+                ("test-pkg", "tmp.cu", "extern \"C\" void tmp() {}"),
+            ]);
+            let ctx = ops::Context::meta(None);
+            ctx.set_kernels(Arc::new(
+                ops::Generation::new(1)
+                    .with_build(Arc::new(build))
+                    .with_sources(Arc::new(sources)),
+            ));
+            ctx.record_launches();
+            let _guard = ctx.enter();
+
+            let loader = CheckpointLoader::new(&checkpoint, store, None);
+            let stats_store = std::sync::Arc::new(crate::stats::Store::new());
+            let (mut objects, host) = super::runtime_objects(
+                Runtime::new(Files::at(dir.path().to_path_buf())),
+                &stats_store,
+                std::sync::Arc::new(registry::Unreachable),
+            );
+            let instance = objects.instantiate().unwrap();
+            objects.enter(instance);
+            let device = objects.startup("Device").unwrap();
+
+            // SAFETY: `loader` outlives all calls before `end_lending`.
+            service::lock(&host).opening = Some(super::Opening {
+                loader: Some(
+                    std::ptr::from_ref(&loader).cast::<weights::CheckpointLoader<'static>>(),
+                ),
+                ..super::Opening::default()
+            });
+            let weight = service::lock(&host)
+                .checkpoint_tensor(
+                    objects.handles_mut(),
+                    "layer.weight",
+                    (0, Split::WHOLE),
+                    DType::F32,
+                    ROW_MAJOR,
+                )
                 .unwrap();
-                call::<u32>(objects, (device, "Device"), 3, &(payload,))
+
+            const TMP_FILES: &[hlse::compute::File] = &[hlse::compute::File {
+                path: "tmp.cu",
+                package: "test-pkg",
+                file: "tmp.cu",
+            }];
+            const PACK_FILES: &[hlse::compute::File] = &[hlse::compute::File {
+                path: "pack.cu",
+                package: "test-pkg",
+                file: "pack.cu",
+            }];
+            let compile_src =
+                |objects: &mut registry::Objects, files: &'static [hlse::compute::File]| -> u32 {
+                    let payload = hlse::abi::encode(&(
+                        hlse::compute::Source::Cuda {
+                            files,
+                            module: "build",
+                        },
+                        Vec::<(&str, hlse::compute::Value)>::new(),
+                    ))
+                    .unwrap();
+                    call::<u32>(objects, (device, "Device"), 3, &(payload,))
+                        .unwrap()
+                        .unwrap()
+                };
+            ops::begin_call("test_pack").unwrap();
+            let m_tmp = compile_src(&mut objects, TMP_FILES);
+            let m_pack = compile_src(&mut objects, PACK_FILES);
+            let f32_code = code(DType::F32).unwrap();
+
+            // Dead temporary (`DynamicScale` pattern) consumed by `single_out`.
+            let tmp: u32 = call(&mut objects, (device, "Device"), 0, &(vec![1u64], f32_code))
+                .unwrap()
+                .unwrap();
+            let _: () = call(
+                &mut objects,
+                (m_tmp, "Module"),
+                0,
+                &(
+                    [1u64, 1, 1],
+                    vec![Argument::Read(weight), Argument::Write(tmp)],
+                ),
+            )
+            .unwrap()
+            .unwrap();
+            let single_out: u32 =
+                call(&mut objects, (device, "Device"), 1, &(vec![4u64], f32_code))
                     .unwrap()
-                    .unwrap()
-            };
-        ops::begin_call("test_pack").unwrap();
-        let m_tmp = compile_src(&mut objects, TMP_FILES);
-        let m_pack = compile_src(&mut objects, PACK_FILES);
-        let f32_code = code(DType::F32).unwrap();
+                    .unwrap();
+            let _: () = call(
+                &mut objects,
+                (m_pack, "Module"),
+                0,
+                &(
+                    [1u64, 1, 1],
+                    vec![
+                        Argument::Read(weight),
+                        Argument::Read(tmp),
+                        Argument::Write(single_out),
+                    ],
+                ),
+            )
+            .unwrap()
+            .unwrap();
+            // Drop the dead temporary before `Model::open` finishes.
+            let _: () = call(&mut objects, (tmp, TENSOR), 4, &()).unwrap().unwrap();
 
-        // Dead temporary (`DynamicScale` pattern) consumed by `single_out`.
-        let tmp: u32 = call(&mut objects, (device, "Device"), 0, &(vec![1u64], f32_code))
+            // Multi-output group (`PackExperts` pattern: `b` written by both launches).
+            let a: u32 = call(&mut objects, (device, "Device"), 1, &(vec![4u64], f32_code))
+                .unwrap()
+                .unwrap();
+            let b: u32 = call(&mut objects, (device, "Device"), 1, &(vec![4u64], f32_code))
+                .unwrap()
+                .unwrap();
+            let c: u32 = call(&mut objects, (device, "Device"), 1, &(vec![4u64], f32_code))
+                .unwrap()
+                .unwrap();
+            let _: () = call(
+                &mut objects,
+                (m_pack, "Module"),
+                0,
+                &(
+                    [1u64, 1, 1],
+                    vec![
+                        Argument::Read(weight),
+                        Argument::Write(c),
+                        Argument::Write(b),
+                        Argument::Integer(1),
+                    ],
+                ),
+            )
             .unwrap()
             .unwrap();
-        let _: () = call(
-            &mut objects,
-            (m_tmp, "Module"),
-            0,
-            &(
-                [1u64, 1, 1],
-                vec![Argument::Read(weight), Argument::Write(tmp)],
-            ),
-        )
-        .unwrap()
-        .unwrap();
-        let single_out: u32 = call(&mut objects, (device, "Device"), 1, &(vec![4u64], f32_code))
+            let _: () = call(
+                &mut objects,
+                (m_pack, "Module"),
+                0,
+                &(
+                    [1u64, 1, 1],
+                    vec![
+                        Argument::Read(weight),
+                        Argument::Write(a),
+                        Argument::Write(b),
+                        Argument::Integer(2),
+                    ],
+                ),
+            )
             .unwrap()
             .unwrap();
-        let _: () = call(
-            &mut objects,
-            (m_pack, "Module"),
-            0,
-            &(
-                [1u64, 1, 1],
-                vec![
-                    Argument::Read(weight),
-                    Argument::Read(tmp),
-                    Argument::Write(single_out),
-                ],
-            ),
-        )
-        .unwrap()
-        .unwrap();
-        // Drop the dead temporary before `Model::open` finishes.
-        let _: () = call(&mut objects, (tmp, TENSOR), 4, &()).unwrap().unwrap();
 
-        // Multi-output group (`PackExperts` pattern: `b` written by both launches).
-        let a: u32 = call(&mut objects, (device, "Device"), 1, &(vec![4u64], f32_code))
+            // Narrowed multi-step write (`padded` pattern).
+            let padded: u32 = call(
+                &mut objects,
+                (device, "Device"),
+                1,
+                &(vec![4u64, 2], f32_code),
+            )
             .unwrap()
             .unwrap();
-        let b: u32 = call(&mut objects, (device, "Device"), 1, &(vec![4u64], f32_code))
+            let _: () = call(
+                &mut objects,
+                (m_pack, "Module"),
+                0,
+                &(
+                    [1u64, 1, 1],
+                    vec![Argument::Write(padded), Argument::Integer(3)],
+                ),
+            )
             .unwrap()
             .unwrap();
-        let c: u32 = call(&mut objects, (device, "Device"), 1, &(vec![4u64], f32_code))
+            let top: u32 = call(&mut objects, (padded, TENSOR), 3, &(0u32, 0u64, 2u64))
+                .unwrap()
+                .unwrap();
+            let _: () = call(
+                &mut objects,
+                (m_pack, "Module"),
+                0,
+                &(
+                    [1u64, 1, 1],
+                    vec![
+                        Argument::Read(weight),
+                        Argument::Write(top),
+                        Argument::Integer(4),
+                    ],
+                ),
+            )
             .unwrap()
             .unwrap();
-        let _: () = call(
-            &mut objects,
-            (m_pack, "Module"),
-            0,
-            &(
-                [1u64, 1, 1],
-                vec![
-                    Argument::Read(weight),
-                    Argument::Write(c),
-                    Argument::Write(b),
-                    Argument::Integer(1),
-                ],
-            ),
-        )
-        .unwrap()
-        .unwrap();
-        let _: () = call(
-            &mut objects,
-            (m_pack, "Module"),
-            0,
-            &(
-                [1u64, 1, 1],
-                vec![
-                    Argument::Read(weight),
-                    Argument::Write(a),
-                    Argument::Write(b),
-                    Argument::Integer(2),
-                ],
-            ),
-        )
-        .unwrap()
-        .unwrap();
+            let _: () = call(&mut objects, (top, TENSOR), 4, &()).unwrap().unwrap();
+            ops::end_call("test_pack", ops::PACKAGE, (0, 0)).unwrap();
 
-        // Narrowed multi-step write (`padded` pattern).
-        let padded: u32 = call(
-            &mut objects,
-            (device, "Device"),
-            1,
-            &(vec![4u64, 2], f32_code),
-        )
-        .unwrap()
-        .unwrap();
-        let _: () = call(
-            &mut objects,
-            (m_pack, "Module"),
-            0,
-            &(
-                [1u64, 1, 1],
-                vec![Argument::Write(padded), Argument::Integer(3)],
-            ),
-        )
-        .unwrap()
-        .unwrap();
-        let top: u32 = call(&mut objects, (padded, TENSOR), 3, &(0u32, 0u64, 2u64))
-            .unwrap()
-            .unwrap();
-        let _: () = call(
-            &mut objects,
-            (m_pack, "Module"),
-            0,
-            &(
-                [1u64, 1, 1],
-                vec![
-                    Argument::Read(weight),
-                    Argument::Write(top),
-                    Argument::Integer(4),
-                ],
-            ),
-        )
-        .unwrap()
-        .unwrap();
-        let _: () = call(&mut objects, (top, TENSOR), 4, &()).unwrap().unwrap();
-        ops::end_call("test_pack", ops::PACKAGE, 0).unwrap();
+            service::lock(&host).finalize_open(background).unwrap();
+            let open_launches = ctx.take_launches();
+            service::lock(&host).end_lending(objects.handles_mut());
 
-        service::lock(&host).finalize_open().unwrap();
-        let open_launches = ctx.take_launches();
-        service::lock(&host).end_lending(objects.handles_mut());
+            let host_guard = service::lock(&host);
+            let out_tensors = [single_out, a, b, c, padded]
+                .map(|h| host_guard.tensor(objects.handles(), h).unwrap().clone());
+            let cloned = host_guard.cloned_from(
+                Files::at(dir.path().to_path_buf()),
+                Vec::new(),
+                hlse::mesh::DeviceMesh::WHOLE,
+                ops::family::ExpertOrder::new(),
+            );
+            (out_tensors, open_launches, cloned)
+        };
 
-        let host_guard = service::lock(&host);
-        let out_tensors = [single_out, a, b, c, padded]
-            .map(|h| host_guard.tensor(objects.handles(), h).unwrap().clone());
-        let cloned = host_guard.cloned_from(
-            Files::at(dir.path().to_path_buf()),
-            Vec::new(),
-            hlse::mesh::DeviceMesh::WHOLE,
-            ops::family::ExpertOrder::new(),
+        let store = CacheStore::default();
+        // 1. Cold open: 3 derived groups (`single_out`, `{a,b,c}`, `padded`), 0 writable tables.
+        let (first, launches_1, _) = run_open(&store, "tc-sysroot-1", "void pack_v1() {}");
+        assert_eq!(launches_1.len(), 1, "meta open must record open_keys call");
+        let keys_1: std::collections::BTreeSet<ops::LaunchRecord> = launches_1
+            .into_iter()
+            .map(|record| record.key_only())
+            .collect();
+        let modules_1 = crate::modules::kernels::module_keys(&keys_1).unwrap();
+        assert_eq!(
+            modules_1.len(),
+            2,
+            "meta open must record both tmp.cu and pack.cu module keys"
         );
-        (out_tensors, open_launches, cloned)
-    };
+        assert_eq!(store.writable_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(store.derive_misses.load(Ordering::Relaxed), 3);
 
-    let store = CacheStore::default();
-    // 1. Cold open: 3 derived groups (`single_out`, `{a,b,c}`, `padded`), 0 writable tables.
-    let (first, launches_1, _) = run_open(&store, "tc-sysroot-1", "void pack_v1() {}");
-    assert_eq!(launches_1.len(), 1, "meta open must record open_keys call");
-    let keys_1: std::collections::BTreeSet<ops::LaunchRecord> = launches_1
-        .into_iter()
-        .map(|record| record.key_only())
-        .collect();
-    let modules_1 = crate::modules::kernels::module_keys(&keys_1).unwrap();
-    assert_eq!(
-        modules_1.len(),
-        2,
-        "meta open must record both tmp.cu and pack.cu module keys"
-    );
-    assert_eq!(store.writable_calls.load(Ordering::Relaxed), 0);
-    assert_eq!(store.derive_misses.load(Ordering::Relaxed), 3);
-
-    // 2. Warm open under a different toolchain string (moved sysroot): 100% cache hit.
-    let (second, _, _) = run_open(&store, "tc-sysroot-2", "void pack_v1() {}");
-    assert_eq!(store.writable_calls.load(Ordering::Relaxed), 0);
-    assert_eq!(store.derive_misses.load(Ordering::Relaxed), 3);
-    for (one, two) in first.iter().zip(&second) {
-        assert!(
-            one.same_storage(two),
-            "warm open must reuse retained storage"
-        );
-    }
-
-    // 3. `MetaWeights` produces identical keys with `writable = false` for every derived output
-    //    AND caches its derived meta tensors so `clone_instance` (`enter_cached_reopen`) leaves
-    //    every derived tensor bound instead of `Slot::Declared` (qwen4-exp MTP-off regression).
-    let meta = weights::MetaWeights::new();
-    let (meta_outs, _, cloned_meta) = run_open(&meta, "tc-sysroot-2", "void pack_v1() {}");
-    let meta_loads = meta.into_loads();
-    let meta_derived: Vec<WeightKey> = meta_loads
-        .iter()
-        .filter(|(k, writable, _)| {
-            assert!(!writable, "derived outputs must not be marked writable");
-            k.provenance.is_some()
-        })
-        .map(|(k, _, _)| k.clone())
-        .collect();
-    assert_eq!(meta_derived, *store.derived_keys.lock().unwrap());
-
-    // Replay `Model::open` over `cloned_meta` under `enter_cached_reopen` (matching
-    // `PackageModel::clone_instance` during `generation::measure` when `num_draft_tokens` changes):
-    // open-time kernel launches are no-ops, so every kept `open_tensor_{seq}` must hit the cached
-    // meta tensor and stay readable after `end_lending`.
-    {
-        let stats_store = std::sync::Arc::new(crate::stats::Store::new());
-        let (mut objects, host) = super::runtime_objects(
-            cloned_meta,
-            &stats_store,
-            std::sync::Arc::new(registry::Unreachable),
-        );
-        let instance = objects.instantiate().unwrap();
-        objects.enter(instance);
-        let device = objects.startup("Device").unwrap();
-        let f32_code = code(DType::F32).unwrap();
-        let _reopen = super::enter_cached_reopen();
-        // Match the exact `Device::temporary` sequence from `run_open`:
-        // 0: `tmp` (dead), 1: `single_out` (kept), 2..=4: `a, b, c` (kept), 5: `padded` (kept).
-        let _tmp: u32 = call(&mut objects, (device, "Device"), 0, &(vec![1u64], f32_code))
-            .unwrap()
-            .unwrap();
-        let single_out: u32 = call(&mut objects, (device, "Device"), 1, &(vec![4u64], f32_code))
-            .unwrap()
-            .unwrap();
-        let a: u32 = call(&mut objects, (device, "Device"), 1, &(vec![4u64], f32_code))
-            .unwrap()
-            .unwrap();
-        let b: u32 = call(&mut objects, (device, "Device"), 1, &(vec![4u64], f32_code))
-            .unwrap()
-            .unwrap();
-        let c: u32 = call(&mut objects, (device, "Device"), 1, &(vec![4u64], f32_code))
-            .unwrap()
-            .unwrap();
-        let padded: u32 = call(
-            &mut objects,
-            (device, "Device"),
-            1,
-            &(vec![4u64, 2], f32_code),
-        )
-        .unwrap()
-        .unwrap();
-        service::lock(&host).end_lending(objects.handles_mut());
-        let host_guard = service::lock(&host);
-        for (handle, expected) in [single_out, a, b, c, padded].into_iter().zip(&meta_outs) {
-            let bound = host_guard
-                .tensor(objects.handles(), handle)
-                .expect("cached reopen of meta model must bind derived open tensor");
-            assert_eq!(bound.dims(), expected.dims());
-            assert_eq!(bound.dtype(), expected.dtype());
+        // 2. Warm open under a different toolchain string (moved sysroot): 100% cache hit.
+        let (second, _, _) = run_open(&store, "tc-sysroot-2", "void pack_v1() {}");
+        assert_eq!(store.writable_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(store.derive_misses.load(Ordering::Relaxed), 3);
+        for (one, two) in first.iter().zip(&second) {
+            assert!(
+                one.same_storage(two),
+                "warm open must reuse retained storage"
+            );
         }
-    }
 
-    // 4. Editing the packing kernel source invalidates all 3 derived groups cleanly.
-    let (third, _, _) = run_open(&store, "tc-sysroot-2", "void pack_v2() {}");
-    assert_eq!(store.derive_misses.load(Ordering::Relaxed), 6);
-    for (one, three) in first.iter().zip(&third) {
-        assert!(
-            !one.same_storage(three),
-            "changed kernel source must invalidate retained derived weights"
-        );
-    }
+        // 3. `MetaWeights` produces identical keys with `writable = false` for every derived output
+        //    AND caches its derived meta tensors so `clone_instance` (`enter_cached_reopen`) leaves
+        //    every derived tensor bound instead of `Slot::Declared` (qwen4-exp MTP-off regression).
+        let meta = weights::MetaWeights::new();
+        let (meta_outs, _, cloned_meta) = run_open(&meta, "tc-sysroot-2", "void pack_v1() {}");
+        let meta_loads = meta.into_loads();
+        let meta_derived: Vec<WeightKey> = meta_loads
+            .iter()
+            .filter(|(k, writable, _)| {
+                assert!(!writable, "derived outputs must not be marked writable");
+                k.provenance.is_some()
+            })
+            .map(|(k, _, _)| k.clone())
+            .collect();
+        assert_eq!(meta_derived, *store.derived_keys.lock().unwrap());
+
+        // Replay `Model::open` over `cloned_meta` under `enter_cached_reopen` (matching
+        // `PackageModel::clone_instance` during `generation::measure` when `num_draft_tokens` changes):
+        // open-time kernel launches are no-ops, so every kept `open_tensor_{seq}` must hit the cached
+        // meta tensor and stay readable after `end_lending`.
+        {
+            let stats_store = std::sync::Arc::new(crate::stats::Store::new());
+            let (mut objects, host) = super::runtime_objects(
+                cloned_meta,
+                &stats_store,
+                std::sync::Arc::new(registry::Unreachable),
+            );
+            let instance = objects.instantiate().unwrap();
+            objects.enter(instance);
+            let device = objects.startup("Device").unwrap();
+            let f32_code = code(DType::F32).unwrap();
+            let _reopen = super::enter_cached_reopen();
+            // Match the exact `Device::temporary` sequence from `run_open`:
+            // 0: `tmp` (dead), 1: `single_out` (kept), 2..=4: `a, b, c` (kept), 5: `padded` (kept).
+            let _tmp: u32 = call(&mut objects, (device, "Device"), 0, &(vec![1u64], f32_code))
+                .unwrap()
+                .unwrap();
+            let single_out: u32 =
+                call(&mut objects, (device, "Device"), 1, &(vec![4u64], f32_code))
+                    .unwrap()
+                    .unwrap();
+            let a: u32 = call(&mut objects, (device, "Device"), 1, &(vec![4u64], f32_code))
+                .unwrap()
+                .unwrap();
+            let b: u32 = call(&mut objects, (device, "Device"), 1, &(vec![4u64], f32_code))
+                .unwrap()
+                .unwrap();
+            let c: u32 = call(&mut objects, (device, "Device"), 1, &(vec![4u64], f32_code))
+                .unwrap()
+                .unwrap();
+            let padded: u32 = call(
+                &mut objects,
+                (device, "Device"),
+                1,
+                &(vec![4u64, 2], f32_code),
+            )
+            .unwrap()
+            .unwrap();
+            service::lock(&host).end_lending(objects.handles_mut());
+            let host_guard = service::lock(&host);
+            for (handle, expected) in [single_out, a, b, c, padded].into_iter().zip(&meta_outs) {
+                let bound = host_guard
+                    .tensor(objects.handles(), handle)
+                    .expect("cached reopen of meta model must bind derived open tensor");
+                assert_eq!(bound.dims(), expected.dims());
+                assert_eq!(bound.dtype(), expected.dtype());
+            }
+        }
+
+        // 4. Editing the packing kernel source invalidates all 3 derived groups cleanly.
+        let (third, _, _) = run_open(&store, "tc-sysroot-2", "void pack_v2() {}");
+        assert_eq!(store.derive_misses.load(Ordering::Relaxed), 6);
+        for (one, three) in first.iter().zip(&third) {
+            assert!(
+                !one.same_storage(three),
+                "changed kernel source must invalidate retained derived weights"
+            );
+        }
+    })
 }
 
 #[test]

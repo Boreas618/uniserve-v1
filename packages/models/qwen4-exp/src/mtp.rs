@@ -22,17 +22,40 @@ use layers::ops::KEYS;
 use layers::prelude::*;
 use layers::quantization::Quantization;
 
-use crate::attention::Placement;
+use crate::attention::AttentionMetadata;
 use crate::config::{LayerType, TextConfig};
 use crate::fused::{FUSED_STEP_TOKENS, IndexedAttentionBlock};
 use crate::layer::{DecoderLayer, LayerContexts};
 
-/// The rows of the drafter's indexer ring. A chained pass writes the raw keys of its `drafts − 1`
-/// drafts past the last token that stands, and the next step's first token reads the
-/// `compress_ratio − 1` rows before it, so the ring holds `drafts + compress_ratio − 2` rows at
-/// once: eight rows serve up to six drafts at a ratio of four. The ring is declared whatever the
-/// deployment drafts, so its layout does not follow the draft count.
-pub const RING_CAPACITY: usize = 8;
+/// Maximum ring row count supported by the fused SM100a indexed-attention kernel
+/// (`IndexedAttentionBlock::serves`). Keeping this as a layout floor lets deployments toggle
+/// speculation up to `FUSED_RING_FLOOR + 2 - compress_ratio` drafts without changing KV/ring
+/// layout (staying on an in-process `generation` update), while larger draft counts automatically
+/// size the ring to `drafts + compress_ratio - 2` on the general unfused layer path.
+const FUSED_RING_FLOOR: usize = 8;
+
+/// Computes the drafter's indexer ring row count for `drafts` chained proposals at
+/// `compress_ratio`.
+///
+/// A chained pass writes the raw keys of its `drafts - 1` drafts past the last standing token,
+/// and the next step's first token reads the `compress_ratio - 1` rows before it, requiring
+/// `drafts + compress_ratio - 2` rows at once (and at least `compress_ratio` rows). Flooring at
+/// [`FUSED_RING_FLOOR`] keeps the context layout invariant across `drafts = 0..=6` at ratio 4 so
+/// toggling speculation stays a `generation` update.
+#[must_use]
+pub const fn ring_capacity(drafts: usize, compress_ratio: usize) -> usize {
+    let required = drafts.saturating_add(compress_ratio).saturating_sub(2);
+    let min_for_ratio = if required < compress_ratio {
+        compress_ratio
+    } else {
+        required
+    };
+    if min_for_ratio < FUSED_RING_FLOOR {
+        FUSED_RING_FLOOR
+    } else {
+        min_for_ratio
+    }
+}
 
 /// The drafter's contexts in a step: its draft cache and its indexer ring.
 pub struct DraftContexts<'a> {
@@ -64,8 +87,7 @@ impl Mtp {
     ///
     /// # Errors
     ///
-    /// A checkpoint of other than one drafter layer, more drafts than the drafter's ring holds,
-    /// or weights the checkpoint lacks.
+    /// A checkpoint of other than one drafter layer, or weights the checkpoint lacks.
     pub fn open(
         text: &TextConfig,
         checkpoint: &Checkpoint,
@@ -73,15 +95,8 @@ impl Mtp {
         mesh: &DeviceMesh,
         drafts: usize,
     ) -> Result<Self> {
-        text.mtp.expect_layers("Qwen3.8 Flash Next", 1)?;
-        let ratio = text.indexer.indexer_compress_ratio;
-        if drafts + ratio > RING_CAPACITY + 2 {
-            return Err(Error::new(format!(
-                "{drafts} drafts a step: the drafter's ring of {RING_CAPACITY} rows holds the \
-                 raw keys of at most {} drafts at a compress ratio of {ratio}",
-                RING_CAPACITY + 2 - ratio
-            )));
-        }
+        text.mtp.expect_layers("Qwen4-Exp", 1)?;
+        let capacity = ring_capacity(drafts, text.indexer.indexer_compress_ratio);
 
         let mtp = checkpoint.weights(text.dtype).at("mtp");
         let (hidden, streams) = (text.hidden_size, text.hyper.hc_count);
@@ -96,7 +111,7 @@ impl Mtp {
 
         let layer_weights = mtp.at("layers").at(0);
         let stream_shape = text.hyper.stream_shape(hidden);
-        let attention_shape = text.indexer.shape(text.attention, RING_CAPACITY);
+        let attention_shape = text.indexer.shape(text.attention, capacity);
         let fused_attention =
             match IndexedAttentionBlock::serves(stream_shape, attention_shape, eps, mesh)? {
                 true => Some(Box::new(IndexedAttentionBlock::new(
@@ -137,7 +152,7 @@ impl Mtp {
                 quantization,
                 mesh,
                 (LayerType::FullAttention, 0, None),
-                (String::new(), RING_CAPACITY),
+                (String::new(), capacity),
             )?,
             fused_attention,
             hyper_connection_mixer: HyperConnection::new(
@@ -212,7 +227,7 @@ impl Mtp {
         }
 
         let coordinates = rope.coordinates(pass.positions)?;
-        let placement = Placement {
+        let placement = AttentionMetadata {
             lengths: pass.lengths,
             offsets: pass.offsets,
             queries: pass.queries,
@@ -323,5 +338,20 @@ impl<'c> MtpStep<DraftContexts<'c>> for SharedDrafter<'_> {
 
     fn needs_chained_rope(&self, rows: usize) -> bool {
         !(self.symmetric && rows <= FUSED_STEP_TOKENS && self.mtp.has_fused_attention())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ring_capacity;
+
+    #[test]
+    fn ring_capacity_keeps_fused_floor_and_grows_for_higher_draft_counts() {
+        for drafts in 0..=6 {
+            assert_eq!(ring_capacity(drafts, 4), 8, "drafts={drafts}");
+        }
+        assert_eq!(ring_capacity(7, 4), 9);
+        assert_eq!(ring_capacity(10, 4), 12);
+        assert_eq!(ring_capacity(0, 12), 12);
     }
 }

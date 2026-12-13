@@ -27,7 +27,7 @@ broadcast use {
 /// The quota of a deployment at a location, as the ledger counts it: the parts of its usage and
 /// its strictest stated limit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Quota {
+pub struct QuotaUsage {
     /// The strictest positive limit stated for it, if any.
     pub limit: Option<u64>,
     /// The bytes of the storages it owns there, each at the size its allocator observed.
@@ -39,7 +39,7 @@ pub struct Quota {
     pub transfer: Option<u64>,
 }
 
-impl Quota {
+impl QuotaUsage {
     /// The usage the limit holds: storages, reservations and the Transfer Server's reservations;
     /// `None` past `u64::MAX`.
     pub fn usage(&self) -> (res: Option<u64>)
@@ -68,7 +68,7 @@ impl Quota {
 /// What the ledger counts on one GPU across every deployment and the Transfer Server, and the
 /// room the GPU had as the server started.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Device {
+pub struct DeviceUsage {
     /// The bytes the GPU had free as the server started ([`Input::Calibrate`]), if calibrated.
     pub room: Option<u64>,
     /// The bytes of the storages every deployment owns there; `None` past `u64::MAX`.
@@ -80,7 +80,7 @@ pub struct Device {
     pub transfer: Option<u64>,
 }
 
-impl Device {
+impl DeviceUsage {
     /// Everything the ledger counts on the GPU: storages, reservations and the Transfer Server's
     /// reservations; `None` past `u64::MAX`.
     pub fn usage(&self) -> (res: Option<u64>)
@@ -236,7 +236,7 @@ impl DeviceStorage {
     }
 
     /// The quota of `deployment` at `location`: its parts and its limit.
-    pub fn quota(&self, deployment: DeploymentId, location: LocationId) -> (res: Quota)
+    pub fn quota(&self, deployment: DeploymentId, location: LocationId) -> (res: QuotaUsage)
         requires
             self.inv(),
         ensures
@@ -264,7 +264,7 @@ impl DeviceStorage {
             self.lemma_inv();
             self.lemma_abstract_state();
         }
-        Quota {
+        QuotaUsage {
             limit: self.limit(deployment, location),
             storages: self.storage_bytes_of(deployment, location),
             reservations: self.worker_bytes_checked(None, None, Ghost(self.spec_view()), deployment, location, false),
@@ -274,7 +274,7 @@ impl DeviceStorage {
 
     /// What the ledger counts on `location` across every deployment and the Transfer Server, and
     /// its calibrated room, if any.
-    pub fn device(&self, location: LocationId) -> (res: Device)
+    pub fn device(&self, location: LocationId) -> (res: DeviceUsage)
         requires
             self.inv(),
         ensures
@@ -305,7 +305,7 @@ impl DeviceStorage {
         proof {
             Self::lemma_device_usage_split(sv, location);
         }
-        Device { room, storages, reservations, transfer }
+        DeviceUsage { room, storages, reservations, transfer }
     }
 
     /// The declared outside-quota reservation cap (`StorageTag::Sanitizer`) for `(deployment, gpu)`,

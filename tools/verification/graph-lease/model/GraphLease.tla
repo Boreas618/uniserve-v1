@@ -22,7 +22,7 @@
 (*    preemption over cold captures.                                       *)
 (*                                                                         *)
 (* 4. Production two-tier bipartite gates, GroupHold & five-rank lock      *)
-(*    ordering (`BipartiteGate`, `ThreadLockState`, `GateSystem`):         *)
+(*    ordering (`GroupMutex`, `ThreadLockState`, `GateSystem`):         *)
 (*    Tier 1 (`Capture` vs `Plan` / `GroupHold(Eager)`), Tier 2            *)
 (*    (`GroupHold` / solo `GraphLaunch` vs `DriverOp` with strict-priority *)
 (*    deferral), per-device window (`DeviceWindow`), `GRAPH_DRIVER_LOCK`,  *)

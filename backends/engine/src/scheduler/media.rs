@@ -318,7 +318,7 @@ impl Scheduler {
         function: &str,
         rows: &[LaunchRow],
     ) -> Result<ScheduleOutput, usize> {
-        let function: std::borrow::Cow<'static, str> = function.to_owned().into();
+        let function = super::rows::intern_function_name(function);
         let mut media = Vec::with_capacity(rows.len());
         let mut requests = Vec::with_capacity(rows.len());
         for (position, row) in rows.iter().enumerate() {

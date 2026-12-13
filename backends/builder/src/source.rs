@@ -70,7 +70,14 @@ impl<S: AsRef<str>> Serialize for JsonValue<'_, S> {
 
         match self.0 {
             Value::Integer(value) => serializer.serialize_i64(*value),
-            Value::Float(value) => serializer.serialize_f64(*value),
+            Value::Float(value) => {
+                if !value.is_finite() {
+                    return Err(serde::ser::Error::custom(format!(
+                        "non-finite float constant {value} cannot be represented in JSON"
+                    )));
+                }
+                serializer.serialize_f64(*value)
+            }
             Value::Bool(value) => serializer.serialize_bool(*value),
             Value::Text(value) => serializer.serialize_str(value.as_ref()),
             Value::List(values) => values.serialize(serializer),

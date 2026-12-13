@@ -31,11 +31,12 @@ const CLAIM_BOUND: Duration = Duration::from_secs(120);
 const PUBLISH_BOUND: Duration = Duration::from_secs(60);
 
 /// How long a node has to reply to a retention of weights, which may move them to host storage.
-const KEEP_BOUND: Duration = Duration::from_secs(600);
+pub(crate) const KEEP_BOUND: Duration = Duration::from_secs(600);
 
 /// How long the nodes have to reply to a stop: derived from `supervisor::STOP_BOUND` (`2x`) so a
 /// member daemon's reply has full headroom across the network after reaping.
-const STOP_BOUND: Duration = Duration::from_secs(crate::supervision::STOP_BOUND.as_secs() * 2);
+pub(crate) const STOP_BOUND: Duration =
+    Duration::from_secs(crate::supervision::STOP_BOUND.as_secs() * 2);
 
 /// An effect whose request was sent to a node, awaiting the reply.
 pub(super) struct Awaiting {

@@ -1,4 +1,5 @@
-//! The storage server's single-threaded event loop, child coordination, and serving lifecycle.
+//! The storage server's main coordination loop, background workers (buffer-pool threads,
+//! off-loop manifest/retire helpers), child supervision, and serving lifecycle.
 
 mod connections;
 mod derives;
@@ -427,14 +428,14 @@ impl Server {
                 self.kv_storage.suppress_restarts();
                 self.transfers.process.suppress_restarts();
             }
-            if let Some(taken) = control.take_commit() {
+            while let Some(taken) = control.take_commit() {
                 self.commit();
                 let _ = taken.send(());
             }
-            if let Some(switchover) = control.switchover() {
+            while let Some(switchover) = control.switchover() {
                 self.begin_switchover(switchover);
             }
-            if let Some(predecessor) = control.rebinding() {
+            while let Some(predecessor) = control.rebinding() {
                 self.rebind(predecessor)?;
             }
             if let Some(outcome) = self.step_switchover(lock)? {

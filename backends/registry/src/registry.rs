@@ -461,30 +461,26 @@ impl Registry {
         input: &[u8],
         leased_point: Option<(&str, &str)>,
     ) -> Result<Vec<u8>> {
-        let observed = self.store.data().observer.is_some();
-        let (path, entry) = {
-            let (path, entry) = self
-                .store
-                .data()
-                .table
-                .resolve_with_path(interface, key)
-                .ok_or_else(|| Error::Unresolved {
-                    interface: interface.to_owned(),
-                    key: key.to_owned(),
-                })?;
-            let keep_path = observed || entry.origin == Origin::Deployment;
-            (keep_path.then(|| path.to_owned()), *entry)
-        };
-        self.invoke_entry((interface, key, path), entry, method, input, leased_point)
+        let entry = *self
+            .store
+            .data()
+            .table
+            .resolve(interface, key)
+            .ok_or_else(|| Error::Unresolved {
+                interface: interface.to_owned(),
+                key: key.to_owned(),
+            })?;
+        self.invoke_entry((interface, key), entry, method, input, leased_point, false)
     }
 
     fn invoke_entry(
         &mut self,
-        (interface, key, path): (&str, &str, Option<String>),
+        (interface, key): (&str, &str),
         entry: Entry,
         method: u32,
         input: &[u8],
         leased_point: Option<(&str, &str)>,
+        direct_builtin: bool,
     ) -> Result<Vec<u8>> {
         let observed = self.store.data().observer.is_some();
         if entry.origin == Origin::Deployment
@@ -525,9 +521,19 @@ impl Registry {
             .saturating_add(accumulated)
             .saturating_add(self.budget.fuel.saturating_sub(left));
         if let Some(start) = start {
+            let resolved_path = if direct_builtin {
+                key.to_owned()
+            } else {
+                self.store
+                    .data()
+                    .table
+                    .resolve_with_path(interface, key)
+                    .map(|(path, _)| path.to_owned())
+                    .unwrap_or_default()
+            };
             let span = Span {
                 interface: interface.to_owned(),
-                key: path.clone().unwrap_or_default(),
+                key: resolved_path,
                 method,
                 module: entry.origin == Origin::Deployment,
                 start,
@@ -548,8 +554,13 @@ impl Registry {
                     self.store.data_mut().deployment_ended = Some(classified.clone());
                 }
                 let faulted = unwound.or_else(|| {
-                    (entry.origin == Origin::Deployment && interface == KERNEL)
-                        .then(|| path.unwrap_or_else(|| key.to_owned()))
+                    (entry.origin == Origin::Deployment && interface == KERNEL).then(|| {
+                        self.store
+                            .data()
+                            .table
+                            .resolve_with_path(interface, key)
+                            .map_or_else(|| key.to_owned(), |(path, _)| path.to_owned())
+                    })
                 });
                 // When called through `lease()`, the active mount point itself is settled by
                 // `table.end_call(..., expired)` once the call returns.
@@ -602,13 +613,7 @@ impl Registry {
                 key: key.to_owned(),
             })?;
         let input = abi::encode(arguments).map_err(|error| Error::Call(error.to_string()))?;
-        let output = self.invoke_entry(
-            (interface, key, Some(key.to_owned())),
-            entry,
-            method,
-            &input,
-            None,
-        )?;
+        let output = self.invoke_entry((interface, key), entry, method, &input, None, true)?;
 
         abi::decode(&output).map_err(|error| {
             Error::Call(format!(

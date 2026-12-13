@@ -952,6 +952,25 @@ impl Pools {
                 .all(|(deployment, hosted)| hosted.is_quiet(deployment, quarantined))
     }
 
+    /// Read-only summary of why the pools thread is not quiet for switchover.
+    pub(super) fn busy_summary(
+        &self,
+        quarantined: &BTreeSet<(String, (QueueId, RequestId))>,
+    ) -> Vec<String> {
+        let mut busy = Vec::new();
+        if let Some(carrying) = &self.carrying
+            && !carrying.waiting.is_empty()
+        {
+            busy.push(format!("waiting_images={:?}", carrying.waiting));
+        }
+        for (deployment, hosted) in &self.deployments {
+            if let Some(reason) = hosted.busy_reason(deployment, quarantined) {
+                busy.push(reason);
+            }
+        }
+        busy
+    }
+
     /// Sends each pool's inputs logged since its last batch, while a handover carries the pools.
     fn send_logs(&mut self) {
         let Some(Carrying { outbox, .. }) = &self.carrying else {

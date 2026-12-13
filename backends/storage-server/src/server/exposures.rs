@@ -865,7 +865,8 @@ mod tests {
             BTreeSet::new(),
         );
         assert_eq!(to_deregister, vec![num]);
-        // Deregistering local staging alone must NOT settle a fabric exposure (A5/R9).
+        // Deregistering local staging alone must not settle a fabric exposure while a peer may
+        // still access the exposed fabric memory.
         exposures.deregistered(num);
         assert!(exposures.take_settled().is_empty());
 

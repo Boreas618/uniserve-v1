@@ -28,6 +28,7 @@ use weights::Provenance;
 use weights::{CheckpointLoader, WeightKey, WeightLoader as _};
 
 use crate::storage::allocation::Storage;
+use platform::Background;
 
 /// A pure view transformation applied to a pending open-time tensor.
 #[derive(Clone, Debug)]
@@ -207,6 +208,20 @@ struct WriteGroup {
     finalized: bool,
 }
 
+/// What one cache-miss replay of a write group computes over beside the weights it writes
+/// (`DerivedGraph::run_group_on_miss`): the tensors of its buffers by index (its dead
+/// temporaries, those of the dead groups it reads, and its writable live members), the zero fills
+/// of the temporaries' device storage, and that storage, which is freed only after the replay's
+/// stream ran and the fills completed.
+///
+/// Its fields drop in this order, tensors before the storage they view.
+#[derive(Default)]
+struct Scratch {
+    tensors: HashMap<usize, Tensor>,
+    fills: Vec<platform::Event<platform::Recording>>,
+    storage: Vec<Arc<Storage>>,
+}
+
 /// Records and finalizes GPU-derived open-time weights for one `Model::open` call.
 #[derive(Default)]
 pub(super) struct DerivedGraph {
@@ -347,6 +362,7 @@ impl DerivedGraph {
     /// retaining them through `loader.derive` in deterministic creation order.
     pub(super) fn finalize_all(
         &mut self,
+        background: &Background,
         loader: &CheckpointLoader<'_>,
         opened: &mut HashMap<String, Tensor>,
     ) -> Result<(), String> {
@@ -370,7 +386,7 @@ impl DerivedGraph {
                 continue;
             }
             let mut visiting = BTreeSet::new();
-            self.finalize_group(root, &live, &mut visiting, loader, opened)?;
+            self.finalize_group(background, root, &live, &mut visiting, loader, opened)?;
         }
         Ok(())
     }
@@ -465,6 +481,7 @@ impl DerivedGraph {
     /// `loader.derive`, leaving dead intermediate temporaries unallocated on a Storage Server hit.
     fn finalize_group(
         &mut self,
+        background: &Background,
         root: usize,
         live: &[bool],
         visiting: &mut BTreeSet<usize>,
@@ -496,7 +513,7 @@ impl DerivedGraph {
                 .as_ref()
                 .is_some_and(|group| group.members.iter().any(|&m| live[m]));
             if dep_has_live {
-                self.finalize_group(dep_root, live, visiting, loader, opened)?;
+                self.finalize_group(background, dep_root, live, visiting, loader, opened)?;
             }
         }
         visiting.remove(&root);
@@ -532,8 +549,13 @@ impl DerivedGraph {
         let mut write_error: Option<String> = None;
         let retained = loader
             .derive(&output_refs, &mut |writable_live| {
-                let outcome =
-                    self.run_group_on_miss(root, &live_members, &dead_members, writable_live);
+                let outcome = self.run_group_on_miss(
+                    background,
+                    root,
+                    &live_members,
+                    &dead_members,
+                    writable_live,
+                );
                 match outcome {
                     Ok(()) => Ok(()),
                     Err(reason) => {
@@ -568,48 +590,50 @@ impl DerivedGraph {
     /// the active stream.
     fn run_group_on_miss(
         &self,
+        background: &Background,
         root: usize,
         live_members: &[usize],
         dead_members: &[usize],
         writable_live: &[Tensor],
     ) -> Result<(), String> {
-        let mut ephemeral_storage: Vec<Arc<Storage>> = Vec::new();
-        let mut pending_fills: Vec<platform::Event<platform::Recording>> = Vec::new();
-        let mut ephemeral_tensors: HashMap<usize, Tensor> = HashMap::new();
+        let mut scratch = Scratch::default();
         let mut visited_dead: BTreeSet<usize> = BTreeSet::new();
         let mut visiting_dead: BTreeSet<usize> = BTreeSet::new();
 
         // Populate dead external dependency groups recursively in topological order.
         self.materialize_dead_deps(
+            background,
             root,
             &mut visited_dead,
             &mut visiting_dead,
-            &mut ephemeral_storage,
-            &mut pending_fills,
-            &mut ephemeral_tensors,
+            &mut scratch,
         )?;
 
         // Allocate transient scratch for any dead members inside `root` itself.
         for &dead in dead_members {
-            let tensor = self.alloc_ephemeral(dead, &mut ephemeral_storage, &mut pending_fills)?;
-            ephemeral_tensors.insert(dead, tensor);
+            self.alloc_ephemeral(background, dead, &mut scratch)?;
         }
 
         // Bind live members to the writable tensors supplied by `WeightStore::derive`.
         for (&buf_id, tensor) in live_members.iter().zip(writable_live.iter()) {
-            ephemeral_tensors.insert(buf_id, tensor.clone());
+            scratch.tensors.insert(buf_id, tensor.clone());
         }
 
         let group = self.groups[root]
             .as_ref()
             .ok_or_else(|| "missing write group".to_owned())?;
         for (_, step) in &group.steps {
-            self.execute_step(step, &ephemeral_tensors)?;
+            self.execute_step(step, &scratch.tensors)?;
         }
 
         // Synchronize only the active CUDA stream (not the entire device) before dropping any
         // ephemeral device storage so no kernel still reads freed scratch buffers.
-        if !ephemeral_storage.is_empty() {
+        let Scratch {
+            tensors,
+            fills,
+            storage,
+        } = scratch;
+        if !storage.is_empty() {
             if let Some(stream) = ops::context::current_stream() {
                 stream
                     .synchronize()
@@ -619,30 +643,29 @@ impl DerivedGraph {
                     .synchronize()
                     .map_err(|error| format!("synchronizing derived weight scratch: {error}"))?;
             }
-            for fill in pending_fills {
+            for fill in fills {
                 fill.wait()
                     .map_err(|error| format!("completing derived temporary zero: {error}"))?;
             }
         }
-        drop(ephemeral_tensors);
-        drop(ephemeral_storage);
+        drop(tensors);
+        drop(storage);
         Ok(())
     }
 
     /// Recursively computes any unmaterialized dead external dependency groups into
-    /// `ephemeral_tensors`.
+    /// `scratch`'s tensors.
     fn materialize_dead_deps(
         &self,
+        background: &Background,
         group_root: usize,
         visited: &mut BTreeSet<usize>,
         visiting: &mut BTreeSet<usize>,
-        ephemeral_storage: &mut Vec<Arc<Storage>>,
-        pending_fills: &mut Vec<platform::Event<platform::Recording>>,
-        ephemeral_tensors: &mut HashMap<usize, Tensor>,
+        scratch: &mut Scratch,
     ) -> Result<(), String> {
         let deps = self.external_pending_deps_const(group_root);
         for dep in deps {
-            if self.buffers[dep].cell.get().is_some() || ephemeral_tensors.contains_key(&dep) {
+            if self.buffers[dep].cell.get().is_some() || scratch.tensors.contains_key(&dep) {
                 continue;
             }
             let dep_root = self.find_const(dep);
@@ -658,25 +681,17 @@ impl DerivedGraph {
                 continue;
             }
             visiting.insert(dep_root);
-            self.materialize_dead_deps(
-                dep_root,
-                visited,
-                visiting,
-                ephemeral_storage,
-                pending_fills,
-                ephemeral_tensors,
-            )?;
+            self.materialize_dead_deps(background, dep_root, visited, visiting, scratch)?;
             visiting.remove(&dep_root);
 
             let dep_group = self.groups[dep_root]
                 .as_ref()
                 .ok_or_else(|| "missing dead dependency group".to_owned())?;
             for &member in &dep_group.members {
-                let tensor = self.alloc_ephemeral(member, ephemeral_storage, pending_fills)?;
-                ephemeral_tensors.insert(member, tensor);
+                self.alloc_ephemeral(background, member, scratch)?;
             }
             for (_, step) in &dep_group.steps {
-                self.execute_step(step, ephemeral_tensors)?;
+                self.execute_step(step, &scratch.tensors)?;
             }
         }
         Ok(())
@@ -685,15 +700,18 @@ impl DerivedGraph {
     /// Allocates zero-initialized transient device storage for a dead intermediate buffer during
     /// a cache-miss replay (`load_model_weights` enters a 0-byte `ops::Context` region, so
     /// temporary scratch allocates directly via `Storage::linear` rather than `ops::empty`).
+    ///
+    /// The tensor is bound in `scratch` under `buf_id`, and the storage and zero fill it takes
+    /// are kept there until the replay ends.
     fn alloc_ephemeral(
         &self,
+        background: &Background,
         buf_id: usize,
-        storages: &mut Vec<Arc<Storage>>,
-        pending_fills: &mut Vec<platform::Event<platform::Recording>>,
-    ) -> Result<Tensor, String> {
+        scratch: &mut Scratch,
+    ) -> Result<(), String> {
         let buf = &self.buffers[buf_id];
         let shape = Shape::from(buf.shape.clone());
-        match ops::compute::device() {
+        let tensor = match ops::compute::device() {
             Ok(Some(device)) => {
                 let elem = ops::abi::bytes(buf.dtype).ok_or_else(|| {
                     format!(
@@ -705,7 +723,7 @@ impl DerivedGraph {
                     .elem_count()
                     .checked_mul(elem)
                     .ok_or_else(|| format!("derived temporary {:?} overflows", buf.shape))?;
-                let storage = Storage::linear(device, bytes.max(1))
+                let storage = Storage::linear(background, device, bytes.max(1))
                     .map_err(|error| format!("allocating derived temporary: {error}"))?;
                 if bytes > 0 {
                     // Reuse the active execution stream so zeroing is ordered ahead of the
@@ -719,7 +737,7 @@ impl DerivedGraph {
                         .map_err(|error| format!("slicing derived temporary lease: {error}"))?;
                     let event = platform::fill_u8(&zeroed, 0, &stream)
                         .map_err(|error| format!("zeroing derived temporary: {error}"))?;
-                    pending_fills.push(event);
+                    scratch.fills.push(event);
                 }
                 let tensor = ops::retained(
                     &storage.lease(),
@@ -728,14 +746,16 @@ impl DerivedGraph {
                     &ops::cuda(device.0 as usize),
                 )
                 .map_err(|error| error.to_string())?;
-                storages.push(storage);
-                Ok(tensor)
+                scratch.storage.push(storage);
+                tensor
             }
-            Ok(None) => ops::meta_tensor(shape, buf.dtype).map_err(|error| error.to_string()),
+            Ok(None) => ops::meta_tensor(shape, buf.dtype).map_err(|error| error.to_string())?,
             Err(_) => {
-                Tensor::zeros(shape, buf.dtype, &Device::Cpu).map_err(|error| error.to_string())
+                Tensor::zeros(shape, buf.dtype, &Device::Cpu).map_err(|error| error.to_string())?
             }
-        }
+        };
+        scratch.tensors.insert(buf_id, tensor);
+        Ok(())
     }
 
     /// Executes one recorded `Step` against `local` (the writable/ephemeral buffers of this

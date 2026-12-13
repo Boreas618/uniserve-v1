@@ -85,6 +85,7 @@ fn table(held: u32) -> CacheTable {
     CacheTable {
         segments: (0..3).map(segment).collect(),
         held,
+        mapped: held,
     }
 }
 
@@ -180,51 +181,57 @@ fn the_segments_that_fit_are_the_fewest_any_rank_a_peer_s_included_has_room_for(
 
 #[test]
 fn segments_created_on_ranks_whose_tables_disagree_are_refused_and_given_back() {
-    const GROUP: GroupId = GroupId(0);
-    // Two peers of a single arena that hold no segment create as many as asked; one of them
-    // holds one more than asked once asked for one.
-    let created = |behind: bool| {
-        move |operation: &DataOperation| match operation {
-            DataOperation::DualLayout { .. } => OperatedReply::DualLayout(None),
-            DataOperation::SegmentTables { .. } => OperatedReply::Tables(vec![Some(table(0))]),
-            DataOperation::CreateSegments { to: Some(to), .. } => {
-                let held = if behind && *to == 1 { 2 } else { *to };
-                OperatedReply::Tables(vec![Some(table(held))])
+    platform::background::run(platform::Admission::Immediate, |background| {
+        const GROUP: GroupId = GroupId(0);
+        // Two peers of a single arena that hold no segment create as many as asked; one of them
+        // holds one more than asked once asked for one.
+        let created = |behind: bool| {
+            move |operation: &DataOperation| match operation {
+                DataOperation::DualLayout { .. } => OperatedReply::DualLayout(None),
+                DataOperation::SegmentTables { .. } => OperatedReply::Tables(vec![Some(table(0))]),
+                DataOperation::CreateSegments { to: Some(to), .. } => {
+                    let held = if behind && *to == 1 { 2 } else { *to };
+                    OperatedReply::Tables(vec![Some(table(held))])
+                }
+                DataOperation::ReleaseSegments { .. } => OperatedReply::Devices(Vec::new()),
+                other => panic!("the peer was sent {other:?}"),
             }
-            DataOperation::ReleaseSegments { .. } => OperatedReply::Devices(Vec::new()),
-            other => panic!("the peer was sent {other:?}"),
+        };
+
+        let operated = over(
+            vec![
+                peer(1, vec![GROUP], created(false)),
+                peer(2, vec![GROUP], created(true)),
+            ],
+            |binding| {
+                // Tables that agree are every rank's, in rank order.
+                let tables = binding
+                    .create_segments(background, &[GROUP], 0, Some(2))
+                    .unwrap();
+                assert_eq!(tables, [Some(table(2)), Some(table(2))]);
+
+                // The head grants a segment only once every rank that maps the region holds it.
+                let refused = binding
+                    .create_segments(background, &[GROUP], 0, Some(1))
+                    .unwrap_err();
+                assert!(
+                    refused.to_string().contains("different segment tables"),
+                    "{refused}"
+                );
+            },
+        );
+
+        // Each peer gives back what the refused create made, down to the segments held before it.
+        let given_back = DataOperation::ReleaseSegments {
+            groups: vec![GROUP],
+            region: 0,
+            from: 0,
+            bounded_mapped: Some(0),
+        };
+        for peer in &operated {
+            assert_eq!(peer.last(), Some(&given_back), "{peer:?}");
         }
-    };
-
-    let operated = over(
-        vec![
-            peer(1, vec![GROUP], created(false)),
-            peer(2, vec![GROUP], created(true)),
-        ],
-        |binding| {
-            // Tables that agree are every rank's, in rank order.
-            let tables = binding.create_segments(&[GROUP], 0, Some(2)).unwrap();
-            assert_eq!(tables, [Some(table(2)), Some(table(2))]);
-
-            // The head grants a segment only once every rank that maps the region holds it.
-            let refused = binding.create_segments(&[GROUP], 0, Some(1)).unwrap_err();
-            assert!(
-                refused.to_string().contains("different segment tables"),
-                "{refused}"
-            );
-        },
-    );
-
-    // Each peer gives back what the refused create made, down to the segments held before it.
-    let given_back = DataOperation::ReleaseSegments {
-        groups: vec![GROUP],
-        region: 0,
-        from: 0,
-        bounded_mapped: Some(0),
-    };
-    for peer in &operated {
-        assert_eq!(peer.last(), Some(&given_back), "{peer:?}");
-    }
+    });
 }
 
 /// A peer rank's arena of three segments: it holds the first `held` and has room for those
@@ -258,57 +265,70 @@ fn arena(held: u32, room: u32) -> impl Fn(&DataOperation) -> OperatedReply + Sen
 /// back what it cannot hold. Their tables then agree, so the head grants again.
 #[test]
 fn ranks_that_hold_different_segments_hold_the_same_after_a_grow() {
-    const GROUP: GroupId = GroupId(0);
+    platform::background::run(platform::Admission::Immediate, |background| {
+        const GROUP: GroupId = GroupId(0);
 
-    // One rank is one segment behind; both have room for every segment. A round of one
-    // segment past the most any rank holds brings both to all three.
-    over(
-        vec![
-            peer(1, vec![GROUP], arena(1, 3)),
-            peer(2, vec![GROUP], arena(2, 3)),
-        ],
-        |binding| {
-            let tables = binding.grow_segments(&[GROUP], 0, Some(1)).unwrap();
-            assert_eq!(tables, Some(vec![Some(table(3)), Some(table(3))]));
+        // One rank is one segment behind; both have room for every segment. A round of one
+        // segment past the most any rank holds brings both to all three.
+        over(
+            vec![
+                peer(1, vec![GROUP], arena(1, 3)),
+                peer(2, vec![GROUP], arena(2, 3)),
+            ],
+            |binding| {
+                let tables = binding
+                    .grow_segments(background, &[GROUP], 0, Some(1))
+                    .unwrap();
+                assert_eq!(tables, Some(vec![Some(table(3)), Some(table(3))]));
 
-            // Ranks that hold every segment they have room for create none.
-            assert_eq!(binding.grow_segments(&[GROUP], 0, Some(1)).unwrap(), None);
-        },
-    );
+                // Ranks that hold every segment they have room for create none.
+                assert_eq!(
+                    binding
+                        .grow_segments(background, &[GROUP], 0, Some(1))
+                        .unwrap(),
+                    None
+                );
+            },
+        );
 
-    // The rank behind has no room for the segment the other holds past it: the rank ahead
-    // gives it back.
-    over(
-        vec![
-            peer(1, vec![GROUP], arena(1, 1)),
-            peer(2, vec![GROUP], arena(2, 3)),
-        ],
-        |binding| {
-            let tables = binding.grow_segments(&[GROUP], 0, None).unwrap();
-            assert_eq!(tables, Some(vec![Some(table(1)), Some(table(1))]));
-        },
-    );
+        // The rank behind has no room for the segment the other holds past it: the rank ahead
+        // gives it back.
+        over(
+            vec![
+                peer(1, vec![GROUP], arena(1, 1)),
+                peer(2, vec![GROUP], arena(2, 3)),
+            ],
+            |binding| {
+                let tables = binding
+                    .grow_segments(background, &[GROUP], 0, None)
+                    .unwrap();
+                assert_eq!(tables, Some(vec![Some(table(1)), Some(table(1))]));
+            },
+        );
+    });
 }
 
 #[test]
 fn a_sleep_releases_every_peer_s_segments() {
-    // A peer's ranks suspend their graph pools and give every segment back.
-    let sleeping = |operation: &DataOperation| match operation {
-        DataOperation::Sleep => OperatedReply::Tables(vec![Some(table(0))]),
-        other => panic!("the peer was sent {other:?}"),
-    };
+    platform::background::run(platform::Admission::Immediate, |background| {
+        // A peer's ranks suspend their graph pools and give every segment back.
+        let sleeping = |operation: &DataOperation| match operation {
+            DataOperation::Sleep => OperatedReply::Tables(vec![Some(table(0))]),
+            other => panic!("the peer was sent {other:?}"),
+        };
 
-    let operated = over(
-        vec![
-            peer(1, vec![GroupId(0)], sleeping),
-            peer(2, vec![GroupId(1)], sleeping),
-        ],
-        |binding| {
-            let tables = binding.sleep().unwrap();
-            assert_eq!(tables, [Some(table(0)), Some(table(0))]);
-        },
-    );
-    assert_eq!(operated, [[DataOperation::Sleep], [DataOperation::Sleep]]);
+        let operated = over(
+            vec![
+                peer(1, vec![GroupId(0)], sleeping),
+                peer(2, vec![GroupId(1)], sleeping),
+            ],
+            |binding| {
+                let tables = binding.sleep(background).unwrap();
+                assert_eq!(tables, [Some(table(0)), Some(table(0))]);
+            },
+        );
+        assert_eq!(operated, [[DataOperation::Sleep], [DataOperation::Sleep]]);
+    });
 }
 
 #[test]
@@ -338,17 +358,20 @@ fn one_set_of_weights_has_one_identity_whatever_loads_it() {
 /// target's settle reserves every peer's warm process the same way.
 #[test]
 fn an_opening_without_the_session_head_restores_and_reserves_nothing() {
-    const GROUP: GroupId = GroupId(0);
-    let operated = over(
-        vec![peer(1, vec![GROUP], |operation| match operation {
-            DataOperation::RestoreGraphs | DataOperation::ReserveServing => OperatedReply::Unit,
-            other => panic!("the peer was sent {other:?}"),
-        })],
-        |binding| {
-            crate::process::updates::epoch::promote(&[], None, binding, false).unwrap();
-        },
-    );
-    assert_eq!(operated, [Vec::<DataOperation>::new()]);
+    platform::background::run(platform::Admission::Immediate, |background| {
+        const GROUP: GroupId = GroupId(0);
+        let operated = over(
+            vec![peer(1, vec![GROUP], |operation| match operation {
+                DataOperation::RestoreGraphs | DataOperation::ReserveServing => OperatedReply::Unit,
+                other => panic!("the peer was sent {other:?}"),
+            })],
+            |binding| {
+                crate::process::updates::epoch::promote(background, &[], None, binding, false)
+                    .unwrap();
+            },
+        );
+        assert_eq!(operated, [Vec::<DataOperation>::new()]);
+    });
 }
 
 #[test]
@@ -389,26 +412,28 @@ fn ledger_unaccounted_step_ignores_overcounting_narrowing_and_catches_real_leaks
 
 #[test]
 fn settle_process_all_propagates_to_remote_peers() {
-    let settling = |operation: &DataOperation| match operation {
-        DataOperation::SettleProcess => OperatedReply::Unit,
-        other => panic!("unexpected peer operation: {other:?}"),
-    };
-    let operated = over(
-        vec![
-            peer(1, vec![GroupId(0)], settling),
-            peer(2, vec![GroupId(1)], settling),
-        ],
-        |binding| {
-            binding.settle_process_all().unwrap();
-        },
-    );
-    assert_eq!(
-        operated,
-        [
-            [DataOperation::SettleProcess],
-            [DataOperation::SettleProcess]
-        ]
-    );
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let settling = |operation: &DataOperation| match operation {
+            DataOperation::SettleProcess => OperatedReply::Unit,
+            other => panic!("unexpected peer operation: {other:?}"),
+        };
+        let operated = over(
+            vec![
+                peer(1, vec![GroupId(0)], settling),
+                peer(2, vec![GroupId(1)], settling),
+            ],
+            |binding| {
+                binding.settle_process_all(background).unwrap();
+            },
+        );
+        assert_eq!(
+            operated,
+            [
+                [DataOperation::SettleProcess],
+                [DataOperation::SettleProcess]
+            ]
+        );
+    });
 }
 
 #[test]
@@ -776,55 +801,69 @@ fn fitting_step_chunks_picks_the_lowest_unmapped_chunks_that_fit_with_or_without
 /// those chunks, and succeeds once every one of them did.
 #[test]
 fn map_step_chunks_asks_the_peers_of_the_groups_to_map_those_chunks() {
-    let mapped = |operation: &DataOperation| {
-        assert!(matches!(operation, DataOperation::MapStepChunks { .. }));
-        OperatedReply::Unit
-    };
-    let operated = over(
-        vec![
-            peer(1, vec![GroupId(0)], mapped),
-            peer(3, vec![GroupId(1)], mapped),
-            peer(5, vec![GroupId(1)], mapped),
-        ],
-        |binding| binding.map_step_chunks(&[GroupId(1)], &[3, 6]).unwrap(),
-    );
-    let asked = DataOperation::MapStepChunks {
-        groups: vec![GroupId(1)],
-        chunks: vec![3, 6],
-    };
-    assert_eq!(operated, [vec![], vec![asked.clone()], vec![asked]]);
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let mapped = |operation: &DataOperation| {
+            assert!(matches!(operation, DataOperation::MapStepChunks { .. }));
+            OperatedReply::Unit
+        };
+        let operated = over(
+            vec![
+                peer(1, vec![GroupId(0)], mapped),
+                peer(3, vec![GroupId(1)], mapped),
+                peer(5, vec![GroupId(1)], mapped),
+            ],
+            |binding| {
+                binding
+                    .map_step_chunks(background, &[GroupId(1)], &[3, 6])
+                    .unwrap();
+            },
+        );
+        let asked = DataOperation::MapStepChunks {
+            groups: vec![GroupId(1)],
+            chunks: vec![3, 6],
+        };
+        assert_eq!(operated, [vec![], vec![asked.clone()], vec![asked]]);
+    });
 }
 
 /// Releasing step-page chunks asks exactly the peers holding ranks of the groups named, and
 /// answers with the devices each of them freed memory on and the most bytes freed on one device.
 #[test]
 fn release_step_chunks_asks_the_peers_of_the_groups_and_joins_freed_devices() {
-    let released_reply = |devices: Vec<u32>, bytes: u64| {
-        move |operation: &DataOperation| {
-            assert!(matches!(operation, DataOperation::ReleaseStepChunks { .. }));
-            OperatedReply::StepReleased {
-                devices: devices.clone(),
-                bytes,
+    platform::background::run(platform::Admission::Immediate, |background| {
+        let released_reply = |devices: Vec<u32>, bytes: u64| {
+            move |operation: &DataOperation| {
+                assert!(matches!(operation, DataOperation::ReleaseStepChunks { .. }));
+                OperatedReply::StepReleased {
+                    devices: devices.clone(),
+                    bytes,
+                }
             }
-        }
-    };
-    let mut out = None;
-    let operated = over(
-        vec![
-            peer(1, vec![GroupId(0)], released_reply(vec![0, 1], 3 << 20)),
-            peer(3, vec![GroupId(1)], released_reply(vec![2, 3], 5 << 20)),
-            peer(5, vec![GroupId(0)], released_reply(vec![4], 4 << 20)),
-        ],
-        |binding| out = Some(binding.release_step_chunks(&[GroupId(0)], &[2, 5]).unwrap()),
-    );
-    let asked = DataOperation::ReleaseStepChunks {
-        groups: vec![GroupId(0)],
-        chunks: vec![2, 5],
-    };
-    assert_eq!(operated, [vec![asked.clone()], vec![], vec![asked]]);
-    let (released, bytes) = out.unwrap();
-    assert_eq!(released, vec![(Some(1), vec![0, 1]), (Some(5), vec![4])]);
-    assert_eq!(bytes, 4 << 20);
+        };
+        let mut out = None;
+        let operated = over(
+            vec![
+                peer(1, vec![GroupId(0)], released_reply(vec![0, 1], 3 << 20)),
+                peer(3, vec![GroupId(1)], released_reply(vec![2, 3], 5 << 20)),
+                peer(5, vec![GroupId(0)], released_reply(vec![4], 4 << 20)),
+            ],
+            |binding| {
+                out = Some(
+                    binding
+                        .release_step_chunks(background, &[GroupId(0)], &[2, 5])
+                        .unwrap(),
+                );
+            },
+        );
+        let asked = DataOperation::ReleaseStepChunks {
+            groups: vec![GroupId(0)],
+            chunks: vec![2, 5],
+        };
+        assert_eq!(operated, [vec![asked.clone()], vec![], vec![asked]]);
+        let (released, bytes) = out.unwrap();
+        assert_eq!(released, vec![(Some(1), vec![0, 1]), (Some(5), vec![4])]);
+        assert_eq!(bytes, 4 << 20);
+    });
 }
 
 /// `release_free_slabs_on_runtime` returns parked free physical slabs in `SlabPool` back to the
@@ -832,54 +871,59 @@ fn release_step_chunks_asks_the_peers_of_the_groups_and_joins_freed_devices() {
 /// ordinals, and never revokes slabs held by live epoch `SlabLease`s.
 #[test]
 fn release_free_slabs_on_runtime_reclaims_parked_slabs_and_preserves_live_leases() {
-    use platform::runtime::{DeviceKind, DeviceRuntime, EpochId, MockRuntime, RuntimeConfig};
+    platform::background::run(platform::Admission::Immediate, |background| {
+        use platform::runtime::{DeviceKind, DeviceRuntime, EpochId, MockRuntime, RuntimeConfig};
 
-    let dev0 = DeviceId(0);
-    let dev1 = DeviceId(1);
-    let mib = 1usize << 20;
-    let slab = 64 * mib;
-    let slab_u64 = slab as u64;
-    let rt = MockRuntime::open_with_capacity(
-        DeviceKind::Cpu,
-        &RuntimeConfig {
-            devices: vec![dev0, dev1],
-            slab_bytes: Some(slab),
-            preallocate_bytes: vec![(dev0, 4 * slab), (dev1, 2 * slab)],
-        },
-        64 << 30,
-        2 * mib,
-    )
-    .expect("open MockRuntime");
+        let dev0 = DeviceId(0);
+        let dev1 = DeviceId(1);
+        let mib = 1usize << 20;
+        let slab = 64 * mib;
+        let slab_u64 = slab as u64;
+        let rt = MockRuntime::open_with_capacity(
+            background,
+            DeviceKind::Cpu,
+            &RuntimeConfig {
+                devices: vec![dev0, dev1],
+                slab_bytes: Some(slab),
+                preallocate_bytes: vec![(dev0, 4 * slab), (dev1, 2 * slab)],
+            },
+            64 << 30,
+            2 * mib,
+        )
+        .expect("open MockRuntime");
 
-    let pool = rt.slab_pool();
-    // Hold 1 live slab on dev0; 3 slabs (192 MiB) stay parked free on dev0, 2 (128 MiB) on dev1.
-    let live_lease = pool
-        .acquire_slabs(EpochId(1), dev0, 1)
-        .expect("acquire live slab");
-    assert_eq!(pool.stats(dev0).free_bytes, 3 * slab_u64);
-    assert_eq!(pool.stats(dev1).free_bytes, 2 * slab_u64);
+        let pool = rt.slab_pool();
+        // Hold 1 live slab on dev0; 3 slabs (192 MiB) stay parked free on dev0, 2 (128 MiB) on
+        // dev1.
+        let live_lease = pool
+            .acquire_slabs(background, EpochId(1), dev0, 1)
+            .expect("acquire live slab");
+        assert_eq!(pool.stats(dev0).free_bytes, 3 * slab_u64);
+        assert_eq!(pool.stats(dev1).free_bytes, 2 * slab_u64);
 
-    // Bounded release of 100 MiB on duplicated `[dev0, dev0]` releases 2 slabs (128 MiB) once,
-    // leaving 1 free slab + 1 active lease on dev0 and touching nothing on dev1.
-    let bounded = segments::release_free_slabs_on_runtime(&rt, &[dev0, dev0], 100 * (mib as u64));
-    assert_eq!(bounded, 2 * slab_u64);
-    assert_eq!(pool.stats(dev0).free_bytes, slab_u64);
-    assert_eq!(pool.epoch_bytes(EpochId(1), dev0), slab_u64);
-    assert_eq!(pool.stats(dev1).free_bytes, 2 * slab_u64);
+        // Bounded release of 100 MiB on duplicated `[dev0, dev0]` releases 2 slabs (128 MiB) once,
+        // leaving 1 free slab + 1 active lease on dev0 and touching nothing on dev1.
+        let bounded =
+            segments::release_free_slabs_on_runtime(&rt, &[dev0, dev0], 100 * (mib as u64));
+        assert_eq!(bounded, 2 * slab_u64);
+        assert_eq!(pool.stats(dev0).free_bytes, slab_u64);
+        assert_eq!(pool.epoch_bytes(EpochId(1), dev0), slab_u64);
+        assert_eq!(pool.stats(dev1).free_bytes, 2 * slab_u64);
 
-    // Unbounded release (`u64::MAX`) drains all remaining parked slabs across both devices while
-    // preserving the live lease.
-    let all = segments::release_free_slabs_on_runtime(&rt, &[dev0, dev1], u64::MAX);
-    assert_eq!(all, 3 * slab_u64);
-    assert_eq!(pool.stats(dev0).free_bytes, 0);
-    assert_eq!(pool.stats(dev1).free_bytes, 0);
-    assert_eq!(pool.epoch_bytes(EpochId(1), dev0), slab_u64);
+        // Unbounded release (`u64::MAX`) drains all remaining parked slabs across both devices
+        // while preserving the live lease.
+        let all = segments::release_free_slabs_on_runtime(&rt, &[dev0, dev1], u64::MAX);
+        assert_eq!(all, 3 * slab_u64);
+        assert_eq!(pool.stats(dev0).free_bytes, 0);
+        assert_eq!(pool.stats(dev1).free_bytes, 0);
+        assert_eq!(pool.epoch_bytes(EpochId(1), dev0), slab_u64);
 
-    // Zero target releases nothing.
-    drop(live_lease);
-    assert_eq!(pool.stats(dev0).free_bytes, slab_u64);
-    assert_eq!(segments::release_free_slabs_on_runtime(&rt, &[dev0], 0), 0);
-    assert_eq!(pool.stats(dev0).free_bytes, slab_u64);
+        // Zero target releases nothing.
+        drop(live_lease);
+        assert_eq!(pool.stats(dev0).free_bytes, slab_u64);
+        assert_eq!(segments::release_free_slabs_on_runtime(&rt, &[dev0], 0), 0);
+        assert_eq!(pool.stats(dev0).free_bytes, slab_u64);
+    });
 }
 
 /// The step-page chunks of a group are those every rank of it maps, wherever the ranks lie: a
@@ -956,109 +1000,126 @@ fn step_chunks_are_those_every_rank_of_the_groups_maps() {
 ///    vice-versa), the fatal partial-unmap error always wins.
 #[test]
 fn run_serialized_rank_ops_serializes_concurrent_multi_rank_ops_and_preserves_partial_unmap() {
-    use std::sync::Barrier;
+    platform::background::run(platform::Admission::Immediate, |background| {
+        use std::sync::Barrier;
 
-    let gate0 = Arc::new(Mutex::new(()));
-    let gate1 = Arc::new(Mutex::new(()));
+        let gate0 = Arc::new(Mutex::new(()));
+        let gate1 = Arc::new(Mutex::new(()));
 
-    // 1. Intra-operation parallelism: both ranks execute concurrently inside one call (verified
-    //    via a 2-party `Barrier` that would deadlock under sequential execution).
-    let intra = Arc::new(Barrier::new(2));
-    let parallel_res = segments::run_serialized_rank_ops(
-        vec![(0usize, Arc::clone(&gate0)), (1usize, Arc::clone(&gate1))],
-        |(_, gate)| Arc::clone(gate),
-        |(rank, _)| {
-            intra.wait();
-            Ok(rank)
-        },
-    )
-    .expect("single multi-rank op runs ranks concurrently");
-    assert_eq!(parallel_res, vec![0, 1]);
+        // 1. Intra-operation parallelism: both ranks execute concurrently inside one call (verified
+        //    via a 2-party `Barrier` that would deadlock under sequential execution).
+        let intra = Arc::new(Barrier::new(2));
+        let parallel_res = segments::run_serialized_rank_ops(
+            background,
+            vec![(0usize, Arc::clone(&gate0)), (1usize, Arc::clone(&gate1))],
+            |(_, gate)| Arc::clone(gate),
+            |_, (rank, _)| {
+                intra.wait();
+                Ok(rank)
+            },
+        )
+        .expect("single multi-rank op runs ranks concurrently");
+        assert_eq!(parallel_res, vec![0, 1]);
 
-    // 2. Cross-operation atomicity: 64 rounds of two concurrent non-commutative ops (`'A'` and
-    //    `'B'`) racing across 2 ranks MUST apply in the identical order on both ranks every time.
-    for round in 0..64 {
-        let log0 = Arc::new(Mutex::new(Vec::<char>::new()));
-        let log1 = Arc::new(Mutex::new(Vec::<char>::new()));
-        let start = Arc::new(Barrier::new(2));
+        // 2. Cross-operation atomicity: 64 rounds of two concurrent non-commutative ops (`'A'` and
+        //    `'B'`) racing across 2 ranks MUST apply in the identical order on both ranks every
+        //    time.
+        for round in 0..64 {
+            let log0 = Arc::new(Mutex::new(Vec::<char>::new()));
+            let log1 = Arc::new(Mutex::new(Vec::<char>::new()));
+            let start = Arc::new(Barrier::new(2));
 
-        let g0_a = Arc::clone(&gate0);
-        let g1_a = Arc::clone(&gate1);
-        let l0_a = Arc::clone(&log0);
-        let l1_a = Arc::clone(&log1);
-        let s_a = Arc::clone(&start);
-        let t_a = std::thread::spawn(move || {
-            s_a.wait();
-            segments::run_serialized_rank_ops(
-                vec![(0usize, g0_a, l0_a), (1usize, g1_a, l1_a)],
-                |(_, gate, _)| Arc::clone(gate),
-                |(_, _, log)| {
-                    log.lock().unwrap().push('A');
-                    Ok(())
+            let g0_a = Arc::clone(&gate0);
+            let g1_a = Arc::clone(&gate1);
+            let l0_a = Arc::clone(&log0);
+            let l1_a = Arc::clone(&log1);
+            let s_a = Arc::clone(&start);
+            let t_a = platform::background::spawn(
+                std::thread::Builder::new(),
+                platform::Admission::Immediate,
+                move |background| {
+                    s_a.wait();
+                    segments::run_serialized_rank_ops(
+                        background,
+                        vec![(0usize, g0_a, l0_a), (1usize, g1_a, l1_a)],
+                        |(_, gate, _)| Arc::clone(gate),
+                        |_, (_, _, log)| {
+                            log.lock().unwrap().push('A');
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
                 },
             )
-            .unwrap();
-        });
+            .expect("the operating system starts a thread");
 
-        let g0_b = Arc::clone(&gate0);
-        let g1_b = Arc::clone(&gate1);
-        let l0_b = Arc::clone(&log0);
-        let l1_b = Arc::clone(&log1);
-        let s_b = Arc::clone(&start);
-        let t_b = std::thread::spawn(move || {
-            s_b.wait();
-            segments::run_serialized_rank_ops(
-                vec![(0usize, g0_b, l0_b), (1usize, g1_b, l1_b)],
-                |(_, gate, _)| Arc::clone(gate),
-                |(_, _, log)| {
-                    log.lock().unwrap().push('B');
-                    Ok(())
+            let g0_b = Arc::clone(&gate0);
+            let g1_b = Arc::clone(&gate1);
+            let l0_b = Arc::clone(&log0);
+            let l1_b = Arc::clone(&log1);
+            let s_b = Arc::clone(&start);
+            let t_b = platform::background::spawn(
+                std::thread::Builder::new(),
+                platform::Admission::Immediate,
+                move |background| {
+                    s_b.wait();
+                    segments::run_serialized_rank_ops(
+                        background,
+                        vec![(0usize, g0_b, l0_b), (1usize, g1_b, l1_b)],
+                        |(_, gate, _)| Arc::clone(gate),
+                        |_, (_, _, log)| {
+                            log.lock().unwrap().push('B');
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
                 },
             )
-            .unwrap();
-        });
+            .expect("the operating system starts a thread");
 
-        t_a.join().unwrap();
-        t_b.join().unwrap();
+            t_a.join().unwrap();
+            t_b.join().unwrap();
 
-        let seq0 = log0.lock().unwrap().clone();
-        let seq1 = log1.lock().unwrap().clone();
-        assert_eq!(seq0.len(), 2);
-        assert_eq!(
-            seq0, seq1,
-            "round {round}: concurrent dual-pool ops diverged across ranks ({seq0:?} vs {seq1:?})"
+            let seq0 = log0.lock().unwrap().clone();
+            let seq1 = log1.lock().unwrap().clone();
+            assert_eq!(seq0.len(), 2);
+            assert_eq!(
+                seq0, seq1,
+                "round {round}: concurrent dual-pool ops diverged across ranks ({seq0:?} vs {seq1:?})"
+            );
+        }
+
+        // 3. Fatal PartialUnmap overrides an earlier non-fatal error regardless of rank order.
+        let partial_err = || {
+            Error::Cuda(platform::Error::PartialUnmap {
+                detached: 1,
+                partial: 1,
+                cause: Box::new(platform::Error::Driver {
+                    call: "cuMemUnmap",
+                    code: 1,
+                    name: "CUDA_ERROR_INVALID_VALUE",
+                    message: "injected partial unmap",
+                }),
+            })
+        };
+        let rank1_fatal = segments::run_serialized_rank_ops(
+            background,
+            vec![(0usize, Arc::clone(&gate0)), (1usize, Arc::clone(&gate1))],
+            |(_, gate)| Arc::clone(gate),
+            |_, (rank, _)| -> Result<()> {
+                if rank == 0 {
+                    Err(Error::Invalid("rank 0 non-fatal timeout".into()))
+                } else {
+                    Err(partial_err())
+                }
+            },
+        )
+        .expect_err("must fail with rank 1 fatal error");
+        assert!(
+            rank1_fatal.is_partial_unmap(),
+            "rank 0 non-fatal error must not mask rank 1 PartialUnmap: {rank1_fatal}"
         );
-    }
-
-    // 3. Fatal PartialUnmap overrides an earlier non-fatal error regardless of rank order.
-    let partial_err = || {
-        Error::Cuda(platform::Error::PartialUnmap {
-            detached: 1,
-            partial: 1,
-            cause: Box::new(platform::Error::Driver {
-                call: "cuMemUnmap",
-                code: 1,
-                name: "CUDA_ERROR_INVALID_VALUE",
-                message: "injected partial unmap",
-            }),
-        })
-    };
-    let rank1_fatal = segments::run_serialized_rank_ops(
-        vec![(0usize, Arc::clone(&gate0)), (1usize, Arc::clone(&gate1))],
-        |(_, gate)| Arc::clone(gate),
-        |(rank, _)| -> Result<()> {
-            if rank == 0 {
-                Err(Error::Invalid("rank 0 non-fatal timeout".into()))
-            } else {
-                Err(partial_err())
-            }
-        },
-    )
-    .expect_err("must fail with rank 1 fatal error");
-    assert!(
-        rank1_fatal.is_partial_unmap(),
-        "rank 0 non-fatal error must not mask rank 1 PartialUnmap: {rank1_fatal}"
-    );
+    });
 }
 
 /// Regression for `#2211` P0-3a & P0-3c:
@@ -1068,100 +1129,102 @@ fn run_serialized_rank_ops_serializes_concurrent_multi_rank_ops_and_preserves_pa
 ///   partial-unmap fault to `Error::Invariant` or a non-fatal error.
 #[test]
 fn cross_host_and_rollback_errors_preserve_fatal_partial_unmap_over_non_fatal() {
-    use crate::executor::messages::MainProcessResponseError;
+    platform::background::run(platform::Admission::Immediate, |background| {
+        use crate::executor::messages::MainProcessResponseError;
 
-    let partial = || {
-        Error::Cuda(platform::Error::PartialUnmap {
-            detached: 1,
-            partial: 0,
-            cause: Box::new(platform::Error::Driver {
-                call: "cuMemUnmap",
-                code: 1,
-                name: "CUDA_ERROR_INVALID_VALUE",
-                message: "injected cuMemUnmap failure",
-            }),
-        })
-    };
+        let partial = || {
+            Error::Cuda(platform::Error::PartialUnmap {
+                detached: 1,
+                partial: 0,
+                cause: Box::new(platform::Error::Driver {
+                    call: "cuMemUnmap",
+                    code: 1,
+                    name: "CUDA_ERROR_INVALID_VALUE",
+                    message: "injected cuMemUnmap failure",
+                }),
+            })
+        };
 
-    // 1. `mesh::both`: non-fatal local + fatal peer => fatal wins; fatal local + non-fatal peer
-    //    => fatal wins.
-    let err = mesh::both::<(), ()>(
-        Err(Error::Invalid("local timeout".into())),
-        Err(Error::Fatal("peer partial unmap".into())),
-    )
-    .unwrap_err();
-    assert!(err.is_partial_unmap(), "both() masked peer Fatal: {err}");
-
-    let err = mesh::both::<(), ()>(Err(partial()), Err(Error::Invalid("peer timeout".into())))
+        // 1. `mesh::both`: non-fatal local + fatal peer => fatal wins; fatal local + non-fatal peer
+        //    => fatal wins.
+        let err = mesh::both::<(), ()>(
+            Err(Error::Invalid("local timeout".into())),
+            Err(Error::Fatal("peer partial unmap".into())),
+        )
         .unwrap_err();
-    assert!(
-        err.is_partial_unmap(),
-        "both() masked local PartialUnmap: {err}"
-    );
+        assert!(err.is_partial_unmap(), "both() masked peer Fatal: {err}");
 
-    // 2. `crate::error::rollback_error` preserves `Error::Fatal` when primary or undo is fatal.
-    let fatal_rb = crate::error::rollback_error(true, "rollback also failed".into());
-    assert!(fatal_rb.is_partial_unmap());
-    let nonfatal_rb = crate::error::rollback_error(false, "non-fatal rollback".into());
-    assert!(!nonfatal_rb.is_partial_unmap());
+        let err = mesh::both::<(), ()>(Err(partial()), Err(Error::Invalid("peer timeout".into())))
+            .unwrap_err();
+        assert!(
+            err.is_partial_unmap(),
+            "both() masked local PartialUnmap: {err}"
+        );
 
-    // 3. `mesh::collect_replies` over real TCP peer links: Peer 1 returns a non-fatal error while
-    //    Peer 2 returns `MainProcessResponseError::fatal(...)` -> fatal MUST win.
-    let spawn_err_peer = |rank: u32, resp_err: MainProcessResponseError| -> Peer {
-        let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
-        let address = listener.endpoint().to_string();
-        let thread = std::thread::spawn(move || {
-            let mut channel = register(&address, rank, 1, LONG).unwrap();
-            let mut operated = Vec::new();
-            loop {
-                let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
-                    continue;
-                };
-                match request {
-                    MainProcessRequest::Data { operation } => {
-                        operated.push(operation);
-                        channel
-                            .deliver(&FromPeer {
-                                id,
-                                response: MainProcessResponse::failed_error(
-                                    resp_err.clone(),
-                                    &[],
-                                    0,
-                                ),
-                            })
-                            .unwrap();
+        // 2. `crate::error::rollback_error` preserves `Error::Fatal` when primary or undo is fatal.
+        let fatal_rb = crate::error::rollback_error(true, "rollback also failed".into());
+        assert!(fatal_rb.is_partial_unmap());
+        let nonfatal_rb = crate::error::rollback_error(false, "non-fatal rollback".into());
+        assert!(!nonfatal_rb.is_partial_unmap());
+
+        // 3. `mesh::collect_replies` over real TCP peer links: Peer 1 returns a non-fatal error
+        //    while Peer 2 returns `MainProcessResponseError::fatal(...)` -> fatal MUST win.
+        let spawn_err_peer = |rank: u32, resp_err: MainProcessResponseError| -> Peer {
+            let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+            let address = listener.endpoint().to_string();
+            let thread = std::thread::spawn(move || {
+                let mut channel = register(&address, rank, 1, LONG).unwrap();
+                let mut operated = Vec::new();
+                loop {
+                    let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                        continue;
+                    };
+                    match request {
+                        MainProcessRequest::Data { operation } => {
+                            operated.push(operation);
+                            channel
+                                .deliver(&FromPeer {
+                                    id,
+                                    response: MainProcessResponse::failed_error(
+                                        resp_err.clone(),
+                                        &[],
+                                        0,
+                                    ),
+                                })
+                                .unwrap();
+                        }
+                        MainProcessRequest::Close => return operated,
+                        other => panic!("unexpected peer request: {other:?}"),
                     }
-                    MainProcessRequest::Close => return operated,
-                    other => panic!("unexpected peer request: {other:?}"),
                 }
-            }
-        });
-        let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
-        let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
-        ((vec![GroupId(0)], remote), thread)
-    };
+            });
+            let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+            let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+            ((vec![GroupId(0)], remote), thread)
+        };
 
-    let _ = over(
-        vec![
-            spawn_err_peer(
-                1,
-                MainProcessResponseError::non_fatal("peer 1 non-fatal quota refusal"),
-            ),
-            spawn_err_peer(
-                2,
-                MainProcessResponseError::fatal("peer 2 partial VMM unmap divergence"),
-            ),
-        ],
-        |binding| {
-            let err = binding
-                .release_step_chunks(&[GroupId(0)], &[0])
-                .expect_err("peer 2 fatal error must surface");
-            assert!(
-                err.is_partial_unmap(),
-                "peer 1 non-fatal error must not mask peer 2 fatal PartialUnmap: {err}"
-            );
-        },
-    );
+        let _ = over(
+            vec![
+                spawn_err_peer(
+                    1,
+                    MainProcessResponseError::non_fatal("peer 1 non-fatal quota refusal"),
+                ),
+                spawn_err_peer(
+                    2,
+                    MainProcessResponseError::fatal("peer 2 partial VMM unmap divergence"),
+                ),
+            ],
+            |binding| {
+                let err = binding
+                    .release_step_chunks(background, &[GroupId(0)], &[0])
+                    .expect_err("peer 2 fatal error must surface");
+                assert!(
+                    err.is_partial_unmap(),
+                    "peer 1 non-fatal error must not mask peer 2 fatal PartialUnmap: {err}"
+                );
+            },
+        );
+    });
 }
 
 /// A peer link that can return either `Operated` or `Error` responses per operation.
@@ -1281,197 +1344,215 @@ fn suspend_and_restore_graphs_roll_back_succeeded_peers_and_preserve_flag_on_spl
 
 #[test]
 fn map_free_and_park_dual_segments_roll_back_succeeded_peers_on_split_failure_or_disagreement() {
-    const G0: GroupId = GroupId(0);
+    platform::background::run(platform::Admission::Immediate, |background| {
+        const G0: GroupId = GroupId(0);
 
-    // 1. `map_free_segments`: Peer 1 maps 2 segments, Peer 2 fails -> Peer 1 rolled back via
-    //    `ParkDualSegments { count: 2 }`.
-    let operated = over(
-        vec![
-            peer_fallible(1, vec![G0], |op| match op {
-                DataOperation::MapFreeSegments { .. } => Ok(OperatedReply::MappedFree {
-                    pool: Some((64, 32, 0, 16)),
-                    mapped: 2,
+        // 1. `map_free_segments`: Peer 1 maps 2 segments, Peer 2 fails -> Peer 1 rolled back via
+        //    `ParkDualSegments { count: 2 }`.
+        let operated = over(
+            vec![
+                peer_fallible(1, vec![G0], |op| match op {
+                    DataOperation::MapFreeSegments { .. } => Ok(OperatedReply::MappedFree {
+                        pool: Some((64, 32, 0, 16)),
+                        mapped: 2,
+                    }),
+                    DataOperation::ParkDualSegments { .. } => {
+                        Ok(OperatedReply::DualPool(Some((64, 0, 32, 16))))
+                    }
+                    other => panic!("unexpected op on peer 1: {other:?}"),
                 }),
-                DataOperation::ParkDualSegments { .. } => {
-                    Ok(OperatedReply::DualPool(Some((64, 0, 32, 16))))
-                }
-                other => panic!("unexpected op on peer 1: {other:?}"),
-            }),
-            peer_fallible(2, vec![G0], |op| match op {
-                DataOperation::MapFreeSegments { .. } => Err("peer 2 map_free failed".to_owned()),
-                other => panic!("unexpected op on peer 2: {other:?}"),
-            }),
-        ],
-        |binding| {
-            let err = binding.map_free_segments(&[G0], 0, 2).unwrap_err();
-            assert!(err.to_string().contains("peer 2 map_free failed"), "{err}");
-        },
-    );
-    assert_eq!(
-        operated[0],
-        vec![
-            DataOperation::MapFreeSegments {
-                groups: vec![G0],
-                region: 0,
-                count: 2,
+                peer_fallible(2, vec![G0], |op| match op {
+                    DataOperation::MapFreeSegments { .. } => {
+                        Err("peer 2 map_free failed".to_owned())
+                    }
+                    other => panic!("unexpected op on peer 2: {other:?}"),
+                }),
+            ],
+            |binding| {
+                let err = binding
+                    .map_free_segments(background, &[G0], 0, 2)
+                    .unwrap_err();
+                assert!(err.to_string().contains("peer 2 map_free failed"), "{err}");
             },
-            DataOperation::ParkDualSegments {
-                groups: vec![G0],
-                region: 0,
-                count: 2,
+        );
+        assert_eq!(
+            operated[0],
+            vec![
+                DataOperation::MapFreeSegments {
+                    groups: vec![G0],
+                    region: 0,
+                    count: 2,
+                },
+                DataOperation::ParkDualSegments {
+                    groups: vec![G0],
+                    region: 0,
+                    count: 2,
+                },
+            ]
+        );
+
+        // 2. `map_free_segments`: Peer 1 and Peer 2 both return `Ok` with disagreeing pool states
+        //    -> BOTH peers rolled back via `ParkDualSegments` for their exact mapped count.
+        let operated = over(
+            vec![
+                peer_fallible(1, vec![G0], |op| match op {
+                    DataOperation::MapFreeSegments { .. } => Ok(OperatedReply::MappedFree {
+                        pool: Some((64, 32, 0, 16)),
+                        mapped: 2,
+                    }),
+                    DataOperation::ParkDualSegments { .. } => {
+                        Ok(OperatedReply::DualPool(Some((64, 0, 32, 16))))
+                    }
+                    other => panic!("unexpected op on peer 1: {other:?}"),
+                }),
+                peer_fallible(2, vec![G0], |op| match op {
+                    DataOperation::MapFreeSegments { .. } => Ok(OperatedReply::MappedFree {
+                        pool: Some((48, 48, 0, 16)),
+                        mapped: 2,
+                    }),
+                    DataOperation::ParkDualSegments { .. } => {
+                        Ok(OperatedReply::DualPool(Some((48, 16, 32, 16))))
+                    }
+                    other => panic!("unexpected op on peer 2: {other:?}"),
+                }),
+            ],
+            |binding| {
+                let err = binding
+                    .map_free_segments(background, &[G0], 0, 2)
+                    .unwrap_err();
+                assert!(err.to_string().contains("hosts disagree"), "{err}");
             },
-        ]
-    );
+        );
+        assert_eq!(operated[0].len(), 2);
+        assert_eq!(operated[1].len(), 2);
+        assert!(matches!(
+            operated[0][1],
+            DataOperation::ParkDualSegments { count: 2, .. }
+        ));
+        assert!(matches!(
+            operated[1][1],
+            DataOperation::ParkDualSegments { count: 2, .. }
+        ));
 
-    // 2. `map_free_segments`: Peer 1 and Peer 2 both return `Ok` with disagreeing pool states ->
-    //    BOTH peers rolled back via `ParkDualSegments` for their exact mapped count.
-    let operated = over(
-        vec![
-            peer_fallible(1, vec![G0], |op| match op {
-                DataOperation::MapFreeSegments { .. } => Ok(OperatedReply::MappedFree {
-                    pool: Some((64, 32, 0, 16)),
-                    mapped: 2,
+        // 3. `map_free_segments` with `free_held == 0` (`mapped: 0`): Peer 1 maps 0, Peer 2 fails
+        //    -> Peer 1 MUST NOT receive any `ParkDualSegments` (must never park active segments).
+        let operated = over(
+            vec![
+                peer_fallible(1, vec![G0], |op| match op {
+                    DataOperation::MapFreeSegments { .. } => Ok(OperatedReply::MappedFree {
+                        pool: Some((64, 32, 0, 16)),
+                        mapped: 0,
+                    }),
+                    other => panic!("peer 1 with mapped=0 must not be rolled back: {other:?}"),
                 }),
-                DataOperation::ParkDualSegments { .. } => {
-                    Ok(OperatedReply::DualPool(Some((64, 0, 32, 16))))
-                }
-                other => panic!("unexpected op on peer 1: {other:?}"),
-            }),
-            peer_fallible(2, vec![G0], |op| match op {
-                DataOperation::MapFreeSegments { .. } => Ok(OperatedReply::MappedFree {
-                    pool: Some((48, 48, 0, 16)),
-                    mapped: 2,
+                peer_fallible(2, vec![G0], |op| match op {
+                    DataOperation::MapFreeSegments { .. } => {
+                        Err("peer 2 map_free failed".to_owned())
+                    }
+                    other => panic!("unexpected op on peer 2: {other:?}"),
                 }),
-                DataOperation::ParkDualSegments { .. } => {
-                    Ok(OperatedReply::DualPool(Some((48, 16, 32, 16))))
-                }
-                other => panic!("unexpected op on peer 2: {other:?}"),
-            }),
-        ],
-        |binding| {
-            let err = binding.map_free_segments(&[G0], 0, 2).unwrap_err();
-            assert!(err.to_string().contains("hosts disagree"), "{err}");
-        },
-    );
-    assert_eq!(operated[0].len(), 2);
-    assert_eq!(operated[1].len(), 2);
-    assert!(matches!(
-        operated[0][1],
-        DataOperation::ParkDualSegments { count: 2, .. }
-    ));
-    assert!(matches!(
-        operated[1][1],
-        DataOperation::ParkDualSegments { count: 2, .. }
-    ));
-
-    // 3. `map_free_segments` with `free_held == 0` (`mapped: 0`): Peer 1 maps 0, Peer 2 fails ->
-    //    Peer 1 MUST NOT receive any `ParkDualSegments` (must never park active segments).
-    let operated = over(
-        vec![
-            peer_fallible(1, vec![G0], |op| match op {
-                DataOperation::MapFreeSegments { .. } => Ok(OperatedReply::MappedFree {
-                    pool: Some((64, 32, 0, 16)),
-                    mapped: 0,
-                }),
-                other => panic!("peer 1 with mapped=0 must not be rolled back: {other:?}"),
-            }),
-            peer_fallible(2, vec![G0], |op| match op {
-                DataOperation::MapFreeSegments { .. } => Err("peer 2 map_free failed".to_owned()),
-                other => panic!("unexpected op on peer 2: {other:?}"),
-            }),
-        ],
-        |binding| {
-            let err = binding.map_free_segments(&[G0], 0, 3).unwrap_err();
-            assert!(err.to_string().contains("peer 2 map_free failed"), "{err}");
-        },
-    );
-    assert_eq!(
-        operated[0],
-        vec![DataOperation::MapFreeSegments {
-            groups: vec![G0],
-            region: 0,
-            count: 3,
-        }]
-    );
-
-    // 4. `map_free_segments` with `free_held == 1 < count == 3` (`mapped: 1`): Peer 2 fails ->
-    //    Peer 1 rolls back ONLY `count: 1`, never `count: 3`.
-    let operated = over(
-        vec![
-            peer_fallible(1, vec![G0], |op| match op {
-                DataOperation::MapFreeSegments { .. } => Ok(OperatedReply::MappedFree {
-                    pool: Some((64, 48, 0, 16)),
-                    mapped: 1,
-                }),
-                DataOperation::ParkDualSegments { count: 1, .. } => {
-                    Ok(OperatedReply::DualPool(Some((64, 32, 16, 16))))
-                }
-                other => panic!("unexpected op on peer 1: {other:?}"),
-            }),
-            peer_fallible(2, vec![G0], |op| match op {
-                DataOperation::MapFreeSegments { .. } => Err("peer 2 map_free failed".to_owned()),
-                other => panic!("unexpected op on peer 2: {other:?}"),
-            }),
-        ],
-        |binding| {
-            let err = binding.map_free_segments(&[G0], 0, 3).unwrap_err();
-            assert!(err.to_string().contains("peer 2 map_free failed"), "{err}");
-        },
-    );
-    assert_eq!(
-        operated[0],
-        vec![
-            DataOperation::MapFreeSegments {
+            ],
+            |binding| {
+                let err = binding
+                    .map_free_segments(background, &[G0], 0, 3)
+                    .unwrap_err();
+                assert!(err.to_string().contains("peer 2 map_free failed"), "{err}");
+            },
+        );
+        assert_eq!(
+            operated[0],
+            vec![DataOperation::MapFreeSegments {
                 groups: vec![G0],
                 region: 0,
                 count: 3,
-            },
-            DataOperation::ParkDualSegments {
-                groups: vec![G0],
-                region: 0,
-                count: 1,
-            },
-        ]
-    );
+            }]
+        );
 
-    // 5. `park_dual_segments`: Peer 1 succeeds, Peer 2 fails -> Peer 1 rolled back via exact
-    //    `UnparkDualSegments` (NOT owner-first `MapFreeSegments`).
-    let operated = over(
-        vec![
-            peer_fallible(1, vec![G0], |op| match op {
-                DataOperation::ParkDualSegments { .. } => {
-                    Ok(OperatedReply::DualPool(Some((32, 32, 32, 16))))
-                }
-                DataOperation::UnparkDualSegments { .. } => {
-                    Ok(OperatedReply::DualPool(Some((64, 32, 0, 16))))
-                }
-                other => panic!("unexpected op on peer 1: {other:?}"),
-            }),
-            peer_fallible(2, vec![G0], |op| match op {
-                DataOperation::ParkDualSegments { .. } => Err("peer 2 park failed".to_owned()),
-                other => panic!("unexpected op on peer 2: {other:?}"),
-            }),
-        ],
-        |binding| {
-            let err = binding.park_dual_segments(&[G0], 1, 2).unwrap_err();
-            assert!(err.to_string().contains("peer 2 park failed"), "{err}");
-        },
-    );
-    assert_eq!(
-        operated[0],
-        vec![
-            DataOperation::ParkDualSegments {
-                groups: vec![G0],
-                region: 1,
-                count: 2,
+        // 4. `map_free_segments` with `free_held == 1 < count == 3` (`mapped: 1`): Peer 2 fails ->
+        //    Peer 1 rolls back ONLY `count: 1`, never `count: 3`.
+        let operated = over(
+            vec![
+                peer_fallible(1, vec![G0], |op| match op {
+                    DataOperation::MapFreeSegments { .. } => Ok(OperatedReply::MappedFree {
+                        pool: Some((64, 48, 0, 16)),
+                        mapped: 1,
+                    }),
+                    DataOperation::ParkDualSegments { count: 1, .. } => {
+                        Ok(OperatedReply::DualPool(Some((64, 32, 16, 16))))
+                    }
+                    other => panic!("unexpected op on peer 1: {other:?}"),
+                }),
+                peer_fallible(2, vec![G0], |op| match op {
+                    DataOperation::MapFreeSegments { .. } => {
+                        Err("peer 2 map_free failed".to_owned())
+                    }
+                    other => panic!("unexpected op on peer 2: {other:?}"),
+                }),
+            ],
+            |binding| {
+                let err = binding
+                    .map_free_segments(background, &[G0], 0, 3)
+                    .unwrap_err();
+                assert!(err.to_string().contains("peer 2 map_free failed"), "{err}");
             },
-            DataOperation::UnparkDualSegments {
-                groups: vec![G0],
-                region: 1,
-                count: 2,
+        );
+        assert_eq!(
+            operated[0],
+            vec![
+                DataOperation::MapFreeSegments {
+                    groups: vec![G0],
+                    region: 0,
+                    count: 3,
+                },
+                DataOperation::ParkDualSegments {
+                    groups: vec![G0],
+                    region: 0,
+                    count: 1,
+                },
+            ]
+        );
+
+        // 5. `park_dual_segments`: Peer 1 succeeds, Peer 2 fails -> Peer 1 rolled back via exact
+        //    `UnparkDualSegments` (NOT owner-first `MapFreeSegments`).
+        let operated = over(
+            vec![
+                peer_fallible(1, vec![G0], |op| match op {
+                    DataOperation::ParkDualSegments { .. } => {
+                        Ok(OperatedReply::DualPool(Some((32, 32, 32, 16))))
+                    }
+                    DataOperation::UnparkDualSegments { .. } => {
+                        Ok(OperatedReply::DualPool(Some((64, 32, 0, 16))))
+                    }
+                    other => panic!("unexpected op on peer 1: {other:?}"),
+                }),
+                peer_fallible(2, vec![G0], |op| match op {
+                    DataOperation::ParkDualSegments { .. } => Err("peer 2 park failed".to_owned()),
+                    other => panic!("unexpected op on peer 2: {other:?}"),
+                }),
+            ],
+            |binding| {
+                let err = binding
+                    .park_dual_segments(background, &[G0], 1, 2)
+                    .unwrap_err();
+                assert!(err.to_string().contains("peer 2 park failed"), "{err}");
             },
-        ]
-    );
+        );
+        assert_eq!(
+            operated[0],
+            vec![
+                DataOperation::ParkDualSegments {
+                    groups: vec![G0],
+                    region: 1,
+                    count: 2,
+                },
+                DataOperation::UnparkDualSegments {
+                    groups: vec![G0],
+                    region: 1,
+                    count: 2,
+                },
+            ]
+        );
+    });
 }
 
 #[test]
@@ -1554,117 +1635,129 @@ fn mutable_layout(mapped: u32, owned: u32) -> crate::storage::pool::info::DualLa
 /// the scheduler's bound at those it mapped.
 #[test]
 fn a_create_refused_on_one_host_is_given_back_on_the_others() {
-    use crate::storage::pool::info::DualLayout;
+    platform::background::run(platform::Admission::Immediate, |background| {
+        use crate::storage::pool::info::DualLayout;
 
-    const GROUP: GroupId = GroupId(0);
-    // What a peer's ranks state before the create: their dual layout of the region (none for a
-    // single arena) and their segment table.
-    let stated = |operation: &DataOperation, layout: Option<DualLayout>, held: u32| match operation
-    {
-        DataOperation::DualLayout { .. } => Some(OperatedReply::DualLayout(layout)),
-        DataOperation::SegmentTables { .. } => Some(OperatedReply::Tables(vec![Some(table(held))])),
-        _ => None,
-    };
-    let refused = move |layout: Option<DualLayout>, held: u32| {
-        move |operation: &DataOperation| {
-            if let Some(reply) = stated(operation, layout.clone(), held) {
-                return Ok(reply);
-            }
-            match operation {
-                DataOperation::CreateSegments { .. } => {
-                    Err("the GPU's quota holds no segment".into())
+        const GROUP: GroupId = GroupId(0);
+        // What a peer's ranks state before the create: their dual layout of the region (none for a
+        // single arena) and their segment table.
+        let stated =
+            |operation: &DataOperation, layout: Option<DualLayout>, held: u32| match operation {
+                DataOperation::DualLayout { .. } => Some(OperatedReply::DualLayout(layout)),
+                DataOperation::SegmentTables { .. } => {
+                    Some(OperatedReply::Tables(vec![Some(table(held))]))
                 }
-                other => panic!("the refusing peer was sent {other:?}"),
-            }
-        }
-    };
-    let creating = move |layout: Option<DualLayout>, held: u32| {
-        move |operation: &DataOperation| {
-            if let Some(reply) = stated(operation, layout.clone(), held) {
-                return Ok(reply);
-            }
-            match operation {
-                DataOperation::CreateSegments { .. } => {
-                    Ok(OperatedReply::Tables(vec![Some(table(held + 1))]))
+                _ => None,
+            };
+        let refused = move |layout: Option<DualLayout>, held: u32| {
+            move |operation: &DataOperation| {
+                if let Some(reply) = stated(operation, layout.clone(), held) {
+                    return Ok(reply);
                 }
-                DataOperation::ReleaseSegments { .. } => Ok(OperatedReply::Devices(Vec::new())),
-                other => panic!("the creating peer was sent {other:?}"),
+                match operation {
+                    DataOperation::CreateSegments { .. } => {
+                        Err("the GPU's quota holds no segment".into())
+                    }
+                    other => panic!("the refusing peer was sent {other:?}"),
+                }
             }
-        }
-    };
-    let release = |from, bounded| DataOperation::ReleaseSegments {
-        groups: vec![GROUP],
-        region: 0,
-        from,
-        bounded_mapped: Some(bounded),
-    };
+        };
+        let creating = move |layout: Option<DualLayout>, held: u32| {
+            move |operation: &DataOperation| {
+                if let Some(reply) = stated(operation, layout.clone(), held) {
+                    return Ok(reply);
+                }
+                match operation {
+                    DataOperation::CreateSegments { .. } => {
+                        Ok(OperatedReply::Tables(vec![Some(table(held + 1))]))
+                    }
+                    DataOperation::ReleaseSegments { .. } => Ok(OperatedReply::Devices(Vec::new())),
+                    other => panic!("the creating peer was sent {other:?}"),
+                }
+            }
+        };
+        let release = |from, bounded| DataOperation::ReleaseSegments {
+            groups: vec![GROUP],
+            region: 0,
+            from,
+            bounded_mapped: Some(bounded),
+        };
 
-    // A single arena whose ranks hold one segment.
-    let operated = over(
-        vec![
-            peer_fallible(1, vec![GROUP], creating(None, 1)),
-            peer_fallible(2, vec![GROUP], refused(None, 1)),
-        ],
-        |binding| {
-            let error = binding.create_segments(&[GROUP], 0, Some(2)).unwrap_err();
-            assert!(error.to_string().contains("quota"), "{error}");
-            assert!(!error.is_partial_unmap(), "{error}");
-        },
-    );
-    assert_eq!(operated[0].last(), Some(&release(1, 1)));
-    assert!(
-        !operated[1]
-            .iter()
-            .any(|op| matches!(op, DataOperation::ReleaseSegments { .. })),
-        "the refusing peer created nothing and gives nothing back: {:?}",
-        operated[1]
-    );
+        // A single arena whose ranks hold one segment.
+        let operated = over(
+            vec![
+                peer_fallible(1, vec![GROUP], creating(None, 1)),
+                peer_fallible(2, vec![GROUP], refused(None, 1)),
+            ],
+            |binding| {
+                let error = binding
+                    .create_segments(background, &[GROUP], 0, Some(2))
+                    .unwrap_err();
+                assert!(error.to_string().contains("quota"), "{error}");
+                assert!(!error.is_partial_unmap(), "{error}");
+            },
+        );
+        assert_eq!(operated[0].last(), Some(&release(1, 1)));
+        assert!(
+            !operated[1]
+                .iter()
+                .any(|op| matches!(op, DataOperation::ReleaseSegments { .. })),
+            "the refusing peer created nothing and gives nothing back: {:?}",
+            operated[1]
+        );
 
-    // A dual-arena `Mutable` subregion that owns five segments and maps three of them.
-    let layout = Some(mutable_layout(3, 5));
-    let operated = over(
-        vec![
-            peer_fallible(1, vec![GROUP], creating(layout.clone(), 2)),
-            peer_fallible(2, vec![GROUP], refused(layout, 2)),
-        ],
-        |binding| {
-            binding.create_segments(&[GROUP], 0, Some(6)).unwrap_err();
-        },
-    );
-    assert_eq!(operated[0].last(), Some(&release(5, 3)));
+        // A dual-arena `Mutable` subregion that owns five segments and maps three of them.
+        let layout = Some(mutable_layout(3, 5));
+        let operated = over(
+            vec![
+                peer_fallible(1, vec![GROUP], creating(layout.clone(), 2)),
+                peer_fallible(2, vec![GROUP], refused(layout, 2)),
+            ],
+            |binding| {
+                binding
+                    .create_segments(background, &[GROUP], 0, Some(6))
+                    .unwrap_err();
+            },
+        );
+        assert_eq!(operated[0].last(), Some(&release(5, 3)));
+    });
 }
 
 /// A give-back that fails after a create refused elsewhere leaves the hosts' arenas different,
 /// which no later operation reconciles: the create's error is fatal, so the engine fails.
 #[test]
 fn a_failed_give_back_after_a_refused_create_is_fatal() {
-    const GROUP: GroupId = GroupId(0);
-    let held = || Ok(OperatedReply::Tables(vec![Some(table(1))]));
-    over(
-        vec![
-            peer_fallible(1, vec![GROUP], move |operation| match operation {
-                DataOperation::SegmentTables { .. } => held(),
-                DataOperation::DualLayout { .. } => Ok(OperatedReply::DualLayout(None)),
-                DataOperation::CreateSegments { .. } => {
-                    Ok(OperatedReply::Tables(vec![Some(table(2))]))
-                }
-                DataOperation::ReleaseSegments { .. } => Err("the unmap failed".into()),
-                other => panic!("the creating peer was sent {other:?}"),
-            }),
-            peer_fallible(2, vec![GROUP], move |operation| match operation {
-                DataOperation::SegmentTables { .. } => held(),
-                DataOperation::DualLayout { .. } => Ok(OperatedReply::DualLayout(None)),
-                DataOperation::CreateSegments { .. } => {
-                    Err("the GPU's quota holds no segment".into())
-                }
-                other => panic!("the refusing peer was sent {other:?}"),
-            }),
-        ],
-        |binding| {
-            let error = binding.create_segments(&[GROUP], 0, Some(2)).unwrap_err();
-            assert!(error.is_partial_unmap(), "{error}");
-        },
-    );
+    platform::background::run(platform::Admission::Immediate, |background| {
+        const GROUP: GroupId = GroupId(0);
+        let held = || Ok(OperatedReply::Tables(vec![Some(table(1))]));
+        over(
+            vec![
+                peer_fallible(1, vec![GROUP], move |operation| match operation {
+                    DataOperation::SegmentTables { .. } => held(),
+                    DataOperation::DualLayout { .. } => Ok(OperatedReply::DualLayout(None)),
+                    DataOperation::CreateSegments { .. } => {
+                        Ok(OperatedReply::Tables(vec![Some(table(2))]))
+                    }
+                    DataOperation::ReleaseSegments { .. } => Err("the unmap failed".into()),
+                    other => panic!("the creating peer was sent {other:?}"),
+                }),
+                peer_fallible(2, vec![GROUP], move |operation| match operation {
+                    DataOperation::SegmentTables { .. } => held(),
+                    DataOperation::DualLayout { .. } => Ok(OperatedReply::DualLayout(None)),
+                    DataOperation::CreateSegments { .. } => {
+                        Err("the GPU's quota holds no segment".into())
+                    }
+                    other => panic!("the refusing peer was sent {other:?}"),
+                }),
+            ],
+            |binding| {
+                let error = binding
+                    .create_segments(background, &[GROUP], 0, Some(2))
+                    .unwrap_err();
+                assert!(error.is_partial_unmap(), "{error}");
+            },
+        );
+    });
 }
 
 /// A snapshot of the dual arenas taken under the structural lock never sees another structural
@@ -1674,69 +1767,71 @@ fn a_failed_give_back_after_a_refused_create_is_fatal() {
 /// it after both did, and the hosts agree.
 #[test]
 fn a_snapshot_under_the_structural_lock_never_sees_a_change_half_applied_across_hosts() {
-    use std::sync::atomic::AtomicU32;
+    platform::background::run(platform::Admission::Immediate, |background| {
+        use std::sync::atomic::AtomicU32;
 
-    const GROUP: GroupId = GroupId(0);
-    let (applied_tx, applied_rx) = crossbeam_channel::bounded::<()>(1);
-    let (gate_tx, gate_rx) = crossbeam_channel::bounded::<()>(1);
+        const GROUP: GroupId = GroupId(0);
+        let (applied_tx, applied_rx) = crossbeam_channel::bounded::<()>(1);
+        let (gate_tx, gate_rx) = crossbeam_channel::bounded::<()>(1);
 
-    // Each peer maps four segments of the subregion until it parks one.
-    let arena = |applied: Option<crossbeam_channel::Sender<()>>,
-                 gate: Option<crossbeam_channel::Receiver<()>>| {
-        let mapped = AtomicU32::new(4);
-        move |operation: &DataOperation| match operation {
-            DataOperation::DualLayout { .. } => {
-                OperatedReply::DualLayout(Some(mutable_layout(mapped.load(Ordering::Acquire), 4)))
-            }
-            DataOperation::ParkDualSegments { count, .. } => {
-                if let Some(gate) = &gate {
-                    gate.recv().unwrap();
+        // Each peer maps four segments of the subregion until it parks one.
+        let arena = |applied: Option<crossbeam_channel::Sender<()>>,
+                     gate: Option<crossbeam_channel::Receiver<()>>| {
+            let mapped = AtomicU32::new(4);
+            move |operation: &DataOperation| match operation {
+                DataOperation::DualLayout { .. } => OperatedReply::DualLayout(Some(
+                    mutable_layout(mapped.load(Ordering::Acquire), 4),
+                )),
+                DataOperation::ParkDualSegments { count, .. } => {
+                    if let Some(gate) = &gate {
+                        gate.recv().unwrap();
+                    }
+                    let now = mapped.fetch_sub(*count, Ordering::AcqRel) - *count;
+                    if let Some(applied) = &applied {
+                        applied.send(()).unwrap();
+                    }
+                    OperatedReply::DualPool(Some((64, now * 16, 16, 16)))
                 }
-                let now = mapped.fetch_sub(*count, Ordering::AcqRel) - *count;
-                if let Some(applied) = &applied {
-                    applied.send(()).unwrap();
-                }
-                OperatedReply::DualPool(Some((64, now * 16, 16, 16)))
+                other => panic!("the peer was sent {other:?}"),
             }
-            other => panic!("the peer was sent {other:?}"),
-        }
-    };
+        };
 
-    over(
-        vec![
-            peer(1, vec![GROUP], arena(Some(applied_tx), None)),
-            peer(2, vec![GROUP], arena(None, Some(gate_rx))),
-        ],
-        |binding| {
-            std::thread::scope(|scope| {
-                let park = scope.spawn(|| {
-                    let _held = binding.restructuring();
-                    binding.park_dual_segments(&[GROUP], 0, 1)
+        over(
+            vec![
+                peer(1, vec![GROUP], arena(Some(applied_tx), None)),
+                peer(2, vec![GROUP], arena(None, Some(gate_rx))),
+            ],
+            |binding| {
+                std::thread::scope(|scope| {
+                    let park = background.spawn_in(scope, |background| {
+                        let _held = binding.restructuring();
+                        binding.park_dual_segments(background, &[GROUP], 0, 1)
+                    });
+
+                    // The first peer parked; the second waits for the gate.
+                    applied_rx.recv_timeout(LONG).unwrap();
+                    let (read_tx, read_rx) = crossbeam_channel::bounded(1);
+                    scope.spawn(move || {
+                        let _held = binding.restructuring();
+                        read_tx.send(binding.dual_layout(&[GROUP], 0)).unwrap();
+                    });
+
+                    // The read waits behind the park for as long as the second peer has not parked.
+                    assert!(
+                        read_rx
+                            .recv_timeout(std::time::Duration::from_millis(200))
+                            .is_err(),
+                        "a snapshot ran while a park held the structural lock"
+                    );
+                    gate_tx.send(()).unwrap();
+                    park.join().unwrap().unwrap();
+
+                    let layout = read_rx.recv_timeout(LONG).unwrap().unwrap();
+                    assert_eq!(layout, Some(mutable_layout(3, 4)));
                 });
-
-                // The first peer parked; the second waits for the gate.
-                applied_rx.recv_timeout(LONG).unwrap();
-                let (read_tx, read_rx) = crossbeam_channel::bounded(1);
-                scope.spawn(move || {
-                    let _held = binding.restructuring();
-                    read_tx.send(binding.dual_layout(&[GROUP], 0)).unwrap();
-                });
-
-                // The read waits behind the park for as long as the second peer has not parked.
-                assert!(
-                    read_rx
-                        .recv_timeout(std::time::Duration::from_millis(200))
-                        .is_err(),
-                    "a snapshot ran while a park held the structural lock"
-                );
-                gate_tx.send(()).unwrap();
-                park.join().unwrap().unwrap();
-
-                let layout = read_rx.recv_timeout(LONG).unwrap().unwrap();
-                assert_eq!(layout, Some(mutable_layout(3, 4)));
-            });
-        },
-    );
+            },
+        );
+    });
 }
 
 /// An operation that holds the structural lock while a peer's link closes under its request
@@ -1790,127 +1885,137 @@ fn a_peer_link_that_closes_under_an_operation_releases_the_structural_lock() {
 /// give-back, the error is fatal and the engine fails.
 #[test]
 fn a_release_that_fails_on_one_host_is_created_again_on_the_others() {
-    use std::sync::atomic::AtomicU32;
+    platform::background::run(platform::Admission::Immediate, |background| {
+        use std::sync::atomic::AtomicU32;
 
-    const GROUP: GroupId = GroupId(0);
-    // A peer whose `Mutable` subregion owns and maps five segments until it releases one, and
-    // whose ranks map `recreated` segments once they create the released one again.
-    let releasing = |recreated: u32| {
-        let mapped = AtomicU32::new(5);
-        move |operation: &DataOperation| match operation {
+        const GROUP: GroupId = GroupId(0);
+        // A peer whose `Mutable` subregion owns and maps five segments until it releases one, and
+        // whose ranks map `recreated` segments once they create the released one again.
+        let releasing = |recreated: u32| {
+            let mapped = AtomicU32::new(5);
+            move |operation: &DataOperation| match operation {
+                DataOperation::DualLayout { .. } => {
+                    let mapped = mapped.load(Ordering::Acquire);
+                    Ok(OperatedReply::DualLayout(Some(mutable_layout(
+                        mapped, mapped,
+                    ))))
+                }
+                DataOperation::ReleaseSegments { .. } => {
+                    mapped.store(4, Ordering::Release);
+                    Ok(OperatedReply::Devices(vec![0]))
+                }
+                DataOperation::CreateSegments { .. } => {
+                    mapped.store(recreated, Ordering::Release);
+                    Ok(OperatedReply::Tables(vec![Some(table(3))]))
+                }
+                other => panic!("the releasing peer was sent {other:?}"),
+            }
+        };
+        // A peer whose worker fails the release, leaving its five segments.
+        let failing = |operation: &DataOperation| match operation {
             DataOperation::DualLayout { .. } => {
-                let mapped = mapped.load(Ordering::Acquire);
-                Ok(OperatedReply::DualLayout(Some(mutable_layout(
-                    mapped, mapped,
-                ))))
+                Ok(OperatedReply::DualLayout(Some(mutable_layout(5, 5))))
             }
             DataOperation::ReleaseSegments { .. } => {
-                mapped.store(4, Ordering::Release);
-                Ok(OperatedReply::Devices(vec![0]))
+                Err("cuEventSynchronize failed with CUDA_ERROR_CAPTURED_EVENT".into())
             }
-            DataOperation::CreateSegments { .. } => {
-                mapped.store(recreated, Ordering::Release);
-                Ok(OperatedReply::Tables(vec![Some(table(3))]))
-            }
-            other => panic!("the releasing peer was sent {other:?}"),
-        }
-    };
-    // A peer whose worker fails the release, leaving its five segments.
-    let failing = |operation: &DataOperation| match operation {
-        DataOperation::DualLayout { .. } => {
-            Ok(OperatedReply::DualLayout(Some(mutable_layout(5, 5))))
-        }
-        DataOperation::ReleaseSegments { .. } => {
-            Err("cuEventSynchronize failed with CUDA_ERROR_CAPTURED_EVENT".into())
-        }
-        other => panic!("the failing peer was sent {other:?}"),
-    };
+            other => panic!("the failing peer was sent {other:?}"),
+        };
 
-    let operated = over(
-        vec![
-            peer_fallible(1, vec![GROUP], releasing(5)),
-            peer_fallible(2, vec![GROUP], failing),
-        ],
-        |binding| {
-            let error = binding
-                .release_segments_bounded(&[GROUP], 0, 4, 4)
-                .unwrap_err();
-            assert!(error.to_string().contains("CAPTURED_EVENT"), "{error}");
-            assert!(!error.is_partial_unmap(), "{error}");
-        },
-    );
-    let recreate = DataOperation::CreateSegments {
-        groups: vec![GROUP],
-        region: 0,
-        to: Some(5),
-    };
-    assert!(operated[0].contains(&recreate), "{:?}", operated[0]);
+        let operated = over(
+            vec![
+                peer_fallible(1, vec![GROUP], releasing(5)),
+                peer_fallible(2, vec![GROUP], failing),
+            ],
+            |binding| {
+                let error = binding
+                    .release_segments_bounded(background, &[GROUP], 0, 4, 4)
+                    .unwrap_err();
+                assert!(error.to_string().contains("CAPTURED_EVENT"), "{error}");
+                assert!(!error.is_partial_unmap(), "{error}");
+            },
+        );
+        let recreate = DataOperation::CreateSegments {
+            groups: vec![GROUP],
+            region: 0,
+            to: Some(5),
+        };
+        assert!(operated[0].contains(&recreate), "{:?}", operated[0]);
 
-    // The give-back maps one segment fewer than the failed host keeps: the hosts differ.
-    over(
-        vec![
-            peer_fallible(1, vec![GROUP], releasing(4)),
-            peer_fallible(2, vec![GROUP], failing),
-        ],
-        |binding| {
-            let error = binding
-                .release_segments_bounded(&[GROUP], 0, 4, 4)
-                .unwrap_err();
-            assert!(error.is_partial_unmap(), "{error}");
-        },
-    );
+        // The give-back maps one segment fewer than the failed host keeps: the hosts differ.
+        over(
+            vec![
+                peer_fallible(1, vec![GROUP], releasing(4)),
+                peer_fallible(2, vec![GROUP], failing),
+            ],
+            |binding| {
+                let error = binding
+                    .release_segments_bounded(background, &[GROUP], 0, 4, 4)
+                    .unwrap_err();
+                assert!(error.is_partial_unmap(), "{error}");
+            },
+        );
+    });
 }
 
 /// An import that one host fails is undone on the hosts where it succeeded: they give back the
 /// imported segments past those every rank owned and mapped before it.
 #[test]
 fn an_import_that_fails_on_one_host_is_given_back_on_the_others() {
-    const GROUP: GroupId = GroupId(0);
-    let stated = |operation: &DataOperation| match operation {
-        DataOperation::DualLayout { .. } => Some(OperatedReply::DualLayout(None)),
-        DataOperation::SegmentTables { .. } => Some(OperatedReply::Tables(vec![Some(table(1))])),
-        _ => None,
-    };
+    platform::background::run(platform::Admission::Immediate, |background| {
+        const GROUP: GroupId = GroupId(0);
+        let stated = |operation: &DataOperation| match operation {
+            DataOperation::DualLayout { .. } => Some(OperatedReply::DualLayout(None)),
+            DataOperation::SegmentTables { .. } => {
+                Some(OperatedReply::Tables(vec![Some(table(1))]))
+            }
+            _ => None,
+        };
 
-    let operated = over(
-        vec![
-            peer_fallible(1, vec![GROUP], move |operation| {
-                if let Some(reply) = stated(operation) {
-                    return Ok(reply);
-                }
-                match operation {
-                    DataOperation::ImportSegments { .. } => {
-                        Ok(OperatedReply::Tables(vec![Some(table(3))]))
+        let operated = over(
+            vec![
+                peer_fallible(1, vec![GROUP], move |operation| {
+                    if let Some(reply) = stated(operation) {
+                        return Ok(reply);
                     }
-                    DataOperation::ReleaseSegments { .. } => Ok(OperatedReply::Devices(Vec::new())),
-                    other => panic!("the importing peer was sent {other:?}"),
-                }
-            }),
-            peer_fallible(2, vec![GROUP], move |operation| {
-                if let Some(reply) = stated(operation) {
-                    return Ok(reply);
-                }
-                match operation {
-                    DataOperation::ImportSegments { .. } => Err("the import failed".into()),
-                    other => panic!("the failing peer was sent {other:?}"),
-                }
-            }),
-        ],
-        |binding| {
-            let error = binding.import_segments(&[GROUP], 0, 3).unwrap_err();
-            assert!(error.to_string().contains("the import failed"), "{error}");
-            assert!(!error.is_partial_unmap(), "{error}");
-        },
-    );
-    assert_eq!(
-        operated[0].last(),
-        Some(&DataOperation::ReleaseSegments {
-            groups: vec![GROUP],
-            region: 0,
-            from: 1,
-            bounded_mapped: Some(1),
-        })
-    );
+                    match operation {
+                        DataOperation::ImportSegments { .. } => {
+                            Ok(OperatedReply::Tables(vec![Some(table(3))]))
+                        }
+                        DataOperation::ReleaseSegments { .. } => {
+                            Ok(OperatedReply::Devices(Vec::new()))
+                        }
+                        other => panic!("the importing peer was sent {other:?}"),
+                    }
+                }),
+                peer_fallible(2, vec![GROUP], move |operation| {
+                    if let Some(reply) = stated(operation) {
+                        return Ok(reply);
+                    }
+                    match operation {
+                        DataOperation::ImportSegments { .. } => Err("the import failed".into()),
+                        other => panic!("the failing peer was sent {other:?}"),
+                    }
+                }),
+            ],
+            |binding| {
+                let error = binding
+                    .import_segments(background, &[GROUP], 0, 3)
+                    .unwrap_err();
+                assert!(error.to_string().contains("the import failed"), "{error}");
+                assert!(!error.is_partial_unmap(), "{error}");
+            },
+        );
+        assert_eq!(
+            operated[0].last(),
+            Some(&DataOperation::ReleaseSegments {
+                groups: vec![GROUP],
+                region: 0,
+                from: 1,
+                bounded_mapped: Some(1),
+            })
+        );
+    });
 }
 
 /// A structural operation that succeeds on some hosts and fails on another, whose inverse this
@@ -1919,28 +2024,42 @@ fn an_import_that_fails_on_one_host_is_given_back_on_the_others() {
 /// fatal, so the engine fails.
 #[test]
 fn a_split_operation_without_an_inverse_is_fatal() {
-    const GROUP: GroupId = GroupId(0);
-    let pool = || OperatedReply::DualPool(Some((64, 32, 16, 16)));
-    let split = |operation: fn(&WeightBinding) -> Result<()>| {
-        over(
-            vec![
-                peer_fallible(1, vec![GROUP], move |op| match op {
-                    DataOperation::SetDualRwDemand { .. } => Ok(OperatedReply::Unit),
-                    DataOperation::Sleep => Ok(OperatedReply::Tables(vec![Some(table(0))])),
-                    _ => Ok(pool()),
-                }),
-                peer_fallible(2, vec![GROUP], |_| Err("the device call failed".into())),
-            ],
-            |binding| {
-                let error = operation(binding).unwrap_err();
-                assert!(error.is_partial_unmap(), "{error}");
-            },
-        );
-    };
+    platform::background::run(platform::Admission::Immediate, |background| {
+        const GROUP: GroupId = GroupId(0);
+        let pool = || OperatedReply::DualPool(Some((64, 32, 16, 16)));
+        let split = |operation: fn(&Background, &WeightBinding) -> Result<()>| {
+            over(
+                vec![
+                    peer_fallible(1, vec![GROUP], move |op| match op {
+                        DataOperation::SetDualRwDemand { .. } => Ok(OperatedReply::Unit),
+                        DataOperation::Sleep => Ok(OperatedReply::Tables(vec![Some(table(0))])),
+                        _ => Ok(pool()),
+                    }),
+                    peer_fallible(2, vec![GROUP], |_| Err("the device call failed".into())),
+                ],
+                |binding| {
+                    let error = operation(background, binding).unwrap_err();
+                    assert!(error.is_partial_unmap(), "{error}");
+                },
+            );
+        };
 
-    split(|binding| binding.migrate_dual_segments(&[GROUP], 0, 1).map(drop));
-    split(|binding| binding.premap_dual_buffers(&[GROUP], 0).map(drop));
-    split(|binding| binding.rehome_dual_segments(&[GROUP], 0).map(drop));
-    split(|binding| binding.set_dual_rw_demand(&[GROUP], 0, 3));
-    split(|binding| binding.sleep().map(drop));
+        split(|background, binding| {
+            binding
+                .migrate_dual_segments(background, &[GROUP], 0, 1)
+                .map(drop)
+        });
+        split(|background, binding| {
+            binding
+                .premap_dual_buffers(background, &[GROUP], 0)
+                .map(drop)
+        });
+        split(|background, binding| {
+            binding
+                .rehome_dual_segments(background, &[GROUP], 0)
+                .map(drop)
+        });
+        split(|_, binding| binding.set_dual_rw_demand(&[GROUP], 0, 3));
+        split(|background, binding| binding.sleep(background).map(drop));
+    });
 }

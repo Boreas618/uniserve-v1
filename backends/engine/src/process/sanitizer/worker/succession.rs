@@ -28,7 +28,7 @@ use super::replay::{
 };
 use super::session::Session;
 
-impl Session {
+impl Session<'_> {
     /// Reads an already-published calibrated Gen 0 `GoldenRef` baseline for this exact epoch
     /// identity (and optionally active `batch_digest`) across peers. Propagates Storage Server /
     /// I/O read failures as `Err(Failure)` rather than swallowing them into empty defaults.
@@ -228,6 +228,7 @@ impl Session {
         &mut self,
         peers: &Peers,
     ) -> std::result::Result<Duration, Failure> {
+        let background = self.background;
         if self.calibrated && self.calibration.rows > 0 {
             return Ok(Duration::ZERO);
         }
@@ -262,6 +263,7 @@ impl Session {
         let replayed = calibrate(&self.plan, &pinned_full, &further, |plan, forced, phase| {
             peers.check_cancelled()?;
             let results = run_replay_suites_with_forced(
+                background,
                 ranks.as_mut_slice(),
                 None,
                 plan,
@@ -348,6 +350,7 @@ impl Session {
         tolerance: f64,
         peers: &Peers,
     ) -> std::result::Result<Succession, Failure> {
+        let background = self.background;
         peers.check_cancelled()?;
         #[derive(Clone, Serialize, Deserialize)]
         enum LocalReference {
@@ -603,6 +606,7 @@ impl Session {
         let forced_results = if rerun {
             Some(
                 run_replay_suites(
+                    background,
                     &mut self.ranks,
                     None,
                     &self.plan.full,
@@ -902,7 +906,7 @@ where
     })
 }
 
-impl Session {
+impl Session<'_> {
     /// Judges this epoch against its predecessor's published reference when the predecessor
     /// speculated otherwise (`speculation`): the target's own model (`Session::golden`) replays
     /// the pinned batch in the predecessor's steps, a plan of the predecessor's speculation over
@@ -956,11 +960,11 @@ impl Session {
                 let required_pages = needs_wider_pages(&plan.pages, &session.plan.full.pages)
                     .then_some(plan.pages.as_slice());
                 build_remodeled_candidates(
+                    session.background,
                     &mut session.ranks,
                     &session.compiler,
                     (&plan.buckets, required_pages),
-                    PREDECESSOR_STEPS,
-                    (&sources, replay_options),
+                    (PREDECESSOR_STEPS, &sources, replay_options),
                     cancel,
                 )
             },
@@ -971,6 +975,7 @@ impl Session {
                     .map(|rank| rank.golden_outputs.is_some().then(|| forced.clone()))
                     .collect();
                 let results = run_replay_suites_with_forced(
+                    session.background,
                     &mut session.ranks,
                     Some(candidates.as_mut_slice()),
                     plan,
@@ -992,6 +997,7 @@ impl Session {
             },
             |session, candidates| {
                 release_candidates(
+                    session.background,
                     &session.ranks,
                     &session.compiler,
                     candidates,

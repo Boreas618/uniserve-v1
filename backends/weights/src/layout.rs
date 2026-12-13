@@ -8,8 +8,37 @@ use crate::store::{Layout, Rows, Tiles};
 
 /// Column tile width for [`Tiles::BlockMajorK`] packing.
 const BLOCK_MAJOR_K_COLS: usize = 64;
-/// Column tile width for [`Tiles::Swizzled`] 128x4 atom packing.
+/// Row tile height for [`Tiles::Swizzled`] / [`Tiles::SwizzledK`] 128x4 atom packing.
+const SWIZZLE_ROWS: usize = 128;
+/// Column tile width for [`Tiles::Swizzled`] / [`Tiles::SwizzledK`] 128x4 atom packing.
 const SWIZZLE_COLS: usize = 4;
+/// Elements per [`Tiles::Swizzled`] / [`Tiles::SwizzledK`] 128x4 atom.
+const SWIZZLE_ATOM_ELEMS: usize = SWIZZLE_ROWS * SWIZZLE_COLS;
+/// Subgroup row height inside a 128x4 swizzled atom.
+const SWIZZLE_SUBGROUP_ROWS: usize = 32;
+/// Elements per subgroup row inside a 128x4 swizzled atom.
+const SWIZZLE_ROW_STRIDE: usize = (SWIZZLE_ROWS / SWIZZLE_SUBGROUP_ROWS) * SWIZZLE_COLS;
+
+/// Returns the whole-byte element size of `dtype`, or an error naming `tensor` for packed types.
+pub(crate) fn whole_byte_size(tensor: &str, dtype: DType) -> Result<u64> {
+    ops::abi::bytes(dtype).ok_or_else(|| {
+        Error::weight(
+            tensor,
+            format!("{} has no whole-byte element size", ops::abi::name(dtype)),
+        )
+    })
+}
+
+/// Returns the whole-byte element width of `dtype` as `usize`, or an error naming `tensor`.
+pub(crate) fn whole_byte_width(tensor: &str, dtype: DType) -> Result<usize> {
+    let bytes = whole_byte_size(tensor, dtype)?;
+    usize::try_from(bytes).map_err(|_| {
+        Error::weight(
+            tensor,
+            format!("{} element size exceeds usize", ops::abi::name(dtype)),
+        )
+    })
+}
 
 /// Contiguous column run width shared by a tile packing.
 fn tile_width(tiles: Tiles, cols: usize) -> usize {
@@ -21,15 +50,15 @@ fn tile_width(tiles: Tiles, cols: usize) -> usize {
     }
 }
 
-/// Visits `(plain_row, held_row)` pairs for one matrix under `rows` and `direction`, unifying
-/// row iteration across [`convert_layout`] and [`layout_runs`].
-fn visit_row_pairs(
+/// Visits `(plain_row, held_row)` pairs for one matrix under `rows` and `direction`, propagating
+/// errors from `visit`.
+fn try_visit_row_pairs<E>(
     rows: Rows,
     stored_rows: usize,
     dest_rows: &[usize],
     direction: Direction,
-    mut visit: impl FnMut(usize, usize) -> Result<()>,
-) -> Result<()> {
+    mut visit: impl FnMut(usize, usize) -> std::result::Result<(), E>,
+) -> std::result::Result<(), E> {
     match rows {
         Rows::Expanded { block } => {
             let block = block as usize;
@@ -53,6 +82,26 @@ fn visit_row_pairs(
         }
     }
     Ok(())
+}
+
+/// Infallible row-pair visitor sharing [`try_visit_row_pairs`] without discarding any `Result`.
+fn visit_row_pairs(
+    rows: Rows,
+    stored_rows: usize,
+    dest_rows: &[usize],
+    direction: Direction,
+    mut visit: impl FnMut(usize, usize),
+) {
+    let Ok(()) = try_visit_row_pairs::<std::convert::Infallible>(
+        rows,
+        stored_rows,
+        dest_rows,
+        direction,
+        |plain_r, held_r| {
+            visit(plain_r, held_r);
+            Ok(())
+        },
+    );
 }
 
 /// Validates that logical extents `shape` satisfy all divisibility and rank invariants required
@@ -247,7 +296,7 @@ fn convert_layout(
     // position and its held one. Expanded rows replicate each stored row `block` times on arrange
     // and recover the first copy on canonicalization.
     let convert_matrix = |source: &[u8], target: &mut [u8]| {
-        let _ = visit_row_pairs(
+        visit_row_pairs(
             layout.rows,
             stored_rows,
             &dest_rows,
@@ -264,7 +313,6 @@ fn convert_layout(
                     };
                     target[to..to + run].copy_from_slice(&source[from..from + run]);
                 }
-                Ok(())
             },
         );
     };
@@ -450,7 +498,7 @@ fn layout_runs(
         .ok_or_else(|| Error::weight("", "gather input byte size overflow"))?;
     let mut index = vec![Runs::ZERO; length];
     let dest_rows = held_rows(layout.rows, rows);
-    visit_row_pairs(
+    try_visit_row_pairs::<Error>(
         layout.rows,
         stored_rows,
         &dest_rows,
@@ -519,16 +567,21 @@ fn held_rows(order: Rows, rows: usize) -> Vec<usize> {
 fn held_position(tiles: Tiles, rows: usize, cols: usize, row: usize, c: usize) -> usize {
     match tiles {
         Tiles::RowMajor => row * cols + c,
-        // `[cols / 64, rows, 64]`.
-        Tiles::BlockMajorK => (c / 64 * rows + row) * 64 + c % 64,
+        // `[cols / BLOCK_MAJOR_K_COLS, rows, BLOCK_MAJOR_K_COLS]`.
+        Tiles::BlockMajorK => {
+            (c / BLOCK_MAJOR_K_COLS * rows + row) * BLOCK_MAJOR_K_COLS + c % BLOCK_MAJOR_K_COLS
+        }
         // The 128x4 atom over columns padded to 4 ([`Tiles::Swizzled`]).
         Tiles::Swizzled | Tiles::SwizzledK => {
             let tile = if tiles == Tiles::SwizzledK {
-                (c / 4) * rows.div_ceil(128) + row / 128
+                (c / SWIZZLE_COLS) * rows.div_ceil(SWIZZLE_ROWS) + row / SWIZZLE_ROWS
             } else {
-                (row / 128) * cols.div_ceil(4) + c / 4
+                (row / SWIZZLE_ROWS) * cols.div_ceil(SWIZZLE_COLS) + c / SWIZZLE_COLS
             };
-            tile * 512 + (row % 32) * 16 + ((row % 128) / 32) * 4 + c % 4
+            tile * SWIZZLE_ATOM_ELEMS
+                + (row % SWIZZLE_SUBGROUP_ROWS) * SWIZZLE_ROW_STRIDE
+                + ((row % SWIZZLE_ROWS) / SWIZZLE_SUBGROUP_ROWS) * SWIZZLE_COLS
+                + c % SWIZZLE_COLS
         }
         Tiles::Blocked {
             rows: m,
@@ -627,17 +680,10 @@ pub fn convert(from: DType, to: DType, bytes: &[u8], tensor: &str) -> Result<Vec
         return Ok(bytes.to_vec());
     }
 
-    let width = |dtype: DType| {
-        ops::abi::bytes(dtype)
-            .and_then(|bytes| usize::try_from(bytes).ok())
-            .ok_or_else(|| {
-                Error::weight(
-                    tensor,
-                    format!("{} has no whole-byte element", ops::abi::name(dtype)),
-                )
-            })
-    };
-    let (source_bytes, target_bytes) = (width(from)?, width(to)?);
+    let (source_bytes, target_bytes) = (
+        whole_byte_width(tensor, from)?,
+        whole_byte_width(tensor, to)?,
+    );
     if !bytes.len().is_multiple_of(source_bytes) {
         return Err(Error::weight(
             tensor,

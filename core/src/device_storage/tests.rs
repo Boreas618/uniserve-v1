@@ -191,7 +191,7 @@ fn quota_counts_the_size_the_allocator_observed() {
     let quota = m.quota(1, 0);
     assert_eq!(
         quota,
-        Quota {
+        QuotaUsage {
             limit: Some(100),
             storages: 70,
             reservations: Some(20),
@@ -1498,7 +1498,7 @@ fn calibrate_enforces_whole_gpu_room_beside_deployment_quotas() {
     ));
     assert_eq!(m.device(0).usage(), Some(140));
 
-    // Quota is checked before device room: deployment 1 asking for 10 bytes exceeds both its
+    // QuotaUsage is checked before device room: deployment 1 asking for 10 bytes exceeds both its
     // 100-byte quota and (if larger) the GPU room, and gets `QuotaExceeded`.
     let err = allocate(&mut m, 10, 0, 20, 20).expect_err("past quota and device");
     assert_eq!(

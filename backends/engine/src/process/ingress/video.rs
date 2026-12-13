@@ -179,8 +179,13 @@ pub(crate) fn serves(config: &proto::config::EngineConfig) -> bool {
 /// A stated size that is not `WxH`.
 pub(crate) fn served(
     config: &proto::config::EngineConfig,
-    max_model_len: u32,
+    max_model_len: Option<u32>,
 ) -> Result<ProcessorLimits, String> {
+    let max_model_len = max_model_len.ok_or_else(|| {
+        "model context length (`max_model_len`) is not configured and could not be read from \
+         checkpoint config.json"
+            .to_owned()
+    })?;
     let video = &config.video;
     let sizes = video
         .sizes
@@ -222,17 +227,20 @@ pub(crate) fn served(
 /// when the daemon states nothing.
 pub(crate) fn capabilities(
     daemon: Vec<u8>,
-    (processors, max_model_len): (&Processors, u32),
+    (processors, max_model_len): (&Processors, Option<u32>),
     modules: &Modules,
     config: &proto::config::EngineConfig,
 ) -> Vec<u8> {
     if !serves(config) {
         return daemon;
     }
+    let Some(max_model_len) = max_model_len else {
+        return daemon;
+    };
     let Ok(Value::Object(mut stated)) = serde_json::from_slice::<Value>(&daemon) else {
         return daemon;
     };
-    let model = served(config, max_model_len)
+    let model = served(config, Some(max_model_len))
         .ok()
         .and_then(|served| processors.capabilities(modules, &served))
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
@@ -888,7 +896,7 @@ mod tests {
         second.blocks = [("text_encoder".to_owned(), BlockConfig::parallel(vec![0]))].into();
         config.parallel.worker_groups.push(second);
 
-        let served = served(&config, 4096).unwrap();
+        let served = served(&config, Some(4096)).unwrap();
         assert_eq!(served.sizes, [(1344, 768)]);
         assert_eq!(served.text_capacities, [1024, 4096]);
         assert_eq!(served.max_seconds, Some(5.0));

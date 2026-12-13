@@ -108,7 +108,7 @@ pub(crate) trait Transport: Send + Sync + 'static {
     fn region(registration: &Self::Registration) -> Self::Region;
 
     /// Narrows a local [`Self::Region`] to `[offset, offset + bytes)`.
-    fn slice_region(region: Self::Region, offset: u64, bytes: u64) -> Self::Region;
+    fn slice_region(region: Self::Region, offset: u64, bytes: u64) -> Result<Self::Region, String>;
 
     /// Encodes a local [`Self::Region`] as a wire protocol [`Registration`].
     fn protocol_registration(region: Self::Region, end: LinkEnd, bytes: u64) -> Registration;
@@ -204,12 +204,27 @@ impl Transport for nixl::Agent {
         registration.region()
     }
 
-    fn slice_region(region: Self::Region, offset: u64, bytes: u64) -> Self::Region {
-        nixl::Region {
-            address: region.address + offset,
-            len: bytes as usize,
-            ..region
+    fn slice_region(region: Self::Region, offset: u64, bytes: u64) -> Result<Self::Region, String> {
+        let address = region
+            .address
+            .checked_add(offset)
+            .ok_or_else(|| "NIXL region slice address overflows u64".to_owned())?;
+        let len = usize::try_from(bytes)
+            .map_err(|_| "NIXL region slice byte length overflows usize".to_owned())?;
+        let end = offset
+            .checked_add(bytes)
+            .ok_or_else(|| "NIXL region slice range overflows u64".to_owned())?;
+        if end > region.len as u64 {
+            return Err(format!(
+                "NIXL region slice [{offset}, {end}) exceeds registered region of {} bytes",
+                region.len
+            ));
         }
+        Ok(nixl::Region {
+            address,
+            len,
+            ..region
+        })
     }
 
     fn protocol_registration(region: Self::Region, end: LinkEnd, _bytes: u64) -> Registration {
@@ -306,8 +321,14 @@ impl Transport for mooncake::Engine {
         registration.address()
     }
 
-    fn slice_region(region: Self::Region, offset: u64, _bytes: u64) -> Self::Region {
-        region + offset
+    fn slice_region(
+        region: Self::Region,
+        offset: u64,
+        _bytes: u64,
+    ) -> Result<Self::Region, String> {
+        region
+            .checked_add(offset)
+            .ok_or_else(|| "Mooncake region slice address overflows u64".to_owned())
     }
 
     fn protocol_registration(region: Self::Region, end: LinkEnd, bytes: u64) -> Registration {
@@ -545,15 +566,16 @@ pub(crate) enum RegionHandle {
 }
 
 impl RegionHandle {
-    /// Narrows the region to `[offset, offset + bytes)`.
-    pub(crate) fn slice(self, offset: u64, bytes: u64) -> Self {
+    /// Narrows the region to `[offset, offset + bytes)` with overflow and bounds checks.
+    pub(crate) fn slice(self, offset: u64, bytes: u64) -> Result<Self, String> {
         match self {
-            Self::Nixl(region) => Self::Nixl(<nixl::Agent as Transport>::slice_region(
-                region, offset, bytes,
-            )),
-            Self::Mooncake(address) => Self::Mooncake(
-                <mooncake::Engine as Transport>::slice_region(address, offset, bytes),
-            ),
+            Self::Nixl(region) => {
+                <nixl::Agent as Transport>::slice_region(region, offset, bytes).map(Self::Nixl)
+            }
+            Self::Mooncake(address) => {
+                <mooncake::Engine as Transport>::slice_region(address, offset, bytes)
+                    .map(Self::Mooncake)
+            }
         }
     }
 
@@ -850,18 +872,21 @@ mod tests {
             len: 4096,
             key: 42,
         });
-        let nixl_sliced = nixl_region.slice(0x200, 1024);
+        let nixl_sliced = nixl_region.slice(0x200, 1024).unwrap();
         let nixl_reg = nixl_sliced.protocol_registration(LinkEnd::Host, 1024);
         assert_eq!(nixl_reg.key, 42);
         assert_eq!(nixl_reg.address, 0x1200);
         assert_eq!(nixl_reg.bytes, 1024);
+        assert!(nixl_region.slice(u64::MAX, 1).is_err());
+        assert!(nixl_region.slice(4096, 1).is_err());
 
         let mooncake_region = RegionHandle::Mooncake(0x2000);
-        let mooncake_sliced = mooncake_region.slice(0x400, 8192);
+        let mooncake_sliced = mooncake_region.slice(0x400, 8192).unwrap();
         let mooncake_reg = mooncake_sliced.protocol_registration(LinkEnd::Host, 8192);
         assert_eq!(mooncake_reg.key, 0);
         assert_eq!(mooncake_reg.address, 0x2400);
         assert_eq!(mooncake_reg.bytes, 8192);
+        assert!(mooncake_region.slice(u64::MAX, 1).is_err());
     }
 
     #[test]

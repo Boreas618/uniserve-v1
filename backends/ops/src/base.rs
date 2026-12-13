@@ -91,7 +91,7 @@ pub enum Error {
     /// arguments no kernel it has covers.
     #[error("{operation} is unsupported: {reason}")]
     Unsupported {
-        /// The operator's name or the tensor operation: `"topk_softmax"`, `"max_pool2d"`.
+        /// The operator's name or the tensor operation: `"topk_softmax"`, `"matmul"`.
         operation: &'static str,
         /// What the kernels lack for it.
         reason: String,
@@ -1376,9 +1376,9 @@ pub(crate) fn capturing() -> bool {
 // ---------------------------------------------------------------------------
 
 // A group's side stream runs at the device's highest hardware CUDA stream priority
-// (`Stream::side_priority`, e.g. `-5` on GB200): a started collective's kernels are small and
-// everything on the forward's serving stream (`-4`) waits for them sooner or later, so they take
-// an SM as soon as one frees instead of queueing behind a whole projection.
+// (`Stream::with_side_priority`): a started collective's kernels are small and everything on the
+// forward's serving stream waits for them sooner or later, so they take an SM as soon as one frees
+// instead of queueing behind a whole projection.
 
 /// How many started collectives a group keeps an end event for.
 ///
@@ -1417,7 +1417,7 @@ pub struct Group {
 
 impl Group {
     /// The group of `communicator` for live serving: its started-collective side stream runs at
-    /// [`Stream::with_side_priority`] (`greatest`, e.g. `-5` on GB200).
+    /// [`Stream::with_side_priority`] (the device's highest stream priority).
     ///
     /// # Errors
     ///
@@ -1428,8 +1428,8 @@ impl Group {
     }
 
     /// The group of `communicator` for colocated in-process sanitizer work: its started-collective
-    /// side stream runs at [`Stream::with_sanitizer_priority`] (`least`, e.g. `0` on GB200) in
-    /// `PrimaryContext` so sanitizer collectives never preempt live serving streams.
+    /// side stream runs at [`Stream::with_sanitizer_priority`] (the device's lowest stream
+    /// priority) in `PrimaryContext` so sanitizer collectives never preempt live serving streams.
     ///
     /// # Errors
     ///
@@ -1564,7 +1564,7 @@ impl Group {
     /// [`Error::Unsupported`] while a group beside this one ([`Group::beside`]) is still held,
     /// which leaves the communicator to it; the side stream's or NCCL's failure, after which the
     /// communicator's remaining resources are leaked.
-    pub fn destroy(self) -> Result<()> {
+    pub fn destroy(self, background: &platform::Background) -> Result<()> {
         if !self.is_aborted() {
             self.side.synchronize()?;
         }
@@ -1577,7 +1577,7 @@ impl Group {
         let mut communicator = communicator
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner);
-        Ok(communicator.try_destroy()?)
+        Ok(communicator.try_destroy(background)?)
     }
 
     /// Aborts the group's communicator locally without waiting on peers
@@ -1591,7 +1591,7 @@ impl Group {
     ///
     /// [`Error::Unsupported`] while a group beside this one ([`Group::beside`]) is still held,
     /// or NCCL's abort failure.
-    pub fn abort(self) -> Result<()> {
+    pub fn abort(self, background: &platform::Background) -> Result<()> {
         let communicator =
             Arc::into_inner(self.communicator).ok_or_else(|| Error::Unsupported {
                 operation: "aborting a group's communicator",
@@ -1600,7 +1600,7 @@ impl Group {
         let communicator = communicator
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner);
-        Ok(communicator.abort()?)
+        Ok(communicator.abort(background)?)
     }
 
     /// Runs `issue` on the side stream, ordered after everything `stream` issued so far, and

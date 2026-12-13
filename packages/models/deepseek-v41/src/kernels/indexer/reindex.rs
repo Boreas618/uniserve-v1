@@ -13,7 +13,7 @@ use hlse::tensor::Tensor;
 use hlse::{Error, Result};
 
 use super::super::REINDEX_MAX_ROWS;
-use super::super::kv::{Place, page_stride};
+use super::super::kv::{KvPlacement, page_stride};
 
 /// The fused candidate consumer's native module.
 const REINDEX_SELECT_SM100: Source = Source::Cuda {
@@ -38,7 +38,7 @@ pub struct ReindexSelectArgs<'a> {
     pub weights: &'a Tensor,
     pub candidates: &'a Tensor,
     pub src_plane: &'a Tensor,
-    pub place: Place<'a>,
+    pub place: KvPlacement<'a>,
     pub key_off: usize,
     pub capacity: usize,
     pub q_offset: usize,

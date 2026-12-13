@@ -211,7 +211,7 @@ pub struct Pages {
     /// Pages the tier's regions hold.
     pub capacity: u64,
     /// Of `used`, the pages of cached blocks no running request holds: a shortage gives them
-    /// up before any request gives way, so they are room for a request the scheduler admits.
+    /// up before any request preempts, so they are room for a request the scheduler admits.
     pub reclaimable: u64,
     /// The positions (tokens) a request the scheduler admits now can take on the tier: on its
     /// group with the most, those its free memory holds and those of the cached blocks no

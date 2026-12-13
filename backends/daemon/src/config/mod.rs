@@ -478,7 +478,7 @@ impl Default for EngineOptions {
         Self {
             package: None,
             builtins: None,
-            max_running_requests: positive(128),
+            max_running_requests: positive(proto::config::DEFAULT_MAX_RUNNING_REQUESTS),
             max_num_batched_tokens: None,
             // The most the OpenAI API admits per position (`top_logprobs` lies in 0..=20), so
             // every request of that API is served.

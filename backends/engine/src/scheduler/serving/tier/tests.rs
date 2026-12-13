@@ -5,7 +5,6 @@ use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use hlse_core::Machine as _;
 use hlse_core::contexts::KeyForm;
 use proto::config::{DeviceKind, KvCacheConfig, SchedulerConfig, WorkerGroupConfig};
 use proto::request::{
@@ -1210,7 +1209,8 @@ fn register_adopted_continuations(
     let mut commits_answered = 0usize;
     for _ in 0..20 {
         if imported == continuations.len() {
-            sched.control.take(hlse_core::serving::ControlInput::Pause);
+            let (tx, _rx) = crossbeam_channel::bounded(1);
+            sched.apply(Message::Pause(tx));
         }
         sched.step();
         flush_stamped(sched, stamped);
@@ -1367,7 +1367,7 @@ fn non_boundary_shared_prefix_snapshot_anchored_and_preserved_across_eviction() 
         demand: 2,
     }];
     let evicted = sched.evict_in(0, &wanted, &rooms);
-    assert_eq!(evicted, 2);
+    assert_eq!(evicted.offered, 2);
     sched.flush_evicts();
     sched.step();
     let reqs = drain_requests(&mut pool);
@@ -1394,7 +1394,7 @@ fn non_boundary_shared_prefix_snapshot_anchored_and_preserved_across_eviction() 
 
     // (2) Observable hit check: a brand-new arrival sharing `shared_prefix` matches and loads
     //     the surviving `snap_shared_k2` and `app_shared[0..2]` (32 tokens hit instead of 0).
-    sched.control.take(hlse_core::serving::ControlInput::Resume);
+    sched.apply(Message::Resume);
     sched.apply(Message::AddRequest(
         gen_request(12, prompt_c.clone()),
         NonZeroU32::new(16).unwrap(),
@@ -2312,9 +2312,10 @@ fn bounded_immutable_evicts_cross_class_whole_cell_when_tail_class_has_no_unheld
             held: Some(held_pages),
         },
     );
-    sched.control.take(hlse_core::serving::ControlInput::Pause);
+    let (pause_tx, _pause_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Pause(pause_tx));
     sched.step();
-    sched.control.take(hlse_core::serving::ControlInput::Resume);
+    sched.apply(Message::Resume);
     let _ = drain_requests(&mut pool);
 
     // Activate shrinking bound on `kv_ro` (`8 -> 4` cells): Class 1 has 1 live page past `bound`
@@ -3524,9 +3525,10 @@ fn host_load_protects_resident_prefix_from_publish_eviction_and_expands_ro() {
             held: Some(held_ro),
         },
     );
-    sched.control.take(hlse_core::serving::ControlInput::Pause);
+    let (pause_tx, _pause_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Pause(pause_tx));
     sched.step();
-    sched.control.take(hlse_core::serving::ControlInput::Resume);
+    sched.apply(Message::Resume);
     let _ = drain_requests(&mut pool);
     while out_rx.try_recv().is_ok() {}
 
@@ -3618,7 +3620,10 @@ fn host_load_protects_resident_prefix_from_publish_eviction_and_expands_ro() {
     let mut want_two = crate::scheduler::serving::Places::default();
     want_two.add((1, PAGE, 64), 2);
     let evicted = sched.evict_in(0, &want_two, &ro_classes);
-    assert_eq!(evicted, 1, "only the 1 unrelated cold block may be evicted");
+    assert_eq!(
+        evicted.offered, 1,
+        "only the 1 unrelated cold block may be evicted"
+    );
     assert!(
         sched
             .serving

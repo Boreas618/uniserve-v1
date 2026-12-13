@@ -20,39 +20,208 @@
 //! A refusal names the URL's own terms (its scheme, a status, a limit) and never a redirect's
 //! target or an address, which may belong to a network the client cannot otherwise observe.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::OwnedFd;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use reqwest::header::{ACCEPT, LOCATION};
 use reqwest::{StatusCode, Url};
-use service::download::MediaFetch;
+use service::download::{HEARTBEAT, MediaFetch, SILENCE};
 
 use crate::Progress;
 
-static PUBLIC_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
-static PRIVATE_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+/// Longest idle gap allowed while waiting for response headers or the next body chunk.
+///
+/// Bounded below [`SILENCE`] by one [`HEARTBEAT`] tick so `hlse-download` reports a stalled origin
+/// cleanly and stays alive instead of being killed by the supervisor's silence detector when
+/// `fetch.timeout > SILENCE`.
+const MAX_IDLE_READ: Duration = SILENCE.saturating_sub(HEARTBEAT);
 
-fn build_client(allow_private: bool) -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        // Redirects are followed here, so that each hop is checked before it is requested.
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .dns_resolver(Arc::new(Resolver { allow_private }))
-        .user_agent(concat!("hlse-download/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|error| format!("the HTTP client could not start: {error}"))
+const _: () =
+    assert!(MAX_IDLE_READ.as_nanos() > 0 && MAX_IDLE_READ.as_nanos() < SILENCE.as_nanos());
+
+/// Key identifying a reusable HTTP client configuration: `(allow_private, connect_timeout, idle_timeout)`.
+type ClientKey = (bool, Duration, Duration);
+
+/// Stateful HTTP client pool for bounded `http(s)` media fetches, owned by [`crate::Service`].
+///
+/// Reuses successful `reqwest::Client` instances (TLS sessions and connection pools) across
+/// requests with matching policy and timeouts, without caching client construction failures.
+pub struct Client {
+    clients: Mutex<BTreeMap<ClientKey, reqwest::Client>>,
+    idle_timeout: Duration,
+    #[cfg(test)]
+    dns_override: Option<TestDns>,
 }
 
-fn media_client(allow_private: bool) -> Result<reqwest::Client, String> {
-    let slot = if allow_private {
-        &PRIVATE_CLIENT
-    } else {
-        &PUBLIC_CLIENT
-    };
-    slot.get_or_init(|| build_client(allow_private)).clone()
+impl Default for Client {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Client {
+    /// Creates a media fetch client using the system resolver and [`MAX_IDLE_READ`].
+    pub fn new() -> Self {
+        Self {
+            clients: Mutex::new(BTreeMap::new()),
+            idle_timeout: MAX_IDLE_READ,
+            #[cfg(test)]
+            dns_override: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_idle_timeout(idle_timeout: Duration) -> Self {
+        Self {
+            clients: Mutex::new(BTreeMap::new()),
+            idle_timeout,
+            dns_override: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_dns(dns_override: TestDns) -> Self {
+        Self {
+            clients: Mutex::new(BTreeMap::new()),
+            idle_timeout: MAX_IDLE_READ,
+            dns_override: Some(dns_override),
+        }
+    }
+
+    fn http_client(
+        &self,
+        allow_private: bool,
+        connect_timeout: Duration,
+    ) -> Result<reqwest::Client, String> {
+        let key = (allow_private, connect_timeout, self.idle_timeout);
+        if let Some(client) = service::lock(&self.clients).get(&key).cloned() {
+            return Ok(client);
+        }
+        let resolver = Resolver {
+            allow_private,
+            #[cfg(test)]
+            dns_override: self.dns_override.clone(),
+        };
+        let client = reqwest::Client::builder()
+            // Redirects are followed here, so that each hop is checked before it is requested.
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .connect_timeout(connect_timeout)
+            .read_timeout(self.idle_timeout)
+            .dns_resolver(Arc::new(resolver))
+            .user_agent(crate::USER_AGENT)
+            .build()
+            .map_err(|error| format!("the HTTP client could not start: {error}"))?;
+        service::lock(&self.clients).insert(key, client.clone());
+        Ok(client)
+    }
+
+    /// Fetches the medium `fetch` names, optionally advancing `progress` as redirects and body
+    /// chunks arrive.
+    ///
+    /// # Errors
+    ///
+    /// The refusal of the URL, as the module states the rules: a message for the client.
+    pub(crate) async fn fetch(
+        &self,
+        fetch: &MediaFetch,
+        progress: Option<&Progress>,
+    ) -> Result<Fetched, String> {
+        let url =
+            Url::parse(&fetch.url).map_err(|error| format!("the URL does not parse: {error}"))?;
+        check_destination(&url, fetch.allow_private, false)?;
+
+        let client = self.http_client(fetch.allow_private, fetch.connect_timeout)?;
+
+        tokio::time::timeout(fetch.timeout, self.download(&client, url, fetch, progress))
+            .await
+            .map_err(|_| {
+                format!(
+                    "the URL's fetch did not complete within {} ms",
+                    fetch.timeout.as_millis()
+                )
+            })?
+    }
+
+    /// Requests `url`, which the caller checked, following checked redirects, and reads the final
+    /// body into a sealed memory file.
+    async fn download(
+        &self,
+        client: &reqwest::Client,
+        mut url: Url,
+        fetch: &MediaFetch,
+        progress: Option<&Progress>,
+    ) -> Result<Fetched, String> {
+        let mut redirects = 0;
+        loop {
+            let redirected = redirects > 0;
+            let mut response = client
+                .get(url.clone())
+                .header(ACCEPT, "*/*")
+                .send()
+                .await
+                .map_err(|error| transport_error(&error, redirected, self.idle_timeout))?;
+            if let Some(progress) = progress {
+                progress.advance(1);
+            }
+
+            let status = response.status();
+            if is_redirect(status) {
+                if redirects == fetch.max_redirects {
+                    return Err(format!(
+                        "the URL redirects more than {} times",
+                        fetch.max_redirects
+                    ));
+                }
+                url = redirect_target(&url, response.headers().get(LOCATION), fetch.allow_private)?;
+                redirects += 1;
+                continue;
+            }
+            if !status.is_success() {
+                return Err(format!("the URL returned HTTP status {}", status.as_u16()));
+            }
+
+            let too_large = || format!("the medium exceeds {} bytes", fetch.max_bytes);
+            // `content_length` is the length the framing delivers; a chunked body states none and
+            // is bounded by the count below alone.
+            if response
+                .content_length()
+                .is_some_and(|length| length > fetch.max_bytes)
+            {
+                return Err(too_large());
+            }
+            let mut file = memory_file().map_err(|error| format!("a memory file: {error}"))?;
+            let mut bytes = 0_u64;
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|error| transport_error(&error, redirected, self.idle_timeout))?
+            {
+                bytes = bytes.saturating_add(chunk.len() as u64);
+                if bytes > fetch.max_bytes {
+                    return Err(too_large());
+                }
+                file.write_all(&chunk)
+                    .map_err(|error| format!("writing the medium: {error}"))?;
+                if let Some(progress) = progress {
+                    progress.advance(chunk.len() as u64);
+                }
+            }
+            if bytes == 0 {
+                return Err("the medium is empty".to_owned());
+            }
+            seal(&file).map_err(|error| format!("sealing the medium: {error}"))?;
+            return Ok(Fetched {
+                file: file.into(),
+                bytes,
+            });
+        }
+    }
 }
 
 /// A fetched medium: the sealed memory file that holds it and its length.
@@ -62,121 +231,23 @@ pub struct Fetched {
     pub bytes: u64,
 }
 
-/// Fetches the medium `fetch` names.
-///
-/// # Errors
-///
-/// The refusal of the URL, as the module states the rules: a message for the client.
-pub async fn fetch(fetch: &MediaFetch) -> Result<Fetched, String> {
-    let progress = Progress::new();
-    fetch_with_progress(fetch, &progress).await
-}
-
-/// Like [`fetch`], advancing `progress` as redirects and body chunks arrive.
-pub(crate) async fn fetch_with_progress(
-    fetch: &MediaFetch,
-    progress: &Progress,
-) -> Result<Fetched, String> {
-    let url = Url::parse(&fetch.url).map_err(|error| format!("the URL does not parse: {error}"))?;
-    check_destination(&url, fetch.allow_private, false)?;
-
-    let client = media_client(fetch.allow_private)?;
-
-    tokio::time::timeout(fetch.timeout, download(&client, url, fetch, progress))
-        .await
-        .map_err(|_| {
-            format!(
-                "the URL's fetch did not complete within {} ms",
-                fetch.timeout.as_millis()
-            )
-        })?
-}
-
-/// Requests `url`, which the caller checked, following checked redirects, and reads the final
-/// body into a sealed memory file.
-async fn download(
-    client: &reqwest::Client,
-    mut url: Url,
-    fetch: &MediaFetch,
-    progress: &Progress,
-) -> Result<Fetched, String> {
-    let mut redirects = 0;
-    loop {
-        let redirected = redirects > 0;
-        let mut response = tokio::time::timeout(
-            fetch.connect_timeout,
-            client.get(url.clone()).header(ACCEPT, "*/*").send(),
-        )
-        .await
-        .map_err(|_| {
-            format!(
-                "the URL's fetch did not complete within {} ms",
-                fetch.connect_timeout.as_millis()
-            )
-        })?
-        .map_err(|error| transport_error(&error, redirected))?;
-        progress.advance(1);
-
-        let status = response.status();
-        if is_redirect(status) {
-            if redirects == fetch.max_redirects {
-                return Err(format!(
-                    "the URL redirects more than {} times",
-                    fetch.max_redirects
-                ));
-            }
-            // A relative `Location` resolves against the URL that returned it.
-            let target = response
-                .headers()
-                .get(LOCATION)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|location| url.join(location).ok())
-                .ok_or("the URL returned a redirect without a valid Location")?;
-            check_destination(&target, fetch.allow_private, true)?;
-            if url.scheme() == "https" && target.scheme() == "http" {
-                return Err("the URL redirects from https to http".to_owned());
-            }
-            url = target;
-            redirects += 1;
-            continue;
-        }
-        if !status.is_success() {
-            return Err(format!("the URL returned HTTP status {}", status.as_u16()));
-        }
-
-        let too_large = || format!("the medium exceeds {} bytes", fetch.max_bytes);
-        // `content_length` is the length the framing delivers; a chunked body states none and
-        // is bounded by the count below alone.
-        if response
-            .content_length()
-            .is_some_and(|length| length > fetch.max_bytes)
-        {
-            return Err(too_large());
-        }
-        let mut file = memory_file().map_err(|error| format!("a memory file: {error}"))?;
-        let mut bytes = 0_u64;
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|error| transport_error(&error, redirected))?
-        {
-            bytes = bytes.saturating_add(chunk.len() as u64);
-            if bytes > fetch.max_bytes {
-                return Err(too_large());
-            }
-            file.write_all(&chunk)
-                .map_err(|error| format!("writing the medium: {error}"))?;
-            progress.advance(chunk.len() as u64);
-        }
-        if bytes == 0 {
-            return Err("the medium is empty".to_owned());
-        }
-        seal(&file).map_err(|error| format!("sealing the medium: {error}"))?;
-        return Ok(Fetched {
-            file: file.into(),
-            bytes,
-        });
+/// Resolves and validates a redirect's `Location` header against `current`, refusing invalid
+/// targets, non-public literals (unless `allow_private`), and `https -> http` downgrades.
+fn redirect_target(
+    current: &Url,
+    location: Option<&reqwest::header::HeaderValue>,
+    allow_private: bool,
+) -> Result<Url, String> {
+    // A relative `Location` resolves against the URL that returned it.
+    let target = location
+        .and_then(|value| value.to_str().ok())
+        .and_then(|location| current.join(location).ok())
+        .ok_or("the URL returned a redirect without a valid Location")?;
+    check_destination(&target, allow_private, true)?;
+    if current.scheme() == "https" && target.scheme() == "http" {
+        return Err("the URL redirects from https to http".to_owned());
     }
+    Ok(target)
 }
 
 /// Checks a URL about to be requested: its scheme and, unless `allow_private`, its host when it
@@ -225,7 +296,7 @@ fn is_redirect(status: StatusCode) -> bool {
 /// The refusal a client error stands for, without the URL it requested: the resolver's refusal
 /// of a host that is not public, or the innermost cause ("Connection refused", a certificate
 /// error), which names no URL or address.
-fn transport_error(error: &reqwest::Error, redirected: bool) -> String {
+fn transport_error(error: &reqwest::Error, redirected: bool, idle_timeout: Duration) -> String {
     let mut cause: &(dyn std::error::Error + 'static) = error;
     loop {
         if cause.is::<NonPublicHost>() {
@@ -242,15 +313,36 @@ fn transport_error(error: &reqwest::Error, redirected: bool) -> String {
         }
     }
     if error.is_timeout() {
-        return "the URL's connection timed out".to_owned();
+        return if error.is_connect() {
+            "the URL's connection timed out".to_owned()
+        } else {
+            format!(
+                "the URL stopped sending data for {} ms",
+                idle_timeout.as_millis()
+            )
+        };
     }
     format!("the URL could not be fetched: {cause}")
+}
+
+#[cfg(test)]
+type DnsLookup = Arc<dyn Fn(&str) -> Vec<IpAddr> + Send + Sync>;
+
+#[cfg(test)]
+#[derive(Clone)]
+struct TestDns {
+    /// Maps a hostname to the IP addresses DNS "returned" (checked by `is_public`).
+    lookup: DnsLookup,
+    /// Routes a simulated public IP to a loopback address *after* `is_public` has accepted it.
+    route_public: IpAddr,
 }
 
 /// The client's resolver under the public-only policy: the client connects to exactly the
 /// addresses it returns, so the check and the connection share one resolution.
 struct Resolver {
     allow_private: bool,
+    #[cfg(test)]
+    dns_override: Option<TestDns>,
 }
 
 /// The resolver's refusal of a host, which [`transport_error`] finds in the client's error.
@@ -261,7 +353,28 @@ struct NonPublicHost;
 impl reqwest::dns::Resolve for Resolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let allow_private = self.allow_private;
+        #[cfg(test)]
+        let dns_override = self.dns_override.clone();
         Box::pin(async move {
+            #[cfg(test)]
+            if let Some(test_dns) = dns_override {
+                let ips = (test_dns.lookup)(name.as_str());
+                if !allow_private && ips.iter().any(|ip| !is_public(*ip)) {
+                    return Err(Box::new(NonPublicHost) as Box<dyn std::error::Error + Send + Sync>);
+                }
+                let routed: Vec<SocketAddr> = ips
+                    .into_iter()
+                    .map(|ip| {
+                        let connect_ip = if is_public(ip) {
+                            test_dns.route_public
+                        } else {
+                            ip
+                        };
+                        SocketAddr::new(connect_ip, 0)
+                    })
+                    .collect();
+                return Ok(Box::new(routed.into_iter()) as reqwest::dns::Addrs);
+            }
             // The client replaces the port of every address returned.
             let addresses: Vec<SocketAddr> =
                 tokio::net::lookup_host((name.as_str(), 0)).await?.collect();
@@ -301,7 +414,7 @@ pub(crate) fn is_public(address: IpAddr) -> bool {
 
 /// The blocks of IANA's IPv4 Special-Purpose Address Registry, with `224.0.0.0/4` (multicast,
 /// not unicast), as `(network, prefix length)`.
-const SPECIAL_V4: [(Ipv4Addr, u32); 19] = [
+const SPECIAL_V4: [(Ipv4Addr, u32); 18] = [
     (Ipv4Addr::new(0, 0, 0, 0), 8),
     (Ipv4Addr::new(10, 0, 0, 0), 8),
     (Ipv4Addr::new(100, 64, 0, 0), 10),
@@ -319,8 +432,8 @@ const SPECIAL_V4: [(Ipv4Addr, u32); 19] = [
     (Ipv4Addr::new(198, 51, 100, 0), 24),
     (Ipv4Addr::new(203, 0, 113, 0), 24),
     (Ipv4Addr::new(224, 0, 0, 0), 4),
+    // Reserved for future use; also covers the limited broadcast address 255.255.255.255/32.
     (Ipv4Addr::new(240, 0, 0, 0), 4),
-    (Ipv4Addr::new(255, 255, 255, 255), 32),
 ];
 
 /// The blocks of IANA's IPv6 Special-Purpose Address Registry inside `2000::/3`; the rest of the
@@ -520,8 +633,13 @@ mod tests {
     /// An `http` medium is fetched whole into a sealed memory file.
     #[tokio::test]
     async fn an_http_medium_is_fetched_into_a_sealed_file() {
+        let client = Client::new();
         let (address, _) = origin(|_| ok(b"a keyframe"));
-        let fetched = fetch(&fetch_of(&format!("http://{address}/still.png"), true))
+        let fetched = client
+            .fetch(
+                &fetch_of(&format!("http://{address}/still.png"), true),
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(read(fetched), b"a keyframe");
@@ -531,17 +649,21 @@ mod tests {
     /// one, is refused before any connection is made.
     #[tokio::test]
     async fn a_private_destination_is_refused_without_a_connection() {
+        let client = Client::new();
         let (address, connections) = origin(|_| ok(b"secret"));
-        let literal = fetch(&fetch_of(&format!("http://{address}/a"), false)).await;
+        let literal = client
+            .fetch(&fetch_of(&format!("http://{address}/a"), false), None)
+            .await;
         assert!(
             literal.as_ref().unwrap_err().contains("not public"),
             "{literal:?}"
         );
-        let named = fetch(&fetch_of(
-            &format!("http://localhost:{}/a", address.port()),
-            false,
-        ))
-        .await;
+        let named = client
+            .fetch(
+                &fetch_of(&format!("http://localhost:{}/a", address.port()), false),
+                None,
+            )
+            .await;
         assert!(
             named.as_ref().unwrap_err().contains("not public"),
             "{named:?}"
@@ -549,10 +671,99 @@ mod tests {
         assert_eq!(connections.load(Ordering::SeqCst), 0);
     }
 
+    /// Without `allow_private`, a public first hop redirecting to a literal private address, a
+    /// hostname resolving to a private address, or a hostname with any private address in its
+    /// answer is refused with zero connections to the private origin.
+    #[tokio::test]
+    async fn public_hop_redirecting_to_private_destination_is_refused_without_connection() {
+        let (secret_addr, secret_connections) = origin(|_| ok(b"secret"));
+        let secret_port = secret_addr.port();
+        let (public_addr, public_connections) = origin(move |path| match path {
+            "/to-literal" => redirect(&format!("http://{secret_addr}/secret")),
+            "/to-named" => redirect(&format!("http://internal.example:{secret_port}/secret")),
+            "/to-mixed" => redirect(&format!("http://mixed.example:{secret_port}/secret")),
+            _ => ok(b"public"),
+        });
+
+        let client = Client::with_dns(TestDns {
+            lookup: Arc::new(|host| match host {
+                "public.example" => vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
+                "internal.example" => vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                "mixed.example" => vec![
+                    IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+                    IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+                ],
+                _ => Vec::new(),
+            }),
+            route_public: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        });
+
+        let to_literal = client
+            .fetch(
+                &fetch_of(
+                    &format!("http://public.example:{}/to-literal", public_addr.port()),
+                    false,
+                ),
+                None,
+            )
+            .await;
+        assert_eq!(
+            to_literal.unwrap_err(),
+            "the URL redirects to an address that is not public"
+        );
+
+        for path in ["/to-named", "/to-mixed"] {
+            let refused = client
+                .fetch(
+                    &fetch_of(
+                        &format!("http://public.example:{}{path}", public_addr.port()),
+                        false,
+                    ),
+                    None,
+                )
+                .await;
+            assert_eq!(
+                refused.unwrap_err(),
+                "the URL redirects to a host that resolves to an address that is not public",
+                "{path}"
+            );
+        }
+
+        assert_eq!(public_connections.load(Ordering::SeqCst), 3);
+        assert_eq!(secret_connections.load(Ordering::SeqCst), 0);
+    }
+
+    /// Redirects from `https` to `http` are refused even when `allow_private` is enabled, while
+    /// `https -> https` and `http -> https` remain permitted.
+    #[test]
+    fn https_to_http_redirect_downgrade_is_refused() {
+        let https = Url::parse("https://public.example/start").unwrap();
+        let http = Url::parse("http://public.example/start").unwrap();
+
+        for downgraded in ["http://public.example/next", "HTTP://public.example/next"] {
+            let header = reqwest::header::HeaderValue::from_str(downgraded).unwrap();
+            let err = redirect_target(&https, Some(&header), true).unwrap_err();
+            assert_eq!(err, "the URL redirects from https to http");
+        }
+
+        let same = reqwest::header::HeaderValue::from_static("https://public.example/next");
+        assert_eq!(
+            redirect_target(&https, Some(&same), false)
+                .unwrap()
+                .as_str(),
+            "https://public.example/next"
+        );
+        assert_eq!(
+            redirect_target(&http, Some(&same), false).unwrap().as_str(),
+            "https://public.example/next"
+        );
+    }
+
     /// A fetch follows at most `max_redirects` redirects: a chain of three passes under a limit of
     /// three and fails under a limit of two, naming the limit.
     #[tokio::test]
     async fn redirects_are_followed_up_to_the_limit() {
+        let client = Client::new();
         let (address, _) = origin(|path| match path {
             "/0" => redirect("/1"),
             "/1" => redirect("/2"),
@@ -561,14 +772,18 @@ mod tests {
         });
         let url = format!("http://{address}/0");
 
-        let followed = fetch(&fetch_of(&url, true)).await.unwrap();
+        let followed = client.fetch(&fetch_of(&url, true), None).await.unwrap();
         assert_eq!(read(followed), b"the medium");
 
-        let limited = fetch(&MediaFetch {
-            max_redirects: 2,
-            ..fetch_of(&url, true)
-        })
-        .await;
+        let limited = client
+            .fetch(
+                &MediaFetch {
+                    max_redirects: 2,
+                    ..fetch_of(&url, true)
+                },
+                None,
+            )
+            .await;
         assert_eq!(limited.unwrap_err(), "the URL redirects more than 2 times");
     }
 
@@ -576,6 +791,7 @@ mod tests {
     /// so is a status other than success.
     #[tokio::test]
     async fn an_oversized_medium_and_a_failed_status_are_refused() {
+        let client = Client::new();
         let (address, _) = origin(|path| match path {
             "/declared" => ok(&[7; 64]),
             // One chunk of 64 bytes (`40` in hexadecimal), then the last chunk.
@@ -592,34 +808,45 @@ mod tests {
             }
         });
         for path in ["/declared", "/chunked"] {
-            let refused = fetch(&MediaFetch {
-                max_bytes: 63,
-                ..fetch_of(&format!("http://{address}{path}"), true)
-            })
-            .await;
+            let refused = client
+                .fetch(
+                    &MediaFetch {
+                        max_bytes: 63,
+                        ..fetch_of(&format!("http://{address}{path}"), true)
+                    },
+                    None,
+                )
+                .await;
             assert_eq!(
                 refused.unwrap_err(),
                 "the medium exceeds 63 bytes",
                 "{path}"
             );
         }
-        let missing = fetch(&fetch_of(&format!("http://{address}/missing"), true)).await;
+        let missing = client
+            .fetch(&fetch_of(&format!("http://{address}/missing"), true), None)
+            .await;
         assert_eq!(missing.unwrap_err(), "the URL returned HTTP status 404");
     }
 
     /// An origin that never answers is given up once the fetch's time limit passed.
     #[tokio::test]
     async fn a_fetch_ends_at_its_time_limit() {
+        let client = Client::new();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         // The origin accepts and holds the connection open without answering.
         let held = std::thread::spawn(move || listener.accept().map(|(stream, _)| stream));
 
-        let refused = fetch(&MediaFetch {
-            timeout: Duration::from_millis(300),
-            ..fetch_of(&format!("http://{address}/slow"), true)
-        })
-        .await;
+        let refused = client
+            .fetch(
+                &MediaFetch {
+                    timeout: Duration::from_millis(300),
+                    ..fetch_of(&format!("http://{address}/slow"), true)
+                },
+                None,
+            )
+            .await;
         assert_eq!(
             refused.unwrap_err(),
             "the URL's fetch did not complete within 300 ms"
@@ -627,10 +854,62 @@ mod tests {
         drop(held.join());
     }
 
+    /// An origin that sends headers and a partial body, then stalls, fails at the per-chunk idle
+    /// read timeout rather than waiting for a longer overall `fetch.timeout`.
+    #[tokio::test]
+    async fn a_stalled_body_fails_at_the_idle_read_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).unwrap_or(0) == 0 || header == "\r\n" {
+                    break;
+                }
+            }
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-length: 1024\r\nconnection: close\r\n\r\nhead",
+            );
+            let _ = stream.flush();
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        });
+
+        let client = Client::with_idle_timeout(Duration::from_millis(200));
+        let started = std::time::Instant::now();
+        let refused = client
+            .fetch(
+                &MediaFetch {
+                    timeout: Duration::from_secs(10),
+                    ..fetch_of(&format!("http://{address}/stall-body"), true)
+                },
+                None,
+            )
+            .await;
+        let elapsed = started.elapsed();
+        let _ = done_tx.send(());
+        let _ = server.join();
+
+        assert_eq!(
+            refused.unwrap_err(),
+            "the URL stopped sending data for 200 ms"
+        );
+        assert!(elapsed < Duration::from_secs(2), "elapsed={elapsed:?}");
+    }
+
     /// Only `http` and `https` are fetched.
     #[tokio::test]
     async fn other_schemes_are_refused() {
-        let refused = fetch(&fetch_of("ftp://example.com/a.png", true)).await;
+        let client = Client::new();
+        let refused = client
+            .fetch(&fetch_of("ftp://example.com/a.png", true), None)
+            .await;
         assert_eq!(
             refused.unwrap_err(),
             "the URL's scheme is neither http nor https"

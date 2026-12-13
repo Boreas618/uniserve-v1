@@ -540,10 +540,15 @@ impl Agent {
     /// Posts one transfer of `spans` with `peer`: a READ of its storage into this agent's, or
     /// a WRITE of this agent's into its.
     fn post(&self, peer: &str, spans: &[CopyDesc], op: Op) -> Result<Transfer> {
+        let op_name = match op {
+            Op::Read => "READ",
+            #[cfg(test)]
+            Op::Write => "WRITE",
+        };
         let Some(first) = spans.first() else {
-            return Err(Error::NixlArgument(
-                "a READ has at least one span".to_owned(),
-            ));
+            return Err(Error::NixlArgument(format!(
+                "a {op_name} has at least one span"
+            )));
         };
         let source_kind = first.source.segment;
         let destination_kind = first.destination.segment;
@@ -551,14 +556,14 @@ impl Agent {
             let (source, destination) = (span.source, span.destination);
             if source.len != destination.len || source.len == 0 {
                 return Err(Error::NixlArgument(format!(
-                    "a span reads {} bytes into {}: the lengths are equal and nonzero",
+                    "a {op_name} span copies {} bytes into {}: the lengths must be equal and nonzero",
                     source.len, destination.len
                 )));
             }
             if source.segment != source_kind || destination.segment != destination_kind {
-                return Err(Error::NixlArgument(
-                    "the spans of one READ read one kind of storage into one kind".to_owned(),
-                ));
+                return Err(Error::NixlArgument(format!(
+                    "the spans of one {op_name} must copy one kind of storage into one kind"
+                )));
             }
         }
         let c_peer = CString::new(peer)

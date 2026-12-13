@@ -7,9 +7,9 @@
 //! ([`Store::objects`]): the base's clock, the log, outbound connections, and these.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, Sender};
@@ -275,15 +275,6 @@ fn nanos_of(span: Duration) -> i64 {
     i64::try_from(span.as_nanos()).unwrap_or(i64::MAX)
 }
 
-/// Monotonic nanoseconds since process start (1-based so `0` unambiguously means "never logged"),
-/// immune to wall-clock / NTP backward jumps.
-fn monotonic_now_ns() -> u64 {
-    static EPOCH: OnceLock<Instant> = OnceLock::new();
-    let elapsed =
-        u64::try_from(EPOCH.get_or_init(Instant::now).elapsed().as_nanos()).unwrap_or(u64::MAX - 1);
-    elapsed.saturating_add(1)
-}
-
 fn gpu_step_samples(
     queue_delay_s: f64,
     gpu_exec_s: f64,
@@ -333,8 +324,8 @@ pub(crate) struct Dropped {
     unreported: AtomicU64,
     /// Dropped since the last log line.
     unlogged: AtomicU64,
-    /// When the last line was logged, monotonic nanoseconds from [`monotonic_now_ns`]; `0` before
-    /// the first log line.
+    /// When the last line was logged, monotonic nanoseconds from [`registry::clock::now`]; `0`
+    /// before the first log line.
     logged_at: AtomicU64,
 }
 
@@ -358,7 +349,7 @@ impl Dropped {
         self.unreported.fetch_add(count, Ordering::Relaxed);
         self.unlogged.fetch_add(count, Ordering::Relaxed);
 
-        let now = monotonic_now_ns();
+        let now = registry::clock::now().max(1);
         let last = self.logged_at.load(Ordering::Relaxed);
         let period = u64::try_from(DROPS_LOGGED.as_nanos()).unwrap_or(u64::MAX);
         let due = last == 0 || now.saturating_sub(last) >= period;

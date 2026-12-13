@@ -41,6 +41,7 @@ use crate::process::updates::epoch::{self, ask};
 use crate::scheduler::{Message, Reservations};
 use crate::storage::client::StorageClient;
 use crate::storage::pool::CacheLayout;
+use platform::Background;
 
 /// One planned reservation of switch-time host region units for a context class: the attachment
 /// that binds the class to its canonical region, and the units the class's tail takes there, one
@@ -294,6 +295,7 @@ pub(super) fn build_switch_host_plans(
 /// What reserving switch-time host region units reads: the engine's parts, the GPU whose demand
 /// it serves, and whether the work it serves was cancelled meanwhile.
 pub(in crate::process::updates::operations) struct HostContext<'a, 'b> {
+    pub(in crate::process::updates::operations) background: &'b Background,
     pub(in crate::process::updates::operations) schedulers: &'b [Sender<Message>],
     pub(in crate::process::updates::operations) head: &'a StorageClient,
     pub(in crate::process::updates::operations) binding: &'b WeightBinding,
@@ -334,11 +336,13 @@ pub(super) fn budget_limit(
 /// host bytes the tail lacks when some class's reservation cannot be held, having reserved
 /// nothing then: the reclaim demotes and preempts nothing for a tail it cannot keep.
 pub(super) fn reserve_switch_host<'a>(
+    background: &Background,
     ctx: &ReleaseContext<'a>,
     tail_by_class: &[u32],
 ) -> Result<std::result::Result<HostReservations<'a>, u64>> {
     let is_cancelled = || ctx.is_cancelled();
     let host = HostContext {
+        background,
         schedulers: ctx.schedulers,
         head: ctx.head,
         binding: ctx.binding,
@@ -442,6 +446,17 @@ fn reserve_switch_host_with_cache<'a>(
                 }
             };
             let most = budget_limit(budget, &attached, class, unit_bytes);
+            // The reservation grows the region only by the units of `plan.units` it lacks, so the
+            // region holds at most `attached_units + plan.units` active units after it, and never
+            // more than `most`. This process's parts register those units before the Storage
+            // Server is asked, so no step's host page lease lands in an unregistered segment
+            // ([`WeightBinding::register_host_ahead`]).
+            ctx.binding.register_host_ahead(
+                ctx.background,
+                Some(ctx.head.deployment()),
+                &name,
+                attached_units.saturating_add(plan.units).min(most),
+            )?;
             let mut asked = ctx.head.reserve_host(name.clone(), (plan.units, most))?;
             if let Err(lacking) = asked {
                 // The class's host copies that no request holds and no device keeps are cache the
@@ -509,6 +524,7 @@ fn reserve_switch_host_with_cache<'a>(
 
         ctx.binding
             .attach_temporary_host_parts(
+                ctx.background,
                 ctx.head,
                 &grown_specs,
                 &mapped_entries,
@@ -562,6 +578,7 @@ fn reserve_switch_host_with_cache<'a>(
 /// one ending with the others. Returns the host bytes lacking when the host cannot hold some
 /// class's units, having renewed nothing then.
 pub(super) fn renew_switch_host<'a>(
+    background: &Background,
     ctx: &ReleaseContext<'a>,
     reservations: &mut HostReservations<'a>,
     needs: &[(u8, u32)],
@@ -574,7 +591,7 @@ pub(super) fn renew_switch_host<'a>(
         }
         by_class[index] = units;
     }
-    match reserve_switch_host(ctx, &by_class)? {
+    match reserve_switch_host(background, ctx, &by_class)? {
         Ok(renewed) => {
             // Only a class the reclaim reserved for can be short, and its region is attached:
             // a renewal that reserves no unit for such a class would bound the tail again with

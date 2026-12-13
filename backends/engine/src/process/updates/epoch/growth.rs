@@ -18,6 +18,7 @@ use crate::process::topology::binding::WeightBinding;
 use crate::scheduler::Message;
 use crate::storage::client::StorageClient;
 use crate::storage::pool::info::CacheTable;
+use platform::Background;
 
 /// Maximum segments per region created in one live grow round: [`SplitRestore::run`] creates
 /// segments off worker threads in `<= 8`-segment serialized slices with `4 * dt` closed-loop
@@ -35,6 +36,7 @@ pub(crate) const MAX_GROW_ROUND: u32 = 16;
 /// `ResizeCache { Grow }`) are driven round-by-round through the single control-thread `Growth`
 /// state machine so rounds yield between `Lane::Serial` operations and never interleave.
 pub(crate) fn grow_round(
+    background: &Background,
     schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
@@ -50,13 +52,14 @@ pub(crate) fn grow_round(
     // (`StepChunks::leading_slots`), and before the KV planes take that room: the memory the
     // leaving epoch's step-chunk releases freed backs the request slots of the epoch that takes
     // its requests over, so every request that moved has a slot before the cache grows.
-    let step_mapped = binding.grow_step_pages()? as usize;
+    let step_mapped = binding.grow_step_pages(background)? as usize;
     sync_dual_rw_demand(schedulers, head, binding)?;
-    let created = create_fitting_with_blocked(head, binding, None, Some(round), blocked_grants)?;
+    let created =
+        create_fitting_with_blocked(background, head, binding, None, Some(round), blocked_grants)?;
     if created > 0 {
-        map_parked_owned_after_grow(head, binding, blocked_grants)?;
+        map_parked_owned_after_grow(background, head, binding, blocked_grants)?;
     }
-    let reached = grow_regions(schedulers, head, binding)?;
+    let reached = grow_regions(background, schedulers, head, binding)?;
     Ok((created + step_mapped, reached))
 }
 
@@ -165,16 +168,18 @@ pub(crate) fn state_growth(
 /// A stated arena the quota cannot hold, a rank's failure or refusal, or the Storage
 /// Server's refusal of a grant.
 pub(crate) fn create_fitting(
+    background: &Background,
     head: &StorageClient,
     binding: &WeightBinding,
     arena: Option<u64>,
     limit: Option<u32>,
 ) -> Result<usize> {
     let mut blocked_grants = BTreeSet::new();
-    create_fitting_with_blocked(head, binding, arena, limit, &mut blocked_grants)
+    create_fitting_with_blocked(background, head, binding, arena, limit, &mut blocked_grants)
 }
 
 pub(super) fn create_fitting_with_blocked(
+    background: &Background,
     head: &StorageClient,
     binding: &WeightBinding,
     arena: Option<u64>,
@@ -186,7 +191,7 @@ pub(super) fn create_fitting_with_blocked(
                        name: &str,
                        batch_limit: Option<u32>|
      -> Result<Option<Vec<Option<crate::storage::pool::info::CacheTable>>>> {
-        match binding.grow_segments(groups, number, batch_limit) {
+        match binding.grow_segments(background, groups, number, batch_limit) {
             Ok(tables) => Ok(tables),
             Err(error) if arena.is_none() && error.is_quota() => {
                 // The measured prefix still does not fit. A reclaim lift or a
@@ -292,8 +297,16 @@ pub(super) fn create_fitting_with_blocked(
         // first so every local and peer `TransferServer` retains its CUDA context and settles
         // exact `Item::TransferContext` before `fitting_segments` sizes the remaining segments.
         if limit.is_none()
-            && let Some(tables) = grow_region(&groups, number, &name, Some(1))?
+            && let Some(mut tables) = grow_region(&groups, number, &name, Some(1))?
         {
+            if let Some((_, _, free, _)) = binding.dual_pool_units(&groups, number)?
+                && free > 0
+                && binding
+                    .premap_dual_buffers(background, &groups, number)?
+                    .is_some()
+            {
+                tables = binding.segment_tables(&groups, number)?;
+            }
             binding.place_peers(head, Some(&groups))?;
             let granted = if unsegmented {
                 0
@@ -306,7 +319,7 @@ pub(super) fn create_fitting_with_blocked(
             whole(binding, &groups, number, (&name, bytes))?;
         }
         let tables = grow_region(&groups, number, &name, limit)?;
-        let Some(tables) = tables else {
+        let Some(mut tables) = tables else {
             // During post-promotion/post-lift `epoch::grow` (`limit.is_some()`), a segmented
             // region whose ranks already hold their full segment budget may still have mapped
             // segments missing from the Storage Server's segment table. Re-grant them contiguously
@@ -326,6 +339,18 @@ pub(super) fn create_fitting_with_blocked(
             }
             continue;
         };
+        // Pre-map newly parked dual-arena free-pool segments into `Mutable` (up to its warm
+        // target) and `Immutable` (the remainder) BEFORE publishing placements and granting
+        // `kv_ro` segments to `BufferPool::segments`, so handles routed into `Mutable` (`rw_slots`)
+        // or left parked in `free_slots` are never granted into `kv_ro`'s segment table.
+        if let Some((_, _, free, _)) = binding.dual_pool_units(&groups, number)?
+            && free > 0
+            && binding
+                .premap_dual_buffers(background, &groups, number)?
+                .is_some()
+        {
+            tables = binding.segment_tables(&groups, number)?;
+        }
         // Where the peers' ranks keep the created units is stated before they are granted.
         binding.place_peers(head, Some(&groups))?;
         let granted = if unsegmented {
@@ -334,16 +359,6 @@ pub(super) fn create_fitting_with_blocked(
             grant_held_with_blocked(head, index, &tables, blocked_grants)?
         };
         grew_groups.insert(groups.clone());
-        // Pre-map newly parked dual-arena free-pool segments into `Mutable` (up to its warm
-        // target) and `Immutable` (the remainder) right after both startup (`limit.is_none()`)
-        // and post-switch `epoch::grow` (`limit.is_some()`) rounds so freed HBM from a retiring
-        // predecessor is immediately usable by `grow_regions` without waiting for shortage relief.
-        if let Some((_, _, free, _)) = binding.dual_pool_units(&groups, number)?
-            && free > 0
-            && binding.premap_dual_buffers(&groups, number)?.is_some()
-        {
-            binding.place_peers(head, Some(&groups))?;
-        }
         progress += granted.max(1);
         tracing::info!(
             region = %name,
@@ -359,22 +374,26 @@ pub(super) fn create_fitting_with_blocked(
 /// rank actually mapped after `open_ranks` (for example after `pre_reclaim` shrank a shared
 /// `ImmutableArena` table between `Open` and `Arena::open`). Releases any excess tail segments on
 /// ranks that mapped further than a peer rank so every rank agrees on the same prefix.
-pub(crate) fn sync_mapped_tables(head: &StorageClient, binding: &WeightBinding) -> Result<()> {
+pub(crate) fn sync_mapped_tables(
+    background: &Background,
+    head: &StorageClient,
+    binding: &WeightBinding,
+) -> Result<()> {
     let regions = device_regions(head)?;
     let dual_mutable = dual_mutable_regions(&session(head)?.0);
     for (index, number, name, groups) in regions {
         let tables = binding.segment_tables(&groups, number)?;
-        let Some(min_held) = tables.iter().flatten().map(|table| table.held).min() else {
+        let Some(min_mapped) = tables.iter().flatten().map(|table| table.mapped).min() else {
             continue;
         };
-        let max_held = tables
+        let max_mapped = tables
             .iter()
             .flatten()
-            .map(|table| table.held)
+            .map(|table| table.mapped)
             .max()
-            .unwrap_or(min_held);
-        if min_held < max_held {
-            binding.release_segments(&groups, number, min_held)?;
+            .unwrap_or(min_mapped);
+        if min_mapped < max_mapped {
+            binding.release_segments(background, &groups, number, min_mapped)?;
             binding.place_peers(head, Some(&groups))?;
         }
         if dual_mutable.contains(&index) {
@@ -385,10 +404,10 @@ pub(crate) fn sync_mapped_tables(head: &StorageClient, binding: &WeightBinding) 
             let Some(local) = opened.segments.get(index) else {
                 continue;
             };
-            if local.len() <= min_held as usize {
+            if local.len() <= min_mapped as usize {
                 None
             } else {
-                Some(local[..min_held as usize].to_vec())
+                Some(local[..min_mapped as usize].to_vec())
             }
         };
         if let Some(entries) = truncated {
@@ -418,24 +437,25 @@ pub(crate) fn sync_mapped_tables(head: &StorageClient, binding: &WeightBinding) 
 /// A driver that refuses an instantiation, a quota that refuses the reservation, or a stated arena
 /// the quota cannot hold.
 pub(crate) fn settle_warm(
+    background: &Background,
     head: &StorageClient,
     binding: &WeightBinding,
     arena: Option<u64>,
 ) -> Result<()> {
     binding
-        .instantiate_graphs()
+        .instantiate_graphs(background)
         .context("instantiating the warm-up's graphs")?;
     binding
-        .reserve_serving()
+        .reserve_serving(background)
         .context("reserving the warm processes in their GPUs' quotas")?;
-    import_shared_segments(head, binding)
+    import_shared_segments(background, head, binding)
         .context("importing deferred shared predecessor KV segments")?;
-    sync_mapped_tables(head, binding)?;
-    create_fitting(head, binding, arena, None)?;
+    sync_mapped_tables(background, head, binding)?;
+    create_fitting(background, head, binding, arena, None)?;
     // Pre-map the unmapped step-page chunks that fit in live GPU room off worker threads
     // (`ask_resizes` then bounds `group.slots` to the leading slots they back).
     binding
-        .grow_step_pages()
+        .grow_step_pages(background)
         .context("pre-mapping chunked VMM step pages for warm serving")?;
     if arena.is_none() {
         raise_stated_units_to_mapped(head, binding)?;
@@ -482,7 +502,11 @@ fn raise_stated_units_to_mapped(head: &StorageClient, binding: &WeightBinding) -
 /// Zero-copy imports any predecessor-owned retained KV segments whose mapping was deferred past
 /// `Arena::open` so the predecessor could reclaim unshared tail segments while `step_pages`,
 /// `Slots`, warm-up, graph instantiation, and process reservation settled.
-fn import_shared_segments(head: &StorageClient, binding: &WeightBinding) -> Result<()> {
+fn import_shared_segments(
+    background: &Background,
+    head: &StorageClient,
+    binding: &WeightBinding,
+) -> Result<()> {
     let (epoch, dual_mutable) = {
         let open = session(head)?.0;
         (open.epoch, dual_mutable_regions(&open))
@@ -493,12 +517,12 @@ fn import_shared_segments(head: &StorageClient, binding: &WeightBinding) -> Resu
             continue;
         }
         let tables = binding.segment_tables(&groups, number)?;
-        let held = tables.iter().flatten().map(|table| table.held).min();
-        let (Some(table), Some(held)) = (tables.iter().flatten().next(), held) else {
+        let mapped = tables.iter().flatten().map(|table| table.mapped).min();
+        let (Some(table), Some(mapped)) = (tables.iter().flatten().next(), mapped) else {
             continue;
         };
         let server_table = head.server_segments(&name)?;
-        let mut import_to = held as usize;
+        let mut import_to = mapped as usize;
         while import_to < server_table.len() && import_to < table.segments.len() {
             let expected = table.segments[import_to];
             if expected.epoch == epoch {
@@ -513,8 +537,9 @@ fn import_shared_segments(head: &StorageClient, binding: &WeightBinding) -> Resu
             }
             import_to += 1;
         }
-        if import_to > held as usize {
+        if import_to > mapped as usize {
             binding.import_segments(
+                background,
                 &groups,
                 number,
                 u32::try_from(import_to).unwrap_or(u32::MAX),
@@ -729,9 +754,11 @@ pub(in crate::process::updates) fn grant_held_with_blocked(
     tables: &[Option<CacheTable>],
     blocked: &mut BTreeSet<usize>,
 ) -> Result<usize> {
-    // A segment joins the space only once every rank that maps the region holds it.
-    let held = tables.iter().flatten().map(|table| table.held).min();
-    let (Some(table), Some(held)) = (tables.iter().flatten().next(), held) else {
+    // A segment joins the space only once every rank that maps the region actually maps it in
+    // its VMM VA (`0..mapped`). Parked `free_slots` and `rw_slots`-borrowed handles sit past
+    // `mapped` and must never enter `BufferPool::segments`.
+    let mapped = tables.iter().flatten().map(|table| table.mapped).min();
+    let (Some(table), Some(mapped)) = (tables.iter().flatten().next(), mapped) else {
         return Ok(0);
     };
 
@@ -755,10 +782,10 @@ pub(in crate::process::updates) fn grant_held_with_blocked(
     }
 
     let mut first: u32 = 0;
-    let mut expected = Vec::with_capacity(held as usize);
+    let mut expected = Vec::with_capacity(mapped as usize);
     let mut missing = Vec::new();
     let mut next_grant = server_end;
-    for segment in table.segments.iter().take(held as usize) {
+    for segment in table.segments.iter().take(mapped as usize) {
         let entry = (
             Segment {
                 epoch: segment.epoch,
@@ -826,9 +853,10 @@ pub(in crate::process::updates) fn grant_held_with_blocked(
 ///
 /// When the head opened no session, or a scheduler has stopped.
 pub(in crate::process::updates) fn grow_regions(
+    background: &Background,
     schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
 ) -> Result<Vec<(u8, u32)>> {
-    reached(ask_resizes(schedulers, head, binding)?.0)
+    reached(ask_resizes(background, schedulers, head, binding)?.0)
 }

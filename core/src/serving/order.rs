@@ -921,6 +921,59 @@ impl QueueOrder {
         }
     }
 
+    /// Returns `(entry, owner)` for every outstanding request awaiting a pool completion.
+    pub fn outstanding_entries(&self) -> Vec<(u64, Option<u64>)>
+        requires
+            self.spec_inv(),
+    {
+        let mut out: Vec<(u64, Option<u64>)> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.outstanding.len()
+            invariant
+                self.outstanding.wf(),
+                i <= self.outstanding.keys_spec().len(),
+            decreases self.outstanding.keys_spec().len() - i,
+        {
+            let entry = self.outstanding.val_at(i);
+            out.push((entry.entry, entry.owner));
+            i = i + 1;
+        }
+        out
+    }
+
+    /// Returns all entry IDs of outstanding `Evict` requests awaiting a pool completion.
+    pub fn outstanding_evict_entries(&self) -> Vec<u64>
+        requires
+            self.spec_inv(),
+    {
+        let mut out: Vec<u64> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.outstanding.len()
+            invariant
+                self.outstanding.wf(),
+                i <= self.outstanding.keys_spec().len(),
+            decreases self.outstanding.keys_spec().len() - i,
+        {
+            let entry = self.outstanding.val_at(i);
+            if entry.is_evict {
+                out.push(entry.entry);
+            }
+            i = i + 1;
+        }
+        out
+    }
+
+    /// Returns the worker group executing an active copy, if tracked.
+    pub fn copy_group(&self, copy: u64) -> Option<u32>
+        requires
+            self.spec_inv(),
+    {
+        match self.copies.get(&copy) {
+            Some(c) => Some(c.group),
+            None => None,
+        }
+    }
+
     /// Returns in-flight `(stamp_key, entry)` candidates in FIFO order for `req_owner`.
     pub fn stamping_candidates(&self, req_owner: Option<u64>) -> Vec<StampingRef>
         requires

@@ -21,9 +21,9 @@ struct Args {
     /// Inherited Unix socketpair descriptor carrying MessagePack frames (`service::Connection`).
     #[arg(long, value_name = "FD")]
     channel: RawFd,
-    /// Optional inherited read end of the supervisor's lifeline pipe (`--lifeline`).
+    /// Inherited read end of the supervisor's lifeline pipe (`--lifeline`).
     #[arg(long, value_name = "FD")]
-    lifeline: Option<RawFd>,
+    lifeline: RawFd,
     /// Log level forwarded by the supervisor (`--log-level`).
     #[arg(long, value_name = "LEVEL")]
     log_level: Option<LevelFilter>,
@@ -46,17 +46,9 @@ fn run() -> anyhow::Result<()> {
     let args = Args::try_parse().context("parsing hlse-download arguments")?;
     let channel = take_inherited_fd(args.channel)
         .with_context(|| format!("taking inherited channel descriptor {}", args.channel))?;
-    let lifeline = args
-        .lifeline
-        .map(|fd| {
-            take_inherited_fd(fd)
-                .with_context(|| format!("taking inherited lifeline descriptor {fd}"))
-        })
-        .transpose()?;
-
-    if let Some(lifeline) = lifeline {
-        follow_lifeline(lifeline).context("starting lifeline watcher")?;
-    }
+    let lifeline = take_inherited_fd(args.lifeline)
+        .with_context(|| format!("taking inherited lifeline descriptor {}", args.lifeline))?;
+    follow_lifeline(lifeline).context("starting lifeline watcher")?;
 
     logging::init(
         "Download",
@@ -75,7 +67,10 @@ fn run() -> anyhow::Result<()> {
         .build()
         .context("building Tokio runtime")?;
 
-    Service::new()
+    let result = Service::new()
         .serve(connection, Some(stop_fd.as_fd()), &runtime)
-        .context("serving download requests")
+        .context("serving download requests");
+    // Drop the runtime without blocking on detached blocking-pool I/O tasks after stop/EOF.
+    runtime.shutdown_background();
+    result
 }
