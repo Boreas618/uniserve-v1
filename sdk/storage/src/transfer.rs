@@ -811,7 +811,9 @@ pub type NamedPage = (String, u64, u64);
 
 /// Where one rank of a lent owner's group holds its part of the units of a region: on the host
 /// whose Storage Server listens at `endpoint` (`None` for the host that responds), in the runs
-/// it placed there, laid out as `layout` states.
+/// it placed there, laid out as `layout` states. When the lent pages lie in a host region of
+/// that host's pool (swapped out or transferred to the importing epoch), `host_part` names that
+/// host region so the importing host's planner exposes `Region::Part { region, rank: part }`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LentRank {
     pub region: String,
@@ -819,6 +821,8 @@ pub struct LentRank {
     pub endpoint: Option<String>,
     pub runs: Vec<UnitRun>,
     pub layout: Option<UnitLayout>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_part: Option<String>,
 }
 
 /// The device storage the Transfer Server's CUDA context takes on one GPU,

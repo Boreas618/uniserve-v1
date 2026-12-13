@@ -51,7 +51,7 @@ use storage::manifest::{
     Side as ManifestSide, Storage,
 };
 use storage::protocol::{
-    ArenaClass, Bandwidths, LinkBandwidth, LinkClass, LinkEnd, PoolKind, Region, Span,
+    ArenaClass, Bandwidths, Link, LinkBandwidth, LinkClass, LinkEnd, PoolKind, Region, Span,
 };
 
 use super::CopyCosts;
@@ -255,6 +255,102 @@ fn build_links(
             &remote_targets,
             &bandwidths.reads,
         );
+    }
+    // A lender's host-region ranks on another host (swapped out or transferred lends borrowed
+    // across hosts) bind as `LinkEnd::Remote { endpoint, gpu: None }`. Connect each distinct
+    // remote host endpoint to every target GPU that has a calibrated rate: its local H2D link
+    // when the target GPU lives on that same host (executed as a local H2D copy there), or its
+    // calibrated cross-host READ rate otherwise.
+    let mut remote_host_endpoints: Vec<&str> = Vec::new();
+    for (rank, stated) in source
+        .iter()
+        .flat_map(|ranks| ranks.values())
+        .zip(&source_epoch.ranks)
+    {
+        if stated.gpu.is_none()
+            && let Some(endpoint) = rank.endpoint.as_deref()
+            && !remote_host_endpoints.contains(&endpoint)
+        {
+            remote_host_endpoints.push(endpoint);
+        }
+    }
+    for endpoint in remote_host_endpoints {
+        for (dst_rank, &destination_gpu) in destination.values().zip(gpus) {
+            let source_end = LinkEnd::Remote {
+                endpoint: endpoint.to_owned(),
+                gpu: None,
+            };
+            let dest_end = LinkEnd::Device {
+                gpu: destination_gpu,
+            };
+            let stated = links.iter().any(|measured| {
+                measured.link.source == source_end && measured.link.destination == dest_end
+            });
+            if stated {
+                continue;
+            }
+            let same_host = dst_rank.endpoint.as_deref() == Some(endpoint);
+            let h2d = same_host
+                .then(|| {
+                    links
+                        .iter()
+                        .find(|measured| {
+                            measured.link.source == LinkEnd::Host
+                                && measured.link.destination == dest_end
+                                && measured.bytes_per_second > 0
+                        })
+                        .map(|measured| measured.bytes_per_second)
+                })
+                .flatten();
+            let rate = h2d.or_else(|| {
+                bandwidths
+                    .reads
+                    .iter()
+                    .find(|read| read.destination == dest_end && read.bytes_per_second > 0)
+                    .map(|read| read.bytes_per_second)
+            });
+            if let Some(bytes_per_second) = rate {
+                links.push(LinkBandwidth {
+                    link: Link {
+                        source: source_end,
+                        destination: dest_end,
+                    },
+                    bytes_per_second,
+                });
+            }
+        }
+    }
+    // Symmetrically, when a local host-region source feeds a remote target GPU (e.g. a TP8
+    // import orchestrated on the lender's host targeting peer GPUs), connect `LinkEnd::Host` to
+    // any remote target GPU not already covered by a stated H2D link via its calibrated READ rate.
+    let has_local_host_source = source
+        .iter()
+        .flat_map(|ranks| ranks.values())
+        .zip(&source_epoch.ranks)
+        .any(|(rank, stated)| stated.gpu.is_none() && rank.endpoint.is_none());
+    if has_local_host_source {
+        for &destination_gpu in &remote_targets {
+            let dest_end = LinkEnd::Device {
+                gpu: destination_gpu,
+            };
+            let stated = links.iter().any(|measured| {
+                measured.link.source == LinkEnd::Host && measured.link.destination == dest_end
+            });
+            if !stated
+                && let Some(read) = bandwidths
+                    .reads
+                    .iter()
+                    .find(|read| read.destination == dest_end && read.bytes_per_second > 0)
+            {
+                links.push(LinkBandwidth {
+                    link: Link {
+                        source: LinkEnd::Host,
+                        destination: dest_end,
+                    },
+                    bytes_per_second: read.bytes_per_second,
+                });
+            }
+        }
     }
     links
 }
@@ -507,17 +603,25 @@ fn plan_uncached(
     let mut placed = Vec::new();
     for span in manifest.bind(&request, &request.source).spans() {
         let (_, mut span) = span.map_err(|error| format!("a copy of the handoff: {error}"))?;
-        if let Region::Tensor { key, .. } = &span.source
-            && let Some(part) = parts.get(key)
-        {
-            span.source = part.clone();
-        }
-        if let Region::Remote {
-            transport: crossing,
-            ..
-        } = &mut span.source
-        {
-            *crossing = transport;
+        match &mut span.source {
+            Region::Tensor { key, .. } => {
+                if let Some(part) = parts.get(key) {
+                    span.source = part.clone();
+                }
+            }
+            Region::Remote {
+                region,
+                transport: crossing,
+                ..
+            } => {
+                *crossing = transport;
+                if let Region::Tensor { key, .. } = region.as_ref()
+                    && let Some(part) = parts.get(key)
+                {
+                    **region = part.clone();
+                }
+            }
+            _ => {}
         }
         if let Region::Tensor { key, .. } = &span.destination
             && let Some(endpoint) = remote.get(key)
@@ -1360,6 +1464,7 @@ fn layouts(source: &[&RankMap], destination: &RankMap, blocks: &[Blocks<'_>]) ->
 fn stored(region: &Region) -> Option<storage::Key> {
     match region {
         Region::Tensor { key, .. } => Some(*key),
+        Region::Part { region, rank } => Some(host_part_key(region, *rank)),
         Region::Remote { region, .. } => stored(region),
         _ => None,
     }
@@ -3298,6 +3403,147 @@ mod tests {
         let mut expected = memory(2, 2);
         write(&mut expected, 2, &to, (&imported.0, &imported.1), 8);
         assert_eq!(copied, expected, "the copies write the importer's layout");
+    }
+
+    /// A lender's swapped-out or transferred host-region ranks borrowed from another host
+    /// (`endpoint: Some(peer)`, `host_part: Some(SWITCH)`) plan `Region::Remote { endpoint: peer,
+    /// region: Region::Part { region: SWITCH, rank } }` spans into local GPUs (over calibrated
+    /// READ rates) and also into peer GPUs on `peer` itself (e.g. `dp8 -> tp8` cross-host import),
+    /// copying every destination byte once with bitwise-identical output.
+    #[test]
+    fn remote_host_part_reshards_into_local_and_peer_gpus_via_remote_part_spans() {
+        const PEER: &str = "10.0.0.2:7000";
+
+        let from = attention_ranks(1, 4, false);
+        let to = attention_ranks(2, 2, false);
+        let lent = blocks(&[0, 1024]);
+        let host: Vec<Vec<NamedPage>> = vec![
+            vec![(SWITCH.to_owned(), 0, 2 * HOST_UNIT)],
+            vec![
+                (SWITCH.to_owned(), 3 * HOST_UNIT, HOST_UNIT),
+                (SWITCH.to_owned(), 6 * HOST_UNIT, HOST_UNIT),
+            ],
+        ];
+        let imported = blocks(&[2048, 3072, 4096, 5120]);
+
+        let mut device = memory(1, 1);
+        write(&mut device, 1, &from, (&lent.0, &lent.1), u32::MAX);
+        let mut parts = host_memory(1);
+        swap_out(&from, (&lent.1, &host), &device, &mut parts);
+
+        let imported_pages = named(&imported.1, to[0].pages[0].bytes);
+        let blocks = Blocks {
+            class: 0,
+            lent: lent
+                .0
+                .iter()
+                .copied()
+                .zip(host.iter().map(Vec::as_slice))
+                .collect(),
+            imported: imported
+                .0
+                .iter()
+                .copied()
+                .zip(imported_pages.iter().map(Vec::as_slice))
+                .collect(),
+        };
+
+        // Mark every source host rank as living on `PEER`, as `sources_of` produces after
+        // `Request::Borrow` of a swapped-out or transferred lend.
+        let remote_host: RankMap = host_side(&from)
+            .into_iter()
+            .map(|(part, rank)| {
+                let mut rank = (*rank).clone();
+                rank.endpoint = Some(PEER.to_owned());
+                (part, Arc::new(rank))
+            })
+            .collect();
+
+        // Case 1: destination GPUs are all local (`dp8` on r0 importing from r1's host part).
+        let mut measured = measured_with_host(2);
+        for rank in 0..2 {
+            measured.bandwidths.reads.push(ReadBandwidth {
+                destination: LinkEnd::Device { gpu: gpu(2, rank) },
+                bytes_per_second: 50_000_000_000,
+            });
+        }
+        let mut cache = TemplateCache::new();
+        let planned = super::plan_cached(
+            &lender(SWITCH, &remote_host),
+            &side(2, None, &to),
+            std::slice::from_ref(&blocks),
+            (super::ImportSpan::Prefix(8), Transport::Nixl),
+            &measured,
+            &mut cache,
+        )
+        .expect("remote host-part import into local GPUs must plan");
+        assert!(!planned.spans.is_empty());
+        let mut local_spans = Vec::with_capacity(planned.spans.len());
+        for span in &planned.spans {
+            match &span.source {
+                Region::Remote {
+                    endpoint,
+                    region,
+                    transport,
+                } => {
+                    assert_eq!(endpoint, PEER);
+                    assert_eq!(*transport, Transport::Nixl);
+                    assert!(
+                        matches!(region.as_ref(), Region::Part { region, .. } if region == SWITCH),
+                        "remote host-part source must rewrite inner Tensor to Part, got {:?}",
+                        span.source
+                    );
+                    let mut unwrapped = span.clone();
+                    unwrapped.source = (**region).clone();
+                    local_spans.push(unwrapped);
+                }
+                other => panic!("expected Region::Remote(Region::Part), got {other:?}"),
+            }
+        }
+        let mut copied = memory(2, 2);
+        let written = run_from_host(&local_spans, &parts, &mut copied);
+        assert!(written.values().all(|count| *count == 1));
+        let mut expected = memory(2, 2);
+        write(&mut expected, 2, &to, (&imported.0, &imported.1), 8);
+        assert_eq!(copied, expected);
+
+        // Case 2: mixed local (rank 0 on r0) + remote (rank 1 on PEER) destination (`tp8`),
+        // where PEER's GPU has only its local H2D link in merged peer calibration.
+        let mut mixed_to = side(2, None, &to);
+        let mut peer_rank = (*mixed_to[&1]).clone();
+        peer_rank.endpoint = Some(PEER.to_owned());
+        mixed_to.insert(1, Arc::new(peer_rank));
+        measured
+            .bandwidths
+            .reads
+            .retain(|read| read.destination != LinkEnd::Device { gpu: gpu(2, 1) });
+        let planned_mixed = super::plan_cached(
+            &lender(SWITCH, &remote_host),
+            &mixed_to,
+            std::slice::from_ref(&blocks),
+            (super::ImportSpan::Prefix(8), Transport::Nixl),
+            &measured,
+            &mut cache,
+        )
+        .expect("remote host-part import into mixed local + peer GPUs must plan");
+        assert!(planned_mixed.spans.iter().any(|span| {
+            matches!(&span.destination, Region::Tensor { .. })
+                && matches!(
+                    &span.source,
+                    Region::Remote { endpoint, region, .. }
+                        if endpoint == PEER
+                            && matches!(region.as_ref(), Region::Part { region, .. } if region == SWITCH)
+                )
+        }));
+        assert!(planned_mixed.spans.iter().any(|span| {
+            matches!(&span.destination, Region::Remote { endpoint, .. } if endpoint == PEER)
+                && matches!(
+                    &span.source,
+                    Region::Remote { endpoint, region, .. }
+                        if endpoint == PEER
+                            && matches!(region.as_ref(), Region::Part { region, .. } if region == SWITCH)
+                )
+        }));
     }
 
     /// A lender's E4M3 blocks that a swap-out moved to a host region carry their scales after

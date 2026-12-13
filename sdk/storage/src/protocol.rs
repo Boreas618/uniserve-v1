@@ -2088,4 +2088,50 @@ mod tests {
         let fabric_wire = encode(&modern_fabric_only).unwrap();
         assert_eq!(decode::<Request>(&fabric_wire).unwrap(), modern_fabric_only);
     }
+
+    /// `LentRank::host_part` is omitted on the wire when `None` and defaults to `None` when
+    /// decoded from an older peer's frame without the field, preserving cross-build v66 wire
+    /// compatibility.
+    #[test]
+    fn lent_rank_host_part_wire_backward_compatibility() {
+        #[derive(Serialize)]
+        struct LegacyLentRank {
+            region: String,
+            part: u32,
+            endpoint: Option<String>,
+            runs: Vec<UnitRun>,
+            layout: Option<UnitLayout>,
+        }
+
+        let legacy = LegacyLentRank {
+            region: "kv".into(),
+            part: 2,
+            endpoint: None,
+            runs: Vec::new(),
+            layout: None,
+        };
+        let legacy_wire = encode(&legacy).unwrap();
+
+        let modern_device = LentRank {
+            region: "kv".into(),
+            part: 2,
+            endpoint: None,
+            runs: Vec::new(),
+            layout: None,
+            host_part: None,
+        };
+        assert_eq!(encode(&modern_device).unwrap(), legacy_wire);
+        assert_eq!(decode::<LentRank>(&legacy_wire).unwrap(), modern_device);
+
+        let modern_host = LentRank {
+            region: "switch".into(),
+            part: 2,
+            endpoint: None,
+            runs: Vec::new(),
+            layout: None,
+            host_part: Some("switch".into()),
+        };
+        let host_wire = encode(&modern_host).unwrap();
+        assert_eq!(decode::<LentRank>(&host_wire).unwrap(), modern_host);
+    }
 }

@@ -1188,6 +1188,7 @@ impl Sessions {
                 endpoint: rank.endpoint.clone(),
                 runs: rank.runs.clone(),
                 layout: rank.layout.clone(),
+                host_part: rank.host_part.clone(),
             })
             .collect();
         let key = (id, deployment.to_owned(), session, owner);
@@ -1248,6 +1249,7 @@ impl Sessions {
                 endpoint: rank.endpoint.clone(),
                 runs: rank.runs.clone(),
                 layout: rank.layout.clone(),
+                host_part: rank.host_part.clone(),
             })
             .collect();
         self.follow_rank_versions
@@ -1414,27 +1416,19 @@ impl Sessions {
             )));
         };
         // The other host's server places the lent pages by their bytes in the places this host's
-        // ranks state, laid out as their layouts state.
-        let regions: std::collections::BTreeSet<String> = blocks
-            .iter()
-            .flat_map(|(.., pages)| pages.iter().map(|(region, ..)| region.clone()))
-            .collect();
-        let lender_epoch = self.session_epoch(deployment, session);
-        let ranks = regions
-            .iter()
-            .flat_map(|region| {
-                self.ranks(deployment, lender_epoch, region, &memory)
-                    .into_iter()
-                    .map(|(part, rank)| LentRank {
-                        region: region.clone(),
-                        part,
-                        endpoint: rank.endpoint.clone(),
-                        runs: rank.runs.clone(),
-                        layout: rank.layout.clone(),
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect();
+        // ranks state, laid out as their layouts state: for a transferred lend, the host-region
+        // ranks captured before its lender's epoch retired; for a standing lend, host regions by
+        // their parts and device arenas by the lender's placed ranks.
+        let ranks = match self.borrow_ranks(deployment, (session, owner), &memory, &blocks) {
+            Ok(ranks) => ranks,
+            Err(reason) => {
+                let release_named = deployment.to_owned();
+                self.thread.send(move |pools| {
+                    pools.release_borrows(&release_named, id, (session, OwnerId(owner)));
+                });
+                return Err(invalid(&reason));
+            }
+        };
         Ok(Handling::Response(
             storage::protocol::Response::Borrowed {
                 lent: Lent {
@@ -1444,6 +1438,87 @@ impl Sessions {
             },
             Vec::new(),
         ))
+    }
+
+    /// Resolves the lender [`LentRank`] layouts for `blocks` borrowed from `(session, owner)` of
+    /// `deployment`: from [`SessionsState::transferred`] when the lend was transferred to a local
+    /// importing epoch (whose lender's epoch may already have retired), from
+    /// [`Self::host_lender_ranks`] for host-swapped regions of a standing lend, and from
+    /// [`Self::ranks`] for device arenas.
+    fn borrow_ranks(
+        &self,
+        deployment: &str,
+        (session, owner): (u32, u64),
+        memory: &str,
+        blocks: &[(u8, u32, Vec<NamedPage>)],
+    ) -> std::result::Result<Vec<LentRank>, String> {
+        let mut by_region: BTreeMap<String, BTreeSet<u8>> = BTreeMap::new();
+        for (class, _, pages) in blocks {
+            for (region, ..) in pages {
+                by_region.entry(region.clone()).or_default().insert(*class);
+            }
+        }
+        if let Some(transferred) =
+            self.persistent
+                .transferred
+                .get(&(deployment.to_owned(), session, owner))
+        {
+            let mut ranks = Vec::new();
+            for region in by_region.keys() {
+                let recorded = transferred.regions.get(region).ok_or_else(|| {
+                    format!(
+                        "the transferred lend's blocks in region {region} were described by no \
+                         rank of its lender at its transfer"
+                    )
+                })?;
+                ranks.extend(recorded.iter().map(|(&part, rank)| LentRank {
+                    region: region.clone(),
+                    part,
+                    endpoint: rank.endpoint.clone(),
+                    runs: rank.runs.clone(),
+                    layout: rank.layout.clone(),
+                    host_part: rank.host_part.clone(),
+                }));
+            }
+            return Ok(ranks);
+        }
+
+        let lender_epoch = self.session_epoch(deployment, session);
+        let mut ranks = Vec::new();
+        for (region, classes) in &by_region {
+            if self
+                .persistent
+                .host_regions
+                .contains_key(&(deployment.to_owned(), region.clone()))
+            {
+                let epoch = lender_epoch
+                    .ok_or_else(|| format!("the lender's session {session} is gone"))?;
+                let hosted =
+                    self.host_lender_ranks(deployment, (epoch, memory), region, classes)?;
+                ranks.extend(hosted.into_iter().map(|(part, rank)| LentRank {
+                    region: region.clone(),
+                    part,
+                    endpoint: rank.endpoint,
+                    runs: rank.runs,
+                    layout: rank.layout,
+                    host_part: rank.host_part,
+                }));
+            } else {
+                ranks.extend(
+                    self.ranks(deployment, lender_epoch, region, memory)
+                        .into_iter()
+                        .map(|(part, rank)| LentRank {
+                            region: region.clone(),
+                            part,
+                            endpoint: rank.endpoint.clone(),
+                            runs: rank.runs.clone(),
+                            layout: rank.layout.clone(),
+                            host_part: rank.host_part.clone(),
+                        }),
+                );
+            }
+        }
+        Ok(ranks)
     }
 
     /// See [`storage::protocol::Request::Return`], from the peer `id`.
@@ -1588,6 +1663,7 @@ fn sources_of(
         endpoint,
         runs,
         layout,
+        host_part,
     } in ranks
     {
         let host = match endpoint {
@@ -1601,7 +1677,7 @@ fn sources_of(
                 endpoint: host,
                 runs,
                 layout,
-                host_part: None,
+                host_part,
             }),
         );
     }
@@ -1737,6 +1813,17 @@ fn unmeasured_remote_endpoints(
                 })
             })
             .collect();
+        let source_host_endpoints: BTreeSet<Option<&str>> = region
+            .from
+            .values()
+            .flat_map(BTreeMap::values)
+            .filter(|rank| {
+                rank.runs
+                    .iter()
+                    .any(|run| matches!(run.location, Location::Host { .. }))
+            })
+            .map(|rank| rank.endpoint.as_deref())
+            .collect();
         for rank in region.to_ranks.values() {
             let Some(endpoint) = &rank.endpoint else {
                 continue;
@@ -1750,7 +1837,12 @@ fn unmeasured_remote_endpoints(
             let has_read = calibration.bandwidths.reads.iter().any(|read| {
                 read.destination == LinkEnd::Device { gpu: dst_gpu } && read.bytes_per_second > 0
             });
-            let covered = source_gpus.iter().all(|&src_gpu| {
+            let has_h2d = calibration.bandwidths.links.iter().any(|measured| {
+                measured.bytes_per_second > 0
+                    && measured.link.source == LinkEnd::Host
+                    && measured.link.destination == LinkEnd::Device { gpu: dst_gpu }
+            });
+            let gpus_covered = source_gpus.iter().all(|&src_gpu| {
                 let has_link = calibration.bandwidths.links.iter().any(|measured| {
                     if measured.bytes_per_second == 0 {
                         return false;
@@ -1764,7 +1856,22 @@ fn unmeasured_remote_endpoints(
                 });
                 has_link || (src_gpu != dst_gpu && has_read)
             });
-            if !covered {
+            let hosts_covered = source_host_endpoints.iter().all(|&src_ep| {
+                let has_remote_host_link = src_ep.is_some_and(|src_ep| {
+                    calibration.bandwidths.links.iter().any(|measured| {
+                        measured.bytes_per_second > 0
+                            && measured.link.source
+                                == LinkEnd::Remote {
+                                    endpoint: src_ep.to_owned(),
+                                    gpu: None,
+                                }
+                            && measured.link.destination == LinkEnd::Device { gpu: dst_gpu }
+                    })
+                });
+                let same_host_h2d = src_ep == Some(endpoint.as_str()) && has_h2d;
+                has_remote_host_link || same_host_h2d || has_read
+            });
+            if !gpus_covered || !hosts_covered {
                 unmeasured.insert(endpoint.clone());
             }
         }
@@ -2123,6 +2230,7 @@ mod tests {
             endpoint: endpoint.map(str::to_owned),
             runs: Vec::new(),
             layout: None,
+            host_part: None,
         };
         let lent = vec![rank(0, None), rank(1, Some(HERE)), rank(2, Some(THIRD))];
 

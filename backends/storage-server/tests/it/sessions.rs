@@ -3093,3 +3093,369 @@ fn a_transferred_lend_imports_bitwise_identically_after_its_lenders_epoch_retire
         );
     }
 }
+
+/// End-to-end Storage Server test: a lend swapped to host memory and transferred to epoch 2
+/// (`transfer_host_lends`) after epoch 1 closes and retires is still borrowable across hosts via
+/// `Request::Borrow` using epoch 1's original `(session, owner)`. The response carries
+/// `LentRank::host_part = Some(host_region)` so the importing host exposes `Region::Part`, and
+/// `Request::Return` releases the transferred lend cleanly.
+#[test]
+fn a_transferred_lend_is_borrowed_across_hosts_with_host_part_after_lender_retires() {
+    use ::storage::client::Wait;
+    use ::storage::protocol::{ErrorKind, Event, ReleaseStep, RequestKey, StorageTag};
+    use ::storage::{Client, Error};
+
+    use crate::server::{GPU, PEER_SECRET, peer_head, whole, with_stand_in_gpus};
+    use crate::transfer::read;
+
+    const SWITCH_HOST: &str = "switch host";
+    const HOST_UNITS: u32 = 8;
+    const ARENA_UNITS: u32 = 8;
+    const LENDER_GPU: [u8; 16] = [0xA0; 16];
+    const IMPORTER_GPU: [u8; 16] = [0xB0; 16];
+    const TOKENS_PER_BLOCK: u32 = 2;
+    const BLOCKS: u32 = 2;
+
+    let server = with_stand_in_gpus(&[GPU, LENDER_GPU, IMPORTER_GPU]);
+    let mut daemon = peer_head(&server.socket);
+    let claim1 = daemon
+        .claim(Claimant::Head, 1, vec![scope("lender", 0)], Vec::new())
+        .unwrap();
+    daemon.publish(vec![1]).unwrap();
+    let claim2 = daemon
+        .claim(Claimant::Head, 2, vec![scope("importer", 1)], Vec::new())
+        .unwrap();
+
+    let (page_bytes, unit_layout) = block_kv_layout(TOKENS_PER_BLOCK, 0, HEADS);
+    let repr_tensors = [0x11; 32];
+    let repr_encoding = [0x22; 32];
+
+    let lender_open = Open {
+        oldest: VERSIONS.oldest(),
+        newest: Some(VERSIONS.newest()),
+        epoch: 1,
+        trial: false,
+        regions: vec![
+            region(
+                &arena("lender", 1),
+                Medium::Device,
+                (page_bytes, page_bytes),
+                0,
+                ARENA_UNITS,
+            ),
+            region("lender rows 1", Medium::Device, (8, 8), 1, 2),
+            region(
+                SWITCH_HOST,
+                Medium::Host,
+                (page_bytes, page_bytes),
+                0,
+                HOST_UNITS,
+            ),
+        ],
+        classes: vec![Class {
+            units: 1,
+            host: Some((2, 1)),
+            tensors: repr_tensors,
+            encoding: repr_encoding,
+            context: Some(Context::Appended {
+                positions: TOKENS_PER_BLOCK,
+            }),
+            pages: vec![(page_bytes, page_bytes)],
+        }],
+        trajectory: KV,
+        groups: vec![Group {
+            id: PREFILL,
+            memory: "gpu0".into(),
+            slots: 1,
+            regions: vec![vec![0]],
+            receives: Vec::new(),
+            parts: vec![vec![(SWITCH_HOST.into(), 0)]],
+        }],
+        schedulers: vec![vec![PREFILL]],
+    };
+    let mut pred_head = engine_head(&server.socket, 1, claim1);
+    let (opened1, descriptors1) = pred_head.open_pool(lender_open).unwrap();
+    let mut lender_sched = Scheduler::all(&opened1, descriptors1).remove(0);
+    lender_sched.arena(opened1.regions[0].0, u64::from(ARENA_UNITS) * page_bytes);
+
+    let mut lender_rank = epoch_worker(&server.socket, scope("lender", 0), 1, claim1);
+    let arena_bytes = u64::from(ARENA_UNITS) * page_bytes;
+    let (lender_storage, _, lender_fd) = lender_rank
+        .allocate(Location::Device { gpu: LENDER_GPU }, arena_bytes, None)
+        .unwrap();
+    lender_rank
+        .put(
+            vec![lender_storage],
+            vec![whole(
+                tensor(key(81), "kv", 0, 0, Sharing::Private),
+                arena_bytes,
+            )],
+        )
+        .unwrap();
+    let lender_file = std::fs::File::from(lender_fd);
+    lender_rank
+        .place(
+            arena("lender", 1),
+            "gpu0".into(),
+            0,
+            vec![UnitRun {
+                field: "arena/0".into(),
+                key: key(81),
+                location: Location::Device { gpu: LENDER_GPU },
+                first: 0,
+                count: ARENA_UNITS,
+                offset: 0,
+                bytes: page_bytes,
+            }],
+            Some(unit_layout),
+        )
+        .unwrap();
+
+    let (host_units, host_fd) = lender_rank
+        .host_part(SWITCH_HOST.into(), 0, page_bytes, None)
+        .unwrap();
+    assert_eq!(host_units, HOST_UNITS);
+    let host_file = std::fs::File::from(host_fd);
+
+    attach(&mut lender_sched, 1, PREFILL);
+    let placed = lender_sched
+        .grow(1, PREFILL, 1, BLOCKS * TOKENS_PER_BLOCK)
+        .expect("lender arena has room");
+    assert_eq!(placed.len(), BLOCKS as usize);
+    for (_, pos, pages) in &placed {
+        let bytes = encode_kv_block(*pos * TOKENS_PER_BLOCK, TOKENS_PER_BLOCK, (0, HEADS));
+        lender_file.write_all_at(&bytes, pages[0].offset).unwrap();
+    }
+    lender_sched.complete_batches(0, 1);
+    assert_eq!(
+        lender_sched.ask(Request::Lend {
+            owner: OwnerId(1),
+            lease: 60_000_000_000,
+            after: Vec::new(),
+        }),
+        Completion::Done
+    );
+
+    // Swap owner 1's lent blocks into host memory.
+    let swap = lender_sched.submit(Request::SwapOut {
+        owner: OwnerId(1),
+        reservations: Vec::new(),
+    });
+    let (responded, response) = lender_sched.next();
+    assert_eq!(responded, swap);
+    let Completion::Copy { from, to, .. } = response else {
+        panic!("expected SwapOut copy task, got {response:?}");
+    };
+    for (src, dst) in from.iter().zip(&to) {
+        let bytes = read(&lender_file, src.offset, page_bytes as usize);
+        host_file.write_all_at(&bytes, dst.offset).unwrap();
+    }
+    assert_eq!(
+        lender_sched.ask(Request::Finish {
+            copy: swap,
+            ok: true,
+            after: Vec::new(),
+        }),
+        Completion::Done
+    );
+
+    // Before transfer: test a standing host-swapped lend on a separate owner (`OwnerId(2)`) so
+    // `Request::Borrow` reports `host_part = Some(SWITCH_HOST)` synchronously, then `give_back`
+    // ends it cleanly without racing `OwnerId(1)`'s transfer below.
+    attach(&mut lender_sched, 2, PREFILL);
+    let placed2 = lender_sched
+        .grow(2, PREFILL, 2, TOKENS_PER_BLOCK)
+        .expect("lender arena has room for owner 2");
+    assert_eq!(placed2.len(), 1);
+    lender_sched.complete_batches(0, 2);
+    assert_eq!(
+        lender_sched.ask(Request::Lend {
+            owner: OwnerId(2),
+            lease: 60_000_000_000,
+            after: Vec::new(),
+        }),
+        Completion::Done
+    );
+    let swap2 = lender_sched.submit(Request::SwapOut {
+        owner: OwnerId(2),
+        reservations: Vec::new(),
+    });
+    assert!(matches!(
+        lender_sched.next(),
+        (id, Completion::Copy { .. }) if id == swap2
+    ));
+    assert_eq!(
+        lender_sched.ask(Request::Finish {
+            copy: swap2,
+            ok: true,
+            after: Vec::new(),
+        }),
+        Completion::Done
+    );
+    let mut pre_borrower = Client::connect_peer(&server.tcp, "model", &PEER_SECRET).unwrap();
+    let standing = pre_borrower
+        .borrow("model".into(), opened1.session, 2)
+        .expect("borrowing a standing host-swapped lend must succeed");
+    assert_eq!(standing.pages.len(), 1);
+    assert_eq!(standing.ranks.len(), 1);
+    assert_eq!(standing.ranks[0].region, SWITCH_HOST);
+    assert_eq!(standing.ranks[0].host_part.as_deref(), Some(SWITCH_HOST));
+    pre_borrower
+        .give_back("model".into(), opened1.session, 2)
+        .unwrap();
+    pre_borrower.close().unwrap();
+    lender_sched.wait_returned(OwnerId(2));
+
+    // Open epoch 2 and trigger `ReleasePlan` + `CommandDone` -> `transfer_host_lends`.
+    let importer_open = Open {
+        oldest: VERSIONS.oldest(),
+        newest: Some(VERSIONS.newest()),
+        epoch: 2,
+        trial: false,
+        regions: vec![
+            region(
+                &arena("importer", 2),
+                Medium::Device,
+                (page_bytes, page_bytes),
+                0,
+                ARENA_UNITS,
+            ),
+            region("importer rows 2", Medium::Device, (8, 8), 1, 2),
+            region(
+                SWITCH_HOST,
+                Medium::Host,
+                (page_bytes, page_bytes),
+                0,
+                HOST_UNITS,
+            ),
+        ],
+        classes: vec![Class {
+            units: 1,
+            host: None,
+            tensors: repr_tensors,
+            encoding: repr_encoding,
+            context: Some(Context::Appended {
+                positions: TOKENS_PER_BLOCK,
+            }),
+            pages: vec![(page_bytes, page_bytes)],
+        }],
+        trajectory: KV,
+        groups: vec![Group {
+            id: PREFILL,
+            memory: "gpu1".into(),
+            slots: 1,
+            regions: vec![vec![0]],
+            receives: Vec::new(),
+            parts: Vec::new(),
+        }],
+        schedulers: vec![vec![PREFILL]],
+    };
+    let mut imp_head = engine_head(&server.socket, 2, claim2);
+    let (opened2, descriptors2) = imp_head.open_pool(importer_open).unwrap();
+    let mut imp_sched = Scheduler::all(&opened2, descriptors2).remove(0);
+    imp_sched.arena(opened2.regions[0].0, u64::from(ARENA_UNITS) * page_bytes);
+
+    lender_rank
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 900)])
+        .unwrap();
+    let socket = server.socket.clone();
+    let demand = std::thread::spawn(move || {
+        let mut worker2 = epoch_worker(&socket, scope("importer", 1), 2, claim2);
+        worker2.allocate(
+            Location::Device { gpu: GPU },
+            300,
+            Some(Segment {
+                epoch: 2,
+                ordinal: 0,
+            }),
+        )
+    });
+    let next_event = |client: &mut Client| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        match client.wait_next_event(None, Some(deadline)).unwrap() {
+            Wait::Done((event, _)) => event,
+            other => panic!("expected an event, got {other:?}"),
+        }
+    };
+    assert!(matches!(
+        next_event(&mut pred_head),
+        Event::DescribeRelease { gpu, need: 200 } if gpu == GPU
+    ));
+    let lent_req = RequestKey {
+        origin: 1,
+        request: 1,
+    };
+    pred_head
+        .release_plan(
+            GPU,
+            vec![ReleaseStep {
+                object: 7,
+                bytes: 50,
+                holders: Vec::new(),
+                chain: None,
+            }],
+            true,
+            vec![lent_req],
+        )
+        .unwrap();
+    let command = match next_event(&mut pred_head) {
+        Event::Hand {
+            command,
+            request,
+            host_stage,
+            ..
+        } => {
+            assert_eq!(request, lent_req);
+            assert!(host_stage);
+            command
+        }
+        other => panic!("expected host-stage Hand event, got {other:?}"),
+    };
+    pred_head.command_done(GPU, command).unwrap();
+    assert!(demand.join().unwrap().is_err());
+
+    // Epoch 1's lend was transferred to epoch 2, so epoch 1 closes and retires completely.
+    lender_sched.wait_returned(OwnerId(1));
+    pred_head.close_pool().unwrap();
+    drop(lender_sched);
+    drop(pred_head);
+    drop(lender_rank);
+    drop(lender_file);
+    daemon.publish(vec![2]).unwrap();
+    assert!(
+        listed(&server.socket).groups.iter().all(|g| g.epoch != 1),
+        "epoch 1 must be retired before the remote peer borrows its transferred lend"
+    );
+
+    // Cross-host peer borrows the transferred lend using epoch 1's original `(session, owner)`.
+    let mut peer = Client::connect_peer(&server.tcp, "model", &PEER_SECRET).unwrap();
+    let lent = peer
+        .borrow("model".into(), opened1.session, 1)
+        .expect("peer borrow of a transferred host lend must succeed after lender epoch retires");
+    assert_eq!(lent.pages.len(), BLOCKS as usize);
+    assert!(lent.pages.iter().all(|(class, _, pages)| {
+        *class == KV && pages.iter().all(|(region, ..)| region == SWITCH_HOST)
+    }));
+    assert_eq!(lent.ranks.len(), 1);
+    assert_eq!(lent.ranks[0].region, SWITCH_HOST);
+    assert_eq!(lent.ranks[0].part, 0);
+    assert_eq!(lent.ranks[0].host_part.as_deref(), Some(SWITCH_HOST));
+    assert!(lent.ranks[0].layout.is_some());
+
+    // Returning the borrowed transferred lend releases both the peer borrow and the transfer.
+    peer.give_back("model".into(), opened1.session, 1).unwrap();
+    let err = peer
+        .borrow("model".into(), opened1.session, 1)
+        .expect_err("a returned transferred lend must no longer be borrowable");
+    assert!(matches!(
+        err,
+        Error::Server {
+            kind: ErrorKind::Invalid,
+            ..
+        }
+    ));
+
+    peer.close().unwrap();
+    imp_head.close_pool().unwrap();
+    drop(host_file);
+}
