@@ -13,17 +13,17 @@ pub ghost struct PoolGroup {
     /// The pool's free units (`free`).
     pub free: Set<Unit>,
     /// The pool's entry of each position (`owner`).
-    pub owner: Map<Position, Unit>,
+    pub owner: Map<TableRow, Unit>,
     /// The positions whose release was handed and not yet taken by the pool.
-    pub releasing: Set<Position>,
+    pub releasing: Set<TableRow>,
     /// The stamped releases submitted to the pool: `(position, unit, stamp, index of the stamp's
     /// job among the table jobs)`.
-    pub pending: Set<(Position, Unit, BatchSeq, int)>,
+    pub pending: Set<(TableRow, Unit, BatchSeq, int)>,
 }
 
 /// X1 (`Mapped`, A1): every rank's table maps a position only to the unit the pool owns for it.
 pub open spec fn spec_x1_mapped(s: PoolGroup) -> bool {
-    forall|r: int, p: Position|
+    forall|r: int, p: TableRow|
         0 <= r < s.group.ranks.len() && #[trigger] spec_table(s.group, r).dom().contains(p) ==>
             s.owner.dom().contains(p) && s.owner[p] == spec_table(s.group, r)[p]
 }
@@ -31,7 +31,7 @@ pub open spec fn spec_x1_mapped(s: PoolGroup) -> bool {
 /// X2 (`Stamped`, A2): a submitted release's stamp is at or above every running batch, on any
 /// rank, that reads the entry it names.
 pub open spec fn spec_x2_stamped(s: PoolGroup) -> bool {
-    forall|q: (Position, Unit, BatchSeq, int), r: int, n: BatchSeq|
+    forall|q: (TableRow, Unit, BatchSeq, int), r: int, n: BatchSeq|
         #![trigger s.pending.contains(q), s.group.reads[r].dom().contains(n)]
         s.pending.contains(q)
         && 0 <= r < s.group.ranks.len()
@@ -44,7 +44,7 @@ pub open spec fn spec_x2_stamped(s: PoolGroup) -> bool {
 /// X4 (`Isolated`, A4): every running batch on every rank reads only units that are not free
 /// and that the pool owns for the positions it reads them at.
 pub open spec fn spec_x4_isolated(s: PoolGroup) -> bool {
-    forall|r: int, n: BatchSeq, p: Position|
+    forall|r: int, n: BatchSeq, p: TableRow|
         0 <= r < s.group.ranks.len()
         && s.group.reads[r].dom().contains(n)
         && #[trigger] s.group.reads[r][n].dom().contains(p) ==> {
@@ -54,7 +54,7 @@ pub open spec fn spec_x4_isolated(s: PoolGroup) -> bool {
 }
 
 /// Whether `job` is the release of `position`, holding `unit`.
-pub open spec fn spec_stamps(job: TableJob, p: Position, u: Unit) -> bool {
+pub open spec fn spec_stamps(job: TableJob, p: TableRow, u: Unit) -> bool {
     match job {
         TableJob::Stamp { position, unit, .. } => position == p && unit == u,
         _ => false,
@@ -66,16 +66,16 @@ pub open spec fn spec_pool_inv(s: PoolGroup) -> bool {
     let tables = s.group.tables;
     &&& spec_group_inv(s.group)
     // The pool's free and owned units are disjoint, and no unit is owned twice.
-    &&& forall|p: Position| s.owner.dom().contains(p) ==> !s.free.contains(s.owner[p])
-    &&& forall|p1: Position, p2: Position|
+    &&& forall|p: TableRow| s.owner.dom().contains(p) ==> !s.free.contains(s.owner[p])
+    &&& forall|p1: TableRow, p2: TableRow|
         s.owner.dom().contains(p1) && s.owner.dom().contains(p2) && p1 != p2 ==>
             s.owner[p1] != s.owner[p2]
     // Releasing positions are owned.
-    &&& forall|p: Position| s.releasing.contains(p) ==> s.owner.dom().contains(p)
+    &&& forall|p: TableRow| s.releasing.contains(p) ==> s.owner.dom().contains(p)
     // Every submitted release came from a stamp job every rank applied, of an owned releasing
     // position, stamped at or above the stamp every rank gave it (their largest), and no map of
     // the position follows it.
-    &&& forall|q: (Position, Unit, BatchSeq, int)| s.pending.contains(q) ==> {
+    &&& forall|q: (TableRow, Unit, BatchSeq, int)| s.pending.contains(q) ==> {
         let (p, u, st, ji) = q;
         &&& 0 <= ji < tables.len()
         &&& s.releasing.contains(p)
@@ -97,7 +97,7 @@ pub open spec fn spec_pool_inv(s: PoolGroup) -> bool {
 
 /// If `tables[ji]` stamps `p` and no map of `p` follows it before `k`, the table replayed to
 /// `k` does not map `p`.
-proof fn lemma_replay_absent_after_stamp(tables: Seq<TableJob>, ji: int, k: int, p: Position)
+proof fn lemma_replay_absent_after_stamp(tables: Seq<TableJob>, ji: int, k: int, p: TableRow)
     requires
         0 <= ji < k <= tables.len(),
         match tables[ji] {
@@ -121,7 +121,7 @@ proof fn lemma_replay_absent_after_stamp(tables: Seq<TableJob>, ji: int, k: int,
 /// The pool's take of a stamped release `q` once the word reached its stamp (`Take(q)`, R3)
 /// keeps X1 to X4: every rank removed the entry and no map of it followed (X1), and any batch
 /// still reading it would lie at or below the stamp (X2) and above the word (X3) at once (X4).
-pub proof fn lemma_take(pre: PoolGroup, post: PoolGroup, q: (Position, Unit, BatchSeq, int))
+pub proof fn lemma_take(pre: PoolGroup, post: PoolGroup, q: (TableRow, Unit, BatchSeq, int))
     requires
         spec_pool_inv(pre),
         pre.pending.contains(q),
@@ -141,7 +141,7 @@ pub proof fn lemma_take(pre: PoolGroup, post: PoolGroup, q: (Position, Unit, Bat
     let g = pre.group;
     let tables = g.tables;
     assert(spec_x1_mapped(post)) by {
-        assert forall|r: int, pos: Position|
+        assert forall|r: int, pos: TableRow|
             0 <= r < g.ranks.len() && #[trigger] spec_table(g, r).dom().contains(pos) implies
                 post.owner.dom().contains(pos) && post.owner[pos] == spec_table(g, r)[pos] by {
             if pos == p {
@@ -152,7 +152,7 @@ pub proof fn lemma_take(pre: PoolGroup, post: PoolGroup, q: (Position, Unit, Bat
         };
     };
     assert(spec_x4_isolated(post)) by {
-        assert forall|r: int, n: BatchSeq, pos: Position|
+        assert forall|r: int, n: BatchSeq, pos: TableRow|
             0 <= r < g.ranks.len()
             && g.reads[r].dom().contains(n)
             && #[trigger] g.reads[r][n].dom().contains(pos) implies {
@@ -179,7 +179,7 @@ pub proof fn lemma_take(pre: PoolGroup, post: PoolGroup, q: (Position, Unit, Bat
 /// a batch read its table before the rank applied the release, when the rank had launched it
 /// already ([`spec_stamped_inv`]). The release's stamp over the ranks ([`merge`]) is their
 /// largest, so X2 holds of the release the stamps merge into.
-pub proof fn lemma_stamped(g: Group, r: int, ji: int, p: Position, u: Unit)
+pub proof fn lemma_stamped(g: Group, r: int, ji: int, p: TableRow, u: Unit)
     requires
         spec_group_inv(g),
         0 <= r < g.ranks.len(),

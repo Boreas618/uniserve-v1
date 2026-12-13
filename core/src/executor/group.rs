@@ -27,14 +27,14 @@ verus! {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TableJob {
     /// Map `unit` into every rank's device table at `position` (A1).
-    Map { position: Position, unit: Unit },
+    Map { position: TableRow, unit: Unit },
     /// Remove `position` from every rank's device table and stamp its release with the rank's last
     /// launched batch (A2), once the rank launched `after`, the last batch handed before it.
-    Stamp { position: Position, unit: Unit, after: BatchSeq },
+    Stamp { position: TableRow, unit: Unit, after: BatchSeq },
 }
 
 /// The device table a rank holds once it applied `tables[..k]` to an empty one.
-pub open spec fn spec_replay_table(tables: Seq<TableJob>, k: int) -> Map<Position, Unit>
+pub open spec fn spec_replay_table(tables: Seq<TableJob>, k: int) -> Map<TableRow, Unit>
     decreases k,
 {
     if k <= 0 {
@@ -79,13 +79,13 @@ pub ghost struct Group {
     /// Per rank, its numbered jobs.
     pub ranks: Seq<Rank>,
     /// Per rank, the entries each of its open batches read when it launched, by number.
-    pub reads: Seq<Map<BatchSeq, Map<Position, Unit>>>,
+    pub reads: Seq<Map<BatchSeq, Map<TableRow, Unit>>>,
     /// The group's completed word, with one reporter per rank.
     pub word: Watermark,
 }
 
 /// Rank `r`'s device table: the table jobs replayed up to how far the rank applied them.
-pub open spec fn spec_table(g: Group, r: int) -> Map<Position, Unit> {
+pub open spec fn spec_table(g: Group, r: int) -> Map<TableRow, Unit> {
     spec_replay_table(g.tables, g.applied[r])
 }
 
@@ -192,7 +192,7 @@ pub open spec fn spec_group_init(g: Group, ranks: nat) -> bool {
             &&& g.ranks[r].launched_view() == 0
             &&& g.ranks[r].open_view() == Seq::<BatchSeq>::empty()
             &&& g.ranks[r].ended_view() == 0
-            &&& g.reads[r] == Map::<BatchSeq, Map<Position, Unit>>::empty()
+            &&& g.reads[r] == Map::<BatchSeq, Map<TableRow, Unit>>::empty()
             &&& g.word.ended_view()[r] == 0
         }
 }
@@ -224,7 +224,7 @@ pub open spec fn spec_others_same(pre: Group, post: Group, r: int) -> bool {
 }
 
 /// `Allocate(p, u)`'s half of the executor: the map of `unit` at `position` is handed.
-pub open spec fn spec_hand_map(pre: Group, post: Group, position: Position, unit: Unit) -> bool {
+pub open spec fn spec_hand_map(pre: Group, post: Group, position: TableRow, unit: Unit) -> bool {
     &&& post.tables == pre.tables.push(TableJob::Map { position, unit })
     &&& post.needs == pre.needs
     &&& post.sequencer == pre.sequencer
@@ -234,7 +234,7 @@ pub open spec fn spec_hand_map(pre: Group, post: Group, position: Position, unit
 
 /// `Release(p)`'s half of the executor: the stamp of `position`, holding `unit`, is handed
 /// behind the last batch handed.
-pub open spec fn spec_hand_release(pre: Group, post: Group, position: Position, unit: Unit) -> bool {
+pub open spec fn spec_hand_release(pre: Group, post: Group, position: TableRow, unit: Unit) -> bool {
     &&& post.tables == pre.tables.push(
         TableJob::Stamp { position, unit, after: pre.sequencer.last_view() },
     )
@@ -351,7 +351,7 @@ pub proof fn lemma_init(g: Group, ranks: nat)
         assert(g.ranks[r].wf());
         assert forall|n: BatchSeq|
             g.reads[r].dom().contains(n) <==> g.ranks[r].open_view().contains(n) by {
-            assert(g.reads[r] == Map::<BatchSeq, Map<Position, Unit>>::empty());
+            assert(g.reads[r] == Map::<BatchSeq, Map<TableRow, Unit>>::empty());
             assert(g.ranks[r].open_view() == Seq::<BatchSeq>::empty());
         };
         assert(g.read_at[r] == Map::<BatchSeq, int>::empty());
@@ -363,7 +363,7 @@ pub proof fn lemma_init(g: Group, ranks: nat)
 /// A release rank `r` applied took, as its stamp, a batch between the last handed before the
 /// release and the last the rank launched: the release merged over the ranks ([`merge`]) is
 /// stamped at or above every batch handed before it.
-pub proof fn lemma_stamp(g: Group, r: int, ji: int, position: Position, unit: Unit, after: BatchSeq)
+pub proof fn lemma_stamp(g: Group, r: int, ji: int, position: TableRow, unit: Unit, after: BatchSeq)
     requires
         spec_group_inv(g),
         0 <= r < g.ranks.len(),
@@ -433,7 +433,7 @@ proof fn lemma_handed(pre: Group, post: Group, job: TableJob)
 }
 
 /// `Allocate`'s map handed keeps the invariant.
-pub proof fn lemma_hand_map(pre: Group, post: Group, position: Position, unit: Unit)
+pub proof fn lemma_hand_map(pre: Group, post: Group, position: TableRow, unit: Unit)
     requires
         spec_group_inv(pre),
         spec_hand_map(pre, post, position, unit),
@@ -444,7 +444,7 @@ pub proof fn lemma_hand_map(pre: Group, post: Group, position: Position, unit: U
 }
 
 /// `Release`'s stamp handed keeps the invariant.
-pub proof fn lemma_hand_release(pre: Group, post: Group, position: Position, unit: Unit)
+pub proof fn lemma_hand_release(pre: Group, post: Group, position: TableRow, unit: Unit)
     requires
         spec_group_inv(pre),
         spec_hand_release(pre, post, position, unit),
