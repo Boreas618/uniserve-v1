@@ -670,19 +670,24 @@ impl Scheduler {
             .collect()
     }
 
-    /// The running requests that hold pages past `bound`: those that own places past it, and
-    /// those that map a cached block past it. A yielding reclaim bound states the published
-    /// blocks past it ([`BoundMode::Reclaim`]), so a request maps one exactly when its table
-    /// holds one of their keys. Any other bound knows no block's place: while places no running
-    /// request owns lie past it, every request that held a place as the bound began may map them.
-    fn holders(&self, bound: &Bound, running: &HashMap<OwnerId, RequestId>) -> BTreeSet<RequestId> {
+    /// The running requests holding pages past `bound` known to a reclaim bound: owners of pages
+    /// past the bound plus, when `bound.mode` carries resolved tail keys ([`BoundMode::Reclaim`]),
+    /// every running request whose shared table maps one of those keys (necessary for read-only
+    /// published blocks that carry no `OwnerLedger` owner).
+    fn reclaim_holders(
+        &self,
+        bound: &Bound,
+        running: &HashMap<OwnerId, RequestId>,
+    ) -> BTreeSet<RequestId> {
         let mut holders: BTreeSet<RequestId> = self
             .allocator
             .owners_past(bound.arena, bound.bytes, running.keys())
             .into_iter()
             .filter_map(|owner| running.get(&owner).copied())
             .collect();
-        if let Some(tail) = bound.mode.yielded_tail() {
+        if let Some(tail) = bound.mode.reclaim_tail()
+            && !tail.is_empty()
+        {
             let tail = tail_keys(tail);
             holders.extend(running.values().copied().filter(|id| {
                 self.requests.get(id).is_some_and(|entry| {
@@ -693,8 +698,25 @@ impl Scheduler {
                         .any(|(_, key)| tail.contains(key))
                 })
             }));
-            return holders;
         }
+        holders
+    }
+
+    /// The running requests that hold pages past `bound`: those that own places past it, and
+    /// those that map a cached block past it. A reclaim bound states the published blocks past it
+    /// ([`BoundMode::Reclaim`]), so a request maps one exactly when its table holds one of their
+    /// keys. Any other bound knows no block's place: while places no running request owns lie past
+    /// it, every request that held a place as the bound began may map them.
+    fn holders(&self, bound: &Bound, running: &HashMap<OwnerId, RequestId>) -> BTreeSet<RequestId> {
+        if bound.mode.reclaim_tail().is_some() {
+            return self.reclaim_holders(bound, running);
+        }
+        let mut holders: BTreeSet<RequestId> = self
+            .allocator
+            .owners_past(bound.arena, bound.bytes, running.keys())
+            .into_iter()
+            .filter_map(|owner| running.get(&owner).copied())
+            .collect();
         let has_cached = self
             .allocator
             .has_past_unowned(bound.arena, bound.bytes, |owner| {
@@ -1015,6 +1037,28 @@ impl Scheduler {
                 continue;
             }
 
+            // Do not submit `Request::SetTarget` while a yielding bound is still storing tail
+            // blocks (`keeping`), waiting for its holders to be preempted (`yielding`), waiting
+            // for those preempted holders' `Release`/`Detach` requests to finish, while any
+            // `Release`/`Detach`/`Finish` deferred releasing pages or block pins behind an
+            // in-flight batch (`has_deferred_retires`), or while intra-arena compaction moves are
+            // still in flight (`self.pair.has_moves()`): sending a premature resize before those
+            // releases/moves drain can return `Resized` short of the bound and make
+            // `bound_resized` falsely settle `Bounded::Held`.
+            let is_reclaim = matches!(self.arenas.bounds[index].mode, BoundMode::Reclaim { .. });
+            let keeping_or_yielding = self.arenas.bounds[index].keeping.is_some()
+                || !self.arenas.bounds[index].yielding.is_empty();
+            if keeping_or_yielding
+                || (is_reclaim
+                    && (self.has_deferred_retires()
+                        || self.pair.has_moves()
+                        || !self.arenas.bounds[index].moving.is_empty()))
+                || (yields && (self.pair.has_pending_releases() || !self.tier.storing.is_empty()))
+            {
+                index += 1;
+                continue;
+            }
+
             // A running request's own page past the bound leaves only as the request ends or gives
             // way; every other place past it is a cached block or another holder's page. Submit
             // `Request::Resize` immediately without waiting for unrelated running requests to end:
@@ -1207,6 +1251,11 @@ impl Scheduler {
                 && bound.offloading.is_empty()
                 && bound.yielding.is_empty()
                 && !bound.freed
+                && !self.pair.has_pending_releases()
+                && !self.has_deferred_retires()
+                && !self.pair.has_moves()
+                && bound.moving.is_empty()
+                && self.tier.storing.is_empty()
             {
                 // A standing loan can hold the last reference until the
                 // borrower imports it. Its return need not emit Freed.
@@ -1229,8 +1278,9 @@ impl Scheduler {
         }
     }
 
-    /// Records an intra-arena `Completion::Move` for any active [`BoundMode::Compact`] bound on
-    /// that arena so compaction never declares itself stuck while a move is still in flight.
+    /// Records an intra-arena `Completion::Move` for any active bound on that arena so neither
+    /// [`BoundMode::Compact`] nor [`BoundMode::Reclaim`] submits a premature `SetTarget` or
+    /// declares itself held while an intra-arena move is still in flight.
     pub(in crate::scheduler) fn note_compact_move(
         &mut self,
         page: &runtime::Page,
@@ -1243,25 +1293,25 @@ impl Scheduler {
             return;
         }
         for bound in &mut self.arenas.bounds {
-            if bound.arena == page.arena && bound.compact.is_some() {
+            if bound.arena == page.arena {
                 bound.moving.push((page.offset, dest.offset));
-                bound.compact = Some(CompactState::Preparing);
+                if bound.compact.is_some() {
+                    bound.compact = Some(CompactState::Preparing);
+                }
             }
         }
     }
 
     /// Clears completed intra-arena moves whose source or failed destination returned via
-    /// `Completion::Freed`, and resets any stale `Probing` state when new room or move completions
-    /// arrive in a [`BoundMode::Compact`] bound's arena.
+    /// `Completion::Freed`, marks the bound ready to retry `SetTarget` once its last move
+    /// settles, and resets any stale `Probing` state on [`BoundMode::Compact`] bounds.
     pub(in crate::scheduler) fn note_compact_freed(&mut self, pages: &[runtime::Page]) {
         if pages.is_empty() || self.arenas.bounds.is_empty() {
             return;
         }
         for bound in &mut self.arenas.bounds {
-            if bound.compact.is_none() {
-                continue;
-            }
             let arena = bound.arena;
+            let was_moving = !bound.moving.is_empty();
             let mut touched = false;
             for page in pages {
                 if page.arena != arena {
@@ -1271,6 +1321,9 @@ impl Scheduler {
                 bound
                     .moving
                     .retain(|&(src, dst)| src != page.offset && dst != page.offset);
+            }
+            if was_moving && bound.moving.is_empty() {
+                bound.freed = true;
             }
             if touched && matches!(bound.compact, Some(CompactState::Probing { .. })) {
                 bound.compact = Some(CompactState::Preparing);
@@ -1508,6 +1561,7 @@ impl Scheduler {
     }
 
     fn answer_held(&mut self, bound: Bound, running: &HashMap<OwnerId, RequestId>) {
+        let requests = self.reclaim_holders(&bound, running);
         self.release_bound_yielding(bound.yielding);
         let Some(reply) = bound.reply else {
             return;
@@ -1515,12 +1569,6 @@ impl Scheduler {
         self.allocator.bound(bound.arena, None);
         let (_, holds) = self.allocator.usage(bound.arena);
         let (reach, _) = self.allocator.reach(bound.arena);
-        let requests: BTreeSet<RequestId> = self
-            .allocator
-            .owners_past(bound.arena, bound.bytes, running.keys())
-            .into_iter()
-            .filter_map(|owner| running.get(&owner).copied())
-            .collect();
         let held = Bounded::Held {
             units: self.units_of(bound.arena, holds),
             reach: u32::try_from(reach.div_ceil(self.part(bound.arena))).unwrap_or(u32::MAX),
@@ -2190,7 +2238,8 @@ mod tests {
             0,
             Some(Instant::now() + Duration::from_secs(30)),
             BoundMode::Reclaim {
-                yields: Some(tail.iter().map(|cached| cached.key).collect()),
+                tail: tail.iter().map(|cached| cached.key).collect(),
+                yields: true,
                 reservations,
             },
             bound_tx,
@@ -2255,7 +2304,8 @@ mod tests {
             0,
             Some(Instant::now() + Duration::from_secs(30)),
             BoundMode::Reclaim {
-                yields: Some([held].into()),
+                tail: [held].into(),
+                yields: true,
                 reservations: Reservations::new(vec![(class, 100, 0)]),
             },
             bound_tx,
@@ -3333,5 +3383,229 @@ mod tests {
             Ok(Bounded::Held { reach, .. }) => assert_eq!(reach, 2),
             other => panic!("expected Bounded::Held {{ reach: 2 }}, got {other:?}"),
         }
+    }
+
+    /// Published blocks in a dual-arena read-only half carry no `OwnerLedger` owner, so
+    /// `owners_past` is 0 even while running requests hold them. A non-yielding Pass-1
+    /// `BoundMode::Reclaim` carrying the resolved `tail` keys must still report `Bounded::Held`
+    /// with the exact count of running holders (so Stage 2 runs instead of falsely reporting
+    /// `Exhausted`), and a yielding Pass-2 `BoundMode::Reclaim` must store the tail block, wait
+    /// until preemption releases it before sending `SetTarget`, and reach the bound.
+    #[test]
+    fn unowned_ro_reclaim_reports_running_holders_in_pass1_and_yields_in_pass2() {
+        let (mut sched, mut pool, submitted, stamped) = make_scheduler();
+        finish_initial_listing(&mut sched, &mut pool);
+
+        // Request 1 commits a shared prefix block and keeps running while holding it.
+        let prompt: Vec<u32> = (1..=24).collect();
+        let held = run_and_commit_prefix(&mut sched, &mut pool, &submitted, &stamped, 1, prompt);
+        let id = sched
+            .blocks
+            .catalogue
+            .id_of(&held)
+            .expect("the block is published");
+        let class = sched
+            .blocks
+            .catalogue
+            .class_of(id)
+            .expect("the block has a class");
+        let (attached, attach) = crossbeam_channel::bounded(1);
+        sched.apply(Message::AttachHost(vec![class], None, attached));
+        assert_eq!(attach.try_recv(), Ok(()));
+
+        // Simulate `kv_ro` after removing `OwnerLedger` attribution on published copies: free
+        // all owner-tracked pages in arena 0 while keeping an unowned page past `bound = 0` so
+        // `owners_past` is 0 while request 1 still maps `held` in `entry.binding.shared`.
+        let arena_bytes = sched.allocator.bytes(0);
+        let owned_pages: Vec<Page> = (0..(arena_bytes / PAGE))
+            .map(|i| Page {
+                arena: 0,
+                offset: i * PAGE,
+                bytes: PAGE,
+            })
+            .collect();
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Freed { pages: owned_pages },
+        );
+        sched.step();
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Upcall {
+                question: 1,
+                migrate: false,
+                arena: Some(0),
+                demands: Vec::new(),
+                held: Some(vec![Page {
+                    arena: 0,
+                    offset: PAGE,
+                    bytes: PAGE,
+                }]),
+            },
+        );
+        sched.step();
+        let _ = drain_requests(&mut pool);
+        let running = sched.running_owners();
+        assert!(
+            sched.allocator.owners_past(0, 0, running.keys()).is_empty(),
+            "test setup: published ro block has no OwnerLedger owner"
+        );
+
+        // Pass 1 (`yields: false`, `tail: [held]`): pool answers `SetTarget` short of `0`
+        // because request 1 still pins `held` in `kv_ro`. Scheduler must report `requests: 1`.
+        let (p1_tx, p1_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Bound(
+            0,
+            0,
+            None,
+            BoundMode::Reclaim {
+                tail: [held].into(),
+                yields: false,
+                reservations: Reservations::default(),
+            },
+            p1_tx,
+        ));
+        sched.step();
+        let mut saw_p1_resize = false;
+        for (req_id, req) in drain_requests(&mut pool) {
+            match req {
+                PoolRequest::Lease { .. } => push_completion(&mut pool, req_id, Completion::Done),
+                PoolRequest::SetTarget { arena: 0, bytes: 0 } => {
+                    saw_p1_resize = true;
+                    push_completion(&mut pool, req_id, Completion::Resized { bytes: 2 * PAGE });
+                }
+                PoolRequest::List => {
+                    push_completion(
+                        &mut pool,
+                        req_id,
+                        Completion::Listing {
+                            keys: vec![(held, class, 16, 0, 1, 0)],
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_p1_resize,
+            "Pass 1 must attempt SetTarget on unowned ro tail"
+        );
+        sched.step();
+        match p1_rx.try_recv() {
+            Ok(Bounded::Held { requests, .. }) => assert_eq!(
+                requests, 1,
+                "Pass 1 must report the running holder of the unowned ro tail key"
+            ),
+            other => panic!("expected Bounded::Held {{ requests: 1 }}, got {other:?}"),
+        }
+
+        // Pass 2 (`yields: true`, `tail: [held]`): must store `held` to host, wait without
+        // sending `SetTarget` while storing/preempting, preempt request 1, and only then submit
+        // `SetTarget` (fenced behind `Release`) and answer `Bounded::Reached`.
+        let (p2_tx, p2_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Bound(
+            0,
+            0,
+            None,
+            BoundMode::Reclaim {
+                tail: [held].into(),
+                yields: true,
+                reservations: Reservations::new(vec![(class, 200, 1)]),
+            },
+            p2_tx,
+        ));
+        sched.step();
+        let mut store_id = None;
+        for (req_id, req) in drain_requests(&mut pool) {
+            match req {
+                PoolRequest::Lease { .. } => push_completion(&mut pool, req_id, Completion::Done),
+                PoolRequest::Store { keys, .. } if keys == vec![held] => store_id = Some(req_id),
+                PoolRequest::SetTarget { .. } => {
+                    panic!("Pass 2 must not send SetTarget while storing/yielding tail holders")
+                }
+                _ => {}
+            }
+        }
+        let store_id = store_id.expect("Pass 2 must store the unowned ro tail block");
+        push_completion(&mut pool, store_id, Completion::Stored { keys: vec![held] });
+        sched.step();
+
+        // Finish any in-flight decode batch so request 1 becomes preemptible and gives way.
+        for batch in std::mem::take(&mut *submitted.lock().unwrap()) {
+            let calls = (0..batch.requests.len())
+                .map(|_| CallOutput {
+                    status: CallStatus::Ok,
+                    error_code: None,
+                    error_message: None,
+                    tokens: vec![100],
+                    committed: 25,
+                    token_logprobs: Vec::new(),
+                    prompt_logprobs: Vec::new(),
+                    media_output: None,
+                })
+                .collect();
+            sched.apply(Message::Output(
+                batch,
+                Ok(BatchOutput {
+                    calls,
+                    timing: TimingCounters::default(),
+                    forward_stats: None,
+                }),
+            ));
+        }
+        sched.step();
+
+        // Request 1 was preempted and its `Release` was sent to `stamp`: feed the stamped
+        // requests back, complete `Release`, and confirm `SetTarget` follows and reaches `0`.
+        let to_stamp: Vec<PoolRequest> = std::mem::take(&mut *stamped.lock().unwrap());
+        assert!(
+            to_stamp.iter().any(|req| matches!(
+                req,
+                PoolRequest::Release { .. } | PoolRequest::Detach { .. }
+            )),
+            "Pass 2 must preempt and release the running holder of the ro tail key"
+        );
+        sched.apply(Message::Submit(to_stamp));
+        sched.step();
+
+        // Complete the holder's `Release`/`Detach` first: `SetTarget` must only follow after
+        // `handle_release_done()` runs (never before the holder release completes).
+        let mut saw_release = false;
+        for (req_id, req) in drain_requests(&mut pool) {
+            match req {
+                PoolRequest::Release { .. } | PoolRequest::Detach { .. } => {
+                    saw_release = true;
+                    push_completion(&mut pool, req_id, Completion::Done);
+                }
+                PoolRequest::SetTarget { .. } => {
+                    panic!("Pass 2 must not submit SetTarget before holder Release completes")
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_release, "Pass 2 must submit holder Release to the pool");
+        sched.step();
+
+        let mut saw_p2_resize = false;
+        for (req_id, req) in drain_requests(&mut pool) {
+            match req {
+                PoolRequest::SetTarget { arena: 0, bytes: 0 } => {
+                    saw_p2_resize = true;
+                    push_completion(&mut pool, req_id, Completion::Resized { bytes: 0 });
+                }
+                PoolRequest::List => {
+                    push_completion(&mut pool, req_id, Completion::Listing { keys: Vec::new() });
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_p2_resize,
+            "Pass 2 must submit SetTarget after holder release completes"
+        );
+        sched.step();
+        assert_eq!(p2_rx.try_recv(), Ok(Bounded::Reached(0)));
     }
 }

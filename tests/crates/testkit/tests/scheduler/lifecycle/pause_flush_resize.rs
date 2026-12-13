@@ -1161,7 +1161,8 @@ fn requests_that_give_way_for_a_reclaim_bound_resume_only_once_it_ends() {
         units,
         Some(deadline),
         BoundMode::Reclaim {
-            yields: Some(tail.into()),
+            tail: tail.into(),
+            yields: true,
             reservations: Reservations::default(),
         },
         reply,
@@ -1227,7 +1228,8 @@ fn bound_reclaim(harness: &mut Harness, units: u32) -> Receiver<Bounded> {
         units,
         None,
         BoundMode::Reclaim {
-            yields: None,
+            tail: std::sync::Arc::from([]),
+            yields: false,
             reservations: Reservations::default(),
         },
         reply,

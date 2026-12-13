@@ -139,7 +139,8 @@ impl Scheduler {
                 let loss = StoreLoss::Answered(answer.clone());
                 self.stored(keys.iter().map(|key| (*key, StoreEnd::Lost(loss.clone()))));
             }
-            (Some(runtime::Request::Finish { copy, .. }), completion) => {
+            (Some(runtime::Request::Finish { copy, after, .. }), completion) => {
+                self.note_deferred_retire(after);
                 // The answer to a store's `Finish` names no key: the copy's are those of its
                 // `Store`.
                 if let Some((_, _, keys)) = self.tier.store_copies.remove(&copy.0) {
@@ -389,7 +390,7 @@ impl Scheduler {
         self.advance_demote_unheld();
         self.flush_stores();
         self.flush_evicts();
-        if offload_drained {
+        if offload_drained || (self.tier.storing.is_empty() && !self.arenas.bounds.is_empty()) {
             self.approach_bounds(None);
         }
         self.reply_to_demote();
