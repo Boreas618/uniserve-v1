@@ -2167,7 +2167,9 @@ impl Scheduler {
     /// - an unshared above-floor dual `kv_ro` donor draining a `Compact` bound or transient
     ///   `Store`/`Clone` copy (`dual_donor_releasing_for_group`),
     /// - active dual-arena expansion or explicit `Message::Growing` ceiling not yet reached
-    ///   (`below_reach`), or
+    ///   (`below_reach`),
+    /// - an unanswered cross-epoch `Output::Demand` on any context arena (`arena_demanding`,
+    ///   whose `Message::Answered` always calls `wake_short_imports`), or
     /// - an in-flight `Request::SetTarget` resize on any context arena.
     ///
     /// Shared by `relieve()`, `apply_relief_victims()`, and `dispatch_budgeted()`
@@ -2184,10 +2186,10 @@ impl Scheduler {
             return false;
         };
         self.arenas.contexts.iter().any(|&class| {
-            group
-                .regions(class)
-                .iter()
-                .any(|&region| self.resizing(self.arena(region)))
+            group.regions(class).iter().any(|&region| {
+                let arena = self.arena(region);
+                self.resizing(arena) || self.arena_demanding(arena)
+            })
         })
     }
 
