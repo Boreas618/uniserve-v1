@@ -824,7 +824,7 @@ message SanitizerConfig {
 
 // Replace the serving generation's packages, the built-in packages and the deployment's, with
 // packages whose modules differ in host code alone, at the next step boundary
-// (`Effect::Program`): every layer's module has the device slice of the serving one
+// (`UpdateKind::Program`): every layer's module has the device slice of the serving one
 // (`registry::Module::slice`) and the probes attach to the same device functions. The kernel
 // sources stay the serving ones.
 message ApplyProgram {

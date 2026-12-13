@@ -386,11 +386,11 @@ fn is_default_checkpoint_interval(interval: &NonZeroU32) -> bool {
 /// How a switch of a capability the epoch lays out storage for takes effect: switched off at the
 /// schedulers' next step, which stop using it; switched on, or stated by a start, by a new epoch,
 /// which lays the storage out.
-pub fn switched_off(previous: Option<&bool>, next: &bool) -> crate::reload::Effect {
+pub fn switched_off(previous: Option<&bool>, next: &bool) -> crate::reload::UpdateKind {
     match previous {
-        Some(true) if !*next => crate::reload::Effect::Step,
-        Some(previous) if previous == next => crate::reload::Effect::Step,
-        _ => crate::reload::Effect::Epoch,
+        Some(true) if !*next => crate::reload::UpdateKind::Step,
+        Some(previous) if previous == next => crate::reload::UpdateKind::Step,
+        _ => crate::reload::UpdateKind::Epoch,
     }
 }
 
@@ -857,8 +857,8 @@ mod tests {
 
         let changes = crate::reload::changes(Some(&KvCacheConfig::default()), &kv);
         assert_eq!(
-            crate::reload::Effects::of(&changes).heaviest(),
-            Some(crate::reload::Effect::Epoch)
+            crate::reload::UpdateKinds::of(&changes).heaviest(),
+            Some(crate::reload::UpdateKind::Epoch)
         );
     }
 
@@ -1000,8 +1000,8 @@ mod tests {
         };
         let changes = crate::reload::changes(Some(&greedy), &speculative);
         assert_eq!(
-            crate::reload::Effects::of(&changes).heaviest(),
-            Some(crate::reload::Effect::Generation)
+            crate::reload::UpdateKinds::of(&changes).heaviest(),
+            Some(crate::reload::UpdateKind::Generation)
         );
     }
 
@@ -1050,8 +1050,8 @@ mod tests {
         ] {
             let changes = crate::reload::changes(Some(&from), &to);
             assert_eq!(
-                crate::reload::Effects::of(&changes).heaviest(),
-                Some(crate::reload::Effect::Generation)
+                crate::reload::UpdateKinds::of(&changes).heaviest(),
+                Some(crate::reload::UpdateKind::Generation)
             );
         }
 

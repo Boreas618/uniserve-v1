@@ -1,4 +1,4 @@
-//! Range interning, fill/follow flags, and direct-mapping lifecycle for [`super::DeviceLedger`].
+//! Range interning, fill/follow flags, and direct-mapping lifecycle for [`super::DeviceMonitor`].
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -18,7 +18,7 @@ pub(super) const FLAG_WRITTEN: u8 = 1 << 2;
 pub(super) const FLAG_UNOBSERVED_WRITE: u8 = 1 << 3;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Held {
+pub(crate) enum MapState {
     Owned,
     Retiring,
 }
@@ -27,7 +27,7 @@ pub(crate) enum Held {
 /// tracking flags, region access spans, and the live mapping/tombstone lifecycle of directly
 /// addressed ranges.
 ///
-/// Owned by the process trace recorder (`crate::trace`) and borrowed by [`super::DeviceLedger`]
+/// Owned by the process trace recorder (`crate::trace`) and borrowed by [`super::DeviceMonitor`]
 /// so the recorder and live checker share one mapping table even when the ledger is inactive.
 ///
 /// Invariant: `range_keys.len() == range_flags.len()`, indexed by `model_range_id`.
@@ -46,7 +46,7 @@ pub struct RangeRegistry {
     region_spans: BTreeMap<u64, (u64, RegionAccess)>,
     /// Live mapping lifecycle (`Owned | Retiring`) of directly addressed ranges seen through
     /// `map`/`release`/`unmap`.
-    mapped: FastMap<u64, Held>,
+    mapped: FastMap<u64, MapState>,
     /// Bounded FIFO of recently unmapped addresses suppressing immediate duplicate teardown calls.
     unmapped_order: VecDeque<u64>,
     unmapped_set: FastSet<u64>,
@@ -196,11 +196,11 @@ impl RangeRegistry {
         self.range_flags.push(0);
     }
 
-    pub(crate) fn mapping_state(&self, address: u64) -> Option<Held> {
+    pub(crate) fn mapping_state(&self, address: u64) -> Option<MapState> {
         self.mapped.get(&address).copied()
     }
 
-    pub(crate) fn set_mapping(&mut self, address: u64, state: Held) {
+    pub(crate) fn set_mapping(&mut self, address: u64, state: MapState) {
         self.mapped.insert(address, state);
     }
 

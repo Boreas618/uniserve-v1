@@ -1530,7 +1530,7 @@ mod tests {
     /// Child entry point invoked by [`pitched_copy_carries_real_leases_through_live_device_ledger`]
     /// with `HLSE_DEVICE_LEDGER=1` (pure CPU, zero GPU opened): verifies that `Pitched` copies
     /// carrying real `Lease` / `Lease<ReadWrite>` handles register non-zero trace lease IDs and
-    /// pass `trace::try_issue_batch` through the live `DeviceLedger` with **0 refusals**, whereas
+    /// pass `trace::try_issue_batch` through the live `DeviceMonitor` with **0 refusals**, whereas
     /// `lease: 0` is refused with `Rule::Lease` and writing a `ReadOnly`
     /// region is refused with `Rule::ReadOnly`.
     #[test]
@@ -1539,7 +1539,7 @@ mod tests {
         if std::env::var("HLSE_TEST_PITCHED_LEDGER_CHILD").as_deref() != Ok("1") {
             return;
         }
-        use crate::ledger::{Refusal, Rule};
+        use crate::ledger::{DeviceRuleError, Rule};
         use crate::regions::{Region, RegionAccess};
         use crate::{DevicePtr, DeviceRange, Lease, ReadWrite};
 
@@ -1562,7 +1562,7 @@ mod tests {
 
         // 1. Real `Lease` (source) + real `Lease<ReadWrite>` (destination alias) for both linear
         //    and 2D strided `Pitched` copies carry non-zero traced lease IDs and pass live
-        //    `DeviceLedger` with zero refusals.
+        //    `DeviceMonitor` with zero refusals.
         // SAFETY: synthetic pure-CPU addresses mapped in `AddressSpace` above; never dereferenced.
         let src_base = unsafe {
             Lease::new(
@@ -1620,7 +1620,7 @@ mod tests {
             );
         }
         crate::trace::try_issue_batch(stream_raw, &issue_ops)
-            .expect("live DeviceLedger must accept Pitched copies with real leases");
+            .expect("live DeviceMonitor must accept Pitched copies with real leases");
 
         let device_checker = crate::trace::conformance()
             .into_iter()
@@ -1628,11 +1628,11 @@ mod tests {
             .expect("live device_model ledger active");
         assert_eq!(
             device_checker.refusals, 0,
-            "local copy with real leases must incur 0 DeviceLedger refusals"
+            "local copy with real leases must incur 0 DeviceMonitor refusals"
         );
 
         // 2. Regression proof: issuing the exact same range with `lease: 0` (an unleased raw
-        //    address copy) is immediately refused by `DeviceLedger` with `Rule::Lease`.
+        //    address copy) is immediately refused by `DeviceMonitor` with `Rule::Lease`.
         let mut zero_lease_ops = issue_ops;
         zero_lease_ops[0].lease = 0;
         let err = crate::trace::try_issue_batch(stream_raw, &zero_lease_ops)
@@ -1640,7 +1640,7 @@ mod tests {
         assert!(
             matches!(
                 err,
-                Error::Ledger(Refusal {
+                Error::Ledger(DeviceRuleError {
                     op: "issue",
                     rule: Rule::Lease,
                 })
@@ -1665,7 +1665,7 @@ mod tests {
         assert!(
             matches!(
                 err,
-                Error::Ledger(Refusal {
+                Error::Ledger(DeviceRuleError {
                     op: "issue",
                     rule: Rule::ReadOnly,
                 })
@@ -1737,7 +1737,7 @@ mod tests {
         assert!(
             matches!(
                 cross_err,
-                Error::Ledger(Refusal {
+                Error::Ledger(DeviceRuleError {
                     op: "issue",
                     rule: Rule::ReadOnly,
                 })
@@ -1792,7 +1792,7 @@ mod tests {
         assert!(
             matches!(
                 cross_strided_err,
-                Error::Ledger(Refusal {
+                Error::Ledger(DeviceRuleError {
                     op: "issue",
                     rule: Rule::ReadOnly,
                 })
@@ -1800,7 +1800,7 @@ mod tests {
             "expected Rule::ReadOnly on adjacent strided RO segment, got: {cross_strided_err}"
         );
 
-        // Observe stream completion before leases drop so `DeviceLedger` sees valid return order.
+        // Observe stream completion before leases drop so `DeviceMonitor` sees valid return order.
         let point = crate::trace::try_record(stream_raw).expect("record stream point");
         crate::trace::try_observe(point).expect("observe stream point");
 

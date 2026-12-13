@@ -51,7 +51,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use hlse_core::regions::RegionAccess;
 
-use crate::ledger::{DeviceLedger, Mode, RangeHeld, RangeRegistry, Refusal};
+use crate::ledger::{DeviceMonitor, DeviceRuleError, MapState, Mode, RangeRegistry};
 use crate::lock;
 
 /// The variable that names the directory a traced process writes its trace into.
@@ -116,16 +116,16 @@ pub fn instance() -> u32 {
 struct Trace {
     file: Option<LineWriter<File>>,
     /// Single shared range and mapping-lifecycle registry owned by the process trace and borrowed
-    /// by the live [`DeviceLedger`], so file tracing works identically whether or not the ledger
+    /// by the live [`DeviceMonitor`], so file tracing works identically whether or not the ledger
     /// is enabled.
     ranges: RangeRegistry,
     /// Optional live device-interface ledger checked under the same lock as the trace file so the
     /// ledger and the trace observe the exact same cross-thread total order.
-    ledger: Option<DeviceLedger>,
+    ledger: Option<DeviceMonitor>,
 }
 
 impl Trace {
-    fn new(file: Option<LineWriter<File>>, ledger: Option<DeviceLedger>) -> Self {
+    fn new(file: Option<LineWriter<File>>, ledger: Option<DeviceMonitor>) -> Self {
         Self {
             file,
             ranges: RangeRegistry::new(),
@@ -151,7 +151,7 @@ struct ProcessTrace {
 }
 
 impl ProcessTrace {
-    fn new(file: Option<LineWriter<File>>, ledger: Option<DeviceLedger>) -> Self {
+    fn new(file: Option<LineWriter<File>>, ledger: Option<DeviceMonitor>) -> Self {
         let file_active = file.is_some();
         let ledger_active = ledger.is_some();
         Self {
@@ -175,7 +175,7 @@ impl ProcessTrace {
         (file, ledger)
     }
 
-    /// Dynamically attaches a reporting [`DeviceLedger`] unless real device operations have
+    /// Dynamically attaches a reporting [`DeviceMonitor`] unless real device operations have
     /// already executed without one.
     fn enable_device_check(&self) -> crate::Result<()> {
         let mut trace = lock(&self.state);
@@ -188,7 +188,7 @@ impl ProcessTrace {
                  which this process made already",
             ));
         }
-        trace.ledger = Some(DeviceLedger::live(Mode::Report));
+        trace.ledger = Some(DeviceMonitor::live(Mode::Report));
         self.ledger_active.store(true, Ordering::Release);
         Ok(())
     }
@@ -237,7 +237,7 @@ fn process() -> &'static ProcessTrace {
         });
         // The environment's ledger enforces (a GPU suite's); a deployment's reports.
         let ledger = crate::ledger::parse_enabled(ledger_env.as_deref(), full_trace)
-            .then(|| DeviceLedger::live(Mode::Enforce));
+            .then(|| DeviceMonitor::live(Mode::Enforce));
         ProcessTrace::new(file, ledger)
     })
 }
@@ -250,7 +250,7 @@ fn now() -> u64 {
         })
 }
 
-/// Whether `kind` is checked by the live [`crate::ledger::DeviceLedger`] (everything except
+/// Whether `kind` is checked by the live [`crate::ledger::DeviceMonitor`] (everything except
 /// diagnostic layout-only records `arena`/`spare`/`capture`/`captured`/`view`).
 fn is_model_kind(kind: &str) -> bool {
     matches!(
@@ -276,7 +276,7 @@ pub fn enabled() -> bool {
     process().file_active.load(Ordering::Acquire)
 }
 
-/// Whether the process-wide live [`crate::ledger::DeviceLedger`] is active.
+/// Whether the process-wide live [`crate::ledger::DeviceMonitor`] is active.
 pub(crate) fn ledger_enabled() -> bool {
     process().ledger_active.load(Ordering::Acquire)
 }
@@ -334,7 +334,7 @@ pub struct Refused {
 }
 
 /// Bounded refusal counter and first-[`KEPT`] diagnostic log shared by [`crate::regions`] and
-/// [`DeviceLedger`].
+/// [`DeviceMonitor`].
 #[derive(Default)]
 pub(crate) struct RefusalLog {
     total: u64,
@@ -479,7 +479,7 @@ fn apply_model_checked(
     kind: &str,
     pre_effect: bool,
     fields: impl FnOnce(&mut String),
-    op: impl FnOnce(&mut DeviceLedger, &mut RangeRegistry) -> std::result::Result<(), Refusal>,
+    op: impl FnOnce(&mut DeviceMonitor, &mut RangeRegistry) -> std::result::Result<(), DeviceRuleError>,
 ) -> crate::Result<()> {
     let process = process();
     let (file_active, run_ledger) = process.begin_device_op();
@@ -492,7 +492,7 @@ fn apply_model_checked(
     let pending = trace
         .ledger
         .as_mut()
-        .and_then(DeviceLedger::take_pending_refusal);
+        .and_then(DeviceMonitor::take_pending_refusal);
     if pre_effect && let Some(refusal) = pending {
         return Err(crate::Error::Ledger(refusal));
     }
@@ -519,7 +519,7 @@ fn apply_checked_batch(
     kind: &str,
     format_batch: impl FnOnce(u64, &mut String),
     capacity_hint: usize,
-    op: impl FnOnce(&mut DeviceLedger, &mut RangeRegistry) -> std::result::Result<(), Refusal>,
+    op: impl FnOnce(&mut DeviceMonitor, &mut RangeRegistry) -> std::result::Result<(), DeviceRuleError>,
 ) -> crate::Result<()> {
     let process = process();
     let (file_active, run_ledger) = process.begin_device_op();
@@ -552,7 +552,7 @@ fn apply_checked_batch(
 fn apply_model(
     kind: &str,
     fields: impl FnOnce(&mut String),
-    op: impl FnOnce(&mut DeviceLedger, &mut RangeRegistry) -> std::result::Result<(), Refusal>,
+    op: impl FnOnce(&mut DeviceMonitor, &mut RangeRegistry) -> std::result::Result<(), DeviceRuleError>,
 ) -> crate::Result<()> {
     apply_model_checked(kind, true, fields, op)
 }
@@ -561,7 +561,7 @@ fn apply_model(
 fn apply_model_observed(
     kind: &str,
     fields: impl FnOnce(&mut String),
-    op: impl FnOnce(&mut DeviceLedger, &mut RangeRegistry) -> std::result::Result<(), Refusal>,
+    op: impl FnOnce(&mut DeviceMonitor, &mut RangeRegistry) -> std::result::Result<(), DeviceRuleError>,
 ) -> crate::Result<()> {
     apply_model_checked(kind, false, fields, op)
 }
@@ -571,7 +571,7 @@ fn apply_model_observed(
 fn apply_model_infallible(
     kind: &str,
     fields: impl FnOnce(&mut String),
-    op: impl FnOnce(&mut DeviceLedger, &mut RangeRegistry) -> std::result::Result<(), Refusal>,
+    op: impl FnOnce(&mut DeviceMonitor, &mut RangeRegistry) -> std::result::Result<(), DeviceRuleError>,
 ) {
     let process = process();
     let (file_active, run_ledger) = process.begin_device_op();
@@ -1092,7 +1092,7 @@ pub fn map(range: Range) {
     let write_unmap = file_active && file_wants("unmap");
     let write_map = file_active && file_wants("map");
     let mut trace = lock(&process.state);
-    let was_retiring = trace.ranges.mapping_state(address) == Some(RangeHeld::Retiring);
+    let was_retiring = trace.ranges.mapping_state(address) == Some(MapState::Retiring);
     if was_retiring && write_unmap {
         write_record(process, &mut trace, "unmap", |line| {
             let _ = write!(line, " range={range}");
@@ -1116,7 +1116,7 @@ pub fn map(range: Range) {
             ranges.mark_unmapped(address);
         }
         ranges.clear_unmapped(address);
-        ranges.set_mapping(address, RangeHeld::Owned);
+        ranges.set_mapping(address, MapState::Owned);
         if bytes > 0 {
             ranges.insert_span(address, bytes, access);
         }
@@ -1154,7 +1154,7 @@ pub fn release(range: Range) {
     }
     let write_release = file_active && file_wants("release");
     let mut trace = lock(&process.state);
-    if trace.ranges.mapping_state(address) == Some(RangeHeld::Retiring)
+    if trace.ranges.mapping_state(address) == Some(MapState::Retiring)
         || trace.ranges.is_unmapped(address)
     {
         return;
@@ -1169,7 +1169,7 @@ pub fn release(range: Range) {
         let result = ledger.release(ranges, range);
         ledger.note_infallible(result);
     } else {
-        ranges.set_mapping(address, RangeHeld::Retiring);
+        ranges.set_mapping(address, MapState::Retiring);
     }
 }
 
@@ -1383,8 +1383,8 @@ mod tests {
         for i in 0..10_000u64 {
             let addr = 0x1000_0000 + i * 0x1000;
             trace.ranges.clear_unmapped(addr);
-            trace.ranges.set_mapping(addr, RangeHeld::Owned);
-            trace.ranges.set_mapping(addr, RangeHeld::Retiring);
+            trace.ranges.set_mapping(addr, MapState::Owned);
+            trace.ranges.set_mapping(addr, MapState::Retiring);
             trace.ranges.mark_unmapped(addr);
         }
         assert!(trace.ranges.mapped_is_empty());

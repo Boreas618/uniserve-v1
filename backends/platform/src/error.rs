@@ -171,7 +171,7 @@ pub enum Error {
     /// A device operation violated a rule of the verified device interface
     /// (`hlse_core::device::DeviceModel`, `crate::ledger`).
     #[error("device ledger refused {0}")]
-    Ledger(#[from] crate::ledger::Refusal),
+    Ledger(#[from] crate::ledger::DeviceRuleError),
 
     /// A storage accounting backend refused a reservation because it exceeds the device's quota.
     #[error("storage quota refused: {0}")]

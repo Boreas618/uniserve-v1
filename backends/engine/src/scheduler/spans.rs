@@ -41,7 +41,7 @@ pub(super) fn scheduled(batches: Range<u64>, called: u64, answered: u64) {
 /// `placed` (nanoseconds of [`span::now`]): the batch's placement.
 pub(super) fn placed(batch: u64, asked: u64, placed: u64) {
     if asked != 0 && asked <= placed {
-        span::interval(Stage::Place, batch, asked, placed);
+        span::interval(Stage::Allocate, batch, asked, placed);
     }
 }
 
@@ -87,8 +87,8 @@ pub(super) fn applied(batch: u64, started: u64) {
 /// [`span::now`]), was answered now, with the bytes of the pages it asks for.
 pub(super) fn answered(question: u64, demands: &[storage::runtime::Demand], read: u64) {
     let bytes = demands.iter().map(|demand| demand.bytes).sum();
-    span::bytes(Stage::Answer, question, bytes);
-    span::interval(Stage::Answer, question, read, span::now());
+    span::bytes(Stage::UpcallResponse, question, bytes);
+    span::interval(Stage::UpcallResponse, question, read, span::now());
 }
 
 /// `batch` was formed from `began` (nanoseconds of [`span::now`]) until now, of the requests

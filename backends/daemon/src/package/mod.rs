@@ -987,7 +987,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(
                 "scheduler_config.chunked_prefill_size",
-                proto::reload::Effect::Step
+                proto::reload::UpdateKind::Step
             )]
         );
 
@@ -1044,7 +1044,7 @@ mod tests {
         let changes = proto::reload::changes(Some(&bare.config), &probed.config);
         assert!(
             changes.iter().any(|change| change.path == "package"
-                && change.effect == proto::reload::Effect::Generation),
+                && change.effect == proto::reload::UpdateKind::Generation),
             "{changes:?}"
         );
 

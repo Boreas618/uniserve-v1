@@ -10,7 +10,7 @@
 //!   `Schedule`, `Handler`, `Controller`, `Processor`, `KvConnector` or `Probe`, in whichever crate
 //!   it lies), which leaves every module's device slice and the device probes as they were: an
 //!   update in its program form, each replica's engine taking the program at its next step
-//!   boundary (`Effect::Program`), the updater deciding from each replica's end whether the
+//!   boundary (`UpdateKind::Program`), the updater deciding from each replica's end whether the
 //!   update commits or every replica is restored;
 //! - any other change of the modules (code a `Model`, `Kernel`, `Runner` or `Tier` reaches, a
 //!   kernel source, a probe of another device function) or of graph options: an update in its
@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use proto::admin::{EpochStatus, InFlight, Stage};
 use proto::config::EngineConfig;
-use proto::reload::{Effect, Effects, Reload as _};
+use proto::reload::{Reload as _, UpdateKind, UpdateKinds};
 use tokio::sync::watch;
 use tracing::{info, warn};
 
@@ -79,7 +79,7 @@ pub(crate) fn share_thousandths(share: f64) -> u32 {
 fn takes_generation(changes: &[proto::reload::Change]) -> bool {
     changes
         .iter()
-        .any(|change| change.effect == Effect::Generation)
+        .any(|change| change.effect == UpdateKind::Generation)
 }
 
 /// Whether `target`'s graphs are captured otherwise than `serving`'s.
@@ -100,7 +100,7 @@ fn modules_move(serving: &EngineConfig, target: &EngineConfig) -> bool {
     serving.builtins != target.builtins || serving.package != target.package
 }
 
-/// Whether moving from `serving` to `target` may be a program ([`Effect::Program`]): the
+/// Whether moving from `serving` to `target` may be a program ([`UpdateKind::Program`]): the
 /// generation-effect options `changes` names are the modules alone ([`MODULES`]), some module
 /// differs, the graph options other than the modules (buckets, logprobs, draft count) stay, and
 /// so does every kernel source, since another kernel source is another kernel. Whether it is one
@@ -117,7 +117,7 @@ fn modules_alone(
             config.builtins.kernels.clone(),
             // Treat a root package with zero kernel sources identically to `package = None` so
             // switching between a host-only package (e.g., a custom PD schedule) and the built-in
-            // schedule stays on the `Effect::Program` fast path instead of escalating to a full
+            // schedule stays on the `UpdateKind::Program` fast path instead of escalating to a full
             // generation + sanitizer update.
             config
                 .package
@@ -134,7 +134,7 @@ fn modules_alone(
     };
     changes
         .iter()
-        .filter(|change| change.effect == Effect::Generation)
+        .filter(|change| change.effect == UpdateKind::Generation)
         .all(|change| MODULES.contains(&change.path.as_str()))
         && modules(serving) != modules(target)
         && kernels(serving) == kernels(target)
@@ -466,7 +466,7 @@ fn same_replica_engine_config(
 fn tunes(changes: &[proto::reload::Change]) -> bool {
     changes
         .iter()
-        .any(|change| change.effect == Effect::Step && !is_daemon_step(&change.path))
+        .any(|change| change.effect == UpdateKind::Step && !is_daemon_step(&change.path))
 }
 
 /// Returns the sorted, deduplicated Storage Server TCP endpoints of the serving hosts that differ
@@ -733,9 +733,9 @@ impl Leader {
         let current = replicas[0].config();
         let changes = proto::reload::changes(Some(&current), &target);
         if replicas.iter().any(|replica| replica.client().is_none()) {
-            if Effects::of(&changes).daemon {
+            if UpdateKinds::of(&changes).daemon {
                 let mut next = current;
-                next.take(&target, Effect::Daemon);
+                next.take(&target, UpdateKind::Daemon);
                 return Ok(ApplyKind::Daemon {
                     config: Box::new(next),
                 });
@@ -752,7 +752,7 @@ impl Leader {
                 return Ok(ApplyKind::Unchanged);
             }
         }
-        let effects = Effects::of(&changes);
+        let effects = UpdateKinds::of(&changes);
         if effects.daemon {
             return self
                 .apply_in_place(target, stated, checkpoints, revision)
@@ -767,12 +767,12 @@ impl Leader {
                 .apply_in_place(target, stated, checkpoints, revision)
                 .await;
         };
-        let form = if effects.has(Effect::Epoch)
+        let form = if effects.has(UpdateKind::Epoch)
             || record.engine_config.executable != next.engine.executable
         {
-            Effect::Epoch
+            UpdateKind::Epoch
         } else if takes_generation(&changes) || graphs_move(&record.engine_config, &next.engine) {
-            Effect::Generation
+            UpdateKind::Generation
         } else {
             return Box::pin(self.apply_in_place(target, stated, checkpoints, revision)).await;
         };
@@ -780,10 +780,10 @@ impl Leader {
         // which a kernel generation, computing over the serving weights, cannot take: the update
         // is an epoch, whose targets map every weight the serving epoch published under the same
         // key and load the rest beside it. So is one whose serving engine cannot tell.
-        let weights = form == Effect::Generation
+        let weights = form == UpdateKind::Generation
             && modules_move(&record.engine_config, &next.engine)
             && self.modules_need_epoch(&next.engine).await?;
-        let form = if weights { Effect::Epoch } else { form };
+        let form = if weights { UpdateKind::Epoch } else { form };
         if !force && let Some(mark) = self.updates.unavailable(&next) {
             return Err(UpdateError::Refused(format!(
                 "the configuration was rolled back from epoch {} ({}); apply it again with force",
@@ -791,7 +791,7 @@ impl Leader {
             )));
         }
         let options = target.service.update.clone();
-        if form == Effect::Epoch {
+        if form == UpdateKind::Epoch {
             // A serving engine's operations thread runs its cache operations one after another,
             // and one may take seconds (a `Grow` that creates the segments a rollback or a commit
             // gave back): the room this update's targets ask for is made behind it, in its turn.
@@ -819,7 +819,7 @@ impl Leader {
             })
         } else {
             let mut lighter = target.clone();
-            lighter.take(&current, Effect::Generation);
+            lighter.take(&current, UpdateKind::Generation);
             if let applied @ ApplyKind::Daemon { .. } =
                 Box::pin(self.apply_in_place(lighter, stated, checkpoints, revision)).await?
             {

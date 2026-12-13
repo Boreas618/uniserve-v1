@@ -253,7 +253,7 @@ mod tests {
             changes,
             [proto::reload::Change::new(
                 "builder_config".to_owned(),
-                proto::reload::Effect::Epoch
+                proto::reload::UpdateKind::Epoch
             )]
         );
 
@@ -282,7 +282,7 @@ mod tests {
             changes,
             [proto::reload::Change::new(
                 "worker_config.device_check".to_owned(),
-                proto::reload::Effect::Epoch
+                proto::reload::UpdateKind::Epoch
             )]
         );
     }
@@ -304,7 +304,7 @@ mod tests {
             changes,
             [proto::reload::Change::new(
                 "profiling_config.counters".to_owned(),
-                proto::reload::Effect::Epoch
+                proto::reload::UpdateKind::Epoch
             )]
         );
 
@@ -392,7 +392,7 @@ mod tests {
             changes,
             [proto::reload::Change::new(
                 "sanitizer_config.tolerance".to_owned(),
-                proto::reload::Effect::Step
+                proto::reload::UpdateKind::Step
             )]
         );
     }
@@ -598,10 +598,11 @@ mod tests {
         let (deeper, engine) = lowered(&groups(4, "cuda:0-1")).unwrap();
         let (moved, _) = lowered(&groups(2, "cuda:2-3")).unwrap();
         let effect = |target: &Config| {
-            proto::reload::Effects::of(&proto::reload::changes(Some(&served), target)).heaviest()
+            proto::reload::UpdateKinds::of(&proto::reload::changes(Some(&served), target))
+                .heaviest()
         };
-        assert_eq!(effect(&deeper), Some(proto::reload::Effect::Step));
-        assert_eq!(effect(&moved), Some(proto::reload::Effect::Epoch));
+        assert_eq!(effect(&deeper), Some(proto::reload::UpdateKind::Step));
+        assert_eq!(effect(&moved), Some(proto::reload::UpdateKind::Epoch));
         let tuning = proto::config::Tuning::of(&engine, 3);
         assert_eq!(tuning.queue_depths["model"].get(), 4);
     }
@@ -626,8 +627,8 @@ mod tests {
         for (from, to) in [(&standard, &synthetic), (&synthetic, &standard)] {
             let changes = proto::reload::changes(Some(from), to);
             assert_eq!(
-                proto::reload::Effects::of(&changes).heaviest(),
-                Some(proto::reload::Effect::Generation)
+                proto::reload::UpdateKinds::of(&changes).heaviest(),
+                Some(proto::reload::UpdateKind::Generation)
             );
         }
         let (served, target) = (engine.graph_options(), switched.graph_options());
@@ -667,8 +668,8 @@ mod tests {
         for (from, to) in [(&own, &separate), (&separate, &released), (&released, &own)] {
             let changes = proto::reload::changes(Some(from), to);
             assert_eq!(
-                proto::reload::Effects::of(&changes).heaviest(),
-                Some(proto::reload::Effect::Generation)
+                proto::reload::UpdateKinds::of(&changes).heaviest(),
+                Some(proto::reload::UpdateKind::Generation)
             );
         }
         let (served, target) = (engine.graph_options(), drafted.graph_options());
@@ -902,7 +903,7 @@ mod tests {
     /// of several nodes, the first of its hosts.
     #[test]
     fn a_deployment_that_becomes_several_nodes_takes_the_daemons_exec() {
-        use proto::reload::{Effect, Effects, Reload as _, changes};
+        use proto::reload::{Reload as _, UpdateKind, UpdateKinds, changes};
 
         let hosts = |hosts: &[&str]| -> Vec<String> {
             hosts.iter().map(|host| (*host).to_owned()).collect()
@@ -914,16 +915,19 @@ mod tests {
             config
         };
         let effect = |from: &[&str], to: &[&str]| {
-            Effects::of(&changes(Some(&deployment(from)), &deployment(to))).heaviest()
+            UpdateKinds::of(&changes(Some(&deployment(from)), &deployment(to))).heaviest()
         };
 
-        assert_eq!(effect(&[], &["a", "b"]), Some(Effect::Daemon));
-        assert_eq!(effect(&["a"], &["a", "b"]), Some(Effect::Daemon));
-        assert_eq!(effect(&["a", "b"], &["a", "b", "c"]), Some(Effect::Epoch));
-        assert_eq!(effect(&["a", "b"], &["a"]), Some(Effect::Epoch));
-        assert_eq!(effect(&["a", "b"], &["b"]), Some(Effect::Daemon));
-        assert_eq!(effect(&["a", "b"], &["b", "a"]), Some(Effect::Daemon));
-        assert_eq!(effect(&[], &["a"]), Some(Effect::Epoch));
+        assert_eq!(effect(&[], &["a", "b"]), Some(UpdateKind::Daemon));
+        assert_eq!(effect(&["a"], &["a", "b"]), Some(UpdateKind::Daemon));
+        assert_eq!(
+            effect(&["a", "b"], &["a", "b", "c"]),
+            Some(UpdateKind::Epoch)
+        );
+        assert_eq!(effect(&["a", "b"], &["a"]), Some(UpdateKind::Epoch));
+        assert_eq!(effect(&["a", "b"], &["b"]), Some(UpdateKind::Daemon));
+        assert_eq!(effect(&["a", "b"], &["b", "a"]), Some(UpdateKind::Daemon));
+        assert_eq!(effect(&[], &["a"]), Some(UpdateKind::Epoch));
         assert_eq!(effect(&["a", "b"], &["a", "b"]), None);
 
         // The daemon's next image serves with the new hosts, and the engines' change, a layout
@@ -931,12 +935,12 @@ mod tests {
         let mut grown = deployment(&["a", "b"]);
         grown.placement.engine_host = Some("b".to_owned());
         let mut next = deployment(&[]);
-        next.take(&grown, Effect::Daemon);
+        next.take(&grown, UpdateKind::Daemon);
         assert_eq!(next.placement.hosts, hosts(&["a", "b"]));
         assert_eq!(next.placement.engine_host, None);
         assert_eq!(
-            Effects::of(&changes(Some(&next), &grown)).heaviest(),
-            Some(Effect::Epoch)
+            UpdateKinds::of(&changes(Some(&next), &grown)).heaviest(),
+            Some(UpdateKind::Epoch)
         );
 
         let check = |from: &[&str], to: &[&str]| {

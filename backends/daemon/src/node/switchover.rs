@@ -380,7 +380,7 @@ pub(crate) struct ReplicaSnapshot {
 
 pub(super) fn replica_options(printed: &str, daemon: &Config) -> anyhow::Result<Config> {
     let mut options = read_config(printed)?;
-    proto::reload::Reload::take(&mut options, daemon, proto::reload::Effect::Daemon);
+    proto::reload::Reload::take(&mut options, daemon, proto::reload::UpdateKind::Daemon);
     Ok(options)
 }
 

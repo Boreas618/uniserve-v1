@@ -79,9 +79,9 @@ impl Replica {
             self.set_config(target);
             return Ok(ApplyKind::Unchanged);
         }
-        if Effects::of(&changes).daemon {
+        if UpdateKinds::of(&changes).daemon {
             let mut next = current;
-            next.take(&target, Effect::Daemon);
+            next.take(&target, UpdateKind::Daemon);
             return Ok(ApplyKind::Daemon {
                 config: Box::new(next),
             });
@@ -131,7 +131,7 @@ impl Replica {
     ) -> Result<ApplyKind, UpdateError> {
         let unmoved: Vec<_> = changes
             .iter()
-            .filter(|change| !matches!(change.effect, Effect::Step | Effect::Order))
+            .filter(|change| !matches!(change.effect, UpdateKind::Step | UpdateKind::Order))
             .map(|change| change.path.as_str())
             .collect();
         if !unmoved.is_empty() {

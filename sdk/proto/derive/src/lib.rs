@@ -5,9 +5,9 @@
 //! compile, so no option is added without stating what its change does:
 //!
 //! - `#[reload(step)]`, `order`, `generation`, `program`, `epoch`, `daemon`: a change
-//!   of the field takes effect that way (`proto::reload::Effect`);
+//!   of the field takes effect that way (`proto::reload::UpdateKind`);
 //! - `#[reload(by = path)]`: the effect depends on the old and the new value, and the function
-//!   `path(previous: Option<&T>, next: &T) -> Effect` decides it (`previous` is `None` when the
+//!   `path(previous: Option<&T>, next: &T) -> UpdateKind` decides it (`previous` is `None` when the
 //!   deployment starts from nothing);
 //! - `#[reload(fields)]`: the field is a structure that derives `Reload` itself, and each of its
 //!   fields declares its own effect, under the path `<field>.<inner field>`;
@@ -25,7 +25,7 @@ use quote::quote;
 use syn::spanned::Spanned;
 use syn::{Data, DeriveInput, Error, Fields, Ident, parse_macro_input};
 
-/// The effects a field may declare by name, each the variant of `proto::reload::Effect` it
+/// The effects a field may declare by name, each the variant of `proto::reload::UpdateKind` it
 /// stands for.
 const EFFECTS: [(&str, &str); 6] = [
     ("step", "Step"),
@@ -49,7 +49,7 @@ pub fn reload(input: TokenStream) -> TokenStream {
 
 /// How one field declares its effect.
 enum Declared {
-    /// A fixed effect, the `Effect` variant's name.
+    /// A fixed effect, the `UpdateKind` variant's name.
     Fixed(Ident),
     /// A function of the previous and the next value.
     By(syn::Path),
@@ -171,12 +171,12 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                     if #changed {
                         changes.push(::proto::reload::Change::new(
                             ::proto::reload::join(path, #key),
-                            ::proto::reload::Effect::#effect,
+                            ::proto::reload::UpdateKind::#effect,
                         ));
                     }
                 });
                 taken.push(quote! {
-                    if effect == ::proto::reload::Effect::#effect {
+                    if effect == ::proto::reload::UpdateKind::#effect {
                         self.#ident.clone_from(&next.#ident);
                     }
                 });
@@ -208,7 +208,7 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 });
                 epoch_collected.push(quote! {
                     if #function(::core::option::Option::None, &self.#ident)
-                        == ::proto::reload::Effect::Epoch
+                        == ::proto::reload::UpdateKind::Epoch
                     {
                         fields.insert(
                             ::proto::reload::join(path, #key),
@@ -273,7 +273,7 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 #(#compared)*
             }
 
-            fn take(&mut self, next: &Self, effect: ::proto::reload::Effect) {
+            fn take(&mut self, next: &Self, effect: ::proto::reload::UpdateKind) {
                 #(#taken)*
             }
 

@@ -406,7 +406,7 @@ impl<A: Access> Lease<A> {
     ///
     /// Refuses to merge across distinct `AddressSpace` regions (such as adjacent `DualMapping`
     /// segments that share one owner `Arc` but hold independent `Region`s and `TraceId`s) so each
-    /// region retains its own live trace lease and `DeviceLedger` permission check.
+    /// region retains its own live trace lease and `DeviceMonitor` permission check.
     #[cfg(test)]
     pub(crate) fn merge_contiguous(&self, next: &Self) -> Option<Self> {
         self.merge_contiguous_cached(next, None, &mut None)
@@ -1808,7 +1808,7 @@ mod tests {
             return;
         }
         use crate::DeviceId;
-        use crate::ledger::{Refusal, Rule};
+        use crate::ledger::{DeviceRuleError, Rule};
         use crate::regions::{Region, RegionAccess};
         use crate::trace::{self, Range};
 
@@ -1900,7 +1900,7 @@ mod tests {
         assert!(
             matches!(
                 ro_err,
-                Error::Ledger(Refusal {
+                Error::Ledger(DeviceRuleError {
                     op: "issue",
                     rule: Rule::ReadOnly,
                 })
@@ -1922,7 +1922,7 @@ mod tests {
         assert!(
             matches!(
                 lease_err,
-                Error::Ledger(Refusal {
+                Error::Ledger(DeviceRuleError {
                     op: "issue",
                     rule: Rule::Lease,
                 })
@@ -1963,7 +1963,7 @@ mod tests {
         assert!(
             matches!(
                 leased_err,
-                Error::Ledger(Refusal {
+                Error::Ledger(DeviceRuleError {
                     op: "unmap",
                     rule: Rule::Leased,
                 })

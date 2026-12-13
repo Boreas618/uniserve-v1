@@ -743,11 +743,11 @@ impl Deployment {
         while let Some(span) = self.pool.next_span() {
             match span {
                 SpanEvent::Begin { trace, bytes } => {
-                    service::span::bytes(service::span::Stage::Handoff, trace, bytes);
-                    service::span::begin(service::span::Stage::Handoff, trace);
+                    service::span::bytes(service::span::Stage::KvTransfer, trace, bytes);
+                    service::span::begin(service::span::Stage::KvTransfer, trace);
                 }
                 SpanEvent::End { trace } => {
-                    service::span::end(service::span::Stage::Handoff, trace);
+                    service::span::end(service::span::Stage::KvTransfer, trace);
                 }
             }
         }
@@ -1102,8 +1102,8 @@ impl Carry<'_> {
                         // ([`Turn::request`]).
                         let id = service::span::pool_id(queue.0, *question);
                         let bytes = demands.iter().map(|demand| demand.bytes).sum();
-                        service::span::bytes(service::span::Stage::Question, id, bytes);
-                        service::span::begin(service::span::Stage::Question, id);
+                        service::span::bytes(service::span::Stage::Upcall, id, bytes);
+                        service::span::begin(service::span::Stage::Upcall, id);
                     }
                     (queue, RequestId(0), completion)
                 }
@@ -1142,7 +1142,7 @@ impl Carry<'_> {
         if request_finished {
             self.task_tokens.remove(&(queue, id));
             service::span::end(
-                service::span::Stage::Held,
+                service::span::Stage::PoolQueue,
                 service::span::pool_id(queue.0, id.0),
             );
         }
@@ -1466,7 +1466,7 @@ impl Turn<'_> {
                     });
                     if let Request::Reply { question, .. } = &request {
                         let qid = service::span::pool_id(id.0, *question);
-                        service::span::end(service::span::Stage::Question, qid);
+                        service::span::end(service::span::Stage::Upcall, qid);
                     }
                     match self.to.outstanding.reply_outcome(self.to.gate, id, request) {
                         ReplyOutcome::Accepted(kind, input) => {
@@ -1557,11 +1557,11 @@ impl Backend<BufferPool> for Turn<'_> {
             Some(Output::StartTask { queue, request }) => self.started.push((queue, request)),
             Some(Output::StopTask { queue, request }) => self.stopped.push((queue, request)),
             Some(Output::Span(SpanEvent::Begin { trace, bytes })) => {
-                service::span::bytes(service::span::Stage::Handoff, trace, bytes);
-                service::span::begin(service::span::Stage::Handoff, trace);
+                service::span::bytes(service::span::Stage::KvTransfer, trace, bytes);
+                service::span::begin(service::span::Stage::KvTransfer, trace);
             }
             Some(Output::Span(SpanEvent::End { trace })) => {
-                service::span::end(service::span::Stage::Handoff, trace);
+                service::span::end(service::span::Stage::KvTransfer, trace);
             }
             // The tick's response: whether it passed a task's deadline.
             Some(Output::Changed(late)) => self.late = Some(late),
@@ -1660,7 +1660,7 @@ impl Turn<'_> {
         let mut logged = Vec::new();
         request.encode(pool_id, &mut logged);
         let held = service::span::pool_id(id.0, pool_id.0);
-        service::span::begin(service::span::Stage::Held, held);
+        service::span::begin(service::span::Stage::PoolQueue, held);
         let budget = match (&request, lane) {
             (Request::List | Request::Evict { .. }, Lane::Cold) => 0,
             (Request::SetTarget { .. }, _) => 1,

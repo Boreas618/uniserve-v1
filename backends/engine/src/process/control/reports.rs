@@ -502,7 +502,7 @@ impl EpochLoop {
     }
 
     /// `ReadSpans`: one page of every process's spans, this one's and its peers', that ended at
-    /// or after `since` (`service::span::Pager`), with the epoch that qualifies their batch ids.
+    /// or after `since` (`service::span::SpanCursor`), with the epoch that qualifies their batch ids.
     /// Pages are bounded by `proto::SPAN_PAGE_BYTES` and served from a bounded snapshot captured
     /// once on the first page so live token events on the shared front socket are not blocked
     /// behind repeated ring scans.

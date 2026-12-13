@@ -1275,25 +1275,25 @@ pub fn leader_host(config: &Config) -> String {
 fn storage_effect(
     previous: Option<&storage::ServerSettings>,
     next: &storage::ServerSettings,
-) -> proto::reload::Effect {
+) -> proto::reload::UpdateKind {
     match previous {
-        Some(previous) if !previous.restarts(next) => proto::reload::Effect::Step,
-        _ => proto::reload::Effect::Daemon,
+        Some(previous) if !previous.restarts(next) => proto::reload::UpdateKind::Step,
+        _ => proto::reload::UpdateKind::Daemon,
     }
 }
 
 /// How a change of `hosts` from `previous` to `next` takes effect:
-/// - `Effect::Daemon` when a single-node deployment grows to several nodes (in-place exec on the
+/// - `UpdateKind::Daemon` when a single-node deployment grows to several nodes (in-place exec on the
 ///   current leader to bind its join and process sockets), or when `hosts[0]` moves to another
 ///   joined node (planned leader handover to the new first host).
-/// - `Effect::Epoch` otherwise, when the same leader adds or removes other nodes.
-pub fn hosts_effect(previous: Option<&Vec<String>>, next: &[String]) -> proto::reload::Effect {
+/// - `UpdateKind::Epoch` otherwise, when the same leader adds or removes other nodes.
+pub fn hosts_effect(previous: Option<&Vec<String>>, next: &[String]) -> proto::reload::UpdateKind {
     match previous {
-        Some(previous) if previous.len() < 2 && next.len() > 1 => proto::reload::Effect::Daemon,
+        Some(previous) if previous.len() < 2 && next.len() > 1 => proto::reload::UpdateKind::Daemon,
         Some(previous) if leader_switchover_target(previous, next).is_some() => {
-            proto::reload::Effect::Daemon
+            proto::reload::UpdateKind::Daemon
         }
-        _ => proto::reload::Effect::Epoch,
+        _ => proto::reload::UpdateKind::Epoch,
     }
 }
 
@@ -1335,10 +1335,10 @@ pub fn check_hosts_change(previous: &[String], next: &[String]) -> anyhow::Resul
 fn optional_fraction_effect(
     previous: Option<&Option<f64>>,
     next: &Option<f64>,
-) -> proto::reload::Effect {
+) -> proto::reload::UpdateKind {
     match (previous, next) {
         (Some(Some(previous)), Some(next)) => fraction_effect(Some(previous), next),
-        _ => proto::reload::Effect::Epoch,
+        _ => proto::reload::UpdateKind::Epoch,
     }
 }
 
@@ -1347,11 +1347,11 @@ fn optional_fraction_effect(
 fn groups_effect(
     previous: Option<&Option<Vec<proto::config::WorkerGroupConfig>>>,
     next: &Option<Vec<proto::config::WorkerGroupConfig>>,
-) -> proto::reload::Effect {
+) -> proto::reload::UpdateKind {
     match (previous, next) {
         (Some(Some(previous)), Some(next)) => worker_groups_effect(Some(previous), next),
-        (Some(None), None) => proto::reload::Effect::Step,
-        _ => proto::reload::Effect::Epoch,
+        (Some(None), None) => proto::reload::UpdateKind::Step,
+        _ => proto::reload::UpdateKind::Epoch,
     }
 }
 

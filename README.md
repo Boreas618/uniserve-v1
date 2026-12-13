@@ -29,7 +29,7 @@ VERUS_THREADS=16 tools/verification/scripts/verus_core.sh
 Across the **13 formal models** in [`tools/verification/`](tools/verification/README.md):
 
 - **Unbounded TLAPS safety proofs** (`12/13` models proved unboundedly with `0` failed obligations: `buffer-pool`, `data-plane`, `convergence`, `device-storage`, `context-layer`, `scheduler`, `registry`, `connections`, `requests`, `request-events`, `graph-lease`, and `device` including `ResourceOwnership.tla`; the remaining model — `client-release` — is checked exhaustively by TLC).
-- **Bidirectional TLC ↔ Rust cross-checks and dual-side hazards** (`8/8` core state-machine suites — `buffer-pool`, `convergence`, `device-storage`, `context-layer`, `scheduler`, `registry`, `connections`, `requests` — plus live `DeviceLedger` / `device-verify --pool` + `trace.py` on `device` and serving handoff trace replay on `data-plane`, alongside TLC hazards/witnesses across all 13 models: Rust traces accepted by TLC, TLC traces driving shipped Rust with exact output agreement, and every hazard breaking its invariant on both the TLA+ and Rust sides).
+- **Bidirectional TLC ↔ Rust cross-checks and dual-side hazards** (`8/8` core state-machine suites — `buffer-pool`, `convergence`, `device-storage`, `context-layer`, `scheduler`, `registry`, `connections`, `requests` — plus live `DeviceMonitor` / `device-verify --pool` + `trace.py` on `device` and serving handoff trace replay on `data-plane`, alongside TLC hazards/witnesses across all 13 models: Rust traces accepted by TLC, TLC traces driving shipped Rust with exact output agreement, and every hazard breaking its invariant on both the TLA+ and Rust sides).
 
 ## Requirements
 

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result};
 use proto::admin::Stage;
 use proto::checkpoint::Locks;
-use proto::reload::Effect;
+use proto::reload::UpdateKind;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -1787,7 +1787,7 @@ impl Node {
                 proto::reload::Reload::take(
                     &mut next,
                     &package.config,
-                    proto::reload::Effect::Daemon,
+                    proto::reload::UpdateKind::Daemon,
                 );
                 Ok(ApplyKind::Daemon {
                     config: Box::new(next),
@@ -1815,9 +1815,9 @@ impl Node {
                 match Self::follow_update(leader, id, &mut phases, held.as_ref()).await {
                     Ok(update) => {
                         modules = if update.program {
-                            Some(Effect::Program)
+                            Some(UpdateKind::Program)
                         } else if weights {
-                            Some(Effect::Epoch)
+                            Some(UpdateKind::Epoch)
                         } else {
                             None
                         };

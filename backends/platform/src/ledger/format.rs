@@ -4,10 +4,10 @@
 use hlse_core::device::DeviceInput;
 
 use super::ranges::RangeRegistry;
-use super::{DeviceLedger, UNTRACKED_STREAM};
+use super::{DeviceMonitor, UNTRACKED_STREAM};
 use crate::trace::Range;
 
-impl DeviceLedger {
+impl DeviceMonitor {
     /// Formats the refused operation `input` named `op`, in the memory trace's terms and the
     /// process's names: streams, ranks, ranges, units, and table entries resolve in O(1) via the
     /// ledger's reverse tables, while active points and leases resolve from their live maps.

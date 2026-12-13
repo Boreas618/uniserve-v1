@@ -31,7 +31,7 @@ fn parse_enabled_respects_explicit_override_and_full_trace_fallback() {
 
 #[test]
 fn catches_uninitialized_placed_page_read_even_after_partial_write() {
-    let mut ledger = DeviceLedger::new();
+    let mut ledger = DeviceMonitor::new();
     let mut ranges = RangeRegistry::new();
     let page = Range::Page {
         base: 0x1000_0000,
@@ -61,7 +61,7 @@ fn catches_uninitialized_placed_page_read_even_after_partial_write() {
             op(page, (false, false), false, 0),
             false
         ),
-        Err(Refusal {
+        Err(DeviceRuleError {
             op: "issue",
             rule: Rule::Unwritten,
         })
@@ -91,7 +91,7 @@ fn catches_uninitialized_placed_page_read_even_after_partial_write() {
 
 #[test]
 fn catches_unawaited_move_report_early_lease_return_and_cross_stream_race() {
-    let mut ledger = DeviceLedger::new();
+    let mut ledger = DeviceMonitor::new();
     let mut ranges = RangeRegistry::new();
     let s0 = 0x10;
     let s1 = 0x20;
@@ -126,7 +126,7 @@ fn catches_unawaited_move_report_early_lease_return_and_cross_stream_race() {
     );
     assert_eq!(
         ledger.report(&ranges, rank(0), 1),
-        Err(Refusal {
+        Err(DeviceRuleError {
             op: "report",
             rule: Rule::Completion,
         })
@@ -141,7 +141,7 @@ fn catches_unawaited_move_report_early_lease_return_and_cross_stream_race() {
             op(page, (true, true), false, 0),
             false
         ),
-        Err(Refusal {
+        Err(DeviceRuleError {
             op: "issue",
             rule: Rule::Order,
         })
@@ -176,7 +176,7 @@ fn catches_unawaited_move_report_early_lease_return_and_cross_stream_race() {
     );
     assert_eq!(
         ledger.return_lease(&ranges, 10),
-        Err(Refusal {
+        Err(DeviceRuleError {
             op: "return",
             rule: Rule::Return,
         })
@@ -185,7 +185,7 @@ fn catches_unawaited_move_report_early_lease_return_and_cross_stream_race() {
     assert_eq!(ledger.release(&mut ranges, direct), Ok(()));
     assert_eq!(
         ledger.unmap(&mut ranges, direct, false),
-        Err(Refusal {
+        Err(DeviceRuleError {
             op: "unmap",
             rule: Rule::Leased,
         })
@@ -203,7 +203,7 @@ fn catches_unawaited_move_report_early_lease_return_and_cross_stream_race() {
 
 #[test]
 fn refuses_remap_under_unobserved_use_and_keeps_leases_across_it() {
-    let mut ledger = DeviceLedger::new();
+    let mut ledger = DeviceMonitor::new();
     let mut ranges = RangeRegistry::new();
     let s0 = 0x10;
     let direct = Range::Address(0x7f00_0000);
@@ -224,7 +224,7 @@ fn refuses_remap_under_unobserved_use_and_keeps_leases_across_it() {
     // A use of the range is in flight: its backing cannot be replaced.
     assert_eq!(
         ledger.remap(&mut ranges, direct),
-        Err(Refusal {
+        Err(DeviceRuleError {
             op: "remap",
             rule: Rule::Unended,
         })
@@ -251,7 +251,7 @@ fn refuses_remap_under_unobserved_use_and_keeps_leases_across_it() {
     assert_eq!(ledger.release(&mut ranges, direct), Ok(()));
     assert_eq!(
         ledger.remap(&mut ranges, direct),
-        Err(Refusal {
+        Err(DeviceRuleError {
             op: "remap",
             rule: Rule::Owner,
         })
@@ -260,7 +260,7 @@ fn refuses_remap_under_unobserved_use_and_keeps_leases_across_it() {
 
 #[test]
 fn catches_stale_table_giveback_and_allows_regrow_after_clear_and_observe() {
-    let mut ledger = DeviceLedger::new();
+    let mut ledger = DeviceMonitor::new();
     let mut ranges = RangeRegistry::new();
     let s0 = 0x10;
     let region = Range::Address(0x1000_0000);
@@ -290,7 +290,7 @@ fn catches_stale_table_giveback_and_allows_regrow_after_clear_and_observe() {
     assert_eq!(ledger.release(&mut ranges, unit_range), Ok(()));
     assert_eq!(
         ledger.unmap(&mut ranges, unit_range, false),
-        Err(Refusal {
+        Err(DeviceRuleError {
             op: "giveback",
             rule: Rule::Table,
         })
@@ -303,7 +303,7 @@ fn catches_stale_table_giveback_and_allows_regrow_after_clear_and_observe() {
     );
     assert_eq!(
         ledger.unmap(&mut ranges, unit_range, false),
-        Err(Refusal {
+        Err(DeviceRuleError {
             op: "giveback",
             rule: Rule::Stamp,
         })
@@ -323,7 +323,7 @@ fn catches_stale_table_giveback_and_allows_regrow_after_clear_and_observe() {
 
 #[test]
 fn retiring_overwritten_points_and_compaction_keep_live_state_bounded() {
-    let mut ledger = DeviceLedger::new();
+    let mut ledger = DeviceMonitor::new();
     let mut ranges = RangeRegistry::new();
     let s0 = 0x10;
     let region = Range::Address(0x3000_0000);
@@ -365,7 +365,7 @@ fn retiring_overwritten_points_and_compaction_keep_live_state_bounded() {
 
 #[test]
 fn multi_rank_pages_with_distinct_bases_do_not_collide_while_same_base_does() {
-    let mut ledger = DeviceLedger::new();
+    let mut ledger = DeviceMonitor::new();
     let mut ranges = RangeRegistry::new();
     let rank0_page = Range::Page {
         base: 0x1000_0000,
@@ -407,7 +407,7 @@ fn multi_rank_pages_with_distinct_bases_do_not_collide_while_same_base_does() {
             op(rank0_page, (true, true), false, 0),
             false
         ),
-        Err(Refusal {
+        Err(DeviceRuleError {
             op: "issue",
             rule: Rule::Order,
         })
@@ -416,7 +416,7 @@ fn multi_rank_pages_with_distinct_bases_do_not_collide_while_same_base_does() {
 
 #[test]
 fn direct_range_partial_write_permits_same_stream_read_and_refuses_cross_stream_race() {
-    let mut ledger = DeviceLedger::new();
+    let mut ledger = DeviceMonitor::new();
     let mut ranges = RangeRegistry::new();
     let region = Range::Address(0x5000_0000);
     assert_eq!(ledger.map(&mut ranges, region), Ok(()));
@@ -441,7 +441,7 @@ fn direct_range_partial_write_permits_same_stream_read_and_refuses_cross_stream_
             op(region, (false, false), false, 1),
             false
         ),
-        Err(Refusal {
+        Err(DeviceRuleError {
             op: "untracked-fill",
             rule: Rule::Order,
         })
@@ -461,7 +461,7 @@ fn direct_range_partial_write_permits_same_stream_read_and_refuses_cross_stream_
 
 #[test]
 fn va_reuse_between_untracked_and_tracked_mappings_enforces_leases_and_double_map() {
-    let mut ledger = DeviceLedger::new();
+    let mut ledger = DeviceMonitor::new();
     let mut ranges = RangeRegistry::new();
     let va = Range::Address(0x6000_0000);
 
@@ -475,7 +475,7 @@ fn va_reuse_between_untracked_and_tracked_mappings_enforces_leases_and_double_ma
     // Double explicit map of a tracked mapping still refuses `Rule::Address`.
     assert_eq!(
         ledger.map(&mut ranges, va),
-        Err(Refusal {
+        Err(DeviceRuleError {
             op: "map",
             rule: Rule::Address,
         })
@@ -491,7 +491,7 @@ fn va_reuse_between_untracked_and_tracked_mappings_enforces_leases_and_double_ma
     // While lease 2 is still live, a tracked map over `va` refuses `Rule::Leased`.
     assert_eq!(
         ledger.map(&mut ranges, va),
-        Err(Refusal {
+        Err(DeviceRuleError {
             op: "unmap",
             rule: Rule::Leased,
         })
@@ -504,7 +504,7 @@ fn va_reuse_between_untracked_and_tracked_mappings_enforces_leases_and_double_ma
 
 #[test]
 fn between_batches_copy_after_report_is_allowed_while_batched_copy_before_report_refuses() {
-    let mut ledger = DeviceLedger::new();
+    let mut ledger = DeviceMonitor::new();
     let mut ranges = RangeRegistry::new();
     let s0 = 0x10;
     let host = Range::Address(0x7000_0000);
@@ -535,7 +535,7 @@ fn between_batches_copy_after_report_is_allowed_while_batched_copy_before_report
     );
     assert_eq!(
         ledger.report(&ranges, rank(0), 1),
-        Err(Refusal {
+        Err(DeviceRuleError {
             op: "report",
             rule: Rule::Completion,
         })
@@ -583,7 +583,7 @@ fn between_batches_copy_after_report_is_allowed_while_batched_copy_before_report
 
 #[test]
 fn batched_place_issue_and_entry_enforce_uninit_read_and_cross_stream_order() {
-    let mut ledger = DeviceLedger::new();
+    let mut ledger = DeviceMonitor::new();
     let mut ranges = RangeRegistry::new();
     let s0 = 0x10;
     let s1 = 0x20;
@@ -615,7 +615,7 @@ fn batched_place_issue_and_entry_enforce_uninit_read_and_cross_stream_order() {
             Some((rank(0), 1)),
             &[page_op(p0, false, false)]
         ),
-        Err(Refusal {
+        Err(DeviceRuleError {
             op: "issue",
             rule: Rule::Unwritten,
         })
@@ -662,7 +662,7 @@ fn batched_place_issue_and_entry_enforce_uninit_read_and_cross_stream_order() {
     // Unordered cross-stream read of `p1` on `s1` while `s0`'s fill is live must refuse `Order`.
     assert_eq!(
         ledger.issue_batch(&mut ranges, s1, None, &[page_op(p1, false, false)]),
-        Err(Refusal {
+        Err(DeviceRuleError {
             op: "issue",
             rule: Rule::Order,
         })
@@ -680,7 +680,7 @@ fn batched_place_issue_and_entry_enforce_uninit_read_and_cross_stream_order() {
 
 #[test]
 fn batched_reads_of_registered_pages_compact_once_observed() {
-    let mut ledger = DeviceLedger::new();
+    let mut ledger = DeviceMonitor::new();
     let mut ranges = RangeRegistry::new();
     let blocks = 7_808usize;
     let ranks = 4usize;
@@ -762,7 +762,7 @@ fn batched_reads_of_registered_pages_compact_once_observed() {
 #[test]
 fn a_reporting_ledger_counts_and_keeps_a_refusal_an_enforcing_one_fails() {
     let va = Range::Address(0x6000_0000);
-    let unmap_leased = |ledger: &mut DeviceLedger, ranges: &mut RangeRegistry| {
+    let unmap_leased = |ledger: &mut DeviceMonitor, ranges: &mut RangeRegistry| {
         assert_eq!(ledger.map(ranges, va), Ok(()));
         assert_eq!(ledger.grant(ranges, 1, va), Ok(()));
         assert_eq!(ledger.release(ranges, va), Ok(()));
@@ -770,7 +770,7 @@ fn a_reporting_ledger_counts_and_keeps_a_refusal_an_enforcing_one_fails() {
         ledger.verdict(refused)
     };
 
-    let mut reporting = DeviceLedger::with_mode(Mode::Report);
+    let mut reporting = DeviceMonitor::with_mode(Mode::Report);
     let mut reporting_ranges = RangeRegistry::new();
     assert_eq!(unmap_leased(&mut reporting, &mut reporting_ranges), Ok(()));
     assert_eq!(reporting.refusals(), 1);
@@ -783,17 +783,17 @@ fn a_reporting_ledger_counts_and_keeps_a_refusal_an_enforcing_one_fails() {
         }]
     );
     // A refusal at an infallible site fails no later operation of a reporting ledger.
-    reporting.note_infallible(Err(Refusal {
+    reporting.note_infallible(Err(DeviceRuleError {
         op: "return",
         rule: Rule::Return,
     }));
     assert_eq!(reporting.take_pending_refusal(), None);
 
-    let mut enforcing = DeviceLedger::with_mode(Mode::Enforce);
+    let mut enforcing = DeviceMonitor::with_mode(Mode::Enforce);
     let mut enforcing_ranges = RangeRegistry::new();
     assert_eq!(
         unmap_leased(&mut enforcing, &mut enforcing_ranges),
-        Err(Refusal {
+        Err(DeviceRuleError {
             op: "unmap",
             rule: Rule::Leased,
         })
@@ -804,7 +804,7 @@ fn a_reporting_ledger_counts_and_keeps_a_refusal_an_enforcing_one_fails() {
 /// Past its first [`KEPT`] refusals a ledger counts each refusal without keeping it.
 #[test]
 fn a_ledger_keeps_its_first_refusals_and_counts_the_rest() {
-    let mut ledger = DeviceLedger::with_mode(Mode::Report);
+    let mut ledger = DeviceMonitor::with_mode(Mode::Report);
     let mut ranges = RangeRegistry::new();
     let va = Range::Address(0x7000_0000);
     assert_eq!(ledger.map(&mut ranges, va), Ok(()));
@@ -826,7 +826,7 @@ fn a_ledger_keeps_its_first_refusals_and_counts_the_rest() {
 
 #[test]
 fn read_only_region_refuses_sub_slice_write_allows_read_and_permits_write_after_writable_remap() {
-    let mut ledger = DeviceLedger::new();
+    let mut ledger = DeviceMonitor::new();
     let mut ranges = RangeRegistry::new();
     let s0 = 0x10;
     let base = 0x8000_0000u64;
@@ -863,7 +863,7 @@ fn read_only_region_refuses_sub_slice_write_allows_read_and_permits_write_after_
             op(sub, (true, true), false, 1),
             false
         ),
-        Err(Refusal {
+        Err(DeviceRuleError {
             op: "issue",
             rule: Rule::ReadOnly,
         })
@@ -903,7 +903,7 @@ fn read_only_region_refuses_sub_slice_write_allows_read_and_permits_write_after_
 
 #[test]
 fn guard_region_refuses_read_write_grant_and_map_until_released() {
-    let mut ledger = DeviceLedger::new();
+    let mut ledger = DeviceMonitor::new();
     let mut ranges = RangeRegistry::new();
     let s0 = 0x10;
     let base = 0x9000_0000u64;
@@ -921,7 +921,7 @@ fn guard_region_refuses_read_write_grant_and_map_until_released() {
             op(Range::Address(base), (false, false), false, 0),
             false
         ),
-        Err(Refusal {
+        Err(DeviceRuleError {
             op: "issue",
             rule: Rule::Guard,
         })
@@ -934,14 +934,14 @@ fn guard_region_refuses_read_write_grant_and_map_until_released() {
             op(sub, (true, true), false, 0),
             false
         ),
-        Err(Refusal {
+        Err(DeviceRuleError {
             op: "issue",
             rule: Rule::Guard,
         })
     );
     assert_eq!(
         ledger.grant(&mut ranges, 1, sub),
-        Err(Refusal {
+        Err(DeviceRuleError {
             op: "map",
             rule: Rule::Guard,
         })
@@ -953,14 +953,14 @@ fn guard_region_refuses_read_write_grant_and_map_until_released() {
             bytes,
             RegionAccess::ReadWrite
         ),
-        Err(Refusal {
+        Err(DeviceRuleError {
             op: "map",
             rule: Rule::Guard,
         })
     );
     assert_eq!(
         ledger.map_with(&mut ranges, sub, 0x1000, RegionAccess::ReadWrite),
-        Err(Refusal {
+        Err(DeviceRuleError {
             op: "map",
             rule: Rule::Guard,
         })
@@ -995,7 +995,7 @@ fn guard_region_refuses_read_write_grant_and_map_until_released() {
 
 #[test]
 fn in_place_rebind_switches_read_write_and_read_only_while_preserving_live_leases() {
-    let mut ledger = DeviceLedger::new();
+    let mut ledger = DeviceMonitor::new();
     let mut ranges = RangeRegistry::new();
     let s0 = 0x10;
     let base = 0xa000_0000u64;
@@ -1023,7 +1023,7 @@ fn in_place_rebind_switches_read_write_and_read_only_while_preserving_live_lease
             op(Range::Address(untouched), (true, true), false, 99),
             false
         ),
-        Err(Refusal {
+        Err(DeviceRuleError {
             op: "issue",
             rule: Rule::ReadOnly,
         })
@@ -1060,7 +1060,7 @@ fn in_place_rebind_switches_read_write_and_read_only_while_preserving_live_lease
     // Switching protection while a use is unobserved refuses `Rule::Unended`.
     assert_eq!(
         ledger.remap_with(&mut ranges, base_range, bytes, RegionAccess::ReadOnly),
-        Err(Refusal {
+        Err(DeviceRuleError {
             op: "remap",
             rule: Rule::Unended,
         })
@@ -1081,7 +1081,7 @@ fn in_place_rebind_switches_read_write_and_read_only_while_preserving_live_lease
             op(base_range, (true, true), false, 1),
             false
         ),
-        Err(Refusal {
+        Err(DeviceRuleError {
             op: "issue",
             rule: Rule::ReadOnly,
         })
@@ -1094,7 +1094,7 @@ fn in_place_rebind_switches_read_write_and_read_only_while_preserving_live_lease
             op(sub_range, (true, true), false, 2),
             false
         ),
-        Err(Refusal {
+        Err(DeviceRuleError {
             op: "issue",
             rule: Rule::ReadOnly,
         })
@@ -1151,7 +1151,7 @@ fn in_place_rebind_switches_read_write_and_read_only_while_preserving_live_lease
 
 #[test]
 fn logical_pages_remain_writable_inside_read_only_arena_base() {
-    let mut ledger = DeviceLedger::new();
+    let mut ledger = DeviceMonitor::new();
     let mut ranges = RangeRegistry::new();
     let s0 = 0x10;
     let arena_base = 0xb000_0000u64;
@@ -1205,7 +1205,7 @@ fn logical_pages_remain_writable_inside_read_only_arena_base() {
             op(direct_sub, (true, true), false, 1),
             false
         ),
-        Err(Refusal {
+        Err(DeviceRuleError {
             op: "issue",
             rule: Rule::ReadOnly,
         })

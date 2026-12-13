@@ -275,8 +275,9 @@ mod tests {
         serving.engine.mem_fraction_static = Some(0.7);
         let mut other = serving.clone();
         other.checkpoint.model = Some("org/other-model".to_owned());
-        let effects = proto::reload::Effects::of(&proto::reload::changes(Some(&serving), &other));
-        assert!(effects.has(proto::reload::Effect::Epoch));
+        let effects =
+            proto::reload::UpdateKinds::of(&proto::reload::changes(Some(&serving), &other));
+        assert!(effects.has(proto::reload::UpdateKind::Epoch));
 
         let next = Epoch::of(serving).expect("the configuration resolves");
         let sysroot = builder::sysroot::locate().expect("a development build locates its sysroot");
@@ -589,7 +590,7 @@ mod tests {
         base_config.engine.mem_fraction_static = Some(0.7);
         let base = Epoch::of(base_config).expect("the configuration resolves");
         let effects_of = |a: &Epoch, b: &Epoch| {
-            proto::reload::Effects::of(&proto::reload::changes(Some(&a.config), &b.config))
+            proto::reload::UpdateKinds::of(&proto::reload::changes(Some(&a.config), &b.config))
         };
         assert_eq!(effects_of(&base, &base).heaviest(), None, "no change");
         for (what, edit) in &step {
@@ -602,7 +603,7 @@ mod tests {
             assert!(!effects.daemon, "{what} is not a daemon option");
             assert_eq!(
                 effects.heaviest(),
-                Some(proto::reload::Effect::Step),
+                Some(proto::reload::UpdateKind::Step),
                 "{what} takes effect at the next step"
             );
         }
@@ -619,7 +620,7 @@ mod tests {
             proto::reload::Reload::take(
                 &mut successor,
                 &next.config,
-                proto::reload::Effect::Daemon,
+                proto::reload::UpdateKind::Daemon,
             );
             assert_eq!(
                 successor, next.config,
@@ -631,7 +632,7 @@ mod tests {
             let effects = effects_of(&base, &next);
             assert!(!effects.daemon, "{what} is not a daemon option");
             assert!(
-                effects.has(proto::reload::Effect::Epoch),
+                effects.has(proto::reload::UpdateKind::Epoch),
                 "{what} builds a new epoch"
             );
             assert!(
@@ -650,8 +651,8 @@ mod tests {
         let is_generation_only = |a: &Epoch, b: &Epoch| {
             let effects = effects_of(a, b);
             !effects.daemon
-                && !effects.has(proto::reload::Effect::Epoch)
-                && effects.has(proto::reload::Effect::Generation)
+                && !effects.has(proto::reload::UpdateKind::Epoch)
+                && effects.has(proto::reload::UpdateKind::Generation)
         };
         assert!(is_generation_only(&drafting(2), &drafting(4)));
         assert!(is_generation_only(&drafting(2), &base));
@@ -671,7 +672,7 @@ mod tests {
         uncached.engine.kv_cache.host_tier = false;
         let uncached = Epoch::of(uncached).expect("the configuration resolves");
         assert!(
-            effects_of(&uncached, &base).has(proto::reload::Effect::Epoch),
+            effects_of(&uncached, &base).has(proto::reload::UpdateKind::Epoch),
             "switching on"
         );
         for (what, edit) in &package {
