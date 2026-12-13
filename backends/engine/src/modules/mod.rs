@@ -32,49 +32,11 @@ fn cache_io(path: impl Into<PathBuf>, source: io::Error) -> weights::Error {
 
 /// The cached `.wasm` artifact of the package of `digest`, keyed by the digest and the SDK's ABI
 /// identity (`hlse::abi::IDENTITY`), when `digest` is a non-empty hex digest: no process
-/// reads a module another SDK's build left.
-///
-/// The artifact is named by the digest of the source it was built from, which its bytes cannot
-/// be checked against without building again, so it is sealed ([`builder::seal`]) by the base
-/// process that built it, or installed it from another engine's build: a reader takes the bytes
-/// and the slice beside them only once their seals verify, and builds otherwise.
-fn cached_wasm_path(cache: &Path, digest: &str) -> Option<PathBuf> {
-    builder::package::wasm::cached_path(cache, digest, hlse::abi::IDENTITY)
-}
-
-/// The file beside a cached `.wasm` artifact `wasm` that records the digest of its module's
-/// device slice (`registry::Module::slice`), which a process that reads the artifact instead of
-/// building it takes the slice from.
-fn slice_path(wasm: &Path) -> PathBuf {
-    builder::package::wasm::slice_path(wasm)
-}
-
-/// What the cached artifact `wasm` is sealed as: the module of the source its name states.
-fn wasm_context(wasm: &Path) -> String {
-    builder::package::wasm::wasm_context(wasm)
-}
-
-/// What the device slice beside the cached artifact `wasm` is sealed as.
-fn slice_context(wasm: &Path) -> String {
-    builder::package::wasm::slice_context(wasm)
-}
-
-/// The bytes of the cached artifact `wasm`, when a base process sealed them.
-fn sealed_wasm(wasm: &Path) -> Option<Vec<u8>> {
-    builder::package::wasm::read_sealed_wasm(wasm)
-}
-
-/// The device slice the build recorded beside the cached artifact `wasm`, when a base process
-/// sealed one there.
-fn sealed_slice(wasm: &Path) -> Option<String> {
-    builder::package::wasm::read_sealed_slice(wasm)
-}
-
 /// `module` with the device slice its build recorded beside the cached artifact `wasm`, when one
 /// is recorded; a slice is only ever recorded by the build that made the module, from the same
 /// sources.
 fn recorded(module: Module, wasm: &Path) -> Module {
-    match sealed_slice(wasm) {
+    match builder::package::wasm::read_sealed_slice(wasm) {
         Some(slice) => module.with_slice(&slice),
         None => module,
     }
@@ -84,17 +46,25 @@ fn recorded(module: Module, wasm: &Path) -> Module {
 /// slice beside it when it is known; the slice is written first, so an artifact a reader finds
 /// has its slice recorded whenever its build knew it.
 fn keep(wasm: &Path, module: &Module) {
-    if let Some(slice) = module.slice()
-        && let Err(error) =
-            builder::seal::write_file(&slice_path(wasm), slice.as_bytes(), &slice_context(wasm))
-    {
-        tracing::warn!(
-            path = %slice_path(wasm).display(),
-            %error,
-            "failed to persist sealed device slice"
-        );
+    if let Some(slice) = module.slice() {
+        let slice_file = builder::package::wasm::slice_path(wasm);
+        if let Err(error) = builder::seal::write_file(
+            &slice_file,
+            slice.as_bytes(),
+            &builder::package::wasm::slice_context(wasm),
+        ) {
+            tracing::warn!(
+                path = %slice_file.display(),
+                %error,
+                "failed to persist sealed device slice"
+            );
+        }
     }
-    if let Err(error) = builder::seal::write_file(wasm, module.bytes(), &wasm_context(wasm)) {
+    if let Err(error) = builder::seal::write_file(
+        wasm,
+        module.bytes(),
+        &builder::package::wasm::wasm_context(wasm),
+    ) {
         tracing::warn!(
             path = %wasm.display(),
             %error,
@@ -401,7 +371,11 @@ fn install_wasm(
         None => module,
     };
     if let Ok(cache_root) = service::cache_directory()
-        && let Some(path) = cached_wasm_path(&cache_root.join("packages"), &package.digest)
+        && let Some(path) = builder::package::wasm::cached_path(
+            &cache_root.join("packages"),
+            &package.digest,
+            hlse::abi::IDENTITY,
+        )
     {
         keep(&path, &module);
     }
@@ -490,7 +464,9 @@ fn held(package: &proto::config::Package) -> weights::Result<bool> {
     let cache = service::cache_directory()
         .map_err(|source| cache_io("$XDG_CACHE_HOME", source))?
         .join("packages");
-    if cached_wasm_path(&cache, &package.digest).is_some_and(|path| sealed_wasm(&path).is_some()) {
+    if builder::package::wasm::cached_path(&cache, &package.digest, hlse::abi::IDENTITY)
+        .is_some_and(|path| builder::package::wasm::read_sealed_wasm(&path).is_some())
+    {
         return Ok(true);
     }
     let manifest = format!("{}/Cargo.toml", package.directory.trim_end_matches('/'));
@@ -775,21 +751,23 @@ fn record_slice(package: &proto::config::Package, digest: &str) {
 }
 
 /// Loads a sealed `.wasm` artifact from `path`, attaches any sealed device slice beside it, and
-/// inserts the resulting [`Module`] into [`MODULES`].
+/// returns the shared [`Module`] cached in [`MODULES`] (preserving any concurrently inserted entry
+/// so all callers share one `Module` and its `holders()` set).
 fn load_cached_wasm(
     package: &proto::config::Package,
     path: &Path,
     cache: &Path,
 ) -> weights::Result<Option<Module>> {
-    let Some(bytes) = sealed_wasm(path) else {
+    let Some(bytes) = builder::package::wasm::read_sealed_wasm(path) else {
         return Ok(None);
     };
     let module = recorded(
         service::logging::timed("wasm", || Module::cached(&bytes, cache)).map_err(refused)?,
         path,
     );
-    lock(MODULES.get_or_init(Mutex::default)).insert(kept(package), module.clone());
-    Ok(Some(module))
+    let mut modules = lock(MODULES.get_or_init(Mutex::default));
+    let shared = modules.entry(kept(package)).or_insert(module).clone();
+    Ok(Some(shared))
 }
 
 /// The module built from the root package `package`, a deployment's or the built-in packages',
@@ -820,7 +798,8 @@ pub(crate) fn module(package: &proto::config::Package) -> weights::Result<Module
     let cache = service::cache_directory()
         .map_err(|source| cache_io("$XDG_CACHE_HOME", source))?
         .join("packages");
-    let wasm_cache = cached_wasm_path(&cache, &package.digest);
+    let wasm_cache =
+        builder::package::wasm::cached_path(&cache, &package.digest, hlse::abi::IDENTITY);
 
     // Fast path: reuse a previously compiled `.wasm` artifact for this exact source digest
     // without invoking Cargo or contending on the build lock.
@@ -958,15 +937,22 @@ pub fn slice(package: Option<&proto::config::Package>) -> weights::Result<Option
     let cache = service::cache_directory()
         .map_err(|source| cache_io("$XDG_CACHE_HOME", source))?
         .join("packages");
-    let wasm_cache = cached_wasm_path(&cache, &package.digest);
-    if let Some(digest) = wasm_cache.as_deref().and_then(sealed_slice) {
+    let wasm_cache =
+        builder::package::wasm::cached_path(&cache, &package.digest, hlse::abi::IDENTITY);
+    if let Some(digest) = wasm_cache
+        .as_deref()
+        .and_then(builder::package::wasm::read_sealed_slice)
+    {
         record_slice(package, &digest);
         return Ok(Some(digest));
     }
 
     let key = package_key(package);
     let lock_file = lock_package_build(&cache, &key)?;
-    if let Some(digest) = wasm_cache.as_deref().and_then(sealed_slice) {
+    if let Some(digest) = wasm_cache
+        .as_deref()
+        .and_then(builder::package::wasm::read_sealed_slice)
+    {
         record_slice(package, &digest);
         return Ok(Some(digest));
     }
@@ -977,15 +963,19 @@ pub fn slice(package: Option<&proto::config::Package>) -> weights::Result<Option
     let digest =
         service::logging::timed("slice", || Module::build_slice(&directory, &target, &cache))
             .map_err(refused)?;
-    if let Some(path) = &wasm_cache
-        && let Err(error) =
-            builder::seal::write_file(&slice_path(path), digest.as_bytes(), &slice_context(path))
-    {
-        tracing::warn!(
-            path = %slice_path(path).display(),
-            %error,
-            "failed to persist sealed device slice"
-        );
+    if let Some(path) = &wasm_cache {
+        let slice_file = builder::package::wasm::slice_path(path);
+        if let Err(error) = builder::seal::write_file(
+            &slice_file,
+            digest.as_bytes(),
+            &builder::package::wasm::slice_context(path),
+        ) {
+            tracing::warn!(
+                path = %slice_file.display(),
+                %error,
+                "failed to persist sealed device slice"
+            );
+        }
     }
     drop(lock_file);
     record_slice(package, &digest);
@@ -1520,12 +1510,13 @@ mod tests {
             }),
         )
         .unwrap();
-        let named = cached_wasm_path(
+        let named = builder::package::wasm::cached_path(
             &service::cache_directory().unwrap().join("packages"),
             &package.digest,
+            hlse::abi::IDENTITY,
         )
         .unwrap();
-        for path in [named.clone(), slice_path(&named)] {
+        for path in [named.clone(), builder::package::wasm::slice_path(&named)] {
             let _ = fs::remove_file(&path);
             let mut record = path.into_os_string();
             record.push(".seal");
@@ -1571,9 +1562,10 @@ mod tests {
             digest,
             kernels: proto::config::Kernels::new(),
         };
-        let named = cached_wasm_path(
+        let named = builder::package::wasm::cached_path(
             &service::cache_directory().unwrap().join("packages"),
             &package.digest,
+            hlse::abi::IDENTITY,
         )
         .unwrap();
         let module_of = |name: &str| {
@@ -1586,7 +1578,7 @@ mod tests {
 
         fs::create_dir_all(named.parent().unwrap()).unwrap();
         fs::write(&named, module_of("planted")).unwrap();
-        fs::write(slice_path(&named), "planted-slice").unwrap();
+        fs::write(builder::package::wasm::slice_path(&named), "planted-slice").unwrap();
         let refused = module(&package).expect_err("the planted bytes are no module of it");
         assert!(
             refused.to_string().contains("/nonexistent/deployment"),
@@ -1601,7 +1593,7 @@ mod tests {
         assert!(loaded.same_bytes(&kept));
         assert_eq!(loaded.slice(), Some("kept-slice"));
 
-        for path in [named.clone(), slice_path(&named)] {
+        for path in [named.clone(), builder::package::wasm::slice_path(&named)] {
             let _ = fs::remove_file(&path);
             let mut record = path.into_os_string();
             record.push(".seal");
@@ -1629,9 +1621,10 @@ mod tests {
             digest,
             kernels: proto::config::Kernels::new(),
         };
-        let named = cached_wasm_path(
+        let named = builder::package::wasm::cached_path(
             &service::cache_directory().unwrap().join("packages"),
             &package.digest,
+            hlse::abi::IDENTITY,
         )
         .unwrap();
         fs::create_dir_all(named.parent().unwrap()).unwrap();
@@ -1653,7 +1646,7 @@ mod tests {
         assert!(loaded.same_bytes(&built));
         assert_eq!(loaded.slice(), Some("built-slice"));
 
-        for path in [named.clone(), slice_path(&named)] {
+        for path in [named.clone(), builder::package::wasm::slice_path(&named)] {
             let _ = fs::remove_file(&path);
             let mut record = path.into_os_string();
             record.push(".seal");

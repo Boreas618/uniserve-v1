@@ -114,7 +114,7 @@ impl Drop for LinearMemory {
         // Every lease of the allocation shares its owner, so none is held once it drops. A
         // refused unmap leaks the allocation rather than free memory a use may still address.
         if let Some(region) = self.region.take()
-            && let Err((region, _)) = region.release_owned()
+            && let Err((region, _)) = region.retire_and_unmap()
         {
             region.leak();
             return;
@@ -440,8 +440,8 @@ impl HostRegistration {
         unsafe { Self::register(background, device, Box::new(mapping), pointer, bytes, flags) }
     }
 
-    /// Whether `device` registers host storage for reads alone
-    /// ([`HostRegistration::read_only`]); GB200 reports that it does not.
+    /// Whether `device` supports read-only host memory registration
+    /// ([`HostRegistration::read_only`]); queried directly from the device attribute.
     pub fn read_only_supported(device: DeviceId) -> Result<bool> {
         Ok(device.attribute(crate::DeviceAttribute::ReadOnlyHostRegisterSupported)? != 0)
     }

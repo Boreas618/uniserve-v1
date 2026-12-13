@@ -360,6 +360,84 @@ pub(super) fn vec_replace<T>(v: &mut Vec<T>, idx: usize, val: T) -> (old_val: T)
 
 } // verus!
 
+impl Rule {
+    /// Parses the canonical variant name emitted in conformance logs back into a [`Rule`].
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "Unknown" => Some(Self::Unknown),
+            "Batch" => Some(Self::Batch),
+            "Lease" => Some(Self::Lease),
+            "Order" => Some(Self::Order),
+            "Completion" => Some(Self::Completion),
+            "Return" => Some(Self::Return),
+            "Owner" => Some(Self::Owner),
+            "Leased" => Some(Self::Leased),
+            "Address" => Some(Self::Address),
+            "Wait" => Some(Self::Wait),
+            "Passed" => Some(Self::Passed),
+            "Lost" => Some(Self::Lost),
+            "Capacity" => Some(Self::Capacity),
+            "Unwritten" => Some(Self::Unwritten),
+            "Page" => Some(Self::Page),
+            "Access" => Some(Self::Access),
+            "Unit" => Some(Self::Unit),
+            "Table" => Some(Self::Table),
+            "Stamp" => Some(Self::Stamp),
+            "Unended" => Some(Self::Unended),
+            "ReadOnly" => Some(Self::ReadOnly),
+            "Guard" => Some(Self::Guard),
+            _ => None,
+        }
+    }
+
+    /// Returns `(category, statement)` explaining the invariant enforced by this rule.
+    #[must_use]
+    pub const fn explanation(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Unknown | Self::Batch | Self::Capacity => {
+                ("well-formedness", "it names what the ledger does not hold")
+            }
+            Self::Completion | Self::Unended => (
+                "completion",
+                "a rank reports batches ended or a range is remapped only once every use of it was observed",
+            ),
+            Self::Order | Self::Wait => (
+                "order",
+                "a use that conflicts with another stream's use is issued only once that use ended or a wait covers it",
+            ),
+            Self::Lease | Self::Return | Self::Owner | Self::Leased => (
+                "lease",
+                "a direct range is used under a live lease of its mapping, a lease returns once its uses ended, a range is unmapped once given up with no live lease",
+            ),
+            Self::Passed | Self::Lost => (
+                "truth",
+                "only an observed point ends a use, and a point is observed only once the device passed it",
+            ),
+            Self::Address => (
+                "address",
+                "a range is mapped again only once it was unmapped",
+            ),
+            Self::Unwritten | Self::Access | Self::Page => (
+                "contents",
+                "a use reads a range only after a write that fills it since it was mapped or placed",
+            ),
+            Self::Unit | Self::Table | Self::Stamp => (
+                "tables",
+                "a table entry names only a held unit; a unit is given back or grown once no entry names it and every step that read one ended",
+            ),
+            Self::ReadOnly => (
+                "read-only",
+                "a read-only range is read only and never written through the device interface",
+            ),
+            Self::Guard => (
+                "guard",
+                "a guard page range is never mapped, leased, read, or written",
+            ),
+        }
+    }
+}
+
 impl std::fmt::Debug for DeviceModel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DeviceModel")

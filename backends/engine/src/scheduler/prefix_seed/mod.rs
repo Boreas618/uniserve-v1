@@ -1,4 +1,4 @@
-//! Cross-layout shared-prefix zero-recompute seeding (Class B2-A).
+//! Cross-layout shared-prefix zero-recompute seeding.
 //!
 //! During a compatible cross-layout hot update (`TP4 <-> TP2`, `TP4 <-> TP8`, etc.) where weights,
 //! kernel numerics, and KV encodings are unchanged, the target layout opens with a fresh `key_root`
@@ -50,7 +50,7 @@ pub struct PinnedSharedPrefix {
     pub pred_session: u32,
     /// Temporary helper owner on the predecessor holding every block named in `tables`.
     pub pred_owner: OwnerId,
-    /// Predecessor group's `lend_root` (used to guarantee B2-A only runs cross-layout).
+    /// Predecessor group's `lend_root` (used to guarantee seeding only runs cross-layout).
     pub pred_lend_root: [u8; 32],
     /// Predecessor kernel numerics identity (must match target identically).
     pub pred_numerics: Numerics,
@@ -90,9 +90,9 @@ pub struct SeedSummary {
 
 /// Returns `true` iff two context declaration lists agree on logical keying and retention
 /// semantics across layouts. Per-rank physical byte sizes (`bytes_per_position`) and display names
-/// (`name`) scale with tensor-parallel degree (e.g. `TP4 <-> TP2` doubles per-rank KV and GDN
-/// state bytes) and are intentionally ignored here; physical layout compatibility is verified by
-/// `PrefixCompatibility`, `Numerics`, `block_size`, and Storage Server's `arena::plan`.
+/// (`name`) scale with tensor-parallel degree (e.g. `TP4 <-> TP2` doubles per-rank KV and
+/// recurrent state bytes) and are intentionally ignored here; physical layout compatibility is
+/// verified by `PrefixCompatibility`, `Numerics`, `block_size`, and Storage Server's `arena::plan`.
 pub(super) fn decls_keying_compatible(a: &[ContextDecl], b: &[ContextDecl]) -> bool {
     a.len() == b.len()
         && a.iter().zip(b.iter()).all(|(x, y)| {
@@ -257,6 +257,8 @@ pub(super) enum SeedCommitPlan {
         commits: HashMap<OwnerId, TargetCommits>,
         computation: CoreKey,
     },
+    /// Background hashing thread disconnected before sending a result; Phase 2 recomputes inline.
+    Failed,
     Consumed,
 }
 
@@ -270,6 +272,8 @@ pub(super) type SeededOwners = HashMap<(usize, u32, u64), BTreeMap<u8, BTreeMap<
 /// Per-owner import/commit progress lives in `HandoffState::imports` (`ImportPhase::Seed`).
 pub(super) enum PrefixSeedState {
     Active {
+        /// Monotonic generation id matching `Listing::Catalogue { seed: Some(seed_id), .. }`.
+        seed_id: u64,
         reply: Sender<SeedSummary>,
         began: Instant,
         /// Precomputed target-rooted commits overlapped with Phase 1 GPU imports.
@@ -311,6 +315,78 @@ impl Drop for PredecessorPinGuard<'_> {
     }
 }
 
+/// Pins deduplicated hot shared prefixes on one predecessor epoch's schedulers, returning
+/// `Some((pinned, guard))` when at least one prefix was pinned.
+pub(crate) fn pin_from_predecessor<'a>(
+    pred_schedulers: &'a [Sender<super::Message>],
+) -> Option<(Vec<PinnedSharedPrefix>, PredecessorPinGuard<'a>)> {
+    if pred_schedulers.is_empty() {
+        return None;
+    }
+
+    let mut pin_replies = Vec::with_capacity(pred_schedulers.len());
+    for (index, inbox) in pred_schedulers.iter().enumerate() {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        if inbox.send(super::Message::PinSharedPrefixes(tx)).is_ok() {
+            pin_replies.push((index, rx));
+        }
+    }
+
+    let mut pinned: Vec<PinnedSharedPrefix> = Vec::new();
+    let mut per_scheduler: Vec<Vec<OwnerId>> = vec![Vec::new(); pred_schedulers.len()];
+    let mut redundant: Vec<Vec<OwnerId>> = vec![Vec::new(); pred_schedulers.len()];
+    type DedupKey = (Option<u64>, u32, usize, Vec<u32>, Vec<(u8, u32, u32)>);
+    let mut seen: HashMap<DedupKey, usize> = HashMap::new();
+    for (index, rx) in pin_replies {
+        if let Ok(items) = rx.recv() {
+            for item in items {
+                let key = (
+                    item.isolation_key,
+                    item.adapter,
+                    item.blocks,
+                    item.prompt_prefix.clone(),
+                    item.tables.clone(),
+                );
+                if let Some(&kept_idx) = seen.get(&key) {
+                    // Cross-scheduler duplicate (e.g., multi-DP predecessors sharing the same
+                    // hot prompt): merge all covered `(pred_session, OwnerId)` pairs into the
+                    // kept prefix and immediately release this redundant predecessor helper.
+                    let kept = &mut pinned[kept_idx];
+                    for owner in item.covered_owners {
+                        if !kept.covered_owners.contains(&owner) {
+                            kept.covered_owners.push(owner);
+                        }
+                    }
+                    redundant[index].push(item.pred_owner);
+                } else {
+                    let kept_idx = pinned.len();
+                    seen.insert(key, kept_idx);
+                    per_scheduler[index].push(item.pred_owner);
+                    pinned.push(item);
+                }
+            }
+        }
+    }
+    // Detach deduplicated redundant predecessor helper owners immediately so their pins do not
+    // linger across target arena growth and seeding.
+    for (inbox, owners) in pred_schedulers.iter().zip(redundant) {
+        if !owners.is_empty() {
+            let _ = inbox.send(super::Message::UnpinSharedPrefixes(owners));
+        }
+    }
+
+    let guard = PredecessorPinGuard {
+        schedulers: pred_schedulers,
+        per_scheduler,
+    };
+    if pinned.is_empty() {
+        drop(guard);
+        None
+    } else {
+        Some((pinned, guard))
+    }
+}
+
 /// Phase 1 of cross-layout shared-prefix seeding: queries `predecessors` (newest epoch first) and
 /// pins deduplicated hot shared prefixes on temporary predecessor helper owners, returning
 /// `(pred_epoch, pinned, guard)` for the newest predecessor epoch holding active prefixes.
@@ -321,69 +397,9 @@ pub(crate) fn pin_from_predecessors<'a>(
     predecessors: &'a [(u64, Vec<Sender<super::Message>>)],
 ) -> Option<(u64, Vec<PinnedSharedPrefix>, PredecessorPinGuard<'a>)> {
     for (pred_epoch, pred_schedulers) in predecessors {
-        if pred_schedulers.is_empty() {
-            continue;
-        }
-
-        let mut pin_replies = Vec::with_capacity(pred_schedulers.len());
-        for (index, inbox) in pred_schedulers.iter().enumerate() {
-            let (tx, rx) = crossbeam_channel::bounded(1);
-            if inbox.send(super::Message::PinSharedPrefixes(tx)).is_ok() {
-                pin_replies.push((index, rx));
-            }
-        }
-
-        let mut pinned: Vec<PinnedSharedPrefix> = Vec::new();
-        let mut per_scheduler: Vec<Vec<OwnerId>> = vec![Vec::new(); pred_schedulers.len()];
-        let mut redundant: Vec<Vec<OwnerId>> = vec![Vec::new(); pred_schedulers.len()];
-        type DedupKey = (Option<u64>, u32, usize, Vec<u32>, Vec<(u8, u32, u32)>);
-        let mut seen: HashMap<DedupKey, usize> = HashMap::new();
-        for (index, rx) in pin_replies {
-            if let Ok(items) = rx.recv() {
-                for item in items {
-                    let key = (
-                        item.isolation_key,
-                        item.adapter,
-                        item.blocks,
-                        item.prompt_prefix.clone(),
-                        item.tables.clone(),
-                    );
-                    if let Some(&kept_idx) = seen.get(&key) {
-                        // Cross-scheduler duplicate (e.g., multi-DP predecessors sharing the same
-                        // hot prompt): merge all covered `(pred_session, OwnerId)` pairs into the
-                        // kept prefix and immediately release this redundant predecessor helper.
-                        let kept = &mut pinned[kept_idx];
-                        for owner in item.covered_owners {
-                            if !kept.covered_owners.contains(&owner) {
-                                kept.covered_owners.push(owner);
-                            }
-                        }
-                        redundant[index].push(item.pred_owner);
-                    } else {
-                        let kept_idx = pinned.len();
-                        seen.insert(key, kept_idx);
-                        per_scheduler[index].push(item.pred_owner);
-                        pinned.push(item);
-                    }
-                }
-            }
-        }
-        // Detach deduplicated redundant predecessor helper owners immediately so their pins do not
-        // linger across target arena growth and seeding.
-        for (inbox, owners) in pred_schedulers.iter().zip(redundant) {
-            if !owners.is_empty() {
-                let _ = inbox.send(super::Message::UnpinSharedPrefixes(owners));
-            }
-        }
-
-        let guard = PredecessorPinGuard {
-            schedulers: pred_schedulers,
-            per_scheduler,
-        };
-        if !pinned.is_empty() {
+        if let Some((pinned, guard)) = pin_from_predecessor(pred_schedulers) {
             return Some((*pred_epoch, pinned, guard));
         }
-        drop(guard);
     }
     None
 }
@@ -439,11 +455,14 @@ pub(crate) fn seed_into_targets(
 }
 
 /// Coordinates cross-layout shared-prefix seeding (`PinSharedPrefixes -> SeedSharedPrefixes ->
-/// UnpinSharedPrefixes`) from `predecessors` (filtered by `Process` for deployment and
-/// `PrefixCompatibility`, ordered newest predecessor epoch first) into `target_schedulers`.
+/// UnpinSharedPrefixes`) from `predecessors` (ordered newest predecessor epoch first) into
+/// `target_schedulers`.
 ///
-/// Stops after the newest predecessor epoch that yields pinned shared prefixes and guarantees
-/// predecessor helper-owner detachment via [`PredecessorPinGuard`] before returning.
+/// Tries each predecessor epoch in order until one commits at least one block
+/// (`summary.committed_blocks > 0`), so a newest predecessor whose prefixes are rejected as
+/// incompatible falls through to earlier compatible predecessors rather than seeding nothing.
+/// Guarantees predecessor helper-owner detachment via [`PredecessorPinGuard`] before moving on or
+/// returning.
 #[cfg(test)]
 pub(crate) fn seed_from_predecessors(
     deployment: &str,
@@ -454,16 +473,25 @@ pub(crate) fn seed_from_predecessors(
     if target_schedulers.is_empty() || predecessors.is_empty() {
         return SeedSummary::default();
     }
-    let Some((pred_epoch, pinned, _unpin)) = pin_from_predecessors(predecessors) else {
-        return SeedSummary::default();
-    };
-    seed_into_targets(
-        deployment,
-        target_epoch,
-        pred_epoch,
-        &pinned,
-        target_schedulers,
-    )
+    let mut last_summary = SeedSummary::default();
+    for (pred_epoch, pred_schedulers) in predecessors {
+        let Some((pinned, unpin)) = pin_from_predecessor(pred_schedulers) else {
+            continue;
+        };
+        let summary = seed_into_targets(
+            deployment,
+            target_epoch,
+            *pred_epoch,
+            &pinned,
+            target_schedulers,
+        );
+        drop(unpin);
+        if summary.committed_blocks > 0 {
+            return summary;
+        }
+        last_summary = summary;
+    }
+    last_summary
 }
 
 impl Scheduler {

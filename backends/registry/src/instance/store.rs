@@ -53,7 +53,7 @@ pub struct Budget {
 }
 
 impl Budget {
-    /// The budget of a model's instance on a rank (allows first-step kernel compilation).
+    /// The budget of a model's instance on a rank.
     pub const MODEL: Budget = Budget {
         fuel: 20_000_000_000,
         memory: 1 << 30,

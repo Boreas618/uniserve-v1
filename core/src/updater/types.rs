@@ -427,7 +427,6 @@ pub type Ticket = u64;
 
 /// Copy the deployment package's source onto `host`. Only [`Updater`] constructs one; its result
 /// is [`CopySource::copied`] or [`CopySource::failed`].
-#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 #[derive(Debug, PartialEq, Eq)]
 #[must_use = "an effect of the updater is carried out and its end reported by consuming it"]
 pub struct CopySource {
@@ -438,7 +437,6 @@ pub struct CopySource {
 /// Start target launch `index` of an epoch update on `host`. Only [`Updater`] constructs one; its
 /// result is [`Spawn::started`], [`Spawn::refused`] (the node started nothing) or [`Spawn::lost`]
 /// (whether the node started it is unknown).
-#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 #[derive(Debug, PartialEq, Eq)]
 #[must_use = "an effect of the updater is carried out and its end reported by consuming it"]
 pub struct Spawn {
@@ -452,7 +450,6 @@ pub struct Spawn {
 
 /// Send `command` to the engine of launch `launch` on `host`. Only [`Updater`] constructs one; a
 /// command that does not reach the engine is reported by [`Command::undelivered`].
-#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 #[derive(Debug, PartialEq, Eq)]
 #[must_use = "an effect of the updater is carried out and its end reported by consuming it"]
 pub struct Command {
@@ -464,7 +461,6 @@ pub struct Command {
 /// Stop the engine of launch `launch` of worker group `group`. Only [`Updater`] constructs one;
 /// its result is [`Stop::exited`], once the process's node reaped it, or [`Stop::unknown`]: a stop
 /// whose end was not proven, whatever the reason, leaves the process's storage held.
-#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 #[derive(Debug, PartialEq, Eq)]
 #[must_use = "an effect of the updater is carried out and its end reported by consuming it"]
 pub struct Stop {
@@ -477,7 +473,6 @@ pub struct Stop {
 /// `retire` and ending the epoch's retention of the scopes `release`: the one output that
 /// reclaims storage, emitted only once the engines that used it are proven ended. Only
 /// [`Updater`] constructs one; its result is [`Claim::claimed`] or [`Claim::refused`].
-#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 #[derive(Debug, PartialEq, Eq)]
 #[must_use = "an effect of the updater is carried out and its end reported by consuming it"]
 pub struct Claim {
@@ -491,7 +486,6 @@ pub struct Claim {
 
 /// Publish committed epoch `epoch` on `host`. Only [`Updater`] constructs one; its result is
 /// [`Publish::published`] or [`Publish::failed`].
-#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 #[derive(Debug, PartialEq, Eq)]
 #[must_use = "an effect of the updater is carried out and its end reported by consuming it"]
 pub struct Publish {
@@ -503,7 +497,6 @@ pub struct Publish {
 /// Keep epoch `epoch`'s weights on `host`, whose engines of the epoch were all proven ended, and
 /// release the rest of the epoch's exclusive storage there. Only [`Updater`] constructs one; its
 /// result is [`KeepWeights::kept`] or [`KeepWeights::failed`].
-#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 #[derive(Debug, PartialEq, Eq)]
 #[must_use = "an effect of the updater is carried out and its end reported by consuming it"]
 pub struct KeepWeights {
@@ -515,7 +508,6 @@ pub struct KeepWeights {
 /// Start the previous epoch's engine of launch `launch` on `host`, of the world whose scheduler
 /// node is launch `head`, again for a rollback. Only [`Updater`] constructs one; its result is
 /// [`Relaunch::started`] with the launch the engine started at, or [`Relaunch::failed`].
-#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 #[derive(Debug, PartialEq, Eq)]
 #[must_use = "an effect of the updater is carried out and its end reported by consuming it"]
 pub struct Relaunch {
@@ -529,7 +521,6 @@ pub struct Relaunch {
 /// that it ended, so that it can serve nothing more: once no replica routes to the epoch, its
 /// requests end and its storage's leases are revoked. Only [`Updater`] constructs one; its result
 /// is [`Revoke::revoked`], or [`Revoke::failed`].
-#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 #[derive(Debug, PartialEq, Eq)]
 #[must_use = "an effect of the updater is carried out and its end reported by consuming it"]
 pub struct Revoke {
@@ -541,7 +532,6 @@ pub struct Revoke {
 /// Start replica `replica`'s engine again, its world's first rank on `host`, directly at epoch
 /// `epoch` of a recovery ([`UpdateForm::Recovery`]). Only [`Updater`] constructs one; its result
 /// is [`Restart::started`] with the launch the engine started at, or [`Restart::failed`].
-#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 #[derive(Debug, PartialEq, Eq)]
 #[must_use = "an effect of the updater is carried out and its end reported by consuming it"]
 pub struct Restart {
@@ -556,7 +546,6 @@ pub struct Restart {
 /// `build` and installing the ones the building replica made otherwise; the serving one's again
 /// when `restore`. Only [`Updater`] constructs one; its result is [`Program::swapped`],
 /// [`Program::declined`] or [`Program::failed`].
-#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 #[derive(Debug, PartialEq, Eq)]
 #[must_use = "an effect of the updater is carried out and its end reported by consuming it"]
 pub struct Program {
@@ -573,7 +562,6 @@ pub struct Program {
 /// target engine, and releases each surviving held sanitizer (`held: false`) on abandon or
 /// rollback. Only [`Updater`] constructs one; its result is [`HoldSanitizer::done`] or
 /// [`HoldSanitizer::failed`].
-#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 #[derive(Debug, PartialEq, Eq)]
 #[must_use = "an effect of the updater is carried out and its end reported by consuming it"]
 pub struct HoldSanitizer {
@@ -583,7 +571,6 @@ pub struct HoldSanitizer {
     pub(super) held: bool,
 }
 /// The effect a [`Done`] reports the end of, as the output it consumed named it.
-#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 #[derive(Debug, PartialEq, Eq)]
 pub enum Effect {
     CopySource { host: String },
@@ -604,7 +591,6 @@ pub enum Effect {
 }
 
 /// How an effect ended, as the backend that carried it out saw it.
-#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
     /// The effect took place: the node did what was asked, or the process was reaped.
@@ -630,7 +616,6 @@ pub enum Outcome {
 /// The end of one effect [`Updater`] asked for. Only the effect's own output constructs one, by
 /// being consumed (for instance [`Stop::exited`]), so a backend reports only effects it was
 /// handed, each once.
-#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 #[derive(Debug, PartialEq, Eq)]
 pub struct Done {
     pub(super) ticket: Ticket,
@@ -639,7 +624,6 @@ pub struct Done {
 }
 
 /// Every input reaching [`Updater`].
-#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 #[derive(Debug, PartialEq, Eq)]
 pub enum Input {
     /// Take the epochs, unavailable marks and storage awaiting retirement the deployment carries
@@ -774,7 +758,6 @@ pub struct UpdateSnapshot {
 /// only the updater constructs ([`Spawn`], [`Command`], [`Stop`], [`Claim`], [`Publish`],
 /// [`KeepWeights`], [`Relaunch`], [`CopySource`], [`Program`], [`Restart`]); the rest
 /// are records and notices the backend keeps.
-#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 #[derive(Debug, PartialEq, Eq)]
 pub enum Output {
     /// Adopt an engine into process supervision; one a recovery started serves `epoch`.
@@ -1101,7 +1084,6 @@ pub struct RetireClaims {
 /// every epoch an update left unretired does. An epoch update's first claim retires the epochs
 /// awaiting retirement when it starts; with no update in flight, the backend's statement of the
 /// serving layout ([`Input::Retire`]) retires them by claims of their own.
-#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 #[derive(Debug)]
 pub struct Retirement {
     /// The epochs awaiting retirement, each once.
@@ -1115,7 +1097,6 @@ pub struct Retirement {
 
 /// Pure, deterministic updater state machine: the deployment's recorded epochs, the single update
 /// and retention in flight, awaited effect tickets, and pending outputs oldest first.
-#[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 pub struct Updater {
     pub(super) records: Vec<(u64, EpochRecord)>,
     pub(super) active: Option<ActiveUpdate>,

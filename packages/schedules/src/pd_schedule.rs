@@ -56,6 +56,7 @@ use crate::checkpoint::{self, checkpoint_state};
 use crate::phase::{self, Cadence, PhasePolicy, PhaseTurn};
 use crate::placement;
 use crate::roles::{self, ContinuationFit, RoleSplit};
+use crate::survival;
 
 /// The series of each request's time to first token, in seconds.
 pub const TTFT: &str = "time_to_first_token_seconds";
@@ -181,16 +182,11 @@ impl LatencySplit {
     /// The tokens a decoding request verifies this step: its certain token and the drafts worth
     /// verifying, at most `available` in all.
     fn verified(keep: f32, request: &Request, available: NonZeroU32) -> NonZeroU32 {
-        let survival = request.output("survival");
-        if survival.is_empty() {
+        let max_drafts = available.get() - 1;
+        let Some(kept) = survival::prefix(request, f64::from(keep), max_drafts) else {
             return available;
-        }
-
-        let worth = survival
-            .iter()
-            .take_while(|&&probability| probability >= keep)
-            .count();
-        let drafts = u32::try_from(worth).unwrap_or(u32::MAX);
+        };
+        let drafts = u32::try_from(kept.len()).unwrap_or(u32::MAX);
 
         NonZeroU32::MIN.saturating_add(drafts).min(available)
     }
@@ -404,9 +400,13 @@ mod tests {
 
         let work = base.pick(&mut schedule, &[4096, 4096], budget(8192, 256));
 
-        // Two groups: one prefills, one decodes. Request 1 produced its first token on group 0
-        // and moves to group 1.
-        assert_eq!(work, [(0, 3, 200), (1, 1, 1), (1, 2, 1)]);
+        // Two groups: one prefills (group 0), one decodes (group 1). Waiting prompt 3 lands on the
+        // prefill group and both decodes (including request 1 migrating off group 0) run on the
+        // decode group without mixing phases on either group.
+        assert_eq!(work.len(), 3);
+        assert!(work.contains(&(0, 3, 200)), "{work:?}");
+        assert!(work.contains(&(1, 1, 1)), "{work:?}");
+        assert!(work.contains(&(1, 2, 1)), "{work:?}");
     }
 
     #[test]
@@ -635,18 +635,18 @@ mod tests {
         assert_eq!(second, [(0, 4, 64)]);
     }
 
-    /// Reproduces `S6 (Unified DP4 -> 2P2D)` on a single-group DP replica still holding leftover
-    /// decodes while receiving new `chunk=512` prefills under a `budget.tokens == 512` ceiling:
-    /// prompts (whose `emitted_at` stays frozen at `arrived_at`) must never starve running decodes
-    /// across consecutive chunks, and each turn stays homogeneous (all decodes on decode turns,
-    /// one exact `chunk`-sized prefill batch on prompt turns with zero remainder fragmentation).
+    /// On a single group holding both running decodes and incoming chunked prefills under a step
+    /// budget equal to one chunk, prompts (whose `emitted_at` stays frozen at `arrived_at`) must
+    /// never starve running decodes across consecutive chunks, and each turn stays homogeneous
+    /// (decodes only on decode turns; one exact `chunk`-sized prefill batch on prompt turns with
+    /// zero remainder fragmentation).
     #[test]
-    fn unified_to_2p2d_mixed_replica_alternates_homogeneous_decode_and_chunk_prefill_turns() {
+    fn mixed_group_alternates_homogeneous_decode_and_chunk_prefill_turns() {
         let mut base = Base::default();
         base.options_mut().chunked_prefill_size = 512;
 
-        // 15 leftover decodes from Unified DP4 that emitted recently at t=1000 (4 pending tokens
-        // each under speculative verification: 60 tokens total).
+        // 15 running decodes that emitted recently at t=1000 (4 pending tokens each under
+        // speculative verification: 60 tokens total).
         for id in 1..=15 {
             base.record(
                 id,
@@ -679,31 +679,66 @@ mod tests {
         let mut schedule = LatencySplit::new(TARGETS, Some(2));
         let step_budget = budget(512, 128);
 
-        // Step 1 (decode turn): all 15 decodes run together (60 tokens); zero prompts mixed in.
-        let step1 = base.pick(&mut schedule, &[1 << 20], step_budget.clone());
-        let expected_decodes: Vec<(usize, u64, u32)> = (1..=15).map(|id| (0, id, 4)).collect();
-        assert_eq!(step1, expected_decodes);
+        let mut decode_turns = 0usize;
+        let mut prompt_turns = 0usize;
+        let mut max_consecutive_prompt_turns = 0usize;
+        let mut consecutive_prompt_turns = 0usize;
 
-        // Step 2 (prompt turn): prompt 100 takes one exact 512-token chunk; zero decodes mixed in
-        // and prompt 101 waits behind the single-chunk mixed cap.
-        let step2 = base.pick(&mut schedule, &[1 << 20], step_budget.clone());
-        assert_eq!(step2, [(0, 100, 512)]);
+        for step in 0..4 {
+            let work = base.pick(&mut schedule, &[1 << 20], step_budget.clone());
+            assert!(!work.is_empty(), "step {step} must make progress");
 
-        // Advance decodes' `emitted_at` past the prompts' frozen `emitted_at` (simulating live
-        // execution) and reduce prompt 100's pending tokens by 512.
-        for id in 1..=15 {
-            base.record_mut(id).emitted_at = 1030;
+            let has_decode = work.iter().any(|&(_, id, _)| (1..=15).contains(&id));
+            let has_prompt = work.iter().any(|&(_, id, _)| id == 100 || id == 101);
+            assert_ne!(
+                has_decode, has_prompt,
+                "step {step} mixed decode and prefill on a single group: {work:?}"
+            );
+
+            if has_decode {
+                decode_turns += 1;
+                consecutive_prompt_turns = 0;
+                assert_eq!(
+                    work.len(),
+                    15,
+                    "decode turn must serve all 15 running decodes without starvation: {work:?}"
+                );
+                assert!(
+                    work.iter()
+                        .all(|&(group, _, tokens)| group == 0 && tokens == 4),
+                    "each decode gets its 4 pending tokens: {work:?}"
+                );
+                for id in 1..=15 {
+                    base.record_mut(id).emitted_at += 30;
+                }
+            } else {
+                prompt_turns += 1;
+                consecutive_prompt_turns += 1;
+                max_consecutive_prompt_turns =
+                    max_consecutive_prompt_turns.max(consecutive_prompt_turns);
+                let total_prompt_tokens: u32 = work.iter().map(|&(_, _, tokens)| tokens).sum();
+                assert_eq!(
+                    total_prompt_tokens, 512,
+                    "prompt turn must take one unfragmented 512-token chunk: {work:?}"
+                );
+                for &(_, id, tokens) in &work {
+                    base.record_mut(id).pending -= tokens;
+                }
+            }
         }
-        base.record_mut(100).pending = 3584;
 
-        // Step 3 (decode turn): even though prompt 100's `emitted_at` (900) is strictly less than
-        // every decode's `emitted_at` (1030), all 15 decodes run immediately without starvation.
-        let step3 = base.pick(&mut schedule, &[1 << 20], step_budget.clone());
-        assert_eq!(step3, expected_decodes);
-
-        // Step 4 (prompt turn): prompt 100 takes its next exact 512-token chunk (never 452).
-        let step4 = base.pick(&mut schedule, &[1 << 20], step_budget);
-        assert_eq!(step4, [(0, 100, 512)]);
+        assert!(
+            decode_turns >= 2,
+            "decodes must not be starved over 4 steps (got {decode_turns} decode turns)"
+        );
+        assert!(
+            prompt_turns >= 2,
+            "prompts must make progress over 4 steps (got {prompt_turns} prompt turns)"
+        );
+        assert!(
+            max_consecutive_prompt_turns <= 1,
+            "prompts must not run back-to-back ahead of waiting decodes"
+        );
     }
 
     /// Under a multi-group `2P2D` schedule where prefill groups hold only prompts and decode

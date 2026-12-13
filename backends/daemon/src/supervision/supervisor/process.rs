@@ -100,6 +100,11 @@ pub(super) enum EpochState {
     /// Asked to stop or reported `FromHost::EpochExited` while the process drains to OS reap.
     Stopping {
         report: Requester,
+        /// Whether this stop was requested by the daemon/updater (as opposed to an unsolicited
+        /// `FromHost::EpochExited` while the process drains to OS reap).
+        explicit: bool,
+        /// Optional daemon-supplied override reason (non-empty); `None` preserves the exit reason
+        /// reported by the engine or OS.
         reason: Option<String>,
         reported_exit: Option<(i32, String)>,
         /// When this hosted epoch entered `Stopping`: used to avoid multiplexing new shared
@@ -307,12 +312,19 @@ impl Process {
                     epoch: epoch.epoch,
                     gpus: epoch.gpus,
                     stopping: None,
+                    explicit_stop: false,
                 }),
-                EpochState::Stopping { report, reason, .. } => Some(EpochSnapshot {
+                EpochState::Stopping {
+                    report,
+                    explicit,
+                    reason,
+                    ..
+                } => Some(EpochSnapshot {
                     key: epoch.key,
                     epoch: epoch.epoch,
                     gpus: epoch.gpus,
                     stopping: Some((report, reason)),
+                    explicit_stop: explicit,
                 }),
                 EpochState::Spawning { .. } => None,
             })
@@ -368,6 +380,9 @@ pub(crate) struct EpochSnapshot {
     pub(crate) gpus: BTreeSet<u32>,
     /// Present when stopping: `(report_asker, optional_daemon_reason)`.
     pub(super) stopping: Option<(Requester, Option<String>)>,
+    /// Whether the stop was explicitly requested by the daemon/updater.
+    #[serde(default)]
+    pub(super) explicit_stop: bool,
 }
 
 /// Attaches the `--host-control` descriptor to `command` so the spawned shared `hlse engine`

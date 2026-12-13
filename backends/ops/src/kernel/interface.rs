@@ -834,18 +834,10 @@ pub trait Packages: Send + Sync {
     ) -> Result<String>;
 }
 
-struct PackageStack {
-    next_token: u64,
-    stack: Vec<(u64, Arc<dyn Packages>)>,
-}
-
 thread_local! {
     /// The packages the computation in progress on this thread computes with, innermost last.
-    static PACKAGES: std::cell::RefCell<PackageStack> = const {
-        std::cell::RefCell::new(PackageStack {
-            next_token: 0,
-            stack: Vec::new(),
-        })
+    static PACKAGES: std::cell::RefCell<crate::tls_stack::ThreadStack<Arc<dyn Packages>>> = const {
+        std::cell::RefCell::new(crate::tls_stack::ThreadStack::new())
     };
 }
 
@@ -861,13 +853,7 @@ pub struct Entered {
 
 impl Drop for Entered {
     fn drop(&mut self) {
-        let _ = PACKAGES.try_with(|entered| {
-            if let Ok(mut state) = entered.try_borrow_mut()
-                && let Some(pos) = state.stack.iter().rposition(|(t, _)| *t == self.token)
-            {
-                state.stack.remove(pos);
-            }
-        });
+        crate::tls_stack::remove(&PACKAGES, self.token);
     }
 }
 
@@ -876,13 +862,7 @@ impl Drop for Entered {
 /// behalf. Guards nest as scopes do, so a computation inside another (the reference side of a
 /// compared call) resolves in its own packages and returns the outer one's.
 pub fn enter(packages: Arc<dyn Packages>) -> Entered {
-    let token = PACKAGES.with(|entered| {
-        let mut state = entered.borrow_mut();
-        state.next_token = state.next_token.wrapping_add(1);
-        let token = state.next_token;
-        state.stack.push((token, packages));
-        token
-    });
+    let token = crate::tls_stack::push(&PACKAGES, packages);
     Entered {
         token,
         _thread: std::marker::PhantomData,
@@ -891,10 +871,7 @@ pub fn enter(packages: Arc<dyn Packages>) -> Entered {
 
 /// The packages calls on this thread resolve in, innermost first entered last ([`enter`]).
 pub(crate) fn current_packages() -> Option<Arc<dyn Packages>> {
-    PACKAGES
-        .try_with(|entered| entered.borrow().stack.last().map(|(_, p)| Arc::clone(p)))
-        .ok()
-        .flatten()
+    crate::tls_stack::with_top(&PACKAGES, Arc::clone)
 }
 
 /// `name` and `path` joined by `/`, or `name` alone for an empty path.

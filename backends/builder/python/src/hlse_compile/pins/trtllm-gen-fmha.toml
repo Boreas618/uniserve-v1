@@ -1,0 +1,9 @@
+# TensorRT-LLM's FMHA cubins and generated table, matching locked
+# `flashinfer-python==0.7.3` (`ArtifactPath.TRTLLM_GEN_FMHA` /
+# `CheckSumHash.TRTLLM_GEN_FMHA`). The manifest is published beside the files
+# as `checksums.txt`.
+sha256 = "f53552f4c10c58b222162cd56f62eda24ae967aed88a955ea6b07be7416cbddc"
+manifest = "checksums.txt"
+
+[origin]
+files = "https://edge.urm.nvidia.com/artifactory/sw-kernelinferencelibrary-public-generic-local/f50085594b9adcf9cbde7b8ea108c8587fa99b4c/fmha/trtllm-gen/"

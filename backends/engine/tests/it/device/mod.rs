@@ -92,9 +92,7 @@ impl Kernels {
         // every module its launch reached (`ops::call`).
         let mut wanted: BTreeSet<Key> = BTreeSet::new();
         for record in keys {
-            for word in record.key.split(' ').skip(2) {
-                wanted.insert(Key::parse(word)?);
-            }
+            wanted.extend(record.key.module_keys.iter().cloned());
         }
         let requests = wanted
             .iter()

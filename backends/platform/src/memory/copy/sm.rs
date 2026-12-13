@@ -1,11 +1,10 @@
 //! Stream-ordered batched intra-GPU SM copy kernel and reusable staging copier.
 //!
-//! On GB200 driver 580.82.07, intra-GPU `cuMemcpyBatchAsync_v2` falls back to SM execution with
-//! ~4.1 us per-entry driver serialization overhead and interferes with concurrent compute and
-//! NVLink P2P traffic. A single stream-ordered batched SM copy kernel (`batched_sm_copy`) moves
-//! multi-block device batches at ~4.8–5.1 TB/s HBM3e bidirectional bandwidth (~26 us for 61.4 MiB)
-//! with zero driver serialization per block, zero extra power throttling, zero P2P interference,
-//! and full static CUDA graph compatibility.
+//! Intra-GPU `cuMemcpyBatchAsync_v2` can incur per-entry driver serialization overhead and contend
+//! with concurrent compute and NVLink P2P traffic. A single stream-ordered batched SM copy kernel
+//! (`batched_sm_copy`) moves multi-block intra-GPU batches at device HBM bandwidth with zero
+//! per-block driver serialization, zero P2P copy-engine interference, and full static CUDA graph
+//! compatibility.
 //!
 //! Cross-GPU NVLink P2P copies remain on hardware copy engines (`CopyBatch` /
 //! `cuMemcpyBatchAsync_v2`).

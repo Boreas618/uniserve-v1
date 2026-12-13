@@ -76,7 +76,7 @@
 //! [`Request::Expose`]: ::storage::protocol::Request::Expose
 //! [`Role::Peer`]: ::storage::protocol::Role::Peer
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -132,6 +132,10 @@ pub(super) struct Network {
     /// slot so waiting helpers exit immediately when cancelled instead of blocking behind an
     /// active peer exposure RPC. Bounded by `max_hosts` with LRU eviction of idle entries.
     hosts: Mutex<HostsTable>,
+    /// Peer endpoints whose NVLink fabric import failed (for example, peers in a different fabric
+    /// domain), tracked independently of LRU slot eviction in `hosts` so evicting a peer slot
+    /// cannot silently erase fabric reachability state.
+    fabric_unreachable: Mutex<HashSet<String>>,
     /// The peer secret of each deployment, as the server stated it ([`Network::admit`]): what
     /// this process's connections to other hosts' servers for the deployment's tasks prove.
     secrets: Mutex<HashMap<String, PeerSecret>>,
@@ -189,11 +193,7 @@ impl HostsTable {
                 .filter_map(|(key, entry)| {
                     let state = ::service::lock(&entry.slot.state);
                     // A slot whose exposures are live keeps the staging they reserved.
-                    if state.busy
-                        || state.exposed > 0
-                        || !state.reserve_waiters.is_empty()
-                        || !state.acquire_waiters.is_empty()
-                    {
+                    if !state.is_evictable() {
                         return None;
                     }
                     let connected = state.host.as_ref().is_some_and(|h| h.connection.is_some());
@@ -224,18 +224,16 @@ impl HostsTable {
         Some(Arc::clone(&entry.slot))
     }
 
-    /// Removes `endpoint` if it is idle, has no external references, and holds no open client
-    /// connection, returning its cached NIXL peer name (if any) to be forgotten outside the lock.
+    /// Removes `endpoint` if it is evictable (idle, zero live exposures, no queued waiters), has
+    /// no external references, and holds no open client connection, returning its cached NIXL peer
+    /// name (if any) to be forgotten outside the lock.
     fn prune_if_disconnected(&mut self, endpoint: &str) -> Option<String> {
         let removable = self.entries.get(endpoint).is_some_and(|entry| {
             if Arc::strong_count(&entry.slot) != 1 {
                 return false;
             }
             let state = ::service::lock(&entry.slot.state);
-            !state.busy
-                && state.reserve_waiters.is_empty()
-                && state.acquire_waiters.is_empty()
-                && state.host.as_ref().is_none_or(|h| h.connection.is_none())
+            state.is_evictable() && state.host.as_ref().is_none_or(|h| h.connection.is_none())
         });
         if !removable {
             return None;
@@ -269,10 +267,17 @@ struct HostState {
     /// Priority-ordered FIFO queue of `(is_unexpose, ticket)` waiting for the peer RPC slot so
     /// `unexpose` calls freeing peer staging always cut ahead of queued `expose` RPCs.
     acquire_waiters: VecDeque<(bool, u64)>,
-    /// Set once importing an NVLink fabric handle from this peer failed (for example, when the
-    /// peer is in another NVLink fabric / IMEX domain and `cuMemImportFromShareableHandle` timed
-    /// out), so subsequent transfers go directly to NIXL READ instead of repeating the stall.
-    fabric_unreachable: bool,
+}
+
+impl HostState {
+    /// Whether this peer slot holds no active RPC, no live exposures, and no waiting callers,
+    /// making it safe to evict or prune.
+    fn is_evictable(&self) -> bool {
+        !self.busy
+            && self.exposed == 0
+            && self.reserve_waiters.is_empty()
+            && self.acquire_waiters.is_empty()
+    }
 }
 
 struct HostGuard<'a> {
@@ -602,11 +607,9 @@ pub(super) fn exposed_source<'a>(
 }
 
 /// The bytes of another host's region a move reaches, from its first row's start to its last
-/// row's end; `None` when they overflow.
+/// row's end; `None` when empty or overflowing.
 fn move_extent(copy: &Inbound) -> Option<u64> {
-    (copy.rows.max(1) - 1)
-        .checked_mul(copy.remote_pitch)
-        .and_then(|start| start.checked_add(copy.bytes))
+    super::threads::pitched_extent(copy.rows, copy.bytes, copy.remote_pitch)
 }
 
 /// The byte ranges of each region `moves` reach, each run of ranges that overlap or touch made
@@ -688,6 +691,7 @@ impl Network {
             agent: TryOnce::new(),
             engine: TryOnce::new(),
             hosts: Mutex::new(HostsTable::new(max_hosts)),
+            fabric_unreachable: Mutex::new(HashSet::new()),
             secrets: Mutex::new(HashMap::new()),
         }
     }
@@ -1066,18 +1070,15 @@ impl Network {
         }
     }
 
-    /// Whether importing an NVLink fabric handle from `endpoint` has not previously failed on
-    /// this peer's cached slot.
+    /// Whether importing an NVLink fabric handle from `endpoint` has not previously failed.
     pub(super) fn fabric_reachable(&self, endpoint: &str) -> bool {
-        self.existing_host(endpoint)
-            .is_none_or(|slot| !::service::lock(&slot.state).fabric_unreachable)
+        !::service::lock(&self.fabric_unreachable).contains(endpoint)
     }
 
     /// Records that importing an NVLink fabric handle from `endpoint` failed so subsequent
-    /// transfers skip fabric import and use NIXL READ directly while this peer slot lives.
+    /// transfers skip fabric import and use NIXL READ directly until the peer is pruned.
     pub(super) fn mark_fabric_unreachable(&self, endpoint: &str) {
-        let slot = self.host(endpoint);
-        ::service::lock(&slot.state).fabric_unreachable = true;
+        ::service::lock(&self.fabric_unreachable).insert(endpoint.to_owned());
     }
 
     /// The host whose Storage Server listens at `endpoint`, evicting idle LRU entries when the
@@ -1093,8 +1094,10 @@ impl Network {
         ::service::lock(&self.hosts).get(endpoint)
     }
 
-    /// Removes a disconnected idle entry for `endpoint` and forgets any NIXL peer it cached.
+    /// Removes a disconnected idle entry for `endpoint`, clears any cached fabric-unreachable
+    /// entry for that peer, and forgets any NIXL peer it cached.
     fn prune_disconnected(&self, endpoint: &str) {
+        ::service::lock(&self.fabric_unreachable).remove(endpoint);
         let peer = ::service::lock(&self.hosts).prune_if_disconnected(endpoint);
         if let Some(peer) = peer {
             self.forget_peers(vec![peer]);
@@ -1384,6 +1387,7 @@ impl Host {
         {
             self.connection = None;
         }
+        let reused = self.connection.is_some();
         let client = match &mut self.connection {
             Some((_, client)) => client,
             None => {
@@ -1391,11 +1395,20 @@ impl Host {
                 &mut self.connection.insert((deployment.to_owned(), client)).1
             }
         };
-        let responded = client.expose_as(deployment.to_owned(), ranges, transport, reader);
-        // The server's response, an exposure or a refusal, leaves the
-        // connection usable; a failed connection is not used again.
+        let responded = client.expose_as(deployment.to_owned(), ranges.clone(), transport, reader);
         if let Err(::storage::Error::Io(_) | ::storage::Error::Protocol(_)) = &responded {
             self.connection = None;
+            // If an idle cached connection closed between `pump` and `expose_as`, reconnect once
+            // and retry the expose request.
+            if reused {
+                let client = Client::connect_peer(endpoint, deployment, secret)?;
+                let client = &mut self.connection.insert((deployment.to_owned(), client)).1;
+                let retried = client.expose_as(deployment.to_owned(), ranges, transport, reader);
+                if let Err(::storage::Error::Io(_) | ::storage::Error::Protocol(_)) = &retried {
+                    self.connection = None;
+                }
+                return retried;
+            }
         }
         responded
     }
@@ -1482,7 +1495,7 @@ pub(super) fn register(
         };
         registered.push(
             place
-                .region()
+                .region()?
                 .protocol_registration(range.mapped.link_end(), range.bytes),
         );
         exposure.places.push(place);
@@ -1778,6 +1791,25 @@ mod tests {
 
         network.prune_disconnected("peer-a:41001");
         assert!(network.fabric_reachable("peer-a:41001"));
+    }
+
+    #[test]
+    fn prune_if_disconnected_preserves_slot_with_active_exposures() {
+        let mut table = HostsTable::new(4);
+        let (slot, _) = table.get_or_insert("peer-exposed:41001");
+        ::service::lock(&slot.state).exposed = 4096;
+        drop(slot);
+
+        // A disconnected slot with live exposures must NOT be pruned.
+        assert!(table.prune_if_disconnected("peer-exposed:41001").is_none());
+        assert!(table.entries.contains_key("peer-exposed:41001"));
+
+        // Once exposures drop to zero, pruning removes the disconnected idle slot.
+        let slot = table.get("peer-exposed:41001").unwrap();
+        ::service::lock(&slot.state).exposed = 0;
+        drop(slot);
+        let _ = table.prune_if_disconnected("peer-exposed:41001");
+        assert!(!table.entries.contains_key("peer-exposed:41001"));
     }
 
     /// Under concurrent burst arrivals exceeding a configured `peer_staging_bytes` cap,

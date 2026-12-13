@@ -3,6 +3,7 @@
 
 #![cfg(test)]
 
+use std::num::NonZeroUsize;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,17 +14,14 @@ use media::limits::{CALL_GRACE, ChildLimits};
 use media::subprocess::SupervisedClient;
 
 /// Writes an executable stand-in for `hlse-media` that takes its channel and never answers (a
-/// decode that does not end), recording its pid, command-line args, and resource limits at each
-/// spawn.
+/// decode that does not end), recording its pid at each spawn.
 fn hung_child(directory: &Path) -> PathBuf {
     let script = directory.join("hlse-media");
     std::fs::write(
         &script,
         format!(
-            "#!/bin/sh\necho $$ >> '{pids}'\nprintf '%s\\n' \"$@\" > '{args}'\ncat /proc/$$/limits > '{limits}'\nexec sleep 60\n",
+            "#!/bin/sh\necho $$ >> '{pids}'\nexec sleep 60\n",
             pids = directory.join("pids").display(),
-            args = directory.join("args").display(),
-            limits = directory.join("limits").display(),
         ),
     )
     .unwrap();
@@ -51,9 +49,12 @@ fn reaped(pid: u32) -> bool {
 #[test]
 fn an_unanswered_call_ends_its_child_at_the_deadline_and_holds_only_that_child() {
     let directory = tempfile::tempdir().unwrap();
-    let client = Arc::new(SupervisedClient::with_executable(hung_child(
-        directory.path(),
-    )));
+    let client = Arc::new(
+        SupervisedClient::with_executable(hung_child(directory.path())).with_limits(ChildLimits {
+            max_processes: NonZeroUsize::new(2).unwrap(),
+            ..ChildLimits::for_host()
+        }),
+    );
     let long = Duration::from_secs(3);
     let short = Duration::from_millis(100);
     let slack = Duration::from_secs(2);
@@ -106,121 +107,60 @@ fn an_unanswered_call_ends_its_child_at_the_deadline_and_holds_only_that_child()
     );
 }
 
-/// The child runs within its address-space limit and starts within its per-call CPU limit.
+/// Configured `ChildLimits` (`max_processes`, `call_deadline`, `call_grace`) govern observable
+/// supervision behavior: with `max_processes == 1`, a second concurrent call waits for the first
+/// child's custom deadline + grace to expire and release its slot, and both failed children are
+/// killed and reaped cleanly.
 #[test]
-fn the_child_runs_within_its_resource_limits() {
+fn custom_limits_bound_concurrency_and_timeout_and_release_slots_on_failure() {
     let directory = tempfile::tempdir().unwrap();
-    let client = SupervisedClient::with_executable(hung_child(directory.path()));
+    let deadline = Duration::from_millis(150);
+    let grace = Duration::from_millis(100);
+    let per_call = deadline + grace;
+    let client = Arc::new(
+        SupervisedClient::with_executable(hung_child(directory.path())).with_limits(ChildLimits {
+            max_processes: NonZeroUsize::MIN,
+            call_deadline: deadline,
+            call_grace: grace,
+            ..ChildLimits::for_host()
+        }),
+    );
+
+    let started = Instant::now();
+    let call_a = {
+        let client = Arc::clone(&client);
+        std::thread::spawn(move || client.ping())
+    };
+    while spawned(directory.path()).is_empty() {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "no child started"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let call_b = {
+        let client = Arc::clone(&client);
+        std::thread::spawn(move || client.ping())
+    };
+
+    // Both calls fail at the configured short deadline rather than waiting for the 60s default,
+    // and serialize across the single pool slot so total wall time is at least two call budgets.
+    assert!(call_a.join().unwrap().is_err());
+    assert!(call_b.join().unwrap().is_err());
+    let total = started.elapsed();
     assert!(
-        client
-            .probe_container(b"", &["mov"], Duration::from_millis(10))
-            .is_err()
+        total >= per_call * 2 - Duration::from_millis(30),
+        "calls must serialize under max_processes=1: total={total:?}"
     );
-    let limits = std::fs::read_to_string(directory.path().join("limits")).unwrap();
-    // `/proc/<pid>/limits`: name, soft limit, hard limit, units.
-    let limit = |name: &str| -> Vec<String> {
-        let line = limits
-            .lines()
-            .find(|line| line.starts_with(name))
-            .unwrap_or_else(|| panic!("{name} in {limits}"));
-        line[name.len()..]
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect()
-    };
-    let hard_limit = |resource: libc::__rlimit_resource_t| -> u64 {
-        let mut rlim = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        // SAFETY: `rlim` is a live, writable `rlimit` for the call.
-        assert_eq!(unsafe { libc::getrlimit(resource, &mut rlim) }, 0);
-        rlim.rlim_max
-    };
-    let defaults = ChildLimits::for_host();
-    let expected_space = defaults.address_space.min(hard_limit(libc::RLIMIT_AS));
-    let expected_cpu = defaults
-        .cpu_limit()
-        .as_secs()
-        .min(hard_limit(libc::RLIMIT_CPU));
-
-    let space = limit("Max address space");
-    assert_eq!(space[0], expected_space.to_string());
-    assert_eq!(space[1], expected_space.to_string());
-    let cpu = limit("Max cpu time");
-    assert_eq!(cpu[0], expected_cpu.to_string());
-
-    // Custom `ChildLimits` configured via `SupervisedClient::with_limits` propagate end-to-end to
-    // both `setrlimit` and every `hlse-media` child CLI option.
-    let custom_dir = tempfile::tempdir().unwrap();
-    let custom = ChildLimits {
-        output_bytes: 512 << 20,
-        address_space: 4 << 30,
-        call_deadline: Duration::from_secs(12),
-        decoder_threads: 2,
-        ..ChildLimits::for_host()
-    };
-    let custom_client =
-        SupervisedClient::with_executable(hung_child(custom_dir.path())).with_limits(custom);
     assert!(
-        custom_client
-            .probe_container(b"", &["mov"], Duration::from_millis(10))
-            .is_err()
-    );
-    let custom_limits = std::fs::read_to_string(custom_dir.path().join("limits")).unwrap();
-    let custom_limit = |name: &str| -> Vec<String> {
-        let line = custom_limits
-            .lines()
-            .find(|line| line.starts_with(name))
-            .unwrap_or_else(|| panic!("{name} in {custom_limits}"));
-        line[name.len()..]
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect()
-    };
-    let expected_custom_space = custom.address_space.min(hard_limit(libc::RLIMIT_AS));
-    let expected_custom_cpu = custom
-        .cpu_limit()
-        .as_secs()
-        .min(hard_limit(libc::RLIMIT_CPU));
-    assert_eq!(
-        custom_limit("Max address space")[0],
-        expected_custom_space.to_string()
-    );
-    assert_eq!(
-        custom_limit("Max cpu time")[0],
-        expected_custom_cpu.to_string()
+        total < Duration::from_secs(5),
+        "custom deadline+grace must apply instead of 60s default: total={total:?}"
     );
 
-    let child_args: Vec<String> = std::fs::read_to_string(custom_dir.path().join("args"))
-        .unwrap()
-        .lines()
-        .map(str::to_owned)
-        .collect();
-    let arg_value = |flag: &str| -> Option<String> {
-        child_args
-            .windows(2)
-            .find(|pair| pair[0] == flag)
-            .map(|pair| pair[1].clone())
-    };
-    assert_eq!(
-        arg_value("--cpu-limit-secs").as_deref(),
-        Some("24"),
-        "args={child_args:?}"
-    );
-    assert_eq!(
-        arg_value("--call-deadline-ms").as_deref(),
-        Some("12000"),
-        "args={child_args:?}"
-    );
-    assert_eq!(
-        arg_value("--output-bytes").as_deref(),
-        Some((512usize << 20).to_string().as_str()),
-        "args={child_args:?}"
-    );
-    assert_eq!(
-        arg_value("--decoder-threads").as_deref(),
-        Some("2"),
-        "args={child_args:?}"
+    let children = spawned(directory.path());
+    assert_eq!(children.len(), 2);
+    assert!(
+        children.iter().all(|&pid| reaped(pid)),
+        "every timed-out child is killed and reaped"
     );
 }

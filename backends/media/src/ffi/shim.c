@@ -61,6 +61,7 @@
 #include <limits.h>
 #include <math.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -82,6 +83,13 @@
 
 /* Stereo interleaved int16 PCM channels, matching `codec::PCM_CHANNELS`. */
 #define USV_PCM_CHANNELS 2
+
+/* Compile-time ABI contract locked against Rust's `src/ffi.rs` and `src/codec.rs`. */
+_Static_assert(USV_OK == 0, "USV_OK must match ffi.rs");
+_Static_assert(USV_ERROR == -1, "USV_ERROR must match ffi.rs");
+_Static_assert(USV_INVALID == -2, "USV_INVALID must match ffi.rs");
+_Static_assert(USV_MISSING_CODEC == -3, "USV_MISSING_CODEC must match ffi.rs");
+_Static_assert(USV_PCM_CHANNELS == 2, "USV_PCM_CHANNELS must match codec::PCM_CHANNELS");
 
 /* Minimal probe parameters used by `usv_require_codecs` to verify encoder availability. */
 #define USV_PROBE_WIDTH 16
@@ -125,6 +133,15 @@ typedef struct {
     /* Bits per second; 0 leaves the rate to the encoder's own rate control. */
     int64_t bit_rate;
 } UsvEncoder;
+
+#if UINTPTR_MAX == UINT64_MAX
+_Static_assert(sizeof(UsvEncoder) == 32, "UsvEncoder size must match Rust RawEncoder");
+_Static_assert(_Alignof(UsvEncoder) == 8, "UsvEncoder align must match Rust RawEncoder");
+_Static_assert(offsetof(UsvEncoder, name) == 0, "UsvEncoder.name offset mismatch");
+_Static_assert(offsetof(UsvEncoder, options) == 8, "UsvEncoder.options offset mismatch");
+_Static_assert(offsetof(UsvEncoder, threads) == 16, "UsvEncoder.threads offset mismatch");
+_Static_assert(offsetof(UsvEncoder, bit_rate) == 24, "UsvEncoder.bit_rate offset mismatch");
+#endif
 
 static _Thread_local char usv_error_message[512];
 
@@ -1804,6 +1821,36 @@ typedef struct {
     int64_t audio_duration;
 } UsvProbe;
 
+_Static_assert(sizeof(((UsvProbe *)0)->format_name) == 128, "UsvProbe.format_name length mismatch");
+_Static_assert(sizeof(((UsvProbe *)0)->video_codec) == 32, "UsvProbe.video_codec length mismatch");
+_Static_assert(sizeof(((UsvProbe *)0)->pixel_format) == 32, "UsvProbe.pixel_format length mismatch");
+_Static_assert(sizeof(((UsvProbe *)0)->audio_codec) == 32, "UsvProbe.audio_codec length mismatch");
+#if UINTPTR_MAX == UINT64_MAX
+_Static_assert(sizeof(UsvProbe) == 312, "UsvProbe size must match Rust RawProbe");
+_Static_assert(_Alignof(UsvProbe) == 8, "UsvProbe align must match Rust RawProbe");
+_Static_assert(offsetof(UsvProbe, format_name) == 0, "UsvProbe.format_name offset mismatch");
+_Static_assert(offsetof(UsvProbe, has_video) == 128, "UsvProbe.has_video offset mismatch");
+_Static_assert(offsetof(UsvProbe, video_codec) == 132, "UsvProbe.video_codec offset mismatch");
+_Static_assert(offsetof(UsvProbe, pixel_format) == 164, "UsvProbe.pixel_format offset mismatch");
+_Static_assert(offsetof(UsvProbe, width) == 196, "UsvProbe.width offset mismatch");
+_Static_assert(offsetof(UsvProbe, height) == 200, "UsvProbe.height offset mismatch");
+_Static_assert(offsetof(UsvProbe, sample_aspect_num) == 204, "UsvProbe.sample_aspect_num offset mismatch");
+_Static_assert(offsetof(UsvProbe, sample_aspect_den) == 208, "UsvProbe.sample_aspect_den offset mismatch");
+_Static_assert(offsetof(UsvProbe, average_rate_num) == 212, "UsvProbe.average_rate_num offset mismatch");
+_Static_assert(offsetof(UsvProbe, average_rate_den) == 216, "UsvProbe.average_rate_den offset mismatch");
+_Static_assert(offsetof(UsvProbe, base_rate_num) == 220, "UsvProbe.base_rate_num offset mismatch");
+_Static_assert(offsetof(UsvProbe, base_rate_den) == 224, "UsvProbe.base_rate_den offset mismatch");
+_Static_assert(offsetof(UsvProbe, has_rotation) == 228, "UsvProbe.has_rotation offset mismatch");
+_Static_assert(offsetof(UsvProbe, rotation) == 232, "UsvProbe.rotation offset mismatch");
+_Static_assert(offsetof(UsvProbe, frames) == 240, "UsvProbe.frames offset mismatch");
+_Static_assert(offsetof(UsvProbe, has_audio) == 248, "UsvProbe.has_audio offset mismatch");
+_Static_assert(offsetof(UsvProbe, audio_codec) == 252, "UsvProbe.audio_codec offset mismatch");
+_Static_assert(offsetof(UsvProbe, audio_rate) == 284, "UsvProbe.audio_rate offset mismatch");
+_Static_assert(offsetof(UsvProbe, audio_channels) == 288, "UsvProbe.audio_channels offset mismatch");
+_Static_assert(offsetof(UsvProbe, audio_bit_rate) == 296, "UsvProbe.audio_bit_rate offset mismatch");
+_Static_assert(offsetof(UsvProbe, audio_duration) == 304, "UsvProbe.audio_duration offset mismatch");
+#endif
+
 /* Copies `text` into `target` of `capacity` bytes, truncated and terminated. */
 static void copy_name(char *target, size_t capacity, const char *text) {
     snprintf(target, capacity, "%s", text ? text : "");
@@ -2243,16 +2290,38 @@ static int video_reader_decode(VideoReader *reader, AVPacket *packet) {
     }
 }
 
+/* Returns nonzero when `name` exactly matches an entry in comma-separated `allowed`. */
+static int name_in_csv(const char *name, const char *allowed) {
+    if (!name || !allowed) {
+        return 0;
+    }
+    size_t len = strlen(name);
+    const char *cursor = allowed;
+    while (*cursor != '\0') {
+        const char *comma = strchr(cursor, ',');
+        size_t item_len = comma ? (size_t)(comma - cursor) : strlen(cursor);
+        if (item_len == len && memcmp(cursor, name, len) == 0) {
+            return 1;
+        }
+        if (!comma) {
+            break;
+        }
+        cursor = comma + 1;
+    }
+    return 0;
+}
+
 /* Decodes the clip of the reference video the descriptor `fd` reads, through
- * the demuxers `formats` names, into `rgb24`: `frames` RGB24 frames of
- * `width` x `height`, frame-major, of the video resampled to `frame_rate`
- * frames per second with its first `start_frame` resampled frames skipped,
- * within `timeout_ms`. `size` is the buffer's length and must hold exactly
- * the clip. `decoded` receives the clip frames the video produced, fewer than
- * `frames` when it ends first. The descriptor's offset is not moved. */
-int usv_decode_video(int fd, const char *formats, int frame_rate, int start_frame, int frames,
-                     int width, int height, int decoder_threads, int64_t timeout_ms,
-                     uint8_t *rgb24, size_t size, int *decoded) {
+ * the demuxers `formats` names and the video codecs `video_codecs` allows,
+ * into `rgb24`: `frames` RGB24 frames of `width` x `height`, frame-major, of
+ * the video resampled to `frame_rate` frames per second with its first
+ * `start_frame` resampled frames skipped, within `timeout_ms`. `size` is the
+ * buffer's length and must hold exactly the clip. `decoded` receives the clip
+ * frames the video produced, fewer than `frames` when it ends first. The
+ * descriptor's offset is not moved. */
+int usv_decode_video(int fd, const char *formats, const char *video_codecs, int frame_rate,
+                     int start_frame, int frames, int width, int height, int decoder_threads,
+                     int64_t timeout_ms, uint8_t *rgb24, size_t size, int *decoded) {
     *decoded = 0;
     if (frame_rate <= 0 || start_frame < 0 || frames <= 0 || width <= 0 || height <= 0) {
         return fail_invalid("a reference video's clip needs a positive rate, extent and frames");
@@ -2285,11 +2354,16 @@ int usv_decode_video(int fd, const char *formats, int frame_rate, int start_fram
         return fail_invalid("a reference video has no video stream");
     }
     AVStream *stream = reader.input->streams[reader.stream];
+    const char *codec_name = avcodec_get_name(stream->codecpar->codec_id);
+    if (video_codecs && !name_in_csv(codec_name, video_codecs)) {
+        video_reader_free(&reader);
+        return fail_invalid("a reference video's codec %s is not supported; supported codecs are %s",
+                            codec_name, video_codecs);
+    }
     const AVCodec *codec = avcodec_find_decoder(stream->codecpar->codec_id);
     if (!codec) {
         video_reader_free(&reader);
-        return fail_invalid("a reference video's codec %s has no decoder",
-                            avcodec_get_name(stream->codecpar->codec_id));
+        return fail_invalid("a reference video's codec %s has no decoder", codec_name);
     }
     reader.decoder = avcodec_alloc_context3(codec);
     reader.packet = av_packet_alloc();

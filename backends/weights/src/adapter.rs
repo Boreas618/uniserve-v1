@@ -46,7 +46,13 @@ use std::path::{Path, PathBuf};
 use tensor::DType;
 
 use crate::error::{Error, Result};
-use crate::shards::{FileIdentity, Shards, Source, TensorLocation, dim, last, numel};
+use crate::layout::whole_byte_width;
+use crate::shards::{FileIdentity, Shards, Source, TensorLocation, dim, last};
+
+/// Whether `dtype` is one of the floating-point formats supported by adapter fusion (`ops::values`).
+const fn is_fusable_float(dtype: DType) -> bool {
+    matches!(dtype, DType::BF16 | DType::F16 | DType::F32)
+}
 
 /// How an adapter tensor enters the parameter it edits.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -264,6 +270,7 @@ impl Adapter {
             path: path.clone(),
             problem,
         };
+        let directory = shards.source.directory().to_path_buf();
         let identity = shards.files()[0].identity().clone();
         let (files, mut tensors) = shards.into_shards();
         let rebase = checkpoint.adopt(files);
@@ -280,7 +287,7 @@ impl Adapter {
                     checkpoint.root().display()
                 ))
             })?;
-            if !matches!(base.dtype, DType::BF16 | DType::F16 | DType::F32) {
+            if !is_fusable_float(base.dtype) {
                 return Err(refuse(format!(
                     "the adapter edits `{target}`, which the checkpoint stores as {}; only a \
                      floating-point parameter can take a delta",
@@ -316,7 +323,7 @@ impl Adapter {
                 .flat_map(|(up, down)| [up, down])
                 .chain(&diff)
             {
-                if !matches!(part.dtype, DType::BF16 | DType::F16 | DType::F32) {
+                if !is_fusable_float(part.dtype) {
                     return Err(refuse(format!(
                         "`{}` is {}, not a floating-point delta",
                         part.tensor,
@@ -351,8 +358,6 @@ impl Adapter {
         }
         checkpoint.place_all(to_place);
 
-        // The adapter's file lies in the directory it was opened from.
-        let directory = path.parent().map(Path::to_path_buf).unwrap_or_default();
         Ok(Merge {
             edits: fused,
             assigned: placed,
@@ -413,26 +418,6 @@ struct Run {
     output: usize,
 }
 
-/// The bytes one element of the tensor at `location` occupies.
-///
-/// # Errors
-///
-/// For an element type the operator ABI gives no whole-byte width: its elements have no byte
-/// range to read.
-fn element_bytes(location: &TensorLocation) -> Result<usize> {
-    ops::abi::bytes(location.dtype)
-        .map(|bytes| bytes as usize)
-        .ok_or_else(|| {
-            Error::weight(
-                &location.tensor,
-                format!(
-                    "{} elements have no whole-byte width",
-                    ops::abi::name(location.dtype)
-                ),
-            )
-        })
-}
-
 /// The fused bytes of `base`'s byte ranges `ranges`, concatenated in order.
 ///
 /// `ranges` are byte offsets within the tensor's own bytes, each a whole number of elements. The
@@ -447,14 +432,14 @@ pub(crate) fn fused(
     ranges: &[(usize, usize)],
 ) -> Result<Vec<u8>> {
     let dtype = base.dtype;
-    let element = element_bytes(base)?;
+    let element = whole_byte_width(&base.tensor, dtype)?;
     let columns = if base.shape.rank() == 0 {
         1
     } else {
         last(&base.shape)
     };
-    let decode = |location: &TensorLocation, from: usize, to: usize| -> Result<Vec<f32>> {
-        let width = element_bytes(location)?;
+    let decode_slice = |location: &TensorLocation, from: usize, to: usize| -> Result<Vec<f32>> {
+        let width = whole_byte_width(&location.tensor, location.dtype)?;
         let bytes = checkpoint.bytes(location, from * width..to * width)?;
         Ok(ops::values::decode(location.dtype, &bytes)?)
     };
@@ -489,6 +474,9 @@ pub(crate) fn fused(
             at += last - first;
         }
     }
+    if runs.is_empty() {
+        return Ok(Vec::new());
+    }
 
     // Coalesce all base (and optional full-rank diff) row reads into one parallel `reads::read`
     // batch per tensor before entering the FP32 accumulation workers, avoiding per-row syscalls
@@ -502,30 +490,46 @@ pub(crate) fn fused(
             pieces.push(checkpoint.piece(location, start..start + len, into)?);
         }
         let mut buf = vec![0_u8; elements * width_bytes];
-        if !pieces.is_empty() {
-            checkpoint.read(&pieces, &mut buf)?;
-        }
+        checkpoint.read(&pieces, &mut buf)?;
         Ok(buf)
     };
     let base_bytes = read_runs(base, element)?;
     let diff_data = match &delta.diff {
         Some(diff) => {
-            let width = element_bytes(diff)?;
+            let width = whole_byte_width(&diff.tensor, diff.dtype)?;
             Some((diff.dtype, width, read_runs(diff, width)?))
         }
         None => None,
     };
 
-    // The factors are read whole, once per call: the down projection is `rank × in` and the up
-    // projection `out × rank`, both a small fraction of the parameter.
+    // Read and decode only the bounding row range of `up` and column span of `down` touched by
+    // `runs`, avoiding full-factor I/O and decoding on partial tensor-parallel slices.
     let factors = match &delta.low_rank {
         Some((up, down)) => {
             let rank = dim(&down.shape, 0) as usize;
-            Some((
-                decode(up, 0, numel(&up.shape) as usize)?,
-                decode(down, 0, numel(&down.shape) as usize)?,
-                rank,
-            ))
+            let min_row = runs.iter().map(|run| run.row).min().unwrap_or(0);
+            let max_row = runs.iter().map(|run| run.row).max().unwrap_or(0);
+            let up_rows = decode_slice(up, min_row as usize * rank, (max_row as usize + 1) * rank)?;
+
+            let min_col = runs.iter().map(|run| run.first).min().unwrap_or(0);
+            let max_col = runs.iter().map(|run| run.last).max().unwrap_or(0);
+            let col_span = (max_col - min_col) as usize;
+            let in_features = columns as usize;
+            let down_width = whole_byte_width(&down.tensor, down.dtype)?;
+            let down_cols = if min_col == 0 && col_span == in_features {
+                decode_slice(down, 0, rank * in_features)?
+            } else {
+                let mut pieces = Vec::with_capacity(rank);
+                for r in 0..rank {
+                    let start = (r * in_features + min_col as usize) * down_width;
+                    let len = col_span * down_width;
+                    pieces.push(checkpoint.piece(down, start..start + len, r * len)?);
+                }
+                let mut down_bytes = vec![0_u8; rank * col_span * down_width];
+                checkpoint.read(&pieces, &mut down_bytes)?;
+                ops::values::decode(down.dtype, &down_bytes)?
+            };
+            Some((up_rows, min_row, down_cols, min_col, col_span, rank))
         }
         None => None,
     };
@@ -558,13 +562,13 @@ pub(crate) fn fused(
         for run in runs {
             let width = (run.last - run.first) as usize;
             let slot = &mut out[run.output - offset..][..width];
-            if let Some((up, down, rank)) = &factors {
-                let in_features = columns as usize;
-                let up_row = &up[run.row as usize * rank..][..*rank];
+            if let Some((up, min_row, down, min_col, col_span, rank)) = &factors {
+                let up_row = &up[(run.row - *min_row) as usize * rank..][..*rank];
+                let col_offset = (run.first - *min_col) as usize;
                 // `Σ_r up[row, r] · down[r, column]`, accumulated in rank order: one axpy of a row
                 // of the down projection per rank, which vectorizes over the columns.
                 for (r, scale) in up_row.iter().enumerate() {
-                    let down_row = &down[r * in_features + run.first as usize..][..width];
+                    let down_row = &down[r * col_span + col_offset..][..width];
                     for (value, factor) in slot.iter_mut().zip(down_row) {
                         *value += scale * factor;
                     }

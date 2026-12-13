@@ -44,16 +44,15 @@ pub(in crate::process) struct Instances {
 
 impl Instances {
     /// The instances of the program of `packages`, whose modules are `modules`: one schedule
-    /// for each of `schedulers` over its own records, the router's registry over the host of
-    /// `router`, and `handlers` handler instances (at least one).
+    /// for each of `schedulers` over its own records, the router's registry, and `handlers`
+    /// handler instances (at least one).
     ///
     /// # Errors
     ///
     /// A scheduler that stopped, or a module whose `main` fails or registers what does not link.
     pub(in crate::process) fn prepare(
-        (schedulers, router, handlers): (
+        (schedulers, handlers): (
             &[crossbeam_channel::Sender<crate::scheduler::Message>],
-            &std::sync::Mutex<router::Router>,
             usize,
         ),
         packages: (&proto::config::Package, Option<&proto::config::Package>),
@@ -67,9 +66,8 @@ impl Instances {
         let schedule = (modules.0.clone(), modules.1.cloned());
         let schedules = generation::prepare_schedules(schedulers, &schedule)
             .map_err(|error| anyhow::anyhow!("the program's schedule: {error:#}"))?;
-        let host = service::lock(router).preparation();
         let router = router::Served::prepare(
-            host,
+            router::Host::default(),
             (packages.0.clone(), packages.1.cloned()),
             modules,
             store,
@@ -131,7 +129,6 @@ impl EpochLoop {
         let store = Arc::clone(&self.telemetry.store);
         let egress: Arc<dyn registry::Egress> =
             Arc::clone(&self.links.egress_relay) as Arc<dyn registry::Egress>;
-        let router = Arc::clone(&self.services.router);
         let pooled = self.services.handlers.idle();
         let chat = Arc::clone(&self.services.chat);
         let serving = (
@@ -194,17 +191,15 @@ impl EpochLoop {
                 // Read the modules back after `computes_alike` so any on-demand slice digest is
                 // carried in `Built` when handing the compiled module to sibling processes.
                 let built = (
-                    crate::modules::module(&target.0)
-                        .map(|cached| crate::modules::Built::of(&cached))
-                        .unwrap_or_else(|_| crate::modules::Built::of(&builtins)),
-                    match (&target.1, &module) {
-                        (Some(package), Some(loaded)) => Some(
+                    crate::modules::Built::of(&crate::modules::module(&target.0)?),
+                    target
+                        .1
+                        .as_ref()
+                        .map(|package| {
                             crate::modules::module(package)
                                 .map(|cached| crate::modules::Built::of(&cached))
-                                .unwrap_or_else(|_| crate::modules::Built::of(loaded)),
-                        ),
-                        _ => None,
-                    },
+                        })
+                        .transpose()?,
                 );
                 if !alike {
                     return Ok(Program::Generation(built));
@@ -219,7 +214,7 @@ impl EpochLoop {
                         .map_err(|fault| anyhow::anyhow!("the program's schedule: {fault}"))?;
                 }
                 let instances = Instances::prepare(
-                    (&schedulers, &router, pooled),
+                    (&schedulers, pooled),
                     (&target.0, target.1.as_ref()),
                     (&builtins, module.as_ref()),
                     (&store, &egress, probing.as_ref()),
@@ -338,7 +333,6 @@ impl EpochLoop {
         let store = Arc::clone(&self.telemetry.store);
         let egress: Arc<dyn registry::Egress> =
             Arc::clone(&self.links.egress_relay) as Arc<dyn registry::Egress>;
-        let router = Arc::clone(&self.services.router);
         let pooled = self.services.handlers.idle();
         self.dispatch(FnJob::new(
             Lane::Detached("work"),
@@ -355,7 +349,7 @@ impl EpochLoop {
                         module.as_ref().map(crate::modules::Built::of),
                     );
                     let instances = Instances::prepare(
-                        (&schedulers, &router, pooled),
+                        (&schedulers, pooled),
                         (&replaced.0, replaced.1.as_ref()),
                         (&builtins, module.as_ref()),
                         (&store, &egress, probing.as_ref()),

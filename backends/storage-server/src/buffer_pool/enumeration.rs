@@ -1301,17 +1301,29 @@ impl Driver {
             error: None,
         };
 
-        let capture = |m: &StepMachine| Snapshot {
-            identity: m.driver.identity(),
-            image: super::serde_image::to_newest(&m.driver.pool).unwrap_or_default(),
-            copies: m.driver.copies,
-            number: m.driver.number,
-            names: m.driver.names.clone(),
-            shape: m.driver.shape,
+        let capture = |m: &StepMachine| {
+            #[expect(
+                clippy::expect_used,
+                reason = "enumeration must fail loudly on image encoding defects rather than masking them with empty bytes"
+            )]
+            let image = super::serde_image::to_newest(&m.driver.pool)
+                .expect("buffer pool image encoding failed during enumeration");
+            Snapshot {
+                identity: m.driver.identity(),
+                image,
+                copies: m.driver.copies,
+                number: m.driver.number,
+                names: m.driver.names.clone(),
+                shape: m.driver.shape,
+            }
         };
         let rebuild = |s: &Snapshot, _path: &[Step]| {
-            let pool = super::serde_image::from_slice(&s.image)
-                .map_or_else(|_| BufferPool::new((1_000, 1_000)), |(pool, _)| pool);
+            #[expect(
+                clippy::expect_used,
+                reason = "enumeration must fail loudly on image decoding defects rather than substituting an empty pool"
+            )]
+            let (pool, _) = super::serde_image::from_slice(&s.image)
+                .expect("buffer pool image decoding failed during enumeration");
             StepMachine {
                 driver: Driver {
                     shape: s.shape,

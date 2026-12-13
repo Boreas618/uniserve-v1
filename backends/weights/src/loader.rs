@@ -8,7 +8,9 @@ use tensor::{DType, Shape, Tensor};
 
 use crate::checkpoint::{Checkpoint, FileIdentity, Run, TensorLocation};
 use crate::error::{Error, Result};
-use crate::layout::{arrange, check_arrange, conversion, convert, from_f32, host_bytes, to_f32};
+use crate::layout::{
+    arrange, check_arrange, conversion, convert, from_f32, host_bytes, to_f32, whole_byte_size,
+};
 use crate::shards::{dim, last, numel};
 use crate::store::{
     ElementRun, Layout, PartBlock, Provenance, Region, RetainedWeights, WeightKey, WeightSource,
@@ -391,18 +393,8 @@ impl WeightLoader for CheckpointLoader<'_> {
             conversion(source_dtype, dtype, name)?;
         }
 
-        let source_element = ops::abi::bytes(source_dtype).ok_or_else(|| {
-            Error::weight(
-                name,
-                format!("{} has no whole-byte size", ops::abi::name(source_dtype)),
-            )
-        })?;
-        let element = ops::abi::bytes(dtype).ok_or_else(|| {
-            Error::weight(
-                name,
-                format!("{} has no whole-byte element size", ops::abi::name(dtype)),
-            )
-        })?;
+        let source_element = whole_byte_size(name, source_dtype)?;
+        let element = whole_byte_size(name, dtype)?;
         let expected = numel(shape)
             .checked_mul(element)
             .ok_or_else(|| Error::weight(name, "the weight's bytes overflow"))?;
@@ -689,12 +681,7 @@ fn stored_dtype(located: &[&TensorLocation]) -> Result<DType> {
 ///
 /// When `dtype` has no whole-byte element size, or the count overflows.
 fn constant_bytes(name: &str, dtype: DType, shape: &Shape) -> Result<u64> {
-    let element = ops::abi::bytes(dtype).ok_or_else(|| {
-        Error::weight(
-            name,
-            format!("{} has no whole-byte element size", ops::abi::name(dtype)),
-        )
-    })?;
+    let element = whole_byte_size(name, dtype)?;
     numel(shape)
         .checked_mul(element)
         .ok_or_else(|| Error::weight(name, "the constant's bytes overflow"))
@@ -730,12 +717,7 @@ fn run_regions(runs: &[Run<'_>]) -> Result<Vec<Region>> {
     let mut elements = Vec::with_capacity(runs.len());
     for run in runs {
         let location = run.location;
-        let element = ops::abi::bytes(location.dtype).ok_or_else(|| {
-            Error::weight(
-                &location.tensor,
-                format!("{} has no whole-byte size", ops::abi::name(location.dtype)),
-            )
-        })?;
+        let element = whole_byte_size(&location.tensor, location.dtype)?;
         let (start, len, stride) = (run.start as u64, run.len as u64, run.stride as u64);
         let whole = [start, len, stride]
             .iter()
@@ -819,15 +801,6 @@ fn runs_in<'l>(
     names: &[String],
     located: &[&'l TensorLocation],
 ) -> Result<Vec<Run<'l>>> {
-    let element_of = |name: &str, location: &TensorLocation| {
-        ops::abi::bytes(location.dtype).ok_or_else(|| {
-            Error::weight(
-                name,
-                format!("{} has no whole-byte size", ops::abi::name(location.dtype)),
-            )
-        })
-    };
-
     match source {
         WeightSource::Region {
             tensor,
@@ -839,7 +812,7 @@ fn runs_in<'l>(
                 .copied()
                 .ok_or_else(|| Error::MissingTensor(tensor.clone()))?;
             let length = stored_bytes(location);
-            let element = element_of(tensor, location)?;
+            let element = whole_byte_size(tensor, location.dtype)?;
 
             let end_elem = start
                 .checked_add(numel(shape))
@@ -879,7 +852,7 @@ fn runs_in<'l>(
                 .first()
                 .copied()
                 .ok_or_else(|| Error::MissingTensor(tensor.clone()))?;
-            let element = element_of(tensor, location)?;
+            let element = whole_byte_size(tensor, location.dtype)?;
             if shape.rank() == 0 {
                 return Err(Error::weight(
                     tensor,
@@ -1003,12 +976,7 @@ fn block_run<'a>(
         .get(name)
         .copied()
         .ok_or_else(|| Error::MissingTensor(name.to_owned()))?;
-    let element = ops::abi::bytes(location.dtype).ok_or_else(|| {
-        Error::weight(
-            name,
-            format!("{} has no whole-byte size", ops::abi::name(location.dtype)),
-        )
-    })?;
+    let element = whole_byte_size(name, location.dtype)?;
     if block.row_stride < block.columns {
         return Err(Error::weight(
             name,

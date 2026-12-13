@@ -1,7 +1,7 @@
 //! Cross-process and multi-host NVSwitch multicast symmetric buffers (`CU_MEM_HANDLE_TYPE_FABRIC`).
 //!
-//! When a communicator spans processes or hosts joined by an MNNVL fabric domain (e.g. multi-tray
-//! GB200 NVLink domains with IMEX active), [`rendezvous_fabric`] establishes one shared multicast
+//! When a communicator spans processes or hosts joined by an MNNVL fabric domain (with IMEX
+//! active), [`rendezvous_fabric`] establishes one shared multicast
 //! fabric arena during [`super::Communicator::init_with_exchange`] (over a CPU/TCP all-gather
 //! callback, launching zero GPU collectives on co-resident serving devices) or standalone
 //! [`super::Communicator::init`]:
@@ -12,8 +12,9 @@
 //!    to `N` whole granules), exports its 64-byte fabric handle, and broadcasts it. Each process
 //!    imports the multicast handle once and adds every local device (`cuMulticastAddDevice`),
 //!    followed by a global barrier so all devices join before any rank binds physical memory.
-//! 3. Each rank allocates `N` independent granule-sized (`gran`, 2 MiB on GB200)
-//!    `CU_MEM_HANDLE_TYPE_FABRIC` physical handles, binds granule `g` at offset `g * gran` onto
+//! 3. Each rank allocates `N` independent granule-sized (`gran`, queried from the device's VMM
+//!    allocation granularity) `CU_MEM_HANDLE_TYPE_FABRIC` physical handles, binds granule `g` at
+//!    offset `g * gran` onto
 //!    the multicast object (`cuMulticastBindMem`), maps its full multicast view, zeroes all `N`
 //!    granules, exports their 64-byte fabric handles, and exchanges all ranks' fabric handles via
 //!    `all_gather`.
@@ -670,13 +671,6 @@ impl FabricTeam {
             return Ok(true);
         }
         let timeout = DEFAULT_RENDEZVOUS_TIMEOUT;
-        type McGatherItem = (DeviceId, i32, Option<OwnedAllocationHandle>);
-        type StagedLocals = Mutex<Option<Vec<BoundLocal>>>;
-        static PHASE2C_GATHER: LazyLock<
-            LocalRendezvous<[u8; 128], McGatherItem, OwnedAllocationHandle>,
-        > = LazyLock::new(LocalRendezvous::new);
-        static PHASE4A_GATHER: LazyLock<LocalRendezvous<[u8; 128], BoundLocal, StagedLocals>> =
-            LazyLock::new(LocalRendezvous::new);
 
         let max_requested =
             transport.all_reduce_max_u64(background, requested_arena_bytes as u64)?;
@@ -768,8 +762,8 @@ impl FabricTeam {
 
         // Phase 2c: Within each process, import `mc_handle` once (or take rank 0's) and add every
         // local device (`cuMulticastAddDevice`). `dev_handle` was already resolved before the
-        // pre-Phase-2 global consensus, so no rank exits early before `PHASE2C_GATHER` or Phase 2d.
-        let shared_mc = PHASE2C_GATHER.gather(
+        // pre-Phase-2 global consensus, so no rank exits early before `multicast_bind` or Phase 2d.
+        let shared_mc = fabric_rendezvous().multicast_bind.gather(
             self.id,
             self.local_count,
             local_idx,
@@ -959,7 +953,7 @@ impl FabricTeam {
         // Phase 4a: Stage all local `BoundLocal` handles without writing `self.arena` yet so a
         // cross-host Phase 4b failure cleanly drops every `BoundLocal` (unmapping, unbinding, and
         // freeing all local granules) without leaving a split-brain `OnceLock` on surviving hosts.
-        let staged = PHASE4A_GATHER.gather(
+        let staged = fabric_rendezvous().local_stage.gather(
             self.id,
             self.local_count,
             local_idx,
@@ -1783,6 +1777,27 @@ pub(super) fn rendezvous_fabric_over_nccl(
 ///
 /// All-or-nothing across all `size` ranks: if any rank lacks NVSwitch multicast or MNNVL fabric
 /// handles, or if any setup step fails, every rank returns `None` cleanly and falls back to NCCL.
+/// Unified in-process rendezvous tables for MNNVL fabric team setup, multicast handle binding,
+/// and local bound-handle staging.
+struct FabricRendezvous {
+    team_init: LocalRendezvous<[u8; 128], (), FabricTeam>,
+    multicast_bind: LocalRendezvous<
+        [u8; 128],
+        (DeviceId, i32, Option<OwnedAllocationHandle>),
+        OwnedAllocationHandle,
+    >,
+    local_stage: LocalRendezvous<[u8; 128], BoundLocal, Mutex<Option<Vec<BoundLocal>>>>,
+}
+
+fn fabric_rendezvous() -> &'static FabricRendezvous {
+    static RENDEZVOUS: LazyLock<FabricRendezvous> = LazyLock::new(|| FabricRendezvous {
+        team_init: LocalRendezvous::new(),
+        multicast_bind: LocalRendezvous::new(),
+        local_stage: LocalRendezvous::new(),
+    });
+    &RENDEZVOUS
+}
+
 fn rendezvous_fabric(
     background: &Background,
     device: DeviceId,
@@ -1793,9 +1808,6 @@ fn rendezvous_fabric(
     requested_arena_bytes: Option<usize>,
 ) -> Option<SymmetricHeap> {
     let timeout = DEFAULT_RENDEZVOUS_TIMEOUT;
-    static PHASE1_GATHER: LazyLock<LocalRendezvous<[u8; 128], (), FabricTeam>> =
-        LazyLock::new(LocalRendezvous::new);
-
     let size_usize = usize::try_from(size).ok()?;
     let rank_usize = usize::try_from(rank).ok()?;
     if size_usize < 2 || rank_usize >= size_usize || requested_arena_bytes == Some(0) {
@@ -1840,24 +1852,27 @@ fn rendezvous_fabric(
         return None;
     }
 
-    let team = PHASE1_GATHER.gather(id.0, local_count, local_idx, (), timeout, |_| {
-        Some(Arc::new(FabricTeam {
-            ranks: size_usize,
-            granularity: global_gran,
-            id: id.0,
-            local_count,
-            arena: OnceLock::new(),
-            carve_lock: Mutex::new(()),
-            state: Mutex::new(FabricState {
-                next_granule: 0,
-                free_ranges: Vec::new(),
-                clock: 0,
-                phys_handles: Vec::new(),
-                map: BTreeMap::new(),
-            }),
-        }))
-    });
-    // Confirm every host completed its local `PHASE1_GATHER` before any host returns a
+    let team =
+        fabric_rendezvous()
+            .team_init
+            .gather(id.0, local_count, local_idx, (), timeout, |_| {
+                Some(Arc::new(FabricTeam {
+                    ranks: size_usize,
+                    granularity: global_gran,
+                    id: id.0,
+                    local_count,
+                    arena: OnceLock::new(),
+                    carve_lock: Mutex::new(()),
+                    state: Mutex::new(FabricState {
+                        next_granule: 0,
+                        free_ranges: Vec::new(),
+                        clock: 0,
+                        phys_handles: Vec::new(),
+                        map: BTreeMap::new(),
+                    }),
+                }))
+            });
+    // Confirm every host completed its local `team_init` rendezvous before any host returns a
     // `SymmetricHeap` or enters `team.materialize` (whose collectives require all ranks).
     let team = agree_local_setup(
         background,

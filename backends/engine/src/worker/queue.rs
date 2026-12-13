@@ -448,6 +448,15 @@ impl Queue {
         self.functions.load().as_ref().clone()
     }
 
+    /// Whether a runner of this worker serves `function`, reading the lock-free function table
+    /// without allocating.
+    pub(crate) fn serves(&self, function: &str) -> bool {
+        self.functions
+            .load()
+            .iter()
+            .any(|served| served == function)
+    }
+
     /// States the function names the worker's runners serve from here on: what a batch submitted
     /// after this returns is checked against.
     pub(super) fn set_functions(&self, functions: Vec<String>) {

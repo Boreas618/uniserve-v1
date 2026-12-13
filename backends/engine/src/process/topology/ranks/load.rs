@@ -1981,7 +1981,7 @@ fn load_rank(
                     )
                     .context("entering measurement window for sanitizer rank kernel load")?;
                     let modules = compiler
-                        .finish_load(background, prepared)
+                        .finish_load(background, &prepared)
                         .context("loading the sanitizer rank's kernels")?;
                     let _ = window
                         .settle()
@@ -1989,7 +1989,7 @@ fn load_rank(
                     modules
                 }
                 (Some(compiler), Some(prepared)) => compiler
-                    .finish_load(background, prepared)
+                    .finish_load(background, &prepared)
                     .context("reusing the sanitizer rank's cached kernels")?,
                 _ => Vec::new(),
             };
@@ -2114,7 +2114,7 @@ fn load_rank(
     //    calls, coalesced across local ranks by `StageCache`) on a scoped thread concurrently with
     //    `WeightStore` setup, `offload`, and `derive::derive`.
     // 3. Load the newly staged CUDA images on `device` inside `measure_process`
-    //    (`finish_load_ref`) right before `load_model_weights`.
+    //    (`finish_load`) right before `load_model_weights`.
     let built = &model_runner.launch.engine_config;
     let sources = crate::modules::sources(&built.builtins, built.package.as_deref(), None)
         .context("reading the kernel sources of the weights' conversions")?;
@@ -2277,7 +2277,7 @@ fn load_rank(
             let mut load_error: Option<anyhow::Error> = None;
             let (modules, _modules_bytes) =
                 platform::private::measure_process(background, device, || {
-                    match compiler.finish_load_ref(background, &prepared) {
+                    match compiler.finish_load(background, &prepared) {
                         Ok(modules) => Ok(modules),
                         Err(error) => {
                             load_error = Some(error);
@@ -2295,7 +2295,7 @@ fn load_rank(
             modules
         }
         (Some(compiler), Some(prepared)) => compiler
-            .finish_load(background, prepared)
+            .finish_load(background, &prepared)
             .context("reusing the rank's cached kernels")?,
         _ => Vec::new(),
     };

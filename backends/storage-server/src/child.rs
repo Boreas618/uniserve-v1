@@ -42,7 +42,7 @@ use service::Connection;
 const STABILITY_WINDOW: Duration = Duration::from_secs(30);
 
 /// Maximum time a failed spawn's cleanup polls for the killed child to exit so
-/// an uninterruptible (`D`-state) child cannot block the server's single-threaded event loop.
+/// an uninterruptible (`D`-state) child cannot stall the server's main coordination loop.
 const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The option of a child's command line that names its channel's descriptor.

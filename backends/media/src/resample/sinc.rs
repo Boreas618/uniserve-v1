@@ -10,7 +10,7 @@
 //! explicit `dtype`, the reference computes the kernel grid in float64 and
 //! caches it as float32; the waveform and the convolution are float32.
 
-use crate::limits::elements_within;
+use crate::limits::{CallDeadline, elements_within};
 use crate::{Error, Result};
 
 /// torchaudio's default low-pass filter width in zero crossings.
@@ -49,6 +49,7 @@ pub(super) fn sinc_resample_with_limits(
     orig_freq: u32,
     new_freq: u32,
     max_bytes: usize,
+    deadline: CallDeadline,
 ) -> Result<Vec<f32>> {
     if channels == 0 {
         return Err(Error::Invalid(
@@ -70,6 +71,7 @@ pub(super) fn sinc_resample_with_limits(
     if orig_freq == new_freq {
         return Ok(input.to_vec());
     }
+    deadline.check("resampling audio")?;
 
     let (orig, new) = reduce(orig_freq, new_freq);
     // The reference computes the ratio, the filter width and the kernel grid in
@@ -80,7 +82,7 @@ pub(super) fn sinc_resample_with_limits(
     // Rates with a small common divisor make a bank of many long filters.
     elements_within::<f32>("a sinc filter bank", &[new, taps], max_bytes)?;
 
-    let kernel = kernel(width, taps, orig, new, base_freq);
+    let kernel = kernel(width, taps, orig, new, base_freq, deadline)?;
     // `new * length` is exact in integers; the reference's `ceil` on the same
     // quotient cannot round differently. The product may exceed the address
     // space, which must fail the request rather than wrap.
@@ -98,6 +100,9 @@ pub(super) fn sinc_resample_with_limits(
         let plane = &input[channel * length..][..length];
         let out = &mut output[channel * target..][..target];
         for (position, sample) in out.iter_mut().enumerate() {
+            if position & 0x3ff == 0 {
+                deadline.check("resampling audio")?;
+            }
             // Sample `position` is filter `position % new` at convolution
             // position `position / new`.
             let filter = position % new;
@@ -125,11 +130,21 @@ fn reduce(orig: u32, new: u32) -> (usize, usize) {
 
 /// torchaudio's `_get_sinc_resample_kernel` for the Hann-windowed method:
 /// `new` filters of `taps` weights, computed in float64 and stored as float32.
-fn kernel(width: usize, taps: usize, orig: usize, new: usize, base_freq: f64) -> Vec<f32> {
+fn kernel(
+    width: usize,
+    taps: usize,
+    orig: usize,
+    new: usize,
+    base_freq: f64,
+    deadline: CallDeadline,
+) -> Result<Vec<f32>> {
     let pi = std::f64::consts::PI;
     let scale = base_freq / orig as f64;
     let mut kernel = vec![0.0f32; new * taps];
     for filter in 0..new {
+        if filter & 0xff == 0 {
+            deadline.check("resampling audio")?;
+        }
         // The one float32 step before the float64 grid: the reference builds
         // `arange(0, -new, -1) / new` as float32, then adds it to the float64
         // index grid, which promotes the sum.
@@ -148,5 +163,5 @@ fn kernel(width: usize, taps: usize, orig: usize, new: usize, base_freq: f64) ->
             kernel[filter * taps + tap] = (sinc * (window * scale)) as f32;
         }
     }
-    kernel
+    Ok(kernel)
 }

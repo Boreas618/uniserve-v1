@@ -36,7 +36,7 @@ mod target;
 
 use std::path::{Path, PathBuf};
 
-pub use cache::{BuildRecord, COMMITTED, Cache, TOOLCHAIN};
+pub use cache::{BuildRecord, COMMITTED, Cache, KeyLock, TOOLCHAIN};
 pub use environment::{
     Availability, Cuda, Cudnn, Environment, HostCompiler, Kernels, PROJECT, Toolchain,
 };

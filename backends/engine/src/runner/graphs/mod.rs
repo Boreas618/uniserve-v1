@@ -1634,6 +1634,7 @@ impl Graphs {
         state.generations.clear();
         state.generations.insert(number, Arc::clone(&serving));
         state.serving = serving;
+        state.refresh_captured_count();
         state.lifecycle = hlse_core::graph_lease::GraphLifecycle::new(number);
         state.profiles = profiles;
     }
@@ -2153,10 +2154,20 @@ impl Graphs {
             let counters = held.load.borrow_mut().take();
             *cuda.load.borrow_mut() = counters;
         }
-        let mut held = from.state.borrow_mut();
+        let held = &mut *from.state.borrow_mut();
         held.settle();
+        let ids = &held.ids;
+        let transferred_uses: Vec<(Bucket, u64)> = held
+            .uses
+            .drain()
+            .filter_map(|(bid, count)| ids.get(bid).map(|b| (b.clone(), count)))
+            .collect();
         let mut state = self.state.borrow_mut();
-        state.uses = std::mem::take(&mut held.uses);
+        state.uses.clear();
+        for (bucket, count) in transferred_uses {
+            let bid = state.intern_bucket(&bucket);
+            state.uses.insert(bid, count);
+        }
         state.counts.take_settled_from(&mut held.counts);
     }
 

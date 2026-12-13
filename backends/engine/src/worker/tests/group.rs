@@ -1278,6 +1278,7 @@ fn carry_a_held_move(
         tables,
         Arc::clone(&watermark),
         0,
+        crate::worker::WorkerTelemetry::default(),
     )
     .unwrap();
 

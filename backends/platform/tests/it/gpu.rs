@@ -2452,7 +2452,7 @@ fn two_rank_half(background: &Background, rank: i32, id: UniqueId) -> Result<(),
 #[ignore = "[hw:gpu4] requires two CUDA devices and NCCL"]
 fn two_ranks_exchange_blocks_and_reduce_across_their_group() {
     let _driver = exclusive_driver();
-    let devices = Device::count().unwrap();
+    let devices = DeviceId::count().unwrap();
     assert!(
         devices >= 2,
         "the exchange needs two CUDA devices, and {devices} are visible"
@@ -2739,7 +2739,7 @@ fn local_all_reduce_rank(
 fn local_communicator_reduces_mixed_sizes_eager_and_captured() {
     platform::background::run(platform::Admission::Immediate, |background| {
         let _driver = exclusive_driver();
-        let devices = Device::count().unwrap();
+        let devices = DeviceId::count().unwrap();
         assert!(
             devices >= 2,
             "local communicator test needs at least 2 CUDA devices, got {devices}"
@@ -2772,7 +2772,7 @@ fn on_local_ranks(
     rank: fn(&Background, i32, i32, UniqueId, &Barrier) -> Result<(), String>,
 ) {
     let _driver = exclusive_driver();
-    let devices = Device::count().unwrap();
+    let devices = DeviceId::count().unwrap();
     assert!(
         devices >= 2,
         "a local communicator test needs at least 2 CUDA devices, got {devices}"
@@ -3641,7 +3641,7 @@ fn verify_fabric_rank(
 fn fabric_communicator_carves_multicast_and_peer_buffers() {
     platform::background::run(platform::Admission::Immediate, |background| {
         let _driver = exclusive_driver();
-        let devices = Device::count().unwrap();
+        let devices = DeviceId::count().unwrap();
         assert!(
             devices >= 2,
             "fabric test needs >= 2 CUDA devices, got {devices}"
@@ -3826,7 +3826,7 @@ fn fabric_communicator_works_across_processes() {
 fn fabric_communicator_mixes_local_and_remote_ranks() {
     platform::background::run(platform::Admission::Immediate, |background| {
         let _driver = exclusive_driver();
-        let devices = Device::count().unwrap();
+        let devices = DeviceId::count().unwrap();
         assert!(
             devices >= 3,
             "mixed fabric test needs >= 3 CUDA devices, got {devices}"

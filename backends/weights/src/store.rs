@@ -488,13 +488,17 @@ impl WeightKey {
         format!("{regions}{:?}", self.shape.dims())
     }
 
+    /// Whether this key describes tensors read directly from checkpoint files (no computed
+    /// provenance, one file identity per checkpoint tensor).
+    fn is_checkpoint_read(&self) -> bool {
+        self.provenance.is_none() && self.files.len() == self.tensors.len()
+    }
+
     /// Whether the weight holds a checkpoint's BF16 values widened to F32, each tensor read as
     /// stored: every BF16 value is an F32 value, so it holds the numbers a BF16 copy of the same
     /// tensors holds, each in the upper half of its element.
     pub fn widened(&self) -> bool {
-        self.provenance.is_none()
-            && self.files.len() == self.tensors.len()
-            && (self.stored, self.dtype) == (DType::BF16, DType::F32)
+        self.is_checkpoint_read() && (self.stored, self.dtype) == (DType::BF16, DType::F32)
     }
 
     /// The element type whose values the weight holds: BF16 for a weight that widens a
@@ -553,7 +557,7 @@ impl WeightKey {
         text(tensor);
         text(ops::abi::name(self.precision()));
 
-        let read = self.provenance.is_none() && self.files.len() == self.tensors.len();
+        let read = self.is_checkpoint_read();
         match position {
             Some(index) if read => text(self.files[index].as_str()),
             _ => {
@@ -641,13 +645,14 @@ pub trait RetainedWeights {
     fn writable(&self, key: &WeightKey, shape: &Shape) -> Result<Tensor>;
 
     /// Retains a group of weights computed on the device during loading (`outputs`), returning
-    /// their read-only tensors in order.
+    /// their tensors in order.
     ///
     /// When the store already retains every weight in `outputs`, `write` is not called and the
-    /// retained tensors are returned directly. Otherwise the store allocates zeroed writable
-    /// storage for each output, invokes `write` to populate them, synchronizes the device work,
-    /// and publishes them read-only so later ranks, sandboxes, and epochs map them without
-    /// recomputing.
+    /// retained tensors are returned directly. Device-backed stores override this method to
+    /// synchronize device work and publish the outputs read-only so later ranks, sandboxes, and
+    /// epochs map them without recomputing; the default implementation allocates writable storage
+    /// via [`Self::writable`], invokes `write`, and returns the writable tensors without
+    /// publishing (suitable only for host/meta/test stores).
     ///
     /// # Errors
     ///

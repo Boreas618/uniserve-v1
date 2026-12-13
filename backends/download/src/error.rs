@@ -23,7 +23,10 @@ pub enum Error {
     NotCached { asset: String, path: PathBuf },
     #[error("invalid checkpoint request: {0}")]
     Invalid(String),
-    #[error("no checkpoint source is registered for `{scheme}://` (locator `{locator}`)")]
+    #[error(
+        "unsupported checkpoint URI scheme `{scheme}://` in locator `{locator}` (only local paths \
+         and `hf://` are supported)"
+    )]
     UnsupportedSource { scheme: String, locator: String },
 }
 

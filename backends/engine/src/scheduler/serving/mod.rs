@@ -2314,7 +2314,10 @@ impl Scheduler {
                 // The bytes the allocator was given before this answer, which a shrink the pool
                 // takes short keeps ([`Scheduler::resized`]).
                 let given = self.allocator.bytes(*arena);
-                self.allocator.resized(*arena, bytes);
+                if let Err(fault) = self.allocator.resized(*arena, bytes) {
+                    self.fail(Error::Schedule(fault));
+                    return;
+                }
                 self.resized(*arena, bytes, given);
             }
             (
@@ -2441,7 +2444,7 @@ impl Scheduler {
                                     }
                                 };
                                 if free_pool > 0 || self.allocator.bytes(ro) > 0 {
-                                    self.request_arena_expansion(rw, missing_bytes, 0);
+                                    self.expand_arena(rw, missing_bytes);
                                 }
                             }
                         }
@@ -2453,11 +2456,10 @@ impl Scheduler {
                 self.handle_freed(&pages);
                 return;
             }
-            Completion::Move { page, to, .. } => {
-                self.allocator.moving(&page, &to);
+            Completion::Move { page, to, .. } => self.allocator.moving(&page, &to).map(|()| {
                 self.note_compact_move(&page, &to);
-                Ok(Vec::new())
-            }
+                Vec::new()
+            }),
             // The pool states places fixed before the question that follows them on the same
             // completion queue, which the loop reads in order: the allocator answers that
             // question knowing them.
@@ -2699,11 +2701,13 @@ impl Scheduler {
         }
     }
 
-    /// Removes request `id` from the execution cache, keeping `owner_to_request` in sync.
+    /// Removes request `id` from the execution cache, keeping `owner_to_request` in sync and
+    /// cancelling any pending background prompt-chain hash in O(1).
     pub(in crate::scheduler) fn remove_entry(
         &mut self,
         id: RequestId,
     ) -> Option<super::entry::Entry> {
+        self.chains.cancel(id);
         self.requests.remove(id)
     }
 

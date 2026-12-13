@@ -8,10 +8,9 @@
 //!
 //! How a copy is submitted follows from the kinds of its ends ([`Memory`]). Only copies between
 //! device memory go through the driver's batched calls (`cuMemcpyBatchAsync_v2`,
-//! `cuMemcpy3DBatchAsync_v2`): a batched call with a host end, page-locked or pageable, read in
-//! stream order or during the call, loses the device's context in a serving engine on GB200 with
-//! libcuda 580.82.07, so a copy with a
-//! page-locked end is submitted with a call of its own.
+//! `cuMemcpy3DBatchAsync_v2`): batched driver calls with a host end are unstable under concurrent
+//! serving load on some driver builds, so any copy with a host end is submitted with its own
+//! single-transfer driver call.
 
 mod pitched;
 mod sm;

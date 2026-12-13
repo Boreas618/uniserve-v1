@@ -360,6 +360,18 @@ async fn an_interrupted_download_resumes_and_is_complete_only_once_every_file_is
         std::fs::read(resolved.directory().join("model.safetensors")).unwrap(),
         weights
     );
+    // Lock files belong under `<repo>/.locks/`, never polluting `blobs/`.
+    let repo_dir = cache.join("models--org--model");
+    assert!(repo_dir.join(".locks").is_dir());
+    let blob_locks: Vec<_> = std::fs::read_dir(repo_dir.join("blobs"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "lock"))
+        .collect();
+    assert!(
+        blob_locks.is_empty(),
+        "blobs/ must not contain .lock files: {blob_locks:?}"
+    );
     let fetched: Vec<Seen> = hub
         .seen()
         .into_iter()
@@ -498,10 +510,14 @@ async fn listed_names_and_commits_that_leave_the_snapshot_are_refused() {
     let asset = HubAsset::parse("org/model").unwrap();
 
     for name in [
+        "".to_owned(),
+        ".".to_owned(),
         "../../../../outside/escaped.txt".to_owned(),
         absolute.display().to_string(),
         "weights//shard.bin".to_owned(),
+        "weights/".to_owned(),
         "./config.json".to_owned(),
+        "a/./b".to_owned(),
         "weights/../../escaped.txt".to_owned(),
         "nul\0.txt".to_owned(),
     ] {
@@ -525,6 +541,36 @@ async fn listed_names_and_commits_that_leave_the_snapshot_are_refused() {
     }
     assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
 
+    // Plain relative paths (including dotfiles and nested paths) and known Git blob SHA-1 vectors
+    // are accepted through the public snapshot API.
+    let accepted_cache = root.path().join("hub-accepted");
+    let accepted_hub = Stub::start(
+        Listing::Files(SHA),
+        vec![
+            Served {
+                blob_id: Some("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391".to_owned()),
+                ..Served::new(".gitattributes", b"")
+            },
+            Served {
+                blob_id: Some("ce013625030ba8dba906f756967f9e9ca394464a".to_owned()),
+                ..Served::new("a/.hidden", b"hello\n")
+            },
+            Served::new("a/b/c.safetensors", b"weights"),
+        ],
+    );
+    let accepted = hub_client(&accepted_cache, &accepted_hub.endpoint)
+        .snapshot(&asset)
+        .await
+        .expect("valid plain relative paths and Git blob SHA-1 vectors succeed");
+    assert_eq!(
+        std::fs::read(accepted.directory().join(".gitattributes")).unwrap(),
+        b""
+    );
+    assert_eq!(
+        std::fs::read(accepted.directory().join("a/.hidden")).unwrap(),
+        b"hello\n"
+    );
+
     let cache = root.path().join("hub-commit");
     let hub = Stub::start(
         Listing::Files("../../../elsewhere"),
@@ -534,6 +580,32 @@ async fn listed_names_and_commits_that_leave_the_snapshot_are_refused() {
     assert!(resolved.is_err(), "a listed commit must be a commit id");
     assert!(!cache.join("models--org--model/refs/main").exists());
     assert!(!root.path().join("elsewhere").exists());
+}
+
+/// When the requested revision is already a pinned 40-hex commit SHA, a Hub or mirror answering
+/// with a different commit SHA is refused before any snapshot or ref is written.
+#[tokio::test]
+async fn pinned_commit_mismatch_from_hub_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = root.path().join("hub");
+    let pinned_sha = "1111111111111111111111111111111111111111";
+    let wrong_sha = "2222222222222222222222222222222222222222";
+    let hub = Stub::start(
+        Listing::Files(wrong_sha),
+        vec![Served::new("config.json", b"{}")],
+    );
+    let asset = HubAsset::parse(&format!("org/model@{pinned_sha}")).unwrap();
+
+    let err = hub_client(&cache, &hub.endpoint)
+        .snapshot(&asset)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, download::Error::Remote { .. }),
+        "expected Error::Remote, got {err:?}"
+    );
+    assert!(!cache.join("models--org--model/snapshots").exists());
+    assert!(!cache.join("models--org--model/refs").exists());
 }
 
 /// A Hub that stops sending, whether in the listing or in a file, fails the resolution within the

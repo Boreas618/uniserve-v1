@@ -349,21 +349,9 @@ impl Processors {
             return Ok(Arc::clone(kept));
         }
 
-        let declared: Vec<String> = match pool.outcome(processor_methods::DELIMITERS, &())? {
-            Ok(declared) => declared,
-            // Modules built before `Processor::delimiters` existed refuse the unknown method id;
-            // propagate all other application errors and faults.
-            Err(registry::Error::Call(message))
-                if message.contains(&format!(
-                    "{} declares no method {}",
-                    processor_methods::NAME,
-                    processor_methods::DELIMITERS
-                )) =>
-            {
-                Vec::new()
-            }
-            Err(error) => return Err(error.to_string()),
-        };
+        let declared: Vec<String> = pool
+            .outcome(processor_methods::DELIMITERS, &())?
+            .map_err(|error| error.to_string())?;
         let mut kept: Vec<u32> = declared.iter().flat_map(|text| resolve(text)).collect();
         kept.sort_unstable();
         kept.dedup();

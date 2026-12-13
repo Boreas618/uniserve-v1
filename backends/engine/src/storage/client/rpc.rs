@@ -192,7 +192,7 @@ impl StorageClient {
         }
     }
 
-    /// Allocates a batch of storages atomically at `location` (Protocol v53+).
+    /// Allocates a batch of storages atomically at `location`.
     pub(crate) fn allocate_batch(
         &self,
         what: &str,

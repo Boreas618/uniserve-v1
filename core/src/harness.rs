@@ -217,39 +217,38 @@ pub struct MutationResult {
 /// Returns [`HarnessError::Invariant`] if the unmutated reference machine fails `invariant`, or
 /// [`HarnessError::MutationSurvived`] if any mutation produces identical outputs and satisfies
 /// `invariant` across the entire workload.
-pub fn mutate<M, F>(
+pub fn mutate<M, G, F>(
     mut reference: M,
-    inputs: &[M::Input],
+    mut make_inputs: G,
     mutations: Vec<Mutation<M>>,
     mut invariant: F,
 ) -> Result<Vec<MutationResult>, HarnessError>
 where
     M: Machine,
-    M::Input: Clone,
     M::Output: PartialEq,
+    G: FnMut() -> Vec<M::Input>,
     F: FnMut(&M) -> Result<(), String>,
 {
     invariant(&reference).map_err(|detail| HarnessError::Invariant { step: 0, detail })?;
 
-    let mut recorded = Vec::with_capacity(inputs.len());
-    for (index, input) in inputs.iter().enumerate() {
-        reference.take(input.clone());
+    let inputs = make_inputs();
+    let mut expected_outputs = Vec::with_capacity(inputs.len());
+    for (index, input) in inputs.into_iter().enumerate() {
+        reference.take(input);
         let outputs = drain(&mut reference);
         invariant(&reference).map_err(|detail| HarnessError::Invariant {
             step: index + 1,
             detail,
         })?;
-        recorded.push((input.clone(), outputs));
+        expected_outputs.push(outputs);
     }
 
     let mut results = Vec::with_capacity(mutations.len());
     for mutation in mutations {
         let mut candidate = (mutation.make)();
-        // The recorded outputs are compared in place: an output that permits an effect is not
-        // `Clone`, so a trace is replayed by reference.
-        let trace = recorded
-            .iter()
-            .map(|(input, expected): &(M::Input, Vec<M::Output>)| (input.clone(), expected));
+        // Neither one-shot effect outputs nor linear inputs require `Clone`: each candidate run
+        // builds a fresh input vector and compares outputs by reference.
+        let trace = make_inputs().into_iter().zip(expected_outputs.iter());
         match replay_borrowed(&mut candidate, trace, &mut invariant) {
             Ok(_) => {
                 return Err(HarnessError::MutationSurvived {
@@ -342,7 +341,7 @@ mod tests {
 
         let caught = mutate(
             start,
-            &[-1, 1, 1, 1],
+            || vec![-1, 1, 1, 1],
             vec![Mutation {
                 rule: "drop_bounds_guard",
                 make: Box::new(|| Counter {

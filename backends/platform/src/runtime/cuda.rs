@@ -589,14 +589,15 @@ impl DeviceRuntime for CudaRuntime {
             return DeviceHealth::StickyFault { device, message };
         }
         if PrimaryContext::is_reset() {
-            let device = self.devices.first().copied().unwrap_or(DeviceId(0));
+            // `normalize_cuda_devices` guarantees `self.devices` is non-empty.
+            let device = self.devices[0];
             return DeviceHealth::StickyFault {
                 device,
                 message: "CUDA primary contexts have already been reset".to_owned(),
             };
         }
-        // Snapshot both startup-retained and lazily touched contexts so `devices: []` openings
-        // still detect sticky device faults on any GPU used by the copy engine.
+        // Snapshot both startup-retained and lazily touched contexts so any GPU used by the copy
+        // engine is checked for sticky device faults.
         let contexts: Vec<(DeviceId, PrimaryContext)> = lock(&self.contexts)
             .iter()
             .map(|(&device, ctx)| (device, ctx.clone()))

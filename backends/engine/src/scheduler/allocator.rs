@@ -144,21 +144,6 @@ impl OwnerLedger {
         max_end
     }
 
-    #[cfg(test)]
-    fn running_reach(&self, arena: u32, owned: impl Fn(&OwnerId) -> bool) -> u64 {
-        let mut max_end = 0u64;
-        for (&(a, owner), oends) in &self.by_owner {
-            if a == arena
-                && owned(&owner)
-                && let Some(&(end, _)) = oends.last()
-                && end > max_end
-            {
-                max_end = end;
-            }
-        }
-        max_end
-    }
-
     fn any_past<'a>(
         &self,
         arena: u32,
@@ -241,9 +226,38 @@ struct AllocatorScheduler {
     records: Records,
 }
 
-/// Host-bounded streaming batch size for custom WebAssembly `allocator::held` queries and
-/// per-call fuel scaling.
-const HELD_BATCH_PAGES: usize = 512;
+/// Single-call ABI payload budget (16 KiB) for custom WebAssembly `allocator::held` pagination.
+const HELD_RESPONSE_BUDGET_BYTES: usize = 16 * 1024;
+/// Uncompressed wire size of one [`Page`] (`arena: u32`, `offset: u64`, `bytes: u64`).
+const PAGE_WIRE_BYTES: usize = std::mem::size_of::<u32>() + 2 * std::mem::size_of::<u64>();
+/// Maximum pages returned per `allocator::held` host call, derived from the ABI frame budget and
+/// wire size of [`Page`].
+const HELD_STREAM_BATCH_PAGES: usize = HELD_RESPONSE_BUDGET_BYTES / PAGE_WIRE_BYTES;
+/// Work items (demands + newly indexed arena granules) covered by one unit of the custom Wasm
+/// allocator's configured `schedule_fuel` slice.
+const CUSTOM_ALLOCATOR_FUEL_ITEMS_PER_SLICE: u64 = 512;
+
+/// Appends each request in `reqs` to `answers` only if not already present, preserving first-seen
+/// order across partitioned ledger responses.
+fn extend_unique_requests(answers: &mut Vec<runtime::Request>, reqs: Vec<runtime::Request>) {
+    for req in reqs {
+        if !answers.contains(&req) {
+            answers.push(req);
+        }
+    }
+}
+
+/// Converts a sequence of `((arena, offset), bytes)` entries into [`Page`] records.
+fn pages_from_entries(entries: impl IntoIterator<Item = ((u32, u64), u64)>) -> Vec<Page> {
+    entries
+        .into_iter()
+        .map(|((arena, offset), bytes)| Page {
+            arena,
+            offset,
+            bytes,
+        })
+        .collect()
+}
 
 impl Scheduler for AllocatorScheduler {
     fn options(&self) -> Vec<u8> {
@@ -275,7 +289,7 @@ impl Scheduler for AllocatorScheduler {
         let pages: Vec<Page> = places
             .held
             .range((arena, from)..=(arena, u64::MAX))
-            .take(HELD_BATCH_PAGES)
+            .take(HELD_STREAM_BATCH_PAGES)
             .map(|(&(arena, offset), &bytes)| Page {
                 arena,
                 offset,
@@ -362,7 +376,7 @@ impl CustomWasm {
         lock(&self.host.0).fetched.clear();
         self.called = true;
         let total = (items as u64).saturating_add(self.arena_items(named, every));
-        let budgets = total.div_ceil(HELD_BATCH_PAGES as u64).max(1);
+        let budgets = total.div_ceil(CUSTOM_ALLOCATOR_FUEL_ITEMS_PER_SLICE).max(1);
         self.registry.set_fuel(self.fuel.saturating_mul(budgets));
         let output = self.registry.lease(INTERFACE, KEY, method, &input);
         self.registry.set_fuel(self.fuel);
@@ -473,8 +487,17 @@ impl Allocator {
         })
     }
 
-    fn instance_of(&self, arena: u32) -> usize {
-        self.arena_to_instance.get(&arena).copied().unwrap_or(0)
+    fn lookup_instance(&self, arena: u32) -> Option<usize> {
+        self.arena_to_instance.get(&arena).copied()
+    }
+
+    fn require_instance(&self, arena: u32) -> Result<usize, Fault> {
+        self.lookup_instance(arena).ok_or_else(|| {
+            Fault::Illegal(format!(
+                "allocator operation named unregistered arena {arena} across {} ledgers",
+                self.instances.len()
+            ))
+        })
     }
 
     fn target_for_upcall(
@@ -483,36 +506,31 @@ impl Allocator {
         demands: &[runtime::Demand],
         held: &Option<Vec<runtime::Page>>,
     ) -> Result<usize, Fault> {
-        if self.instances.len() == 1 {
-            return Ok(0);
-        }
         let target_arena = arena
             .or_else(|| demands.first().map(|d| d.arena))
             .or_else(|| {
                 held.as_ref()
                     .and_then(|pages| pages.first().map(|p| p.arena))
             });
-        match target_arena.and_then(|a| self.arena_to_instance.get(&a).copied()) {
-            Some(idx) => Ok(idx),
+        match target_arena {
+            Some(a) => self.require_instance(a),
+            None if self.instances.len() == 1 => Ok(0),
             None => Err(Fault::Illegal(format!(
-                "allocator upcall named unknown arena {target_arena:?} across {} ledgers",
+                "allocator upcall named no arena across {} ledgers",
                 self.instances.len()
             ))),
         }
     }
 
-    pub(super) fn resized(&mut self, arena: u32, bytes: u64) {
-        let idx = self.instance_of(arena);
+    pub(super) fn resized(&mut self, arena: u32, bytes: u64) -> Result<(), Fault> {
+        let idx = self.require_instance(arena)?;
         self.instances[idx].resized(arena, bytes);
+        Ok(())
     }
 
     pub(super) fn reach(&self, arena: u32) -> (u64, u64) {
-        self.instances[self.instance_of(arena)].reach(arena)
-    }
-
-    #[cfg(test)]
-    pub(super) fn running_owner_reach(&self, arena: u32, owned: impl Fn(&OwnerId) -> bool) -> u64 {
-        self.instances[self.instance_of(arena)].running_owner_reach(arena, owned)
+        self.lookup_instance(arena)
+            .map_or((0, 0), |idx| self.instances[idx].reach(arena))
     }
 
     pub(super) fn running_owner_reach_in<'a>(
@@ -520,35 +538,49 @@ impl Allocator {
         arena: u32,
         owners: impl IntoIterator<Item = &'a OwnerId>,
     ) -> u64 {
-        self.instances[self.instance_of(arena)].running_owner_reach_in(arena, owners)
+        self.lookup_instance(arena).map_or(0, |idx| {
+            self.instances[idx].running_owner_reach_in(arena, owners)
+        })
     }
 
     pub(super) fn bound(&mut self, arena: u32, bytes: Option<u64>) {
-        let idx = self.instance_of(arena);
-        self.instances[idx].bound(arena, bytes);
+        if let Some(idx) = self.lookup_instance(arena) {
+            self.instances[idx].bound(arena, bytes);
+        } else {
+            tracing::warn!(arena, ?bytes, "ignored bound for unregistered arena");
+        }
     }
 
     pub(super) fn set_mapped_limit(&mut self, arena: u32, bytes: u64) {
-        let idx = self.instance_of(arena);
-        self.instances[idx].set_mapped_limit(arena, bytes);
+        if let Some(idx) = self.lookup_instance(arena) {
+            self.instances[idx].set_mapped_limit(arena, bytes);
+        } else {
+            tracing::warn!(arena, bytes, "ignored mapped limit for unregistered arena");
+        }
     }
 
     pub(super) fn mapped_limit(&self, arena: u32) -> Option<u64> {
-        self.instances[self.instance_of(arena)].mapped_limit(arena)
+        let idx = self.lookup_instance(arena)?;
+        self.instances[idx].mapped_limit(arena)
     }
 
     pub(super) fn usage(&self, arena: u32) -> (u64, u64) {
-        self.instances[self.instance_of(arena)].usage(arena)
+        self.lookup_instance(arena)
+            .map_or((0, 0), |idx| self.instances[idx].usage(arena))
     }
 
     pub(super) fn bytes(&self, arena: u32) -> u64 {
-        self.instances[self.instance_of(arena)].bytes(arena)
+        self.lookup_instance(arena)
+            .map_or(0, |idx| self.instances[idx].bytes(arena))
     }
 
     /// Return the starts of pages that would be cut off by the byte
     /// bound, including a page straddling the segment boundary.
     pub(super) fn tail_offsets(&self, arena: u32, end: u64) -> Vec<u64> {
-        let mut offsets: Vec<_> = match &self.instances[self.instance_of(arena)].backend {
+        let Some(idx) = self.lookup_instance(arena) else {
+            return Vec::new();
+        };
+        let mut offsets: Vec<_> = match &self.instances[idx].backend {
             Backend::Native(slabs) => slabs
                 .pages_past(arena, end)
                 .into_iter()
@@ -566,11 +598,6 @@ impl Allocator {
         offsets
     }
 
-    #[cfg(test)]
-    pub(super) fn past(&self, arena: u32, end: u64) -> (usize, BTreeSet<OwnerId>) {
-        self.instances[self.instance_of(arena)].past(arena, end)
-    }
-
     /// Forgets the attribution of every page to `owner` once it detached: a page the pool keeps
     /// after the detach is a cached block's, which no owner holds, so no bound or reclaim counts
     /// it as a request's.
@@ -586,7 +613,8 @@ impl Allocator {
         end: u64,
         owners: impl IntoIterator<Item = &'a OwnerId>,
     ) -> bool {
-        self.instances[self.instance_of(arena)].any_owner_past(arena, end, owners)
+        self.lookup_instance(arena)
+            .is_some_and(|idx| self.instances[idx].any_owner_past(arena, end, owners))
     }
 
     pub(super) fn owners_past<'a>(
@@ -595,7 +623,9 @@ impl Allocator {
         end: u64,
         owners: impl IntoIterator<Item = &'a OwnerId>,
     ) -> Vec<OwnerId> {
-        self.instances[self.instance_of(arena)].owners_past(arena, end, owners)
+        self.lookup_instance(arena).map_or_else(Vec::new, |idx| {
+            self.instances[idx].owners_past(arena, end, owners)
+        })
     }
 
     pub(super) fn has_past_unowned(
@@ -604,7 +634,8 @@ impl Allocator {
         end: u64,
         owned: impl Fn(&OwnerId) -> bool,
     ) -> bool {
-        self.instances[self.instance_of(arena)].has_past_unowned(arena, end, owned)
+        self.lookup_instance(arena)
+            .is_some_and(|idx| self.instances[idx].has_past_unowned(arena, end, owned))
     }
 
     pub(super) fn past_unowned_in<'a>(
@@ -613,7 +644,9 @@ impl Allocator {
         end: u64,
         owners: impl IntoIterator<Item = &'a OwnerId>,
     ) -> usize {
-        self.instances[self.instance_of(arena)].past_unowned_in(arena, end, owners)
+        self.lookup_instance(arena).map_or(0, |idx| {
+            self.instances[idx].past_unowned_in(arena, end, owners)
+        })
     }
 
     pub(super) fn uses_builtin(&self) -> bool {
@@ -622,7 +655,10 @@ impl Allocator {
 
     #[cfg(test)]
     pub(super) fn tail_pages_past_bound(&self, arena: u32, bound: u64) -> BTreeMap<u64, u64> {
-        self.instances[self.instance_of(arena)].tail_pages_past_bound(arena, bound)
+        self.lookup_instance(arena)
+            .map_or_else(BTreeMap::new, |idx| {
+                self.instances[idx].tail_pages_past_bound(arena, bound)
+            })
     }
 
     pub(super) fn tail_pages_past_bound_capped(
@@ -631,19 +667,26 @@ impl Allocator {
         bound: u64,
         caps: &BTreeMap<u64, u64>,
     ) -> BTreeMap<u64, u64> {
-        self.instances[self.instance_of(arena)].tail_pages_past_bound_capped(arena, bound, caps)
+        self.lookup_instance(arena)
+            .map_or_else(BTreeMap::new, |idx| {
+                self.instances[idx].tail_pages_past_bound_capped(arena, bound, caps)
+            })
     }
 
     /// The held pages of `arena` past `bound` as `(all, fixed, outside)`: every page, the pages
     /// the pool fixed (another queue pair's tables name them), and (with the built-in allocator)
     /// the pages held outside its runs. The last two no move relocates.
     pub(super) fn census_past(&self, arena: u32, bound: u64) -> (u64, u64, u64) {
-        self.instances[self.instance_of(arena)].census_past(arena, bound)
+        self.lookup_instance(arena).map_or((0, 0, 0), |idx| {
+            self.instances[idx].census_past(arena, bound)
+        })
     }
 
     pub(super) fn migrates_nothing(&self, arena: Option<u32>) -> bool {
         match arena {
-            Some(a) => self.instances[self.instance_of(a)].migrates_nothing(),
+            Some(a) => self
+                .lookup_instance(a)
+                .is_none_or(|idx| self.instances[idx].migrates_nothing()),
             None => self.instances.iter().all(LedgerAllocator::migrates_nothing),
         }
     }
@@ -660,15 +703,17 @@ impl Allocator {
 
     /// Whether `arena` belongs to ledger instance `instance`.
     pub(super) fn arena_in_instance(&self, arena: u32, instance: usize) -> bool {
-        self.instance_of(arena) == instance
+        self.lookup_instance(arena) == Some(instance)
     }
 
     /// Whether any move answered into `arena` has not yet been confirmed by `Completion::Move`.
     pub(super) fn has_unstarted(&self, arena: u32) -> bool {
-        self.instances[self.instance_of(arena)]
-            .unstarted
-            .keys()
-            .any(|&(a, _)| a == arena)
+        self.lookup_instance(arena).is_some_and(|idx| {
+            self.instances[idx]
+                .unstarted
+                .keys()
+                .any(|&(a, _)| a == arena)
+        })
     }
 
     pub(super) fn answer(
@@ -700,29 +745,34 @@ impl Allocator {
         Some(self.instances[idx].unplaced_places())
     }
 
-    pub(super) fn freed(
+    fn dispatch_pages_per_ledger(
         &mut self,
         pages: &[runtime::Page],
+        mut apply: impl FnMut(
+            &mut LedgerAllocator,
+            &[runtime::Page],
+        ) -> Result<Vec<runtime::Request>, Fault>,
     ) -> Result<Vec<runtime::Request>, Fault> {
-        if self.instances.len() == 1 {
-            return self.instances[0].freed(pages);
-        }
         let mut grouped: Vec<Vec<runtime::Page>> = vec![Vec::new(); self.instances.len()];
         for &page in pages {
-            grouped[self.instance_of(page.arena)].push(page);
+            let idx = self.require_instance(page.arena)?;
+            grouped[idx].push(page);
         }
         let mut answers = Vec::new();
         for (idx, group) in grouped.into_iter().enumerate() {
             if group.is_empty() {
                 continue;
             }
-            for req in self.instances[idx].freed(&group)? {
-                if !answers.contains(&req) {
-                    answers.push(req);
-                }
-            }
+            extend_unique_requests(&mut answers, apply(&mut self.instances[idx], &group)?);
         }
         Ok(answers)
+    }
+
+    pub(super) fn freed(
+        &mut self,
+        pages: &[runtime::Page],
+    ) -> Result<Vec<runtime::Request>, Fault> {
+        self.dispatch_pages_per_ledger(pages, LedgerAllocator::freed)
     }
 
     pub(super) fn fixed(
@@ -730,37 +780,17 @@ impl Allocator {
         pages: &[runtime::Page],
         fixed: bool,
     ) -> Result<Vec<runtime::Request>, Fault> {
-        if self.instances.len() == 1 {
-            return self.instances[0].fixed(pages, fixed);
-        }
-        let mut grouped: Vec<Vec<runtime::Page>> = vec![Vec::new(); self.instances.len()];
-        for &page in pages {
-            grouped[self.instance_of(page.arena)].push(page);
-        }
-        let mut answers = Vec::new();
-        for (idx, group) in grouped.into_iter().enumerate() {
-            if group.is_empty() {
-                continue;
-            }
-            for req in self.instances[idx].fixed(&group, fixed)? {
-                if !answers.contains(&req) {
-                    answers.push(req);
-                }
-            }
-        }
-        Ok(answers)
+        self.dispatch_pages_per_ledger(pages, |instance, group| instance.fixed(group, fixed))
     }
 
     pub(super) fn room(
         &mut self,
         sizes: &[Room],
     ) -> Result<(Option<Vec<Fit>>, Vec<runtime::Request>), Fault> {
-        if self.instances.len() == 1 {
-            return self.instances[0].room(sizes);
-        }
         let mut grouped: Vec<Vec<(usize, Room)>> = vec![Vec::new(); self.instances.len()];
         for (pos, &size) in sizes.iter().enumerate() {
-            grouped[self.instance_of(size.arena)].push((pos, size));
+            let idx = self.require_instance(size.arena)?;
+            grouped[idx].push((pos, size));
         }
         let mut out: Vec<Option<Fit>> = vec![None; sizes.len()];
         let mut all_some = true;
@@ -771,11 +801,7 @@ impl Allocator {
             }
             let group_sizes: Vec<Room> = group.iter().map(|&(_, s)| s).collect();
             let (fits, reqs) = self.instances[idx].room(&group_sizes)?;
-            for req in reqs {
-                if !answers.contains(&req) {
-                    answers.push(req);
-                }
-            }
+            extend_unique_requests(&mut answers, reqs);
             match fits {
                 Some(fits) => {
                     for ((pos, _), fit) in group.into_iter().zip(fits) {
@@ -797,12 +823,10 @@ impl Allocator {
         if sizes.is_empty() {
             return Some(Vec::new());
         }
-        if self.instances.len() == 1 {
-            return self.instances[0].room_readonly(sizes);
-        }
         let mut grouped: Vec<Vec<(usize, Room)>> = vec![Vec::new(); self.instances.len()];
         for (pos, &size) in sizes.iter().enumerate() {
-            grouped[self.instance_of(size.arena)].push((pos, size));
+            let idx = self.lookup_instance(size.arena)?;
+            grouped[idx].push((pos, size));
         }
         let mut out: Vec<Option<Fit>> = vec![None; sizes.len()];
         for (idx, group) in grouped.into_iter().enumerate() {
@@ -822,12 +846,10 @@ impl Allocator {
         if sizes.is_empty() {
             return None;
         }
-        if self.instances.len() == 1 {
-            return self.instances[0].vacancy(sizes);
-        }
         let mut grouped = vec![Vec::new(); self.instances.len()];
         for (pos, &size) in sizes.iter().enumerate() {
-            grouped[self.instance_of(size.0)].push((pos, size));
+            let idx = self.lookup_instance(size.0)?;
+            grouped[idx].push((pos, size));
         }
         let mut out: Vec<Option<Vacancy>> = vec![None; sizes.len()];
         for (idx, group) in grouped.into_iter().enumerate() {
@@ -850,11 +872,12 @@ impl Allocator {
     ///
     /// # Errors
     ///
-    /// A fault of a deployment's allocator.
+    /// A fault of a deployment's allocator, or an unregistered arena.
     pub(super) fn holds(&mut self, reach: &[(u32, u64)], pages: &[Room]) -> Result<bool, Fault> {
         let mut grouped: Vec<Vec<Room>> = vec![Vec::new(); self.instances.len()];
         for &page in pages {
-            grouped[self.instance_of(page.arena)].push(page);
+            let idx = self.require_instance(page.arena)?;
+            grouped[idx].push(page);
         }
         for (idx, group) in grouped.into_iter().enumerate() {
             if group.is_empty() {
@@ -871,12 +894,16 @@ impl Allocator {
     /// adopts it into the destination ledger if needed, and carries source owner attribution
     /// within the arena. A move into another arena is a publish's copy, whose destination is a
     /// cached block's page that no owner is attributed ([`OwnerLedger`]).
-    pub(super) fn moving(&mut self, page: &runtime::Page, to: &runtime::Location) {
+    pub(super) fn moving(
+        &mut self,
+        page: &runtime::Page,
+        to: &runtime::Location,
+    ) -> Result<(), Fault> {
         let runtime::Location::Page(dest) = to else {
-            return;
+            return Ok(());
         };
-        let src_idx = self.instance_of(page.arena);
-        let dst_idx = self.instance_of(dest.arena);
+        let src_idx = self.require_instance(page.arena)?;
+        let dst_idx = self.require_instance(dest.arena)?;
         let owner = self.instances[src_idx]
             .owners
             .owner_of(page.arena, page.offset);
@@ -902,6 +929,7 @@ impl Allocator {
             dst.owners
                 .insert(dest.arena, dest.offset, page.bytes, owner);
         }
+        Ok(())
     }
 
     pub(super) fn set_fuel(&mut self, fuel: u64) {
@@ -1100,11 +1128,6 @@ impl LedgerAllocator {
         }
     }
 
-    #[cfg(test)]
-    fn running_owner_reach(&self, arena: u32, owned: impl Fn(&OwnerId) -> bool) -> u64 {
-        self.owners.running_reach(arena, owned)
-    }
-
     fn running_owner_reach_in<'a>(
         &self,
         arena: u32,
@@ -1130,37 +1153,6 @@ impl LedgerAllocator {
             .iter()
             .find(|known| known.index == arena)
             .map_or(0, |known| known.bytes)
-    }
-
-    #[cfg(test)]
-    fn past(&self, arena: u32, end: u64) -> (usize, BTreeSet<OwnerId>) {
-        if end == u64::MAX {
-            return (0, BTreeSet::new());
-        }
-        let mut count = 0usize;
-        let mut owners = BTreeSet::new();
-        match &self.backend {
-            Backend::Native(slabs) => {
-                for page in slabs.pages_past(arena, end) {
-                    count += 1;
-                    if let Some(owner) = self.owners.owner_of(arena, page.offset) {
-                        owners.insert(owner);
-                    }
-                }
-            }
-            Backend::Custom(wasm) => {
-                let places = lock(&wasm.host.0);
-                for (&(_, offset), &bytes) in places.held.range((arena, 0)..=(arena, u64::MAX)) {
-                    if offset.saturating_add(bytes) > end {
-                        count += 1;
-                        if let Some(owner) = self.owners.owner_of(arena, offset) {
-                            owners.insert(owner);
-                        }
-                    }
-                }
-            }
-        }
-        (count, owners)
     }
 
     fn any_owner_past<'a>(
@@ -1343,6 +1335,10 @@ impl LedgerAllocator {
         }
     }
 
+    fn fixed_pages(&self) -> Vec<Page> {
+        pages_from_entries(self.fixed.iter().map(|(&place, &bytes)| (place, bytes)))
+    }
+
     fn apply_upcall_preamble(
         &mut self,
         held: Option<Vec<runtime::Page>>,
@@ -1371,15 +1367,9 @@ impl LedgerAllocator {
                         slabs.adopt_held(arena, pages);
                     }
                     if !self.fixed.is_empty() {
-                        let fixed_pages: Vec<Page> = self
-                            .fixed
-                            .iter()
-                            .map(|(&(arena, offset), &bytes)| Page {
-                                arena,
-                                offset,
-                                bytes,
-                            })
-                            .collect();
+                        let fixed_pages = pages_from_entries(
+                            self.fixed.iter().map(|(&place, &bytes)| (place, bytes)),
+                        );
                         slabs.fix_native(&fixed_pages, true);
                     }
                 }
@@ -1429,11 +1419,7 @@ impl LedgerAllocator {
             );
             return Ok(answers);
         }
-        for req in self.sync_fixed_if_uncalled()? {
-            if !answers.contains(&req) {
-                answers.push(req);
-            }
-        }
+        extend_unique_requests(&mut answers, self.sync_fixed_if_uncalled()?);
         let asked: Vec<Demand> = demands
             .iter()
             .map(|demand| self.demand(demand, &requests))
@@ -1605,15 +1591,7 @@ impl LedgerAllocator {
         if self.fixed.is_empty() {
             return Ok(Vec::new());
         }
-        let pages: Vec<Page> = self
-            .fixed
-            .iter()
-            .map(|(&(arena, offset), &bytes)| Page {
-                arena,
-                offset,
-                bytes,
-            })
-            .collect();
+        let pages = self.fixed_pages();
         match &mut self.backend {
             Backend::Native(slabs) => {
                 slabs.fix_native(&pages, true);
@@ -1652,14 +1630,7 @@ impl LedgerAllocator {
         if self.unstarted.is_empty() {
             return Ok(Vec::new());
         }
-        let pages: Vec<Page> = std::mem::take(&mut self.unstarted)
-            .into_iter()
-            .map(|((arena, offset), bytes)| Page {
-                arena,
-                offset,
-                bytes,
-            })
-            .collect();
+        let pages = pages_from_entries(std::mem::take(&mut self.unstarted));
         tracing::debug!(
             pages = pages.len(),
             "the pool started none of these moves: their destinations are free again"
@@ -2184,7 +2155,9 @@ mod tests {
         let mut question = 1;
         while slabs < FULL {
             slabs = (slabs + GRANT).min(FULL);
-            allocator.resized(0, slabs * SLAB);
+            allocator
+                .resized(0, slabs * SLAB)
+                .expect("resized succeeds");
 
             question += 1;
             let answers = allocator
@@ -2245,7 +2218,7 @@ mod tests {
     #[test]
     fn a_move_the_pool_started_keeps_its_destination_held() {
         let (mut allocator, (page, to)) = shortage_with_one_move();
-        allocator.moving(&page, &to);
+        allocator.moving(&page, &to).expect("moving succeeds");
 
         let pages: Vec<runtime::Demand> = (0..4).map(|_| demand(MIB)).collect();
         let answers = allocator
@@ -2342,7 +2315,7 @@ mod tests {
         const SLAB: u64 = 2 * MIB;
 
         let mut allocator = built_in(4 * SLAB);
-        assert!(allocator.uses_builtin());
+        assert!(allocator.vacancy(&[(0, 64 * 1024, 64 * 1024)]).is_some());
 
         let answers = allocator
             .answer((1, true), None, &[], None, |_| None, |_| 0)
@@ -2460,7 +2433,6 @@ mod tests {
         };
 
         let mut deployed = trapping_deployment(4 * PAGE);
-        assert!(!deployed.uses_builtin());
         assert_eq!(deployed.vacancy(&sizes), None);
         let (fits, answers) = deployed
             .room(std::slice::from_ref(&question))
@@ -2473,7 +2445,6 @@ mod tests {
             }])
         );
         assert!(answers.is_empty());
-        assert!(!deployed.uses_builtin());
 
         // Triggering `allocate` on a trapping custom deployment must propagate a visible
         // `Fault::Package` error rather than silently switching to the built-in slab allocator.
@@ -2489,11 +2460,18 @@ mod tests {
             )
             .expect_err("custom deployment allocator fault must propagate visibly");
         assert!(matches!(err, Fault::Package(_)), "got {err:?}");
-        assert!(
-            !deployed.uses_builtin(),
+        assert_eq!(
+            deployed.vacancy(&sizes),
+            None,
             "faulted custom allocator must not silently fall back to built-in slabs"
         );
-        assert_eq!(deployed.vacancy(&sizes), None);
+        assert!(
+            matches!(
+                deployed.answer((2, false), None, &[demand(PAGE)], None, |_| None, |_| 0),
+                Err(Fault::Package(_))
+            ),
+            "subsequent allocate calls must keep hitting the custom module and faulting"
+        );
     }
 
     #[test]
@@ -2546,7 +2524,7 @@ mod tests {
 
         deployed.set_mapped_limit(0, 3 * PAGE);
         assert_eq!(deployed.mapped_limit(0), Some(3 * PAGE));
-        assert!(!deployed.uses_builtin());
+        assert_eq!(deployed.vacancy(&[(0, PAGE, PAGE)]), None);
 
         let question = Room {
             arena: 0,
@@ -2558,9 +2536,17 @@ mod tests {
             .room(std::slice::from_ref(&question))
             .expect_err("room fault in custom allocator must propagate visibly");
         assert!(matches!(err, Fault::Package(_)), "got {err:?}");
-        assert!(
-            !deployed.uses_builtin(),
+        assert_eq!(
+            deployed.vacancy(&[(0, PAGE, PAGE)]),
+            None,
             "room fault must not silently replace custom allocator with built-in slabs"
+        );
+        assert!(
+            matches!(
+                deployed.room(std::slice::from_ref(&question)),
+                Err(Fault::Package(_))
+            ),
+            "subsequent room calls must keep faulting instead of falling back"
         );
     }
 
@@ -2778,18 +2764,14 @@ mod tests {
             offset: PAGE,
             bytes: PAGE,
         };
-        allocator.moving(&src, &runtime::Location::Page(dst));
+        allocator
+            .moving(&src, &runtime::Location::Page(dst))
+            .expect("moving succeeds");
         assert_eq!(allocator.usage(RO), (2 * PAGE, 4 * PAGE));
         // The publish's copy is a cached block's page in the read-only ledger, not its
         // publisher's; the publisher's page in its own ledger stays its own until freed.
-        assert_eq!(
-            allocator.running_owner_reach(RO, |owner| *owner == OwnerId(42)),
-            0
-        );
-        assert_eq!(
-            allocator.running_owner_reach(RW, |owner| *owner == OwnerId(42)),
-            PAGE
-        );
+        assert_eq!(allocator.running_owner_reach_in(RO, &[OwnerId(42)]), 0);
+        assert_eq!(allocator.running_owner_reach_in(RW, &[OwnerId(42)]), PAGE);
 
         let second_rw = allocator
             .answer((3, false), Some(RW), &[rw_demand], None, |_| None, |_| 0)
@@ -2943,7 +2925,8 @@ mod tests {
             .expect("seed held pages");
 
         assert_eq!(allocator.reach(ARENA), (12 * MIB, LARGE));
-        assert_eq!(allocator.past(ARENA, 6 * MIB), (2, BTreeSet::new()));
+        assert_eq!(allocator.past_unowned_in(ARENA, 6 * MIB, &[]), 2);
+        assert!(allocator.owners_past(ARENA, 6 * MIB, &[]).is_empty());
         assert_eq!(
             allocator.tail_pages_past_bound(ARENA, 6 * MIB),
             BTreeMap::from([(SMALL, 1), (LARGE, 1)])
@@ -2954,7 +2937,9 @@ mod tests {
             offset: 16 * MIB,
             bytes: LARGE,
         };
-        allocator.moving(&p1, &runtime::Location::Page(p1_moved));
+        allocator
+            .moving(&p1, &runtime::Location::Page(p1_moved))
+            .expect("moving succeeds");
         assert_eq!(allocator.reach(ARENA), (20 * MIB, LARGE));
 
         let _ = allocator.freed(&[p1, p1_moved]).expect("free large pages");
@@ -3101,25 +3086,25 @@ mod tests {
         let running = [running_owner, idle_owner];
         let running_set: BTreeSet<OwnerId> = running.iter().copied().collect();
         let bound = SMALL;
+        let expected_running_reach = running_ro_page.offset + running_ro_page.bytes;
         assert_eq!(
             allocator.running_owner_reach_in(RO, &running),
-            allocator.running_owner_reach(RO, |o| running_set.contains(o))
+            expected_running_reach
         );
-        let (_, past_owners) = allocator.past(RO, bound);
+        let expected_running_past = expected_running_reach > bound;
         assert_eq!(
             allocator.any_owner_past(RO, bound, &running),
-            past_owners.iter().any(|o| running_set.contains(o))
+            expected_running_past
         );
-        let expected_running_past: BTreeSet<OwnerId> = past_owners
-            .iter()
-            .copied()
-            .filter(|o| running_set.contains(o))
+        let expected_owners: BTreeSet<OwnerId> = expected_running_past
+            .then_some(running_owner)
+            .into_iter()
             .collect();
         let actual_running_past: BTreeSet<OwnerId> = allocator
             .owners_past(RO, bound, &running)
             .into_iter()
             .collect();
-        assert_eq!(actual_running_past, expected_running_past);
+        assert_eq!(actual_running_past, expected_owners);
         assert!(allocator.has_past_unowned(RO, bound, |o| running_set.contains(o)));
 
         let _ = allocator
@@ -3148,7 +3133,9 @@ mod tests {
         // owner's reach and counts among the unowned places past a bound until it is freed.
         let reach_before = allocator.running_owner_reach_in(RO, &running);
         assert!(reach_before <= 40 * MIB, "{reach_before}");
-        allocator.moving(&rw_page, &runtime::Location::Page(published_dst));
+        allocator
+            .moving(&rw_page, &runtime::Location::Page(published_dst))
+            .expect("moving succeeds");
         assert_eq!(allocator.running_owner_reach_in(RO, &running), reach_before);
         assert!(!allocator.any_owner_past(RO, 40 * MIB, &running));
         assert_eq!(allocator.past_unowned_in(RO, 40 * MIB, &running), 1);

@@ -338,8 +338,8 @@ pub(crate) fn modules(
 ) -> Vec<(builder::Key, Arc<Image>)> {
     keys.iter()
         .filter(|record| operator.is_none_or(|operator| record.operator.as_ref() == operator))
-        .flat_map(|record| record.key.split(' ').skip(2))
-        .map(|word| (builder::Key::parse(word).unwrap(), Arc::clone(kernel)))
+        .flat_map(|record| record.key.module_keys.iter())
+        .map(|key| (key.clone(), Arc::clone(kernel)))
         .collect()
 }
 
@@ -1273,12 +1273,11 @@ fn a_bucket_is_captured_again_when_a_launch_reads_another_tensor() {
 fn a_generation_examines_the_most_replayed_bucket_first() {
     platform::background::run(platform::Admission::Immediate, |background| {
         let (runner, serving) = captured(background);
-        runner
-            .graphs
-            .state
-            .borrow_mut()
-            .uses
-            .insert(Bucket::decode(2, true), 7);
+        {
+            let mut state = runner.graphs.state.borrow_mut();
+            let bid = state.intern_bucket(&Bucket::decode(2, true));
+            state.uses.insert(bid, 7);
+        }
 
         let order = runner
             .graphs
@@ -1614,12 +1613,11 @@ fn evict_unused_and_model_switch_refreshes_stale_profile_on_demand() {
         assert!(runner.graphs.evict_unused().is_empty());
 
         // Record active replay on `active` so `unused` is eligible for pre-update eviction.
-        runner
-            .graphs
-            .state
-            .borrow_mut()
-            .uses
-            .insert(active.clone(), 12);
+        {
+            let mut state = runner.graphs.state.borrow_mut();
+            let bid = state.intern_bucket(&active);
+            state.uses.insert(bid, 12);
+        }
         let evicted = runner.graphs.evict_unused();
         assert!(evicted.contains(&unused));
         assert!(!evicted.contains(&active));
@@ -1629,7 +1627,11 @@ fn evict_unused_and_model_switch_refreshes_stale_profile_on_demand() {
         // kernel key absent from `next`: commit prunes the stale profile and on-demand capture
         // re-profiles `unused` against the active model without error.
         let stale_parsed = builder::Key::parse(&"1".repeat(64)).unwrap();
-        let stale_key = format!("all_reduce_add_rms_norm package {stale_parsed}");
+        let stale_key = ops::LaunchKey::registered(
+            "all_reduce_add_rms_norm",
+            "package",
+            vec![stale_parsed.clone()],
+        );
         let serving_with_stale = Arc::new(
             serving
                 .next(serving.number())
@@ -1733,12 +1735,11 @@ fn evict_unused_matching_preserves_unmatched_unused_graphs() {
         let active = buckets[0].clone();
         let unused = buckets[1].clone();
 
-        runner
-            .graphs
-            .state
-            .borrow_mut()
-            .uses
-            .insert(active.clone(), 5);
+        {
+            let mut state = runner.graphs.state.borrow_mut();
+            let bid = state.intern_bucket(&active);
+            state.uses.insert(bid, 5);
+        }
 
         // Predicate rejecting all buckets must leave every unused graph hot and instantiated.
         assert!(runner.graphs.evict_unused_matching(|_| false).is_empty());

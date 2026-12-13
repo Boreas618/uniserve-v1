@@ -230,7 +230,9 @@ fn parts_lie_back_to_back_and_a_released_tail_leaves_the_budget() {
         for buffer in parts.split_off(2) {
             // The parts were never lent: a lender of none states them drained.
             allocator.retire(&buffer).unwrap();
-            let drained = platform::Lender::new()
+            let drained = buffer
+                .lender()
+                .unwrap()
                 .drained(background)
                 .unwrap()
                 .unwrap();

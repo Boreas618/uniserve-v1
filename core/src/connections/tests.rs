@@ -247,14 +247,14 @@ fn a_response_the_machine_did_not_ask_for_changes_nothing() {
         panic!("a response is answered with a write");
     };
     let (written, _rest) = write.wrote(4);
-    machine.take(written.clone());
+    machine.take(written);
     let _ = drain(&mut machine);
     assert_eq!(machine.tx_off(1), 4);
 
     // The same report again, a report at an offset never handed, and a commit no call asked
     // for.
     for response in [
-        written,
+        recorded::written(1, 0, 4),
         recorded::written(1, 7, 1),
         recorded::commit(1, 0, 1),
     ] {
@@ -662,72 +662,74 @@ fn c1_c2_c3_properties_and_deterministic_replay() {
     let mut obs_delivered: BTreeMap<ConnId, Vec<u8>> = BTreeMap::new();
     let mut obs_responded: BTreeMap<ConnId, Vec<u8>> = BTreeMap::new();
     let mut obs_written: BTreeMap<ConnId, Vec<u8>> = BTreeMap::new();
-    let mut trace = Vec::new();
+    let mut expected_outputs = Vec::new();
 
-    let inputs = vec![
-        Input::Take { listener: 1 },
-        recorded::accept(1, 1),
-        Input::Take { listener: 2 },
-        recorded::accept(2, 2),
-        Input::Read {
-            connection: 1,
-            bytes: b"part1-".to_vec(),
-        },
-        Input::AcceptStart {
-            connection: 1,
-            len: 6,
-        },
-        recorded::need_more(1, 0),
-        Input::StopIntake,
-        Input::DaemonExecStart,
-        recorded::exec_finish(1),
-        Input::AcceptStart {
-            connection: 1,
-            len: 6,
-        },
-        recorded::commit(1, 0, 4),
-        Input::Read {
-            connection: 1,
-            bytes: b"part2".to_vec(),
-        },
-        Input::Respond {
-            connection: 1,
-            generation: 0,
-            bytes: b"resp1".to_vec(),
-        },
-        recorded::written(1, 0, 2),
-        Input::AcceptStart {
-            connection: 1,
-            len: 7,
-        },
-        Input::LoseEngine,
-        recorded::commit(1, 0, 7),
-        Input::RestartEngine,
-        Input::AcceptStart {
-            connection: 1,
-            len: 7,
-        },
-        recorded::commit(1, 0, 7),
-        recorded::commit(1, 1, 7),
-        Input::Respond {
-            connection: 1,
-            generation: 1,
-            bytes: b"-resp2".to_vec(),
-        },
-        Input::StopIntake,
-        Input::DaemonExecStart,
-        recorded::exec_finish(2),
-        recorded::written(1, 2, 9),
-        Input::Respond {
-            connection: 2,
-            generation: 1,
-            bytes: b"boom".to_vec(),
-        },
-        recorded::write_error(2),
-        Input::Close { connection: 1 },
-    ];
+    let make_inputs = || {
+        vec![
+            Input::Take { listener: 1 },
+            recorded::accept(1, 1),
+            Input::Take { listener: 2 },
+            recorded::accept(2, 2),
+            Input::Read {
+                connection: 1,
+                bytes: b"part1-".to_vec(),
+            },
+            Input::AcceptStart {
+                connection: 1,
+                len: 6,
+            },
+            recorded::need_more(1, 0),
+            Input::StopIntake,
+            Input::DaemonExecStart,
+            recorded::exec_finish(1),
+            Input::AcceptStart {
+                connection: 1,
+                len: 6,
+            },
+            recorded::commit(1, 0, 4),
+            Input::Read {
+                connection: 1,
+                bytes: b"part2".to_vec(),
+            },
+            Input::Respond {
+                connection: 1,
+                generation: 0,
+                bytes: b"resp1".to_vec(),
+            },
+            recorded::written(1, 0, 2),
+            Input::AcceptStart {
+                connection: 1,
+                len: 7,
+            },
+            Input::LoseEngine,
+            recorded::commit(1, 0, 7),
+            Input::RestartEngine,
+            Input::AcceptStart {
+                connection: 1,
+                len: 7,
+            },
+            recorded::commit(1, 0, 7),
+            recorded::commit(1, 1, 7),
+            Input::Respond {
+                connection: 1,
+                generation: 1,
+                bytes: b"-resp2".to_vec(),
+            },
+            Input::StopIntake,
+            Input::DaemonExecStart,
+            recorded::exec_finish(2),
+            recorded::written(1, 2, 9),
+            Input::Respond {
+                connection: 2,
+                generation: 1,
+                bytes: b"boom".to_vec(),
+            },
+            recorded::write_error(2),
+            Input::Close { connection: 1 },
+        ]
+    };
 
-    for input in inputs {
+    for input in make_inputs() {
         let pre_execing = machine.execing();
         let pre_alive = machine.engine_alive();
         let pre_listeners = machine.listeners().clone();
@@ -746,27 +748,28 @@ fn c1_c2_c3_properties_and_deterministic_replay() {
             machine.tx_off(2),
         );
 
-        machine.take(input.clone());
+        let obs = match &input {
+            Input::Read { connection, bytes } => Some((true, *connection, bytes.clone())),
+            Input::Respond {
+                connection, bytes, ..
+            } => Some((false, *connection, bytes.clone())),
+            _ => None,
+        };
+        machine.take(input);
         let outputs = drain(&mut machine);
         let refused = outputs.iter().any(|o| matches!(o, Output::Fault(_)));
 
-        if !refused {
-            match &input {
-                Input::Read { connection, bytes } => {
-                    obs_read
-                        .entry(*connection)
-                        .or_default()
-                        .extend_from_slice(bytes);
-                }
-                Input::Respond {
-                    connection, bytes, ..
-                } => {
-                    obs_responded
-                        .entry(*connection)
-                        .or_default()
-                        .extend_from_slice(bytes);
-                }
-                _ => {}
+        if !refused && let Some((is_read, connection, bytes)) = obs {
+            if is_read {
+                obs_read
+                    .entry(connection)
+                    .or_default()
+                    .extend_from_slice(&bytes);
+            } else {
+                obs_responded
+                    .entry(connection)
+                    .or_default()
+                    .extend_from_slice(&bytes);
             }
         }
 
@@ -836,7 +839,7 @@ fn c1_c2_c3_properties_and_deterministic_replay() {
             );
         }
 
-        trace.push((input, outputs));
+        expected_outputs.push(outputs);
     }
 
     assert_eq!(obs_delivered[&1], b"part1-part2");
@@ -848,6 +851,7 @@ fn c1_c2_c3_properties_and_deterministic_replay() {
 
     // Deterministic replay produces identical outputs at every step.
     let mut replayed = Connections::new(initial_listeners);
+    let trace: Vec<_> = make_inputs().into_iter().zip(expected_outputs).collect();
     assert_eq!(replay(&mut replayed, trace), Ok(()));
 }
 

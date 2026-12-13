@@ -73,9 +73,8 @@ fn allocate_gpu_batch(
 /// Returns:
 /// - `Ok(Some(allocated_bytes))` once every copy completed and every target tensor was published
 ///   atomically via `Request::Put`;
-/// - `Ok(None)` when any source/destination GPU is non-local, any span is remote/host, or the
-///   Storage Server speaks a protocol below `AllocateBatch` (v53), letting the caller fall back
-///   cleanly to `WeightStore::derive_tensor`.
+/// - `Ok(None)` when any source/destination GPU is non-local or any span is remote/host, letting
+///   the caller fall back cleanly to `WeightStore::derive_tensor`.
 pub(super) fn try_derive_local_copy(
     background: &Background,
     store: &WeightStore,

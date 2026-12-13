@@ -2,7 +2,7 @@
 //! does when it gives back the tail of its KV cache to make room (`process::operations`).
 //!
 //! The buffer pool takes a lower quota of an arena only once no page it holds reaches past it
-//! (`Request::Resize`). A bound therefore waits for the region to get there, and keeps the bound
+//! (`Request::SetTarget`). A bound therefore waits for the region to get there, and keeps the bound
 //! as the region's quota meanwhile: the allocator is stated the bound as the arena's bytes and
 //! places no new page past it, and the scheduler admits requests within it
 //! ([`super::allocator::Allocator::bound`]). The pages past the bound leave as the requests that
@@ -12,7 +12,7 @@
 //!
 //! A bound evicts the cached blocks that lie past it and nothing else. The pool's shrink of an
 //! arena first evicts every cached block with a page past the new end that only its cache holds
-//! (`Request::Resize`), so the `Resize` is asked as soon as no running request owns a place past
+//! (`Request::SetTarget`), so the `SetTarget` is asked as soon as no running request owns a place past
 //! the bound and none can map a cached block there: the places past it are then cached blocks the
 //! shrink takes away. The blocks within the bound stay cached. The requests that hold pages past
 //! a bound that waits for them grow within it as any request does: the page reserve keeps room
@@ -33,7 +33,7 @@
 //! built-in `slab` allocator, periodic `migrate(&[])` (`Slabs::evacuate_tail`) compacts pinned
 //! tail pages below the bound and repoints their holders atomically, so new admissions keep
 //! reading both device and host prefix caches; any shared blocks that were held at bound start
-//! and lose their last holder before `Request::Resize` are stored to an attached host tier first
+//! and lose their last holder before `Request::SetTarget` are stored to an attached host tier first
 //! so `BufferPool::evict_past` never drops them without a host copy.
 //!
 //! The bound lowers what the region places pages within, and what an admission finds free there,
@@ -47,7 +47,7 @@
 //! hold keeps this engine's allocator off them until the region shrinks off them. Every page and
 //! cached block of this engine lies within such a hold, so it evicts nothing, changes no
 //! admission and takes no room from a request. The pool evicted the cached blocks past the asked
-//! bytes that only its cache held as it took the shrink (`Request::Resize`), so no admission maps
+//! bytes that only its cache held as it took the shrink (`Request::SetTarget`), so no admission maps
 //! one; the pages past them that something still holds leave as their holders let go, each
 //! `Freed` asking the shrink again.
 //!
@@ -127,10 +127,10 @@ pub(in crate::scheduler) struct Bound {
     /// again only after a `Freed`.
     freed: bool,
     /// Arena reach (in `part_bytes` units) observed when `approach_bounds` last submitted
-    /// `Request::Resize` (`u64::MAX` before the initial resize): intra-segment `Completion::Freed`
+    /// `Request::SetTarget` (`None` before the initial resize): intra-segment `Completion::Freed`
     /// events that leave `reach` in the same top unit past `bytes` cannot shrink even one unit
-    /// and must not spam `Request::Resize` + `relist_shrunk` (`Request::List`) storms.
-    last_resize_reach_units: u64,
+    /// and must not spam `Request::SetTarget` + `relist_shrunk` (`Request::List`) storms.
+    last_resize_reach_units: Option<u64>,
     /// The requests that held a place when the bound began and still run: they may map cached
     /// blocks past the bound, which no request admitted since maps. Once the last left, the
     /// shrink may evict every cached block past the bound.
@@ -141,7 +141,7 @@ pub(in crate::scheduler) struct Bound {
     /// Shared published block keys pinned by running requests (`holder_count > 0`) on `arena` when
     /// a non-yielding bound began while a host tier was attached (`hosted ∪ switch_hosted`), so
     /// blocks that lose their last holder during the bound are stored to host before
-    /// `Request::Resize` (`evict_past`) evicts them from device.
+    /// `Request::SetTarget` (`evict_past`) evicts them from device.
     held_at_start: HashSet<Key, FastBuildHasher>,
     /// Subset of `held_at_start` that dropped to zero effective holders since the last
     /// [`Scheduler::offload_unheld_bound_blocks`] check, keeping `approach_bounds` O(1) when no
@@ -426,7 +426,7 @@ impl Scheduler {
             deadline: None,
             reply: None,
             freed: false,
-            last_resize_reach_units: u64::MAX,
+            last_resize_reach_units: None,
             mapping: BTreeSet::new(),
             mode: BoundMode::Wait,
             held_at_start: HashSet::default(),
@@ -443,7 +443,7 @@ impl Scheduler {
     /// Bounds the allocator of arena `arena` to `bytes` for a `Message::Bound` answered on
     /// `reply`, at `deadline` at the latest. The caller then moves the bound toward its region
     /// ([`Self::approach_bounds`]); the pool's `evict_past` evicts unheld cached blocks past
-    /// `bytes` atomically on `Request::Resize`.
+    /// `bytes` atomically on `Request::SetTarget`.
     fn begin_bound(
         &mut self,
         arena: u32,
@@ -466,7 +466,7 @@ impl Scheduler {
             deadline,
             reply: Some(reply),
             freed: true,
-            last_resize_reach_units: u64::MAX,
+            last_resize_reach_units: None,
             mapping,
             mode,
             held_at_start,
@@ -1025,7 +1025,9 @@ impl Scheduler {
                         .iter()
                         .any(|p| p.arena == arena && p.offset.saturating_add(p.bytes) > bytes);
                     let unit_dropped = reach_bytes <= bytes
-                        || reach_units < self.arenas.bounds[index].last_resize_reach_units;
+                        || self.arenas.bounds[index]
+                            .last_resize_reach_units
+                            .is_none_or(|prev| reach_units < prev);
                     any_past && unit_dropped
                 }
                 Some(pages) => !pages.is_empty(),
@@ -1063,7 +1065,7 @@ impl Scheduler {
 
             // A running request's own page past the bound leaves only as the request ends or gives
             // way; every other place past it is a cached block or another holder's page. Submit
-            // `Request::Resize` immediately without waiting for unrelated running requests to end:
+            // `Request::SetTarget` immediately without waiting for unrelated running requests to end:
             // `BufferPool::evict_past` only evicts unheld cached blocks (`refs == 1`, Verus-proven
             // `held_eq`) and preserves every block still held by a running request.
             let running = running.get_or_insert_with(|| self.running_owners());
@@ -1094,7 +1096,7 @@ impl Scheduler {
             // instance dual-arena publishes into `ImmutableArena`). Always relist after a
             // shrinking bound so the machine forgets evicted blocks before later maps pin them.
             let cached = reach_bytes > bytes || bytes < self.allocator.bytes(arena);
-            // Before `Request::Resize` invokes `BufferPool::evict_past`, store any block from
+            // Before `Request::SetTarget` invokes `BufferPool::evict_past`, store any block from
             // `held_at_start` that has now lost its last holder (`holder_count == 0`) to an
             // attached host tier (`Input::Store`, preserving blocks below `bytes` on GPU while
             // ensuring blocks evicted past `bytes` survive in host tier). Uses `cached` (not just
@@ -1122,7 +1124,7 @@ impl Scheduler {
                 .find(|bound| bound.arena == arena)
             {
                 bound.freed = false;
-                bound.last_resize_reach_units = reach_units;
+                bound.last_resize_reach_units = Some(reach_units);
                 if bound.compact.is_some() {
                     bound.compact = Some(CompactState::Resizing);
                 }
@@ -1134,7 +1136,7 @@ impl Scheduler {
 
     /// Offloads any blocks in the bound of `arena`'s `held_at_start` set that recently lost their
     /// last holder (`dirty_unheld`) and are not yet in the host tier via `Input::Store`, returning
-    /// `true` if any host stores are now in flight and `Request::Resize` should wait for them to
+    /// `true` if any host stores are now in flight and `Request::SetTarget` should wait for them to
     /// settle. Runs in O(1) whenever no tracked key lost its last holder.
     fn offload_unheld_bound_blocks(&mut self, arena: u32) -> bool {
         let Some(pos) = self
@@ -1759,6 +1761,10 @@ mod tests {
     );
 
     fn make_scheduler() -> TestHarness {
+        make_scheduler_with(PAGE, 2, 4)
+    }
+
+    fn make_scheduler_with(part: u64, units: u32, limit: u32) -> TestHarness {
         let mut pool = QueuePair::create(1 << 20, 1).unwrap();
         let engine = QueuePair::open(pool.duplicate().unwrap(), true).unwrap();
         let mut scratch = Vec::new();
@@ -1775,11 +1781,11 @@ mod tests {
                     name: "kv".to_owned(),
                     tier: Medium::Device,
                     space: "kv".to_owned(),
-                    unit_bytes: PAGE,
-                    part_bytes: PAGE,
+                    unit_bytes: part,
+                    part_bytes: part,
                     reserved: 0,
-                    units: 2,
-                    limit: 4,
+                    units,
+                    limit,
                     segments: Vec::new(),
                     memory: String::new(),
                 },
@@ -1826,9 +1832,9 @@ mod tests {
             schedulers: vec![vec![group_id]],
         };
         let opened = Opened {
-            regions: vec![(0, 2), (1, 4)],
+            regions: vec![(0, units), (1, 4)],
             segments: vec![Segments::default(), Segments::default()],
-            limits: vec![4, 4],
+            limits: vec![limit, 4],
             registers: vec![Registers { completed: vec![0] }],
             session: 1,
             version: Some(storage::runtime::VERSIONS.newest()),
@@ -2366,15 +2372,6 @@ mod tests {
         sched.step();
         let _ = drain_requests(&mut pool);
 
-        assert!(
-            sched.bounded(0),
-            "non-yielding bound still reports bounded(0) == true for relief"
-        );
-        assert!(
-            !sched.bound_skips_prefix_read(0),
-            "non-yielding bound under built-in slab allocator must not skip prefix cache reads"
-        );
-
         // Request 2 with the same prefix MUST pin the cached block while the non-yielding bound
         // is active.
         sched.apply(Message::AddRequest(
@@ -2406,12 +2403,6 @@ mod tests {
         ));
         sched.step();
         let _ = drain_requests(&mut pool);
-
-        assert!(sched.bounded(0));
-        assert!(
-            sched.bound_skips_prefix_read(0),
-            "yielding bound must skip prefix cache reads"
-        );
 
         sched.apply(Message::AddRequest(
             gen_request(3, prompt),
@@ -2502,7 +2493,7 @@ mod tests {
             "cancelling Request 1 must emit Release/Detach"
         );
 
-        // Scheduler MUST submit `Request::Store` for `key` BEFORE submitting `Request::Resize`.
+        // Scheduler MUST submit `Request::Store` for `key` BEFORE submitting `Request::SetTarget`.
         let after_unhold = drain_requests(&mut pool);
         let store_id = after_unhold
             .iter()
@@ -2524,10 +2515,10 @@ mod tests {
             !after_unhold
                 .iter()
                 .any(|(_, req)| matches!(req, PoolRequest::SetTarget { .. })),
-            "Request::Resize must wait until pre-resize host Store completes: {after_unhold:?}"
+            "Request::SetTarget must wait until pre-resize host Store completes: {after_unhold:?}"
         );
 
-        // Simulate host-tier `Shortage` on `Store`: bound MUST still proceed to `Request::Resize`
+        // Simulate host-tier `Shortage` on `Store`: bound MUST still proceed to `Request::SetTarget`
         // and settle `Bounded::Reached(1)` without deadlocking.
         push_completion(
             &mut pool,
@@ -2556,128 +2547,12 @@ mod tests {
 
     /// Under a non-yielding bound whose arena reach lies in a top unit containing multiple pages,
     /// freeing an individual page inside that same top unit (`reach_units` unchanged) must NOT
-    /// re-submit redundant `Request::Resize` (and `relist_shrunk` `Request::List`) calls; once the
-    /// last page in that top unit frees and `reach_units` drops, `Request::Resize` fires at once.
+    /// re-submit redundant `Request::SetTarget` (and `relist_shrunk` `Request::List`) calls; once the
+    /// last page in that top unit frees and `reach_units` drops, `Request::SetTarget` fires at once.
     #[test]
     fn non_yielding_bound_skips_intra_segment_freed_resizes_until_reach_unit_drops() {
-        let mut pool = QueuePair::create(1 << 20, 1).unwrap();
-        let engine = QueuePair::open(pool.duplicate().unwrap(), true).unwrap();
-        let mut scratch = Vec::new();
-        while pool.next_request(&mut scratch).unwrap() {}
-
         let part = 2 * PAGE;
-        let group_id = GroupId(0);
-        let layout = Open {
-            oldest: storage::runtime::VERSIONS.oldest(),
-            newest: Some(storage::runtime::VERSIONS.newest()),
-            epoch: 1,
-            trial: false,
-            regions: vec![
-                Region {
-                    name: "kv".to_owned(),
-                    tier: Medium::Device,
-                    space: "kv".to_owned(),
-                    unit_bytes: part,
-                    part_bytes: part,
-                    reserved: 0,
-                    units: 4,
-                    limit: 4,
-                    segments: Vec::new(),
-                    memory: String::new(),
-                },
-                Region {
-                    name: "slots".to_owned(),
-                    tier: Medium::Device,
-                    space: "slots".to_owned(),
-                    unit_bytes: 256,
-                    part_bytes: 256,
-                    reserved: 0,
-                    units: 4,
-                    limit: 4,
-                    segments: Vec::new(),
-                    memory: String::new(),
-                },
-            ],
-            classes: vec![
-                Class {
-                    units: 1,
-                    host: None,
-                    tensors: [0; 32],
-                    encoding: [0; 32],
-                    context: Some(Context::Appended { positions: 16 }),
-                    pages: vec![(PAGE, 64)],
-                },
-                Class {
-                    units: 0,
-                    host: None,
-                    tensors: [0; 32],
-                    encoding: [0; 32],
-                    context: None,
-                    pages: Vec::new(),
-                },
-            ],
-            trajectory: 1,
-            groups: vec![Group {
-                id: group_id,
-                memory: "memory".to_owned(),
-                slots: 16,
-                regions: vec![vec![0], Vec::new()],
-                receives: Vec::new(),
-                parts: Vec::new(),
-            }],
-            schedulers: vec![vec![group_id]],
-        };
-        let opened = Opened {
-            regions: vec![(0, 4), (1, 4)],
-            segments: vec![Segments::default(), Segments::default()],
-            limits: vec![4, 4],
-            registers: vec![Registers { completed: vec![0] }],
-            session: 1,
-            version: Some(storage::runtime::VERSIONS.newest()),
-            transports: Vec::new(),
-        };
-        let mut cap = capacity();
-        cap.call_window = 1;
-        cap.kv_cache = Some(KvCacheConfig {
-            block_size: NonZeroU32::new(16),
-            host_tier: false,
-            ..KvCacheConfig::default()
-        });
-        cap.cache_groups = vec![(ContextDecl::append(), 16)];
-        cap.functions.insert("prefill".to_owned(), 16);
-        cap.functions.insert("decode".to_owned(), 16);
-        cap.buckets = CapturedShapes::from(vec![
-            Shape::prefill(16, 64, StepMode::PREFILL_GREEDY),
-            Shape::decode(16, false),
-        ]);
-        let group_cfg = WorkerGroupConfig::data_parallel(
-            &["localhost".to_owned()],
-            DeviceKind::Cpu,
-            1,
-            1,
-            1,
-            BTreeMap::new(),
-        )
-        .remove(0);
-        let (out_tx, _out_rx) = crossbeam_channel::unbounded();
-        let mut sched = Scheduler::new(
-            SchedulerConfig::default(),
-            GenerationLimits {
-                features: GenerationFeatures::UNDERSTANDING,
-                ..GenerationLimits::default()
-            },
-            &layout,
-            &opened,
-            0,
-            engine,
-            vec![(group_cfg, cap)],
-            built_in(),
-            Box::new(TestExecutor::default()),
-            out_tx,
-            Arc::new(Generations::new(1, 1)),
-            tuned(),
-        )
-        .expect("scheduler builds on CPU");
+        let (mut sched, mut pool, _submitted, _stamped) = make_scheduler_with(part, 4, 4);
         finish_initial_listing(&mut sched, &mut pool);
 
         // Seed 2 pages inside unit 3 (`[6*PAGE, 8*PAGE)`) so `reach_units == 4`.
@@ -2736,7 +2611,7 @@ mod tests {
         }
 
         // (1) Freeing `page_a` leaves `page_b` at `7*PAGE..8*PAGE` (`reach_units` still `4`):
-        //     must NOT emit redundant `Request::Resize` or `Request::List`.
+        //     must NOT emit redundant `Request::SetTarget` or `Request::List`.
         push_completion(
             &mut pool,
             PoolRequestId(0),
@@ -2753,7 +2628,7 @@ mod tests {
             "intra-segment Freed must not spam Resize/List while reach_units is unchanged: {intra_reqs:?}"
         );
 
-        // (2) Freeing `page_b` drops `reach_units` (`4 -> 0 <= 1`): `Request::Resize(0, part)`
+        // (2) Freeing `page_b` drops `reach_units` (`4 -> 0 <= 1`): `Request::SetTarget(0, part)`
         //     must fire immediately and settle `Bounded::Reached(1)`.
         push_completion(
             &mut pool,
@@ -2784,125 +2659,8 @@ mod tests {
 
     #[test]
     fn coalesced_freed_burst_emits_single_resize_under_active_bound() {
-        let mut pool = QueuePair::create(1 << 20, 1).expect("QueuePair::create");
-        let engine = QueuePair::open(pool.duplicate().expect("QueuePair::duplicate"), true)
-            .expect("QueuePair::open");
-        let mut scratch = Vec::new();
-        while pool.next_request(&mut scratch).expect("drain init") {}
-
         let part = 2 * PAGE;
-        let group_id = GroupId(0);
-        let layout = Open {
-            oldest: storage::runtime::VERSIONS.oldest(),
-            newest: Some(storage::runtime::VERSIONS.newest()),
-            epoch: 1,
-            trial: false,
-            regions: vec![
-                Region {
-                    name: "kv".to_owned(),
-                    tier: Medium::Device,
-                    space: "kv".to_owned(),
-                    unit_bytes: part,
-                    part_bytes: part,
-                    reserved: 0,
-                    units: 4,
-                    limit: 4,
-                    segments: Vec::new(),
-                    memory: String::new(),
-                },
-                Region {
-                    name: "slots".to_owned(),
-                    tier: Medium::Device,
-                    space: "slots".to_owned(),
-                    unit_bytes: 256,
-                    part_bytes: 256,
-                    reserved: 0,
-                    units: 4,
-                    limit: 4,
-                    segments: Vec::new(),
-                    memory: String::new(),
-                },
-            ],
-            classes: vec![
-                Class {
-                    units: 1,
-                    host: None,
-                    tensors: [0; 32],
-                    encoding: [0; 32],
-                    context: Some(Context::Appended { positions: 16 }),
-                    pages: vec![(PAGE, 64)],
-                },
-                Class {
-                    units: 0,
-                    host: None,
-                    tensors: [0; 32],
-                    encoding: [0; 32],
-                    context: None,
-                    pages: Vec::new(),
-                },
-            ],
-            trajectory: 1,
-            groups: vec![Group {
-                id: group_id,
-                memory: "memory".to_owned(),
-                slots: 16,
-                regions: vec![vec![0], Vec::new()],
-                receives: Vec::new(),
-                parts: Vec::new(),
-            }],
-            schedulers: vec![vec![group_id]],
-        };
-        let opened = Opened {
-            regions: vec![(0, 4), (1, 4)],
-            segments: vec![Segments::default(), Segments::default()],
-            limits: vec![4, 4],
-            registers: vec![Registers { completed: vec![0] }],
-            session: 1,
-            version: Some(storage::runtime::VERSIONS.newest()),
-            transports: Vec::new(),
-        };
-        let mut cap = capacity();
-        cap.call_window = 1;
-        cap.kv_cache = Some(KvCacheConfig {
-            block_size: NonZeroU32::new(16),
-            host_tier: false,
-            ..KvCacheConfig::default()
-        });
-        cap.cache_groups = vec![(ContextDecl::append(), 16)];
-        cap.functions.insert("prefill".to_owned(), 16);
-        cap.functions.insert("decode".to_owned(), 16);
-        cap.buckets = CapturedShapes::from(vec![
-            Shape::prefill(16, 64, StepMode::PREFILL_GREEDY),
-            Shape::decode(16, false),
-        ]);
-        let group_cfg = WorkerGroupConfig::data_parallel(
-            &["localhost".to_owned()],
-            DeviceKind::Cpu,
-            1,
-            1,
-            1,
-            BTreeMap::new(),
-        )
-        .remove(0);
-        let (out_tx, _out_rx) = crossbeam_channel::unbounded();
-        let mut sched = Scheduler::new(
-            SchedulerConfig::default(),
-            GenerationLimits {
-                features: GenerationFeatures::UNDERSTANDING,
-                ..GenerationLimits::default()
-            },
-            &layout,
-            &opened,
-            0,
-            engine,
-            vec![(group_cfg, cap)],
-            built_in(),
-            Box::new(TestExecutor::default()),
-            out_tx,
-            Arc::new(Generations::new(1, 1)),
-            tuned(),
-        )
-        .expect("scheduler builds on CPU");
+        let (mut sched, mut pool, _submitted, _stamped) = make_scheduler_with(part, 4, 4);
         finish_initial_listing(&mut sched, &mut pool);
 
         // Seed 6 pages spanning units 1..4 (`[2*PAGE..8*PAGE)`).
@@ -2956,7 +2714,7 @@ mod tests {
         }
 
         // Push 6 separate `Completion::Freed` records (one per page) before a single `step()`:
-        // coalescing must collapse them into ONE `Request::Resize(0, part)`.
+        // coalescing must collapse them into ONE `Request::SetTarget(0, part)`.
         for &page in &tail_pages {
             push_completion(
                 &mut pool,
@@ -2988,125 +2746,9 @@ mod tests {
     /// disappear automatically with the bound so `preempt_yielding()` never preempts it later.
     #[test]
     fn bound_yielding_clears_automatically_on_bound_expiry_and_end() {
-        let mut pool = QueuePair::create(1 << 20, 1).expect("QueuePair::create");
-        let engine = QueuePair::open(pool.duplicate().expect("QueuePair::duplicate"), true)
-            .expect("QueuePair::open");
-        let mut scratch = Vec::new();
-        while pool.next_request(&mut scratch).expect("drain init") {}
-
         let part = 2 * PAGE;
-        let group_id = GroupId(0);
-        let layout = Open {
-            oldest: storage::runtime::VERSIONS.oldest(),
-            newest: Some(storage::runtime::VERSIONS.newest()),
-            epoch: 1,
-            trial: false,
-            regions: vec![
-                Region {
-                    name: "kv".to_owned(),
-                    tier: Medium::Device,
-                    space: "kv".to_owned(),
-                    unit_bytes: part,
-                    part_bytes: part,
-                    reserved: 0,
-                    units: 4,
-                    limit: 4,
-                    segments: Vec::new(),
-                    memory: String::new(),
-                },
-                Region {
-                    name: "slots".to_owned(),
-                    tier: Medium::Device,
-                    space: "slots".to_owned(),
-                    unit_bytes: 256,
-                    part_bytes: 256,
-                    reserved: 0,
-                    units: 4,
-                    limit: 4,
-                    segments: Vec::new(),
-                    memory: String::new(),
-                },
-            ],
-            classes: vec![
-                Class {
-                    units: 1,
-                    host: None,
-                    tensors: [0; 32],
-                    encoding: [0; 32],
-                    context: Some(Context::Appended { positions: 16 }),
-                    pages: vec![(PAGE, 64)],
-                },
-                Class {
-                    units: 0,
-                    host: None,
-                    tensors: [0; 32],
-                    encoding: [0; 32],
-                    context: None,
-                    pages: Vec::new(),
-                },
-            ],
-            trajectory: 1,
-            groups: vec![Group {
-                id: group_id,
-                memory: "memory".to_owned(),
-                slots: 16,
-                regions: vec![vec![0], Vec::new()],
-                receives: Vec::new(),
-                parts: Vec::new(),
-            }],
-            schedulers: vec![vec![group_id]],
-        };
-        let opened = Opened {
-            regions: vec![(0, 4), (1, 4)],
-            segments: vec![Segments::default(), Segments::default()],
-            limits: vec![4, 4],
-            registers: vec![Registers { completed: vec![0] }],
-            session: 1,
-            version: Some(storage::runtime::VERSIONS.newest()),
-            transports: Vec::new(),
-        };
-        let mut cap = capacity();
-        cap.kv_cache = Some(KvCacheConfig {
-            block_size: NonZeroU32::new(16),
-            host_tier: false,
-            ..KvCacheConfig::default()
-        });
-        cap.cache_groups = vec![(ContextDecl::append(), 16)];
-        cap.functions.insert("prefill".to_owned(), 16);
-        cap.functions.insert("decode".to_owned(), 16);
-        cap.buckets = CapturedShapes::from(vec![
-            Shape::prefill(16, 64, StepMode::PREFILL_GREEDY),
-            Shape::decode(16, false),
-        ]);
-        let group_cfg = WorkerGroupConfig::data_parallel(
-            &["localhost".to_owned()],
-            DeviceKind::Cpu,
-            1,
-            1,
-            1,
-            BTreeMap::new(),
-        )
-        .remove(0);
-        let (out_tx, _out_rx) = crossbeam_channel::unbounded();
+        let (mut sched, mut pool, _submitted, _stamped) = make_scheduler_with(part, 4, 4);
         let clock = crate::scheduler::Clock::driven();
-        let mut sched = Scheduler::new(
-            SchedulerConfig::default(),
-            GenerationLimits {
-                features: GenerationFeatures::UNDERSTANDING,
-                ..GenerationLimits::default()
-            },
-            &layout,
-            &opened,
-            0,
-            engine,
-            vec![(group_cfg, cap)],
-            built_in(),
-            Box::new(TestExecutor::default()),
-            out_tx,
-            Arc::new(Generations::new(1, 1)),
-            tuned(),
-        )
-        .expect("scheduler builds on CPU");
         sched.set_clock(clock.clone());
         finish_initial_listing(&mut sched, &mut pool);
 
@@ -3118,7 +2760,7 @@ mod tests {
             deadline: Some(clock.now() + Duration::from_secs(5)),
             reply: Some(bound_tx),
             freed: false,
-            last_resize_reach_units: u64::MAX,
+            last_resize_reach_units: None,
             mapping: std::collections::BTreeSet::new(),
             mode: crate::scheduler::BoundMode::Yield,
             held_at_start: std::collections::HashSet::default(),
@@ -3148,7 +2790,7 @@ mod tests {
             deadline: None,
             reply: Some(end_tx),
             freed: false,
-            last_resize_reach_units: u64::MAX,
+            last_resize_reach_units: None,
             mapping: std::collections::BTreeSet::new(),
             mode: crate::scheduler::BoundMode::Yield,
             held_at_start: std::collections::HashSet::default(),

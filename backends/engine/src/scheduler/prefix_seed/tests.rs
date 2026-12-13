@@ -88,7 +88,7 @@ fn hybrid_scheduler(
             }),
             pages: vec![(64 * page_scale, 64)],
         },
-        // Class 1: overwritten recurrent GDN state
+        // Class 1: overwritten recurrent state
         Class {
             units: 2,
             host: host_region,
@@ -276,8 +276,8 @@ fn finish_initial_list(
     }
 }
 
-/// End-to-end pure-CPU behavioral test of Class B2-A across a hybrid model (appended KV,
-/// overwritten GDN checkpoint, and `after = 1` MTP):
+/// End-to-end pure-CPU behavioral test of cross-layout shared-prefix seeding across a hybrid
+/// model (appended KV, overwritten recurrent-state checkpoint, and `after = 1` lookahead):
 /// 1. Predecessor holds 2 active requests sharing a 3-block (12-token) prefix + 1 `after`
 ///    token, with appended blocks resident on device and the boundary overwritten snapshot in
 ///    the host tier;
@@ -676,7 +676,7 @@ fn cross_layout_prefix_seed_pins_imports_commits_and_learns_catalogue_including_
     let oldest_class0: Vec<usize> = target
         .blocks
         .catalogue
-        .oldest_unheld(0, 3, |_| 0)
+        .oldest_unheld_skipping(0, 3, |_| 0, |_| false)
         .into_iter()
         .map(|(id, _)| id)
         .collect();
@@ -1547,7 +1547,7 @@ fn pin_shared_prefixes_detaches_owners_when_reply_dropped() {
     );
 }
 
-/// An unrelated in-flight `Listing::Catalogue { seed: false }` must NOT prematurely complete
+/// An unrelated in-flight `Listing::Catalogue { seed: None }` must NOT prematurely complete
 /// `PrefixSeed` while its post-commit `seed: true` catalogue refresh is still pending
 /// (`S2-SCH-004`).
 #[test]
@@ -1611,7 +1611,7 @@ fn prefix_seed_ignores_unrelated_catalogue_list_while_awaiting_seed_list() {
         .expect("seed Commit posted");
 
     // Queue an unrelated non-seed `list_catalogue(false)` (on `Lane::Cold`) BEFORE the commit
-    // finishes so `target.tier.listing` holds `[Catalogue { seed: false }, Catalogue { seed: true }]`
+    // finishes so `target.tier.listing` holds `[Catalogue { seed: None }, Catalogue { seed: Some(_) }]`
     // once the commit triggers `list_catalogue_for_seed()` (on `Lane::Hot`). Match each posted
     // `Request::List` by its submission lane (`Lane::Cold` vs `Lane::Hot`).
     target.list_catalogue(false);
@@ -2937,4 +2937,244 @@ fn pin_from_predecessors_deduplicates_across_sibling_dp_schedulers_and_unpins_re
     });
 
     assert_eq!(*lock(&final_unpin_0), vec![OwnerId(8001)]);
+}
+
+/// When the newest predecessor epoch yields pinned prefixes that the target rejects as
+/// incompatible (`committed_blocks == 0`), `seed_from_predecessors` must unpin that predecessor
+/// and fall through to earlier compatible predecessor epochs until one commits blocks.
+#[test]
+fn seed_from_predecessors_falls_through_when_newest_predecessor_is_rejected() {
+    let make_prefix = |owner: u64, pred_session: u32| PinnedSharedPrefix {
+        pred_session,
+        pred_owner: OwnerId(owner),
+        pred_lend_root: [0x11; 32],
+        pred_numerics: Numerics(Key([0x41; 32])),
+        block_size: 4,
+        contexts: vec![0],
+        overwritten: Vec::new(),
+        decls: Vec::new(),
+        prompt_prefix: vec![1; 4],
+        isolation_key: None,
+        adapter: 0,
+        blocks: 1,
+        tables: vec![(0, 0, 1)],
+        covered_owners: Vec::new(),
+    };
+
+    let (pred_new_tx, pred_new_rx) = unbounded::<Message>();
+    let (pred_old_tx, pred_old_rx) = unbounded::<Message>();
+    let (tgt_tx, tgt_rx) = unbounded::<Message>();
+
+    let new_unpinned = Arc::new(Mutex::new(Vec::<OwnerId>::new()));
+    let old_unpinned = Arc::new(Mutex::new(Vec::<OwnerId>::new()));
+    let new_unpinned_bg = Arc::clone(&new_unpinned);
+    let old_unpinned_bg = Arc::clone(&old_unpinned);
+    let p_new = make_prefix(7001, 10);
+    let p_old = make_prefix(7002, 20);
+
+    let summary = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            while let Ok(msg) = pred_new_rx.recv() {
+                match msg {
+                    Message::PinSharedPrefixes(reply) => {
+                        let _ = reply.send(vec![p_new.clone()]);
+                    }
+                    Message::UnpinSharedPrefixes(owners) => {
+                        lock(&new_unpinned_bg).extend(owners);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        scope.spawn(move || {
+            while let Ok(msg) = pred_old_rx.recv() {
+                match msg {
+                    Message::PinSharedPrefixes(reply) => {
+                        let _ = reply.send(vec![p_old.clone()]);
+                    }
+                    Message::UnpinSharedPrefixes(owners) => {
+                        lock(&old_unpinned_bg).extend(owners);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        scope.spawn(move || {
+            while let Ok(msg) = tgt_rx.recv() {
+                if let Message::SeedSharedPrefixes(prefixes, reply) = msg {
+                    if prefixes[0].pred_session == 10 {
+                        // Reject newest predecessor (incompatible layout/numerics).
+                        let _ = reply.send(SeedSummary::default());
+                    } else {
+                        let _ = reply.send(SeedSummary {
+                            prefixes: 1,
+                            imported_blocks: 2,
+                            committed_blocks: 2,
+                            elapsed_ms: 1,
+                        });
+                        break;
+                    }
+                }
+            }
+        });
+
+        let predecessors = [(5, vec![pred_new_tx]), (4, vec![pred_old_tx])];
+        seed_from_predecessors("dep-fallthrough", 6, &predecessors, &[tgt_tx])
+    });
+
+    assert_eq!(summary.prefixes, 1);
+    assert_eq!(summary.committed_blocks, 2);
+    assert_eq!(*lock(&new_unpinned), vec![OwnerId(7001)]);
+    assert_eq!(*lock(&old_unpinned), vec![OwnerId(7002)]);
+}
+
+/// A stale `Listing::Catalogue { seed: Some(old_id) }` left in flight when an earlier
+/// `SeedSharedPrefixes` was aborted must NOT complete a newer `SeedSharedPrefixes` waiting for
+/// its own catalogue listing.
+#[test]
+fn stale_aborted_seed_listing_cannot_complete_newer_seed() {
+    let (mut target, mut pool, stamped) = hybrid_scheduler(2, 2, 0x32, 0x41, 2, false, true);
+    target.groups[0].capacity.slots = 16;
+    finish_initial_list(&mut target, &mut pool, Vec::new());
+
+    let prompt: Vec<u32> = (10..15).collect();
+    let decls = target.serving.contexts().decls().to_vec();
+    let prefix = PinnedSharedPrefix {
+        pred_session: 1,
+        pred_owner: OwnerId(500),
+        pred_lend_root: [0xAA; 32],
+        pred_numerics: target.policy.numerics,
+        block_size: 4,
+        contexts: target.arenas.contexts.clone(),
+        overwritten: target.arenas.overwritten.clone(),
+        decls,
+        prompt_prefix: prompt,
+        isolation_key: None,
+        adapter: 0,
+        blocks: 1,
+        tables: vec![(0, 0, 1)],
+        covered_owners: Vec::new(),
+    };
+
+    // Drive seed #1 all the way until it emits its post-commit `Request::List`, then abort it
+    // by starting seed #2 BEFORE answering seed #1's `List`.
+    let (tx1, rx1) = unbounded();
+    target.apply(Message::SeedSharedPrefixes(vec![prefix.clone()], tx1));
+    let mut seed1_list_id = None;
+    let mut slot = 1u32;
+    for _ in 0..16 {
+        target.step();
+        let stamped_reqs = take_stamped(&stamped);
+        if !stamped_reqs.is_empty() {
+            target.apply(Message::Submit(stamped_reqs));
+            target.step();
+        }
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                PoolRequest::Attach { .. } => {
+                    push_completion(&mut pool, id, Completion::Attached { slot });
+                    slot += 1;
+                }
+                PoolRequest::Import { .. } => {
+                    push_completion(&mut pool, id, Completion::Imported { pages: Vec::new() });
+                }
+                PoolRequest::Commit { .. } => {
+                    push_completion(&mut pool, id, Completion::Committed);
+                }
+                PoolRequest::Detach { .. } => {
+                    push_completion(&mut pool, id, Completion::Done);
+                }
+                PoolRequest::List => {
+                    seed1_list_id = Some(id);
+                }
+                _ => {}
+            }
+        }
+        if seed1_list_id.is_some() {
+            break;
+        }
+    }
+    let stale_list_id = seed1_list_id.expect("seed #1 submitted its post-commit List");
+
+    // Start seed #2, aborting seed #1 while seed #1's `List` is still unanswered on `Lane::Hot`.
+    let (tx2, rx2) = unbounded();
+    target.apply(Message::SeedSharedPrefixes(vec![prefix], tx2));
+    assert!(rx1.try_recv().is_ok(), "seed #1 replies on abort");
+
+    // Answering seed #1's stale `List` (`seed: Some(1)`) unblocks `Lane::Hot` and invokes
+    // `on_prefix_seed_listed(1)` while seed #2 (`seed_id = 2`) is active; it MUST NOT complete
+    // or corrupt seed #2.
+    push_completion(
+        &mut pool,
+        stale_list_id,
+        Completion::Listing { keys: Vec::new() },
+    );
+    target.step();
+    assert!(
+        rx2.try_recv().is_err(),
+        "stale List from aborted seed #1 must not complete active seed #2"
+    );
+
+    // Drive seed #2 through Attach -> Import -> Commit -> Detach until it queues its own `List`.
+    let mut seed2_list_id = None;
+    for _ in 0..16 {
+        target.step();
+        let stamped_reqs = take_stamped(&stamped);
+        if !stamped_reqs.is_empty() {
+            target.apply(Message::Submit(stamped_reqs));
+            target.step();
+        }
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                PoolRequest::Attach { .. } => {
+                    push_completion(&mut pool, id, Completion::Attached { slot });
+                    slot += 1;
+                }
+                PoolRequest::Import { .. } => {
+                    push_completion(&mut pool, id, Completion::Imported { pages: Vec::new() });
+                }
+                PoolRequest::Commit { .. } => {
+                    push_completion(&mut pool, id, Completion::Committed);
+                }
+                PoolRequest::Detach { .. } => {
+                    push_completion(&mut pool, id, Completion::Done);
+                }
+                PoolRequest::List => {
+                    seed2_list_id = Some(id);
+                }
+                _ => {}
+            }
+        }
+        if seed2_list_id.is_some() {
+            break;
+        }
+    }
+    let fresh_list_id = seed2_list_id.expect("seed #2 submitted its post-commit List");
+    assert!(
+        rx2.try_recv().is_err(),
+        "seed #2 must remain pending until its own List completes"
+    );
+
+    // Also verify directly that a late stale seed-id callback arriving while seed #2 is in
+    // `awaiting_lists == Some(1)` is ignored.
+    target.on_prefix_seed_listed(1);
+    assert!(
+        rx2.try_recv().is_err(),
+        "mismatched seed_id callback must not decrement active seed #2 awaiting_lists"
+    );
+
+    // Answering seed #2's own `List` completes seed #2 cleanly.
+    push_completion(
+        &mut pool,
+        fresh_list_id,
+        Completion::Listing { keys: Vec::new() },
+    );
+    target.step();
+    let summary = rx2
+        .try_recv()
+        .expect("seed #2 must complete once its own List finishes");
+    assert_eq!(summary.prefixes, 1);
+    assert_eq!(summary.committed_blocks, 1);
 }

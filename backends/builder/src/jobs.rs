@@ -83,19 +83,13 @@ impl SlotWake {
     }
 
     fn generation(&self) -> u64 {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .0
+        service::lock(&self.state).0
     }
 
     /// Registers `write_fd` if generation still equals `seen`, returning `true` when registered
     /// (caller should enter `poll`) or `false` if a release already occurred since `seen`.
     fn register_if_unchanged(&self, seen: u64, write_fd: RawFd) -> bool {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = service::lock(&self.state);
         if state.0 != seen {
             return false;
         }
@@ -104,20 +98,14 @@ impl SlotWake {
     }
 
     fn unregister(&self, write_fd: RawFd) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = service::lock(&self.state);
         if let Some(pos) = state.1.iter().position(|&fd| fd == write_fd) {
             state.1.swap_remove(pos);
         }
     }
 
     fn notify_all(&self) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = service::lock(&self.state);
         state.0 = state.0.wrapping_add(1);
         let byte = 1_u8;
         for &fd in &state.1 {
@@ -141,12 +129,17 @@ fn wakeup_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
 
 /// Opens a Linux `inotify` descriptor watching `slots` for cross-process lock file closes
 /// (`IN_CLOSE_WRITE | IN_DELETE`), waking waiters immediately when another process releases a slot.
-fn watch_slots_dir(slots: &Path) -> Option<OwnedFd> {
-    let c_path = CString::new(slots.as_os_str().as_bytes()).ok()?;
+fn watch_slots_dir(slots: &Path) -> std::io::Result<OwnedFd> {
+    let c_path = CString::new(slots.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "slots directory path holds a NUL byte",
+        )
+    })?;
     // SAFETY: `inotify_init1` creates a fresh non-blocking close-on-exec descriptor.
     let raw = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
     if raw < 0 {
-        return None;
+        return Err(std::io::Error::last_os_error());
     }
     // SAFETY: `raw` is exclusively owned here.
     let fd = unsafe { OwnedFd::from_raw_fd(raw) };
@@ -158,7 +151,10 @@ fn watch_slots_dir(slots: &Path) -> Option<OwnedFd> {
             libc::IN_CLOSE_WRITE | libc::IN_DELETE,
         )
     };
-    (wd >= 0).then_some(fd)
+    if wd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(fd)
 }
 
 fn drain_nonblocking(fd: RawFd) {
@@ -440,18 +436,20 @@ impl Jobs {
         target: Target,
         device: String,
     ) -> Result<Self> {
-        let toolchains = match (&environment, cache.toolchain()) {
-            (Ok((_, toolchain)), _) => toolchain.identities().clone(),
-            (Err(_), Some(recorded)) => recorded,
-            (Err(error), None) => {
-                return Err(Error::Toolchain {
-                    kind: None,
-                    message: format!(
-                        "{error}, and no read-only root of the cache records the toolchain its \
-                         modules were compiled with"
-                    ),
-                });
-            }
+        let toolchains = match &environment {
+            Ok((_, toolchain)) => toolchain.identities().clone(),
+            Err(error) => match cache.toolchain()? {
+                Some(recorded) => recorded,
+                None => {
+                    return Err(Error::Toolchain {
+                        kind: None,
+                        message: format!(
+                            "{error}, and no read-only root of the cache records the toolchain its \
+                             modules were compiled with"
+                        ),
+                    });
+                }
+            },
         };
         if let Ok((_, described)) = &environment {
             cache.record_toolchain(described.identities())?;
@@ -613,18 +611,13 @@ impl Jobs {
                         if result.is_err() {
                             failed.store(true, Ordering::Release);
                         }
-                        outcomes
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)[slot] =
-                            Some(result);
+                        service::lock(&outcomes)[slot] = Some(result);
                     }
                 });
             }
         });
 
-        let outcomes = outcomes
-            .into_inner()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let outcomes = std::mem::take(&mut *service::lock(&outcomes));
         let mut first_error: Option<Error> = None;
         for (slot, outcome) in outcomes.into_iter().enumerate() {
             match outcome {
@@ -683,7 +676,7 @@ impl Jobs {
         })?;
         toolchain.require(kind)?;
 
-        let _held = self.cache.hold(&request.key)?;
+        let _held = self.cache.hold_cancellable(&request.key, cancel)?;
         if cancel.is_some_and(Cancellation::is_cancelled) {
             return Err(Error::Cancelled);
         }
@@ -738,13 +731,17 @@ impl Jobs {
             // cache seals exactly what is there now.
             let record = BuildRecord {
                 source: format!("{kind} {}", request.source.name()),
-                constants: constants(&request.constants),
+                constants: serde_json::Value::Object(constants(&request.constants)?),
                 target: self.build.target.clone(),
                 device: self.build.device.clone(),
                 toolchain: self.build.toolchains.for_kind(kind).to_owned(),
             };
             let published = self.cache.publish(&request.key, &staged, &record);
-            if published.is_err() {
+            if published.is_ok() {
+                // Remove compile logs once the module publishes so `.logs/` does not grow
+                // unboundedly on shared cache roots; failed compiles keep their log for diagnosis.
+                let _ = std::fs::remove_file(self.cache.log(&request.key));
+            } else {
                 remove_tree(&staged);
             }
             published
@@ -781,10 +778,7 @@ impl Jobs {
             key: request.key.as_str(),
             module: request.source.module(),
             kernel: request.source.kernel(),
-            fields: match constants(&request.constants) {
-                serde_json::Value::Object(fields) => fields,
-                _ => serde_json::Map::new(),
-            },
+            fields: constants(&request.constants)?,
             package: workspace,
             output,
             target: serde_json::Value::Object(target),
@@ -970,19 +964,26 @@ fn concurrency_budget(
     (budget, workers, per_job_jobs)
 }
 
+/// Relative compile-cost tier for longest-processing-time (LPT) scheduling, derived from
+/// toolchain kind and single- vs multi-file CUDA source structure.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ScheduleTier {
+    Triton,
+    SingleFileCuda,
+    CuteDsl,
+    MultiFileCuda,
+}
+
 /// Longest-processing-time (LPT) scheduling priority for a compile request: heavier toolchains
-/// and multi-TU custom builds (`build.py`, CuTe DSL, multi-file CUDA) launch ahead of short
-/// kernels so heavy compiles start at `t = 0` instead of delaying the makespan into a second wave.
-fn schedule_weight(request: &Request) -> (u8, usize, usize) {
+/// and multi-file CUDA builds launch ahead of short kernels so heavy compiles start at `t = 0`
+/// instead of delaying the makespan into a second wave.
+fn schedule_weight(request: &Request) -> (ScheduleTier, usize, usize) {
     let files = request.source.files();
-    let has_build_script = files
-        .iter()
-        .any(|file| file.path.ends_with("/build.py") || file.path == "build.py");
     let tier = match Kind::of(&request.source) {
-        Kind::Nvcc if has_build_script => 4,
-        Kind::CuteDsl => 3,
-        Kind::Nvcc => 2,
-        Kind::Triton => 1,
+        Kind::Nvcc if files.len() > 1 => ScheduleTier::MultiFileCuda,
+        Kind::CuteDsl => ScheduleTier::CuteDsl,
+        Kind::Nvcc => ScheduleTier::SingleFileCuda,
+        Kind::Triton => ScheduleTier::Triton,
     };
     let bytes: usize = files.iter().map(|file| file.text.len()).sum();
     (tier, files.len(), bytes)
@@ -1005,12 +1006,15 @@ fn remove_tree(directory: &Path) {
     let _ = crate::seal::remove_tree(directory);
 }
 
-/// Reads the last 40 lines of a compile job's log file.
+/// Number of trailing log lines included in failed compile-job error summaries.
+const FAILED_JOB_LOG_TAIL_LINES: usize = 40;
+
+/// Reads the trailing lines of a failed compile job's log file for error diagnostics.
 fn log_tail(log_path: &Path) -> String {
     let text = std::fs::read_to_string(log_path).unwrap_or_default();
     text.lines()
         .rev()
-        .take(40)
+        .take(FAILED_JOB_LOG_TAIL_LINES)
         .collect::<Vec<_>>()
         .into_iter()
         .rev()
@@ -1080,8 +1084,8 @@ fn with_slot<T>(
     ensure_slot_files(slots, max_slots)?;
 
     let (pipe_read, pipe_write) = wakeup_pipe().map_err(|error| Error::io(slots, error))?;
-    let inotify = watch_slots_dir(slots);
-    let mut fallback_slot: usize = 0;
+    let inotify = watch_slots_dir(slots).map_err(|error| Error::io(slots, error))?;
+    let mut low_memory_since: Option<Instant> = None;
 
     let (lock_file, write_sentinel) = loop {
         if cancel.is_some_and(Cancellation::is_cancelled) {
@@ -1089,12 +1093,30 @@ fn with_slot<T>(
         }
         let seen = wake.generation();
         drain_nonblocking(pipe_read.as_raw_fd());
-        if let Some(ref inotify_fd) = inotify {
-            drain_nonblocking(inotify_fd.as_raw_fd());
-        }
+        drain_nonblocking(inotify.as_raw_fd());
 
         let available = read_memory();
         let low_memory = available.is_some_and(|bytes| bytes < needed);
+        if low_memory {
+            let since = *low_memory_since.get_or_insert_with(Instant::now);
+            let elapsed = since.elapsed();
+            if elapsed >= memory_wait {
+                return Err(Error::io(
+                    slots,
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!(
+                            "host available memory ({} bytes) remained below required {needed} \
+                             bytes for {:.2}s",
+                            available.unwrap_or(0),
+                            elapsed.as_secs_f64(),
+                        ),
+                    ),
+                ));
+            }
+        } else {
+            low_memory_since = None;
+        }
         // Fail closed when host memory cannot be measured: serialize all compilations through
         // slot 0 rather than admitting parallel jobs with an unknown memory floor.
         let limit = match available {
@@ -1127,27 +1149,6 @@ fn with_slot<T>(
             break pair;
         }
 
-        if !low_memory && inotify.is_none() && cancel.is_none() {
-            // Without `inotify` (and with no caller cancellation handle), cross-process slot
-            // releases cannot write our intra-process self-pipe: block directly in the kernel via
-            // `flock` on one slot instead of hanging forever on `pipe_read`, then re-check host
-            // memory before proceeding.
-            let index = fallback_slot % limit;
-            fallback_slot = fallback_slot.wrapping_add(1);
-            let path = slots.join(format!("{index}.lock"));
-            let file = open_slot_readonly(&path).map_err(|error| Error::io(&path, error))?;
-            file.lock().map_err(|error| Error::io(&path, error))?;
-            if read_memory().is_some_and(|bytes| bytes < needed) {
-                drop(file);
-                continue;
-            }
-            let sentinel = OpenOptions::new()
-                .write(true)
-                .open(&path)
-                .map_err(|error| Error::io(&path, error))?;
-            break (file, sentinel);
-        }
-
         if !wake.register_if_unchanged(seen, pipe_write.as_raw_fd()) {
             continue;
         }
@@ -1167,26 +1168,16 @@ fn with_slot<T>(
         let mut nfds: libc::nfds_t = 0;
         fds[nfds as usize].fd = pipe_read.as_raw_fd();
         nfds += 1;
-        if let Some(ref inotify_fd) = inotify {
-            fds[nfds as usize].fd = inotify_fd.as_raw_fd();
-            nfds += 1;
-        }
+        fds[nfds as usize].fd = inotify.as_raw_fd();
+        nfds += 1;
         if let Some(cancel) = cancel {
             fds[nfds as usize] = cancel.poll_fd();
             nfds += 1;
         }
         // Block indefinitely on intra-process + cross-process slot release (and caller cancel)
-        // events when waiting for a compile slot; bound the wait by `memory_wait` when blocked on
-        // external memory pressure or without `inotify` under cancellation. Retry `EINTR` in place
-        // so unrelated process signals (`SIGCHLD` from sibling children) never trigger spurious
-        // probes.
-        let wait_deadline = if low_memory {
-            Some(Instant::now() + memory_wait)
-        } else if inotify.is_none() {
-            Some(Instant::now() + Duration::from_millis(50))
-        } else {
-            None
-        };
+        // events when waiting for a compile slot; bound total low-memory wait to `since +
+        // memory_wait` so persistent memory scarcity returns an error instead of looping forever.
+        let wait_deadline = low_memory_since.map(|since| since + memory_wait);
         loop {
             if cancel.is_some_and(Cancellation::is_cancelled) {
                 return Err(Error::Cancelled);
@@ -1227,16 +1218,23 @@ fn with_slot<T>(
     }
 }
 
-/// The constants as the compile request states them: an object by name.
-fn constants(constants: &[Constant<String>]) -> serde_json::Value {
+/// The constants as the compile request states them: a JSON object map by name.
+///
+/// # Errors
+///
+/// [`Error::Constants`] when a constant cannot be represented in JSON (for example, a non-finite
+/// float), rather than silently substituting `null`.
+fn constants(constants: &[Constant<String>]) -> Result<serde_json::Map<String, serde_json::Value>> {
     let mut fields = serde_json::Map::new();
     for (name, value) in constants {
-        fields.insert(
-            name.clone(),
-            serde_json::to_value(JsonValue(value)).unwrap_or(serde_json::Value::Null),
-        );
+        let encoded = serde_json::to_value(JsonValue(value)).map_err(|error| {
+            Error::Constants(format!(
+                "constant `{name}` cannot be encoded as JSON: {error}"
+            ))
+        })?;
+        fields.insert(name.clone(), encoded);
     }
-    serde_json::Value::Object(fields)
+    Ok(fields)
 }
 
 #[cfg(test)]
@@ -1549,6 +1547,48 @@ mod tests {
 
         let observed = handle.join().unwrap();
         assert_eq!(observed, 2048);
+    }
+
+    #[test]
+    fn low_memory_times_out_when_memory_stays_below_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let wake = SlotWake::new();
+        let started = Instant::now();
+        let err = with_slot(
+            SlotBudget {
+                slots: dir.path(),
+                max_jobs: 2,
+                needed: 1024,
+                wake: &wake,
+                memory_wait: Duration::from_millis(80),
+            },
+            None,
+            || Some(512),
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::Io { ref source, .. } if source.kind() == std::io::ErrorKind::TimedOut
+            ),
+            "expected timed-out Io error, got {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "low-memory wait took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn constants_refuses_non_finite_float_instead_of_emitting_null() {
+        let bad = vec![(
+            "NAN_CONST".to_owned(),
+            hlse::compute::Value::Float(f64::NAN),
+        )];
+        let err = super::constants(&bad).unwrap_err();
+        assert!(matches!(err, Error::Constants(_)), "got {err:?}");
     }
 
     /// Toolchain confinement: paths escaping the workspace (`..`, absolute, NUL, or symlinks) are
