@@ -1148,9 +1148,17 @@ impl Server {
                 ranges,
                 transport,
                 reader,
+                fabric_only,
             } => {
                 Self::peer_of(role, deployment)?;
-                self.expose(id, request_id, deployment, ranges, *transport, *reader)
+                self.expose(
+                    (id, request_id),
+                    deployment,
+                    ranges,
+                    *transport,
+                    *reader,
+                    *fabric_only,
+                )
             }
             Request::Unexpose { exposure, reader } => {
                 let Role::Peer { deployment } = role else {

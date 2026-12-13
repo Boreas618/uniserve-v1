@@ -995,12 +995,12 @@ impl Server {
     /// request then waits for the places ([`Server::begin_exposure`]).
     pub(super) fn expose(
         &mut self,
-        peer: ClientId,
-        request: u64,
+        (peer, request): (ClientId, u64),
         deployment: &str,
         ranges: &[Extent],
         transport: hlse::kv::Transport,
         reader: Option<PeerReader>,
+        fabric_only: bool,
     ) -> Result<Handling, (ErrorKind, String)> {
         if let Some(reader) = reader
             && self
@@ -1023,6 +1023,7 @@ impl Server {
         let mut exposed = Vec::with_capacity(ranges.len());
         let mut bytes = Vec::with_capacity(ranges.len());
         let mut fabric = Vec::with_capacity(ranges.len());
+        let mut ends = Vec::with_capacity(ranges.len());
         let mut needed = BTreeMap::new();
         let mut cache = ResolveCache::new(self, deployment);
         for range in ranges {
@@ -1050,16 +1051,27 @@ impl Server {
             let end = first + range.bytes;
             // A storage's creator may have recorded its fabric handle, which a reader of the
             // same fabric prefers to a READ.
-            fabric.push(match &mapping.allocation {
-                Allocation::Storage { storage } => self.store.storage(storage).and_then(|entry| {
-                    entry.record.fabric.map(|handle| FabricExport {
-                        handle,
-                        bytes: entry.record.bytes,
-                        offset: first,
-                    })
-                }),
-                _ => None,
-            });
+            let (export, link_end) = match &mapping.allocation {
+                Allocation::Storage { storage } => match self.store.storage(storage) {
+                    Some(entry) => (
+                        entry.record.fabric.map(|handle| FabricExport {
+                            handle,
+                            bytes: entry.record.bytes,
+                            offset: first,
+                        }),
+                        match entry.record.location {
+                            ::storage::protocol::Location::Device { gpu } => {
+                                LinkEnd::Device { gpu }
+                            }
+                            ::storage::protocol::Location::Host { .. } => LinkEnd::Host,
+                        },
+                    ),
+                    None => (None, LinkEnd::Host),
+                },
+                _ => (None, LinkEnd::Host),
+            };
+            fabric.push(export);
+            ends.push(link_end);
             exposed.push(Exposed {
                 allocation: mapping.allocation.clone(),
                 offset: first,
@@ -1074,6 +1086,35 @@ impl Server {
             return Err(invalid(
                 "an exposed range holds blocks of a lend whose borrow is being revoked",
             ));
+        }
+        // When the peer intends to read every exposed range over the NVLink fabric and every
+        // range exports a fabric handle, answer immediately without allocating any RDMA bounce
+        // buffer, pinning TransferContext, or sending `Event::Register` to the Transfer Server.
+        if fabric_only && fabric.iter().all(Option::is_some) {
+            let regions: Vec<Registration> = exposed
+                .iter()
+                .zip(ends)
+                .zip(&fabric)
+                .map(|((item, end), export)| Registration {
+                    end,
+                    key: 0,
+                    address: 0,
+                    bytes: item.bytes,
+                    fabric: *export,
+                })
+                .collect();
+            let reply = self.transfers.exposures.expose_fabric_only(
+                Exposure {
+                    client: peer,
+                    request,
+                    deployment: deployment.to_owned(),
+                    ranges: bytes,
+                    fabric,
+                    reader,
+                },
+                regions,
+            );
+            return Ok(Handling::Response(reply, Vec::new()));
         }
         if let Some(cap) = self.settings.server.peer_staging_bytes {
             let staged = self.transfers.exposures.staged_bytes(peer);

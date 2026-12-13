@@ -25,7 +25,7 @@ use std::os::fd::OwnedFd;
 
 use ::storage::protocol::{
     Allocation, ErrorKind, Event, FabricHandle, Location, Priority, Region, Response, Role, Rounds,
-    Span, StorageRecord, TaskStatus, TensorRecord,
+    Span, StorageRecord, TaskFailure, TaskStatus, TensorRecord,
 };
 use hlse_core::device_storage::{Derive, Done, Refusal, TensorId};
 
@@ -44,6 +44,41 @@ fn remote_wave_bytes(peer_staging_bytes: Option<u64>, concurrent: usize) -> Opti
     let shares = u64::try_from(concurrent.max(1)).unwrap_or(u64::MAX);
     let raw = cap / shares;
     Some((raw / align).max(1) * align)
+}
+
+/// Largest total page-aligned remote staging footprint targeting any single `(endpoint, transport)`
+/// peer group inside `wave` (`0` when `wave` has no remote spans).
+fn max_remote_endpoint_bytes(wave: &[(u32, Span)]) -> u64 {
+    let mut by_peer: BTreeMap<(&str, hlse::kv::Transport), u64> = BTreeMap::new();
+    for (_, span) in wave {
+        if let Region::Remote {
+            endpoint,
+            transport,
+            ..
+        } = &span.source
+        {
+            let footprint = remote_footprint(span);
+            by_peer
+                .entry((endpoint.as_str(), *transport))
+                .and_modify(|total| *total = total.saturating_add(footprint))
+                .or_insert(footprint);
+        }
+    }
+    by_peer.into_values().max().unwrap_or(0)
+}
+
+/// Halves the remote staging wave budget strictly below `min(current_budget, wave_remote_bytes)`,
+/// aligned down to [`crate::transfer::staging::alignment`]. Returns `None` once the budget has
+/// already reached a single hardware page (`alignment()`) and cannot be split further.
+fn halve_wave_budget(current_budget: Option<u64>, wave_remote_bytes: u64) -> Option<u64> {
+    let align = crate::transfer::staging::alignment();
+    let ceiling = current_budget.map_or(wave_remote_bytes, |limit| limit.min(wave_remote_bytes));
+    if ceiling <= align {
+        return None;
+    }
+    let halved = (ceiling / 2 / align).max(1) * align;
+    debug_assert!(halved < ceiling);
+    Some(halved)
 }
 
 /// The derivations under way.
@@ -81,6 +116,12 @@ struct Deriving {
     /// The spans with the round of each, until the storages exist; then the waves still to
     /// submit after the current one completes ([`remote_waves`]).
     waves: VecDeque<Vec<(u32, Span)>>,
+    /// The wave currently executing in the Transfer Server, retained so an `ErrorKind::Resource`
+    /// refusal from a peer's staging quota can halve the wave budget and re-split remaining spans.
+    in_flight_wave: Vec<(u32, Span)>,
+    /// Active per-wave remote staging budget in bytes (`Some` when configured via
+    /// `peer_staging_bytes` or narrowed adaptively after a peer `ErrorKind::Resource` refusal).
+    wave_budget: Option<u64>,
     /// The storages the Transfer Server has yet to create, and the first reason one was not.
     allocating: usize,
     failure: Option<String>,
@@ -421,6 +462,8 @@ impl Server {
                     .into_iter()
                     .zip(spans.iter().cloned())
                     .collect()]),
+                in_flight_wave: Vec::new(),
+                wave_budget: None,
                 failure: None,
                 observed: BTreeMap::new(),
                 copying: false,
@@ -524,7 +567,9 @@ impl Server {
             return;
         };
         deriving.allocated = Some(std::time::Instant::now());
-        // Split remote spans into waves only when an explicit `peer_staging_bytes` cap is set.
+        deriving.wave_budget = wave_bytes;
+        // Split remote spans into waves only when an explicit `peer_staging_bytes` cap is set;
+        // when unset, start in one wave and adaptively halve on peer `ErrorKind::Resource`.
         let spans = deriving.waves.pop_front().unwrap_or_default();
         deriving.waves = match wave_bytes {
             Some(limit) => VecDeque::from(remote_waves(&spans, limit)),
@@ -562,7 +607,7 @@ impl Server {
         };
         let wave = deriving.waves.pop_front().unwrap_or_default();
         let rounds: Rounds = wave.iter().map(|(round, _)| *round).collect();
-        let spans: Vec<Span> = wave.into_iter().map(|(_, span)| span).collect();
+        let spans: Vec<Span> = wave.iter().map(|(_, span)| span.clone()).collect();
         let targets: Vec<(Region, StorageId)> = deriving
             .targets
             .iter()
@@ -580,6 +625,7 @@ impl Server {
             )
             .map_err(|(_, message)| message)?;
         if let Some(deriving) = self.derives.active.get_mut(&tag) {
+            deriving.in_flight_wave = wave;
             deriving.copying = true;
         }
         Ok(task)
@@ -594,13 +640,60 @@ impl Server {
     }
 
     /// The Transfer Server's task of derivation `tag` ended as `end`: the next wave starts once
-    /// one completed, and the derivation ends after the last or at a failure.
+    /// one completed, a peer `ErrorKind::Resource` refusal adaptively halves the remote wave
+    /// budget down to `staging::alignment()` and retries the remaining spans, and the derivation
+    /// ends after the last wave or at any terminal failure.
     pub(super) fn derived(&mut self, tag: u64, end: &TaskStatus) {
         let Some(deriving) = self.derives.active.get_mut(&tag) else {
             return;
         };
         if !std::mem::replace(&mut deriving.copying, false) {
             return;
+        }
+        let in_flight = std::mem::take(&mut deriving.in_flight_wave);
+        if !self.connections.clients.contains_key(&deriving.client) {
+            self.end_derive(
+                tag,
+                Some("the worker disconnected during derivation".to_owned()),
+            );
+            return;
+        }
+        if matches!(
+            end,
+            TaskStatus::Failed {
+                failure: TaskFailure::Refused {
+                    kind: ErrorKind::Resource
+                },
+                ..
+            }
+        ) {
+            let max_remote = max_remote_endpoint_bytes(&in_flight);
+            if let Some(next_limit) = halve_wave_budget(deriving.wave_budget, max_remote) {
+                deriving.wave_budget = Some(next_limit);
+                let mut remaining = in_flight;
+                for wave in deriving.waves.drain(..) {
+                    remaining.extend(wave);
+                }
+                deriving.waves = VecDeque::from(remote_waves(&remaining, next_limit));
+                let waves = deriving.waves.len();
+                tracing::info!(
+                    tag,
+                    previous_remote_bytes = max_remote,
+                    next_wave_bytes = next_limit,
+                    waves,
+                    "halving remote derivation wave budget after peer staging resource refusal"
+                );
+                match self.submit_wave(tag) {
+                    Ok(task) => tracing::debug!(
+                        task,
+                        next_wave_bytes = next_limit,
+                        waves,
+                        "re-submitted halved remote derivation wave"
+                    ),
+                    Err(message) => self.end_derive(tag, Some(message)),
+                }
+                return;
+            }
         }
         let failure = match end {
             TaskStatus::Complete => None,
@@ -609,13 +702,6 @@ impl Server {
                 Some(message.clone())
             }
         };
-        if !self.connections.clients.contains_key(&deriving.client) {
-            self.end_derive(
-                tag,
-                Some("the worker disconnected during derivation".to_owned()),
-            );
-            return;
-        }
         if failure.is_some() || deriving.waves.is_empty() {
             self.end_derive(tag, failure);
             return;
@@ -1022,5 +1108,55 @@ mod tests {
         assert_eq!(waves.len(), 1);
         let rounds: Vec<u32> = waves[0].iter().map(|(round, _)| *round).collect();
         assert_eq!(rounds, [0, 1]);
+    }
+
+    #[test]
+    fn halve_wave_budget_monotonically_converges_to_alignment_without_magic_constants() {
+        let align = crate::transfer::staging::alignment();
+        // Zero remote bytes (local-only wave) or already at a single page cannot split further.
+        assert_eq!(halve_wave_budget(None, 0), None);
+        assert_eq!(halve_wave_budget(None, align), None);
+        assert_eq!(halve_wave_budget(Some(align), align * 8), None);
+
+        // Strictly monotonic halving down to `align` from an unbounded multi-page wave.
+        let mut budget = None;
+        let mut cur = align * 16;
+        let mut steps = Vec::new();
+        while let Some(next) = halve_wave_budget(budget, cur) {
+            assert!(next < cur);
+            assert_eq!(next % align, 0);
+            steps.push(next);
+            budget = Some(next);
+            cur = next;
+        }
+        assert_eq!(steps, vec![align * 8, align * 4, align * 2, align]);
+
+        // Odd multiple above `align` still strictly decreases down to `align`.
+        assert_eq!(halve_wave_budget(None, align * 3), Some(align));
+
+        // Multi-endpoint wave reports the largest single `(endpoint, transport)` footprint.
+        let make_remote = |endpoint: &str, bytes: u64| Span {
+            source: Region::Remote {
+                endpoint: endpoint.to_owned(),
+                region: Box::new(Region::Tensor {
+                    key: Key([1; 32]),
+                    at: Some(Location::Device { gpu: [2; 16] }),
+                }),
+                transport: hlse::kv::Transport::Nixl,
+            },
+            source_offset: 0,
+            destination: target_region(),
+            destination_offset: 0,
+            bytes,
+            rows: 1,
+            source_pitch: bytes,
+            destination_pitch: bytes,
+        };
+        let wave = vec![
+            (0, make_remote("10.0.0.1:41001", align * 3)),
+            (0, make_remote("10.0.0.1:41001", align * 5)),
+            (0, make_remote("10.0.0.2:41001", align * 4)),
+        ];
+        assert_eq!(max_remote_endpoint_bytes(&wave), align * 8);
     }
 }

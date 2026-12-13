@@ -9287,6 +9287,7 @@ fn peer_exposure_staging_and_context_release_converge_across_completion_abort_an
                     ranges: vec![extent.clone()],
                     transport: hlse::kv::Transport::Nixl,
                     reader: None,
+                    fabric_only: false,
                 },
                 &[],
             )
@@ -9331,6 +9332,7 @@ fn peer_exposure_staging_and_context_release_converge_across_completion_abort_an
                     ranges: vec![extent.clone()],
                     transport: hlse::kv::Transport::Nixl,
                     reader: None,
+                    fabric_only: false,
                 },
                 &[],
             )
@@ -9371,6 +9373,7 @@ fn peer_exposure_staging_and_context_release_converge_across_completion_abort_an
                     ranges: vec![extent.clone()],
                     transport: hlse::kv::Transport::Nixl,
                     reader: None,
+                    fabric_only: false,
                 },
                 &[],
             )
@@ -9412,6 +9415,7 @@ fn peer_exposure_staging_and_context_release_converge_across_completion_abort_an
                     ranges: vec![extent],
                     transport: hlse::kv::Transport::Nixl,
                     reader: None,
+                    fabric_only: false,
                 },
                 &[],
             )
@@ -9785,4 +9789,535 @@ fn transfer_staging_waits_for_active_window_then_wakes_ahead_of_blocked_epoch() 
         .reserve(GPU, 2000, None, vec![(StorageTag::Private, 400)])
         .unwrap();
     let _ep2_worker = ep2_thread.join().unwrap();
+}
+
+/// Regression for `#1070`/`#1071`: when a peer requests `Request::Expose { fabric_only: true }`
+/// and every exposed range carries a `FabricHandle`, the Storage Server answers synchronously with
+/// empty `metadata` and fabric-bearing `Registration` entries without issuing `Event::Register` or
+/// allocating `StorageTag::Staging` on the Transfer Server, and `Unexpose` emits no
+/// `Event::Deregister`. When any range lacks a `FabricHandle`, the server transparently falls back
+/// to standard staged `Event::Register`.
+#[test]
+fn fabric_only_expose_skips_staging_and_falls_back_when_fabric_absent() {
+    use std::os::fd::AsFd;
+    use std::time::{Duration, Instant};
+
+    use ::storage::protocol::{
+        Bandwidths, ContextBytes, Event, Extent, FabricExport, FabricHandle, Link, LinkBandwidth,
+        LinkEnd, Location, Registration, Request as ServerRequest, Response as ServerResponse,
+    };
+
+    use crate::server::{PEER_SECRET, memfd, peer_head, whole};
+    use crate::transfer::tensor_region;
+
+    let (server, mut transfer, _transfer_keepalive, _handoff_dir) =
+        crate::server::with_transfer_client();
+    let deadline = || Instant::now() + Duration::from_secs(5);
+
+    let meas_id = transfer
+        .submit(
+            &ServerRequest::Measured {
+                bandwidths: Bandwidths {
+                    links: vec![LinkBandwidth {
+                        link: Link {
+                            source: LinkEnd::Host,
+                            destination: LinkEnd::Host,
+                        },
+                        bytes_per_second: 1 << 30,
+                    }],
+                    ..Bandwidths::default()
+                },
+                contexts: vec![ContextBytes {
+                    gpu: GPU,
+                    bytes: 400,
+                }],
+                platform: None,
+                granularities: vec![(GPU, 1)],
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(matches!(
+        transfer
+            .wait_response(meas_id, None, Some(deadline()))
+            .unwrap(),
+        ::storage::client::Wait::Done(_)
+    ));
+
+    let mut daemon = peer_head(&server.socket);
+    let claim = daemon
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    daemon.publish(vec![1]).unwrap();
+    let mut worker = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+    worker
+        .reserve(GPU, 10_000, Some(8_000), Vec::new())
+        .unwrap();
+
+    let alloc_and_put = |worker: &mut Client,
+                         transfer: &mut Client,
+                         tensor_key: u8,
+                         fabric: Option<FabricHandle>| {
+        let fd = memfd(&[7; 64]);
+        let req = worker
+            .submit(
+                &ServerRequest::Allocate {
+                    location: Location::Device { gpu: GPU },
+                    bytes: 64,
+                    segment: None,
+                },
+                &[],
+            )
+            .unwrap();
+        loop {
+            match transfer.wait_next_event(None, Some(deadline())).unwrap() {
+                ::storage::client::Wait::Done((Event::Allocate { request, bytes, .. }, _)) => {
+                    let reply = transfer
+                        .submit(
+                            &ServerRequest::Allocated {
+                                request,
+                                bytes,
+                                fabric,
+                                failure: None,
+                            },
+                            &[fd.as_fd()],
+                        )
+                        .unwrap();
+                    assert!(matches!(
+                        transfer
+                            .wait_response(reply, None, Some(deadline()))
+                            .unwrap(),
+                        ::storage::client::Wait::Done((ServerResponse::Noted, _))
+                    ));
+                    break;
+                }
+                ::storage::client::Wait::Done(_) => {}
+                other => panic!("expected Event::Allocate, got {other:?}"),
+            }
+        }
+        let (storage, descriptor) = match worker.wait_response(req, None, Some(deadline())).unwrap()
+        {
+            ::storage::client::Wait::Done((ServerResponse::Allocated { storage, .. }, fds)) => {
+                (storage, fds.into_iter().next().unwrap())
+            }
+            other => panic!("expected Allocated, got {other:?}"),
+        };
+        worker
+            .put(
+                vec![storage],
+                vec![whole(
+                    tensor(key(tensor_key), "weights", 0, 0, Sharing::Shared),
+                    64,
+                )],
+            )
+            .unwrap();
+        std::fs::File::from(descriptor)
+    };
+
+    let fabric_handle = FabricHandle([0xAB; 64]);
+    let _f1 = alloc_and_put(&mut worker, &mut transfer, 1, Some(fabric_handle));
+    let _f2 = alloc_and_put(&mut worker, &mut transfer, 2, None);
+
+    let mut peer = Client::connect_peer(&server.tcp, "model", &PEER_SECRET).unwrap();
+
+    // 1. Fabric-bearing tensor with `fabric_only: true`: answered immediately with zero staging.
+    let (exposure, metadata, regions) = peer
+        .expose_with(
+            "model".to_owned(),
+            vec![Extent {
+                region: tensor_region(1),
+                offset: 0,
+                bytes: 64,
+            }],
+            hlse::kv::Transport::Nixl,
+            None,
+            true,
+        )
+        .unwrap();
+    assert!(metadata.is_empty());
+    assert_eq!(
+        regions,
+        vec![Registration {
+            end: LinkEnd::Device { gpu: GPU },
+            key: 0,
+            address: 0,
+            bytes: 64,
+            fabric: Some(FabricExport {
+                handle: fabric_handle,
+                bytes: 64,
+                offset: 0,
+            }),
+        }]
+    );
+    assert!(
+        matches!(
+            transfer
+                .wait_next_event(None, Some(Instant::now() + Duration::from_millis(80)))
+                .unwrap(),
+            ::storage::client::Wait::TimedOut
+        ),
+        "fabric-only exposure must not send Event::Register to the Transfer Server"
+    );
+
+    peer.unexpose(exposure).unwrap();
+    assert!(
+        matches!(
+            transfer
+                .wait_next_event(None, Some(Instant::now() + Duration::from_millis(80)))
+                .unwrap(),
+            ::storage::client::Wait::TimedOut
+        ),
+        "unexposing a fabric-only exposure must not send Event::Deregister"
+    );
+
+    // 2. Non-fabric tensor with `fabric_only: true`: transparently falls back to Event::Register.
+    let req_id = peer
+        .submit(
+            &ServerRequest::Expose {
+                deployment: "model".to_owned(),
+                ranges: vec![Extent {
+                    region: tensor_region(2),
+                    offset: 0,
+                    bytes: 64,
+                }],
+                transport: hlse::kv::Transport::Nixl,
+                reader: None,
+                fabric_only: true,
+            },
+            &[],
+        )
+        .unwrap();
+    let reg_num = loop {
+        match transfer.wait_next_event(None, Some(deadline())).unwrap() {
+            ::storage::client::Wait::Done((Event::Register { request, .. }, _)) => break request,
+            ::storage::client::Wait::Done(_) => {}
+            other => panic!("expected Event::Register fallback, got {other:?}"),
+        }
+    };
+    let reply = transfer
+        .submit(
+            &ServerRequest::Registered {
+                request: reg_num,
+                metadata: b"nixl-meta".to_vec(),
+                ranges: vec![Registration {
+                    end: LinkEnd::Device { gpu: GPU },
+                    key: 7,
+                    address: 0x2000,
+                    bytes: 64,
+                    fabric: None,
+                }],
+                failure: None,
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(matches!(
+        transfer
+            .wait_response(reply, None, Some(deadline()))
+            .unwrap(),
+        ::storage::client::Wait::Done((ServerResponse::Noted, _))
+    ));
+    let (staged_exposure, staged_meta) =
+        match peer.wait_response(req_id, None, Some(deadline())).unwrap() {
+            ::storage::client::Wait::Done((
+                ServerResponse::Exposed {
+                    exposure, metadata, ..
+                },
+                _,
+            )) => (exposure, metadata),
+            other => panic!("expected Exposed after staged fallback, got {other:?}"),
+        };
+    assert_eq!(staged_meta, b"nixl-meta");
+    peer.unexpose(staged_exposure).unwrap();
+    loop {
+        match transfer.wait_next_event(None, Some(deadline())).unwrap() {
+            ::storage::client::Wait::Done((Event::Deregister { request }, _)) => {
+                assert_eq!(request, reg_num);
+                break;
+            }
+            ::storage::client::Wait::Done(_) => {}
+            other => panic!("expected Event::Deregister for staged exposure, got {other:?}"),
+        }
+    }
+}
+
+/// Regression for `#1070`/`#1071`: when `Request::Derive` pulls remote tensors without a fixed
+/// `peer_staging_bytes` cap and the peer refuses the full-size exposure with
+/// `TaskFailure::Refused { kind: ErrorKind::Resource }`, the Storage Server adaptively halves the
+/// remote wave budget down to `rustix::param::page_size()` and completes the derivation cleanly;
+/// if even a single page is refused with `Resource`, it terminates with `ErrorKind::Resource`.
+#[test]
+fn derive_adaptively_halves_remote_waves_on_peer_resource_refusal() {
+    use std::os::fd::AsFd;
+    use std::time::{Duration, Instant};
+
+    use ::storage::protocol::{
+        Allocation, Bandwidths, ContextBytes, ErrorKind, Event, Link, LinkBandwidth, LinkEnd,
+        Location, Region, Request as ServerRequest, Response as ServerResponse, Rounds, Span,
+        TaskFailure, TaskStatus,
+    };
+
+    use crate::server::{memfd, whole};
+
+    let align = rustix::param::page_size() as u64;
+    let (server, mut transfer, _transfer_keepalive, _handoff_dir) =
+        crate::server::with_transfer_client();
+    let deadline = || Instant::now() + Duration::from_secs(5);
+
+    let meas_id = transfer
+        .submit(
+            &ServerRequest::Measured {
+                bandwidths: Bandwidths {
+                    links: vec![LinkBandwidth {
+                        link: Link {
+                            source: LinkEnd::Host,
+                            destination: LinkEnd::Host,
+                        },
+                        bytes_per_second: 1 << 30,
+                    }],
+                    ..Bandwidths::default()
+                },
+                contexts: vec![ContextBytes {
+                    gpu: GPU,
+                    bytes: 400,
+                }],
+                platform: None,
+                granularities: vec![(GPU, 1)],
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(matches!(
+        transfer
+            .wait_response(meas_id, None, Some(deadline()))
+            .unwrap(),
+        ::storage::client::Wait::Done(_)
+    ));
+
+    let mut daemon = head(&server.socket);
+    let claim = daemon
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    let mut worker = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+    worker
+        .reserve(GPU, align * 64, Some(align * 64), Vec::new())
+        .unwrap();
+
+    let remote_src = Region::Remote {
+        endpoint: "10.0.0.1:41001".to_owned(),
+        region: Box::new(Region::Tensor {
+            key: key(9),
+            at: Some(Location::Device { gpu: [9; 16] }),
+        }),
+        transport: hlse::kv::Transport::Nixl,
+    };
+
+    // Case 1: 4-page remote derivation; peer refuses any wave > 2 pages with `ErrorKind::Resource`,
+    // then succeeds once halved to two 2-page waves.
+    let target_bytes = align * 4;
+    let target_region = Region::Tensor {
+        key: key(1),
+        at: Some(Location::Device { gpu: GPU }),
+    };
+    let derive_req = worker
+        .submit(
+            &ServerRequest::Derive {
+                tensors: vec![(
+                    Location::Device { gpu: GPU },
+                    whole(tensor(key(1), "w1", 0, 0, Sharing::Shared), target_bytes),
+                )],
+                spans: vec![Span {
+                    source: remote_src.clone(),
+                    source_offset: 0,
+                    destination: target_region,
+                    destination_offset: 0,
+                    bytes: target_bytes,
+                    rows: 1,
+                    source_pitch: target_bytes,
+                    destination_pitch: target_bytes,
+                }],
+                rounds: std::iter::once(0).collect::<Rounds>(),
+            },
+            &[],
+        )
+        .unwrap();
+
+    let fd1 = memfd(&vec![0u8; target_bytes as usize]);
+    let mut seen_wave_bytes = Vec::new();
+    let mut completed_bytes = 0_u64;
+    loop {
+        match transfer.wait_next_event(None, Some(deadline())).unwrap() {
+            ::storage::client::Wait::Done((Event::Allocate { request, bytes, .. }, _)) => {
+                let ack = transfer
+                    .submit(
+                        &ServerRequest::Allocated {
+                            request,
+                            bytes,
+                            fabric: None,
+                            failure: None,
+                        },
+                        &[fd1.as_fd()],
+                    )
+                    .unwrap();
+                assert!(matches!(
+                    transfer.wait_response(ack, None, Some(deadline())).unwrap(),
+                    ::storage::client::Wait::Done((ServerResponse::Noted, _))
+                ));
+            }
+            ::storage::client::Wait::Done((Event::Task { task, moves, .. }, _)) => {
+                let wave_bytes: u64 = moves.iter().map(|s| s.bytes * s.rows).sum();
+                let is_remote = moves
+                    .iter()
+                    .any(|s| matches!(s.source, Allocation::Remote { .. }));
+                let status = if !is_remote {
+                    TaskStatus::Complete
+                } else {
+                    seen_wave_bytes.push(wave_bytes);
+                    if wave_bytes > align * 2 {
+                        TaskStatus::Failed {
+                            failure: TaskFailure::Refused {
+                                kind: ErrorKind::Resource,
+                            },
+                            message: "peer staging quota exhausted".to_owned(),
+                        }
+                    } else {
+                        completed_bytes += wave_bytes;
+                        TaskStatus::Complete
+                    }
+                };
+                let ack = transfer
+                    .submit(
+                        &ServerRequest::Copied {
+                            task,
+                            bytes: if matches!(status, TaskStatus::Complete) {
+                                wave_bytes
+                            } else {
+                                0
+                            },
+                            status: Some(status),
+                        },
+                        &[],
+                    )
+                    .unwrap();
+                assert!(matches!(
+                    transfer.wait_response(ack, None, Some(deadline())).unwrap(),
+                    ::storage::client::Wait::Done((ServerResponse::Noted, _))
+                ));
+                if completed_bytes == target_bytes {
+                    break;
+                }
+            }
+            ::storage::client::Wait::Done(_) => {}
+            other => panic!("unexpected event during adaptive wave derivation: {other:?}"),
+        }
+    }
+    assert_eq!(seen_wave_bytes, vec![align * 4, align * 2, align * 2]);
+    assert!(matches!(
+        worker
+            .wait_response(derive_req, None, Some(deadline()))
+            .unwrap(),
+        ::storage::client::Wait::Done((ServerResponse::Derived { bytes }, _)) if bytes == target_bytes
+    ));
+
+    // Case 2: 2-page remote derivation where the peer refuses even a 1-page exposure with
+    // `ErrorKind::Resource` -> halves once to 1 page, then fails cleanly with `ErrorKind::Resource`.
+    let fail_bytes = align * 2;
+    let target2 = Region::Tensor {
+        key: key(2),
+        at: Some(Location::Device { gpu: GPU }),
+    };
+    let derive_fail_req = worker
+        .submit(
+            &ServerRequest::Derive {
+                tensors: vec![(
+                    Location::Device { gpu: GPU },
+                    whole(tensor(key(2), "w2", 0, 0, Sharing::Shared), fail_bytes),
+                )],
+                spans: vec![Span {
+                    source: remote_src,
+                    source_offset: 0,
+                    destination: target2,
+                    destination_offset: 0,
+                    bytes: fail_bytes,
+                    rows: 1,
+                    source_pitch: fail_bytes,
+                    destination_pitch: fail_bytes,
+                }],
+                rounds: std::iter::once(0).collect::<Rounds>(),
+            },
+            &[],
+        )
+        .unwrap();
+
+    let fd2 = memfd(&vec![0u8; fail_bytes as usize]);
+    let mut failed_waves = Vec::new();
+    loop {
+        match transfer.wait_next_event(None, Some(deadline())).unwrap() {
+            ::storage::client::Wait::Done((Event::Allocate { request, bytes, .. }, _)) => {
+                let ack = transfer
+                    .submit(
+                        &ServerRequest::Allocated {
+                            request,
+                            bytes,
+                            fabric: None,
+                            failure: None,
+                        },
+                        &[fd2.as_fd()],
+                    )
+                    .unwrap();
+                assert!(matches!(
+                    transfer.wait_response(ack, None, Some(deadline())).unwrap(),
+                    ::storage::client::Wait::Done((ServerResponse::Noted, _))
+                ));
+            }
+            ::storage::client::Wait::Done((Event::Task { task, moves, .. }, _)) => {
+                let wave_bytes: u64 = moves.iter().map(|s| s.bytes * s.rows).sum();
+                failed_waves.push(wave_bytes);
+                let ack = transfer
+                    .submit(
+                        &ServerRequest::Copied {
+                            task,
+                            bytes: 0,
+                            status: Some(TaskStatus::Failed {
+                                failure: TaskFailure::Refused {
+                                    kind: ErrorKind::Resource,
+                                },
+                                message: "peer GPU has zero free bytes".to_owned(),
+                            }),
+                        },
+                        &[],
+                    )
+                    .unwrap();
+                assert!(matches!(
+                    transfer.wait_response(ack, None, Some(deadline())).unwrap(),
+                    ::storage::client::Wait::Done((ServerResponse::Noted, _))
+                ));
+            }
+            ::storage::client::Wait::Done((Event::StoragesReleased { storages }, _)) => {
+                let ack = transfer
+                    .submit(&ServerRequest::Released { storages }, &[])
+                    .unwrap();
+                assert!(matches!(
+                    transfer.wait_response(ack, None, Some(deadline())).unwrap(),
+                    ::storage::client::Wait::Done((ServerResponse::Noted, _))
+                ));
+                break;
+            }
+            ::storage::client::Wait::Done(_) => {}
+            other => panic!("unexpected event during terminal resource refusal: {other:?}"),
+        }
+    }
+    assert_eq!(failed_waves, vec![align * 2, align]);
+    assert!(matches!(
+        worker
+            .wait_response(derive_fail_req, None, Some(deadline()))
+            .unwrap(),
+        ::storage::client::Wait::Done((
+            ServerResponse::Error {
+                kind: ErrorKind::Resource,
+                ..
+            },
+            _
+        ))
+    ));
 }
