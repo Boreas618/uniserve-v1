@@ -25,6 +25,7 @@ verus! {
 impl BufferPool {
     /// The private block a `Commit` names (R1): its owner's, at a position
     /// no commit waits for, with one run.
+    #[verifier::spinoff_prover]
     pub(crate) fn committed(
         &mut self,
         queue: QueueId,
@@ -3198,47 +3199,22 @@ impl BufferPool {
                 ));
             };
 
-            // `pins_visible_wf`: the only newly pinned block is `existing` on `(_client, _owner)`,
-            // and `block_seen_map(..., existing, _client)` holds.
-            assert forall|o: (ClientId, OwnerId), b: BlockId|
-                #[trigger] owner_pins(self.workload.owners.map_view(), o, b)
-                implies owner_pins(pre_owners_map, o, b) || (o == okey && b == existing)
-            by {
-                if o == okey {
-                    lemma_seq_sum_update(
-                        pre_found_tables,
-                        class as int,
-                        new_found.tables@[class as int],
-                        f_owner_table_shared_refs(b),
-                    );
-                } else {
-                    assert(self.workload.owners.map_view()[o] == pre_owners_map[o]);
-                }
-            };
-            reveal(pins_visible_wf);
-            assert forall|k: Key, d: int|
-                self.store.cache.map_view().dom().contains(k)
-                    && 0 <= d < self.store.cache.map_view()[k].device@.len()
-                implies device_pins_visible(
-                    self.workload.owners.map_view(),
-                    self.topology.sessions.map_view(),
-                    #[trigger] self.store.cache.map_view()[k].device@[d],
-                )
-            by {
-                let copy = self.store.cache.map_view()[k].device@[d];
-                assert(device_pins_visible(pre_owners_map, self.topology.sessions.map_view(), copy));
-                assert forall|o: (ClientId, OwnerId)|
-                    #[trigger] owner_pins(self.workload.owners.map_view(), o, copy.0)
-                    implies spec_visible_client(self.topology.sessions.map_view(), copy.1, o.0)
-                by {
-                    if !owner_pins(pre_owners_map, o, copy.0) {
-                        assert(o == okey && copy.0 == existing);
-                    }
-                };
-            };
-
-            // `imported_sources_wf`: `existing` is in device cache (`cd == 1 ==> imp == 0`), so no
-            // `imported_sources` entry points to `existing`.
+            // `pins_visible_wf`, `imported_sources_wf`, `deferred_commits_wf`,
+            // `keeps_pending_commits`, and `slot_copies_wf` are preserved by swapping
+            // `okey`'s `(class, at)` entry from `Held::Private(block)` to `Held::Shared(existing)`.
+            assert(block_roles_ok_fields(
+                self.store.cache.vals_spec(),
+                pre_owners,
+                self.workload.groups.vals_spec(),
+                self.store.holds.vals_spec(),
+                self.workload.copies.vals_spec(),
+                self.handoffs.imported_sources.vals_spec(),
+                pre_gh,
+                self._ghost_priv@,
+                pre_gc,
+                block,
+            ));
+            assert(seq_sum(self.workload.owners.vals_spec(), f_owner_priv_refs(block)) == 0);
             assert forall|i: int|
                 0 <= i < self.handoffs.imported_sources.keys_spec().len()
                     && self.handoffs.imported_sources.vals_spec()[i] == existing
@@ -3258,6 +3234,25 @@ impl BufferPool {
                     existing,
                 ));
             };
+            Self::lemma_share_repoint_swap_side_invariants(
+                pre_owners,
+                pre_owners_map,
+                self.workload.owners.vals_spec(),
+                self.workload.owners.map_view(),
+                self.store.cache.map_view(),
+                self.topology.sessions.map_view(),
+                self.workload.groups.vals_spec(),
+                self.workload.copies.map_view(),
+                self.store.blocks@,
+                self._ghost_commit@,
+                okey,
+                pre_found_tables,
+                new_found.tables@,
+                class,
+                at,
+                block,
+                existing,
+            );
             lemma_imported_sources_owners(
                 self.handoffs.imported_sources.keys_spec(),
                 self.handoffs.imported_sources.vals_spec(),
@@ -3268,100 +3263,6 @@ impl BufferPool {
                 _client,
                 |b: BlockId| b == existing,
             );
-
-            // `deferred_commits_wf`, `keeps_pending_commits`, `slot_copies_wf`, and
-            // `owners_priv_valid_wf` are preserved because only `(_client, _owner)`'s table
-            // entry `(class, at)` changed from `Held::Private(block)` to `Held::Shared(existing)`.
-            assert(block_roles_ok_fields(
-                self.store.cache.vals_spec(),
-                pre_owners,
-                self.workload.groups.vals_spec(),
-                self.store.holds.vals_spec(),
-                self.workload.copies.vals_spec(),
-                self.handoffs.imported_sources.vals_spec(),
-                pre_gh,
-                self._ghost_priv@,
-                pre_gc,
-                block,
-            ));
-            assert(seq_sum(self.workload.owners.vals_spec(), f_owner_priv_refs(block)) == 0);
-            assert(deferred_commits_wf(
-                self.workload.groups.vals_spec(),
-                self.workload.owners.vals_spec(),
-                self.workload.owners.map_view(),
-                self.store.blocks@,
-            )) by {
-                assert forall|gi: int, di: int|
-                    0 <= gi < self.workload.groups.vals_spec().len()
-                        && 0 <= di < (#[trigger] self.workload.groups.vals_spec()[gi]).deferred@.len()
-                implies deferred_item_wf(
-                    self.workload.owners.vals_spec(),
-                    self.workload.owners.map_view(),
-                    self.store.blocks@,
-                    (#[trigger] self.workload.groups.vals_spec()[gi].deferred@[di]).1,
-                ) by {
-                    let d = self.workload.groups.vals_spec()[gi].deferred@[di].1;
-                    assert(deferred_item_wf(pre_owners, pre_owners_map, self.store.blocks@, d));
-                    match d {
-                        Deferred::Commit { queue: dq, owner: oid, class: c2, at: at2, block: b2, .. } => {
-                            if seq_sum(self.workload.owners.vals_spec(), f_owner_priv_refs(b2)) > 0 {
-                                assert(b2 != block);
-                                if (dq.0, oid) == okey && c2 == class && at2 == at {
-                                    assert(table_lookup_spec(pre_found_tables[class as int]@, at)
-                                        == Some(Held::Private(block)));
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                };
-            };
-            assert forall|c: ClientId, ow: OwnerId, cls: u8, a: u32, b2: BlockId|
-                #![trigger owner_priv_at_ok(self.workload.owners.vals_spec(), self.workload.owners.map_view(), c, ow, cls, a, b2)]
-                held_at(self._ghost_commit@, b2) >= 1
-                    && owner_priv_at_ok(pre_owners, pre_owners_map, c, ow, cls, a, b2)
-            implies owner_priv_at_ok(self.workload.owners.vals_spec(), self.workload.owners.map_view(), c, ow, cls, a, b2) by {
-                if seq_sum(self.workload.owners.vals_spec(), f_owner_priv_refs(b2)) > 0 {
-                    assert(b2 != block);
-                    if (c, ow) == okey && cls == class && a == at {
-                        assert(table_lookup_spec(pre_found_tables[class as int]@, at)
-                            == Some(Held::Private(block)));
-                    }
-                }
-            };
-            assert(slot_copies_wf(self.workload.copies.map_view(), self.workload.owners.map_view())) by {
-                assert forall|task: (QueueId, RequestId), ci: int|
-                    self.workload.copies.map_view().dom().contains(task)
-                        && 0 <= ci < (#[trigger] self.workload.copies.map_view()[task])@.len()
-                implies {
-                    let cp = (#[trigger] self.workload.copies.map_view()[task]@[ci]);
-                    match cp.to {
-                        Target::Slot { owner: ow } => {
-                            &&& !cp.fill
-                            &&& forall|c2: ClientId, o2: OwnerId|
-                                #![trigger self.workload.owners.map_view()[(c2, o2)]]
-                                self.workload.owners.map_view().dom().contains((c2, o2))
-                                    && self.workload.owners.map_view()[(c2, o2)].slot == cp.write
-                                    ==> c2 == task.0.0 && o2 == ow
-                        }
-                        _ => true,
-                    }
-                } by {
-                    let cp = self.workload.copies.map_view()[task]@[ci];
-                    match cp.to {
-                        Target::Slot { owner: ow } => {
-                            assert forall|c2: ClientId, o2: OwnerId|
-                                #![trigger self.workload.owners.map_view()[(c2, o2)]]
-                                self.workload.owners.map_view().dom().contains((c2, o2))
-                                    && self.workload.owners.map_view()[(c2, o2)].slot == cp.write
-                            implies c2 == task.0.0 && o2 == ow by {
-                                assert(pre_owners_map[(c2, o2)].slot == cp.write);
-                            };
-                        }
-                        _ => {}
-                    }
-                };
-            };
             super::lemma_owners_priv_valid_wf_table(
                 pre_owners,
                 self.workload.owners.vals_spec(),
@@ -3372,6 +3273,175 @@ impl BufferPool {
                 Held::Shared(existing),
             );
         }
+    }
+
+
+    /// Proves that swapping `okey`'s `(class, at)` table entry from `Held::Private(block)` to
+    /// `Held::Shared(existing)` preserves `pins_visible_wf`, `deferred_commits_wf`,
+    /// `owner_priv_at_ok` (for `keeps_pending_commits`), and `slot_copies_wf`.
+    #[verifier::spinoff_prover]
+    proof fn lemma_share_repoint_swap_side_invariants(
+        pre_owners: Seq<Owner>,
+        pre_owners_map: Map<(ClientId, OwnerId), Owner>,
+        post_owners: Seq<Owner>,
+        post_owners_map: Map<(ClientId, OwnerId), Owner>,
+        cache_map: Map<Key, Entry>,
+        sessions_map: Map<ClientId, u64>,
+        groups: Seq<Group>,
+        copies_map: Map<(QueueId, RequestId), Vec<Copy>>,
+        blocks: Seq<Option<Block>>,
+        post_gc: spec_fn(BlockId) -> nat,
+        okey: (ClientId, OwnerId),
+        pre_found_tables: Seq<Vec<(u32, Held)>>,
+        new_found_tables: Seq<Vec<(u32, Held)>>,
+        class: u8,
+        at: u32,
+        block: BlockId,
+        existing: BlockId,
+    )
+        requires
+            pins_visible_wf(pre_owners_map, cache_map, sessions_map),
+            block_seen_map(cache_map, sessions_map, existing, okey.0),
+            deferred_commits_wf(groups, pre_owners, pre_owners_map, blocks),
+            slot_copies_wf(copies_map, pre_owners_map),
+            pre_owners_map.dom().contains(okey),
+            post_owners_map.dom() =~= pre_owners_map.dom(),
+            forall|o: (ClientId, OwnerId)|
+                o != okey && pre_owners_map.dom().contains(o)
+                    ==> #[trigger] post_owners_map[o] == pre_owners_map[o],
+            pre_found_tables == pre_owners_map[okey].tables@,
+            new_found_tables == post_owners_map[okey].tables@,
+            post_owners_map[okey].slot == pre_owners_map[okey].slot,
+            (class as int) < pre_found_tables.len(),
+            new_found_tables =~= pre_found_tables.update(
+                class as int,
+                new_found_tables[class as int],
+            ),
+            table_lookup_spec(pre_found_tables[class as int]@, at)
+                == Some(Held::Private(block)),
+            forall|p: u32|
+                p != at ==> table_lookup_spec(new_found_tables[class as int]@, p)
+                    == table_lookup_spec(pre_found_tables[class as int]@, p),
+            forall|b: BlockId|
+                #[trigger] seq_sum(new_found_tables[class as int]@, f_held_shared_refs(b))
+                    == seq_sum(pre_found_tables[class as int]@, f_held_shared_refs(b))
+                        + (if b == existing { 1nat } else { 0nat }),
+            forall|b: BlockId|
+                #[trigger] seq_sum(post_owners, f_owner_priv_refs(b))
+                    + (if b == block { 1nat } else { 0nat })
+                    == seq_sum(pre_owners, f_owner_priv_refs(b)),
+            seq_sum(post_owners, f_owner_priv_refs(block)) == 0,
+        ensures
+            forall|o: (ClientId, OwnerId), b: BlockId|
+                #[trigger] owner_pins(post_owners_map, o, b)
+                    ==> owner_pins(pre_owners_map, o, b) || (o.0 == okey.0 && b == existing),
+            pins_visible_wf(post_owners_map, cache_map, sessions_map),
+            deferred_commits_wf(groups, post_owners, post_owners_map, blocks),
+            forall|c: ClientId, ow: OwnerId, cls: u8, a: u32, b2: BlockId|
+                #![trigger owner_priv_at_ok(post_owners, post_owners_map, c, ow, cls, a, b2)]
+                held_at(post_gc, b2) >= 1
+                    && owner_priv_at_ok(pre_owners, pre_owners_map, c, ow, cls, a, b2)
+                    ==> owner_priv_at_ok(post_owners, post_owners_map, c, ow, cls, a, b2),
+            slot_copies_wf(copies_map, post_owners_map),
+    {
+        assert forall|o: (ClientId, OwnerId), b: BlockId|
+            #[trigger] owner_pins(post_owners_map, o, b)
+            implies owner_pins(pre_owners_map, o, b) || (o.0 == okey.0 && b == existing)
+        by {
+            if o == okey {
+                lemma_seq_sum_update(
+                    pre_found_tables,
+                    class as int,
+                    new_found_tables[class as int],
+                    f_owner_table_shared_refs(b),
+                );
+            } else {
+                assert(post_owners_map[o] == pre_owners_map[o]);
+            }
+        };
+        lemma_pins_visible_owners(
+            pre_owners_map,
+            post_owners_map,
+            cache_map,
+            sessions_map,
+            okey.0,
+            |b: BlockId| b == existing,
+        );
+
+        assert(deferred_commits_wf(groups, post_owners, post_owners_map, blocks)) by {
+            assert forall|gi: int, di: int|
+                0 <= gi < groups.len()
+                    && 0 <= di < (#[trigger] groups[gi]).deferred@.len()
+            implies deferred_item_wf(
+                post_owners,
+                post_owners_map,
+                blocks,
+                (#[trigger] groups[gi].deferred@[di]).1,
+            ) by {
+                let d = groups[gi].deferred@[di].1;
+                assert(deferred_item_wf(pre_owners, pre_owners_map, blocks, d));
+                match d {
+                    Deferred::Commit { queue: dq, owner: oid, class: c2, at: at2, block: b2, .. } => {
+                        if seq_sum(post_owners, f_owner_priv_refs(b2)) > 0 {
+                            assert(b2 != block);
+                            if (dq.0, oid) == okey && c2 == class && at2 == at {
+                                assert(table_lookup_spec(pre_found_tables[class as int]@, at)
+                                    == Some(Held::Private(block)));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            };
+        };
+
+        assert forall|c: ClientId, ow: OwnerId, cls: u8, a: u32, b2: BlockId|
+            #![trigger owner_priv_at_ok(post_owners, post_owners_map, c, ow, cls, a, b2)]
+            held_at(post_gc, b2) >= 1
+                && owner_priv_at_ok(pre_owners, pre_owners_map, c, ow, cls, a, b2)
+        implies owner_priv_at_ok(post_owners, post_owners_map, c, ow, cls, a, b2) by {
+            if seq_sum(post_owners, f_owner_priv_refs(b2)) > 0 {
+                assert(b2 != block);
+                if (c, ow) == okey && cls == class && a == at {
+                    assert(table_lookup_spec(pre_found_tables[class as int]@, at)
+                        == Some(Held::Private(block)));
+                }
+            }
+        };
+
+        assert(slot_copies_wf(copies_map, post_owners_map)) by {
+            assert forall|task: (QueueId, RequestId), ci: int|
+                copies_map.dom().contains(task)
+                    && 0 <= ci < (#[trigger] copies_map[task])@.len()
+            implies {
+                let cp = (#[trigger] copies_map[task]@[ci]);
+                match cp.to {
+                    Target::Slot { owner: ow } => {
+                        &&& !cp.fill
+                        &&& forall|c2: ClientId, o2: OwnerId|
+                            #![trigger post_owners_map[(c2, o2)]]
+                            post_owners_map.dom().contains((c2, o2))
+                                && post_owners_map[(c2, o2)].slot == cp.write
+                                ==> c2 == task.0.0 && o2 == ow
+                    }
+                    _ => true,
+                }
+            } by {
+                let cp = copies_map[task]@[ci];
+                match cp.to {
+                    Target::Slot { owner: ow } => {
+                        assert forall|c2: ClientId, o2: OwnerId|
+                            #![trigger post_owners_map[(c2, o2)]]
+                            post_owners_map.dom().contains((c2, o2))
+                                && post_owners_map[(c2, o2)].slot == cp.write
+                        implies c2 == task.0.0 && o2 == ow by {
+                            assert(pre_owners_map[(c2, o2)].slot == cp.write);
+                        };
+                    }
+                    _ => {}
+                }
+            };
+        };
     }
 
 

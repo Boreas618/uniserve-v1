@@ -357,6 +357,21 @@ impl Blocks {
         self.entries.get(&id).map(|entry| entry.class)
     }
 
+    /// Next monotonically increasing block identity to be assigned to a newly published block.
+    ///
+    /// Any currently published block has `id < next_id()`, and any block published afterwards
+    /// receives `id >= next_id()`.
+    pub(super) fn next_id(&self) -> usize {
+        self.next
+    }
+
+    /// O(1) lookup of `(block_id, class)` for published `key`.
+    pub(super) fn id_and_class_of(&self, key: &Key) -> Option<(usize, u8)> {
+        let &id = self.ids.get(key)?;
+        let entry = self.entries.get(&id)?;
+        Some((id, entry.class))
+    }
+
     /// The identities of every block published and not reclaimed.
     pub(super) fn published(&self) -> Vec<usize> {
         let mut ids: Vec<usize> = self.entries.keys().copied().collect();
@@ -411,6 +426,14 @@ impl Blocks {
     /// Whether block `id` is a published sub-block tail (`tokens < block_size`).
     pub(super) fn is_tail(&self, id: usize) -> bool {
         self.entries.get(&id).is_some_and(|entry| entry.tail)
+    }
+
+    /// Whether block `id` is either a superseded decode checkpoint or a published sub-block tail
+    /// (single catalogue lookup).
+    pub(super) fn is_superseded_or_tail(&self, id: usize) -> bool {
+        self.entries
+            .get(&id)
+            .is_some_and(|entry| entry.superseded || entry.tail)
     }
 
     /// Associates an overwritten snapshot key with the appended-context block key ending at the

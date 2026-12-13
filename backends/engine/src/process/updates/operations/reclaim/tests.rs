@@ -763,6 +763,7 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
                         rw_running_reach: u32,
                         rw_reach: u32,
                         ro_running_reach: u32,
+                        ro_held_requests: usize,
                         request_segs: u32,
                         own: bool| {
             let server = StorageServer::start();
@@ -885,7 +886,9 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
                             let (reach, running_reach) = if region == rw_num {
                                 (rw_reach, rw_running_reach)
                             } else {
-                                (ro_running_reach, ro_running_reach)
+                                let ro_reach = ro_running_reach
+                                    .max(ro_segs.saturating_mul(SEG_UNITS).saturating_sub(1));
+                                (ro_reach, ro_running_reach)
                             };
                             let past_running = usize::from(running_reach > kept);
                             let _ = reply.send(crate::scheduler::TailState {
@@ -918,10 +921,12 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
                                 }
                             } else {
                                 ro_bounds_bg.fetch_add(1, Ordering::AcqRel);
+                                let ro_reach = ro_running_reach
+                                    .max(ro_segs.saturating_mul(SEG_UNITS).saturating_sub(1));
                                 let _ = reply.send(crate::scheduler::Bounded::Held {
-                                    units: ro_running_reach,
-                                    reach: ro_running_reach,
-                                    requests: 2,
+                                    units: ro_reach,
+                                    reach: ro_reach,
+                                    requests: ro_held_requests,
                                 });
                             }
                         }
@@ -977,7 +982,7 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
         // tail above `running_reach`). MUST issue 0 `Message::Bound` to `kv_rw` and immediately
         // report `exhausted = true` without any Pass 2 bound.
         let (flags1, rw_k1, ro_b1, rw_rem1) =
-            run_case(4, 1, 4 * SEG_UNITS - 1, 4 * SEG_UNITS - 1, 0, 2, false);
+            run_case(4, 1, 4 * SEG_UNITS - 1, 4 * SEG_UNITS - 1, 0, 2, 2, false);
         assert_eq!(flags1, vec![true], "must report exhausted=true immediately");
         assert!(
             rw_k1.is_empty(),
@@ -991,7 +996,7 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
         // empty tail segments above `running_reach`. Fast harvest releases both (`rw_rem == 2`) and
         // reports `exhausted = false`.
         let (flags2a, rw_k2a, ro_b2a, rw_rem2a) =
-            run_case(4, 1, 2 * SEG_UNITS - 2, 2 * SEG_UNITS - 2, 0, 2, false);
+            run_case(4, 1, 2 * SEG_UNITS - 2, 2 * SEG_UNITS - 2, 0, 2, 2, false);
         assert_eq!(
             flags2a,
             vec![false],
@@ -1013,7 +1018,7 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
         // `[47..63)`) empty strictly above `running_reach`. Step 1a (`empty_tail`) must still harvest
         // segment 3 (`rw_rem == 3`) and report `exhausted = false`.
         let (flags2b, rw_k2b, ro_b2b, rw_rem2b) =
-            run_case(4, 1, 2 * SEG_UNITS - 1, 2 * SEG_UNITS - 1, 0, 2, false);
+            run_case(4, 1, 2 * SEG_UNITS - 1, 2 * SEG_UNITS - 1, 0, 2, 2, false);
         assert_eq!(
             flags2b,
             vec![false],
@@ -1040,6 +1045,7 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
             4 * SEG_UNITS - 1,
             4 * SEG_UNITS - 1,
             2 * SEG_UNITS - 1,
+            2,
             2,
             false,
         );
@@ -1069,6 +1075,7 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
             2 * SEG_UNITS - 2,
             2 * SEG_UNITS - 2,
             2 * SEG_UNITS - 1,
+            2,
             2,
             false,
         );
@@ -1104,6 +1111,7 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
             2 * SEG_UNITS - 1,
             6 * SEG_UNITS - 1,
             2 * SEG_UNITS - 1,
+            2,
             5,
             false,
         );
@@ -1134,6 +1142,7 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
             4 * SEG_UNITS - 1,
             2 * SEG_UNITS - 1,
             2,
+            2,
             true,
         );
         assert_eq!(*lock(&own_result), Some(Reclaimed::Exhausted));
@@ -1150,6 +1159,58 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
             "the running requests of kv_ro are asked to give way"
         );
         assert_eq!(rw_rem6, 4);
+
+        // Case 7 (regression for `#749` under M2's `reclaim_own` / `Event::Reclaim` split):
+        // (7a) For `reclaim_own` (`own = true`, which has Stage 2), retained `kv_ro` held with
+        // `requests == 0` (not waitable in Stage 2) MUST decrement `retained_releasable`, probe
+        // `kv_ro` once without spinning Stage 2, leave `kv_rw` unbound, and end `Exhausted`.
+        let (flags7a, rw_k7a, ro_b7a, rw_rem7a) =
+            run_case(4, 2, 4 * SEG_UNITS - 1, 4 * SEG_UNITS - 1, 0, 0, 2, true);
+        assert_eq!(
+            *lock(&own_result),
+            Some(Reclaimed::Exhausted),
+            "un-waitable retained kv_ro with pinned kv_rw must end Exhausted in reclaim_own"
+        );
+        assert!(flags7a.is_empty());
+        assert!(
+            rw_k7a.is_empty(),
+            "must never bound writable kv_rw below running_reach"
+        );
+        assert_eq!(
+            ro_b7a, 1,
+            "Stage 1 probes kv_ro once and does not spin Stage 2"
+        );
+        assert_eq!(rw_rem7a, 4);
+
+        // (7b) For `Event::Reclaim` (`own = false`), retained `kv_ro` held past the bound with
+        // `requests == 0` (e.g. an in-flight handover import reading a lend) reports
+        // `exhausted = false` via `tally.held_past` so the Storage Server asks again once the
+        // non-request holder releases it.
+        let (flags7b, rw_k7b, ro_b7b, rw_rem7b) =
+            run_case(4, 2, 4 * SEG_UNITS - 1, 4 * SEG_UNITS - 1, 0, 0, 2, false);
+        assert_eq!(
+            flags7b,
+            vec![false],
+            "Event::Reclaim with non-request holder (requests == 0, reach > kept) stays non-exhausted"
+        );
+        assert!(rw_k7b.is_empty());
+        assert_eq!(ro_b7b, 1);
+        assert_eq!(rw_rem7b, 4);
+
+        // (7c) For `Event::Reclaim` (`own = false`), if `kv_ro` passes `InspectTail` with
+        // `running_reach == 0` but `Bound` reports running holders (`requests > 0`), Stage 1 MUST
+        // decrement `retained_releasable` (since `!allows_wait`) so `kv_rw` does not keep
+        // `releasable_later = true` and spin `exhausted = false`.
+        let (flags7c, rw_k7c, ro_b7c, rw_rem7c) =
+            run_case(4, 2, 4 * SEG_UNITS - 1, 4 * SEG_UNITS - 1, 0, 2, 2, false);
+        assert_eq!(
+            flags7c,
+            vec![true],
+            "Event::Reclaim with kv_ro held by running requests at Bound must report exhausted=true"
+        );
+        assert!(rw_k7c.is_empty());
+        assert_eq!(ro_b7c, 1);
+        assert_eq!(rw_rem7c, 4);
     });
 }
 

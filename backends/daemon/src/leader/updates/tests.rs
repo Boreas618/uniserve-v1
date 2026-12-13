@@ -5331,3 +5331,80 @@ async fn failed_rollback_relaunch_after_drain_command_failure_settles_kept_and_u
         drop(leader);
     }
 }
+
+/// Regression test for the `recover_closed_replicas` vs `Replica::recover_after_loss` race:
+/// when an incoming `hlse serve` arrives while a replica is actively recovering under
+/// `replica.replacing` (with `replica.client().is_none()`), `recover_closed_replicas` must wait
+/// for `replica.replacing` BEFORE classifying epochs as dead, calling `self.updates.retain`
+/// (which would stop the freshly launched replacement engine and strip its epoch's KV cache), or
+/// running placement. Once loss recovery completes and restores the client, `apply` observes the
+/// serving replica and converges unchanged with zero `Stop`s or `Recovery` updates.
+#[tokio::test(flavor = "multi_thread")]
+async fn recover_closed_replicas_waits_for_active_loss_recovery_without_stopping_or_retaining() {
+    use crate::engine::hold::GateTarget;
+
+    let dir = tempfile::tempdir().unwrap();
+    let stops = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let stops_rec = Arc::clone(&stops);
+    let supervision = crate::test_support::Supervision::serve(move |generation| {
+        service::lock(&stops_rec).push(generation);
+        Ok(())
+    });
+    let (leader, _initial_engine) = serving_scripted(&supervision, dir.path(), None);
+    let leader = Arc::new(leader);
+    let replica = Arc::clone(&leader.replicas()[0]);
+    let target = replica.config();
+
+    // Simulate active `recover_after_loss`: replica holds `replacing`, has `client() == None`
+    // (`GateTarget::Holding`), and is starting a replacement engine for serving epoch 1.
+    let replacing = replica.lock_replacing().await;
+    replica.hold.set_target(GateTarget::Holding);
+    assert!(replica.client().is_none());
+
+    let apply_task = tokio::spawn({
+        let leader = Arc::clone(&leader);
+        async move { apply(&leader, target).await }
+    });
+
+    // While loss recovery holds `replica.replacing`, `recover_closed_replicas` must wait without
+    // issuing any `Stop`, `Retain`, or `Recovery` update.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        !apply_task.is_finished(),
+        "apply must wait for active replica loss recovery before classifying closed replicas"
+    );
+    assert!(
+        service::lock(&stops).is_empty(),
+        "recover_closed_replicas must never stop an engine while loss recovery holds replacing: {:?}",
+        *service::lock(&stops)
+    );
+    assert!(
+        leader.updater().in_flight().is_none(),
+        "recover_closed_replicas must not start a Recovery update while loss recovery is active"
+    );
+    assert!(
+        leader.updater().is_quiescent(),
+        "recover_closed_replicas must not run retain while loss recovery is active"
+    );
+
+    // Loss recovery finishes: install the recovered engine for epoch 1 and release `replacing`.
+    let (recovered_client, _recovered_engine) =
+        crate::test_support::scripted_client(1, |_| Vec::new());
+    replica
+        .hold
+        .set_target(GateTarget::Engine(Arc::new(recovered_client)));
+    drop(replacing);
+
+    let applied = tokio::time::timeout(Duration::from_secs(5), apply_task)
+        .await
+        .expect("apply completes promptly once loss recovery releases replacing")
+        .expect("apply task did not panic")
+        .expect("apply converges cleanly on recovered replica");
+    assert_eq!(applied, Convergence::Unchanged);
+    assert!(
+        service::lock(&stops).is_empty(),
+        "no engine should have been stopped after loss recovery restored the replica"
+    );
+    assert!(leader.updater().in_flight().is_none());
+    leader.begin_stopping();
+}

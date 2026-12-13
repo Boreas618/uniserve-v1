@@ -18,14 +18,24 @@
 //! No GPU is touched, but by the ignored cases: engines of the released Qwen3-30B-A3B on two GPUs
 //! of this host, with the kernels the executable holds, that sleep and are shut down asleep or
 //! release their expert exchange.
+use std::collections::HashMap;
 use std::net::TcpListener;
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
+use hlse_core::graph_lease::{
+    CollectiveLease, CollectiveLeaseInput, CollectiveLeaseOutput, GpuId, HolderId, HolderMode,
+};
+use hlse_core::machine::Machine;
 use proto::config::{EngineArgs, Sockets, WorkerGroupConfig, World};
-use proto::process::{downstream, report, upstream};
+use proto::process::{
+    CollectiveLeaseEvent, CollectiveLeaseGrantExclusive, CollectiveLeaseRegistered,
+    CollectiveLeaseRequest, CollectiveLeaseRevokeExclusive, CollectiveLeaseStepGranted,
+    collective_lease_event, collective_lease_request, downstream, report, upstream,
+};
 use proto::request::wire::{self, from_engine};
 use rustix::event::{PollFd, PollFlags, Timespec};
 use rustix::process::{Pid, PidfdFlags, pidfd_open};
@@ -150,12 +160,375 @@ fn until<T>(
     }
 }
 
+/// Thin wire adapter over the Verus-verified [`CollectiveLease`] machine, mirroring the leader
+/// daemon's `CollectiveArbiter` so the engine integration harness exercises real v47 arbitration.
+#[derive(Default)]
+struct CollectiveArbiter {
+    machine: CollectiveLease,
+    gpu_ids: HashMap<(String, u32), GpuId>,
+    next_gpu_id: GpuId,
+    client_to_global: HashMap<(u64, u64), HolderId>,
+    global_to_client: HashMap<HolderId, (u64, u64)>,
+    next_holder_id: HolderId,
+}
+
+impl CollectiveArbiter {
+    fn intern_gpu(&mut self, host: &str, device: u32) -> GpuId {
+        let host = if host.is_empty() {
+            "localhost".to_owned()
+        } else {
+            host.to_owned()
+        };
+        if let Some(&id) = self.gpu_ids.get(&(host.clone(), device)) {
+            return id;
+        }
+        self.next_gpu_id = self.next_gpu_id.wrapping_add(1).max(1);
+        let id = self.next_gpu_id;
+        self.gpu_ids.insert((host, device), id);
+        id
+    }
+
+    fn drain_outputs(&mut self) -> Vec<(u64, CollectiveLeaseEvent)> {
+        let mut out = Vec::new();
+        while let Some(ev) = self.machine.next() {
+            let (owner, global_holder, kind) = match ev {
+                CollectiveLeaseOutput::Registered {
+                    owner,
+                    holder,
+                    exclusive,
+                } => (
+                    owner,
+                    holder,
+                    collective_lease_event::Kind::Registered(CollectiveLeaseRegistered {
+                        holder: 0,
+                        exclusive,
+                    }),
+                ),
+                CollectiveLeaseOutput::RevokeExclusive { owner, holder } => (
+                    owner,
+                    holder,
+                    collective_lease_event::Kind::RevokeExclusive(CollectiveLeaseRevokeExclusive {
+                        holder: 0,
+                    }),
+                ),
+                CollectiveLeaseOutput::GrantExclusive { owner, holder } => (
+                    owner,
+                    holder,
+                    collective_lease_event::Kind::GrantExclusive(CollectiveLeaseGrantExclusive {
+                        holder: 0,
+                    }),
+                ),
+                CollectiveLeaseOutput::StepGranted { owner, holder, seq } => (
+                    owner,
+                    holder,
+                    collective_lease_event::Kind::StepGranted(CollectiveLeaseStepGranted {
+                        holder: 0,
+                        seq,
+                    }),
+                ),
+            };
+            let Some(&(target_conn, local_holder)) = self.global_to_client.get(&global_holder)
+            else {
+                continue;
+            };
+            debug_assert_eq!(target_conn, owner);
+            let kind = match kind {
+                collective_lease_event::Kind::Registered(mut m) => {
+                    m.holder = local_holder;
+                    collective_lease_event::Kind::Registered(m)
+                }
+                collective_lease_event::Kind::RevokeExclusive(mut m) => {
+                    m.holder = local_holder;
+                    collective_lease_event::Kind::RevokeExclusive(m)
+                }
+                collective_lease_event::Kind::GrantExclusive(mut m) => {
+                    m.holder = local_holder;
+                    collective_lease_event::Kind::GrantExclusive(m)
+                }
+                collective_lease_event::Kind::StepGranted(mut m) => {
+                    m.holder = local_holder;
+                    collective_lease_event::Kind::StepGranted(m)
+                }
+            };
+            out.push((target_conn, CollectiveLeaseEvent { kind: Some(kind) }));
+        }
+        out
+    }
+
+    fn handle(
+        &mut self,
+        connection: u64,
+        request: CollectiveLeaseRequest,
+    ) -> Vec<(u64, CollectiveLeaseEvent)> {
+        let Some(kind) = request.kind else {
+            return Vec::new();
+        };
+        match kind {
+            collective_lease_request::Kind::Register(reg) => {
+                if reg.gpus.is_empty() {
+                    return Vec::new();
+                }
+                if let Some(&existing_global) = self.client_to_global.get(&(connection, reg.holder))
+                {
+                    let exclusive =
+                        self.machine.holder_mode(existing_global) == Some(HolderMode::Exclusive);
+                    return vec![(
+                        connection,
+                        CollectiveLeaseEvent {
+                            kind: Some(collective_lease_event::Kind::Registered(
+                                CollectiveLeaseRegistered {
+                                    holder: reg.holder,
+                                    exclusive,
+                                },
+                            )),
+                        },
+                    )];
+                }
+                let gpus: Vec<GpuId> = reg
+                    .gpus
+                    .iter()
+                    .map(|gpu| self.intern_gpu(&gpu.host, gpu.device))
+                    .collect();
+                self.next_holder_id = self.next_holder_id.wrapping_add(1).max(1);
+                let global_holder = self.next_holder_id;
+                self.client_to_global
+                    .insert((connection, reg.holder), global_holder);
+                self.global_to_client
+                    .insert(global_holder, (connection, reg.holder));
+                self.machine.take(CollectiveLeaseInput::Register {
+                    owner: connection,
+                    holder: global_holder,
+                    gpus,
+                });
+                self.drain_outputs()
+            }
+            collective_lease_request::Kind::Unregister(unreg) => {
+                let Some(global_holder) = self.client_to_global.remove(&(connection, unreg.holder))
+                else {
+                    return Vec::new();
+                };
+                self.global_to_client.remove(&global_holder);
+                self.machine.take(CollectiveLeaseInput::Unregister {
+                    owner: connection,
+                    holder: global_holder,
+                });
+                self.drain_outputs()
+            }
+            collective_lease_request::Kind::Yielded(yielded) => {
+                let Some(&global_holder) = self.client_to_global.get(&(connection, yielded.holder))
+                else {
+                    return Vec::new();
+                };
+                self.machine.take(CollectiveLeaseInput::Yielded {
+                    owner: connection,
+                    holder: global_holder,
+                });
+                self.drain_outputs()
+            }
+            collective_lease_request::Kind::AcquireStep(acq) => {
+                let Some(&global_holder) = self.client_to_global.get(&(connection, acq.holder))
+                else {
+                    return Vec::new();
+                };
+                self.machine.take(CollectiveLeaseInput::AcquireStep {
+                    owner: connection,
+                    holder: global_holder,
+                    seq: acq.seq,
+                });
+                self.drain_outputs()
+            }
+            collective_lease_request::Kind::ReleaseStep(rel) => {
+                let Some(&global_holder) = self.client_to_global.get(&(connection, rel.holder))
+                else {
+                    return Vec::new();
+                };
+                self.machine.take(CollectiveLeaseInput::ReleaseStep {
+                    owner: connection,
+                    holder: global_holder,
+                    seq: rel.seq,
+                });
+                self.drain_outputs()
+            }
+        }
+    }
+
+    fn disconnect(&mut self, connection: u64) -> Vec<(u64, CollectiveLeaseEvent)> {
+        let dropped: Vec<HolderId> = self
+            .client_to_global
+            .iter()
+            .filter_map(|(&(conn, _), &gid)| (conn == connection).then_some(gid))
+            .collect();
+        if dropped.is_empty() {
+            return Vec::new();
+        }
+        self.client_to_global
+            .retain(|&(conn, _), _| conn != connection);
+        for gid in dropped {
+            self.global_to_client.remove(&gid);
+        }
+        self.machine
+            .take(CollectiveLeaseInput::Disconnect { owner: connection });
+        self.drain_outputs()
+    }
+}
+
+/// Shared v47 collective lease hub for all test daemons attached to the same Storage Server.
+#[derive(Default)]
+struct CollectiveHub {
+    arbiter: CollectiveArbiter,
+    next_connection: u64,
+    writers: HashMap<u64, Arc<Mutex<Connection>>>,
+}
+
+impl CollectiveHub {
+    fn register_connection(&mut self, writer: Arc<Mutex<Connection>>) -> u64 {
+        self.next_connection = self.next_connection.wrapping_add(1).max(1);
+        let id = self.next_connection;
+        self.writers.insert(id, writer);
+        id
+    }
+
+    fn resolve(
+        &self,
+        events: Vec<(u64, CollectiveLeaseEvent)>,
+    ) -> Vec<(Arc<Mutex<Connection>>, CollectiveLeaseEvent)> {
+        events
+            .into_iter()
+            .filter_map(|(target, event)| {
+                self.writers
+                    .get(&target)
+                    .cloned()
+                    .map(|writer| (writer, event))
+            })
+            .collect()
+    }
+
+    fn handle(
+        &mut self,
+        connection: u64,
+        request: CollectiveLeaseRequest,
+    ) -> Vec<(Arc<Mutex<Connection>>, CollectiveLeaseEvent)> {
+        let events = self.arbiter.handle(connection, request);
+        self.resolve(events)
+    }
+
+    fn disconnect(
+        &mut self,
+        connection: u64,
+    ) -> Vec<(Arc<Mutex<Connection>>, CollectiveLeaseEvent)> {
+        self.writers.remove(&connection);
+        let events = self.arbiter.disconnect(connection);
+        self.resolve(events)
+    }
+}
+
+/// Looks up the [`CollectiveHub`] scoped to one test [`StorageServer`] socket so unrelated tests
+/// remain isolated while co-resident engines in the same test arbitrate overlapping GPUs together.
+fn collective_hub(scope: &Path) -> Arc<Mutex<CollectiveHub>> {
+    static HUBS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<CollectiveHub>>>>> = OnceLock::new();
+    let hubs = HUBS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = hubs.lock().unwrap();
+    Arc::clone(
+        guard
+            .entry(scope.to_path_buf())
+            .or_insert_with(|| Arc::new(Mutex::new(CollectiveHub::default()))),
+    )
+}
+
+/// Delivers v47 collective lease events outside the hub lock so socket I/O cannot block or
+/// deadlock arbitration across co-resident engines.
+fn deliver_lease_events(events: Vec<(Arc<Mutex<Connection>>, CollectiveLeaseEvent)>) {
+    for (writer, event) in events {
+        let frame = proto::process::Downstream {
+            kind: Some(downstream::Kind::CollectiveLease(event)),
+        };
+        if let Ok(mut guard) = writer.lock() {
+            let _ = guard.deliver(&frame);
+        }
+    }
+}
+
+/// The daemon end of an engine's process interface once the handshake and claim succeeded.
+///
+/// A background pump serves v47 `CollectiveLease` requests over the verified [`CollectiveLease`]
+/// arbiter and forwards all other upstream frames (such as `Report(Serving)`) to [`Self::recv`].
+struct ProcessLink {
+    incoming: mpsc::Receiver<proto::process::Upstream>,
+    /// Writer handle shared with the hub, used on drop to shut down the socket and wake the pump.
+    shutdown: Arc<Mutex<Connection>>,
+    pump: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ProcessLink {
+    fn spawn(scope: &Path, processes: Connection) -> Self {
+        Self::spawn_on_hub(collective_hub(scope), processes)
+    }
+
+    fn spawn_on_hub(hub: Arc<Mutex<CollectiveHub>>, mut processes: Connection) -> Self {
+        let writer = Arc::new(Mutex::new(processes.writer().unwrap()));
+        let shutdown = Arc::clone(&writer);
+        let connection_id = hub.lock().unwrap().register_connection(writer);
+        let (tx, incoming) = mpsc::channel();
+
+        let pump = std::thread::Builder::new()
+            .name(format!("it-engine-processes-{connection_id}"))
+            .spawn(move || {
+                loop {
+                    match processes.recv_next::<proto::process::Upstream>() {
+                        Ok(proto::process::Upstream {
+                            kind: Some(upstream::Kind::CollectiveLease(request)),
+                        }) => {
+                            let deliveries = hub.lock().unwrap().handle(connection_id, request);
+                            deliver_lease_events(deliveries);
+                        }
+                        Ok(other) => {
+                            let _ = tx.send(other);
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let deliveries = hub.lock().unwrap().disconnect(connection_id);
+                deliver_lease_events(deliveries);
+            })
+            .unwrap();
+
+        Self {
+            incoming,
+            shutdown,
+            pump: Some(pump),
+        }
+    }
+
+    /// Waits up to `bound` for the next non-lease upstream frame from the engine.
+    fn recv(&mut self, bound: Duration) -> std::io::Result<Option<proto::process::Upstream>> {
+        match self.incoming.recv_timeout(bound) {
+            Ok(frame) => Ok(Some(frame)),
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "engine process interface closed",
+            )),
+        }
+    }
+}
+
+impl Drop for ProcessLink {
+    fn drop(&mut self) {
+        if let Ok(conn) = self.shutdown.lock() {
+            conn.shutdown();
+        }
+        if let Some(pump) = self.pump.take() {
+            let _ = pump.join();
+        }
+    }
+}
+
 /// An engine process the test plays the daemon of: its two interfaces, after the handshake and
 /// the claim, and the daemon's connection the claim lasts for.
 struct Daemon {
     engine: EngineProcess,
     requests: Connection,
-    processes: Connection,
+    processes: ProcessLink,
     _claim: storage::ClaimClient,
     /// The claim's token, which a head of the engine's epoch states to open a session.
     token: storage::Claim,
@@ -329,6 +702,8 @@ fn started_under(
             })),
         })
         .unwrap();
+
+    let processes = ProcessLink::spawn(&storage.socket, processes);
 
     Daemon {
         engine,
@@ -1137,4 +1512,148 @@ fn an_epoch_of_two_processes_of_one_host_standing_for_two_hosts_serves_and_shuts
     // A shutdown of the scheduler node ends the epoch in order.
     let storage = [(&storage_a, head.engine), (&storage_b, peer.engine)];
     both_shut_down(&mut a, &mut b, storage, head.epoch);
+}
+
+#[test]
+fn process_link_arbitrates_v47_collective_leases_and_forwards_reports() {
+    use proto::process::{
+        CollectiveLeaseAcquireStep, CollectiveLeaseRegister, CollectiveLeaseReleaseStep,
+        CollectiveLeaseYielded, GpuRef,
+    };
+
+    let hub = Arc::new(Mutex::new(CollectiveHub::default()));
+    let (daemon_a, mut engine_a) = Connection::pair().unwrap();
+    let (daemon_b, mut engine_b) = Connection::pair().unwrap();
+    let mut link_a = ProcessLink::spawn_on_hub(Arc::clone(&hub), daemon_a);
+    let _link_b = ProcessLink::spawn_on_hub(hub, daemon_b);
+
+    let send_lease = |conn: &mut Connection, kind: collective_lease_request::Kind| {
+        conn.deliver(&proto::process::Upstream {
+            kind: Some(upstream::Kind::CollectiveLease(CollectiveLeaseRequest {
+                kind: Some(kind),
+            })),
+        })
+        .unwrap();
+    };
+    let recv_lease = |conn: &mut Connection| -> collective_lease_event::Kind {
+        let frame: proto::process::Downstream = conn
+            .recv(LONG)
+            .unwrap()
+            .expect("expected CollectiveLease event in time");
+        match frame.kind {
+            Some(downstream::Kind::CollectiveLease(CollectiveLeaseEvent { kind: Some(kind) })) => {
+                kind
+            }
+            other => panic!("unexpected downstream frame: {other:?}"),
+        }
+    };
+
+    // Engine A registers GPUs 0 and 1 alone and receives exclusive ownership.
+    send_lease(
+        &mut engine_a,
+        collective_lease_request::Kind::Register(CollectiveLeaseRegister {
+            holder: 7,
+            gpus: vec![
+                GpuRef {
+                    host: "localhost".to_owned(),
+                    device: 0,
+                },
+                GpuRef {
+                    host: "localhost".to_owned(),
+                    device: 1,
+                },
+            ],
+        }),
+    );
+    assert_eq!(
+        recv_lease(&mut engine_a),
+        collective_lease_event::Kind::Registered(CollectiveLeaseRegistered {
+            holder: 7,
+            exclusive: true,
+        })
+    );
+
+    // Non-lease upstream frames are forwarded untouched to `ProcessLink::recv`.
+    engine_a
+        .deliver(&proto::process::Upstream {
+            kind: Some(upstream::Kind::Report(proto::process::Report {
+                kind: Some(report::Kind::Serving(proto::process::Serving {
+                    launch_generation: 1,
+                    generation: 1,
+                    module_keys: Vec::new(),
+                })),
+            })),
+        })
+        .unwrap();
+    let serving = link_a.recv(LONG).unwrap().unwrap();
+    assert!(matches!(
+        serving.kind,
+        Some(upstream::Kind::Report(proto::process::Report {
+            kind: Some(report::Kind::Serving(proto::process::Serving {
+                generation: 1,
+                ..
+            })),
+        }))
+    ));
+
+    // Engine B registers an overlapping GPU (empty host normalizes to "localhost"): A's exclusive
+    // lease is revoked and B starts serialized.
+    send_lease(
+        &mut engine_b,
+        collective_lease_request::Kind::Register(CollectiveLeaseRegister {
+            holder: 3,
+            gpus: vec![
+                GpuRef {
+                    host: String::new(),
+                    device: 1,
+                },
+                GpuRef {
+                    host: "localhost".to_owned(),
+                    device: 2,
+                },
+            ],
+        }),
+    );
+    assert_eq!(
+        recv_lease(&mut engine_a),
+        collective_lease_event::Kind::RevokeExclusive(CollectiveLeaseRevokeExclusive { holder: 7 })
+    );
+    assert_eq!(
+        recv_lease(&mut engine_b),
+        collective_lease_event::Kind::Registered(CollectiveLeaseRegistered {
+            holder: 3,
+            exclusive: false,
+        })
+    );
+
+    // B's AcquireStep waits until A yields its exclusive lease.
+    send_lease(
+        &mut engine_b,
+        collective_lease_request::Kind::AcquireStep(CollectiveLeaseAcquireStep {
+            holder: 3,
+            seq: 1,
+        }),
+    );
+    send_lease(
+        &mut engine_a,
+        collective_lease_request::Kind::Yielded(CollectiveLeaseYielded { holder: 7 }),
+    );
+    assert_eq!(
+        recv_lease(&mut engine_b),
+        collective_lease_event::Kind::StepGranted(CollectiveLeaseStepGranted { holder: 3, seq: 1 })
+    );
+
+    // After B releases its step and disconnects, A is promoted back to Exclusive.
+    send_lease(
+        &mut engine_b,
+        collective_lease_request::Kind::ReleaseStep(CollectiveLeaseReleaseStep {
+            holder: 3,
+            seq: 1,
+        }),
+    );
+    drop(engine_b);
+    assert_eq!(
+        recv_lease(&mut engine_a),
+        collective_lease_event::Kind::GrantExclusive(CollectiveLeaseGrantExclusive { holder: 7 })
+    );
 }

@@ -7502,3 +7502,419 @@ fn swap_out_preempts_waits_placing_import_and_rejects_late_follow_on_lent_owner(
     ));
     pool.check().unwrap();
 }
+
+/// Multiple concurrent copy readers, an unrelated copy completion, a cross-host borrow, and a
+/// snapshot roundtrip must keep a held move end alive until the very last reader (both local copy
+/// and remote borrow) ends, freeing the old place immediately once the final reader drops.
+#[test]
+fn reads_set_index_holds_move_end_across_multiple_readers_snapshot_and_unrelated_completions() {
+    use crate::machine::Machine;
+    use crate::storage::TransportCode;
+
+    let (mut state, token, _kv1, mut seq) = setup_moving_prefill_block(true, None);
+    let lender_queue: QueueId = (1, 0);
+    let importer_queue = state.importer_queue;
+
+    // Attach and lend a second unrelated block on session 1 so we can complete an unrelated copy
+    // while `state.old` has a held move end.
+    let (_, attached) = ask_move_under_import(
+        &mut state,
+        &mut seq,
+        lender_queue,
+        Request::Attach {
+            owner: OwnerId(2),
+            group: GroupId(0),
+        },
+    );
+    assert!(matches!(attached, Some(Completion::Attached { .. })));
+    let (_, placed) = ask_move_under_import(
+        &mut state,
+        &mut seq,
+        lender_queue,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 2,
+            items: vec![(OwnerId(2), vec![(KV, 1)])],
+        },
+    );
+    assert!(matches!(placed, Some(Completion::Place { .. })));
+    let (_, committed) = ask_move_under_import(
+        &mut state,
+        &mut seq,
+        lender_queue,
+        Request::Commit {
+            owner: OwnerId(2),
+            class: KV,
+            at: 0,
+            key: key(8),
+            tokens: 1,
+            after: Vec::new(),
+        },
+    );
+    assert_eq!(committed, Some(Completion::Committed));
+    let (_, lent) = ask_move_under_import(
+        &mut state,
+        &mut seq,
+        lender_queue,
+        Request::Lend {
+            owner: OwnerId(2),
+            lease: 100_000,
+            after: Vec::new(),
+        },
+    );
+    assert_eq!(lent, Some(Completion::Done));
+
+    let _kv2 = open_move_under_import_session(&mut state, 2);
+
+    // Start two independent import copies reading `(1, 1)` (the moving block) plus one unrelated
+    // import reading `(1, 2)`.
+    let mut start_import = |owner_id: u64, lend_owner: u64| -> RequestId {
+        let (_, a) = ask_move_under_import(
+            &mut state,
+            &mut seq,
+            importer_queue,
+            Request::Attach {
+                owner: OwnerId(owner_id),
+                group: GroupId(0),
+            },
+        );
+        assert!(matches!(a, Some(Completion::Attached { .. })));
+        let (req_id, started) = ask_move_under_import(
+            &mut state,
+            &mut seq,
+            importer_queue,
+            Request::Import {
+                owner: OwnerId(owner_id),
+                tables: vec![(KV, 0, 1)],
+                lender: lender(1, lend_owner),
+                follow: false,
+                transport: TransportCode(0),
+                trace: 0,
+            },
+        );
+        assert_eq!(started, None);
+        assert_eq!(state.pool.next_started(), Some((importer_queue, req_id)));
+        req_id
+    };
+
+    let copy_a = start_import(20, 1);
+    let copy_b = start_import(21, 1);
+    let copy_unrelated = start_import(22, 2);
+
+    // Also open a cross-host borrow reading `(1, 1)`.
+    let peer = 700u64;
+    Machine::take(
+        &mut state.pool,
+        PoolInput::Borrow {
+            peer,
+            client: 1,
+            owner: OwnerId(1),
+        },
+    );
+    assert!(matches!(
+        state.pool.next_response(),
+        Some(PoolOutput::Borrowed(Some(_)))
+    ));
+
+    // Finish the move: it must be held while 2 local copies and 1 cross-host borrow read it.
+    Machine::take(&mut state.pool, token.finished(true, vec![(GroupId(0), 1)]));
+    let (_, freed) = state.answer();
+    assert!(!freed.contains(&state.old));
+
+    // Idle ticks must not release the held end.
+    for now in [10u64, 20, 30] {
+        Machine::take(&mut state.pool, PoolInput::Tick(now));
+        let _ = state.pool.next_response();
+        let (_, freed) = state.answer();
+        assert!(!freed.contains(&state.old));
+    }
+
+    // Completing the unrelated copy drops a different page set to 0 and must not release `old`.
+    state.pool.ended((importer_queue, copy_unrelated), true);
+    let (_, freed) = state.answer();
+    assert!(!freed.contains(&state.old));
+
+    // Completing the first of two copies reading `old` drops copy refcount 2 -> 1: still held.
+    state.pool.ended((importer_queue, copy_a), true);
+    Machine::take(&mut state.pool, PoolInput::Tick(40));
+    let _ = state.pool.next_response();
+    let (_, freed) = state.answer();
+    assert!(!freed.contains(&state.old));
+
+    // Snapshot & restore must rebuild both `copy_counts` and `borrow_counts` cleanly.
+    let snapshot = state.pool.snapshot().expect("snapshot with held end");
+    let mut restored = MoveUnderImport {
+        pool: BufferPool::from_snapshot(snapshot).expect("restore with held end"),
+        ..state
+    };
+    Machine::take(&mut restored.pool, PoolInput::Tick(50));
+    let _ = restored.pool.next_response();
+    let (_, freed) = restored.answer();
+    assert!(
+        !freed.contains(&restored.old),
+        "restored pool must keep old place while copy_b and borrow remain"
+    );
+
+    // Completing the second copy drops copy refcount 1 -> 0, but the cross-host borrow still holds it.
+    restored.pool.ended((importer_queue, copy_b), true);
+    Machine::take(&mut restored.pool, PoolInput::Tick(60));
+    let _ = restored.pool.next_response();
+    let (_, freed) = restored.answer();
+    assert!(
+        !freed.contains(&restored.old),
+        "old place must stay held until the cross-host borrow also ends"
+    );
+
+    // Releasing the final cross-host borrow drops all readers to 0 and frees `old` immediately.
+    Machine::take(
+        &mut restored.pool,
+        PoolInput::ReleaseBorrows {
+            peer,
+            lend: (1, OwnerId(1)),
+        },
+    );
+    assert_eq!(
+        restored.pool.next_response(),
+        Some(PoolOutput::Changed(true))
+    );
+    let (_, freed) = restored.answer();
+    assert!(
+        freed.contains(&restored.old),
+        "old place must be freed once the last reader (borrow) ends: {freed:?}"
+    );
+}
+
+/// Scale regression test for the O(|held_ends| * |copies|) blowup: 1,024 concurrent in-flight
+/// copies across 32 held move ends followed by 2,000 `Tick`s must stay fast (`O(1)` `reads_set`
+/// and `O(1)` idle-tick `answer_held_ends`) while preserving exact held-end release semantics.
+#[test]
+fn held_move_ends_and_ticks_stay_o1_under_thousands_of_concurrent_copies() {
+    use crate::machine::Machine;
+    use crate::storage::{Location, Open, Region as OpenRegion, TransportCode, VERSIONS};
+
+    const MOVED_BLOCKS: usize = 32;
+    const COPIES_PER_BLOCK: usize = 32; // 1,024 concurrent copy tasks
+    const TICKS: u64 = 2_000;
+    const ARENA_PAGES: u32 = 2_048;
+
+    let mut state = MoveUnderImport {
+        pool: BufferPool::new((1_000_000_000, 1_000_000_000)),
+        free: BTreeMap::new(),
+        importer_queue: (2, 0),
+        copy: RequestId(0),
+        old: Page {
+            arena: 0,
+            offset: 0,
+            bytes: 0,
+        },
+    };
+    let mut seq = 0u64;
+
+    let open_big = |state: &mut MoveUnderImport, client: crate::buffer_pool::ClientId| -> u8 {
+        let region =
+            |name: String, unit_bytes: u64, reserved: u32, units: u32, limit: u32| OpenRegion {
+                space: format!("{name}-space"),
+                name,
+                tier: Medium::Device,
+                unit_bytes,
+                part_bytes: unit_bytes,
+                reserved,
+                units,
+                limit,
+                segments: Vec::new(),
+                memory: String::new(),
+            };
+        let open = Open {
+            oldest: VERSIONS.oldest(),
+            newest: Some(VERSIONS.newest()),
+            epoch: u64::from(client),
+            trial: false,
+            regions: vec![
+                region(format!("kv-{client}"), PAGE, 0, ARENA_PAGES, ARENA_PAGES),
+                region(format!("slots-{client}"), 8, 1, 2_048, 2_049),
+            ],
+            classes: vec![Class {
+                units: 1,
+                host: None,
+                tensors: [0u8; 32],
+                encoding: [1u8; 32],
+                context: Some(Context::Appended { positions: 1 }),
+                pages: vec![(PAGE, PAGE)],
+            }],
+            trajectory: 0,
+            groups: vec![crate::storage::Group {
+                id: GroupId(0),
+                memory: format!("m{client}"),
+                slots: 1,
+                regions: vec![vec![0]],
+                receives: Vec::new(),
+                parts: vec![vec![("host".to_owned(), 0)]],
+            }],
+            schedulers: vec![vec![GroupId(0)]],
+        };
+        let kv = state.pool.admit(client, &open).expect("admit")[0].0;
+        state.free.insert(
+            u32::from(kv),
+            (1..u64::from(ARENA_PAGES)).map(|p| p * PAGE).collect(),
+        );
+        kv
+    };
+
+    let _kv1 = open_big(&mut state, 1);
+    let _kv2 = open_big(&mut state, 2);
+    let lender_queue: QueueId = (1, 0);
+    let importer_queue: QueueId = (2, 0);
+
+    // Grow, commit, and lend 32 distinct paged blocks on session 1.
+    let mut old_pages: Vec<Page> = Vec::with_capacity(MOVED_BLOCKS);
+    for i in 0..MOVED_BLOCKS {
+        let oid = OwnerId((i + 1) as u64);
+        let (_, a) = ask_move_under_import(
+            &mut state,
+            &mut seq,
+            lender_queue,
+            Request::Attach {
+                owner: oid,
+                group: GroupId(0),
+            },
+        );
+        assert!(matches!(a, Some(Completion::Attached { .. })));
+        let (_, placed) = ask_move_under_import(
+            &mut state,
+            &mut seq,
+            lender_queue,
+            Request::Grow {
+                group: GroupId(0),
+                stamp: (i + 1) as u64,
+                items: vec![(oid, vec![(KV, 1)])],
+            },
+        );
+        let Some(Completion::Place { blocks, .. }) = placed else {
+            panic!("place failed: {placed:?}");
+        };
+        old_pages.push(blocks[0].2[0]);
+        let (_, c) = ask_move_under_import(
+            &mut state,
+            &mut seq,
+            lender_queue,
+            Request::Commit {
+                owner: oid,
+                class: KV,
+                at: 0,
+                key: key((100 + i) as u8),
+                tokens: 1,
+                after: Vec::new(),
+            },
+        );
+        assert_eq!(c, Some(Completion::Committed));
+        let (_, l) = ask_move_under_import(
+            &mut state,
+            &mut seq,
+            lender_queue,
+            Request::Lend {
+                owner: oid,
+                lease: 1_000_000_000,
+                after: Vec::new(),
+            },
+        );
+        assert_eq!(l, Some(Completion::Done));
+    }
+
+    // Start 32 concurrent arena moves covering all 32 lent blocks.
+    state.pool.advance(1, GroupId(0), MOVED_BLOCKS as u64);
+    let Some(PoolOutput::Migrate(question)) = state.pool.next_asked() else {
+        panic!("expected Migrate question");
+    };
+    let planned: Vec<(Page, Location)> = old_pages
+        .iter()
+        .map(|&old| {
+            let off = state.free.get_mut(&old.arena).unwrap().pop_first().unwrap();
+            (old, Location::Page(Page { offset: off, ..old }))
+        })
+        .collect();
+    Machine::take(&mut state.pool, question.answer(planned));
+    let (move_tokens, freed) = state.answer();
+    assert!(freed.is_empty());
+    assert_eq!(move_tokens.len(), MOVED_BLOCKS);
+
+    // Launch 1,024 concurrent import copy tasks (32 readers per moving block).
+    let mut copies_by_block: Vec<Vec<RequestId>> = vec![Vec::new(); MOVED_BLOCKS];
+    let mut next_owner = 100u64;
+    for (b, block_copies) in copies_by_block.iter_mut().enumerate().take(MOVED_BLOCKS) {
+        for _ in 0..COPIES_PER_BLOCK {
+            let oid = OwnerId(next_owner);
+            next_owner += 1;
+            let (_, a) = ask_move_under_import(
+                &mut state,
+                &mut seq,
+                importer_queue,
+                Request::Attach {
+                    owner: oid,
+                    group: GroupId(0),
+                },
+            );
+            assert!(matches!(a, Some(Completion::Attached { .. })));
+            let (req_id, started) = ask_move_under_import(
+                &mut state,
+                &mut seq,
+                importer_queue,
+                Request::Import {
+                    owner: oid,
+                    tables: vec![(KV, 0, 1)],
+                    lender: lender(1, (b + 1) as u64),
+                    follow: false,
+                    transport: TransportCode(0),
+                    trace: 0,
+                },
+            );
+            assert_eq!(started, None);
+            assert_eq!(state.pool.next_started(), Some((importer_queue, req_id)));
+            block_copies.push(req_id);
+        }
+    }
+
+    // Finish all 32 moves while all 1,024 copies are in flight: every move end must be held.
+    for token in move_tokens {
+        Machine::take(
+            &mut state.pool,
+            token.finished(true, vec![(GroupId(0), MOVED_BLOCKS as u64)]),
+        );
+        let (_, freed) = state.answer();
+        assert!(freed.is_empty());
+    }
+
+    // Fire 2,000 ticks with 1,024 in-flight copies and 32 held move ends: all ticks are O(1)
+    // and none of the 32 old pages may be freed.
+    for tick in 1..=TICKS {
+        Machine::take(&mut state.pool, PoolInput::Tick(tick * 1_000));
+        let _ = state.pool.next_response();
+        let (_, freed) = state.answer();
+        assert!(freed.is_empty());
+    }
+
+    // Drain each block's 32 copies one by one: the block's old page must remain unfreed for the
+    // first 31 completions and be freed on the 32nd (final) completion.
+    let mut all_freed: Vec<Page> = Vec::new();
+    for b in 0..MOVED_BLOCKS {
+        for (idx, req_id) in copies_by_block[b].iter().enumerate() {
+            state.pool.ended((importer_queue, *req_id), true);
+            let (_, freed) = state.answer();
+            if idx + 1 < COPIES_PER_BLOCK {
+                assert!(
+                    !freed.contains(&old_pages[b]),
+                    "block {b} freed early after {}/{COPIES_PER_BLOCK} copies",
+                    idx + 1
+                );
+            } else {
+                assert!(
+                    freed.contains(&old_pages[b]),
+                    "block {b} old page not freed after final copy ended"
+                );
+                all_freed.extend(freed);
+            }
+        }
+    }
+    for old in &old_pages {
+        assert!(all_freed.contains(old));
+    }
+}

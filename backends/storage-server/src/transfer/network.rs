@@ -60,7 +60,8 @@
 //! staging afresh. A Transfer Engine's segment is opened afresh at each
 //! exposure, so its description states what the engine registered for it.
 //! Ranges are exposed for each task, not remembered between tasks: a range's
-//! allocation may change between two tasks, and only the staging stays.
+//! allocation may change between two tasks, and each staging chunk is released
+//! immediately once all places carved from it return.
 //!
 //! A source whose span takes the Transfer Engine is the engine's to carry: no
 //! fabric handle replaces its READ.
@@ -1489,9 +1490,10 @@ pub(super) fn register(
             continue;
         };
         let staging = Arc::clone(&ranges[indices[0]].staging);
+        let hold = ranges[indices[0]].hold.as_ref();
         let sizes: Vec<u64> = indices.iter().map(|&idx| ranges[idx].bytes).collect();
         let group_places =
-            match staging.place_many(background, &sizes, |transport, mapping, hold| {
+            match staging.place_many(background, hold, &sizes, |transport, mapping, hold| {
                 network.register_local(background, transport, mapping, hold)
             }) {
                 Ok(places) => places,

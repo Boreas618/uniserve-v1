@@ -507,6 +507,26 @@ impl Mirror {
         }
     }
 
+    /// Physical slab bytes occupied by carved runs and pinned pages in this arena.
+    ///
+    /// Unlike `held_bytes` (the sum of logical page byte sizes), this counts every whole
+    /// `self.unit` cell that is not `Cell::Free` — including cells carved for small page classes
+    /// whose vacant slots cannot serve a larger page class until the run empties. O(1) when
+    /// unbounded (`cells.len() == end`).
+    fn occupied_bytes(&self) -> u64 {
+        if self.unit == 0 {
+            return self.held_bytes;
+        }
+        let in_end = self.end.saturating_sub(self.unused);
+        let past_end = self.cells.get(self.end..).map_or(0, |tail| {
+            tail.iter()
+                .filter(|cell| !matches!(cell, Cell::Free))
+                .count()
+        });
+        let occupied = in_end.saturating_add(past_end) as u64;
+        occupied.saturating_mul(self.unit).max(self.held_bytes)
+    }
+
     /// The run cell `index` belongs to, by its head and span; `None` for a cell of no run.
     fn run(&self, index: usize) -> Option<Range<usize>> {
         let head = match self.cells.get(index)? {
@@ -1691,6 +1711,12 @@ impl Slabs {
     /// Total live page bytes currently held in `arena` (O(1) authoritative readout).
     pub fn held_bytes(&self, arena: u32) -> u64 {
         self.arenas.get(arena).map_or(0, |mirror| mirror.held_bytes)
+    }
+
+    /// Physical slab bytes occupied by carved runs and pinned pages in `arena` (at least
+    /// [`Self::held_bytes`]).
+    pub fn occupied_bytes(&self, arena: u32) -> u64 {
+        self.arenas.get(arena).map_or(0, Mirror::occupied_bytes)
     }
 
     /// Whether any arena in this allocator currently holds at least one live page.

@@ -17,13 +17,52 @@
 
 use std::sync::Arc;
 
-use platform::{Background, DeviceId, SegmentKind, StreamFence};
+use platform::{Background, DeviceId, PendingRelease, SegmentKind, StreamFence};
 use serde::{Deserialize, Serialize};
 use storage::Key;
 
 use crate::error::{Error, Result};
 use crate::process::control::host::CancelSignal;
 use crate::storage::allocation::Storage;
+
+type DeferredReleaseFn = Box<dyn FnOnce(&Background) -> Result<()> + Send>;
+
+/// Deferred segment teardown work produced by [`ExclusiveStorage::detach_segments_with_keys`].
+///
+/// Executes per-segment `cuMemUnmap`, awaits `cuMemRelease` on `cuda-reclaim`, drops Storage
+/// Server retentions (`Request::Retain`), and updates `StorageClient`'s local ledger **outside**
+/// `DualMapping`, `Arena::vmm_gate`, and `WeightBinding::restructure`.
+#[must_use]
+pub struct PendingKeyRelease {
+    finish: Option<DeferredReleaseFn>,
+}
+
+impl PendingKeyRelease {
+    /// A no-op release that requires no deferred work.
+    pub(crate) fn ready() -> Self {
+        Self { finish: None }
+    }
+
+    /// Wraps deferred out-of-lock teardown work.
+    pub(crate) fn deferred(f: impl FnOnce(&Background) -> Result<()> + Send + 'static) -> Self {
+        Self {
+            finish: Some(Box::new(f)),
+        }
+    }
+
+    /// Whether no deferred work remains.
+    pub(crate) fn is_ready(&self) -> bool {
+        self.finish.is_none()
+    }
+
+    /// Executes the deferred unmap, `cuMemRelease` wait, and Storage Server key release.
+    pub(crate) fn finish(mut self, background: &Background) -> Result<()> {
+        match self.finish.take() {
+            Some(f) => f(background),
+            None => Ok(()),
+        }
+    }
+}
 
 /// One segment of a rank's KV cache planes: an allocation of whole units on
 /// every plane, which an epoch created and the Storage Server retains.
@@ -234,6 +273,26 @@ pub trait ExclusiveStorage {
         self.release_segments(background, config, storage, segments, fence)
     }
 
+    /// Detaches mapped segments `segments` from `storage` in host memory (zero `cuMemUnmap` or
+    /// Storage Server RPCs under VMM/structural locks) and returns a [`PendingKeyRelease`] that
+    /// executes `cuMemUnmap`, awaits `cuMemRelease` for both `parked_returned` and `segments`, and
+    /// drops Storage Server retentions for `key_parts` once locks are released.
+    fn detach_segments_with_keys(
+        &self,
+        background: &Background,
+        config: &SegmentedConfig<'_>,
+        storage: &Arc<Storage>,
+        (segments, key_parts): (&[usize], &[usize]),
+        parked_returned: Option<PendingRelease<usize>>,
+        fence: &StreamFence,
+    ) -> Result<PendingKeyRelease> {
+        if let Some(parked_returned) = parked_returned {
+            let _ = crate::storage::allocation::await_returned(background, parked_returned)?;
+        }
+        self.release_segments_with_keys(background, config, storage, segments, key_parts, fence)?;
+        Ok(PendingKeyRelease::ready())
+    }
+
     /// Gives back the storage of the parts `segments` across all `(config, storage)` planes
     /// together, allowing implementations backed by a Storage Server to release every plane's
     /// keys in one retention update instead of one per plane.
@@ -395,6 +454,35 @@ impl ExclusiveStorage for LocalStorage {
             .release_segments(background, permit)?
             .into_detached();
         Ok(())
+    }
+
+    fn detach_segments_with_keys(
+        &self,
+        _background: &Background,
+        _config: &SegmentedConfig<'_>,
+        storage: &Arc<Storage>,
+        (segments, _key_parts): (&[usize], &[usize]),
+        parked_returned: Option<PendingRelease<usize>>,
+        fence: &StreamFence,
+    ) -> Result<PendingKeyRelease> {
+        let detached = if segments.is_empty() {
+            None
+        } else {
+            let permit = storage.prepare_unmap(segments.to_vec(), true, fence)?;
+            Some(storage.detach_release_segments(permit)?)
+        };
+        if detached.is_none() && parked_returned.is_none() {
+            return Ok(PendingKeyRelease::ready());
+        }
+        Ok(PendingKeyRelease::deferred(move |background| {
+            if let Some(parked_returned) = parked_returned {
+                parked_returned.into_detached();
+            }
+            if let Some(detached) = detached {
+                detached.execute_and_release(background)?.into_detached();
+            }
+            Ok(())
+        }))
     }
 
     fn restore_segments(

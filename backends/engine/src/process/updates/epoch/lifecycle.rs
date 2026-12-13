@@ -112,8 +112,9 @@ pub(crate) fn release(
             groups,
         )
     };
-    // Lock strictly the worker groups that map `region` so disjoint DP/EP replicas release shrunk
-    // tails concurrently without serializing behind one another.
+    // The release reads the region's table and dual layout and performs the host-side detach under
+    // ONLY this region's group lock(s); `cuMemUnmap`, `cuMemRelease`, and Storage Server
+    // `Request::Retain` run after `held` is dropped.
     let mut held = binding.restructuring_groups(&groups);
     let mut table = {
         let (open, opened) = session(head)?;
@@ -282,7 +283,7 @@ pub(crate) fn release(
         return Ok((Vec::new(), 0));
     }
 
-    let devices = binding.release_segments_bounded(
+    let (devices, pending_releases) = binding.release_segments_bounded_deferred(
         background,
         &groups,
         region,
@@ -296,6 +297,8 @@ pub(crate) fn release(
             .saturating_mul(u64::from(seg_units));
     }
     binding.place_peers(head, Some(&groups))?;
+    drop(held);
+    pending_releases.finish()?;
     Ok((devices, released.saturating_mul(part_bytes)))
 }
 

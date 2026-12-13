@@ -813,7 +813,7 @@ fn reclaim_claimed_regions(
     let empty_shared = BTreeSet::new();
 
     let mut candidates = Vec::new();
-    {
+    if !matching_regions.is_empty() {
         // Lock only the worker groups touched by `matching_regions` so reclaim passes on disjoint
         // DP/EP GPUs inspect segment tables concurrently without blocking each other.
         let lock_groups: Vec<storage::runtime::GroupId> = matching_regions
@@ -1470,26 +1470,27 @@ fn reclaim_claimed_regions(
                     )?;
                     freed_bytes = freed_bytes.saturating_add(released);
                 }
-                if had_retained {
-                    retained_unpinned_remaining = retained_unpinned_remaining.saturating_sub(1);
-                    if !has_unshared_tail(&candidate.table, true) {
-                        retained_releasable = retained_releasable.saturating_sub(1);
-                    }
-                }
                 // Pages still lie past the bound: running requests own them, map cached
                 // blocks there, or an import still reads them. For `own`, running requests give
                 // way in Stage 2; for `Event::Reclaim`, running requests keep theirs while
                 // non-request holders (e.g. an import reading a lend) let them go by themselves.
+                let allows_wait = own
+                    && requests > 0
+                    && bytes > freed_bytes
+                    && !candidate.left()
+                    && hlse_core::buffer_pool::allows_switch_reclaim_bound(
+                        candidate.retained,
+                        retained_releasable > 0,
+                        u64::from(reach).saturating_mul(candidate.part_bytes.max(1)),
+                        kept_bytes,
+                    );
+                if had_retained {
+                    retained_unpinned_remaining = retained_unpinned_remaining.saturating_sub(1);
+                    if !has_unshared_tail(&candidate.table, true) || !allows_wait {
+                        retained_releasable = retained_releasable.saturating_sub(1);
+                    }
+                }
                 if own {
-                    let allows_wait = requests > 0
-                        && bytes > freed_bytes
-                        && !candidate.left()
-                        && hlse_core::buffer_pool::allows_switch_reclaim_bound(
-                            candidate.retained,
-                            retained_releasable > 0,
-                            u64::from(reach).saturating_mul(candidate.part_bytes.max(1)),
-                            kept_bytes,
-                        );
                     if allows_wait {
                         pinned.push(candidate);
                     }

@@ -1007,9 +1007,6 @@ impl Scheduler {
         for key in unheld_for_bounds {
             self.note_unheld_key_for_bounds(key);
         }
-        if unheld_shared && let Some(home) = home {
-            self.notify_group_ro_donor_freed(home);
-        }
         // The checkpoints the machine releases leave the request's strays; a preempted request
         // also gives back every stray left, the checkpoints no commit snapshotted and the live
         // pages the pool placed, of none of which the machine has a cell: it computes its record
@@ -1104,6 +1101,9 @@ impl Scheduler {
         for release in releases {
             self.pair.submit(release);
         }
+        if unheld_shared && let Some(home) = home {
+            self.notify_group_ro_donor_freed(home);
+        }
     }
 
     /// Notifies [`DualExpandPolicy`] that cached blocks became unheld in every dual-arena `ro`
@@ -1151,7 +1151,7 @@ impl Scheduler {
                 if let Some(group_idx) = reclaim.group() {
                     self.blocks.evicts.record_group(key, group_idx);
                 }
-                self.tier.behind_stores.push(key);
+                self.tier.behind_stores.insert(key);
                 return true;
             }
             if let Some(group_idx) = reclaim.group() {

@@ -127,6 +127,11 @@ impl PublishTable {
         self.committing_keys.contains_key(key)
     }
 
+    /// Snapshot iterator over every key that currently has an unanswered `Commit` in flight.
+    pub(super) fn committing_keys(&self) -> impl Iterator<Item = Key> + '_ {
+        self.committing_keys.keys().copied()
+    }
+
     /// Whether `owner` has any unanswered commits in flight.
     pub(super) fn owner_has_pending(&self, owner: OwnerId) -> bool {
         self.by_owner.contains_key(&owner)
@@ -265,19 +270,94 @@ impl PinTable {
     }
 }
 
+/// FIFO key queue with O(1) membership checks, O(1) deduplicated insertion, and O(1)
+/// single-key or set removal (avoiding O(N) `Vec::retain` scans on every `Completion::Committed`
+/// and O(N) `HashSet` rebuilds on every `Completion::Evicted`).
+#[derive(Default)]
+pub(super) struct KeyQueue {
+    order: Vec<Key>,
+    live: HashSet<Key, FastBuildHasher>,
+}
+
+impl KeyQueue {
+    pub(super) fn push(&mut self, key: Key) {
+        if self.live.insert(key) {
+            self.order.push(key);
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.live.is_empty()
+    }
+
+    pub(super) fn contains(&self, key: &Key) -> bool {
+        self.live.contains(key)
+    }
+
+    pub(super) fn remove(&mut self, key: &Key) {
+        if self.live.remove(key) && self.live.is_empty() {
+            self.order.clear();
+        }
+    }
+
+    pub(super) fn remove_all<S: std::hash::BuildHasher>(&mut self, keys: &HashSet<Key, S>) {
+        if self.live.is_empty() || keys.is_empty() {
+            return;
+        }
+        if keys.len() <= self.live.len() {
+            for key in keys {
+                self.live.remove(key);
+            }
+        } else {
+            self.live.retain(|key| !keys.contains(key));
+        }
+        if self.live.is_empty() {
+            self.order.clear();
+        }
+    }
+
+    pub(super) fn take(&mut self) -> Vec<Key> {
+        if self.live.is_empty() {
+            self.order.clear();
+            return Vec::new();
+        }
+        let mut live = std::mem::take(&mut self.live);
+        let order = std::mem::take(&mut self.order);
+        let mut out = Vec::with_capacity(live.len());
+        for key in order {
+            if live.remove(&key) {
+                out.push(key);
+            }
+        }
+        out
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = &Key> {
+        self.live.iter()
+    }
+}
+
+impl Extend<Key> for KeyQueue {
+    fn extend<T: IntoIterator<Item = Key>>(&mut self, iter: T) {
+        for key in iter {
+            self.push(key);
+        }
+    }
+}
+
 /// Eviction batching, in-flight kept-key retries, and vanished-block tracking.
 #[derive(Default)]
 pub(super) struct EvictionQueue {
     /// The keys of granted reclaims waiting to be submitted together as ring-sized `Evict`
     /// batches.
-    pub(super) pending_evicts: Vec<Key>,
+    pub(super) pending_evicts: KeyQueue,
     /// The keys among `pending_evicts` that maintenance gave up (no online request waits for
     /// their pages), marked as their reclaim is taken and submitted on the cold lane by
     /// `Scheduler::flush_evicts`.
     pub(super) maintenance: HashSet<Key, FastBuildHasher>,
     /// Keys the buffer pool kept while an in-flight batch held their releasing stamp; re-submitted
     /// once a batch completes or pages are freed.
-    pub(super) kept: Vec<Key>,
+    pub(super) kept: KeyQueue,
     /// Per-key bitmask of worker group indices (`1u64 << group_idx`) whose device copy was
     /// forgotten by `Serving` and queued for eviction, so DP-group shortage checks only treat
     /// evictions belonging to their own group as returning room. Keys without an entry fall back
@@ -332,8 +412,8 @@ impl EvictionQueue {
         if keys.is_empty() {
             return;
         }
-        self.pending_evicts.retain(|key| !keys.contains(key));
-        self.kept.retain(|key| !keys.contains(key));
+        self.pending_evicts.remove_all(keys);
+        self.kept.remove_all(keys);
         for key in keys {
             self.key_groups.remove(key);
         }
@@ -341,8 +421,8 @@ impl EvictionQueue {
 
     /// Single-key variant of [`Self::clear_retries`] for `Completion::Committed` and `Duplicate`.
     pub(super) fn clear_retry_key(&mut self, key: &Key) {
-        self.pending_evicts.retain(|k| k != key);
-        self.kept.retain(|k| k != key);
+        self.pending_evicts.remove(key);
+        self.kept.remove(key);
         self.key_groups.remove(key);
     }
 }
@@ -483,13 +563,50 @@ mod tests {
         let mut queue = EvictionQueue::default();
         let k1 = Key([1; 32]);
         let k2 = Key([2; 32]);
-        queue.pending_evicts.extend([k1, k2]);
+        let k3 = Key([3; 32]);
+        queue.pending_evicts.extend([k1, k2, k2, k3]);
+        queue.kept.extend([k1, k2]);
 
         queue.clear_retry_key(&k1);
-        assert_eq!(queue.pending_evicts, vec![k2]);
+        assert!(!queue.pending_evicts.contains(&k1));
+        assert!(queue.pending_evicts.contains(&k2));
+        assert!(!queue.kept.contains(&k1));
+        assert!(queue.kept.contains(&k2));
 
         let set: HashSet<Key> = [k2].into_iter().collect();
         queue.clear_retries(&set);
+        assert_eq!(queue.pending_evicts.take(), vec![k3]);
         assert!(queue.pending_evicts.is_empty());
+        assert!(queue.kept.is_empty());
+    }
+
+    #[test]
+    fn eviction_queue_handles_large_pending_and_kept_sets_in_linear_time() {
+        let mut queue = EvictionQueue::default();
+        let n = 10_000u32;
+        for i in 0..n {
+            let mut bytes = [0u8; 32];
+            bytes[..4].copy_from_slice(&i.to_le_bytes());
+            let key = Key(bytes);
+            queue.pending_evicts.push(key);
+            queue.kept.push(key);
+            // Duplicate push is deduplicated in O(1).
+            queue.kept.push(key);
+        }
+        // Clear every even key individually (simulating high-frequency commits).
+        for i in (0..n).step_by(2) {
+            let mut bytes = [0u8; 32];
+            bytes[..4].copy_from_slice(&i.to_le_bytes());
+            queue.clear_retry_key(&Key(bytes));
+        }
+        let pending = queue.pending_evicts.take();
+        let kept = queue.kept.take();
+        assert_eq!(pending.len(), (n / 2) as usize);
+        assert_eq!(kept.len(), (n / 2) as usize);
+        // FIFO order preserved across remaining odd keys.
+        let mut expected_first = [0u8; 32];
+        expected_first[..4].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(pending[0], Key(expected_first));
+        assert_eq!(kept[0], Key(expected_first));
     }
 }

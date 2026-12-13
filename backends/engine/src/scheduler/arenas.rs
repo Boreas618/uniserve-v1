@@ -564,7 +564,7 @@ impl Scheduler {
         if self.expand_ro_with_rw_reserve(ro, lack_bytes, rw_reserve_bytes) || growing(self) {
             return ImmutableGrowth::Expanding;
         }
-        let (rw_held, _) = self.allocator.usage(rw);
+        let (rw_held, _) = self.allocator.occupied_usage(rw);
         let rw_held_units = u32::try_from(rw_held.div_ceil(segment_bytes)).unwrap_or(u32::MAX);
         let rw_reserve_units =
             u32::try_from(rw_reserve_bytes.div_ceil(segment_bytes)).unwrap_or(u32::MAX);
@@ -609,13 +609,29 @@ impl Scheduler {
     }
 
     /// Deterministic wake event: pages or cached blocks were freed/unheld in `arena`, clearing
-    /// its pinned-donor bit inside [`DualExpandPolicy`] without wall-clock timers.
+    /// its pinned-donor bit inside [`DualExpandPolicy`] without wall-clock timers. When this
+    /// transitions `arena` from pinned to unpinned, wakes shortage-stalled imports, host loads,
+    /// and partner-arena expansions waiting on the freed donor.
     pub(in crate::scheduler) fn expand_donor_freed(&mut self, arena: u32) {
+        let was_pinned = self.arenas.expand.donor_pinned(arena);
         if let Err(error) = self
             .arenas
             .expand_take_if_dual(arena, ExpandInput::DonorFreed { arena })
         {
             self.fail(error);
+            return;
+        }
+        if was_pinned && !self.arenas.expand.donor_pinned(arena) {
+            self.wake_short_imports();
+            self.submit_roomed_imports();
+            self.load_room();
+            if let Some((rw, ro)) = self.dual_pair(arena) {
+                let partner = if arena == ro { rw } else { ro };
+                let lacking = self.live_shortage_bytes(partner);
+                if lacking > 0 {
+                    let _ = self.expand_arena(partner, lacking);
+                }
+            }
         }
     }
 
@@ -793,7 +809,7 @@ impl Scheduler {
         let missing_units =
             u32::try_from(missing_bytes.div_ceil(target_part).max(1)).unwrap_or(u32::MAX);
         let rw_part = self.arenas.part_bytes_of(rw)?;
-        let (rw_held, _) = self.allocator.usage(rw);
+        let (rw_held, _) = self.allocator.occupied_usage(rw);
         let rw_held_units = u32::try_from(rw_held.div_ceil(rw_part)).unwrap_or(u32::MAX);
         let rw_reserve_units =
             u32::try_from(rw_reserve_bytes.div_ceil(rw_part)).unwrap_or(u32::MAX);

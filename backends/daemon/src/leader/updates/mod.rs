@@ -982,6 +982,21 @@ impl Leader {
             prepare_engine(target, stated, checkpoints, installed_media).map_err(refused)?;
         let hosts = epoch_hosts(&engine_config).map_err(refused)?;
 
+        // Acquire every replica's replacement lock in replica order (matching `Replicas::quiesce`
+        // and `Replicas::hold_adapters`) BEFORE classifying live/dead epochs, retaining weights,
+        // placing ranks, or restarting replicas. A replica's own loss recovery
+        // (`Replica::watch_engine` / `Replica::leave_update`) runs under `replica.replacing`;
+        // waiting for it first prevents classifying an actively relaunching epoch as dead,
+        // stopping its in-flight replacement engine, stripping its retained KV/rollback cache, or
+        // racing against `restart_replicas` / `recover_with`.
+        let mut replica_guards = Vec::with_capacity(replicas.len());
+        for replica in replicas {
+            replica_guards.push(replica.lock_replacing().await);
+        }
+        if replicas.iter().all(|replica| replica.client().is_some()) {
+            return Ok(false);
+        }
+
         // Release private KV/state caches of epochs that no live replica serves anymore while
         // retaining their shared weights on the GPUs, so the recovering epoch starts with full
         // device quota without asking an absent epoch update for room or reloading weights.
@@ -1124,12 +1139,10 @@ impl Leader {
         }
 
         // Each closed replica with the arguments its engine starts from at the recovery's epoch.
+        // Every replica's replacement lock is already held in `replica_guards` for the entire
+        // classification, retention, placement, and restart sequence.
         let mut starts = BTreeMap::new();
         for (replica, mut args) in replicas.iter().zip(launches) {
-            // A replica's own loss handling ([`Replica::watch_engine`]) relaunches it under its
-            // replacement lock; holding that lock here keeps the two from starting two engines
-            // on the replica's devices, and a replica it already relaunched is skipped.
-            let _replacing = replica.lock_replacing().await;
             if replica.client().is_some() {
                 continue;
             }
@@ -1232,6 +1245,9 @@ impl Leader {
                     replica.set_config(target.clone());
                 }
             }
+            // Release per-replica replacement locks before `hold_adapters`, which acquires them
+            // in the same replica order.
+            drop(replica_guards);
             if observe_span(target) != observe_span(current) {
                 self.replicas.retain_observer_span(observe_span(target));
             }
