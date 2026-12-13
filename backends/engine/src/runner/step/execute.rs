@@ -1095,10 +1095,10 @@ impl Runner for ModelRunner {
         &mut self,
         background: &platform::Background,
         number: u64,
-        spec: crate::runner::PrepareSpec<'_>,
+        spec: crate::runner::PrepareConfig<'_>,
     ) -> Result<bool> {
         match spec {
-            crate::runner::PrepareSpec::Model(model) => {
+            crate::runner::PrepareConfig::Model(model) => {
                 let Some(model) = model.text() else {
                     return Ok(false);
                 };
@@ -1112,7 +1112,7 @@ impl Runner for ModelRunner {
                 self.models.prepare(number, next)?;
                 Ok(true)
             }
-            crate::runner::PrepareSpec::Shape {
+            crate::runner::PrepareConfig::Shape {
                 options,
                 model,
                 kernels,

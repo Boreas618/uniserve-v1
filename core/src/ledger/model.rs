@@ -26,7 +26,7 @@ use super::algebra::*;
 verus! {
 
 /// The name of a resource on the ledger.
-pub type ObjectId = u64;
+pub type ResourceId = u64;
 
 /// The name of a quota on the ledger.
 pub type QuotaId = u64;
@@ -38,18 +38,18 @@ pub type Generation = u64;
 /// What a fragment lets its holder do with its resource (§4.3): read it, write it, or decide who
 /// holds it next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Access {
+pub enum PermissionMode {
     /// A share: reading.
     Share,
     /// The whole: writing, freeing and reusing.
     Whole,
     /// The right to rearrange the resource's assignment, lent to a decision.
-    Rearrange,
+    Assign,
 }
 
 /// How long a loan lasts, and so how it may end (Definition 5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Term {
+pub enum Lifetime {
     /// Until a plugin call returns; a call that ends without an answer expires.
     Call,
     /// Until a backend reports the completion event; the exit of its process is evidence.
@@ -76,7 +76,7 @@ pub enum Holder {
 
 /// What a resource is (Definition 1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ObjectType {
+pub enum ResourceKind {
     /// A byte range of device or host memory that a kernel reads from one starting address.
     Page,
     /// The next positions of a request.
@@ -106,8 +106,8 @@ pub enum Value {
 
 /// The authoritative record of one resource (the core's `●a` and what is lent out of it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Auth {
-    pub kind: ObjectType,
+pub struct ResourceEntry {
+    pub kind: ResourceKind,
     /// The quota the resource was drawn from.
     pub quota: QuotaId,
     /// The units drawn from the quota for it.
@@ -117,7 +117,7 @@ pub struct Auth {
     /// The combination of every share or whole lent out of `content`.
     pub lent: Carrier<Value>,
     /// The resource the last decision assigned this one to.
-    pub assignment: Option<ObjectId>,
+    pub assignment: Option<ResourceId>,
     /// The decision loan holding the right to rearrange the assignment (`Excl` on it).
     pub deciding: Option<Generation>,
     /// For a mount point, how many implementations its current one covers.
@@ -128,13 +128,13 @@ pub struct Auth {
 
 /// One fragment lent out of a resource (`◯b`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Fragment {
-    pub resource: ObjectId,
-    pub access: Access,
+pub struct Permission {
+    pub resource: ResourceId,
+    pub access: PermissionMode,
     /// `Excl(c)` for the whole, `Frac(q, Named(n))` for a share, the unit for the right to
-    /// rearrange (whose exclusivity is recorded in [`Auth::deciding`]).
+    /// rearrange (whose exclusivity is recorded in [`ResourceEntry::deciding`]).
     pub element: Carrier<Value>,
-    pub term: Term,
+    pub term: Lifetime,
     pub holder: Holder,
     pub generation: Generation,
 }
@@ -150,21 +150,21 @@ pub struct Quota {
 /// order they were lent.
 pub ghost struct LeaseView {
     pub holder: Holder,
-    pub term: Term,
-    pub resources: Seq<ObjectId>,
+    pub term: Lifetime,
+    pub resources: Seq<ResourceId>,
     /// The mount point the loan holds a share of: it is a decision (or the mount) at it.
-    pub mount: Option<ObjectId>,
+    pub mount: Option<ResourceId>,
 }
 
 /// The state of the ledger.
 #[verifier::ext_equal]
 pub ghost struct View {
-    pub resources: Map<ObjectId, Auth>,
-    pub fragments: Map<(Generation, ObjectId), Fragment>,
+    pub resources: Map<ResourceId, ResourceEntry>,
+    pub fragments: Map<(Generation, ResourceId), Permission>,
     pub loans: Map<Generation, LeaseView>,
     pub quotas: Map<QuotaId, Quota>,
     /// `(mount point, depth)` to the implementation covered at that depth.
-    pub covered: Map<(ObjectId, u64), u64>,
+    pub covered: Map<(ResourceId, u64), u64>,
     /// The generation the next loan gets.
     pub next: Generation,
 }
@@ -184,29 +184,29 @@ pub open spec fn value_of<V>(e: Carrier<V>) -> V {
 }
 
 /// `held` lets its holder do what `needed` asks: the whole includes a share.
-pub open spec fn permits(held: Access, needed: Access) -> bool {
-    held == needed || (held == Access::Whole && needed == Access::Share)
+pub open spec fn permits(held: PermissionMode, needed: PermissionMode) -> bool {
+    held == needed || (held == PermissionMode::Whole && needed == PermissionMode::Share)
 }
 
 /// The elements of every share or whole lent out of resource `r`.
 pub open spec fn content_parts(
-    fragments: Map<(Generation, ObjectId), Fragment>,
-    r: ObjectId,
-) -> Map<(Generation, ObjectId), Carrier<Value>> {
+    fragments: Map<(Generation, ResourceId), Permission>,
+    r: ResourceId,
+) -> Map<(Generation, ResourceId), Carrier<Value>> {
     Map::new(
         fragments.dom().filter(
-            |k: (Generation, ObjectId)|
-                fragments[k].resource == r && fragments[k].access != Access::Rearrange,
+            |k: (Generation, ResourceId)|
+                fragments[k].resource == r && fragments[k].access != PermissionMode::Assign,
         ),
-        |k: (Generation, ObjectId)| fragments[k].element,
+        |k: (Generation, ResourceId)| fragments[k].element,
     )
 }
 
 /// What every resource drawn from quota `q` holds of it: the share `amount` of its units.
-pub open spec fn draws(resources: Map<ObjectId, Auth>, q: QuotaId) -> Map<ObjectId, Carrier<()>> {
+pub open spec fn draws(resources: Map<ResourceId, ResourceEntry>, q: QuotaId) -> Map<ResourceId, Carrier<()>> {
     Map::new(
-        resources.dom().filter(|r: ObjectId| resources[r].quota == q),
-        |r: ObjectId| Carrier::Frac(resources[r].amount, ()),
+        resources.dom().filter(|r: ResourceId| resources[r].quota == q),
+        |r: ResourceId| Carrier::Frac(resources[r].amount, ()),
     )
 }
 
@@ -220,27 +220,27 @@ pub open spec fn drawn_element(drawn: u64) -> Carrier<()> {
 }
 
 /// Resource `r`'s record is valid against the fragments lent out of it.
-pub open spec fn record_valid(m: View, r: ObjectId) -> bool {
+pub open spec fn record_valid(m: View, r: ResourceId) -> bool {
     let rec = m.resources[r];
     &&& authoritative(rec.content)
     &&& (rec.content is Frac ==> value_of(rec.content) is Named)
     &&& included(rec.lent, rec.content)
     &&& rec.lent == big_op(content_parts(m.fragments, r))
     &&& (rec.deciding is Some ==> m.fragments.contains_key((rec.deciding->Some_0, r))
-        && m.fragments[(rec.deciding->Some_0, r)].access == Access::Rearrange)
+        && m.fragments[(rec.deciding->Some_0, r)].access == PermissionMode::Assign)
     &&& forall|g: Generation| #[trigger]
-        m.fragments.contains_key((g, r)) && m.fragments[(g, r)].access == Access::Rearrange
+        m.fragments.contains_key((g, r)) && m.fragments[(g, r)].access == PermissionMode::Assign
             ==> rec.deciding == Some(g)
     &&& m.quotas.contains_key(rec.quota)
     &&& rec.amount > 0
-    &&& (rec.kind == ObjectType::MountPoint ==> forall|i: u64|
+    &&& (rec.kind == ResourceKind::MountPoint ==> forall|i: u64|
         i < rec.depth ==> #[trigger] m.covered.contains_key((r, i)))
-    &&& (rec.kind != ObjectType::MountPoint ==> rec.depth == 0 && !rec.faulty)
+    &&& (rec.kind != ResourceKind::MountPoint ==> rec.depth == 0 && !rec.faulty)
 }
 
 /// The fragment named `k` is a fragment of a live loan and of a live resource, with the element
 /// its access requires.
-pub open spec fn fragment_valid(m: View, k: (Generation, ObjectId)) -> bool {
+pub open spec fn fragment_valid(m: View, k: (Generation, ResourceId)) -> bool {
     let f = m.fragments[k];
     &&& f.generation == k.0
     &&& f.resource == k.1
@@ -250,11 +250,11 @@ pub open spec fn fragment_valid(m: View, k: (Generation, ObjectId)) -> bool {
     &&& f.holder == m.loans[k.0].holder
     &&& f.term == m.loans[k.0].term
     &&& match f.access {
-        Access::Whole => f.element is Excl,
-        Access::Share => f.element is Frac && f.element->Frac_0 > 0,
-        Access::Rearrange => f.element == Carrier::<Value>::Unit,
+        PermissionMode::Whole => f.element is Excl,
+        PermissionMode::Share => f.element is Frac && f.element->Frac_0 > 0,
+        PermissionMode::Assign => f.element == Carrier::<Value>::Unit,
     }
-    &&& (m.resources[k.1].kind == ObjectType::MountPoint ==> f.access == Access::Share)
+    &&& (m.resources[k.1].kind == ResourceKind::MountPoint ==> f.access == PermissionMode::Share)
 }
 
 /// Loan `g` names exactly its fragments, and its mount point when it holds a share of one.
@@ -266,10 +266,10 @@ pub open spec fn loan_valid(m: View, g: Generation) -> bool {
         0 <= i < l.resources.len() ==> m.fragments.contains_key((g, #[trigger] l.resources[i]))
     &&& (l.mount is Some ==> l.resources.contains(l.mount->Some_0) && m.resources.contains_key(
         l.mount->Some_0,
-    ) && m.resources[l.mount->Some_0].kind == ObjectType::MountPoint)
+    ) && m.resources[l.mount->Some_0].kind == ResourceKind::MountPoint)
     &&& forall|i: int|
         0 <= i < l.resources.len() && m.resources[#[trigger] l.resources[i]].kind
-            == ObjectType::MountPoint ==> l.mount == Some(l.resources[i])
+            == ResourceKind::MountPoint ==> l.mount == Some(l.resources[i])
 }
 
 /// The resources drawn from quota `q` combine to its drawn units, within its limit (Rule 1).
@@ -280,14 +280,14 @@ pub open spec fn quota_valid(m: View, q: QuotaId) -> bool {
 
 /// The ledger's invariant: validity of every resource, fragment, loan and quota.
 pub open spec fn inv(m: View) -> bool {
-    &&& forall|r: ObjectId| #[trigger] m.resources.contains_key(r) ==> record_valid(m, r)
-    &&& forall|k: (Generation, ObjectId)| #[trigger]
+    &&& forall|r: ResourceId| #[trigger] m.resources.contains_key(r) ==> record_valid(m, r)
+    &&& forall|k: (Generation, ResourceId)| #[trigger]
         m.fragments.contains_key(k) ==> fragment_valid(m, k)
     &&& forall|g: Generation| #[trigger] m.loans.contains_key(g) ==> loan_valid(m, g)
     &&& forall|q: QuotaId| #[trigger] m.quotas.contains_key(q) ==> quota_valid(m, q)
-    &&& forall|k: (ObjectId, u64)| #[trigger]
+    &&& forall|k: (ResourceId, u64)| #[trigger]
         m.covered.contains_key(k) ==> m.resources.contains_key(k.0) && m.resources[k.0].kind
-            == ObjectType::MountPoint && k.1 < m.resources[k.0].depth
+            == ResourceKind::MountPoint && k.1 < m.resources[k.0].depth
 }
 
 /// The ledger before anything is drawn: the given quotas, nothing drawn from them.
@@ -308,22 +308,22 @@ pub open spec fn initial(quotas: Map<QuotaId, Quota>) -> View {
 
 /// The parts of `r` after inserting a fresh fragment.
 pub proof fn lemma_parts_insert(
-    fragments: Map<(Generation, ObjectId), Fragment>,
-    k: (Generation, ObjectId),
-    f: Fragment,
-    r: ObjectId,
+    fragments: Map<(Generation, ResourceId), Permission>,
+    k: (Generation, ResourceId),
+    f: Permission,
+    r: ResourceId,
 )
     requires
         !fragments.contains_key(k),
     ensures
         content_parts(fragments.insert(k, f), r) == if f.resource == r && f.access
-            != Access::Rearrange {
+            != PermissionMode::Assign {
             content_parts(fragments, r).insert(k, f.element)
         } else {
             content_parts(fragments, r)
         },
 {
-    if f.resource == r && f.access != Access::Rearrange {
+    if f.resource == r && f.access != PermissionMode::Assign {
         assert(content_parts(fragments.insert(k, f), r) =~= content_parts(fragments, r).insert(
             k,
             f.element,
@@ -335,9 +335,9 @@ pub proof fn lemma_parts_insert(
 
 /// The parts of `r` after removing a fragment.
 pub proof fn lemma_parts_remove(
-    fragments: Map<(Generation, ObjectId), Fragment>,
-    k: (Generation, ObjectId),
-    r: ObjectId,
+    fragments: Map<(Generation, ResourceId), Permission>,
+    k: (Generation, ResourceId),
+    r: ResourceId,
 )
     ensures
         content_parts(fragments.remove(k), r) == content_parts(fragments, r).remove(k),
@@ -346,28 +346,28 @@ pub proof fn lemma_parts_remove(
 }
 
 /// No fragment is lent out of a resource whose record lends nothing and decides nothing.
-pub proof fn lemma_nothing_lent(m: View, r: ObjectId)
+pub proof fn lemma_nothing_lent(m: View, r: ResourceId)
     requires
         inv(m),
         m.resources.contains_key(r),
         m.resources[r].lent == Carrier::<Value>::Unit,
         m.resources[r].deciding is None,
     ensures
-        forall|k: (Generation, ObjectId)| #[trigger]
+        forall|k: (Generation, ResourceId)| #[trigger]
             m.fragments.contains_key(k) ==> m.fragments[k].resource != r,
 {
     assert(record_valid(m, r));
     let parts = content_parts(m.fragments, r);
-    assert forall|k: (Generation, ObjectId)| parts.contains_key(k) implies parts[k]
+    assert forall|k: (Generation, ResourceId)| parts.contains_key(k) implies parts[k]
         != Carrier::<Value>::Unit by {
         assert(fragment_valid(m, k));
     }
     lemma_combine_nothing(parts);
-    assert forall|k: (Generation, ObjectId)| #[trigger]
+    assert forall|k: (Generation, ResourceId)| #[trigger]
         m.fragments.contains_key(k) implies m.fragments[k].resource != r by {
         assert(fragment_valid(m, k));
         if m.fragments[k].resource == r {
-            if m.fragments[k].access == Access::Rearrange {
+            if m.fragments[k].access == PermissionMode::Assign {
                 assert(m.fragments.contains_key((k.0, r)));
             } else {
                 assert(parts.contains_key(k));
@@ -379,13 +379,13 @@ pub proof fn lemma_nothing_lent(m: View, r: ObjectId)
 /// Removing or replacing resources other than those a quota's draws name, with the same quota
 /// and amount, leaves its draws.
 pub proof fn lemma_draws_same(
-    a: Map<ObjectId, Auth>,
-    b: Map<ObjectId, Auth>,
+    a: Map<ResourceId, ResourceEntry>,
+    b: Map<ResourceId, ResourceEntry>,
     q: QuotaId,
 )
     requires
         a.dom() =~= b.dom(),
-        forall|r: ObjectId| #[trigger]
+        forall|r: ResourceId| #[trigger]
             a.contains_key(r) ==> a[r].quota == b[r].quota && a[r].amount == b[r].amount,
     ensures
         draws(a, q) == draws(b, q),
@@ -398,8 +398,8 @@ pub proof fn lemma_draws_same(
 // ---------------------------------------------------------------------------
 
 /// The record of a resource just drawn: whole at the core, content undefined.
-pub open spec fn fresh(kind: ObjectType, quota: QuotaId, amount: u64) -> Auth {
-    Auth {
+pub open spec fn fresh(kind: ResourceKind, quota: QuotaId, amount: u64) -> ResourceEntry {
+    ResourceEntry {
         kind,
         quota,
         amount,
@@ -412,7 +412,7 @@ pub open spec fn fresh(kind: ObjectType, quota: QuotaId, amount: u64) -> Auth {
     }
 }
 
-pub open spec fn can_draw(m: View, quota: QuotaId, resource: ObjectId, amount: u64) -> bool {
+pub open spec fn can_draw(m: View, quota: QuotaId, resource: ResourceId, amount: u64) -> bool {
     &&& m.quotas.contains_key(quota)
     &&& !m.resources.contains_key(resource)
     &&& amount > 0
@@ -423,8 +423,8 @@ pub open spec fn can_draw(m: View, quota: QuotaId, resource: ObjectId, amount: u
 pub open spec fn draw(
     m: View,
     quota: QuotaId,
-    resource: ObjectId,
-    kind: ObjectType,
+    resource: ResourceId,
+    kind: ResourceKind,
     amount: u64,
 ) -> View {
     View {
@@ -437,7 +437,7 @@ pub open spec fn draw(
     }
 }
 
-pub proof fn lemma_draw(m: View, quota: QuotaId, resource: ObjectId, kind: ObjectType, amount: u64)
+pub proof fn lemma_draw(m: View, quota: QuotaId, resource: ResourceId, kind: ResourceKind, amount: u64)
     requires
         inv(m),
         can_draw(m, quota, resource, amount),
@@ -445,27 +445,27 @@ pub proof fn lemma_draw(m: View, quota: QuotaId, resource: ObjectId, kind: Objec
         inv(draw(m, quota, resource, kind, amount)),
 {
     let post = draw(m, quota, resource, kind, amount);
-    assert forall|k: (Generation, ObjectId)| #[trigger]
+    assert forall|k: (Generation, ResourceId)| #[trigger]
         m.fragments.contains_key(k) implies k.1 != resource by {
         assert(fragment_valid(m, k));
     }
     assert(content_parts(m.fragments, resource) =~= Map::empty());
-    assert forall|r: ObjectId| #[trigger] post.resources.contains_key(r) implies record_valid(
+    assert forall|r: ResourceId| #[trigger] post.resources.contains_key(r) implies record_valid(
         post,
         r,
     ) by {
         if r != resource {
             assert(record_valid(m, r));
         } else {
-            lemma_combine_empty::<(Generation, ObjectId), Carrier<Value>>();
+            lemma_combine_empty::<(Generation, ResourceId), Carrier<Value>>();
             assert forall|g: Generation| #[trigger]
                 post.fragments.contains_key((g, r)) implies post.fragments[(g, r)].access
-                != Access::Rearrange by {
+                != PermissionMode::Assign by {
                 assert(fragment_valid(m, (g, r)));
             }
         }
     }
-    assert forall|k: (Generation, ObjectId)| #[trigger]
+    assert forall|k: (Generation, ResourceId)| #[trigger]
         post.fragments.contains_key(k) implies fragment_valid(post, k) by {
         assert(fragment_valid(m, k));
     }
@@ -498,7 +498,7 @@ pub proof fn lemma_draw(m: View, quota: QuotaId, resource: ObjectId, kind: Objec
 
 /// A resource is freed only from the whole at the core: nothing lent, no decision over it, not
 /// published, nothing covered.
-pub open spec fn can_free(m: View, resource: ObjectId) -> bool {
+pub open spec fn can_free(m: View, resource: ResourceId) -> bool {
     &&& m.resources.contains_key(resource)
     &&& m.resources[resource].lent == Carrier::<Value>::Unit
     &&& m.resources[resource].deciding is None
@@ -507,7 +507,7 @@ pub open spec fn can_free(m: View, resource: ObjectId) -> bool {
 }
 
 /// Destroys `resource`, returning its units to its quota.
-pub open spec fn free(m: View, resource: ObjectId) -> View {
+pub open spec fn free(m: View, resource: ResourceId) -> View {
     let rec = m.resources[resource];
     View {
         resources: m.resources.remove(resource),
@@ -519,7 +519,7 @@ pub open spec fn free(m: View, resource: ObjectId) -> View {
     }
 }
 
-pub proof fn lemma_free(m: View, resource: ObjectId)
+pub proof fn lemma_free(m: View, resource: ResourceId)
     requires
         inv(m),
         can_free(m, resource),
@@ -531,13 +531,13 @@ pub proof fn lemma_free(m: View, resource: ObjectId)
     let rec = m.resources[resource];
     lemma_nothing_lent(m, resource);
     assert(record_valid(m, resource));
-    assert forall|r: ObjectId| #[trigger] post.resources.contains_key(r) implies record_valid(
+    assert forall|r: ResourceId| #[trigger] post.resources.contains_key(r) implies record_valid(
         post,
         r,
     ) by {
         assert(record_valid(m, r));
     }
-    assert forall|k: (Generation, ObjectId)| #[trigger]
+    assert forall|k: (Generation, ResourceId)| #[trigger]
         post.fragments.contains_key(k) implies fragment_valid(post, k) by {
         assert(fragment_valid(m, k));
     }
@@ -570,7 +570,7 @@ pub proof fn lemma_free(m: View, resource: ObjectId)
             assert(draws(post.resources, q) =~= draws(m.resources, q));
         }
     }
-    assert forall|k: (ObjectId, u64)| #[trigger] post.covered.contains_key(k) implies k.0
+    assert forall|k: (ResourceId, u64)| #[trigger] post.covered.contains_key(k) implies k.0
         != resource by {
     }
 }
@@ -580,41 +580,41 @@ pub proof fn lemma_free(m: View, resource: ObjectId)
 // ---------------------------------------------------------------------------
 
 /// Replaces resource `r`'s authoritative content.
-pub open spec fn set_content(m: View, r: ObjectId, content: Carrier<Value>) -> View {
+pub open spec fn set_content(m: View, r: ResourceId, content: Carrier<Value>) -> View {
     View {
-        resources: m.resources.insert(r, Auth { content, ..m.resources[r] }),
+        resources: m.resources.insert(r, ResourceEntry { content, ..m.resources[r] }),
         ..m
     }
 }
 
 /// Commit: private writes become readable content named `name`. The core holds the whole, and the
 /// content was written by a borrower that returned normally.
-pub open spec fn can_commit(m: View, r: ObjectId) -> bool {
+pub open spec fn can_commit(m: View, r: ResourceId) -> bool {
     &&& m.resources.contains_key(r)
-    &&& m.resources[r].kind != ObjectType::MountPoint
+    &&& m.resources[r].kind != ResourceKind::MountPoint
     &&& m.resources[r].lent == Carrier::<Value>::Unit
     &&& m.resources[r].content == Carrier::Excl(Value::Written)
 }
 
 /// Publish: the whole becomes every share of its named content.
-pub open spec fn can_publish(m: View, r: ObjectId) -> bool {
+pub open spec fn can_publish(m: View, r: ResourceId) -> bool {
     &&& m.resources.contains_key(r)
-    &&& m.resources[r].kind != ObjectType::MountPoint
+    &&& m.resources[r].kind != ResourceKind::MountPoint
     &&& m.resources[r].lent == Carrier::<Value>::Unit
     &&& m.resources[r].content is Excl
     &&& value_of(m.resources[r].content) is Named
 }
 
 /// Reclaim: every share has returned, so the core recovers the whole.
-pub open spec fn can_reclaim(m: View, r: ObjectId) -> bool {
+pub open spec fn can_reclaim(m: View, r: ResourceId) -> bool {
     &&& m.resources.contains_key(r)
-    &&& m.resources[r].kind != ObjectType::MountPoint
+    &&& m.resources[r].kind != ResourceKind::MountPoint
     &&& m.resources[r].content is Frac
     &&& m.resources[r].lent == Carrier::<Value>::Unit
 }
 
 /// The content of a whole the core holds changes: commit, publish, reclaim, mount, unmount.
-pub proof fn lemma_set_content(m: View, r: ObjectId, content: Carrier<Value>)
+pub proof fn lemma_set_content(m: View, r: ResourceId, content: Carrier<Value>)
     requires
         inv(m),
         m.resources.contains_key(r),
@@ -625,13 +625,13 @@ pub proof fn lemma_set_content(m: View, r: ObjectId, content: Carrier<Value>)
         inv(set_content(m, r, content)),
 {
     let post = set_content(m, r, content);
-    assert forall|x: ObjectId| #[trigger] post.resources.contains_key(x) implies record_valid(
+    assert forall|x: ResourceId| #[trigger] post.resources.contains_key(x) implies record_valid(
         post,
         x,
     ) by {
         assert(record_valid(m, x));
     }
-    assert forall|k: (Generation, ObjectId)| #[trigger]
+    assert forall|k: (Generation, ResourceId)| #[trigger]
         post.fragments.contains_key(k) implies fragment_valid(post, k) by {
         assert(fragment_valid(m, k));
     }
@@ -655,21 +655,21 @@ pub proof fn lemma_set_content(m: View, r: ObjectId, content: Carrier<Value>)
 // ---------------------------------------------------------------------------
 
 /// A mount point is replaced only while whole: no decision and no mount holds a share of it.
-pub open spec fn can_mount(m: View, p: ObjectId) -> bool {
+pub open spec fn can_mount(m: View, p: ResourceId) -> bool {
     &&& m.resources.contains_key(p)
-    &&& m.resources[p].kind == ObjectType::MountPoint
+    &&& m.resources[p].kind == ResourceKind::MountPoint
     &&& m.resources[p].lent == Carrier::<Value>::Unit
     &&& m.resources[p].depth < u64::MAX
 }
 
 /// Mounts `implementation` at `p`, covering the implementation mounted there, if any.
-pub open spec fn mount(m: View, p: ObjectId, implementation: u64) -> View {
+pub open spec fn mount(m: View, p: ResourceId, implementation: u64) -> View {
     let rec = m.resources[p];
     let covers = rec.content is Frac;
     View {
         resources: m.resources.insert(
             p,
-            Auth {
+            ResourceEntry {
                 content: Carrier::Frac(WHOLE, Value::Named(implementation)),
                 depth: if covers {
                     (rec.depth + 1) as u64
@@ -690,22 +690,22 @@ pub open spec fn mount(m: View, p: ObjectId, implementation: u64) -> View {
 }
 
 /// A mount point with an implementation unmounts it only while whole.
-pub open spec fn can_unmount(m: View, p: ObjectId) -> bool {
+pub open spec fn can_unmount(m: View, p: ResourceId) -> bool {
     &&& m.resources.contains_key(p)
-    &&& m.resources[p].kind == ObjectType::MountPoint
+    &&& m.resources[p].kind == ResourceKind::MountPoint
     &&& m.resources[p].lent == Carrier::<Value>::Unit
     &&& m.resources[p].content is Frac
 }
 
 /// Unmounts the implementation at `p`, revealing the one it covered (or leaving `p` empty).
-pub open spec fn unmount(m: View, p: ObjectId) -> View {
+pub open spec fn unmount(m: View, p: ResourceId) -> View {
     let rec = m.resources[p];
     if rec.depth > 0 {
         let below = (rec.depth - 1) as u64;
         View {
             resources: m.resources.insert(
                 p,
-                Auth {
+                ResourceEntry {
                     content: Carrier::Frac(WHOLE, Value::Named(m.covered[(p, below)])),
                     depth: below,
                     faulty: false,
@@ -719,7 +719,7 @@ pub open spec fn unmount(m: View, p: ObjectId) -> View {
         View {
             resources: m.resources.insert(
                 p,
-                Auth { content: Carrier::Excl(Value::Undefined), faulty: false, ..rec },
+                ResourceEntry { content: Carrier::Excl(Value::Undefined), faulty: false, ..rec },
             ),
             ..m
         }
@@ -727,19 +727,19 @@ pub open spec fn unmount(m: View, p: ObjectId) -> View {
 }
 
 /// Mounting and unmounting change only the mount point's own record and covered stack.
-pub proof fn lemma_mount_point(m: View, p: ObjectId, post: View)
+pub proof fn lemma_mount_point(m: View, p: ResourceId, post: View)
     requires
         inv(m),
         m.resources.contains_key(p),
-        m.resources[p].kind == ObjectType::MountPoint,
+        m.resources[p].kind == ResourceKind::MountPoint,
         post.fragments == m.fragments,
         post.loans == m.loans,
         post.quotas == m.quotas,
         post.next == m.next,
         post.resources.dom() =~= m.resources.dom(),
-        forall|r: ObjectId| #[trigger]
+        forall|r: ResourceId| #[trigger]
             m.resources.contains_key(r) && r != p ==> post.resources[r] == m.resources[r],
-        forall|k: (ObjectId, u64)| #[trigger]
+        forall|k: (ResourceId, u64)| #[trigger]
             m.covered.contains_key(k) && k.0 != p ==> post.covered.contains_key(k),
         ({
             let a = m.resources[p];
@@ -751,25 +751,25 @@ pub proof fn lemma_mount_point(m: View, p: ObjectId, post: View)
             &&& included(b.lent, b.content)
         }),
         forall|i: u64| i < post.resources[p].depth ==> #[trigger] post.covered.contains_key((p, i)),
-        forall|k: (ObjectId, u64)| #[trigger]
+        forall|k: (ResourceId, u64)| #[trigger]
             post.covered.contains_key(k) ==> (m.covered.contains_key(k) && k.0 != p) || (k.0 == p
                 && k.1 < post.resources[p].depth),
     ensures
         inv(post),
 {
-    assert forall|x: ObjectId| #[trigger] post.resources.contains_key(x) implies record_valid(
+    assert forall|x: ResourceId| #[trigger] post.resources.contains_key(x) implies record_valid(
         post,
         x,
     ) by {
         assert(record_valid(m, x));
-        if x != p && m.resources[x].kind == ObjectType::MountPoint {
+        if x != p && m.resources[x].kind == ResourceKind::MountPoint {
             assert forall|i: u64| i < post.resources[x].depth implies #[trigger]
                 post.covered.contains_key((x, i)) by {
                 assert(m.covered.contains_key((x, i)));
             }
         }
     }
-    assert forall|k: (Generation, ObjectId)| #[trigger]
+    assert forall|k: (Generation, ResourceId)| #[trigger]
         post.fragments.contains_key(k) implies fragment_valid(post, k) by {
         assert(fragment_valid(m, k));
     }
@@ -786,14 +786,14 @@ pub proof fn lemma_mount_point(m: View, p: ObjectId, post: View)
         assert(quota_valid(m, q));
         lemma_draws_same(m.resources, post.resources, q);
     }
-    assert forall|k: (ObjectId, u64)| #[trigger] post.covered.contains_key(k) implies post.resources.contains_key(k.0) && post.resources[k.0].kind == ObjectType::MountPoint && k.1 < post.resources[k.0].depth by {
+    assert forall|k: (ResourceId, u64)| #[trigger] post.covered.contains_key(k) implies post.resources.contains_key(k.0) && post.resources[k.0].kind == ResourceKind::MountPoint && k.1 < post.resources[k.0].depth by {
         if k.0 != p {
             assert(m.covered.contains_key(k));
         }
     }
 }
 
-pub proof fn lemma_mount(m: View, p: ObjectId, implementation: u64)
+pub proof fn lemma_mount(m: View, p: ResourceId, implementation: u64)
     requires
         inv(m),
         can_mount(m, p),
@@ -805,11 +805,11 @@ pub proof fn lemma_mount(m: View, p: ObjectId, implementation: u64)
     lemma_mount_point(m, p, post);
 }
 
-pub proof fn lemma_unmount(m: View, p: ObjectId)
+pub proof fn lemma_unmount(m: View, p: ResourceId)
     requires
         inv(m),
         m.resources.contains_key(p),
-        m.resources[p].kind == ObjectType::MountPoint,
+        m.resources[p].kind == ResourceKind::MountPoint,
         m.resources[p].lent == Carrier::<Value>::Unit,
     ensures
         inv(unmount(m, p)),
@@ -833,19 +833,19 @@ pub proof fn lemma_unmount(m: View, p: ObjectId)
 /// share of published, named content, which never exceeds the whole. The right to rearrange is
 /// lent to one decision at a time. A mount point is lent only as shares, to the decisions at it
 /// and to its mount, and not while it falls back.
-pub open spec fn lendable(m: View, r: ObjectId, access: Access, share: u64) -> bool {
+pub open spec fn lendable(m: View, r: ResourceId, access: PermissionMode, share: u64) -> bool {
     m.resources.contains_key(r) && record_lendable(m.resources[r], access, share)
 }
 
 /// [`lendable`] for the record of the resource.
-pub open spec fn record_lendable(rec: Auth, access: Access, share: u64) -> bool {
+pub open spec fn record_lendable(rec: ResourceEntry, access: PermissionMode, share: u64) -> bool {
     match access {
-        Access::Whole => {
-            &&& rec.kind != ObjectType::MountPoint
+        PermissionMode::Whole => {
+            &&& rec.kind != ResourceKind::MountPoint
             &&& rec.lent == Carrier::<Value>::Unit
             &&& rec.content is Excl
         },
-        Access::Share => {
+        PermissionMode::Share => {
             &&& share > 0
             &&& rec.content is Frac
             &&& !rec.faulty
@@ -855,29 +855,29 @@ pub open spec fn record_lendable(rec: Auth, access: Access, share: u64) -> bool 
                 _ => false,
             }
         },
-        Access::Rearrange => {
-            &&& rec.kind != ObjectType::MountPoint
+        PermissionMode::Assign => {
+            &&& rec.kind != ResourceKind::MountPoint
             &&& rec.deciding is None
         },
     }
 }
 
 /// The element a fragment lent with `access` holds out of the authoritative `content`.
-pub open spec fn lent_element(content: Carrier<Value>, access: Access, share: u64) -> Carrier<
+pub open spec fn lent_element(content: Carrier<Value>, access: PermissionMode, share: u64) -> Carrier<
     Value,
 > {
     match access {
-        Access::Whole => content,
-        Access::Share => Carrier::Frac(share, value_of(content)),
-        Access::Rearrange => Carrier::Unit,
+        PermissionMode::Whole => content,
+        PermissionMode::Share => Carrier::Frac(share, value_of(content)),
+        PermissionMode::Assign => Carrier::Unit,
     }
 }
 
 /// The record of a resource after lending a fragment of it to loan `g`.
-pub open spec fn lend_record(rec: Auth, access: Access, share: u64, g: Generation) -> Auth {
+pub open spec fn lend_record(rec: ResourceEntry, access: PermissionMode, share: u64, g: Generation) -> ResourceEntry {
     match access {
-        Access::Rearrange => Auth { deciding: Some(g), ..rec },
-        _ => Auth {
+        PermissionMode::Assign => ResourceEntry { deciding: Some(g), ..rec },
+        _ => ResourceEntry {
             lent: Carrier::op(lent_element(rec.content, access, share), rec.lent),
             ..rec
         },
@@ -885,7 +885,7 @@ pub open spec fn lend_record(rec: Auth, access: Access, share: u64, g: Generatio
 }
 
 /// Opens loan `next` with no fragment yet.
-pub open spec fn open(m: View, holder: Holder, term: Term) -> View {
+pub open spec fn open(m: View, holder: Holder, term: Lifetime) -> View {
     View {
         loans: m.loans.insert(
             m.next,
@@ -897,14 +897,14 @@ pub open spec fn open(m: View, holder: Holder, term: Term) -> View {
 }
 
 /// Lends one fragment of `r` to the open loan `g`.
-pub open spec fn lend_one(m: View, g: Generation, share: u64, r: ObjectId, access: Access) -> View {
+pub open spec fn lend_one(m: View, g: Generation, share: u64, r: ResourceId, access: PermissionMode) -> View {
     let rec = m.resources[r];
     let l = m.loans[g];
     View {
         resources: m.resources.insert(r, lend_record(rec, access, share, g)),
         fragments: m.fragments.insert(
             (g, r),
-            Fragment {
+            Permission {
                 resource: r,
                 access,
                 element: lent_element(rec.content, access, share),
@@ -917,7 +917,7 @@ pub open spec fn lend_one(m: View, g: Generation, share: u64, r: ObjectId, acces
             g,
             LeaseView {
                 resources: l.resources.push(r),
-                mount: if rec.kind == ObjectType::MountPoint {
+                mount: if rec.kind == ResourceKind::MountPoint {
                     Some(r)
                 } else {
                     l.mount
@@ -934,7 +934,7 @@ pub open spec fn lend_items(
     m: View,
     g: Generation,
     share: u64,
-    items: Seq<(ObjectId, Access)>,
+    items: Seq<(ResourceId, PermissionMode)>,
 ) -> View
     decreases items.len(),
 {
@@ -947,19 +947,19 @@ pub open spec fn lend_items(
 }
 
 /// The resources of a loan's items.
-pub open spec fn item_resources(items: Seq<(ObjectId, Access)>) -> Seq<ObjectId> {
-    items.map_values(|x: (ObjectId, Access)| x.0)
+pub open spec fn item_resources(items: Seq<(ResourceId, PermissionMode)>) -> Seq<ResourceId> {
+    items.map_values(|x: (ResourceId, PermissionMode)| x.0)
 }
 
 /// The number of items of mount points.
-pub open spec fn mount_items(m: View, items: Seq<(ObjectId, Access)>) -> nat
+pub open spec fn mount_items(m: View, items: Seq<(ResourceId, PermissionMode)>) -> nat
     decreases items.len(),
 {
     if items.len() == 0 {
         0
     } else {
         mount_items(m, items.drop_last()) + if m.resources[items.last().0].kind
-            == ObjectType::MountPoint {
+            == ResourceKind::MountPoint {
             1nat
         } else {
             0nat
@@ -969,7 +969,7 @@ pub open spec fn mount_items(m: View, items: Seq<(ObjectId, Access)>) -> nat
 
 /// The ledger lends `items` as one loan: at least one, of distinct resources, at most one of a
 /// mount point, each lendable, and a generation is left to name it.
-pub open spec fn can_lend(m: View, share: u64, items: Seq<(ObjectId, Access)>) -> bool {
+pub open spec fn can_lend(m: View, share: u64, items: Seq<(ResourceId, PermissionMode)>) -> bool {
     &&& m.next < u64::MAX
     &&& items.len() > 0
     &&& item_resources(items).no_duplicates()
@@ -978,7 +978,7 @@ pub open spec fn can_lend(m: View, share: u64, items: Seq<(ObjectId, Access)>) -
 }
 
 /// A prefix of a loan's items has no more mount points than all of them.
-pub proof fn lemma_mount_items_prefix(m: View, items: Seq<(ObjectId, Access)>, i: int)
+pub proof fn lemma_mount_items_prefix(m: View, items: Seq<(ResourceId, PermissionMode)>, i: int)
     requires
         0 <= i <= items.len(),
     ensures
@@ -997,14 +997,14 @@ pub proof fn lemma_mount_items_prefix(m: View, items: Seq<(ObjectId, Access)>, i
 pub open spec fn lend(
     m: View,
     holder: Holder,
-    term: Term,
+    term: Lifetime,
     share: u64,
-    items: Seq<(ObjectId, Access)>,
+    items: Seq<(ResourceId, PermissionMode)>,
 ) -> View {
     lend_items(open(m, holder, term), m.next, share, items)
 }
 
-pub proof fn lemma_open(m: View, holder: Holder, term: Term)
+pub proof fn lemma_open(m: View, holder: Holder, term: Lifetime)
     requires
         inv(m),
         m.next < u64::MAX,
@@ -1016,13 +1016,13 @@ pub proof fn lemma_open(m: View, holder: Holder, term: Term)
     if m.loans.contains_key(m.next) {
         assert(loan_valid(m, m.next));
     }
-    assert forall|r: ObjectId| #[trigger] post.resources.contains_key(r) implies record_valid(
+    assert forall|r: ResourceId| #[trigger] post.resources.contains_key(r) implies record_valid(
         post,
         r,
     ) by {
         assert(record_valid(m, r));
     }
-    assert forall|k: (Generation, ObjectId)| #[trigger]
+    assert forall|k: (Generation, ResourceId)| #[trigger]
         post.fragments.contains_key(k) implies fragment_valid(post, k) by {
         assert(fragment_valid(m, k));
         assert(loan_valid(m, k.0));
@@ -1045,13 +1045,13 @@ pub proof fn lemma_open(m: View, holder: Holder, term: Term)
 
 /// Lending one fragment is a frame-preserving update: the fragment's element is split off the
 /// core's part of the authoritative element, so every resource stays valid.
-pub proof fn lemma_lend_one(m: View, g: Generation, share: u64, r: ObjectId, access: Access)
+pub proof fn lemma_lend_one(m: View, g: Generation, share: u64, r: ResourceId, access: PermissionMode)
     requires
         inv(m),
         m.loans.contains_key(g),
         lendable(m, r, access, share),
         !m.loans[g].resources.contains(r),
-        m.resources[r].kind == ObjectType::MountPoint ==> m.loans[g].mount is None,
+        m.resources[r].kind == ResourceKind::MountPoint ==> m.loans[g].mount is None,
     ensures
         inv(lend_one(m, g, share, r, access)),
 {
@@ -1065,16 +1065,16 @@ pub proof fn lemma_lend_one(m: View, g: Generation, share: u64, r: ObjectId, acc
         assert(fragment_valid(m, (g, r)));
     }
     assert(!m.fragments.contains_key((g, r)));
-    assert forall|x: ObjectId| #[trigger] post.resources.contains_key(x) implies record_valid(
+    assert forall|x: ResourceId| #[trigger] post.resources.contains_key(x) implies record_valid(
         post,
         x,
     ) by {
         assert(record_valid(m, x));
         lemma_parts_insert(m.fragments, (g, r), f, x);
         if x == r {
-            if access != Access::Rearrange {
+            if access != PermissionMode::Assign {
                 lemma_combine_insert(content_parts(m.fragments, r), (g, r), elem);
-                if access == Access::Share {
+                if access == PermissionMode::Share {
                     match rec.lent {
                         Carrier::Frac(s, v) => {
                             assert(v == value_of(rec.content));
@@ -1085,7 +1085,7 @@ pub proof fn lemma_lend_one(m: View, g: Generation, share: u64, r: ObjectId, acc
             } else {
                 assert forall|h: Generation| #[trigger]
                     post.fragments.contains_key((h, x)) && post.fragments[(h, x)].access
-                        == Access::Rearrange implies post.resources[x].deciding == Some(h) by {
+                        == PermissionMode::Assign implies post.resources[x].deciding == Some(h) by {
                     if h != g {
                         assert(m.fragments.contains_key((h, x)));
                     }
@@ -1094,12 +1094,12 @@ pub proof fn lemma_lend_one(m: View, g: Generation, share: u64, r: ObjectId, acc
         } else {
             assert forall|h: Generation| #[trigger]
                 post.fragments.contains_key((h, x)) && post.fragments[(h, x)].access
-                    == Access::Rearrange implies post.resources[x].deciding == Some(h) by {
+                    == PermissionMode::Assign implies post.resources[x].deciding == Some(h) by {
                 assert(m.fragments.contains_key((h, x)));
             }
         }
     }
-    assert forall|k: (Generation, ObjectId)| #[trigger]
+    assert forall|k: (Generation, ResourceId)| #[trigger]
         post.fragments.contains_key(k) implies fragment_valid(post, k) by {
         let l = m.loans[g];
         if k != (g, r) {
@@ -1129,13 +1129,13 @@ pub proof fn lemma_lend_one(m: View, g: Generation, share: u64, r: ObjectId, acc
             }
             assert forall|i: int|
                 0 <= i < l2.resources.len() && post.resources[#[trigger] l2.resources[i]].kind
-                    == ObjectType::MountPoint implies l2.mount == Some(l2.resources[i]) by {
+                    == ResourceKind::MountPoint implies l2.mount == Some(l2.resources[i]) by {
                 if i < l.resources.len() {
                     assert(l2.resources[i] == l.resources[i]);
                 }
             }
             if l2.mount is Some {
-                if rec.kind != ObjectType::MountPoint {
+                if rec.kind != ResourceKind::MountPoint {
                     assert(l.resources.contains(l.mount->Some_0));
                     let j = choose|j: int| 0 <= j < l.resources.len() && l.resources[j] == l.mount->Some_0;
                     assert(l2.resources[j] == l.mount->Some_0);
@@ -1160,7 +1160,7 @@ pub proof fn lemma_lend_one(m: View, g: Generation, share: u64, r: ObjectId, acc
 
 /// The pick map a decision's answer gives: each candidate resource to the candidate it is
 /// assigned to.
-pub open spec fn pick_map(picks: Seq<(ObjectId, ObjectId)>) -> Map<ObjectId, ObjectId>
+pub open spec fn pick_map(picks: Seq<(ResourceId, ResourceId)>) -> Map<ResourceId, ResourceId>
     decreases picks.len(),
 {
     if picks.len() == 0 {
@@ -1172,12 +1172,12 @@ pub open spec fn pick_map(picks: Seq<(ObjectId, ObjectId)>) -> Map<ObjectId, Obj
 
 /// A decision's answer is built from the candidates lent to it: every pick assigns a distinct
 /// candidate whose assignment loan `g` may rearrange, to a resource loan `g` was lent.
-pub open spec fn valid_picks(m: View, g: Generation, picks: Seq<(ObjectId, ObjectId)>) -> bool {
-    &&& picks.map_values(|p: (ObjectId, ObjectId)| p.0).no_duplicates()
+pub open spec fn valid_picks(m: View, g: Generation, picks: Seq<(ResourceId, ResourceId)>) -> bool {
+    &&& picks.map_values(|p: (ResourceId, ResourceId)| p.0).no_duplicates()
     &&& forall|i: int|
         0 <= i < picks.len() ==> {
             &&& m.fragments.contains_key((g, (#[trigger] picks[i]).0))
-            &&& m.fragments[(g, picks[i].0)].access == Access::Rearrange
+            &&& m.fragments[(g, picks[i].0)].access == PermissionMode::Assign
             &&& m.fragments.contains_key((g, picks[i].1))
         }
 }
@@ -1187,13 +1187,13 @@ pub open spec fn valid_picks(m: View, g: Generation, picks: Seq<(ObjectId, Objec
 /// undefined; a share returns its units; the right to rearrange returns with the picked
 /// assignment, if any.
 pub open spec fn end_record(
-    rec: Auth,
-    f: Fragment,
+    rec: ResourceEntry,
+    f: Permission,
     fault: bool,
-    picks: Map<ObjectId, ObjectId>,
-) -> Auth {
+    picks: Map<ResourceId, ResourceId>,
+) -> ResourceEntry {
     match f.access {
-        Access::Whole => Auth {
+        PermissionMode::Whole => ResourceEntry {
             lent: frame(rec.lent, f.element),
             content: Carrier::Excl(
                 if fault {
@@ -1204,8 +1204,8 @@ pub open spec fn end_record(
             ),
             ..rec
         },
-        Access::Share => Auth { lent: frame(rec.lent, f.element), ..rec },
-        Access::Rearrange => Auth {
+        PermissionMode::Share => ResourceEntry { lent: frame(rec.lent, f.element), ..rec },
+        PermissionMode::Assign => ResourceEntry {
             deciding: None,
             assignment: if picks.contains_key(f.resource) {
                 Some(picks[f.resource])
@@ -1222,7 +1222,7 @@ pub open spec fn end_one(
     m: View,
     g: Generation,
     fault: bool,
-    picks: Map<ObjectId, ObjectId>,
+    picks: Map<ResourceId, ResourceId>,
 ) -> View {
     let l = m.loans[g];
     let r = l.resources.last();
@@ -1251,7 +1251,7 @@ pub open spec fn end_all(
     m: View,
     g: Generation,
     fault: bool,
-    picks: Map<ObjectId, ObjectId>,
+    picks: Map<ResourceId, ResourceId>,
 ) -> View
     decreases m.loans[g].resources.len(),
 {
@@ -1270,7 +1270,7 @@ pub open spec fn close(m: View, g: Generation) -> View {
 /// After a loan that held a share of mount point `mount` ends: if a decision at it expired the
 /// mount point is faulty, and a faulty mount point falls back to the implementation it covered as
 /// soon as it is whole (the second new transition).
-pub open spec fn revert(m: View, mount: Option<ObjectId>, expire: bool) -> View {
+pub open spec fn revert(m: View, mount: Option<ResourceId>, expire: bool) -> View {
     match mount {
         None => m,
         Some(p) => {
@@ -1279,7 +1279,7 @@ pub open spec fn revert(m: View, mount: Option<ObjectId>, expire: bool) -> View 
             if faulty && rec.lent == Carrier::<Value>::Unit {
                 unmount(m, p)
             } else {
-                View { resources: m.resources.insert(p, Auth { faulty, ..rec }), ..m }
+                View { resources: m.resources.insert(p, ResourceEntry { faulty, ..rec }), ..m }
             }
         },
     }
@@ -1296,7 +1296,7 @@ pub open spec fn ended(
     m: View,
     g: Generation,
     fault: bool,
-    picks: Map<ObjectId, ObjectId>,
+    picks: Map<ResourceId, ResourceId>,
     expire: bool,
 ) -> View {
     revert(close(end_all(m, g, fault, picks), g), m.loans[g].mount, expire)
@@ -1304,7 +1304,7 @@ pub open spec fn ended(
 
 /// Returning one fragment is a frame-preserving update: the fragment's element rejoins the core's
 /// part, and a whole may come back rewritten (written, or undefined after a fault).
-pub proof fn lemma_end_one(m: View, g: Generation, fault: bool, picks: Map<ObjectId, ObjectId>)
+pub proof fn lemma_end_one(m: View, g: Generation, fault: bool, picks: Map<ResourceId, ResourceId>)
     requires
         inv(m),
         m.loans.contains_key(g),
@@ -1314,7 +1314,7 @@ pub proof fn lemma_end_one(m: View, g: Generation, fault: bool, picks: Map<Objec
         end_one(m, g, fault, picks).loans.contains_key(g),
         end_one(m, g, fault, picks).loans[g].resources == m.loans[g].resources.drop_last(),
         end_one(m, g, fault, picks).resources.dom() == m.resources.dom(),
-        forall|x: ObjectId| #[trigger]
+        forall|x: ResourceId| #[trigger]
             m.resources.contains_key(x) ==> end_one(m, g, fault, picks).resources[x].kind
                 == m.resources[x].kind,
 {
@@ -1327,14 +1327,14 @@ pub proof fn lemma_end_one(m: View, g: Generation, fault: bool, picks: Map<Objec
     assert(fragment_valid(m, (g, r)));
     let rec = m.resources[r];
     assert(record_valid(m, r));
-    assert forall|x: ObjectId| #[trigger] post.resources.contains_key(x) implies record_valid(
+    assert forall|x: ResourceId| #[trigger] post.resources.contains_key(x) implies record_valid(
         post,
         x,
     ) by {
         assert(record_valid(m, x));
         lemma_parts_remove(m.fragments, (g, r), x);
         if x == r {
-            if f.access != Access::Rearrange {
+            if f.access != PermissionMode::Assign {
                 let parts = content_parts(m.fragments, r);
                 assert(parts.contains_key((g, r)));
                 lemma_combine_remove(parts, (g, r));
@@ -1347,7 +1347,7 @@ pub proof fn lemma_end_one(m: View, g: Generation, fault: bool, picks: Map<Objec
                 }
                 assert forall|h: Generation| #[trigger]
                     post.fragments.contains_key((h, x)) && post.fragments[(h, x)].access
-                        == Access::Rearrange implies post.resources[x].deciding == Some(h) by {
+                        == PermissionMode::Assign implies post.resources[x].deciding == Some(h) by {
                     assert(m.fragments.contains_key((h, x)));
                 }
             } else {
@@ -1357,7 +1357,7 @@ pub proof fn lemma_end_one(m: View, g: Generation, fault: bool, picks: Map<Objec
                 ));
                 assert forall|h: Generation| #[trigger]
                     post.fragments.contains_key((h, x)) && post.fragments[(h, x)].access
-                        == Access::Rearrange implies post.resources[x].deciding == Some(h) by {
+                        == PermissionMode::Assign implies post.resources[x].deciding == Some(h) by {
                     assert(m.fragments.contains_key((h, x)));
                 }
             }
@@ -1365,12 +1365,12 @@ pub proof fn lemma_end_one(m: View, g: Generation, fault: bool, picks: Map<Objec
             assert(content_parts(m.fragments, x).remove((g, r)) =~= content_parts(m.fragments, x));
             assert forall|h: Generation| #[trigger]
                 post.fragments.contains_key((h, x)) && post.fragments[(h, x)].access
-                    == Access::Rearrange implies post.resources[x].deciding == Some(h) by {
+                    == PermissionMode::Assign implies post.resources[x].deciding == Some(h) by {
                 assert(m.fragments.contains_key((h, x)));
             }
         }
     }
-    assert forall|k: (Generation, ObjectId)| #[trigger]
+    assert forall|k: (Generation, ResourceId)| #[trigger]
         post.fragments.contains_key(k) implies fragment_valid(post, k) by {
         assert(fragment_valid(m, k));
         if k.0 == g {
@@ -1394,7 +1394,7 @@ pub proof fn lemma_end_one(m: View, g: Generation, fault: bool, picks: Map<Objec
             }
             assert forall|i: int|
                 0 <= i < l2.resources.len() && post.resources[#[trigger] l2.resources[i]].kind
-                    == ObjectType::MountPoint implies l2.mount == Some(l2.resources[i]) by {
+                    == ResourceKind::MountPoint implies l2.mount == Some(l2.resources[i]) by {
                 assert(l2.resources[i] == l.resources[i]);
             }
             if l2.mount is Some {
@@ -1414,7 +1414,7 @@ pub proof fn lemma_end_one(m: View, g: Generation, fault: bool, picks: Map<Objec
 }
 
 /// Every fragment of loan `g` returns, one at a time.
-pub proof fn lemma_end_all(m: View, g: Generation, fault: bool, picks: Map<ObjectId, ObjectId>)
+pub proof fn lemma_end_all(m: View, g: Generation, fault: bool, picks: Map<ResourceId, ResourceId>)
     requires
         inv(m),
         m.loans.contains_key(g),
@@ -1423,7 +1423,7 @@ pub proof fn lemma_end_all(m: View, g: Generation, fault: bool, picks: Map<Objec
         end_all(m, g, fault, picks).loans.contains_key(g),
         end_all(m, g, fault, picks).loans[g].resources.len() == 0,
         end_all(m, g, fault, picks).resources.dom() == m.resources.dom(),
-        forall|x: ObjectId| #[trigger]
+        forall|x: ResourceId| #[trigger]
             m.resources.contains_key(x) ==> end_all(m, g, fault, picks).resources[x].kind
                 == m.resources[x].kind,
     decreases m.loans[g].resources.len(),
@@ -1444,13 +1444,13 @@ pub proof fn lemma_close(m: View, g: Generation)
         inv(close(m, g)),
 {
     let post = close(m, g);
-    assert forall|r: ObjectId| #[trigger] post.resources.contains_key(r) implies record_valid(
+    assert forall|r: ResourceId| #[trigger] post.resources.contains_key(r) implies record_valid(
         post,
         r,
     ) by {
         assert(record_valid(m, r));
     }
-    assert forall|k: (Generation, ObjectId)| #[trigger]
+    assert forall|k: (Generation, ResourceId)| #[trigger]
         post.fragments.contains_key(k) implies fragment_valid(post, k) by {
         assert(fragment_valid(m, k));
     }
@@ -1469,11 +1469,11 @@ pub proof fn lemma_close(m: View, g: Generation)
 }
 
 /// Settling a mount point after a loan ends keeps validity.
-pub proof fn lemma_settle(m: View, mount: Option<ObjectId>, expire: bool)
+pub proof fn lemma_settle(m: View, mount: Option<ResourceId>, expire: bool)
     requires
         inv(m),
         mount is Some ==> m.resources.contains_key(mount->Some_0) && m.resources[mount->Some_0].kind
-            == ObjectType::MountPoint,
+            == ResourceKind::MountPoint,
     ensures
         inv(revert(m, mount, expire)),
 {
@@ -1494,7 +1494,7 @@ pub proof fn lemma_ended(
     m: View,
     g: Generation,
     fault: bool,
-    picks: Map<ObjectId, ObjectId>,
+    picks: Map<ResourceId, ResourceId>,
     expire: bool,
 )
     requires
@@ -1520,7 +1520,7 @@ pub proof fn lemma_end_all_effect(
     m: View,
     g: Generation,
     fault: bool,
-    picks: Map<ObjectId, ObjectId>,
+    picks: Map<ResourceId, ResourceId>,
 )
     requires
         inv(m),
@@ -1529,7 +1529,7 @@ pub proof fn lemma_end_all_effect(
         ({
             let e = end_all(m, g, fault, picks);
             &&& e.resources.dom() == m.resources.dom()
-            &&& forall|r: ObjectId| #[trigger]
+            &&& forall|r: ResourceId| #[trigger]
                 m.resources.contains_key(r) ==> e.resources[r] == if m.fragments.contains_key(
                     (g, r),
                 ) {
@@ -1537,9 +1537,9 @@ pub proof fn lemma_end_all_effect(
                 } else {
                     m.resources[r]
                 }
-            &&& forall|k: (Generation, ObjectId)| #[trigger]
+            &&& forall|k: (Generation, ResourceId)| #[trigger]
                 e.fragments.contains_key(k) <==> (m.fragments.contains_key(k) && k.0 != g)
-            &&& forall|k: (Generation, ObjectId)| #[trigger]
+            &&& forall|k: (Generation, ResourceId)| #[trigger]
                 e.fragments.contains_key(k) ==> e.fragments[k] == m.fragments[k]
             &&& e.loans.dom() == m.loans.dom()
             &&& forall|h: Generation| #[trigger]
@@ -1570,7 +1570,7 @@ pub proof fn lemma_lend_items_frame(
     m: View,
     g: Generation,
     share: u64,
-    items: Seq<(ObjectId, Access)>,
+    items: Seq<(ResourceId, PermissionMode)>,
 )
     requires
         m.loans.contains_key(g),
@@ -1579,13 +1579,13 @@ pub proof fn lemma_lend_items_frame(
         ({
             let e = lend_items(m, g, share, items);
             &&& e.resources.dom() == m.resources.dom()
-            &&& forall|r: ObjectId| #[trigger]
+            &&& forall|r: ResourceId| #[trigger]
                 m.resources.contains_key(r) ==> e.resources[r].content == m.resources[r].content
                     && e.resources[r].assignment == m.resources[r].assignment
                     && e.resources[r].kind == m.resources[r].kind
-            &&& forall|k: (Generation, ObjectId)| #[trigger]
+            &&& forall|k: (Generation, ResourceId)| #[trigger]
                 m.fragments.contains_key(k) ==> e.fragments.contains_key(k)
-            &&& forall|k: (Generation, ObjectId)| #[trigger]
+            &&& forall|k: (Generation, ResourceId)| #[trigger]
                 e.fragments.contains_key(k) ==> m.fragments.contains_key(k) || k.0 == g
             &&& e.loans.dom() == m.loans.dom()
             &&& forall|h: Generation| #[trigger]
@@ -1617,9 +1617,9 @@ pub proof fn lemma_lend_items_frame(
 pub proof fn lemma_lend_prefix(
     pre: View,
     holder: Holder,
-    term: Term,
+    term: Lifetime,
     share: u64,
-    items: Seq<(ObjectId, Access)>,
+    items: Seq<(ResourceId, PermissionMode)>,
     i: int,
 )
     requires
@@ -1645,8 +1645,8 @@ pub proof fn lemma_lend_prefix(
     let m1 = open(pre, holder, term);
     if i == 0 {
         lemma_open(pre, holder, term);
-        assert(items.take(0) =~= Seq::<(ObjectId, Access)>::empty());
-        assert(item_resources(items.take(0)) =~= Seq::<ObjectId>::empty());
+        assert(items.take(0) =~= Seq::<(ResourceId, PermissionMode)>::empty());
+        assert(item_resources(items.take(0)) =~= Seq::<ResourceId>::empty());
     } else {
         lemma_lend_prefix(pre, holder, term, share, items, i - 1);
         let prev = lend_items(m1, g, share, items.take(i - 1));
@@ -1663,7 +1663,7 @@ pub proof fn lemma_lend_prefix(
             let k = choose|k: int| 0 <= k < before.len() && before[k] == r;
             assert(item_resources(items)[k] == r);
         }
-        if prev.resources[r].kind == ObjectType::MountPoint {
+        if prev.resources[r].kind == ResourceKind::MountPoint {
             lemma_mount_items_prefix(pre, items, i);
         }
         lemma_lend_one(prev, g, share, r, a);
@@ -1681,9 +1681,9 @@ pub proof fn lemma_lend_prefix(
 pub proof fn lemma_lend(
     pre: View,
     holder: Holder,
-    term: Term,
+    term: Lifetime,
     share: u64,
-    items: Seq<(ObjectId, Access)>,
+    items: Seq<(ResourceId, PermissionMode)>,
 )
     requires
         inv(pre),
@@ -1700,7 +1700,7 @@ pub proof fn lemma_lend(
 // ---------------------------------------------------------------------------
 
 /// The implementation a mount point's record names, if one is mounted.
-pub open spec fn implementation_of(rec: Auth) -> Option<u64> {
+pub open spec fn implementation_of(rec: ResourceEntry) -> Option<u64> {
     if rec.content is Frac && value_of(rec.content) is Named {
         Some(value_of(rec.content)->Named_0)
     } else {
@@ -1713,7 +1713,7 @@ pub open spec fn falls_back(
     m: View,
     g: Generation,
     fault: bool,
-    picks: Map<ObjectId, ObjectId>,
+    picks: Map<ResourceId, ResourceId>,
     expire: bool,
 ) -> bool {
     let mid = close(end_all(m, g, fault, picks), g);
@@ -1729,8 +1729,8 @@ pub open spec fn allowed(
     m: View,
     holder: Holder,
     g: Generation,
-    resource: ObjectId,
-    access: Access,
+    resource: ResourceId,
+    access: PermissionMode,
 ) -> bool {
     &&& m.fragments.contains_key((g, resource))
     &&& m.fragments[(g, resource)].holder == holder
@@ -1739,26 +1739,26 @@ pub open spec fn allowed(
 
 /// Evidence fits the term it ends: an exit status ends a loan to a local backend process; a
 /// completed revocation ends a loan to a backend or to a remote host.
-pub open spec fn evidence_fits(status: Option<i32>, term: Term) -> bool {
+pub open spec fn evidence_fits(status: Option<i32>, term: Lifetime) -> bool {
     match status {
-        Some(_) => term == Term::Completion,
-        None => term == Term::Completion || term == Term::CrossHost,
+        Some(_) => term == Lifetime::Completion,
+        None => term == Lifetime::Completion || term == Lifetime::CrossHost,
     }
 }
 
 /// A specification-level transition label of the permission ledger.
 pub ghost enum Step {
-    Draw { quota: QuotaId, resource: ObjectId, kind: ObjectType, amount: u64 },
-    Free { resource: ObjectId },
-    Lend { holder: Holder, term: Term, share: u64, items: Seq<(ObjectId, Access)> },
-    Commit { resource: ObjectId, name: u64 },
-    Publish { resource: ObjectId },
-    Reclaim { resource: ObjectId },
-    Mount { point: ObjectId, implementation: u64 },
-    Unmount { point: ObjectId },
-    Act { holder: Holder, generation: Generation, resource: ObjectId, access: Access },
+    Draw { quota: QuotaId, resource: ResourceId, kind: ResourceKind, amount: u64 },
+    Free { resource: ResourceId },
+    Lend { holder: Holder, term: Lifetime, share: u64, items: Seq<(ResourceId, PermissionMode)> },
+    Commit { resource: ResourceId, name: u64 },
+    Publish { resource: ResourceId },
+    Reclaim { resource: ResourceId },
+    Mount { point: ResourceId, implementation: u64 },
+    Unmount { point: ResourceId },
+    Act { holder: Holder, generation: Generation, resource: ResourceId, access: PermissionMode },
     Return { generation: Generation },
-    Rearrange { generation: Generation, picks: Seq<(ObjectId, ObjectId)> },
+    Assign { generation: Generation, picks: Seq<(ResourceId, ResourceId)> },
     End { generation: Generation, status: Option<i32> },
     Expire { generation: Generation },
     TimedOut { generation: Generation },
@@ -1779,19 +1779,19 @@ pub open spec fn accepted(m: View, s: Step) -> bool {
             allowed(m, holder, generation, resource, access)
         },
         Step::Return { generation } => m.loans.contains_key(generation),
-        Step::Rearrange { generation, picks } => {
-            m.loans.contains_key(generation) && m.loans[generation].term == Term::Call
+        Step::Assign { generation, picks } => {
+            m.loans.contains_key(generation) && m.loans[generation].term == Lifetime::Call
                 && valid_picks(m, generation, picks)
         },
         Step::End { generation, status } => {
             m.loans.contains_key(generation) && evidence_fits(status, m.loans[generation].term)
         },
         Step::Expire { generation } => {
-            m.loans.contains_key(generation) && m.loans[generation].term == Term::Call
+            m.loans.contains_key(generation) && m.loans[generation].term == Lifetime::Call
         },
         Step::TimedOut { generation } => {
-            m.loans.contains_key(generation) && (m.loans[generation].term == Term::Completion
-                || m.loans[generation].term == Term::CrossHost)
+            m.loans.contains_key(generation) && (m.loans[generation].term == Lifetime::Completion
+                || m.loans[generation].term == Lifetime::CrossHost)
         },
     }
 }
@@ -1833,7 +1833,7 @@ pub open spec fn step(m: View, n: View, s: Step) -> bool {
             Step::Return { generation } => {
                 n == ended(m, generation, false, Map::empty(), false)
             },
-            Step::Rearrange { generation, picks } => {
+            Step::Assign { generation, picks } => {
                 n == ended(m, generation, false, pick_map(picks), false)
             },
             Step::End { generation, .. } => {
@@ -1852,31 +1852,31 @@ pub open spec fn step(m: View, n: View, s: Step) -> bool {
 /// expire), or a stuttering step (an action, a timeout, or a refusal).
 pub open spec fn next(m: View, n: View) -> bool {
     ||| n == m
-    ||| exists|q: QuotaId, r: ObjectId, k: ObjectType, a: u64|
+    ||| exists|q: QuotaId, r: ResourceId, k: ResourceKind, a: u64|
         can_draw(m, q, r, a) && n == draw(m, q, r, k, a)
-    ||| exists|r: ObjectId| can_free(m, r) && n == free(m, r)
-    ||| exists|h: Holder, t: Term, s: u64, items: Seq<(ObjectId, Access)>|
+    ||| exists|r: ResourceId| can_free(m, r) && n == free(m, r)
+    ||| exists|h: Holder, t: Lifetime, s: u64, items: Seq<(ResourceId, PermissionMode)>|
         can_lend(m, s, items) && n == lend(m, h, t, s, items)
-    ||| exists|r: ObjectId, name: u64|
+    ||| exists|r: ResourceId, name: u64|
         can_commit(m, r) && n == set_content(m, r, Carrier::Excl(Value::Named(name)))
-    ||| exists|r: ObjectId|
+    ||| exists|r: ResourceId|
         can_publish(m, r) && n == set_content(
             m,
             r,
             Carrier::Frac(WHOLE, value_of(m.resources[r].content)),
         )
-    ||| exists|r: ObjectId|
+    ||| exists|r: ResourceId|
         can_reclaim(m, r) && n == set_content(
             m,
             r,
             Carrier::Excl(value_of(m.resources[r].content)),
         )
-    ||| exists|p: ObjectId, i: u64| can_mount(m, p) && n == mount(m, p, i)
-    ||| exists|p: ObjectId| can_unmount(m, p) && n == unmount(m, p)
+    ||| exists|p: ResourceId, i: u64| can_mount(m, p) && n == mount(m, p, i)
+    ||| exists|p: ResourceId| can_unmount(m, p) && n == unmount(m, p)
     ||| exists|g: Generation|
         m.loans.contains_key(g) && n == ended(m, g, false, Map::empty(), false)
-    ||| exists|g: Generation, picks: Seq<(ObjectId, ObjectId)>|
-        m.loans.contains_key(g) && m.loans[g].term == Term::Call && valid_picks(m, g, picks) && n
+    ||| exists|g: Generation, picks: Seq<(ResourceId, ResourceId)>|
+        m.loans.contains_key(g) && m.loans[g].term == Lifetime::Call && valid_picks(m, g, picks) && n
             == ended(m, g, false, pick_map(picks), false)
     ||| exists|g: Generation, status: Option<i32>|
         m.loans.contains_key(g) && evidence_fits(status, m.loans[g].term) && n == ended(
@@ -1887,7 +1887,7 @@ pub open spec fn next(m: View, n: View) -> bool {
             false,
         )
     ||| exists|g: Generation|
-        m.loans.contains_key(g) && m.loans[g].term == Term::Call && n == ended(
+        m.loans.contains_key(g) && m.loans[g].term == Lifetime::Call && n == ended(
             m,
             g,
             true,
@@ -1909,55 +1909,55 @@ pub open spec fn reachable(m: View, n: View) -> bool {
 
 /// No share or whole of `r` is lent out in `m` except shares of the loan `ending` (the core holds
 /// the whole of `r`'s content once that loan's fragments have returned).
-pub open spec fn is_final(m: View, r: ObjectId, ending: Option<Generation>) -> bool {
-    forall|k: (Generation, ObjectId)| #[trigger]
-        m.fragments.contains_key(k) && k.1 == r && m.fragments[k].access != Access::Rearrange
-            ==> ending == Some(k.0) && m.fragments[k].access == Access::Share
+pub open spec fn is_final(m: View, r: ResourceId, ending: Option<Generation>) -> bool {
+    forall|k: (Generation, ResourceId)| #[trigger]
+        m.fragments.contains_key(k) && k.1 == r && m.fragments[k].access != PermissionMode::Assign
+            ==> ending == Some(k.0) && m.fragments[k].access == PermissionMode::Share
 }
 
 /// Nothing of `r`'s content is lent out when its record lends nothing.
-pub proof fn lemma_no_content_lent(m: View, r: ObjectId)
+pub proof fn lemma_no_content_lent(m: View, r: ResourceId)
     requires
         inv(m),
         m.resources.contains_key(r),
         m.resources[r].lent == Carrier::<Value>::Unit,
     ensures
-        forall|k: (Generation, ObjectId)| #[trigger]
-            m.fragments.contains_key(k) && k.1 == r ==> m.fragments[k].access == Access::Rearrange,
+        forall|k: (Generation, ResourceId)| #[trigger]
+            m.fragments.contains_key(k) && k.1 == r ==> m.fragments[k].access == PermissionMode::Assign,
 {
     assert(record_valid(m, r));
     let parts = content_parts(m.fragments, r);
-    assert forall|k: (Generation, ObjectId)| parts.contains_key(k) implies parts[k]
+    assert forall|k: (Generation, ResourceId)| parts.contains_key(k) implies parts[k]
         != Carrier::<Value>::Unit by {
         assert(fragment_valid(m, k));
     }
     lemma_combine_nothing(parts);
-    assert forall|k: (Generation, ObjectId)| #[trigger]
+    assert forall|k: (Generation, ResourceId)| #[trigger]
         m.fragments.contains_key(k) && k.1 == r implies m.fragments[k].access
-        == Access::Rearrange by {
+        == PermissionMode::Assign by {
         assert(fragment_valid(m, k));
-        if m.fragments[k].access != Access::Rearrange {
+        if m.fragments[k].access != PermissionMode::Assign {
             assert(parts.contains_key(k));
         }
     }
 }
 
 /// A mount point is lent only as shares, so one whose record lends nothing has no fragment out.
-pub proof fn lemma_mount_point_whole(m: View, p: ObjectId)
+pub proof fn lemma_mount_point_whole(m: View, p: ResourceId)
     requires
         inv(m),
         m.resources.contains_key(p),
-        m.resources[p].kind == ObjectType::MountPoint,
+        m.resources[p].kind == ResourceKind::MountPoint,
         m.resources[p].lent == Carrier::<Value>::Unit,
     ensures
-        forall|k: (Generation, ObjectId)| #[trigger] m.fragments.contains_key(k) ==> k.1 != p,
+        forall|k: (Generation, ResourceId)| #[trigger] m.fragments.contains_key(k) ==> k.1 != p,
 {
     lemma_no_content_lent(m, p);
-    assert forall|k: (Generation, ObjectId)| #[trigger] m.fragments.contains_key(k) implies k.1
+    assert forall|k: (Generation, ResourceId)| #[trigger] m.fragments.contains_key(k) implies k.1
         != p by {
         assert(fragment_valid(m, k));
         if k.1 == p {
-            assert(m.fragments[k].access == Access::Rearrange);
+            assert(m.fragments[k].access == PermissionMode::Assign);
         }
     }
 }
@@ -1970,7 +1970,7 @@ pub proof fn lemma_ended_effect(
     m: View,
     g: Generation,
     fault: bool,
-    picks: Map<ObjectId, ObjectId>,
+    picks: Map<ResourceId, ResourceId>,
     expire: bool,
 )
     requires
@@ -1980,24 +1980,24 @@ pub proof fn lemma_ended_effect(
         ({
             let n = ended(m, g, fault, picks, expire);
             &&& n.resources.dom() == m.resources.dom()
-            &&& forall|k: (Generation, ObjectId)| #[trigger]
+            &&& forall|k: (Generation, ResourceId)| #[trigger]
                 n.fragments.contains_key(k) <==> (m.fragments.contains_key(k) && k.0 != g)
             &&& n.loans.dom() == m.loans.dom().remove(g)
             &&& n.next == m.next
-            &&& forall|r: ObjectId| #[trigger]
+            &&& forall|r: ResourceId| #[trigger]
                 m.resources.contains_key(r) && n.resources[r].content != m.resources[r].content
                     ==> (m.fragments.contains_key((g, r)) && m.fragments[(g, r)].access
-                    == Access::Whole) || (m.resources[r].kind == ObjectType::MountPoint && is_final(
+                    == PermissionMode::Whole) || (m.resources[r].kind == ResourceKind::MountPoint && is_final(
                     m,
                     r,
                     Some(g),
-                ) && forall|k: (Generation, ObjectId)| #[trigger]
+                ) && forall|k: (Generation, ResourceId)| #[trigger]
                     n.fragments.contains_key(k) ==> k.1 != r)
-            &&& forall|r: ObjectId| #[trigger]
+            &&& forall|r: ResourceId| #[trigger]
                 m.resources.contains_key(r) && n.resources[r].assignment
                     != m.resources[r].assignment ==> m.fragments.contains_key((g, r))
-                    && m.fragments[(g, r)].access == Access::Rearrange && picks.contains_key(r)
-            &&& forall|r: ObjectId| #[trigger]
+                    && m.fragments[(g, r)].access == PermissionMode::Assign && picks.contains_key(r)
+            &&& forall|r: ResourceId| #[trigger]
                 m.resources.contains_key(r) ==> n.resources[r].kind == m.resources[r].kind
         }),
 {
@@ -2010,8 +2010,8 @@ pub proof fn lemma_ended_effect(
     lemma_end_all(m, g, fault, picks);
     lemma_close(e, g);
     assert(mid.loans.dom() =~= m.loans.dom().remove(g));
-    assert forall|r: ObjectId| #[trigger]
-        m.resources.contains_key(r) && mid.resources[r].content != m.resources[r].content implies m.fragments.contains_key((g, r)) && m.fragments[(g, r)].access == Access::Whole by {
+    assert forall|r: ResourceId| #[trigger]
+        m.resources.contains_key(r) && mid.resources[r].content != m.resources[r].content implies m.fragments.contains_key((g, r)) && m.fragments[(g, r)].access == PermissionMode::Whole by {
         if m.fragments.contains_key((g, r)) {
             assert(fragment_valid(m, (g, r)));
         }
@@ -2022,10 +2022,10 @@ pub proof fn lemma_ended_effect(
             let rec = mid.resources[p];
             if (rec.faulty || expire) && rec.lent == Carrier::<Value>::Unit {
                 lemma_mount_point_whole(mid, p);
-                assert forall|k: (Generation, ObjectId)| #[trigger]
+                assert forall|k: (Generation, ResourceId)| #[trigger]
                     m.fragments.contains_key(k) && k.1 == p && m.fragments[k].access
-                        != Access::Rearrange implies Some(g) == Some(k.0) && m.fragments[k].access
-                    == Access::Share by {
+                        != PermissionMode::Assign implies Some(g) == Some(k.0) && m.fragments[k].access
+                    == PermissionMode::Share by {
                     assert(fragment_valid(m, k));
                     if k.0 != g {
                         assert(mid.fragments.contains_key(k));
@@ -2083,8 +2083,8 @@ pub proof fn lemma_step_next(m: View, n: View, s: Step)
                     false,
                 ));
             },
-            Step::Rearrange { generation, picks } => {
-                assert(m.loans.contains_key(generation) && m.loans[generation].term == Term::Call
+            Step::Assign { generation, picks } => {
+                assert(m.loans.contains_key(generation) && m.loans[generation].term == Lifetime::Call
                     && valid_picks(m, generation, picks) && n == ended(
                     m,
                     generation,
@@ -2100,7 +2100,7 @@ pub proof fn lemma_step_next(m: View, n: View, s: Step)
                 ) && n == ended(m, generation, true, Map::empty(), false));
             },
             Step::Expire { generation } => {
-                assert(m.loans.contains_key(generation) && m.loans[generation].term == Term::Call
+                assert(m.loans.contains_key(generation) && m.loans[generation].term == Lifetime::Call
                     && n == ended(m, generation, true, Map::empty(), true));
             },
             Step::TimedOut { .. } => {},
@@ -2120,42 +2120,42 @@ pub proof fn lemma_next_has_step(m: View, n: View)
             holder: Holder::Core,
             generation: 0,
             resource: 0,
-            access: Access::Share,
+            access: PermissionMode::Share,
         };
         assert(step(m, n, s));
-    } else if exists|q: QuotaId, r: ObjectId, k: ObjectType, a: u64|
+    } else if exists|q: QuotaId, r: ResourceId, k: ResourceKind, a: u64|
         can_draw(m, q, r, a) && n == draw(m, q, r, k, a) {
-        let (q, r, k, a) = choose|q: QuotaId, r: ObjectId, k: ObjectType, a: u64|
+        let (q, r, k, a) = choose|q: QuotaId, r: ResourceId, k: ResourceKind, a: u64|
             can_draw(m, q, r, a) && n == draw(m, q, r, k, a);
         let s = Step::Draw { quota: q, resource: r, kind: k, amount: a };
         assert(step(m, n, s));
-    } else if exists|r: ObjectId| can_free(m, r) && n == free(m, r) {
-        let r = choose|r: ObjectId| can_free(m, r) && n == free(m, r);
+    } else if exists|r: ResourceId| can_free(m, r) && n == free(m, r) {
+        let r = choose|r: ResourceId| can_free(m, r) && n == free(m, r);
         let s = Step::Free { resource: r };
         assert(step(m, n, s));
-    } else if exists|h: Holder, t: Term, sh: u64, items: Seq<(ObjectId, Access)>|
+    } else if exists|h: Holder, t: Lifetime, sh: u64, items: Seq<(ResourceId, PermissionMode)>|
         can_lend(m, sh, items) && n == lend(m, h, t, sh, items) {
         let (h, t, sh, items) = choose|
             h: Holder,
-            t: Term,
+            t: Lifetime,
             sh: u64,
-            items: Seq<(ObjectId, Access)>,
+            items: Seq<(ResourceId, PermissionMode)>,
         | can_lend(m, sh, items) && n == lend(m, h, t, sh, items);
         let s = Step::Lend { holder: h, term: t, share: sh, items };
         assert(step(m, n, s));
-    } else if exists|r: ObjectId, name: u64|
+    } else if exists|r: ResourceId, name: u64|
         can_commit(m, r) && n == set_content(m, r, Carrier::Excl(Value::Named(name))) {
-        let (r, name) = choose|r: ObjectId, name: u64|
+        let (r, name) = choose|r: ResourceId, name: u64|
             can_commit(m, r) && n == set_content(m, r, Carrier::Excl(Value::Named(name)));
         let s = Step::Commit { resource: r, name };
         assert(step(m, n, s));
-    } else if exists|r: ObjectId|
+    } else if exists|r: ResourceId|
         can_publish(m, r) && n == set_content(
             m,
             r,
             Carrier::Frac(WHOLE, value_of(m.resources[r].content)),
         ) {
-        let r = choose|r: ObjectId|
+        let r = choose|r: ResourceId|
             can_publish(m, r) && n == set_content(
                 m,
                 r,
@@ -2163,13 +2163,13 @@ pub proof fn lemma_next_has_step(m: View, n: View)
             );
         let s = Step::Publish { resource: r };
         assert(step(m, n, s));
-    } else if exists|r: ObjectId|
+    } else if exists|r: ResourceId|
         can_reclaim(m, r) && n == set_content(
             m,
             r,
             Carrier::Excl(value_of(m.resources[r].content)),
         ) {
-        let r = choose|r: ObjectId|
+        let r = choose|r: ResourceId|
             can_reclaim(m, r) && n == set_content(
                 m,
                 r,
@@ -2177,12 +2177,12 @@ pub proof fn lemma_next_has_step(m: View, n: View)
             );
         let s = Step::Reclaim { resource: r };
         assert(step(m, n, s));
-    } else if exists|p: ObjectId, i: u64| can_mount(m, p) && n == mount(m, p, i) {
-        let (p, i) = choose|p: ObjectId, i: u64| can_mount(m, p) && n == mount(m, p, i);
+    } else if exists|p: ResourceId, i: u64| can_mount(m, p) && n == mount(m, p, i) {
+        let (p, i) = choose|p: ResourceId, i: u64| can_mount(m, p) && n == mount(m, p, i);
         let s = Step::Mount { point: p, implementation: i };
         assert(step(m, n, s));
-    } else if exists|p: ObjectId| can_unmount(m, p) && n == unmount(m, p) {
-        let p = choose|p: ObjectId| can_unmount(m, p) && n == unmount(m, p);
+    } else if exists|p: ResourceId| can_unmount(m, p) && n == unmount(m, p) {
+        let p = choose|p: ResourceId| can_unmount(m, p) && n == unmount(m, p);
         let s = Step::Unmount { point: p };
         assert(step(m, n, s));
     } else if exists|g: Generation|
@@ -2191,13 +2191,13 @@ pub proof fn lemma_next_has_step(m: View, n: View)
             m.loans.contains_key(g) && n == ended(m, g, false, Map::empty(), false);
         let s = Step::Return { generation: g };
         assert(step(m, n, s));
-    } else if exists|g: Generation, picks: Seq<(ObjectId, ObjectId)>|
-        m.loans.contains_key(g) && m.loans[g].term == Term::Call && valid_picks(m, g, picks) && n
+    } else if exists|g: Generation, picks: Seq<(ResourceId, ResourceId)>|
+        m.loans.contains_key(g) && m.loans[g].term == Lifetime::Call && valid_picks(m, g, picks) && n
             == ended(m, g, false, pick_map(picks), false) {
-        let (g, picks) = choose|g: Generation, picks: Seq<(ObjectId, ObjectId)>|
-            m.loans.contains_key(g) && m.loans[g].term == Term::Call && valid_picks(m, g, picks)
+        let (g, picks) = choose|g: Generation, picks: Seq<(ResourceId, ResourceId)>|
+            m.loans.contains_key(g) && m.loans[g].term == Lifetime::Call && valid_picks(m, g, picks)
                 && n == ended(m, g, false, pick_map(picks), false);
-        let s = Step::Rearrange { generation: g, picks };
+        let s = Step::Assign { generation: g, picks };
         assert(step(m, n, s));
     } else if exists|g: Generation, status: Option<i32>|
         m.loans.contains_key(g) && evidence_fits(status, m.loans[g].term) && n == ended(
@@ -2219,7 +2219,7 @@ pub proof fn lemma_next_has_step(m: View, n: View)
         assert(step(m, n, s));
     } else {
         let g = choose|g: Generation|
-            m.loans.contains_key(g) && m.loans[g].term == Term::Call && n == ended(
+            m.loans.contains_key(g) && m.loans[g].term == Lifetime::Call && n == ended(
                 m,
                 g,
                 true,
@@ -2244,21 +2244,21 @@ pub proof fn lemma_next(m: View, n: View)
             <= g,
 {
     if n == m {
-    } else if exists|q: QuotaId, r: ObjectId, k: ObjectType, a: u64|
+    } else if exists|q: QuotaId, r: ResourceId, k: ResourceKind, a: u64|
         can_draw(m, q, r, a) && n == draw(m, q, r, k, a) {
-        let (q, r, k, a) = choose|q: QuotaId, r: ObjectId, k: ObjectType, a: u64|
+        let (q, r, k, a) = choose|q: QuotaId, r: ResourceId, k: ResourceKind, a: u64|
             can_draw(m, q, r, a) && n == draw(m, q, r, k, a);
         lemma_draw(m, q, r, k, a);
-    } else if exists|r: ObjectId| can_free(m, r) && n == free(m, r) {
-        let r = choose|r: ObjectId| can_free(m, r) && n == free(m, r);
+    } else if exists|r: ResourceId| can_free(m, r) && n == free(m, r) {
+        let r = choose|r: ResourceId| can_free(m, r) && n == free(m, r);
         lemma_free(m, r);
-    } else if exists|h: Holder, t: Term, s: u64, items: Seq<(ObjectId, Access)>|
+    } else if exists|h: Holder, t: Lifetime, s: u64, items: Seq<(ResourceId, PermissionMode)>|
         can_lend(m, s, items) && n == lend(m, h, t, s, items) {
         let (h, t, s, items) = choose|
             h: Holder,
-            t: Term,
+            t: Lifetime,
             s: u64,
-            items: Seq<(ObjectId, Access)>,
+            items: Seq<(ResourceId, PermissionMode)>,
         | can_lend(m, s, items) && n == lend(m, h, t, s, items);
         lemma_lend(m, h, t, s, items);
         let m1 = open(m, h, t);
@@ -2268,31 +2268,31 @@ pub proof fn lemma_next(m: View, n: View)
             assert(lendable(m, items[i].0, items[i].1, s));
         }
         lemma_lend_items_frame(m1, m.next, s, items);
-    } else if exists|r: ObjectId, name: u64|
+    } else if exists|r: ResourceId, name: u64|
         can_commit(m, r) && n == set_content(m, r, Carrier::Excl(Value::Named(name))) {
-        let (r, name) = choose|r: ObjectId, name: u64|
+        let (r, name) = choose|r: ResourceId, name: u64|
             can_commit(m, r) && n == set_content(m, r, Carrier::Excl(Value::Named(name)));
         lemma_set_content(m, r, Carrier::Excl(Value::Named(name)));
-    } else if exists|r: ObjectId|
+    } else if exists|r: ResourceId|
         can_publish(m, r) && n == set_content(
             m,
             r,
             Carrier::Frac(WHOLE, value_of(m.resources[r].content)),
         ) {
-        let r = choose|r: ObjectId|
+        let r = choose|r: ResourceId|
             can_publish(m, r) && n == set_content(
                 m,
                 r,
                 Carrier::Frac(WHOLE, value_of(m.resources[r].content)),
             );
         lemma_set_content(m, r, Carrier::Frac(WHOLE, value_of(m.resources[r].content)));
-    } else if exists|r: ObjectId|
+    } else if exists|r: ResourceId|
         can_reclaim(m, r) && n == set_content(
             m,
             r,
             Carrier::Excl(value_of(m.resources[r].content)),
         ) {
-        let r = choose|r: ObjectId|
+        let r = choose|r: ResourceId|
             can_reclaim(m, r) && n == set_content(
                 m,
                 r,
@@ -2300,11 +2300,11 @@ pub proof fn lemma_next(m: View, n: View)
             );
         assert(record_valid(m, r));
         lemma_set_content(m, r, Carrier::Excl(value_of(m.resources[r].content)));
-    } else if exists|p: ObjectId, i: u64| can_mount(m, p) && n == mount(m, p, i) {
-        let (p, i) = choose|p: ObjectId, i: u64| can_mount(m, p) && n == mount(m, p, i);
+    } else if exists|p: ResourceId, i: u64| can_mount(m, p) && n == mount(m, p, i) {
+        let (p, i) = choose|p: ResourceId, i: u64| can_mount(m, p) && n == mount(m, p, i);
         lemma_mount(m, p, i);
-    } else if exists|p: ObjectId| can_unmount(m, p) && n == unmount(m, p) {
-        let p = choose|p: ObjectId| can_unmount(m, p) && n == unmount(m, p);
+    } else if exists|p: ResourceId| can_unmount(m, p) && n == unmount(m, p) {
+        let p = choose|p: ResourceId| can_unmount(m, p) && n == unmount(m, p);
         lemma_unmount(m, p);
         assert(n.loans =~= m.loans);
     } else if exists|g: Generation|
@@ -2313,11 +2313,11 @@ pub proof fn lemma_next(m: View, n: View)
             m.loans.contains_key(g) && n == ended(m, g, false, Map::empty(), false);
         lemma_ended(m, g, false, Map::empty(), false);
         lemma_ended_effect(m, g, false, Map::empty(), false);
-    } else if exists|g: Generation, picks: Seq<(ObjectId, ObjectId)>|
-        m.loans.contains_key(g) && m.loans[g].term == Term::Call && valid_picks(m, g, picks) && n
+    } else if exists|g: Generation, picks: Seq<(ResourceId, ResourceId)>|
+        m.loans.contains_key(g) && m.loans[g].term == Lifetime::Call && valid_picks(m, g, picks) && n
             == ended(m, g, false, pick_map(picks), false) {
-        let (g, picks) = choose|g: Generation, picks: Seq<(ObjectId, ObjectId)>|
-            m.loans.contains_key(g) && m.loans[g].term == Term::Call && valid_picks(m, g, picks)
+        let (g, picks) = choose|g: Generation, picks: Seq<(ResourceId, ResourceId)>|
+            m.loans.contains_key(g) && m.loans[g].term == Lifetime::Call && valid_picks(m, g, picks)
                 && n == ended(m, g, false, pick_map(picks), false);
         lemma_ended(m, g, false, pick_map(picks), false);
         lemma_ended_effect(m, g, false, pick_map(picks), false);
@@ -2341,7 +2341,7 @@ pub proof fn lemma_next(m: View, n: View)
         lemma_ended_effect(m, g, true, Map::empty(), false);
     } else {
         let g = choose|g: Generation|
-            m.loans.contains_key(g) && m.loans[g].term == Term::Call && n == ended(
+            m.loans.contains_key(g) && m.loans[g].term == Lifetime::Call && n == ended(
                 m,
                 g,
                 true,
@@ -2354,7 +2354,7 @@ pub proof fn lemma_next(m: View, n: View)
 }
 
 /// An accepted Draw is a step.
-pub proof fn lemma_next_draw(m: View, q: QuotaId, r: ObjectId, k: ObjectType, a: u64)
+pub proof fn lemma_next_draw(m: View, q: QuotaId, r: ResourceId, k: ResourceKind, a: u64)
     requires
         can_draw(m, q, r, a),
     ensures
@@ -2363,7 +2363,7 @@ pub proof fn lemma_next_draw(m: View, q: QuotaId, r: ObjectId, k: ObjectType, a:
 }
 
 /// An accepted Free is a step.
-pub proof fn lemma_next_free(m: View, r: ObjectId)
+pub proof fn lemma_next_free(m: View, r: ResourceId)
     requires
         can_free(m, r),
     ensures
@@ -2375,9 +2375,9 @@ pub proof fn lemma_next_free(m: View, r: ObjectId)
 pub proof fn lemma_next_lend(
     m: View,
     h: Holder,
-    t: Term,
+    t: Lifetime,
     s: u64,
-    items: Seq<(ObjectId, Access)>,
+    items: Seq<(ResourceId, PermissionMode)>,
 )
     requires
         can_lend(m, s, items),
@@ -2387,7 +2387,7 @@ pub proof fn lemma_next_lend(
 }
 
 /// An accepted Commit is a step.
-pub proof fn lemma_next_commit(m: View, r: ObjectId, name: u64)
+pub proof fn lemma_next_commit(m: View, r: ResourceId, name: u64)
     requires
         can_commit(m, r),
     ensures
@@ -2396,7 +2396,7 @@ pub proof fn lemma_next_commit(m: View, r: ObjectId, name: u64)
 }
 
 /// An accepted Publish is a step.
-pub proof fn lemma_next_publish(m: View, r: ObjectId)
+pub proof fn lemma_next_publish(m: View, r: ResourceId)
     requires
         can_publish(m, r),
     ensures
@@ -2405,7 +2405,7 @@ pub proof fn lemma_next_publish(m: View, r: ObjectId)
 }
 
 /// An accepted Reclaim is a step.
-pub proof fn lemma_next_reclaim(m: View, r: ObjectId)
+pub proof fn lemma_next_reclaim(m: View, r: ResourceId)
     requires
         can_reclaim(m, r),
     ensures
@@ -2414,7 +2414,7 @@ pub proof fn lemma_next_reclaim(m: View, r: ObjectId)
 }
 
 /// An accepted Mount is a step.
-pub proof fn lemma_next_mount(m: View, p: ObjectId, i: u64)
+pub proof fn lemma_next_mount(m: View, p: ResourceId, i: u64)
     requires
         can_mount(m, p),
     ensures
@@ -2423,7 +2423,7 @@ pub proof fn lemma_next_mount(m: View, p: ObjectId, i: u64)
 }
 
 /// An accepted Unmount is a step.
-pub proof fn lemma_next_unmount(m: View, p: ObjectId)
+pub proof fn lemma_next_unmount(m: View, p: ResourceId)
     requires
         can_unmount(m, p),
     ensures
@@ -2444,7 +2444,7 @@ pub proof fn lemma_next_return(m: View, g: Generation)
 pub proof fn lemma_next_expire(m: View, g: Generation)
     requires
         m.loans.contains_key(g),
-        m.loans[g].term == Term::Call,
+        m.loans[g].term == Lifetime::Call,
     ensures
         next(m, ended(m, g, true, Map::empty(), true)),
 {

@@ -8,7 +8,7 @@ verus! {
 
 impl<T> Handles<T> {
     /// Inserts an entry, reusing a freed slot at its generation or extending `slots`.
-    /// When `entry.term == Term::Call`, the caller pushes the returned handle to `self.lent`.
+    /// When `entry.term == Lifetime::Call`, the caller pushes the returned handle to `self.lent`.
     pub(super) fn insert_slot(&mut self, entry: Entry<T>) -> (handle: Handle)
         requires
             old(self).slots_bounded(),

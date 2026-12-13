@@ -13,7 +13,7 @@ use hlse::abi::Argument;
 use hlse::interface::Interface;
 use hlse::objects::{Metrics, Module, Tensor};
 use hlse::{Error as PackageError, Result as PackageResult};
-use hlse_core::{Access, Extent, Fault, Handle, Handles, Term};
+use hlse_core::{Access, Extent, Fault, Handle, Handles, Lifetime};
 
 /// The identity of an object a handle names, apart from the name (Zircon's kernel object id, the
 /// `koid` of `zx_info_handle_basic_t`): every handle that names the object, in the table of any
@@ -485,7 +485,7 @@ pub fn check_operator_arguments(
 
 /// A service of the base (the rank's device, the scheduler, metrics, I/O): an object the base
 /// lends every module instance of the store when the instance starts, until it ends
-/// ([`Term::Mount`]), each in its own table and under a handle of its own.
+/// ([`Lifetime::Mount`]), each in its own table and under a handle of its own.
 enum Service {
     /// A standalone [`HostObject`] (including any `Box<dyn Interface>` via the blanket impl).
     Object(Box<dyn HostObject>),
@@ -580,7 +580,7 @@ impl Objects {
                 ObjectEntry::Service(index),
                 Extent::whole(),
                 *access,
-                Term::Mount,
+                Lifetime::Mount,
             )?;
             table.services.push((interface, handle));
         }
@@ -753,7 +753,7 @@ impl Objects {
         value: T,
         extent: Extent,
         access: Access,
-        term: Term,
+        term: Lifetime,
     ) -> std::result::Result<Handle, Fault> {
         self.handles_mut()
             .lend(interface, ObjectEntry::payload(value), extent, access, term)
@@ -817,7 +817,7 @@ impl Objects {
             .reborrow(handle, access, ObjectEntry::Reborrowed)?;
         callee
             .handles
-            .lend(info.interface, object, info.extent, access, Term::Call)
+            .lend(info.interface, object, info.extent, access, Lifetime::Call)
     }
 
     /// Gives back to `handle` of the instance `to` the object [`Objects::reborrow`] lent on to
@@ -859,7 +859,7 @@ impl Objects {
     ) -> std::result::Result<Handle, Fault> {
         let (callee, caller) = self.cspaces(from, to).ok_or(Fault::NoHandle(handle))?;
         let info = callee.handles.info(handle)?;
-        if info.term != Term::Mount || !interface_eq(info.interface, Self::TENSOR_INTERFACE) {
+        if info.term != Lifetime::Mount || !interface_eq(info.interface, Self::TENSOR_INTERFACE) {
             return Err(Fault::NoHandle(handle));
         }
         if !caller.handles.can_lend() {
@@ -871,7 +871,7 @@ impl Objects {
             object,
             info.extent,
             info.access,
-            Term::Mount,
+            Lifetime::Mount,
         )
     }
 
@@ -1122,7 +1122,7 @@ mod tests {
                 10u32,
                 Extent::whole(),
                 Access::Write,
-                Term::Mount,
+                Lifetime::Mount,
             )
             .unwrap();
 
@@ -1164,7 +1164,7 @@ mod tests {
         value: u32,
         bytes: Extent,
         access: Access,
-        term: Term,
+        term: Lifetime,
     ) -> Handle {
         objects
             .lend_payload(Objects::TENSOR_INTERFACE, value, bytes, access, term)
@@ -1184,7 +1184,7 @@ mod tests {
             10,
             Extent::whole(),
             Access::Write,
-            Term::Mount,
+            Lifetime::Mount,
         );
 
         // The number names nothing in the other instance's table ...
@@ -1197,7 +1197,7 @@ mod tests {
             20,
             Extent::whole(),
             Access::Write,
-            Term::Mount,
+            Lifetime::Mount,
         );
         assert_eq!(own, lent);
         assert_eq!(read(&mut objects, own), Ok(20));
@@ -1219,14 +1219,14 @@ mod tests {
             10,
             Extent::whole(),
             Access::Write,
-            Term::Mount,
+            Lifetime::Mount,
         );
         let other = lend(
             &mut objects,
             20,
             Extent::whole(),
             Access::Write,
-            Term::Mount,
+            Lifetime::Mount,
         );
         let identity = koid(objects.handles(), lent).expect("a payload has an identity");
         assert_ne!(koid(objects.handles(), other), Some(identity));
@@ -1274,14 +1274,26 @@ mod tests {
         let instance = objects.instantiate().unwrap();
         objects.enter(instance);
 
-        let lent = lend(&mut objects, 10, Extent::whole(), Access::Read, Term::Call);
+        let lent = lend(
+            &mut objects,
+            10,
+            Extent::whole(),
+            Access::Read,
+            Lifetime::Call,
+        );
         assert_eq!(read(&mut objects, lent), Ok(10));
         objects.end_call();
         assert_eq!(read(&mut objects, lent), Err(Fault::Stale(lent)));
 
         // The slot names the next object under another generation, and the ended handle stays
         // refused as stale rather than reaching it.
-        let next = lend(&mut objects, 20, Extent::whole(), Access::Read, Term::Call);
+        let next = lend(
+            &mut objects,
+            20,
+            Extent::whole(),
+            Access::Read,
+            Lifetime::Call,
+        );
         assert_ne!(next, lent);
         assert_eq!(next & handles::MAX_NUMBER, lent & handles::MAX_NUMBER);
         assert_eq!(read(&mut objects, next), Ok(20));
@@ -1310,7 +1322,7 @@ mod tests {
                         value,
                         Extent::whole(),
                         Access::Read,
-                        Term::Call,
+                        Lifetime::Call,
                     )
                 })
                 .collect();
@@ -1338,7 +1350,7 @@ mod tests {
                     i,
                     Extent::whole(),
                     Access::Read,
-                    Term::Mount,
+                    Lifetime::Mount,
                 )
                 .unwrap();
             args.push(Argument::Read(h));
@@ -1424,7 +1436,7 @@ mod tests {
                 1u32,
                 Extent::whole(),
                 Access::Write,
-                Term::Mount,
+                Lifetime::Mount,
             )
             .unwrap();
         let src = objects
@@ -1433,7 +1445,7 @@ mod tests {
                 2u32,
                 Extent::whole(),
                 Access::Read,
-                Term::Mount,
+                Lifetime::Mount,
             )
             .unwrap();
 

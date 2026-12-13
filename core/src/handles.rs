@@ -6,7 +6,7 @@
 //! it, so no instance can name what another holds. A handle is the pair of the number of the slot
 //! that holds its entry and the slot's generation. The entry records the byte range of the object
 //! the handle names ([`Extent`]), what its holder may do with it ([`Access`]), and its term: how
-//! long the name lasts ([`Term`], the ledger's). The registry checks all of them before a call
+//! long the name lasts ([`Lifetime`], the ledger's). The registry checks all of them before a call
 //! reaches the object's implementation, so a package reaches nothing it was not lent, writes
 //! nothing it was lent to read, and keeps nothing past the term it was lent for.
 //!
@@ -20,9 +20,9 @@
 //!
 //! - **No number 0.** Slot numbers start at 1, so the handle `0` names nothing in any table and
 //!   every use of it is refused ([`Fault::NoHandle`]).
-//! - **Terms.** A handle lent for a call ([`Term::Call`]) ends when the call returns
+//! - **Terms.** A handle lent for a call ([`Lifetime::Call`]) ends when the call returns
 //!   ([`Handles::end_call`], [`Handles::unnest`]); one lent until the instance ends
-//!   ([`Term::Mount`]: what the instance made, what the base lent it when it started) ends when the
+//!   ([`Lifetime::Mount`]: what the instance made, what the base lent it when it started) ends when the
 //!   instance releases it or its table is dropped; the base takes back what it lent with any
 //!   term ([`Handles::take`]). Freeing a slot advances its generation, so a handle whose term
 //!   ended is refused as stale ([`Fault::Stale`]) until its slot has been given `2^12` more
@@ -45,7 +45,7 @@ use vstd::prelude::*;
 use vstd::set_lib::*;
 
 use crate::fault::Fault;
-use crate::ledger::{Generation, Term};
+use crate::ledger::{Generation, Lifetime};
 
 mod calls;
 mod lending;
@@ -145,7 +145,7 @@ pub struct Entry<T> {
     pub extent: Extent,
     pub access: Access,
     /// How long the handle names its object.
-    pub term: Term,
+    pub term: Lifetime,
     /// For a handle lent for a call, the nesting depth of that call in the instance
     /// ([`Handles::nest`]): the handle ends when that call returns.
     pub frame: u32,
@@ -170,7 +170,7 @@ pub struct HandleInfo {
     pub interface: &'static str,
     pub extent: Extent,
     pub access: Access,
-    pub term: Term,
+    pub term: Lifetime,
 }
 
 /// Spec predicate: `held` permits a request requiring `required` (`Registry.tla` `AccessAllows`).
@@ -190,19 +190,19 @@ pub fn access_lt(held: Access, required: Access) -> (res: bool)
 }
 
 /// Whether `term` is a call's.
-fn is_call(term: Term) -> (res: bool)
+fn is_call(term: Lifetime) -> (res: bool)
     ensures
-        res == (term == Term::Call),
+        res == (term == Lifetime::Call),
 {
-    matches!(term, Term::Call)
+    matches!(term, Lifetime::Call)
 }
 
 /// Whether `term` lasts until the instance ends.
-fn is_mount(term: Term) -> (res: bool)
+fn is_mount(term: Lifetime) -> (res: bool)
     ensures
-        res == (term == Term::Mount),
+        res == (term == Lifetime::Mount),
 {
-    matches!(term, Term::Mount)
+    matches!(term, Lifetime::Mount)
 }
 
 /// The slot number a handle names.
@@ -502,13 +502,13 @@ impl<T> Handles<T> {
         &&& forall|k: int| 0 <= k < self.lent@.len() ==> {
             let h = #[trigger] self.lent@[k];
             &&& m.dom().contains(h)
-            &&& m[h].term == Term::Call
+            &&& m[h].term == Lifetime::Call
             &&& m[h].frame <= self.depth
         }
         &&& forall|i: int, j: int|
             0 <= i < self.lent@.len() && 0 <= j < self.lent@.len() && i != j ==>
                 self.lent@[i] != self.lent@[j]
-        &&& forall|h: Handle| #[trigger] m.dom().contains(h) && m[h].term == Term::Call ==>
+        &&& forall|h: Handle| #[trigger] m.dom().contains(h) && m[h].term == Lifetime::Call ==>
             self.lent@.contains(h)
         &&& forall|i: int, j: int|
             0 <= i <= j < self.lent@.len() ==>
@@ -805,14 +805,14 @@ impl<T> Handles<T> {
             assert forall|k: int| 0 <= k < new.lent@.len() implies {
                 let h = #[trigger] new.lent@[k];
                 &&& m.dom().contains(h)
-                &&& m[h].term == Term::Call
+                &&& m[h].term == Lifetime::Call
                 &&& m[h].frame <= new.depth
             } by {
                 let h = new.lent@[k];
                 assert(self.lent@[k] == h);
                 assert(o.dom().contains(h));
             };
-            assert forall|h: Handle| #[trigger] m.dom().contains(h) && m[h].term == Term::Call implies
+            assert forall|h: Handle| #[trigger] m.dom().contains(h) && m[h].term == Lifetime::Call implies
                 new.lent@.contains(h)
             by {
                 assert(o.dom().contains(h));
@@ -862,8 +862,8 @@ impl<T> Handles<T> {
             entry.frame == self.depth,
             self.next <= entry.loan,
             entry.loan < new.next,
-            entry.term == Term::Call ==> new.lent@ == self.lent@.push(handle),
-            entry.term != Term::Call ==> new.lent@ == self.lent@,
+            entry.term == Lifetime::Call ==> new.lent@ == self.lent@.push(handle),
+            entry.term != Lifetime::Call ==> new.lent@ == self.lent@,
         ensures
             new.wf(),
     {
@@ -872,7 +872,7 @@ impl<T> Handles<T> {
         assert forall|k: int| 0 <= k < new.lent@.len() implies {
             let h = #[trigger] new.lent@[k];
             &&& m.dom().contains(h)
-            &&& m[h].term == Term::Call
+            &&& m[h].term == Lifetime::Call
             &&& m[h].frame <= new.depth
         } by {
             if k < self.lent@.len() {
@@ -897,7 +897,7 @@ impl<T> Handles<T> {
                 assert(new.lent@[j] == self.lent@[j]);
             }
         };
-        assert forall|h: Handle| #[trigger] m.dom().contains(h) && m[h].term == Term::Call implies
+        assert forall|h: Handle| #[trigger] m.dom().contains(h) && m[h].term == Lifetime::Call implies
             new.lent@.contains(h)
         by {
             if h == handle {
@@ -957,8 +957,8 @@ impl<T> Handles<T> {
             new.view_map() =~= self.view_map().remove(handle),
             new.depth == self.depth,
             new.next == self.next,
-            self.view_map()[handle].term != Term::Call ==> new.lent@ == self.lent@,
-            self.view_map()[handle].term == Term::Call ==> {
+            self.view_map()[handle].term != Lifetime::Call ==> new.lent@ == self.lent@,
+            self.view_map()[handle].term == Lifetime::Call ==> {
                 &&& 0 <= at < self.lent@.len()
                 &&& self.lent@[at] == handle
                 &&& new.lent@ == self.lent@.remove(at)
@@ -970,16 +970,16 @@ impl<T> Handles<T> {
         let o = self.view_map();
         let lent = self.lent@;
         // The place in this table's lent list of the new list's `k`th handle.
-        let old_index = |k: int| if self.view_map()[handle].term == Term::Call && k >= at { k + 1 } else { k };
+        let old_index = |k: int| if self.view_map()[handle].term == Lifetime::Call && k >= at { k + 1 } else { k };
         assert forall|k: int| 0 <= k < new.lent@.len() implies {
             &&& 0 <= old_index(k) < lent.len()
             &&& lent[old_index(k)] == #[trigger] new.lent@[k]
-            &&& (o[handle].term == Term::Call ==> old_index(k) != at)
+            &&& (o[handle].term == Lifetime::Call ==> old_index(k) != at)
         } by {};
         assert forall|k: int| 0 <= k < new.lent@.len() implies {
             let h = #[trigger] new.lent@[k];
             &&& m.dom().contains(h)
-            &&& m[h].term == Term::Call
+            &&& m[h].term == Lifetime::Call
             &&& m[h].frame <= new.depth
         } by {
             let h = new.lent@[k];
@@ -987,11 +987,11 @@ impl<T> Handles<T> {
             assert(lent[ok] == h);
             assert(o.dom().contains(h));
             if h == handle {
-                if o[handle].term == Term::Call {
+                if o[handle].term == Lifetime::Call {
                     assert(lent[at] == handle);
                     assert(ok != at);
                 } else {
-                    assert(o[h].term == Term::Call);
+                    assert(o[h].term == Lifetime::Call);
                 }
             }
         };
@@ -1002,13 +1002,13 @@ impl<T> Handles<T> {
             assert(lent[old_index(i)] == new.lent@[i]);
             assert(lent[old_index(j)] == new.lent@[j]);
         };
-        assert forall|h: Handle| #[trigger] m.dom().contains(h) && m[h].term == Term::Call implies
+        assert forall|h: Handle| #[trigger] m.dom().contains(h) && m[h].term == Lifetime::Call implies
             new.lent@.contains(h)
         by {
             assert(o.dom().contains(h));
             assert(h != handle);
             let k = choose|k: int| 0 <= k < lent.len() && lent[k] == h;
-            if o[handle].term == Term::Call {
+            if o[handle].term == Lifetime::Call {
                 assert(k != at);
                 if k < at {
                     assert(new.lent@[k] == h);
@@ -1032,17 +1032,17 @@ impl<T> Handles<T> {
             assert(o.dom().contains(lent[oj]));
             assert(o[lent[oi]].frame <= o[lent[oj]].frame);
             assert(lent[oi] != handle) by {
-                if o[handle].term == Term::Call {
+                if o[handle].term == Lifetime::Call {
                     assert(oi != at);
                 } else {
-                    assert(o[lent[oi]].term == Term::Call);
+                    assert(o[lent[oi]].term == Lifetime::Call);
                 }
             };
             assert(lent[oj] != handle) by {
-                if o[handle].term == Term::Call {
+                if o[handle].term == Lifetime::Call {
                     assert(oj != at);
                 } else {
-                    assert(o[lent[oj]].term == Term::Call);
+                    assert(o[lent[oj]].term == Lifetime::Call);
                 }
             };
         };

@@ -8,7 +8,7 @@ use hlse::checkpoint::Layout;
 use hlse::mesh::{DeviceMesh, Split};
 use hlse::progress::Acceptance;
 use ops::family::{ExpertOrder, ExpertShape};
-use registry::{Access, Extent, Handle, Handles, Koid, ObjectEntry, Objects, Term, koid};
+use registry::{Access, Extent, Handle, Handles, Koid, Lifetime, ObjectEntry, Objects, koid};
 use tensor::DType;
 
 use crate::storage::context::StateField;
@@ -217,7 +217,7 @@ fn lend_meta_tensor(
     handles: &mut Handles<ObjectEntry>,
     tensor: MetaTensor,
     access: Access,
-    term: Term,
+    term: Lifetime,
 ) -> Handle {
     let extent = meta_extent(&tensor);
     handles
@@ -232,11 +232,11 @@ fn lend_meta_tensor(
 }
 
 fn adopt_meta(handles: &mut Handles<ObjectEntry>, tensor: MetaTensor, access: Access) -> Handle {
-    lend_meta_tensor(handles, tensor, access, Term::Mount)
+    lend_meta_tensor(handles, tensor, access, Lifetime::Mount)
 }
 
 fn lend_meta(handles: &mut Handles<ObjectEntry>, tensor: MetaTensor, access: Access) -> Handle {
-    lend_meta_tensor(handles, tensor, access, Term::Call)
+    lend_meta_tensor(handles, tensor, access, Lifetime::Call)
 }
 
 fn derive_meta(

@@ -229,7 +229,7 @@ message Metrics {
 message Conformance {
   // The checker: `device_model`, the live ledger over the device interface's
   // Verus model (`platform::ledger`); `permission_map`, the region permission
-  // map over the Verus `PermissionMap` (`platform::regions`).
+  // map over the Verus `AddressSpace` (`platform::regions`).
   string checker = 1;
   // The device operations it checked since the process started.
   uint64 inputs = 2;

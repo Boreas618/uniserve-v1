@@ -233,7 +233,7 @@ impl HostObject for RunnerBackend {
                         ObjectEntry::payload(bucket),
                         registry::Extent::whole(),
                         Access::Read,
-                        registry::Term::Mount,
+                        registry::Lifetime::Mount,
                     )
                     .map_err(|fault| hlse::Error::new(fault.to_string()))?;
                 reply(Ok(graph))

@@ -9,7 +9,7 @@ const BYTES: Extent = Extent {
     length: 64,
 };
 
-fn lend<T>(handles: &mut Handles<T>, object: T, access: Access, term: Term) -> Handle {
+fn lend<T>(handles: &mut Handles<T>, object: T, access: Access, term: Lifetime) -> Handle {
     handles
         .lend(TENSOR, object, BYTES, access, term)
         .expect("the table has room")
@@ -23,8 +23,8 @@ fn slot(handle: Handle) -> u32 {
 #[test]
 fn a_weight_lent_to_read_is_refused_to_a_write() {
     let mut handles = Handles::new();
-    let weight = lend(&mut handles, "weight", Access::Read, Term::Mount);
-    let present = lend(&mut handles, "present", Access::Write, Term::Call);
+    let weight = lend(&mut handles, "weight", Access::Read, Lifetime::Mount);
+    let present = lend(&mut handles, "present", Access::Write, Lifetime::Call);
 
     assert_eq!(handles.check(weight, TENSOR, Access::Read), Ok(&"weight"));
     assert_eq!(
@@ -44,8 +44,8 @@ fn a_weight_lent_to_read_is_refused_to_a_write() {
 #[test]
 fn a_handle_used_after_its_call_returned_is_refused_as_expired() {
     let mut handles = Handles::new();
-    let weight = lend(&mut handles, "weight", Access::Read, Term::Mount);
-    let past = lend(&mut handles, "past", Access::Read, Term::Call);
+    let weight = lend(&mut handles, "weight", Access::Read, Lifetime::Mount);
+    let past = lend(&mut handles, "past", Access::Read, Lifetime::Call);
 
     handles.end_call();
 
@@ -63,7 +63,7 @@ fn a_handle_used_after_its_call_returned_is_refused_as_expired() {
         &mut handles,
         "next call's tensor",
         Access::Write,
-        Term::Call,
+        Lifetime::Call,
     );
     assert_eq!(slot(next), slot(past));
     assert_ne!(next, past);
@@ -80,8 +80,8 @@ fn a_handle_used_after_its_call_returned_is_refused_as_expired() {
 #[test]
 fn a_released_handle_is_refused_as_expired() {
     let mut handles = Handles::new();
-    let made = lend(&mut handles, "made", Access::Write, Term::Mount);
-    let lent = lend(&mut handles, "lent", Access::Read, Term::Call);
+    let made = lend(&mut handles, "made", Access::Write, Lifetime::Mount);
+    let lent = lend(&mut handles, "lent", Access::Read, Lifetime::Call);
 
     // A handle lent for a call is the call's: the instance cannot end it early.
     assert_eq!(handles.release(lent), None);
@@ -96,8 +96,8 @@ fn a_released_handle_is_refused_as_expired() {
 #[test]
 fn a_view_lies_within_its_source_and_has_no_more_access() {
     let mut handles = Handles::new();
-    let past = lend(&mut handles, "past", Access::Read, Term::Call);
-    let present = lend(&mut handles, "present", Access::Write, Term::Call);
+    let past = lend(&mut handles, "past", Access::Read, Lifetime::Call);
+    let present = lend(&mut handles, "present", Access::Write, Lifetime::Call);
     let head = Extent {
         offset: 16,
         length: 16,
@@ -113,7 +113,7 @@ fn a_view_lies_within_its_source_and_has_no_more_access() {
     );
     assert_eq!(
         handles.info(view).map(|info| (info.extent, info.term)),
-        Ok((head, Term::Call))
+        Ok((head, Lifetime::Call))
     );
 
     // Writing what its source only reads.
@@ -168,15 +168,15 @@ fn no_table_names_a_handle_0() {
     let mut lent = Vec::new();
     for index in 0..64 {
         let term = if index % 2 == 0 {
-            Term::Call
+            Lifetime::Call
         } else {
-            Term::Mount
+            Lifetime::Mount
         };
         lent.push(lend(&mut handles, index, Access::Write, term));
     }
     handles.end_call();
     for _ in 0..64 {
-        lent.push(lend(&mut handles, 0, Access::Read, Term::Mount));
+        lent.push(lend(&mut handles, 0, Access::Read, Lifetime::Mount));
     }
     assert!(lent.iter().all(|&handle| handle != 0), "{lent:?}");
     assert_eq!(
@@ -196,7 +196,13 @@ fn no_table_names_a_handle_0() {
 fn a_handle_of_another_interface_is_refused() {
     let mut handles = Handles::new();
     let queue = handles
-        .lend(QUEUE, "queue", Extent::whole(), Access::Read, Term::Mount)
+        .lend(
+            QUEUE,
+            "queue",
+            Extent::whole(),
+            Access::Read,
+            Lifetime::Mount,
+        )
         .expect("the table has room");
 
     assert_eq!(
@@ -212,7 +218,7 @@ fn a_handle_of_another_interface_is_refused() {
 #[test]
 fn one_call_cannot_write_an_object_it_names_twice() {
     let mut handles = Handles::new();
-    let present = lend(&mut handles, "present", Access::Write, Term::Call);
+    let present = lend(&mut handles, "present", Access::Write, Lifetime::Call);
 
     assert_eq!(
         handles.borrow(TENSOR, &[(present, Access::Read), (present, Access::Read)]),
@@ -279,8 +285,8 @@ fn one_call_cannot_write_an_object_it_names_twice() {
 #[test]
 fn what_open_made_is_read_only_once_published() {
     let mut handles = Handles::new();
-    let table = lend(&mut handles, "rope table", Access::Write, Term::Mount);
-    let lent = lend(&mut handles, "lent", Access::Write, Term::Call);
+    let table = lend(&mut handles, "rope table", Access::Write, Lifetime::Mount);
+    let lent = lend(&mut handles, "lent", Access::Write, Lifetime::Call);
 
     handles.downgrade_owned(TENSOR);
 
@@ -295,8 +301,8 @@ fn what_open_made_is_read_only_once_published() {
 #[test]
 fn an_object_lent_on_is_reached_by_nothing_until_it_comes_back() {
     let mut handles = Handles::new();
-    let written = lend(&mut handles, "written", Access::Write, Term::Call);
-    let read = lend(&mut handles, "read", Access::Read, Term::Mount);
+    let written = lend(&mut handles, "written", Access::Write, Lifetime::Call);
+    let read = lend(&mut handles, "read", Access::Read, Lifetime::Mount);
 
     assert_eq!(
         handles.reborrow(read, Access::Write, "placeholder").err(),
@@ -329,9 +335,9 @@ fn an_object_lent_on_is_reached_by_nothing_until_it_comes_back() {
 #[test]
 fn a_nested_call_ends_only_what_was_lent_for_it() {
     let mut handles = Handles::new();
-    let outer = lend(&mut handles, "outer", Access::Read, Term::Call);
+    let outer = lend(&mut handles, "outer", Access::Read, Lifetime::Call);
     handles.nest();
-    let inner = lend(&mut handles, "inner", Access::Read, Term::Call);
+    let inner = lend(&mut handles, "inner", Access::Read, Lifetime::Call);
     let view = handles
         .derive(outer, "outer viewed", BYTES, Access::Read)
         .expect("a view");
@@ -351,14 +357,14 @@ fn a_nested_call_ends_only_what_was_lent_for_it() {
 #[test]
 fn a_full_table_names_no_new_handle() {
     let mut handles = Handles::new();
-    let first = lend(&mut handles, (), Access::Read, Term::Mount);
+    let first = lend(&mut handles, (), Access::Read, Lifetime::Mount);
     for _ in 1..MAX_NUMBER {
-        lend(&mut handles, (), Access::Read, Term::Mount);
+        lend(&mut handles, (), Access::Read, Lifetime::Mount);
     }
     assert_eq!(handles.len(), MAX_NUMBER as usize);
 
     assert_eq!(
-        handles.lend(TENSOR, (), BYTES, Access::Read, Term::Call),
+        handles.lend(TENSOR, (), BYTES, Access::Read, Lifetime::Call),
         Err(Fault::Full)
     );
     assert_eq!(
@@ -371,7 +377,7 @@ fn a_full_table_names_no_new_handle() {
     assert_eq!(handles.release(first), Some(()));
     assert!(
         handles
-            .lend(TENSOR, (), BYTES, Access::Read, Term::Call)
+            .lend(TENSOR, (), BYTES, Access::Read, Lifetime::Call)
             .is_ok()
     );
 }

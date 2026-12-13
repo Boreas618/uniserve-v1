@@ -45,9 +45,9 @@ use crate::ledger::model::{self, *};
 // vstd's `View` trait stays in scope for `@`.
 #[cfg(verus_keep_ghost)]
 use crate::ledger::model::View;
-use crate::ledger::model::{Generation, QuotaId, Term};
+use crate::ledger::model::{Generation, Lifetime, QuotaId};
 #[cfg(verus_keep_ghost)]
-use crate::ledger::model::{Holder, ObjectId};
+use crate::ledger::model::{Holder, ResourceId};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::View as _;
 
@@ -58,7 +58,7 @@ pub const SLOTS: QuotaId = 0;
 
 /// The capability one slot holds in a table's abstraction (seL4's cap in a CSlot): the generation,
 /// access and term of its entry's loan; none for a free slot or one whose object is reborrowed.
-pub type Cap = Option<(Generation, Access, Term)>;
+pub type Cap = Option<(Generation, Access, Lifetime)>;
 
 /// The capability the slot `slot` holds.
 pub open spec fn cap<T>(slot: Option<Entry<T>>) -> Cap {
@@ -74,16 +74,16 @@ pub open spec fn cap<T>(slot: Option<Entry<T>>) -> Cap {
 
 /// The ledger's permission of a handle's access (a fractional permission, Boyland 2003): the
 /// whole to write, a share to read.
-pub open spec fn permission(access: Access) -> model::Access {
+pub open spec fn permission(access: Access) -> model::PermissionMode {
     match access {
-        Access::Write => model::Access::Whole,
-        Access::Read => model::Access::Share,
+        Access::Write => model::PermissionMode::Whole,
+        Access::Read => model::PermissionMode::Share,
     }
 }
 
 /// The element a handle of `access` holds of slot `r`: the whole of its content, or every share
 /// of its published content.
-pub open spec fn element(r: ObjectId, access: Access) -> Carrier<Value> {
+pub open spec fn element(r: ResourceId, access: Access) -> Carrier<Value> {
     match access {
         Access::Write => Carrier::Excl(Value::Named(r)),
         Access::Read => Carrier::Frac(WHOLE, Value::Named(r)),
@@ -91,9 +91,9 @@ pub open spec fn element(r: ObjectId, access: Access) -> Carrier<Value> {
 }
 
 /// The record of slot `r` naming `n`.
-pub open spec fn record(r: ObjectId, n: Cap) -> Auth {
-    Auth {
-        kind: ObjectType::Page,
+pub open spec fn record(r: ResourceId, n: Cap) -> ResourceEntry {
+    ResourceEntry {
+        kind: ResourceKind::Page,
         quota: SLOTS,
         amount: 1,
         content: match n {
@@ -112,9 +112,9 @@ pub open spec fn record(r: ObjectId, n: Cap) -> Auth {
 }
 
 /// The fragment of slot `r` whose entry names the loan `n` (`Some`), held by `holder`.
-pub open spec fn fragment(r: ObjectId, n: Cap, holder: Holder) -> Fragment {
+pub open spec fn fragment(r: ResourceId, n: Cap, holder: Holder) -> Permission {
     let (g, access, term) = n->Some_0;
-    Fragment {
+    Permission {
         resource: r,
         access: permission(access),
         element: element(r, access),
@@ -125,32 +125,32 @@ pub open spec fn fragment(r: ObjectId, n: Cap, holder: Holder) -> Fragment {
 }
 
 /// The slot numbers of a CNode of `count` slots: `1..=count`.
-pub open spec fn cnode(count: nat) -> Set<ObjectId> {
-    Set::<ObjectId>::range(1, (count + 1) as ObjectId)
+pub open spec fn cnode(count: nat) -> Set<ResourceId> {
+    Set::<ResourceId>::range(1, (count + 1) as ResourceId)
 }
 
 /// Slot `r` of the first `count` holds a live entry that is not reborrowed.
-pub open spec fn holds_cap(count: nat, slot: spec_fn(ObjectId) -> Cap, r: ObjectId) -> bool {
+pub open spec fn holds_cap(count: nat, slot: spec_fn(ResourceId) -> Cap, r: ResourceId) -> bool {
     &&& 1 <= r <= count
     &&& slot(r) is Some
 }
 
 /// The generation of the loan slot `r` names.
-pub open spec fn generation(slot: spec_fn(ObjectId) -> Cap, r: ObjectId) -> Generation {
+pub open spec fn generation(slot: spec_fn(ResourceId) -> Cap, r: ResourceId) -> Generation {
     slot(r)->Some_0.0
 }
 
 /// The slot whose capability names the loan `g` (seL4's capability lookup, by generation).
-pub open spec fn lookup(count: nat, slot: spec_fn(ObjectId) -> Cap, g: Generation) -> ObjectId {
-    choose|r: ObjectId| holds_cap(count, slot, r) && generation(slot, r) == g
+pub open spec fn lookup(count: nat, slot: spec_fn(ResourceId) -> Cap, g: Generation) -> ResourceId {
+    choose|r: ResourceId| holds_cap(count, slot, r) && generation(slot, r) == g
 }
 
 /// The representation invariant of a table's slots (Liskov and Guttag's rep invariant): no more
 /// slots than numbers, every loan of a generation given before `next`, no two slots naming one.
-pub open spec fn rep_inv(count: nat, slot: spec_fn(ObjectId) -> Cap, next: Generation) -> bool {
+pub open spec fn rep_inv(count: nat, slot: spec_fn(ResourceId) -> Cap, next: Generation) -> bool {
     &&& count <= MAX_NUMBER
-    &&& forall|r: ObjectId| #[trigger] holds_cap(count, slot, r) ==> generation(slot, r) < next
-    &&& forall|r1: ObjectId, r2: ObjectId|
+    &&& forall|r: ResourceId| #[trigger] holds_cap(count, slot, r) ==> generation(slot, r) < next
+    &&& forall|r1: ResourceId, r2: ResourceId|
         #[trigger] holds_cap(count, slot, r1) && #[trigger] holds_cap(count, slot, r2) && r1 != r2
             ==> generation(slot, r1) != generation(slot, r2)
 }
@@ -159,22 +159,22 @@ pub open spec fn rep_inv(count: nat, slot: spec_fn(ObjectId) -> Cap, next: Gener
 /// generation `next`, held by `holder`.
 pub open spec fn abstraction_of(
     count: nat,
-    slot: spec_fn(ObjectId) -> Cap,
+    slot: spec_fn(ResourceId) -> Cap,
     next: Generation,
     holder: Holder,
 ) -> View {
-    let held = cnode(count).filter(|r: ObjectId| slot(r) is Some);
+    let held = cnode(count).filter(|r: ResourceId| slot(r) is Some);
     View {
-        resources: Map::new(cnode(count), |r: ObjectId| record(r, slot(r))),
+        resources: Map::new(cnode(count), |r: ResourceId| record(r, slot(r))),
         fragments: Map::new(
             held.map_by(
-                |r: ObjectId| (generation(slot, r), r),
-                |k: (Generation, ObjectId)| k.1,
+                |r: ResourceId| (generation(slot, r), r),
+                |k: (Generation, ResourceId)| k.1,
             ),
-            |k: (Generation, ObjectId)| fragment(k.1, slot(k.1), holder),
+            |k: (Generation, ResourceId)| fragment(k.1, slot(k.1), holder),
         ),
         loans: Map::new(
-            held.map(|r: ObjectId| generation(slot, r)),
+            held.map(|r: ResourceId| generation(slot, r)),
             |g: Generation|
                 {
                     let r = lookup(count, slot, g);
@@ -193,10 +193,10 @@ pub open spec fn abstraction_of(
 }
 
 /// `slot` with slot `r0` naming `n`.
-pub open spec fn update(slot: spec_fn(ObjectId) -> Cap, r0: ObjectId, n: Cap) -> spec_fn(
-    ObjectId,
+pub open spec fn update(slot: spec_fn(ResourceId) -> Cap, r0: ResourceId, n: Cap) -> spec_fn(
+    ResourceId,
 ) -> Cap {
-    |r: ObjectId|
+    |r: ResourceId|
         if r == r0 {
             n
         } else {
@@ -216,30 +216,30 @@ pub proof fn lemma_cnode(count: nat)
     requires
         count <= MAX_NUMBER,
     ensures
-        forall|r: ObjectId| #[trigger] cnode(count).contains(r) <==> 1 <= r <= count,
+        forall|r: ResourceId| #[trigger] cnode(count).contains(r) <==> 1 <= r <= count,
 {
     broadcast use vstd::set_lib::range_set_properties;
 }
 
 /// What the abstraction's maps hold.
-pub proof fn lemma_abstraction(count: nat, slot: spec_fn(ObjectId) -> Cap, next: Generation, holder: Holder)
+pub proof fn lemma_abstraction(count: nat, slot: spec_fn(ResourceId) -> Cap, next: Generation, holder: Holder)
     requires
         rep_inv(count, slot, next),
     ensures
         ({
             let m = abstraction_of(count, slot, next, holder);
-            &&& forall|r: ObjectId| #[trigger] m.resources.contains_key(r) <==> 1 <= r <= count
-            &&& forall|r: ObjectId| 1 <= r <= count ==> #[trigger] m.resources[r] == record(
+            &&& forall|r: ResourceId| #[trigger] m.resources.contains_key(r) <==> 1 <= r <= count
+            &&& forall|r: ResourceId| 1 <= r <= count ==> #[trigger] m.resources[r] == record(
                 r,
                 slot(r),
             )
-            &&& forall|k: (Generation, ObjectId)| #[trigger] m.fragments.contains_key(k) <==> (
+            &&& forall|k: (Generation, ResourceId)| #[trigger] m.fragments.contains_key(k) <==> (
                 holds_cap(count, slot, k.1) && generation(slot, k.1) == k.0)
-            &&& forall|k: (Generation, ObjectId)| #[trigger] m.fragments.contains_key(k)
+            &&& forall|k: (Generation, ResourceId)| #[trigger] m.fragments.contains_key(k)
                 ==> m.fragments[k] == fragment(k.1, slot(k.1), holder)
-            &&& forall|g: Generation| #[trigger] m.loans.contains_key(g) <==> exists|r: ObjectId|
+            &&& forall|g: Generation| #[trigger] m.loans.contains_key(g) <==> exists|r: ResourceId|
                 holds_cap(count, slot, r) && generation(slot, r) == g
-            &&& forall|r: ObjectId| #[trigger] holds_cap(count, slot, r) ==> {
+            &&& forall|r: ResourceId| #[trigger] holds_cap(count, slot, r) ==> {
                 &&& m.loans.contains_key(generation(slot, r))
                 &&& lookup(count, slot, generation(slot, r)) == r
                 &&& m.loans[generation(slot, r)] == LeaseView {
@@ -253,7 +253,7 @@ pub proof fn lemma_abstraction(count: nat, slot: spec_fn(ObjectId) -> Cap, next:
                 SLOTS,
                 Quota { limit: MAX_NUMBER as u64, drawn: count as u64 },
             )
-            &&& m.covered == Map::<(ObjectId, u64), u64>::empty()
+            &&& m.covered == Map::<(ResourceId, u64), u64>::empty()
             &&& m.next == next
         }),
 {
@@ -263,26 +263,26 @@ pub proof fn lemma_abstraction(count: nat, slot: spec_fn(ObjectId) -> Cap, next:
 
     let m = abstraction_of(count, slot, next, holder);
     lemma_cnode(count);
-    let held = cnode(count).filter(|r: ObjectId| slot(r) is Some);
-    assert forall|k: (Generation, ObjectId)| #[trigger] m.fragments.contains_key(k) <==> (holds_cap(
+    let held = cnode(count).filter(|r: ResourceId| slot(r) is Some);
+    assert forall|k: (Generation, ResourceId)| #[trigger] m.fragments.contains_key(k) <==> (holds_cap(
         count,
         slot,
         k.1,
     ) && generation(slot, k.1) == k.0) by {
         assert(held.contains(k.1) <==> holds_cap(count, slot, k.1));
     }
-    assert forall|g: Generation| #[trigger] m.loans.contains_key(g) <==> exists|r: ObjectId|
+    assert forall|g: Generation| #[trigger] m.loans.contains_key(g) <==> exists|r: ResourceId|
         holds_cap(count, slot, r) && generation(slot, r) == g by {
         if m.loans.contains_key(g) {
-            let r = choose|r: ObjectId| held.contains(r) && g == generation(slot, r);
+            let r = choose|r: ResourceId| held.contains(r) && g == generation(slot, r);
             assert(holds_cap(count, slot, r));
         }
-        if exists|r: ObjectId| holds_cap(count, slot, r) && generation(slot, r) == g {
-            let r = choose|r: ObjectId| holds_cap(count, slot, r) && generation(slot, r) == g;
+        if exists|r: ResourceId| holds_cap(count, slot, r) && generation(slot, r) == g {
+            let r = choose|r: ResourceId| holds_cap(count, slot, r) && generation(slot, r) == g;
             assert(held.contains(r));
         }
     }
-    assert forall|r: ObjectId| #[trigger] holds_cap(count, slot, r) implies {
+    assert forall|r: ResourceId| #[trigger] holds_cap(count, slot, r) implies {
         &&& m.loans.contains_key(generation(slot, r))
         &&& lookup(count, slot, generation(slot, r)) == r
         &&& m.loans[generation(slot, r)] == LeaseView {
@@ -298,7 +298,7 @@ pub proof fn lemma_abstraction(count: nat, slot: spec_fn(ObjectId) -> Cap, next:
 }
 
 /// The slot that names a loan is the one `owner` picks.
-pub proof fn lemma_lookup(count: nat, slot: spec_fn(ObjectId) -> Cap, next: Generation, r: ObjectId)
+pub proof fn lemma_lookup(count: nat, slot: spec_fn(ResourceId) -> Cap, next: Generation, r: ResourceId)
     requires
         rep_inv(count, slot, next),
         holds_cap(count, slot, r),
@@ -312,29 +312,29 @@ pub proof fn lemma_lookup(count: nat, slot: spec_fn(ObjectId) -> Cap, next: Gene
 /// Two shapes of the same slots name the same abstraction.
 pub proof fn lemma_abstraction_same(
     count: nat,
-    a: spec_fn(ObjectId) -> Cap,
-    b: spec_fn(ObjectId) -> Cap,
+    a: spec_fn(ResourceId) -> Cap,
+    b: spec_fn(ResourceId) -> Cap,
     next: Generation,
     holder: Holder,
 )
     requires
         rep_inv(count, a, next),
-        forall|r: ObjectId| 1 <= r <= count ==> #[trigger] a(r) == b(r),
+        forall|r: ResourceId| 1 <= r <= count ==> #[trigger] a(r) == b(r),
     ensures
         rep_inv(count, b, next),
         abstraction_of(count, a, next, holder) == abstraction_of(count, b, next, holder),
 {
-    assert forall|r: ObjectId| holds_cap(count, a, r) <==> #[trigger] holds_cap(count, b, r) by {
+    assert forall|r: ResourceId| holds_cap(count, a, r) <==> #[trigger] holds_cap(count, b, r) by {
         if 1 <= r <= count {
             assert(a(r) == b(r));
         }
     }
     assert(rep_inv(count, b, next)) by {
-        assert forall|r: ObjectId| #[trigger] holds_cap(count, b, r) implies generation(b, r) < next by {
+        assert forall|r: ResourceId| #[trigger] holds_cap(count, b, r) implies generation(b, r) < next by {
             assert(holds_cap(count, a, r));
             assert(a(r) == b(r));
         }
-        assert forall|r1: ObjectId, r2: ObjectId|
+        assert forall|r1: ResourceId, r2: ResourceId|
             #[trigger] holds_cap(count, b, r1) && #[trigger] holds_cap(count, b, r2) && r1 != r2 implies generation(
             b,
             r1,
@@ -349,28 +349,28 @@ pub proof fn lemma_abstraction_same(
     lemma_abstraction(count, b, next, holder);
     assert(ma.resources =~= mb.resources);
     assert(ma.fragments =~= mb.fragments) by {
-        assert forall|k: (Generation, ObjectId)| ma.fragments.contains_key(k) <==> #[trigger] mb.fragments.contains_key(k) by {
+        assert forall|k: (Generation, ResourceId)| ma.fragments.contains_key(k) <==> #[trigger] mb.fragments.contains_key(k) by {
             if 1 <= k.1 <= count {
                 assert(a(k.1) == b(k.1));
             }
         }
-        assert forall|k: (Generation, ObjectId)| #[trigger] ma.fragments.contains_key(k) implies ma.fragments[k] == mb.fragments[k] by {
+        assert forall|k: (Generation, ResourceId)| #[trigger] ma.fragments.contains_key(k) implies ma.fragments[k] == mb.fragments[k] by {
             assert(a(k.1) == b(k.1));
         }
     }
     assert(ma.loans =~= mb.loans) by {
         assert forall|g: Generation| ma.loans.contains_key(g) <==> #[trigger] mb.loans.contains_key(g) by {
             if ma.loans.contains_key(g) {
-                let r = choose|r: ObjectId| holds_cap(count, a, r) && generation(a, r) == g;
+                let r = choose|r: ResourceId| holds_cap(count, a, r) && generation(a, r) == g;
                 assert(holds_cap(count, b, r) && a(r) == b(r));
             }
             if mb.loans.contains_key(g) {
-                let r = choose|r: ObjectId| holds_cap(count, b, r) && generation(b, r) == g;
+                let r = choose|r: ResourceId| holds_cap(count, b, r) && generation(b, r) == g;
                 assert(holds_cap(count, a, r) && a(r) == b(r));
             }
         }
         assert forall|g: Generation| #[trigger] ma.loans.contains_key(g) implies ma.loans[g] == mb.loans[g] by {
-            let r = choose|r: ObjectId| holds_cap(count, a, r) && generation(a, r) == g;
+            let r = choose|r: ResourceId| holds_cap(count, a, r) && generation(a, r) == g;
             assert(holds_cap(count, b, r) && a(r) == b(r));
             assert(ma.loans[generation(a, r)] == mb.loans[generation(b, r)]);
         }
@@ -383,27 +383,27 @@ proof fn lemma_cnode_draws(count: nat)
     requires
         count <= MAX_NUMBER,
     ensures
-        big_op(Map::new(cnode(count), |r: ObjectId| Carrier::<()>::Frac(1, ())))
+        big_op(Map::new(cnode(count), |r: ResourceId| Carrier::<()>::Frac(1, ())))
             == drawn_element(count as u64),
     decreases count,
 {
-    let parts = Map::new(cnode(count), |r: ObjectId| Carrier::<()>::Frac(1, ()));
+    let parts = Map::new(cnode(count), |r: ResourceId| Carrier::<()>::Frac(1, ()));
     lemma_cnode(count);
     if count == 0 {
-        assert(parts =~= Map::<ObjectId, Carrier<()>>::empty());
-        lemma_combine_empty::<ObjectId, Carrier<()>>();
+        assert(parts =~= Map::<ResourceId, Carrier<()>>::empty());
+        lemma_combine_empty::<ResourceId, Carrier<()>>();
     } else {
         let c1 = (count - 1) as nat;
         lemma_cnode_draws(c1);
         lemma_cnode(c1);
-        let before = Map::new(cnode(c1), |r: ObjectId| Carrier::<()>::Frac(1, ()));
-        assert(parts =~= before.insert(count as ObjectId, Carrier::<()>::Frac(1, ())));
-        lemma_combine_insert(before, count as ObjectId, Carrier::<()>::Frac(1, ()));
+        let before = Map::new(cnode(c1), |r: ResourceId| Carrier::<()>::Frac(1, ()));
+        assert(parts =~= before.insert(count as ResourceId, Carrier::<()>::Frac(1, ())));
+        lemma_combine_insert(before, count as ResourceId, Carrier::<()>::Frac(1, ()));
     }
 }
 
 /// The table's invariant gives the ledger's invariant of its abstraction.
-pub proof fn lemma_abstraction_inv(count: nat, slot: spec_fn(ObjectId) -> Cap, next: Generation, holder: Holder)
+pub proof fn lemma_abstraction_inv(count: nat, slot: spec_fn(ResourceId) -> Cap, next: Generation, holder: Holder)
     requires
         rep_inv(count, slot, next),
     ensures
@@ -411,29 +411,29 @@ pub proof fn lemma_abstraction_inv(count: nat, slot: spec_fn(ObjectId) -> Cap, n
 {
     let m = abstraction_of(count, slot, next, holder);
     lemma_abstraction(count, slot, next, holder);
-    assert forall|r: ObjectId| #[trigger] m.resources.contains_key(r) implies record_valid(m, r) by {
+    assert forall|r: ResourceId| #[trigger] m.resources.contains_key(r) implies record_valid(m, r) by {
         let parts = content_parts(m.fragments, r);
         if slot(r) is Some {
             let k = (generation(slot, r), r);
             let e = element(r, slot(r)->Some_0.1);
-            assert(parts =~= Map::<(Generation, ObjectId), Carrier<Value>>::empty().insert(k, e));
-            lemma_combine_insert(Map::<(Generation, ObjectId), Carrier<Value>>::empty(), k, e);
-            lemma_combine_empty::<(Generation, ObjectId), Carrier<Value>>();
+            assert(parts =~= Map::<(Generation, ResourceId), Carrier<Value>>::empty().insert(k, e));
+            lemma_combine_insert(Map::<(Generation, ResourceId), Carrier<Value>>::empty(), k, e);
+            lemma_combine_empty::<(Generation, ResourceId), Carrier<Value>>();
         } else {
-            assert(parts =~= Map::<(Generation, ObjectId), Carrier<Value>>::empty());
-            lemma_combine_empty::<(Generation, ObjectId), Carrier<Value>>();
+            assert(parts =~= Map::<(Generation, ResourceId), Carrier<Value>>::empty());
+            lemma_combine_empty::<(Generation, ResourceId), Carrier<Value>>();
         }
         assert forall|g: Generation| #[trigger]
-            m.fragments.contains_key((g, r)) && m.fragments[(g, r)].access == model::Access::Rearrange
+            m.fragments.contains_key((g, r)) && m.fragments[(g, r)].access == model::PermissionMode::Assign
                 implies m.resources[r].deciding == Some(g) by {}
     }
-    assert forall|k: (Generation, ObjectId)| #[trigger] m.fragments.contains_key(k) implies fragment_valid(m, k) by {
+    assert forall|k: (Generation, ResourceId)| #[trigger] m.fragments.contains_key(k) implies fragment_valid(m, k) by {
         assert(holds_cap(count, slot, k.1));
         assert(m.loans[k.0].resources == seq![k.1]);
         assert(m.loans[k.0].resources[0] == k.1);
     }
     assert forall|g: Generation| #[trigger] m.loans.contains_key(g) implies loan_valid(m, g) by {
-        let r = choose|r: ObjectId| holds_cap(count, slot, r) && generation(slot, r) == g;
+        let r = choose|r: ResourceId| holds_cap(count, slot, r) && generation(slot, r) == g;
         assert(m.loans[g].resources == seq![r]);
         assert(m.fragments.contains_key((g, r)));
         assert forall|i: int| 0 <= i < m.loans[g].resources.len() implies m.fragments.contains_key(
@@ -447,7 +447,7 @@ pub proof fn lemma_abstraction_inv(count: nat, slot: spec_fn(ObjectId) -> Cap, n
         lemma_cnode_draws(count);
         assert(draws(m.resources, q) =~= Map::new(
             cnode(count),
-            |r: ObjectId| Carrier::<()>::Frac(1, ()),
+            |r: ResourceId| Carrier::<()>::Frac(1, ()),
         ));
     }
 }
@@ -460,12 +460,12 @@ pub proof fn lemma_abstraction_inv(count: nat, slot: spec_fn(ObjectId) -> Cap, n
 /// of its content and the Lend of every share.
 pub proof fn lemma_lend_next(
     count: nat,
-    slot: spec_fn(ObjectId) -> Cap,
+    slot: spec_fn(ResourceId) -> Cap,
     next: Generation,
     holder: Holder,
-    r0: ObjectId,
+    r0: ResourceId,
     access: Access,
-    term: Term,
+    term: Lifetime,
 )
     requires
         rep_inv(count, slot, next),
@@ -488,13 +488,13 @@ pub proof fn lemma_lend_next(
     let m = abstraction_of(count, slot, next, holder);
     let m2 = abstraction_of(count, after, (next + 1) as Generation, holder);
     assert(rep_inv(count, after, (next + 1) as Generation)) by {
-        assert forall|r: ObjectId| #[trigger] holds_cap(count, after, r) implies generation(after, r) < next
+        assert forall|r: ResourceId| #[trigger] holds_cap(count, after, r) implies generation(after, r) < next
             + 1 by {
             if r != r0 {
                 assert(holds_cap(count, slot, r));
             }
         }
-        assert forall|r1: ObjectId, r2: ObjectId|
+        assert forall|r1: ResourceId, r2: ResourceId|
             #[trigger] holds_cap(count, after, r1) && #[trigger] holds_cap(count, after, r2) && r1 != r2 implies generation(
             after,
             r1,
@@ -530,24 +530,24 @@ pub proof fn lemma_lend_next(
         assert(value_of(m.resources[r0].content) == Value::Named(r0));
         lemma_next_publish(m, r0);
     }
-    assert(m1.resources[r0] == Auth { content, ..record(r0, None) });
+    assert(m1.resources[r0] == ResourceEntry { content, ..record(r0, None) });
     assert(lendable(m1, r0, permission(access), share));
     assert(item_resources(items) =~= seq![r0]);
     assert(item_resources(items).no_duplicates());
     assert(items.last() == (r0, permission(access)));
     assert(mount_items(m1, items) == 0) by {
-        assert(items.drop_last() =~= Seq::<(ObjectId, model::Access)>::empty());
-        assert(mount_items(m1, Seq::<(ObjectId, model::Access)>::empty()) == 0);
+        assert(items.drop_last() =~= Seq::<(ResourceId, model::PermissionMode)>::empty());
+        assert(mount_items(m1, Seq::<(ResourceId, model::PermissionMode)>::empty()) == 0);
     }
     assert(can_lend(m1, share, items));
     // The Lend of one item is the opening of the loan and the lending of its fragment.
     let o = open(m1, holder, term);
-    assert(items.drop_last() =~= Seq::<(ObjectId, model::Access)>::empty());
+    assert(items.drop_last() =~= Seq::<(ResourceId, model::PermissionMode)>::empty());
     assert(lend_items(o, next, share, items.drop_last()) == o);
     let l = lend(m1, holder, term, share, items);
     assert(l == lend_one(o, next, share, r0, permission(access)));
     assert(l.resources =~= m2.resources) by {
-        assert forall|r: ObjectId| #[trigger] l.resources.contains_key(r) implies l.resources[r]
+        assert forall|r: ResourceId| #[trigger] l.resources.contains_key(r) implies l.resources[r]
             == m2.resources[r] by {
             if r == r0 {
                 assert(after(r0) == Some((next, access, term)));
@@ -557,13 +557,13 @@ pub proof fn lemma_lend_next(
         }
     }
     assert(l.fragments =~= m2.fragments) by {
-        assert forall|k: (Generation, ObjectId)| #[trigger] l.fragments.contains_key(k)
+        assert forall|k: (Generation, ResourceId)| #[trigger] l.fragments.contains_key(k)
             <==> m2.fragments.contains_key(k) by {
             if k.1 != r0 {
                 assert(after(k.1) == slot(k.1));
             }
         }
-        assert forall|k: (Generation, ObjectId)| #[trigger] l.fragments.contains_key(k) implies l.fragments[k]
+        assert forall|k: (Generation, ResourceId)| #[trigger] l.fragments.contains_key(k) implies l.fragments[k]
             == m2.fragments[k] by {
             if k.1 != r0 {
                 assert(after(k.1) == slot(k.1));
@@ -573,11 +573,11 @@ pub proof fn lemma_lend_next(
     assert(l.loans =~= m2.loans) by {
         assert forall|g: Generation| #[trigger] l.loans.contains_key(g) <==> m2.loans.contains_key(g) by {
             if l.loans.contains_key(g) && g != next {
-                let r = choose|r: ObjectId| holds_cap(count, slot, r) && generation(slot, r) == g;
+                let r = choose|r: ResourceId| holds_cap(count, slot, r) && generation(slot, r) == g;
                 assert(holds_cap(count, after, r) && generation(after, r) == g);
             }
             if m2.loans.contains_key(g) && g != next {
-                let r = choose|r: ObjectId| holds_cap(count, after, r) && generation(after, r) == g;
+                let r = choose|r: ResourceId| holds_cap(count, after, r) && generation(after, r) == g;
                 assert(r != r0);
                 assert(holds_cap(count, slot, r) && generation(slot, r) == g);
             }
@@ -589,7 +589,7 @@ pub proof fn lemma_lend_next(
             if g == next {
                 assert(holds_cap(count, after, r0));
             } else {
-                let r = choose|r: ObjectId| holds_cap(count, slot, r) && generation(slot, r) == g;
+                let r = choose|r: ResourceId| holds_cap(count, slot, r) && generation(slot, r) == g;
                 assert(r != r0);
                 assert(holds_cap(count, after, r) && after(r) == slot(r));
             }
@@ -611,10 +611,10 @@ pub proof fn lemma_lend_next(
 /// or collects every share.
 pub proof fn lemma_end_next(
     count: nat,
-    slot: spec_fn(ObjectId) -> Cap,
+    slot: spec_fn(ResourceId) -> Cap,
     next: Generation,
     holder: Holder,
-    r0: ObjectId,
+    r0: ResourceId,
 )
     requires
         rep_inv(count, slot, next),
@@ -628,10 +628,10 @@ pub proof fn lemma_end_next(
     let m = abstraction_of(count, slot, next, holder);
     let m2 = abstraction_of(count, after, next, holder);
     assert(rep_inv(count, after, next)) by {
-        assert forall|r: ObjectId| #[trigger] holds_cap(count, after, r) implies generation(after, r) < next by {
+        assert forall|r: ResourceId| #[trigger] holds_cap(count, after, r) implies generation(after, r) < next by {
             assert(holds_cap(count, slot, r));
         }
-        assert forall|r1: ObjectId, r2: ObjectId|
+        assert forall|r1: ResourceId, r2: ResourceId|
             #[trigger] holds_cap(count, after, r1) && #[trigger] holds_cap(count, after, r2) && r1 != r2 implies generation(
             after,
             r1,
@@ -647,7 +647,7 @@ pub proof fn lemma_end_next(
     // The Return: the loan's one fragment comes back.
     let e1 = end_one(m, g, false, Map::empty());
     assert(m.loans[g].resources.last() == r0);
-    assert(seq![r0].drop_last() =~= Seq::<ObjectId>::empty());
+    assert(seq![r0].drop_last() =~= Seq::<ResourceId>::empty());
     assert(end_all(e1, g, false, Map::empty()) == e1);
     assert(end_all(m, g, false, Map::empty()) == e1);
     let e = ended(m, g, false, Map::empty(), false);
@@ -672,7 +672,7 @@ pub proof fn lemma_end_next(
         lemma_next_reclaim(e, r0);
     }
     assert(n.resources =~= m2.resources) by {
-        assert forall|r: ObjectId| #[trigger] n.resources.contains_key(r) implies n.resources[r]
+        assert forall|r: ResourceId| #[trigger] n.resources.contains_key(r) implies n.resources[r]
             == m2.resources[r] by {
             if r != r0 {
                 assert(after(r) == slot(r));
@@ -680,13 +680,13 @@ pub proof fn lemma_end_next(
         }
     }
     assert(n.fragments =~= m2.fragments) by {
-        assert forall|k: (Generation, ObjectId)| #[trigger] n.fragments.contains_key(k)
+        assert forall|k: (Generation, ResourceId)| #[trigger] n.fragments.contains_key(k)
             <==> m2.fragments.contains_key(k) by {
             if k.1 != r0 {
                 assert(after(k.1) == slot(k.1));
             }
         }
-        assert forall|k: (Generation, ObjectId)| #[trigger] n.fragments.contains_key(k) implies n.fragments[k]
+        assert forall|k: (Generation, ResourceId)| #[trigger] n.fragments.contains_key(k) implies n.fragments[k]
             == m2.fragments[k] by {
             assert(k.1 != r0);
             assert(after(k.1) == slot(k.1));
@@ -695,18 +695,18 @@ pub proof fn lemma_end_next(
     assert(n.loans =~= m2.loans) by {
         assert forall|h: Generation| #[trigger] n.loans.contains_key(h) <==> m2.loans.contains_key(h) by {
             if n.loans.contains_key(h) {
-                let r = choose|r: ObjectId| holds_cap(count, slot, r) && generation(slot, r) == h;
+                let r = choose|r: ResourceId| holds_cap(count, slot, r) && generation(slot, r) == h;
                 assert(r != r0);
                 assert(holds_cap(count, after, r) && generation(after, r) == h);
             }
             if m2.loans.contains_key(h) {
-                let r = choose|r: ObjectId| holds_cap(count, after, r) && generation(after, r) == h;
+                let r = choose|r: ResourceId| holds_cap(count, after, r) && generation(after, r) == h;
                 assert(holds_cap(count, slot, r) && generation(slot, r) == h);
                 assert(r != r0);
             }
         }
         assert forall|h: Generation| #[trigger] n.loans.contains_key(h) implies n.loans[h] == m2.loans[h] by {
-            let r = choose|r: ObjectId| holds_cap(count, slot, r) && generation(slot, r) == h;
+            let r = choose|r: ResourceId| holds_cap(count, slot, r) && generation(slot, r) == h;
             assert(r != r0);
             assert(holds_cap(count, after, r) && after(r) == slot(r));
         }
@@ -721,7 +721,7 @@ pub proof fn lemma_end_next(
 /// committed: the slot's resource the core holds whole with committed content.
 pub proof fn lemma_grow_next(
     count: nat,
-    slot: spec_fn(ObjectId) -> Cap,
+    slot: spec_fn(ResourceId) -> Cap,
     next: Generation,
     holder: Holder,
 )
@@ -730,28 +730,28 @@ pub proof fn lemma_grow_next(
         count < MAX_NUMBER,
         next < u64::MAX,
     ensures
-        rep_inv(count + 1, update(slot, (count + 1) as ObjectId, None), (next + 1) as Generation),
+        rep_inv(count + 1, update(slot, (count + 1) as ResourceId, None), (next + 1) as Generation),
         reachable(
             abstraction_of(count, slot, next, holder),
             abstraction_of(
                 count + 1,
-                update(slot, (count + 1) as ObjectId, None),
+                update(slot, (count + 1) as ResourceId, None),
                 (next + 1) as Generation,
                 holder,
             ),
         ),
 {
-    let r0 = (count + 1) as ObjectId;
+    let r0 = (count + 1) as ResourceId;
     let after = update(slot, r0, None);
     let m = abstraction_of(count, slot, next, holder);
     let m2 = abstraction_of(count + 1, after, (next + 1) as Generation, holder);
-    assert forall|r: ObjectId| holds_cap(count + 1, after, r) <==> #[trigger] holds_cap(count, slot, r) by {}
+    assert forall|r: ResourceId| holds_cap(count + 1, after, r) <==> #[trigger] holds_cap(count, slot, r) by {}
     assert(rep_inv(count + 1, after, (next + 1) as Generation)) by {
-        assert forall|r: ObjectId| #[trigger] holds_cap(count + 1, after, r) implies generation(after, r)
+        assert forall|r: ResourceId| #[trigger] holds_cap(count + 1, after, r) implies generation(after, r)
             < next + 1 by {
             assert(holds_cap(count, slot, r));
         }
-        assert forall|r1: ObjectId, r2: ObjectId|
+        assert forall|r1: ResourceId, r2: ResourceId|
             #[trigger] holds_cap(count + 1, after, r1) && #[trigger] holds_cap(count + 1, after, r2) && r1
                 != r2 implies generation(after, r1) != generation(after, r2) by {
             assert(holds_cap(count, slot, r1) && holds_cap(count, slot, r2));
@@ -761,27 +761,27 @@ pub proof fn lemma_grow_next(
     lemma_abstraction(count + 1, after, (next + 1) as Generation, holder);
     lemma_abstraction_inv(count, slot, next, holder);
     // Draw.
-    let d = draw(m, SLOTS, r0, ObjectType::Page, 1);
+    let d = draw(m, SLOTS, r0, ResourceKind::Page, 1);
     assert(can_draw(m, SLOTS, r0, 1));
-    lemma_next_draw(m, SLOTS, r0, ObjectType::Page, 1);
+    lemma_next_draw(m, SLOTS, r0, ResourceKind::Page, 1);
     // The core writes it, under a loan of its own.
-    let items = seq![(r0, model::Access::Whole)];
+    let items = seq![(r0, model::PermissionMode::Whole)];
     assert(item_resources(items) =~= seq![r0]);
-    assert(items.drop_last() =~= Seq::<(ObjectId, model::Access)>::empty());
-    assert(items.last() == (r0, model::Access::Whole));
-    assert(mount_items(d, Seq::<(ObjectId, model::Access)>::empty()) == 0);
+    assert(items.drop_last() =~= Seq::<(ResourceId, model::PermissionMode)>::empty());
+    assert(items.last() == (r0, model::PermissionMode::Whole));
+    assert(mount_items(d, Seq::<(ResourceId, model::PermissionMode)>::empty()) == 0);
     assert(mount_items(d, items) == 0);
     assert(can_lend(d, 1, items));
-    let o = open(d, Holder::Core, Term::Completion);
+    let o = open(d, Holder::Core, Lifetime::Completion);
     assert(lend_items(o, next, 1, items.drop_last()) == o);
-    let l = lend(d, Holder::Core, Term::Completion, 1, items);
-    assert(l == lend_one(o, next, 1, r0, model::Access::Whole));
-    lemma_next_lend(d, Holder::Core, Term::Completion, 1, items);
+    let l = lend(d, Holder::Core, Lifetime::Completion, 1, items);
+    assert(l == lend_one(o, next, 1, r0, model::PermissionMode::Whole));
+    lemma_next_lend(d, Holder::Core, Lifetime::Completion, 1, items);
     // Its loan returns, with the content written.
     assert(l.loans.contains_key(next));
     assert(l.loans[next].resources == seq![r0]);
     let e1 = end_one(l, next, false, Map::empty());
-    assert(seq![r0].drop_last() =~= Seq::<ObjectId>::empty());
+    assert(seq![r0].drop_last() =~= Seq::<ResourceId>::empty());
     assert(end_all(e1, next, false, Map::empty()) == e1);
     assert(end_all(l, next, false, Map::empty()) == e1);
     let e = ended(l, next, false, Map::empty(), false);
@@ -793,7 +793,7 @@ pub proof fn lemma_grow_next(
     lemma_next_commit(e, r0, r0);
     lemma_cnode(count + 1);
     assert(c.resources =~= m2.resources) by {
-        assert forall|r: ObjectId| #[trigger] c.resources.contains_key(r) implies c.resources[r]
+        assert forall|r: ResourceId| #[trigger] c.resources.contains_key(r) implies c.resources[r]
             == m2.resources[r] by {
             if r != r0 {
                 assert(after(r) == slot(r));
@@ -802,35 +802,35 @@ pub proof fn lemma_grow_next(
     }
     assert(!m.fragments.contains_key((next, r0)));
     assert(c.fragments =~= m2.fragments) by {
-        assert forall|k: (Generation, ObjectId)| #[trigger] c.fragments.contains_key(k)
+        assert forall|k: (Generation, ResourceId)| #[trigger] c.fragments.contains_key(k)
             <==> m2.fragments.contains_key(k) by {
             if 1 <= k.1 <= count {
                 assert(after(k.1) == slot(k.1));
             }
         }
-        assert forall|k: (Generation, ObjectId)| #[trigger] c.fragments.contains_key(k) implies c.fragments[k]
+        assert forall|k: (Generation, ResourceId)| #[trigger] c.fragments.contains_key(k) implies c.fragments[k]
             == m2.fragments[k] by {
             assert(after(k.1) == slot(k.1));
         }
     }
     assert(!m.loans.contains_key(next)) by {
         if m.loans.contains_key(next) {
-            let r = choose|r: ObjectId| holds_cap(count, slot, r) && generation(slot, r) == next;
+            let r = choose|r: ResourceId| holds_cap(count, slot, r) && generation(slot, r) == next;
         }
     }
     assert(c.loans =~= m2.loans) by {
         assert forall|g: Generation| #[trigger] c.loans.contains_key(g) <==> m2.loans.contains_key(g) by {
             if c.loans.contains_key(g) {
-                let r = choose|r: ObjectId| holds_cap(count, slot, r) && generation(slot, r) == g;
+                let r = choose|r: ResourceId| holds_cap(count, slot, r) && generation(slot, r) == g;
                 assert(holds_cap(count + 1, after, r) && generation(after, r) == g);
             }
             if m2.loans.contains_key(g) {
-                let r = choose|r: ObjectId| holds_cap(count + 1, after, r) && generation(after, r) == g;
+                let r = choose|r: ResourceId| holds_cap(count + 1, after, r) && generation(after, r) == g;
                 assert(holds_cap(count, slot, r) && generation(slot, r) == g);
             }
         }
         assert forall|g: Generation| #[trigger] c.loans.contains_key(g) implies c.loans[g] == m2.loans[g] by {
-            let r = choose|r: ObjectId| holds_cap(count, slot, r) && generation(slot, r) == g;
+            let r = choose|r: ResourceId| holds_cap(count, slot, r) && generation(slot, r) == g;
             assert(holds_cap(count + 1, after, r) && after(r) == slot(r));
         }
     }
@@ -851,7 +851,7 @@ pub proof fn lemma_grow_next(
 
 impl<T> Handles<T> {
     /// What slot `r` of the table names (none beyond its slots).
-    pub closed spec fn cslot(&self, r: ObjectId) -> Cap {
+    pub closed spec fn cslot(&self, r: ResourceId) -> Cap {
         if 1 <= r <= self.slots@.len() {
             cap(self.slots@[r - 1])
         } else {
@@ -861,7 +861,7 @@ impl<T> Handles<T> {
 
     /// The ledger state the table names: what its instance, `holder`, holds of the ledger.
     pub closed spec fn abstraction(&self, holder: Holder) -> View {
-        abstraction_of(self.slots@.len(), |r: ObjectId| self.cslot(r), self.next, holder)
+        abstraction_of(self.slots@.len(), |r: ResourceId| self.cslot(r), self.next, holder)
     }
 
     /// The table's slots and loans are a shape of an abstraction.
@@ -869,17 +869,17 @@ impl<T> Handles<T> {
         requires
             self.wf(),
         ensures
-            rep_inv(self.slots@.len(), |r: ObjectId| self.cslot(r), self.next),
+            rep_inv(self.slots@.len(), |r: ResourceId| self.cslot(r), self.next),
     {
-        let slot = |r: ObjectId| self.cslot(r);
+        let slot = |r: ResourceId| self.cslot(r);
         self.lemma_slots();
-        assert forall|r: ObjectId| #[trigger] holds_cap(self.slots@.len(), slot, r) implies generation(
+        assert forall|r: ResourceId| #[trigger] holds_cap(self.slots@.len(), slot, r) implies generation(
             slot,
             r,
         ) < self.next by {
             assert(self.slots@[r - 1] is Some);
         }
-        assert forall|r1: ObjectId, r2: ObjectId|
+        assert forall|r1: ResourceId, r2: ResourceId|
             #[trigger] holds_cap(self.slots@.len(), slot, r1) && #[trigger] holds_cap(
                 self.slots@.len(),
                 slot,
@@ -898,7 +898,7 @@ impl<T> Handles<T> {
             inv(self.abstraction(holder)),
     {
         self.lemma_rep_inv();
-        lemma_abstraction_inv(self.slots@.len(), |r: ObjectId| self.cslot(r), self.next, holder);
+        lemma_abstraction_inv(self.slots@.len(), |r: ResourceId| self.cslot(r), self.next, holder);
     }
 
     /// Two tables whose slots name the same, with the same next generation, have one abstraction.
@@ -916,9 +916,9 @@ impl<T> Handles<T> {
     {
         self.lemma_rep_inv();
         assert forall|holder: Holder| #[trigger] post.abstraction(holder) == self.abstraction(holder) by {
-            let a = |r: ObjectId| self.cslot(r);
-            let b = |r: ObjectId| post.cslot(r);
-            assert forall|r: ObjectId| 1 <= r <= self.slots@.len() implies #[trigger] a(r) == b(r) by {
+            let a = |r: ResourceId| self.cslot(r);
+            let b = |r: ResourceId| post.cslot(r);
+            assert forall|r: ResourceId| 1 <= r <= self.slots@.len() implies #[trigger] a(r) == b(r) by {
                 assert(cap(post.slots@[r - 1]) == cap(self.slots@[r - 1]));
             }
             lemma_abstraction_same(self.slots@.len(), a, b, self.next, holder);
@@ -946,13 +946,13 @@ impl<T> Handles<T> {
     {
         self.lemma_rep_inv();
         let count = self.slots@.len();
-        let slot = |r: ObjectId| self.cslot(r);
-        let r0 = (idx + 1) as ObjectId;
+        let slot = |r: ResourceId| self.cslot(r);
+        let r0 = (idx + 1) as ResourceId;
         assert forall|holder: Holder| #[trigger] reachable(self.abstraction(holder), post.abstraction(holder)) by {
             lemma_end_next(count, slot, self.next, holder, r0);
             let after = update(slot, r0, None);
-            let b = |r: ObjectId| post.cslot(r);
-            assert forall|r: ObjectId| 1 <= r <= count implies #[trigger] after(r) == b(r) by {
+            let b = |r: ResourceId| post.cslot(r);
+            assert forall|r: ResourceId| 1 <= r <= count implies #[trigger] after(r) == b(r) by {
                 if r != r0 {
                     assert(cap(post.slots@[r - 1]) == cap(self.slots@[r - 1]));
                 }
@@ -979,14 +979,14 @@ impl<T> Handles<T> {
     {
         self.lemma_rep_inv();
         let count = self.slots@.len();
-        let slot = |r: ObjectId| self.cslot(r);
-        let r0 = (idx + 1) as ObjectId;
+        let slot = |r: ResourceId| self.cslot(r);
+        let r0 = (idx + 1) as ResourceId;
         let (_, access, term) = cap(post.slots@[idx])->Some_0;
         assert forall|holder: Holder| #[trigger] reachable(self.abstraction(holder), post.abstraction(holder)) by {
             lemma_lend_next(count, slot, self.next, holder, r0, access, term);
             let after = update(slot, r0, Some((self.next, access, term)));
-            let b = |r: ObjectId| post.cslot(r);
-            assert forall|r: ObjectId| 1 <= r <= count implies #[trigger] after(r) == b(r) by {
+            let b = |r: ResourceId| post.cslot(r);
+            assert forall|r: ResourceId| 1 <= r <= count implies #[trigger] after(r) == b(r) by {
                 if r != r0 {
                     assert(cap(post.slots@[r - 1]) == cap(self.slots@[r - 1]));
                 }
@@ -1013,8 +1013,8 @@ impl<T> Handles<T> {
     {
         self.lemma_rep_inv();
         let count = self.slots@.len();
-        let slot = |r: ObjectId| self.cslot(r);
-        let r0 = (idx + 1) as ObjectId;
+        let slot = |r: ResourceId| self.cslot(r);
+        let r0 = (idx + 1) as ResourceId;
         let (_, access, term) = cap(post.slots@[idx])->Some_0;
         assert forall|holder: Holder| #[trigger] reachable(self.abstraction(holder), post.abstraction(holder)) by {
             let freed = if slot(r0) is Some {
@@ -1022,7 +1022,7 @@ impl<T> Handles<T> {
                 update(slot, r0, None)
             } else {
                 lemma_reachable_refl(self.abstraction(holder));
-                assert forall|r: ObjectId| 1 <= r <= count implies #[trigger] slot(r) == update(
+                assert forall|r: ResourceId| 1 <= r <= count implies #[trigger] slot(r) == update(
                     slot,
                     r0,
                     None,
@@ -1032,8 +1032,8 @@ impl<T> Handles<T> {
             };
             lemma_lend_next(count, freed, self.next, holder, r0, access, term);
             let after = update(freed, r0, Some((self.next, access, term)));
-            let b = |r: ObjectId| post.cslot(r);
-            assert forall|r: ObjectId| 1 <= r <= count implies #[trigger] after(r) == b(r) by {
+            let b = |r: ResourceId| post.cslot(r);
+            assert forall|r: ResourceId| 1 <= r <= count implies #[trigger] after(r) == b(r) by {
                 if r != r0 {
                     assert(cap(post.slots@[r - 1]) == cap(self.slots@[r - 1]));
                 }
@@ -1103,8 +1103,8 @@ impl<T> Handles<T> {
         } else {
             self.lemma_rep_inv();
             let count = self.slots@.len();
-            let slot = |r: ObjectId| self.cslot(r);
-            let r0 = (count + 1) as ObjectId;
+            let slot = |r: ResourceId| self.cslot(r);
+            let r0 = (count + 1) as ResourceId;
             let (_, access, term) = cap(post.slots@[idx])->Some_0;
             assert forall|holder: Holder| #[trigger] reachable(self.abstraction(holder), post.abstraction(holder)) by {
                 lemma_grow_next(count, slot, self.next, holder);
@@ -1112,8 +1112,8 @@ impl<T> Handles<T> {
                 let after = (self.next + 1) as Generation;
                 lemma_lend_next(count + 1, grown, after, holder, r0, access, term);
                 let lent = update(grown, r0, Some((after, access, term)));
-                let b = |r: ObjectId| post.cslot(r);
-                assert forall|r: ObjectId| 1 <= r <= count + 1 implies #[trigger] lent(r) == b(r) by {
+                let b = |r: ResourceId| post.cslot(r);
+                assert forall|r: ResourceId| 1 <= r <= count + 1 implies #[trigger] lent(r) == b(r) by {
                     if r != r0 {
                         assert(cap(post.slots@[r - 1]) == cap(self.slots@[r - 1]));
                     }
@@ -1182,14 +1182,14 @@ pub proof fn theorem_handles_isolation<T>(
             table.abstraction(holder),
             holder,
             table.view_map()[handle].loan,
-            spec_number(handle) as ObjectId,
+            spec_number(handle) as ResourceId,
             permission(access),
         ),
 {
     table.lemma_rep_inv();
     table.lemma_slots();
-    let r = spec_number(handle) as ObjectId;
-    let slot = |x: ObjectId| table.cslot(x);
+    let r = spec_number(handle) as ResourceId;
+    let slot = |x: ResourceId| table.cslot(x);
     lemma_abstraction(table.slots@.len(), slot, table.next, holder);
     assert(holds_cap(table.slots@.len(), slot, r));
     let e = table.view_map()[handle];
@@ -1229,12 +1229,12 @@ pub proof fn theorem_handles_reclamation<T>(
     post.lemma_slots();
     post.lemma_rep_inv();
     post.lemma_abstraction_inv(holder);
-    let slot = |x: ObjectId| post.cslot(x);
+    let slot = |x: ResourceId| post.cslot(x);
     lemma_abstraction(post.slots@.len(), slot, post.next, holder);
     assert(g < pre.next);
     assert(!post.abstraction(holder).loans.contains_key(g)) by {
         if post.abstraction(holder).loans.contains_key(g) {
-            let r = choose|r: ObjectId| holds_cap(post.slots@.len(), slot, r) && generation(slot, r) == g;
+            let r = choose|r: ResourceId| holds_cap(post.slots@.len(), slot, r) && generation(slot, r) == g;
             assert(post.slots@[r - 1] is Some);
             let h = post.handle_at(r - 1);
             assert(post.view_map().dom().contains(h));

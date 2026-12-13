@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use hlse::interface::Interface;
 use hlse::objects::Metrics;
-use hlse_core::{Access, Extent, Handle, Handles, Term};
+use hlse_core::{Access, Extent, Handle, Handles, Lifetime};
 
 use crate::objects::{HostObject, ObjectEntry, decode_borrowed, ok_reply};
 
@@ -164,7 +164,7 @@ impl MetricsBackend {
                     ObjectEntry::payload(SeriesName(name.to_owned())),
                     Extent::whole(),
                     Access::Read,
-                    Term::Mount,
+                    Lifetime::Mount,
                 )
                 .map_err(|fault| hlse::Error::new(fault.to_string()))?;
             self.series_handles

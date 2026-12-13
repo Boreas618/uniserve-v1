@@ -1,4 +1,4 @@
-//! `PermissionMap`: which directly addressed regions of one process's device may be unmapped or
+//! `AddressSpace`: which directly addressed regions of one process's device may be unmapped or
 //! remapped, and when.
 //!
 //! A *region* is a range of device addresses an owner of the process maps for itself: a block of
@@ -36,7 +36,7 @@
 //! there before it asks this map to map, and restates its smaller reservation after the map
 //! granted an unmap and the driver unmapped.
 //!
-//! At verification time, [`PermissionMap::abstraction`] also refines the shared permission ledger
+//! At verification time, [`AddressSpace::abstraction`] also refines the shared permission ledger
 //! model ([`crate::ledger::model`]): every region is drawn from the single [`REGIONS`] quota and
 //! lent whole to its backend from `Map` until `Drain` (`Draw` + `Lend`), returned by `Drain`
 //! (`Return`), and freed by `Unmap` (`Free`), while in-place state and access transitions
@@ -60,8 +60,8 @@ use crate::ledger::QuotaId;
 use crate::ledger::algebra::{Carrier, big_op, lemma_combine_empty, lemma_combine_insert};
 #[cfg(verus_keep_ghost)]
 use crate::ledger::model::{
-    self, Access as LedgerAccess, Auth, Fragment, Generation, Holder, LeaseView, ObjectId,
-    ObjectType, Quota, Step as LedgerStep, Term, Value, View as LedgerView,
+    self, Generation, Holder, LeaseView, Lifetime, Permission, PermissionMode as LedgerAccess,
+    Quota, ResourceEntry, ResourceId, ResourceKind, Step as LedgerStep, Value, View as LedgerView,
 };
 #[cfg(verus_keep_ghost)]
 use crate::ledger::theorems as ledger_theorems;
@@ -161,7 +161,7 @@ pub enum RegionOutput {
 }
 
 /// The regions of one process's device; see the module documentation.
-pub struct PermissionMap {
+pub struct AddressSpace {
     regions: Vec<Region>,
     /// The number the next mapping is given; every region's number is below it.
     next_id: u64,
@@ -234,7 +234,7 @@ pub open spec fn target_access(input: RegionInput, access: RegionAccess) -> Regi
     }
 }
 
-impl PermissionMap {
+impl AddressSpace {
     pub closed spec fn spec_regions(&self) -> Seq<Region> {
         self.regions@
     }
@@ -252,7 +252,7 @@ impl PermissionMap {
     }
 
     /// A refused operation: nothing changes but the refusal it answers.
-    pub open spec fn spec_refused(pre: PermissionMap, post: PermissionMap, rule: RegionError) -> bool {
+    pub open spec fn spec_refused(pre: AddressSpace, post: AddressSpace, rule: RegionError) -> bool {
         &&& post.spec_regions() == pre.spec_regions()
         &&& post.spec_next_id() == pre.spec_next_id()
         &&& post.spec_outputs() == pre.spec_outputs().push(RegionOutput::Refused { rule })
@@ -261,8 +261,8 @@ impl PermissionMap {
     /// `Map(start, bytes, access)`: refused unless the range is non-empty, ends inside the address
     /// space and meets no region; granted, it is a new region numbered `next_id` with `access`.
     pub open spec fn spec_map(
-        pre: PermissionMap,
-        post: PermissionMap,
+        pre: AddressSpace,
+        post: AddressSpace,
         start: u64,
         bytes: u64,
         access: RegionAccess,
@@ -293,7 +293,7 @@ impl PermissionMap {
     /// An operation on region `id`: refused when the map holds no such region or its state or
     /// access does not permit the operation; granted, the region moves to its target state and
     /// access, or is removed by an unmap.
-    pub open spec fn spec_change(pre: PermissionMap, post: PermissionMap, input: RegionInput, id: u64) -> bool {
+    pub open spec fn spec_change(pre: AddressSpace, post: AddressSpace, input: RegionInput, id: u64) -> bool {
         if absent(pre.spec_regions(), id) {
             Self::spec_refused(pre, post, RegionError::Unknown)
         } else {
@@ -346,7 +346,7 @@ impl PermissionMap {
             res.spec_next_id() == 0,
             res.spec_outputs().len() == 0,
     {
-        PermissionMap { regions: Vec::new(), next_id: 0, outputs: FifoQueue::new() }
+        AddressSpace { regions: Vec::new(), next_id: 0, outputs: FifoQueue::new() }
     }
 
     /// The position of region `id`, when the map holds it.
@@ -651,13 +651,13 @@ impl PermissionMap {
     }
 }
 
-impl Default for PermissionMap {
+impl Default for AddressSpace {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Machine for PermissionMap {
+impl Machine for AddressSpace {
     type Input = RegionInput;
 
     type Output = RegionOutput;
@@ -666,7 +666,7 @@ impl Machine for PermissionMap {
         well_formed(self.spec_regions(), self.spec_next_id()) && self.spec_outputs_wf()
     }
 
-    open spec fn spec_step(pre: PermissionMap, post: PermissionMap, input: RegionInput) -> bool {
+    open spec fn spec_step(pre: AddressSpace, post: AddressSpace, input: RegionInput) -> bool {
         match input {
             RegionInput::Map { start, bytes, access } => Self::spec_map(pre, post, start, bytes, access),
             _ => match Self::named(input) {
@@ -701,7 +701,7 @@ impl Machine for PermissionMap {
 /// permanently unmapped (`Mapping::Free`) on the device; non-guard regions are held mapped while
 /// `Mapped`, `Quiet` or `Suspended`, and given up once `Retiring` or `Drained`, with no live
 /// lease when `Drained` and no unended use when `Quiet` or `Suspended`.
-pub open spec fn abstracts(map: PermissionMap, device: DeviceModel, range: spec_fn(u64) -> usize) -> bool {
+pub open spec fn abstracts(map: AddressSpace, device: DeviceModel, range: spec_fn(u64) -> usize) -> bool {
     forall|i: int|
         #![trigger map.spec_regions()[i]]
         0 <= i < map.spec_regions().len() ==> {
@@ -730,7 +730,7 @@ pub open spec fn abstracts(map: PermissionMap, device: DeviceModel, range: spec_
 }
 
 /// The region of `map` numbered `id` is at index `i`, in a state and access mode that permit `input`.
-pub open spec fn granted_at(map: PermissionMap, input: RegionInput, id: u64, i: int) -> bool {
+pub open spec fn granted_at(map: AddressSpace, input: RegionInput, id: u64, i: int) -> bool {
     &&& 0 <= i < map.spec_regions().len()
     &&& map.spec_regions()[i].id == id
     &&& permits(input, map.spec_regions()[i])
@@ -739,7 +739,7 @@ pub open spec fn granted_at(map: PermissionMap, input: RegionInput, id: u64, i: 
 /// An unmap the map grants for a mapped (non-guard) region is one the device interface's model
 /// takes: the range was given up and no lease of it is live.
 pub proof fn lemma_unmap_guard(
-    map: PermissionMap,
+    map: AddressSpace,
     device: DeviceModel,
     range: spec_fn(u64) -> usize,
     id: u64,
@@ -758,7 +758,7 @@ pub proof fn lemma_unmap_guard(
 /// A retirement the map grants for a mapped (non-guard) region is a release the device interface's
 /// model takes: the owner holds the range mapped.
 pub proof fn lemma_retire_guard(
-    map: PermissionMap,
+    map: AddressSpace,
     device: DeviceModel,
     range: spec_fn(u64) -> usize,
     id: u64,
@@ -777,7 +777,7 @@ pub proof fn lemma_retire_guard(
 /// A suspension, restoration or rebinding the map grants is a remap the device interface's model
 /// takes: the owner holds the range mapped and no use of it is unended.
 pub proof fn lemma_remap_guard(
-    map: PermissionMap,
+    map: AddressSpace,
     device: DeviceModel,
     range: spec_fn(u64) -> usize,
     input: RegionInput,
@@ -798,7 +798,7 @@ pub proof fn lemma_remap_guard(
 
 /// A write issued to a `ReadOnly` region is refused by the device interface's model (`Rule::ReadOnly`).
 pub proof fn lemma_read_only_write_refused(
-    map: PermissionMap,
+    map: AddressSpace,
     device: DeviceModel,
     range: spec_fn(u64) -> usize,
     i: int,
@@ -825,7 +825,7 @@ pub proof fn lemma_read_only_write_refused(
 /// Any map or device access targeting a `Guard` region is refused by the device interface's model
 /// (`Rule::Guard`).
 pub proof fn lemma_guard_access_refused(
-    map: PermissionMap,
+    map: AddressSpace,
     device: DeviceModel,
     range: spec_fn(u64) -> usize,
     i: int,
@@ -856,7 +856,7 @@ pub proof fn lemma_guard_access_refused(
 // Refinement to the permission ledger (`crate::ledger::model`)
 // ---------------------------------------------------------------------------
 
-/// The single quota from which every active region of a [`PermissionMap`] draws one unit.
+/// The single quota from which every active region of a [`AddressSpace`] draws one unit.
 pub const REGIONS: QuotaId = 0;
 
 /// Whether a region is still borrowed by the backend (every state from `Map` until `Drain`).
@@ -869,10 +869,10 @@ pub open spec fn is_borrowed(state: RegionState) -> bool {
 /// While borrowed (`Mapped`, `Quiet`, `Suspended`, `Retiring`), the whole resource is lent to the
 /// backend with undefined content (`Draw` + `Lend`); once `Drained`, the backend has returned the
 /// whole (`Return`), leaving `Excl(Written)` with nothing lent so `Unmap` can `Free` it.
-pub open spec fn region_record(state: RegionState) -> Auth {
+pub open spec fn region_record(state: RegionState) -> ResourceEntry {
     if is_borrowed(state) {
-        Auth {
-            kind: ObjectType::Page,
+        ResourceEntry {
+            kind: ResourceKind::Page,
             quota: REGIONS,
             amount: 1,
             content: Carrier::Excl(Value::Undefined),
@@ -883,8 +883,8 @@ pub open spec fn region_record(state: RegionState) -> Auth {
             faulty: false,
         }
     } else {
-        Auth {
-            kind: ObjectType::Page,
+        ResourceEntry {
+            kind: ResourceKind::Page,
             quota: REGIONS,
             amount: 1,
             content: Carrier::Excl(Value::Written),
@@ -898,29 +898,29 @@ pub open spec fn region_record(state: RegionState) -> Auth {
 }
 
 /// The exclusive fragment lent to `holder` for region `id` under loan generation `id`.
-pub open spec fn region_fragment(id: ObjectId, holder: Holder) -> Fragment {
-    Fragment {
+pub open spec fn region_fragment(id: ResourceId, holder: Holder) -> Permission {
+    Permission {
         resource: id,
         access: LedgerAccess::Whole,
         element: Carrier::Excl(Value::Undefined),
-        term: Term::Completion,
+        term: Lifetime::Completion,
         holder,
         generation: id,
     }
 }
 
 /// The completion-termed loan of region `id` held by `holder`.
-pub open spec fn region_loan(id: ObjectId, holder: Holder) -> LeaseView {
+pub open spec fn region_loan(id: ResourceId, holder: Holder) -> LeaseView {
     LeaseView {
         holder,
-        term: Term::Completion,
+        term: Lifetime::Completion,
         resources: seq![id],
         mount: None,
     }
 }
 
 /// Map from region identifier to its [`Region`] record across a sequence of regions.
-pub open spec fn region_map(regions: Seq<Region>) -> Map<ObjectId, Region>
+pub open spec fn region_map(regions: Seq<Region>) -> Map<ResourceId, Region>
     decreases regions.len(),
 {
     if regions.len() == 0 {
@@ -937,15 +937,15 @@ pub open spec fn abstraction_of(
     holder: Holder,
 ) -> LedgerView {
     let rmap = region_map(regions);
-    let borrowed = rmap.dom().filter(|id: ObjectId| is_borrowed(rmap[id].state));
+    let borrowed = rmap.dom().filter(|id: ResourceId| is_borrowed(rmap[id].state));
     LedgerView {
-        resources: Map::new(rmap.dom(), |id: ObjectId| region_record(rmap[id].state)),
+        resources: Map::new(rmap.dom(), |id: ResourceId| region_record(rmap[id].state)),
         fragments: Map::new(
             borrowed.map_by(
-                |id: ObjectId| (id, id),
-                |k: (Generation, ObjectId)| k.0,
+                |id: ResourceId| (id, id),
+                |k: (Generation, ResourceId)| k.0,
             ),
-            |k: (Generation, ObjectId)| region_fragment(k.0, holder),
+            |k: (Generation, ResourceId)| region_fragment(k.0, holder),
         ),
         loans: Map::new(borrowed, |g: Generation| region_loan(g, holder)),
         quotas: Map::empty().insert(
@@ -957,7 +957,7 @@ pub open spec fn abstraction_of(
     }
 }
 
-impl PermissionMap {
+impl AddressSpace {
     /// The permission ledger state refined by this address-region map for `holder`.
     pub open spec fn abstraction(&self, holder: Holder) -> LedgerView {
         abstraction_of(self.spec_regions(), self.spec_next_id(), holder)
@@ -999,18 +999,18 @@ pub proof fn lemma_region_map(regions: Seq<Region>, next_id: u64)
         well_formed(regions, next_id),
     ensures
         region_map(regions).dom().len() == regions.len(),
-        forall|id: ObjectId| #[trigger]
+        forall|id: ResourceId| #[trigger]
             region_map(regions).contains_key(id) <==> exists|i: int|
                 0 <= i < regions.len() && regions[i].id == id,
         forall|i: int|
             0 <= i < regions.len() ==> region_map(regions).contains_key(
                 (#[trigger] regions[i]).id,
             ) && region_map(regions)[regions[i].id] == regions[i],
-        forall|id: ObjectId| #[trigger] region_map(regions).contains_key(id) ==> id < next_id,
+        forall|id: ResourceId| #[trigger] region_map(regions).contains_key(id) ==> id < next_id,
     decreases regions.len(),
 {
     if regions.len() == 0 {
-        assert(region_map(regions) == Map::<ObjectId, Region>::empty());
+        assert(region_map(regions) == Map::<ResourceId, Region>::empty());
     } else {
         let prefix = regions.drop_last();
         let last = regions.last();
@@ -1026,7 +1026,7 @@ pub proof fn lemma_region_map(regions: Seq<Region>, next_id: u64)
             }
         }
         assert(region_map(regions).dom() =~= region_map(prefix).dom().insert(last.id));
-        assert forall|id: ObjectId| #[trigger]
+        assert forall|id: ResourceId| #[trigger]
             region_map(regions).contains_key(id) <==> exists|i: int|
                 0 <= i < regions.len() && regions[i].id == id by {
             if region_map(regions).contains_key(id) {
@@ -1074,7 +1074,7 @@ pub proof fn lemma_regions_len_le_next_id(regions: Seq<Region>, next_id: u64)
 
     lemma_region_map(regions, next_id);
     let dom = region_map(regions).dom();
-    let bound = Set::<ObjectId>::range(0, next_id);
+    let bound = Set::<ResourceId>::range(0, next_id);
     assert(dom.subset_of(bound));
     lemma_len_subset(dom, bound);
 }
@@ -1160,13 +1160,13 @@ pub proof fn lemma_abstraction(regions: Seq<Region>, next_id: u64, holder: Holde
         ({
             let m = abstraction_of(regions, next_id, holder);
             let rmap = region_map(regions);
-            &&& forall|id: ObjectId| #[trigger] m.resources.contains_key(id) <==> rmap.contains_key(id)
-            &&& forall|id: ObjectId| #[trigger] m.resources.contains_key(id) ==> m.resources[id]
+            &&& forall|id: ResourceId| #[trigger] m.resources.contains_key(id) <==> rmap.contains_key(id)
+            &&& forall|id: ResourceId| #[trigger] m.resources.contains_key(id) ==> m.resources[id]
                 == region_record(rmap[id].state)
-            &&& forall|k: (Generation, ObjectId)| #[trigger]
+            &&& forall|k: (Generation, ResourceId)| #[trigger]
                 m.fragments.contains_key(k) <==> (k.0 == k.1 && rmap.contains_key(k.1)
                     && is_borrowed(rmap[k.1].state))
-            &&& forall|k: (Generation, ObjectId)| #[trigger]
+            &&& forall|k: (Generation, ResourceId)| #[trigger]
                 m.fragments.contains_key(k) ==> m.fragments[k] == region_fragment(k.0, holder)
             &&& forall|g: Generation| #[trigger]
                 m.loans.contains_key(g) <==> (rmap.contains_key(g) && is_borrowed(rmap[g].state))
@@ -1176,7 +1176,7 @@ pub proof fn lemma_abstraction(regions: Seq<Region>, next_id: u64, holder: Holde
                 REGIONS,
                 Quota { limit: u64::MAX, drawn: regions.len() as u64 },
             )
-            &&& m.covered == Map::<(ObjectId, u64), u64>::empty()
+            &&& m.covered == Map::<(ResourceId, u64), u64>::empty()
             &&& m.next == next_id
         }),
 {
@@ -1185,8 +1185,8 @@ pub proof fn lemma_abstraction(regions: Seq<Region>, next_id: u64, holder: Holde
     lemma_region_map(regions, next_id);
     let m = abstraction_of(regions, next_id, holder);
     let rmap = region_map(regions);
-    let borrowed = rmap.dom().filter(|id: ObjectId| is_borrowed(rmap[id].state));
-    assert forall|k: (Generation, ObjectId)| #[trigger]
+    let borrowed = rmap.dom().filter(|id: ResourceId| is_borrowed(rmap[id].state));
+    assert forall|k: (Generation, ResourceId)| #[trigger]
         m.fragments.contains_key(k) <==> (k.0 == k.1 && rmap.contains_key(k.1) && is_borrowed(
             rmap[k.1].state,
         )) by {
@@ -1206,8 +1206,8 @@ proof fn lemma_region_draws(regions: Seq<Region>, next_id: u64, holder: Holder)
     let m = abstraction_of(regions, next_id, holder);
     let d = model::draws(m.resources, REGIONS);
     if regions.len() == 0 {
-        assert(d =~= Map::<ObjectId, Carrier<()>>::empty());
-        lemma_combine_empty::<ObjectId, Carrier<()>>();
+        assert(d =~= Map::<ResourceId, Carrier<()>>::empty());
+        lemma_combine_empty::<ResourceId, Carrier<()>>();
     } else {
         let prefix = regions.drop_last();
         let last = regions.last();
@@ -1244,7 +1244,7 @@ pub proof fn lemma_abstraction_inv(regions: Seq<Region>, next_id: u64, holder: H
     lemma_region_map(regions, next_id);
     lemma_regions_len_le_next_id(regions, next_id);
     lemma_abstraction(regions, next_id, holder);
-    assert forall|r: ObjectId| #[trigger] m.resources.contains_key(r) implies model::record_valid(
+    assert forall|r: ResourceId| #[trigger] m.resources.contains_key(r) implies model::record_valid(
         m,
         r,
     ) by {
@@ -1252,18 +1252,18 @@ pub proof fn lemma_abstraction_inv(regions: Seq<Region>, next_id: u64, holder: H
         if is_borrowed(rmap[r].state) {
             let k = (r, r);
             let e = Carrier::Excl(Value::Undefined);
-            assert(parts =~= Map::<(Generation, ObjectId), Carrier<Value>>::empty().insert(k, e));
-            lemma_combine_empty::<(Generation, ObjectId), Carrier<Value>>();
-            lemma_combine_insert(Map::<(Generation, ObjectId), Carrier<Value>>::empty(), k, e);
+            assert(parts =~= Map::<(Generation, ResourceId), Carrier<Value>>::empty().insert(k, e));
+            lemma_combine_empty::<(Generation, ResourceId), Carrier<Value>>();
+            lemma_combine_insert(Map::<(Generation, ResourceId), Carrier<Value>>::empty(), k, e);
         } else {
-            assert(parts =~= Map::<(Generation, ObjectId), Carrier<Value>>::empty());
-            lemma_combine_empty::<(Generation, ObjectId), Carrier<Value>>();
+            assert(parts =~= Map::<(Generation, ResourceId), Carrier<Value>>::empty());
+            lemma_combine_empty::<(Generation, ResourceId), Carrier<Value>>();
         }
         assert forall|g: Generation| #[trigger]
             m.fragments.contains_key((g, r)) && m.fragments[(g, r)].access
-                == LedgerAccess::Rearrange implies m.resources[r].deciding == Some(g) by {}
+                == LedgerAccess::Assign implies m.resources[r].deciding == Some(g) by {}
     }
-    assert forall|k: (Generation, ObjectId)| #[trigger]
+    assert forall|k: (Generation, ResourceId)| #[trigger]
         m.fragments.contains_key(k) implies model::fragment_valid(m, k) by {
         assert(k.0 == k.1);
         assert(m.loans[k.0].resources == seq![k.1]);
@@ -1291,9 +1291,9 @@ pub proof fn lemma_abstraction_inv(regions: Seq<Region>, next_id: u64, holder: H
     }
 }
 
-/// An empty [`PermissionMap`] refines the initial permission ledger state with the [`REGIONS`]
+/// An empty [`AddressSpace`] refines the initial permission ledger state with the [`REGIONS`]
 /// quota.
-pub proof fn lemma_new_abstraction(map: PermissionMap, holder: Holder)
+pub proof fn lemma_new_abstraction(map: AddressSpace, holder: Holder)
     requires
         map.inv(),
         map.spec_regions().len() == 0,
@@ -1319,8 +1319,8 @@ pub proof fn lemma_new_abstraction(map: PermissionMap, holder: Holder)
 /// `Map` refines `Draw` followed by `Lend` of the whole region to `holder` when granted, and zero
 /// steps when refused.
 pub proof fn lemma_map_refines(
-    pre: PermissionMap,
-    post: PermissionMap,
+    pre: AddressSpace,
+    post: AddressSpace,
     start: u64,
     bytes: u64,
     access: RegionAccess,
@@ -1328,7 +1328,7 @@ pub proof fn lemma_map_refines(
 )
     requires
         pre.inv(),
-        PermissionMap::spec_map(pre, post, start, bytes, access),
+        AddressSpace::spec_map(pre, post, start, bytes, access),
     ensures
         model::reachable(pre.abstraction(holder), post.abstraction(holder)),
 {
@@ -1380,23 +1380,23 @@ pub proof fn lemma_map_refines(
 
         // Step 1: Draw the new region resource from `REGIONS`.
         assert(model::can_draw(m, REGIONS, id, 1));
-        let d = model::draw(m, REGIONS, id, ObjectType::Page, 1);
-        model::lemma_next_draw(m, REGIONS, id, ObjectType::Page, 1);
+        let d = model::draw(m, REGIONS, id, ResourceKind::Page, 1);
+        model::lemma_next_draw(m, REGIONS, id, ResourceKind::Page, 1);
 
         // Step 2: Lend the whole region to `holder` under completion loan `id`.
         let items = seq![(id, LedgerAccess::Whole)];
         assert(model::item_resources(items) =~= seq![id]);
         assert(model::item_resources(items).no_duplicates());
-        assert(items.drop_last() =~= Seq::<(ObjectId, LedgerAccess)>::empty());
+        assert(items.drop_last() =~= Seq::<(ResourceId, LedgerAccess)>::empty());
         assert(items.last() == (id, LedgerAccess::Whole));
-        assert(model::mount_items(d, Seq::<(ObjectId, LedgerAccess)>::empty()) == 0);
+        assert(model::mount_items(d, Seq::<(ResourceId, LedgerAccess)>::empty()) == 0);
         assert(model::mount_items(d, items) == 0);
         assert(model::can_lend(d, 1, items));
-        let o = model::open(d, holder, Term::Completion);
+        let o = model::open(d, holder, Lifetime::Completion);
         assert(model::lend_items(o, id, 1, items.drop_last()) == o);
-        let l = model::lend(d, holder, Term::Completion, 1, items);
+        let l = model::lend(d, holder, Lifetime::Completion, 1, items);
         assert(l == model::lend_one(o, id, 1, id, LedgerAccess::Whole));
-        model::lemma_next_lend(d, holder, Term::Completion, 1, items);
+        model::lemma_next_lend(d, holder, Lifetime::Completion, 1, items);
 
         assert(l.resources =~= m2.resources);
         assert(l.fragments =~= m2.fragments);
@@ -1414,15 +1414,15 @@ pub proof fn lemma_map_refines(
 /// Shared proof for operations that keep the borrowed set unchanged (`Quiesce`, `Resume`,
 /// `Suspend`, `Restore`, `Rebind`, `Retire`): they preserve the ledger abstraction in zero steps.
 proof fn lemma_in_place_refines(
-    pre: PermissionMap,
-    post: PermissionMap,
+    pre: AddressSpace,
+    post: AddressSpace,
     input: RegionInput,
     id: u64,
     holder: Holder,
 )
     requires
         pre.inv(),
-        PermissionMap::spec_change(pre, post, input, id),
+        AddressSpace::spec_change(pre, post, input, id),
         !(input is Map) && !(input is Drain) && !(input is Unmap),
     ensures
         post.abstraction(holder) == pre.abstraction(holder),
@@ -1438,7 +1438,7 @@ proof fn lemma_in_place_refines(
             0 <= i < pre.spec_regions().len() && pre.spec_regions()[i].id == id && {
                 let region = pre.spec_regions()[i];
                 if !permits(input, region) {
-                    PermissionMap::spec_refused(pre, post, RegionError::State)
+                    AddressSpace::spec_refused(pre, post, RegionError::State)
                 } else {
                     &&& post.spec_regions() == pre.spec_regions().update(
                         i,
@@ -1500,14 +1500,14 @@ proof fn lemma_in_place_refines(
 
 /// `Quiesce` leaves the ledger abstraction unchanged (0 ledger steps).
 pub proof fn lemma_quiesce_refines(
-    pre: PermissionMap,
-    post: PermissionMap,
+    pre: AddressSpace,
+    post: AddressSpace,
     id: u64,
     holder: Holder,
 )
     requires
         pre.inv(),
-        PermissionMap::spec_change(pre, post, RegionInput::Quiesce { region: id }, id),
+        AddressSpace::spec_change(pre, post, RegionInput::Quiesce { region: id }, id),
     ensures
         post.abstraction(holder) == pre.abstraction(holder),
         model::reachable(pre.abstraction(holder), post.abstraction(holder)),
@@ -1517,14 +1517,14 @@ pub proof fn lemma_quiesce_refines(
 
 /// `Resume` leaves the ledger abstraction unchanged (0 ledger steps).
 pub proof fn lemma_resume_refines(
-    pre: PermissionMap,
-    post: PermissionMap,
+    pre: AddressSpace,
+    post: AddressSpace,
     id: u64,
     holder: Holder,
 )
     requires
         pre.inv(),
-        PermissionMap::spec_change(pre, post, RegionInput::Resume { region: id }, id),
+        AddressSpace::spec_change(pre, post, RegionInput::Resume { region: id }, id),
     ensures
         post.abstraction(holder) == pre.abstraction(holder),
         model::reachable(pre.abstraction(holder), post.abstraction(holder)),
@@ -1534,14 +1534,14 @@ pub proof fn lemma_resume_refines(
 
 /// `Suspend` leaves the ledger abstraction unchanged (0 ledger steps).
 pub proof fn lemma_suspend_refines(
-    pre: PermissionMap,
-    post: PermissionMap,
+    pre: AddressSpace,
+    post: AddressSpace,
     id: u64,
     holder: Holder,
 )
     requires
         pre.inv(),
-        PermissionMap::spec_change(pre, post, RegionInput::Suspend { region: id }, id),
+        AddressSpace::spec_change(pre, post, RegionInput::Suspend { region: id }, id),
     ensures
         post.abstraction(holder) == pre.abstraction(holder),
         model::reachable(pre.abstraction(holder), post.abstraction(holder)),
@@ -1551,14 +1551,14 @@ pub proof fn lemma_suspend_refines(
 
 /// `Restore` leaves the ledger abstraction unchanged (0 ledger steps).
 pub proof fn lemma_restore_refines(
-    pre: PermissionMap,
-    post: PermissionMap,
+    pre: AddressSpace,
+    post: AddressSpace,
     id: u64,
     holder: Holder,
 )
     requires
         pre.inv(),
-        PermissionMap::spec_change(pre, post, RegionInput::Restore { region: id }, id),
+        AddressSpace::spec_change(pre, post, RegionInput::Restore { region: id }, id),
     ensures
         post.abstraction(holder) == pre.abstraction(holder),
         model::reachable(pre.abstraction(holder), post.abstraction(holder)),
@@ -1569,15 +1569,15 @@ pub proof fn lemma_restore_refines(
 /// `Rebind` (including `ReadWrite`/`ReadOnly` access changes while quiet) leaves the ledger
 /// abstraction unchanged (0 ledger steps).
 pub proof fn lemma_rebind_refines(
-    pre: PermissionMap,
-    post: PermissionMap,
+    pre: AddressSpace,
+    post: AddressSpace,
     id: u64,
     access: RegionAccess,
     holder: Holder,
 )
     requires
         pre.inv(),
-        PermissionMap::spec_change(pre, post, RegionInput::Rebind { region: id, access }, id),
+        AddressSpace::spec_change(pre, post, RegionInput::Rebind { region: id, access }, id),
     ensures
         post.abstraction(holder) == pre.abstraction(holder),
         model::reachable(pre.abstraction(holder), post.abstraction(holder)),
@@ -1588,14 +1588,14 @@ pub proof fn lemma_rebind_refines(
 /// `Retire` leaves the ledger abstraction unchanged (0 ledger steps): the backend continues to
 /// hold the region loan until `Drain`.
 pub proof fn lemma_retire_refines(
-    pre: PermissionMap,
-    post: PermissionMap,
+    pre: AddressSpace,
+    post: AddressSpace,
     id: u64,
     holder: Holder,
 )
     requires
         pre.inv(),
-        PermissionMap::spec_change(pre, post, RegionInput::Retire { region: id }, id),
+        AddressSpace::spec_change(pre, post, RegionInput::Retire { region: id }, id),
     ensures
         post.abstraction(holder) == pre.abstraction(holder),
         model::reachable(pre.abstraction(holder), post.abstraction(holder)),
@@ -1605,14 +1605,14 @@ pub proof fn lemma_retire_refines(
 
 /// `Drain` refines `Return` of region `id`'s loan when granted, and zero steps when refused.
 pub proof fn lemma_drain_refines(
-    pre: PermissionMap,
-    post: PermissionMap,
+    pre: AddressSpace,
+    post: AddressSpace,
     id: u64,
     holder: Holder,
 )
     requires
         pre.inv(),
-        PermissionMap::spec_change(pre, post, RegionInput::Drain { region: id }, id),
+        AddressSpace::spec_change(pre, post, RegionInput::Drain { region: id }, id),
     ensures
         model::reachable(pre.abstraction(holder), post.abstraction(holder)),
         post.spec_outputs().last() == (RegionOutput::Granted { region: id }) ==> model::step(
@@ -1632,7 +1632,7 @@ pub proof fn lemma_drain_refines(
             0 <= i < pre.spec_regions().len() && pre.spec_regions()[i].id == id && {
                 let region = pre.spec_regions()[i];
                 if !permits(input, region) {
-                    PermissionMap::spec_refused(pre, post, RegionError::State)
+                    AddressSpace::spec_refused(pre, post, RegionError::State)
                 } else {
                     &&& post.spec_regions() == pre.spec_regions().update(
                         i,
@@ -1689,7 +1689,7 @@ pub proof fn lemma_drain_refines(
             assert(m.loans[id].resources == seq![id]);
             let e1 = model::end_one(m, id, false, Map::empty());
             assert(m.loans[id].resources.last() == id);
-            assert(seq![id].drop_last() =~= Seq::<ObjectId>::empty());
+            assert(seq![id].drop_last() =~= Seq::<ResourceId>::empty());
             assert(model::end_all(e1, id, false, Map::empty()) == e1);
             assert(model::end_all(m, id, false, Map::empty()) == e1);
             let e = model::ended(m, id, false, Map::empty(), false);
@@ -1709,14 +1709,14 @@ pub proof fn lemma_drain_refines(
 
 /// `Unmap` refines `Free` of region `id` when granted, and zero steps when refused.
 pub proof fn lemma_unmap_refines(
-    pre: PermissionMap,
-    post: PermissionMap,
+    pre: AddressSpace,
+    post: AddressSpace,
     id: u64,
     holder: Holder,
 )
     requires
         pre.inv(),
-        PermissionMap::spec_change(pre, post, RegionInput::Unmap { region: id }, id),
+        AddressSpace::spec_change(pre, post, RegionInput::Unmap { region: id }, id),
     ensures
         model::reachable(pre.abstraction(holder), post.abstraction(holder)),
         post.spec_outputs().last() == (RegionOutput::Granted { region: id }) ==> model::step(
@@ -1736,7 +1736,7 @@ pub proof fn lemma_unmap_refines(
             0 <= i < pre.spec_regions().len() && pre.spec_regions()[i].id == id && {
                 let region = pre.spec_regions()[i];
                 if !permits(input, region) {
-                    PermissionMap::spec_refused(pre, post, RegionError::State)
+                    AddressSpace::spec_refused(pre, post, RegionError::State)
                 } else {
                     &&& post.spec_regions() == pre.spec_regions().remove(i)
                     &&& post.spec_next_id() == pre.spec_next_id()
@@ -1793,18 +1793,18 @@ pub proof fn lemma_unmap_refines(
     }
 }
 
-/// Every step of [`PermissionMap`] refines a finite sequence of steps accepted by the permission
+/// Every step of [`AddressSpace`] refines a finite sequence of steps accepted by the permission
 /// ledger (`Map` -> `Draw` + `Lend`, `Drain` -> `Return`, `Unmap` -> `Free`, all in-place and
 /// refused operations -> 0 steps).
 pub proof fn lemma_step_refines(
-    pre: PermissionMap,
-    post: PermissionMap,
+    pre: AddressSpace,
+    post: AddressSpace,
     input: RegionInput,
     holder: Holder,
 )
     requires
         pre.inv(),
-        PermissionMap::spec_step(pre, post, input),
+        AddressSpace::spec_step(pre, post, input),
     ensures
         model::reachable(pre.abstraction(holder), post.abstraction(holder)),
 {
@@ -1840,18 +1840,18 @@ pub proof fn lemma_step_refines(
 }
 
 // ---------------------------------------------------------------------------
-// Permission ledger theorems lifted to `PermissionMap`
+// Permission ledger theorems lifted to `AddressSpace`
 // ---------------------------------------------------------------------------
 
-/// **Isolation (Theorem 2 of `crate::ledger::theorems`), for [`PermissionMap`]: a region cannot
+/// **Isolation (Theorem 2 of `crate::ledger::theorems`), for [`AddressSpace`]: a region cannot
 /// be unmapped before it has drained.**
 ///
 /// While region `id` is in any state other than [`RegionState::Drained`], its backend still holds
 /// the whole fragment `(id, id)` in the ledger abstraction: by `theorem_isolation`, no ledger step
-/// can destroy resource `id`, `can_free` is false, and `PermissionMap` refuses `Unmap`.
+/// can destroy resource `id`, `can_free` is false, and `AddressSpace` refuses `Unmap`.
 pub proof fn theorem_regions_no_unmap_before_drain(
-    pre: PermissionMap,
-    post: PermissionMap,
+    pre: AddressSpace,
+    post: AddressSpace,
     holder: Holder,
     id: u64,
     i: int,
@@ -1867,8 +1867,8 @@ pub proof fn theorem_regions_no_unmap_before_drain(
         forall|next_view: LedgerView, s: LedgerStep| #[trigger]
             model::step(pre.abstraction(holder), next_view, s)
                 ==> next_view.resources.contains_key(id),
-        PermissionMap::spec_step(pre, post, RegionInput::Unmap { region: id })
-            ==> PermissionMap::spec_refused(pre, post, RegionError::State),
+        AddressSpace::spec_step(pre, post, RegionInput::Unmap { region: id })
+            ==> AddressSpace::spec_refused(pre, post, RegionError::State),
 {
     let m = pre.abstraction(holder);
     pre.lemma_abstraction_inv(holder);
@@ -1886,13 +1886,13 @@ pub proof fn theorem_regions_no_unmap_before_drain(
         }
     }
 
-    if PermissionMap::spec_step(pre, post, RegionInput::Unmap { region: id }) {
+    if AddressSpace::spec_step(pre, post, RegionInput::Unmap { region: id }) {
         assert(!absent(pre.spec_regions(), id));
         let j = choose|j: int|
             0 <= j < pre.spec_regions().len() && pre.spec_regions()[j].id == id && {
                 let region = pre.spec_regions()[j];
                 if !permits(RegionInput::Unmap { region: id }, region) {
-                    PermissionMap::spec_refused(pre, post, RegionError::State)
+                    AddressSpace::spec_refused(pre, post, RegionError::State)
                 } else {
                     &&& post.spec_regions() == pre.spec_regions().remove(j)
                     &&& post.spec_next_id() == pre.spec_next_id()
@@ -1905,18 +1905,18 @@ pub proof fn theorem_regions_no_unmap_before_drain(
     }
 }
 
-/// **Converse of isolation for [`PermissionMap`]:** whenever `Unmap` is granted, it refines
+/// **Converse of isolation for [`AddressSpace`]:** whenever `Unmap` is granted, it refines
 /// `LedgerStep::Free`, so by `theorem_isolation` no fragment of region `id` was still held in the
 /// ledger abstraction and the region was already [`RegionState::Drained`].
 pub proof fn theorem_regions_unmap_requires_drained(
-    pre: PermissionMap,
-    post: PermissionMap,
+    pre: AddressSpace,
+    post: AddressSpace,
     holder: Holder,
     id: u64,
 )
     requires
         pre.inv(),
-        PermissionMap::spec_step(pre, post, RegionInput::Unmap { region: id }),
+        AddressSpace::spec_step(pre, post, RegionInput::Unmap { region: id }),
         post.spec_outputs().last() == (RegionOutput::Granted { region: id }),
     ensures
         model::step(
@@ -1924,7 +1924,7 @@ pub proof fn theorem_regions_unmap_requires_drained(
             post.abstraction(holder),
             LedgerStep::Free { resource: id },
         ),
-        forall|k: (Generation, ObjectId)| #[trigger]
+        forall|k: (Generation, ResourceId)| #[trigger]
             pre.abstraction(holder).fragments.contains_key(k) ==> k.1 != id,
         exists|i: int|
             0 <= i < pre.spec_regions().len() && pre.spec_regions()[i].id == id
@@ -1941,7 +1941,7 @@ pub proof fn theorem_regions_unmap_requires_drained(
         0 <= i < pre.spec_regions().len() && pre.spec_regions()[i].id == id && {
             let region = pre.spec_regions()[i];
             if !permits(RegionInput::Unmap { region: id }, region) {
-                PermissionMap::spec_refused(pre, post, RegionError::State)
+                AddressSpace::spec_refused(pre, post, RegionError::State)
             } else {
                 &&& post.spec_regions() == pre.spec_regions().remove(i)
                 &&& post.spec_next_id() == pre.spec_next_id()
@@ -1955,12 +1955,12 @@ pub proof fn theorem_regions_unmap_requires_drained(
     ledger_theorems::theorem_isolation(m, m2, LedgerStep::Free { resource: id });
 }
 
-/// **Reclamation (Theorem 5 of `crate::ledger::theorems`), for [`PermissionMap`]:** once a
+/// **Reclamation (Theorem 5 of `crate::ledger::theorems`), for [`AddressSpace`]:** once a
 /// region's loan `id` ends (at `Drain`), no subsequent sequence of ledger-accepted operations can
 /// ever make loan `id` live again.
 pub proof fn theorem_regions_reclamation(
-    pre: PermissionMap,
-    post: PermissionMap,
+    pre: AddressSpace,
+    post: AddressSpace,
     holder: Holder,
     id: u64,
 )
@@ -2020,7 +2020,7 @@ impl RegionError {
 mod tests {
     use super::*;
 
-    fn take(map: &mut PermissionMap, input: RegionInput) -> RegionOutput {
+    fn take(map: &mut AddressSpace, input: RegionInput) -> RegionOutput {
         map.take(input);
         map.next().expect("every input is answered")
     }
@@ -2034,7 +2034,7 @@ mod tests {
 
     #[test]
     fn a_region_is_unmapped_only_after_it_retired_and_drained() {
-        let mut map = PermissionMap::new();
+        let mut map = AddressSpace::new();
         let region = granted(take(
             &mut map,
             RegionInput::Map {
@@ -2076,7 +2076,7 @@ mod tests {
 
     #[test]
     fn addresses_are_given_again_only_after_the_region_holding_them_was_unmapped() {
-        let mut map = PermissionMap::new();
+        let mut map = AddressSpace::new();
         let first = granted(take(
             &mut map,
             RegionInput::Map {
@@ -2171,7 +2171,7 @@ mod tests {
 
     #[test]
     fn a_backing_and_access_are_replaced_only_while_quiet_and_guards_cannot_rebind() {
-        let mut map = PermissionMap::new();
+        let mut map = AddressSpace::new();
         let region = granted(take(
             &mut map,
             RegionInput::Map {

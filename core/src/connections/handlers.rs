@@ -1208,7 +1208,7 @@ impl Connections {
         self.execing = true;
         self.exec_count = self.exec_count.saturating_add(1);
         self.accept_flight.clear();
-        self.outputs.push_back(Output::Handover(Handover {
+        self.outputs.push_back(Output::Handover(Checkpoint {
             exec_count: self.exec_count,
         }));
         proof {

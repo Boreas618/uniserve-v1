@@ -32,9 +32,8 @@ use hlse::tensor::DType;
 use hlse::tier::Key;
 use hlse::time::Instant;
 use registry::{
-    Access, Argument, Budget, Error, Extent, Fault, Handle, Handles, HostObject, Module,
-    ObjectEntry, Objects, Registry, Span, Term, module_extra_borrows, ok_reply,
-    tensor_extra_borrows,
+    Access, Argument, Budget, Error, Extent, Fault, Handle, Handles, HostObject, Lifetime, Module,
+    ObjectEntry, Objects, Registry, Span, module_extra_borrows, ok_reply, tensor_extra_borrows,
 };
 use serde::Deserialize;
 
@@ -183,7 +182,7 @@ impl HostObject for TestCheckpoint {
                         )),
                         Extent::whole(),
                         Access::Read,
-                        Term::Mount,
+                        Lifetime::Mount,
                     )
                     .map_err(|fault| hlse::Error::new(fault.to_string()))?;
                 ok_reply(&handle)
@@ -409,7 +408,7 @@ impl HostObject for TestDevice {
                         ObjectEntry::payload(Shaped::contiguous(shape, dtype)),
                         Extent::whole(),
                         Access::Write,
-                        Term::Mount,
+                        Lifetime::Mount,
                     )
                     .map_err(|fault| hlse::Error::new(fault.to_string()))?;
                 ok_reply(&handle)
@@ -425,7 +424,7 @@ impl HostObject for TestDevice {
                         ObjectEntry::payload(t),
                         Extent::whole(),
                         Access::Write,
-                        Term::Mount,
+                        Lifetime::Mount,
                     )
                     .map_err(|fault| hlse::Error::new(fault.to_string()))?;
                 ok_reply(&handle)
@@ -447,7 +446,7 @@ impl HostObject for TestDevice {
                         ObjectEntry::payload(label),
                         Extent::whole(),
                         Access::Read,
-                        Term::Mount,
+                        Lifetime::Mount,
                     )
                     .map_err(|fault| hlse::Error::new(fault.to_string()))?;
                 ok_reply(&compiled)
@@ -583,7 +582,7 @@ fn lend_checkpoint(registry: &mut Registry) -> Handle {
             (),
             Extent::whole(),
             Access::Read,
-            Term::Call,
+            Lifetime::Call,
         )
         .expect("the model's table has room")
 }
@@ -628,7 +627,7 @@ fn pick(
     let mut schedule = Stub::<dyn hlse::schedule::Schedule, Failure>::new(&mut call);
     let batches = Brand::new(|brand| {
         let groups = vec![Group::new(0, 1024, Vec::new())];
-        let batches = schedule.pick(brand.lease(requests), brand.lease(groups), budget);
+        let batches = schedule.pick(brand.candidates(requests), brand.candidates(groups), budget);
         batches
             .into_iter()
             .map(|batch| {
@@ -692,7 +691,7 @@ fn forward(
                 Shaped::contiguous(vec![4u64, 8], f32),
                 Extent::whole(),
                 Access::Read,
-                Term::Call,
+                Lifetime::Call,
             )
             .expect("the instance's table has room")
     };
@@ -705,7 +704,7 @@ fn forward(
             Shaped::contiguous(vec![4u64, 8], f32),
             Extent::whole(),
             Access::Write,
-            Term::Call,
+            Lifetime::Call,
         )
         .expect("the instance's table has room");
     launched.lock().expect("the log").clear();
@@ -863,7 +862,7 @@ fn a_kernel_computes_a_call_from_its_argument_list() {
                 Shaped::contiguous(vec![4u64, 8], f32),
                 Extent::whole(),
                 Access::Read,
-                Term::Call,
+                Lifetime::Call,
             )
             .expect("the instance's table has room");
         let out = registry
@@ -873,7 +872,7 @@ fn a_kernel_computes_a_call_from_its_argument_list() {
                 Shaped::contiguous(vec![4u64, 8], f32),
                 Extent::whole(),
                 Access::Write,
-                Term::Call,
+                Lifetime::Call,
             )
             .expect("the instance's table has room");
 
@@ -928,7 +927,7 @@ fn a_handle_lent_to_another_module_instance_names_nothing_for_this_one() {
                 Shaped::contiguous(vec![4u64, 8], f32),
                 Extent::whole(),
                 access,
-                Term::Call,
+                Lifetime::Call,
             )
             .expect("the instance's table has room")
     };
@@ -1349,7 +1348,7 @@ fn dual_registrations_tier_load_sample_accept_builtins_vs_mock() {
             },
             Extent::whole(),
             Access::Read,
-            Term::Call,
+            Lifetime::Call,
         )
         .expect("the instance's table has room");
     let (): () = registry
@@ -1367,7 +1366,7 @@ fn dual_registrations_tier_load_sample_accept_builtins_vs_mock() {
             Shaped::contiguous(vec![4], dtype_code(DType::U8)),
             Extent::whole(),
             Access::Write,
-            Term::Call,
+            Lifetime::Call,
         )
         .expect("the instance's table has room");
     let (): () = registry
@@ -1388,7 +1387,7 @@ fn dual_registrations_tier_load_sample_accept_builtins_vs_mock() {
             Shaped::contiguous(vec![4], dtype_code(DType::F32)),
             Extent::whole(),
             Access::Write,
-            Term::Call,
+            Lifetime::Call,
         )
         .expect("the instance's table has room");
     let (): () = registry
@@ -1412,7 +1411,7 @@ fn dual_registrations_tier_load_sample_accept_builtins_vs_mock() {
                 Shaped::contiguous(vec![2, 16], dtype_code(DType::F32)),
                 Extent::whole(),
                 Access::Read,
-                Term::Call,
+                Lifetime::Call,
             )
             .expect("the instance's table has room");
         let params = objects
@@ -1421,7 +1420,7 @@ fn dual_registrations_tier_load_sample_accept_builtins_vs_mock() {
                 Shaped::contiguous(vec![2, 8], dtype_code(DType::F32)),
                 Extent::whole(),
                 Access::Read,
-                Term::Call,
+                Lifetime::Call,
             )
             .expect("the instance's table has room");
         let tokens_out = objects
@@ -1430,7 +1429,7 @@ fn dual_registrations_tier_load_sample_accept_builtins_vs_mock() {
                 Shaped::contiguous(vec![2], dtype_code(DType::U32)),
                 Extent::whole(),
                 Access::Write,
-                Term::Call,
+                Lifetime::Call,
             )
             .expect("the instance's table has room");
         vec![
@@ -1483,7 +1482,7 @@ fn dual_registrations_tier_load_sample_accept_builtins_vs_mock() {
                     Shaped::contiguous(shape, dtype_code(dtype)),
                     Extent::whole(),
                     access,
-                    Term::Call,
+                    Lifetime::Call,
                 )
                 .expect("the instance's table has room")
         };
@@ -1754,7 +1753,7 @@ fn the_built_in_reductions_take_their_arguments_as_their_operators_list_them() {
                 Shaped::contiguous(vec![4u64, 8], dtype_code(DType::Bf16)),
                 Extent::whole(),
                 access,
-                Term::Call,
+                Lifetime::Call,
             )
             .expect("the instance's table has room")
     };

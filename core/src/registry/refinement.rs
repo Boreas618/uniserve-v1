@@ -1,10 +1,10 @@
 //! Refinement of [`Registry`] and [`Binding`] to the permission ledger model
 //! ([`crate::ledger::model`]).
 //!
-//! Each registered `(interface, path)` mount point is a [`ObjectType::MountPoint`] resource drawn
+//! Each registered `(interface, path)` mount point is a [`ResourceKind::MountPoint`] resource drawn
 //! from the single [`MOUNTS`] quota (1 unit per active mount point). Its stack of implementations
 //! is the mount point's current [`Value::Named`] content together with its `covered` entries at
-//! depths `0 .. depth`, and each active call on that mount point is a [`Term::Call`] loan holding
+//! depths `0 .. depth`, and each active call on that mount point is a [`Lifetime::Call`] loan holding
 //! a unit share (`Frac(1, Named(impl))`) of that mount point.
 //!
 //! Every mutating operation of [`Registry`] (`register`, `unregister`, `enter_call`, `end_call`)
@@ -34,7 +34,7 @@ verus! {
 pub const MOUNTS: QuotaId = 0;
 
 /// The single mount-point resource identity of a [`Binding`].
-pub const BINDING_POINT: ObjectId = 0;
+pub const BINDING_POINT: ResourceId = 0;
 
 /// Abstract permission state of one mount point: its non-empty implementation stack (bottom to
 /// top), the generations of active calls currently borrowing a share of it, and whether a call
@@ -59,9 +59,9 @@ pub open spec fn slot_lent(slot: MountSlot) -> Carrier<Value> {
 }
 
 /// Authoritative ledger record of one active mount slot.
-pub open spec fn slot_record(slot: MountSlot) -> Auth {
-    Auth {
-        kind: ObjectType::MountPoint,
+pub open spec fn slot_record(slot: MountSlot) -> ResourceEntry {
+    ResourceEntry {
+        kind: ResourceKind::MountPoint,
         quota: MOUNTS,
         amount: 1,
         content: Carrier::Frac(WHOLE, Value::Named(slot.impls.last())),
@@ -74,9 +74,9 @@ pub open spec fn slot_record(slot: MountSlot) -> Auth {
 }
 
 /// Representation invariant on a map of active mount slots and next call generation.
-pub open spec fn mounts_inv(slots: Map<ObjectId, MountSlot>, next: Generation) -> bool {
+pub open spec fn mounts_inv(slots: Map<ResourceId, MountSlot>, next: Generation) -> bool {
     &&& slots.dom().len() <= u64::MAX
-    &&& forall|p: ObjectId| #[trigger] slots.contains_key(p) ==> {
+    &&& forall|p: ResourceId| #[trigger] slots.contains_key(p) ==> {
         let s = slots[p];
         &&& s.impls.len() > 0
         &&& s.impls.len() <= u64::MAX
@@ -85,7 +85,7 @@ pub open spec fn mounts_inv(slots: Map<ObjectId, MountSlot>, next: Generation) -
         &&& (s.faulty ==> s.calls.len() > 0)
         &&& forall|k: int| 0 <= k < s.calls.len() ==> (#[trigger] s.calls[k]) < next
     }
-    &&& forall|p1: ObjectId, p2: ObjectId, k1: int, k2: int|
+    &&& forall|p1: ResourceId, p2: ResourceId, k1: int, k2: int|
         #[trigger] slots.contains_key(p1) && #[trigger] slots.contains_key(p2)
         && p1 != p2
         && 0 <= k1 < slots[p1].calls.len()
@@ -94,27 +94,27 @@ pub open spec fn mounts_inv(slots: Map<ObjectId, MountSlot>, next: Generation) -
 }
 
 /// The mount point whose active calls include generation `g`.
-pub open spec fn call_owner(slots: Map<ObjectId, MountSlot>, g: Generation) -> ObjectId {
-    choose|p: ObjectId| slots.contains_key(p) && slots[p].calls.contains(g)
+pub open spec fn call_owner(slots: Map<ResourceId, MountSlot>, g: Generation) -> ResourceId {
+    choose|p: ResourceId| slots.contains_key(p) && slots[p].calls.contains(g)
 }
 
 /// The covered entries for a single mount point `p` with implementation stack `impls`.
-pub open spec fn slot_covered(p: ObjectId, impls: Seq<u64>) -> Map<(ObjectId, u64), u64> {
+pub open spec fn slot_covered(p: ResourceId, impls: Seq<u64>) -> Map<(ResourceId, u64), u64> {
     if impls.len() <= 1 {
         Map::empty()
     } else {
         Map::new(
             Set::<u64>::range(0, (impls.len() - 1) as u64).map_by(
                 |d: u64| (p, d),
-                |k: (ObjectId, u64)| k.1,
+                |k: (ResourceId, u64)| k.1,
             ),
-            |k: (ObjectId, u64)| impls[k.1 as int],
+            |k: (ResourceId, u64)| impls[k.1 as int],
         )
     }
 }
 
 /// Combined `covered` map across every mount point in `slots`.
-pub open spec fn covered_of_slots(slots: Map<ObjectId, MountSlot>) -> Map<(ObjectId, u64), u64>
+pub open spec fn covered_of_slots(slots: Map<ResourceId, MountSlot>) -> Map<(ResourceId, u64), u64>
     decreases slots.len(),
 {
     if slots.len() == 0 {
@@ -126,23 +126,23 @@ pub open spec fn covered_of_slots(slots: Map<ObjectId, MountSlot>) -> Map<(Objec
 }
 
 /// The ledger [`View`] of a map of active mount slots.
-pub open spec fn abstraction_of(slots: Map<ObjectId, MountSlot>, next: Generation) -> View {
+pub open spec fn abstraction_of(slots: Map<ResourceId, MountSlot>, next: Generation) -> View {
     let loans_dom = Set::<Generation>::range(0, next).filter(
-        |g: Generation| exists|p: ObjectId| slots.contains_key(p) && slots[p].calls.contains(g),
+        |g: Generation| exists|p: ResourceId| slots.contains_key(p) && slots[p].calls.contains(g),
     );
     let frags_dom = loans_dom.map_by(
         |g: Generation| (g, call_owner(slots, g)),
-        |k: (Generation, ObjectId)| k.0,
+        |k: (Generation, ResourceId)| k.0,
     );
     View {
-        resources: Map::new(slots.dom(), |p: ObjectId| slot_record(slots[p])),
+        resources: Map::new(slots.dom(), |p: ResourceId| slot_record(slots[p])),
         fragments: Map::new(
             frags_dom,
-            |k: (Generation, ObjectId)| Fragment {
+            |k: (Generation, ResourceId)| Permission {
                 resource: k.1,
-                access: Access::Share,
+                access: PermissionMode::Share,
                 element: Carrier::Frac(1, Value::Named(slots[k.1].impls.last())),
-                term: Term::Call,
+                term: Lifetime::Call,
                 holder: Holder::Core,
                 generation: k.0,
             },
@@ -153,7 +153,7 @@ pub open spec fn abstraction_of(slots: Map<ObjectId, MountSlot>, next: Generatio
                 let p = call_owner(slots, g);
                 LeaseView {
                     holder: Holder::Core,
-                    term: Term::Call,
+                    term: Lifetime::Call,
                     resources: seq![p],
                     mount: Some(p),
                 }
@@ -172,13 +172,13 @@ pub open spec fn abstraction_of(slots: Map<ObjectId, MountSlot>, next: Generatio
 }
 
 /// Characterizes [`covered_of_slots`] for any map of mount slots whose stacks have length `<= u64::MAX`.
-proof fn lemma_covered_of_slots(slots: Map<ObjectId, MountSlot>)
+proof fn lemma_covered_of_slots(slots: Map<ResourceId, MountSlot>)
     requires
-        forall|p: ObjectId| #[trigger] slots.contains_key(p) ==> slots[p].impls.len() <= u64::MAX,
+        forall|p: ResourceId| #[trigger] slots.contains_key(p) ==> slots[p].impls.len() <= u64::MAX,
     ensures
-        forall|k: (ObjectId, u64)| #[trigger] covered_of_slots(slots).contains_key(k)
+        forall|k: (ResourceId, u64)| #[trigger] covered_of_slots(slots).contains_key(k)
             <==> (slots.contains_key(k.0) && (k.1 as int) < slots[k.0].impls.len() - 1),
-        forall|k: (ObjectId, u64)| #[trigger] covered_of_slots(slots).contains_key(k)
+        forall|k: (ResourceId, u64)| #[trigger] covered_of_slots(slots).contains_key(k)
             ==> covered_of_slots(slots)[k] == slots[k.0].impls[k.1 as int],
     decreases slots.len(),
 {
@@ -187,13 +187,13 @@ proof fn lemma_covered_of_slots(slots: Map<ObjectId, MountSlot>)
     if slots.len() > 0 {
         let p = slots.dom().choose();
         let rest = slots.remove(p);
-        assert forall|q: ObjectId| #[trigger] rest.contains_key(q) implies rest[q].impls.len() <= u64::MAX by {
+        assert forall|q: ResourceId| #[trigger] rest.contains_key(q) implies rest[q].impls.len() <= u64::MAX by {
             assert(slots.contains_key(q));
             assert(rest[q] == slots[q]);
         }
         lemma_covered_of_slots(rest);
         let sc = slot_covered(p, slots[p].impls);
-        assert forall|k: (ObjectId, u64)| #[trigger] sc.contains_key(k)
+        assert forall|k: (ResourceId, u64)| #[trigger] sc.contains_key(k)
             <==> (k.0 == p && (k.1 as int) < slots[p].impls.len() - 1)
         by {
             if slots[p].impls.len() > 1 {
@@ -201,7 +201,7 @@ proof fn lemma_covered_of_slots(slots: Map<ObjectId, MountSlot>)
                 assert(r.contains(k.1) <==> (k.1 as int) < slots[p].impls.len() - 1);
             }
         }
-        assert forall|k: (ObjectId, u64)| #[trigger] covered_of_slots(slots).contains_key(k)
+        assert forall|k: (ResourceId, u64)| #[trigger] covered_of_slots(slots).contains_key(k)
             <==> (slots.contains_key(k.0) && (k.1 as int) < slots[k.0].impls.len() - 1)
         by {
             if k.0 == p {
@@ -217,7 +217,7 @@ proof fn lemma_covered_of_slots(slots: Map<ObjectId, MountSlot>)
                 assert(covered_of_slots(slots).contains_key(k) <==> covered_of_slots(rest).contains_key(k));
             }
         }
-        assert forall|k: (ObjectId, u64)| #[trigger] covered_of_slots(slots).contains_key(k)
+        assert forall|k: (ResourceId, u64)| #[trigger] covered_of_slots(slots).contains_key(k)
             implies covered_of_slots(slots)[k] == slots[k.0].impls[k.1 as int]
         by {
             if k.0 == p {
@@ -233,19 +233,19 @@ proof fn lemma_covered_of_slots(slots: Map<ObjectId, MountSlot>)
 }
 
 /// Characterizes all four maps of [`abstraction_of`] under [`mounts_inv`].
-proof fn lemma_abstraction_of_facts(slots: Map<ObjectId, MountSlot>, next: Generation)
+proof fn lemma_abstraction_of_facts(slots: Map<ResourceId, MountSlot>, next: Generation)
     requires
         mounts_inv(slots, next),
     ensures
         ({
             let m = abstraction_of(slots, next);
-            &&& forall|k: (Generation, ObjectId)| #[trigger] m.fragments.contains_key(k)
+            &&& forall|k: (Generation, ResourceId)| #[trigger] m.fragments.contains_key(k)
                 <==> (slots.contains_key(k.1) && slots[k.1].calls.contains(k.0))
             &&& forall|g: Generation| #[trigger] m.loans.contains_key(g)
-                <==> exists|p: ObjectId| slots.contains_key(p) && slots[p].calls.contains(g)
-            &&& forall|k: (ObjectId, u64)| #[trigger] m.covered.contains_key(k)
+                <==> exists|p: ResourceId| slots.contains_key(p) && slots[p].calls.contains(g)
+            &&& forall|k: (ResourceId, u64)| #[trigger] m.covered.contains_key(k)
                 <==> (slots.contains_key(k.0) && (k.1 as int) < slots[k.0].impls.len() - 1)
-            &&& forall|k: (ObjectId, u64)| #[trigger] m.covered.contains_key(k)
+            &&& forall|k: (ResourceId, u64)| #[trigger] m.covered.contains_key(k)
                 ==> m.covered[k] == slots[k.0].impls[k.1 as int]
         }),
 {
@@ -254,19 +254,19 @@ proof fn lemma_abstraction_of_facts(slots: Map<ObjectId, MountSlot>, next: Gener
     lemma_covered_of_slots(slots);
     let m = abstraction_of(slots, next);
     let loans_dom = Set::<Generation>::range(0, next).filter(
-        |g: Generation| exists|p: ObjectId| slots.contains_key(p) && slots[p].calls.contains(g),
+        |g: Generation| exists|p: ResourceId| slots.contains_key(p) && slots[p].calls.contains(g),
     );
     assert forall|g: Generation| #[trigger] m.loans.contains_key(g)
-        <==> exists|p: ObjectId| slots.contains_key(p) && slots[p].calls.contains(g)
+        <==> exists|p: ResourceId| slots.contains_key(p) && slots[p].calls.contains(g)
     by {
-        if exists|p: ObjectId| slots.contains_key(p) && slots[p].calls.contains(g) {
-            let p = choose|p: ObjectId| slots.contains_key(p) && slots[p].calls.contains(g);
+        if exists|p: ResourceId| slots.contains_key(p) && slots[p].calls.contains(g) {
+            let p = choose|p: ResourceId| slots.contains_key(p) && slots[p].calls.contains(g);
             let i = choose|i: int| 0 <= i < slots[p].calls.len() && slots[p].calls[i] == g;
             assert(slots[p].calls[i] < next);
             assert(loans_dom.contains(g));
         }
     }
-    assert forall|k: (Generation, ObjectId)| #[trigger] m.fragments.contains_key(k)
+    assert forall|k: (Generation, ResourceId)| #[trigger] m.fragments.contains_key(k)
         <==> (slots.contains_key(k.1) && slots[k.1].calls.contains(k.0))
     by {
         if slots.contains_key(k.1) && slots[k.1].calls.contains(k.0) {
@@ -283,7 +283,7 @@ proof fn lemma_abstraction_of_facts(slots: Map<ObjectId, MountSlot>, next: Gener
 }
 
 /// Under [`mounts_inv`], each active call generation belongs to a unique mount point.
-proof fn lemma_call_owner(slots: Map<ObjectId, MountSlot>, next: Generation, p: ObjectId, g: Generation)
+proof fn lemma_call_owner(slots: Map<ResourceId, MountSlot>, next: Generation, p: ResourceId, g: Generation)
     requires
         mounts_inv(slots, next),
         slots.contains_key(p),
@@ -301,7 +301,7 @@ proof fn lemma_call_owner(slots: Map<ObjectId, MountSlot>, next: Generation, p: 
 }
 
 /// Constructive map of unit-share elements for every call in `calls` on mount point `p`.
-spec fn call_parts(p: ObjectId, imp: u64, calls: Seq<Generation>) -> Map<(Generation, ObjectId), Carrier<Value>>
+spec fn call_parts(p: ResourceId, imp: u64, calls: Seq<Generation>) -> Map<(Generation, ResourceId), Carrier<Value>>
     decreases calls.len(),
 {
     if calls.len() == 0 {
@@ -314,12 +314,12 @@ spec fn call_parts(p: ObjectId, imp: u64, calls: Seq<Generation>) -> Map<(Genera
     }
 }
 
-proof fn lemma_call_parts_dom(p: ObjectId, imp: u64, calls: Seq<Generation>)
+proof fn lemma_call_parts_dom(p: ResourceId, imp: u64, calls: Seq<Generation>)
     ensures
-        forall|k: (Generation, ObjectId)|
+        forall|k: (Generation, ResourceId)|
             #[trigger] call_parts(p, imp, calls).contains_key(k)
                 <==> (k.1 == p && calls.contains(k.0)),
-        forall|k: (Generation, ObjectId)|
+        forall|k: (Generation, ResourceId)|
             #[trigger] call_parts(p, imp, calls).contains_key(k)
                 ==> call_parts(p, imp, calls)[k] == Carrier::Frac(1, Value::Named(imp)),
     decreases calls.len(),
@@ -328,7 +328,7 @@ proof fn lemma_call_parts_dom(p: ObjectId, imp: u64, calls: Seq<Generation>)
         let pre = calls.drop_last();
         let g = calls.last();
         lemma_call_parts_dom(p, imp, pre);
-        assert forall|k: (Generation, ObjectId)|
+        assert forall|k: (Generation, ResourceId)|
             #[trigger] call_parts(p, imp, calls).contains_key(k)
                 <==> (k.1 == p && calls.contains(k.0))
         by {
@@ -354,7 +354,7 @@ proof fn lemma_call_parts_dom(p: ObjectId, imp: u64, calls: Seq<Generation>)
     }
 }
 
-proof fn lemma_call_parts_sum(p: ObjectId, imp: u64, calls: Seq<Generation>)
+proof fn lemma_call_parts_sum(p: ResourceId, imp: u64, calls: Seq<Generation>)
     requires
         calls.no_duplicates(),
         calls.len() <= u64::MAX,
@@ -367,7 +367,7 @@ proof fn lemma_call_parts_sum(p: ObjectId, imp: u64, calls: Seq<Generation>)
     decreases calls.len(),
 {
     if calls.len() == 0 {
-        lemma_combine_empty::<(Generation, ObjectId), Carrier<Value>>();
+        lemma_combine_empty::<(Generation, ResourceId), Carrier<Value>>();
     } else {
         let pre = calls.drop_last();
         let g = calls.last();
@@ -396,25 +396,25 @@ proof fn lemma_call_parts_sum(p: ObjectId, imp: u64, calls: Seq<Generation>)
     }
 }
 
-/// Combining `n` unit draws over any finite set of `ObjectId`s yields `drawn_element(n)`.
-proof fn lemma_unit_draws_sum(dom: Set<ObjectId>)
+/// Combining `n` unit draws over any finite set of `ResourceId`s yields `drawn_element(n)`.
+proof fn lemma_unit_draws_sum(dom: Set<ResourceId>)
     requires
         dom.len() <= u64::MAX,
     ensures
-        big_op(Map::new(dom, |_r: ObjectId| Carrier::<()>::Frac(1, ())))
+        big_op(Map::new(dom, |_r: ResourceId| Carrier::<()>::Frac(1, ())))
             == drawn_element(dom.len() as u64),
     decreases dom.len(),
 {
-    let m = Map::new(dom, |_r: ObjectId| Carrier::<()>::Frac(1, ()));
+    let m = Map::new(dom, |_r: ResourceId| Carrier::<()>::Frac(1, ()));
     if dom.len() == 0 {
-        assert(m =~= Map::<ObjectId, Carrier<()>>::empty());
-        lemma_combine_empty::<ObjectId, Carrier<()>>();
+        assert(m =~= Map::<ResourceId, Carrier<()>>::empty());
+        lemma_combine_empty::<ResourceId, Carrier<()>>();
     } else {
         let r = dom.choose();
         let rest = dom.remove(r);
         assert(rest.len() == dom.len() - 1);
         lemma_unit_draws_sum(rest);
-        let m_rest = Map::new(rest, |_x: ObjectId| Carrier::<()>::Frac(1, ()));
+        let m_rest = Map::new(rest, |_x: ResourceId| Carrier::<()>::Frac(1, ()));
         assert(!m_rest.contains_key(r));
         assert(m =~= m_rest.insert(r, Carrier::<()>::Frac(1, ())));
         lemma_combine_insert(m_rest, r, Carrier::<()>::Frac(1, ()));
@@ -422,7 +422,7 @@ proof fn lemma_unit_draws_sum(dom: Set<ObjectId>)
 }
 
 /// [`mounts_inv`] implies the ledger invariant [`inv`] of [`abstraction_of`].
-pub proof fn lemma_abstraction_of_inv(slots: Map<ObjectId, MountSlot>, next: Generation)
+pub proof fn lemma_abstraction_of_inv(slots: Map<ResourceId, MountSlot>, next: Generation)
     requires
         mounts_inv(slots, next),
     ensures
@@ -430,12 +430,12 @@ pub proof fn lemma_abstraction_of_inv(slots: Map<ObjectId, MountSlot>, next: Gen
 {
     lemma_abstraction_of_facts(slots, next);
     let m = abstraction_of(slots, next);
-    assert forall|p: ObjectId| #[trigger] m.resources.contains_key(p) implies record_valid(m, p) by {
+    assert forall|p: ResourceId| #[trigger] m.resources.contains_key(p) implies record_valid(m, p) by {
         let s = slots[p];
         let parts = content_parts(m.fragments, p);
         let cp = call_parts(p, s.impls.last(), s.calls);
         lemma_call_parts_dom(p, s.impls.last(), s.calls);
-        assert forall|k: (Generation, ObjectId)|
+        assert forall|k: (Generation, ResourceId)|
             parts.contains_key(k) <==> #[trigger] cp.contains_key(k)
         by {
             if parts.contains_key(k) {
@@ -448,10 +448,10 @@ pub proof fn lemma_abstraction_of_inv(slots: Map<ObjectId, MountSlot>, next: Gen
                 assert(k.1 == p && s.calls.contains(k.0));
                 assert(m.fragments.contains_key(k));
                 assert(m.fragments[k].resource == p);
-                assert(m.fragments[k].access == Access::Share);
+                assert(m.fragments[k].access == PermissionMode::Share);
             }
         }
-        assert forall|k: (Generation, ObjectId)| #[trigger] parts.contains_key(k)
+        assert forall|k: (Generation, ResourceId)| #[trigger] parts.contains_key(k)
             implies parts[k] == cp[k]
         by {
             assert(cp.contains_key(k));
@@ -465,7 +465,7 @@ pub proof fn lemma_abstraction_of_inv(slots: Map<ObjectId, MountSlot>, next: Gen
             assert((i as int) < s.impls.len() - 1);
         }
     }
-    assert forall|k: (Generation, ObjectId)| #[trigger] m.fragments.contains_key(k)
+    assert forall|k: (Generation, ResourceId)| #[trigger] m.fragments.contains_key(k)
         implies fragment_valid(m, k)
     by {
         assert(slots.contains_key(k.1) && slots[k.1].calls.contains(k.0));
@@ -485,7 +485,7 @@ pub proof fn lemma_abstraction_of_inv(slots: Map<ObjectId, MountSlot>, next: Gen
     }
     assert forall|q: QuotaId| #[trigger] m.quotas.contains_key(q) implies quota_valid(m, q) by {
         assert(q == MOUNTS);
-        assert(draws(m.resources, MOUNTS) =~= Map::new(slots.dom(), |_r: ObjectId| Carrier::<()>::Frac(1, ())));
+        assert(draws(m.resources, MOUNTS) =~= Map::new(slots.dom(), |_r: ResourceId| Carrier::<()>::Frac(1, ())));
         lemma_unit_draws_sum(slots.dom());
     }
 }
@@ -496,9 +496,9 @@ pub proof fn lemma_abstraction_of_inv(slots: Map<ObjectId, MountSlot>, next: Gen
 
 /// Adding a brand-new mount point with one implementation refines `Draw` followed by `Mount`.
 pub proof fn lemma_register_new_reachable(
-    slots: Map<ObjectId, MountSlot>,
+    slots: Map<ResourceId, MountSlot>,
     next: Generation,
-    p: ObjectId,
+    p: ResourceId,
     imp: u64,
 )
     requires
@@ -525,9 +525,9 @@ pub proof fn lemma_register_new_reachable(
     assert(mounts_inv(post_slots, next));
     lemma_abstraction_of_facts(slots, next);
     lemma_abstraction_of_facts(post_slots, next);
-    let mid = draw(pre, MOUNTS, p, ObjectType::MountPoint, 1);
+    let mid = draw(pre, MOUNTS, p, ResourceKind::MountPoint, 1);
     assert(can_draw(pre, MOUNTS, p, 1));
-    lemma_next_draw(pre, MOUNTS, p, ObjectType::MountPoint, 1);
+    lemma_next_draw(pre, MOUNTS, p, ResourceKind::MountPoint, 1);
     lemma_reachable_next(pre, mid);
 
     let after = mount(mid, p, imp);
@@ -541,12 +541,12 @@ pub proof fn lemma_register_new_reachable(
     assert(after.loans =~= post.loans) by {
         assert forall|g: Generation| after.loans.contains_key(g) <==> #[trigger] post.loans.contains_key(g) by {
             if after.loans.contains_key(g) {
-                let q = choose|q: ObjectId| slots.contains_key(q) && slots[q].calls.contains(g);
+                let q = choose|q: ResourceId| slots.contains_key(q) && slots[q].calls.contains(g);
                 assert(q != p);
                 assert(post_slots.contains_key(q) && post_slots[q].calls.contains(g));
             }
             if post.loans.contains_key(g) {
-                let q = choose|q: ObjectId| post_slots.contains_key(q) && post_slots[q].calls.contains(g);
+                let q = choose|q: ResourceId| post_slots.contains_key(q) && post_slots[q].calls.contains(g);
                 assert(q != p);
                 assert(slots.contains_key(q) && slots[q].calls.contains(g));
             }
@@ -562,12 +562,12 @@ pub proof fn lemma_register_new_reachable(
     }
     assert(after.quotas =~= post.quotas);
     assert(after.covered =~= post.covered) by {
-        assert forall|k: (ObjectId, u64)|
+        assert forall|k: (ResourceId, u64)|
             after.covered.contains_key(k) <==> #[trigger] post.covered.contains_key(k)
         by {
             assert(after.covered.contains_key(k) <==> pre.covered.contains_key(k));
         }
-        assert forall|k: (ObjectId, u64)| #[trigger] post.covered.contains_key(k)
+        assert forall|k: (ResourceId, u64)| #[trigger] post.covered.contains_key(k)
             implies after.covered[k] == post.covered[k]
         by {
             assert(pre.covered.contains_key(k));
@@ -579,9 +579,9 @@ pub proof fn lemma_register_new_reachable(
 
 /// Pushing an implementation onto an existing idle mount point refines `Mount`.
 pub proof fn lemma_register_existing_reachable(
-    slots: Map<ObjectId, MountSlot>,
+    slots: Map<ResourceId, MountSlot>,
     next: Generation,
-    p: ObjectId,
+    p: ResourceId,
     imp: u64,
 )
     requires
@@ -617,7 +617,7 @@ pub proof fn lemma_register_existing_reachable(
     let post = abstraction_of(post_slots, next);
     assert(after.resources =~= post.resources);
     assert(after.fragments =~= post.fragments) by {
-        assert forall|k: (Generation, ObjectId)|
+        assert forall|k: (Generation, ResourceId)|
             after.fragments.contains_key(k) <==> #[trigger] post.fragments.contains_key(k)
         by {
             if k.1 == p {
@@ -625,7 +625,7 @@ pub proof fn lemma_register_existing_reachable(
                 assert(!post_slots[p].calls.contains(k.0));
             }
         }
-        assert forall|k: (Generation, ObjectId)| #[trigger] after.fragments.contains_key(k)
+        assert forall|k: (Generation, ResourceId)| #[trigger] after.fragments.contains_key(k)
             implies after.fragments[k] == post.fragments[k]
         by {
             assert(k.1 != p);
@@ -634,12 +634,12 @@ pub proof fn lemma_register_existing_reachable(
     assert(after.loans =~= post.loans) by {
         assert forall|g: Generation| after.loans.contains_key(g) <==> #[trigger] post.loans.contains_key(g) by {
             if after.loans.contains_key(g) {
-                let q = choose|q: ObjectId| slots.contains_key(q) && slots[q].calls.contains(g);
+                let q = choose|q: ResourceId| slots.contains_key(q) && slots[q].calls.contains(g);
                 assert(q != p);
                 assert(post_slots.contains_key(q) && post_slots[q].calls.contains(g));
             }
             if post.loans.contains_key(g) {
-                let q = choose|q: ObjectId| post_slots.contains_key(q) && post_slots[q].calls.contains(g);
+                let q = choose|q: ResourceId| post_slots.contains_key(q) && post_slots[q].calls.contains(g);
                 assert(q != p);
                 assert(slots.contains_key(q) && slots[q].calls.contains(g));
             }
@@ -655,14 +655,14 @@ pub proof fn lemma_register_existing_reachable(
     assert(after.quotas =~= post.quotas);
     assert(after.covered =~= post.covered) by {
         let old_depth = (slots[p].impls.len() - 1) as u64;
-        assert forall|k: (ObjectId, u64)|
+        assert forall|k: (ResourceId, u64)|
             after.covered.contains_key(k) <==> #[trigger] post.covered.contains_key(k)
         by {
             if k.0 == p {
                 assert((k.1 as int) < slots[p].impls.len() <==> ((k.1 as int) < old_depth || k.1 == old_depth));
             }
         }
-        assert forall|k: (ObjectId, u64)| #[trigger] after.covered.contains_key(k)
+        assert forall|k: (ResourceId, u64)| #[trigger] after.covered.contains_key(k)
             implies after.covered[k] == post.covered[k]
         by {
             assert(post.covered.contains_key(k));
@@ -686,9 +686,9 @@ pub proof fn lemma_register_existing_reachable(
 /// Unregistering the top implementation of an idle mount point with covered implementations
 /// refines `Unmount`.
 pub proof fn lemma_unregister_pop_reachable(
-    slots: Map<ObjectId, MountSlot>,
+    slots: Map<ResourceId, MountSlot>,
     next: Generation,
-    p: ObjectId,
+    p: ResourceId,
 )
     requires
         mounts_inv(slots, next),
@@ -727,7 +727,7 @@ pub proof fn lemma_unregister_pop_reachable(
         assert(slots[p].impls.drop_last().last() == slots[p].impls[below as int]);
     }
     assert(after.fragments =~= post.fragments) by {
-        assert forall|k: (Generation, ObjectId)|
+        assert forall|k: (Generation, ResourceId)|
             after.fragments.contains_key(k) <==> #[trigger] post.fragments.contains_key(k)
         by {
             if k.1 == p {
@@ -735,7 +735,7 @@ pub proof fn lemma_unregister_pop_reachable(
                 assert(!post_slots[p].calls.contains(k.0));
             }
         }
-        assert forall|k: (Generation, ObjectId)| #[trigger] after.fragments.contains_key(k)
+        assert forall|k: (Generation, ResourceId)| #[trigger] after.fragments.contains_key(k)
             implies after.fragments[k] == post.fragments[k]
         by {
             assert(k.1 != p);
@@ -744,12 +744,12 @@ pub proof fn lemma_unregister_pop_reachable(
     assert(after.loans =~= post.loans) by {
         assert forall|g: Generation| after.loans.contains_key(g) <==> #[trigger] post.loans.contains_key(g) by {
             if after.loans.contains_key(g) {
-                let q = choose|q: ObjectId| slots.contains_key(q) && slots[q].calls.contains(g);
+                let q = choose|q: ResourceId| slots.contains_key(q) && slots[q].calls.contains(g);
                 assert(q != p);
                 assert(post_slots.contains_key(q) && post_slots[q].calls.contains(g));
             }
             if post.loans.contains_key(g) {
-                let q = choose|q: ObjectId| post_slots.contains_key(q) && post_slots[q].calls.contains(g);
+                let q = choose|q: ResourceId| post_slots.contains_key(q) && post_slots[q].calls.contains(g);
                 assert(q != p);
                 assert(slots.contains_key(q) && slots[q].calls.contains(g));
             }
@@ -765,7 +765,7 @@ pub proof fn lemma_unregister_pop_reachable(
     assert(after.quotas =~= post.quotas);
     assert(after.covered =~= post.covered) by {
         let below = (slots[p].impls.len() - 2) as u64;
-        assert forall|k: (ObjectId, u64)|
+        assert forall|k: (ResourceId, u64)|
             after.covered.contains_key(k) <==> #[trigger] post.covered.contains_key(k)
         by {
             if k.0 == p {
@@ -773,7 +773,7 @@ pub proof fn lemma_unregister_pop_reachable(
                     <==> (k.1 as int) < slots[p].impls.len() - 2);
             }
         }
-        assert forall|k: (ObjectId, u64)| #[trigger] after.covered.contains_key(k)
+        assert forall|k: (ResourceId, u64)| #[trigger] after.covered.contains_key(k)
             implies after.covered[k] == post.covered[k]
         by {
             assert(post.covered.contains_key(k));
@@ -791,9 +791,9 @@ pub proof fn lemma_unregister_pop_reachable(
 /// Unregistering the sole implementation of an idle mount point refines `Unmount` followed by
 /// `Free`.
 pub proof fn lemma_unregister_remove_reachable(
-    slots: Map<ObjectId, MountSlot>,
+    slots: Map<ResourceId, MountSlot>,
     next: Generation,
-    p: ObjectId,
+    p: ResourceId,
 )
     requires
         mounts_inv(slots, next),
@@ -827,7 +827,7 @@ pub proof fn lemma_unregister_remove_reachable(
     let post = abstraction_of(post_slots, next);
     assert(after.resources =~= post.resources);
     assert(after.fragments =~= post.fragments) by {
-        assert forall|k: (Generation, ObjectId)|
+        assert forall|k: (Generation, ResourceId)|
             after.fragments.contains_key(k) <==> #[trigger] post.fragments.contains_key(k)
         by {
             if k.1 == p {
@@ -838,12 +838,12 @@ pub proof fn lemma_unregister_remove_reachable(
     assert(after.loans =~= post.loans) by {
         assert forall|g: Generation| after.loans.contains_key(g) <==> #[trigger] post.loans.contains_key(g) by {
             if after.loans.contains_key(g) {
-                let q = choose|q: ObjectId| slots.contains_key(q) && slots[q].calls.contains(g);
+                let q = choose|q: ResourceId| slots.contains_key(q) && slots[q].calls.contains(g);
                 assert(q != p);
                 assert(post_slots.contains_key(q) && post_slots[q].calls.contains(g));
             }
             if post.loans.contains_key(g) {
-                let q = choose|q: ObjectId| post_slots.contains_key(q) && post_slots[q].calls.contains(g);
+                let q = choose|q: ResourceId| post_slots.contains_key(q) && post_slots[q].calls.contains(g);
                 assert(q != p);
                 assert(slots.contains_key(q) && slots[q].calls.contains(g));
             }
@@ -858,7 +858,7 @@ pub proof fn lemma_unregister_remove_reachable(
     }
     assert(after.quotas =~= post.quotas);
     assert(after.covered =~= post.covered) by {
-        assert forall|k: (ObjectId, u64)|
+        assert forall|k: (ResourceId, u64)|
             after.covered.contains_key(k) <==> #[trigger] post.covered.contains_key(k)
         by {
             if k.0 == p {
@@ -870,11 +870,11 @@ pub proof fn lemma_unregister_remove_reachable(
     lemma_reachable_trans(pre, mid, post);
 }
 
-/// Entering a call on a non-faulty mount point refines `Lend` of a unit share (`Term::Call`).
+/// Entering a call on a non-faulty mount point refines `Lend` of a unit share (`Lifetime::Call`).
 pub proof fn lemma_enter_call_reachable(
-    slots: Map<ObjectId, MountSlot>,
+    slots: Map<ResourceId, MountSlot>,
     next: Generation,
-    p: ObjectId,
+    p: ResourceId,
 )
     requires
         mounts_inv(slots, next),
@@ -914,7 +914,7 @@ pub proof fn lemma_enter_call_reachable(
         }
     }
     assert(mounts_inv(post_slots, post_next)) by {
-        assert forall|p1: ObjectId, p2: ObjectId, k1: int, k2: int|
+        assert forall|p1: ResourceId, p2: ResourceId, k1: int, k2: int|
             #[trigger] post_slots.contains_key(p1) && #[trigger] post_slots.contains_key(p2)
             && p1 != p2
             && 0 <= k1 < post_slots[p1].calls.len()
@@ -931,30 +931,30 @@ pub proof fn lemma_enter_call_reachable(
 
     lemma_abstraction_of_facts(slots, next);
     lemma_abstraction_of_facts(post_slots, post_next);
-    let items = seq![(p, Access::Share)];
-    assert(items.last() == (p, Access::Share));
+    let items = seq![(p, PermissionMode::Share)];
+    assert(items.last() == (p, PermissionMode::Share));
     assert(item_resources(items) =~= seq![p]);
-    assert(items.drop_last() =~= Seq::<(ObjectId, Access)>::empty());
-    assert(mount_items(pre, Seq::<(ObjectId, Access)>::empty()) == 0);
-    assert(pre.resources.contains_key(p) && pre.resources[p].kind == ObjectType::MountPoint);
+    assert(items.drop_last() =~= Seq::<(ResourceId, PermissionMode)>::empty());
+    assert(mount_items(pre, Seq::<(ResourceId, PermissionMode)>::empty()) == 0);
+    assert(pre.resources.contains_key(p) && pre.resources[p].kind == ResourceKind::MountPoint);
     assert(mount_items(pre, items) == 1);
     assert(can_lend(pre, 1, items));
-    let m1 = open(pre, Holder::Core, Term::Call);
-    assert(lend_items(m1, next, 1, Seq::<(ObjectId, Access)>::empty()) == m1);
-    let after = lend(pre, Holder::Core, Term::Call, 1, items);
-    assert(after == lend_one(m1, next, 1, p, Access::Share));
-    lemma_next_lend(pre, Holder::Core, Term::Call, 1, items);
+    let m1 = open(pre, Holder::Core, Lifetime::Call);
+    assert(lend_items(m1, next, 1, Seq::<(ResourceId, PermissionMode)>::empty()) == m1);
+    let after = lend(pre, Holder::Core, Lifetime::Call, 1, items);
+    assert(after == lend_one(m1, next, 1, p, PermissionMode::Share));
+    lemma_next_lend(pre, Holder::Core, Lifetime::Call, 1, items);
     lemma_reachable_next(pre, after);
 
     let post = abstraction_of(post_slots, post_next);
     assert(after.resources =~= post.resources) by {
         assert(m1.resources[p] == pre.resources[p]);
-        assert(after.resources[p] == lend_record(pre.resources[p], Access::Share, 1, next));
+        assert(after.resources[p] == lend_record(pre.resources[p], PermissionMode::Share, 1, next));
         assert(Carrier::op(Carrier::Frac(1, Value::Named(slots[p].impls.last())), pre.resources[p].lent)
             == post.resources[p].lent);
     }
     assert(after.fragments =~= post.fragments) by {
-        assert forall|k: (Generation, ObjectId)|
+        assert forall|k: (Generation, ResourceId)|
             after.fragments.contains_key(k) <==> #[trigger] post.fragments.contains_key(k)
         by {
             if k == (next, p) {
@@ -980,7 +980,7 @@ pub proof fn lemma_enter_call_reachable(
                 assert(post_slots.contains_key(p) && post_slots[p].calls.contains(next));
             } else {
                 if after.loans.contains_key(g) {
-                    let q = choose|q: ObjectId| slots.contains_key(q) && slots[q].calls.contains(g);
+                    let q = choose|q: ResourceId| slots.contains_key(q) && slots[q].calls.contains(g);
                     if q == p {
                         let i = choose|i: int| 0 <= i < slots[p].calls.len() && slots[p].calls[i] == g;
                         assert(new_calls[i] == g);
@@ -988,7 +988,7 @@ pub proof fn lemma_enter_call_reachable(
                     assert(post_slots.contains_key(q) && post_slots[q].calls.contains(g));
                 }
                 if post.loans.contains_key(g) {
-                    let q = choose|q: ObjectId| post_slots.contains_key(q) && post_slots[q].calls.contains(g);
+                    let q = choose|q: ResourceId| post_slots.contains_key(q) && post_slots[q].calls.contains(g);
                     if q == p {
                         let i = choose|i: int| 0 <= i < new_calls.len() && new_calls[i] == g;
                         assert(i < slots[p].calls.len());
@@ -1017,13 +1017,13 @@ pub proof fn lemma_enter_call_reachable(
     assert(after.quotas =~= post.quotas);
     assert(after.covered =~= post.covered) by {
         assert(after.covered == pre.covered);
-        assert forall|k: (ObjectId, u64)| #[trigger] pre.covered.contains_key(k)
+        assert forall|k: (ResourceId, u64)| #[trigger] pre.covered.contains_key(k)
             implies post.covered.contains_key(k)
         by {
             assert(post_slots.contains_key(k.0));
             assert(post_slots[k.0].impls == slots[k.0].impls);
         }
-        assert forall|k: (ObjectId, u64)| #[trigger] post.covered.contains_key(k)
+        assert forall|k: (ResourceId, u64)| #[trigger] post.covered.contains_key(k)
             implies pre.covered.contains_key(k) && pre.covered[k] == post.covered[k]
         by {
             assert(slots.contains_key(k.0));
@@ -1037,9 +1037,9 @@ pub proof fn lemma_enter_call_reachable(
 /// Helper: ending loan `g = slots[p].calls.last()` via `Return` (`!expired`) or `Expire`
 /// (`expired`) is a single ledger step and updates `lent`, `fragments`, `loans`, and `revert`.
 proof fn lemma_end_call_step(
-    slots: Map<ObjectId, MountSlot>,
+    slots: Map<ResourceId, MountSlot>,
     next: Generation,
-    p: ObjectId,
+    p: ResourceId,
     expired: bool,
 )
     requires
@@ -1058,7 +1058,7 @@ proof fn lemma_end_call_step(
                 Carrier::Frac(rest_calls.len() as u64, Value::Named(slots[p].impls.last()))
             };
             let after_close = View {
-                resources: pre.resources.insert(p, Auth { lent: new_lent, ..pre.resources[p] }),
+                resources: pre.resources.insert(p, ResourceEntry { lent: new_lent, ..pre.resources[p] }),
                 fragments: pre.fragments.remove((g, p)),
                 loans: pre.loans.remove(g),
                 ..pre
@@ -1076,7 +1076,7 @@ proof fn lemma_end_call_step(
     assert(pre.loans.contains_key(g));
     assert(pre.loans[g] == LeaseView {
         holder: Holder::Core,
-        term: Term::Call,
+        term: Lifetime::Call,
         resources: seq![p],
         mount: Some(p),
     });
@@ -1086,7 +1086,7 @@ proof fn lemma_end_call_step(
         lemma_next_return(pre, g);
     }
     let e1 = end_one(pre, g, expired, Map::empty());
-    assert(pre.loans[g].resources.drop_last() =~= Seq::<ObjectId>::empty());
+    assert(pre.loans[g].resources.drop_last() =~= Seq::<ResourceId>::empty());
     assert(e1.loans.contains_key(g) && e1.loans[g].resources.len() == 0);
     assert(end_all(e1, g, expired, Map::empty()) == e1);
     assert(end_all(pre, g, expired, Map::empty()) == e1);
@@ -1099,9 +1099,9 @@ proof fn lemma_end_call_step(
     };
     assert(frame(pre.resources[p].lent, Carrier::Frac(1, Value::Named(slots[p].impls.last()))) == new_lent);
     assert(end_record(pre.resources[p], pre.fragments[(g, p)], expired, Map::empty())
-        == Auth { lent: new_lent, ..pre.resources[p] });
+        == ResourceEntry { lent: new_lent, ..pre.resources[p] });
     let after_close = View {
-        resources: pre.resources.insert(p, Auth { lent: new_lent, ..pre.resources[p] }),
+        resources: pre.resources.insert(p, ResourceEntry { lent: new_lent, ..pre.resources[p] }),
         fragments: pre.fragments.remove((g, p)),
         loans: pre.loans.remove(g),
         ..pre
@@ -1115,20 +1115,20 @@ proof fn lemma_end_call_step(
 /// Helper: removing `g = slots[p].calls.last()` from `slots[p].calls` preserves `mounts_inv` and
 /// yields the exact expected `fragments` and `loans` maps.
 proof fn lemma_end_call_fragments_loans(
-    slots: Map<ObjectId, MountSlot>,
-    post_slots: Map<ObjectId, MountSlot>,
+    slots: Map<ResourceId, MountSlot>,
+    post_slots: Map<ResourceId, MountSlot>,
     next: Generation,
-    p: ObjectId,
+    p: ResourceId,
 )
     requires
         mounts_inv(slots, next),
         mounts_inv(post_slots, next),
         slots.contains_key(p),
         slots[p].calls.len() > 0,
-        forall|q: ObjectId| q != p ==> (
+        forall|q: ResourceId| q != p ==> (
             post_slots.contains_key(q) <==> slots.contains_key(q)
         ),
-        forall|q: ObjectId| q != p && slots.contains_key(q) ==> post_slots[q] == slots[q],
+        forall|q: ResourceId| q != p && slots.contains_key(q) ==> post_slots[q] == slots[q],
         post_slots.contains_key(p) ==> {
             &&& post_slots[p].calls == slots[p].calls.drop_last()
             &&& (post_slots[p].calls.len() > 0 ==> post_slots[p].impls.last() == slots[p].impls.last())
@@ -1155,7 +1155,7 @@ proof fn lemma_end_call_fragments_loans(
             assert(slots[p].calls[i] == slots[p].calls[slots[p].calls.len() - 1]);
         }
     }
-    assert forall|k: (Generation, ObjectId)|
+    assert forall|k: (Generation, ResourceId)|
         pre.fragments.remove((g, p)).contains_key(k) <==> #[trigger] post.fragments.contains_key(k)
     by {
         if k.1 == p {
@@ -1176,7 +1176,7 @@ proof fn lemma_end_call_fragments_loans(
             }
         }
     }
-    assert forall|k: (Generation, ObjectId)| #[trigger] post.fragments.contains_key(k)
+    assert forall|k: (Generation, ResourceId)| #[trigger] post.fragments.contains_key(k)
         implies pre.fragments.remove((g, p))[k] == post.fragments[k]
     by {
         if k.1 == p {
@@ -1235,9 +1235,9 @@ proof fn lemma_end_call_fragments_loans(
 /// Ending a call without triggering fallback (either siblings remain active, or the call returned
 /// cleanly on a non-faulty mount point) refines `Return` or `Expire`.
 pub proof fn lemma_end_call_keep_reachable(
-    slots: Map<ObjectId, MountSlot>,
+    slots: Map<ResourceId, MountSlot>,
     next: Generation,
-    p: ObjectId,
+    p: ResourceId,
     expired: bool,
 )
     requires
@@ -1283,7 +1283,7 @@ pub proof fn lemma_end_call_keep_reachable(
         assert forall|k: int| 0 <= k < rest.len() implies rest[k] < next by {
             assert(rest[k] == slots[p].calls[k]);
         }
-        assert forall|p1: ObjectId, p2: ObjectId, k1: int, k2: int|
+        assert forall|p1: ResourceId, p2: ResourceId, k1: int, k2: int|
             #[trigger] post_slots.contains_key(p1) && #[trigger] post_slots.contains_key(p2)
             && p1 != p2
             && 0 <= k1 < post_slots[p1].calls.len()
@@ -1311,13 +1311,13 @@ pub proof fn lemma_end_call_keep_reachable(
     assert(after.quotas =~= post.quotas);
     assert(after.covered =~= post.covered) by {
         assert(after.covered == pre.covered);
-        assert forall|k: (ObjectId, u64)| #[trigger] pre.covered.contains_key(k)
+        assert forall|k: (ResourceId, u64)| #[trigger] pre.covered.contains_key(k)
             implies post.covered.contains_key(k)
         by {
             assert(post_slots.contains_key(k.0));
             assert(post_slots[k.0].impls == slots[k.0].impls);
         }
-        assert forall|k: (ObjectId, u64)| #[trigger] post.covered.contains_key(k)
+        assert forall|k: (ResourceId, u64)| #[trigger] post.covered.contains_key(k)
             implies pre.covered.contains_key(k) && pre.covered[k] == post.covered[k]
         by {
             assert(slots.contains_key(k.0));
@@ -1332,9 +1332,9 @@ pub proof fn lemma_end_call_keep_reachable(
 /// Ending the last active call on a faulty (or expiring) mount point that covers a fallback
 /// implementation refines `Return` or `Expire` (whose `revert` performs the automatic unmount).
 pub proof fn lemma_end_call_pop_reachable(
-    slots: Map<ObjectId, MountSlot>,
+    slots: Map<ResourceId, MountSlot>,
     next: Generation,
-    p: ObjectId,
+    p: ResourceId,
     expired: bool,
 )
     requires
@@ -1385,7 +1385,7 @@ pub proof fn lemma_end_call_pop_reachable(
     assert(after.loans =~= post.loans);
     assert(after.quotas =~= post.quotas);
     assert(after.covered =~= post.covered) by {
-        assert forall|k: (ObjectId, u64)|
+        assert forall|k: (ResourceId, u64)|
             after.covered.contains_key(k) <==> #[trigger] post.covered.contains_key(k)
         by {
             if k.0 == p {
@@ -1393,7 +1393,7 @@ pub proof fn lemma_end_call_pop_reachable(
                     <==> (k.1 as int) < slots[p].impls.len() - 2);
             }
         }
-        assert forall|k: (ObjectId, u64)| #[trigger] after.covered.contains_key(k)
+        assert forall|k: (ResourceId, u64)| #[trigger] after.covered.contains_key(k)
             implies after.covered[k] == post.covered[k]
         by {
             assert(post.covered.contains_key(k));
@@ -1412,9 +1412,9 @@ pub proof fn lemma_end_call_pop_reachable(
 /// Ending the last active call on a faulty (or expiring) uncovered mount point refines
 /// `Return`/`Expire` (which unmounts the sole implementation) followed by `Free`.
 pub proof fn lemma_end_call_remove_reachable(
-    slots: Map<ObjectId, MountSlot>,
+    slots: Map<ResourceId, MountSlot>,
     next: Generation,
-    p: ObjectId,
+    p: ResourceId,
     expired: bool,
 )
     requires
@@ -1456,7 +1456,7 @@ pub proof fn lemma_end_call_remove_reachable(
     assert(after.loans =~= post.loans);
     assert(after.quotas =~= post.quotas);
     assert(after.covered =~= post.covered) by {
-        assert forall|k: (ObjectId, u64)|
+        assert forall|k: (ResourceId, u64)|
             after.covered.contains_key(k) <==> #[trigger] post.covered.contains_key(k)
         by {
             if k.0 == p {
@@ -1482,7 +1482,7 @@ pub(super) open spec fn entry_slot<I>(e: PathEntry<I>) -> MountSlot {
 }
 
 /// Mount slots collected from one interface's path entries.
-pub(super) open spec fn slots_of_paths<I>(paths: Seq<PathEntry<I>>) -> Map<ObjectId, MountSlot>
+pub(super) open spec fn slots_of_paths<I>(paths: Seq<PathEntry<I>>) -> Map<ResourceId, MountSlot>
     decreases paths.len(),
 {
     if paths.len() == 0 {
@@ -1494,7 +1494,7 @@ pub(super) open spec fn slots_of_paths<I>(paths: Seq<PathEntry<I>>) -> Map<Objec
 }
 
 /// Mount slots collected from a prefix of `Registry::table`.
-pub(super) open spec fn slots_of_table<I>(table: Seq<InterfaceEntry<I>>) -> Map<ObjectId, MountSlot>
+pub(super) open spec fn slots_of_table<I>(table: Seq<InterfaceEntry<I>>) -> Map<ResourceId, MountSlot>
     decreases table.len(),
 {
     if table.len() == 0 {
@@ -1510,7 +1510,7 @@ proof fn lemma_slots_of_paths_membership<I>(paths: Seq<PathEntry<I>>)
             0 <= j1 < paths.len() && 0 <= j2 < paths.len() && j1 != j2
             ==> (#[trigger] paths[j1]).point@ != (#[trigger] paths[j2]).point@,
     ensures
-        forall|p: ObjectId| #[trigger] slots_of_paths(paths).contains_key(p)
+        forall|p: ResourceId| #[trigger] slots_of_paths(paths).contains_key(p)
             <==> exists|j: int| 0 <= j < paths.len() && paths[j].point@ == p,
         forall|j: int| 0 <= j < paths.len() ==> {
             let p = (#[trigger] paths[j]).point@;
@@ -1530,7 +1530,7 @@ proof fn lemma_slots_of_paths_membership<I>(paths: Seq<PathEntry<I>>)
             assert(pre[j2] == paths[j2]);
         }
         lemma_slots_of_paths_membership(pre);
-        assert forall|p: ObjectId| #[trigger] slots_of_paths(paths).contains_key(p)
+        assert forall|p: ResourceId| #[trigger] slots_of_paths(paths).contains_key(p)
             <==> exists|j: int| 0 <= j < paths.len() && paths[j].point@ == p
         by {
             if slots_of_paths(paths).contains_key(p) {
@@ -1579,7 +1579,7 @@ proof fn lemma_slots_of_table_membership<I>(table: Seq<InterfaceEntry<I>>)
             ==> (#[trigger] table[i1].paths@[j1]).point@
                 != (#[trigger] table[i2].paths@[j2]).point@,
     ensures
-        forall|p: ObjectId| #[trigger] slots_of_table(table).contains_key(p)
+        forall|p: ResourceId| #[trigger] slots_of_table(table).contains_key(p)
             <==> exists|i: int, j: int|
                 0 <= i < table.len() && 0 <= j < table[i].paths@.len()
                 && table[i].paths@[j].point@ == p,
@@ -1614,7 +1614,7 @@ proof fn lemma_slots_of_table_membership<I>(table: Seq<InterfaceEntry<I>>)
             assert(table[li].paths@[j2] == last.paths@[j2]);
         }
         lemma_slots_of_paths_membership(last.paths@);
-        assert forall|p: ObjectId| #[trigger] slots_of_table(table).contains_key(p)
+        assert forall|p: ResourceId| #[trigger] slots_of_table(table).contains_key(p)
             <==> exists|i: int, j: int|
                 0 <= i < table.len() && 0 <= j < table[i].paths@.len()
                 && table[i].paths@[j].point@ == p
@@ -1679,7 +1679,7 @@ proof fn lemma_slots_of_table_membership<I>(table: Seq<InterfaceEntry<I>>)
 
 impl<I> Registry<I> {
     /// Abstract map of mount points currently held by this registry.
-    pub closed spec fn slots_view(&self) -> Map<ObjectId, MountSlot> {
+    pub closed spec fn slots_view(&self) -> Map<ResourceId, MountSlot> {
         slots_of_table(self.table@)
     }
 
@@ -1696,8 +1696,8 @@ impl<I> Registry<I> {
         ensures
             mounts_inv(self.slots_view(), self.next_gen),
             self.slots_view().dom().len() <= self.next_point,
-            forall|p: ObjectId| #[trigger] self.slots_view().contains_key(p) ==> p < self.next_point,
-            forall|p: ObjectId| #[trigger] self.slots_view().contains_key(p)
+            forall|p: ResourceId| #[trigger] self.slots_view().contains_key(p) ==> p < self.next_point,
+            forall|p: ResourceId| #[trigger] self.slots_view().contains_key(p)
                 <==> exists|i: int, j: int|
                     0 <= i < self.table@.len() && 0 <= j < self.table@[i].paths@.len()
                     && self.table@[i].paths@[j].point@ == p,
@@ -1719,9 +1719,9 @@ impl<I> Registry<I> {
         broadcast use vstd::set_lib::range_set_properties;
         lemma_slots_of_table_membership(self.table@);
         let slots = self.slots_view();
-        let range = Set::<ObjectId>::range(0, self.next_point);
+        let range = Set::<ResourceId>::range(0, self.next_point);
         assert(slots.dom().subset_of(range)) by {
-            assert forall|p: ObjectId| #[trigger] slots.dom().contains(p) implies range.contains(p) by {
+            assert forall|p: ResourceId| #[trigger] slots.dom().contains(p) implies range.contains(p) by {
                 let (i, j) = choose|i: int, j: int|
                     0 <= i < self.table@.len() && 0 <= j < self.table@[i].paths@.len()
                     && self.table@[i].paths@[j].point@ == p;
@@ -1736,7 +1736,7 @@ impl<I> Registry<I> {
         vstd::set_lib::lemma_len_subset(slots.dom(), range);
         assert(slots.dom().len() <= self.next_point);
         assert(mounts_inv(slots, self.next_gen)) by {
-            assert forall|p: ObjectId| #[trigger] slots.contains_key(p) implies {
+            assert forall|p: ResourceId| #[trigger] slots.contains_key(p) implies {
                 let s = slots[p];
                 &&& s.impls.len() > 0
                 &&& s.impls.len() <= u64::MAX
@@ -1756,7 +1756,7 @@ impl<I> Registry<I> {
                     self.next_gen,
                 ));
             }
-            assert forall|p1: ObjectId, p2: ObjectId, k1: int, k2: int|
+            assert forall|p1: ResourceId, p2: ResourceId, k1: int, k2: int|
                 #[trigger] slots.contains_key(p1) && #[trigger] slots.contains_key(p2)
                 && p1 != p2
                 && 0 <= k1 < slots[p1].calls.len()
@@ -1857,7 +1857,7 @@ impl<I> Registry<I> {
             MountSlot { impls: seq![imp], calls: Seq::empty(), faulty: false },
         );
         assert(post.slots_view() =~= expected) by {
-            assert forall|q: ObjectId| post.slots_view().contains_key(q) <==> #[trigger] expected.contains_key(q) by {
+            assert forall|q: ResourceId| post.slots_view().contains_key(q) <==> #[trigger] expected.contains_key(q) by {
                 if post.slots_view().contains_key(q) && q != p {
                     let (i, j) = choose|i: int, j: int|
                         0 <= i < post.table@.len() && 0 <= j < post.table@[i].paths@.len()
@@ -1874,7 +1874,7 @@ impl<I> Registry<I> {
                     assert(post.table@[ni].paths@[j].point@ == q);
                 }
             }
-            assert forall|q: ObjectId| #[trigger] post.slots_view().contains_key(q)
+            assert forall|q: ResourceId| #[trigger] post.slots_view().contains_key(q)
                 implies post.slots_view()[q] == expected[q]
             by {
                 if q == p {
@@ -1932,7 +1932,7 @@ impl<I> Registry<I> {
             MountSlot { impls: seq![imp], calls: Seq::empty(), faulty: false },
         );
         assert(post.slots_view() =~= expected) by {
-            assert forall|q: ObjectId| post.slots_view().contains_key(q) <==> #[trigger] expected.contains_key(q) by {
+            assert forall|q: ResourceId| post.slots_view().contains_key(q) <==> #[trigger] expected.contains_key(q) by {
                 if post.slots_view().contains_key(q) && q != p {
                     let (i, j) = choose|i: int, j: int|
                         0 <= i < post.table@.len() && 0 <= j < post.table@[i].paths@.len()
@@ -1957,7 +1957,7 @@ impl<I> Registry<I> {
                     }
                 }
             }
-            assert forall|q: ObjectId| #[trigger] post.slots_view().contains_key(q)
+            assert forall|q: ResourceId| #[trigger] post.slots_view().contains_key(q)
                 implies post.slots_view()[q] == expected[q]
             by {
                 if q == p {
@@ -2013,7 +2013,7 @@ impl<I> Registry<I> {
         post.lemma_slots_view_props();
         let p = pre.table@[ii].paths@[pi].point@;
         let expected = pre.slots_view().insert(p, entry_slot(post.table@[ii].paths@[pi]));
-        assert forall|q: ObjectId| post.slots_view().contains_key(q) <==> #[trigger] expected.contains_key(q) by {
+        assert forall|q: ResourceId| post.slots_view().contains_key(q) <==> #[trigger] expected.contains_key(q) by {
             if post.slots_view().contains_key(q) && q != p {
                 let (i, j) = choose|i: int, j: int|
                     0 <= i < post.table@.len() && 0 <= j < post.table@[i].paths@.len()
@@ -2029,7 +2029,7 @@ impl<I> Registry<I> {
                 assert(post.table@[i].paths@[j].point@ == q);
             }
         }
-        assert forall|q: ObjectId| #[trigger] post.slots_view().contains_key(q)
+        assert forall|q: ResourceId| #[trigger] post.slots_view().contains_key(q)
             implies post.slots_view()[q] == expected[q]
         by {
             if q == p {
@@ -2072,7 +2072,7 @@ impl<I> Registry<I> {
         post.lemma_slots_view_props();
         let p = pre.table@[ii].paths@[pi].point@;
         let expected = pre.slots_view().remove(p);
-        assert forall|q: ObjectId| post.slots_view().contains_key(q) <==> #[trigger] expected.contains_key(q) by {
+        assert forall|q: ResourceId| post.slots_view().contains_key(q) <==> #[trigger] expected.contains_key(q) by {
             if post.slots_view().contains_key(q) {
                 let (i, j) = choose|i: int, j: int|
                     0 <= i < post.table@.len() && 0 <= j < post.table@[i].paths@.len()
@@ -2101,7 +2101,7 @@ impl<I> Registry<I> {
                 }
             }
         }
-        assert forall|q: ObjectId| #[trigger] post.slots_view().contains_key(q)
+        assert forall|q: ResourceId| #[trigger] post.slots_view().contains_key(q)
             implies post.slots_view()[q] == expected[q]
         by {
             let (i, j) = choose|i: int, j: int|
@@ -2141,7 +2141,7 @@ impl<I> Registry<I> {
         post.lemma_slots_view_props();
         let p = pre.table@[ii].paths@[0].point@;
         let expected = pre.slots_view().remove(p);
-        assert forall|q: ObjectId| post.slots_view().contains_key(q) <==> #[trigger] expected.contains_key(q) by {
+        assert forall|q: ResourceId| post.slots_view().contains_key(q) <==> #[trigger] expected.contains_key(q) by {
             if post.slots_view().contains_key(q) {
                 let (i, j) = choose|i: int, j: int|
                     0 <= i < post.table@.len() && 0 <= j < post.table@[i].paths@.len()
@@ -2161,7 +2161,7 @@ impl<I> Registry<I> {
                 assert(post.table@[ni].paths@[j].point@ == q);
             }
         }
-        assert forall|q: ObjectId| #[trigger] post.slots_view().contains_key(q)
+        assert forall|q: ResourceId| #[trigger] post.slots_view().contains_key(q)
             implies post.slots_view()[q] == expected[q]
         by {
             let (i, j) = choose|i: int, j: int|
@@ -2490,7 +2490,7 @@ impl<I> Registry<I> {
 pub proof fn theorem_registry_composition_in_time<I>(
     r: &Registry<I>,
     next_view: View,
-    p: ObjectId,
+    p: ResourceId,
     g: Generation,
 )
     requires
@@ -2565,8 +2565,8 @@ impl<T> Binding<T> {
         View {
             resources: Map::empty().insert(
                 BINDING_POINT,
-                Auth {
-                    kind: ObjectType::MountPoint,
+                ResourceEntry {
+                    kind: ResourceKind::MountPoint,
                     quota: MOUNTS,
                     amount: 1,
                     content: Carrier::Frac(WHOLE, Value::Named(id(self.serving_spec()))),
@@ -2594,10 +2594,10 @@ impl<T> Binding<T> {
             inv(self.abstraction(id)),
     {
         let m = self.abstraction(id);
-        assert forall|r: ObjectId| #[trigger] m.resources.contains_key(r) implies record_valid(m, r) by {
+        assert forall|r: ResourceId| #[trigger] m.resources.contains_key(r) implies record_valid(m, r) by {
             assert(r == BINDING_POINT);
             assert(content_parts(m.fragments, BINDING_POINT) =~= Map::empty());
-            lemma_combine_empty::<(Generation, ObjectId), Carrier<Value>>();
+            lemma_combine_empty::<(Generation, ResourceId), Carrier<Value>>();
         }
         assert forall|q: QuotaId| #[trigger] m.quotas.contains_key(q) implies quota_valid(m, q) by {
             assert(q == MOUNTS);
@@ -2605,9 +2605,9 @@ impl<T> Binding<T> {
                 BINDING_POINT,
                 Carrier::<()>::Frac(1, ()),
             ));
-            lemma_combine_empty::<ObjectId, Carrier<()>>();
+            lemma_combine_empty::<ResourceId, Carrier<()>>();
             lemma_combine_insert(
-                Map::<ObjectId, Carrier<()>>::empty(),
+                Map::<ResourceId, Carrier<()>>::empty(),
                 BINDING_POINT,
                 Carrier::<()>::Frac(1, ()),
             );
@@ -2627,8 +2627,8 @@ pub proof fn lemma_binding_new_refines<T>(b: &Binding<T>, id: spec_fn(T) -> u64)
 {
     let init = initial(Map::empty().insert(MOUNTS, Quota { limit: 1, drawn: 0 }));
     assert(can_draw(init, MOUNTS, BINDING_POINT, 1));
-    let mid = draw(init, MOUNTS, BINDING_POINT, ObjectType::MountPoint, 1);
-    lemma_next_draw(init, MOUNTS, BINDING_POINT, ObjectType::MountPoint, 1);
+    let mid = draw(init, MOUNTS, BINDING_POINT, ResourceKind::MountPoint, 1);
+    lemma_next_draw(init, MOUNTS, BINDING_POINT, ResourceKind::MountPoint, 1);
     lemma_reachable_next(init, mid);
 
     assert(can_mount(mid, BINDING_POINT));

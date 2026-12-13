@@ -175,21 +175,36 @@ mod tests {
         assert_eq!(range.mapped(), 8);
 
         range.take(SegmentRangeInput::Release { first: 5 });
-        assert_eq!(range.next(), Some(SegmentRangeOutput::Updated { mapped: 5 }));
+        assert_eq!(
+            range.next(),
+            Some(SegmentRangeOutput::Updated { mapped: 5 })
+        );
         assert_eq!(range.mapped(), 5);
 
         // Releasing above `mapped` is a no-op.
         range.take(SegmentRangeInput::Release { first: 7 });
-        assert_eq!(range.next(), Some(SegmentRangeOutput::Updated { mapped: 5 }));
+        assert_eq!(
+            range.next(),
+            Some(SegmentRangeOutput::Updated { mapped: 5 })
+        );
 
         // Restore clamps to `total`.
         range.take(SegmentRangeInput::Restore { up_to: 20 });
-        assert_eq!(range.next(), Some(SegmentRangeOutput::Updated { mapped: 8 }));
+        assert_eq!(
+            range.next(),
+            Some(SegmentRangeOutput::Updated { mapped: 8 })
+        );
 
         // Reconcile adopts observed contiguous prefix clamped to `total`.
         range.take(SegmentRangeInput::Reconcile { observed: 3 });
-        assert_eq!(range.next(), Some(SegmentRangeOutput::Updated { mapped: 3 }));
+        assert_eq!(
+            range.next(),
+            Some(SegmentRangeOutput::Updated { mapped: 3 })
+        );
         range.take(SegmentRangeInput::Reconcile { observed: 99 });
-        assert_eq!(range.next(), Some(SegmentRangeOutput::Updated { mapped: 8 }));
+        assert_eq!(
+            range.next(),
+            Some(SegmentRangeOutput::Updated { mapped: 8 })
+        );
     }
 }

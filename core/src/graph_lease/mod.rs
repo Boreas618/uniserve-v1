@@ -17,7 +17,7 @@
 //!   and proof-only composed deadlock freedom (`GateSystem`).
 //! - `refinement` (`#[cfg(verus_keep_ghost)]`): proof-only refinement coupling both
 //!   [`lifecycle::GraphLifecycle`] and [`capture::CaptureCoordinator`] to the single runtime
-//!   address-region authority [`crate::regions::PermissionMap`] and transitively to
+//!   address-region authority [`crate::regions::AddressSpace`] and transitively to
 //!   [`crate::ledger::model`] and [`crate::device::DeviceModel`].
 
 pub mod capture;
@@ -497,17 +497,17 @@ mod tests {
 
     #[test]
     fn graph_lifecycle_and_capture_coordinator_couple_with_permission_map() {
-        use crate::regions::{PermissionMap, RegionAccess, RegionError, RegionInput, RegionOutput};
+        use crate::regions::{AddressSpace, RegionAccess, RegionError, RegionInput, RegionOutput};
 
-        let step_pm = |pm: &mut PermissionMap, input: RegionInput| -> RegionOutput {
+        let step_pm = |pm: &mut AddressSpace, input: RegionInput| -> RegionOutput {
             pm.take(input);
             pm.next()
-                .expect("every PermissionMap input produces one output")
+                .expect("every AddressSpace input produces one output")
         };
 
-        // 1. GraphLifecycle range lease + retarget inheritance <-> PermissionMap.
+        // 1. GraphLifecycle range lease + retarget inheritance <-> AddressSpace.
         let mut lc = GraphLifecycle::new(1);
-        let mut pm = PermissionMap::new();
+        let mut pm = AddressSpace::new();
         lc.map_range(7).unwrap();
         let RegionOutput::Granted { region: r0 } = step_pm(
             &mut pm,
@@ -527,7 +527,7 @@ mod tests {
         };
         let dst_gid = lc.retarget_graph(src_gid).unwrap();
 
-        // Owner gives back range 7 -> PermissionMap::Retire granted, Unmap refused while leased.
+        // Owner gives back range 7 -> AddressSpace::Retire granted, Unmap refused while leased.
         lc.give_back_range(7).unwrap();
         assert_eq!(
             step_pm(&mut pm, RegionInput::Retire { region: r0 }),
@@ -577,9 +577,9 @@ mod tests {
         };
         assert_ne!(r1, r0);
 
-        // 2. CaptureCoordinator generation drain <-> PermissionMap.
+        // 2. CaptureCoordinator generation drain <-> AddressSpace.
         let mut cc = CaptureCoordinator::new();
-        let mut cpm = PermissionMap::new();
+        let mut cpm = AddressSpace::new();
         let RegionOutput::Granted { region: g1_reg } = step_pm(
             &mut cpm,
             RegionInput::Map {
@@ -596,7 +596,7 @@ mod tests {
             step_pm(&mut cpm, RegionInput::Retire { region: g1_reg }),
             RegionOutput::Granted { region: g1_reg }
         );
-        // Default instance still holds gen 1 -> drain blocks and PermissionMap refuses Unmap.
+        // Default instance still holds gen 1 -> drain blocks and AddressSpace refuses Unmap.
         assert!(!cc.complete_drain_for(1));
         assert_eq!(
             step_pm(&mut cpm, RegionInput::Unmap { region: g1_reg }),

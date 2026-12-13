@@ -112,7 +112,7 @@ fn pick(
     };
     let mut schedule = Stub::<dyn hlse::schedule::Schedule, hlse::Error>::new(&mut call);
     let batches = Brand::new(|brand| {
-        let batches = schedule.pick(brand.lease(views), brand.lease(groups), budget);
+        let batches = schedule.pick(brand.candidates(views), brand.candidates(groups), budget);
         batches
             .into_iter()
             .map(|batch| {

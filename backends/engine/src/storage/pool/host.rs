@@ -22,7 +22,7 @@ use crate::storage::client::StorageClient;
 
 /// Declared mapping parameters of one permanent host KV region on this rank.
 #[derive(Clone, Copy)]
-pub(crate) struct HostRegionSpec<'a> {
+pub(crate) struct HostRegionConfig<'a> {
     pub(crate) name: &'a str,
     pub(crate) part_bytes: u64,
     pub(crate) active_units: u32,
@@ -184,7 +184,7 @@ impl HostCache {
         background: &Background,
         (mapped, client): (&HostParts, &StorageClient),
         device: DeviceId,
-        (regions, part): (&[Option<HostRegionSpec<'_>>], u32),
+        (regions, part): (&[Option<HostRegionConfig<'_>>], u32),
         stream: Stream,
     ) -> Result<Self> {
         // A part the device's rank index creates lies on the host NUMA node closest to the

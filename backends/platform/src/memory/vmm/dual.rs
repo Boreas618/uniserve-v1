@@ -967,7 +967,7 @@ struct PlannedMap<P = ()> {
     spans: Vec<(u64, usize)>,
 }
 
-/// Staged entry whose driver mappings and `PermissionMap` regions succeeded, ready to commit into
+/// Staged entry whose driver mappings and `AddressSpace` regions succeeded, ready to commit into
 /// `DualSlotTable::segments`.
 struct StagedMap<P = ()> {
     order: usize,
@@ -2027,7 +2027,7 @@ impl<P> DualSlotTable<P> {
         }
     }
 
-    /// Authorizes remaining mapped aliases through `PermissionMap` and drains every segment,
+    /// Authorizes remaining mapped aliases through `AddressSpace` and drains every segment,
     /// parked handle, and caller payload for [`DualMapping::drop`], emitting unmaps strictly for
     /// aliases whose `kernel_mapped` / `rw_mapped` bit is still true (never double-unmapping a
     /// half-unmapped slot).
@@ -3023,7 +3023,7 @@ impl<P: Send + 'static> DualMapping<P> {
             self.kernel_bytes,
         );
         // SAFETY: `Arc<Self>` keeps `self` and its VA reservations alive until every lease drops;
-        // individual segment lifetimes are enforced by `DualMapping` / `PermissionMap` and by the
+        // individual segment lifetimes are enforced by `DualMapping` / `AddressSpace` and by the
         // narrowed direct leases minted for copies and fills.
         unsafe { Lease::reservation(Arc::clone(self), range) }
     }
@@ -3139,7 +3139,7 @@ fn check_fence_device(expected: DeviceId, fence: &StreamFence) -> Result<()> {
 }
 
 /// Standalone transactional batch mapper over pre-validated `(DualSlotTarget, PendingMap<P>)`
-/// pairs, executing `PermissionMap` region registration, `cuMemMap`, and per-segment
+/// pairs, executing `AddressSpace` region registration, `cuMemMap`, and per-segment
 /// `cuMemSetAccess`.
 ///
 /// Unwinds every mapped alias and region on error and returns every caller [`PendingMap<P>`] (with
@@ -3829,7 +3829,7 @@ impl<P> DualMovePlan<P> {
         let (mut unmap_result, rw_unmapped, kernel_unmapped) =
             execute_unmap_spans(background, driver, count, rw_spans, kernel_spans);
 
-        // Release `PermissionMap` regions and emit trace events strictly for aliases that unmapped.
+        // Release `AddressSpace` regions and emit trace events strictly for aliases that unmapped.
         for (pos, src) in self.sources.iter_mut().enumerate() {
             if let Some((_, rw_addr)) = src.target.rw_target
                 && rw_unmapped[pos]
@@ -5021,7 +5021,7 @@ mod tests {
     ///    `defer_backing` (preserving pooled handle refcount `>= 2` so `cuMemRelease` is not
     ///    adopted) and are deferred into `kernel_range` so single-threaded FIFO `cuda-reclaim`
     ///    drops them strictly AFTER both `rw_range` and `kernel_range` finish unmapping.
-    /// 2. When either `rw_range` or `kernel_range` is disarmed after a `PermissionMap` refusal on
+    /// 2. When either `rw_range` or `kernel_range` is disarmed after a `AddressSpace` refusal on
     ///    any segment, ALL remaining non-refused backings and caller payloads (mapped and parked)
     ///    are quarantined so zero still-mapped physical slabs ever return to `SlabPool`.
     #[test]

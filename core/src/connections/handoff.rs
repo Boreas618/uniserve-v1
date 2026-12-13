@@ -77,7 +77,7 @@ impl Connections {
     /// and closed ranges satisfying [`spec_handed_over`] with zero in-flight accept state.
     pub(super) fn snapshot_entries(
         &self,
-        handover: &Handover,
+        handover: &Checkpoint,
     ) -> (res: Result<SnapshotParts, ConnectionError>)
         requires
             self.inv(),
@@ -463,7 +463,10 @@ impl Connections {
     ///
     /// Fails closed with [`ConnectionError::NotExecing`] unless the machine is actively execing
     /// and `handover.exec_count() == self.exec_count()`.
-    pub fn snapshot(&self, handover: &Handover) -> Result<ConnectionsCheckpoint, ConnectionError> {
+    pub fn snapshot(
+        &self,
+        handover: &Checkpoint,
+    ) -> Result<ConnectionsCheckpoint, ConnectionError> {
         let (listeners, entries, closed) = self.snapshot_entries(handover)?;
         Ok(ConnectionsCheckpoint {
             listeners,

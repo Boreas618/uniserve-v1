@@ -15,7 +15,7 @@ impl<T> Handles<T> {
         object: T,
         extent: Extent,
         access: Access,
-        term: Term,
+        term: Lifetime,
         origin_opt: Option<Generation>,
     ) -> (res: Result<Handle, Fault>)
         requires
@@ -110,8 +110,8 @@ impl<T> Handles<T> {
     /// Lends `object` to the instance until `term` ends: an argument the interface function
     /// borrows by `&T` is lent with [`Access::Read`], one it borrows by `&mut T` with
     /// [`Access::Write`]; `extent` is the bytes of the object the handle names. A handle lent for
-    /// a call ([`Term::Call`]) ends when the innermost call in progress returns; one lent with
-    /// [`Term::Mount`] (what the instance made, what the base lends it for its life) when the
+    /// a call ([`Lifetime::Call`]) ends when the innermost call in progress returns; one lent with
+    /// [`Lifetime::Mount`] (what the instance made, what the base lends it for its life) when the
     /// instance releases it or ends.
     ///
     /// # Errors
@@ -123,7 +123,7 @@ impl<T> Handles<T> {
         object: T,
         extent: Extent,
         access: Access,
-        term: Term,
+        term: Lifetime,
     ) -> (res: Result<Handle, Fault>)
         requires
             old(self).wf(),
@@ -334,7 +334,7 @@ impl<T> Handles<T> {
     }
 
     /// Ends the instance's right to write every handle of `interface` it holds until it ends
-    /// ([`Term::Mount`]): called when `open` returns, so tensors computed during the model's
+    /// ([`Lifetime::Mount`]): called when `open` returns, so tensors computed during the model's
     /// initialization become read-only shared weights. Each such handle the instance reaches that
     /// writes names a share of the published content from then on ([`Handles::downgrade`]); one is
     /// left writing only when no generation is left.
@@ -359,7 +359,7 @@ impl<T> Handles<T> {
                 &&& new_e.reborrowed == old_e.reborrowed
                 &&& (new_e.access == old_e.access && new_e.loan == old_e.loan) || (
                     old_e.interface@ == interface@
-                    && old_e.term == Term::Mount
+                    && old_e.term == Lifetime::Mount
                     && old_e.access == Access::Write
                     && new_e.access == Access::Read
                     && old(self).spec_next() <= new_e.loan
@@ -396,7 +396,7 @@ impl<T> Handles<T> {
                     &&& new_e.reborrowed == old_e.reborrowed
                     &&& (new_e.access == old_e.access && new_e.loan == old_e.loan) || (
                         old_e.interface@ == interface@
-                        && old_e.term == Term::Mount
+                        && old_e.term == Lifetime::Mount
                         && old_e.access == Access::Write
                         && new_e.access == Access::Read
                         && old(self).next <= new_e.loan
@@ -444,7 +444,7 @@ impl<T> Handles<T> {
                 &&& new_e.reborrowed == old_e.reborrowed
                 &&& (new_e.access == old_e.access && new_e.loan == old_e.loan) || (
                     old_e.interface@ == interface@
-                    && old_e.term == Term::Mount
+                    && old_e.term == Lifetime::Mount
                     && old_e.access == Access::Write
                     && new_e.access == Access::Read
                     && old(self).spec_next() <= new_e.loan
@@ -948,7 +948,7 @@ impl<T> Handles<T> {
         Ok(object)
     }
 
-    /// Ends the instance's hold of an object it holds until it ends ([`Term::Mount`]), and
+    /// Ends the instance's hold of an object it holds until it ends ([`Lifetime::Mount`]), and
     /// returns the object: the instance returns its loan. A handle lent for a call stays until
     /// its call returns, and one reborrowed stays until it comes back.
     pub fn release(&mut self, handle: Handle) -> (res: Option<T>)
@@ -962,7 +962,7 @@ impl<T> Handles<T> {
             match res {
                 Some(obj) => {
                     &&& old(self).visible(handle)
-                    &&& old(self).view_map()[handle].term == Term::Mount
+                    &&& old(self).view_map()[handle].term == Lifetime::Mount
                     &&& obj == old(self).view_map()[handle].object
                     &&& final(self).view_map() =~= old(self).view_map().remove(handle)
                     &&& final(self).stale(handle)
@@ -970,7 +970,7 @@ impl<T> Handles<T> {
                         ==> final(self).stale(h)
                 }
                 None => {
-                    &&& (!old(self).visible(handle) || old(self).view_map()[handle].term != Term::Mount)
+                    &&& (!old(self).visible(handle) || old(self).view_map()[handle].term != Lifetime::Mount)
                     &&& final(self).view_map() =~= old(self).view_map()
                     &&& forall|h: Handle| final(self).stale(h) == old(self).stale(h)
                 }

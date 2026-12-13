@@ -2,7 +2,7 @@
 //! `connection_write`, `connection_read`, `connection_close`, `listen`, `listener_accept`,
 //! `listener_close`): an `Io` service whose `connect` lends the calling instance a handle of the
 //! connection it dialed, and whose `listen` lends a handle of a listener whose `accept` lends a
-//! handle of each connection it takes, each until the instance ends ([`Term::Mount`]).
+//! handle of each connection it takes, each until the instance ends ([`Lifetime::Mount`]).
 //!
 //! The base dials and listens on nothing itself: a host's [`Egress`] carries each call to the daemon that holds
 //! the deployment's connections (the engine's process link) and waits for its answer. Every call
@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use hlse::interface::Interface;
 use hlse::objects::Io;
-use hlse_core::{Access, Extent, Handle, Handles, Term};
+use hlse_core::{Access, Extent, Handle, Handles, Lifetime};
 
 use crate::objects::{HostObject, ObjectEntry, decode_borrowed, ok_reply, reply};
 
@@ -162,7 +162,7 @@ fn lend(handles: &mut Handles<ObjectEntry>, entry: ObjectEntry) -> hlse::Result<
             entry,
             Extent::whole(),
             Access::Write,
-            Term::Mount,
+            Lifetime::Mount,
         )
         .map_err(|fault| hlse::Error::new(fault.to_string()))?;
     ok_reply(&lent)
@@ -264,7 +264,7 @@ impl HostObject for IoBackend {
                             ObjectEntry::payload(accepted),
                             Extent::whole(),
                             Access::Write,
-                            Term::Mount,
+                            Lifetime::Mount,
                         )
                         .map_err(|fault| hlse::Error::new(fault.to_string()))?;
                     ok_reply(&Some(lent))

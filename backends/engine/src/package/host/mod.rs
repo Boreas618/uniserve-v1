@@ -23,7 +23,9 @@ use hlse::mesh::{Axis, DeviceMesh};
 use hlse::progress::Acceptance;
 use ops::family::ExpertOrder;
 use ops::{ExpertExchange, ForwardBatch};
-use registry::{Access, Argument, Extent, Handle, Handles, Koid, ObjectEntry, Objects, Term, koid};
+use registry::{
+    Access, Argument, Extent, Handle, Handles, Koid, Lifetime, ObjectEntry, Objects, koid,
+};
 use service::lock;
 use tensor::{DType, Shape, Tensor};
 use weights::{CheckpointLoader, WeightLoader as _};
@@ -497,7 +499,7 @@ fn lend_tensor(
     handles: &mut Handles<ObjectEntry>,
     slot: Slot,
     access: Access,
-    term: Term,
+    term: Lifetime,
 ) -> Handle {
     let extent = slot_extent(&slot);
     handles
@@ -512,11 +514,11 @@ fn lend_tensor(
 }
 
 pub(super) fn adopt_slot(handles: &mut Handles<ObjectEntry>, slot: Slot, access: Access) -> Handle {
-    lend_tensor(handles, slot, access, Term::Mount)
+    lend_tensor(handles, slot, access, Lifetime::Mount)
 }
 
 pub(super) fn lend_slot(handles: &mut Handles<ObjectEntry>, slot: Slot, access: Access) -> Handle {
-    lend_tensor(handles, slot, access, Term::Call)
+    lend_tensor(handles, slot, access, Lifetime::Call)
 }
 
 pub(super) fn derive_slot(

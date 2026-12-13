@@ -8,7 +8,7 @@ use hlse_core::contexts::{Input, NewRequest, Output};
 use hlse_core::fault::RequestId;
 use hlse_core::handles::{Access, Extent, Handles};
 use hlse_core::key::Key;
-use hlse_core::ledger::Term;
+use hlse_core::ledger::Lifetime;
 use hlse_core::serving::{Output as ServingOutput, RequestView};
 use support::{
     answer_next, arrive, context_state, contexts, decide, landed, launches, place, serving, step,
@@ -72,7 +72,7 @@ fn a_view_has_no_more_access_or_term_than_its_source_and_belongs_to_one_instance
         offset: 0,
         length: 64,
     };
-    let weight = match built_in.lend("Tensor", "past keys", bytes, Access::Read, Term::Call) {
+    let weight = match built_in.lend("Tensor", "past keys", bytes, Access::Read, Lifetime::Call) {
         Ok(weight) => weight,
         Err(fault) => panic!("{fault}"),
     };
@@ -137,7 +137,7 @@ fn a_view_has_no_more_access_or_term_than_its_source_and_belongs_to_one_instance
         "next call's tensor",
         bytes,
         Access::Write,
-        Term::Call,
+        Lifetime::Call,
     ) {
         Ok(later) => later,
         Err(fault) => panic!("{fault}"),

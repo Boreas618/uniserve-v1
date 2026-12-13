@@ -1048,12 +1048,12 @@ pub(crate) fn bind(
                     let Some((client, cache, device, host, part, names)) = task else {
                         return Ok(Vec::new());
                     };
-                    let name_refs: Vec<Option<crate::storage::pool::host::HostRegionSpec<'_>>> =
+                    let name_refs: Vec<Option<crate::storage::pool::host::HostRegionConfig<'_>>> =
                         names
                             .iter()
                             .map(|named| {
                                 named.as_ref().map(|(name, part_bytes, active_units)| {
-                                    crate::storage::pool::host::HostRegionSpec {
+                                    crate::storage::pool::host::HostRegionConfig {
                                         name: name.as_str(),
                                         part_bytes: *part_bytes,
                                         active_units: *active_units,

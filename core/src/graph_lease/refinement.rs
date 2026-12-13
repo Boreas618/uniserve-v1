@@ -1,32 +1,32 @@
 //! Refinement from [`GraphLifecycle`] and [`CaptureCoordinator`] to the single runtime
-//! address-region authority [`PermissionMap`] (`crate::regions`) and transitively to the shared
+//! address-region authority [`AddressSpace`] (`crate::regions`) and transitively to the shared
 //! permission ledger [`crate::ledger::model`] and device model [`DeviceModel`].
 //!
 //! Each tracked graph-lease range `r: RangeId` (and each tracked capture generation `g: Generation`)
 //! with `slot < u64::MAX` maps to the unit device address slot `[slot, slot + 1)` with
-//! [`RegionAccess::ReadWrite`] inside [`PermissionMap`]. Pairwise distinct slots yield pairwise
+//! [`RegionAccess::ReadWrite`] inside [`AddressSpace`]. Pairwise distinct slots yield pairwise
 //! disjoint address ranges automatically, so every active range or undrained generation owns a
 //! unique [`Region`] whose [`RegionState`] tracks lease retirement:
 //!
 //! - **GraphLifecycle (`coupled_lifecycle_pm`)**:
-//!   - `MapRange(r)` / `RemapRange(r)` (`Ok`) -> `PermissionMap::Map { start: r, bytes: 1, access: ReadWrite }`
+//!   - `MapRange(r)` / `RemapRange(r)` (`Ok`) -> `AddressSpace::Map { start: r, bytes: 1, access: ReadWrite }`
 //!     (refines `LedgerStep::Draw` + `LedgerStep::Lend` with a strictly fresh region/loan ID);
-//!   - `GiveBackRange(r)` (`Ok`) -> `PermissionMap::Retire { region: ids[r] }` (`Mapped -> Retiring`,
+//!   - `GiveBackRange(r)` (`Ok`) -> `AddressSpace::Retire { region: ids[r] }` (`Mapped -> Retiring`,
 //!     0 ledger steps);
 //!   - `ReleaseRange(r)` (`Ok`, guarded by zero live `graph_leases` on `r`) ->
-//!     `PermissionMap::Drain { region: ids[r] }` (`LedgerStep::Return`) followed by
-//!     `PermissionMap::Unmap { region: ids[r] }` (`LedgerStep::Free`), permanently reclaiming loan
+//!     `AddressSpace::Drain { region: ids[r] }` (`LedgerStep::Return`) followed by
+//!     `AddressSpace::Unmap { region: ids[r] }` (`LedgerStep::Free`), permanently reclaiming loan
 //!     `ids[r]`;
-//!   - all other 14 `LifecycleInput` variants and every refused range step -> 0 `PermissionMap`
+//!   - all other 14 `LifecycleInput` variants and every refused range step -> 0 `AddressSpace`
 //!     steps and 0 ledger steps.
 //! - **CaptureCoordinator (`coupled_capture_pm`)**:
-//!   - registering a fresh generation `g` -> `PermissionMap::Map { start: g, bytes: 1, access: ReadWrite }`;
-//!   - `CancelAndDrain(g)` on a tracked, non-retired generation -> `PermissionMap::Retire { region: ids[g] }`;
+//!   - registering a fresh generation `g` -> `AddressSpace::Map { start: g, bytes: 1, access: ReadWrite }`;
+//!   - `CancelAndDrain(g)` on a tracked, non-retired generation -> `AddressSpace::Retire { region: ids[g] }`;
 //!   - `DispatchNext -> CompleteDrain(g)` (or `complete_drain_for(g) -> true`, guarded by
 //!     `spec_is_retired(g) && !spec_gen_lease_held(g)`) on a tracked, undrained generation ->
-//!     `PermissionMap::Drain { region: ids[g] }` + `PermissionMap::Unmap { region: ids[g] }`,
+//!     `AddressSpace::Drain { region: ids[g] }` + `AddressSpace::Unmap { region: ids[g] }`,
 //!     permanently reclaiming loan `ids[g]`;
-//!   - all other `CaptureInput` steps -> 0 `PermissionMap` steps and 0 ledger steps.
+//!   - all other `CaptureInput` steps -> 0 `AddressSpace` steps and 0 ledger steps.
 //!
 //! Constructive [`RegionView`] witness lemmas (`lemma_lifecycle_step_witness`,
 //! `lemma_capture_step_witness`) establish that every coupled transition admits an actual
@@ -49,26 +49,26 @@ use crate::graph_lease::lifecycle::{
     StreamItemKind,
 };
 use crate::ledger::model::{
-    self, Access as LedgerAccess, Holder, Quota, Step as LedgerStep, View as LedgerView,
+    self, Holder, PermissionMode as LedgerAccess, Quota, Step as LedgerStep, View as LedgerView,
 };
 use crate::machine::Machine;
 use crate::regions::{
-    self, PermissionMap, REGIONS, Region, RegionAccess, RegionError, RegionInput, RegionOutput,
+    self, AddressSpace, REGIONS, Region, RegionAccess, RegionError, RegionInput, RegionOutput,
     RegionState, absent, disjoint, permits, well_formed,
 };
 
 verus! {
 
 // ---------------------------------------------------------------------------
-// Shared region-table transition vocabulary and `PermissionMap` step helpers
+// Shared region-table transition vocabulary and `AddressSpace` step helpers
 // ---------------------------------------------------------------------------
 
-/// Sequence of [`PermissionMap`] steps refined by one [`GraphLifecycle`] or [`CaptureCoordinator`]
+/// Sequence of [`AddressSpace`] steps refined by one [`GraphLifecycle`] or [`CaptureCoordinator`]
 /// transition.
 pub ghost enum RegionTransition {
-    /// No address-region change (0 [`PermissionMap`] steps, 0 ledger steps).
+    /// No address-region change (0 [`AddressSpace`] steps, 0 ledger steps).
     Stutter,
-    /// One [`PermissionMap`] operation (`Map` or `Retire`).
+    /// One [`AddressSpace`] operation (`Map` or `Retire`).
     One(RegionInput),
     /// Atomic release of a retired region whose leases reached zero: `Drain` followed by `Unmap`.
     DrainUnmap(u64),
@@ -81,22 +81,22 @@ pub ghost struct RegionView {
     pub next_id: u64,
 }
 
-/// Whether `pre` and `post` satisfy the [`PermissionMap`] transition described by `trans`.
+/// Whether `pre` and `post` satisfy the [`AddressSpace`] transition described by `trans`.
 pub open spec fn pm_executes(
-    pre: PermissionMap,
-    post: PermissionMap,
+    pre: AddressSpace,
+    post: AddressSpace,
     trans: RegionTransition,
 ) -> bool {
     match trans {
         RegionTransition::Stutter => post == pre,
         RegionTransition::One(input) => {
-            &&& PermissionMap::spec_step(pre, post, input)
+            &&& AddressSpace::spec_step(pre, post, input)
             &&& post.spec_outputs_wf()
         }
-        RegionTransition::DrainUnmap(id) => exists|mid: PermissionMap| {
-            &&& PermissionMap::spec_step(pre, mid, RegionInput::Drain { region: id })
+        RegionTransition::DrainUnmap(id) => exists|mid: AddressSpace| {
+            &&& AddressSpace::spec_step(pre, mid, RegionInput::Drain { region: id })
             &&& mid.spec_outputs_wf()
-            &&& PermissionMap::spec_step(mid, post, RegionInput::Unmap { region: id })
+            &&& AddressSpace::spec_step(mid, post, RegionInput::Unmap { region: id })
             &&& post.spec_outputs_wf()
         },
     }
@@ -131,11 +131,11 @@ proof fn lemma_well_formed_id_unique(regions: Seq<Region>, next_id: u64, i: int,
 }
 
 /// Mapping a fresh unit interval `[slot, slot + 1)` that collides with no existing unit region is
-/// guaranteed granted by [`PermissionMap`], preserves [`PermissionMap::inv`], and refines a
+/// guaranteed granted by [`AddressSpace`], preserves [`AddressSpace::inv`], and refines a
 /// reachable [`crate::ledger::model`] transition (`Draw` + `Lend`).
 proof fn lemma_unit_map_granted(
-    pm_pre: PermissionMap,
-    pm_post: PermissionMap,
+    pm_pre: AddressSpace,
+    pm_post: AddressSpace,
     slot: u64,
     holder: Holder,
 )
@@ -149,7 +149,7 @@ proof fn lemma_unit_map_granted(
                 let reg = #[trigger] pm_pre.spec_regions()[i];
                 reg.start < u64::MAX && reg.end == (reg.start + 1) as u64 && reg.start != slot
             },
-        PermissionMap::spec_step(
+        AddressSpace::spec_step(
             pm_pre,
             pm_post,
             RegionInput::Map {
@@ -228,12 +228,12 @@ proof fn lemma_unit_map_granted(
     pm_post.lemma_abstraction_inv(holder);
 }
 
-/// Retiring a `Mapped` region `id` at index `idx` is guaranteed granted by [`PermissionMap`],
+/// Retiring a `Mapped` region `id` at index `idx` is guaranteed granted by [`AddressSpace`],
 /// updates only index `idx` to [`RegionState::Retiring`], and preserves the ledger state in 0
 /// steps.
 proof fn lemma_retire_granted(
-    pm_pre: PermissionMap,
-    pm_post: PermissionMap,
+    pm_pre: AddressSpace,
+    pm_post: AddressSpace,
     id: u64,
     idx: int,
     holder: Holder,
@@ -244,7 +244,7 @@ proof fn lemma_retire_granted(
         0 <= idx < pm_pre.spec_regions().len(),
         pm_pre.spec_regions()[idx].id == id,
         pm_pre.spec_regions()[idx].state == RegionState::Mapped,
-        PermissionMap::spec_step(pm_pre, pm_post, RegionInput::Retire { region: id }),
+        AddressSpace::spec_step(pm_pre, pm_post, RegionInput::Retire { region: id }),
     ensures
         pm_post.inv(),
         pm_post.spec_next_id() == pm_pre.spec_next_id(),
@@ -263,7 +263,7 @@ proof fn lemma_retire_granted(
         0 <= k < pm_pre.spec_regions().len() && pm_pre.spec_regions()[k].id == id && {
             let region = pm_pre.spec_regions()[k];
             if !permits(input, region) {
-                PermissionMap::spec_refused(pm_pre, pm_post, RegionError::State)
+                AddressSpace::spec_refused(pm_pre, pm_post, RegionError::State)
             } else {
                 &&& pm_post.spec_regions() == pm_pre.spec_regions().update(
                     k,
@@ -305,11 +305,11 @@ proof fn lemma_retire_granted(
     pm_post.lemma_abstraction_inv(holder);
 }
 
-/// Draining a `Retiring` region `id` at index `idx` is guaranteed granted by [`PermissionMap`],
+/// Draining a `Retiring` region `id` at index `idx` is guaranteed granted by [`AddressSpace`],
 /// moves index `idx` to [`RegionState::Drained`], and refines `LedgerStep::Return { generation: id }`.
 proof fn lemma_drain_granted(
-    pm_pre: PermissionMap,
-    pm_mid: PermissionMap,
+    pm_pre: AddressSpace,
+    pm_mid: AddressSpace,
     id: u64,
     idx: int,
     holder: Holder,
@@ -320,7 +320,7 @@ proof fn lemma_drain_granted(
         0 <= idx < pm_pre.spec_regions().len(),
         pm_pre.spec_regions()[idx].id == id,
         pm_pre.spec_regions()[idx].state == RegionState::Retiring,
-        PermissionMap::spec_step(pm_pre, pm_mid, RegionInput::Drain { region: id }),
+        AddressSpace::spec_step(pm_pre, pm_mid, RegionInput::Drain { region: id }),
     ensures
         pm_mid.inv(),
         pm_mid.spec_next_id() == pm_pre.spec_next_id(),
@@ -342,7 +342,7 @@ proof fn lemma_drain_granted(
         0 <= k < pm_pre.spec_regions().len() && pm_pre.spec_regions()[k].id == id && {
             let region = pm_pre.spec_regions()[k];
             if !permits(drain, region) {
-                PermissionMap::spec_refused(pm_pre, pm_mid, RegionError::State)
+                AddressSpace::spec_refused(pm_pre, pm_mid, RegionError::State)
             } else {
                 &&& pm_mid.spec_regions() == pm_pre.spec_regions().update(
                     k,
@@ -383,11 +383,11 @@ proof fn lemma_drain_granted(
     regions::lemma_drain_refines(pm_pre, pm_mid, id, holder);
 }
 
-/// Unmapping a `Drained` region `id` at index `idx` is guaranteed granted by [`PermissionMap`],
+/// Unmapping a `Drained` region `id` at index `idx` is guaranteed granted by [`AddressSpace`],
 /// removes index `idx` from `spec_regions()`, and refines `LedgerStep::Free { resource: id }`.
 proof fn lemma_unmap_granted(
-    pm_mid: PermissionMap,
-    pm_post: PermissionMap,
+    pm_mid: AddressSpace,
+    pm_post: AddressSpace,
     id: u64,
     idx: int,
     holder: Holder,
@@ -398,7 +398,7 @@ proof fn lemma_unmap_granted(
         0 <= idx < pm_mid.spec_regions().len(),
         pm_mid.spec_regions()[idx].id == id,
         pm_mid.spec_regions()[idx].state == RegionState::Drained,
-        PermissionMap::spec_step(pm_mid, pm_post, RegionInput::Unmap { region: id }),
+        AddressSpace::spec_step(pm_mid, pm_post, RegionInput::Unmap { region: id }),
     ensures
         pm_post.inv(),
         pm_post.spec_next_id() == pm_mid.spec_next_id(),
@@ -418,7 +418,7 @@ proof fn lemma_unmap_granted(
         0 <= k < pm_mid.spec_regions().len() && pm_mid.spec_regions()[k].id == id && {
             let region = pm_mid.spec_regions()[k];
             if !permits(unmap, region) {
-                PermissionMap::spec_refused(pm_mid, pm_post, RegionError::State)
+                AddressSpace::spec_refused(pm_mid, pm_post, RegionError::State)
             } else {
                 &&& pm_post.spec_regions() == pm_mid.spec_regions().remove(k)
                 &&& pm_post.spec_next_id() == pm_mid.spec_next_id()
@@ -451,13 +451,13 @@ proof fn lemma_unmap_granted(
 }
 
 /// Draining and unmapping a `Retiring` region `id` at index `idx` is guaranteed granted in two
-/// [`PermissionMap`] steps (`Drain` then `Unmap`), refines `LedgerStep::Return` followed by
+/// [`AddressSpace`] steps (`Drain` then `Unmap`), refines `LedgerStep::Return` followed by
 /// `LedgerStep::Free`, removes index `idx` from `spec_regions()`, and permanently reclaims loan
 /// `id` in every future reachable ledger state.
 proof fn lemma_drain_unmap_granted(
-    pm_pre: PermissionMap,
-    pm_mid: PermissionMap,
-    pm_post: PermissionMap,
+    pm_pre: AddressSpace,
+    pm_mid: AddressSpace,
+    pm_post: AddressSpace,
     id: u64,
     idx: int,
     holder: Holder,
@@ -469,8 +469,8 @@ proof fn lemma_drain_unmap_granted(
         0 <= idx < pm_pre.spec_regions().len(),
         pm_pre.spec_regions()[idx].id == id,
         pm_pre.spec_regions()[idx].state == RegionState::Retiring,
-        PermissionMap::spec_step(pm_pre, pm_mid, RegionInput::Drain { region: id }),
-        PermissionMap::spec_step(pm_mid, pm_post, RegionInput::Unmap { region: id }),
+        AddressSpace::spec_step(pm_pre, pm_mid, RegionInput::Drain { region: id }),
+        AddressSpace::spec_step(pm_mid, pm_post, RegionInput::Unmap { region: id }),
     ensures
         pm_mid.inv(),
         pm_post.inv(),
@@ -526,7 +526,7 @@ proof fn lemma_drain_unmap_granted(
 }
 
 // ---------------------------------------------------------------------------
-// Part 1: `GraphLifecycle` -> `PermissionMap` -> `crate::ledger::model`
+// Part 1: `GraphLifecycle` -> `AddressSpace` -> `crate::ledger::model`
 // ---------------------------------------------------------------------------
 
 /// [`RegionState`] corresponding to a mapped [`GraphLifecycle`] range record.
@@ -584,17 +584,17 @@ pub open(in crate::graph_lease) spec fn coupled_lifecycle_regions(
         }
 }
 
-/// Coupling invariant between [`GraphLifecycle`] and the runtime [`PermissionMap`].
+/// Coupling invariant between [`GraphLifecycle`] and the runtime [`AddressSpace`].
 pub open(in crate::graph_lease) spec fn coupled_lifecycle_pm(
     lc: GraphLifecycle,
-    pm: PermissionMap,
+    pm: AddressSpace,
     ids: Map<RangeId, u64>,
 ) -> bool {
     &&& pm.inv()
     &&& coupled_lifecycle_regions(lc, pm.spec_regions(), pm.spec_next_id(), ids)
 }
 
-/// Deterministic [`PermissionMap`] transition matching one [`GraphLifecycle`] machine step.
+/// Deterministic [`AddressSpace`] transition matching one [`GraphLifecycle`] machine step.
 pub open(in crate::graph_lease) spec fn lifecycle_region_transition(
     lc_post: GraphLifecycle,
     input: LifecycleInput,
@@ -673,11 +673,11 @@ pub open(in crate::graph_lease) spec fn lifecycle_step_has_capacity(
     }
 }
 
-/// Initial state refinement: an empty [`GraphLifecycle`] couples with an empty [`PermissionMap`]
+/// Initial state refinement: an empty [`GraphLifecycle`] couples with an empty [`AddressSpace`]
 /// and refines the initial [`crate::ledger::model`] state.
 pub(crate) proof fn theorem_lifecycle_init_refines(
     lc: GraphLifecycle,
-    pm: PermissionMap,
+    pm: AddressSpace,
     holder: Holder,
 )
     requires
@@ -1138,15 +1138,15 @@ pub proof fn lemma_lifecycle_step_witness(
 }
 
 /// **Master step refinement for [`GraphLifecycle`]:** every step of `<GraphLifecycle as Machine>`
-/// refines its corresponding [`PermissionMap`] transition (`Map`, `Retire`, `Drain`+`Unmap`, or
+/// refines its corresponding [`AddressSpace`] transition (`Map`, `Retire`, `Drain`+`Unmap`, or
 /// stutter) and a reachable sequence of steps in [`crate::ledger::model`], preserving
 /// [`coupled_lifecycle_pm`] and permanently reclaiming the loan of every released range.
 pub(crate) proof fn theorem_lifecycle_step_refines_regions_and_ledger(
     lc_pre: GraphLifecycle,
     lc_post: GraphLifecycle,
     input: LifecycleInput,
-    pm_pre: PermissionMap,
-    pm_post: PermissionMap,
+    pm_pre: AddressSpace,
+    pm_post: AddressSpace,
     ids_pre: Map<RangeId, u64>,
     holder: Holder,
 )
@@ -1254,10 +1254,10 @@ pub(crate) proof fn theorem_lifecycle_step_refines_regions_and_ledger(
                             id,
                             lc_pre.ranges.map_view()[range],
                         );
-                let pm_mid = choose|mid: PermissionMap| {
-                    &&& PermissionMap::spec_step(pm_pre, mid, RegionInput::Drain { region: id })
+                let pm_mid = choose|mid: AddressSpace| {
+                    &&& AddressSpace::spec_step(pm_pre, mid, RegionInput::Drain { region: id })
                     &&& mid.spec_outputs_wf()
-                    &&& PermissionMap::spec_step(mid, pm_post, RegionInput::Unmap { region: id })
+                    &&& AddressSpace::spec_step(mid, pm_post, RegionInput::Unmap { region: id })
                     &&& pm_post.spec_outputs_wf()
                 };
                 lemma_drain_unmap_granted(pm_pre, pm_mid, pm_post, id, idx, holder);
@@ -1290,7 +1290,7 @@ pub(crate) proof fn theorem_lifecycle_step_refines_regions_and_ledger(
 /// graph, any unobserved dropped graph, or any queued stream replay in [`GraphLifecycle`]:
 ///
 /// 1. `GraphLifecycle` refuses `ReleaseRange(r)` without changing any range state;
-/// 2. the coupled [`PermissionMap`] holds `ids[r]` in a non-`Drained` state and refuses
+/// 2. the coupled [`AddressSpace`] holds `ids[r]` in a non-`Drained` state and refuses
 ///    `RegionInput::Unmap { region: ids[r] }` with [`RegionError::State`];
 /// 3. the [`crate::ledger::model`] abstraction grants `Whole` access on `(ids[r], ids[r])`,
 ///    forbids `Free` (`!model::can_free`), and preserves resource `ids[r]` across every ledger step;
@@ -1298,8 +1298,8 @@ pub(crate) proof fn theorem_lifecycle_step_refines_regions_and_ledger(
 pub(crate) proof fn theorem_graph_lease_blocks_region_unmap(
     lc: GraphLifecycle,
     lc_post: GraphLifecycle,
-    pm: PermissionMap,
-    pm_post: PermissionMap,
+    pm: AddressSpace,
+    pm_post: AddressSpace,
     ids: Map<RangeId, u64>,
     holder: Holder,
     gid: GraphId,
@@ -1334,8 +1334,8 @@ pub(crate) proof fn theorem_graph_lease_blocks_region_unmap(
         forall|next_view: LedgerView, s: LedgerStep| #[trigger]
             model::step(pm.abstraction(holder), next_view, s)
                 ==> next_view.resources.contains_key(ids[r]),
-        PermissionMap::spec_step(pm, pm_post, RegionInput::Unmap { region: ids[r] })
-            ==> PermissionMap::spec_refused(pm, pm_post, RegionError::State),
+        AddressSpace::spec_step(pm, pm_post, RegionInput::Unmap { region: ids[r] })
+            ==> AddressSpace::spec_refused(pm, pm_post, RegionError::State),
         regions::abstracts(pm, device, dev_range) ==> {
             let x = dev_range(ids[r]);
             x < device.spec_ranges().len() && device.spec_ranges()[x as int].mapping != Mapping::Free
@@ -1376,14 +1376,14 @@ pub(crate) proof fn theorem_graph_lease_blocks_region_unmap(
 
 /// **Retarget inheritance preserves region & ledger protection:** after `retarget_graph(src_gid)`
 /// creates live `dst_gid`, every range `r` addressed by `src_gid` is leased by `dst_gid` and
-/// therefore continues to block `ReleaseRange(r)`, `PermissionMap::Unmap`, and `ledger::Free`
+/// therefore continues to block `ReleaseRange(r)`, `AddressSpace::Unmap`, and `ledger::Free`
 /// independently of `src_gid`'s subsequent drop or lease return.
 pub(crate) proof fn theorem_retarget_inherits_region_protection(
     lc_pre: GraphLifecycle,
     lc_post: GraphLifecycle,
     lc_after_release: GraphLifecycle,
-    pm: PermissionMap,
-    pm_post: PermissionMap,
+    pm: AddressSpace,
+    pm_post: AddressSpace,
     ids: Map<RangeId, u64>,
     holder: Holder,
     src_gid: GraphId,
@@ -1415,8 +1415,8 @@ pub(crate) proof fn theorem_retarget_inherits_region_protection(
             && lc_after_release.ranges == lc_post.ranges),
         model::allowed(pm.abstraction(holder), holder, ids[r], ids[r], LedgerAccess::Whole),
         !model::can_free(pm.abstraction(holder), ids[r]),
-        PermissionMap::spec_step(pm, pm_post, RegionInput::Unmap { region: ids[r] })
-            ==> PermissionMap::spec_refused(pm, pm_post, RegionError::State),
+        AddressSpace::spec_step(pm, pm_post, RegionInput::Unmap { region: ids[r] })
+            ==> AddressSpace::spec_refused(pm, pm_post, RegionError::State),
         regions::abstracts(pm, device, dev_range) ==> {
             let x = dev_range(ids[r]);
             x < device.spec_ranges().len() && device.spec_ranges()[x as int].mapping != Mapping::Free
@@ -1443,9 +1443,9 @@ pub(crate) proof fn theorem_released_range_reclaimed_and_remapped_fresh(
     lc_pre: GraphLifecycle,
     lc_released: GraphLifecycle,
     lc_remapped: GraphLifecycle,
-    pm_pre: PermissionMap,
-    pm_released: PermissionMap,
-    pm_remapped: PermissionMap,
+    pm_pre: AddressSpace,
+    pm_released: AddressSpace,
+    pm_remapped: AddressSpace,
     ids_pre: Map<RangeId, u64>,
     holder: Holder,
     range: RangeId,
@@ -1531,10 +1531,10 @@ pub(crate) proof fn theorem_released_range_reclaimed_and_remapped_fresh(
         holder,
     );
     assert(pm_released.spec_next_id() == pm_pre.spec_next_id()) by {
-        let pm_mid = choose|mid: PermissionMap| {
-            &&& PermissionMap::spec_step(pm_pre, mid, RegionInput::Drain { region: old_id })
+        let pm_mid = choose|mid: AddressSpace| {
+            &&& AddressSpace::spec_step(pm_pre, mid, RegionInput::Drain { region: old_id })
             &&& mid.spec_outputs_wf()
-            &&& PermissionMap::spec_step(mid, pm_released, RegionInput::Unmap { region: old_id })
+            &&& AddressSpace::spec_step(mid, pm_released, RegionInput::Unmap { region: old_id })
             &&& pm_released.spec_outputs_wf()
         };
         lemma_drain_unmap_granted(pm_pre, pm_mid, pm_released, old_id, idx, holder);
@@ -1543,7 +1543,7 @@ pub(crate) proof fn theorem_released_range_reclaimed_and_remapped_fresh(
 }
 
 // ---------------------------------------------------------------------------
-// Part 2: `CaptureCoordinator` -> `PermissionMap` -> `crate::ledger::model`
+// Part 2: `CaptureCoordinator` -> `AddressSpace` -> `crate::ledger::model`
 // ---------------------------------------------------------------------------
 
 /// [`RegionState`] corresponding to a tracked, undrained generation `g` in [`CaptureCoordinator`].
@@ -1599,11 +1599,11 @@ pub open spec fn coupled_capture_regions(
         }
 }
 
-/// Coupling invariant between [`CaptureCoordinator`] and the runtime [`PermissionMap`].
+/// Coupling invariant between [`CaptureCoordinator`] and the runtime [`AddressSpace`].
 pub open spec fn coupled_capture_pm(
     cc: CaptureCoordinator,
     gens: Set<Generation>,
-    pm: PermissionMap,
+    pm: AddressSpace,
     ids: Map<Generation, u64>,
 ) -> bool {
     &&& pm.inv()
@@ -1632,7 +1632,7 @@ pub open spec fn capture_drained_gen(
     }
 }
 
-/// Deterministic [`PermissionMap`] transition matching one [`CaptureCoordinator`] machine step.
+/// Deterministic [`AddressSpace`] transition matching one [`CaptureCoordinator`] machine step.
 pub open(in crate::graph_lease) spec fn capture_region_transition(
     cc_pre: CaptureCoordinator,
     cc_post: CaptureCoordinator,
@@ -1684,7 +1684,7 @@ pub open(in crate::graph_lease) spec fn capture_next_ids(
 /// Initial state refinement for [`CaptureCoordinator`].
 pub proof fn theorem_capture_init_refines(
     cc: CaptureCoordinator,
-    pm: PermissionMap,
+    pm: AddressSpace,
     holder: Holder,
 )
     requires
@@ -1702,13 +1702,13 @@ pub proof fn theorem_capture_init_refines(
     regions::lemma_new_abstraction(pm, holder);
 }
 
-/// Registering a fresh, non-retired generation `g` into `gens` refines `PermissionMap::Map`
+/// Registering a fresh, non-retired generation `g` into `gens` refines `AddressSpace::Map`
 /// (`Draw` + `Lend`) and preserves [`coupled_capture_pm`].
 pub proof fn theorem_capture_track_generation_refines(
     cc: CaptureCoordinator,
     gens: Set<Generation>,
-    pm_pre: PermissionMap,
-    pm_post: PermissionMap,
+    pm_pre: AddressSpace,
+    pm_post: AddressSpace,
     ids_pre: Map<Generation, u64>,
     g: Generation,
     holder: Holder,
@@ -2151,7 +2151,7 @@ pub proof fn lemma_capture_step_witness(
 }
 
 /// **Master step refinement for [`CaptureCoordinator`]:** every step of
-/// `<CaptureCoordinator as Machine>` refines its corresponding [`PermissionMap`] transition
+/// `<CaptureCoordinator as Machine>` refines its corresponding [`AddressSpace`] transition
 /// (`Retire`, `Drain`+`Unmap`, or stutter) and a reachable sequence of [`crate::ledger::model`]
 /// steps, permanently reclaiming the loan of every drained generation.
 pub(crate) proof fn theorem_capture_step_refines_regions_and_ledger(
@@ -2159,8 +2159,8 @@ pub(crate) proof fn theorem_capture_step_refines_regions_and_ledger(
     cc_post: CaptureCoordinator,
     gens: Set<Generation>,
     input: CaptureInput,
-    pm_pre: PermissionMap,
-    pm_post: PermissionMap,
+    pm_pre: AddressSpace,
+    pm_post: AddressSpace,
     ids_pre: Map<Generation, u64>,
     holder: Holder,
 )
@@ -2246,10 +2246,10 @@ pub(crate) proof fn theorem_capture_step_refines_regions_and_ledger(
                         0 <= i < pm_pre.spec_regions().len()
                             && pm_pre.spec_regions()[i]
                                 == capture_region_for(cc_pre, generation, id);
-                    let pm_mid = choose|mid: PermissionMap| {
-                        &&& PermissionMap::spec_step(pm_pre, mid, RegionInput::Drain { region: id })
+                    let pm_mid = choose|mid: AddressSpace| {
+                        &&& AddressSpace::spec_step(pm_pre, mid, RegionInput::Drain { region: id })
                         &&& mid.spec_outputs_wf()
-                        &&& PermissionMap::spec_step(
+                        &&& AddressSpace::spec_step(
                             mid,
                             pm_post,
                             RegionInput::Unmap { region: id },
@@ -2299,16 +2299,16 @@ pub(crate) proof fn theorem_capture_step_refines_regions_and_ledger(
 }
 
 /// Direct refinement for callers of [`CaptureCoordinator::complete_drain_for`]: a successful
-/// targeted drain of a tracked, undrained generation `g` refines `PermissionMap::Drain` +
-/// `PermissionMap::Unmap` (`LedgerStep::Return` + `LedgerStep::Free`) and permanently reclaims
+/// targeted drain of a tracked, undrained generation `g` refines `AddressSpace::Drain` +
+/// `AddressSpace::Unmap` (`LedgerStep::Return` + `LedgerStep::Free`) and permanently reclaims
 /// loan `ids_pre[g]`.
 pub proof fn theorem_capture_complete_drain_for_refines(
     cc_pre: CaptureCoordinator,
     cc_post: CaptureCoordinator,
     gens: Set<Generation>,
     g: Generation,
-    pm_pre: PermissionMap,
-    pm_post: PermissionMap,
+    pm_pre: AddressSpace,
+    pm_post: AddressSpace,
     ids_pre: Map<Generation, u64>,
     holder: Holder,
 )
@@ -2338,10 +2338,10 @@ pub proof fn theorem_capture_complete_drain_for_refines(
     let idx = choose|i: int|
         0 <= i < pm_pre.spec_regions().len()
             && pm_pre.spec_regions()[i] == capture_region_for(cc_pre, g, id);
-    let pm_mid = choose|mid: PermissionMap| {
-        &&& PermissionMap::spec_step(pm_pre, mid, RegionInput::Drain { region: id })
+    let pm_mid = choose|mid: AddressSpace| {
+        &&& AddressSpace::spec_step(pm_pre, mid, RegionInput::Drain { region: id })
         &&& mid.spec_outputs_wf()
-        &&& PermissionMap::spec_step(mid, pm_post, RegionInput::Unmap { region: id })
+        &&& AddressSpace::spec_step(mid, pm_post, RegionInput::Unmap { region: id })
         &&& pm_post.spec_outputs_wf()
     };
     lemma_drain_unmap_granted(pm_pre, pm_mid, pm_post, id, idx, holder);
@@ -2362,7 +2362,7 @@ pub proof fn theorem_capture_complete_drain_for_refines(
 /// `cold_state[Stashed]`, or `default_instances`):
 ///
 /// 1. `CaptureCoordinator` has not drained `g` (`!cc.spec_is_drained(g)`);
-/// 2. the coupled [`PermissionMap`] holds `ids[g]` in `Mapped` or `Retiring` (`!= Drained`) and
+/// 2. the coupled [`AddressSpace`] holds `ids[g]` in `Mapped` or `Retiring` (`!= Drained`) and
 ///    refuses `RegionInput::Unmap { region: ids[g] }` with [`RegionError::State`];
 /// 3. the [`crate::ledger::model`] abstraction grants `Whole` access on `(ids[g], ids[g])`,
 ///    forbids `Free` (`!model::can_free`), and preserves resource `ids[g]` across every ledger step;
@@ -2370,8 +2370,8 @@ pub proof fn theorem_capture_complete_drain_for_refines(
 pub(crate) proof fn theorem_capture_lease_blocks_region_unmap(
     cc: CaptureCoordinator,
     gens: Set<Generation>,
-    pm: PermissionMap,
-    pm_post: PermissionMap,
+    pm: AddressSpace,
+    pm_post: AddressSpace,
     ids: Map<Generation, u64>,
     holder: Holder,
     g: Generation,
@@ -2401,8 +2401,8 @@ pub(crate) proof fn theorem_capture_lease_blocks_region_unmap(
         forall|next_view: LedgerView, s: LedgerStep| #[trigger]
             model::step(pm.abstraction(holder), next_view, s)
                 ==> next_view.resources.contains_key(ids[g]),
-        PermissionMap::spec_step(pm, pm_post, RegionInput::Unmap { region: ids[g] })
-            ==> PermissionMap::spec_refused(pm, pm_post, RegionError::State),
+        AddressSpace::spec_step(pm, pm_post, RegionInput::Unmap { region: ids[g] })
+            ==> AddressSpace::spec_refused(pm, pm_post, RegionError::State),
         regions::abstracts(pm, device, dev_range) ==> {
             let x = dev_range(ids[g]);
             x < device.spec_ranges().len() && device.spec_ranges()[x as int].mapping != Mapping::Free

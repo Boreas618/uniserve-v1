@@ -309,7 +309,7 @@ pub fn check_device_interface() -> crate::Result<()> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MonitorStats {
     /// The checker's name: `device_model` for the live ledger over the Verus `DeviceModel`,
-    /// `permission_map` for the region permission map over the Verus `PermissionMap`.
+    /// `permission_map` for the region permission map over the Verus `AddressSpace`.
     pub checker: &'static str,
     /// Operations checked since the process started.
     pub inputs: u64,

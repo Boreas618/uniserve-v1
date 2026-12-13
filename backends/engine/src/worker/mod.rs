@@ -269,7 +269,7 @@ pub(crate) struct Reshape {
     pub(crate) model: Option<crate::runner::model::Model>,
     /// Per runner: the region its shape computes in (`None` for the runner's own), and the bytes
     /// of a replay's host values, of its planning region and of its native calls' device state
-    /// (`crate::runner::PrepareSpec::Shape`).
+    /// (`crate::runner::PrepareConfig::Shape`).
     pub(crate) regions: Vec<(Option<platform::Lease>, u64, u64, u64)>,
     /// For each runner, the storage booked on the worker's device for the step pages its shape
     /// holds of its own (`Measured::pages`), which the runner's preparation takes and maps;

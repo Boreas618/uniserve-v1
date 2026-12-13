@@ -42,7 +42,7 @@ fn cache_key(name: String, pinned: Option<DType>, layout: Layout) -> String {
     key
 }
 
-/// Placeholder payload lent under `Objects::MODULE_INTERFACE` (`Term::Call`) when a cached
+/// Placeholder payload lent under `Objects::MODULE_INTERFACE` (`Lifetime::Call`) when a cached
 /// `Model::open` reopen (`clone_instance` / `reload`) invokes `compute::module`: all derived
 /// weights already hit `Runtime::weights.tensors`, so open-time kernel compilation and launches
 /// are no-ops and must never consult potentially stale gen-0 `SourceScope::sources()`.
@@ -1065,7 +1065,7 @@ impl Runtime {
                     ObjectEntry::payload(CachedReopenModule),
                     registry::Extent::whole(),
                     Access::Read,
-                    registry::Term::Call,
+                    registry::Lifetime::Call,
                 )
                 .map_err(|fault| fault.to_string());
         }
@@ -1093,7 +1093,7 @@ impl Runtime {
                 ObjectEntry::payload(module),
                 registry::Extent::whole(),
                 Access::Read,
-                registry::Term::Mount,
+                registry::Lifetime::Mount,
             )
             .map_err(|fault| fault.to_string())?;
         held.push(handle);
