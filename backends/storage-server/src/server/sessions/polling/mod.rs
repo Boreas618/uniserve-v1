@@ -94,7 +94,7 @@ use crate::server::holders::Holders;
 use crate::timer::monotonic;
 
 pub(in crate::server) use self::deployment::Grant;
-pub(super) use self::deployment::{Copy, HostPart, Notice};
+pub(super) use self::deployment::{Copy, HostPart, Notice, Transferred};
 use crate::server::succession::{Message, Outbox};
 
 /// Notices from off-main-loop cross-host helpers carrying stop-evidence metadata without modifying
@@ -300,6 +300,9 @@ impl Drop for Thread {
 /// Each pool's boundary by its deployment, and every queue pair's descriptors in the order of the
 /// pools and their queue pairs: what a handover's boundary takes of the pools' thread.
 pub(in crate::server) type Boundaries = (Vec<(String, Boundary)>, Vec<OwnedFd>);
+
+/// Identifies one transferred lend by deployment, lending session and lent owner.
+pub(in crate::server) type TransferKey = (String, ClientId, u64);
 
 /// The thread's loop: work first, then a turn; after a turn that found
 /// nothing, the sleep ([`Pools::sleep`]), which `waker` ends when the main
@@ -619,11 +622,19 @@ impl Pools {
 
     /// Transfers to the session of epoch `to` of `deployment` every lend of the session of epoch
     /// `from` that lies in host memory as a whole and that nothing reads yet
-    /// ([`BufferPool::transfer_lend`]). Returns how many lends were transferred.
-    pub(super) fn transfer_host_lends(&mut self, deployment: &str, from: u64, to: u64) -> usize {
-        self.deployments.get_mut(deployment).map_or(0, |hosted| {
-            hosted.transfer_host_lends(deployment, from, to).len()
-        })
+    /// ([`BufferPool::transfer_lend`]). Returns the lends transferred, as each stood before its
+    /// transfer.
+    pub(super) fn transfer_host_lends(
+        &mut self,
+        deployment: &str,
+        from: u64,
+        to: u64,
+    ) -> Vec<Transferred> {
+        self.deployments
+            .get_mut(deployment)
+            .map_or_else(Vec::new, |hosted| {
+                hosted.transfer_host_lends(deployment, from, to)
+            })
     }
 
     /// Retires the host region `region` of `deployment`'s pool, which no session names
@@ -963,8 +974,9 @@ impl Pools {
     /// Places the boundary of a handover when no task of any pool is outstanding but those of
     /// `quarantined` (by deployment), whose end can no longer be heard: the thread stops
     /// serving at once, in this call, and returns what it holds beside each pool, with every
-    /// queue pair's descriptors in their order. `None` while a task is outstanding; the thread
-    /// goes on serving then.
+    /// queue pair's descriptors in their order, and the subset of `transferred` whose transfer
+    /// still stands in its pool. `None` while a task is outstanding; the thread goes on serving
+    /// then.
     ///
     /// # Errors
     ///
@@ -973,7 +985,8 @@ impl Pools {
     pub(super) fn boundary(
         &mut self,
         quarantined: &BTreeSet<(String, (QueueId, RequestId))>,
-    ) -> io::Result<Option<Boundaries>> {
+        transferred: &[TransferKey],
+    ) -> io::Result<Option<(Boundaries, BTreeSet<TransferKey>)>> {
         if let Some(failure) = self
             .carrying
             .as_ref()
@@ -990,6 +1003,15 @@ impl Pools {
         // logged since.
         self.send_logs();
         self.carrying = None;
+        let standing: BTreeSet<TransferKey> = transferred
+            .iter()
+            .filter(|(deployment, session, owner)| {
+                self.deployments
+                    .get(deployment)
+                    .is_some_and(|hosted| hosted.has_transfer(*session, OwnerId(*owner)))
+            })
+            .cloned()
+            .collect();
         let mut descriptors = Vec::new();
         let mut boundaries = Vec::with_capacity(self.deployments.len());
         for (deployment, hosted) in &mut self.deployments {
@@ -999,7 +1021,7 @@ impl Pools {
             ));
         }
         self.stopped = true;
-        Ok(Some((boundaries, descriptors)))
+        Ok(Some(((boundaries, descriptors), standing)))
     }
 
     /// The successor refused the boundary: the thread serves its pools again, as it held them.

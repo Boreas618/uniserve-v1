@@ -215,18 +215,44 @@ fn stand_in_transfer(channel: OwnedFd, gpus: Vec<[u8; 16]>) -> anyhow::Result<()
         .recv::<Launch>(Duration::MAX)?
         .ok_or_else(|| anyhow::anyhow!("the server closed the channel before the launch"))?;
     let mut client = Client::on_connection(connection, Role::Transfer)?;
-    // The stand-in's one link, host memory to host memory, as a Transfer Server reports the
-    // links its calibration states once it started.
-    let host = ::storage::protocol::Link {
-        source: ::storage::protocol::LinkEnd::Host,
-        destination: ::storage::protocol::LinkEnd::Host,
-    };
+    // The stand-in's links: host memory to host memory, plus host<->device and device<->device
+    // for every simulated GPU passed via `--gpu`, so CPU-only tests can exercise device-arena
+    // handoff planning and byte-exact 2D copies through the stand-in's memfds without a GPU.
+    let mut links = vec![::storage::protocol::LinkBandwidth {
+        link: ::storage::protocol::Link {
+            source: ::storage::protocol::LinkEnd::Host,
+            destination: ::storage::protocol::LinkEnd::Host,
+        },
+        bytes_per_second: 1 << 30,
+    }];
+    for &gpu in &gpus {
+        links.push(::storage::protocol::LinkBandwidth {
+            link: ::storage::protocol::Link {
+                source: ::storage::protocol::LinkEnd::Host,
+                destination: ::storage::protocol::LinkEnd::Device { gpu },
+            },
+            bytes_per_second: 1 << 30,
+        });
+        links.push(::storage::protocol::LinkBandwidth {
+            link: ::storage::protocol::Link {
+                source: ::storage::protocol::LinkEnd::Device { gpu },
+                destination: ::storage::protocol::LinkEnd::Host,
+            },
+            bytes_per_second: 1 << 30,
+        });
+        for &other in &gpus {
+            links.push(::storage::protocol::LinkBandwidth {
+                link: ::storage::protocol::Link {
+                    source: ::storage::protocol::LinkEnd::Device { gpu },
+                    destination: ::storage::protocol::LinkEnd::Device { gpu: other },
+                },
+                bytes_per_second: 1 << 30,
+            });
+        }
+    }
     let measured = ServerRequest::Measured {
         bandwidths: ::storage::protocol::Bandwidths {
-            links: vec![::storage::protocol::LinkBandwidth {
-                link: host,
-                bytes_per_second: 1 << 30,
-            }],
+            links,
             ..::storage::protocol::Bandwidths::default()
         },
         contexts: Vec::new(),

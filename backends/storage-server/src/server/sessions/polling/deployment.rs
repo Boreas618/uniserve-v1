@@ -250,6 +250,17 @@ pub(in crate::server) type Granters = Vec<((String, Segment), u64)>;
 /// ([`Boundary`]).
 pub(in crate::server) type Seen = Vec<(String, Segment)>;
 
+/// A lend transferred to the session that imports it ([`Deployment::transfer_host_lends`]), as it
+/// stood before its transfer: the lending session and owner, the importing session, the memory
+/// the lender's group addresses, and the host regions and classes of its blocks.
+pub(in crate::server) struct Transferred {
+    pub(in crate::server) lender: ClientId,
+    pub(in crate::server) owner: OwnerId,
+    pub(in crate::server) importer: ClientId,
+    pub(in crate::server) memory: Option<String>,
+    pub(in crate::server) hosted: Vec<(String, u8)>,
+}
+
 /// A run of consecutive segments a session's head grants its pool's memory space
 /// ([`Deployment::grant`]).
 #[derive(Clone, Debug)]
@@ -2847,33 +2858,69 @@ impl Deployment {
             .acted(deployment, || Input::ReleaseBorrows(peer, lend));
     }
 
-    /// Ends the lend of `session`'s owner `owner`, or the transfer of that lend to its importer
-    /// ([`BufferPool::return_lend`]).
+    /// Ends the lend of `session`'s owner `owner`, or the transfer of that lend to its importer,
+    /// through [`Machine::take`].
     pub(super) fn give_back(&mut self, deployment: &str, session: ClientId, owner: OwnerId) {
-        self.pool.return_lend(session, owner);
+        let input = if self.pool.has_transfer(session, owner) {
+            PoolInput::ReturnTransfer {
+                client: session,
+                owner,
+            }
+        } else {
+            PoolInput::GiveBack {
+                client: session,
+                owner,
+            }
+        };
+        Machine::take(&mut self.pool, input);
+        let _ = self.pool.next_response();
         self.watch
             .acted(deployment, || Input::GiveBack(session, owner));
     }
 
+    /// Whether the lend of `session`'s `owner` still stands transferred to its importing session
+    /// ([`BufferPool::has_transfer`]).
+    pub(super) fn has_transfer(&self, session: ClientId, owner: OwnerId) -> bool {
+        self.pool.has_transfer(session, owner)
+    }
+
     /// Transfers to the session of epoch `to` every lend of the session of epoch `from` that lies
-    /// in host memory as a whole and that nothing reads yet ([`BufferPool::transfer_lend`]).
-    /// Returns the owners whose lends were transferred.
+    /// in host memory as a whole and that nothing reads yet, through [`Machine::take`].
+    /// Returns the lends transferred, each as it stood before its transfer: what describes its
+    /// blocks' pages is the lender's epoch, which retires once its lends no longer hold it.
     pub(super) fn transfer_host_lends(
         &mut self,
         deployment: &str,
         from: u64,
         to: u64,
-    ) -> Vec<OwnerId> {
+    ) -> Vec<Transferred> {
         let (Some(lender), Some(importer)) = (self.pool.session(from), self.pool.session(to))
         else {
             return Vec::new();
         };
         let mut moved = Vec::new();
         for owner in self.pool.lent_owners(lender) {
-            if self.pool.transfer_lend(lender, owner, importer) {
+            // What the lend states of itself, read before it moves to the importing session.
+            let memory = self.pool.lend_memory(lender, owner);
+            let hosted = self.pool.lent_host_classes(lender, owner);
+            Machine::take(
+                &mut self.pool,
+                PoolInput::TransferLend {
+                    client: lender,
+                    owner,
+                    to: importer,
+                },
+            );
+            if matches!(self.pool.next_response(), Some(Output::Changed(true))) {
                 self.watch
                     .acted(deployment, || Input::TransferLend(lender, owner, importer));
-                moved.push(owner);
+                moved.push(Transferred {
+                    lender,
+                    owner,
+                    importer,
+                    memory,
+                    hosted,
+                });
             }
         }
         if !moved.is_empty() {

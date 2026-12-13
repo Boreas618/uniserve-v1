@@ -486,3 +486,97 @@ fn reserve_host_admits_declared_local_bytes_before_host_parts_exist() {
         }
     }
 }
+
+/// A lend transferred to the session that imports it is read after its lender's epoch closed:
+/// the transfer records the lender's ranks of the host region its blocks lie in, as the lender's
+/// arena describes their pages, and those ranks stay once the lender's places are gone. The
+/// record ends when the importing session closes, and a handover carries it, an empty table
+/// leaving nothing a predecessor reads.
+#[test]
+fn a_transferred_lend_keeps_its_lenders_host_layout_until_its_importer_closes() {
+    use service::msgpack::{decode_lenient, encode};
+    use storage::Location;
+    use storage::protocol::{ArenaClass, ArenaPage, Key, UnitLayout, UnitRun};
+    use storage::runtime::OwnerId;
+
+    use super::{SessionsState, polling};
+
+    let mut sessions = Sessions::new(&ServerSettings::default()).unwrap();
+    let host = "switch kv";
+    let lender = open(&mut sessions, 1, host);
+    let importer = open(&mut sessions, 2, host);
+    let pool = |sessions: &Sessions, engine: &Engine| sessions.persistent.engines[engine].pool;
+    let (lending, importing) = (pool(&sessions, &lender), pool(&sessions, &importer));
+
+    // The lender's arena describes the pages of class 0: one page of 64 bytes a block of 64
+    // positions.
+    let class = ArenaClass {
+        class: 0,
+        positions: 64,
+        pages: vec![ArenaPage {
+            bytes: 64,
+            parts: Vec::new(),
+        }],
+        scales: Vec::new(),
+    };
+    let arena = UnitRun {
+        field: "arena/0".to_owned(),
+        key: Key([1; 32]),
+        location: Location::Device { gpu: [1; 16] },
+        first: 0,
+        count: 4,
+        offset: 0,
+        bytes: 64,
+    };
+    let layout = UnitLayout {
+        paged: vec![class.clone()],
+    };
+    sessions
+        .place(
+            (DEPLOYMENT, 1),
+            ("units 1", "gpu 1", 0),
+            &[arena],
+            Some(layout),
+        )
+        .unwrap();
+
+    let lend = polling::Transferred {
+        lender: lending,
+        owner: OwnerId(5),
+        importer: importing,
+        memory: Some("gpu 1".to_owned()),
+        hosted: vec![(host.to_owned(), 0)],
+    };
+    sessions.record_transferred(DEPLOYMENT, 1, std::slice::from_ref(&lend));
+    let key = (DEPLOYMENT.to_owned(), lending, 5);
+
+    sessions.close_engine(&lender);
+    assert!(
+        sessions
+            .ranks(DEPLOYMENT, Some(1), "units 1", "gpu 1")
+            .is_empty()
+    );
+    let recorded = &sessions.persistent.transferred[&key];
+    assert_eq!(recorded.importer, importing);
+    let part = &recorded.regions[host][&0];
+    assert_eq!(part.host_part.as_deref(), Some(host));
+    assert!(matches!(part.runs[0].location, Location::Host { .. }));
+    assert_eq!((part.runs[0].count, part.runs[0].bytes), (UNITS, PART));
+    assert_eq!(part.layout.as_ref().unwrap().paged, [class]);
+
+    // A handover carries the record whole.
+    let carried: SessionsState = decode_lenient(&encode(&sessions.persistent).unwrap()).unwrap();
+    assert_eq!(carried.transferred, sessions.persistent.transferred);
+
+    sessions.close_engine(&importer);
+    assert!(sessions.persistent.transferred.is_empty());
+    #[derive(serde::Deserialize)]
+    struct Fields {
+        transferred: Option<serde::de::IgnoredAny>,
+    }
+    let fields: Fields = decode_lenient(&encode(&sessions.persistent).unwrap()).unwrap();
+    assert!(
+        fields.transferred.is_none(),
+        "no record leaves no table a predecessor reads"
+    );
+}

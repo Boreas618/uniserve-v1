@@ -242,10 +242,30 @@ fn act(
             pool.follow_remote_ended(*task);
         }
         Input::GiveBack(client, owner) => {
-            pool.return_lend(*client, *owner);
+            let input = if pool.has_transfer(*client, *owner) {
+                PoolInput::ReturnTransfer {
+                    client: *client,
+                    owner: *owner,
+                }
+            } else {
+                PoolInput::GiveBack {
+                    client: *client,
+                    owner: *owner,
+                }
+            };
+            Machine::take(pool, input);
+            let _ = pool.next_response();
         }
         Input::TransferLend(client, owner, to) => {
-            pool.transfer_lend(*client, *owner, *to);
+            Machine::take(
+                pool,
+                PoolInput::TransferLend {
+                    client: *client,
+                    owner: *owner,
+                    to: *to,
+                },
+            );
+            let _ = pool.next_response();
         }
         Input::ReleaseBorrows(peer, lend) => {
             pool.release_borrows(*peer, *lend);
