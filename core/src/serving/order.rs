@@ -145,6 +145,11 @@ impl EntryMeta {
         matches!(self.kind, RequestKind::Commit | RequestKind::Detach { .. })
     }
 
+    /// Whether this request is a `Release` or `Detach`.
+    pub fn is_release_or_detach(&self) -> bool {
+        matches!(self.kind, RequestKind::Release | RequestKind::Detach { .. })
+    }
+
     /// Whether this request is a `Detach`.
     pub fn is_detach(&self) -> bool {
         matches!(self.kind, RequestKind::Detach { .. })
@@ -365,6 +370,7 @@ struct OutstandingEntry {
     take_away: TakeAway,
     grow_owners: Vec<u64>,
     is_evict: bool,
+    is_release_or_detach: bool,
     outlives_owner: bool,
     attach_owner_group: Option<(u64, u32)>,
     copy_kind: CopyKind,
@@ -620,6 +626,39 @@ impl QueueOrder {
     /// Whether the buffer pool owes at least one completion.
     pub fn owes(&self) -> bool {
         !self.outstanding.is_empty()
+    }
+
+    /// Whether any `Release` or `Detach` request is awaiting stamping, queued behind a `Grow`,
+    /// held for ring space, or unanswered by the buffer pool.
+    pub fn has_pending_releases(&self) -> bool
+        requires
+            self.spec_inv(),
+    {
+        let mut i: usize = 0;
+        while i < self.entries.len()
+            invariant
+                self.entries.wf(),
+                i <= self.entries.keys_spec().len(),
+            decreases self.entries.keys_spec().len() - i,
+        {
+            if self.entries.val_at(i).is_release_or_detach() {
+                return true;
+            }
+            i = i + 1;
+        }
+        let mut j: usize = 0;
+        while j < self.outstanding.len()
+            invariant
+                self.outstanding.wf(),
+                j <= self.outstanding.keys_spec().len(),
+            decreases self.outstanding.keys_spec().len() - j,
+        {
+            if self.outstanding.val_at(j).is_release_or_detach {
+                return true;
+            }
+            j = j + 1;
+        }
+        false
     }
 
     /// The group `owner` is currently attached to.
@@ -1920,6 +1959,7 @@ impl QueueOrder {
             _ => None,
         };
         let is_evict = meta.is_evict();
+        let is_release_or_detach = meta.is_release_or_detach();
         let outlives_owner = meta.outlives_owner();
         self.outstanding.insert(
             number,
@@ -1931,6 +1971,7 @@ impl QueueOrder {
                 take_away: meta.take_away,
                 grow_owners: meta.grow_owners,
                 is_evict,
+                is_release_or_detach,
                 outlives_owner,
                 attach_owner_group,
                 copy_kind: meta.copy_kind,

@@ -446,18 +446,7 @@ impl Pair {
         self.pending_stamps
             .iter()
             .any(|(_, reqs)| reqs.iter().any(is_release))
-            || self.stamping.values().any(|s| {
-                is_release(&s.request) || s.following.iter().any(|(req, _)| is_release(req))
-            })
-            || self
-                .behind_grows
-                .values()
-                .any(|(_, reqs)| reqs.iter().any(|(req, _)| is_release(req)))
-            || self.held_iter().any(is_release)
-            || self
-                .outstanding
-                .values()
-                .any(|(_, req, _, _)| is_release(req))
+            || self.order.has_pending_releases()
     }
 
     /// Whether an `Evict` waits to be written, behind releases or in order, or for its response.
