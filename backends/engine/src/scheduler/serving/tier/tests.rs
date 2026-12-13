@@ -4980,6 +4980,20 @@ fn make_dual_host_tier_scheduler(
     QueuePair,
     crossbeam_channel::Receiver<crate::scheduler::Output>,
 ) {
+    let (sched, pool, out_rx, _) = make_dual_host_tier_scheduler_capturing(seg_units);
+    (sched, pool, out_rx)
+}
+
+fn make_dual_host_tier_scheduler_capturing(
+    seg_units: u32,
+) -> (
+    Scheduler,
+    QueuePair,
+    crossbeam_channel::Receiver<crate::scheduler::Output>,
+    Arc<Mutex<Vec<ScheduleOutput>>>,
+) {
+    let executor = TestExecutor::default();
+    let submitted = Arc::clone(&executor.submitted);
     let mut pool = QueuePair::create(1 << 20, 1).unwrap();
     let engine = QueuePair::open(pool.duplicate().unwrap(), true).unwrap();
     let mut scratch = Vec::new();
@@ -5122,14 +5136,14 @@ fn make_dual_host_tier_scheduler(
         engine,
         vec![(group_cfg, cap)],
         built_in(),
-        Box::new(TestExecutor::default()),
+        Box::new(executor),
         out_tx,
         Arc::new(Generations::new(1, 1)),
         tuned(),
     )
     .expect("dual host-tier scheduler builds on CPU");
     sched.apply(Message::PoolCapacity(0, 3 * seg_units, 1));
-    (sched, pool, out_rx)
+    (sched, pool, out_rx, submitted)
 }
 
 /// Regression for `#790`: while a background host-tier `Request::Store` copy (`tier.store_copies`)
@@ -6263,4 +6277,726 @@ fn bulk_preempt_yielding_and_readmit_pace_within_online_step_budget() {
         );
     }
     assert!(sched.serving.preempted().is_empty());
+}
+
+fn uncached_request(id: u64, prompt: Vec<u32>) -> Request {
+    Request::Generation(Box::new(GenerationRequest {
+        request_id: ProtoRequestId(id),
+        trace: 0,
+        prompt_token_ids: prompt,
+        multimodal_inputs: MultimodalInputs::default(),
+        sampling: SamplingParams::default(),
+        max_und_tokens: 16,
+        priority: 0,
+        cache: CachePolicy {
+            read: false,
+            write: false,
+            ..CachePolicy::default()
+        },
+        generated_token_ids: Vec::new(),
+        adapter: 0,
+        transfer: false,
+        lend: None,
+        extras: Default::default(),
+    }))
+}
+
+/// Regression for `#897` (`outgrow[uncached]`): when a sibling request is preempted and its
+/// `Request::Release` has been sent to the worker for stamping (`pending_stamps` /
+/// `release_entries_by_owner`, not yet written to `Order::outstanding`), the remaining decoding
+/// request becomes `alone == true`. `returning_for_group` must observe the unstamped release so a
+/// concurrent `Completion::Shortage` defers cleanly instead of terminating the request prematurely
+/// with `FinishReason::CacheCapacity`, and wakes it once the release and freed pages settle.
+#[test]
+fn alone_decoding_request_waits_for_unstamped_release_instead_of_ending_at_capacity() {
+    let (mut sched, mut pool, submitted, stamped) = make_hybrid_scheduler();
+    finish_listing(&mut sched, &mut pool, Vec::new());
+
+    // Admit two uncached requests and complete one prefill step each so both are decoding with
+    // `in_flight == 0`.
+    for id in 1..=2u64 {
+        sched.apply(Message::AddRequest(
+            uncached_request(id, vec![10 + id as u32, 20, 30, 40]),
+            NonZeroU32::new(16).unwrap(),
+            Vec::new(),
+        ));
+    }
+    let mut next_slot = 0u32;
+    for _ in 0..32 {
+        sched.step();
+        for (req_id, req) in drain_requests(&mut pool) {
+            match req {
+                PoolRequest::Attach { .. } => {
+                    push_completion(&mut pool, req_id, Completion::Attached { slot: next_slot });
+                    next_slot += 1;
+                }
+                PoolRequest::Grow { items, .. } => {
+                    for (owner, reaches) in items {
+                        let through = reaches.iter().map(|&(_, t)| t).max().unwrap_or(0);
+                        let base = owner.0.saturating_sub(1) * 4;
+                        let blocks: Vec<(u8, u32, Vec<Page>)> = reaches
+                            .iter()
+                            .flat_map(|&(class, through)| {
+                                (0..through).map(move |at| {
+                                    (
+                                        class,
+                                        at,
+                                        vec![Page {
+                                            arena: u32::from(class),
+                                            offset: (base + u64::from(at)) * PAGE,
+                                            bytes: PAGE,
+                                        }],
+                                    )
+                                })
+                            })
+                            .collect();
+                        push_completion(
+                            &mut pool,
+                            req_id,
+                            Completion::Place {
+                                owner,
+                                through,
+                                blocks,
+                            },
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        let batches: Vec<_> = std::mem::take(&mut *submitted.lock().unwrap());
+        for batch in batches {
+            let calls = batch
+                .requests
+                .iter()
+                .map(|&req| {
+                    let view = sched.serving.view(req).expect("in-flight request view");
+                    let done_prompt = view.computed + view.in_flight >= view.prompt;
+                    CallOutput {
+                        status: CallStatus::Ok,
+                        error_code: None,
+                        error_message: None,
+                        tokens: if done_prompt { vec![99] } else { Vec::new() },
+                        committed: view.in_flight as u32,
+                        token_logprobs: Vec::new(),
+                        prompt_logprobs: Vec::new(),
+                        media_output: None,
+                    }
+                })
+                .collect();
+            sched.apply(Message::Output(
+                batch,
+                Ok(BatchOutput {
+                    calls,
+                    timing: TimingCounters::default(),
+                    forward_stats: None,
+                }),
+            ));
+        }
+        if sched
+            .serving
+            .view(ProtoRequestId(1))
+            .is_some_and(|v| v.computed >= v.prompt && v.in_flight == 0)
+            && sched
+                .serving
+                .view(ProtoRequestId(2))
+                .is_some_and(|v| v.computed >= v.prompt && v.in_flight == 0)
+        {
+            break;
+        }
+    }
+    assert!(
+        sched
+            .serving
+            .view(ProtoRequestId(1))
+            .is_some_and(|v| v.computed >= 4 && v.in_flight == 0)
+            && sched
+                .serving
+                .view(ProtoRequestId(2))
+                .is_some_and(|v| v.computed >= 4 && v.in_flight == 0),
+        "both requests must reach decoding state with in_flight == 0"
+    );
+
+    // Pause further launches and fill arena 0 completely so `room_holds(&step) == false`.
+    sched.control.take(hlse_core::serving::ControlInput::Pause);
+    let full_arena: Vec<Page> = (0..8u64)
+        .map(|i| Page {
+            arena: 0,
+            offset: i * PAGE,
+            bytes: PAGE,
+        })
+        .collect();
+    push_completion(
+        &mut pool,
+        PoolRequestId(0),
+        Completion::Upcall {
+            question: 1,
+            migrate: false,
+            arena: Some(0),
+            demands: Vec::new(),
+            held: Some(full_arena.clone()),
+        },
+    );
+    sched.step();
+    let _ = drain_requests(&mut pool);
+    stamped.lock().unwrap().clear();
+
+    // Preempt request 2: its `Request::Release` is flushed to the worker (`stamped`) awaiting
+    // stamping and is NOT yet written to the pool ring (`owes_for_group == false`).
+    sched.preempt(ProtoRequestId(2));
+    sched.perform();
+    sched.pair.flush(sched.executor.as_ref());
+    assert!(
+        stamped
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|req| matches!(req, PoolRequest::Release { .. })),
+        "preempting request 2 must send Request::Release to worker for stamping"
+    );
+    assert!(
+        sched.pair.has_pending_releases_for_group(GroupId(0)),
+        "pair must report pending unstamped release for group 0"
+    );
+    assert!(
+        sched.returning_for_group(0),
+        "returning_for_group must remain true while a preempted sibling's Release awaits stamping"
+    );
+
+    // Deliver a shortage for the now-alone decoding request 1 at `top = 17` (< 128-token capacity):
+    // must defer (`DeferShortage`) rather than end with `FinishReason::CacheCapacity`.
+    sched.relieve(ProtoRequestId(1), 0, 17, Default::default(), "shortage");
+    assert!(
+        sched
+            .requests
+            .get(&ProtoRequestId(1))
+            .is_some_and(|e| e.delivery.cancelled.is_none()),
+        "alone decoding request 1 must NOT end with CacheCapacity while sibling Release awaits stamping"
+    );
+    assert!(
+        sched.serving.is_shortage_waiting(ProtoRequestId(1)),
+        "request 1 must park in shortage wait until sibling Release completes"
+    );
+
+    // Return the stamped `Release` from the worker, answer with `Completion::Done` +
+    // `Completion::Freed`, and resume: `ResolveShortageStall` must wake request 1 cleanly.
+    sched.control.take(hlse_core::serving::ControlInput::Resume);
+    flush_stamped(&mut sched, &stamped);
+    let release_ids: Vec<PoolRequestId> = drain_requests(&mut pool)
+        .into_iter()
+        .filter_map(|(id, req)| matches!(req, PoolRequest::Release { .. }).then_some(id))
+        .collect();
+    assert!(!release_ids.is_empty());
+    for id in release_ids {
+        push_completion(&mut pool, id, Completion::Done);
+    }
+    push_completion(
+        &mut pool,
+        PoolRequestId(0),
+        Completion::Freed { pages: full_arena },
+    );
+    sched.step();
+    assert!(!sched.pair.has_pending_releases_for_group(GroupId(0)));
+    assert!(
+        !sched.serving.is_shortage_waiting(ProtoRequestId(1)),
+        "request 1 must wake out of shortage wait once sibling Release and Freed pages arrive"
+    );
+}
+
+/// An alone decoding request that already holds >50% of its arena must NOT be terminated with
+/// `FinishReason::CacheCapacity` on a stale shortage when free slots can place its incremental
+/// `step` (even though free slots alone cannot hold a second full copy of `top`). A genuine
+/// capacity overflow past arena reach must still terminate with `FinishReason::CacheCapacity`.
+#[test]
+fn alone_decoding_request_past_half_arena_survives_stale_shortage_when_step_fits() {
+    let (mut sched, mut pool, submitted, _) = make_hybrid_scheduler();
+    finish_listing(&mut sched, &mut pool, Vec::new());
+
+    // Prompt of 64 tokens = 4 blocks out of the 8-block (128-token) arena (50%, single prefill
+    // chunk): the next decode step (`top = 65`) requires 5 total blocks (> 4 remaining free
+    // blocks), so `free_holds(0, 65, false) == false` while incremental `step` needs only 1 block.
+    let prompt: Vec<u32> = (1..=64).collect();
+    sched.apply(Message::AddRequest(
+        uncached_request(1, prompt),
+        NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    for _ in 0..32 {
+        sched.step();
+        for (req_id, req) in drain_requests(&mut pool) {
+            match req {
+                PoolRequest::Attach { .. } => {
+                    push_completion(&mut pool, req_id, Completion::Attached { slot: 0 });
+                }
+                PoolRequest::Grow { items, .. } => {
+                    for (owner, reaches) in items {
+                        let through = reaches.iter().map(|&(_, t)| t).max().unwrap_or(0);
+                        let blocks: Vec<(u8, u32, Vec<Page>)> = reaches
+                            .iter()
+                            .flat_map(|&(class, through)| {
+                                (0..through).map(move |at| {
+                                    (
+                                        class,
+                                        at,
+                                        vec![Page {
+                                            arena: u32::from(class),
+                                            offset: u64::from(at) * PAGE,
+                                            bytes: PAGE,
+                                        }],
+                                    )
+                                })
+                            })
+                            .collect();
+                        push_completion(
+                            &mut pool,
+                            req_id,
+                            Completion::Place {
+                                owner,
+                                through,
+                                blocks,
+                            },
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        let batches: Vec<_> = std::mem::take(&mut *submitted.lock().unwrap());
+        for batch in batches {
+            let calls = batch
+                .requests
+                .iter()
+                .map(|&req| {
+                    let view = sched.serving.view(req).expect("in-flight request view");
+                    let done_prompt = view.computed + view.in_flight >= view.prompt;
+                    CallOutput {
+                        status: CallStatus::Ok,
+                        error_code: None,
+                        error_message: None,
+                        tokens: if done_prompt { vec![99] } else { Vec::new() },
+                        committed: view.in_flight as u32,
+                        token_logprobs: Vec::new(),
+                        prompt_logprobs: Vec::new(),
+                        media_output: None,
+                    }
+                })
+                .collect();
+            sched.apply(Message::Output(
+                batch,
+                Ok(BatchOutput {
+                    calls,
+                    timing: TimingCounters::default(),
+                    forward_stats: None,
+                }),
+            ));
+        }
+        if sched
+            .serving
+            .view(ProtoRequestId(1))
+            .is_some_and(|v| v.computed >= v.prompt && v.in_flight == 0)
+        {
+            break;
+        }
+    }
+    assert!(
+        sched
+            .serving
+            .view(ProtoRequestId(1))
+            .is_some_and(|v| v.computed == 64 && v.in_flight == 0)
+    );
+
+    // Pause dispatch and report 4 of 8 pages held (4 free pages): full `top = 65` needs 5 pages
+    // (`free_holds(0, 65, false) == false`), while incremental `step` needs only 1 page (fits!).
+    sched.control.take(hlse_core::serving::ControlInput::Pause);
+    let held_4: Vec<Page> = (0..4u64)
+        .map(|i| Page {
+            arena: 0,
+            offset: i * PAGE,
+            bytes: PAGE,
+        })
+        .collect();
+    push_completion(
+        &mut pool,
+        PoolRequestId(0),
+        Completion::Upcall {
+            question: 1,
+            migrate: false,
+            arena: Some(0),
+            demands: Vec::new(),
+            held: Some(held_4),
+        },
+    );
+    sched.step();
+    let _ = drain_requests(&mut pool);
+    assert!(
+        !sched.free_holds(0, 65, false).unwrap(),
+        "sanity check: full top=65 needs 5 pages and exceeds the 4 remaining free pages"
+    );
+
+    // Stale shortage for `top = 65` must defer, NOT end with `FinishReason::CacheCapacity`.
+    sched.relieve(ProtoRequestId(1), 0, 65, Default::default(), "shortage");
+    assert!(
+        sched
+            .requests
+            .get(&ProtoRequestId(1))
+            .is_some_and(|e| e.delivery.cancelled.is_none()),
+        "incremental step fitting in free slots must NOT kill alone decoding request past 50% arena"
+    );
+
+    // Genuine overflow past arena reach (`top = 129 > 128`) must still end with `CacheCapacity`.
+    sched.relieve(ProtoRequestId(1), 0, 129, Default::default(), "shortage");
+    assert!(
+        sched.serving.view(ProtoRequestId(1)).is_none(),
+        "overflow past 128-token arena reach must still terminate with CacheCapacity"
+    );
+}
+
+/// Regression for `#928`: on a dual-arena `[kv_rw, kv_ro]` group where `kv_rw` is full, `kv_ro`
+/// has ample free slots, `free_pool == 0`, and `kv_ro` is `DonorPinned` (so `expand_arena(kv_rw)`
+/// is refused and `below_reach == false`), an `alone` decoding request hitting `Shortage` on
+/// `kv_rw` must NOT treat `kv_ro`'s free slots as writable room for `step`. It must immediately
+/// end with `FinishReason::CacheCapacity` rather than park forever in `DeferShortage`.
+///
+/// Conversely, when `kv_ro` is NOT `DonorPinned`, `expand_dual_mutable_for_shortage` starts an
+/// `RoToRw` expansion (`below_reach == true`) and the request defers cleanly instead of ending.
+#[test]
+fn alone_decoding_request_ends_at_capacity_when_dual_rw_full_and_ro_donor_pinned() {
+    const SEG_UNITS: u32 = 4;
+    let (mut sched, mut pool, out_rx, submitted) =
+        make_dual_host_tier_scheduler_capturing(SEG_UNITS);
+    finish_listing(&mut sched, &mut pool, Vec::new());
+
+    // 1. Trigger and cancel an `RoToRw` expansion with `donor_pinned: true`, reproducing the live
+    //    `outgrow[uncached]` state (`kv_rw` full, `kv_ro` empty but pinned).
+    assert!(
+        sched.expand_arena(0, PAGE),
+        "unpinned kv_ro must allow starting RoToRw expansion on kv_rw"
+    );
+    let flight_id = out_rx
+        .try_iter()
+        .find_map(|out| match out {
+            crate::scheduler::Output::ExpandArena {
+                target: 0,
+                donor: 1,
+                flight_id,
+                ..
+            } => Some(flight_id),
+            _ => None,
+        })
+        .expect("RoToRw ExpandArena emitted");
+    sched.apply(Message::CancelExpand {
+        target: 0,
+        flight_id,
+        free_units: None,
+        donor_pinned: true,
+    });
+    assert!(
+        !sched.below_reach(0).unwrap(),
+        "settled DonorPinned cancellation must leave below_reach false"
+    );
+
+    // 2. Drive one alone request through prefill so it is decoding (`computed >= prompt`,
+    //    `in_flight == 0`) while `kv_rw` (4 pages = 64 tokens) is completely full and `kv_ro`
+    //    (8 pages = 128 tokens) is completely empty.
+    let prompt: Vec<u32> = (1..=64).collect();
+    sched.apply(Message::AddRequest(
+        gen_request(1, prompt),
+        NonZeroU32::new(64).unwrap(),
+        Vec::new(),
+    ));
+    for _ in 0..16 {
+        sched.step();
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                PoolRequest::Attach { .. } => {
+                    push_completion(&mut pool, id, Completion::Attached { slot: 0 });
+                }
+                PoolRequest::Grow { items, .. } => {
+                    for (owner, reaches) in items {
+                        let through = reaches.iter().map(|&(_, t)| t).max().unwrap_or(0);
+                        let blocks: Vec<(u8, u32, Vec<Page>)> = reaches
+                            .iter()
+                            .flat_map(|&(class, through)| {
+                                (0..through).map(move |at| {
+                                    (
+                                        class,
+                                        at,
+                                        vec![Page {
+                                            arena: u32::from(class),
+                                            offset: u64::from(at) * PAGE,
+                                            bytes: PAGE,
+                                        }],
+                                    )
+                                })
+                            })
+                            .collect();
+                        push_completion(
+                            &mut pool,
+                            id,
+                            Completion::Place {
+                                owner,
+                                through,
+                                blocks,
+                            },
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        let batches: Vec<_> = std::mem::take(&mut *submitted.lock().unwrap());
+        for batch in batches {
+            let calls = batch
+                .requests
+                .iter()
+                .map(|&req| {
+                    let view = sched.serving.view(req).expect("in-flight request view");
+                    let done_prompt = view.computed + view.in_flight >= view.prompt;
+                    CallOutput {
+                        status: CallStatus::Ok,
+                        error_code: None,
+                        error_message: None,
+                        tokens: if done_prompt { vec![99] } else { Vec::new() },
+                        committed: view.in_flight as u32,
+                        token_logprobs: Vec::new(),
+                        prompt_logprobs: Vec::new(),
+                        media_output: None,
+                    }
+                })
+                .collect();
+            sched.apply(Message::Output(
+                batch,
+                Ok(BatchOutput {
+                    calls,
+                    timing: TimingCounters::default(),
+                    forward_stats: None,
+                }),
+            ));
+        }
+        if sched
+            .serving
+            .view(ProtoRequestId(1))
+            .is_some_and(|v| v.computed >= v.prompt && v.in_flight == 0)
+        {
+            break;
+        }
+    }
+    assert!(
+        sched
+            .serving
+            .view(ProtoRequestId(1))
+            .is_some_and(|v| v.computed == 64 && v.in_flight == 0)
+    );
+
+    // 3. Fill `kv_rw` (arena 0) completely while leaving `kv_ro` (arena 1) completely empty.
+    sched.control.take(hlse_core::serving::ControlInput::Pause);
+    let held_rw: Vec<Page> = (0..u64::from(SEG_UNITS))
+        .map(|i| Page {
+            arena: 0,
+            offset: i * PAGE,
+            bytes: PAGE,
+        })
+        .collect();
+    push_completion(
+        &mut pool,
+        PoolRequestId(0),
+        Completion::Upcall {
+            question: 1,
+            migrate: false,
+            arena: Some(0),
+            demands: Vec::new(),
+            held: Some(held_rw),
+        },
+    );
+    sched.step();
+    let _ = drain_requests(&mut pool);
+    let _ = out_rx.try_iter().count();
+
+    // Sanity checks matching live `pytest-og-1` L491:
+    // - `kv_rw` (arena 0) is full; `kv_ro` (arena 1) is empty (8 free pages > step = 1 page).
+    // - Joint reach (`12 * PAGE` = 192 tokens) still holds `top = 65` (`holds_alone == true`),
+    //   so termination MUST happen at the `lent.is_empty() && blocks.is_empty()` branch.
+    assert_eq!(sched.allocator.usage(0).0, u64::from(SEG_UNITS) * PAGE);
+    assert_eq!(sched.allocator.usage(1).0, 0);
+    assert!(!sched.below_reach(0).unwrap());
+    assert!(!sched.returning_for_group(0));
+    assert!(
+        sched
+            .holds_alone(
+                0,
+                65,
+                true,
+                crate::scheduler::serving::relief::Extent::Reach
+            )
+            .unwrap(),
+        "joint reach must hold top=65 so relief exercises the no-victim branch"
+    );
+
+    // 4. Trigger shortage for `top = 65`: `room_holds(&step)` must inspect arena 0 alone (false)
+    //    and end request 1 immediately with `FinishReason::CacheCapacity`.
+    sched.relieve(ProtoRequestId(1), 0, 65, Default::default(), "shortage");
+    assert!(
+        sched.serving.view(ProtoRequestId(1)).is_none(),
+        "alone decoding request must end at CacheCapacity when kv_rw is full and kv_ro is DonorPinned"
+    );
+    assert!(
+        !sched.serving.is_shortage_waiting(ProtoRequestId(1)),
+        "ended request must not remain parked in shortage_wait"
+    );
+    let saw_capacity_finish = out_rx.try_iter().any(|out| {
+        matches!(
+            out,
+            crate::scheduler::Output::Events(events)
+                if events.iter().any(|(req, ev)| {
+                    *req == ProtoRequestId(1)
+                        && matches!(
+                            ev,
+                            proto::request::Event::Finished {
+                                reason: proto::request::FinishReason::CacheCapacity,
+                                ..
+                            }
+                        )
+                })
+        )
+    });
+    assert!(
+        saw_capacity_finish,
+        "expected Output::Events with FinishReason::CacheCapacity for request 1"
+    );
+}
+
+/// Complementary check to `#928`: when `kv_rw` is full and `kv_ro` is empty and NOT `DonorPinned`,
+/// `relieve` on an `alone` decoding request starts an `RoToRw` expansion (`below_reach == true`)
+/// and defers cleanly instead of ending at `CacheCapacity`.
+#[test]
+fn alone_decoding_request_defers_and_expands_when_dual_rw_full_and_ro_unpinned() {
+    const SEG_UNITS: u32 = 4;
+    let (mut sched, mut pool, out_rx, submitted) =
+        make_dual_host_tier_scheduler_capturing(SEG_UNITS);
+    finish_listing(&mut sched, &mut pool, Vec::new());
+
+    let prompt: Vec<u32> = (1..=64).collect();
+    sched.apply(Message::AddRequest(
+        gen_request(1, prompt),
+        NonZeroU32::new(64).unwrap(),
+        Vec::new(),
+    ));
+    for _ in 0..16 {
+        sched.step();
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                PoolRequest::Attach { .. } => {
+                    push_completion(&mut pool, id, Completion::Attached { slot: 0 });
+                }
+                PoolRequest::Grow { items, .. } => {
+                    for (owner, reaches) in items {
+                        let through = reaches.iter().map(|&(_, t)| t).max().unwrap_or(0);
+                        let blocks: Vec<(u8, u32, Vec<Page>)> = reaches
+                            .iter()
+                            .flat_map(|&(class, through)| {
+                                (0..through).map(move |at| {
+                                    (
+                                        class,
+                                        at,
+                                        vec![Page {
+                                            arena: u32::from(class),
+                                            offset: u64::from(at) * PAGE,
+                                            bytes: PAGE,
+                                        }],
+                                    )
+                                })
+                            })
+                            .collect();
+                        push_completion(
+                            &mut pool,
+                            id,
+                            Completion::Place {
+                                owner,
+                                through,
+                                blocks,
+                            },
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        let batches: Vec<_> = std::mem::take(&mut *submitted.lock().unwrap());
+        for batch in batches {
+            let calls = batch
+                .requests
+                .iter()
+                .map(|&req| {
+                    let view = sched.serving.view(req).expect("in-flight request view");
+                    let done_prompt = view.computed + view.in_flight >= view.prompt;
+                    CallOutput {
+                        status: CallStatus::Ok,
+                        error_code: None,
+                        error_message: None,
+                        tokens: if done_prompt { vec![99] } else { Vec::new() },
+                        committed: view.in_flight as u32,
+                        token_logprobs: Vec::new(),
+                        prompt_logprobs: Vec::new(),
+                        media_output: None,
+                    }
+                })
+                .collect();
+            sched.apply(Message::Output(
+                batch,
+                Ok(BatchOutput {
+                    calls,
+                    timing: TimingCounters::default(),
+                    forward_stats: None,
+                }),
+            ));
+        }
+        if sched
+            .serving
+            .view(ProtoRequestId(1))
+            .is_some_and(|v| v.computed >= v.prompt && v.in_flight == 0)
+        {
+            break;
+        }
+    }
+
+    // Fill `kv_rw` (arena 0) while `kv_ro` (arena 1) is empty and unpinned.
+    sched.control.take(hlse_core::serving::ControlInput::Pause);
+    let held_rw: Vec<Page> = (0..u64::from(SEG_UNITS))
+        .map(|i| Page {
+            arena: 0,
+            offset: i * PAGE,
+            bytes: PAGE,
+        })
+        .collect();
+    push_completion(
+        &mut pool,
+        PoolRequestId(0),
+        Completion::Upcall {
+            question: 1,
+            migrate: false,
+            arena: Some(0),
+            demands: Vec::new(),
+            held: Some(held_rw),
+        },
+    );
+    sched.step();
+    let _ = drain_requests(&mut pool);
+    let _ = out_rx.try_iter().count();
+
+    sched.relieve(ProtoRequestId(1), 0, 65, Default::default(), "shortage");
+    assert!(
+        sched.serving.is_shortage_waiting(ProtoRequestId(1)),
+        "unpinned kv_ro expansion must defer the alone decoding request instead of ending it"
+    );
+    assert!(
+        out_rx.try_iter().any(|out| matches!(
+            out,
+            crate::scheduler::Output::ExpandArena {
+                target: 0,
+                donor: 1,
+                ..
+            }
+        )),
+        "expected RoToRw ExpandArena emitted for unpinned kv_ro"
+    );
 }
