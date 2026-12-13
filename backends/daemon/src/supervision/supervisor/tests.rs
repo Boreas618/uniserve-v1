@@ -137,13 +137,13 @@ fn supervise(
 }
 
 /// The exits `supervisor` reports within `within`, driven by `poll_fds()` + `next_look()`.
-fn exits_within(supervisor: &mut Supervisor, within: Duration) -> Vec<(Requester, Exit)> {
+fn exits_within(supervisor: &mut Supervisor, within: Duration) -> Vec<(ExitTargets, Exit)> {
     let deadline = Instant::now() + within;
     loop {
-        let exits: Vec<(Requester, Exit)> = supervisor
+        let exits: Vec<(ExitTargets, Exit)> = supervisor
             .exits()
             .into_iter()
-            .map(|(asker, reaped)| (asker, reaped.into_exit()))
+            .map(|(targets, reaped)| (targets, reaped.into_exit()))
             .collect();
         if !exits.is_empty() || Instant::now() >= deadline {
             return exits;
@@ -293,8 +293,8 @@ fn a_process_its_connection_left_is_reported() {
     supervisor.release(7, None);
     let exits = exits_within(&mut supervisor, Duration::from_secs(30));
     assert_eq!(exits.len(), 1, "{exits:?}");
-    let (asker, exit) = &exits[0];
-    assert_eq!(*asker, Requester::Connection(7));
+    let (targets, exit) = &exits[0];
+    assert_eq!(*targets, ExitTargets::for_launch(Requester::Connection(7)));
     assert_eq!(exit.generation, 5);
     assert_eq!(exit.status, "signal: 15 (SIGTERM)");
     assert!(reaped(pid), "the reported process was reaped");
@@ -360,8 +360,13 @@ fn a_stop_returns_at_once_and_is_replied_to_once_its_process_ended() {
     assert_eq!(exits.len(), 1, "{exits:?}");
     assert_eq!(
         exits[0].0,
-        Requester::Updater,
-        "the exit goes to the stop's asker"
+        ExitTargets::for_stop(Requester::Connection(7), Requester::Updater),
+        "the exit notifies both the launch's requester and the stop's requester"
+    );
+    assert_eq!(
+        exits[0].1.retire_reason(),
+        RetireReason::Stopped,
+        "an explicit stop of a non-shared process retires as Stopped, not ControlChannelBroken"
     );
     let replies = supervisor.stopped();
     assert_eq!(replies.len(), 1);
@@ -1981,4 +1986,122 @@ fn stopping_and_draining_retire_reason_survive_serde_checkpoint_roundtrip() {
         "restored Stopping entry must settle request 501 cleanly: {stopped:?}"
     );
     assert!(reaped(pid));
+}
+
+/// Stopping a freshly spawned shared process before `HostHello` arrives must:
+/// 1. Drain it with `RetireReason::Stopped` (never `ControlChannelBroken`);
+/// 2. Retry any sibling spawn queued on it (`host_request == None`) onto a fresh OS process;
+/// 3. Report its exit to BOTH its original launcher (`epoch.key.asker`) AND the stopper so
+///    `EngineControl::accept` on the launcher's control connection never deadlocks.
+#[test]
+fn stopping_shared_process_before_host_hello_notifies_launcher_as_stopped_and_retries_sibling() {
+    let _ = shell();
+    let dir = tempfile::tempdir().unwrap();
+    let mut supervisor = supervisor(dir.path());
+    let build = supervisor.build.clone();
+    let (pid_322, _host_peer) =
+        supervise_shared_process(&mut supervisor, false, 322, BTreeSet::new());
+    // Bind engine 322 to a client control connection (as `EngineControl::spawn` does).
+    supervisor.processes.values_mut().next().unwrap().epochs[0]
+        .key
+        .asker = Requester::Connection(41583);
+
+    // Queue sibling engine 323 from a second control connection while process 322 awaits HostHello.
+    let outcome = supervisor
+        .spawn_or_defer(
+            storage::Claimant::Head,
+            Requester::Connection(41584),
+            2,
+            &build_spawn(323, &build),
+        )
+        .unwrap();
+    assert_eq!(outcome, SpawnOutcome::Pending);
+
+    // Updater stops engine 322 before HostHello arrives.
+    supervisor.stop(
+        storage::Claimant::Head,
+        Requester::Updater,
+        ("engine", Some(322)),
+        901,
+    );
+
+    // Process 322 must drain as `Stopped` (not `ControlChannelBroken`).
+    let proc_322 = supervisor
+        .processes
+        .values()
+        .find(|p| p.child.id() == pid_322)
+        .expect("process 322 remains tracked until reaped");
+    assert_eq!(
+        proc_322.draining.as_ref().map(|d| d.reason),
+        Some(RetireReason::Stopped),
+        "stopping a shared process awaiting HostHello must drain as Stopped, not ControlChannelBroken"
+    );
+
+    // Queued sibling 323 must have retried onto a fresh OS process and replied to connection 41584.
+    let spawned_replies = supervisor.spawned();
+    assert_eq!(spawned_replies.len(), 1, "{spawned_replies:?}");
+    assert_eq!(spawned_replies[0].0, Requester::Connection(41584));
+    assert_eq!(spawned_replies[0].1.id, 2);
+    assert!(
+        spawned_replies[0].1.error.is_empty(),
+        "sibling 323 must spawn cleanly on a fresh process: {:?}",
+        spawned_replies[0].1
+    );
+    let pid_323 = supervisor
+        .pid_of("engine", 0, 323)
+        .expect("sibling 323 must now run on a fresh process");
+    assert_ne!(pid_323, pid_322);
+
+    // Reaping process 322 must notify BOTH launcher connection 41583 AND stopper Updater.
+    // (Sibling 323 runs `/bin/true` in this test supervisor and may exit before or alongside 322.)
+    let deadline = Instant::now() + TERMINATE_GRACE + Duration::from_secs(5);
+    let mut exit_322 = None;
+    while exit_322.is_none() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "process 322 did not exit in time");
+        for item in exits_within(&mut supervisor, remaining) {
+            if item.1.generation == 322 {
+                exit_322 = Some(item);
+            }
+        }
+    }
+    let (targets, exit) = exit_322.expect("exit for engine 322");
+    assert_eq!(exit.generation, 322);
+    assert_eq!(exit.retire_reason(), RetireReason::Stopped);
+    assert_eq!(
+        targets,
+        ExitTargets::for_stop(Requester::Connection(41583), Requester::Updater)
+    );
+    assert!(targets.contains(Requester::Connection(41583)));
+    assert!(targets.contains(Requester::Updater));
+    assert_eq!(targets.connections().collect::<Vec<_>>(), vec![41583]);
+    assert_eq!(targets.member_wire(), Some(41583));
+
+    // Also verify distinct-connection stop fan-out helpers.
+    let two_conns =
+        ExitTargets::for_stop(Requester::Connection(41583), Requester::Connection(41599));
+    assert_eq!(
+        two_conns.connections().collect::<Vec<_>>(),
+        vec![41583, 41599]
+    );
+    assert_eq!(two_conns.member_wire(), Some(41599));
+
+    let stopped = supervisor.stopped();
+    assert!(
+        stopped.iter().any(|(asker, reply)| {
+            *asker == Requester::Updater
+                && reply.id == 901
+                && reply.error.is_empty()
+                && matches!(
+                    reply.kind,
+                    Some(proto::process::reply::Kind::Stopped(ref s)) if s.exited == vec![322]
+                )
+        }),
+        "stop request 901 must settle cleanly: {stopped:?}"
+    );
+    assert!(reaped(pid_322));
+
+    // Clean up any remaining sibling process before dropping the tempdir.
+    supervisor.terminate_all();
+    assert!(reaped(pid_323));
 }
