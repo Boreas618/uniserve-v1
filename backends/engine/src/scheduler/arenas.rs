@@ -746,9 +746,15 @@ impl Scheduler {
         if !self.serving.allows_arena_expansion() {
             return Ok(false);
         }
-        let Some((rw, _ro)) = self.dual_pair(target) else {
+        let Some((rw, ro)) = self.dual_pair(target) else {
             return Ok(false);
         };
+        // Never expand across a dual-arena pair while either half is fenced by an active handover
+        // release plan: migrating or growing segments behind a stated plan would append segments
+        // past its planned tail and contend with `handover::release`.
+        if self.arenas.fences.contains_key(&rw) || self.arenas.fences.contains_key(&ro) {
+            return Ok(false);
+        }
         let target_part = self.arenas.part_bytes_of(target)?;
         let missing_units =
             u32::try_from(missing_bytes.div_ceil(target_part).max(1)).unwrap_or(u32::MAX);

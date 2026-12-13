@@ -11726,3 +11726,36 @@ fn complete_drain_under_shared_ro_expands_private_rw_while_lending_drain_refuses
         "lending/shrinking drain must refuse ExpandArena"
     );
 }
+
+/// Regression test: fencing either half of a dual arena for an active handover release plan must
+/// suppress `Output::ExpandArena` on both halves (so segments cannot be appended past the planned
+/// tail), and `Message::Unfence` must lift the fence and clear any `donor_pinned` state cleanly.
+#[test]
+fn fenced_dual_arena_suppresses_expand_arena_until_unfence() {
+    let (mut sched, mut pool, out_rx) = make_dual_scheduler(665, 6170);
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+    while out_rx.try_recv().is_ok() {}
+
+    // Fencing `kv_ro` (arena 1) suppresses expansion on both `kv_rw` (0) and `kv_ro` (1).
+    sched.apply(Message::Fence(1, vec![(PAGE, u64::MAX)]));
+    assert!(
+        !sched.expand_arena(0, PAGE),
+        "kv_rw must not emit ExpandArena while paired kv_ro is fenced"
+    );
+    assert!(
+        !sched.expand_arena(1, PAGE),
+        "kv_ro must not emit ExpandArena while fenced"
+    );
+    assert!(out_rx.try_recv().is_err());
+
+    // Lifting the fence via `Message::Unfence` re-enables expansion cleanly.
+    sched.apply(Message::Unfence);
+    assert!(
+        sched.expand_arena(0, PAGE),
+        "Unfence must restore dual-arena expansion"
+    );
+    assert!(matches!(
+        out_rx.try_recv(),
+        Ok(Output::ExpandArena { target: 0, .. })
+    ));
+}
