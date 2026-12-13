@@ -2226,7 +2226,8 @@ fn a_reservation_grows_a_switch_host_region_by_the_units_it_lacks() {
     let server = Running::with_children(None);
     let (_daemon, claim) = claimed(&server.socket, &[1]);
     let mut head = engine_head(&server.socket, 1, claim);
-    assert_eq!(head.version(), ::storage::protocol::HOST_RESERVATIONS);
+    assert_eq!(head.version(), ::storage::protocol::VERSIONS.newest());
+    assert!(head.version() >= ::storage::protocol::HOST_RESERVATIONS);
     let mut worker = Client::connect(
         &server.socket,
         Role::Worker {
