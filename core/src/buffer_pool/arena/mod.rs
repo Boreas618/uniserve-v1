@@ -1180,6 +1180,16 @@ impl Arenas {
         self.page_pins.find(&page_key(p)).is_some()
     }
 
+    /// Crate-visible O(1) check whether page `p` carries a cross-ledger publish pin (`page_pinned`).
+    pub(crate) fn has_page_pin(&self, p: Page) -> (yes: bool)
+        requires
+            self.wf(),
+        ensures
+            yes == page_pinned(self.view(), p),
+    {
+        self.is_page_pinned(p)
+    }
+
     /// Whether a step-end `Migrate` is deferred behind an active non-`Migrate` question.
     pub(crate) fn has_pending_migrate(&self) -> bool {
         self.pending_migrate

@@ -1727,8 +1727,9 @@ impl BufferPool {
     }
 
     /// Checks whether `dst_paged` has the same page count and per-page byte sizes as `src_paged`,
-    /// with distinct places and no in-flight move on any destination page, returning the
-    /// destination pages.
+    /// with distinct places and no in-flight move, publish demand, or cross-ledger publish pin on
+    /// any destination page in either its owning ledger or its paired immutable ledger (`kv_ro`),
+    /// returning the destination pages.
     fn repoint_dest_pages(
         &self,
         src_paged: &super::pages::PageTable,
@@ -1739,7 +1740,27 @@ impl BufferPool {
             src_paged.pages@.len() > 0,
         ensures
             match res {
-                Some(dest) => dest@.len() > 0,
+                Some(dest) => {
+                    &&& dest@.len() > 0
+                    &&& forall|j: int| 0 <= j < dest@.len() ==> {
+                        let q = #[trigger] dest@[j];
+                        &&& (q.arena <= 255 ==> match self.first_arena_ledger_spec(q.arena as u8, 0) {
+                            Some(lidx) =>
+                                !super::arena::moving_from(self.paging.ledgers.vals_spec()[lidx].view(), q)
+                                    && !super::arena::page_pinned(self.paging.ledgers.vals_spec()[lidx].view(), q),
+                            None => true,
+                        })
+                        &&& (q.arena <= 255 && (q.arena as int) < self.topology.regions@.len() ==>
+                            match self.topology.regions@[q.arena as int].immutable_partner {
+                                Some(ro) => match self.first_arena_ledger_spec(ro, 0) {
+                                    Some(ro_lidx) =>
+                                        !super::arena::moving_from(self.paging.ledgers.vals_spec()[ro_lidx].view(), q),
+                                    None => true,
+                                },
+                                None => true,
+                            })
+                    }
+                }
                 None => true,
             },
     {
@@ -1756,6 +1777,24 @@ impl BufferPool {
                 dst_paged.pages@.len() == src_paged.pages@.len(),
                 src_paged.pages@.len() > 0,
                 dest_pages@.len() == k,
+                forall|j: int| 0 <= j < dest_pages@.len() ==> {
+                    let q = #[trigger] dest_pages@[j];
+                    &&& (q.arena <= 255 ==> match self.first_arena_ledger_spec(q.arena as u8, 0) {
+                        Some(lidx) =>
+                            !super::arena::moving_from(self.paging.ledgers.vals_spec()[lidx].view(), q)
+                                && !super::arena::page_pinned(self.paging.ledgers.vals_spec()[lidx].view(), q),
+                        None => true,
+                    })
+                    &&& (q.arena <= 255 && (q.arena as int) < self.topology.regions@.len() ==>
+                        match self.topology.regions@[q.arena as int].immutable_partner {
+                            Some(ro) => match self.first_arena_ledger_spec(ro, 0) {
+                                Some(ro_lidx) =>
+                                    !super::arena::moving_from(self.paging.ledgers.vals_spec()[ro_lidx].view(), q),
+                                None => true,
+                            },
+                            None => true,
+                        })
+                },
             decreases dst_paged.pages@.len() - k,
         {
             match (src_paged.pages[k], dst_paged.pages[k]) {
@@ -1765,25 +1804,41 @@ impl BufferPool {
                 ) if p.bytes == q.bytes
                     && (p.arena != q.arena || p.offset != q.offset) =>
                 {
-                    let q_ledger: super::LedgerId = if q.arena <= 255 {
+                    let q_lidx = if q.arena <= 255 {
                         match self.arena_ledger(q.arena as u8) {
-                            Some(lidx) => *self.paging.ledgers.key_at(lidx),
-                            None => dst_fallback,
+                            Some(lidx) => Some(lidx),
+                            None => self.paging.ledger_find(dst_fallback),
                         }
                     } else {
-                        dst_fallback
+                        self.paging.ledger_find(dst_fallback)
                     };
-                    let q_moving = match self.paging.ledger_find(q_ledger) {
+                    let q_moving = match q_lidx {
                         Some(lidx) => {
                             proof {
                                 self.paging.ledgers.lemma_map_view_at(lidx as int);
                             }
-                            self.paging.ledgers.val_at(lidx).has_flight_from(q)
+                            let ledger = self.paging.ledgers.val_at(lidx);
+                            ledger.has_publish_from_page(q) || ledger.has_page_pin(q)
                         }
                         None => true,
                     };
                     if q_moving {
                         return None;
+                    }
+                    // Cross-ledger `kv_rw -> kv_ro` publish flights live in the paired immutable
+                    // ledger (`ro_ledger`), not `q_ledger`; never repoint onto a `kv_rw` page that
+                    // already has an open, queued, or in-flight publish moving it out.
+                    if q.arena <= 255 {
+                        if let Some(ro_region) = self.immutable_region_for(q.arena as u8) {
+                            if let Some(ro_lidx) = self.arena_ledger(ro_region) {
+                                proof {
+                                    self.paging.ledgers.lemma_map_view_at(ro_lidx as int);
+                                }
+                                if self.paging.ledgers.val_at(ro_lidx).has_publish_from_page(q) {
+                                    return None;
+                                }
+                            }
+                        }
                     }
                     dest_pages.push(q);
                 }
