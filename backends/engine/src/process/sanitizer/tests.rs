@@ -4562,7 +4562,7 @@ fn abandon_cancels_the_active_run_and_returns_without_waiting_for_it() {
     // The handle admits no further publish: it returns without starting one, where an open
     // handle would refuse to start a run beside the live one.
     sanitizer
-        .publish_reference(vec![sample_multi_row_batch(950, 2)], None)
+        .publish_reference(vec![sample_multi_row_batch(950, 2)], None, false)
         .expect("an abandoned handle starts no publish");
     assert!(!sanitizer.has_published());
 
