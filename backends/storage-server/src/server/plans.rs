@@ -132,20 +132,26 @@ impl Server {
             && self.reclaim.leaving(&self.store, deployment, epoch)
     }
 
-    /// Asks the head `head` of a leaving epoch for `bytes` on `gpu` through its release plan:
-    /// feeds [`HandoverInput::Ask`] into the epoch's [`HandoverBook`] machine and carries out
-    /// whatever output it emits.
+    /// Asks the head `head` of a leaving epoch for the live standing shortfall on `gpu` through its
+    /// release plan: feeds [`HandoverInput::Ask`] into the epoch's [`HandoverBook`] machine and
+    /// carries out whatever output it emits.
     pub(super) fn ask_plan(
         &mut self,
         head: ClientId,
         (gpu, gpu_uuid): (LocationId, [u8; 16]),
         deployment: DeploymentId,
         epoch: u64,
-        bytes: u64,
     ) {
+        let Some(need) = self.standing_plan_need(gpu, deployment, epoch) else {
+            return;
+        };
+        if need == 0 {
+            let _ = self.note_plan_progress(head, gpu, false);
+            return;
+        }
         let key = (gpu, deployment, epoch);
         self.reclaim.plans.plans.entry(key).or_default();
-        self.answer_plan(head, key, gpu_uuid, bytes);
+        self.answer_plan(head, key, gpu_uuid, need);
     }
 
     /// Feeds [`HandoverInput::Ask`] into the leaving epoch's [`HandoverBook`] machine and carries
@@ -347,7 +353,7 @@ impl Server {
         };
         let key = (gpu, deployment, epoch);
         let held = self.plannable_bytes(key);
-        let (stale, rejected, need, remove_idle) = {
+        let (stale, rejected, remove_idle) = {
             let Some(book) = self.reclaim.plans.plans.get_mut(&key) else {
                 // The demand lifted while the plan was on its way.
                 return Ok(Handling::ok(Response::ReclaimNoted));
@@ -367,7 +373,7 @@ impl Server {
                 .any(|output| matches!(output, HandoverOutput::Rejected));
             let remove_idle =
                 stale && !book.is_declared() && !book.is_asking() && !book.has_stale_describes();
-            (stale, rejected, book.need(), remove_idle)
+            (stale, rejected, remove_idle)
         };
         if stale {
             if remove_idle {
@@ -381,6 +387,12 @@ impl Server {
             self.reclaim.plans.end(key);
             return self.reclaim_failed(head, gpu_uuid, reason);
         }
+        // Judge the newly declared plan against the current live shortfall on `gpu` rather than
+        // `book.need()`: a sibling GPU releasing a multi-GPU shared region while `DescribeRelease`
+        // was in flight may already have satisfied most (or all) of the original shortfall, so
+        // leading unheld objects in the plan cover what remains without handing over active
+        // requests.
+        let need = self.standing_plan_need(gpu, deployment, epoch).unwrap_or(0);
         self.answer_plan(head, key, gpu_uuid, need);
         Ok(Handling::ok(Response::ReclaimNoted))
     }

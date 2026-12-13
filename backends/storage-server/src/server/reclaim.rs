@@ -1780,10 +1780,51 @@ impl Server {
         bytes: u64,
     ) {
         if self.answers_by_plan(head, deployment, epoch) {
-            self.ask_plan(head, (gpu, gpu_uuid), deployment, epoch, bytes);
+            self.ask_plan(head, (gpu, gpu_uuid), deployment, epoch);
         } else {
             self.connections.push_reclaim_event(head, gpu_uuid, bytes);
         }
+    }
+
+    /// Live bytes on `gpu` that pending waiters and driver overruns targeting `(deployment, epoch)`
+    /// still lack in the ledger, or `None` when no standing demand targets `(gpu, deployment, epoch)`.
+    ///
+    /// Computed from the same backing entries as [`ReclaimQueue::demands`] so release plans are
+    /// always judged against the current remaining deficit rather than a pre-release snapshot that
+    /// sibling-GPU releases or concurrent frees have already reduced.
+    pub(super) fn standing_plan_need(
+        &self,
+        gpu: LocationId,
+        deployment: DeploymentId,
+        epoch: u64,
+    ) -> Option<u64> {
+        if !self
+            .reclaim
+            .queue
+            .has_demand_targeting(gpu, deployment, epoch)
+        {
+            return None;
+        }
+        let target = (deployment, epoch);
+        let mut need = 0u64;
+        for entry in self.reclaim.queue.pending() {
+            if entry.gpu == gpu
+                && entry.bytes > 0
+                && entry.targets.contains(&target)
+                && let Some(payload) = self.reclaim.pending.get(&entry.id)
+            {
+                let remaining = payload
+                    .waiter
+                    .remaining_shortfall(self, payload.client, gpu);
+                need = need.max(remaining);
+            }
+        }
+        for overrun in self.reclaim.queue.overruns() {
+            if overrun.gpu == gpu && overrun.targets.contains(&target) {
+                need = need.max(overrun.bytes);
+            }
+        }
+        Some(need)
     }
 
     /// Records progress of a leaving epoch's plan on `location` as the end of a pass of its head:
