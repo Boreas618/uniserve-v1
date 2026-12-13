@@ -357,6 +357,21 @@ impl Blocks {
         self.entries.get(&id).map(|entry| entry.class)
     }
 
+    /// Next monotonically increasing block identity to be assigned to a newly published block.
+    ///
+    /// Any currently published block has `id < next_id()`, and any block published afterwards
+    /// receives `id >= next_id()`.
+    pub(super) fn next_id(&self) -> usize {
+        self.next
+    }
+
+    /// O(1) lookup of `(block_id, class)` for published `key`.
+    pub(super) fn id_and_class_of(&self, key: &Key) -> Option<(usize, u8)> {
+        let &id = self.ids.get(key)?;
+        let entry = self.entries.get(&id)?;
+        Some((id, entry.class))
+    }
+
     /// The identities of every block published and not reclaimed.
     pub(super) fn published(&self) -> Vec<usize> {
         let mut ids: Vec<usize> = self.entries.keys().copied().collect();

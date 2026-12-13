@@ -1013,7 +1013,7 @@ impl Scheduler {
             }
             let step_wall = stall_warn.then(Instant::now);
             let step_cpu = stall_cpu.then(service::thread_cpu_us);
-            let formed = self.step();
+            let formed = self.step_with_yield(&mut || !inbox.is_empty());
             if let Some(step_wall) = step_wall {
                 let step_wall_us =
                     u64::try_from(step_wall.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -1037,10 +1037,10 @@ impl Scheduler {
                 }
             }
             let idle_moves = self.has_idle_moves();
-            let ready_demote = self.has_ready_demote_unheld();
+            let ready_background = self.has_ready_background();
             ready = formed
                 || idle_moves
-                || ready_demote
+                || ready_background
                 || (!self.control.is_stopped() && !self.pair.arm(self.interest(), self.seen));
         }
     }
@@ -1214,10 +1214,10 @@ impl Scheduler {
                 });
             }
             Message::TailDemand(blocks, reply) => {
-                let _ = reply.send(self.tail_host_demand(&blocks));
+                self.enqueue_or_answer_tail_demand(blocks, reply);
             }
             Message::DemoteUnheld(region, blocks, reservations, reply) => {
-                self.demote_unheld(region, &blocks, reservations, reply);
+                self.demote_unheld(region, blocks, reservations, reply);
             }
             Message::AttachHost(classes, bps, reply) => {
                 self.attach_host(classes, bps);
@@ -1345,9 +1345,20 @@ impl Scheduler {
 
     /// One step after the messages, which waits for nothing. Returns `true` when it formed a batch.
     pub fn step(&mut self) -> bool {
+        self.step_with_yield(&mut || false)
+    }
+
+    /// One step after the messages with a preemption predicate (`should_yield`) polled between
+    /// post-dispatch background maintenance quanta so incoming online messages (such as
+    /// `Message::Output` or `Message::AddRequest`) never wait behind background maintenance.
+    pub(in crate::scheduler) fn step_with_yield(
+        &mut self,
+        should_yield: &mut dyn FnMut() -> bool,
+    ) -> bool {
         if self.control.is_stopped() {
             return false;
         }
+        let step_start = Instant::now();
         let tuning = self.policy.tuning.load_full();
         let _range =
             crate::profiling::ranges::range_if(tuning.nvtx_ranges, c"hlse.scheduler.step", None);
@@ -1428,7 +1439,6 @@ impl Scheduler {
             self.trigger_hold_shrink(&stalled_resize_arenas);
         }
 
-        self.advance_demote_unheld();
         self.reply_to_demote();
         self.flush_evicts();
         if self.pair.give_up_late_copies() > 0 {
@@ -1510,14 +1520,21 @@ impl Scheduler {
         }
         self.refill();
         self.flush_stores();
-        self.advance_demote_unheld();
-        self.reply_to_demote();
         self.flush_evicts();
         self.advance_compact_bounds(halted);
         self.pair.flush(self.executor.as_ref());
         if let Err(error) = self.pair.post() {
             self.fail(error);
             return false;
+        }
+        // Online batches and ring postings are now in flight; use any remaining half-step slack
+        // for deferred background maintenance (`TailDemand`, `Completion::Listing`, `DemoteUnheld`).
+        if self.advance_background(step_start, should_yield) {
+            self.pair.flush(self.executor.as_ref());
+            if let Err(error) = self.pair.post() {
+                self.fail(error);
+                return false;
+            }
         }
         self.reply_at_boundary();
         self.flush_cache_deltas();

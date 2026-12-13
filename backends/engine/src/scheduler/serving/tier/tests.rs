@@ -4630,3 +4630,344 @@ fn demote_unheld_treats_skipped_store_as_non_failing_and_reclaims_local_copy() {
         "skipped block must still reclaim its local device copy: {evicts:?}"
     );
 }
+
+#[test]
+fn next_slice_quantum_doubles_and_rate_fits_without_overshoot() {
+    use super::next_slice_quantum;
+    use std::time::Duration;
+
+    // Zero elapsed time doubles cleanly.
+    assert_eq!(
+        next_slice_quantum(1, 1, Duration::ZERO, Duration::from_millis(2)),
+        2
+    );
+    assert_eq!(
+        next_slice_quantum(8, 15, Duration::ZERO, Duration::from_millis(2)),
+        16
+    );
+    // Plenty of remaining budget doubles up to 2x current quantum.
+    assert_eq!(
+        next_slice_quantum(4, 7, Duration::from_micros(70), Duration::from_millis(2)),
+        8
+    );
+    // Tight remaining budget clamps to linear rate fit (`100 items / 1000us * 30us = 3`).
+    assert_eq!(
+        next_slice_quantum(
+            64,
+            100,
+            Duration::from_micros(1_000),
+            Duration::from_micros(30)
+        ),
+        3
+    );
+    // Tiny remaining budget floors at 1.
+    assert_eq!(
+        next_slice_quantum(
+            64,
+            100,
+            Duration::from_micros(1_000),
+            Duration::from_nanos(1)
+        ),
+        1
+    );
+}
+
+/// With an active online request and a measured GPU step time, `Message::TailDemand` defers out
+/// of `apply()` so online batch dispatch is never blocked, yields immediately when an online
+/// message waits on the inbox (`should_yield`), and answers exact per-class counts once resumed.
+#[test]
+fn online_tail_demand_defers_to_post_dispatch_and_yields_to_online_messages() {
+    let (mut sched, mut pool, _, _) = make_hybrid_scheduler();
+    finish_listing(&mut sched, &mut pool, Vec::new());
+
+    let keys: Vec<Key> = (1..=32u32)
+        .map(|i| {
+            let mut raw = [0u8; 32];
+            raw[..4].copy_from_slice(&i.to_le_bytes());
+            raw[31] = 0xE1;
+            Key(raw)
+        })
+        .collect();
+    sched.apply(Message::Relist);
+    finish_listing(
+        &mut sched,
+        &mut pool,
+        keys.iter().map(|&k| (k, 0, 16, 0, 1, 0)).collect(),
+    );
+
+    // Put one active online request in the scheduler and record a 5ms measured decode step.
+    sched.apply(Message::AddRequest(
+        gen_request(1, vec![10, 11, 12, 13]),
+        NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    sched
+        .exec
+        .step_times
+        .insert(("decode".to_owned(), 1, 1), 5_000);
+    assert!(sched.online_step_time().is_some());
+
+    let (tx, reply_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::TailDemand(cached(0, 0, keys.iter().copied()), tx));
+    assert!(
+        reply_rx.try_recv().is_err(),
+        "online TailDemand must defer out of apply() instead of blocking dispatch"
+    );
+    assert!(sched.has_ready_background());
+
+    // Preempted by an incoming online message: yields immediately without consuming the queue.
+    sched.step_with_yield(&mut || true);
+    assert!(
+        reply_rx.try_recv().is_err(),
+        "preempted step must yield immediately to online inbox messages"
+    );
+    assert!(sched.has_ready_background());
+
+    // Unpreempted post-dispatch steps complete the scan and reply with exact counts.
+    for _ in 0..8 {
+        sched.step();
+        if let Ok(demand) = reply_rx.try_recv() {
+            assert_eq!(demand, vec![32]);
+            assert!(!sched.has_ready_background());
+            return;
+        }
+    }
+    panic!("deferred online TailDemand did not complete within 8 steps");
+}
+
+/// With `copy_budget == 0`, an active online request, a measured GPU step time, and a calibrated
+/// `host_link_bytes_per_second`, `Message::DemoteUnheld`:
+/// 1. Defers classification/staging out of `apply()` into post-dispatch `step()`;
+/// 2. Caps each `Request::Store` wave strictly by `host_link_bytes_per_second * step_time`
+///    (zero magic constants) and keeps at most one wave in flight per region (zero busy-spin);
+/// 3. Completes every block cleanly across consecutive waves.
+#[test]
+fn online_demote_unheld_paces_by_host_link_physics_and_single_wave_in_flight() {
+    let (mut sched, mut pool, _, _) = make_hybrid_scheduler();
+    finish_listing(&mut sched, &mut pool, Vec::new());
+
+    // Explicitly leave `copy_budget == 0` (unbounded in config, matching default production).
+    let mut custom_tuning = (*sched.policy.tuning.load_full()).clone();
+    custom_tuning.copy_budget = Some(0);
+    sched.policy.tuning.store(Arc::new(custom_tuning));
+    sched.policy.budget.copy_budget = 0;
+
+    // Measured step time = 5ms; calibrate host link so `bps * 5ms == 2 * block_bytes` (2 blocks/wave).
+    let block_bytes = sched.class_block_bytes(0);
+    assert!(block_bytes > 0);
+    let step_us = 5_000u64;
+    let bps = (2 * block_bytes) * (1_000_000 / step_us);
+
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::AttachHost(vec![0], Some(bps), tx));
+    sched.step();
+    assert_eq!(rx.try_recv(), Ok(()));
+
+    let keys: Vec<Key> = (1..=6u32)
+        .map(|i| {
+            let mut raw = [0u8; 32];
+            raw[..4].copy_from_slice(&i.to_le_bytes());
+            raw[31] = 0xE2;
+            Key(raw)
+        })
+        .collect();
+    sched.apply(Message::Relist);
+    finish_listing(
+        &mut sched,
+        &mut pool,
+        keys.iter().map(|&k| (k, 0, 16, 0, 1, 0)).collect(),
+    );
+
+    // Activate one online request + measured step time.
+    sched.apply(Message::AddRequest(
+        gen_request(2, vec![20, 21, 22, 23]),
+        NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    sched
+        .exec
+        .step_times
+        .insert(("decode".to_owned(), 1, 1), step_us);
+    assert_eq!(sched.effective_copy_budget(), Some(2 * block_bytes));
+
+    let (demote_tx, demote_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::DemoteUnheld(
+        0,
+        cached(0, 0, keys.iter().copied()),
+        Reservations::default(),
+        demote_tx,
+    ));
+    sched.pair.post().unwrap();
+
+    // `apply()` must enqueue in O(1) without submitting any `Request::Store` synchronously.
+    let after_apply = drain_requests(&mut pool);
+    assert!(
+        !after_apply
+            .iter()
+            .any(|(_, req)| matches!(req, PoolRequest::Store { .. })),
+        "online DemoteUnheld must not stage stores inside apply(): {after_apply:?}"
+    );
+    assert!(sched.has_ready_demote_unheld());
+
+    // Advance post-dispatch waves, checking that each wave carries <= 2 keys and never busy-spins
+    // while a wave is in flight.
+    let mut waves = Vec::new();
+    for _ in 0..24 {
+        sched.step();
+        let reqs = drain_requests(&mut pool);
+        let mut store_ids = Vec::new();
+        for (id, req) in reqs {
+            if let PoolRequest::Store { keys: batch, .. } = req {
+                assert!(
+                    batch.len() <= 2,
+                    "physics-paced wave must not exceed 2 blocks: got {}",
+                    batch.len()
+                );
+                waves.push(batch.len());
+                store_ids.push((id, batch));
+            }
+        }
+        if !store_ids.is_empty() {
+            // While Wave N is in flight, `has_ready_demote_unheld` must be false (no busy-spin)
+            // and another step without completion must not launch Wave N+1.
+            assert!(
+                !sched.has_ready_demote_unheld(),
+                "must not busy-spin while active DemoteUnheld wave is in flight"
+            );
+            sched.step();
+            let extra = drain_requests(&mut pool);
+            assert!(
+                !extra
+                    .iter()
+                    .any(|(_, req)| matches!(req, PoolRequest::Store { .. })),
+                "single-wave-in-flight pacing must wait for Completion::Stored: {extra:?}"
+            );
+            for (id, batch) in store_ids {
+                push_completion(&mut pool, id, Completion::Stored { keys: batch });
+            }
+        }
+        if let Ok(done) = demote_rx.try_recv() {
+            assert_eq!(done.blocks, 6);
+            assert_eq!(done.unkept, None);
+            assert!(
+                waves.len() >= 3 && waves.iter().sum::<usize>() == 6,
+                "expected >= 3 physics-paced waves totaling 6 blocks, got {waves:?}"
+            );
+            return;
+        }
+    }
+    panic!("physics-paced online DemoteUnheld did not finish (waves={waves:?})");
+}
+
+/// With an active online request and measured step time, a `Listing::Shrunk` completion defers
+/// into post-dispatch `pending_listings`, forgets pre-existing unlisted blocks without emitting
+/// `Request::Evict`, and never forgets blocks published after `Completion::Listing` arrived.
+#[test]
+fn online_pending_listing_defers_shrunk_and_preserves_blocks_published_mid_scan() {
+    let (mut sched, mut pool, _, _) = make_hybrid_scheduler();
+    finish_listing(&mut sched, &mut pool, Vec::new());
+
+    let mut raw_old = [0u8; 32];
+    raw_old[0] = 1;
+    raw_old[31] = 0xE3;
+    let old_unlisted = Key(raw_old);
+
+    let mut raw_kept = [0u8; 32];
+    raw_kept[0] = 2;
+    raw_kept[31] = 0xE3;
+    let kept = Key(raw_kept);
+
+    let mut raw_new = [0u8; 32];
+    raw_new[0] = 3;
+    raw_new[31] = 0xE3;
+    let published_mid_scan = Key(raw_new);
+
+    sched.apply(Message::Relist);
+    finish_listing(
+        &mut sched,
+        &mut pool,
+        vec![(old_unlisted, 0, 16, 0, 1, 0), (kept, 0, 16, 0, 1, 0)],
+    );
+    assert!(sched.blocks.catalogue.id_of(&old_unlisted).is_some());
+    assert!(sched.blocks.catalogue.id_of(&kept).is_some());
+
+    // Activate online request + measured step time.
+    sched.apply(Message::AddRequest(
+        gen_request(3, vec![30, 31, 32, 33]),
+        NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    sched
+        .exec
+        .step_times
+        .insert(("decode".to_owned(), 1, 1), 5_000);
+
+    // Issue a post-shrink `Listing::Shrunk` and answer it with only `kept` (omitting `old_unlisted`).
+    sched.relist_shrunk();
+    sched.pair.flush(sched.executor.as_ref());
+    sched.pair.post().unwrap();
+    let list_id = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, req)| matches!(req, PoolRequest::List).then_some(id))
+        .expect("relist_shrunk submits Request::List");
+    push_completion(
+        &mut pool,
+        list_id,
+        Completion::Listing {
+            keys: vec![(kept, 0, 16, 0, 1, 0)],
+        },
+    );
+
+    // Preempted step enqueues `PendingListing` during completion drain and yields before forgetting.
+    sched.step_with_yield(&mut || true);
+    assert!(sched.has_ready_background());
+    assert!(
+        sched.blocks.catalogue.id_of(&old_unlisted).is_some(),
+        "preempted step must defer shrunk listing reconciliation post-dispatch"
+    );
+
+    // Simulate a brand-new block published AFTER `Completion::Listing` arrived (`id >= started_block_id`).
+    let new_id = sched
+        .blocks
+        .catalogue
+        .identity_at(published_mid_scan, 0, Instant::now());
+    sched.take(hlse_core::serving::Catalogue::learned(
+        0,
+        vec![(
+            new_id,
+            hlse_core::key::Key(published_mid_scan.0),
+            0,
+            hlse_core::contexts::KeyForm::Prefix,
+        )],
+        Vec::new(),
+    ));
+    sched.perform();
+
+    // Unpreempted step completes the deferred `Shrunk` reconciliation.
+    for _ in 0..8 {
+        sched.step();
+        if !sched.has_ready_background() {
+            break;
+        }
+    }
+    assert!(!sched.has_ready_background());
+    assert!(
+        sched.blocks.catalogue.id_of(&old_unlisted).is_none(),
+        "pre-existing unlisted block must be forgotten"
+    );
+    assert!(
+        sched.blocks.catalogue.id_of(&kept).is_some(),
+        "listed block must remain known"
+    );
+    assert!(
+        sched.blocks.catalogue.id_of(&published_mid_scan).is_some(),
+        "block published after Completion::Listing arrived must NEVER be forgotten mid-scan"
+    );
+    let sent = drain_requests(&mut pool);
+    assert!(
+        !sent.iter().any(
+            |(_, req)| matches!(req, PoolRequest::Evict { keys } if keys.contains(&old_unlisted))
+        ),
+        "shrunk forget must not emit Request::Evict for vanished blocks: {sent:?}"
+    );
+}
