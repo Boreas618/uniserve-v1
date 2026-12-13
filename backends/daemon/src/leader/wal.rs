@@ -210,10 +210,10 @@ struct WalEntry {
     num_computed_tokens: u32,
     /// Authoritative untrusted-token and rollback-termination state persisted across daemon exec.
     cursor: RecoveryCursor,
-    /// Wakes [`RequestEvents::next_event`] immediately when an untrusted trial rollback marks
-    /// `cursor.terminated_reason`, so blocked streams terminate without waiting for another
-    /// engine frame.
-    terminated: Arc<tokio::sync::Notify>,
+    /// Waker of the task currently awaiting this stream (in [`RequestEvents::poll_step`],
+    /// [`RequestEvents::next_event`], [`RequestEvents::migrate_pending`], or response formatting),
+    /// woken immediately when an untrusted trial rollback populates `cursor.terminated_reason`.
+    terminated_waker: Option<std::task::Waker>,
     /// True from the moment a `MigrationCause::Handoff` boundary is received until the
     /// continuation generates its first token on the destination replica (or the request ends).
     /// Used by `Replicas::reevaluate_transfers` to pace live-decode handoffs strictly 1-in-flight
@@ -241,7 +241,7 @@ impl WalEntry {
             evaluated_epoch,
             num_computed_tokens,
             cursor,
-            terminated: Arc::new(tokio::sync::Notify::new()),
+            terminated_waker: None,
             resuming_handoff: false,
             active_follow: None,
         }
@@ -299,6 +299,24 @@ impl WalEntry {
 
 fn lock_entry(entry: &Mutex<WalEntry>) -> MutexGuard<'_, WalEntry> {
     entry.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Polls `entry` for a WAL untrusted-rollback termination, registering `cx.waker()` under
+/// `entry`'s mutex before returning `Poll::Pending` so a concurrent
+/// [`Wal::terminate_untrusted_streams`] cannot miss waking the waiting task.
+fn poll_entry_terminated(entry: &Mutex<WalEntry>, cx: &mut Context<'_>) -> Poll<String> {
+    let mut guard = lock_entry(entry);
+    if let Some(message) = guard.cursor.terminated_reason.clone() {
+        return Poll::Ready(message);
+    }
+    if !guard
+        .terminated_waker
+        .as_ref()
+        .is_some_and(|waker| waker.will_wake(cx.waker()))
+    {
+        guard.terminated_waker = Some(cx.waker().clone());
+    }
+    Poll::Pending
 }
 
 #[derive(Clone, Copy)]
@@ -761,7 +779,9 @@ impl Wal {
             };
             if emitted_untrusted {
                 guard.cursor.terminated_reason = Some(msg.clone());
-                guard.terminated.notify_waiters();
+                if let Some(waker) = guard.terminated_waker.take() {
+                    waker.wake();
+                }
                 terminated.push(guard.request_id);
             }
         }
@@ -974,7 +994,6 @@ impl Migrator {
             0,
             RecoveryCursor::default(),
         );
-        let terminated = Arc::clone(&wal_entry.terminated);
         let entry = Arc::new(Mutex::new(wal_entry));
         if let (Some(wal), true) = (&self.wal, is_generation) {
             wal.register_entry(wal_id, Arc::clone(&entry));
@@ -985,7 +1004,6 @@ impl Migrator {
         let events = RequestEvents {
             stream: Some(stream),
             entry,
-            terminated,
             hold: Some(Arc::clone(&self.hold)),
             routes: self.routes.clone(),
             max_migrations: self.max_migrations.load(Ordering::Relaxed),
@@ -1070,7 +1088,6 @@ impl Migrator {
             num_computed_tokens,
             cursor,
         );
-        let terminated = Arc::clone(&wal_entry.terminated);
         let entry = Arc::new(Mutex::new(wal_entry));
         if let (Some(wal), true) = (&self.wal, is_generation) {
             wal.register_entry(wal_id, Arc::clone(&entry));
@@ -1078,7 +1095,6 @@ impl Migrator {
         Ok(RequestEvents {
             stream,
             entry,
-            terminated,
             hold: has_record.then(|| Arc::clone(&self.hold)),
             routes: self.routes.clone(),
             max_migrations: self.max_migrations.load(Ordering::Relaxed),
@@ -1431,8 +1447,6 @@ pub struct RequestEvents {
     stream: Option<EventStream>,
     /// Single authoritative host-RAM record and [`RecoveryCursor`] shared with [`Wal`].
     entry: Arc<Mutex<WalEntry>>,
-    /// Notification fired by [`Wal`] whenever `entry.cursor.terminated_reason` is populated.
-    terminated: Arc<tokio::sync::Notify>,
     /// The hold of the replica that serves the request now, through which a drain or a failed
     /// transfer continues it; `None` for a request this process took over without its record,
     /// which the engine that serves it admitted.
@@ -1494,10 +1508,16 @@ impl RequestEvents {
     /// Checks whether an untrusted trial rollback terminated this stream in [`Wal`]; when so,
     /// closes the stream and returns the terminal `Event::Error` cleanly without stitching
     /// contradictory text.
-    fn take_wal_termination(&mut self) -> Option<Event> {
+    pub(crate) fn take_wal_termination(&mut self) -> Option<Event> {
         let message = lock_entry(&self.entry).cursor.terminated_reason.clone()?;
         self.close(StreamCancelCause::DroppedStream);
         Some(Event::Error { message })
+    }
+
+    /// Polls whether an untrusted trial rollback has terminated this stream in [`Wal`],
+    /// registering `cx.waker()` under the entry mutex when still active.
+    pub(crate) fn poll_terminated(&self, cx: &mut Context<'_>) -> Poll<String> {
+        poll_entry_terminated(&self.entry, cx)
     }
 
     /// Returns the rollback error when this stream's current engine epoch is an untrusted target
@@ -1510,50 +1530,19 @@ impl RequestEvents {
 
     /// Receives the next event, carrying out any migration on the way;
     /// `None` once the request ended.
+    ///
+    /// Drives the same [`Self::poll_step`] and [`Self::carry_out_or_terminate`] path as
+    /// multi-choice HTTP serving so termination wakeups, rollback interception, and migration
+    /// cancellation share one state machine.
     async fn next_event(&mut self) -> Option<Event> {
         loop {
-            // Register the termination waiter before reading `terminated_reason` so a concurrent
-            // soft-fault or hard-fault rollback notification can never be missed.
-            let notify = Arc::clone(&self.terminated);
-            let terminated = notify.notified();
-            tokio::pin!(terminated);
-            terminated.as_mut().enable();
-
-            if let Some(error) = self.take_wal_termination() {
-                return Some(error);
-            }
-            if self.pending.is_some() {
-                match self.carry_out().await {
-                    Ok(()) => continue,
+            match std::future::poll_fn(|cx| self.poll_step(cx)).await {
+                Step::Event(event) => return Some(event),
+                Step::Migrate => match self.carry_out_or_terminate().await {
+                    Ok(()) => {}
                     Err(event) => return self.deliver(Some(event)),
-                }
-            }
-            let Some(stream) = self.stream.as_mut() else {
-                return self.deliver(None);
-            };
-            tokio::select! {
-                biased;
-                () = &mut terminated => {
-                    if let Some(error) = self.take_wal_termination() {
-                        return Some(error);
-                    }
-                }
-                received = stream.recv() => match received {
-                    Some(event) => {
-                        if let Some(error) = self.take_wal_termination() {
-                            return Some(error);
-                        }
-                        if let Some(event) = self.pends(event) {
-                            return self.deliver(Some(event));
-                        }
-                    }
-                    None => {
-                        if let Some(error) = self.take_wal_termination() {
-                            return Some(error);
-                        }
-                        return self.deliver(None);
-                    }
-                }
+                },
+                Step::Ended => return None,
             }
         }
     }
@@ -1602,6 +1591,21 @@ impl RequestEvents {
                 None
             }
             event => self.unrepeated(event),
+        }
+    }
+
+    /// Carries out the pending migration, aborting immediately with `Event::Error` if an untrusted
+    /// trial rollback terminates this WAL entry while routing, waiting for capacity, or submitting.
+    async fn carry_out_or_terminate(&mut self) -> Result<(), Event> {
+        let entry = Arc::clone(&self.entry);
+        let terminated = std::future::poll_fn(|cx| poll_entry_terminated(&entry, cx));
+        tokio::select! {
+            biased;
+            message = terminated => {
+                self.close(StreamCancelCause::DroppedStream);
+                Err(Event::Error { message })
+            }
+            carried = self.carry_out() => carried,
         }
     }
 
@@ -1675,6 +1679,15 @@ impl RequestEvents {
                 if let Some(error) = self.keep(&[id]) {
                     return error;
                 }
+                event
+            }
+            Event::Finished { .. } => {
+                if let Some(message) = self.rolled_back_epoch_reason() {
+                    lock_entry(&self.entry).cursor.terminated_reason = Some(message.clone());
+                    self.close(StreamCancelCause::DroppedStream);
+                    return Event::Error { message };
+                }
+                self.finish();
                 event
             }
             event if event.is_terminal() => {
@@ -1827,6 +1840,7 @@ impl RequestEvents {
             }
             entry.placement = None;
             entry.decode = None;
+            entry.terminated_waker = None;
             entry.cancel_active_follow();
             *backing = TokenBacking::Detached { prompt, generated };
         } else {
@@ -1834,6 +1848,7 @@ impl RequestEvents {
             entry.request = None;
             entry.placement = None;
             entry.decode = None;
+            entry.terminated_waker = None;
             entry.cancel_active_follow();
         }
     }
@@ -2034,6 +2049,13 @@ impl RequestEvents {
         });
         let evaluated_epoch = {
             let mut entry = lock_entry(&self.entry);
+            if let Some(message) = entry.cursor.terminated_reason.clone() {
+                drop(entry);
+                let mut stream = stream;
+                stream.cancel_at_consumed_prefix(StreamCancelCause::DroppedStream);
+                self.close(StreamCancelCause::DroppedStream);
+                return Err(Event::Error { message });
+            }
             let next_scheduler =
                 accepted_scheduler.or_else(|| routed.as_ref().map(|target| target.first.scheduler));
             let adopted_by_target = cause == MigrationCause::Handoff
@@ -2141,10 +2163,15 @@ impl Drop for RequestEvents {
 
 impl RequestEvents {
     /// Polls for the next event, migration boundary, or stream end.
+    ///
+    /// Registers `cx.waker()` on the WAL entry's termination slot before polling the underlying
+    /// engine stream so [`Wal::terminate_untrusted_streams`] wakes multi-choice HTTP streams
+    /// immediately without waiting for another engine frame or socket EOF.
     pub fn poll_step(&mut self, cx: &mut Context<'_>) -> Poll<Step> {
         loop {
-            if let Some(error) = self.take_wal_termination() {
-                return Poll::Ready(Step::Event(error));
+            if let Poll::Ready(message) = self.poll_terminated(cx) {
+                self.close(StreamCancelCause::DroppedStream);
+                return Poll::Ready(Step::Event(Event::Error { message }));
             }
             if self.pending.is_some() {
                 return Poll::Ready(Step::Migrate);
@@ -2164,6 +2191,9 @@ impl RequestEvents {
                     }
                 }
                 None => {
+                    if let Some(error) = self.take_wal_termination() {
+                        return Poll::Ready(Step::Event(error));
+                    }
                     self.finish();
                     return Poll::Ready(Step::Ended);
                 }
@@ -2199,9 +2229,10 @@ impl RequestEvents {
         }
     }
 
-    /// Executes a pending migration discovered by [`Self::poll_step`].
+    /// Executes a pending migration discovered by [`Self::poll_step`], aborting cleanly if an
+    /// untrusted trial rollback terminates the WAL entry while migrating.
     pub async fn migrate_pending(&mut self) -> Result<(), Event> {
-        self.carry_out().await
+        self.carry_out_or_terminate().await
     }
 
     /// Cancels the stream on consumer disconnect or early handler completion.
