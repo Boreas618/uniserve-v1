@@ -109,6 +109,10 @@ pub(super) fn start_peer(
             &host_parts,
         )?;
 
+        let queue_depths: Vec<usize> = ranks
+            .iter()
+            .map(|rank| rank.model_runner.queue_depth().unwrap_or(2))
+            .collect();
         // A peer holds no queue pair: its ended sequences reach the scheduler node over its link.
         let crate::process::topology::ranks::SpawnedWorkers {
             watermarks,
@@ -129,6 +133,7 @@ pub(super) fn start_peer(
         let closing = crate::worker::Closing::new(&workers);
         progress.stage("warming_up");
         warm_up(&workers, warmup_profile(launch))?;
+        warm_staging(&workers, &queue_depths)?;
         let mut route = Route::new(watermarks, workers.clone(), Vec::new())?;
         for coupled in coupled_groups {
             route.add_coupled_groups(coupled);
@@ -413,6 +418,19 @@ pub(super) fn warm_up(
         "every worker captured its buckets"
     );
 
+    Ok(())
+}
+
+/// Pre-warms each worker's per-device page-locked staging slabs once warmup captures have
+/// finalized [`crate::runner::Runner::host_staging`], preventing cold `cuMemHostAlloc` stalls
+/// under `driver_gate` on the first live serving step after a layout switch.
+pub(super) fn warm_staging(workers: &[Arc<Worker>], queue_depths: &[usize]) -> Result<()> {
+    for (index, worker) in workers.iter().enumerate() {
+        let depth = queue_depths.get(index).copied().unwrap_or(2);
+        worker
+            .warm_staging(depth)
+            .with_context(|| format!("warming page-locked staging for rank {index}"))?;
+    }
     Ok(())
 }
 

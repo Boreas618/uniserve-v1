@@ -871,22 +871,7 @@ impl Updater {
                 // A target being started again ends first: its engine is stopped with the rest.
                 // A target that keeps serving a replica never leaves, and the rollback goes on
                 // once every other one left.
-                let mut gone: usize = 0;
-                let mut gi: usize = 0;
-                while gi < t.targets.len()
-                    invariant
-                        0 <= gi <= t.targets@.len(),
-                        gone <= gi,
-                    decreases t.targets@.len() - gi,
-                {
-                    if idx_set_contains(&t.target_left, gi)
-                        || u64_vec_contains(&t.staying, t.targets[gi].launch)
-                    {
-                        gone = gone + 1;
-                    }
-                    gi = gi + 1;
-                }
-                all_left = gone == t.targets.len() && t.relaunching.len() == 0;
+                all_left = Self::all_targets_gone(&t) && t.relaunching.len() == 0;
                 u.form = ActiveForm::Epoch(t);
             }
             self.active = Some(u);
@@ -964,12 +949,21 @@ impl Updater {
                 self.ended@ == old(self).ended@,
             decreases stop_launches@.len() - sli,
         {
-            let ticket = self.issue();
-            self.emit(Output::Stop(Stop {
-                ticket,
-                group: clone_string(&group),
-                launch: stop_launches[sli],
-            }));
+            let already_exited = match &self.active {
+                Some(u) => match &u.form {
+                    ActiveForm::Epoch(t) => u64_vec_contains(&t.targets_exited, stop_launches[sli]),
+                    ActiveForm::Generation | ActiveForm::Recovery(_) => false,
+                },
+                None => false,
+            };
+            if !already_exited {
+                let ticket = self.issue();
+                self.emit(Output::Stop(Stop {
+                    ticket,
+                    group: clone_string(&group),
+                    launch: stop_launches[sli],
+                }));
+            }
             sli = sli + 1;
         }
         // The target epoch's storage is reclaimed once its targets are proven ended.

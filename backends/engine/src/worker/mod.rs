@@ -1741,6 +1741,47 @@ impl Worker {
         Ok(self.readiness.wait(self.first, None).joined(vec![capture]))
     }
 
+    /// Pre-warms `queue_depth + 1` exclusive page-locked staging slabs on this worker's device
+    /// (covering `queue_depth` concurrent `Job::Execute` batches plus one concurrent settle/stamp
+    /// job) once warmup captures have finalized each runner's [`Runner::host_staging`].
+    ///
+    /// # Errors
+    ///
+    /// When the driver refuses page-locked storage or the worker queue is closed.
+    pub(crate) fn warm_staging(&self, queue_depth: usize) -> Result<()> {
+        let Some(device) = self.device else {
+            return Ok(());
+        };
+        // Cover an epoch cutover overlap where a draining predecessor holds `queue_depth`
+        // in-flight step slabs on the device while the opening successor launches its first
+        // `queue_depth` steps, plus one slab for concurrent sanitizer or lend-settle work.
+        let slots = queue_depth.max(1).saturating_mul(2).saturating_add(1);
+        self.call("warming page-locked staging", move |background, runners| {
+            let max_exec = runners
+                .iter()
+                .map(|runner| runner.host_staging())
+                .max()
+                .unwrap_or(0);
+            let settle = runners.iter().fold(0_u64, |acc, runner| {
+                acc.saturating_add(runner.graphs().eager_staging(0))
+            });
+            let bytes = max_exec.max(settle);
+            if bytes == 0 {
+                return Ok(());
+            }
+            let bytes = usize::try_from(bytes)
+                .map_err(|_| Error::Invariant(format!("a worker's staging of {bytes} bytes")))?;
+            platform::warm_pinned(background, device, slots, bytes)?;
+            tracing::info!(
+                ?device,
+                slots,
+                bytes,
+                "warmed per-device page-locked staging slabs"
+            );
+            Ok(())
+        })
+    }
+
     /// Submits the preparation of generation `next` ([`Job::Prepare`]): it begins on every
     /// runner between two batches and hands the buckets to the capture thread, which captures
     /// them while the worker serves; [`Worker::ready`] states when they are installed. A

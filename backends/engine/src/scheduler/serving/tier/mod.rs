@@ -613,7 +613,7 @@ impl Scheduler {
             lists.push(list);
             return;
         }
-        let cold = self.online_step_time().is_some();
+        let cold = self.online_step_time().is_some() || !self.handoff.imports.is_empty();
         if cold {
             self.pair.submit_cold(runtime::Request::List);
         } else {
@@ -679,7 +679,9 @@ impl Scheduler {
                 seed,
             }) => {
                 let first_known = !std::mem::replace(&mut self.tier.catalogue_known, true);
-                if !first_known && self.online_step_time().is_some() {
+                if !first_known
+                    && (self.online_step_time().is_some() || !self.handoff.imports.is_empty())
+                {
                     let groups = (0..self.groups.len()).collect();
                     self.enqueue_pending_listing(
                         completion,
@@ -709,7 +711,9 @@ impl Scheduler {
         // While online GPU traffic is active, defer catalogue reconciliation of `Listing::Arrival`
         // into incremental post-dispatch `PendingListing` slices so a 200k-400k key snapshot never
         // blocks the online step loop. Keep `self.tier.relist` active until reconciliation ends.
-        if matches!(completion, Completion::Listing { .. }) && self.online_step_time().is_some() {
+        if matches!(completion, Completion::Listing { .. })
+            && (self.online_step_time().is_some() || !self.handoff.imports.is_empty())
+        {
             let relist = self.tier.relist;
             self.enqueue_pending_listing(
                 completion,

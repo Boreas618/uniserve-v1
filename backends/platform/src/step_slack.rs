@@ -157,6 +157,9 @@ struct State {
     schedule: Schedule,
     /// The last duration each call site's admitted call held the gate for.
     costs: HashMap<Site, Duration>,
+    /// Latest instant through which in-flight step predictions have already been shifted by a
+    /// completed driver call, preventing concurrent calls from double-counting overlap.
+    shifted_through: Option<Instant>,
     /// The calls waiting for a launcher's statement.
     waiting: usize,
 }
@@ -308,11 +311,29 @@ pub(crate) struct Admitted {
 }
 
 impl Admitted {
-    /// The call left the gate: its duration is its call site's measured duration from now on.
+    /// The call left the gate: its duration is its call site's measured duration from now on, and
+    /// any in-flight online step that overlapped this call has its predicted end advanced by the
+    /// non-overlapping wall span this call held the gate so back-to-back background calls do not
+    /// pile onto a stalled step.
     pub(crate) fn left(self) {
-        let held = self.entered.elapsed();
+        let now = Instant::now();
+        let held = now.saturating_duration_since(self.entered);
         with_state(false, |state| {
             state.costs.insert(self.site, held);
+            let window_start = state
+                .shifted_through
+                .map_or(self.entered, |prev| prev.max(self.entered));
+            let delta = now.saturating_duration_since(window_start);
+            if !delta.is_zero() {
+                state.shifted_through = Some(now);
+                for flights in state.schedule.launchers.values_mut() {
+                    for &mut (_, ref mut end) in &mut flights.steps {
+                        if *end >= window_start {
+                            *end += delta;
+                        }
+                    }
+                }
+            }
         });
     }
 }
@@ -580,5 +601,52 @@ mod tests {
         });
 
         assert!(entered.duration_since(arrived) < MARGIN);
+    }
+
+    #[test]
+    fn back_to_back_long_calls_do_not_pile_onto_a_stalled_step() {
+        let _serial = serial();
+        let launcher = Launcher::new();
+        // Step predicted to finish in 150ms; first background call holds the gate for 250ms,
+        // overlapping and stalling that step past its original 150ms prediction.
+        let step = issue(&launcher, Instant::now() + Duration::from_millis(150));
+        let hold = Duration::from_millis(250);
+
+        let (second_entered_tx, second_entered_rx) = mpsc::channel();
+        let caller = background::spawn(
+            thread::Builder::new(),
+            Admission::Slack(StepSlack::new()),
+            move |background| {
+                // First call enters immediately once the step is issued (wait for next issue) or
+                // directly from a fresh slack; use Immediate for the first call's overlap or
+                // measure a yielding pair by issuing a step right after arrival.
+                let _first = call(background, hold);
+                let second = call(background, Duration::ZERO);
+                let _ = second_entered_tx.send(second);
+            },
+        )
+        .expect("caller starts");
+
+        // Let the first call observe a fresh launch so it enters immediately and holds for 250ms.
+        drop(step);
+        let step2 = issue(&launcher, Instant::now() + Duration::from_millis(150));
+
+        // After the first call exits (~250ms), `step2` is still in flight and its predicted end
+        // was shifted forward by `hold` (~150ms remaining). A second back-to-back call must NOT
+        // enter immediately while `step2` is still running!
+        assert!(
+            second_entered_rx
+                .recv_timeout(Duration::from_millis(310))
+                .is_err(),
+            "second back-to-back call piled onto the stalled step before it finished"
+        );
+
+        // Once `step2` finishes and the launcher issues `step3`, the second call enters cleanly.
+        drop(step2);
+        let _step3 = issue(&launcher, Instant::now() + Duration::from_secs(2));
+        second_entered_rx
+            .recv_timeout(MARGIN)
+            .expect("second call enters once the stalled step completes and next step issues");
+        caller.join().expect("caller joins");
     }
 }

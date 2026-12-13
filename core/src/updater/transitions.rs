@@ -1733,6 +1733,26 @@ impl Updater {
         hosts
     }
 
+    /// Whether every target of `t` has either left (`target_left`) or keeps serving a replica
+    /// whose previous engine a rollback could not start again (`staying`), matching `Updater.tla`
+    /// `TargetsGone(u) = DOMAIN u.targets`.
+    fn all_targets_gone(t: &EpochUpdate) -> bool {
+        let mut gi: usize = 0;
+        while gi < t.targets.len()
+            invariant
+                0 <= gi <= t.targets@.len(),
+            decreases t.targets@.len() - gi,
+        {
+            if !idx_set_contains(&t.target_left, gi)
+                && !u64_vec_contains(&t.staying, t.targets[gi].launch)
+            {
+                return false;
+            }
+            gi = gi + 1;
+        }
+        true
+    }
+
     fn node_hosts(nodes: &[Node]) -> Vec<String> {
         let mut hosts: Vec<String> = Vec::new();
         let mut i: usize = 0;
