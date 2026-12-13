@@ -551,7 +551,7 @@ pub open spec fn lifecycle_region_for(r: RangeId, id: u64, rec: RangeRecord) -> 
 
 /// Coupling invariant between [`GraphLifecycle`] and a region-table projection `(regions, next_id)`
 /// via the active range-to-region-ID bijection `ids`.
-pub open spec fn coupled_lifecycle_regions(
+pub open(in crate::graph_lease) spec fn coupled_lifecycle_regions(
     lc: GraphLifecycle,
     regions: Seq<Region>,
     next_id: u64,
@@ -585,7 +585,7 @@ pub open spec fn coupled_lifecycle_regions(
 }
 
 /// Coupling invariant between [`GraphLifecycle`] and the runtime [`PermissionMap`].
-pub open spec fn coupled_lifecycle_pm(
+pub open(in crate::graph_lease) spec fn coupled_lifecycle_pm(
     lc: GraphLifecycle,
     pm: PermissionMap,
     ids: Map<RangeId, u64>,
@@ -595,7 +595,7 @@ pub open spec fn coupled_lifecycle_pm(
 }
 
 /// Deterministic [`PermissionMap`] transition matching one [`GraphLifecycle`] machine step.
-pub open spec fn lifecycle_region_transition(
+pub open(in crate::graph_lease) spec fn lifecycle_region_transition(
     lc_post: GraphLifecycle,
     input: LifecycleInput,
     ids: Map<RangeId, u64>,
@@ -632,7 +632,7 @@ pub open spec fn lifecycle_region_transition(
 }
 
 /// Deterministic post-step range-to-region-ID map for one [`GraphLifecycle`] machine step.
-pub open spec fn lifecycle_next_ids(
+pub open(in crate::graph_lease) spec fn lifecycle_next_ids(
     lc_post: GraphLifecycle,
     input: LifecycleInput,
     ids: Map<RangeId, u64>,
@@ -659,7 +659,7 @@ pub open spec fn lifecycle_next_ids(
 }
 
 /// Capacity premise required only when `MapRange` or `RemapRange` allocates a new region slot.
-pub open spec fn lifecycle_step_has_capacity(
+pub open(in crate::graph_lease) spec fn lifecycle_step_has_capacity(
     lc_post: GraphLifecycle,
     input: LifecycleInput,
     next_id: u64,
@@ -675,7 +675,7 @@ pub open spec fn lifecycle_step_has_capacity(
 
 /// Initial state refinement: an empty [`GraphLifecycle`] couples with an empty [`PermissionMap`]
 /// and refines the initial [`crate::ledger::model`] state.
-pub proof fn theorem_lifecycle_init_refines(
+pub(crate) proof fn theorem_lifecycle_init_refines(
     lc: GraphLifecycle,
     pm: PermissionMap,
     holder: Holder,
@@ -1141,7 +1141,7 @@ pub proof fn lemma_lifecycle_step_witness(
 /// refines its corresponding [`PermissionMap`] transition (`Map`, `Retire`, `Drain`+`Unmap`, or
 /// stutter) and a reachable sequence of steps in [`crate::ledger::model`], preserving
 /// [`coupled_lifecycle_pm`] and permanently reclaiming the loan of every released range.
-pub proof fn theorem_lifecycle_step_refines_regions_and_ledger(
+pub(crate) proof fn theorem_lifecycle_step_refines_regions_and_ledger(
     lc_pre: GraphLifecycle,
     lc_post: GraphLifecycle,
     input: LifecycleInput,
@@ -1295,7 +1295,7 @@ pub proof fn theorem_lifecycle_step_refines_regions_and_ledger(
 /// 3. the [`crate::ledger::model`] abstraction grants `Whole` access on `(ids[r], ids[r])`,
 ///    forbids `Free` (`!model::can_free`), and preserves resource `ids[r]` across every ledger step;
 /// 4. under [`regions::abstracts`], the underlying [`DeviceModel`] range is never [`Mapping::Free`].
-pub proof fn theorem_graph_lease_blocks_region_unmap(
+pub(crate) proof fn theorem_graph_lease_blocks_region_unmap(
     lc: GraphLifecycle,
     lc_post: GraphLifecycle,
     pm: PermissionMap,
@@ -1378,7 +1378,7 @@ pub proof fn theorem_graph_lease_blocks_region_unmap(
 /// creates live `dst_gid`, every range `r` addressed by `src_gid` is leased by `dst_gid` and
 /// therefore continues to block `ReleaseRange(r)`, `PermissionMap::Unmap`, and `ledger::Free`
 /// independently of `src_gid`'s subsequent drop or lease return.
-pub proof fn theorem_retarget_inherits_region_protection(
+pub(crate) proof fn theorem_retarget_inherits_region_protection(
     lc_pre: GraphLifecycle,
     lc_post: GraphLifecycle,
     lc_after_release: GraphLifecycle,
@@ -1439,7 +1439,7 @@ pub proof fn theorem_retarget_inherits_region_protection(
 /// **Released-range reclamation & fresh remap ID:** after `ReleaseRange(r)` drains and unmaps
 /// `ids_pre[r]`, that loan ID is dead forever, and any subsequent `RemapRange(r)` allocates a
 /// strictly distinct new region/loan identifier (`new_id != old_id`).
-pub proof fn theorem_released_range_reclaimed_and_remapped_fresh(
+pub(crate) proof fn theorem_released_range_reclaimed_and_remapped_fresh(
     lc_pre: GraphLifecycle,
     lc_released: GraphLifecycle,
     lc_remapped: GraphLifecycle,
@@ -1610,8 +1610,30 @@ pub open spec fn coupled_capture_pm(
     &&& coupled_capture_regions(cc, gens, pm.spec_regions(), pm.spec_next_id(), ids)
 }
 
+/// Generation drained by one [`CaptureCoordinator`] machine step, if any.
+pub open spec fn capture_drained_gen(
+    input: CaptureInput,
+    out: CaptureOutput,
+) -> Option<GenId> {
+    match input {
+        CaptureInput::DispatchNext => match out {
+            CaptureOutput::Action(CaptureAction::CompleteDrain { generation }) => Some(generation),
+            _ => None,
+        },
+        CaptureInput::CompleteDrainFor { generation } => match out {
+            CaptureOutput::Ack => Some(generation),
+            _ => None,
+        },
+        CaptureInput::CompleteNextDrain => match out {
+            CaptureOutput::Drained(g) => g,
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Deterministic [`PermissionMap`] transition matching one [`CaptureCoordinator`] machine step.
-pub open spec fn capture_region_transition(
+pub open(in crate::graph_lease) spec fn capture_region_transition(
     cc_pre: CaptureCoordinator,
     cc_post: CaptureCoordinator,
     gens: Set<GenId>,
@@ -1626,40 +1648,36 @@ pub open spec fn capture_region_transition(
                 RegionTransition::Stutter
             }
         }
-        CaptureInput::DispatchNext => match cc_post.outputs.view().last() {
-            CaptureOutput::Action(CaptureAction::CompleteDrain { generation }) => {
+        _ => match capture_drained_gen(input, cc_post.outputs.view().last()) {
+            Some(generation) => {
                 if gens.contains(generation) && !cc_pre.spec_is_drained(generation) {
                     RegionTransition::DrainUnmap(ids[generation])
                 } else {
                     RegionTransition::Stutter
                 }
             }
-            _ => RegionTransition::Stutter,
+            None => RegionTransition::Stutter,
         },
-        _ => RegionTransition::Stutter,
     }
 }
 
 /// Deterministic post-step generation-to-region-ID map for one [`CaptureCoordinator`] machine step.
-pub open spec fn capture_next_ids(
+pub open(in crate::graph_lease) spec fn capture_next_ids(
     cc_pre: CaptureCoordinator,
     cc_post: CaptureCoordinator,
     gens: Set<GenId>,
     input: CaptureInput,
     ids: Map<GenId, u64>,
 ) -> Map<GenId, u64> {
-    match input {
-        CaptureInput::DispatchNext => match cc_post.outputs.view().last() {
-            CaptureOutput::Action(CaptureAction::CompleteDrain { generation }) => {
-                if gens.contains(generation) && !cc_pre.spec_is_drained(generation) {
-                    ids.remove(generation)
-                } else {
-                    ids
-                }
+    match capture_drained_gen(input, cc_post.outputs.view().last()) {
+        Some(generation) => {
+            if gens.contains(generation) && !cc_pre.spec_is_drained(generation) {
+                ids.remove(generation)
+            } else {
+                ids
             }
-            _ => ids,
-        },
-        _ => ids,
+        }
+        None => ids,
     }
 }
 
@@ -2084,8 +2102,8 @@ pub proof fn lemma_capture_step_witness(
                 view_pre
             }
         }
-        CaptureInput::DispatchNext => match cc_post.outputs.view().last() {
-            CaptureOutput::Action(CaptureAction::CompleteDrain { generation }) => {
+        _ => match capture_drained_gen(input, cc_post.outputs.view().last()) {
+            Some(generation) => {
                 if gens.contains(generation) && !cc_pre.spec_is_drained(generation) {
                     let idx = choose|i: int|
                         0 <= i < view_pre.regions.len()
@@ -2117,7 +2135,7 @@ pub proof fn lemma_capture_step_witness(
                     view_pre
                 }
             }
-            _ => {
+            None => {
                 lemma_coupled_capture_stutter(
                     cc_pre,
                     cc_post,
@@ -2129,17 +2147,6 @@ pub proof fn lemma_capture_step_witness(
                 view_pre
             }
         },
-        _ => {
-            lemma_coupled_capture_stutter(
-                cc_pre,
-                cc_post,
-                gens,
-                view_pre.regions,
-                view_pre.next_id,
-                ids_pre,
-            );
-            view_pre
-        }
     }
 }
 
@@ -2147,7 +2154,7 @@ pub proof fn lemma_capture_step_witness(
 /// `<CaptureCoordinator as Machine>` refines its corresponding [`PermissionMap`] transition
 /// (`Retire`, `Drain`+`Unmap`, or stutter) and a reachable sequence of [`crate::ledger::model`]
 /// steps, permanently reclaiming the loan of every drained generation.
-pub proof fn theorem_capture_step_refines_regions_and_ledger(
+pub(crate) proof fn theorem_capture_step_refines_regions_and_ledger(
     cc_pre: CaptureCoordinator,
     cc_post: CaptureCoordinator,
     gens: Set<GenId>,
@@ -2182,8 +2189,8 @@ pub proof fn theorem_capture_step_refines_regions_and_ledger(
                         && pm_post.abstraction(holder) == pm_pre.abstraction(holder)
                 )
             }
-            CaptureInput::DispatchNext => match cc_post.outputs.view().last() {
-                CaptureOutput::Action(CaptureAction::CompleteDrain { generation }) => {
+            _ => match capture_drained_gen(input, cc_post.outputs.view().last()) {
+                Some(generation) => {
                     (gens.contains(generation) && !cc_pre.spec_is_drained(generation)) ==> (
                         pm_post.spec_outputs().last()
                             == (RegionOutput::Granted { region: ids_pre[generation] })
@@ -2192,9 +2199,8 @@ pub proof fn theorem_capture_step_refines_regions_and_ledger(
                                     ==> !later.loans.contains_key(ids_pre[generation])
                     )
                 }
-                _ => pm_post == pm_pre,
+                None => pm_post == pm_pre,
             },
-            _ => pm_post == pm_pre,
         },
 {
     CaptureCoordinator::lemma_spec_step_facts(cc_pre, cc_post, input);
@@ -2232,8 +2238,8 @@ pub proof fn theorem_capture_step_refines_regions_and_ledger(
                 pm_post.lemma_abstraction_inv(holder);
             }
         }
-        CaptureInput::DispatchNext => match cc_post.outputs.view().last() {
-            CaptureOutput::Action(CaptureAction::CompleteDrain { generation }) => {
+        _ => match capture_drained_gen(input, cc_post.outputs.view().last()) {
+            Some(generation) => {
                 if gens.contains(generation) && !cc_pre.spec_is_drained(generation) {
                     let id = ids_pre[generation];
                     let idx = choose|i: int|
@@ -2275,7 +2281,7 @@ pub proof fn theorem_capture_step_refines_regions_and_ledger(
                     pm_post.lemma_abstraction_inv(holder);
                 }
             }
-            _ => {
+            None => {
                 assert(pm_post == pm_pre);
                 lemma_coupled_capture_stutter(
                     cc_pre,
@@ -2289,19 +2295,6 @@ pub proof fn theorem_capture_step_refines_regions_and_ledger(
                 pm_post.lemma_abstraction_inv(holder);
             }
         },
-        _ => {
-            assert(pm_post == pm_pre);
-            lemma_coupled_capture_stutter(
-                cc_pre,
-                cc_post,
-                gens,
-                pm_pre.spec_regions(),
-                pm_pre.spec_next_id(),
-                ids_pre,
-            );
-            model::lemma_reachable_refl(pm_pre.abstraction(holder));
-            pm_post.lemma_abstraction_inv(holder);
-        }
     }
 }
 
@@ -2374,7 +2367,7 @@ pub proof fn theorem_capture_complete_drain_for_refines(
 /// 3. the [`crate::ledger::model`] abstraction grants `Whole` access on `(ids[g], ids[g])`,
 ///    forbids `Free` (`!model::can_free`), and preserves resource `ids[g]` across every ledger step;
 /// 4. under [`regions::abstracts`], the underlying [`DeviceModel`] range is never [`Mapping::Free`].
-pub proof fn theorem_capture_lease_blocks_region_unmap(
+pub(crate) proof fn theorem_capture_lease_blocks_region_unmap(
     cc: CaptureCoordinator,
     gens: Set<GenId>,
     pm: PermissionMap,

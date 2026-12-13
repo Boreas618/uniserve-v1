@@ -31,7 +31,10 @@ pub use capture::{
     ColdFinishKind, ColdInstallDecision, ColdQuery, ColdState, GenId, InstallDecision,
     OnDemandDecision, RunnerId, StashOutcome, WorkerKey,
 };
-pub use gate::{BipartiteGate, GateError, GroupMode, LockRank, ThreadLockState};
+pub use gate::{
+    BipartiteGate, GateError, GateInput, GateOutput, GroupMode, LockRank, ThreadLockInput,
+    ThreadLockOutput, ThreadLockState,
+};
 pub use lifecycle::{
     BucketRole, CommitPlan, GraphId, GraphLifecycle, GraphRecord, GraphState, InstallOutcome,
     LifecycleError, LifecycleInput, LifecycleOutput, Phase, RangeId, RangeRecord, RollbackPlan,
@@ -150,7 +153,7 @@ mod tests {
         );
         cc.finish_active_work();
         // Default instance still holds gen 2, so drain still blocks until Renew moves off 2.
-        assert!(cc.flush_drains().is_empty());
+        assert_eq!(cc.complete_next_drain(), None);
         assert!(cc.enqueue_renew(0, 3));
         assert_eq!(
             cc.dispatch_next(),
@@ -448,7 +451,8 @@ mod tests {
         assert!(cc.register_instance(0, 1));
         // Roll back gen 2 before gen 1 drains: gen 2 stays in maps until gen 1 also drains.
         cc.cancel_and_drain(2);
-        assert_eq!(cc.flush_drains(), vec![2]);
+        assert_eq!(cc.complete_next_drain(), Some(2));
+        assert_eq!(cc.complete_next_drain(), None);
         assert!(cc.is_drained(2));
         assert!(!cc.is_drained(1));
         assert_eq!(cc.drained_below, 1);
@@ -457,7 +461,8 @@ mod tests {
         assert!(cc.enqueue_renew(0, 3));
         assert!(cc.run_renew_for(0, 3));
         cc.cancel_and_drain(1);
-        assert_eq!(cc.flush_drains(), vec![1]);
+        assert_eq!(cc.complete_next_drain(), Some(1));
+        assert_eq!(cc.complete_next_drain(), None);
         assert_eq!(cc.drained_below, 3);
         assert!(cc.drained.is_empty());
         assert!(cc.retired.is_empty());
