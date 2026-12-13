@@ -815,6 +815,93 @@ fn dual_shell_table_segments_budgets_working_set_rw_and_expands_on_live_demand()
     assert_eq!(ro_table.len(), capacity - 40);
 }
 
+/// Regression for deferred same-layout `kv_ro` import when `rw_warm_segments` approaches
+/// `capacity` (e.g. 3 GiB explicit arena: `capacity = 12, rw_warm_segments = 11, existing_ro = 5`,
+/// opened with `defer_shared_prefix = Some(1)` and `initial_rw = 7`):
+/// - before import (`ro_owned = 1, rw_owned = 7, room = 4`), `plan_restore_parts(Immutable, 4)`
+///   selects direct slots `[1, 2, 3, 4]` even though `table_segments_for(Immutable)` is capped to
+///   length `1` by `rw_warm_segments = 11`;
+/// - once `import_shared_segments` commits `[1, 2, 3, 4]`, `ro_owned = 5, rw_owned = 7` causes
+///   `table_segments_for` to stabilize at `(ro = 5, rw = 7)` with zero `create_fitting` theft.
+#[test]
+fn dual_shell_deferred_ro_import_restores_all_predecessor_segments_before_table_targets_settle() {
+    use std::collections::HashMap;
+
+    use crate::storage::exclusive::CacheSegment;
+    use hlse_core::Machine;
+    use hlse_core::dual_pool::{DualPool, DualPoolInput, Subregion};
+
+    let capacity = 12usize;
+    let mut shell = DualShell {
+        pool: DualPool::new(capacity),
+        mut_va_start: 1024,
+        meta: HashMap::new(),
+        next_handle_id: 1,
+        rw_warm_segments: 11,
+        rw_demand_segments: 0,
+    };
+    let all_ro: Vec<CacheSegment> = (0..capacity as u32)
+        .map(|ordinal| CacheSegment {
+            epoch: if ordinal < 5 { 1 } else { 2 },
+            ordinal,
+            units: 1,
+        })
+        .collect();
+    let rw_start = shell.pool.rw_start_index();
+
+    let h_ro0 = shell.alloc_handle(Subregion::Immutable, all_ro[0], 0, None);
+    shell.pool.take(DualPoolInput::SeedMapped {
+        subregion: Subregion::Immutable,
+        handle: h_ro0,
+    });
+    let _ = shell.pool.next();
+    for i in 0..7u32 {
+        let seg = CacheSegment {
+            epoch: 2,
+            ordinal: i,
+            units: 1,
+        };
+        let h_rw = shell.alloc_handle(Subregion::Mutable, seg, rw_start + i as usize, None);
+        shell.pool.take(DualPoolInput::SeedMapped {
+            subregion: Subregion::Mutable,
+            handle: h_rw,
+        });
+        let _ = shell.pool.next();
+    }
+
+    // Before deferred import, `table_targets()` caps `ro_target` at `12 - 11 = 1` while `room == 4`.
+    assert_eq!(shell.pool.capacity() - shell.pool.total_held(), 4);
+    assert_eq!(
+        shell
+            .table_segments_for(Subregion::Immutable, &all_ro, 2)
+            .len(),
+        1
+    );
+    assert_eq!(
+        shell.plan_restore_parts(Subregion::Immutable, 4),
+        (vec![1, 2, 3, 4], None)
+    );
+
+    // Zero-copy importing segments `1..5` commits them directly into `ro_slots` without touching
+    // the 7 private `kv_rw` segments.
+    let imported: Vec<_> = (1..5usize)
+        .map(|slot| shell.alloc_handle(Subregion::Immutable, all_ro[slot], slot, None))
+        .collect();
+    shell.pool.take(DualPoolInput::Restore {
+        subregion: Subregion::Immutable,
+        handles: imported,
+    });
+    let _ = shell.pool.next();
+
+    let ro_table = shell.table_segments_for(Subregion::Immutable, &all_ro, 2);
+    let rw_table = shell.table_segments_for(Subregion::Mutable, &all_ro, 2);
+    assert_eq!(shell.mapped_immutable_count(), 5);
+    assert_eq!(ro_table.len(), 5);
+    assert_eq!(rw_table.len(), 7);
+    assert_eq!(ro_table[..5], all_ro[..5]);
+    assert_eq!(shell.pool.total_held(), capacity);
+}
+
 /// `pre_reclaim_created_bytes` counts newly created `column == 0` segments plus ONLY `create: true`
 /// `local: true` `column == 1` step-page chunks, omitting existing shared KV segments and unmapped
 /// deferred step-page tail chunks.
@@ -1234,22 +1321,23 @@ fn dual_rw_working_segments_sizes_hybrid_and_transformer_without_50_percent_hoar
     );
 }
 
-/// Regression: when `initial_rw_segments = Some(rw_n)` is supplied (including same-epoch rollback
-/// where `defer_shared_prefix = None` and `ro_table` holds `525` of `533` segments), `split` must
-/// cap initial `ImmutableArena` mappings at `count - rw_n` (`516`) so `MutableArena` never has
-/// its pre-reclaimed working set (`17`) silently truncated.
+/// Verifies `dual_ro_create_cap` and the single authoritative `dual_segment_budget` law across
+/// explicit `initial_rw_segments` (`open_rank`) and implicit `None` (`KvStorage::open`) paths:
+/// - explicit `Some(rw_n)` reserves `count - rw_n` for `ImmutableArena`;
+/// - implicit `None` preserves all `existing_ro` shared predecessor segments that fit beside
+///   `min_rw = 1` instead of letting `rw_warm_segments` crush `existing_ro`.
 #[test]
 fn dual_ro_create_cap_reserves_initial_rw_budget_on_same_epoch_rollback() {
-    use super::split::dual_ro_create_cap;
+    use super::split::{dual_ro_create_cap, dual_segment_budget};
     use proto::config::WriteProtection;
 
     let rollback = ArenaProtection {
         mode: WriteProtection::Always,
-        initial_rw_segments: Some(17),
+        initial_rw_segments: Some(8),
         rw_warm_segments: Some(17),
         defer_shared_prefix: None,
     };
-    assert_eq!(dual_ro_create_cap(rollback, 533, 525), 516);
+    assert_eq!(dual_ro_create_cap(rollback, 533, 525, 525), 525);
 
     let standby = ArenaProtection {
         mode: WriteProtection::Always,
@@ -1257,7 +1345,7 @@ fn dual_ro_create_cap_reserves_initial_rw_budget_on_same_epoch_rollback() {
         rw_warm_segments: Some(17),
         defer_shared_prefix: None,
     };
-    assert_eq!(dual_ro_create_cap(standby, 533, 525), 533);
+    assert_eq!(dual_ro_create_cap(standby, 533, 525, 525), 533);
 
     let tiny = ArenaProtection {
         mode: WriteProtection::Always,
@@ -1265,7 +1353,7 @@ fn dual_ro_create_cap_reserves_initial_rw_budget_on_same_epoch_rollback() {
         rw_warm_segments: Some(1),
         defer_shared_prefix: None,
     };
-    assert_eq!(dual_ro_create_cap(tiny, 1, 1), 0);
+    assert_eq!(dual_ro_create_cap(tiny, 1, 1, 0), 0);
 
     let implicit_warm = ArenaProtection {
         mode: WriteProtection::Always,
@@ -1273,7 +1361,20 @@ fn dual_ro_create_cap_reserves_initial_rw_budget_on_same_epoch_rollback() {
         rw_warm_segments: Some(17),
         defer_shared_prefix: None,
     };
-    assert_eq!(dual_ro_create_cap(implicit_warm, 533, 63), 46);
+    assert_eq!(dual_ro_create_cap(implicit_warm, 533, 63, 0), 46);
+
+    // Implicit `KvStorage::open` (`initial_rw_segments = None`) over a tight 3 GiB arena
+    // (`count = 12, rw_warm_segments = 11`) with `existing_ro = 5` preserves all 5 shared
+    // predecessor segments (`ro_create_cap = 5`, leaving 7 segments for `MutableArena`),
+    // matching `open_rank::initial_dual_targets` and `DualShell::table_targets`.
+    let implicit_tight_shared = ArenaProtection {
+        mode: WriteProtection::Always,
+        initial_rw_segments: None,
+        rw_warm_segments: Some(11),
+        defer_shared_prefix: None,
+    };
+    assert_eq!(dual_ro_create_cap(implicit_tight_shared, 12, 12, 5), 5);
+    assert_eq!(dual_ro_create_cap(implicit_tight_shared, 12, 12, 12), 11);
 
     let linear = ArenaProtection {
         mode: WriteProtection::Off,
@@ -1281,7 +1382,19 @@ fn dual_ro_create_cap_reserves_initial_rw_budget_on_same_epoch_rollback() {
         rw_warm_segments: None,
         defer_shared_prefix: None,
     };
-    assert_eq!(dual_ro_create_cap(linear, 533, 525), 533);
+    assert_eq!(dual_ro_create_cap(linear, 533, 525, 525), 533);
+
+    // Exhaustive invariants of the single authoritative `dual_segment_budget` law.
+    assert_eq!(dual_segment_budget(0, 0, 0, 10), (0, 0));
+    assert_eq!(dual_segment_budget(1, 0, 1, 1), (0, 1));
+    assert_eq!(dual_segment_budget(1, 1, 0, 1), (1, 0));
+    assert_eq!(dual_segment_budget(12, 5, 1, 11), (5, 7));
+    assert_eq!(dual_segment_budget(12, 12, 1, 11), (11, 1));
+    assert_eq!(dual_segment_budget(12, 12, 0, 11), (12, 0));
+    assert_eq!(dual_segment_budget(12, 10, 4, 11), (8, 4));
+    assert_eq!(dual_segment_budget(10, 0, 10, 1), (0, 10));
+    assert_eq!(dual_segment_budget(511, 1, 5, 17), (494, 17));
+    assert_eq!(dual_segment_budget(511, 1, 5, 40), (471, 40));
 }
 
 /// Verifies `#2115` (`max_dual_rw_segments`): dual-arena RW capacity reserves only the 1 padding

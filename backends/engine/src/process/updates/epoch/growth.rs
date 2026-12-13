@@ -499,6 +499,36 @@ fn raise_stated_units_to_mapped(head: &StorageClient, binding: &WeightBinding) -
     Ok(())
 }
 
+/// Computes the highest contiguous prefix of predecessor-owned shared segments still live on the
+/// Storage Server that ranks currently mapped through `mapped` can zero-copy import during
+/// `settle_warm`.
+///
+/// Matches against the full `Open`-time `planned` segment table (`opened.segments[index]`) rather
+/// than `DualShell::table_segments_for(Immutable)`, because `table_targets()` caps `ro_target` at
+/// `total - rw_warm_segments` while `ro_owned == 1` under `defer_shared_prefix` and would
+/// otherwise hide live predecessor segments `1..existing_ro` from import; physical pool
+/// conservation is enforced naturally by `Arena::prepare_restore_subregion`'s `room` bound
+/// (`total_held <= capacity`).
+fn shared_import_target(
+    epoch: u64,
+    mapped: u32,
+    planned: &[(Segment, u32, u32)],
+    server_table: &[(Segment, u32, u32)],
+) -> usize {
+    let mut import_to = mapped as usize;
+    while import_to < server_table.len() && import_to < planned.len() {
+        let expected = planned[import_to].0;
+        if expected.epoch == epoch {
+            break;
+        }
+        if server_table[import_to].0 != expected {
+            break;
+        }
+        import_to += 1;
+    }
+    import_to
+}
+
 /// Zero-copy imports any predecessor-owned retained KV segments whose mapping was deferred past
 /// `Arena::open` so the predecessor could reclaim unshared tail segments while `step_pages`,
 /// `Slots`, warm-up, graph instantiation, and process reservation settled.
@@ -507,9 +537,13 @@ fn import_shared_segments(
     head: &StorageClient,
     binding: &WeightBinding,
 ) -> Result<()> {
-    let (epoch, dual_mutable) = {
-        let open = session(head)?.0;
-        (open.epoch, dual_mutable_regions(&open))
+    let (epoch, dual_mutable, opened_tables) = {
+        let (open, opened) = session(head)?;
+        (
+            open.epoch,
+            dual_mutable_regions(&open),
+            opened.segments.clone(),
+        )
     };
     let regions = device_regions(head)?;
     for (index, number, name, groups) in regions {
@@ -517,26 +551,12 @@ fn import_shared_segments(
             continue;
         }
         let tables = binding.segment_tables(&groups, number)?;
-        let mapped = tables.iter().flatten().map(|table| table.mapped).min();
-        let (Some(table), Some(mapped)) = (tables.iter().flatten().next(), mapped) else {
+        let Some(mapped) = tables.iter().flatten().map(|table| table.mapped).min() else {
             continue;
         };
+        let planned = opened_tables.get(index).map(Vec::as_slice).unwrap_or(&[]);
         let server_table = head.server_segments(&name)?;
-        let mut import_to = mapped as usize;
-        while import_to < server_table.len() && import_to < table.segments.len() {
-            let expected = table.segments[import_to];
-            if expected.epoch == epoch {
-                break;
-            }
-            let stated = Segment {
-                epoch: expected.epoch,
-                ordinal: expected.ordinal,
-            };
-            if server_table[import_to].0 != stated {
-                break;
-            }
-            import_to += 1;
-        }
+        let import_to = shared_import_target(epoch, mapped, planned, &server_table);
         if import_to > mapped as usize {
             binding.import_segments(
                 background,
@@ -859,4 +879,44 @@ pub(in crate::process::updates) fn grow_regions(
     binding: &WeightBinding,
 ) -> Result<Vec<(u8, u32)>> {
     reached(ask_resizes(background, schedulers, head, binding)?.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seg_entry(epoch: u64, ordinal: u32) -> (Segment, u32, u32) {
+        (Segment { epoch, ordinal }, ordinal, 1)
+    }
+
+    #[test]
+    fn shared_import_target_plans_full_live_predecessor_prefix_and_stops_at_divergence() {
+        let planned = vec![
+            seg_entry(1, 0),
+            seg_entry(1, 1),
+            seg_entry(1, 2),
+            seg_entry(1, 3),
+            seg_entry(1, 4),
+        ];
+
+        // Full predecessor `kv_ro` still live on Storage Server: imports every deferred segment
+        // `1..5` (never truncated by `DualShell::table_targets` while `ro_owned == 1`).
+        assert_eq!(shared_import_target(2, 1, &planned, &planned), 5);
+
+        // Predecessor reclaimed tail segment 4 while successor warmed up: stops cleanly at 4.
+        assert_eq!(shared_import_target(2, 1, &planned, &planned[..4]), 4);
+
+        // Tail segment 3 was reclaimed and re-created with a newer segment identity: stops at 3.
+        let mut diverged = planned.clone();
+        diverged[3] = seg_entry(1, 9);
+        assert_eq!(shared_import_target(2, 1, &planned, &diverged), 3);
+
+        // Own-epoch segments are never imported as predecessor segments.
+        let mut own_tail = planned.clone();
+        own_tail[4] = seg_entry(2, 4);
+        assert_eq!(shared_import_target(2, 1, &own_tail, &own_tail), 4);
+
+        // Already mapped through the full planned prefix: clean no-op.
+        assert_eq!(shared_import_target(2, 5, &planned, &planned), 5);
+    }
 }

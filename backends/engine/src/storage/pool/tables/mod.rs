@@ -94,6 +94,9 @@ pub struct PageMove {
     pub copies: bool,
     /// Whether the rank can carry the move out: it maps both places, or neither.
     pub possible: bool,
+    /// Whether the repointed entry targets a shared read-only block (`Completion::Repoint`),
+    /// forcing `writable = false, reset = false` even when `to` resides in a mutable arena.
+    pub read_only: bool,
 }
 
 /// A position of the tables: its slot, its class, and its position in the class.
@@ -536,7 +539,8 @@ impl PageTable {
             if *position > through {
                 break;
             }
-            let after = bytes.saturating_add(next.page.bytes);
+            let cost = if next.copies { next.page.bytes } else { 0 };
+            let after = bytes.saturating_add(cost);
             if budget > 0 && !started.is_empty() && after > budget {
                 break;
             }
@@ -556,7 +560,7 @@ impl PageTable {
         if !ok {
             return;
         }
-        let published_ro = self.is_immutable_page(&moved.to);
+        let read_only = moved.read_only || self.is_immutable_page(&moved.to);
 
         self.carried.moved(moved.page, moved.to);
 
@@ -580,7 +584,7 @@ impl PageTable {
                         repointed = true;
                     }
                 }
-                if repointed && published_ro {
+                if repointed && read_only {
                     *writable = false;
                 }
             }
@@ -597,7 +601,7 @@ impl PageTable {
                     *page = moved.to;
                     repointed = true;
                 }
-                if repointed && published_ro {
+                if repointed && read_only {
                     entry.writable = false;
                     entry.reset = false;
                 }
@@ -621,6 +625,7 @@ impl PageTable {
         let Some(request) = request else {
             return match completion {
                 Completion::Move { id, page, to, .. } => self.queue_move(*id, *page, *to),
+                Completion::Repoint { id, page, to, .. } => self.queue_repoint(*id, *page, *to),
                 Completion::Freed { pages } => {
                     self.check_freed(pages)?;
                     self.carried.freed(pages);
@@ -885,6 +890,7 @@ impl PageTable {
                 | Completion::Cloned
                 | Completion::Replicated { .. }
                 | Completion::Move { .. }
+                | Completion::Repoint { .. }
                 | Completion::Freed { .. },
             ) => Err(Error::Invalid(format!(
                 "{completion:?} does not respond {request:?}"
@@ -1163,6 +1169,31 @@ impl PageTable {
                 to,
                 copies,
                 possible,
+                read_only: false,
+            },
+            self.position,
+        ));
+        Ok(())
+    }
+
+    fn queue_repoint(&mut self, id: u64, page: Page, to: Page) -> Result<()> {
+        check_page(&page)?;
+        check_page(&to)?;
+        if to.bytes != page.bytes {
+            return Err(Error::Invalid(format!(
+                "repoint {id} redirects a page of {} bytes into one of {}",
+                page.bytes, to.bytes
+            )));
+        }
+        let (from_here, to_here) = (self.mine(&page)?, self.mine(&to)?);
+        self.moves.push_back((
+            PageMove {
+                id,
+                page,
+                to,
+                copies: false,
+                possible: from_here == to_here,
+                read_only: true,
             },
             self.position,
         ));

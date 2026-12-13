@@ -1818,8 +1818,9 @@ impl Arenas {
                         Hold::Retired { retirement } => exists|i: int|
                             0 <= i < post.retirements.len() && (#[trigger] post.retirements[i]).id == retirement,
                         Hold::Moving { move_id } => exists|j: int|
-                            0 <= j < post.flights.len() && (#[trigger] post.flights[j]).id == move_id && post.flights[j].to
-                                == Location::Page(page_of(post.arenas[a].index, post.arenas[a].held[k])),
+                            0 <= j < post.flights.len() && (#[trigger] post.flights[j]).id == move_id
+                                && !post.flights[j].repoint
+                                && post.flights[j].to == Location::Page(page_of(post.arenas[a].index, post.arenas[a].held[k])),
                         Hold::Live(_) => true,
                     } by {
                     assert(pre.arenas[a].held[k] == post.arenas[a].held[k]);
@@ -2648,6 +2649,7 @@ impl Machine for Arenas {
             Input::Close { client } => self.close(client),
             Input::Resize { arena, bytes } => self.resize(arena, bytes),
             Input::Publish { demands } => self.publish(demands),
+            Input::Repoint { block, pages } => self.repoint(block, pages),
         }
     }
 

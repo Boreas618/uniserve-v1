@@ -2218,6 +2218,20 @@ fn read_only_donor_evicts_and_compacts_tail_to_return_segments_to_writable_half(
         seen: serving.outputs().len(),
         log: Vec::new(),
     };
+    // Populate distinct unheld cached blocks at the bottom of `kv-0-ro` so the read-only half
+    // fills near pool capacity with real distinct prefixes (unheld filler below, held prefix-1
+    // blocks at the tail) even with cross-epoch `kv_ro` deduplication active.
+    let filler = sharing(10, 2, 24, 4);
+    let filler_id = serving.submit(filler);
+    for _ in 0..400 {
+        serving.step();
+        thread.expand(&mut serving);
+        if serving.terminal(filler_id).is_some() && serving.held() == 0 {
+            break;
+        }
+    }
+    assert!(serving.finished_with(filler_id, FinishReason::MaxTokens));
+
     let request = sharing(1, 1, 8, 60);
     let id = serving.submit(request.clone());
     for _ in 0..400 {
