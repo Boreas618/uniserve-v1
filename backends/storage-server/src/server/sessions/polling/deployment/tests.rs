@@ -103,6 +103,7 @@ fn carry(hosted: &mut Deployment, output: Output) {
     let mut to = Carry {
         deployment: DEPLOYMENT,
         queues: &mut hosted.queues,
+        gate: &mut hosted.gate,
         outstanding: &mut hosted.outstanding,
         refused: &mut hosted.refused,
         task_tokens: &mut hosted.task_tokens,
@@ -199,16 +200,24 @@ fn streaming_follow_completions_keep_in_flight_mapping_until_done() {
     let (mut hosted, queue) = opened(VERSIONS.newest());
     let pool_id = RequestId(42);
     let engine_id = RequestId(7);
-    hosted.queues.get_mut(&queue).unwrap().in_flight.insert(
-        pool_id.0,
-        InFlight {
-            engine_id,
-            lane: Lane::Hot,
-            remaining: 1,
-            finish_copy: None,
-            set_target: false,
-        },
-    );
+    hosted.gate.take(PoolGateInput::RestoreQueues {
+        queues: vec![QueueRestore {
+            queue,
+            last_engine_id: [engine_id.0, 0],
+            next_pool_id: pool_id.0 + 1,
+            in_flight: vec![InFlightRecord {
+                pool_id: pool_id.0,
+                lane: QueueLane::Hot,
+                engine_id,
+                remaining: 1,
+                finish_copy: None,
+                set_target: false,
+            }],
+            active_copies: Vec::new(),
+            deferred_hot: Vec::new(),
+        }],
+        displaced: Vec::new(),
+    });
 
     let page0 = Page {
         arena: 0,
@@ -233,7 +242,13 @@ fn streaming_follow_completions_keep_in_flight_mapping_until_done() {
         },
     );
     assert!(
-        hosted.queues[&queue].in_flight.contains_key(&pool_id.0),
+        hosted
+            .gate
+            .queue_snapshot(queue)
+            .unwrap()
+            .in_flight
+            .iter()
+            .any(|entry| entry.pool_id == pool_id.0),
         "intermediate Followed(done=false) must keep in_flight translation alive"
     );
 
@@ -250,7 +265,13 @@ fn streaming_follow_completions_keep_in_flight_mapping_until_done() {
         },
     );
     assert!(
-        !hosted.queues[&queue].in_flight.contains_key(&pool_id.0),
+        !hosted
+            .gate
+            .queue_snapshot(queue)
+            .unwrap()
+            .in_flight
+            .iter()
+            .any(|entry| entry.pool_id == pool_id.0),
         "terminal Followed(done=true) must retire in_flight translation"
     );
 
@@ -1276,8 +1297,9 @@ fn multi_item_grow_and_empty_grow_after_hot_over_cold_reorder_preserve_wire_ids_
         )
     );
     // `pool_id` for Cold #1 was 5, so `next_pool_id == 6 > last_engine_id[Hot] == 4`.
-    assert!(hosted.queues[&queue].next_pool_id > 5);
-    assert!(hosted.queues[&queue].in_flight.is_empty());
+    let snap = hosted.gate.queue_snapshot(queue).unwrap();
+    assert!(snap.next_pool_id > 5);
+    assert!(snap.in_flight.is_empty());
 
     // 1) Empty `Grow` with valid group emits 0 completions and must not leak `in_flight`.
     engine.submit(
@@ -1297,7 +1319,14 @@ fn multi_item_grow_and_empty_grow_after_hot_over_cold_reorder_preserve_wire_ids_
             .unwrap()
             .is_none()
     );
-    assert!(hosted.queues[&queue].in_flight.is_empty());
+    assert!(
+        hosted
+            .gate
+            .queue_snapshot(queue)
+            .unwrap()
+            .in_flight
+            .is_empty()
+    );
 
     // 2) Empty `Grow` with invalid group returns `Refused` with exact wire `RequestId(6)` and
     // leaves `in_flight` empty.
@@ -1322,7 +1351,14 @@ fn multi_item_grow_and_empty_grow_after_hot_over_cold_reorder_preserve_wire_ids_
             )
         )
     );
-    assert!(hosted.queues[&queue].in_flight.is_empty());
+    assert!(
+        hosted
+            .gate
+            .queue_snapshot(queue)
+            .unwrap()
+            .in_flight
+            .is_empty()
+    );
 
     // 3) Refused multi-item `Grow` returns one `Refused` with exact wire `RequestId(7)` and
     // removes `in_flight` immediately.
@@ -1347,7 +1383,14 @@ fn multi_item_grow_and_empty_grow_after_hot_over_cold_reorder_preserve_wire_ids_
             )
         )
     );
-    assert!(hosted.queues[&queue].in_flight.is_empty());
+    assert!(
+        hosted
+            .gate
+            .queue_snapshot(queue)
+            .unwrap()
+            .in_flight
+            .is_empty()
+    );
 
     // 4) Admitted 3-item `Grow` (`RequestId(8)` -> `pool_id > 8`):
     //    - Owner 1 asks for 0 positions -> immediate `Place` (decrements remaining 3 -> 2).
@@ -1393,16 +1436,9 @@ fn multi_item_grow_and_empty_grow_after_hot_over_cold_reorder_preserve_wire_ids_
     }
     assert!(immediate_place);
     let question = question.expect("expected allocator upcall for Owners 2 and 3");
-    assert_eq!(hosted.queues[&queue].in_flight.len(), 1);
-    assert_eq!(
-        hosted.queues[&queue]
-            .in_flight
-            .values()
-            .next()
-            .unwrap()
-            .remaining,
-        2
-    );
+    let pre_snap = hosted.gate.queue_snapshot(queue).unwrap();
+    assert_eq!(pre_snap.in_flight.len(), 1);
+    assert_eq!(pre_snap.in_flight[0].remaining, 2);
 
     let snapshot = newest_snapshot(&mut hosted);
     let mut handed_fds = Vec::new();
@@ -1417,16 +1453,9 @@ fn multi_item_grow_and_empty_grow_after_hot_over_cold_reorder_preserve_wire_ids_
         Duration::from_millis(10),
     )
     .unwrap();
-    assert_eq!(successor.queues[&queue].in_flight.len(), 1);
-    assert_eq!(
-        successor.queues[&queue]
-            .in_flight
-            .values()
-            .next()
-            .unwrap()
-            .remaining,
-        2
-    );
+    let post_snap = successor.gate.queue_snapshot(queue).unwrap();
+    assert_eq!(post_snap.in_flight.len(), 1);
+    assert_eq!(post_snap.in_flight[0].remaining, 2);
 
     // Answer on successor: Owner 2 gets `None`, Owner 3 gets `Some(0)`. Because Owner 3 holds a
     // movable page, the arena ledger emits `Place` for Owner 3 (`remaining`: 2 -> 1) and follows
@@ -1493,12 +1522,7 @@ fn multi_item_grow_and_empty_grow_after_hot_over_cold_reorder_preserve_wire_ids_
         let (q, count) =
             follow_up.expect("expected follow-up upcall before Owner 2 settles with Shortage");
         assert_eq!(
-            successor.queues[&queue]
-                .in_flight
-                .values()
-                .next()
-                .unwrap()
-                .remaining,
+            successor.gate.queue_snapshot(queue).unwrap().in_flight[0].remaining,
             1
         );
         engine.submit(
@@ -1514,7 +1538,12 @@ fn multi_item_grow_and_empty_grow_after_hot_over_cold_reorder_preserve_wire_ids_
     }
     assert!(saw_place && saw_shortage);
     assert!(
-        successor.queues[&queue].in_flight.is_empty(),
+        successor
+            .gate
+            .queue_snapshot(queue)
+            .unwrap()
+            .in_flight
+            .is_empty(),
         "in_flight must be empty once all Grow items complete"
     );
 }
@@ -1566,7 +1595,7 @@ fn worker_copy_and_finish_cleanup_and_refusal_retry_after_reorder() {
             (RequestId(2), Completion::Listing { keys: Vec::new() })
         )
     );
-    assert!(hosted.queues[&queue].next_pool_id >= 6);
+    assert!(hosted.gate.queue_snapshot(queue).unwrap().next_pool_id >= 6);
 
     // Grow and commit one device block so we can submit a Host worker copy (`Store`).
     engine.submit(
@@ -1624,13 +1653,15 @@ fn worker_copy_and_finish_cleanup_and_refusal_retry_after_reorder() {
         (Lane::Hot, (RequestId(7), Completion::Copy { .. }))
     ));
     // `in_flight` must already be empty (no leak!), while `active_copies` maps `7 -> pool_copy`.
+    let snap = hosted.gate.queue_snapshot(queue).unwrap();
     assert!(
-        hosted.queues[&queue].in_flight.is_empty(),
+        snap.in_flight.is_empty(),
         "Completion::Copy must immediately remove its entry from in_flight"
     );
-    let pool_copy = *hosted.queues[&queue]
+    let pool_copy = snap
         .active_copies
-        .get(&7)
+        .iter()
+        .find_map(|&(eng, pool)| (eng == 7).then_some(pool))
         .expect("active_copies must record wire copy id -> pool copy id");
     assert!(pool_copy > 7);
 
@@ -1656,10 +1687,13 @@ fn worker_copy_and_finish_cleanup_and_refusal_retry_after_reorder() {
             )
         )
     );
-    assert!(hosted.queues[&queue].in_flight.is_empty());
+    let snap = hosted.gate.queue_snapshot(queue).unwrap();
+    assert!(snap.in_flight.is_empty());
     assert_eq!(
-        hosted.queues[&queue].active_copies.get(&7),
-        Some(&pool_copy)
+        snap.active_copies
+            .iter()
+            .find_map(|&(eng, pool)| (eng == 7).then_some(pool)),
+        Some(pool_copy)
     );
 
     // Hand over while the copy is still active, then retry `Request::Finish` on the successor.
@@ -1677,8 +1711,14 @@ fn worker_copy_and_finish_cleanup_and_refusal_retry_after_reorder() {
     )
     .unwrap();
     assert_eq!(
-        successor.queues[&queue].active_copies.get(&7),
-        Some(&pool_copy)
+        successor
+            .gate
+            .queue_snapshot(queue)
+            .unwrap()
+            .active_copies
+            .iter()
+            .find_map(|&(eng, pool)| (eng == 7).then_some(pool)),
+        Some(pool_copy)
     );
 
     engine.submit(
@@ -1697,9 +1737,10 @@ fn worker_copy_and_finish_cleanup_and_refusal_retry_after_reorder() {
             (RequestId(9), Completion::Stored { keys: Vec::new() })
         )
     );
-    assert!(successor.queues[&queue].in_flight.is_empty());
+    let final_snap = successor.gate.queue_snapshot(queue).unwrap();
+    assert!(final_snap.in_flight.is_empty());
     assert!(
-        successor.queues[&queue].active_copies.is_empty(),
+        final_snap.active_copies.is_empty(),
         "successful Finish must remove active_copies entry"
     );
 }
@@ -2531,7 +2572,7 @@ fn populate_unheld_tail_blocks(hosted: &mut Deployment, engine: &mut Engine, cou
         }
     }
     assert!(
-        !hosted.outstanding.has_open_question_for((1, 0), 0),
+        !hosted.gate.has_open_question_for((1, 0), 0),
         "arena 0 must have no open question before starting SetTarget shrink"
     );
     next_id
