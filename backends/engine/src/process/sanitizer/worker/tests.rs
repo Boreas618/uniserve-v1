@@ -498,12 +498,12 @@ fn alone_role_leader_loop_delivers_publish_verify_shutdown_without_spurious_peer
     use crate::process::sanitizer::worker::{
         LeaderLoopEvent, connect_leader_peers, next_leader_event,
     };
-    use crate::process::sanitizer::{Role, SanitizerRequest, SanitizerSpec};
+    use crate::process::sanitizer::{Role, SanitizerRequest, SanitizerRunConfig};
 
     let launch = testkit::serving::launch();
     let golden = launch.engine_config.graph_options();
     let tolerance = launch.engine_config.sanitizer.tolerance;
-    let mut spec = SanitizerSpec {
+    let mut spec = SanitizerRunConfig {
         role: Role::Alone,
         launch,
         storage: crate::storage::client::StorageLaunch {

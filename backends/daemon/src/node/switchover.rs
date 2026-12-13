@@ -22,7 +22,7 @@ use crate::updates::observe::{Observer, span as observe_span};
 /// explicit [`service::FdTable`] descriptor slot indices, explicit GPU retention records
 /// (`GpusSnapshot::retention`), required member node leases, explicit `PreviousSnapshot` rollback
 /// build tags, direct `Stopping` and [`PendingStop`] stop serialization, canonical
-/// `storage::Claimant` and `hlse_core::updater::Scope` types, typed `proto::process::RetireReason`
+/// `storage::Claimant` and `hlse_core::updater::WorkerId` types, typed `proto::process::RetireReason`
 /// drain state, unified [`service::HandoverReply`]/[`JobSnapshot`]/[`ReplicaSnapshot`] records,
 /// direct [`Next`] pending actions, and daemon-owned [`proto::config::PolicyState`] soft states
 /// across all `hlse::Checkpointable` policy interfaces under a supervisor shell
@@ -563,7 +563,7 @@ pub(super) fn adopted_epoch(
         epoch,
         engine_config: deployment.engine.clone(),
         previous: None,
-        status: hlse_core::updater::EpochStatus::Serving,
+        status: hlse_core::updater::EpochRecordState::Serving,
         generation: None,
     };
     let process = proto::admin::ManagedProcess {

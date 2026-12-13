@@ -16,7 +16,7 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use hlse_core::updater::EpochStatus as CoreEpochStatus;
+use hlse_core::updater::EpochRecordState as CoreEpochStatus;
 use proto::admin::{EpochStatus, ManagedProcess};
 
 use crate::config::Config;

@@ -8,7 +8,7 @@ verus! {
 
 impl Updater {
     /// Whether `ticket` is a stop or a retention of the retention in flight.
-    pub(super) fn retains(&self, ticket: Ticket) -> bool {
+    pub(super) fn retains(&self, ticket: EffectId) -> bool {
         let mut found = false;
         if let Some(retention) = &self.retention {
             let mut i: usize = 0;
@@ -81,7 +81,7 @@ impl Updater {
             });
             return;
         }
-        let mut stopping: Vec<(Ticket, u64)> = Vec::new();
+        let mut stopping: Vec<(EffectId, u64)> = Vec::new();
         let mut i: usize = 0;
         while i < engines.len()
             invariant
@@ -176,7 +176,7 @@ impl Updater {
 
     /// The stop `ticket` of the retention's engine of `launch` ended as `outcome` states: one
     /// whose end is not proven keeps the epochs' weights from being kept.
-    pub(super) fn retention_stopped(&mut self, ticket: Ticket, launch: u64, outcome: Outcome)
+    pub(super) fn retention_stopped(&mut self, ticket: EffectId, launch: u64, outcome: Outcome)
         requires
             old(self).wf(),
         ensures
@@ -201,7 +201,7 @@ impl Updater {
 
     /// The retention `ticket` on `host` ended as `outcome` states. A `Kept` reply carrying a
     /// non-empty `refused` reason is recorded as a failure rather than silently discarded.
-    pub(super) fn retention_kept(&mut self, ticket: Ticket, host: String, outcome: Outcome)
+    pub(super) fn retention_kept(&mut self, ticket: EffectId, host: String, outcome: Outcome)
         requires
             old(self).wf(),
         ensures

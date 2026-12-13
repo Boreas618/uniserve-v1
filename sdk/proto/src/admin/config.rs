@@ -110,7 +110,7 @@ pub struct EpochStatus {
     pub engine_config: crate::config::EngineConfig,
     /// The generation the epoch's own engines numbered the modules they execute with.
     pub generation: Option<u64>,
-    pub status: hlse_core::updater::EpochStatus,
+    pub status: hlse_core::updater::EpochRecordState,
     /// The build configuration a generation's trial keeps as the previous generation's: a
     /// rollback returns to it, and a commit drops it. Never serialized on the admin wire.
     #[serde(skip)]
@@ -226,7 +226,7 @@ mod tests {
             epoch: 3,
             engine_config: crate::config::sample_engine(),
             generation: Some(2),
-            status: hlse_core::updater::EpochStatus::Trial,
+            status: hlse_core::updater::EpochRecordState::Trial,
             previous: Some(crate::config::sample_engine()),
         };
         let encoded = serde_json::to_value(&status).unwrap();

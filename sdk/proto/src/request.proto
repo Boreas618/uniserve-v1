@@ -247,7 +247,7 @@ message ConformanceRefusal {
   // `unmap`, ...).
   string operation = 1;
   // The rule it broke (`hlse_core::device::Rule`: `Completion`, `Order`,
-  // `Lease`, `Return`, `Leased`, `Address`, ...; `hlse_core::regions::RegionRule`:
+  // `Lease`, `Return`, `Leased`, `Address`, ...; `hlse_core::regions::RegionError`:
   // `Empty`, `Overlap`, `State`; `Device` for a quiet observed on another
   // device).
   string rule = 2;

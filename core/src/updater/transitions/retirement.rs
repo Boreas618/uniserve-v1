@@ -91,7 +91,7 @@ impl Updater {
     }
 
     /// Whether `ticket` is the claim in flight of the retirement in flight.
-    pub(super) fn retirement_claims(&self, ticket: Ticket) -> (res: bool)
+    pub(super) fn retirement_claims(&self, ticket: EffectId) -> (res: bool)
         ensures
             res ==> self.retire.claims.is_some(),
     {
@@ -153,7 +153,7 @@ impl Updater {
     }
 
     /// The claim of `step`, asked as `ticket`.
-    fn claim_of(step: &ClaimStep, ticket: Ticket) -> (res: Output)
+    fn claim_of(step: &ClaimStep, ticket: EffectId) -> (res: Output)
         ensures
             spec_ticket(res) == Some(ticket),
     {

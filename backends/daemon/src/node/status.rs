@@ -552,15 +552,15 @@ mod tests {
             states
         };
 
-        epochs.record(4, record(4, hlse_core::updater::EpochStatus::Serving));
+        epochs.record(4, record(4, hlse_core::updater::EpochRecordState::Serving));
         sample(&leader, recorder);
         assert_eq!(
             exposed_epochs(recorder),
             [("4".to_owned(), "serving".to_owned(), 1.0)]
         );
 
-        epochs.record(4, record(4, hlse_core::updater::EpochStatus::Released));
-        epochs.record(5, record(5, hlse_core::updater::EpochStatus::Serving));
+        epochs.record(4, record(4, hlse_core::updater::EpochRecordState::Released));
+        epochs.record(5, record(5, hlse_core::updater::EpochRecordState::Serving));
         sample(&leader, recorder);
         assert_eq!(
             exposed_epochs(recorder),

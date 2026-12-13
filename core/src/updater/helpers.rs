@@ -25,15 +25,15 @@ pub(super) fn stage_eq(a: Stage, b: Stage) -> (res: bool)
     }
 }
 
-pub(super) fn epoch_status_eq(a: EpochStatus, b: EpochStatus) -> (res: bool)
+pub(super) fn epoch_status_eq(a: EpochRecordState, b: EpochRecordState) -> (res: bool)
     ensures
         res <==> (a == b),
 {
     match (a, b) {
-        (EpochStatus::Preparing, EpochStatus::Preparing)
-        | (EpochStatus::Serving, EpochStatus::Serving)
-        | (EpochStatus::Trial, EpochStatus::Trial)
-        | (EpochStatus::Released, EpochStatus::Released) => true,
+        (EpochRecordState::Preparing, EpochRecordState::Preparing)
+        | (EpochRecordState::Serving, EpochRecordState::Serving)
+        | (EpochRecordState::Trial, EpochRecordState::Trial)
+        | (EpochRecordState::Released, EpochRecordState::Released) => true,
         _ => false,
     }
 }
@@ -366,14 +366,14 @@ pub(super) fn clone_unserved(src: &[(u64, String)]) -> (res: Vec<(u64, String)>)
 
 /// All `(ticket, id)` pairs in `pending` other than `ticket`, and whether `ticket` was present.
 pub(super) fn filter_ticket_pairs(
-    pending: &[(Ticket, u64)],
-    ticket: Ticket,
-) -> (res: (Vec<(Ticket, u64)>, bool))
+    pending: &[(EffectId, u64)],
+    ticket: EffectId,
+) -> (res: (Vec<(EffectId, u64)>, bool))
     ensures
         res.0@.len() <= pending@.len(),
         !res.1 ==> res.0@.len() == pending@.len(),
 {
-    let mut rest: Vec<(Ticket, u64)> = Vec::new();
+    let mut rest: Vec<(EffectId, u64)> = Vec::new();
     let mut found = false;
     let mut i: usize = 0;
     while i < pending.len()
@@ -483,19 +483,19 @@ pub(super) fn clone_opt_failure(f: &Option<Failure>) -> Option<Failure> {
     }
 }
 
-pub(super) fn clone_scope(s: &Scope) -> (res: Scope)
+pub(super) fn clone_scope(s: &WorkerId) -> (res: WorkerId)
     ensures
         res.group@ == s.group@,
         res.rank == s.rank,
 {
-    Scope {
+    WorkerId {
         group: clone_string(&s.group),
         rank: s.rank,
     }
 }
 
-pub(super) fn clone_scopes(src: &[Scope]) -> Vec<Scope> {
-    let mut out: Vec<Scope> = Vec::new();
+pub(super) fn clone_scopes(src: &[WorkerId]) -> Vec<WorkerId> {
+    let mut out: Vec<WorkerId> = Vec::new();
     let mut i: usize = 0;
     while i < src.len()
         invariant
@@ -621,11 +621,11 @@ pub(super) fn clone_usize_vec(src: &[usize]) -> (res: Vec<usize>)
 }
 
 /// A copy of the program effects in flight `src`.
-pub(super) fn clone_pending(src: &[(Ticket, usize, bool)]) -> (res: Vec<(Ticket, usize, bool)>)
+pub(super) fn clone_pending(src: &[(EffectId, usize, bool)]) -> (res: Vec<(EffectId, usize, bool)>)
     ensures
         res@ =~= src@,
 {
-    let mut out: Vec<(Ticket, usize, bool)> = Vec::new();
+    let mut out: Vec<(EffectId, usize, bool)> = Vec::new();
     let mut i: usize = 0;
     while i < src.len()
         invariant
@@ -670,14 +670,14 @@ pub(super) fn clone_unavailable_mark(m: &UnavailableMark) -> (res: UnavailableMa
     }
 }
 
-pub(super) fn scope_eq(a: &Scope, b: &Scope) -> (res: bool)
+pub(super) fn scope_eq(a: &WorkerId, b: &WorkerId) -> (res: bool)
     ensures
         res <==> (a.group@ == b.group@ && a.rank == b.rank),
 {
     a.rank == b.rank && str_eq(a.group.as_str(), b.group.as_str())
 }
 
-pub(super) fn scopes_contains(scopes: &[Scope], target: &Scope) -> bool {
+pub(super) fn scopes_contains(scopes: &[WorkerId], target: &WorkerId) -> bool {
     let mut i: usize = 0;
     while i < scopes.len()
         invariant
@@ -1702,8 +1702,8 @@ pub(super) fn grows_across(target: &Node, targets: &[Node], serving: &[Node]) ->
     true
 }
 
-pub(super) fn scopes_on(nodes: &[Node], host: &str) -> Vec<Scope> {
-    let mut scopes: Vec<Scope> = Vec::new();
+pub(super) fn scopes_on(nodes: &[Node], host: &str) -> Vec<WorkerId> {
+    let mut scopes: Vec<WorkerId> = Vec::new();
     let mut i: usize = 0;
     while i < nodes.len()
         invariant

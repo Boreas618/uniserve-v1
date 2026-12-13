@@ -292,7 +292,7 @@ async fn serving(directory: &std::path::Path) -> Leader {
             epoch: 1,
             engine_config: crate::config::engine_config(&config).unwrap(),
             previous: None,
-            status: hlse_core::updater::EpochStatus::Serving,
+            status: hlse_core::updater::EpochRecordState::Serving,
             generation: Some(1),
         },
     );
@@ -423,7 +423,7 @@ fn serving_scripted(
             epoch: 1,
             engine_config: serving,
             previous: None,
-            status: hlse_core::updater::EpochStatus::Serving,
+            status: hlse_core::updater::EpochRecordState::Serving,
             generation: Some(1),
         },
     );
@@ -605,7 +605,7 @@ async fn every_host_of_the_asked_world_holds_the_target_kernel_sources_first() {
             epoch: 1,
             engine_config: serving,
             previous: None,
-            status: hlse_core::updater::EpochStatus::Serving,
+            status: hlse_core::updater::EpochRecordState::Serving,
             generation: Some(1),
         },
     );
@@ -683,8 +683,8 @@ async fn the_committed_serving_epoch_is_published_on_its_worlds_hosts() {
         generation: Some(1),
     };
     let epochs = leader.epochs();
-    epochs.record(1, record(1, hlse_core::updater::EpochStatus::Serving));
-    epochs.record(2, record(2, hlse_core::updater::EpochStatus::Trial));
+    epochs.record(1, record(1, hlse_core::updater::EpochRecordState::Serving));
+    epochs.record(2, record(2, hlse_core::updater::EpochRecordState::Trial));
     let served = move |epoch| proto::config::EngineArgs {
         epoch,
         ..proto::config::EngineArgs::new(engine_config.clone())
@@ -792,7 +792,7 @@ async fn an_abandoned_program_update_restores_a_build_that_landed_after_it() {
             epoch: 1,
             engine_config: serving.clone(),
             previous: None,
-            status: hlse_core::updater::EpochStatus::Serving,
+            status: hlse_core::updater::EpochRecordState::Serving,
             generation: Some(1),
         },
     );
@@ -1369,7 +1369,7 @@ async fn a_committed_updates_predecessor_answers_its_requests_whose_ends_arrive_
             epoch: 1,
             engine_config: serving.engine.clone(),
             previous: None,
-            status: hlse_core::updater::EpochStatus::Serving,
+            status: hlse_core::updater::EpochRecordState::Serving,
             generation: Some(1),
         },
     );
@@ -1966,7 +1966,7 @@ async fn run_generation_trial_rollback_scenario(
             epoch: 1,
             engine_config: serving.engine.clone(),
             previous: None,
-            status: hlse_core::updater::EpochStatus::Serving,
+            status: hlse_core::updater::EpochRecordState::Serving,
             generation: Some(1),
         },
     );
@@ -2945,7 +2945,7 @@ async fn run_program_swap(leader: &Leader, number: u64, digest: &str, launches: 
             epoch: 1,
             engine_config: serving,
             previous: None,
-            status: hlse_core::updater::EpochStatus::Serving,
+            status: hlse_core::updater::EpochRecordState::Serving,
             generation: Some(1),
         },
     );
@@ -4629,7 +4629,7 @@ fn apply_preparing_epoch_update(
             epoch: 1,
             engine_config: serving.engine.clone(),
             previous: None,
-            status: hlse_core::updater::EpochStatus::Serving,
+            status: hlse_core::updater::EpochRecordState::Serving,
             generation: Some(1),
         },
     );
@@ -5089,7 +5089,7 @@ async fn failed_rollback_relaunch_after_drain_command_failure_settles_kept_and_u
                 epoch: 1,
                 engine_config: serving.engine.clone(),
                 previous: None,
-                status: hlse_core::updater::EpochStatus::Serving,
+                status: hlse_core::updater::EpochRecordState::Serving,
                 generation: Some(1),
             },
         );

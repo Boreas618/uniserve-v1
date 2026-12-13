@@ -50,7 +50,7 @@ use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
-use hlse_core::updater::Scope;
+use hlse_core::updater::WorkerId;
 
 /// The node's registration file: one for the deployments of every user of the node, in the
 /// system's temporary directory, which every user writes.
@@ -107,9 +107,9 @@ pub(crate) struct NeedsRecovery {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct StorageRetention {
     /// `(epoch, claimant, scope)` claims currently held in the server's deployment ledger.
-    pub(crate) claimed: BTreeSet<(u64, storage::Claimant, Scope)>,
+    pub(crate) claimed: BTreeSet<(u64, storage::Claimant, WorkerId)>,
     /// `(epoch, scope)` pairs currently retaining device storage bytes on the server.
-    pub(crate) device_scopes: BTreeSet<(u64, Scope)>,
+    pub(crate) device_scopes: BTreeSet<(u64, WorkerId)>,
 }
 
 /// A claim of the deployment's storage that the node's Storage Server took, as it bears on the
@@ -120,11 +120,11 @@ pub(crate) struct StorageClaim<'a> {
     pub(crate) claimant: storage::Claimant,
     pub(crate) epoch: u64,
     /// The scopes the claimant names of the epoch from now on.
-    pub(crate) scopes: &'a [Scope],
+    pub(crate) scopes: &'a [WorkerId],
     /// The epochs whose storage on the node ended.
     pub(crate) retire: &'a [u64],
     /// The scopes of the epoch that every claimant of it stopped naming.
-    pub(crate) release: &'a [Scope],
+    pub(crate) release: &'a [WorkerId],
 }
 
 /// The GPUs the deployment's epochs keep storage on, as the claims this daemon made at the
@@ -146,7 +146,7 @@ pub(crate) struct GpuClaims {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 struct Placed {
     epoch: u64,
-    scope: Scope,
+    scope: WorkerId,
     gpu: u32,
 }
 
@@ -155,14 +155,14 @@ struct Placed {
 struct Named {
     epoch: u64,
     claimant: storage::Claimant,
-    scope: Scope,
+    scope: WorkerId,
 }
 
 impl GpuClaims {
     /// The GPUs storage of an epoch may lie on: each GPU a rank was launched on whose scope a
     /// claimant of its epoch names.
     fn kept(&self) -> BTreeSet<u32> {
-        let named: BTreeSet<(u64, &Scope)> = self
+        let named: BTreeSet<(u64, &WorkerId)> = self
             .named
             .iter()
             .map(|named| (named.epoch, &named.scope))
@@ -213,7 +213,7 @@ impl GpuClaims {
                     .device_scopes
                     .contains(&(entry.epoch, entry.scope.clone()))
         });
-        let retained_scopes: BTreeSet<(u64, &Scope)> = self
+        let retained_scopes: BTreeSet<(u64, &WorkerId)> = self
             .named
             .iter()
             .map(|entry| (entry.epoch, &entry.scope))
@@ -386,7 +386,7 @@ impl Gpus {
     /// Records that the ranks `ranks` of `epoch`, each by its scope and the GPU it runs on, were
     /// launched on the node: the GPU keeps the epoch's storage of the scope for as long as some
     /// claimant of the epoch names the scope.
-    pub(crate) fn place(&mut self, epoch: u64, ranks: impl IntoIterator<Item = (Scope, u32)>) {
+    pub(crate) fn place(&mut self, epoch: u64, ranks: impl IntoIterator<Item = (WorkerId, u32)>) {
         self.retention
             .placed
             .extend(
@@ -899,8 +899,8 @@ mod tests {
     }
 
     /// The scope of rank `rank` of worker group `group`.
-    fn scope(group: &str, rank: u32) -> Scope {
-        Scope {
+    fn scope(group: &str, rank: u32) -> WorkerId {
+        WorkerId {
             group: group.to_owned(),
             rank,
         }
@@ -909,9 +909,9 @@ mod tests {
     /// Places epoch `epoch` on `gpus` as an engine does, one rank of group `engine` per GPU in
     /// order, and has the engine, claimant `engine`, claim its scopes: what a spawn of the epoch
     /// and its engine's claim leave.
-    fn serve(gpus: &mut Gpus, epoch: u64, engine: u64, devices: &[u32]) -> Vec<Scope> {
+    fn serve(gpus: &mut Gpus, epoch: u64, engine: u64, devices: &[u32]) -> Vec<WorkerId> {
         gpus.claim(devices).unwrap();
-        let scopes: Vec<Scope> = (0..)
+        let scopes: Vec<WorkerId> = (0..)
             .map(|rank| scope("engine", rank))
             .take(devices.len())
             .collect();

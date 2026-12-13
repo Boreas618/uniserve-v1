@@ -42,7 +42,7 @@ pub use gate::{
 };
 pub use lifecycle::{
     BucketRole, CommitPlan, GraphId, GraphLifecycle, GraphRecord, GraphState, InstallOutcome,
-    LifecycleError, LifecycleInput, LifecycleOutput, Phase, RangeId, RangeRecord, RollbackPlan,
+    LifecycleError, LifecycleInput, LifecycleOutput, Phase, RangeId, RangeMapping, RollbackPlan,
     StreamItem, StreamItemKind,
 };
 
@@ -497,7 +497,7 @@ mod tests {
 
     #[test]
     fn graph_lifecycle_and_capture_coordinator_couple_with_permission_map() {
-        use crate::regions::{PermissionMap, RegionAccess, RegionInput, RegionOutput, RegionRule};
+        use crate::regions::{PermissionMap, RegionAccess, RegionError, RegionInput, RegionOutput};
 
         let step_pm = |pm: &mut PermissionMap, input: RegionInput| -> RegionOutput {
             pm.take(input);
@@ -536,7 +536,7 @@ mod tests {
         assert_eq!(
             step_pm(&mut pm, RegionInput::Unmap { region: r0 }),
             RegionOutput::Refused {
-                rule: RegionRule::State
+                rule: RegionError::State
             }
         );
 
@@ -547,7 +547,7 @@ mod tests {
         assert_eq!(
             step_pm(&mut pm, RegionInput::Unmap { region: r0 }),
             RegionOutput::Refused {
-                rule: RegionRule::State
+                rule: RegionError::State
             }
         );
 
@@ -601,7 +601,7 @@ mod tests {
         assert_eq!(
             step_pm(&mut cpm, RegionInput::Unmap { region: g1_reg }),
             RegionOutput::Refused {
-                rule: RegionRule::State
+                rule: RegionError::State
             }
         );
         // Renew moves runner 0 off gen 1 -> CompleteDrain fires -> Drain + Unmap grant.

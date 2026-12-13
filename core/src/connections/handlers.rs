@@ -587,7 +587,7 @@ impl Connections {
         }
     }
 
-    pub(super) fn handle_accept_need_more(&mut self, connection: ConnId, generation: EngineGen)
+    pub(super) fn handle_accept_need_more(&mut self, connection: ConnId, generation: Launch)
         requires
             old(self).inv(),
         ensures
@@ -672,7 +672,7 @@ impl Connections {
         }
     }
 
-    pub(super) fn handle_accept_commit(&mut self, connection: ConnId, generation: EngineGen, consumed: usize)
+    pub(super) fn handle_accept_commit(&mut self, connection: ConnId, generation: Launch, consumed: usize)
         requires
             old(self).inv(),
         ensures
@@ -813,7 +813,7 @@ impl Connections {
         }
     }
 
-    pub(super) fn handle_respond(&mut self, connection: ConnId, generation: EngineGen, bytes: Vec<u8>)
+    pub(super) fn handle_respond(&mut self, connection: ConnId, generation: Launch, bytes: Vec<u8>)
         requires
             old(self).inv(),
         ensures
@@ -866,7 +866,7 @@ impl Connections {
         self.connections.set(c_idx, entry);
         let ghost bytes_ghost = bytes@;
         let ghost bytes_val = bytes;
-        self.outputs.push_back(Output::Write(Write {
+        self.outputs.push_back(Output::Write(SocketWrite {
             connection,
             offset,
             pos: 0,
@@ -912,7 +912,7 @@ impl Connections {
             assert(pre_wr + (old_rec.tx_buf@ + bytes_ghost) =~= (pre_wr + old_rec.tx_buf@) + bytes_ghost);
             assert(self.spec_tx_buf(connection) =~= old(self).spec_tx_buf(connection) + bytes_ghost);
             assert(offset as int == old(self).spec_tx_buf(connection).len());
-            assert(self.spec_outputs() =~= old(self).spec_outputs().push(Output::Write(Write {
+            assert(self.spec_outputs() =~= old(self).spec_outputs().push(Output::Write(SocketWrite {
                 connection,
                 offset,
                 pos: 0,
@@ -1094,7 +1094,7 @@ impl Connections {
             return;
         }
         self.taking = self.taking + 1;
-        self.outputs.push_back(Output::Grant(Grant { listener }));
+        self.outputs.push_back(Output::Grant(AcceptPermit { listener }));
     }
 
     pub(super) fn handle_untake(&mut self)
@@ -1271,7 +1271,7 @@ impl Connections {
         }
     }
 
-    /// Queues `first`, then a `Write` of every open connection's unwritten bytes in strictly
+    /// Queues `first`, then a `SocketWrite` of every open connection's unwritten bytes in strictly
     /// ascending `ConnId` order, changing nothing else ([`Self::spec_resumed_writes`]): what the
     /// image that goes on with the machine after an exec's handover asks of its OS backend.
     pub(super) fn push_resumed_writes(&mut self, first: Output)
@@ -1367,7 +1367,7 @@ impl Connections {
                     lemma_entries_map_at(self.connections@, i as int);
                     old(self).lemma_inv_conn_at(i as int);
                 }
-                self.outputs.push_back(Output::Write(Write {
+                self.outputs.push_back(Output::Write(SocketWrite {
                     connection: cid,
                     offset: tx_off,
                     pos: 0,
@@ -1375,7 +1375,7 @@ impl Connections {
                 }));
                 proof {
                     let new_k = prev_outs.len() as int;
-                    assert(self.outputs.view()[new_k] == Output::Write(Write {
+                    assert(self.outputs.view()[new_k] == Output::Write(SocketWrite {
                         connection: cid,
                         offset: tx_off,
                         pos: 0,

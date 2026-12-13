@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use super::{
     ActiveForm, ActiveUpdate, ClaimFinish, ClaimStep, Continuation, Effect, EngineCommand,
     EpochRecord, FailureKind, Input, Node, Outcome, Output, ProgramSwap, Retention, RetireClaims,
-    Scope, UnavailableMark, UpdateConfig, UpdateForm, WHOLE,
+    UnavailableMark, UpdateConfig, UpdateForm, WHOLE, WorkerId,
 };
 
 /// Minimal dependency-free JSON builder implemented by both `serde_json::Value` (via a local
@@ -51,7 +51,7 @@ fn str_set<J: Json>(items: &[String]) -> J {
     strs(&sorted(items))
 }
 
-fn scopes_json<J: Json>(scopes: &[Scope]) -> J {
+fn scopes_json<J: Json>(scopes: &[WorkerId]) -> J {
     let names: Vec<String> = scopes
         .iter()
         .map(|scope| format!("{}/{}", scope.group, scope.rank))

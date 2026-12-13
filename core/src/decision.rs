@@ -28,7 +28,7 @@
 //! The [`Brand`] value itself is the right to lend in its decision. The scope hands it to the
 //! code that opened the decision and to no one else: it is neither `Copy` nor `Clone`, and no
 //! candidate or pick gives it out. Only that code makes [`Candidates`] of the decision
-//! ([`Brand::lease`]) and reads back which candidate a pick names ([`Brand::integer`]). The core
+//! ([`Brand::candidates`]) and reads back which candidate a pick names ([`Brand::integer`]). The core
 //! opens the decisions about its own state and keeps their brands; a package's instance opens a
 //! decision of its own for the views a decision lent it across the module boundary, so that the
 //! implementation it calls is given candidates and returns picks of the same types.
@@ -57,7 +57,7 @@
 //!
 //! let mut kept = Vec::new();
 //! Brand::new(|brand| {
-//!     let candidates = brand.lease(vec!["a", "b"]);
+//!     let candidates = brand.candidates(vec!["a", "b"]);
 //!     kept.extend(candidates.split());
 //! });
 //! ```
@@ -68,9 +68,9 @@
 //! use hlse_core::decision::Brand;
 //!
 //! Brand::new(|outer| {
-//!     let (pick, _) = outer.lease(vec![7_u64]).split().remove(0);
+//!     let (pick, _) = outer.candidates(vec![7_u64]).split().remove(0);
 //!     Brand::new(|inner| {
-//!         let _ = inner.lease(vec![7_u64]);
+//!         let _ = inner.candidates(vec![7_u64]);
 //!         inner.integer(pick)
 //!     })
 //! });
@@ -99,7 +99,7 @@
 //! use hlse_core::decision::Brand;
 //!
 //! Brand::new(|brand| {
-//!     let (pick, _) = brand.lease(vec![7_u64]).split().remove(0);
+//!     let (pick, _) = brand.candidates(vec![7_u64]).split().remove(0);
 //!     let copy = pick.clone();
 //! });
 //! ```
@@ -110,7 +110,7 @@
 //! use hlse_core::decision::Brand;
 //!
 //! Brand::new(|brand| {
-//!     let (pick, _) = brand.lease(vec![7_u64]).split().remove(0);
+//!     let (pick, _) = brand.candidates(vec![7_u64]).split().remove(0);
 //!     let answer = vec![(pick, 1_u32), (pick, 2_u32)];
 //! });
 //! ```
@@ -121,7 +121,7 @@
 //! use hlse_core::decision::Brand;
 //!
 //! Brand::new(|brand| {
-//!     let candidates = brand.lease(vec![7_u64]);
+//!     let candidates = brand.candidates(vec![7_u64]);
 //!     let first = candidates.split();
 //!     let second = candidates.split();
 //! });
@@ -161,7 +161,7 @@
 //! let requests = vec![10_u64, 11, 12];
 //! let groups = vec![0_u32, 1];
 //! let answer: Vec<(u32, Vec<u64>)> = Brand::new(|brand| {
-//!     let answer = choose(brand.lease(requests.clone()), brand.lease(groups.clone()));
+//!     let answer = choose(brand.candidates(requests.clone()), brand.candidates(groups.clone()));
 //!     answer
 //!         .into_iter()
 //!         .map(|(group, work)| {
@@ -194,7 +194,7 @@ pub struct Brand<'s> {
 /// The candidates of one decision, lent by the code that opened it.
 ///
 /// Each candidate is a view (`T`) of a resource the decision may rearrange, with its index in
-/// the decision: its position among the candidates lent together ([`Brand::lease`]), which
+/// the decision: its position among the candidates lent together ([`Brand::candidates`]), which
 /// [`Candidates::partition`] keeps.
 pub struct Candidates<'s, T> {
     views: Vec<(usize, T)>,
@@ -239,7 +239,7 @@ impl<'s> Brand<'s> {
     ///
     /// A decision lends at most one set of candidates of each view type, so a pick's type names
     /// the set its index counts in.
-    pub fn lease<T>(&self, views: Vec<T>) -> (res: Candidates<'s, T>)
+    pub fn candidates<T>(&self, views: Vec<T>) -> (res: Candidates<'s, T>)
         ensures
             res@.len() == views@.len(),
             forall|i: int| 0 <= i < views@.len() ==> {
@@ -471,7 +471,7 @@ mod tests {
     fn a_split_names_each_candidate_once_and_partition_keeps_the_indices() {
         let indices = Brand::new(|brand| {
             let (high, low) = brand
-                .lease(vec![5_u32, 1, 7, 3])
+                .candidates(vec![5_u32, 1, 7, 3])
                 .partition(|view| *view > 4);
             assert_eq!(high.iter().copied().collect::<Vec<_>>(), [5, 7]);
             assert_eq!(low.iter().copied().collect::<Vec<_>>(), [1, 3]);

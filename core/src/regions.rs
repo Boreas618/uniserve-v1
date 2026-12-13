@@ -137,7 +137,7 @@ pub enum RegionInput {
 
 /// The rule an operation broke.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RegionRule {
+pub enum RegionError {
     /// It names a region the map does not hold.
     Unknown,
     /// A mapping of no bytes, or past the end of the address space.
@@ -157,7 +157,7 @@ pub enum RegionOutput {
     /// The operation may be carried out; for a mapping, the new region's number.
     Granted { region: u64 },
     /// The operation must not be carried out.
-    Refused { rule: RegionRule },
+    Refused { rule: RegionError },
 }
 
 /// The regions of one process's device; see the module documentation.
@@ -252,7 +252,7 @@ impl PermissionMap {
     }
 
     /// A refused operation: nothing changes but the refusal it answers.
-    pub open spec fn spec_refused(pre: PermissionMap, post: PermissionMap, rule: RegionRule) -> bool {
+    pub open spec fn spec_refused(pre: PermissionMap, post: PermissionMap, rule: RegionError) -> bool {
         &&& post.spec_regions() == pre.spec_regions()
         &&& post.spec_next_id() == pre.spec_next_id()
         &&& post.spec_outputs() == pre.spec_outputs().push(RegionOutput::Refused { rule })
@@ -275,12 +275,12 @@ impl PermissionMap {
             state: RegionState::Mapped,
         };
         if bytes == 0 || start > u64::MAX - bytes {
-            Self::spec_refused(pre, post, RegionRule::Empty)
+            Self::spec_refused(pre, post, RegionError::Empty)
         } else if pre.spec_next_id() == u64::MAX {
-            Self::spec_refused(pre, post, RegionRule::Capacity)
+            Self::spec_refused(pre, post, RegionError::Capacity)
         } else if exists|i: int|
             0 <= i < pre.spec_regions().len() && !disjoint(pre.spec_regions()[i], fresh) {
-            Self::spec_refused(pre, post, RegionRule::Overlap)
+            Self::spec_refused(pre, post, RegionError::Overlap)
         } else {
             &&& post.spec_regions() == pre.spec_regions().push(fresh)
             &&& post.spec_next_id() == pre.spec_next_id() + 1
@@ -295,13 +295,13 @@ impl PermissionMap {
     /// access, or is removed by an unmap.
     pub open spec fn spec_change(pre: PermissionMap, post: PermissionMap, input: RegionInput, id: u64) -> bool {
         if absent(pre.spec_regions(), id) {
-            Self::spec_refused(pre, post, RegionRule::Unknown)
+            Self::spec_refused(pre, post, RegionError::Unknown)
         } else {
             exists|i: int|
                 0 <= i < pre.spec_regions().len() && pre.spec_regions()[i].id == id && {
                     let region = pre.spec_regions()[i];
                     if !permits(input, region) {
-                        Self::spec_refused(pre, post, RegionRule::State)
+                        Self::spec_refused(pre, post, RegionError::State)
                     } else {
                         &&& post.spec_regions() == match input {
                             RegionInput::Unmap { .. } => pre.spec_regions().remove(i),
@@ -405,11 +405,11 @@ impl PermissionMap {
             Self::spec_map(*old(self), *final(self), start, bytes, access),
     {
         if bytes == 0 || start > u64::MAX - bytes {
-            self.outputs.push_back(RegionOutput::Refused { rule: RegionRule::Empty });
+            self.outputs.push_back(RegionOutput::Refused { rule: RegionError::Empty });
             return;
         }
         if self.next_id == u64::MAX {
-            self.outputs.push_back(RegionOutput::Refused { rule: RegionRule::Capacity });
+            self.outputs.push_back(RegionOutput::Refused { rule: RegionError::Capacity });
             return;
         }
         let fresh = Region {
@@ -420,7 +420,7 @@ impl PermissionMap {
             state: RegionState::Mapped,
         };
         if !self.meets_none(fresh) {
-            self.outputs.push_back(RegionOutput::Refused { rule: RegionRule::Overlap });
+            self.outputs.push_back(RegionOutput::Refused { rule: RegionError::Overlap });
             return;
         }
 
@@ -475,7 +475,7 @@ impl PermissionMap {
             Self::spec_change(*old(self), *final(self), input, id),
     {
         let Some(i) = self.position(id) else {
-            self.outputs.push_back(RegionOutput::Refused { rule: RegionRule::Unknown });
+            self.outputs.push_back(RegionOutput::Refused { rule: RegionError::Unknown });
             return;
         };
         let region = self.regions[i];
@@ -502,8 +502,8 @@ impl PermissionMap {
         assert(permitted == permits(input, region));
         assert(!absent(pre.spec_regions(), id));
         if !permitted {
-            self.outputs.push_back(RegionOutput::Refused { rule: RegionRule::State });
-            assert(Self::spec_refused(pre, *self, RegionRule::State));
+            self.outputs.push_back(RegionOutput::Refused { rule: RegionError::State });
+            assert(Self::spec_refused(pre, *self, RegionError::State));
             assert(0 <= i < pre.spec_regions().len() && pre.spec_regions()[i as int].id == id && !permits(input, pre.spec_regions()[i as int]));
             return;
         }
@@ -1438,7 +1438,7 @@ proof fn lemma_in_place_refines(
             0 <= i < pre.spec_regions().len() && pre.spec_regions()[i].id == id && {
                 let region = pre.spec_regions()[i];
                 if !permits(input, region) {
-                    PermissionMap::spec_refused(pre, post, RegionRule::State)
+                    PermissionMap::spec_refused(pre, post, RegionError::State)
                 } else {
                     &&& post.spec_regions() == pre.spec_regions().update(
                         i,
@@ -1632,7 +1632,7 @@ pub proof fn lemma_drain_refines(
             0 <= i < pre.spec_regions().len() && pre.spec_regions()[i].id == id && {
                 let region = pre.spec_regions()[i];
                 if !permits(input, region) {
-                    PermissionMap::spec_refused(pre, post, RegionRule::State)
+                    PermissionMap::spec_refused(pre, post, RegionError::State)
                 } else {
                     &&& post.spec_regions() == pre.spec_regions().update(
                         i,
@@ -1736,7 +1736,7 @@ pub proof fn lemma_unmap_refines(
             0 <= i < pre.spec_regions().len() && pre.spec_regions()[i].id == id && {
                 let region = pre.spec_regions()[i];
                 if !permits(input, region) {
-                    PermissionMap::spec_refused(pre, post, RegionRule::State)
+                    PermissionMap::spec_refused(pre, post, RegionError::State)
                 } else {
                     &&& post.spec_regions() == pre.spec_regions().remove(i)
                     &&& post.spec_next_id() == pre.spec_next_id()
@@ -1868,7 +1868,7 @@ pub proof fn theorem_regions_no_unmap_before_drain(
             model::step(pre.abstraction(holder), next_view, s)
                 ==> next_view.resources.contains_key(id),
         PermissionMap::spec_step(pre, post, RegionInput::Unmap { region: id })
-            ==> PermissionMap::spec_refused(pre, post, RegionRule::State),
+            ==> PermissionMap::spec_refused(pre, post, RegionError::State),
 {
     let m = pre.abstraction(holder);
     pre.lemma_abstraction_inv(holder);
@@ -1892,7 +1892,7 @@ pub proof fn theorem_regions_no_unmap_before_drain(
             0 <= j < pre.spec_regions().len() && pre.spec_regions()[j].id == id && {
                 let region = pre.spec_regions()[j];
                 if !permits(RegionInput::Unmap { region: id }, region) {
-                    PermissionMap::spec_refused(pre, post, RegionRule::State)
+                    PermissionMap::spec_refused(pre, post, RegionError::State)
                 } else {
                     &&& post.spec_regions() == pre.spec_regions().remove(j)
                     &&& post.spec_next_id() == pre.spec_next_id()
@@ -1941,7 +1941,7 @@ pub proof fn theorem_regions_unmap_requires_drained(
         0 <= i < pre.spec_regions().len() && pre.spec_regions()[i].id == id && {
             let region = pre.spec_regions()[i];
             if !permits(RegionInput::Unmap { region: id }, region) {
-                PermissionMap::spec_refused(pre, post, RegionRule::State)
+                PermissionMap::spec_refused(pre, post, RegionError::State)
             } else {
                 &&& post.spec_regions() == pre.spec_regions().remove(i)
                 &&& post.spec_next_id() == pre.spec_next_id()
@@ -1987,8 +1987,8 @@ pub proof fn theorem_regions_reclamation(
 
 } // verus!
 
-impl RegionRule {
-    /// Parses the canonical variant name emitted in conformance logs back into a [`RegionRule`].
+impl RegionError {
+    /// Parses the canonical variant name emitted in conformance logs back into a [`RegionError`].
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
@@ -2047,20 +2047,20 @@ mod tests {
         assert_eq!(
             take(&mut map, RegionInput::Unmap { region }),
             RegionOutput::Refused {
-                rule: RegionRule::State
+                rule: RegionError::State
             }
         );
         assert_eq!(
             take(&mut map, RegionInput::Drain { region }),
             RegionOutput::Refused {
-                rule: RegionRule::State
+                rule: RegionError::State
             }
         );
         granted(take(&mut map, RegionInput::Retire { region }));
         assert_eq!(
             take(&mut map, RegionInput::Unmap { region }),
             RegionOutput::Refused {
-                rule: RegionRule::State
+                rule: RegionError::State
             }
         );
         granted(take(&mut map, RegionInput::Drain { region }));
@@ -2069,7 +2069,7 @@ mod tests {
         assert_eq!(
             take(&mut map, RegionInput::Unmap { region }),
             RegionOutput::Refused {
-                rule: RegionRule::Unknown
+                rule: RegionError::Unknown
             }
         );
     }
@@ -2097,7 +2097,7 @@ mod tests {
                 }
             ),
             RegionOutput::Refused {
-                rule: RegionRule::Overlap
+                rule: RegionError::Overlap
             }
         );
         granted(take(
@@ -2126,7 +2126,7 @@ mod tests {
                 }
             ),
             RegionOutput::Refused {
-                rule: RegionRule::Overlap
+                rule: RegionError::Overlap
             }
         );
         granted(take(&mut map, RegionInput::Drain { region: first }));
@@ -2151,7 +2151,7 @@ mod tests {
                 }
             ),
             RegionOutput::Refused {
-                rule: RegionRule::Empty
+                rule: RegionError::Empty
             }
         );
         assert_eq!(
@@ -2164,7 +2164,7 @@ mod tests {
                 }
             ),
             RegionOutput::Refused {
-                rule: RegionRule::Empty
+                rule: RegionError::Empty
             }
         );
     }
@@ -2200,7 +2200,7 @@ mod tests {
             assert_eq!(
                 take(&mut map, input),
                 RegionOutput::Refused {
-                    rule: RegionRule::State
+                    rule: RegionError::State
                 }
             );
         }
@@ -2215,7 +2215,7 @@ mod tests {
                 }
             ),
             RegionOutput::Refused {
-                rule: RegionRule::State
+                rule: RegionError::State
             }
         );
         granted(take(
@@ -2234,7 +2234,7 @@ mod tests {
         assert_eq!(
             take(&mut map, RegionInput::Resume { region }),
             RegionOutput::Refused {
-                rule: RegionRule::State
+                rule: RegionError::State
             }
         );
         granted(take(&mut map, RegionInput::Restore { region }));

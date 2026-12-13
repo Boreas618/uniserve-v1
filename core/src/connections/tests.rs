@@ -486,7 +486,7 @@ fn c2_outbound_order_and_write_error_closes_connection() {
     assert_eq!(machine.tx_buf(7), b"hello");
     assert_eq!(machine.pending_write(7), b"hello");
 
-    // Write error on the remaining 5 bytes must close and evict the connection.
+    // SocketWrite error on the remaining 5 bytes must close and evict the connection.
     machine.take(recorded::write_error(7));
     assert_eq!(drain(&mut machine), vec![recorded::close(7)]);
     assert_eq!(machine.state(7), ConnState::Closed);
@@ -1006,7 +1006,7 @@ fn partial_eq_and_debug_observe_intake_take_and_dial_state() {
     assert!(format!("{dialing:?}").contains("dialing: 1"));
 }
 
-/// `Write::wrote` advances its internal cursor across partial writes in O(1) while preserving
+/// `SocketWrite::wrote` advances its internal cursor across partial writes in O(1) while preserving
 /// logical equality and failing closed on out-of-range write counts.
 #[test]
 fn write_cursor_advances_across_partial_writes() {

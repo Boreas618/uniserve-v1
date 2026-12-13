@@ -30,7 +30,7 @@ use crate::observation::record::Recorder;
 use crate::supervision::{EngineHello, ProcessCommands, Reaped, Start, ToService};
 
 /// Converts a core updater process scope into the wire process scope.
-pub(crate) fn scope_from_core(scope: &core::Scope) -> process::Scope {
+pub(crate) fn scope_from_core(scope: &core::WorkerId) -> process::Scope {
     process::Scope {
         group: scope.group.clone(),
         rank: scope.rank,
@@ -38,9 +38,9 @@ pub(crate) fn scope_from_core(scope: &core::Scope) -> process::Scope {
 }
 
 /// Converts a wire process scope into the core updater process scope (the single conversion site
-/// from `proto::process::Scope` to `hlse_core::updater::Scope` across the daemon).
-pub(crate) fn scope_to_core(scope: &process::Scope) -> core::Scope {
-    core::Scope {
+/// from `proto::process::Scope` to `hlse_core::updater::WorkerId` across the daemon).
+pub(crate) fn scope_to_core(scope: &process::Scope) -> core::WorkerId {
+    core::WorkerId {
         group: scope.group.clone(),
         rank: scope.rank,
     }
@@ -1153,7 +1153,7 @@ mod tests {
             1,
             "n0",
             12,
-            vec![core::Scope {
+            vec![core::WorkerId {
                 group: "engine".to_owned(),
                 rank: 0,
             }],

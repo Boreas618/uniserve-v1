@@ -77,7 +77,7 @@ pub(super) fn merge_loaded_module_keys(launch: &mut EngineArgs) {
 }
 
 /// In-memory specification handed to an in-process sanitizer worker thread.
-pub(super) struct SanitizerSpec {
+pub(super) struct SanitizerRunConfig {
     pub(super) launch: EngineArgs,
     pub(super) storage: StorageLaunch,
     /// Pinned Gen 0 `GoldenRef` graph options for this epoch (never mutated by intermediate
@@ -413,7 +413,7 @@ impl Sanitizer {
     /// `replay_batches` if the epoch has not published one (an earlier update of the epoch did
     /// otherwise, and nothing is computed), transitions [`SanitizerMachine`] into `Held`, and
     /// cancels/drains any other active run immediately. `room` makes room in the serving epoch's
-    /// own KV cache for what the publishing session lacks ([`SanitizerSpec::room`]).
+    /// own KV cache for what the publishing session lacks ([`SanitizerRunConfig::room`]).
     pub(crate) fn hold(
         self: &Arc<Self>,
         replay_batches: Vec<ReplayBatch>,
@@ -519,17 +519,17 @@ impl Sanitizer {
         service::lock(&self.launch).engine_config.clone()
     }
 
-    /// Builds an in-memory [`SanitizerSpec`] carrying the parent engine's already-loaded module
+    /// Builds an in-memory [`SanitizerRunConfig`] carrying the parent engine's already-loaded module
     /// keys and pre-resolved compiler environment.
     fn build_spec(
         &self,
         settings: &SanitizerConfig,
         batches: Vec<ReplayBatch>,
         room: Option<crate::storage::client::RoomMaker>,
-    ) -> SanitizerSpec {
+    ) -> SanitizerRunConfig {
         let mut launch = service::lock(&self.launch).clone();
         merge_loaded_module_keys(&mut launch);
-        SanitizerSpec {
+        SanitizerRunConfig {
             launch,
             storage: self.storage.clone(),
             golden: self.golden.clone(),
@@ -759,7 +759,7 @@ impl Sanitizer {
     /// already-verified generation in this epoch, and otherwise runs full in-process least-priority
     /// graphed `NumericGate` verification bounded strictly by `sanitizer_config.timeout` +
     /// [`CancelSignal`]. `room` makes room in the serving epoch's own KV cache for what the
-    /// session lacks ([`SanitizerSpec::room`]).
+    /// session lacks ([`SanitizerRunConfig::room`]).
     pub(crate) fn verify(
         self: &Arc<Self>,
         generation: u64,
@@ -1078,7 +1078,7 @@ impl Sanitizer {
     /// hold/discard/close.
     fn launch_and_ready(
         &self,
-        spec: SanitizerSpec,
+        spec: SanitizerRunConfig,
         timeout: Duration,
         generation: Option<u64>,
     ) -> Result<WorkerHandle> {
@@ -1203,7 +1203,7 @@ impl Sanitizer {
 
     fn spawn_worker(
         &self,
-        mut spec: SanitizerSpec,
+        mut spec: SanitizerRunConfig,
         cancel: Arc<CancelSignal>,
     ) -> Result<WorkerHandle> {
         let Some(hosts) = &self.members else {

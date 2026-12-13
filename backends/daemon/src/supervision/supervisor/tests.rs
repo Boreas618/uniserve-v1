@@ -223,7 +223,7 @@ fn a_gpu_is_released_once_its_processes_were_reaped_and_its_epoch_retired() {
     // Epoch 1's engine runs on GPU 0, epoch 2's on GPU 1, each rank 0 of its epoch.
     for (epoch, gpu) in [(1, 0), (2, 1)] {
         supervisor.gpus.claim(&[gpu]).unwrap();
-        let scope = hlse_core::updater::Scope {
+        let scope = hlse_core::updater::WorkerId {
             group: "engine".to_owned(),
             rank: 0,
         };

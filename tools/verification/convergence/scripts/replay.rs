@@ -18,8 +18,9 @@ use hlse_core::machine::Machine;
 use hlse_core::replay::{JsonValue, ReplayDriver, StepAction, TraceReplay, TraceStep};
 use hlse_core::updater::{
     Claim, Command, CopySource, EngineCommand, EngineEvent, EngineReport, EpochPlan, EpochRecord,
-    EpochStatus, Failure, FailureKind, HoldSanitizer, Input, KeepWeights, Node, Output, Program,
-    Publish, Relaunch, Restart, Revoke, Scope, Spawn, Stop, Ticket, UpdateForm, UpdateConfig,
+    EffectId, EpochRecordState, Failure, FailureKind, HoldSanitizer, Input, KeepWeights, Node,
+    Output, Program, Publish, Relaunch, Restart, Revoke, Spawn, Stop, UpdateConfig, UpdateForm,
+    WorkerId,
     Updater, WHOLE, model,
 };
 
@@ -106,7 +107,7 @@ enum Held {
 
 #[derive(Default)]
 struct Backend {
-    held: BTreeMap<Ticket, Held>,
+    held: BTreeMap<EffectId, Held>,
     /// Each engine's commands, in the order given, until it takes them.
     commands: BTreeMap<u64, VecDeque<Command>>,
     /// The commands that did not reach their engine, until the updater takes their end.
@@ -232,16 +233,16 @@ impl Backend {
 // The model's inputs as the machine's
 // -------------------------------------------------------------------------------------------
 
-fn parse_scope(v: &JsonValue) -> Scope {
+fn parse_scope(v: &JsonValue) -> WorkerId {
     let (group, rank) = v.as_str().rsplit_once('/').expect("scope group/rank");
-    Scope {
+    WorkerId {
         group: group.to_owned(),
         rank: rank.parse().expect("scope rank"),
     }
 }
 
 fn parse_node(v: &JsonValue) -> Node {
-    let scopes: Vec<Scope> = v.get("scopes").as_arr().iter().map(parse_scope).collect();
+    let scopes: Vec<WorkerId> = v.get("scopes").as_arr().iter().map(parse_scope).collect();
     let rank = scopes.first().map_or(0, |x| x.rank);
     Node::new(
         v.get("host").as_str().to_owned(),
@@ -474,10 +475,10 @@ impl TraceReplay for ConvergenceReplay {
                     r.get("epoch").as_u64(),
                     EpochRecord {
                         status: match r.get("status").as_str() {
-                            "preparing" => EpochStatus::Preparing,
-                            "serving" => EpochStatus::Serving,
-                            "trial" => EpochStatus::Trial,
-                            _ => EpochStatus::Released,
+                            "preparing" => EpochRecordState::Preparing,
+                            "serving" => EpochRecordState::Serving,
+                            "trial" => EpochRecordState::Trial,
+                            _ => EpochRecordState::Released,
                         },
                         modules: r.get("mods").as_str().to_owned(),
                         previous: (prev != "none").then(|| prev.to_owned()),

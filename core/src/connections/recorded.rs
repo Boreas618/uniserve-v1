@@ -2,7 +2,7 @@
 use super::*;
 
 pub fn untake(listener: ListenerId) -> Input {
-    Input::Untake(Grant { listener })
+    Input::Untake(AcceptPermit { listener })
 }
 
 pub fn accept(listener: ListenerId, connection: ConnId) -> Input {
@@ -12,14 +12,14 @@ pub fn accept(listener: ListenerId, connection: ConnId) -> Input {
     })
 }
 
-pub fn need_more(connection: ConnId, generation: EngineGen) -> Input {
+pub fn need_more(connection: ConnId, generation: Launch) -> Input {
     Input::AcceptNeedMore(NeedMore {
         connection,
         generation,
     })
 }
 
-pub fn commit(connection: ConnId, generation: EngineGen, consumed: usize) -> Input {
+pub fn commit(connection: ConnId, generation: Launch, consumed: usize) -> Input {
     Input::AcceptCommit(Commit {
         connection,
         generation,
@@ -48,7 +48,7 @@ pub fn dial_failed(address: String) -> Input {
 }
 
 pub fn exec_finish(exec_count: u64) -> Input {
-    Input::DaemonExecFinish(Resumed { exec_count })
+    Input::DaemonExecFinish(CheckpointRestored { exec_count })
 }
 
 pub fn exec_cancel(exec_count: u64) -> Input {
@@ -56,7 +56,7 @@ pub fn exec_cancel(exec_count: u64) -> Input {
 }
 
 pub fn grant(listener: ListenerId) -> Output {
-    Output::Grant(Grant { listener })
+    Output::Grant(AcceptPermit { listener })
 }
 
 pub fn accepted(listener: ListenerId, connection: ConnId) -> Output {
@@ -76,7 +76,7 @@ pub fn established(connection: ConnId) -> Output {
 
 pub fn call(
     connection: ConnId,
-    generation: EngineGen,
+    generation: Launch,
     offset: usize,
     peek_off: usize,
     bytes: Vec<u8>,
@@ -99,7 +99,7 @@ pub fn delivered(connection: ConnId, offset: usize, bytes: Vec<u8>) -> Output {
 }
 
 pub fn write(connection: ConnId, offset: usize, bytes: Vec<u8>) -> Output {
-    Output::Write(Write {
+    Output::Write(SocketWrite {
         connection,
         offset,
         pos: 0,

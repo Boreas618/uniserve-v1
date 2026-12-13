@@ -71,7 +71,7 @@ pub enum GraphState {
 
 /// Mapping state of one directly addressed range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RangeRecord {
+pub struct RangeMapping {
     /// Whether the range's addresses are currently mapped on the device.
     pub mapped: bool,
     /// Monotonic mapping generation incremented on each remap.
@@ -227,7 +227,7 @@ pub struct GraphLifecycle {
     /// Monotonic counter allocating unique [`GraphId`] values.
     pub(crate) next_graph_id: GraphId,
     /// Direct address ranges tracked for graph leases.
-    pub(crate) ranges: DenseMap<RangeId, RangeRecord>,
+    pub(crate) ranges: DenseMap<RangeId, RangeMapping>,
     /// All created graph handles by [`GraphId`].
     pub(crate) graphs: DenseMap<GraphId, GraphRecord>,
     /// Ranges addressed by each graph: `(graph, range) -> range_epoch_at_capture`.
@@ -549,7 +549,7 @@ impl GraphLifecycle {
     }
 
     /// Read-only view of direct address ranges tracked for graph leases.
-    pub fn ranges(&self) -> &DenseMap<RangeId, RangeRecord> {
+    pub fn ranges(&self) -> &DenseMap<RangeId, RangeMapping> {
         &self.ranges
     }
 
@@ -583,7 +583,7 @@ impl GraphLifecycle {
                 && final(self).ranges.dom_spec() =~= old(self).ranges.dom_spec().insert(range)
                 && final(self).ranges.map_view() =~= old(self).ranges.map_view().insert(
                     range,
-                    RangeRecord { mapped: true, epoch: 0, owned: true },
+                    RangeMapping { mapped: true, epoch: 0, owned: true },
                 )),
             res.is_err() ==> final(self).ranges == old(self).ranges,
     {
@@ -592,7 +592,7 @@ impl GraphLifecycle {
         }
         let _ = self.ranges.insert(
             range,
-            RangeRecord {
+            RangeMapping {
                 mapped: true,
                 epoch: 0,
                 owned: true,
@@ -614,7 +614,7 @@ impl GraphLifecycle {
                 && final(self).ranges.dom_spec() =~= old(self).ranges.dom_spec()
                 && final(self).ranges.map_view() =~= old(self).ranges.map_view().insert(
                     range,
-                    RangeRecord {
+                    RangeMapping {
                         mapped: true,
                         epoch: old(self).ranges.map_view()[range].epoch,
                         owned: false,
@@ -628,7 +628,7 @@ impl GraphLifecycle {
         if !rec.mapped || !rec.owned {
             return Err(LifecycleError::RangeNotAvailable);
         }
-        let updated = RangeRecord {
+        let updated = RangeMapping {
             mapped: true,
             epoch: rec.epoch,
             owned: false,
@@ -701,7 +701,7 @@ impl GraphLifecycle {
                 && final(self).ranges.dom_spec() =~= old(self).ranges.dom_spec()
                 && final(self).ranges.map_view() =~= old(self).ranges.map_view().insert(
                     range,
-                    RangeRecord {
+                    RangeMapping {
                         mapped: false,
                         epoch: old(self).ranges.map_view()[range].epoch,
                         owned: false,
@@ -719,7 +719,7 @@ impl GraphLifecycle {
         if self.is_range_leased(range) {
             return Err(LifecycleError::RangeStillLeased);
         }
-        let updated = RangeRecord {
+        let updated = RangeMapping {
             mapped: false,
             epoch: rec.epoch,
             owned: false,
@@ -741,7 +741,7 @@ impl GraphLifecycle {
                 && final(self).ranges.dom_spec() =~= old(self).ranges.dom_spec()
                 && final(self).ranges.map_view() =~= old(self).ranges.map_view().insert(
                     range,
-                    RangeRecord {
+                    RangeMapping {
                         mapped: true,
                         epoch: (old(self).ranges.map_view()[range].epoch + 1) as u64,
                         owned: true,
@@ -758,7 +758,7 @@ impl GraphLifecycle {
         if rec.epoch == u64::MAX {
             return Err(LifecycleError::Overflow);
         }
-        let updated = RangeRecord {
+        let updated = RangeMapping {
             mapped: true,
             epoch: rec.epoch + 1,
             owned: true,
@@ -2592,7 +2592,7 @@ impl GraphLifecycle {
                     && post.ranges.dom_spec() =~= pre.ranges.dom_spec().insert(range)
                     && post.ranges.map_view() =~= pre.ranges.map_view().insert(
                         range,
-                        RangeRecord { mapped: true, epoch: 0, owned: true },
+                        RangeMapping { mapped: true, epoch: 0, owned: true },
                     ),
                 LifecycleOutput::Refused(_) => post.ranges == pre.ranges,
                 _ => false,
@@ -2604,7 +2604,7 @@ impl GraphLifecycle {
                     && post.ranges.dom_spec() =~= pre.ranges.dom_spec()
                     && post.ranges.map_view() =~= pre.ranges.map_view().insert(
                         range,
-                        RangeRecord {
+                        RangeMapping {
                             mapped: true,
                             epoch: pre.ranges.map_view()[range].epoch,
                             owned: false,
@@ -2621,7 +2621,7 @@ impl GraphLifecycle {
                     && post.ranges.dom_spec() =~= pre.ranges.dom_spec()
                     && post.ranges.map_view() =~= pre.ranges.map_view().insert(
                         range,
-                        RangeRecord {
+                        RangeMapping {
                             mapped: false,
                             epoch: pre.ranges.map_view()[range].epoch,
                             owned: false,
@@ -2637,7 +2637,7 @@ impl GraphLifecycle {
                     && post.ranges.dom_spec() =~= pre.ranges.dom_spec()
                     && post.ranges.map_view() =~= pre.ranges.map_view().insert(
                         range,
-                        RangeRecord {
+                        RangeMapping {
                             mapped: true,
                             epoch: (pre.ranges.map_view()[range].epoch + 1) as u64,
                             owned: true,

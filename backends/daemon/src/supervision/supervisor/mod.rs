@@ -563,12 +563,12 @@ impl Supervisor {
         claimant: storage::Claimant,
         claim: &proto::process::Claim,
     ) {
-        let scopes: Vec<hlse_core::updater::Scope> = claim
+        let scopes: Vec<hlse_core::updater::WorkerId> = claim
             .scopes
             .iter()
             .map(super::processes::scope_to_core)
             .collect();
-        let release: Vec<hlse_core::updater::Scope> = claim
+        let release: Vec<hlse_core::updater::WorkerId> = claim
             .release
             .iter()
             .map(super::processes::scope_to_core)
@@ -2686,7 +2686,7 @@ pub(crate) struct Child {
 struct Placement {
     epoch: u64,
     gpus: Vec<u32>,
-    ranks: Vec<(hlse_core::updater::Scope, u32)>,
+    ranks: Vec<(hlse_core::updater::WorkerId, u32)>,
 }
 
 impl Placement {

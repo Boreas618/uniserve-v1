@@ -296,7 +296,8 @@ impl Base {
 
         self.run(|| {
             Brand::new(|brand| {
-                let answer = schedule.pick(brand.lease(requests), brand.lease(groups), budget);
+                let answer =
+                    schedule.pick(brand.candidates(requests), brand.candidates(groups), budget);
                 let mut work = Vec::new();
                 for batch in answer {
                     let group = numbers[brand.integer(batch.group)];
@@ -321,7 +322,7 @@ impl Base {
 
         self.run(|| {
             Brand::new(|brand| {
-                let rejected = schedule.reject(brand.lease(requests));
+                let rejected = schedule.reject(brand.candidates(requests));
                 rejected
                     .into_iter()
                     .map(|request| ids[brand.integer(request)])
@@ -345,7 +346,11 @@ impl Base {
 
         self.run(|| {
             Brand::new(|brand| {
-                let victims = schedule.preempt(brand.lease(running), brand.lease(blocks), shortage);
+                let victims = schedule.preempt(
+                    brand.candidates(running),
+                    brand.candidates(blocks),
+                    shortage,
+                );
                 victims
                     .into_iter()
                     .map(|victim| match victim {

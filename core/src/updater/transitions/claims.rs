@@ -26,7 +26,7 @@ impl Updater {
             let host = hosts[i].as_str();
             let scopes = scopes_on(keeping, host);
             let rel_all = scopes_on(releasing, host);
-            let mut release: Vec<Scope> = Vec::new();
+            let mut release: Vec<WorkerId> = Vec::new();
             let mut j: usize = 0;
             while j < rel_all.len()
                 invariant

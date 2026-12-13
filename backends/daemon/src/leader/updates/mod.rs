@@ -1194,7 +1194,7 @@ impl Leader {
             epoch: target_epoch,
             engine_config: next.engine.clone(),
             previous: None,
-            status: core::EpochStatus::Preparing,
+            status: core::EpochRecordState::Preparing,
             generation: None,
         };
         let recovery_replicas: Vec<(u64, String)> = starts

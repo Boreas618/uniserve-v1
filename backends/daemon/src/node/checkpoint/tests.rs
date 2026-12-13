@@ -221,7 +221,7 @@ fn an_adopted_epoch_records_the_build_it_serves_and_the_generation_it_runs_at() 
     .expect("the configuration resolves");
     assert_eq!(record.engine_config.executable, earlier);
     assert_eq!(process.build, earlier);
-    assert_eq!(record.status, hlse_core::updater::EpochStatus::Serving);
+    assert_eq!(record.status, hlse_core::updater::EpochRecordState::Serving);
     assert_eq!(record.generation, None);
     assert_eq!(process.generation, 12);
     assert_eq!(process.pid, Some(4321));

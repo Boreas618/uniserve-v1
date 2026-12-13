@@ -712,7 +712,7 @@ impl Schedule {
         let candidates = requests.len();
         self.accounted(Decision::Reject, candidates, |schedule| {
             Brand::new(|brand| {
-                let rejected = schedule.reject(brand.lease(requests));
+                let rejected = schedule.reject(brand.candidates(requests));
                 rejected
                     .into_iter()
                     .map(|request| brand.integer(request))
@@ -733,7 +733,8 @@ impl Schedule {
         let candidates = requests.len() + groups.len();
         self.accounted(Decision::Pick, candidates, |schedule| {
             Brand::new(|brand| {
-                let batches = schedule.pick(brand.lease(requests), brand.lease(groups), budget);
+                let batches =
+                    schedule.pick(brand.candidates(requests), brand.candidates(groups), budget);
                 batches
                     .into_iter()
                     .map(|batch| {
@@ -768,8 +769,11 @@ impl Schedule {
         let candidates = requests.len() + blocks.len();
         self.accounted(Decision::Preempt, candidates, |schedule| {
             Brand::new(|brand| {
-                let victims =
-                    schedule.preempt(brand.lease(requests), brand.lease(blocks), shortage);
+                let victims = schedule.preempt(
+                    brand.candidates(requests),
+                    brand.candidates(blocks),
+                    shortage,
+                );
                 victims
                     .into_iter()
                     .map(|victim| match victim {

@@ -59,14 +59,14 @@ impl Stage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(rename_all = "snake_case"))]
-pub enum EpochStatus {
+pub enum EpochRecordState {
     Preparing,
     Serving,
     Trial,
     Released,
 }
 
-impl EpochStatus {
+impl EpochRecordState {
     /// Canonical lowercase name matching `Updater.tla`.
     pub const fn name(self) -> &'static str {
         match self {
@@ -172,7 +172,7 @@ impl Failure {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
-pub struct Scope {
+pub struct WorkerId {
     pub group: String,
     pub rank: u32,
 }
@@ -185,7 +185,7 @@ pub struct Node {
     pub launch: u64,
     pub head: u64,
     pub generation: Option<u64>,
-    pub scopes: Vec<Scope>,
+    pub scopes: Vec<WorkerId>,
     pub layout: String,
     pub shares: Option<bool>,
     pub epoch: u64,
@@ -198,7 +198,7 @@ impl Node {
         rank: u32,
         launch: u64,
         head: u64,
-        scopes: Vec<Scope>,
+        scopes: Vec<WorkerId>,
         layout: String,
         epoch: u64,
     ) -> Self {
@@ -280,7 +280,7 @@ pub struct UpdateConfig {
 /// Pure daemon epoch record (`Updater.tla` `recs[e]`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EpochRecord {
-    pub status: EpochStatus,
+    pub status: EpochRecordState,
     pub modules: String,
     pub previous: Option<String>,
     pub generation: Option<u64>,
@@ -423,14 +423,14 @@ pub enum EngineCommand {
 /// The identity [`Updater`] gives one effect it asks for. The response made by consuming the
 /// effect carries it back, and the updater takes a response only for an identity it gave and has
 /// not yet seen answered.
-pub type Ticket = u64;
+pub type EffectId = u64;
 
 /// Copy the deployment package's source onto `host`. Only [`Updater`] constructs one; its result
 /// is [`CopySource::copied`] or [`CopySource::failed`].
 #[derive(Debug, PartialEq, Eq)]
 #[must_use = "an effect of the updater is carried out and its end reported by consuming it"]
 pub struct CopySource {
-    pub(super) ticket: Ticket,
+    pub(super) ticket: EffectId,
     pub(super) host: String,
 }
 
@@ -440,7 +440,7 @@ pub struct CopySource {
 #[derive(Debug, PartialEq, Eq)]
 #[must_use = "an effect of the updater is carried out and its end reported by consuming it"]
 pub struct Spawn {
-    pub(super) ticket: Ticket,
+    pub(super) ticket: EffectId,
     pub(super) index: usize,
     pub(super) host: String,
     pub(super) group: String,
@@ -464,7 +464,7 @@ pub struct Command {
 #[derive(Debug, PartialEq, Eq)]
 #[must_use = "an effect of the updater is carried out and its end reported by consuming it"]
 pub struct Stop {
-    pub(super) ticket: Ticket,
+    pub(super) ticket: EffectId,
     pub(super) group: String,
     pub(super) launch: u64,
 }
@@ -476,12 +476,12 @@ pub struct Stop {
 #[derive(Debug, PartialEq, Eq)]
 #[must_use = "an effect of the updater is carried out and its end reported by consuming it"]
 pub struct Claim {
-    pub(super) ticket: Ticket,
+    pub(super) ticket: EffectId,
     pub(super) host: String,
     pub(super) epoch: u64,
-    pub(super) scopes: Vec<Scope>,
+    pub(super) scopes: Vec<WorkerId>,
     pub(super) retire: Vec<u64>,
-    pub(super) release: Vec<Scope>,
+    pub(super) release: Vec<WorkerId>,
 }
 
 /// Publish committed epoch `epoch` on `host`. Only [`Updater`] constructs one; its result is
@@ -489,7 +489,7 @@ pub struct Claim {
 #[derive(Debug, PartialEq, Eq)]
 #[must_use = "an effect of the updater is carried out and its end reported by consuming it"]
 pub struct Publish {
-    pub(super) ticket: Ticket,
+    pub(super) ticket: EffectId,
     pub(super) host: String,
     pub(super) epoch: u64,
 }
@@ -500,7 +500,7 @@ pub struct Publish {
 #[derive(Debug, PartialEq, Eq)]
 #[must_use = "an effect of the updater is carried out and its end reported by consuming it"]
 pub struct KeepWeights {
-    pub(super) ticket: Ticket,
+    pub(super) ticket: EffectId,
     pub(super) host: String,
     pub(super) epoch: u64,
 }
@@ -511,7 +511,7 @@ pub struct KeepWeights {
 #[derive(Debug, PartialEq, Eq)]
 #[must_use = "an effect of the updater is carried out and its end reported by consuming it"]
 pub struct Relaunch {
-    pub(super) ticket: Ticket,
+    pub(super) ticket: EffectId,
     pub(super) host: String,
     pub(super) launch: u64,
     pub(super) head: u64,
@@ -524,7 +524,7 @@ pub struct Relaunch {
 #[derive(Debug, PartialEq, Eq)]
 #[must_use = "an effect of the updater is carried out and its end reported by consuming it"]
 pub struct Revoke {
-    pub(super) ticket: Ticket,
+    pub(super) ticket: EffectId,
     pub(super) launch: u64,
     pub(super) epoch: u64,
 }
@@ -535,7 +535,7 @@ pub struct Revoke {
 #[derive(Debug, PartialEq, Eq)]
 #[must_use = "an effect of the updater is carried out and its end reported by consuming it"]
 pub struct Restart {
-    pub(super) ticket: Ticket,
+    pub(super) ticket: EffectId,
     pub(super) replica: u64,
     pub(super) host: String,
     pub(super) epoch: u64,
@@ -549,7 +549,7 @@ pub struct Restart {
 #[derive(Debug, PartialEq, Eq)]
 #[must_use = "an effect of the updater is carried out and its end reported by consuming it"]
 pub struct Program {
-    pub(super) ticket: Ticket,
+    pub(super) ticket: EffectId,
     pub(super) host: String,
     pub(super) launch: u64,
     pub(super) build: bool,
@@ -565,7 +565,7 @@ pub struct Program {
 #[derive(Debug, PartialEq, Eq)]
 #[must_use = "an effect of the updater is carried out and its end reported by consuming it"]
 pub struct HoldSanitizer {
-    pub(super) ticket: Ticket,
+    pub(super) ticket: EffectId,
     pub(super) host: String,
     pub(super) launch: u64,
     pub(super) held: bool,
@@ -618,7 +618,7 @@ pub enum Outcome {
 /// handed, each once.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Done {
-    pub(super) ticket: Ticket,
+    pub(super) ticket: EffectId,
     pub(super) effect: Effect,
     pub(super) outcome: Outcome,
 }
@@ -916,13 +916,13 @@ pub struct Retention {
     pub epochs: Vec<u64>,
     pub hosts: Vec<String>,
     /// The stops in flight, each by its ticket and the launch it stops.
-    pub stopping: Vec<(Ticket, u64)>,
+    pub stopping: Vec<(EffectId, u64)>,
     /// Why an engine of the epochs was not proven ended, for each that was not.
     pub unproven: Vec<String>,
     /// Whether the hosts were asked to keep the weights.
     pub began: bool,
     /// The retentions in flight, by ticket.
-    pub keeping: Vec<Ticket>,
+    pub keeping: Vec<EffectId>,
     /// Why a host did not keep the weights, for each that did not.
     pub failed: Vec<String>,
 }
@@ -981,9 +981,9 @@ pub struct ActiveUpdate {
 pub struct ClaimStep {
     pub host: String,
     pub epoch: u64,
-    pub scopes: Vec<Scope>,
+    pub scopes: Vec<WorkerId>,
     pub retire: Vec<u64>,
-    pub release: Vec<Scope>,
+    pub release: Vec<WorkerId>,
     pub batch: usize,
 }
 
@@ -1017,18 +1017,18 @@ pub enum Continuation {
         hosts: Vec<String>,
         next_index: usize,
         /// The copy in flight.
-        ticket: Ticket,
+        ticket: EffectId,
     },
     /// The [`HoldSanitizer`] holds (`held: true`) in flight before an epoch update spawns its
     /// targets, each by its ticket and the head's index into `nodes`.
     HoldSanitizers {
-        pending: Vec<(Ticket, usize)>,
+        pending: Vec<(EffectId, usize)>,
     },
     SpawnTargets {
         next_index: usize,
         launches: Vec<Node>,
         /// The spawn in flight.
-        ticket: Ticket,
+        ticket: EffectId,
     },
     ClaimSeq {
         steps: Vec<ClaimStep>,
@@ -1036,7 +1036,7 @@ pub enum Continuation {
         first_error: Option<String>,
         finish: ClaimFinish,
         /// The claim in flight; none while the sequence awaits its stops.
-        ticket: Option<Ticket>,
+        ticket: Option<EffectId>,
         /// The launches stopped ahead of the sequence, whose storage it reclaims.
         stopped: Vec<u64>,
         /// The stopped launches whose end is not resolved yet: the sequence starts once each was
@@ -1046,15 +1046,15 @@ pub enum Continuation {
     /// The [`Program`] effects in flight, each by its ticket, its replica's index into
     /// [`ProgramSwap::replicas`], and whether it restores the serving program.
     Programs {
-        pending: Vec<(Ticket, usize, bool)>,
+        pending: Vec<(EffectId, usize, bool)>,
     },
     /// The [`Restart`] effects of a recovery in flight, each by its ticket and its replica.
     Restarts {
-        pending: Vec<(Ticket, u64)>,
+        pending: Vec<(EffectId, u64)>,
     },
     /// The [`Publish`] effects of a committed recovery in flight, by ticket.
     Publications {
-        pending: Vec<Ticket>,
+        pending: Vec<EffectId>,
     },
 }
 
@@ -1068,7 +1068,7 @@ pub struct RetireClaims {
     /// The step whose claim is in flight.
     pub cursor: usize,
     /// The claim in flight.
-    pub ticket: Ticket,
+    pub ticket: EffectId,
     /// Why the first claim refused was refused: the epochs then keep awaiting retirement.
     pub refused: Option<String>,
 }
@@ -1109,9 +1109,9 @@ pub struct Updater {
     /// The outputs the updater gave that the backend has not taken yet, oldest first.
     pub(super) outputs: FifoQueue<Output>,
     /// The identities of the effects asked for whose end has not been taken.
-    pub(super) asked: Vec<Ticket>,
+    pub(super) asked: Vec<EffectId>,
     /// The identity the next effect asked for takes.
-    pub(super) next_ticket: Ticket,
+    pub(super) next_ticket: EffectId,
     /// The retention of the weights of epochs no replica serves, while one is in flight.
     pub(super) retention: Option<Retention>,
     /// Engines that received a committed generation update's `Commit` and have not yet reported
@@ -1178,14 +1178,14 @@ impl Updater {
     }
 
     /// The identities of the effects whose end the updater awaits, ascending (`asked`).
-    pub fn asked(&self) -> Vec<Ticket> {
+    pub fn asked(&self) -> Vec<EffectId> {
         let mut asked = self.asked.clone();
         asked.sort_unstable();
         asked
     }
 
     /// The identity the next effect asked for takes (`ticket`).
-    pub fn next_ticket(&self) -> Ticket {
+    pub fn next_ticket(&self) -> EffectId {
         self.next_ticket
     }
 

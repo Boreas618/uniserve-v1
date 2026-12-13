@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use hlse_core::updater::EpochStatus;
+use hlse_core::updater::EpochRecordState;
 use proto::admin::{Failure, FailureKind};
 use proto::process::FaultKind;
 use proto::request::StandbyStorage;
@@ -51,7 +51,7 @@ fn options(storage: StandbyStorage) -> StandbyOptions {
 
 fn serve(
     standbys: &mut Standbys,
-    status: EpochStatus,
+    status: EpochRecordState,
     options: StandbyOptions,
     facts: &BTreeMap<String, StandbyRoom>,
 ) -> Vec<Action> {
@@ -231,7 +231,7 @@ fn standbys() -> Standbys {
 fn start(standbys: &mut Standbys) {
     let actions = serve(
         standbys,
-        EpochStatus::Serving,
+        EpochRecordState::Serving,
         options(StandbyStorage::Auto),
         &roomy(&["a", "b", "c"]),
     );
@@ -301,7 +301,7 @@ fn a_serving_epoch_starts_one_standby_a_launch_ahead_of_each_member() {
     // The standbys exist: serving again starts none beside them.
     let again = serve(
         &mut standbys,
-        EpochStatus::Serving,
+        EpochRecordState::Serving,
         options(StandbyStorage::Auto),
         &roomy(&["a", "b", "c"]),
     );
@@ -332,7 +332,7 @@ fn the_standby_launch_is_the_epoch_layers_number_and_is_never_computed() {
     ]);
     let actions = serve(
         &mut standbys,
-        EpochStatus::Serving,
+        EpochRecordState::Serving,
         options(StandbyStorage::Auto),
         &roomy(&["a", "b", "c"]),
     );
@@ -351,9 +351,9 @@ fn the_standby_launch_is_the_epoch_layers_number_and_is_never_computed() {
 fn an_epoch_that_does_not_serve_keeps_no_standby() {
     let mut standbys = standbys();
     for status in [
-        EpochStatus::Preparing,
-        EpochStatus::Trial,
-        EpochStatus::Released,
+        EpochRecordState::Preparing,
+        EpochRecordState::Trial,
+        EpochRecordState::Released,
     ] {
         let actions = serve(
             &mut standbys,
@@ -365,7 +365,7 @@ fn an_epoch_that_does_not_serve_keeps_no_standby() {
     }
     let disabled = serve(
         &mut standbys,
-        EpochStatus::Serving,
+        EpochRecordState::Serving,
         StandbyOptions {
             enabled: false,
             storage: storage_policy(StandbyStorage::Auto),
@@ -412,7 +412,7 @@ fn a_parked_domain_is_promoted_on_a_sticky_fault_and_a_new_standby_follows() {
     allocated(&mut standbys, &["b", "c"], SERVING + 2);
     let actions = serve(
         &mut standbys,
-        EpochStatus::Serving,
+        EpochRecordState::Serving,
         options(StandbyStorage::Auto),
         &roomy(&["a", "b", "c"]),
     );
@@ -479,7 +479,7 @@ fn a_domain_with_a_member_that_has_no_parked_standby_relaunches_wholly() {
     allocated(&mut standbys, &["b", "c"], SERVING + 3);
     let actions = serve(
         &mut standbys,
-        EpochStatus::Serving,
+        EpochRecordState::Serving,
         options(StandbyStorage::Auto),
         &roomy(&["a", "b", "c"]),
     );
@@ -566,7 +566,7 @@ fn an_epoch_that_stops_serving_retires_its_standby_and_its_domain_goes_on_short(
     allocated(&mut standbys, &["b"], SERVING + 2);
     let actions = serve(
         &mut standbys,
-        EpochStatus::Serving,
+        EpochRecordState::Serving,
         options(StandbyStorage::Auto),
         &roomy(&["a", "b", "c"]),
     );
@@ -650,7 +650,7 @@ fn one_crowded_device_suspends_the_whole_domain() {
     facts.get_mut("b").expect("b's facts").crowded = true;
     let actions = serve(
         &mut standbys,
-        EpochStatus::Serving,
+        EpochRecordState::Serving,
         options(StandbyStorage::Auto),
         &facts,
     );
@@ -712,7 +712,7 @@ fn a_standby_that_cannot_fit_even_suspended_is_not_kept() {
     c.fits_suspended = false;
     let actions = serve(
         &mut standbys,
-        EpochStatus::Serving,
+        EpochRecordState::Serving,
         options(StandbyStorage::Auto),
         &facts,
     );
@@ -741,7 +741,7 @@ fn a_standby_that_fails_to_start_is_left_out() {
     allocated(&mut standbys, &["a"], SERVING + 3);
     let actions = serve(
         &mut standbys,
-        EpochStatus::Serving,
+        EpochRecordState::Serving,
         options(StandbyStorage::Auto),
         &roomy(&["a", "b", "c"]),
     );

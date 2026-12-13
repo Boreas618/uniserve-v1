@@ -212,7 +212,7 @@ pub(crate) fn open_ranks_with(
 
 /// Region limit and existing segment table for a KV region (`kv_rw` and optional `kv_ro`).
 type RegionTable<'a> = (u32, &'a Segments);
-type RankRegionSpec<'a> = (RegionTable<'a>, Option<RegionTable<'a>>);
+type RankRegionConfig<'a> = (RegionTable<'a>, Option<RegionTable<'a>>);
 
 /// RAII guard that aborts all local expert-union [`crate::parallel::HostGroup`]s and sets
 /// `open_abort` if a `rank-open-*` thread returns `Err` or unwinds from a panic, waking any
@@ -464,7 +464,7 @@ fn initial_step_chunks(standing_by: bool, replaces: bool, coexisting: bool) -> O
 /// whole contiguous local planes mapped from VA base 0 rather than synthesizing a single-segment
 /// dual arena whose `ImmutableArena` has `ro_held = 0` (leaving `VA_ARENA_BASE + 0` unmapped).
 fn rank_write_protection(
-    region: Option<&RankRegionSpec<'_>>,
+    region: Option<&RankRegionConfig<'_>>,
     configured: proto::config::WriteProtection,
 ) -> proto::config::WriteProtection {
     if region.is_some_and(|(_, ro)| ro.is_some()) {
@@ -498,7 +498,7 @@ fn initial_single_held(
 fn open_rank(
     background: &Background,
     rank: &mut LoadedRank,
-    region: Option<RankRegionSpec<'_>>,
+    region: Option<RankRegionConfig<'_>>,
     markers: Option<&Arc<crate::profiling::markers::Markers>>,
     store: &Arc<crate::stats::Store>,
     union_lease: Option<&Arc<crate::runner::step::plan::experts::UnionLease>>,
@@ -2105,8 +2105,8 @@ mod tests {
         // contiguous writable arenas (`WriteProtection::Off`) even when the deployment enables
         // `WriteProtection::Always`, keeping VA base 0 mapped.
         let empty = Segments::new();
-        let single_region: RankRegionSpec<'_> = ((16, &empty), None);
-        let dual_region: RankRegionSpec<'_> = ((16, &empty), Some((16, &empty)));
+        let single_region: RankRegionConfig<'_> = ((16, &empty), None);
+        let dual_region: RankRegionConfig<'_> = ((16, &empty), Some((16, &empty)));
         assert_eq!(
             rank_write_protection(None, proto::config::WriteProtection::Always),
             proto::config::WriteProtection::Off

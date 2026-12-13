@@ -49,12 +49,12 @@
 //!
 //! Every effect on a connection leaves the machine as an output only it constructs (its fields
 //! are private and it has no public constructor) and that is not `Clone`: a take from a backlog
-//! ([`Grant`]), serving an accepted socket ([`Accepted`]), a dial ([`Dial`]) and serving the
+//! ([`AcceptPermit`]), serving an accepted socket ([`Accepted`]), a dial ([`Dial`]) and serving the
 //! socket it established ([`Established`]), handing bytes to a handler
-//! ([`Call`]), acting on committed request bytes ([`Delivered`]), writing bytes ([`Write`]),
+//! ([`Call`]), acting on committed request bytes ([`Delivered`]), writing bytes ([`SocketWrite`]),
 //! closing ([`Close`]) and handing the machine to the next image ([`Handover`]). Every input that
-//! answers one is made by consuming it ([`Grant::accepted`], [`Dial::established`],
-//! [`Dial::failed`], [`Call::commit`], [`Write::wrote`],
+//! answers one is made by consuming it ([`AcceptPermit::accepted`], [`Dial::established`],
+//! [`Dial::failed`], [`Call::commit`], [`SocketWrite::wrote`],
 //! [`Handover::failed`], ...), so the OS backend cannot act on a commit the machine refused,
 //! report a write it was not handed, or report one twice. The machine still checks each response
 //! (a recorded trace may replay one out of order) and refuses, counts
@@ -63,8 +63,8 @@
 //! A backend that writes bytes the machine did not hand it does not compile:
 //!
 //! ```compile_fail,E0451
-//! use hlse_core::connections::Write;
-//! let forged = Write { connection: 1, offset: 0, bytes: b"forged".to_vec() };
+//! use hlse_core::connections::SocketWrite;
+//! let forged = SocketWrite { connection: 1, offset: 0, bytes: b"forged".to_vec() };
 //! ```
 //!
 //! Nor does one that reports a write it was not handed:
@@ -85,9 +85,9 @@
 //!
 //! ```compile_fail,E0382
 //! use hlse_core::Machine;
-//! use hlse_core::connections::{Connections, Input, Output, Write};
+//! use hlse_core::connections::{Connections, Input, Output, SocketWrite};
 //!
-//! fn send(_: Write) {}
+//! fn send(_: SocketWrite) {}
 //!
 //! let mut machine = Connections::new([0]);
 //! machine.take(Input::Connect { address: "peer:80".to_owned() });
@@ -203,7 +203,7 @@ pub type ListenerId = u32;
 pub type ConnId = u64;
 
 /// Monotonic generation number of the connected engine process.
-pub type EngineGen = u64;
+pub type Launch = u64;
 
 /// Lifecycle state of one connection slot (`ConnStates` in `Connections.tla`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -228,7 +228,7 @@ pub enum ConnState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AcceptFlight {
     /// Engine generation that started this `Handler::accept` call.
-    pub generation: EngineGen,
+    pub generation: Launch,
     /// Offset in `rx_buf` at which this call began reading.
     pub off: usize,
     /// Unread bytes from `off` the handler already peeked when the call began (Linux
@@ -262,8 +262,8 @@ pub enum ConnectionError {
     /// Engine message carried a stale or mismatched generation.
     StaleGeneration {
         connection: ConnId,
-        expected: EngineGen,
-        found: EngineGen,
+        expected: Launch,
+        found: Launch,
     },
     /// `AcceptCommit` offset did not match the daemon's committed `rx_off`.
     AcceptOffsetMismatch {
@@ -319,27 +319,27 @@ pub enum ConnectionError {
 /// Every input that drives [`Connections`], matching the actions of `Connections.tla`.
 ///
 /// An input that answers an output is made only by consuming that output: a take's settlement by
-/// [`Grant::accepted`] or [`Grant::untaken`], a handler call's result by [`Call::need_more`] or
-/// [`Call::commit`], a socket write's progress by [`Write::wrote`] or [`Write::failed`], a failed
-/// exec by [`Handover::failed`], and the next image's adoption by [`Resumed::finished`]. The
+/// [`AcceptPermit::accepted`] or [`AcceptPermit::untaken`], a handler call's result by [`Call::need_more`] or
+/// [`Call::commit`], a socket write's progress by [`SocketWrite::wrote`] or [`SocketWrite::failed`], a failed
+/// exec by [`Handover::failed`], and the next image's adoption by [`CheckpointRestored::finished`]. The
 /// other inputs are what the OS backend and the engine observe (bytes read, a peer that closed,
 /// response bytes a handler returned, an engine that was lost or attached) and what the daemon
 /// asks (a take, an accept call, an exec), each checked against the machine's state.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Input {
     /// The OS backend asks to take one connection from listener `l`'s backlog (`Take(l)`): it
-    /// takes it only once the machine answers with a [`Grant`], which settles with the
+    /// takes it only once the machine answers with a [`AcceptPermit`], which settles with the
     /// connection's `Accept` or with `Untake` when it took none.
     Take { listener: ListenerId },
-    /// A granted take that took no connection (`Untake(l)`), from [`Grant::untaken`].
-    Untake(Grant),
+    /// A granted take that took no connection (`Untake(l)`), from [`AcceptPermit::untaken`].
+    Untake(AcceptPermit),
     /// The exec's first transition (`StopIntake`): no take is granted from here on, so a client
     /// that connects waits in its listener's backlog.
     StopIntake,
     /// An exec that did not happen gives the listeners back to this image (`ResumeIntake`).
     ResumeIntake,
     /// OS listener accepted an inbound connection under a granted take (`Accept(l, c)`), from
-    /// [`Grant::accepted`].
+    /// [`AcceptPermit::accepted`].
     Accept(Accepting),
     /// A package asks to dial `address`, which the daemon's egress allowlist admitted
     /// (`Connect`): the OS backend dials only once the machine answers with a [`Dial`], which
@@ -375,13 +375,13 @@ pub enum Input {
     /// (`HandlerRespond(c, b)`).
     Respond {
         connection: ConnId,
-        generation: EngineGen,
+        generation: Launch,
         bytes: Vec<u8>,
     },
-    /// OS socket wrote bytes from the front of a [`Write`] (`SocketWrite(c, k)`), from
-    /// [`Write::wrote`].
+    /// OS socket wrote bytes from the front of a [`SocketWrite`] (`SocketWrite(c, k)`), from
+    /// [`SocketWrite::wrote`].
     Written(Written),
-    /// OS socket write of a [`Write`] failed (`WriteError(c)`), from [`Write::failed`].
+    /// OS socket write of a [`SocketWrite`] failed (`WriteError(c)`), from [`SocketWrite::failed`].
     WriteError(WriteFailed),
     /// Connection closed by peer or handler (`CloseConn(c)`).
     Close {
@@ -390,8 +390,8 @@ pub enum Input {
     /// Daemon begins in-place `exec` handover (`DaemonExecStart`): answered by a [`Handover`].
     DaemonExecStart,
     /// New daemon image finishes adopting preserved descriptors and buffers (`DaemonExecFinish`),
-    /// from [`Resumed::finished`].
-    DaemonExecFinish(Resumed),
+    /// from [`CheckpointRestored::finished`].
+    DaemonExecFinish(CheckpointRestored),
     /// An exec whose handover began did not replace this image, which goes on with the machine
     /// it handed over (`DaemonExecCancel`), from [`Handover::failed`]; its intake stays stopped
     /// until `ResumeIntake`.
@@ -402,7 +402,7 @@ pub enum Input {
     RestartEngine,
 }
 
-/// A connection taken under a granted take; only [`Grant::accepted`] makes one.
+/// A connection taken under a granted take; only [`AcceptPermit::accepted`] makes one.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Accepting {
     listener: ListenerId,
@@ -419,18 +419,18 @@ pub struct Establishing {
 #[derive(Debug, PartialEq, Eq)]
 pub struct NeedMore {
     connection: ConnId,
-    generation: EngineGen,
+    generation: Launch,
 }
 
 /// A handler call that consumed `consumed` bytes; only [`Call::commit`] makes one.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Commit {
     connection: ConnId,
-    generation: EngineGen,
+    generation: Launch,
     consumed: usize,
 }
 
-/// Bytes a socket wrote from a [`Write`]; only [`Write::wrote`] makes one.
+/// Bytes a socket wrote from a [`SocketWrite`]; only [`SocketWrite::wrote`] makes one.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Written {
     connection: ConnId,
@@ -438,7 +438,7 @@ pub struct Written {
     count: usize,
 }
 
-/// A [`Write`] the socket failed; only [`Write::failed`] makes one.
+/// A [`SocketWrite`] the socket failed; only [`SocketWrite::failed`] makes one.
 #[derive(Debug, PartialEq, Eq)]
 pub struct WriteFailed {
     connection: ConnId,
@@ -448,9 +448,9 @@ pub struct WriteFailed {
 ///
 /// An output that permits an effect is a value only the machine constructs (its fields are
 /// private and it has no public constructor) and is not `Clone`: the OS backend takes a
-/// connection only under a [`Grant`], serves a socket only for an [`Accepted`] connection,
+/// connection only under a [`AcceptPermit`], serves a socket only for an [`Accepted`] connection,
 /// dials only for a [`Dial`], serves a dialed socket only for an [`Established`] connection, hands bytes to a handler only from a [`Call`], acts on consumed
-/// request bytes only for a [`Delivered`] commit, writes bytes only from a [`Write`], closes only
+/// request bytes only for a [`Delivered`] commit, writes bytes only from a [`SocketWrite`], closes only
 /// for a [`Close`], and hands the machine to a next image only under a [`Handover`]. Records
 /// (`Flushed`, `ExecFinished`, `ExecCancelled`, `EngineLost`, `EngineRestarted`, `Fault`) permit
 /// nothing.
@@ -458,7 +458,7 @@ pub struct WriteFailed {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Output {
     /// A take from a listener's backlog the machine granted.
-    Grant(Grant),
+    Grant(AcceptPermit),
     /// A listener accepted `connection`: the OS backend serves its socket.
     Accepted(Accepted),
     /// Asks the OS backend to dial an address.
@@ -471,7 +471,7 @@ pub enum Output {
     /// handler decided for them may take effect.
     Delivered(Delivered),
     /// Asks the OS backend to write bytes (starting at an offset in `tx_buf`) to a connection.
-    Write(Write),
+    Write(SocketWrite),
     /// C2 flush record: `bytes` at `offset` were written out to the OS socket.
     Flushed {
         connection: ConnId,
@@ -496,7 +496,7 @@ pub enum Output {
     },
     /// Replacement engine attached at generation `generation`.
     EngineRestarted {
-        generation: EngineGen,
+        generation: Launch,
     },
     /// Input was refused without mutating state.
     Fault(ConnectionError),
@@ -505,7 +505,7 @@ pub enum Output {
 /// A take of one connection from a listener's backlog; settling it consumes it.
 #[must_use]
 #[derive(Debug, PartialEq, Eq)]
-pub struct Grant {
+pub struct AcceptPermit {
     listener: ListenerId,
 }
 
@@ -540,7 +540,7 @@ pub struct Established {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Call {
     connection: ConnId,
-    generation: EngineGen,
+    generation: Launch,
     offset: usize,
     peek_off: usize,
     bytes: Vec<u8>,
@@ -556,10 +556,10 @@ pub struct Delivered {
 
 /// Bytes the OS backend writes to a connection's socket; reporting progress consumes it.
 ///
-/// Tracks an internal read cursor `pos` so repeated partial [`Write::wrote`] calls advance in
+/// Tracks an internal read cursor `pos` so repeated partial [`SocketWrite::wrote`] calls advance in
 /// O(1) without reallocating or copying the unwritten tail.
 #[must_use]
-pub struct Write {
+pub struct SocketWrite {
     connection: ConnId,
     offset: usize,
     pos: usize,
@@ -583,14 +583,14 @@ pub struct Handover {
 /// adoption consumes it.
 #[must_use]
 #[derive(Debug, PartialEq, Eq)]
-pub struct Resumed {
+pub struct CheckpointRestored {
     exec_count: u64,
 }
 
 // The specification views of the inputs and outputs whose fields only this module reaches: the
 // public specifications name them through these, so they read the same everywhere.
 
-impl Grant {
+impl AcceptPermit {
     pub closed spec fn spec_listener(&self) -> ListenerId {
         self.listener
     }
@@ -617,7 +617,7 @@ impl NeedMore {
         self.connection
     }
 
-    pub closed spec fn spec_generation(&self) -> EngineGen {
+    pub closed spec fn spec_generation(&self) -> Launch {
         self.generation
     }
 }
@@ -627,7 +627,7 @@ impl Commit {
         self.connection
     }
 
-    pub closed spec fn spec_generation(&self) -> EngineGen {
+    pub closed spec fn spec_generation(&self) -> Launch {
         self.generation
     }
 
@@ -656,7 +656,7 @@ impl WriteFailed {
     }
 }
 
-impl Resumed {
+impl CheckpointRestored {
     pub closed spec fn spec_exec_count(&self) -> u64 {
         self.exec_count
     }
@@ -668,7 +668,7 @@ impl Handover {
     }
 }
 
-impl Write {
+impl SocketWrite {
     pub closed spec fn spec_connection(&self) -> ConnId {
         self.connection
     }
@@ -684,7 +684,7 @@ impl Write {
 
 impl Output {
     pub closed spec fn spec_grant(listener: ListenerId) -> Output {
-        Output::Grant(Grant { listener })
+        Output::Grant(AcceptPermit { listener })
     }
 
     pub closed spec fn spec_accepted(listener: ListenerId, connection: ConnId) -> Output {
@@ -701,7 +701,7 @@ impl Output {
 
     pub closed spec fn spec_call(
         connection: ConnId,
-        generation: EngineGen,
+        generation: Launch,
         offset: usize,
         peek_off: usize,
         bytes: Vec<u8>,
@@ -714,7 +714,7 @@ impl Output {
     }
 
     pub closed spec fn spec_write(connection: ConnId, offset: usize, bytes: Vec<u8>) -> Output {
-        Output::Write(Write { connection, offset, pos: 0, bytes })
+        Output::Write(SocketWrite { connection, offset, pos: 0, bytes })
     }
 
     pub closed spec fn spec_close(connection: ConnId) -> Output {
@@ -896,7 +896,7 @@ pub struct Connections {
     dialing: u64,
 
     engine_alive: bool,
-    engine_gen: EngineGen,
+    engine_gen: Launch,
     loss_count: u64,
     accept_flight: Vec<(ConnId, AcceptFlight)>,
 
@@ -1011,7 +1011,7 @@ impl Connections {
         self.engine_alive
     }
 
-    pub closed spec fn spec_engine_gen(&self) -> EngineGen {
+    pub closed spec fn spec_engine_gen(&self) -> Launch {
         self.engine_gen
     }
 
@@ -1360,9 +1360,9 @@ impl Machine for Connections {
 // ConnectionsCheckpoint boundary (outside `verus!`, zero `external_body`)
 // ---------------------------------------------------------------------------
 
-impl fmt::Debug for Write {
+impl fmt::Debug for SocketWrite {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Write")
+        f.debug_struct("SocketWrite")
             .field("connection", &self.connection)
             .field("offset", &self.offset())
             .field("bytes", &self.bytes())
@@ -1370,7 +1370,7 @@ impl fmt::Debug for Write {
     }
 }
 
-impl PartialEq for Write {
+impl PartialEq for SocketWrite {
     fn eq(&self, other: &Self) -> bool {
         self.connection == other.connection
             && self.offset() == other.offset()
@@ -1378,7 +1378,7 @@ impl PartialEq for Write {
     }
 }
 
-impl Eq for Write {}
+impl Eq for SocketWrite {}
 
 impl fmt::Debug for Connections {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1602,7 +1602,7 @@ impl Connections {
     }
 }
 
-impl Grant {
+impl AcceptPermit {
     /// The listener whose backlog the take is from.
     pub fn listener(&self) -> ListenerId {
         self.listener
@@ -1661,7 +1661,7 @@ impl Call {
     }
 
     /// The engine generation the call runs under.
-    pub fn generation(&self) -> EngineGen {
+    pub fn generation(&self) -> Launch {
         self.generation
     }
 
@@ -1719,7 +1719,7 @@ impl Delivered {
     }
 }
 
-impl Write {
+impl SocketWrite {
     pub fn connection(&self) -> ConnId {
         self.connection
     }
@@ -1736,7 +1736,7 @@ impl Write {
     /// The socket wrote the first `count` bytes of this write (`count <= self.bytes().len()`):
     /// the report of them, and the write of the bytes it left, if any, advancing the cursor in
     /// O(1) without reallocating.
-    pub fn wrote(mut self, count: usize) -> (Input, Option<Write>) {
+    pub fn wrote(mut self, count: usize) -> (Input, Option<SocketWrite>) {
         let remaining = self.bytes.len() - self.pos;
         assert!(
             count <= remaining,
@@ -1780,7 +1780,7 @@ impl Handover {
     }
 }
 
-impl Resumed {
+impl CheckpointRestored {
     /// The exec this machine was handed over by.
     pub fn exec_count(&self) -> u64 {
         self.exec_count
@@ -1815,7 +1815,7 @@ impl NeedMore {
         self.connection
     }
 
-    pub fn generation(&self) -> EngineGen {
+    pub fn generation(&self) -> Launch {
         self.generation
     }
 }
@@ -1825,7 +1825,7 @@ impl Commit {
         self.connection
     }
 
-    pub fn generation(&self) -> EngineGen {
+    pub fn generation(&self) -> Launch {
         self.generation
     }
 

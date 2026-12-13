@@ -13,7 +13,7 @@ fn adopt_serving(u: &mut Updater) {
         records: vec![(
             1,
             EpochRecord {
-                status: EpochStatus::Serving,
+                status: EpochRecordState::Serving,
                 modules: "base".to_owned(),
                 previous: None,
                 generation: Some(1),
@@ -40,7 +40,7 @@ fn gen_spec() -> UpdateConfig {
                 0,
                 4,
                 4,
-                vec![Scope {
+                vec![WorkerId {
                     group: "model".to_owned(),
                     rank: 0,
                 }],
@@ -52,7 +52,7 @@ fn gen_spec() -> UpdateConfig {
                 1,
                 5,
                 5,
-                vec![Scope {
+                vec![WorkerId {
                     group: "model".to_owned(),
                     rank: 1,
                 }],
@@ -133,7 +133,7 @@ fn generation_update_commits_on_tick_and_replays_deterministically() {
     }
     assert_eq!(u.stage_of(1), Some(Stage::Committed));
     assert_eq!(u.epochs()[&1].modules, "next");
-    assert_eq!(u.epochs()[&1].status, EpochStatus::Serving);
+    assert_eq!(u.epochs()[&1].status, EpochRecordState::Serving);
 
     let mut replay_u = Updater::new();
     adopt_serving(&mut replay_u);
@@ -818,7 +818,7 @@ fn a_program_update_commits_once_every_replica_takes_the_program() {
     assert!(others.contains(&Output::EpochRecorded {
         epoch: 1,
         record: EpochRecord {
-            status: EpochStatus::Trial,
+            status: EpochRecordState::Trial,
             modules: "next".to_owned(),
             previous: Some("base".to_owned()),
             generation: Some(1),
@@ -839,7 +839,7 @@ fn a_program_update_commits_once_every_replica_takes_the_program() {
     assert!(outputs.contains(&Output::EpochRecorded {
         epoch: 1,
         record: EpochRecord {
-            status: EpochStatus::Serving,
+            status: EpochRecordState::Serving,
             modules: "next".to_owned(),
             previous: None,
             generation: Some(1),
@@ -890,7 +890,7 @@ fn a_replica_that_does_not_take_the_program_rolls_every_replica_back() {
     assert!(outputs.contains(&Output::EpochRecorded {
         epoch: 1,
         record: EpochRecord {
-            status: EpochStatus::Serving,
+            status: EpochRecordState::Serving,
             modules: "base".to_owned(),
             previous: None,
             generation: Some(1),
@@ -1218,7 +1218,7 @@ fn a_recovery_commits_once_every_replica_started_and_every_host_published() {
     assert!(others.contains(&Output::EpochRecorded {
         epoch: 2,
         record: EpochRecord {
-            status: EpochStatus::Preparing,
+            status: EpochRecordState::Preparing,
             modules: "next".to_owned(),
             previous: None,
             generation: None,
@@ -1266,7 +1266,7 @@ fn a_recovery_commits_once_every_replica_started_and_every_host_published() {
     assert!(others.contains(&Output::EpochRecorded {
         epoch: 2,
         record: EpochRecord {
-            status: EpochStatus::Serving,
+            status: EpochRecordState::Serving,
             modules: "next".to_owned(),
             previous: None,
             generation: None,
@@ -1279,7 +1279,7 @@ fn a_recovery_commits_once_every_replica_started_and_every_host_published() {
     }));
     assert_eq!(publications.len(), 2);
     assert_eq!(u.stage_of(3), Some(Stage::Committed));
-    assert_eq!(u.epochs()[&2].status, EpochStatus::Serving);
+    assert_eq!(u.epochs()[&2].status, EpochRecordState::Serving);
 
     let mut publications = publications.into_iter();
     let published = publications.next().expect("two publications");
@@ -1344,7 +1344,7 @@ fn a_failed_start_is_the_recoverys_failure() {
     assert!(others.contains(&Output::EpochRecorded {
         epoch: 2,
         record: EpochRecord {
-            status: EpochStatus::Released,
+            status: EpochRecordState::Released,
             modules: "next".to_owned(),
             previous: None,
             generation: None,
@@ -1433,7 +1433,7 @@ fn epoch_spec(number: u64, target_epoch: u64, share: u32, relaunch: bool) -> Upd
             0,
             4,
             4,
-            vec![Scope {
+            vec![WorkerId {
                 group: "model".to_owned(),
                 rank: 0,
             }],
@@ -1449,7 +1449,7 @@ fn epoch_spec(number: u64, target_epoch: u64, share: u32, relaunch: bool) -> Upd
                 0,
                 10,
                 10,
-                vec![Scope {
+                vec![WorkerId {
                     group: "model".to_owned(),
                     rank: 0,
                 }],
@@ -1568,7 +1568,7 @@ fn epoch_to_trial(u: &mut Updater, spec: UpdateConfig) {
         let _ = drain(u);
     }
     assert_eq!(u.in_flight().map(|(_, s)| s), Some(Stage::Trial));
-    assert_eq!(u.epochs()[&target_epoch].status, EpochStatus::Trial);
+    assert_eq!(u.epochs()[&target_epoch].status, EpochRecordState::Trial);
 }
 
 /// A failed revocation during epoch rollback must not livelock: the updater retains the unproven
@@ -1709,7 +1709,7 @@ fn serving_node() -> Node {
         0,
         4,
         4,
-        vec![Scope {
+        vec![WorkerId {
             group: "model".to_owned(),
             rank: 0,
         }],
@@ -2356,7 +2356,7 @@ fn rollback_during_epoch_switching_takes_effect_immediately_and_promotes_undrain
         )),
         "undrained previous engine must be promoted immediately on switch rollback: {outputs:?}"
     );
-    assert_eq!(u.epochs()[&2].status, EpochStatus::Released);
+    assert_eq!(u.epochs()[&2].status, EpochRecordState::Released);
 
     // Previous engine resumes Serving directly (no Drained ever arrived) -> target drains and
     // stops -> rollback settles cleanly.
@@ -2777,7 +2777,7 @@ fn epoch_rollback_lends_only_on_trusted_failure_kinds() {
             0,
             11,
             11,
-            vec![Scope {
+            vec![WorkerId {
                 group: "model".to_owned(),
                 rank: 0,
             }],
@@ -3169,7 +3169,7 @@ fn rollback_stops_early_handed_back_and_drained_targets_and_grows_previous_befor
                 0,
                 4,
                 4,
-                vec![Scope {
+                vec![WorkerId {
                     group: "model".to_owned(),
                     rank: 0,
                 }],
@@ -3181,7 +3181,7 @@ fn rollback_stops_early_handed_back_and_drained_targets_and_grows_previous_befor
                 1,
                 5,
                 4,
-                vec![Scope {
+                vec![WorkerId {
                     group: "model".to_owned(),
                     rank: 1,
                 }],
@@ -3199,7 +3199,7 @@ fn rollback_stops_early_handed_back_and_drained_targets_and_grows_previous_befor
                     0,
                     10,
                     10,
-                    vec![Scope {
+                    vec![WorkerId {
                         group: "model-0".to_owned(),
                         rank: 0,
                     }],
@@ -3211,7 +3211,7 @@ fn rollback_stops_early_handed_back_and_drained_targets_and_grows_previous_befor
                     0,
                     11,
                     11,
-                    vec![Scope {
+                    vec![WorkerId {
                         group: "model-1".to_owned(),
                         rank: 0,
                     }],
@@ -3223,7 +3223,7 @@ fn rollback_stops_early_handed_back_and_drained_targets_and_grows_previous_befor
                     0,
                     12,
                     12,
-                    vec![Scope {
+                    vec![WorkerId {
                         group: "model-2".to_owned(),
                         rank: 0,
                     }],
@@ -3235,7 +3235,7 @@ fn rollback_stops_early_handed_back_and_drained_targets_and_grows_previous_befor
                     0,
                     13,
                     13,
-                    vec![Scope {
+                    vec![WorkerId {
                         group: "model-3".to_owned(),
                         rank: 0,
                     }],
@@ -3574,7 +3574,7 @@ fn rollback_early_stop_unproven_still_stops_and_revokes_at_claims() {
             0,
             11,
             11,
-            vec![Scope {
+            vec![WorkerId {
                 group: "model-1".to_owned(),
                 rank: 0,
             }],
@@ -3706,7 +3706,7 @@ fn rollback_ignores_handed_back_and_drained_for_staying_target() {
                 0,
                 4,
                 4,
-                vec![Scope {
+                vec![WorkerId {
                     group: "model-0".to_owned(),
                     rank: 0,
                 }],
@@ -3718,7 +3718,7 @@ fn rollback_ignores_handed_back_and_drained_for_staying_target() {
                 0,
                 5,
                 5,
-                vec![Scope {
+                vec![WorkerId {
                     group: "model-1".to_owned(),
                     rank: 0,
                 }],
@@ -3736,7 +3736,7 @@ fn rollback_ignores_handed_back_and_drained_for_staying_target() {
                     0,
                     10,
                     10,
-                    vec![Scope {
+                    vec![WorkerId {
                         group: "model-0".to_owned(),
                         rank: 0,
                     }],
@@ -3748,7 +3748,7 @@ fn rollback_ignores_handed_back_and_drained_for_staying_target() {
                     0,
                     11,
                     11,
-                    vec![Scope {
+                    vec![WorkerId {
                         group: "model-1".to_owned(),
                         rank: 0,
                     }],
