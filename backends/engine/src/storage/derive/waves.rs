@@ -318,7 +318,8 @@ pub(super) fn unpack_small_blob(
 }
 
 /// What the server holds of the local sources `spans` read, for a refused derivation's error:
-/// whether each is listed, read-only, and retained by this rank's epoch.
+/// an O(1)-bounded summary of how many sources are listed or missing and the first affected
+/// source, so a wave spanning hundreds of tensors or retainers never overflows the control frame.
 pub(super) fn held(store: &WeightStore, spans: &[Span]) -> String {
     let listing = store
         .client()
@@ -330,28 +331,104 @@ pub(super) fn held(store: &WeightStore, spans: &[Span]) -> String {
             _ => None,
         })
         .collect();
-    let held: Vec<String> = sources
+    match &listing {
+        Ok(listing) => summarize_held(&sources, Ok(listing)),
+        Err(error) => summarize_held(&sources, Err(&error.to_string())),
+    }
+}
+
+/// Formats an O(1)-bounded summary of the Storage Server listing for `sources`, logging full
+/// per-source details locally while keeping the error string size independent of source and
+/// retainer counts.
+pub(super) fn summarize_held(
+    sources: &BTreeSet<(Key, Location)>,
+    listing: std::result::Result<&storage::protocol::Listing, &str>,
+) -> String {
+    if sources.is_empty() {
+        return "0 sources".to_owned();
+    }
+    let listing = match listing {
+        Ok(listing) => listing,
+        Err(error) => {
+            tracing::warn!(
+                sources = sources.len(),
+                error,
+                "failed to list refused derivation sources"
+            );
+            return format!(
+                "{} sources (listing sources failed: {error})",
+                sources.len()
+            );
+        }
+    };
+    let by_loc: HashMap<(Key, Location), &storage::protocol::TensorListing> = listing
+        .tensors
         .iter()
-        .map(|(key, at)| match &listing {
-            Ok(listing) => {
-                let found = listing
-                    .tensors
-                    .iter()
-                    .find(|tensor| tensor.key == *key && tensor.location == *at);
-                match found {
-                    Some(tensor) => format!(
-                        "{} at {at:?}: {:?}, retained by {:?}",
-                        key.hex(),
-                        tensor.access,
-                        tensor.retainers
-                    ),
-                    None => format!("{} at {at:?}: not listed", key.hex()),
-                }
-            }
-            Err(error) => format!("{} at {at:?}: {error}", key.hex()),
-        })
+        .map(|tensor| ((tensor.key, tensor.location), tensor))
         .collect();
-    held.join("; ")
+    let mut listed = 0usize;
+    let mut unlisted = 0usize;
+    let mut first_missing: Option<(Key, Location)> = None;
+    let mut first_listed: Option<(Key, Location, &storage::protocol::TensorListing)> = None;
+    for &(key, at) in sources {
+        match by_loc.get(&(key, at)) {
+            Some(&tensor) => {
+                listed += 1;
+                if first_listed.is_none() {
+                    first_listed = Some((key, at, tensor));
+                }
+                tracing::debug!(
+                    key = %key.hex(),
+                    at = ?at,
+                    access = ?tensor.access,
+                    retainers = tensor.retainers.len(),
+                    "refused derivation source status"
+                );
+            }
+            None => {
+                unlisted += 1;
+                if first_missing.is_none() {
+                    first_missing = Some((key, at));
+                }
+                tracing::debug!(
+                    key = %key.hex(),
+                    at = ?at,
+                    "refused derivation source not listed"
+                );
+            }
+        }
+    }
+    tracing::warn!(
+        total = sources.len(),
+        listed,
+        unlisted,
+        "refused derivation local source summary"
+    );
+    if let Some((key, at)) = first_missing {
+        format!(
+            "{} sources ({listed} listed, {unlisted} not listed; first missing is {} at {at:?})",
+            sources.len(),
+            key.hex()
+        )
+    } else if let Some((key, at, tensor)) = first_listed {
+        match tensor.retainers.first() {
+            Some(retainer) => format!(
+                "{} sources ({listed} listed; first is {} at {at:?}: {:?}, {} retainer(s), first {retainer:?})",
+                sources.len(),
+                key.hex(),
+                tensor.access,
+                tensor.retainers.len()
+            ),
+            None => format!(
+                "{} sources ({listed} listed; first is {} at {at:?}: {:?}, 0 retainers)",
+                sources.len(),
+                key.hex(),
+                tensor.access
+            ),
+        }
+    } else {
+        "0 sources".to_owned()
+    }
 }
 
 /// Computes the exact peak 16-byte-aligned staging byte capacity required by any single wave of

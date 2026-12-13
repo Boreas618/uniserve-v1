@@ -726,7 +726,13 @@ impl Scheduler {
             tier: TierState::new(hosted),
             handoff: HandoffState::new(opened.transports.clone(), opened.session),
             obs: Observability::new(output, published, store, probing),
-            lifecycle: LifecycleState::default(),
+            lifecycle: LifecycleState {
+                states_admission: layout
+                    .versions()
+                    .and_then(|offered| opened.agreed_version(offered))
+                    .is_some_and(|agreed| agreed >= runtime::ADMISSION),
+                ..LifecycleState::default()
+            },
             groups: workers,
             serving,
             ledger: cost::Ledger::default(),

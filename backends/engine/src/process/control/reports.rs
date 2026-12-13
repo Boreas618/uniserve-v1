@@ -746,6 +746,7 @@ impl EpochLoop {
         if !hold.held {
             if let Some(sanitizer) = &self.sanitizer.handle {
                 sanitizer.release_hold();
+                self.grow_after_hold();
             } else {
                 self.spawn_sanitizer();
             }
@@ -755,12 +756,15 @@ impl EpochLoop {
         let Some(sanitizer) = self.sanitizer.handle.clone() else {
             return self.operated(front, id, Ok(None));
         };
+        // The reference is published by the serving epoch itself, whose own KV cache gives the
+        // room a raise of the publishing session lacks.
+        let room = crate::process::updates::sanitizer_room(self.jobs.control());
         self.dispatch(OperatedJob::new(
             Lane::Detached("work"),
             front,
             id,
             move |_| {
-                sanitizer.hold(replay_batches);
+                sanitizer.hold(replay_batches, Some(room));
                 Ok(None)
             },
         ));

@@ -20,7 +20,8 @@ use crate::process::sanitizer;
 /// verifies through the member the peer holds. Returns what of the generation went unverified,
 /// with the reason: the whole generation for an engine that runs no sandbox (its weights are no
 /// checkpoint's, or it computes on no device), which the `Prepared` report states, and the opens
-/// of a model the sandbox took to verify it.
+/// of a model the sandbox took to verify it. The sandbox takes the room a refused raise of its
+/// storage lacks from the serving epoch's own KV cache through `room`.
 ///
 /// # Errors
 ///
@@ -30,7 +31,10 @@ use crate::process::sanitizer;
 pub(super) fn verify(
     verifier: &Verifier,
     (generation, options): (u64, Option<&generation::Options>),
-    replay_batches: Vec<proto::replay::ReplayBatch>,
+    (replay_batches, room): (
+        Vec<proto::replay::ReplayBatch>,
+        Option<crate::storage::client::RoomMaker>,
+    ),
     (serving, config): (&proto::config::GraphOptions, &proto::config::EngineConfig),
     (probing, store, egress): (
         Option<&crate::probes::Probing>,
@@ -61,7 +65,7 @@ pub(super) fn verify(
             ..Verification::default()
         });
     }
-    let outcome = sanitizer.verify(generation, options.stated.clone(), replay_batches)?;
+    let outcome = sanitizer.verify(generation, options.stated.clone(), replay_batches, room)?;
     let metrics = &outcome.metrics;
     let (worst_step, step_difference) = metrics
         .worst_step

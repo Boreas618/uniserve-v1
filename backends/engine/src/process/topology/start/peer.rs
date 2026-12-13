@@ -276,6 +276,11 @@ pub(super) fn start_peer(
     // A sanitizer on this host whose session the scheduler node takes no part in asks it, over
     // this link, for the slots of its steps on the route that drives these ranks.
     crate::process::control::host::publish_slot_asks(upstream.slot_asks());
+    // The member this host holds of the scheduler node's sanitizer takes the room its storage
+    // lacks from the epoch's KV cache, whose segments only the scheduler node releases: it asks
+    // over this link.
+    let room_asks = upstream.room_asks();
+    sanitizer_member.take_room_through(Arc::new(move |needed| room_asks.ask(needed)));
 
     let peer_hosts = hosts.clone();
     let session: Box<dyn FnOnce() -> Result<()> + Send> = Box::new(move || hosts.close());

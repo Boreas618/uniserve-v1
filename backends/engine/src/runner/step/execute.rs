@@ -1634,6 +1634,14 @@ pub(crate) struct ShadowProfile {
     pub(crate) peak: u64,
     /// The bytes of host values one step copies (`Graphs::input_peak`).
     pub(crate) inputs: u64,
+    /// The bytes of input tensors laid out at the start of the activation region for these
+    /// buckets (`Layout::bytes`).
+    pub(crate) inputs_bytes: u64,
+    /// Exact extra device bytes the candidate's shape allocates beside its activation region
+    /// (widened bans/future/content and any spare recurrent step pages).
+    pub(crate) shape_bytes: u64,
+    /// Spare recurrent step-page bytes included in `shape_bytes` when reusing the golden arena.
+    pub(crate) shape_pages: u64,
 }
 
 impl ModelRunner {
@@ -1818,6 +1826,51 @@ impl ModelRunner {
         Ok(())
     }
 
+    /// Builds a shadow runner computing `model` over `buckets`: reuses the serving shape when
+    /// every bucket already lies in `self.active.buckets` and no alternate cache is supplied, or
+    /// shapes a full [`Form`] (buckets, input layout, widened slots/content, and recurrent
+    /// `shape_state` over `alt_cache` or with spare step pages on `device`) when `buckets` carry a
+    /// different step structure such as another speculative stride.
+    fn shadow_shape(
+        &self,
+        model: &Arc<crate::package::PackageModel>,
+        buckets: &[Bucket],
+        (background, device): (&platform::Background, bool),
+        alt_cache: Option<&crate::storage::pool::KvStorage>,
+        graphs: impl FnOnce(u64) -> Result<Graphs>,
+    ) -> Result<Box<Self>> {
+        let same_buckets = alt_cache.is_none()
+            && buckets
+                .iter()
+                .all(|bucket| self.active.buckets.iter().any(|active| active == bucket));
+        if same_buckets {
+            return self.remodeled(model, graphs(self.active.graphs.inputs_bytes())?);
+        }
+        let shape = self.shape_buckets(
+            (
+                Buckets::new(buckets.to_vec()),
+                self.active.config.candidates,
+            ),
+            model,
+            (background, device),
+            None,
+            alt_cache,
+            graphs,
+        )?;
+        let mut instance = self.instance(shape);
+        if let Some(cache) = alt_cache {
+            let mut contexts = Vec::new();
+            for (class, _) in cache.layout().appended() {
+                contexts.push(cache.blocks(class)?);
+            }
+            let extent = cache.extent();
+            instance.active.graphs.lend_arena(extent.clone());
+            instance.cache = contexts;
+            instance.extent = extent;
+        }
+        Ok(Box::new(instance))
+    }
+
     /// Profiles `model`, a candidate generation's, over this runner's slot state, cache,
     /// communicators and expert union, under `kernels`: every bucket of `buckets` as a probe step
     /// computes it ([`ModelRunner::shadow_forward`]), over graphs that hold no device.
@@ -1833,11 +1886,17 @@ impl ModelRunner {
         buckets: &[Bucket],
         width: u32,
     ) -> Result<ShadowProfile> {
-        let graphs = self
-            .active
-            .graphs
-            .measuring(Arc::clone(kernels), self.active.graphs.inputs_bytes())?;
-        let mut profiled = self.remodeled(model, graphs)?;
+        let mut profiled = self.shadow_shape(
+            model,
+            buckets,
+            (background, false),
+            None,
+            |inputs_bytes| {
+                self.active
+                    .graphs
+                    .measuring(Arc::clone(kernels), inputs_bytes)
+            },
+        )?;
         let distributed = model.keeps_distributions();
         profiled.active.slots = match profiled.active.slots.holds_less(width, distributed) {
             true => profiled
@@ -1846,6 +1905,14 @@ impl ModelRunner {
                 .with_future(background, width, distributed)?,
             false => profiled.active.slots.keeping(distributed),
         };
+        let inputs_bytes = profiled.active.graphs.inputs_bytes();
+        let (storage, private) = self.shape_bytes(&profiled.active)?;
+        let shape_pages = profiled
+            .active
+            .state
+            .as_ref()
+            .map_or(0, |state| state.pages());
+        let shape_bytes = storage.max(shape_pages.saturating_add(private));
         let graphs = Forward::graphs(profiled.as_ref());
         let profiled_result = buckets.iter().try_for_each(|bucket| {
             graphs
@@ -1862,6 +1929,9 @@ impl ModelRunner {
             keys: graphs.keys(),
             peak: graphs.peak(),
             inputs: graphs.input_peak(),
+            inputs_bytes,
+            shape_bytes,
+            shape_pages,
         })
     }
 
@@ -1877,11 +1947,17 @@ impl ModelRunner {
         buckets: &[Bucket],
         width: u32,
     ) -> Result<(std::collections::HashMap<Bucket, u64>, u64)> {
-        let graphs = self
-            .active
-            .graphs
-            .measuring_workspaces(Arc::clone(kernels), self.active.graphs.inputs_bytes())?;
-        let mut profiled = self.remodeled(model, graphs)?;
+        let mut profiled = self.shadow_shape(
+            model,
+            buckets,
+            (background, false),
+            None,
+            |inputs_bytes| {
+                self.active
+                    .graphs
+                    .measuring_workspaces(Arc::clone(kernels), inputs_bytes)
+            },
+        )?;
         let distributed = model.keeps_distributions();
         profiled.active.slots = match profiled.active.slots.holds_less(width, distributed) {
             true => profiled
@@ -1918,28 +1994,34 @@ impl ModelRunner {
     pub(crate) fn remodel_shadow(
         &self,
         background: &platform::Background,
-        model: &Arc<crate::package::PackageModel>,
-        kernels: Arc<ops::Generation>,
+        (model, kernels): (&Arc<crate::package::PackageModel>, Arc<ops::Generation>),
+        (buckets, alt_cache): (&[Bucket], Option<&crate::storage::pool::KvStorage>),
         (region, values): (Option<platform::Lease>, u64),
         profiles: &Profiles,
         width: u32,
     ) -> Result<Box<Self>> {
-        let graphs = self.active.graphs.over(
-            background,
-            kernels,
-            region,
-            self.active.graphs.inputs_bytes(),
-            (values, 0, profiles.state()),
+        let mut runner = self.shadow_shape(
+            model,
+            buckets,
+            (background, true),
+            alt_cache,
+            |inputs_bytes| {
+                let graphs = self.active.graphs.over(
+                    background,
+                    kernels,
+                    region,
+                    inputs_bytes,
+                    (values, 0, profiles.state()),
+                )?;
+                graphs.adopt_profiles(profiles);
+                Ok(graphs)
+            },
         )?;
-        graphs.adopt_profiles(profiles);
-        let mut runner = self.remodeled(model, graphs)?;
         // A remodeled instance reads the slot state and writes none of it from the host; the
         // candidate starts its own probe slots, so it holds the means to. When the candidate
         // speculates over more drafts than the serving slots hold, widen its future/parents tables.
-        let slots = self
-            .active
-            .slots
-            .with_rows(background, self.active.slots.rows())?;
+        let rows = (runner.active.layout.logits() as u32).max(self.active.slots.rows());
+        let slots = self.active.slots.with_rows(background, rows)?;
         let distributed = model.keeps_distributions();
         runner.active.slots = match slots.holds_less(width, distributed) {
             true => slots.with_future(background, width, distributed)?,

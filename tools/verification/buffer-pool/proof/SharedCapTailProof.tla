@@ -81,7 +81,8 @@ LEMMA ActivePeerCapProps ==
   <1>4. ActivePeerCap(s) \in 0..MaxUnits BY <1>1, <1>3
   <1>5. \A p \in open : TrueActiveWriter(s, p) => ActivePeerCap(s) <= mapped[p]
     <2> SUFFICES ASSUME NEW p \in open, TrueActiveWriter(s, p) PROVE ActivePeerCap(s) <= mapped[p] OBVIOUS
-    <2>1. ImplActiveWriter(s, p) BY TrueActiveWriter(s, p) DEF TrueActiveWriter, ImplActiveWriter
+    <2>0. ~On("AdmittingIdlePeerUncapped") BY CapTailAssumptions DEF Design, On
+    <2>1. ImplActiveWriter(s, p) BY <2>0, TrueActiveWriter(s, p) DEF TrueActiveWriter, ImplActiveWriter, Passive
     <2>2. mapped[p] \in caps BY <2>1
     <2> QED BY <1>3, <2>2
   <1> QED BY <1>4, <1>5
@@ -187,9 +188,9 @@ LEMMA NextInv == IndInv /\ [Next]_vars => IndInv'
   <1>5. CASE \E s \in Sessions : ReturnLent(s)
     BY <1>5, IndInv, CapTailAssumptions
       DEF ReturnLent, IndInv, TypeOK, Safety, ActiveWriterCapExact, TailReclaimSafe, Sizes
-  <1>6. CASE \E s \in Sessions : CommitTrial(s)
+  <1>6. CASE \E s \in Sessions : AttachOwner(s)
     BY <1>6, IndInv, CapTailAssumptions
-      DEF CommitTrial, IndInv, TypeOK, Safety, ActiveWriterCapExact, TailReclaimSafe, Sizes
+      DEF AttachOwner, IndInv, TypeOK, Safety, ActiveWriterCapExact, TailReclaimSafe, Sizes
   <1>7. CASE \E s \in Sessions : CloseSession(s)
     BY <1>7, IndInv, CapTailAssumptions
       DEF CloseSession, IndInv, TypeOK, Safety, ActiveWriterCapExact, TailReclaimSafe, Sizes
@@ -199,7 +200,13 @@ LEMMA NextInv == IndInv /\ [Next]_vars => IndInv'
     BY <1>9, IndInv, TailReclaimRoStep
   <1>10. CASE \E t \in 0..MaxUnits : TailReclaimRw(t)
     BY <1>10, IndInv, TailReclaimRwStep
-  <1> QED BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10 DEF Next
+  <1>11. CASE \E s \in Sessions : CloseAdmission(s)
+    BY <1>11, IndInv, CapTailAssumptions
+      DEF CloseAdmission, IndInv, TypeOK, Safety, ActiveWriterCapExact, TailReclaimSafe, Sizes
+  <1>12. CASE \E s \in Sessions : DetachOwner(s)
+    BY <1>12, IndInv, CapTailAssumptions
+      DEF DetachOwner, IndInv, TypeOK, Safety, ActiveWriterCapExact, TailReclaimSafe, Sizes
+  <1> QED BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12 DEF Next
 
 THEOREM SpecSafety == Spec => []Safety
   <1>1. Spec => []IndInv BY InitInv, NextInv, PTL DEF Spec

@@ -90,6 +90,11 @@ pub(super) struct SanitizerSpec {
     pub(super) batches: Vec<ReplayBatch>,
     /// Effective token budget (`sanitizer_config.replay_tokens`).
     pub(super) replay_tokens: usize,
+    /// Makes room in the serving epoch's own KV cache for a raise of the session's storage the
+    /// Storage Server refused for want of room: for a session that verifies a generation of the
+    /// serving epoch or publishes its reference, whose room no older epoch holds. `None` for an
+    /// epoch update's target, whose older epochs the Storage Server reclaims from by itself.
+    pub(super) room: Option<crate::storage::client::RoomMaker>,
     /// Pre-resolved `(Environment, Toolchain)` fallback when the process compiler is absent.
     pub(super) pre_resolved_env: Option<(builder::Environment, builder::Toolchain)>,
 }
@@ -126,6 +131,10 @@ pub(crate) struct MemberStart {
     pub golden: Box<GraphOptions>,
     pub batches: Vec<ReplayBatch>,
     pub replay_tokens: usize,
+    /// Whether this sanitizer session takes room it lacks from its own epoch's KV cache (true for
+    /// a serving epoch's generation verify or reference publish, false for a starting epoch's
+    /// succession check whose Storage Server reclaims from the predecessor instead).
+    pub own_room: bool,
 }
 
 /// Starts and ends multi-host sanitizer members on peer hosts.
@@ -399,8 +408,13 @@ impl Sanitizer {
     /// non-`Publish` run (`Verify` or `Succeed`), publishes Gen 0 `GoldenRef` once on
     /// `replay_batches` if the epoch has not published one (an earlier update of the epoch did
     /// otherwise, and nothing is computed), transitions [`SanitizerMachine`] into `Held`, and
-    /// cancels/drains any other active run immediately.
-    pub(crate) fn hold(self: &Arc<Self>, replay_batches: Vec<ReplayBatch>) {
+    /// cancels/drains any other active run immediately. `room` makes room in the serving epoch's
+    /// own KV cache for what the publishing session lacks ([`SanitizerSpec::room`]).
+    pub(crate) fn hold(
+        self: &Arc<Self>,
+        replay_batches: Vec<ReplayBatch>,
+        room: Option<crate::storage::client::RoomMaker>,
+    ) {
         struct HoldCancelGuard<'a>(&'a Sanitizer);
         impl Drop for HoldCancelGuard<'_> {
             fn drop(&mut self) {
@@ -432,7 +446,7 @@ impl Sanitizer {
 
         if !replay_batches.is_empty()
             && !self.has_published()
-            && let Err(error) = self.publish_reference(replay_batches)
+            && let Err(error) = self.publish_reference(replay_batches, room)
         {
             tracing::warn!(
                 error = %format!("{error:#}"),
@@ -484,7 +498,12 @@ impl Sanitizer {
 
     /// Builds an in-memory [`SanitizerSpec`] carrying the parent engine's already-loaded module
     /// keys and pre-resolved compiler environment.
-    fn build_spec(&self, settings: &SanitizerConfig, batches: Vec<ReplayBatch>) -> SanitizerSpec {
+    fn build_spec(
+        &self,
+        settings: &SanitizerConfig,
+        batches: Vec<ReplayBatch>,
+        room: Option<crate::storage::client::RoomMaker>,
+    ) -> SanitizerSpec {
         let mut launch = service::lock(&self.launch).clone();
         merge_loaded_module_keys(&mut launch);
         SanitizerSpec {
@@ -494,6 +513,7 @@ impl Sanitizer {
             role: Role::Alone,
             batches,
             replay_tokens: settings.replay_tokens.get(),
+            room,
             pre_resolved_env: crate::modules::kernels::resolved_environment(),
         }
     }
@@ -624,7 +644,11 @@ impl Sanitizer {
     /// Runs an on-demand Gen 0 `GoldenRef` publish pass on real `ReplayBuffer` batches (followed
     /// immediately by orderly in-process teardown) if this epoch has not yet published a reference
     /// for cross-epoch comparison. No-op in `< 1 us` if already published.
-    pub(crate) fn publish_reference(self: &Arc<Self>, batches: Vec<ReplayBatch>) -> Result<()> {
+    pub(crate) fn publish_reference(
+        self: &Arc<Self>,
+        batches: Vec<ReplayBatch>,
+        room: Option<crate::storage::client::RoomMaker>,
+    ) -> Result<()> {
         if self.has_published() || batches.is_empty() {
             return Ok(());
         }
@@ -646,7 +670,7 @@ impl Sanitizer {
             }
         }
         self.acquire_run(RunKind::Publish, 0)?;
-        let spec = self.build_spec(&settings, batches);
+        let spec = self.build_spec(&settings, batches, room);
         let timeout = settings.timeout;
         let worker = match self.launch_and_ready(spec, timeout, None) {
             Ok(worker) => worker,
@@ -678,12 +702,14 @@ impl Sanitizer {
     /// Uses Tier 1 cryptographic option/source digest skip when the candidate is identical to an
     /// already-verified generation in this epoch, and otherwise runs full in-process least-priority
     /// graphed `NumericGate` verification bounded strictly by `sanitizer_config.timeout` +
-    /// [`CancelSignal`].
+    /// [`CancelSignal`]. `room` makes room in the serving epoch's own KV cache for what the
+    /// session lacks ([`SanitizerSpec::room`]).
     pub(crate) fn verify(
         self: &Arc<Self>,
         generation: u64,
         stated: GraphOptions,
         batches: Vec<ReplayBatch>,
+        room: Option<crate::storage::client::RoomMaker>,
     ) -> Result<VerifyOutcome> {
         let settings = self.settings();
         if !settings.enabled {
@@ -773,7 +799,7 @@ impl Sanitizer {
         // The verification runs in a session of its own. The candidate's own storage is reserved
         // at its exact size beside the replay content; a reservation the Storage Server refuses
         // fails the verification with the bytes asked and what the GPU lacked.
-        let spec = self.build_spec(&settings, batches);
+        let spec = self.build_spec(&settings, batches, room);
         let worker = match self.launch_and_ready(spec, timeout, Some(generation)) {
             Ok(worker) => worker,
             Err(error) => {
@@ -944,7 +970,8 @@ impl Sanitizer {
             )));
         }
 
-        let spec = self.build_spec(&settings, batches);
+        // The target is a newer epoch: the Storage Server reclaims its room from the older ones.
+        let spec = self.build_spec(&settings, batches, None);
         let timeout = settings.timeout;
         let worker = match self.launch_and_ready(spec, timeout, None) {
             Ok(worker) => worker,
@@ -1156,6 +1183,7 @@ impl Sanitizer {
             golden: Box::new(spec.golden.clone()),
             batches: spec.batches.clone(),
             replay_tokens: spec.replay_tokens,
+            own_room: spec.room.is_some(),
         };
         spec.role = Role::Leader {
             instance,

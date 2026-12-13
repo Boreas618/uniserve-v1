@@ -134,8 +134,8 @@ fn an_import_fills_blocks_of_its_own_from_the_lent_ones_which_it_holds_until_its
     assert_eq!(
         work.pages,
         [
-            (KV, 0, name(written[0]), name(lent[0])),
-            (KV, 1, name(written[1]), name(lent[1])),
+            (KV, 0, name(written[0]), vec![(0, name(lent[0]))]),
+            (KV, 1, name(written[1]), vec![(1, name(lent[1]))]),
         ]
     );
     assert_eq!(work.lender_memory.as_deref(), Some("prefill"));
@@ -406,7 +406,7 @@ fn an_import_reads_a_running_owner_s_shared_blocks_while_it_runs_on() {
             KV,
             0,
             vec![(region.clone(), u64::from(written) * PAGE, PAGE)],
-            vec![(region, u64::from(held[0]) * PAGE, PAGE)]
+            vec![(0, vec![(region, u64::from(held[0]) * PAGE, PAGE)])]
         )]
     );
     assert_eq!(fixture.free(UNITS), 0);
@@ -542,7 +542,7 @@ fn an_import_reads_a_running_owner_s_duplicate_committed_block() {
             KV,
             0,
             vec![(region.clone(), u64::from(written) * PAGE, PAGE)],
-            vec![(region, u64::from(held[0]) * PAGE, PAGE)]
+            vec![(0, vec![(region, u64::from(held[0]) * PAGE, PAGE)])]
         )]
     );
 
@@ -3923,7 +3923,7 @@ fn cross_host_streaming_follow_single_borrow_pushes_batches_and_releases_once() 
         Input::FollowBatch {
             queue: QUEUE,
             request: follow_id,
-            positions: vec![(KV, 0)],
+            positions: vec![(KV, 0, 1)],
         },
     );
     recv_fx.carry_out();
@@ -4072,6 +4072,308 @@ fn streaming_follow_open_ended_range_streams_initial_and_subsequent_commits_unti
         })
     );
     fx.checked();
+}
+
+/// The lender's session of [`followed_across_block_sizes`].
+const LENDING: u32 = 2;
+/// The following session of [`followed_across_block_sizes`].
+const FOLLOWING: u32 = 3;
+
+/// A fixture with two more sessions over the serving session's KV arena, whose KV blocks cover
+/// `lent` request positions in the lending session ([`LENDING`]) and `followed` in the following
+/// one ([`FOLLOWING`]); both state the same tensors and encoding, so a copy between them moves
+/// bytes as they lie. The lending session's owner 1 holds `blocks` KV blocks its steps wrote,
+/// none committed (none at all for zero), and the following session's owner 5 is attached.
+/// Returns the KV pages of owner 1's blocks, by block position.
+fn followed_across_block_sizes(lent: u32, followed: u32, blocks: u32) -> (Fixture, Vec<u32>) {
+    let mut fixture = Fixture::built(PART, PART, 8, 2);
+    let sized = |positions| {
+        let (mut classes, trajectory) = classes();
+        classes[usize::from(KV)].context = Some(Context::Appended { positions });
+        (classes, trajectory)
+    };
+    let regions = vec![vec![UNITS], Vec::new(), vec![5, 6], vec![5]];
+    // The lender's group addresses the prefill memory and its slot rows, the follower's the
+    // decode memory and its rows.
+    for (session, positions, (memory, rows), owner) in
+        [(LENDING, lent, (0, 1), 1), (FOLLOWING, followed, (1, 2), 5)]
+    {
+        fixture.pool.open(
+            session,
+            u64::from(session),
+            false,
+            sized(positions),
+            vec![(GroupId(0), group(memory, rows, regions.clone(), PART))],
+        );
+        let id = fixture.submit(
+            (session, 0),
+            Request::Attach {
+                owner: OwnerId(owner),
+                group: GroupId(0),
+            },
+        );
+        assert!(matches!(
+            fixture.response(id),
+            Some(Completion::Attached { .. })
+        ));
+    }
+
+    if blocks == 0 {
+        return (fixture, Vec::new());
+    }
+    let stamp = fixture.pool.group_completed(LENDING, GroupId(0)).unwrap() + 1;
+    let id = fixture.submit(
+        (LENDING, 0),
+        Request::Grow {
+            group: GroupId(0),
+            stamp,
+            // A `Grow` states the request positions the context reaches.
+            items: vec![(OwnerId(1), vec![(KV, blocks * lent)])],
+        },
+    );
+    let pages = match fixture.response(id) {
+        Some(Completion::Place { blocks: placed, .. }) => {
+            let mut by_position: Vec<(u32, u32)> = placed
+                .iter()
+                .map(|block| (block.1, unit_of(&block.2[0])))
+                .collect();
+            by_position.sort_unstable();
+            by_position.into_iter().map(|(_, unit)| unit).collect()
+        }
+        other => panic!("grow responded {other:?}"),
+    };
+    fixture.pool.advance(LENDING, GroupId(0), stamp);
+    fixture.checked();
+    (fixture, pages)
+}
+
+/// The lending session's owner 1 commits its KV block at `at`.
+fn commit_lent(fixture: &mut Fixture, at: u32) {
+    let id = fixture.submit(
+        (LENDING, 0),
+        Request::Commit {
+            owner: OwnerId(1),
+            class: KV,
+            at,
+            key: key(200 + u8::try_from(at).unwrap()),
+            tokens: 64,
+            after: Vec::new(),
+        },
+    );
+    assert_eq!(fixture.response(id), Some(Completion::Committed));
+}
+
+/// The following session's owner 5 follows the lending session's owner 1 over its KV blocks
+/// `0 .. count`, as its own table numbers them.
+fn follow_lent(fixture: &mut Fixture, count: u32) -> RequestId {
+    fixture.submit(
+        (FOLLOWING, 0),
+        Request::Import {
+            owner: OwnerId(5),
+            tables: vec![(KV, 0, count)],
+            lender: lender(LENDING, 1),
+            follow: true,
+            transport: crate::storage::TransportCode(0),
+            trace: 0,
+        },
+    )
+}
+
+/// Per page of the follow batch `task` copies, the position it writes in the following owner's
+/// table and the lent blocks it reads, each as its position in the lender's table and its KV
+/// page.
+fn followed_reads(fixture: &Fixture, task: RequestId) -> Vec<(u32, Vec<(u32, u32)>)> {
+    let work = fixture
+        .pool
+        .import_work(((FOLLOWING, 0), task))
+        .expect("a follow batch runs");
+    assert!(work.follow);
+    work.pages
+        .iter()
+        .map(|(class, at, _, reads)| {
+            assert_eq!(*class, KV);
+            let read = reads
+                .iter()
+                .map(|(position, pages)| {
+                    assert_eq!(pages.len(), 1, "a KV block is one page");
+                    (*position, u32::try_from(pages[0].1 / PAGE).unwrap())
+                })
+                .collect();
+            (*at, read)
+        })
+        .collect()
+}
+
+/// A follower whose blocks are half the size of the lender's (the lender's blocks covering 64
+/// request positions, the follower's 32) copies each committed lent block into the two blocks
+/// that hold its positions: the lent block at position 0 fills the follower's blocks 0 and 1, the
+/// one at position 1 its blocks 2 and 3, and no follower block reads a lent block that holds none
+/// of its positions.
+#[test]
+fn a_follow_into_smaller_blocks_fills_both_halves_of_each_committed_lent_block() {
+    let (mut fixture, lent) = followed_across_block_sizes(64, 32, 2);
+    let task = follow_lent(&mut fixture, 4);
+    assert!(drain_started(&mut fixture.pool).is_empty());
+
+    commit_lent(&mut fixture, 0);
+    assert_eq!(drain_started(&mut fixture.pool), [((FOLLOWING, 0), task)]);
+    assert_eq!(
+        followed_reads(&fixture, task),
+        [(0, vec![(0, lent[0])]), (1, vec![(0, lent[0])])]
+    );
+    fixture.pool.ended(((FOLLOWING, 0), task), true);
+    fixture.checked();
+    assert!(matches!(
+        fixture.response(task),
+        Some(Completion::Followed { blocks, done: false, .. })
+            if blocks == vec![(KV, 0), (KV, 1)]
+    ));
+
+    commit_lent(&mut fixture, 1);
+    assert_eq!(drain_started(&mut fixture.pool), [((FOLLOWING, 0), task)]);
+    assert_eq!(
+        followed_reads(&fixture, task),
+        [(2, vec![(1, lent[1])]), (3, vec![(1, lent[1])])]
+    );
+    fixture.pool.ended(((FOLLOWING, 0), task), true);
+    fixture.checked();
+    assert!(matches!(
+        fixture.response(task),
+        Some(Completion::Followed { blocks, done: true, .. })
+            if blocks == vec![(KV, 2), (KV, 3)]
+    ));
+}
+
+/// A follower whose blocks are twice the size of the lender's (the lender's blocks covering 32
+/// request positions, the follower's 64) copies a block of its own only once both lent blocks
+/// that hold its positions are committed, and its copy reads both in position order: one
+/// committed lent block starts nothing.
+#[test]
+fn a_follow_into_larger_blocks_waits_for_every_lent_block_a_block_of_its_own_reads() {
+    let (mut fixture, lent) = followed_across_block_sizes(32, 64, 4);
+    let task = follow_lent(&mut fixture, 2);
+    assert!(drain_started(&mut fixture.pool).is_empty());
+
+    commit_lent(&mut fixture, 0);
+    assert!(drain_started(&mut fixture.pool).is_empty());
+    commit_lent(&mut fixture, 1);
+    assert_eq!(drain_started(&mut fixture.pool), [((FOLLOWING, 0), task)]);
+    assert_eq!(
+        followed_reads(&fixture, task),
+        [(0, vec![(0, lent[0]), (1, lent[1])])]
+    );
+    fixture.pool.ended(((FOLLOWING, 0), task), true);
+    fixture.checked();
+    assert!(matches!(
+        fixture.response(task),
+        Some(Completion::Followed { blocks, done: false, .. }) if blocks == vec![(KV, 0)]
+    ));
+
+    commit_lent(&mut fixture, 2);
+    assert!(drain_started(&mut fixture.pool).is_empty());
+    commit_lent(&mut fixture, 3);
+    assert_eq!(drain_started(&mut fixture.pool), [((FOLLOWING, 0), task)]);
+    assert_eq!(
+        followed_reads(&fixture, task),
+        [(1, vec![(2, lent[2]), (3, lent[3])])]
+    );
+}
+
+/// The following session's owner 5 follows owner 1 of the session of the same number at another
+/// host over its KV blocks `0 .. count`, as its own table numbers them.
+fn follow_remote(fixture: &mut Fixture, count: u32) -> RequestId {
+    let task = fixture.submit(
+        (FOLLOWING, 0),
+        Request::Import {
+            owner: OwnerId(5),
+            tables: vec![(KV, 0, count)],
+            lender: Lender {
+                endpoint: Some("prefill-host:9000".into()),
+                session: LENDING,
+                owner: OwnerId(1),
+            },
+            follow: true,
+            transport: crate::storage::TransportCode(0),
+            trace: 0,
+        },
+    );
+    fixture.follow_outputs.clear();
+    task
+}
+
+/// The lender of another host announces its committed KV blocks `positions` to follow `task`,
+/// each covering `lent` request positions.
+fn announce(fixture: &mut Fixture, task: RequestId, positions: &[u32], lent: u32) {
+    crate::machine::Machine::take(
+        &mut fixture.pool,
+        PoolInput::FollowBatch {
+            queue: (FOLLOWING, 0),
+            request: task,
+            positions: positions.iter().map(|&at| (KV, at, lent)).collect(),
+        },
+    );
+    fixture.checked();
+}
+
+/// The positions of the following owner's table that the follow batch `task` writes.
+fn followed_positions(fixture: &Fixture, task: RequestId) -> Vec<u32> {
+    let work = fixture
+        .pool
+        .import_work(((FOLLOWING, 0), task))
+        .expect("a follow batch runs");
+    assert!(work.follow);
+    work.pages.iter().map(|page| page.1).collect()
+}
+
+/// A follow from a lender of another host whose blocks are twice the follower's (64 request
+/// positions to the follower's 32) copies, for each announced lent block, the two blocks of its
+/// own that hold the block's positions.
+#[test]
+fn a_cross_host_follow_into_smaller_blocks_fills_both_halves_of_each_announced_block() {
+    let (mut fixture, _) = followed_across_block_sizes(64, 32, 0);
+    let task = follow_remote(&mut fixture, 4);
+
+    announce(&mut fixture, task, &[0], 64);
+    assert_eq!(drain_started(&mut fixture.pool), [((FOLLOWING, 0), task)]);
+    assert_eq!(followed_positions(&fixture, task), [0, 1]);
+    fixture.pool.ended(((FOLLOWING, 0), task), true);
+    fixture.checked();
+    assert!(matches!(
+        fixture.response(task),
+        Some(Completion::Followed { blocks, done: false, .. })
+            if blocks == vec![(KV, 0), (KV, 1)]
+    ));
+
+    announce(&mut fixture, task, &[1], 64);
+    assert_eq!(drain_started(&mut fixture.pool), [((FOLLOWING, 0), task)]);
+    assert_eq!(followed_positions(&fixture, task), [2, 3]);
+}
+
+/// A follow from a lender of another host whose blocks are half the follower's (32 request
+/// positions to the follower's 64) copies a block of its own only once both lent blocks that
+/// hold its positions are announced, in whichever batches they arrive.
+#[test]
+fn a_cross_host_follow_into_larger_blocks_waits_for_every_lent_block_a_block_of_its_own_reads() {
+    let (mut fixture, _) = followed_across_block_sizes(32, 64, 0);
+    let task = follow_remote(&mut fixture, 2);
+
+    announce(&mut fixture, task, &[0], 32);
+    assert!(drain_started(&mut fixture.pool).is_empty());
+    announce(&mut fixture, task, &[1, 2], 32);
+    assert_eq!(drain_started(&mut fixture.pool), [((FOLLOWING, 0), task)]);
+    assert_eq!(followed_positions(&fixture, task), [0]);
+    fixture.pool.ended(((FOLLOWING, 0), task), true);
+    fixture.checked();
+    assert!(matches!(
+        fixture.response(task),
+        Some(Completion::Followed { blocks, done: false, .. }) if blocks == vec![(KV, 0)]
+    ));
+
+    // The lent block at position 2 was announced with position 1 and is still read by the
+    // follower's block 1, which position 3 completes.
+    announce(&mut fixture, task, &[3], 32);
+    assert_eq!(drain_started(&mut fixture.pool), [((FOLLOWING, 0), task)]);
+    assert_eq!(followed_positions(&fixture, task), [1]);
 }
 
 /// Zero-page same-host `Request::Import { tables: [], follow: false }` (for example after
@@ -4579,8 +4881,11 @@ fn a_swapped_lend_is_imported_from_host_memory() {
     assert_eq!(drain_started(&mut fixture.pool), [(QUEUE, id)]);
     let work = fixture.pool.import_work((QUEUE, id)).unwrap();
     let host_name = fixture.pool.region_name(HOST).to_owned();
-    let read: Vec<Vec<(String, u64, u64)>> =
-        work.pages.iter().map(|(.., read)| read.clone()).collect();
+    let read: Vec<Vec<(String, u64, u64)>> = work
+        .pages
+        .iter()
+        .flat_map(|(.., read)| read.iter().map(|(_, pages)| pages.clone()))
+        .collect();
     let mut wrote: Vec<(String, u64, u64)> = to
         .iter()
         .map(|place| (host_name.clone(), place.offset, place.bytes))
@@ -4948,5 +5253,729 @@ fn a_take_of_a_swapped_lend_takes_no_host_block() {
             count: 1,
         }),
         Some(Completion::Taken { blocks: Vec::new() })
+    );
+}
+
+/// Two replica sessions of one computation on the same GPU, each holding its KV blocks as pages of
+/// a device arena of its own (sixteen pages): session 1, whose blocks cover `lent` positions
+/// each, and session 2, whose blocks cover `own` positions each.
+struct Replicas {
+    pool: BufferPool,
+    free: BTreeMap<u32, BTreeSet<u64>>,
+    number: u64,
+}
+
+impl Replicas {
+    fn new(lent: u32, own: u32) -> Self {
+        use crate::storage::{Open, Region as OpenRegion, VERSIONS};
+
+        let mut replicas = Self {
+            pool: BufferPool::new((1_000_000, 1_000_000)),
+            free: BTreeMap::new(),
+            number: 0,
+        };
+        // Session 1's group spans two GPUs, session 2's the first of them: their memories share
+        // a device, as two parallel configurations on the same GPUs do.
+        for (client, positions, memory) in [(1u32, lent, "node/0,node/1"), (2, own, "node/0")] {
+            let region = |name: String, unit_bytes: u64, reserved: u32, units: u32| OpenRegion {
+                name,
+                tier: Medium::Device,
+                space: format!("space-{client}-{unit_bytes}"),
+                unit_bytes,
+                part_bytes: unit_bytes,
+                reserved,
+                units,
+                limit: units + reserved,
+                segments: Vec::new(),
+                memory: String::new(),
+            };
+            let open = Open {
+                oldest: VERSIONS.oldest(),
+                newest: Some(VERSIONS.newest()),
+                epoch: 1,
+                trial: false,
+                regions: vec![
+                    region(format!("kv-{client}"), PAGE, 0, 16),
+                    region(format!("slots-{client}"), 8, 1, 8),
+                ],
+                classes: vec![Class {
+                    units: 1,
+                    host: None,
+                    tensors: [7; 32],
+                    encoding: [client as u8; 32],
+                    context: Some(Context::Appended { positions }),
+                    pages: vec![(PAGE, PAGE)],
+                }],
+                trajectory: 0,
+                groups: vec![crate::storage::Group {
+                    id: GroupId(0),
+                    memory: memory.to_owned(),
+                    slots: 1,
+                    regions: vec![vec![0]],
+                    receives: Vec::new(),
+                    parts: Vec::new(),
+                }],
+                schedulers: vec![vec![GroupId(0)]],
+            };
+            let numbers = replicas
+                .pool
+                .admit(client, &open)
+                .expect("the replica opens");
+            replicas.free.insert(
+                u32::from(numbers[0].0),
+                (1..=15u64).map(|page| page * PAGE).collect(),
+            );
+        }
+        replicas
+    }
+
+    /// A request of session `client` to the pool, its placements answered from the free pages:
+    /// its id and its completion, if it completed.
+    fn ask(&mut self, client: u32, request: Request) -> (RequestId, Option<Completion>) {
+        self.number += 1;
+        let id = RequestId(self.number);
+        self.pool.take((client, 0), id, request);
+        while let Some(output) = self.pool.next_asked() {
+            if let Output::Allocate(question) = output {
+                let arena = question.demands()[0].1.arena;
+                let pages = self.free.entry(arena).or_default();
+                let answer = question
+                    .demands()
+                    .iter()
+                    .map(|_| pages.pop_first())
+                    .collect();
+                crate::machine::Machine::take(&mut self.pool, question.answer(answer));
+            }
+        }
+        let mut completed = None;
+        while let Some((queue, request, completion)) = self.pool.next_completion() {
+            if queue == (client, 0) && request == id {
+                completed = Some(completion);
+            }
+        }
+        (id, completed)
+    }
+
+    /// Owner `owner` of session `client` attaches and computes a request's first `positions`
+    /// positions: gives the page offset of each block it holds, by position.
+    fn computed(&mut self, client: u32, owner: u64, positions: u32) -> BTreeMap<u32, u64> {
+        let attach = Request::Attach {
+            owner: OwnerId(owner),
+            group: GroupId(0),
+        };
+        assert!(matches!(
+            self.ask(client, attach).1,
+            Some(Completion::Attached { .. })
+        ));
+        let grow = Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(owner), vec![(0, positions)])],
+        };
+        match self.ask(client, grow).1 {
+            Some(Completion::Place { blocks, .. }) => blocks
+                .iter()
+                .map(|block| (block.1, block.2[0].offset))
+                .collect(),
+            other => panic!("grow responded {other:?}"),
+        }
+    }
+}
+
+/// What an import between two layouts of different block sizes reads, as the import task states
+/// it ([`BufferPool::import_work`]): a lender of session 1 whose KV blocks cover `lent` positions
+/// each holds a request's first `prompt` positions and lends them, and an owner of session 2
+/// whose blocks cover `own` positions each imports `ceil(prompt / own)` blocks. Gives, per
+/// importing block, its position and the lender's positions of the blocks it reads; checks that
+/// each block read is the one the lender holds at that position.
+fn read_across_block_sizes(lent: u32, own: u32, prompt: u32) -> Vec<(u32, Vec<u32>)> {
+    let mut replicas = Replicas::new(lent, own);
+
+    // The lender computes the prompt's positions and lends them.
+    let lent_pages = replicas.computed(1, 1, prompt);
+    assert_eq!(lent_pages.len(), prompt.div_ceil(lent) as usize);
+    let lend = Request::Lend {
+        owner: OwnerId(1),
+        lease: 100_000,
+        after: Vec::new(),
+    };
+    assert_eq!(replicas.ask(1, lend).1, Some(Completion::Done));
+
+    // The importer takes as many blocks as its own blocks hold the prompt in.
+    let attach = Request::Attach {
+        owner: OwnerId(10),
+        group: GroupId(0),
+    };
+    assert!(matches!(
+        replicas.ask(2, attach).1,
+        Some(Completion::Attached { .. })
+    ));
+    let blocks = prompt.div_ceil(own);
+    let import = Request::Import {
+        owner: OwnerId(10),
+        tables: vec![(0, 0, blocks)],
+        lender: lender(1, 1),
+        follow: false,
+        transport: crate::storage::TransportCode(0),
+        trace: 0,
+    };
+    let (id, completed) = replicas.ask(2, import);
+    assert_eq!(completed, None, "the import runs as a task");
+    let pool = &mut replicas.pool;
+    assert_eq!(pool.next_started(), Some(((2, 0), id)));
+    let work = pool.import_work(((2, 0), id)).expect("the import's task");
+    assert_eq!(work.pages.len(), blocks as usize);
+
+    let read = work
+        .pages
+        .iter()
+        .map(|(class, at, _, reads)| {
+            assert_eq!(*class, 0);
+            let positions = reads
+                .iter()
+                .map(|(position, pages)| {
+                    assert_eq!(
+                        pages[0].1, lent_pages[position],
+                        "the page read at lent position {position} is the lender's"
+                    );
+                    *position
+                })
+                .collect();
+            (*at, positions)
+        })
+        .collect();
+
+    pool.ended(((2, 0), id), true);
+    assert!(pool.check().is_ok());
+    read
+}
+
+/// The request positions `[start, end)` the blocks `blocks` of a table cover, when each covers
+/// `positions`: `None` when they are not consecutive.
+fn covered(blocks: &[u32], positions: u32) -> Option<(u32, u32)> {
+    let first = *blocks.first()?;
+    for (index, block) in blocks.iter().enumerate() {
+        if *block != first + index as u32 {
+            return None;
+        }
+    }
+    Some((first * positions, (first + blocks.len() as u32) * positions))
+}
+
+/// Checks that each importing block of `own` positions reads exactly the lent blocks of `lent`
+/// positions that hold its positions within the prompt's first `prompt` positions: consecutive
+/// lent blocks, the first holding the block's first position, each meeting the block, and
+/// together holding every prompt position the block covers.
+fn assert_reads_cover(read: &[(u32, Vec<u32>)], lent: u32, own: u32, prompt: u32) {
+    for (at, blocks) in read {
+        let start = at * own;
+        let end = ((at + 1) * own).min(prompt);
+        let (from, to) = covered(blocks, lent).expect("consecutive lent blocks");
+        assert!(from <= start, "block {at} reads from its first position");
+        assert!(
+            to >= end,
+            "block {at} reads through its last prompt position"
+        );
+        for block in blocks {
+            assert!(
+                block * lent < end && (block + 1) * lent > start,
+                "lent block {block} holds a position of importing block {at}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_import_into_blocks_half_as_large_reads_half_of_a_lent_block_for_each() {
+    let read = read_across_block_sizes(64, 32, 128);
+    assert_eq!(
+        read,
+        [(0, vec![0]), (1, vec![0]), (2, vec![1]), (3, vec![1])]
+    );
+    assert_reads_cover(&read, 64, 32, 128);
+}
+
+#[test]
+fn an_import_into_blocks_twice_as_large_reads_two_lent_blocks_for_each() {
+    let read = read_across_block_sizes(32, 64, 128);
+    assert_eq!(read, [(0, vec![0, 1]), (1, vec![2, 3])]);
+    assert_reads_cover(&read, 32, 64, 128);
+
+    // A prompt that ends inside the importer's last block: the lend holds no block past the
+    // prompt's last position, and the last importing block reads only the lent blocks before it.
+    let read = read_across_block_sizes(32, 64, 96);
+    assert_eq!(read, [(0, vec![0, 1]), (1, vec![2])]);
+    assert_reads_cover(&read, 32, 64, 96);
+}
+
+#[test]
+fn an_import_between_equal_block_sizes_reads_the_lent_block_at_its_own_position() {
+    let read = read_across_block_sizes(64, 64, 192);
+    assert_eq!(read, [(0, vec![0]), (1, vec![1]), (2, vec![2])]);
+}
+
+/// The committed runs a session of another block size is told of (`Request::Owners`) are stated
+/// in its own blocks: those whose every position the runs' committed blocks hold, so that it
+/// imports no position the running owner still writes.
+#[test]
+fn listed_owners_state_committed_runs_in_the_asking_session_s_blocks() {
+    let committed_through = |lent: u32, own: u32, positions: u32, committed: u32| {
+        let mut replicas = Replicas::new(lent, own);
+        replicas.computed(1, 1, positions);
+        for at in 0..committed {
+            let commit = Request::Commit {
+                owner: OwnerId(1),
+                class: 0,
+                at,
+                key: key(100 + at as u8),
+                tokens: u16::try_from(lent).unwrap(),
+                after: Vec::new(),
+            };
+            assert_eq!(replicas.ask(1, commit).1, Some(Completion::Committed));
+        }
+        match replicas.ask(2, Request::Owners).1 {
+            Some(Completion::Owners { runs }) => runs,
+            other => panic!("owners responded {other:?}"),
+        }
+    };
+
+    // Two committed blocks of 64 positions hold four blocks of 32.
+    assert_eq!(
+        committed_through(64, 32, 192, 2),
+        [(1, OwnerId(1), 0, 0, 4)]
+    );
+    // Three committed blocks of 32 positions hold one block of 64 in full; the second holds
+    // positions the owner has not committed.
+    assert_eq!(
+        committed_through(32, 64, 128, 3),
+        [(1, OwnerId(1), 0, 0, 1)]
+    );
+    // Equal block sizes state the run as it is.
+    assert_eq!(
+        committed_through(64, 64, 192, 2),
+        [(1, OwnerId(1), 0, 0, 2)]
+    );
+}
+
+/// State of a prefill/decode pool immediately before the prefill workers end a move whose
+/// block a decode import is copying from its old place.
+struct MoveUnderImport {
+    pool: BufferPool,
+    free: BTreeMap<u32, BTreeSet<u64>>,
+    importer_queue: QueueId,
+    copy: RequestId,
+    old: Page,
+}
+
+impl MoveUnderImport {
+    /// Answers every allocator question from the free pages, moves nothing on batch-end
+    /// migrations, returns freed pages to the free set, and collects any moves and freed pages.
+    fn answer(&mut self) -> (Vec<crate::buffer_pool::Move>, Vec<Page>) {
+        use crate::machine::Machine;
+
+        let mut moves = Vec::new();
+        let mut freed = Vec::new();
+        while let Some(output) = self.pool.next_asked() {
+            match output {
+                PoolOutput::Allocate(question) => {
+                    let arena = question.demands()[0].1.arena;
+                    let pages = self.free.entry(arena).or_default();
+                    let offsets = question
+                        .demands()
+                        .iter()
+                        .map(|_| pages.pop_first())
+                        .collect();
+                    Machine::take(&mut self.pool, question.answer(offsets));
+                }
+                PoolOutput::Migrate(question) => {
+                    Machine::take(&mut self.pool, question.answer(Vec::new()));
+                }
+                PoolOutput::Move(token) => moves.push(token),
+                PoolOutput::Freed { pages, .. } => {
+                    for page in pages {
+                        self.free.entry(page.arena).or_default().insert(page.offset);
+                        freed.push(page);
+                    }
+                }
+                _ => {}
+            }
+        }
+        (moves, freed)
+    }
+
+    /// Ends the decode import copy and returns any moves and freed pages emitted in response.
+    fn end_import(&mut self) -> (Vec<crate::buffer_pool::Move>, Vec<Page>) {
+        use crate::machine::Machine;
+
+        Machine::take(
+            &mut self.pool,
+            PoolInput::Ended {
+                queue: self.importer_queue,
+                request: self.copy,
+                ok: true,
+            },
+        );
+        self.answer()
+    }
+}
+
+/// Builds a two-session pool with a lent block being moved by its prefill allocator while a
+/// decode session imports that block from its old place, stopping right before the prefill
+/// workers report the move finished.
+fn setup_move_under_import() -> (MoveUnderImport, crate::buffer_pool::Move) {
+    use crate::buffer_pool::ClientId;
+    use crate::machine::Machine;
+    use crate::storage::{Location, Open, Region as OpenRegion, TransportCode, VERSIONS};
+
+    let mut state = MoveUnderImport {
+        pool: BufferPool::new((1_000_000, 1_000_000)),
+        free: BTreeMap::new(),
+        importer_queue: (2, 0),
+        copy: RequestId(0),
+        old: Page {
+            arena: 0,
+            offset: 0,
+            bytes: 0,
+        },
+    };
+    let mut seq = 0u64;
+
+    // Each session has a KV arena of its own (one page a block) and a slot region.
+    let open_session = |state: &mut MoveUnderImport, client: ClientId| {
+        let region =
+            |name: String, unit_bytes: u64, reserved: u32, units: u32, limit: u32| OpenRegion {
+                space: format!("{name}-space"),
+                name,
+                tier: Medium::Device,
+                unit_bytes,
+                part_bytes: unit_bytes,
+                reserved,
+                units,
+                limit,
+                segments: Vec::new(),
+                memory: String::new(),
+            };
+        let open = Open {
+            oldest: VERSIONS.oldest(),
+            newest: Some(VERSIONS.newest()),
+            epoch: u64::from(client),
+            trial: false,
+            regions: vec![
+                region(format!("kv-{client}"), PAGE, 0, 12, 12),
+                region(format!("slots-{client}"), 8, 1, 8, 9),
+            ],
+            classes: vec![Class {
+                units: 1,
+                host: None,
+                tensors: [0u8; 32],
+                encoding: [1u8; 32],
+                context: Some(Context::Appended { positions: 1 }),
+                pages: vec![(PAGE, PAGE)],
+            }],
+            trajectory: 0,
+            groups: vec![crate::storage::Group {
+                id: GroupId(0),
+                memory: format!("m{client}"),
+                slots: 1,
+                regions: vec![vec![0]],
+                receives: Vec::new(),
+                parts: vec![vec![("host".to_owned(), 0)]],
+            }],
+            schedulers: vec![vec![GroupId(0)]],
+        };
+        let kv = state
+            .pool
+            .admit(client, &open)
+            .expect("the session is admitted")[0]
+            .0;
+        state
+            .free
+            .insert(u32::from(kv), (1..=11u64).map(|page| page * PAGE).collect());
+        kv
+    };
+
+    let ask = |state: &mut MoveUnderImport,
+               seq: &mut u64,
+               queue: QueueId,
+               request: Request|
+     -> (RequestId, Option<Completion>) {
+        *seq += 1;
+        let id = RequestId(*seq);
+        state.pool.take(queue, id, request);
+        let _ = state.answer();
+        let mut found = None;
+        while let Some((at, number, completion)) = state.pool.next_completion() {
+            if at == queue && number == id {
+                found = Some(completion);
+            }
+        }
+        (id, found)
+    };
+
+    let kv1 = open_session(&mut state, 1);
+    let _kv2 = open_session(&mut state, 2);
+    let lender_queue: QueueId = (1, 0);
+    let importer_queue = state.importer_queue;
+
+    // The prefill session's owner 1 places and commits its first block, and lends it.
+    let attach = |owner: u64| Request::Attach {
+        owner: OwnerId(owner),
+        group: GroupId(0),
+    };
+    let (_, attached) = ask(&mut state, &mut seq, lender_queue, attach(1));
+    assert!(matches!(attached, Some(Completion::Attached { .. })));
+    let grow = Request::Grow {
+        group: GroupId(0),
+        stamp: 1,
+        items: vec![(OwnerId(1), vec![(KV, 1)])],
+    };
+    let (_, placed) = ask(&mut state, &mut seq, lender_queue, grow);
+    let Some(Completion::Place { blocks, .. }) = placed else {
+        panic!("the step's page is placed: {placed:?}")
+    };
+    let old = blocks[0].2[0];
+    assert_eq!(old.arena, u32::from(kv1));
+    state.old = old;
+    let commit = Request::Commit {
+        owner: OwnerId(1),
+        class: KV,
+        at: 0,
+        key: key(7),
+        tokens: 1,
+        after: Vec::new(),
+    };
+    let (_, committed) = ask(&mut state, &mut seq, lender_queue, commit);
+    assert_eq!(committed, Some(Completion::Committed));
+    let lend = Request::Lend {
+        owner: OwnerId(1),
+        lease: 100_000,
+        after: Vec::new(),
+    };
+    let (_, lent) = ask(&mut state, &mut seq, lender_queue, lend);
+    assert_eq!(lent, Some(Completion::Done));
+
+    // The prefill group's batch 1 ends, and its allocator moves the block's page.
+    state.pool.advance(1, GroupId(0), 1);
+    let Some(PoolOutput::Migrate(question)) = state.pool.next_asked() else {
+        panic!("a batch's end asks the lessee for its moves")
+    };
+    let new = state.free.get_mut(&old.arena).unwrap().pop_first().unwrap();
+    let new = Page { offset: new, ..old };
+    Machine::take(
+        &mut state.pool,
+        question.answer(vec![(old, Location::Page(new))]),
+    );
+    let (mut moves, freed) = state.answer();
+    assert!(freed.is_empty());
+    let token = moves.pop().expect("the ledger accepts the move");
+    assert!(moves.is_empty());
+    assert_eq!((token.page(), token.to()), (old, Location::Page(new)));
+
+    // The decode session imports the lent block while the page moves: the import's copy reads the
+    // place the block states, the old one.
+    let (_, attached) = ask(&mut state, &mut seq, importer_queue, attach(2));
+    assert!(matches!(attached, Some(Completion::Attached { .. })));
+    let import = Request::Import {
+        owner: OwnerId(2),
+        tables: vec![(KV, 0, 1)],
+        lender: lender(1, 1),
+        follow: false,
+        transport: TransportCode(0),
+        trace: 0,
+    };
+    let (copy, started) = ask(&mut state, &mut seq, importer_queue, import);
+    assert_eq!(started, None);
+    assert_eq!(state.pool.next_started(), Some((importer_queue, copy)));
+    let work = state.pool.import_work((importer_queue, copy)).unwrap();
+    let region = state.pool.region_name(kv1).to_owned();
+    assert_eq!(work.pages.len(), 1);
+    assert_eq!(work.pages[0].3, vec![(0, vec![(region, old.offset, PAGE)])]);
+    state.copy = copy;
+
+    (state, token)
+}
+
+/// An import reads the pages its lent blocks stated when it was planned. A move of a lent block
+/// that its workers end while the import still copies would make the new place the block's page
+/// and retire the old one under the stamps of the batches that read it, none of which is the
+/// import's copy: the old place would return to the allocator, which could place it again and
+/// have it cleared while the copy reads it. The pool holds such an end until the import ends:
+/// the old place stays the block's page and is not freed meanwhile, the move's token is not
+/// handed out again, and the old place returns to the allocator once the import ended.
+#[test]
+fn a_move_that_ends_while_an_import_reads_its_block_frees_the_old_place_after_the_import() {
+    use crate::machine::Machine;
+
+    let (mut state, token) = setup_move_under_import();
+
+    // The prefill workers end the move, their batch 1, which ended, the last to read the old
+    // place. The import still copies from the old place: it is not freed, and the move's token
+    // is not handed out again.
+    Machine::take(&mut state.pool, token.finished(true, vec![(GroupId(0), 1)]));
+    let (moves, freed) = state.answer();
+    assert!(moves.is_empty());
+    assert!(
+        !freed.contains(&state.old),
+        "the old place was freed while the import read it"
+    );
+    assert!(
+        !state
+            .pool
+            .outstanding()
+            .iter()
+            .any(|output| matches!(output, PoolOutput::Move(_))),
+        "a held end's move gave its token out again"
+    );
+
+    // The import ends, and the old place returns to the allocator with the move's end.
+    let (moves, freed) = state.end_import();
+    assert!(moves.is_empty());
+    assert!(
+        freed.contains(&state.old),
+        "the old place is freed once the import ended: {freed:?}"
+    );
+}
+
+/// A snapshot taken while a move's end is held restores that held end: the restored pool does
+/// not hand out the move's token again, keeps the old place until the import ends, and frees
+/// the old place once the import ends.
+#[test]
+fn a_snapshot_restores_a_held_move_end_and_frees_the_old_place_after_the_import() {
+    use crate::machine::Machine;
+
+    let (mut state, token) = setup_move_under_import();
+    Machine::take(&mut state.pool, token.finished(true, vec![(GroupId(0), 1)]));
+    let (moves, freed) = state.answer();
+    assert!(moves.is_empty());
+    assert!(!freed.contains(&state.old));
+
+    let snapshot = state
+        .pool
+        .snapshot()
+        .expect("pool snapshots cleanly while a move end is held");
+    let mut restored = MoveUnderImport {
+        pool: BufferPool::from_snapshot(snapshot)
+            .expect("snapshot with a held move end restores cleanly"),
+        ..state
+    };
+
+    assert!(
+        !restored
+            .pool
+            .outstanding()
+            .iter()
+            .any(|output| matches!(output, PoolOutput::Move(_))),
+        "the restored pool must not re-issue the token of a held move end"
+    );
+
+    let (moves, freed) = restored.end_import();
+    assert!(moves.is_empty());
+    assert!(
+        freed.contains(&restored.old),
+        "the restored pool frees the old place once the import ends: {freed:?}"
+    );
+}
+
+/// An image format older than the held-ends format cannot state a held move end: `express(22)`
+/// refuses without modifying the snapshot while the move end is held, and succeeds once the
+/// import ends and the held end has been given to its ledger.
+#[test]
+fn a_snapshot_with_a_held_move_end_refuses_format_22_until_the_import_ends() {
+    use crate::machine::Machine;
+
+    let (mut state, token) = setup_move_under_import();
+    Machine::take(&mut state.pool, token.finished(true, vec![(GroupId(0), 1)]));
+    let _ = state.answer();
+
+    let mut held_snapshot = state
+        .pool
+        .snapshot()
+        .expect("pool snapshots cleanly while a move end is held");
+    let before = crate::buffer_pool::image::HELD_ENDS - 1;
+    assert!(
+        held_snapshot.express(before).is_err(),
+        "format {before} must refuse a snapshot with a held move end"
+    );
+    assert!(
+        held_snapshot.express(22).is_err(),
+        "format 22 must refuse a snapshot with a held move end"
+    );
+    // Refusal must leave the snapshot unchanged so it still carries `issued` and `held_ends`.
+    assert!(held_snapshot.issued.is_some());
+    assert!(held_snapshot.held_ends.is_some());
+    let mut restored = MoveUnderImport {
+        pool: BufferPool::from_snapshot(held_snapshot)
+            .expect("refused snapshot remains valid and unchanged"),
+        free: state.free.clone(),
+        importer_queue: state.importer_queue,
+        copy: state.copy,
+        old: state.old,
+    };
+    assert!(
+        !restored
+            .pool
+            .outstanding()
+            .iter()
+            .any(|output| matches!(output, PoolOutput::Move(_))),
+        "refused snapshot still holds the move end"
+    );
+    let (_, restored_freed) = restored.end_import();
+    assert!(restored_freed.contains(&restored.old));
+
+    // Once the import ends on the original pool, no move end is held and older formats succeed.
+    let (_, freed) = state.end_import();
+    assert!(freed.contains(&state.old));
+    let mut format_24 = state
+        .pool
+        .snapshot()
+        .expect("pool snapshots cleanly after the held move end drains");
+    format_24
+        .express(before)
+        .expect("format 24 accepts the snapshot once no move end is held");
+    assert!(format_24.held_ends.is_none());
+    assert!(format_24.issued.is_some());
+    BufferPool::from_snapshot(format_24).expect("expressed format-24 snapshot restores cleanly");
+
+    let mut format_22 = state
+        .pool
+        .snapshot()
+        .expect("pool snapshots cleanly after the held move end drains");
+    format_22
+        .express(22)
+        .expect("format 22 accepts the snapshot once no move end is held");
+    assert!(format_22.held_ends.is_none());
+    assert!(format_22.issued.is_none());
+    BufferPool::from_snapshot(format_22).expect("expressed format-22 snapshot restores cleanly");
+}
+
+/// Restoring an image that holds back two ends of the same move (same ledger and move number)
+/// must be rejected.
+#[test]
+fn from_snapshot_refuses_two_held_ends_of_one_move() {
+    use crate::machine::Machine;
+
+    let (mut state, token) = setup_move_under_import();
+    Machine::take(&mut state.pool, token.finished(true, vec![(GroupId(0), 1)]));
+    let _ = state.answer();
+
+    let mut snapshot = state
+        .pool
+        .snapshot()
+        .expect("pool snapshots cleanly while a move end is held");
+    let list = snapshot
+        .held_ends
+        .as_mut()
+        .expect("newest snapshot carries held_ends");
+    assert_eq!(list.len(), 1);
+    let duplicate = list[0].clone();
+    list.push(duplicate);
+
+    let err = match BufferPool::from_snapshot(snapshot) {
+        Ok(_) => panic!("duplicate held move ends for one ledger and move id must be rejected"),
+        Err(msg) => msg,
+    };
+    assert!(
+        err.contains("two ends of one move"),
+        "expected duplicate held-end rejection, got: {err}"
     );
 }

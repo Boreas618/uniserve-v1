@@ -21,7 +21,7 @@ use super::super::numeric_gate::{CalibrationBaseline, GateMetrics, GateTally, Ve
 use super::super::poison::{PoisonTampering, build_poison_layout};
 use super::super::progress::Progress;
 use super::super::published::{
-    Identity, Publisher, build_digest_of, checkpoint_of, config_digest_of, format_of,
+    Identity, Publisher, Speculation, build_digest_of, checkpoint_of, config_digest_of, format_of,
     kernel_digest_of, options_digest_of, weights_digest_of,
 };
 use super::super::replay::{
@@ -64,6 +64,9 @@ pub(super) struct Session<'a> {
     pub(super) calibrated: bool,
     pub(super) staged: Option<StagedCandidate>,
     pub(super) identity: Identity,
+    /// The pinned Gen 0 `GoldenRef` graph options as the sanitizer judges them ([`judged`]): the
+    /// options the epoch's own model runs under when it replays another epoch's steps.
+    pub(super) golden: GraphOptions,
     pub(super) publisher: Publisher,
     pub(super) golden_full_elapsed: Duration,
     /// `(kernel_digest, options_digest)` pairs already verified in this epoch (Gen 0 plus every
@@ -219,6 +222,7 @@ impl<'a> Session<'a> {
             build_digest: build_digest_of(compiler.build()),
             kernel_digest,
             options_digest,
+            speculative: Some(Speculation::of(&judged(&spec.golden))),
         };
         let mut verified_fingerprints = BTreeSet::new();
         if kernel_digest != [0; 32] && options_digest != [0; 32] {
@@ -239,6 +243,7 @@ impl<'a> Session<'a> {
             calibrated: false,
             staged: None,
             identity,
+            golden: judged(&spec.golden),
             publisher,
             golden_full_elapsed,
             verified_fingerprints,
@@ -325,13 +330,19 @@ impl<'a> Session<'a> {
         })?;
         let cand_kernel_digest = kernel_digest_of(&agreed_cand_entries);
         let cand_options_digest = options_digest_of(stated);
-        let local_isomorphic = cand_kernel_digest != [0; 32]
-            && cand_options_digest != [0; 32]
-            && self
-                .verified_fingerprints
-                .contains(&(cand_kernel_digest, cand_options_digest));
+        let local_isomorphic = is_isomorphic_candidate(
+            cand_kernel_digest,
+            cand_options_digest,
+            self.identity.kernel_digest,
+            build.same_golden_modules,
+            &self.verified_fingerprints,
+        );
         let isomorphic = peers.agree(local_isomorphic, |parts| parts.into_iter().all(|v| v))?;
         if isomorphic {
+            if cand_kernel_digest != [0; 32] && cand_options_digest != [0; 32] {
+                self.verified_fingerprints
+                    .insert((cand_kernel_digest, cand_options_digest));
+            }
             self.give_back(build.candidates)?;
             self.publish(peers)?;
             let local_base = self
@@ -496,14 +507,17 @@ impl<'a> Session<'a> {
             false => build_remodeled_candidates(
                 background,
                 &mut self.ranks,
-                (&self.compiler, &self.plan.full.buckets),
-                generation,
-                (&sources, stated),
+                &self.compiler,
+                (&self.plan.full.buckets, None),
+                (generation, &sources, stated),
                 self.offloaded,
                 cancel,
             )?,
         };
-        Ok(Build { candidates })
+        Ok(Build {
+            candidates,
+            same_golden_modules: kernels_only,
+        })
     }
 
     fn give_back(&self, candidates: Vec<Candidate>) -> std::result::Result<(), Failure> {
@@ -1061,6 +1075,7 @@ fn load_golden_ranks(
                 compiler: None,
                 engine_id: super::super::SANITIZER_ENGINE_ID,
                 weight_sources,
+                room: spec.room.as_ref(),
             },
             launch,
             rank_meeting,
@@ -1084,6 +1099,7 @@ fn load_golden_ranks(
                 compiler: Some(compiler),
                 engine_id: super::super::SANITIZER_ENGINE_ID,
                 weight_sources,
+                room: spec.room.as_ref(),
             },
             launch,
             rank_meeting,
@@ -1112,6 +1128,35 @@ fn measure_post_warmup_baselines(loaded: &[LoadedRank], offloaded: bool) -> Resu
         );
     }
     Ok(baselines)
+}
+
+/// Returns `true` when a candidate generation is cryptographically isomorphic to an already
+/// verified generation in this epoch:
+/// - either its non-zero `(cand_kernel_digest, cand_options_digest)` matches an entry in
+///   `verified_fingerprints`,
+/// - or it compiled the exact same Wasm module sections and numerical model options as pinned
+///   Gen 0 `GoldenRef` (`same_golden_modules == true`) and resolves to the exact same non-zero
+///   compiled GPU kernel/launch digest (`cand_kernel_digest == golden_kernel_digest`), even when
+///   non-semantic manifest changes (such as `[package.metadata.evoserve]` formatting in
+///   `Cargo.toml`) changed the raw `Package::digest` inside `options_digest_of`.
+fn is_isomorphic_candidate(
+    cand_kernel_digest: [u8; 32],
+    cand_options_digest: [u8; 32],
+    golden_kernel_digest: [u8; 32],
+    same_golden_modules: bool,
+    verified_fingerprints: &BTreeSet<([u8; 32], [u8; 32])>,
+) -> bool {
+    if cand_kernel_digest == [0; 32] {
+        return false;
+    }
+    if cand_options_digest != [0; 32]
+        && verified_fingerprints.contains(&(cand_kernel_digest, cand_options_digest))
+    {
+        return true;
+    }
+    same_golden_modules
+        && golden_kernel_digest != [0; 32]
+        && cand_kernel_digest == golden_kernel_digest
 }
 
 #[cfg(test)]
@@ -1239,5 +1284,70 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert!(plan.full.scored_step_count() >= 1);
+    }
+
+    #[test]
+    fn isomorphic_candidate_matches_compiled_golden_identity_despite_manifest_digest_change() {
+        use std::collections::BTreeSet;
+
+        let golden_kernels = [0x11_u8; 32];
+        let other_kernels = [0x22_u8; 32];
+        let golden_options = [0xAA_u8; 32];
+        let reformatted_manifest_options = [0xBB_u8; 32];
+
+        let mut verified = BTreeSet::new();
+        verified.insert((golden_kernels, golden_options));
+
+        // Exact `(kernel_digest, options_digest)` hit still skips even if `same_golden_modules` is false
+        // (e.g., matching a previously admitted non-Gen-0 candidate generation).
+        assert!(super::is_isomorphic_candidate(
+            golden_kernels,
+            golden_options,
+            golden_kernels,
+            false,
+            &verified,
+        ));
+
+        // Returning to Gen 0's compiled Wasm module sections (`same_golden_modules == true`) and
+        // identical compiled GPU kernel digest skips even when `Cargo.toml` metadata reformatting
+        // changed `options_digest_of` (`reformatted_manifest_options != golden_options`).
+        assert!(super::is_isomorphic_candidate(
+            golden_kernels,
+            reformatted_manifest_options,
+            golden_kernels,
+            true,
+            &verified,
+        ));
+
+        // Fail closed when any kernel changed, when compiled Wasm modules/options differed, or when
+        // either kernel digest is zero.
+        assert!(!super::is_isomorphic_candidate(
+            other_kernels,
+            reformatted_manifest_options,
+            golden_kernels,
+            true,
+            &verified,
+        ));
+        assert!(!super::is_isomorphic_candidate(
+            golden_kernels,
+            reformatted_manifest_options,
+            golden_kernels,
+            false,
+            &verified,
+        ));
+        assert!(!super::is_isomorphic_candidate(
+            [0; 32],
+            reformatted_manifest_options,
+            golden_kernels,
+            true,
+            &verified,
+        ));
+        assert!(!super::is_isomorphic_candidate(
+            golden_kernels,
+            reformatted_manifest_options,
+            [0; 32],
+            true,
+            &verified,
+        ));
     }
 }

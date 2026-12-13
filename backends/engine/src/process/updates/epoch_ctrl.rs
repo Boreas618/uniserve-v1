@@ -292,6 +292,23 @@ impl EpochLoop {
                         let _ = control.post(move |proc, _| proc.on_lift_reclaim(gpu));
                     }
                 });
+                // The member a peer holds of this epoch's sanitizer books storage outside every
+                // quota that its host's free bytes hold only once the epoch's KV cache gives
+                // back its tail, and only this node releases the epoch's segments. The peer asks
+                // over its link; the epoch's own reclaim pass makes the room among the devices'
+                // free bytes, as for this node's sanitizer (`sanitizer_room`), and the ask is
+                // answered with the outcome. An ask the control thread no longer takes is
+                // dropped, which refuses it.
+                let control = self.jobs.control();
+                remote.on_room_ask(move |ask| {
+                    let _ = control.post(move |proc, _| {
+                        let needed = ask.needed.clone();
+                        proc.own_room(
+                            (needed, crate::storage::capacity::Bound::Device),
+                            move |made| ask.answer(made.map_err(|error| format!("{error:#}"))),
+                        );
+                    });
+                });
             }
         } else if let (Some(peer_hosts), Some(upstream)) = (
             engine.peers.peer_hosts.as_ref(),
@@ -1435,9 +1452,10 @@ impl EpochLoop {
     }
 
     /// Gives back the KV cache tail of this epoch until every device of `devices` (by GPU UUID)
-    /// has room in its quota for the bytes there, and answers `reply` with the outcome: what a
-    /// kernel generation of the epoch maps of its own (its shapes' step pages and regions,
-    /// `generation::kernels`) before it raises the quota for them
+    /// has room under `bound` for the bytes there, and calls `answer` with the outcome: in its
+    /// quota for what a kernel generation of the epoch maps of its own (its shapes' step pages
+    /// and regions, `generation::kernels`) before it raises the quota for them, or among its free
+    /// bytes for what the epoch's sanitizer books outside every quota to verify that generation
     /// ([`operations::make_own_room`]).
     ///
     /// It runs on `Lane::Serial`, where the epoch's segments change, while the schedulers serve.
@@ -1445,16 +1463,24 @@ impl EpochLoop {
     /// close, when the update ends (`grow_after_update`). `devices` may name the GPUs of peer
     /// processes, whose segments the release gives back through the binding: a peer holds no
     /// Storage Server session over the epoch's KV cache and asks the scheduler node for its room
-    /// (`generation::make_room`), so an engine with no such session is refused here.
+    /// (`generation::make_room`), so an engine with no such session is refused here. The same
+    /// holds for the member a peer holds of this epoch's sanitizer, whose room the peer asks for
+    /// over its link (`executor::peers::RoomAsk`).
+    ///
+    /// `answer` is called once, on the operations thread or here when the epoch holds no
+    /// session, so a caller that must not block (a peer link's thread) answers from it.
     pub(in crate::process) fn own_room(
         &mut self,
-        devices: std::collections::BTreeMap<[u8; 16], u64>,
-        reply: crossbeam_channel::Sender<Result<()>>,
+        (devices, bound): (
+            std::collections::BTreeMap<[u8; 16], u64>,
+            crate::storage::capacity::Bound,
+        ),
+        answer: impl FnOnce(Result<()>) + Send + 'static,
     ) {
         let (schedulers, head, binding) = match self.segment_parts() {
             Ok(parts) => parts,
             Err(error) => {
-                let _ = reply.send(Err(error));
+                answer(Err(error));
                 return;
             }
         };
@@ -1468,8 +1494,9 @@ impl EpochLoop {
                 &binding,
                 (&switch_host, &config),
                 &devices,
+                bound,
             );
-            let _ = reply.send(made);
+            answer(made);
         }));
     }
 

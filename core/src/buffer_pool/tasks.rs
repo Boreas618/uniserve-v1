@@ -2261,6 +2261,11 @@ impl BufferPool {
     /// The deadline of `task` passes: the task is told to stop, and its request is answered with
     /// what was found, except an import's, which its end answers. Its copies keep their blocks
     /// until it ends (R9).
+    ///
+    /// Its proof runs in a prover instance of its own: it re-establishes the whole invariant
+    /// after one copy list changes, and the shared instance's context of the pool's other state
+    /// otherwise outweighs it.
+    #[verifier::spinoff_prover]
     fn pass_deadline(&mut self, task: (QueueId, RequestId))
         requires
             old(self).inv(),
@@ -2290,6 +2295,7 @@ impl BufferPool {
             }
             return;
         }
+        let ghost pre = *self;
         let ghost pre_copies_vals = self.workload.copies.vals_spec();
         let ghost pre_copies_map = self.workload.copies.map_view();
         let mut list: Vec<Copy> = Vec::new();
@@ -2324,242 +2330,8 @@ impl BufferPool {
         self.workload.copies.swap_val(cidx, &mut list);
         proof {
             assert(self.workload.copies.vals_spec() =~= pre_copies_vals.update(cidx as int, new_list));
-            assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
-                self.store.blocks@,
-                self._ghost_held@,
-                self.store.cache.vals_spec(),
-                self.workload.owners.vals_spec(),
-                self.workload.groups.vals_spec(),
-                self.store.holds.vals_spec(),
-                self.handoffs.borrows.vals_spec(),
-                self.paging.placing.vals_spec(),
-                self.workload.copies.vals_spec(),
-                self.handoffs.imported_sources.vals_spec(),
-                b,
-            ) by {
-                assert(block_refs_ok_fields(
-                    self.store.blocks@,
-                    self._ghost_held@,
-                    self.store.cache.vals_spec(),
-                    self.workload.owners.vals_spec(),
-                    self.workload.groups.vals_spec(),
-                    self.store.holds.vals_spec(),
-                    self.handoffs.borrows.vals_spec(),
-                    self.paging.placing.vals_spec(),
-                    pre_copies_vals,
-                    self.handoffs.imported_sources.vals_spec(),
-                    b,
-                ));
-                assert forall|k: int| 0 <= k < orig_list.len() implies
-                    f_copy_refs(b)(new_list@[k]) == f_copy_refs(b)(orig_list[k])
-                by {};
-                lemma_seq_sum_eq(new_list@, orig_list, f_copy_refs(b));
-                lemma_seq_sum_update(pre_copies_vals, cidx as int, new_list, f_copy_list_refs(b));
-            };
-            assert(roles_ok_fields(
-                self.store.cache.vals_spec(),
-                self.workload.owners.vals_spec(),
-                self.workload.groups.vals_spec(),
-                self.store.holds.vals_spec(),
-                self.workload.copies.vals_spec(),
-                self.handoffs.imported_sources.vals_spec(),
-                self._ghost_held@,
-                self._ghost_priv@,
-                self._ghost_commit@,
-            )) by {
-                assert forall|b: BlockId| #[trigger] block_roles_ok_fields(
-                    self.store.cache.vals_spec(),
-                    self.workload.owners.vals_spec(),
-                    self.workload.groups.vals_spec(),
-                    self.store.holds.vals_spec(),
-                    self.workload.copies.vals_spec(),
-                    self.handoffs.imported_sources.vals_spec(),
-                    self._ghost_held@,
-                    self._ghost_priv@,
-                    self._ghost_commit@,
-                    b,
-                ) by {
-                    assert(block_roles_ok_fields(
-                        self.store.cache.vals_spec(),
-                        self.workload.owners.vals_spec(),
-                        self.workload.groups.vals_spec(),
-                        self.store.holds.vals_spec(),
-                        pre_copies_vals,
-                        self.handoffs.imported_sources.vals_spec(),
-                        self._ghost_held@,
-                        self._ghost_priv@,
-                        self._ghost_commit@,
-                        b,
-                    ));
-                    assert forall|k: int| 0 <= k < orig_list.len() implies
-                        f_copy_priv_write_refs(b)(new_list@[k]) == f_copy_priv_write_refs(b)(orig_list[k])
-                        && f_copy_slot_write_refs(b)(new_list@[k]) == f_copy_slot_write_refs(b)(orig_list[k])
-                        && super::f_copy_worker_read_refs(b)(new_list@[k]) == super::f_copy_worker_read_refs(b)(orig_list[k])
-                        && super::f_copy_put_write_refs(b)(new_list@[k]) == super::f_copy_put_write_refs(b)(orig_list[k])
-                        && super::f_copy_fill_write_refs(b)(new_list@[k]) == super::f_copy_fill_write_refs(b)(orig_list[k])
-                    by {
-                        assert(pre_copies_map[task]@ == orig_list);
-                        assert(orig_list[0].deadline.is_some());
-                        assert(!super::is_worker_copy(orig_list[k]));
-                        assert(!super::is_worker_copy(new_list@[k]));
-                    };
-                    lemma_seq_sum_eq(new_list@, orig_list, f_copy_priv_write_refs(b));
-                    lemma_seq_sum_eq(new_list@, orig_list, f_copy_slot_write_refs(b));
-                    lemma_seq_sum_eq(new_list@, orig_list, super::f_copy_worker_read_refs(b));
-                    lemma_seq_sum_eq(new_list@, orig_list, super::f_copy_put_write_refs(b));
-                    lemma_seq_sum_eq(new_list@, orig_list, super::f_copy_fill_write_refs(b));
-                    lemma_seq_sum_update(pre_copies_vals, cidx as int, new_list, f_copy_list_priv_write_refs(b));
-                    lemma_seq_sum_update(pre_copies_vals, cidx as int, new_list, f_copy_list_slot_write_refs(b));
-                    lemma_seq_sum_update(pre_copies_vals, cidx as int, new_list, super::f_copy_list_worker_read_refs(b));
-                    lemma_seq_sum_update(pre_copies_vals, cidx as int, new_list, super::f_copy_list_put_write_refs(b));
-                    lemma_seq_sum_update(pre_copies_vals, cidx as int, new_list, super::f_copy_list_fill_write_refs(b));
-                };
-            };
-            assert(super::sessions_meta_wf(
-                self.topology.sessions.map_view(),
-                self.topology.trial.map_view(),
-                self.workload.groups.map_view(),
-                self.workload.owners.map_view(),
-                self.workload.copies.map_view(),
-                self.handoffs.imports.dom_spec(),
-                self._ghost_closing@,
-            )) by {
-                assert(self.workload.copies.map_view() =~= pre_copies_map.insert(task, new_list));
-                assert forall|tk: (QueueId, RequestId), ci: int|
-                    self.workload.copies.dom_spec().contains(tk)
-                        && 0 <= ci < (#[trigger] self.workload.copies.map_view()[tk])@.len()
-                        && super::is_worker_copy((#[trigger] self.workload.copies.map_view()[tk]@[ci]))
-                implies {
-                    &&& self.topology.sessions.dom_spec().contains(tk.0.0)
-                    &&& !self.handoffs.imports.dom_spec().contains(tk)
-                    &&& forall|k: int| 0 <= k < self.workload.copies.map_view()[tk]@.len()
-                        ==> (#[trigger] self.workload.copies.map_view()[tk]@[k]).deadline.is_none()
-                } by {
-                    if tk == task {
-                        assert(self.workload.copies.map_view()[tk]@[ci].deadline.is_some());
-                    } else {
-                        assert(self.workload.copies.map_view()[tk] == pre_copies_map[tk]);
-                    }
-                };
-            };
-            assert(slot_copies_wf(self.workload.copies.map_view(), self.workload.owners.map_view())) by {
-                assert(self.workload.copies.map_view() =~= pre_copies_map.insert(task, new_list));
-                assert forall|tk: (QueueId, RequestId), ci: int|
-                    self.workload.copies.dom_spec().contains(tk)
-                        && 0 <= ci < (#[trigger] self.workload.copies.map_view()[tk])@.len()
-                implies {
-                    let cp = (#[trigger] self.workload.copies.map_view()[tk]@[ci]);
-                    match cp.to {
-                        Target::Slot { owner } => {
-                            &&& !cp.fill
-                            &&& forall|c2: ClientId, o2: OwnerId|
-                                #![trigger self.workload.owners.map_view()[(c2, o2)]]
-                                self.workload.owners.dom_spec().contains((c2, o2))
-                                    && self.workload.owners.map_view()[(c2, o2)].slot == cp.write
-                                    ==> c2 == tk.0.0 && o2 == owner
-                        }
-                        _ => true,
-                    }
-                } by {
-                    if tk == task {
-                        old(self).workload.copies.lemma_map_view_at(cidx as int);
-                        assert(pre_copies_map[task]@[ci].to == new_list@[ci].to);
-                        assert(pre_copies_map[task]@[ci].fill == new_list@[ci].fill);
-                        assert(pre_copies_map[task]@[ci].write == new_list@[ci].write);
-                    }
-                };
-            };
-            assert(fill_copies_cache_wf(self.workload.copies.vals_spec(), self.store.cache.vals_spec())) by {
-                assert forall|ti: int, ci: int|
-                    0 <= ti < self.workload.copies.vals_spec().len()
-                        && 0 <= ci < (#[trigger] self.workload.copies.vals_spec()[ti])@.len()
-                implies {
-                    let cp = (#[trigger] self.workload.copies.vals_spec()[ti]@[ci]);
-                    cp.fill ==> match cp.to {
-                        Target::Owner { key: Some(_), .. } =>
-                            seq_sum(self.store.cache.vals_spec(), super::f_entry_device_refs(cp.write)) == 1,
-                        Target::Entry { remote: false, .. } =>
-                            seq_sum(self.store.cache.vals_spec(), f_entry_host_refs(cp.write)) == 1
-                                && forall|k: int| 0 <= k < self.workload.copies.vals_spec()[ti]@.len()
-                                    ==> (#[trigger] self.workload.copies.vals_spec()[ti]@[k]).deadline.is_none(),
-                        Target::Memory { .. } => true,
-                        _ => false,
-                    }
-                } by {
-                    if ti == cidx as int {
-                        let orig_cp = pre_copies_vals[cidx as int]@[ci];
-                        assert(orig_cp.fill == new_list@[ci].fill);
-                        assert(orig_cp.to == new_list@[ci].to);
-                        assert(orig_cp.write == new_list@[ci].write);
-                        if orig_cp.fill {
-                            match orig_cp.to {
-                                Target::Entry { remote: false, .. } => {
-                                    assert(pre_copies_vals[cidx as int]@[0].deadline.is_none());
-                                }
-                                _ => {}
-                            }
-                        }
-                    } else {
-                        assert(self.workload.copies.vals_spec()[ti] == pre_copies_vals[ti]);
-                    }
-                };
-            };
-            assert(copies_valid_mem_wf(self.workload.copies.vals_spec(), self.store.blocks@)) by {
-                assert forall|ti: int, ci: int|
-                    0 <= ti < self.workload.copies.vals_spec().len()
-                        && 0 <= ci < (#[trigger] self.workload.copies.vals_spec()[ti])@.len()
-                implies {
-                    let cp = (#[trigger] self.workload.copies.vals_spec()[ti]@[ci]);
-                    match cp.to {
-                        Target::Owner { key, .. } => {
-                            &&& cp.memory.0 != 0
-                            &&& (key.is_some() && !cp.fill ==> (cp.write as int) < self.store.blocks@.len()
-                                && self.store.blocks@[cp.write as int].is_some()
-                                && self.store.blocks@[cp.write as int].unwrap().has_storage_spec())
-                        }
-                        Target::Import { .. } => {
-                            &&& (cp.write as int) < self.store.blocks@.len()
-                            &&& self.store.blocks@[cp.write as int].is_some()
-                            &&& self.store.blocks@[cp.write as int].unwrap().valid.nonempty_spec()
-                        }
-                        _ => true,
-                    }
-                } by {
-                    if ti == cidx as int {
-                        let orig_cp = pre_copies_vals[cidx as int]@[ci];
-                        assert(orig_cp.to == new_list@[ci].to);
-                        assert(orig_cp.memory == new_list@[ci].memory);
-                        assert(orig_cp.fill == new_list@[ci].fill);
-                        assert(orig_cp.write == new_list@[ci].write);
-                    } else {
-                        assert(self.workload.copies.vals_spec()[ti] == pre_copies_vals[ti]);
-                    }
-                };
-            };
-
-            // A load fill is a worker copy, whose whole list has no deadline; this list's first
-            // copy had one, so it holds no load fill and every load fill stays visible (P5).
-            let tkey = old(self).workload.copies.keys_spec()[cidx as int];
-            old(self).workload.copies.lemma_map_view_at(cidx as int);
-            assert(pre_copies_map[tkey] == pre_copies_vals[cidx as int]);
-            assert(orig_list == pre_copies_map[tkey]@);
-            assert forall|j: int| 0 <= j < new_list@.len() implies !super::is_load_fill(#[trigger] new_list@[j]) by {
-                if super::is_load_fill(new_list@[j]) {
-                    assert(new_list@[j].fill == orig_list[j].fill && new_list@[j].to == orig_list[j].to);
-                    reveal(super::fills_visible_wf);
-                    assert(orig_list[j].deadline.is_none());
-                    assert(super::is_worker_copy(pre_copies_map[tkey]@[j]));
-                    assert(pre_copies_map[tkey]@[0].deadline.is_none());
-                }
-            };
-            super::lemma_fills_visible_no_fills(
-                pre_copies_map,
-                self.store.cache.map_view(),
-                self.topology.sessions.map_view(),
-                tkey,
-                new_list,
-            );
-            assert(self.workload.copies.map_view() =~= pre_copies_map.insert(tkey, new_list));
+            assert(self.workload.copies.map_view() =~= pre_copies_map.insert(task, new_list));
+            lemma_pass_deadline_inv(pre, *self, task, cidx as int, orig_list, new_list);
         }
         let completion = match target {
             Some(Target::Entry { remote: true, .. }) => match self.responses_remove(task) {
@@ -2588,79 +2360,525 @@ impl BufferPool {
             self.complete(task.0, task.1, comp);
         }
         proof {
-            assert(super::borrows_preserved(*old(self), *self)) by {
-                assert forall|k: (u64, ClientId, OwnerId)|
-                    #[trigger] old(self).handoffs.borrows.dom_spec().contains(k)
-                implies ({
-                    &&& self.handoffs.borrows.dom_spec().contains(k)
-                    &&& forall|bid: BlockId|
-                        bid_seq_count(old(self).handoffs.borrows.map_view()[k]@, bid) > 0 ==> {
-                            &&& bid_seq_count(self.handoffs.borrows.map_view()[k]@, bid) > 0
-                            &&& (bid as int) < old(self).store.blocks@.len()
-                            &&& (bid as int) < self.store.blocks@.len()
-                            &&& old(self).store.blocks@[bid as int].is_some()
-                            &&& self.store.blocks@[bid as int].is_some()
-                            &&& self.store.blocks@[bid as int].unwrap().runs@
-                                == old(self).store.blocks@[bid as int].unwrap().runs@
-                        }
-                }) by {
-                    assert forall|bid: BlockId|
-                        bid_seq_count(old(self).handoffs.borrows.map_view()[k]@, bid) > 0
-                    implies ({
-                        &&& bid_seq_count(self.handoffs.borrows.map_view()[k]@, bid) > 0
-                        &&& (bid as int) < old(self).store.blocks@.len()
-                        &&& (bid as int) < self.store.blocks@.len()
-                        &&& old(self).store.blocks@[bid as int].is_some()
-                        &&& self.store.blocks@[bid as int].is_some()
-                        &&& self.store.blocks@[bid as int].unwrap().runs@
-                            == old(self).store.blocks@[bid as int].unwrap().runs@
-                    }) by {
-                        super::lemma_borrow_bid_live(*old(self), k, bid);
-                    };
-                };
-            };
-            assert(super::live_copies_preserved(*old(self), *self)) by {
-                assert forall|t: (QueueId, RequestId)| #[trigger] super::copy_task_live(*old(self), t)
-                implies ({
-                    &&& super::copy_task_live(*self, t)
-                    &&& super::copy_list_refs_eq(
-                        old(self).workload.copies.map_view()[t]@,
-                        self.workload.copies.map_view()[t]@,
-                    )
-                    &&& forall|bid: BlockId|
-                        copy_list_refs(old(self).workload.copies.map_view()[t]@, bid) > 0 ==> {
-                            &&& (bid as int) < old(self).store.blocks@.len()
-                            &&& (bid as int) < self.store.blocks@.len()
-                            &&& old(self).store.blocks@[bid as int].is_some()
-                            &&& self.store.blocks@[bid as int].is_some()
-                            &&& self.store.blocks@[bid as int].unwrap().runs@
-                                == old(self).store.blocks@[bid as int].unwrap().runs@
-                        }
-                }) by {
-                    assert(self.workload.copies.map_view() =~= pre_copies_map.insert(task, new_list));
-                    if t == task {
-                        old(self).workload.copies.lemma_map_view_at(cidx as int);
-                        assert(pre_copies_map[task]@ == orig_list);
-                        assert(self.workload.copies.map_view()[t]@ == new_list@);
-                    } else {
-                        assert(self.workload.copies.map_view()[t] == pre_copies_map[t]);
-                    }
-                    assert forall|bid: BlockId|
-                        copy_list_refs(old(self).workload.copies.map_view()[t]@, bid) > 0
-                    implies ({
-                        &&& (bid as int) < old(self).store.blocks@.len()
-                        &&& (bid as int) < self.store.blocks@.len()
-                        &&& old(self).store.blocks@[bid as int].is_some()
-                        &&& self.store.blocks@[bid as int].is_some()
-                        &&& self.store.blocks@[bid as int].unwrap().runs@
-                            == old(self).store.blocks@[bid as int].unwrap().runs@
-                    }) by {
-                        super::lemma_copy_bid_live(*old(self), t, bid);
-                    };
-                };
-            };
+            lemma_pass_deadline_preserved(pre, *self, task, cidx as int, orig_list, new_list);
         }
     }
+}
+
+/// Whether `updated` is `orig` with every copy's deadline set to `Some(Deadline::Passed)` and all
+/// block references, targets, fills, and memories unchanged.
+pub(crate) open spec fn deadline_passed_copy_list(orig: Seq<Copy>, updated: Seq<Copy>) -> bool {
+    &&& updated.len() == orig.len()
+    &&& forall|k: int| 0 <= k < orig.len() ==> {
+        &&& (#[trigger] updated[k]).fill == orig[k].fill
+        &&& updated[k].write == orig[k].write
+        &&& updated[k].reads == orig[k].reads
+        &&& updated[k].memory == orig[k].memory
+        &&& updated[k].to == orig[k].to
+        &&& updated[k].deadline == Some(Deadline::Passed)
+    }
+}
+
+/// Whether `post` differs from `pre` only by replacing `workload.copies` at index `cidx` (`task`)
+/// with `new_list`, whose entries match `orig_list` except for `deadline == Some(Deadline::Passed)`.
+pub(crate) open spec fn pass_deadline_copies_changed(
+    pre: BufferPool,
+    post: BufferPool,
+    task: (QueueId, RequestId),
+    cidx: int,
+    orig_list: Seq<Copy>,
+    new_list: Vec<Copy>,
+) -> bool {
+    &&& pre.inv()
+    &&& 0 <= cidx < pre.workload.copies.keys_spec().len()
+    &&& 0 <= cidx < pre.workload.copies.vals_spec().len()
+    &&& pre.workload.copies.keys_spec()[cidx] == task
+    &&& orig_list == pre.workload.copies.vals_spec()[cidx]@
+    &&& orig_list.len() > 0
+    &&& orig_list[0].deadline.is_some()
+    &&& deadline_passed_copy_list(orig_list, new_list@)
+    &&& post.store == pre.store
+    &&& post.topology == pre.topology
+    &&& post.handoffs == pre.handoffs
+    &&& post.paging == pre.paging
+    &&& post.outbox == pre.outbox
+    &&& post._ghost_held == pre._ghost_held
+    &&& post._ghost_priv == pre._ghost_priv
+    &&& post._ghost_commit == pre._ghost_commit
+    &&& post._ghost_closing == pre._ghost_closing
+    &&& post.workload.owners == pre.workload.owners
+    &&& post.workload.groups == pre.workload.groups
+    &&& post.workload.numbers == pre.workload.numbers
+    &&& post.workload.responses == pre.workload.responses
+    &&& post.workload.limits == pre.workload.limits
+    &&& post.workload.now == pre.workload.now
+    &&& post.workload.active_maintenance == pre.workload.active_maintenance
+    &&& post.workload.pending_maintenance == pre.workload.pending_maintenance
+    &&& post.workload.copies.wf()
+    &&& post.workload.copies.keys_spec() == pre.workload.copies.keys_spec()
+    &&& post.workload.copies.vals_spec() =~= pre.workload.copies.vals_spec().update(cidx, new_list)
+    &&& post.workload.copies.map_view() =~= pre.workload.copies.map_view().insert(task, new_list)
+}
+
+/// Marking a deadline-bearing copy list as `Deadline::Passed` preserves block reference counts and
+/// role exclusivity because no copy's references, write target, or worker-copy status changes.
+proof fn lemma_pass_deadline_refs_and_roles(
+    pre: BufferPool,
+    post: BufferPool,
+    task: (QueueId, RequestId),
+    cidx: int,
+    orig_list: Seq<Copy>,
+    new_list: Vec<Copy>,
+)
+    requires
+        pass_deadline_copies_changed(pre, post, task, cidx, orig_list, new_list),
+    ensures
+        forall|b: BlockId| #[trigger] block_refs_ok_fields(
+            post.store.blocks@,
+            post._ghost_held@,
+            post.store.cache.vals_spec(),
+            post.workload.owners.vals_spec(),
+            post.workload.groups.vals_spec(),
+            post.store.holds.vals_spec(),
+            post.handoffs.borrows.vals_spec(),
+            post.paging.placing.vals_spec(),
+            post.workload.copies.vals_spec(),
+            post.handoffs.imported_sources.vals_spec(),
+            b,
+        ),
+        roles_ok_fields(
+            post.store.cache.vals_spec(),
+            post.workload.owners.vals_spec(),
+            post.workload.groups.vals_spec(),
+            post.store.holds.vals_spec(),
+            post.workload.copies.vals_spec(),
+            post.handoffs.imported_sources.vals_spec(),
+            post._ghost_held@,
+            post._ghost_priv@,
+            post._ghost_commit@,
+        ),
+{
+    let pre_copies_vals = pre.workload.copies.vals_spec();
+    let pre_copies_map = pre.workload.copies.map_view();
+    pre.workload.copies.lemma_map_view_at(cidx);
+    assert(pre_copies_map[task]@ == orig_list);
+
+    assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
+        post.store.blocks@,
+        post._ghost_held@,
+        post.store.cache.vals_spec(),
+        post.workload.owners.vals_spec(),
+        post.workload.groups.vals_spec(),
+        post.store.holds.vals_spec(),
+        post.handoffs.borrows.vals_spec(),
+        post.paging.placing.vals_spec(),
+        post.workload.copies.vals_spec(),
+        post.handoffs.imported_sources.vals_spec(),
+        b,
+    ) by {
+        assert(block_refs_ok_fields(
+            pre.store.blocks@,
+            pre._ghost_held@,
+            pre.store.cache.vals_spec(),
+            pre.workload.owners.vals_spec(),
+            pre.workload.groups.vals_spec(),
+            pre.store.holds.vals_spec(),
+            pre.handoffs.borrows.vals_spec(),
+            pre.paging.placing.vals_spec(),
+            pre_copies_vals,
+            pre.handoffs.imported_sources.vals_spec(),
+            b,
+        ));
+        assert forall|k: int| 0 <= k < orig_list.len() implies
+            f_copy_refs(b)(new_list@[k]) == f_copy_refs(b)(orig_list[k])
+        by {};
+        lemma_seq_sum_eq(new_list@, orig_list, f_copy_refs(b));
+        lemma_seq_sum_update(pre_copies_vals, cidx, new_list, f_copy_list_refs(b));
+    };
+
+    assert forall|b: BlockId| #[trigger] block_roles_ok_fields(
+        post.store.cache.vals_spec(),
+        post.workload.owners.vals_spec(),
+        post.workload.groups.vals_spec(),
+        post.store.holds.vals_spec(),
+        post.workload.copies.vals_spec(),
+        post.handoffs.imported_sources.vals_spec(),
+        post._ghost_held@,
+        post._ghost_priv@,
+        post._ghost_commit@,
+        b,
+    ) by {
+        assert(block_roles_ok_fields(
+            pre.store.cache.vals_spec(),
+            pre.workload.owners.vals_spec(),
+            pre.workload.groups.vals_spec(),
+            pre.store.holds.vals_spec(),
+            pre_copies_vals,
+            pre.handoffs.imported_sources.vals_spec(),
+            pre._ghost_held@,
+            pre._ghost_priv@,
+            pre._ghost_commit@,
+            b,
+        ));
+        assert forall|k: int| 0 <= k < orig_list.len() implies
+            f_copy_priv_write_refs(b)(new_list@[k]) == f_copy_priv_write_refs(b)(orig_list[k])
+            && f_copy_slot_write_refs(b)(new_list@[k]) == f_copy_slot_write_refs(b)(orig_list[k])
+            && super::f_copy_worker_read_refs(b)(new_list@[k]) == super::f_copy_worker_read_refs(b)(orig_list[k])
+            && super::f_copy_put_write_refs(b)(new_list@[k]) == super::f_copy_put_write_refs(b)(orig_list[k])
+            && super::f_copy_fill_write_refs(b)(new_list@[k]) == super::f_copy_fill_write_refs(b)(orig_list[k])
+        by {
+            assert(!super::is_worker_copy(orig_list[k]));
+            assert(!super::is_worker_copy(new_list@[k]));
+        };
+        lemma_seq_sum_eq(new_list@, orig_list, f_copy_priv_write_refs(b));
+        lemma_seq_sum_eq(new_list@, orig_list, f_copy_slot_write_refs(b));
+        lemma_seq_sum_eq(new_list@, orig_list, super::f_copy_worker_read_refs(b));
+        lemma_seq_sum_eq(new_list@, orig_list, super::f_copy_put_write_refs(b));
+        lemma_seq_sum_eq(new_list@, orig_list, super::f_copy_fill_write_refs(b));
+        lemma_seq_sum_update(pre_copies_vals, cidx, new_list, f_copy_list_priv_write_refs(b));
+        lemma_seq_sum_update(pre_copies_vals, cidx, new_list, f_copy_list_slot_write_refs(b));
+        lemma_seq_sum_update(pre_copies_vals, cidx, new_list, super::f_copy_list_worker_read_refs(b));
+        lemma_seq_sum_update(pre_copies_vals, cidx, new_list, super::f_copy_list_put_write_refs(b));
+        lemma_seq_sum_update(pre_copies_vals, cidx, new_list, super::f_copy_list_fill_write_refs(b));
+    };
+}
+
+/// Marking a deadline-bearing copy list as `Deadline::Passed` preserves copy well-formedness
+/// predicates and fill visibility (P5).
+proof fn lemma_pass_deadline_copies_wf(
+    pre: BufferPool,
+    post: BufferPool,
+    task: (QueueId, RequestId),
+    cidx: int,
+    orig_list: Seq<Copy>,
+    new_list: Vec<Copy>,
+)
+    requires
+        pass_deadline_copies_changed(pre, post, task, cidx, orig_list, new_list),
+    ensures
+        super::copies_fill_disjoint(post.workload.copies.map_view()),
+        super::sessions_meta_wf(
+            post.topology.sessions.map_view(),
+            post.topology.trial.map_view(),
+            post.workload.groups.map_view(),
+            post.workload.owners.map_view(),
+            post.workload.copies.map_view(),
+            post.handoffs.imports.dom_spec(),
+            post._ghost_closing@,
+        ),
+        slot_copies_wf(post.workload.copies.map_view(), post.workload.owners.map_view()),
+        fill_copies_cache_wf(post.workload.copies.vals_spec(), post.store.cache.vals_spec()),
+        copies_valid_mem_wf(post.workload.copies.vals_spec(), post.store.blocks@),
+        super::fills_visible_wf(
+            post.workload.copies.map_view(),
+            post.store.cache.map_view(),
+            post.topology.sessions.map_view(),
+        ),
+{
+    let pre_copies_vals = pre.workload.copies.vals_spec();
+    let pre_copies_map = pre.workload.copies.map_view();
+    pre.workload.copies.lemma_map_view_at(cidx);
+    assert(pre_copies_map[task] == pre_copies_vals[cidx]);
+    assert(pre_copies_map[task]@ == orig_list);
+
+    assert(super::copies_fill_disjoint(post.workload.copies.map_view())) by {
+        assert forall|k: (QueueId, RequestId)|
+            #![trigger post.workload.copies.map_view()[k]]
+            post.workload.copies.dom_spec().contains(k)
+        implies super::copy_list_fill_disjoint(post.workload.copies.map_view()[k]@) by {
+            if k == task {
+                assert forall|i1: int, i2: int|
+                    0 <= i1 < i2 < new_list@.len()
+                implies super::copy_fill_disjoint_pair(new_list@[i1], new_list@[i2]) by {
+                    assert(super::copy_fill_disjoint_pair(orig_list[i1], orig_list[i2]));
+                };
+            } else {
+                assert(post.workload.copies.map_view()[k] == pre_copies_map[k]);
+            }
+        };
+        assert forall|k1: (QueueId, RequestId), k2: (QueueId, RequestId), i1: int, i2: int|
+            #![trigger post.workload.copies.map_view()[k1]@[i1], post.workload.copies.map_view()[k2]@[i2]]
+            post.workload.copies.dom_spec().contains(k1)
+                && post.workload.copies.dom_spec().contains(k2)
+                && k1 != k2
+                && 0 <= i1 < post.workload.copies.map_view()[k1]@.len()
+                && 0 <= i2 < post.workload.copies.map_view()[k2]@.len()
+        implies super::copy_fill_disjoint_pair(
+            post.workload.copies.map_view()[k1]@[i1],
+            post.workload.copies.map_view()[k2]@[i2],
+        ) by {
+            let a = if k1 == task { orig_list[i1] } else { pre_copies_map[k1]@[i1] };
+            let b = if k2 == task { orig_list[i2] } else { pre_copies_map[k2]@[i2] };
+            assert(super::copy_fill_disjoint_pair(a, b));
+        };
+    };
+
+    assert(super::sessions_meta_wf(
+        post.topology.sessions.map_view(),
+        post.topology.trial.map_view(),
+        post.workload.groups.map_view(),
+        post.workload.owners.map_view(),
+        post.workload.copies.map_view(),
+        post.handoffs.imports.dom_spec(),
+        post._ghost_closing@,
+    )) by {
+        assert forall|tk: (QueueId, RequestId), ci: int|
+            post.workload.copies.dom_spec().contains(tk)
+                && 0 <= ci < (#[trigger] post.workload.copies.map_view()[tk])@.len()
+                && super::is_worker_copy((#[trigger] post.workload.copies.map_view()[tk]@[ci]))
+        implies {
+            &&& post.topology.sessions.dom_spec().contains(tk.0.0)
+            &&& !post.handoffs.imports.dom_spec().contains(tk)
+            &&& forall|k: int| 0 <= k < post.workload.copies.map_view()[tk]@.len()
+                ==> (#[trigger] post.workload.copies.map_view()[tk]@[k]).deadline.is_none()
+        } by {
+            if tk == task {
+                assert(post.workload.copies.map_view()[tk]@[ci].deadline.is_some());
+            } else {
+                assert(post.workload.copies.map_view()[tk] == pre_copies_map[tk]);
+            }
+        };
+    };
+
+    assert(slot_copies_wf(post.workload.copies.map_view(), post.workload.owners.map_view())) by {
+        assert forall|tk: (QueueId, RequestId), ci: int|
+            post.workload.copies.dom_spec().contains(tk)
+                && 0 <= ci < (#[trigger] post.workload.copies.map_view()[tk])@.len()
+        implies {
+            let cp = (#[trigger] post.workload.copies.map_view()[tk]@[ci]);
+            match cp.to {
+                Target::Slot { owner } => {
+                    &&& !cp.fill
+                    &&& forall|c2: ClientId, o2: OwnerId|
+                        #![trigger post.workload.owners.map_view()[(c2, o2)]]
+                        post.workload.owners.dom_spec().contains((c2, o2))
+                            && post.workload.owners.map_view()[(c2, o2)].slot == cp.write
+                            ==> c2 == tk.0.0 && o2 == owner
+                }
+                _ => true,
+            }
+        } by {
+            if tk == task {
+                assert(pre_copies_map[task]@[ci].to == new_list@[ci].to);
+                assert(pre_copies_map[task]@[ci].fill == new_list@[ci].fill);
+                assert(pre_copies_map[task]@[ci].write == new_list@[ci].write);
+            }
+        };
+    };
+
+    assert(fill_copies_cache_wf(post.workload.copies.vals_spec(), post.store.cache.vals_spec())) by {
+        assert forall|ti: int, ci: int|
+            0 <= ti < post.workload.copies.vals_spec().len()
+                && 0 <= ci < (#[trigger] post.workload.copies.vals_spec()[ti])@.len()
+        implies {
+            let cp = (#[trigger] post.workload.copies.vals_spec()[ti]@[ci]);
+            cp.fill ==> match cp.to {
+                Target::Owner { key: Some(_), .. } =>
+                    seq_sum(post.store.cache.vals_spec(), super::f_entry_device_refs(cp.write)) == 1,
+                Target::Entry { remote: false, .. } =>
+                    seq_sum(post.store.cache.vals_spec(), f_entry_host_refs(cp.write)) == 1
+                        && forall|k: int| 0 <= k < post.workload.copies.vals_spec()[ti]@.len()
+                            ==> (#[trigger] post.workload.copies.vals_spec()[ti]@[k]).deadline.is_none(),
+                Target::Memory { .. } => true,
+                _ => false,
+            }
+        } by {
+            if ti == cidx {
+                let orig_cp = pre_copies_vals[cidx]@[ci];
+                assert(orig_cp.fill == new_list@[ci].fill);
+                assert(orig_cp.to == new_list@[ci].to);
+                assert(orig_cp.write == new_list@[ci].write);
+                if orig_cp.fill {
+                    match orig_cp.to {
+                        Target::Entry { remote: false, .. } => {
+                            assert(pre_copies_vals[cidx]@[0].deadline.is_none());
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                assert(post.workload.copies.vals_spec()[ti] == pre_copies_vals[ti]);
+            }
+        };
+    };
+
+    assert(copies_valid_mem_wf(post.workload.copies.vals_spec(), post.store.blocks@)) by {
+        assert forall|ti: int, ci: int|
+            0 <= ti < post.workload.copies.vals_spec().len()
+                && 0 <= ci < (#[trigger] post.workload.copies.vals_spec()[ti])@.len()
+        implies {
+            let cp = (#[trigger] post.workload.copies.vals_spec()[ti]@[ci]);
+            match cp.to {
+                Target::Owner { key, .. } => {
+                    &&& cp.memory.0 != 0
+                    &&& (key.is_some() && !cp.fill ==> (cp.write as int) < post.store.blocks@.len()
+                        && post.store.blocks@[cp.write as int].is_some()
+                        && post.store.blocks@[cp.write as int].unwrap().has_storage_spec())
+                }
+                Target::Import { .. } => {
+                    &&& (cp.write as int) < post.store.blocks@.len()
+                    &&& post.store.blocks@[cp.write as int].is_some()
+                    &&& post.store.blocks@[cp.write as int].unwrap().valid.nonempty_spec()
+                }
+                _ => true,
+            }
+        } by {
+            if ti == cidx {
+                let orig_cp = pre_copies_vals[cidx]@[ci];
+                assert(orig_cp.to == new_list@[ci].to);
+                assert(orig_cp.memory == new_list@[ci].memory);
+                assert(orig_cp.fill == new_list@[ci].fill);
+                assert(orig_cp.write == new_list@[ci].write);
+            } else {
+                assert(post.workload.copies.vals_spec()[ti] == pre_copies_vals[ti]);
+            }
+        };
+    };
+
+    // A load fill is a worker copy, whose whole list has no deadline; this list's first
+    // copy had one, so it holds no load fill and every load fill stays visible (P5).
+    assert forall|j: int| 0 <= j < new_list@.len() implies !super::is_load_fill(#[trigger] new_list@[j]) by {
+        if super::is_load_fill(new_list@[j]) {
+            assert(new_list@[j].fill == orig_list[j].fill && new_list@[j].to == orig_list[j].to);
+            reveal(super::fills_visible_wf);
+            assert(orig_list[j].deadline.is_none());
+            assert(super::is_worker_copy(pre_copies_map[task]@[j]));
+            assert(pre_copies_map[task]@[0].deadline.is_none());
+        }
+    };
+    super::lemma_fills_visible_no_fills(
+        pre_copies_map,
+        post.store.cache.map_view(),
+        post.topology.sessions.map_view(),
+        task,
+        new_list,
+    );
+}
+
+/// Combines the reference/role and copy well-formedness proofs to re-establish `post.inv()` after
+/// `pass_deadline` rewrites `task`'s copy deadlines.
+proof fn lemma_pass_deadline_inv(
+    pre: BufferPool,
+    post: BufferPool,
+    task: (QueueId, RequestId),
+    cidx: int,
+    orig_list: Seq<Copy>,
+    new_list: Vec<Copy>,
+)
+    requires
+        pass_deadline_copies_changed(pre, post, task, cidx, orig_list, new_list),
+    ensures
+        post.inv(),
+{
+    lemma_pass_deadline_refs_and_roles(pre, post, task, cidx, orig_list, new_list);
+    lemma_pass_deadline_copies_wf(pre, post, task, cidx, orig_list, new_list);
+}
+
+/// `pass_deadline` leaves every borrow and live copy task's references and backing runs intact.
+proof fn lemma_pass_deadline_preserved(
+    pre: BufferPool,
+    post: BufferPool,
+    task: (QueueId, RequestId),
+    cidx: int,
+    orig_list: Seq<Copy>,
+    new_list: Vec<Copy>,
+)
+    requires
+        pre.inv(),
+        post.inv(),
+        0 <= cidx < pre.workload.copies.keys_spec().len(),
+        0 <= cidx < pre.workload.copies.vals_spec().len(),
+        pre.workload.copies.keys_spec()[cidx] == task,
+        orig_list == pre.workload.copies.vals_spec()[cidx]@,
+        deadline_passed_copy_list(orig_list, new_list@),
+        post.store.blocks@ == pre.store.blocks@,
+        post.handoffs.borrows == pre.handoffs.borrows,
+        post.paging.placing == pre.paging.placing,
+        post.workload.groups == pre.workload.groups,
+        post.workload.copies.map_view() =~= pre.workload.copies.map_view().insert(task, new_list),
+    ensures
+        super::borrows_preserved(pre, post),
+        super::live_copies_preserved(pre, post),
+{
+    let pre_copies_map = pre.workload.copies.map_view();
+    assert(super::borrows_preserved(pre, post)) by {
+        assert forall|k: (u64, ClientId, OwnerId)|
+            #[trigger] pre.handoffs.borrows.dom_spec().contains(k)
+        implies ({
+            &&& post.handoffs.borrows.dom_spec().contains(k)
+            &&& forall|bid: BlockId|
+                bid_seq_count(pre.handoffs.borrows.map_view()[k]@, bid) > 0 ==> {
+                    &&& bid_seq_count(post.handoffs.borrows.map_view()[k]@, bid) > 0
+                    &&& (bid as int) < pre.store.blocks@.len()
+                    &&& (bid as int) < post.store.blocks@.len()
+                    &&& pre.store.blocks@[bid as int].is_some()
+                    &&& post.store.blocks@[bid as int].is_some()
+                    &&& post.store.blocks@[bid as int].unwrap().runs@
+                        == pre.store.blocks@[bid as int].unwrap().runs@
+                }
+        }) by {
+            assert forall|bid: BlockId|
+                bid_seq_count(pre.handoffs.borrows.map_view()[k]@, bid) > 0
+            implies ({
+                &&& bid_seq_count(post.handoffs.borrows.map_view()[k]@, bid) > 0
+                &&& (bid as int) < pre.store.blocks@.len()
+                &&& (bid as int) < post.store.blocks@.len()
+                &&& pre.store.blocks@[bid as int].is_some()
+                &&& post.store.blocks@[bid as int].is_some()
+                &&& post.store.blocks@[bid as int].unwrap().runs@
+                    == pre.store.blocks@[bid as int].unwrap().runs@
+            }) by {
+                super::lemma_borrow_bid_live(pre, k, bid);
+            };
+        };
+    };
+    assert(super::live_copies_preserved(pre, post)) by {
+        assert forall|t: (QueueId, RequestId)| #[trigger] super::copy_task_live(pre, t)
+        implies ({
+            &&& super::copy_task_live(post, t)
+            &&& super::copy_list_refs_eq(
+                pre.workload.copies.map_view()[t]@,
+                post.workload.copies.map_view()[t]@,
+            )
+            &&& forall|bid: BlockId|
+                copy_list_refs(pre.workload.copies.map_view()[t]@, bid) > 0 ==> {
+                    &&& (bid as int) < pre.store.blocks@.len()
+                    &&& (bid as int) < post.store.blocks@.len()
+                    &&& pre.store.blocks@[bid as int].is_some()
+                    &&& post.store.blocks@[bid as int].is_some()
+                    &&& post.store.blocks@[bid as int].unwrap().runs@
+                        == pre.store.blocks@[bid as int].unwrap().runs@
+                }
+        }) by {
+            if t == task {
+                pre.workload.copies.lemma_map_view_at(cidx);
+                assert(pre_copies_map[task]@ == orig_list);
+                assert(post.workload.copies.map_view()[t]@ == new_list@);
+                assert forall|b: BlockId|
+                    copy_list_refs(orig_list, b) == copy_list_refs(new_list@, b)
+                by {
+                    assert forall|k: int| 0 <= k < orig_list.len() implies
+                        f_copy_refs(b)(new_list@[k]) == f_copy_refs(b)(orig_list[k])
+                    by {};
+                    lemma_seq_sum_eq(new_list@, orig_list, f_copy_refs(b));
+                };
+            } else {
+                assert(post.workload.copies.map_view()[t] == pre_copies_map[t]);
+            }
+            assert forall|bid: BlockId|
+                copy_list_refs(pre.workload.copies.map_view()[t]@, bid) > 0
+            implies ({
+                &&& (bid as int) < pre.store.blocks@.len()
+                &&& (bid as int) < post.store.blocks@.len()
+                &&& pre.store.blocks@[bid as int].is_some()
+                &&& post.store.blocks@[bid as int].is_some()
+                &&& post.store.blocks@[bid as int].unwrap().runs@
+                    == pre.store.blocks@[bid as int].unwrap().runs@
+            }) by {
+                super::lemma_copy_bid_live(pre, t, bid);
+            };
+        };
+    };
 }
 
 } // verus!

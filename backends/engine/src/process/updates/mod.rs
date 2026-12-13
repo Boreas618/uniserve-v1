@@ -13,6 +13,30 @@ mod verify;
 pub(in crate::process) use epoch_ctrl::GrowTrigger;
 pub(crate) use verify::format_succession_refusal;
 
+/// The room maker of a sanitizer session of this epoch, which verifies one of its generations or
+/// publishes its reference ([`crate::storage::client::RoomMaker`]): it asks the control thread to
+/// give back the epoch's own KV cache tail until each device has the bytes free
+/// (`EpochLoop::own_room` under `Bound::Device`), and waits for the outcome. No older epoch of
+/// the deployment holds room for that storage, which the Storage Server would reclaim from.
+pub(in crate::process) fn sanitizer_room(
+    control: super::control::jobs::ControlHandle,
+) -> crate::storage::client::RoomMaker {
+    Arc::new(move |devices| {
+        let (reply, replied) = crossbeam_channel::bounded(1);
+        let devices_bound = (devices, crate::storage::capacity::Bound::Device);
+        let answer = move |made| {
+            let _ = reply.send(made);
+        };
+        if !control.post(move |proc, _| proc.own_room(devices_bound, answer)) {
+            return Err("the control thread ended before making room for the sanitizer".into());
+        }
+        replied
+            .recv()
+            .map_err(|_| "the engine ended before making room for the sanitizer".to_owned())?
+            .map_err(|error| format!("{error:#}"))
+    })
+}
+
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -1143,6 +1167,19 @@ impl EpochLoop {
     /// (`WeightBinding::settle_process`). Every update's end grows. The grow waits as any grow
     /// does while the engine cannot apply it ([`Self::grow`]).
     fn grow_after_update(&mut self) {
+        self.grow_back();
+    }
+
+    /// Grows the KV cache back into what the epoch's own reclaim pass gave back to its
+    /// sanitizer while it published its reference for an epoch update (`sanitizer_room`), once
+    /// the daemon released the hold: the epoch update was abandoned or rolled back, and this
+    /// epoch serves on.
+    pub(in crate::process) fn grow_after_hold(&mut self) {
+        self.grow_back();
+    }
+
+    /// Closes the switch-time host regions an own reclaim pass attached and grows the KV cache.
+    fn grow_back(&mut self) {
         // A generation that made room in the epoch's own KV cache (`EpochLoop::own_room`) may
         // have stored the unheld blocks of the tail in switch-time host regions: they close
         // once the requests that hit them loaded them back.

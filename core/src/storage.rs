@@ -351,7 +351,7 @@ impl Versions {
     }
 }
 
-/// The versions of the buffer-pool runtime interface this build speaks: 21 through 23.
+/// The versions of the buffer-pool runtime interface this build speaks: 21 through 24.
 /// 21 replaces `Request::Import::push` with `follow: bool` and adds `Completion::Followed` for
 /// streaming block-by-block follow transfers. 22 adds the swap of a lent owner's blocks to host
 /// memory (`Request::SwapOut`, record 29). 23 adds a host store that names the reservation it
@@ -359,17 +359,23 @@ impl Versions {
 /// the scheduler forgot (`Request::EvictHost`, record 31) and a swap that names the reservation
 /// of each class it stores (`Request::SwapOut::reservations`, record 32). A session of an older
 /// version sends none of a newer version's records, and its records read alike in every version.
+/// 24 adds a session's admission (`Request::Admission`, record 33, [`ADMISSION`]): an engine
+/// closes it when it drains, before it lends any owner; a session of an earlier version never
+/// closes it, so it bounds the growth of a newer session sharing its regions until it closes.
 pub exec const VERSIONS: Versions
     ensures
         VERSIONS.wf(),
         VERSIONS.spec_oldest() == 21,
-        VERSIONS.spec_newest() == 23,
+        VERSIONS.spec_newest() == 24,
 {
     Versions {
         oldest: 21,
-        newest: 23,
+        newest: 24,
     }
 }
+
+/// The version of the buffer-pool runtime interface that adds `Request::Admission`.
+pub const ADMISSION: u32 = 24;
 
 /// Error decoding a queue-pair wire record.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -625,6 +631,119 @@ pub enum Context {
     Appended { positions: u32 },
     /// Kept once per request and overwritten as it advances (a recurrent state): one block.
     Overwritten,
+}
+
+impl Class {
+    /// The request positions one block of the class covers: the `positions` of an appended
+    /// context, and one for any other class (an overwritten state, an encoder output, a stored
+    /// trajectory), whose blocks a handoff pairs by their position in the table alone. A session
+    /// whose appended class states zero positions is refused when it opens, so a block always
+    /// covers at least one position.
+    pub fn positions(&self) -> (n: u32)
+        ensures
+            n >= 1,
+    {
+        match self.context {
+            Some(Context::Appended { positions }) => {
+                if positions > 0 {
+                    positions
+                } else {
+                    1
+                }
+            },
+            _ => 1,
+        }
+    }
+}
+
+/// The request positions a block covers when its class states `positions` per block: a class
+/// stating zero covers one, as [`Class::positions`] does.
+pub open spec fn spec_block_positions(positions: u32) -> int {
+    if positions == 0 {
+        1
+    } else {
+        positions as int
+    }
+}
+
+/// The blocks of another table that hold the request positions block `at` of a table holds,
+/// when each block of the table covers `own` positions and each block of the other covers
+/// `other` (each as [`Class::positions`] states it): `(first, last)`, both inclusive.
+///
+/// Block `at` covers positions `[at * own, (at + 1) * own)` of the request, and block `q` of the
+/// other table covers `[q * other, (q + 1) * other)`; the result is every `q` whose positions
+/// meet block `at`'s. A handoff between two layouts whose block sizes differ pairs an importing
+/// block with the lent blocks this names (each half of a lent block when the importer's blocks
+/// are half as large, two lent blocks when they are twice as large), and with the lent block at
+/// its own position alone when the sizes are equal. The bounds are `u64` since a block of a
+/// table with larger blocks covers blocks of the other beyond `u32::MAX`, which no table holds.
+pub fn covering(at: u32, own: u32, other: u32) -> (res: (u64, u64))
+    ensures
+        ({
+            let o = spec_block_positions(own);
+            let t = spec_block_positions(other);
+            let start = at as int * o;
+            let end = (at as int + 1) * o - 1;
+            &&& res.0 as int == start / t
+            &&& res.1 as int == end / t
+            &&& res.0 <= res.1
+            // The first block holds block `at`'s first position, and the last its last.
+            &&& t * (res.0 as int) <= start < t * (res.0 as int) + t
+            &&& t * (res.1 as int) <= end < t * (res.1 as int) + t
+        }),
+        own == other ==> res == (at as u64, at as u64),
+{
+    let o: u64 = if own == 0 {
+        1
+    } else {
+        own as u64
+    };
+    let t: u64 = if other == 0 {
+        1
+    } else {
+        other as u64
+    };
+    proof {
+        assert(at as u64 * o <= 0xffff_ffffu64 * 0xffff_ffffu64) by (nonlinear_arith)
+            requires
+                at as u64 <= 0xffff_ffffu64,
+                1 <= o <= 0xffff_ffffu64,
+        ;
+    }
+    // Both fit `u64`: `at` and `o` are below 2^32, so `at * o + o - 1` is below 2^64.
+    let start: u64 = at as u64 * o;
+    let end: u64 = start + (o - 1);
+    let first = start / t;
+    let last = end / t;
+    proof {
+        let ti = t as int;
+        vstd::arithmetic::div_mod::lemma_fundamental_div_mod(start as int, ti);
+        vstd::arithmetic::div_mod::lemma_fundamental_div_mod(end as int, ti);
+        vstd::arithmetic::div_mod::lemma_mod_bound(start as int, ti);
+        vstd::arithmetic::div_mod::lemma_mod_bound(end as int, ti);
+        vstd::arithmetic::div_mod::lemma_div_is_ordered(start as int, end as int, ti);
+        assert(end as int == (at as int + 1) * (o as int) - 1) by (nonlinear_arith)
+            requires
+                start as int == at as int * o as int,
+                end as int == start as int + o as int - 1,
+        ;
+        if own == other {
+            assert(t == o);
+            vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse(
+                start as int,
+                ti,
+                at as int,
+                0,
+            );
+            vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse(
+                end as int,
+                ti,
+                at as int,
+                ti - 1,
+            );
+        }
+    }
+    (first, last)
 }
 
 /// One worker group of a session layout.
@@ -1014,6 +1133,15 @@ pub enum Request {
         owner: OwnerId,
         reservations: Vec<(u8, u64)>,
     },
+    /// Whether the session attaches owners from now on (`Completion::Done`). An engine closes
+    /// its admission when its drain begins, before it lends any owner, and opens it again when it
+    /// admits again (a rollback's `Resume`). While its admission is closed, its `Attach` is
+    /// refused with `Cause::Request`, and once it also holds no owner it has not lent it runs no
+    /// step, so it no longer bounds how far a newer session that shares its regions grows them
+    /// (`Completion::Resized`, `Output::RegionCapLifted`).
+    Admission {
+        open: bool,
+    },
 }
 
 /// The result a completion on the buffer pool's completion queue carries.
@@ -1131,7 +1259,9 @@ pub enum Completion {
     },
     /// The response to `Request::Owners`: per owner, each run of consecutive positions of one
     /// class it holds committed blocks at (shared, or private duplicates a commit left with it), as `(session, owner, class, at, count)`, in the pool's
-    /// order of owners and by ascending position.
+    /// order of owners and by ascending position. A run is stated in the asking session's blocks
+    /// of the class: those whose every request position the run's committed blocks hold
+    /// ([`Class::positions`]), the run itself when both sessions' blocks cover as many positions.
     Owners {
         runs: Vec<(u32, OwnerId, u8, u32, u32)>,
     },

@@ -131,11 +131,13 @@ pub enum Input {
         owner: OwnerId,
     },
     /// Notify a receiver-side remote follow `(queue, request)` that its remote lender committed
-    /// `positions` (`(class, pos)`).
+    /// the blocks `positions`: `(class, position, positions)`, each block's position in the
+    /// lender's table and the request positions one lent block of its class covers
+    /// ([`BufferPool::follow_remote_batch`]).
     FollowBatch {
         queue: QueueId,
         request: RequestId,
-        positions: Vec<(u8, u32)>,
+        positions: Vec<(u8, u32, u32)>,
     },
     /// Notify a receiver-side remote follow `(queue, request)` that its remote lender ended
     /// streaming (lent, detached, closed, or disconnected).
@@ -663,7 +665,17 @@ impl Machine for BufferPool {
             }
             Input::Close { client, budget } => {
                 self.end_budgeted(client, budget);
-                proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
+                let ghost mid = *self;
+                self.answer_held_ends();
+                proof {
+                    super::invariants::lemma_keeps_outputs_of_others_trans(
+                        pre_pool,
+                        mid,
+                        *self,
+                        client,
+                    );
+                    lemma_other_input_step_frame(pre_pool, *self, orig_input);
+                }
             }
             Input::Request {
                 queue,
@@ -672,7 +684,12 @@ impl Machine for BufferPool {
                 budget,
             } => {
                 self.take_budgeted(queue, id, request, budget);
-                proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
+                let ghost mid = *self;
+                self.answer_held_ends();
+                proof {
+                    super::invariants::lemma_keeps_outputs_trans(pre_pool, mid, *self);
+                    lemma_other_input_step_frame(pre_pool, *self, orig_input);
+                }
             }
             Input::StepMaintenance { budget } => {
                 let _ = self.step_maintenance(budget);
@@ -699,11 +716,21 @@ impl Machine for BufferPool {
                 tokens,
             } => {
                 self.done((queue, request), tokens);
-                proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
+                let ghost mid = *self;
+                self.answer_held_ends();
+                proof {
+                    super::invariants::lemma_keeps_outputs_trans(pre_pool, mid, *self);
+                    lemma_other_input_step_frame(pre_pool, *self, orig_input);
+                }
             }
             Input::Ended { queue, request, ok } => {
                 self.ended((queue, request), ok);
-                proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
+                let ghost mid = *self;
+                self.answer_held_ends();
+                proof {
+                    super::invariants::lemma_keeps_outputs_trans(pre_pool, mid, *self);
+                    lemma_other_input_step_frame(pre_pool, *self, orig_input);
+                }
             }
             Input::Lost { queue, request } => {
                 self.lost((queue, request));
@@ -711,11 +738,21 @@ impl Machine for BufferPool {
             }
             Input::CommitUpdate(epoch) => {
                 self.commit_update(epoch);
-                proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
+                let ghost mid = *self;
+                self.answer_held_ends();
+                proof {
+                    super::invariants::lemma_keeps_outputs_trans(pre_pool, mid, *self);
+                    lemma_other_input_step_frame(pre_pool, *self, orig_input);
+                }
             }
             Input::RollBack { epoch, budget } => {
                 self.roll_back_budgeted(epoch, budget);
-                proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
+                let ghost mid = *self;
+                self.answer_held_ends();
+                proof {
+                    super::invariants::lemma_keeps_outputs_trans(pre_pool, mid, *self);
+                    lemma_other_input_step_frame(pre_pool, *self, orig_input);
+                }
             }
             Input::Hold { holder, keys } => {
                 let places = self.hold(holder, keys.as_slice());
@@ -806,7 +843,12 @@ impl Machine for BufferPool {
             }
             Input::Reply(answer) => {
                 self.answered(answer);
-                proof { lemma_other_input_step_frame(pre_pool, *self, orig_input); }
+                let ghost mid = *self;
+                self.answer_held_ends();
+                proof {
+                    super::invariants::lemma_keeps_outputs_trans(pre_pool, mid, *self);
+                    lemma_other_input_step_frame(pre_pool, *self, orig_input);
+                }
             }
             Input::RetireRegion { region, budget } => {
                 let retired = self.retire_region_budgeted(region, budget);

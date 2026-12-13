@@ -140,7 +140,8 @@ pub enum Mode {
 }
 
 /// What a host's Storage Server admits of new host storage (host regions,
-/// staging, weights moved to the host): the host's available storage less
+/// staging, weights moved to the host): the host's available storage, with
+/// what the host regions no session names return as they retire for it, less
 /// the server's reserve and what its retained storage has yet to allocate.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostStorage {
@@ -150,13 +151,112 @@ pub struct HostStorage {
     pub reserve: u64,
     /// Unallocated bytes of host regions and retained host storages.
     pub unallocated: u64,
+    /// The bytes the host regions no session names return to the host as they retire, which
+    /// they do for new host storage that does not fit otherwise: what their parts promise,
+    /// allocated or not, and that of the regions already retiring. Stated from protocol version
+    /// [`UNNAMED_HOST_REGIONS`](crate::protocol::UNNAMED_HOST_REGIONS); zero from a server before
+    /// it, whose room counts no such region.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unnamed: u64,
 }
 
 impl HostStorage {
-    /// The bytes of new host storage the server admits now.
+    /// The bytes of new host storage the server admits now: the returned bytes add to what is
+    /// available before the reserve and the unallocated promises are taken from it, as the
+    /// unnamed regions' unallocated promises are among the latter.
     pub fn room(&self) -> u64 {
         self.available
+            .saturating_add(self.unnamed)
             .saturating_sub(self.reserve)
             .saturating_sub(self.unallocated)
+    }
+
+    /// The bytes the host must get back before it holds `bytes` more: what `bytes`, the reserve
+    /// and the unallocated promises take beyond the memory available now. The unnamed regions
+    /// return them as they retire when `bytes` fits the room.
+    pub fn lacking(&self, bytes: u64) -> u64 {
+        bytes
+            .saturating_add(self.reserve)
+            .saturating_add(self.unallocated)
+            .saturating_sub(self.available)
+    }
+}
+
+/// Whether `bytes` is zero: a field a protocol version added is left out of a message that
+/// states none of it.
+fn is_zero(bytes: &u64) -> bool {
+    *bytes == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use serde::Serialize;
+
+    use super::HostStorage;
+    use crate::protocol::{decode, encode};
+
+    /// The room adds the bytes the unnamed regions return to what is available before the
+    /// reserve and the unallocated promises are taken from it: when those exceed what is
+    /// available, the returned bytes first make up the difference.
+    #[test]
+    fn the_room_counts_the_unnamed_bytes_before_the_reserve_and_the_promises() {
+        let host = HostStorage {
+            available: 100,
+            reserve: 30,
+            unallocated: 20,
+            unnamed: 0,
+        };
+        assert_eq!(host.room(), 50);
+        assert_eq!(host.lacking(50), 0);
+        assert_eq!(
+            HostStorage {
+                unnamed: 40,
+                ..host
+            }
+            .room(),
+            90
+        );
+
+        // The reserve and the promises take 40 bytes more than is available: 50 returned bytes
+        // leave a room of 10, and 10 bytes lack all 50 of them.
+        let short = HostStorage {
+            available: 10,
+            reserve: 30,
+            unallocated: 20,
+            unnamed: 50,
+        };
+        assert_eq!(short.room(), 10);
+        assert_eq!(short.lacking(10), 50);
+        assert_eq!(short.lacking(11), 51);
+    }
+
+    /// A server of a version before the field states no unnamed bytes: its report reads as none,
+    /// and a report of none leaves the field out, so such a peer reads it as it always did.
+    #[test]
+    fn a_report_without_unnamed_bytes_reads_as_none() {
+        #[derive(Serialize)]
+        struct Before {
+            available: u64,
+            reserve: u64,
+            unallocated: u64,
+        }
+
+        let before = encode(&Before {
+            available: 100,
+            reserve: 30,
+            unallocated: 20,
+        })
+        .unwrap();
+        let read: HostStorage = decode(&before).unwrap();
+        assert_eq!(
+            read,
+            HostStorage {
+                available: 100,
+                reserve: 30,
+                unallocated: 20,
+                unnamed: 0,
+            }
+        );
+        assert_eq!(encode(&read).unwrap(), before);
     }
 }

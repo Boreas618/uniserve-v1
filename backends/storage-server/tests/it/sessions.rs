@@ -1473,6 +1473,64 @@ fn a_host_region_is_admitted_part_by_part_as_its_ranks_take_them() {
     }
 }
 
+/// The host storage a server reports counts what a host region no session names returns as it
+/// retires: once the only session that named the region closes, a connection of the version that
+/// states it is told the bytes the region's part promises, and one of an older version is told
+/// none, which its version does not state.
+#[test]
+fn the_reported_host_storage_states_what_an_unnamed_host_region_returns() {
+    use ::storage::protocol::{
+        ClientMessage, Hello, Request as Query, Response as Answer, Role as Of, ServerMessage,
+        UNNAMED_HOST_REGIONS, VERSIONS,
+    };
+
+    let server = Running::start();
+    let claim = head(&server.socket)
+        .claim(Claimant::Head, 0, vec![scope("prefill", 0)], Vec::new())
+        .unwrap();
+    let mut engine = engine_head(&server.socket, 0, claim);
+    engine.open_pool(layout(0)).unwrap();
+    let mut part = rank(&server.socket, "prefill", 0, claim);
+    let (units, _descriptor) = part.host_part("host".into(), 0, 16, None).unwrap();
+    assert_eq!(units, 4);
+
+    // The unnamed bytes an operator of the window `oldest..=newest` is told.
+    let unnamed = |oldest: u32, newest: u32| {
+        let stream = std::os::unix::net::UnixStream::connect(&server.socket).unwrap();
+        let mut connection = service::Connection::new(stream).unwrap();
+        let hello = Hello {
+            oldest,
+            newest: Some(newest),
+            role: Of::Operator,
+        };
+        connection.send(&ClientMessage::Hello(hello)).unwrap();
+        connection
+            .recv::<ServerMessage>(crate::PATIENCE)
+            .unwrap()
+            .unwrap();
+        let usage = ClientMessage::Request {
+            id: 1,
+            request: Query::Usage { gpus: Vec::new() },
+        };
+        connection.send(&usage).unwrap();
+        match connection.recv::<ServerMessage>(crate::PATIENCE).unwrap() {
+            Some(ServerMessage::Response {
+                response: Answer::Usage(usage),
+                ..
+            }) => usage.host.unnamed,
+            other => panic!("expected the host's usage, got {other:?}"),
+        }
+    };
+
+    // While the session names the region, nothing of it returns.
+    assert_eq!(unnamed(VERSIONS.oldest(), VERSIONS.newest()), 0);
+
+    // The region's part promises its 4 units of 16 bytes.
+    engine.close_pool().unwrap();
+    assert_eq!(unnamed(VERSIONS.oldest(), VERSIONS.newest()), 64);
+    assert_eq!(unnamed(VERSIONS.oldest(), UNNAMED_HOST_REGIONS - 1), 0);
+}
+
 #[test]
 fn an_engine_s_session_closes_once_its_processes_are_out() {
     let server = Running::with_children(None);

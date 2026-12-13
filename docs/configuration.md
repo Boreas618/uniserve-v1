@@ -397,7 +397,7 @@ Effect: `epoch`, except `prefix_caching` and `host_tier` switched off (`step`), 
 | --- | --- | --- |
 | `arena_bytes` | The device storage left after weights, workspaces and graphs | Bytes of each rank's single dynamic device `Arena`, which holds every context's pages |
 | `block_size` | `64` | Tokens per page of the cache group with the widest token rows, a power of two |
-| `dtype` | Each layer's compute type | `bfloat16`, `float16`, `float32` or `float8_e4m3fn`. A model whose cache holds its own encoding (DeepSeek-V4.1) refuses any type but the one it declares |
+| `dtype` | Each layer's compute type | `bfloat16`, `float16`, `float32` or `float8_e4m3fn`. A `float8_e4m3fn` cache keeps one F32 scale per page and field; a host copy of a block (`host_tier`, or a switch's temporary host storage) holds the block's pages and then those scales, so a block loaded back is bit for bit the one stored. A model whose cache holds its own encoding (DeepSeek-V4.1) refuses any type but the one it declares |
 | `dtypes` | `{}` | Element type by context kind, in place of `dtype` for that kind: `full_attention`, `sliding_window`, `draft` (vLLM's `--kv-cache-dtype-skip-layers`) |
 | `prefix_caching` | `true` | Reuse and retain cached prompt prefixes across requests |
 | `host_tier` | `true` | With `prefix_caching`, offload prompt pages to `HostCache` on each host's `StorageServer` and load them back on a later prefix match; setting `false` disables steady-state host caching while still permitting temporary switch-time host offload, within `host_gib`, on GPU memory shortfall |
@@ -505,7 +505,7 @@ Effect: `step` for `watchdog_timeout`, `join_timeout` (read by the next process 
 | `host_queue_depth` | `4` | Tasks one media pool thread has room for |
 | `standby` | `false` | Keep a parked standby beside every node's main process of the serving epoch, promoted in place on `Failover` when its failure domain fails; each holds its own CUDA context, graph pools and workspaces within `mem_fraction_static` |
 | `device_check` | `false` | Check every device operation of the epoch's engine processes, from each process's first one on, against the verified device model, and report what was checked and refused ([admin](admin.md#checking-the-device-interface)); a refused operation is counted and serving goes on. Off, the processes run no checker |
-| `standby_storage` | `"auto"` | How a parked standby keeps its graph pools, scratch, expert all-to-all workspaces and NCCL communicators: `resident`; `suspended`, released and restored at promotion; `auto`, resident while every device keeps a tenth of its storage free beside it |
+| `standby_storage` | `"auto"` | How a parked standby keeps its graph pools, scratch, expert all-to-all workspaces and NCCL communicators: `resident`; `suspended`, released and restored at promotion; `auto`, resident while every device keeps a tenth of its storage free beside it. A domain whose standby would be suspended keeps none when the host storage of one of its nodes cannot hold the graph pools, counting what the host regions no running epoch names return as they retire |
 
 ### `sanitizer_config`
 

@@ -231,13 +231,14 @@ const DEPLOYMENT_GAUGES: [&str; 7] = [
 ];
 
 /// The gauges a sample states of the nodes' storage, when the nodes' reports were read.
-const STORAGE_GAUGES: [&str; 6] = [
+const STORAGE_GAUGES: [&str; 7] = [
     "hlse_gpu_total_bytes",
     "hlse_gpu_quota_bytes",
     "hlse_gpu_reserved_bytes",
     "hlse_host_available_bytes",
     "hlse_host_reserve_bytes",
     "hlse_host_unallocated_bytes",
+    "hlse_host_unnamed_bytes",
 ];
 
 /// Writes one reading of every gauge of `leader` (deployment + storage) into `recorder`.
@@ -371,6 +372,7 @@ fn storage(node: &NodeUsage, set: &impl Fn(&str, &Labels, f64)) {
         ("hlse_host_available_bytes", host_storage.available),
         ("hlse_host_reserve_bytes", host_storage.reserve),
         ("hlse_host_unallocated_bytes", host_storage.unallocated),
+        ("hlse_host_unnamed_bytes", host_storage.unnamed),
     ] {
         set(name, &host, bytes as f64);
     }
@@ -608,6 +610,7 @@ mod tests {
                 available: 1000,
                 reserve: 100,
                 unallocated: 50,
+                unnamed: 30,
             },
             tasks: Vec::new(),
             devices: Vec::new(),
@@ -641,6 +644,7 @@ mod tests {
             ("hlse_host_available_bytes", "", "", "", 1000.0),
             ("hlse_host_reserve_bytes", "", "", "", 100.0),
             ("hlse_host_unallocated_bytes", "", "", "", 50.0),
+            ("hlse_host_unnamed_bytes", "", "", "", 30.0),
         ]
         .map(|(name, item, scope, epochs, value)| {
             (

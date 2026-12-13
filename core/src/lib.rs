@@ -43,6 +43,8 @@ pub mod scheduler;
 pub mod serving;
 pub mod sha256;
 pub mod storage;
+pub mod succession;
+pub mod transfer_context;
 pub mod transfer_plan;
 pub mod updater;
 
@@ -66,4 +68,6 @@ pub use requests::Requests;
 pub use scheduler::Scheduler;
 pub use serving::Serving;
 pub use storage::Sharing;
+pub use succession::Succession;
+pub use transfer_context::TransferContext;
 pub use updater::Updater;

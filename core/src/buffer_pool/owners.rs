@@ -1277,7 +1277,15 @@ impl BufferPool {
         false
     }
 
-    pub(crate) fn attach(&mut self, queue: QueueId, owner: OwnerId, group: GroupId) -> Taken
+    /// `Admission`: the session of `queue` opens (`open`) or closes its admission. A session whose
+    /// admission is closed has its `Attach` refused; once it also holds no owner it has not lent,
+    /// it runs no step and no longer bounds the growth of a newer session sharing its regions,
+    /// whose risen caps are announced (`Output::RegionCapLifted`).
+    ///
+    /// An engine opens its admission again only after its promotion took the leases of its
+    /// arenas (each scheduler's `Lease` precedes its `Resume`), so the steps it runs from then on
+    /// are placed by its own allocator, which places nothing past the units its ranks map.
+    pub(crate) fn admission(&mut self, queue: QueueId, open: bool) -> (res: Taken)
         requires
             old(self).inv(),
         ensures
@@ -1291,6 +1299,41 @@ impl BufferPool {
             final(self).workload.groups == old(self).workload.groups,
     {
         let client = queue.0;
+        if open {
+            self.topology.open_admission(client);
+        } else {
+            let caps_before = self.snapshot_region_caps_for_peer(client);
+            self.topology.close_admission(client);
+            self.notify_cap_lifted(&caps_before);
+        }
+        Ok(Some(Completion::Done))
+    }
+
+    pub(crate) fn attach(&mut self, queue: QueueId, owner: OwnerId, group: GroupId) -> (res: Taken)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            held_eq(final(self)._ghost_priv@, old(self)._ghost_priv@),
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).workload.groups == old(self).workload.groups,
+            // A session whose admission is closed gains no owner, so a passive session
+            // (`session_passive_spec`) stays passive until it opens its admission again.
+            old(self).admission_closed_spec(queue.0) ==> {
+                &&& res == Err::<Option<Completion>, Cause>(Cause::Request)
+                &&& final(self).workload.owners == old(self).workload.owners
+            },
+    {
+        let client = queue.0;
+        // A session whose admission is closed attaches no owner (`Request::Admission`): a newer
+        // session may have grown the regions they share past the units it maps.
+        if self.topology.admission_closed_contains(client) {
+            return Err(Cause::Request);
+        }
         // R1: an owner number is taken once on its queue pair, and once in its session, and may
         // not be reused while detached copies or placements still reference it.
         let taken = match self.workload.numbers_find(queue) {
@@ -1971,7 +2014,9 @@ impl BufferPool {
                 ));
             };
         }
-        let caps_before = if self.session_has_lend(queue.0) {
+        // Only a session whose admission is closed can stop stepping when an owner goes: one
+        // whose admission is open may attach another.
+        let caps_before = if self.topology.admission_closed_contains(queue.0) {
             self.snapshot_region_caps_for_peer(queue.0)
         } else {
             Vec::new()

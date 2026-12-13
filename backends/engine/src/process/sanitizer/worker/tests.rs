@@ -519,6 +519,7 @@ fn alone_role_leader_loop_delivers_publish_verify_shutdown_without_spurious_peer
         golden: golden.clone(),
         batches: Vec::new(),
         replay_tokens: 1,
+        room: None,
         pre_resolved_env: None,
     };
     let peer_lost = Arc::new(Mutex::new(None));
@@ -1359,4 +1360,345 @@ fn hosts_agree_on_why_a_candidate_was_not_built() {
         Built::decide(vec![built(None), built(None)]).expect("every host built the candidate");
     assert!(decided.changed);
     assert_eq!(decided.opens, 2);
+}
+
+/// Session-layer behavioral test for `judge_in_predecessor_steps` (`succession::judge_in_steps`):
+/// - derives replay `GraphOptions` from the target's `golden` package/builtins overlaid with the
+///   predecessor's speculative options (normalizing synthetic rejection to `Standard`),
+/// - builds a replay plan under the predecessor's draft count with empty `serving_buckets`,
+/// - admits with exact zero divergence and merged calibration in both `0 -> 3` and `3 -> 0`
+///   directions while annotating `reordered`, and
+/// - unconditionally releases the remodeled candidate even when replay fails (and never publishes
+///   on replay or release error).
+#[test]
+fn judge_in_predecessor_steps_builds_replays_releases_and_handles_errors() {
+    use std::borrow::Cow;
+    use std::time::Duration;
+
+    use hlse::progress::{Drafting, Rule};
+    use proto::config::Package;
+    use proto::replay::{ReplayBatch, ReplayKind, ReplayRow};
+
+    use super::super::Succession;
+    use super::super::group::Peers;
+    use super::super::numeric_gate::{CalibrationBaseline, Verdict};
+    use super::super::published::Speculation;
+    use super::super::replay::{
+        CalibratedPlan, ReplayPlan, ReplayShape, RowPlace, StepOutputs, SuiteOutputs,
+    };
+    use super::succession::{judge_in_steps, predecessor_replay_options};
+    use crate::process::control::host::CancelSignal;
+
+    // Deterministic synthetic outputs matching a `ReplayPlan`'s scored steps so the session layer
+    // can run without a GPU.
+    let synthetic_outputs = |plan: &ReplayPlan, vocab: usize, shift: f32| -> SuiteOutputs {
+        let mut steps = Vec::with_capacity(plan.steps.len());
+        for (step_idx, step) in plan.steps.iter().enumerate() {
+            let stride = plan.buckets[step.bucket].stride().max(1) as usize;
+            let rows = step.columns.slots.len() * stride;
+            let chosen: Vec<u32> = (0..rows).map(|i| ((i + step_idx) % vocab) as u32).collect();
+            let logits = if step.scored {
+                let mut buf = Vec::with_capacity(rows * vocab);
+                for (i, &c) in chosen.iter().enumerate() {
+                    for v in 0..vocab {
+                        let base = if v as u32 == c {
+                            6.0
+                        } else {
+                            0.25 * (v as f32)
+                        };
+                        buf.push(base + shift * ((i + 1) as f32));
+                    }
+                }
+                buf
+            } else {
+                Vec::new()
+            };
+            let places: Vec<RowPlace> = if step.scored {
+                let mut places = Vec::with_capacity(rows);
+                for &slot_i32 in &step.columns.slots {
+                    let slot = u32::try_from(slot_i32).unwrap_or(0);
+                    for d in 0..stride {
+                        let pos = (step_idx * stride + d) as u32;
+                        places.push(RowPlace {
+                            slot,
+                            position: pos,
+                            context: (u64::from(slot) << 32) | u64::from(pos),
+                        });
+                    }
+                }
+                places
+            } else {
+                Vec::new()
+            };
+            steps.push(StepOutputs {
+                chosen,
+                logits,
+                rows,
+                scored: step.scored,
+                futures: Vec::new(),
+                lengths: Vec::new(),
+                places,
+                inputs: Vec::new(),
+            });
+        }
+        SuiteOutputs { steps }
+    };
+
+    let rows: Vec<ReplayRow> = (0..2_u32)
+        .map(|row| ReplayRow {
+            request_id: u64::from(row) + 1,
+            prefix_tokens: (0..40).map(|k| (row * 7 + k) % 12 + 1).collect(),
+            step_tokens: vec![1 + row, 2 + row, 3 + row, 4 + row],
+            followup_tokens: vec![5 + row, 6 + row, 7 + row, 8 + row],
+            seed: None,
+            kind: ReplayKind::Decode,
+            has_multimodal: false,
+        })
+        .collect();
+    let batch = ReplayBatch { seq: 17, rows };
+    let page = 16;
+    let vocab = 16;
+    let base_shape = |drafts: u32| ReplayShape {
+        max_model_len: 512,
+        prefill: Cow::Borrowed("prefill"),
+        decode: Cow::Borrowed("decode"),
+        decode_rows: 4,
+        drafts,
+        max_prefill_chunk: 64,
+        vocabulary: vocab as u32,
+        expert_union: false,
+        serving_buckets: Vec::new(),
+    };
+    let target_pkg = Package {
+        directory: "/tmp/target-pkg".to_owned(),
+        digest: "pkg-digest".to_owned(),
+        kernels: std::collections::BTreeMap::new(),
+    };
+    let target_builtins = Package {
+        directory: "/tmp/target-builtins".to_owned(),
+        digest: "builtins-digest".to_owned(),
+        kernels: std::collections::BTreeMap::new(),
+    };
+
+    // 1. Both directions (`own=0, pred=3` and `own=3, pred=0`), including synthetic rule
+    //    normalization and preserving the target's package/builtins.
+    for (own_drafts, pred_drafts, pred_rule, pred_accept) in [
+        (0_u32, 3_u32, Rule::Synthetic, Some(2.5_f32)),
+        (3_u32, 0_u32, Rule::Standard, None),
+    ] {
+        let mut golden = testkit::serving::launch().engine_config.graph_options();
+        golden.num_draft_tokens = own_drafts;
+        golden.package = Some(Arc::new(target_pkg.clone()));
+        golden.builtins = Arc::new(target_builtins.clone());
+        let speculation = Speculation {
+            drafts: pred_drafts,
+            rejection: pred_rule,
+            drafting: Drafting::Argmax,
+            acceptance_length: pred_accept,
+            drafter: Some("/tmp/pred-drafter".to_owned()),
+        };
+
+        let derived = predecessor_replay_options(&golden, &speculation);
+        assert_eq!(derived.num_draft_tokens, pred_drafts);
+        assert_eq!(derived.rejection_sample_method, Rule::Standard);
+        assert_eq!(derived.synthetic_acceptance_length, None);
+        assert_eq!(derived.drafter.as_deref(), Some("/tmp/pred-drafter"));
+        assert_eq!(derived.package.as_deref(), Some(&target_pkg));
+        assert_eq!(*derived.builtins, target_builtins);
+
+        let own_shape = base_shape(own_drafts);
+        let pred_shape = base_shape(pred_drafts);
+        let pred_plan = CalibratedPlan::build(&batch, &pred_shape, page).expect("pred plan");
+        let reference = synthetic_outputs(&pred_plan.full, vocab, 0.0);
+        let expected_rows: usize = reference.scored_steps().iter().map(|s| s.rows).sum();
+        assert!(expected_rows > 0);
+
+        let pred_cal = CalibrationBaseline {
+            eps_nat_max: 0.02,
+            eps_nat_mean: 0.004,
+            batches: 1,
+            bisections: 1,
+            rows: expected_rows,
+            non_finite_rows: 0,
+            ..CalibrationBaseline::default()
+        };
+        let own_cal = CalibrationBaseline {
+            eps_nat_max: 0.03,
+            eps_nat_mean: 0.002,
+            batches: 1,
+            bisections: 1,
+            rows: expected_rows,
+            non_finite_rows: 0,
+            ..CalibrationBaseline::default()
+        };
+
+        let peers = Peers::alone(Arc::new(CancelSignal::default()));
+        let mut events: Vec<&'static str> = Vec::new();
+        let outcome = judge_in_steps(
+            &mut events,
+            41,
+            (&golden, &batch, &own_shape, page, own_drafts),
+            (
+                &speculation,
+                Some(&reference),
+                Some(pred_cal),
+                Some("narrowed".to_owned()),
+            ),
+            (2.0, 5),
+            &peers,
+            |log, plan, options| {
+                log.push("build");
+                assert_eq!(options.num_draft_tokens, pred_drafts);
+                assert_eq!(options.package.as_deref(), Some(&target_pkg));
+                assert_eq!(plan.steps.len(), pred_plan.full.steps.len());
+                Ok(42_u64)
+            },
+            |log, token, plan| {
+                log.push("replay");
+                assert_eq!(*token, 42);
+                Ok(vec![(
+                    true,
+                    Some(synthetic_outputs(plan, vocab, 0.0)),
+                    None,
+                )])
+            },
+            |log, token| {
+                log.push("release");
+                assert_eq!(token, 42);
+                Ok(())
+            },
+            |log| {
+                log.push("calibrate");
+                Ok((Duration::from_millis(3), own_cal))
+            },
+            |log| {
+                log.push("publish");
+                Ok(())
+            },
+        )
+        .expect("matching replay in predecessor steps succeeds");
+
+        assert_eq!(
+            events,
+            ["build", "replay", "release", "calibrate", "publish"]
+        );
+        match outcome {
+            Succession::Judged {
+                metrics,
+                verdict,
+                reordered,
+            } => {
+                assert_eq!(verdict, Verdict::Admitted);
+                assert_eq!(metrics.rows, expected_rows);
+                assert_eq!(metrics.non_finite_rows, 0);
+                assert_eq!(metrics.d_max, 0.0);
+                assert_eq!(metrics.eps_nat_max, 0.03);
+                assert_eq!(metrics.eps_nat_mean, 0.004);
+                let note = reordered.expect("note states predecessor steps");
+                assert!(note.contains(&format!(
+                    "the target replayed epoch 41's speculative steps ({pred_drafts} drafts, \
+                     against its own {own_drafts})"
+                )));
+                assert!(note.contains("narrowed"));
+            }
+            Succession::Uncompared(reason) => panic!("expected Judged, got Uncompared({reason})"),
+        }
+    }
+
+    // 2. Replay error MUST still release the candidate before returning `Failure::poisoned`, and
+    //    MUST NOT calibrate or publish.
+    let golden = testkit::serving::launch().engine_config.graph_options();
+    let speculation = Speculation {
+        drafts: 3,
+        rejection: Rule::Standard,
+        drafting: Drafting::Argmax,
+        acceptance_length: None,
+        drafter: None,
+    };
+    let own_shape = base_shape(0);
+    let peers = Peers::alone(Arc::new(CancelSignal::default()));
+    let mut events: Vec<&'static str> = Vec::new();
+    let failure = judge_in_steps(
+        &mut events,
+        42,
+        (&golden, &batch, &own_shape, page, 0),
+        (&speculation, None, None, None),
+        (2.0, 1),
+        &peers,
+        |log, _, _| {
+            log.push("build");
+            Ok(99_u64)
+        },
+        |log, _, _| {
+            log.push("replay");
+            Err(anyhow::anyhow!("injected replay failure"))
+        },
+        |log, token| {
+            log.push("release");
+            assert_eq!(token, 99);
+            Ok(())
+        },
+        |log| {
+            log.push("calibrate");
+            Ok((Duration::ZERO, CalibrationBaseline::default()))
+        },
+        |log| {
+            log.push("publish");
+            Ok(())
+        },
+    )
+    .expect_err("replay failure must fail succession");
+    assert!(failure.poisoned);
+    assert!(failure.reason.contains("injected replay failure"));
+    assert_eq!(
+        events,
+        ["build", "replay", "release"],
+        "candidate must be released unconditionally on replay error without calibrating/publishing"
+    );
+}
+
+#[test]
+fn wider_predecessor_pages_trigger_pool_rebuilding_and_exact_extra_position_clearing() {
+    use super::super::poison::{build_poison_layout, poison_tables};
+    use super::candidate::{extra_block_positions, needs_wider_pages};
+    use crate::storage::context::{ContextLayout, StateField};
+    use crate::storage::pool::CacheLayout;
+
+    assert!(!needs_wider_pages(&[8, 8], &[8, 8]));
+    assert!(!needs_wider_pages(&[8, 8], &[9, 9]));
+    assert!(needs_wider_pages(&[9, 9], &[8, 8]));
+    assert!(needs_wider_pages(&[8, 9], &[8, 8]));
+    assert!(needs_wider_pages(&[8, 8, 8], &[8, 8]));
+
+    let fields = vec![
+        StateField {
+            name: "keys".to_owned(),
+            dtype: tensor::DType::BF16,
+            dims: vec![4, 128],
+        },
+        StateField {
+            name: "values".to_owned(),
+            dtype: tensor::DType::BF16,
+            dims: vec![4, 128],
+        },
+    ];
+    let ctx = ContextLayout::appended_planes("kv", (0, 0), 2, fields);
+    let layout = CacheLayout::new(&[ctx], 64, tensor::DType::BF16).expect("valid cache layout");
+
+    // Target with `drafts = 0` holds 8 blocks per slot (positions 0..512); predecessor with
+    // `drafts = 3` advances step 17 into block 8 (position 512), requiring 9 blocks per slot.
+    let held_pages = [8_u32, 8];
+    let pred_pages = [9_u32, 9];
+    let held_poison = build_poison_layout(&layout, &held_pages);
+    let pred_poison = build_poison_layout(&layout, &pred_pages);
+    let held_tables = poison_tables(&layout, &held_pages, &held_poison).expect("held tables");
+    let pred_tables = poison_tables(&layout, &pred_pages, &pred_poison).expect("pred tables");
+
+    assert!(held_tables.pages(1, 0, 8).is_empty());
+    assert!(held_tables.pages(2, 0, 8).is_empty());
+    assert!(!pred_tables.pages(1, 0, 8).is_empty());
+    assert!(!pred_tables.pages(2, 0, 8).is_empty());
+
+    let extra = extra_block_positions(&pred_poison, &held_poison);
+    assert_eq!(extra, vec![(1, 0, 8), (2, 0, 8)]);
 }

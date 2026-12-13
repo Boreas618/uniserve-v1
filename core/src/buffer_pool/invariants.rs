@@ -129,10 +129,175 @@ pub(crate) open spec fn blocks_disjoint(blocks: Seq<Option<Block>>) -> bool {
         )
 }
 
+/// The free list `free` names exactly the empty slots of the block table `blocks`, each once.
+/// A slot joins the list when the pool reclaims its block and leaves it when the pool reuses
+/// it for a new block, from the end of the list; no other step empties or fills a slot.
+#[verifier::opaque]
+pub(crate) open spec fn free_blocks_wf(free: Seq<BlockId>, blocks: Seq<Option<Block>>) -> bool {
+    &&& forall|i: int|
+        0 <= i < free.len() ==> {
+            &&& ((#[trigger] free[i]) as int) < blocks.len()
+            &&& blocks[free[i] as int].is_none()
+        }
+    &&& forall|i: int, j: int|
+        #![trigger free[i], free[j]]
+        0 <= i < j < free.len() ==> free[i] != free[j]
+    &&& forall|b: BlockId|
+        (b as int) < blocks.len() && (#[trigger] blocks[b as int]).is_none() ==> free.contains(b)
+}
+
+/// A step that leaves every slot of the block table holding a block or empty as it was keeps
+/// the free list exact.
+pub(crate) proof fn lemma_free_blocks_same_slots(
+    free: Seq<BlockId>,
+    pre: Seq<Option<Block>>,
+    post: Seq<Option<Block>>,
+)
+    requires
+        free_blocks_wf(free, pre),
+        post.len() == pre.len(),
+        forall|b: int| 0 <= b < pre.len() ==> (#[trigger] post[b]).is_some() == pre[b].is_some(),
+    ensures
+        free_blocks_wf(free, post),
+{
+    reveal(free_blocks_wf);
+    assert forall|i: int| 0 <= i < free.len() implies {
+        &&& ((#[trigger] free[i]) as int) < post.len()
+        &&& post[free[i] as int].is_none()
+    } by {
+        assert(pre[free[i] as int].is_none());
+    };
+    assert forall|b: BlockId|
+        (b as int) < post.len() && (#[trigger] post[b as int]).is_none() implies free.contains(b)
+    by {
+        assert(pre[b as int].is_none());
+    };
+}
+
+/// Reclaiming the block of slot `id` and pushing `id` on the free list keeps the list exact.
+pub(crate) proof fn lemma_free_blocks_reclaim(free: Seq<BlockId>, pre: Seq<Option<Block>>, id: BlockId)
+    requires
+        free_blocks_wf(free, pre),
+        (id as int) < pre.len(),
+        pre[id as int].is_some(),
+    ensures
+        free_blocks_wf(free.push(id), pre.update(id as int, None)),
+{
+    reveal(free_blocks_wf);
+    let post = pre.update(id as int, None);
+    let next = free.push(id);
+    assert forall|i: int| 0 <= i < next.len() implies {
+        &&& ((#[trigger] next[i]) as int) < post.len()
+        &&& post[next[i] as int].is_none()
+    } by {
+        if i < free.len() {
+            assert(next[i] == free[i]);
+            assert(pre[free[i] as int].is_none());
+        }
+    };
+    assert forall|i: int, j: int|
+        #![trigger next[i], next[j]]
+        0 <= i < j < next.len() implies next[i] != next[j]
+    by {
+        assert(next[i] == free[i]);
+        if j < free.len() {
+            assert(next[j] == free[j]);
+        } else {
+            assert(pre[free[i] as int].is_none());
+        }
+    };
+    assert forall|b: BlockId|
+        (b as int) < post.len() && (#[trigger] post[b as int]).is_none() implies next.contains(b)
+    by {
+        if b == id {
+            assert(next[free.len() as int] == id);
+        } else {
+            assert(pre[b as int].is_none());
+            let i = choose|i: int| 0 <= i < free.len() && free[i] == b;
+            assert(next[i] == free[i]);
+        }
+    };
+}
+
+/// The last slot of a non-empty exact free list is empty; filling it with `block` and popping it
+/// keeps the list exact.
+pub(crate) proof fn lemma_free_blocks_reuse(free: Seq<BlockId>, pre: Seq<Option<Block>>, block: Block)
+    requires
+        free_blocks_wf(free, pre),
+        free.len() > 0,
+    ensures
+        (free.last() as int) < pre.len(),
+        pre[free.last() as int].is_none(),
+        free_blocks_wf(free.drop_last(), pre.update(free.last() as int, Some(block))),
+{
+    reveal(free_blocks_wf);
+    let id = free.last();
+    let last = free.len() - 1;
+    let post = pre.update(id as int, Some(block));
+    let rest = free.drop_last();
+    assert(free[last] == id);
+    assert forall|i: int| 0 <= i < rest.len() implies {
+        &&& ((#[trigger] rest[i]) as int) < post.len()
+        &&& post[rest[i] as int].is_none()
+    } by {
+        assert(rest[i] == free[i]);
+        assert(free[i] != free[last]);
+        assert(pre[free[i] as int].is_none());
+    };
+    assert forall|i: int, j: int|
+        #![trigger rest[i], rest[j]]
+        0 <= i < j < rest.len() implies rest[i] != rest[j]
+    by {
+        assert(rest[i] == free[i] && rest[j] == free[j]);
+    };
+    assert forall|b: BlockId|
+        (b as int) < post.len() && (#[trigger] post[b as int]).is_none() implies rest.contains(b)
+    by {
+        assert(b != id);
+        assert(pre[b as int].is_none());
+        let i = choose|i: int| 0 <= i < free.len() && free[i] == b;
+        assert(i != last);
+        assert(rest[i] == free[i]);
+    };
+}
+
+/// With an empty free list the block table has no empty slot, so a block appended to it keeps
+/// the list exact.
+pub(crate) proof fn lemma_free_blocks_append(free: Seq<BlockId>, pre: Seq<Option<Block>>, block: Block)
+    requires
+        free_blocks_wf(free, pre),
+        free.len() == 0,
+    ensures
+        free_blocks_wf(free, pre.push(Some(block))),
+{
+    reveal(free_blocks_wf);
+    let post = pre.push(Some(block));
+    assert forall|b: BlockId|
+        (b as int) < post.len() && (#[trigger] post[b as int]).is_none() implies free.contains(b)
+    by {
+        assert((b as int) < pre.len());
+        assert(pre[b as int] == post[b as int]);
+    };
+}
+
 /// `pre` is a prefix of `post`: what `pre` holds stays, in order, with anything new after it.
 pub open spec fn seq_extends<T>(pre: Seq<T>, post: Seq<T>) -> bool {
     &&& pre.len() <= post.len()
     &&& forall|i: int| 0 <= i < pre.len() ==> #[trigger] post[i] == pre[i]
+}
+
+/// Prefix extension is transitive.
+pub proof fn lemma_seq_extends_trans<T>(a: Seq<T>, b: Seq<T>, c: Seq<T>)
+    requires
+        seq_extends(a, b),
+        seq_extends(b, c),
+    ensures
+        seq_extends(a, c),
+{
+    assert forall|i: int| 0 <= i < a.len() implies #[trigger] c[i] == a[i] by {
+        assert(b[i] == a[i]);
+        assert(c[i] == b[i]);
+    };
 }
 
 /// Pointwise equality of `ghost_held`, `ghost_priv`, and `ghost_commit` between `pre` and `post`.
@@ -141,6 +306,25 @@ pub open(crate) spec fn keeps_held(pre: BufferPool, post: BufferPool) -> bool {
     &&& held_eq(post._ghost_priv@, pre._ghost_priv@)
     &&& held_eq(post._ghost_commit@, pre._ghost_commit@)
     &&& post._ghost_closing@ == pre._ghost_closing@
+}
+
+/// `keeps_held` is transitive across sequential steps.
+pub(crate) proof fn lemma_keeps_held_trans(a: BufferPool, b: BufferPool, c: BufferPool)
+    requires
+        keeps_held(a, b),
+        keeps_held(b, c),
+    ensures
+        keeps_held(a, c),
+{
+    assert forall|bid: BlockId| #[trigger] held_at(c._ghost_held@, bid) == held_at(a._ghost_held@, bid) by {
+        assert(held_at(b._ghost_held@, bid) == held_at(a._ghost_held@, bid));
+    };
+    assert forall|bid: BlockId| #[trigger] held_at(c._ghost_priv@, bid) == held_at(a._ghost_priv@, bid) by {
+        assert(held_at(b._ghost_priv@, bid) == held_at(a._ghost_priv@, bid));
+    };
+    assert forall|bid: BlockId| #[trigger] held_at(c._ghost_commit@, bid) == held_at(a._ghost_commit@, bid) by {
+        assert(held_at(b._ghost_commit@, bid) == held_at(a._ghost_commit@, bid));
+    };
 }
 
 /// Preserves block liveness, non-empty validity, backing storage, and private-owner placement
@@ -172,6 +356,33 @@ pub open(crate) spec fn keeps_pending_commits(pre: BufferPool, post: BufferPool)
 pub open(crate) spec fn keeps_outputs(pre: BufferPool, post: BufferPool) -> bool {
     &&& super::outbox::Outbox::keeps(pre.outbox, post.outbox)
     &&& post._ghost_closing@ == pre._ghost_closing@
+}
+
+/// `keeps_outputs` is transitive across sequential steps.
+pub(crate) proof fn lemma_keeps_outputs_trans(a: BufferPool, b: BufferPool, c: BufferPool)
+    requires
+        keeps_outputs(a, b),
+        keeps_outputs(b, c),
+    ensures
+        keeps_outputs(a, c),
+{
+    lemma_seq_extends_trans(
+        a.outbox.completions.view(),
+        b.outbox.completions.view(),
+        c.outbox.completions.view(),
+    );
+    lemma_seq_extends_trans(
+        a.outbox.started.view(),
+        b.outbox.started.view(),
+        c.outbox.started.view(),
+    );
+    lemma_seq_extends_trans(
+        a.outbox.stopped.view(),
+        b.outbox.stopped.view(),
+        c.outbox.stopped.view(),
+    );
+    lemma_seq_extends_trans(a.outbox.spans.view(), b.outbox.spans.view(), c.outbox.spans.view());
+    lemma_seq_extends_trans(a.outbox.asked.view(), b.outbox.asked.view(), c.outbox.asked.view());
 }
 
 /// The completions in `queue` of every session but `client`, in order.
@@ -231,6 +442,39 @@ pub open(crate) spec fn keeps_outputs_of_others(
     client: ClientId,
 ) -> bool {
     super::outbox::Outbox::keeps_of_others(pre.outbox, post.outbox, client)
+}
+
+/// Composing a session close (`keeps_outputs_of_others`) with a subsequent step that preserves
+/// all outputs (`keeps_outputs`) still preserves every other session's outputs.
+pub(crate) proof fn lemma_keeps_outputs_of_others_trans(
+    a: BufferPool,
+    b: BufferPool,
+    c: BufferPool,
+    client: ClientId,
+)
+    requires
+        keeps_outputs_of_others(a, b, client),
+        keeps_outputs(b, c),
+    ensures
+        keeps_outputs_of_others(a, c, client),
+{
+    lemma_seq_extends_trans(
+        completions_of_others(a.outbox.completions.view(), client),
+        b.outbox.completions.view(),
+        c.outbox.completions.view(),
+    );
+    lemma_seq_extends_trans(
+        a.outbox.started.view(),
+        b.outbox.started.view(),
+        c.outbox.started.view(),
+    );
+    lemma_seq_extends_trans(
+        a.outbox.stopped.view(),
+        b.outbox.stopped.view(),
+        c.outbox.stopped.view(),
+    );
+    lemma_seq_extends_trans(a.outbox.spans.view(), b.outbox.spans.view(), c.outbox.spans.view());
+    lemma_seq_extends_trans(a.outbox.asked.view(), b.outbox.asked.view(), c.outbox.asked.view());
 }
 
 /// Dropping a session's completions from a queue keeps the order of the others: a queue that
