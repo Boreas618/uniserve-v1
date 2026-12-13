@@ -438,7 +438,10 @@ impl FakeExecutor {
         // Its entries left every table (a commit's became read-only) before it was submitted.
         let mut breaches = Vec::new();
         for (group, tables) in &state.groups {
-            let freezes = matches!(request, Request::Commit { .. } | Request::Replicate { .. });
+            let freezes = matches!(
+                request,
+                Request::Commit { .. } | Request::Seal { .. } | Request::Replicate { .. }
+            );
             let holds = tables.entries.iter().any(|(place, entry)| {
                 names(request, entry.owner, place.1, place.2) && (entry.writable || !freezes)
             });
@@ -1012,7 +1015,7 @@ impl Executor for FakeExecutor {
                     };
                     tables.entries.retain(|place, entry| !named(place, entry));
                 }
-                Request::Commit { .. } | Request::Replicate { .. } => {
+                Request::Commit { .. } | Request::Seal { .. } | Request::Replicate { .. } => {
                     for (place, entry) in &mut tables.entries {
                         if names(&request, entry.owner, place.1, place.2) {
                             entry.writable = false;
@@ -1032,7 +1035,29 @@ impl Executor for FakeExecutor {
                         }
                     }
                 }
-                _ => {
+                Request::Attach { .. }
+                | Request::Pin { .. }
+                | Request::Take { .. }
+                | Request::Clone { .. }
+                | Request::Evict { .. }
+                | Request::EvictHost { .. }
+                | Request::Load { .. }
+                | Request::Store { .. }
+                | Request::Save { .. }
+                | Request::Restore { .. }
+                | Request::Prefetch { .. }
+                | Request::List
+                | Request::SetTarget { .. }
+                | Request::Import { .. }
+                | Request::Grow { .. }
+                | Request::Reply { .. }
+                | Request::Moved { .. }
+                | Request::Finish { ok: true, .. }
+                | Request::Instance
+                | Request::Lease { .. }
+                | Request::Owners
+                | Request::SwapOut { .. }
+                | Request::Admission { .. } => {
                     state.violate(format!(
                         "group {} is passed {request:?}, which a worker does not stamp",
                         group.0
@@ -1376,6 +1401,12 @@ fn names(request: &Request, owner: OwnerId, class: u8, position: u32) -> bool {
             at,
             ..
         }
+        | Request::Seal {
+            owner: named,
+            class: of,
+            at,
+            ..
+        }
         | Request::Replicate {
             owner: named,
             class: of,
@@ -1393,10 +1424,32 @@ fn stamps(request: &mut Request) -> Option<&mut Stamps> {
         Request::Detach { after, .. }
         | Request::Release { after, .. }
         | Request::Commit { after, .. }
+        | Request::Seal { after, .. }
         | Request::Lend { after, .. }
         | Request::Finish { after, .. }
         | Request::Replicate { after, .. } => Some(after),
-        _ => None,
+        Request::Attach { .. }
+        | Request::Pin { .. }
+        | Request::Take { .. }
+        | Request::Clone { .. }
+        | Request::Evict { .. }
+        | Request::EvictHost { .. }
+        | Request::Load { .. }
+        | Request::Store { .. }
+        | Request::Save { .. }
+        | Request::Restore { .. }
+        | Request::Prefetch { .. }
+        | Request::List
+        | Request::SetTarget { .. }
+        | Request::Import { .. }
+        | Request::Grow { .. }
+        | Request::Reply { .. }
+        | Request::Moved { .. }
+        | Request::Instance
+        | Request::Lease { .. }
+        | Request::Owners
+        | Request::SwapOut { .. }
+        | Request::Admission { .. } => None,
     }
 }
 

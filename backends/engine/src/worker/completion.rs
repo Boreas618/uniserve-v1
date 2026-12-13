@@ -886,7 +886,27 @@ fn stamps(request: &Request) -> Option<&storage::runtime::Stamps> {
         | Request::Replicate { after, .. }
         | Request::Moved { after, .. }
         | Request::Finish { after, .. } => Some(after),
-        _ => None,
+        Request::Attach { .. }
+        | Request::Pin { .. }
+        | Request::Take { .. }
+        | Request::Clone { .. }
+        | Request::Evict { .. }
+        | Request::EvictHost { .. }
+        | Request::Load { .. }
+        | Request::Store { .. }
+        | Request::Save { .. }
+        | Request::Restore { .. }
+        | Request::Prefetch { .. }
+        | Request::List
+        | Request::SetTarget { .. }
+        | Request::Import { .. }
+        | Request::Grow { .. }
+        | Request::Reply { .. }
+        | Request::Instance
+        | Request::Lease { .. }
+        | Request::Owners
+        | Request::SwapOut { .. }
+        | Request::Admission { .. } => None,
     }
 }
 
@@ -916,7 +936,27 @@ fn stamps_mut(request: &mut Request) -> Option<&mut storage::runtime::Stamps> {
         | Request::Replicate { after, .. }
         | Request::Moved { after, .. }
         | Request::Finish { after, .. } => Some(after),
-        _ => None,
+        Request::Attach { .. }
+        | Request::Pin { .. }
+        | Request::Take { .. }
+        | Request::Clone { .. }
+        | Request::Evict { .. }
+        | Request::EvictHost { .. }
+        | Request::Load { .. }
+        | Request::Store { .. }
+        | Request::Save { .. }
+        | Request::Restore { .. }
+        | Request::Prefetch { .. }
+        | Request::List
+        | Request::SetTarget { .. }
+        | Request::Import { .. }
+        | Request::Grow { .. }
+        | Request::Reply { .. }
+        | Request::Instance
+        | Request::Lease { .. }
+        | Request::Owners
+        | Request::SwapOut { .. }
+        | Request::Admission { .. } => None,
     }
 }
 

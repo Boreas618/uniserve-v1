@@ -564,7 +564,20 @@ pub(in crate::scheduler) fn owner_of(request: &runtime::Request) -> Option<Owner
         | runtime::Request::Restore { owner, .. }
         | runtime::Request::Replicate { owner, .. } => Some(*owner),
         runtime::Request::Grow { items, .. } => items.first().map(|(owner, _)| *owner),
-        _ => None,
+        runtime::Request::Evict { .. }
+        | runtime::Request::EvictHost { .. }
+        | runtime::Request::Store { .. }
+        | runtime::Request::Prefetch { .. }
+        | runtime::Request::List
+        | runtime::Request::SetTarget { .. }
+        | runtime::Request::Reply { .. }
+        | runtime::Request::Moved { .. }
+        | runtime::Request::Finish { .. }
+        | runtime::Request::Instance
+        | runtime::Request::Lease { .. }
+        | runtime::Request::Owners
+        | runtime::Request::SwapOut { .. }
+        | runtime::Request::Admission { .. } => None,
     }
 }
 
@@ -584,6 +597,27 @@ pub(in crate::scheduler) fn stamps_of(
         | runtime::Request::Lend { after, .. }
         | runtime::Request::Finish { after, .. }
         | runtime::Request::Replicate { after, .. } => Some(after),
-        _ => None,
+        runtime::Request::Attach { .. }
+        | runtime::Request::Pin { .. }
+        | runtime::Request::Take { .. }
+        | runtime::Request::Clone { .. }
+        | runtime::Request::Evict { .. }
+        | runtime::Request::EvictHost { .. }
+        | runtime::Request::Load { .. }
+        | runtime::Request::Store { .. }
+        | runtime::Request::Save { .. }
+        | runtime::Request::Restore { .. }
+        | runtime::Request::Prefetch { .. }
+        | runtime::Request::List
+        | runtime::Request::SetTarget { .. }
+        | runtime::Request::Import { .. }
+        | runtime::Request::Grow { .. }
+        | runtime::Request::Reply { .. }
+        | runtime::Request::Moved { .. }
+        | runtime::Request::Instance
+        | runtime::Request::Lease { .. }
+        | runtime::Request::Owners
+        | runtime::Request::SwapOut { .. }
+        | runtime::Request::Admission { .. } => None,
     }
 }
