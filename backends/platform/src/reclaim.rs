@@ -461,27 +461,41 @@ impl ReclaimerWorker {
     /// Waits for all queued parked work across every active per-device lane and all queued
     /// releases to finish. Returns [`Error::ReclaimThreadExited`] if any active park lane or the
     /// release worker thread has exited or panicked before acknowledging the flush.
+    ///
+    /// Preserves the strict acyclic wait order `external caller -> park lanes -> cuda-reclaim`:
+    /// - On `cuda-reclaim` (`ON_RECLAIMER`), every release queued before the active callback has
+    ///   already completed and every nested `defer()` / `park()` runs synchronously inline, so
+    ///   returning immediately avoids self-deadlocking the release queue or AB-BA against park
+    ///   lanes.
+    /// - On a per-device park lane (`ON_PARK_RECLAIMER`), nested `park()` runs inline, so skip
+    ///   the park-lane barrier (which would self-deadlock this lane) and flush only the downstream
+    ///   `cuda-reclaim` release queue.
     fn flush_barrier(&self) -> Result<()> {
-        // Flush per-device park lanes first: dropping parked `held` values synchronously enqueues
-        // any resulting deferred releases onto `release_sender`, so placing the release barrier
-        // afterward covers both pre-existing and park-triggered releases.
-        let lane_senders: Vec<Sender<ParkMessage>> = {
-            let lanes = self
-                .park_lanes
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            lanes.values().map(|lane| lane.sender.clone()).collect()
-        };
-        let mut waiters = Vec::with_capacity(lane_senders.len());
-        for sender in lane_senders {
-            let (tx, rx) = mpsc::sync_channel(1);
-            sender
-                .send(ParkMessage::Flush(tx))
-                .map_err(|_| Error::ReclaimThreadExited)?;
-            waiters.push(rx);
+        if ON_RECLAIMER.get() {
+            return Ok(());
         }
-        for rx in waiters {
-            rx.recv().map_err(|_| Error::ReclaimThreadExited)?;
+        if !ON_PARK_RECLAIMER.get() {
+            // Flush per-device park lanes first: dropping parked `held` values synchronously
+            // enqueues any resulting deferred releases onto `release_sender`, so placing the
+            // release barrier afterward covers both pre-existing and park-triggered releases.
+            let lane_senders: Vec<Sender<ParkMessage>> = {
+                let lanes = self
+                    .park_lanes
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                lanes.values().map(|lane| lane.sender.clone()).collect()
+            };
+            let mut waiters = Vec::with_capacity(lane_senders.len());
+            for sender in lane_senders {
+                let (tx, rx) = mpsc::sync_channel(1);
+                sender
+                    .send(ParkMessage::Flush(tx))
+                    .map_err(|_| Error::ReclaimThreadExited)?;
+                waiters.push(rx);
+            }
+            for rx in waiters {
+                rx.recv().map_err(|_| Error::ReclaimThreadExited)?;
+            }
         }
 
         let (release_done, release_completed) = mpsc::sync_channel(1);
@@ -766,8 +780,21 @@ pub(crate) fn discard() -> Result<()> {
     stopped.and(failures)
 }
 
+/// Whether the calling thread is the `cuda-reclaim` release worker thread.
+///
+/// Deferred release callbacks running on `cuda-reclaim` must never acquire `lock_device_window`
+/// (e.g. via [`crate::private::MeasuredWindow::enter`]) because `MeasuredWindow` holds
+/// `lock_device_window` while synchronously flushing `cuda-reclaim`.
+pub(crate) fn on_reclaimer() -> bool {
+    ON_RECLAIMER.get()
+}
+
 /// Waits until every release queued before this call has run, and every
 /// release those deferred in turn.
+///
+/// Re-entrant on `cuda-reclaim` (`ON_RECLAIMER`) and per-device park lanes (`ON_PARK_RECLAIMER`)
+/// without self-deadlocking: on `cuda-reclaim`, prior releases have already completed and nested
+/// `defer()` / `park()` execute inline, so `flush` immediately drains recorded failures.
 ///
 /// # Errors
 ///
@@ -776,6 +803,9 @@ pub(crate) fn discard() -> Result<()> {
 /// release failed since the previous flush (the failed storage remains
 /// allocated until process exit).
 pub fn flush(_background: &Background) -> Result<()> {
+    if ON_RECLAIMER.get() {
+        return take_failures(&FAILURES);
+    }
     let barrier = match current_worker() {
         Some(worker) => worker.flush_barrier(),
         None => Ok(()),
@@ -1336,5 +1366,73 @@ mod tests {
             }
             other => panic!("expected explicit ReclaimThreadExited failure, got {other:?}"),
         }
+    }
+
+    /// Regression for the startup-failure unwind self-deadlock (`RankGroupsGuard::drop` ->
+    /// `reclaim::defer(abort_groups)` -> `Communicator::abort` -> `reclaim::flush`): calling
+    /// `flush()` from inside a deferred release running on `cuda-reclaim` must return immediately
+    /// without deadlocking its own release queue, after any nested `defer()` has run inline.
+    #[test]
+    fn flush_inside_deferred_release_does_not_deadlock_and_drains_nested_defer() {
+        crate::background::run(crate::Admission::Immediate, |background| {
+            assert!(!on_reclaimer());
+            let ran = Arc::new(AtomicUsize::new(0));
+            let saw_on_reclaimer = Arc::new(AtomicBool::new(false));
+            let inner_ran = Arc::clone(&ran);
+            let outer_ran = Arc::clone(&ran);
+            let saw_flag = Arc::clone(&saw_on_reclaimer);
+
+            defer(move |bg| {
+                saw_flag.store(on_reclaimer(), Ordering::Release);
+                defer(move |_bg| {
+                    inner_ran.fetch_add(1, Ordering::AcqRel);
+                    Ok(())
+                });
+                flush(bg)?;
+                assert_eq!(
+                    outer_ran.load(Ordering::Acquire),
+                    1,
+                    "nested defer must have executed inline before re-entrant flush returns"
+                );
+                Ok(())
+            });
+
+            flush(background).unwrap();
+            assert!(saw_on_reclaimer.load(Ordering::Acquire));
+            assert_eq!(ran.load(Ordering::Acquire), 1);
+        })
+    }
+
+    /// Calling `flush_barrier` on a per-device park lane (`ON_PARK_RECLAIMER`) must not
+    /// self-deadlock on the park lane itself, while still flushing queued releases on the
+    /// downstream release worker thread.
+    #[test]
+    fn flush_barrier_on_park_lane_flushes_release_queue_without_self_deadlock() {
+        let worker = Arc::new(
+            ReclaimerWorker::spawn("test-reclaim-park-flush", || false, |_| {}, || {}).unwrap(),
+        );
+        let ran = Arc::new(AtomicUsize::new(0));
+        let ran_cb = Arc::clone(&ran);
+        enqueue_release(
+            &worker,
+            Box::new(move |_bg: &Background| {
+                ran_cb.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }),
+        );
+
+        let worker_for_lane = Arc::clone(&worker);
+        let ran_for_lane = Arc::clone(&ran);
+        let lane_thread = thread::spawn(move || {
+            ON_PARK_RECLAIMER.set(true);
+            worker_for_lane.flush_barrier().unwrap();
+            assert_eq!(
+                ran_for_lane.load(Ordering::Acquire),
+                1,
+                "park-lane flush_barrier must still wait for downstream release queue"
+            );
+        });
+        lane_thread.join().unwrap();
+        worker.shutdown_and_join().unwrap();
     }
 }
