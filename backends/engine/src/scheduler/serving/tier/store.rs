@@ -153,10 +153,11 @@ impl Scheduler {
                 self.stored(keys.iter().map(|key| (*key, StoreEnd::Lost(loss.clone()))));
             }
             (Some(runtime::Request::Finish { copy, after, .. }), completion) => {
-                self.note_deferred_retire(after);
                 // The answer to a store's `Finish` names no key: the copy's are those of its
-                // `Store`.
+                // `Store`. Attribute deferred retire stamps strictly to bounds waiting on these
+                // keys before `self.stored(...)` clears them from `keeping`/`offloading`.
                 if let Some((_, _, keys)) = self.tier.store_copies.remove(&copy.0) {
+                    self.note_bound_deferred_store(&keys, after);
                     self.evict_kept();
                     let end = if matches!(completion, Completion::Stored { .. }) {
                         StoreEnd::Held
@@ -403,8 +404,8 @@ impl Scheduler {
         self.advance_demote_unheld();
         self.flush_stores();
         self.flush_evicts();
-        if offload_drained || (self.tier.storing.is_empty() && !self.arenas.bounds.is_empty()) {
-            self.approach_bounds(None);
+        if offload_drained {
+            self.approach_bounds(Some(&[]));
         }
         self.reply_to_demote();
         self.yield_kept();

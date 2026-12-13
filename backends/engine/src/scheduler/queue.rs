@@ -511,19 +511,26 @@ impl Pair {
         self.order.owes()
     }
 
-    /// Whether any `Release` or `Detach` request is still awaiting stamping, queued behind a
-    /// `Grow`, held for ring space, or unanswered by the buffer pool.
-    pub(super) fn has_pending_releases(&self) -> bool {
-        let is_release = |request: &runtime::Request| {
+    /// Whether any `Release` or `Detach` for an owner in `owners` is still awaiting stamping,
+    /// queued behind a `Grow`, held for ring space, or unanswered by the buffer pool.
+    pub(super) fn has_pending_releases_for_owners(
+        &self,
+        owners: &std::collections::BTreeSet<OwnerId>,
+    ) -> bool {
+        if owners.is_empty() {
+            return false;
+        }
+        let matches_owner = |request: &runtime::Request| {
             matches!(
                 request,
-                runtime::Request::Release { .. } | runtime::Request::Detach { .. }
+                runtime::Request::Release { owner, .. } | runtime::Request::Detach { owner, .. }
+                    if owners.contains(owner)
             )
         };
         self.pending_stamps
             .iter()
-            .any(|(_, reqs)| reqs.iter().any(is_release))
-            || self.order.has_pending_releases()
+            .any(|(_, reqs)| reqs.iter().any(matches_owner))
+            || self.payloads.values().any(matches_owner)
     }
 
     /// Whether an `Evict` waits to be written, behind releases or in order, or for its response.
@@ -1536,6 +1543,23 @@ impl Pair {
     /// Whether any pool-initiated move is queued waiting to be mapped onto a worker group.
     pub(super) fn has_moves(&self) -> bool {
         !self.moves.is_empty()
+    }
+
+    /// Whether any pool-initiated intra-arena move whose source page reaches past `bytes` on
+    /// `arena` is still queued waiting to be passed to the executor.
+    pub(super) fn has_intra_arena_moves_past(&self, arena: u32, bytes: u64) -> bool {
+        self.moves.iter().any(|(_, _, completion)| {
+            matches!(
+                completion,
+                Completion::Move {
+                    page,
+                    to: runtime::Location::Page(dest),
+                    ..
+                } if page.arena == arena
+                    && dest.arena == arena
+                    && page.offset.saturating_add(page.bytes) > bytes
+            )
+        })
     }
 
     /// Passes the executor the moves the pool asked for, in order, at most `budget` bytes of them
