@@ -66,6 +66,20 @@ pub(super) struct ArenaState {
     pub(super) bounds: Vec<Bound>,
 }
 
+/// Outcome of consulting [`DualExpandPolicy`] for an immutable dual-arena (`kv_ro`) shortfall.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::scheduler) enum ImmutableGrowth {
+    /// An expansion of `kv_ro` was emitted or is already in flight.
+    Expanding,
+    /// `RwToRo` is temporarily suppressed (`SharedSession` / `Draining` / transient `Resizing`)
+    /// while `kv_rw` still has surplus above `rw_high` and no unmet writable demand: keep
+    /// unpublished blocks parked in `kv_rw` rather than evicting shared prefix blocks from `kv_ro`.
+    Deferred,
+    /// `kv_rw` has no spare surplus (or unmet demand, pinned donor, or active bound on `kv_ro`):
+    /// caller may recycle cold unheld blocks in `kv_ro` via in-place LRU eviction.
+    Evict,
+}
+
 /// Derived context-class declarations passed from [`super::group::declarations`] into
 /// [`ArenaState::from_layout`].
 pub(super) struct ContextDecls {
@@ -479,26 +493,31 @@ impl Scheduler {
             .map(|(old, _)| old);
         if prev.map_or(sessions <= 1, |old| sessions < old) {
             self.trigger_hold_shrink(&[]);
+            // If an immutable dual-arena previously deferred expansion solely due to
+            // `SharedSession` while coexisting with another epoch, trigger its `RwToRo` shift
+            // immediately once the peer session closes (`sessions <= 1`) so blocks parked in
+            // `kv_rw` flush into `kv_ro` without waiting for another commit or eviction.
+            if sessions <= 1
+                && self.arenas.expand_refused.get(&arena) == Some(&ExpandRule::SharedSession)
+                && let Some((rw, ro)) = self.dual_pair(arena)
+                && arena == ro
+                && !self.arenas.bounds.iter().any(|bound| bound.arena == ro)
+            {
+                let rw_reserve = self.dual_rw_reserve_bytes(rw);
+                let _ = self.grow_immutable(ro, self.part(ro), rw_reserve);
+            }
         }
         Ok(())
     }
 
-    /// Whether the read-only half `ro` takes the segments it lacks from its pair's free pool or
-    /// from the writable half's surplus instead of evicting cached blocks: an expansion of `ro`
-    /// was emitted for `lack_bytes` now, or one is already in flight. `rw_reserve_bytes` is the
-    /// writable half's step reserve, which the policy keeps mapped with its held units and a
-    /// one-quantum hysteresis band. `false` when the writable half has demand the segments may be
-    /// needed for ([`Scheduler::writable_unmet`]: a request waiting for its room or to be
-    /// readmitted, or running requests' next blocks it would no longer place) or the policy
-    /// refuses (the writable half has no surplus, its tail is pinned, a session shares the pair,
-    /// a bound or a drain is active), and the caller evicts. The shift itself runs on the update
-    /// thread, never on a step.
+    /// Decision for an immutable dual-arena (`kv_ro`) publish shortfall before resorting to
+    /// in-place LRU eviction.
     pub(in crate::scheduler) fn grow_immutable(
         &mut self,
         ro: u32,
         lack_bytes: u64,
         rw_reserve_bytes: u64,
-    ) -> bool {
+    ) -> ImmutableGrowth {
         let growing = |this: &Self| {
             this.arenas
                 .expand
@@ -506,26 +525,41 @@ impl Scheduler {
                 .is_some_and(|flight| flight.target == hlse_core::dual_pool::Subregion::Immutable)
         };
         if growing(self) {
-            return true;
+            return ImmutableGrowth::Expanding;
         }
         // The writable half gives a segment only when it has no demand the segment may be
         // needed for: a segment shifted back to it for requests that fell short or were
         // preempted stays there until they placed their pages, so the two shifts never chase
         // each other.
         let Some((rw, _)) = self.dual_pair(ro) else {
-            return false;
+            return ImmutableGrowth::Evict;
         };
         let segment_bytes = match self.arenas.part_bytes_of(rw) {
             Ok(bytes) => bytes.max(1),
             Err(error) => {
                 self.fail(error);
-                return false;
+                return ImmutableGrowth::Evict;
             }
         };
         if self.writable_unmet(rw, segment_bytes, lack_bytes.div_ceil(segment_bytes).max(1)) {
-            return false;
+            return ImmutableGrowth::Evict;
         }
-        self.expand_ro_with_rw_reserve(ro, lack_bytes, rw_reserve_bytes) || growing(self)
+        if self.expand_ro_with_rw_reserve(ro, lack_bytes, rw_reserve_bytes) || growing(self) {
+            return ImmutableGrowth::Expanding;
+        }
+        let (rw_held, _) = self.allocator.usage(rw);
+        let rw_held_units = u32::try_from(rw_held.div_ceil(segment_bytes)).unwrap_or(u32::MAX);
+        let rw_reserve_units =
+            u32::try_from(rw_reserve_bytes.div_ceil(segment_bytes)).unwrap_or(u32::MAX);
+        if self
+            .arenas
+            .expand
+            .should_defer_ro_eviction(ro, rw_held_units, rw_reserve_units)
+        {
+            ImmutableGrowth::Deferred
+        } else {
+            ImmutableGrowth::Evict
+        }
     }
 
     /// Records why the read-only half could not give the flight on `arena`'s pair the segments it
