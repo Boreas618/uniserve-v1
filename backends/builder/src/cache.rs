@@ -29,13 +29,12 @@
 //! that found it. Every module the root holds stays at its place: a publication of a key that
 //! finds its module keeps it ([`Cache::publish`]).
 
-use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
-use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
-use std::os::unix::ffi::OsStrExt as _;
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -73,24 +72,22 @@ const LOGS: &str = ".logs";
 /// no key is spelled so, so it is never taken for a module.
 const SELECTIONS: &str = "selections";
 
-/// Exclusive cross-process lock guard for compiling one module key ([`Cache::hold`]).
+/// Exclusive cross-process, cross-host lock guard for compiling one module key ([`Cache::hold`]).
 ///
 /// Dropping the guard unlinks the lock file while still holding the `flock` (using the inode
-/// re-verification protocol on acquisition so concurrent waiters never lock an unlinked inode),
-/// unlocks it explicitly, and closes its write sentinel so `.locks/` never grows unboundedly and
-/// cross-process `inotify` waiters wake immediately.
+/// re-verification protocol on acquisition so concurrent waiters never lock an unlinked inode)
+/// and unlocks it explicitly so `.locks/` never grows unboundedly and native blocking `flock`
+/// waiters (including remote hosts over Lustre/NFS) wake immediately.
 #[derive(Debug)]
 pub struct KeyLock {
     path: PathBuf,
     lock_file: File,
-    write_sentinel: File,
 }
 
 impl Drop for KeyLock {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
         let _ = self.lock_file.unlock();
-        let _ = &self.write_sentinel;
     }
 }
 
@@ -377,97 +374,66 @@ impl Cache {
     }
 
     /// As [`Self::hold`], stopping promptly with [`Error::Cancelled`] if `cancel` fires while
-    /// waiting for another process to release `key`.
+    /// waiting for another process (on this host or a remote host mounting a shared filesystem such
+    /// as Lustre or NFS) to release `key`.
+    ///
+    /// Uses native blocking `flock(2)` rather than local-only `inotify` so cross-host lock
+    /// releases wake immediately without polling.
     ///
     /// # Errors
     ///
     /// [`Error::Cancelled`] when `cancel` fires; [`Error::Io`] when the lock file cannot be
-    /// created, watched, or locked.
+    /// created or locked.
     pub fn hold_cancellable(&self, key: &Key, cancel: Option<&Cancellation>) -> Result<KeyLock> {
         let locks_dir = self.writable.join(LOCKS);
         let path = locks_dir.join(key.as_str());
-        let inotify = match cancel {
-            Some(_) => {
-                Some(watch_locks_dir(&locks_dir).map_err(|error| Error::io(&locks_dir, error))?)
-            }
-            None => None,
-        };
 
         loop {
             if cancel.is_some_and(Cancellation::is_cancelled) {
                 return Err(Error::Cancelled);
             }
-            if let Some(ref inotify_fd) = inotify {
-                drain_nonblocking(inotify_fd.as_raw_fd());
-            }
 
-            let file = open_lock_readonly(&path).map_err(|error| Error::io(&path, error))?;
-            let locked = match cancel {
+            let file = match open_lock_readonly(&path) {
+                Ok(file) => file,
+                // Another host/process unlinked the lock file between `create_new` and `open`.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(Error::io(&path, error)),
+            };
+            let file = match cancel {
                 None => {
                     file.lock().map_err(|error| Error::io(&path, error))?;
-                    true
+                    file
                 }
-                Some(_) => file.try_lock().is_ok(),
-            };
-            if locked {
-                // Re-verify that the locked fd still refers to the current directory entry so
-                // unlinking on release never lets two holders run on different inodes.
-                let fd_meta = file.metadata().map_err(|error| Error::io(&path, error))?;
-                let same_inode = match std::fs::symlink_metadata(&path) {
-                    Ok(path_meta) => {
-                        fd_meta.dev() == path_meta.dev() && fd_meta.ino() == path_meta.ino()
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-                    Err(error) => return Err(Error::io(&path, error)),
-                };
-                if !same_inode {
-                    let _ = file.unlock();
-                    continue;
-                }
-                let write_sentinel = match OpenOptions::new().write(true).open(&path) {
-                    Ok(sentinel) => sentinel,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        let _ = file.unlock();
-                        continue;
-                    }
-                    Err(error) => {
-                        let _ = file.unlock();
-                        return Err(Error::io(&path, error));
-                    }
-                };
-                sweep_key_staged(&self.writable, key.as_str());
-                return Ok(KeyLock {
-                    path,
-                    lock_file: file,
-                    write_sentinel,
-                });
-            }
-
-            let Some(cancel_token) = cancel else {
-                continue;
-            };
-            let Some(ref inotify_fd) = inotify else {
-                continue;
-            };
-            let mut fds = [
-                libc::pollfd {
-                    fd: inotify_fd.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
+                Some(cancel_token) => match lock_cancellable(file, cancel_token)
+                    .map_err(|error| Error::io(&path, error))?
+                {
+                    Some(file) => file,
+                    None => return Err(Error::Cancelled),
                 },
-                cancel_token.poll_fd(),
-            ];
-            loop {
-                if cancel_token.is_cancelled() {
-                    return Err(Error::Cancelled);
+            };
+
+            // Re-verify that the locked fd still refers to the current directory entry so
+            // unlinking on release never lets two holders run on different inodes.
+            let fd_meta = file.metadata().map_err(|error| Error::io(&path, error))?;
+            let same_inode = match std::fs::symlink_metadata(&path) {
+                Ok(path_meta) => {
+                    fd_meta.dev() == path_meta.dev() && fd_meta.ino() == path_meta.ino()
                 }
-                // SAFETY: `fds` holds two valid open descriptors for the duration of `poll`.
-                let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
-                if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                    continue;
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => {
+                    let _ = file.unlock();
+                    return Err(Error::io(&path, error));
                 }
-                break;
+            };
+            if !same_inode {
+                let _ = file.unlock();
+                continue;
             }
+            sweep_key_staged(&self.writable, key.as_str());
+            return Ok(KeyLock {
+                path,
+                lock_file: file,
+            });
         }
     }
 
@@ -628,43 +594,109 @@ fn open_lock_readonly(path: &Path) -> std::io::Result<File> {
     }
 }
 
-/// Watches `locks_dir` via Linux `inotify` for lock release (`IN_CLOSE_WRITE`) and lock unlink
-/// (`IN_DELETE`).
-fn watch_locks_dir(locks_dir: &Path) -> std::io::Result<OwnedFd> {
-    let c_path = CString::new(locks_dir.as_os_str().as_bytes()).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "locks directory path holds a NUL byte",
-        )
-    })?;
-    // SAFETY: `inotify_init1` creates a fresh non-blocking close-on-exec descriptor.
-    let raw = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+/// Shared handoff between a caller polling `cancel` and the worker thread executing blocking
+/// `flock(2)`.
+enum LockWait {
+    Pending,
+    Acquired(std::io::Result<File>),
+    Cancelled,
+}
+
+/// Acquires an exclusive `flock(2)` on `file` while remaining promptly cancellable via `cancel`.
+///
+/// The uncontended fast path uses `try_lock()` without spawning a thread. When contended, a
+/// helper thread executes native blocking `flock(2)` — which works natively across hosts on
+/// distributed filesystems (Lustre, NFS) as well as local filesystems without polling or
+/// local-only `inotify` — and wakes the caller via an `eventfd` polled alongside
+/// `cancel.poll_fd()`. If `cancel` fires first, the caller returns `Ok(None)` immediately and
+/// marks the handoff cancelled so the helper unlocks and drops `file` as soon as `flock` returns.
+fn lock_cancellable(file: File, cancel: &Cancellation) -> std::io::Result<Option<File>> {
+    if cancel.is_cancelled() {
+        return Ok(None);
+    }
+    match file.try_lock() {
+        Ok(()) => return Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => {}
+        Err(std::fs::TryLockError::Error(error)) => return Err(error),
+    }
+
+    // SAFETY: `eventfd` creates a fresh non-blocking close-on-exec notification descriptor.
+    let raw = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
     if raw < 0 {
         return Err(std::io::Error::last_os_error());
     }
     // SAFETY: `raw` is exclusively owned here.
-    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    // SAFETY: `c_path` is a valid NUL-terminated path and `fd` is a valid inotify instance.
-    let wd = unsafe {
-        libc::inotify_add_watch(
-            fd.as_raw_fd(),
-            c_path.as_ptr(),
-            libc::IN_CLOSE_WRITE | libc::IN_DELETE,
-        )
-    };
-    if wd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(fd)
-}
+    let done = Arc::new(unsafe { OwnedFd::from_raw_fd(raw) });
+    let state = Arc::new(Mutex::new(LockWait::Pending));
 
-fn drain_nonblocking(fd: RawFd) {
-    let mut buf = [0_u8; 512];
+    let waiter_done = Arc::clone(&done);
+    let waiter_state = Arc::clone(&state);
+    std::thread::Builder::new()
+        .name("builder-lock-wait".to_owned())
+        .spawn(move || {
+            let result = file.lock().map(|()| file);
+            let mut guard = service::lock(&waiter_state);
+            match *guard {
+                LockWait::Cancelled => {
+                    if let Ok(locked) = result {
+                        let _ = locked.unlock();
+                    }
+                    return;
+                }
+                LockWait::Pending | LockWait::Acquired(_) => {
+                    *guard = LockWait::Acquired(result);
+                }
+            }
+            drop(guard);
+            let one = 1_u64.to_ne_bytes();
+            // SAFETY: `waiter_done` is a live eventfd and `one` is an 8-byte buffer.
+            let _ = unsafe { libc::write(waiter_done.as_raw_fd(), one.as_ptr().cast(), one.len()) };
+        })?;
+
+    let mut fds = [
+        libc::pollfd {
+            fd: done.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        cancel.poll_fd(),
+    ];
     loop {
-        // SAFETY: `fd` is an open non-blocking descriptor; reads into stack buffer.
-        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-        if n <= 0 {
-            break;
+        if cancel.is_cancelled() {
+            let mut guard = service::lock(&state);
+            if let LockWait::Acquired(Ok(locked)) =
+                std::mem::replace(&mut *guard, LockWait::Cancelled)
+            {
+                let _ = locked.unlock();
+            }
+            return Ok(None);
+        }
+        // SAFETY: `fds` holds two valid open descriptors for the duration of `poll`.
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        if rc < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            let mut guard = service::lock(&state);
+            if let LockWait::Acquired(Ok(locked)) =
+                std::mem::replace(&mut *guard, LockWait::Cancelled)
+            {
+                let _ = locked.unlock();
+            }
+            return Err(error);
+        }
+        let mut guard = service::lock(&state);
+        if cancel.is_cancelled() {
+            if let LockWait::Acquired(Ok(locked)) =
+                std::mem::replace(&mut *guard, LockWait::Cancelled)
+            {
+                let _ = locked.unlock();
+            }
+            return Ok(None);
+        }
+        if let LockWait::Acquired(result) = std::mem::replace(&mut *guard, LockWait::Pending) {
+            return result.map(Some);
         }
     }
 }
@@ -857,10 +889,39 @@ mod tests {
         drop(guard);
         assert!(!lock_path.exists());
 
-        // A subsequent caller acquires cleanly on a fresh inode.
+        // A subsequent caller acquires cleanly on a fresh inode (confirming the cancelled waiter
+        // thread unlocked cleanly without leaking or deadlocking).
         let second = cache.hold(&k).unwrap();
         drop(second);
         assert!(!lock_path.exists());
+    }
+
+    #[test]
+    fn hold_cancellable_wakes_and_acquires_via_blocking_flock_when_holder_drops() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = Cache::new(Vec::new(), root.path().to_owned()).unwrap();
+        let k = key('9');
+        let guard = cache.hold(&k).unwrap();
+
+        let (_cancel, token) = crate::child::Cancel::new().unwrap();
+        let waiter_cache = Cache::new(Vec::new(), root.path().to_owned()).unwrap();
+        let waiter_key = k.clone();
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let waiter = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            waiter_cache.hold_cancellable(&waiter_key, Some(&token))
+        });
+
+        started_rx.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        drop(guard);
+
+        let acquired = waiter
+            .join()
+            .unwrap()
+            .expect("contended hold_cancellable must acquire promptly once holder drops");
+        drop(acquired);
+        assert!(!root.path().join(LOCKS).join(k.as_str()).exists());
     }
 
     #[test]
