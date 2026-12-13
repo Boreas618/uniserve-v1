@@ -211,10 +211,7 @@ impl Scheduler {
                 Output::Forget(forget) => self.forget(&forget),
                 Output::Migrate(migrate) => self.migrate(migrate),
                 Output::Load(load) => self.load(load),
-                Output::List(list) => {
-                    self.pair.submit(runtime::Request::List);
-                    self.tier.listing.push_back(Listing::Arrival(list));
-                }
+                Output::List(list) => self.enqueue_arrival_list(list),
                 Output::Lend(lend) => self.lend(lend),
                 Output::Import(import) => self.import(import),
                 Output::Return(token) => self.give_lend_back(token),

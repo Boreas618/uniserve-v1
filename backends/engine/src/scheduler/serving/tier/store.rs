@@ -10,7 +10,7 @@ use hlse_core::serving::{Input, Store};
 use storage::Key;
 use storage::runtime::{self, Completion, GroupId};
 
-use super::{Bucket, DemoteUnheld, QueuedDemote, Storing, next_slice_quantum};
+use super::{AdaptivePacer, Bucket, DemoteUnheld, QueuedDemote, Storing};
 use crate::scheduler::catalogue::FastBuildHasher;
 use crate::scheduler::serving::StoreEnd;
 use crate::scheduler::{KeepFailure, Reservations, Scheduler, StoreLoss, WorkerGroup, types};
@@ -833,9 +833,8 @@ impl Scheduler {
         let mut reclaim_budget = self.pair.max_evict_keys();
         let mut staged_group_bytes: HashMap<GroupId, u64> = HashMap::new();
         let mut any_inputs = false;
-        let slice_start = Instant::now();
-        let mut done_total = 0usize;
-        let mut quantum = 1usize;
+        let mut classify_pacer = AdaptivePacer::new();
+        let mut reclaim_pacer = AdaptivePacer::new();
 
         'regions: for region in regions {
             let Some(reservations) = self
@@ -855,27 +854,19 @@ impl Scheduler {
                 .and_then(|demote| demote.unclassified.as_ref())
                 .map(|(blocks, cursor)| (Arc::clone(blocks), *cursor))
             {
-                if let Some(limit) = deadline {
-                    let now = Instant::now();
-                    if now >= limit || should_yield() {
-                        break 'regions;
-                    }
-                    if done_total > 0 {
-                        quantum = next_slice_quantum(
-                            quantum,
-                            done_total,
-                            now.saturating_duration_since(slice_start),
-                            limit.saturating_duration_since(now),
-                        );
-                    }
+                if let Some(limit) = deadline
+                    && (Instant::now() >= limit || should_yield())
+                {
+                    break 'regions;
                 }
                 let remaining = blocks.len().saturating_sub(cursor);
                 let take = if deadline.is_some() {
-                    quantum.min(remaining)
+                    classify_pacer.quantum.min(remaining)
                 } else {
                     remaining
                 };
                 let end = cursor + take;
+                let batch_start = deadline.map(|_| Instant::now());
                 self.classify_demote_unheld_slice(region, &blocks[cursor..end], &reservations);
                 if let Some(demote) = self.tier.demoting_unheld.get_mut(&region) {
                     if end >= blocks.len() {
@@ -884,10 +875,18 @@ impl Scheduler {
                         demote.unclassified = Some((blocks, end));
                     }
                 }
-                done_total = done_total.saturating_add(take.max(1));
+                if let (Some(limit), Some(started)) = (deadline, batch_start) {
+                    let done_at = Instant::now();
+                    classify_pacer.record(
+                        take.max(1),
+                        done_at.saturating_duration_since(started),
+                        limit.saturating_duration_since(done_at),
+                    );
+                }
             }
 
-            // Phase 2: advance queued maintenance reclaims incrementally.
+            // Phase 2: advance queued maintenance reclaims incrementally with its own pacer so
+            // cheap Phase 1 classification never inflates `Input::Reclaim` + `perform_into` quanta.
             while reclaim_budget > 0 {
                 let queued_len = self
                     .tier
@@ -897,25 +896,17 @@ impl Scheduler {
                 if queued_len == 0 {
                     break;
                 }
-                if let Some(limit) = deadline {
-                    let now = Instant::now();
-                    if now >= limit || should_yield() {
-                        break 'regions;
-                    }
-                    if done_total > 0 {
-                        quantum = next_slice_quantum(
-                            quantum,
-                            done_total,
-                            now.saturating_duration_since(slice_start),
-                            limit.saturating_duration_since(now),
-                        );
-                    }
+                if let Some(limit) = deadline
+                    && (Instant::now() >= limit || should_yield())
+                {
+                    break 'regions;
                 }
                 let take = if deadline.is_some() {
-                    quantum.min(reclaim_budget).min(queued_len)
+                    reclaim_pacer.quantum.min(reclaim_budget).min(queued_len)
                 } else {
                     reclaim_budget.min(queued_len)
                 };
+                let batch_start = deadline.map(|_| Instant::now());
                 let mut reclaims_batch = Vec::with_capacity(take);
                 if let Some(demote) = self.tier.demoting_unheld.get_mut(&region) {
                     for _ in 0..take {
@@ -935,7 +926,14 @@ impl Scheduler {
                     self.take(Input::Reclaim { block });
                 }
                 self.perform_into(None, Some(&reservations));
-                done_total = done_total.saturating_add(taken);
+                if let (Some(limit), Some(started)) = (deadline, batch_start) {
+                    let done_at = Instant::now();
+                    reclaim_pacer.record(
+                        taken,
+                        done_at.saturating_duration_since(started),
+                        limit.saturating_duration_since(done_at),
+                    );
+                }
             }
 
             // Phase 3: drain detached buckets immediately; under online pacing, keep at most one
@@ -983,10 +981,10 @@ impl Scheduler {
                 let block_bytes = self.class_block_bytes(class).max(1);
                 let mut staged_for_bucket = false;
                 // Measure Phase 3's own `Input::Demote + perform_into` rate independently from
-                // Phase 1/2 so cheaper classify loops cannot overestimate Phase 3's quantum.
-                let wave_start = Instant::now();
-                let mut wave_done = 0usize;
-                let mut wave_quantum = 1usize;
+                // Phase 1/2 (and from skipped stale entries) so cheaper loops cannot overestimate
+                // Phase 3's mutation quantum.
+                let mut wave_scan_pacer = AdaptivePacer::new();
+                let mut wave_mut_pacer = AdaptivePacer::new();
 
                 while wave_budget > 0 {
                     let queue_len = self
@@ -999,37 +997,34 @@ impl Scheduler {
                         break;
                     }
                     if let Some(limit) = deadline {
-                        let now = Instant::now();
                         // Yield to an inbox message BEFORE staging any keys for this wave; once
                         // a `Request::Store` wave has begun, fill it up to `limit` (at most
                         // `step_time / 2`) or `wave_budget` so routine `Message::Submit` /
                         // `pair.signals()` traffic never truncates a wave to 1-3 blocks and
                         // wastes a multi-step GPU copy round-trip.
-                        if now >= limit || (!staged_for_bucket && should_yield()) {
+                        if Instant::now() >= limit || (!staged_for_bucket && should_yield()) {
                             break 'regions;
                         }
-                        if wave_done > 0 {
-                            wave_quantum = next_slice_quantum(
-                                wave_quantum,
-                                wave_done,
-                                now.saturating_duration_since(wave_start),
-                                limit.saturating_duration_since(now),
-                            );
-                        }
                     }
-                    let take = if deadline.is_some() {
-                        wave_quantum.min(wave_budget).min(queue_len)
+                    let mut_cap = if deadline.is_some() {
+                        wave_mut_pacer.quantum.min(wave_budget).min(queue_len)
                     } else {
                         wave_budget.min(queue_len)
                     };
-                    let mut demotes_batch = Vec::with_capacity(take);
+                    let scan_cap = if deadline.is_some() {
+                        wave_scan_pacer.quantum.max(mut_cap.saturating_mul(2))
+                    } else {
+                        queue_len
+                    };
+                    let batch_start = deadline.map(|_| Instant::now());
+                    let mut demotes_batch = Vec::with_capacity(mut_cap);
                     let mut joined_pending: Vec<QueuedDemote> = Vec::new();
                     let mut popped = 0usize;
                     let mut remove_bucket = false;
                     if let Some(demote) = self.tier.demoting_unheld.get_mut(&region)
                         && let Some(queue) = demote.queued_demotes.get_mut(&(group, class))
                     {
-                        while demotes_batch.len() < take && popped < take.saturating_mul(2).max(1) {
+                        while demotes_batch.len() < mut_cap && popped < scan_cap {
                             let Some(queued) = queue.pop_front() else {
                                 break;
                             };
@@ -1077,12 +1072,13 @@ impl Scheduler {
                             }
                         }
                     }
-                    if !demotes_batch.is_empty() {
+                    let mutated = demotes_batch.len();
+                    if mutated > 0 {
                         any_inputs = true;
                         staged_for_bucket = true;
                         let mut issued = HashSet::new();
                         let mut targets: HashMap<Key, QueuedDemote, FastBuildHasher> =
-                            HashMap::with_capacity_and_hasher(demotes_batch.len(), FastBuildHasher);
+                            HashMap::with_capacity_and_hasher(mutated, FastBuildHasher);
                         for (group_idx, block, key) in demotes_batch {
                             self.tier.offered.insert(key);
                             self.reclaim_for_maintenance(block);
@@ -1105,7 +1101,16 @@ impl Scheduler {
                             }
                         }
                     }
-                    wave_done = wave_done.saturating_add(popped.max(1));
+                    if let (Some(limit), Some(started)) = (deadline, batch_start) {
+                        let done_at = Instant::now();
+                        let batch_elapsed = done_at.saturating_duration_since(started);
+                        let remaining = limit.saturating_duration_since(done_at);
+                        if mutated > 0 {
+                            wave_mut_pacer.record(mutated, batch_elapsed, remaining);
+                        } else {
+                            wave_scan_pacer.record(popped.max(1), batch_elapsed, remaining);
+                        }
+                    }
                 }
 
                 // Under online pacing, keep one active `Request::Store` wave per region at a time

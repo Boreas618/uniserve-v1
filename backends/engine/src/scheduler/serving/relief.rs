@@ -2,6 +2,7 @@
 //! `preempt`, `readmit`).
 
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 use hlse::allocator::Vacancy;
 use hlse::request::Request as View;
@@ -647,7 +648,7 @@ impl Scheduler {
             let expanding = lack
                 .bytes()
                 .into_iter()
-                .any(|(arena, _)| self.arenas.is_expanding(arena))
+                .any(|(arena, _)| self.arenas.is_pair_expanding(arena))
                 && self.handoff.imports.values().any(|entry| {
                     entry.home == index && entry.is_precopy() && !entry.held.is_empty()
                 });
@@ -1511,15 +1512,12 @@ impl Scheduler {
     }
 
     /// Whether `id` is currently waiting for an emitted host-tier `Load` (queued or in flight) or
-    /// arrival catalogue `List` while still in `RequestState::Waiting` inside `Serving`.
+    /// arrival catalogue `List` (in flight or mid-reconciliation) while still in
+    /// `RequestState::Waiting` inside `Serving`.
     pub(in crate::scheduler) fn is_awaiting_tier_or_list(&self, id: RequestId) -> bool {
         self.tier.loading.iter().any(|l| l.load.request() == id)
             || self.tier.loads_waiting.iter().any(|l| l.request() == id)
-            || self
-                .tier
-                .listing
-                .iter()
-                .any(|entry| matches!(entry, super::Listing::Arrival(list) if list.request() == id))
+            || self.tier.is_awaiting_arrival_list(id)
     }
 
     /// Authoritative preempted requests eligible for `Input::Resume`: every waiting request in
@@ -1532,32 +1530,11 @@ impl Scheduler {
             .collect()
     }
 
-    /// Live unplaced byte demand targeting `arena` from currently waiting requests: sums
-    /// currently scheduled unplaced grows/loads/imports plus the next-step page deficit of any
-    /// request currently parked in shortage wait (`Serving::is_shortage_waiting`). Drops to zero
-    /// immediately once waiting requests are satisfied, reclaimed, or cancelled.
-    pub(in crate::scheduler) fn live_shortage_bytes(&self, arena: u32) -> u64 {
+    /// Next-step byte deficit on `arena` from requests currently parked in shortage wait
+    /// (`Serving::is_shortage_waiting`). Returns zero when no request is deferred on a shortage,
+    /// avoiding spurious reverse expansions triggered by normal in-flight grows that already fit.
+    pub(in crate::scheduler) fn deferred_shortage_bytes(&self, arena: u32) -> u64 {
         let mut total: u64 = 0;
-        for group_idx in 0..self.groups.len() {
-            let mut classes = self.arenas.contexts.clone();
-            classes.sort_unstable();
-            classes.dedup();
-            for class in classes {
-                let blocks = self.scheduled_grow_blocks(group_idx, class);
-                if blocks == 0 {
-                    continue;
-                }
-                if let Some(places) = self.class_places(group_idx, class) {
-                    let bytes = places
-                        .times(blocks)
-                        .bytes()
-                        .get(&arena)
-                        .copied()
-                        .unwrap_or(0);
-                    total = total.saturating_add(bytes);
-                }
-            }
-        }
         for (&id, &home) in &self.requests.homes {
             if !self.serving.is_shortage_waiting(id) {
                 continue;
@@ -1587,16 +1564,131 @@ impl Scheduler {
         total
     }
 
+    /// Live unplaced byte demand targeting `arena` from currently waiting requests: sums
+    /// currently scheduled unplaced grows/loads/imports plus the next-step page deficit of any
+    /// request currently parked in shortage wait (`Serving::is_shortage_waiting`). Drops to zero
+    /// immediately once waiting requests are satisfied, reclaimed, or cancelled.
+    pub(in crate::scheduler) fn live_shortage_bytes(&self, arena: u32) -> u64 {
+        let mut total: u64 = 0;
+        for group_idx in 0..self.groups.len() {
+            let mut classes = self.arenas.contexts.clone();
+            classes.sort_unstable();
+            classes.dedup();
+            for class in classes {
+                let blocks = self.scheduled_grow_blocks(group_idx, class);
+                if blocks == 0 {
+                    continue;
+                }
+                if let Some(places) = self.class_places(group_idx, class) {
+                    let bytes = places
+                        .times(blocks)
+                        .bytes()
+                        .get(&arena)
+                        .copied()
+                        .unwrap_or(0);
+                    total = total.saturating_add(bytes);
+                }
+            }
+        }
+        total.saturating_add(self.deferred_shortage_bytes(arena))
+    }
+
+    /// Preempts one yielding request whose steps and pins have settled, returning its home group
+    /// when a live preemption occurred so callers can coalesce `reclaim_unheld` per group.
+    fn preempt_yielding_request(
+        &mut self,
+        request: RequestId,
+        touched_bounds: &mut bool,
+    ) -> Option<usize> {
+        let owner = self
+            .requests
+            .get(&request)
+            .and_then(|entry| entry.owner.map(|(owner, _)| owner));
+        for bound in &mut self.arenas.bounds {
+            if bound.yielding.contains(&request) {
+                *touched_bounds = true;
+                if let Some(owner) = owner {
+                    bound.yielded_owners.insert(owner);
+                }
+            }
+        }
+        self.remove_yielding(request);
+        // The places its pages hold, which its preemption gives back.
+        let home = self.requests.homes.get(&request).copied();
+        let places = home.map(|home| {
+            let computed = self.serving.view(request).map_or(0, |view| view.computed);
+            let writes = self
+                .requests
+                .get(&request)
+                .is_none_or(|entry| entry.binding.writes);
+            self.needs_places(home, computed, writes)
+                .unwrap_or_default()
+        });
+        self.preempt(request);
+        if let (Some(home), Some(places)) = (home, places) {
+            self.adjust_credited(home, request, &places, &Places::default());
+            self.control
+                .take(hlse_core::serving::ControlInput::RecordShortage { group: home });
+            return Some(home);
+        }
+        None
+    }
+
+    /// Preempts a single yielding request `request` immediately once its pins settle
+    /// ([`Scheduler::map_settled`]) without sweeping unrelated yielding requests during completion
+    /// draining.
+    pub(super) fn preempt_yielding_one(&mut self, request: RequestId) {
+        if !self.is_yielding(request) {
+            return;
+        }
+        let mut touched_bounds = false;
+        if self.serving.view(request).is_none() || self.serving.preempted().contains(&request) {
+            if self
+                .arenas
+                .bounds
+                .iter()
+                .any(|bound| bound.yielding.contains(&request))
+            {
+                touched_bounds = true;
+            }
+            self.remove_yielding(request);
+            if touched_bounds {
+                self.wake_idle_reclaim_bounds();
+            }
+            return;
+        }
+        if !self.serving.preemptible().contains(&request) || self.has_in_flight_pins(request) {
+            return;
+        }
+        let home = self.preempt_yielding_request(request, &mut touched_bounds);
+        if let Some(home) = home {
+            self.reclaim_unheld(home);
+        }
+        self.perform();
+        self.flush_evicts();
+        if touched_bounds {
+            self.wake_idle_reclaim_bounds();
+        }
+    }
+
     /// Preempts each request giving way (either shortage/import `exec.yielding` or an active
     /// yielding [`Bound`]) whose steps in flight ended, and forgets one that ended meanwhile. Its
     /// group resumes nothing in this step, as in the step of a shortage that preempted at once.
-    pub(in crate::scheduler) fn preempt_yielding(&mut self) {
+    ///
+    /// When `deadline` is `Some(limit)` (active online traffic with a measured GPU step duration),
+    /// always preempts at least one eligible request for forward progress and yields to the next
+    /// step once `Instant::now() >= limit`, returning `true` when additional immediately
+    /// preemptible yielding requests remain.
+    pub(in crate::scheduler) fn preempt_yielding(&mut self, deadline: Option<Instant>) -> bool {
         if !self.has_yielding() {
-            return;
+            return false;
         }
         let preemptible = self.serving.preemptible();
         let yielding = self.all_yielding();
         let mut touched_bounds = false;
+        let mut preempted_homes: HashSet<usize> = HashSet::new();
+        let mut preempted_any = false;
+        let mut more_work = false;
         for request in yielding {
             if self.serving.view(request).is_none() || self.serving.preempted().contains(&request) {
                 if self
@@ -1613,43 +1705,24 @@ impl Scheduler {
             if !preemptible.contains(&request) || self.has_in_flight_pins(request) {
                 continue;
             }
-            let owner = self
-                .requests
-                .get(&request)
-                .and_then(|entry| entry.owner.map(|(owner, _)| owner));
-            for bound in &mut self.arenas.bounds {
-                if bound.yielding.contains(&request) {
-                    touched_bounds = true;
-                    if let Some(owner) = owner {
-                        bound.yielded_owners.insert(owner);
-                    }
-                }
+            if preempted_any && deadline.is_some_and(|limit| Instant::now() >= limit) {
+                more_work = true;
+                break;
             }
-            self.remove_yielding(request);
-            // The places its pages hold, which its preemption gives back.
-            let home = self.requests.homes.get(&request).copied();
-            let places = home.map(|home| {
-                let computed = self.serving.view(request).map_or(0, |view| view.computed);
-                let writes = self
-                    .requests
-                    .get(&request)
-                    .is_none_or(|entry| entry.binding.writes);
-                self.needs_places(home, computed, writes)
-                    .unwrap_or_default()
-            });
-            self.preempt(request);
-            if let (Some(home), Some(places)) = (home, places) {
-                self.adjust_credited(home, request, &places, &Places::default());
-                self.control
-                    .take(hlse_core::serving::ControlInput::RecordShortage { group: home });
-                self.reclaim_unheld(home);
+            if let Some(home) = self.preempt_yielding_request(request, &mut touched_bounds) {
+                preempted_homes.insert(home);
             }
+            preempted_any = true;
+        }
+        for home in preempted_homes {
+            self.reclaim_unheld(home);
         }
         self.perform();
         self.flush_evicts();
         if touched_bounds {
             self.wake_idle_reclaim_bounds();
         }
+        more_work
     }
 
     /// Preempts or marks yielding every running non-continuation (`lend.is_none()`) on group
@@ -2049,7 +2122,7 @@ impl Scheduler {
                     .allocator
                     .bytes(rw)
                     .saturating_add(self.allocator.bytes(ro));
-                if mapped < self.reach(rw)? || self.arenas.is_expanding(rw) {
+                if mapped < self.reach(rw)? || self.arenas.is_pair_expanding(rw) {
                     return Ok(true);
                 }
             } else if self.allocator.bytes(arena) < self.reach(arena)? {
@@ -2107,10 +2180,20 @@ impl Scheduler {
     /// its group still owes ([`Scheduler::resume_fits`]): a request preempted for a page size
     /// that has no room stays preempted until that size has room for all it keeps, rather than
     /// resume, fall short as its steps go on and give way again.
-    pub(in crate::scheduler) fn readmit(&mut self, named: Vec<RequestId>) {
+    /// When `deadline` is `Some(limit)` (active online traffic with a measured GPU step duration),
+    /// always resumes at least one fitting request for forward progress and yields to the next
+    /// step once `Instant::now() >= limit`, returning `true` when additional eligible candidates
+    /// remain so the scheduler loop continues immediately after posting the current GPU batch.
+    pub(in crate::scheduler) fn readmit(
+        &mut self,
+        named: Vec<RequestId>,
+        deadline: Option<Instant>,
+    ) -> bool {
         // Track blocked groups so a stalled/full group preserves per-group FIFO ordering without
         // head-of-line blocking preempted requests belonging to other groups with spare room.
         let mut blocked_groups = std::collections::HashSet::new();
+        let mut resumed_any = false;
+        let mut more_work = false;
         for id in named {
             if !self.serving.preempted().contains(&id) {
                 continue;
@@ -2148,19 +2231,23 @@ impl Scheduler {
                 blocked_groups.insert(home);
                 continue;
             }
+            if resumed_any && deadline.is_some_and(|limit| Instant::now() >= limit) {
+                more_work = true;
+                break;
+            }
             let waiting_record = self.waiting_record(id);
             let spare = match self.spare_positions(home) {
                 Ok(positions) => positions,
                 Err(error) => {
                     self.fail(error);
-                    return;
+                    return false;
                 }
             };
             let fits = match self.resume_fits(id, home) {
                 Ok(fits) => fits,
                 Err(error) => {
                     self.fail(error);
-                    return;
+                    return false;
                 }
             };
             // A group with nothing running and nothing owed resumes the request whatever its
@@ -2182,7 +2269,9 @@ impl Scheduler {
                 .take(hlse_core::serving::ControlInput::ClearLacked { request: id });
             self.take(Input::Resume { request: id });
             self.perform();
+            resumed_any = true;
         }
+        more_work
     }
 
     /// Whether group `index`'s arenas place, now, every page request `id` holds once it resumed

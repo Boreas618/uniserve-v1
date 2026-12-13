@@ -24,12 +24,20 @@ mod tests;
 /// One wire record from `Completion::Listing`.
 type ListingKey = (Key, u8, u16, u8, runtime::Groups, runtime::Groups);
 
-/// A `List` the scheduler submitted; within each lane (`Lane::Hot` for `Arrival`/`Catalogue`,
-/// `Lane::Cold` for `Shrunk`), the pool answers them in the order submitted.
+/// A `List` the scheduler submitted; within each lane (`Lane::Hot` vs `Lane::Cold`), the pool
+/// answers them in the order submitted.
 pub(in crate::scheduler) enum Listing {
-    /// The machine's, for an arrival: its answer is the catalogue the arrival maps
-    /// (`Scheduler::listed`).
-    Arrival(hlse_core::serving::List),
+    /// The machine's, for one or more coalesced arrivals: its answer is the catalogue the arrivals
+    /// map (`Scheduler::listed`).
+    Arrival {
+        lists: Vec<hlse_core::serving::List>,
+        /// Whether this `Request::List` was submitted on [`storage::queue::Lane::Cold`] (active
+        /// online traffic) rather than [`storage::queue::Lane::Hot`].
+        cold: bool,
+        /// `false` until [`Pair::post`] flushes the request to the ring so additional arrivals in
+        /// the same unposted step coalesce without losing linearizability.
+        posted: bool,
+    },
     /// A bound's, after a shrink that may have evicted cached blocks the machine knows: its
     /// answer has the machine forget the blocks the pool no longer holds (`Scheduler::listed`).
     Shrunk,
@@ -43,6 +51,16 @@ pub(in crate::scheduler) enum Listing {
         /// ordinary background/startup catalogue listings.
         seed: Option<u64>,
     },
+}
+
+impl Listing {
+    /// Whether this `Request::List` was submitted on [`storage::queue::Lane::Cold`].
+    pub(in crate::scheduler) fn is_cold(&self) -> bool {
+        matches!(
+            self,
+            Self::Shrunk | Self::Catalogue { seed: None, .. } | Self::Arrival { cold: true, .. }
+        )
+    }
 }
 
 /// The queue a host-tier store waits in before it is submitted, and the units it takes in the
@@ -130,19 +148,73 @@ enum ListingStage {
     },
 }
 
-/// Incremental `Completion::Listing` (`Listing::Catalogue` or `Listing::Shrunk`) advanced
-/// post-dispatch within the measured online step budget.
+/// Adaptive doubling + rate-fit pacer for one homogeneous cost domain within a background slice.
+///
+/// Keeping separate pacers for cheap read-only scans vs. heavier `Serving::take`/`perform()`
+/// mutation bursts prevents a fast run of skipped entries from inflating the quantum before a
+/// contiguous run of mutations hits the state machine.
+pub(super) struct AdaptivePacer {
+    elapsed: Duration,
+    done: usize,
+    pub(super) quantum: usize,
+}
+
+impl AdaptivePacer {
+    pub(super) fn new() -> Self {
+        Self {
+            elapsed: Duration::ZERO,
+            done: 0,
+            quantum: 1,
+        }
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.elapsed = Duration::ZERO;
+        self.done = 0;
+        self.quantum = 1;
+    }
+
+    pub(super) fn record(&mut self, items: usize, batch_elapsed: Duration, remaining: Duration) {
+        self.done = self.done.saturating_add(items);
+        self.elapsed = self.elapsed.saturating_add(batch_elapsed);
+        if self.done > 0 {
+            self.quantum = next_slice_quantum(self.quantum, self.done, self.elapsed, remaining);
+        }
+    }
+}
+
+/// Kind of incremental `Completion::Listing` reconciliation queued in [`PendingListing`].
+enum PendingListingKind {
+    /// Post-shrink reconciliation (`Listing::Shrunk`).
+    Shrunk,
+    /// Catalogue refresh (`Listing::Catalogue`).
+    Catalogue {
+        forget: bool,
+        asked: Instant,
+        seed: Option<u64>,
+    },
+    /// Coalesced continuation arrival listing (`Listing::Arrival`).
+    Arrival {
+        lists: Vec<hlse_core::serving::List>,
+        relist: bool,
+    },
+}
+
+/// Incremental `Completion::Listing` (`Listing::Catalogue`, `Listing::Shrunk`, or online
+/// `Listing::Arrival`) advanced post-dispatch within the measured online step budget.
 pub(in crate::scheduler) struct PendingListing {
     keys: Vec<ListingKey>,
-    /// `None` for `Listing::Shrunk`; `Some((forget, asked, seed))` for `Listing::Catalogue`.
-    catalogue: Option<(bool, Instant, Option<u64>)>,
+    kind: PendingListingKind,
+    /// Ordered group indices reconciled by this listing.
+    groups: Vec<usize>,
+    /// Index into `groups` currently being reconciled.
+    group_cursor: usize,
     /// Monotonic `Catalogue::next_id()` captured when `Completion::Listing` arrived: any block
     /// with `id >= started_block_id` was published after the snapshot and is never forgotten.
     started_block_id: usize,
     /// Keys whose `Request::Commit` was in flight when `Completion::Listing` arrived, protecting
     /// them from `forget_unlisted` even if their `Completion::Committed` lands mid-scan.
     committing_at_start: HashSet<Key, FastBuildHasher>,
-    group: usize,
     stage: ListingStage,
     all_held: HashSet<Key, FastBuildHasher>,
     total_learned: usize,
@@ -362,8 +434,9 @@ pub(in crate::scheduler) struct TierState {
     /// Incremental `Message::TailDemand` scans deferred out of `apply()` while online requests
     /// are active so large reclaim tails never block online batch dispatch.
     pub(in crate::scheduler) pending_tail_demands: VecDeque<PendingTailDemand>,
-    /// Incremental `Completion::Listing` reconciliations (`Listing::Catalogue` / `Listing::Shrunk`)
-    /// deferred out of the pre-dispatch completion drain while online requests are active.
+    /// Incremental `Completion::Listing` reconciliations (`Listing::Catalogue`, `Listing::Shrunk`,
+    /// or online `Listing::Arrival`) deferred out of the pre-dispatch completion drain while online
+    /// requests are active.
     pub(in crate::scheduler) pending_listings: VecDeque<PendingListing>,
 }
 
@@ -454,6 +527,42 @@ impl TierState {
             let _ = reply.send(false);
         }
     }
+
+    /// Whether any pool `List` request is still in flight or mid-reconciliation in
+    /// [`Self::pending_listings`].
+    pub(in crate::scheduler) fn has_pending_listings(&self) -> bool {
+        !self.listing.is_empty() || !self.pending_listings.is_empty()
+    }
+
+    /// Whether request `id` is currently waiting for an emitted arrival `List` (either in flight
+    /// with the pool or mid-reconciliation in [`Self::pending_listings`]).
+    pub(in crate::scheduler) fn is_awaiting_arrival_list(
+        &self,
+        id: proto::request::RequestId,
+    ) -> bool {
+        self.listing.iter().any(|entry| {
+            matches!(
+                entry,
+                Listing::Arrival { lists, .. } if lists.iter().any(|list| list.request() == id)
+            )
+        }) || self.pending_listings.iter().any(|pending| {
+            matches!(
+                &pending.kind,
+                PendingListingKind::Arrival { lists, .. }
+                    if lists.iter().any(|list| list.request() == id)
+            )
+        })
+    }
+
+    /// Marks every queued [`Listing::Arrival`] as posted once [`Pair::post`] flushes the ring, so
+    /// subsequent arrivals start a fresh `Request::List` and strictly preserve linearizability.
+    pub(in crate::scheduler) fn mark_arrival_listings_posted(&mut self) {
+        for entry in &mut self.listing {
+            if let Listing::Arrival { posted, .. } = entry {
+                *posted = true;
+            }
+        }
+    }
 }
 
 /// Usable device blocks, loadable host-tier blocks, and held device keys for one group's catalogue.
@@ -488,6 +597,35 @@ impl Scheduler {
         }
     }
 
+    /// Submits an arrival's catalogue listing (`Output::List`), coalescing concurrent unposted
+    /// arrivals before [`Pair::post`] into one `Request::List`. While online GPU traffic is active
+    /// with a measured step time, the request travels on [`storage::queue::Lane::Cold`] so the
+    /// storage server steps `Maintenance::List` in bounded slices instead of executing a monolithic
+    /// hot-lane scan.
+    pub(in crate::scheduler) fn enqueue_arrival_list(&mut self, list: hlse_core::serving::List) {
+        if let Some(Listing::Arrival { lists, .. }) = self
+            .tier
+            .listing
+            .iter_mut()
+            .rev()
+            .find(|entry| matches!(entry, Listing::Arrival { posted: false, .. }))
+        {
+            lists.push(list);
+            return;
+        }
+        let cold = self.online_step_time().is_some();
+        if cold {
+            self.pair.submit_cold(runtime::Request::List);
+        } else {
+            self.pair.submit(runtime::Request::List);
+        }
+        self.tier.listing.push_back(Listing::Arrival {
+            lists: vec![list],
+            cold,
+            posted: false,
+        });
+    }
+
     /// The pool's listing of the blocks it holds, the answer to the oldest `List` submitted.
     /// Returns whether waiting arrivals may be admitted now.
     ///
@@ -501,11 +639,11 @@ impl Scheduler {
     /// One asked as the scheduler serves again after a hold also has each group forget the
     /// blocks the pool no longer holds there.
     ///
-    /// An arrival's listing is the machine's: the blocks usable in that list's group, each by the
-    /// identity the scheduler names its key by, its context and its key's form (a snapshot of an
-    /// overwritten class, a tail where it holds fewer positions than a block, else by content or
-    /// by prefix as its context is declared). A refusal lists nothing; the request is admitted
-    /// either way.
+    /// An arrival's listing is the machine's: the blocks usable in each coalesced list's group,
+    /// each by the identity the scheduler names its key by, its context and its key's form (a
+    /// snapshot of an overwritten class, a tail where it holds fewer positions than a block, else
+    /// by content or by prefix as its context is declared). A refusal lists nothing; the requests
+    /// are admitted either way.
     ///
     /// The listing of a scheduler that serves again after a drain ([`Scheduler::lists_first`])
     /// also corrects what the machine knows: each block of the group the machine knows and the
@@ -514,28 +652,22 @@ impl Scheduler {
     /// `Reclaim` otherwise), without an eviction, as a map's miss forgets what it found gone.
     /// A block still committing is not yet listed and is kept.
     pub(super) fn listed(&mut self, completion: Completion) -> bool {
-        // Background maintenance listings (`relist_shrunk` and non-seed startup/retirement
-        // `list_catalogue`) travel on `Lane::Cold`, whereas waiting `Arrival` and prefix-seed
-        // listings travel on `Lane::Hot`. Because a `Lane::Hot` listing can complete ahead of an
-        // in-flight `Lane::Cold` listing, match the completion to the oldest pending entry from
-        // the lane that produced it.
+        // Match the completion to the oldest pending entry from the lane (`Lane::Cold` vs
+        // `Lane::Hot`) that produced it, because a `Lane::Hot` listing can complete ahead of an
+        // in-flight `Lane::Cold` listing.
         let is_cold = self.pair.last_completion_lane() == Some(storage::queue::Lane::Cold);
         let entry = self
             .tier
             .listing
             .iter()
-            .position(|entry| {
-                matches!(
-                    entry,
-                    Listing::Shrunk | Listing::Catalogue { seed: None, .. }
-                ) == is_cold
-            })
+            .position(|entry| entry.is_cold() == is_cold)
             .and_then(|index| self.tier.listing.remove(index));
-        let list = match entry {
-            Some(Listing::Arrival(list)) => list,
+        let lists = match entry {
+            Some(Listing::Arrival { lists, .. }) => lists,
             Some(Listing::Shrunk) => {
                 if self.online_step_time().is_some() {
-                    self.enqueue_pending_listing(completion, None);
+                    let groups = (0..self.groups.len()).collect();
+                    self.enqueue_pending_listing(completion, PendingListingKind::Shrunk, groups);
                 } else {
                     self.forget_shrunk(completion);
                 }
@@ -548,7 +680,16 @@ impl Scheduler {
             }) => {
                 let first_known = !std::mem::replace(&mut self.tier.catalogue_known, true);
                 if !first_known && self.online_step_time().is_some() {
-                    self.enqueue_pending_listing(completion, Some((forget, asked, seed)));
+                    let groups = (0..self.groups.len()).collect();
+                    self.enqueue_pending_listing(
+                        completion,
+                        PendingListingKind::Catalogue {
+                            forget,
+                            asked,
+                            seed,
+                        },
+                        groups,
+                    );
                 } else {
                     self.catalogued(completion, forget, asked);
                     if let Some(seed_id) = seed {
@@ -560,27 +701,58 @@ impl Scheduler {
             }
             None => return false,
         };
+
+        let mut groups: Vec<usize> = lists.iter().map(|list| list.group() as usize).collect();
+        groups.sort_unstable();
+        groups.dedup();
+
+        // While online GPU traffic is active, defer catalogue reconciliation of `Listing::Arrival`
+        // into incremental post-dispatch `PendingListing` slices so a 200k-400k key snapshot never
+        // blocks the online step loop. Keep `self.tier.relist` active until reconciliation ends.
+        if matches!(completion, Completion::Listing { .. }) && self.online_step_time().is_some() {
+            let relist = self.tier.relist;
+            self.enqueue_pending_listing(
+                completion,
+                PendingListingKind::Arrival { lists, relist },
+                groups,
+            );
+            return false;
+        }
+
         let relist = std::mem::take(&mut self.tier.relist);
         let listing = matches!(completion, Completion::Listing { .. });
-        let group = list.group() as usize;
         let need_held = (relist && listing) || self.has_evict_retries();
-        let GroupCatalogue {
-            blocks,
-            tiered,
-            held_keys,
-        } = match completion {
-            Completion::Listing { keys } => self.catalogue_of(&keys, group, need_held),
-            _ => GroupCatalogue::default(),
-        };
-        if relist && listing {
-            self.forget_unlisted(group, &held_keys);
+        let mut learned = 0usize;
+        if let Completion::Listing { keys } = completion {
+            for group in groups {
+                let GroupCatalogue {
+                    blocks,
+                    tiered,
+                    held_keys,
+                } = self.catalogue_of(&keys, group, need_held);
+                if relist {
+                    self.forget_unlisted(group, &held_keys);
+                }
+                if need_held {
+                    self.clear_evict_retries(&held_keys);
+                }
+                let delta = blocks.len() + tiered.len();
+                if delta > 0
+                    && let Ok(group_u32) = u32::try_from(group)
+                {
+                    learned = learned.saturating_add(delta);
+                    self.take(Catalogue::learned(group_u32, blocks, tiered));
+                }
+            }
+            if learned > 0 && !self.arenas.overwritten.is_empty() && !self.requests.is_empty() {
+                self.blocks.shared_snapshot_anchors_dirty = true;
+            }
         }
-        if need_held {
-            self.clear_evict_retries(&held_keys);
+        for list in lists {
+            let request = list.request();
+            self.take(list.listed(Vec::new(), Vec::new()));
+            self.requests.mark_record_dirty(request);
         }
-        let request = list.request();
-        self.take(list.listed(blocks, tiered));
-        self.requests.mark_record_dirty(request);
         self.perform();
         relist
     }
@@ -1463,24 +1635,44 @@ impl Scheduler {
         posted_work
     }
 
-    /// Enqueues a `Completion::Listing` (`Listing::Catalogue` or `Listing::Shrunk`) for
-    /// incremental post-dispatch reconciliation while online requests are active.
+    /// Enqueues a `Completion::Listing` (`Listing::Catalogue`, `Listing::Shrunk`, or online
+    /// `Listing::Arrival`) for incremental post-dispatch reconciliation while online requests are
+    /// active.
     fn enqueue_pending_listing(
         &mut self,
         completion: Completion,
-        catalogue: Option<(bool, Instant, Option<u64>)>,
+        kind: PendingListingKind,
+        groups: Vec<usize>,
     ) {
         let Completion::Listing { keys } = completion else {
-            if let Some((_, _, seed)) = catalogue {
-                tracing::warn!(
-                    scheduler = self.policy.index,
-                    ?completion,
-                    "the buffer pool did not list its catalogue: the scheduler's groups know only \
-                     the blocks they publish"
-                );
-                if let Some(seed_id) = seed {
-                    self.on_prefix_seed_listed(seed_id);
+            match kind {
+                PendingListingKind::Catalogue { seed, .. } => {
+                    tracing::warn!(
+                        scheduler = self.policy.index,
+                        ?completion,
+                        "the buffer pool did not list its catalogue: the scheduler's groups know \
+                         only the blocks they publish"
+                    );
+                    if let Some(seed_id) = seed {
+                        self.on_prefix_seed_listed(seed_id);
+                    }
                 }
+                PendingListingKind::Arrival { lists, relist } => {
+                    if relist {
+                        self.tier.relist = false;
+                    }
+                    for list in lists {
+                        let request = list.request();
+                        self.take(list.listed(Vec::new(), Vec::new()));
+                        self.requests.mark_record_dirty(request);
+                    }
+                    self.perform();
+                    if relist {
+                        self.admit();
+                        self.perform();
+                    }
+                }
+                PendingListingKind::Shrunk => {}
             }
             return;
         };
@@ -1489,10 +1681,11 @@ impl Scheduler {
             self.blocks.publishes.committing_keys().collect();
         self.tier.pending_listings.push_back(PendingListing {
             keys,
-            catalogue,
+            kind,
+            groups,
+            group_cursor: 0,
             started_block_id,
             committing_at_start,
-            group: 0,
             stage: ListingStage::ScanKeys {
                 cursor: 0,
                 held: HashSet::with_hasher(FastBuildHasher),
@@ -1503,7 +1696,9 @@ impl Scheduler {
     }
 
     /// Advances queued `PendingListing` reconciliations in adaptive doubling + rate-fit quanta
-    /// bounded by `deadline` and `should_yield()`. Returns `true` if any `perform` / `flush`
+    /// bounded by `deadline` and `should_yield()`. Separate scan and mutation pacers prevent a
+    /// long run of cheap already-known keys from inflating the mutation quantum before a
+    /// contiguous burst of `Serving::take` + `perform()` updates. Returns `true` if any `perform`
     /// emitted queue-pair requests.
     fn advance_pending_listings(
         &mut self,
@@ -1512,53 +1707,61 @@ impl Scheduler {
     ) -> bool {
         let mut emitted = false;
         let tables = self.catalogue_tables();
-        let slice_start = Instant::now();
-        let mut done_total = 0usize;
-        let mut quantum = 1usize;
+        let mut scan_pacer = AdaptivePacer::new();
+        let mut mut_pacer = AdaptivePacer::new();
 
         while let Some(mut pending) = self.tier.pending_listings.pop_front() {
             let group_count = self.groups.len();
             let mut yielded = false;
 
-            while pending.group < group_count {
-                if let Some(limit) = deadline {
-                    let now = Instant::now();
-                    if now >= limit || should_yield() {
-                        yielded = true;
-                        break;
-                    }
-                    if done_total > 0 {
-                        quantum = next_slice_quantum(
-                            quantum,
-                            done_total,
-                            now.saturating_duration_since(slice_start),
-                            limit.saturating_duration_since(now),
-                        );
-                    }
+            while pending.group_cursor < pending.groups.len() {
+                if let Some(limit) = deadline
+                    && (Instant::now() >= limit || should_yield())
+                {
+                    yielded = true;
+                    break;
                 }
 
-                let group = pending.group;
-                let is_shrunk = pending.catalogue.is_none();
-                let forget = pending.catalogue.is_none_or(|(f, _, _)| f);
+                let group = pending.groups[pending.group_cursor];
+                if group >= group_count {
+                    pending.group_cursor += 1;
+                    scan_pacer.reset();
+                    mut_pacer.reset();
+                    continue;
+                }
+
+                let is_shrunk = matches!(pending.kind, PendingListingKind::Shrunk);
+                let forget = match &pending.kind {
+                    PendingListingKind::Shrunk => true,
+                    PendingListingKind::Catalogue { forget, .. } => *forget,
+                    PendingListingKind::Arrival { relist, .. } => *relist,
+                };
                 let bit = self.listing_bit(group);
                 let has_retries = !is_shrunk && self.has_evict_retries();
 
                 match &mut pending.stage {
                     ListingStage::ScanKeys { cursor, held } => {
                         let remaining_keys = pending.keys.len().saturating_sub(*cursor);
-                        let take = if deadline.is_some() {
-                            quantum.min(remaining_keys)
+                        let scan_cap = if deadline.is_some() {
+                            scan_pacer.quantum.min(remaining_keys)
                         } else {
                             remaining_keys
                         };
-                        let end = *cursor + take;
-                        let now = Instant::now();
+                        let mut_cap = if deadline.is_some() {
+                            mut_pacer.quantum
+                        } else {
+                            usize::MAX
+                        };
+                        let batch_start = deadline.map(|_| Instant::now());
+                        let now = batch_start.unwrap_or_else(Instant::now);
                         let mut blocks = Vec::new();
                         let mut tiered = Vec::new();
+                        let mut processed = 0usize;
 
                         for &(key, class, tokens, _, held_mask, hosts) in
-                            &pending.keys[*cursor..end]
+                            &pending.keys[*cursor..*cursor + scan_cap]
                         {
+                            processed += 1;
                             if !is_shrunk {
                                 let cidx = usize::from(class);
                                 let loadable = hosts & bit != 0
@@ -1584,56 +1787,62 @@ impl Scheduler {
                                     self.tier.offered.insert(key);
                                 }
                             }
-                            if held_mask & bit == 0 {
-                                continue;
-                            }
-                            if forget {
-                                held.insert(key);
-                            }
-                            if is_shrunk {
-                                pending.all_held.insert(key);
-                                continue;
-                            }
-                            if has_retries {
-                                self.clear_evict_retry_key(&key);
-                            }
-                            let cidx = usize::from(class);
-                            let Some(context) = tables.class_to_ctx[cidx] else {
-                                continue;
-                            };
-                            let is_tail = usize::from(tokens) < tables.block_size;
-                            let form = if tables.class_overwritten[cidx] {
-                                KeyForm::Snapshot
-                            } else if is_tail {
-                                KeyForm::Tail
-                            } else if tables.ctx_by_content.get(context).copied().unwrap_or(false) {
-                                KeyForm::Content
-                            } else {
-                                KeyForm::Prefix
-                            };
-                            let digest = hlse_core::key::Key(key.0);
-                            if let Some(shared) =
-                                self.serving.contexts().shared_entry(group, &digest)
-                                && let Some(existing_id) = shared.id
-                                && shared.ctx == context
-                                && shared.form == form
-                                && self.blocks.catalogue.id_of(&key) == Some(existing_id)
-                            {
-                                if is_tail {
-                                    self.blocks.catalogue.mark_tail(existing_id);
+                            if held_mask & bit != 0 {
+                                if forget {
+                                    held.insert(key);
                                 }
-                                continue;
+                                if is_shrunk {
+                                    pending.all_held.insert(key);
+                                } else {
+                                    if has_retries {
+                                        self.clear_evict_retry_key(&key);
+                                    }
+                                    let cidx = usize::from(class);
+                                    if let Some(context) = tables.class_to_ctx[cidx] {
+                                        let is_tail = usize::from(tokens) < tables.block_size;
+                                        let form = if tables.class_overwritten[cidx] {
+                                            KeyForm::Snapshot
+                                        } else if is_tail {
+                                            KeyForm::Tail
+                                        } else if tables
+                                            .ctx_by_content
+                                            .get(context)
+                                            .copied()
+                                            .unwrap_or(false)
+                                        {
+                                            KeyForm::Content
+                                        } else {
+                                            KeyForm::Prefix
+                                        };
+                                        let digest = hlse_core::key::Key(key.0);
+                                        if let Some(shared) =
+                                            self.serving.contexts().shared_entry(group, &digest)
+                                            && let Some(existing_id) = shared.id
+                                            && shared.ctx == context
+                                            && shared.form == form
+                                            && self.blocks.catalogue.id_of(&key)
+                                                == Some(existing_id)
+                                        {
+                                            if is_tail {
+                                                self.blocks.catalogue.mark_tail(existing_id);
+                                            }
+                                        } else {
+                                            let block_id =
+                                                self.blocks.catalogue.identity_at(key, class, now);
+                                            if is_tail {
+                                                self.blocks.catalogue.mark_tail(block_id);
+                                            }
+                                            blocks.push((block_id, digest, context, form));
+                                        }
+                                    }
+                                }
                             }
-                            let block_id = self.blocks.catalogue.identity_at(key, class, now);
-                            if is_tail {
-                                self.blocks.catalogue.mark_tail(block_id);
+                            if blocks.len() + tiered.len() >= mut_cap {
+                                break;
                             }
-                            blocks.push((block_id, digest, context, form));
                         }
 
-                        *cursor = end;
-                        done_total = done_total.saturating_add(take.max(1));
-
+                        *cursor += processed;
                         let delta = blocks.len() + tiered.len();
                         if delta > 0
                             && let Ok(group_u32) = u32::try_from(group)
@@ -1644,7 +1853,20 @@ impl Scheduler {
                             emitted = true;
                         }
 
+                        if let (Some(limit), Some(started)) = (deadline, batch_start) {
+                            let done_at = Instant::now();
+                            let batch_elapsed = done_at.saturating_duration_since(started);
+                            let remaining = limit.saturating_duration_since(done_at);
+                            if delta > 0 {
+                                mut_pacer.record(delta, batch_elapsed, remaining);
+                            } else {
+                                scan_pacer.record(processed.max(1), batch_elapsed, remaining);
+                            }
+                        }
+
                         if *cursor >= pending.keys.len() {
+                            scan_pacer.reset();
+                            mut_pacer.reset();
                             if forget {
                                 let held_set =
                                     std::mem::replace(held, HashSet::with_hasher(FastBuildHasher));
@@ -1655,7 +1877,7 @@ impl Scheduler {
                                     forgotten: 0,
                                 };
                             } else {
-                                pending.group += 1;
+                                pending.group_cursor += 1;
                                 pending.stage = ListingStage::ScanKeys {
                                     cursor: 0,
                                     held: HashSet::with_hasher(FastBuildHasher),
@@ -1670,16 +1892,24 @@ impl Scheduler {
                     } => {
                         let cur_len = self.serving.contexts().shared_block_count(group);
                         *cursor = (*cursor).min(cur_len);
-                        let take = if deadline.is_some() {
-                            quantum.min(*cursor)
+                        let scan_cap = if deadline.is_some() {
+                            scan_pacer.quantum.min(*cursor)
                         } else {
                             *cursor
                         };
-                        let start = *cursor - take;
+                        let mut_cap = if deadline.is_some() {
+                            mut_pacer.quantum
+                        } else {
+                            usize::MAX
+                        };
+                        let batch_start = deadline.map(|_| Instant::now());
                         let mut gone: Vec<(usize, bool)> = Vec::new();
+                        let mut scanned = 0usize;
                         {
                             let contexts = self.serving.contexts();
-                            for idx in (start..*cursor).rev() {
+                            let floor = *cursor - scan_cap;
+                            for idx in (floor..*cursor).rev() {
+                                scanned += 1;
                                 let Some((digest, shared)) = contexts.shared_block_at(group, idx)
                                 else {
                                     continue;
@@ -1698,11 +1928,14 @@ impl Scheduler {
                                     && !self.committing(&key)
                                 {
                                     gone.push((id, contexts.has_tier_block(&digest)));
+                                    if gone.len() >= mut_cap {
+                                        break;
+                                    }
                                 }
                             }
                         }
-                        *cursor = start;
-                        done_total = done_total.saturating_add(take.max(1));
+                        *cursor -= scanned;
+                        let gone_len = gone.len();
 
                         if !gone.is_empty() {
                             for (block, is_tiered) in gone {
@@ -1720,7 +1953,20 @@ impl Scheduler {
                             emitted = true;
                         }
 
+                        if let (Some(limit), Some(started)) = (deadline, batch_start) {
+                            let done_at = Instant::now();
+                            let batch_elapsed = done_at.saturating_duration_since(started);
+                            let remaining = limit.saturating_duration_since(done_at);
+                            if gone_len > 0 {
+                                mut_pacer.record(gone_len, batch_elapsed, remaining);
+                            } else {
+                                scan_pacer.record(scanned.max(1), batch_elapsed, remaining);
+                            }
+                        }
+
                         if *cursor == 0 {
+                            scan_pacer.reset();
+                            mut_pacer.reset();
                             if *forgotten > 0 {
                                 tracing::info!(
                                     group,
@@ -1729,7 +1975,7 @@ impl Scheduler {
                                      the machine forgets them"
                                 );
                             }
-                            pending.group += 1;
+                            pending.group_cursor += 1;
                             pending.stage = ListingStage::ScanKeys {
                                 cursor: 0,
                                 held: HashSet::with_hasher(FastBuildHasher),
@@ -1745,8 +1991,12 @@ impl Scheduler {
             }
 
             // Completed all groups for this listing.
-            match pending.catalogue {
-                Some((forget, asked, seed)) => {
+            match pending.kind {
+                PendingListingKind::Catalogue {
+                    forget,
+                    asked,
+                    seed,
+                } => {
                     if pending.total_learned > 0
                         && !self.arenas.overwritten.is_empty()
                         && !self.requests.is_empty()
@@ -1765,8 +2015,30 @@ impl Scheduler {
                         self.on_prefix_seed_listed(seed_id);
                     }
                 }
-                None => {
+                PendingListingKind::Shrunk => {
                     self.finish_forget_shrunk(&pending.all_held);
+                    emitted = true;
+                }
+                PendingListingKind::Arrival { lists, relist } => {
+                    if relist {
+                        self.tier.relist = false;
+                    }
+                    if pending.total_learned > 0
+                        && !self.arenas.overwritten.is_empty()
+                        && !self.requests.is_empty()
+                    {
+                        self.blocks.shared_snapshot_anchors_dirty = true;
+                    }
+                    for list in lists {
+                        let request = list.request();
+                        self.take(list.listed(Vec::new(), Vec::new()));
+                        self.requests.mark_record_dirty(request);
+                    }
+                    self.perform();
+                    if relist {
+                        self.admit();
+                        self.perform();
+                    }
                     emitted = true;
                 }
             }

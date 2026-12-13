@@ -450,6 +450,68 @@ fn abort_groups(reclaim: &Reclaim, owned: Vec<ops::Group>) {
     }
 }
 
+/// RAII unwind guard for a rank's [`AccountingGuard`](crate::storage::client::AccountingGuard)
+/// during [`load_rank`] until ownership transfers into [`LoadedRank`].
+///
+/// Registers the guard with the enclosing [`EpochContext`](crate::process::control::host::EpochContext)
+/// accounting scope when one is active (both serving epochs and isolated sanitizer workers), so
+/// the owning scope retires every rank's guard together after all ranks unwind. Outside any
+/// accounting scope (e.g. direct standalone callers), dropping this guard on an early `?` return
+/// retires the registration synchronously with `background` after `RankGroupsGuard` and any
+/// retained primary context have unwound.
+struct RankAccountingGuard<'a> {
+    background: &'a Background,
+    guard: Option<Arc<crate::storage::client::AccountingGuard>>,
+    kept_by_scope: bool,
+}
+
+impl<'a> RankAccountingGuard<'a> {
+    fn none(background: &'a Background) -> Self {
+        Self {
+            background,
+            guard: None,
+            kept_by_scope: false,
+        }
+    }
+
+    fn register(
+        background: &'a Background,
+        guard: Option<Arc<crate::storage::client::AccountingGuard>>,
+    ) -> Self {
+        let kept_by_scope = guard
+            .as_ref()
+            .is_some_and(crate::process::control::host::EpochContext::keep_accounting);
+        Self {
+            background,
+            guard,
+            kept_by_scope,
+        }
+    }
+
+    fn take(&mut self) -> Option<Arc<crate::storage::client::AccountingGuard>> {
+        self.guard.take()
+    }
+}
+
+impl Drop for RankAccountingGuard<'_> {
+    fn drop(&mut self) {
+        if !self.kept_by_scope
+            && let Some(guard) = self.guard.take()
+        {
+            guard.retire(self.background);
+        }
+    }
+}
+
+/// Step 1 outputs for [`load_rank`], ordered so unwinding on a peer failure drops any retained
+/// CUDA primary context before retiring the accounting guard and disconnecting `client`.
+struct Step1State<'a> {
+    context: Option<platform::PrimaryContext>,
+    private: RankAccountingGuard<'a>,
+    client: Option<Arc<StorageClient>>,
+    replaces_local: bool,
+}
+
 /// Per-block axis communicators formed for a rank placed by blocks.
 type BlockAxes = Vec<(String, hlse::mesh::Axis, Arc<ops::Group>)>;
 
@@ -1374,7 +1436,7 @@ fn load_rank(
     // measurement window hook BEFORE any CUDA context, NCCL communicator, or private allocation.
     // Exchange Step 1 readiness across `host` before entering Step 3 (`communicator_over`) so a
     // single-rank storage/context failure never strands peer ranks inside the first collective.
-    let step1_local = (|| -> Result<_> {
+    let step1_local = (|| -> Result<Step1State<'_>> {
         let storage_ctx = crate::process::control::host::EpochContext::current().storage_context();
         let state = match backing {
             Backing::Serving { storage, .. } => {
@@ -1390,14 +1452,13 @@ fn load_rank(
                 let replaces_local = client
                     .state_quota(device, fraction)
                     .context("stating this rank's quota of its device")?;
-                let private = client
-                    .register_private_device(background, device, ::storage::StorageTag::Private)
-                    .context("registering the serving rank's private VMM and window hooks")?
-                    .map(Arc::new);
-                // The epoch's thread retires the guard once the epoch ended, whichever way.
-                if let Some(guard) = &private {
-                    crate::process::control::host::EpochContext::keep_accounting(guard);
-                }
+                let private = RankAccountingGuard::register(
+                    background,
+                    client
+                        .register_private_device(background, device, ::storage::StorageTag::Private)
+                        .context("registering the serving rank's private VMM and window hooks")?
+                        .map(Arc::new),
+                );
                 let initial = platform::private::settle_initial_driver_bytes(
                     background,
                     device,
@@ -1419,7 +1480,12 @@ fn load_rank(
                 // co-resident successor epochs in this resident OS process exclude retiring
                 // predecessor driver state without excluding the shared primary context.
                 client.record_baseline_process(device, platform::private::process_bytes(device));
-                (Some(client), private, context, replaces_local)
+                Step1State {
+                    context,
+                    private,
+                    client: Some(client),
+                    replaces_local,
+                }
             }
             // A sanitizer rank reads what the serving epoch retains and books all its device
             // storage inside its isolated `PrivateScope` under `StorageTag::Sanitizer` (outside
@@ -1439,18 +1505,31 @@ fn load_rank(
                     storage_ctx,
                 )
                 .context("connecting the sanitizer rank to the Storage Server")?;
-                let private = client
-                    .register_sanitizer_device(device, room.cloned())
-                    .context("registering the sanitizer rank's isolated VMM and window hooks")?
-                    .map(Arc::new);
-                (Some(client), private, None, false)
+                let private = RankAccountingGuard::register(
+                    background,
+                    client
+                        .register_sanitizer_device(device, room.cloned())
+                        .context("registering the sanitizer rank's isolated VMM and window hooks")?
+                        .map(Arc::new),
+                );
+                Step1State {
+                    context: None,
+                    private,
+                    client: Some(client),
+                    replaces_local: false,
+                }
             }
-            Backing::Meta { .. } => (None, None, None, false),
+            Backing::Meta { .. } => Step1State {
+                context: None,
+                private: RankAccountingGuard::none(background),
+                client: None,
+                replaces_local: false,
+            },
         };
         check_slot_alive()?;
         Ok(state)
     })();
-    let (client, private, _context, replaces_local) = if matches!(backing, Backing::Meta { .. }) {
+    let step1 = if matches!(backing, Backing::Meta { .. }) {
         step1_local?
     } else {
         agree_host_step(
@@ -1459,6 +1538,12 @@ fn load_rank(
             "initializing rank storage and device context",
         )?
     };
+    // Destructure in reverse drop order: `groups_guard` (declared below) drops first, then
+    // `_context`, then `private` (`RankAccountingGuard`), and finally `client`.
+    let client = step1.client;
+    let mut private = step1.private;
+    let _context = step1.context;
+    let replaces_local = step1.replaces_local;
     tracing::info!(
         rank = model_runner.rank(),
         elapsed_ms = elapsed_ms(),
@@ -2038,7 +2123,7 @@ fn load_rank(
                 streams: Vec::new(),
                 keys,
                 kernels,
-                private,
+                private: None,
                 _context,
                 union_lease: None,
                 loaded: Loaded::Text(Box::new(TextRank {
@@ -2067,6 +2152,7 @@ fn load_rank(
             if compiler.is_some() {
                 rank.size_replay_workspaces(background)?;
             }
+            rank.private = private.take();
             return Ok(rank);
         }
         Backing::Meta { .. } => {
@@ -2553,7 +2639,7 @@ fn load_rank(
         streams: Vec::new(),
         keys,
         kernels,
-        private,
+        private: private.take(),
         _context,
         union_lease: None,
         loaded: Loaded::Text(Box::new(TextRank {
@@ -3684,5 +3770,110 @@ mod fabric_arena_tests {
         assert_eq!(fabric_arena_bytes(demand, false), demand * 2);
         assert_eq!(fabric_arena_bytes(0, true), 0);
         assert_eq!(fabric_arena_bytes(0, false), 0);
+    }
+
+    #[test]
+    fn rank_accounting_guard_retires_on_early_unwind_and_defers_to_enclosing_scope() {
+        use std::sync::Arc;
+
+        use platform::DeviceId;
+        use storage::{Claimant, Client, Role, Scope};
+        use testkit::serving::{DEPLOYMENT, StorageServer};
+
+        use super::RankAccountingGuard;
+        use crate::process::control::host::EpochContext;
+        use crate::storage::client::AccountingGuard;
+
+        const GPU_TOTAL: u64 = 64 * 1024 * 1024;
+
+        platform::background::run(platform::Admission::Immediate, |background| {
+            let server = StorageServer::start();
+            let mut head = Client::connect(
+                &server.socket,
+                Role::Head {
+                    deployment: DEPLOYMENT.into(),
+                    epoch: 1,
+                    generation: 1,
+                    claim: None,
+                },
+            )
+            .expect("head connects");
+            let scope = Scope {
+                deployment: DEPLOYMENT.into(),
+                group: "model-0".into(),
+                rank: 0,
+            };
+            let claim = head
+                .claim(Claimant::Head, 1, vec![scope.clone()], Vec::new())
+                .expect("head claims");
+            let make_guard = |dev: DeviceId, tag: u8| {
+                let client = Client::connect(
+                    &server.socket,
+                    Role::Worker {
+                        scope: scope.clone(),
+                        generation: 2,
+                        claim,
+                        epoch: 1,
+                    },
+                )
+                .expect("worker connects");
+                Arc::new(AccountingGuard::register_sanitizer_for_test(
+                    dev, [tag; 16], GPU_TOTAL, client,
+                ))
+            };
+
+            // 1. Outside any accounting scope: early unwind retires synchronously on drop.
+            let isolated = platform::private::PrivateScope::new();
+            let _entered = isolated.enter();
+            let dev_unwind = DeviceId(9_601);
+            let guard_unwind = make_guard(dev_unwind, 0xD1);
+            {
+                let _rank_guard =
+                    RankAccountingGuard::register(background, Some(Arc::clone(&guard_unwind)));
+                assert!(!guard_unwind.is_retired());
+            }
+            assert!(
+                guard_unwind.is_retired(),
+                "unscoped RankAccountingGuard must retire synchronously on early unwind"
+            );
+            assert!(!platform::private::is_registered(dev_unwind));
+
+            // 2. Outside any accounting scope: `.take()` transfers ownership without retiring.
+            let dev_taken = DeviceId(9_602);
+            let guard_taken = make_guard(dev_taken, 0xD2);
+            let taken = {
+                let mut rank_guard =
+                    RankAccountingGuard::register(background, Some(Arc::clone(&guard_taken)));
+                rank_guard.take()
+            };
+            assert!(taken.is_some());
+            assert!(!guard_taken.is_retired());
+            guard_taken.retire(background);
+            assert!(guard_taken.is_retired());
+
+            // 3. Inside an accounting scope: early unwind keeps the guard alive until the scope
+            // retires it.
+            let dev_scoped = DeviceId(9_603);
+            let scoped_ctx = EpochContext::default().with_accounting_scope();
+            let guard_scoped = {
+                let _ctx_guard = scoped_ctx.enter();
+                let _retire = scoped_ctx.retire_accounting_on_drop(background);
+                let guard = make_guard(dev_scoped, 0xD3);
+                {
+                    let _rank_guard =
+                        RankAccountingGuard::register(background, Some(Arc::clone(&guard)));
+                }
+                assert!(
+                    !guard.is_retired(),
+                    "scoped RankAccountingGuard delegates retirement to the enclosing EpochContext"
+                );
+                guard
+            };
+            assert!(
+                guard_scoped.is_retired(),
+                "enclosing EpochContext must retire kept accounting guard on drop"
+            );
+            assert!(!platform::private::is_registered(dev_scoped));
+        });
     }
 }
