@@ -37,9 +37,7 @@ use crate::driver::{in_context, reserve_addresses};
 use crate::memory::lease::RegionLeaseGuard;
 use crate::regions::{Region, RegionAccess};
 use crate::sys::cuda as sys;
-use crate::{
-    DeviceId, Drained, Error, Lender, PinnedBuffer, PrimaryContext, Quiet, Result, Stream, reclaim,
-};
+use crate::{DeviceId, Drained, Error, Lender, PrimaryContext, Quiet, Result, Stream, reclaim};
 
 pub(super) const POOLS: usize = 3;
 
@@ -238,8 +236,10 @@ struct Chunk {
     bytes: usize,
     /// The physical allocation mapped there; its handle is `0` while suspended.
     block: Option<Arc<Block>>,
-    /// The chunk's contents while suspended.
-    saved: Option<PinnedBuffer>,
+    /// The chunk's contents while suspended, stored in pageable host memory so suspension avoids
+    /// `cuMemHostAlloc` (which holds the global CUDA `driver_gate` for tens of milliseconds and
+    /// stalls concurrent serving steps during epoch switchover).
+    saved: Option<Vec<u8>>,
     /// Whether this specific chunk's physical storage is currently suspended (unmapped with
     /// contents preserved in `saved`). Tracked per chunk so a partial mid-suspend failure never
     /// leaves an unmapped chunk looking live or reusable.
@@ -870,15 +870,18 @@ impl VirtualPool {
         }
         let bytes = self.chunks[index].bytes;
         let address = self.address + self.chunks[index].offset;
-        let saved = match PinnedBuffer::new(background, self.device, bytes) {
-            Ok(saved) => saved,
-            Err(error) => return SuspendStep::FailedStillMapped(error),
-        };
+        // Allocate pageable host memory rather than `PinnedBuffer::new` (`cuMemHostAlloc`) so
+        // suspending a retiring epoch's graph pool never acquires the global CUDA `driver_gate`
+        // or pins hundreds of MiB of OS pages mid-switchover.
+        let mut saved = vec![0_u8; bytes];
         let copied = in_context(self.context.raw(), |driver| {
-            // SAFETY: the chunk is mapped and idle; the host buffer is
-            // live and as long as the chunk.
+            // SAFETY: the chunk is mapped and idle; `saved` is a live writable host buffer of
+            // length `bytes`, and `stream.synchronize()` completes the transfer before `saved` is
+            // read or moved.
             driver.check(
-                unsafe { driver.memcpy_async(saved.address(), address, bytes, stream.handle()) },
+                unsafe {
+                    driver.memcpy_async(saved.as_mut_ptr() as u64, address, bytes, stream.handle())
+                },
                 "cuMemcpyAsync",
             )
         })
@@ -1003,11 +1006,12 @@ impl VirtualPool {
             };
             let address = self.address + offset;
             let copied = in_context(self.context.raw(), |driver| {
-                // SAFETY: the chunk was mapped above; the host buffer holds its
-                // saved contents and is as long as the chunk.
+                // SAFETY: the chunk was mapped above; `saved` holds the chunk's saved host bytes
+                // of length `bytes`, and `stream.synchronize()` completes the copy before `saved`
+                // is dropped.
                 driver.check(
                     unsafe {
-                        driver.memcpy_async(address, saved.address(), bytes, stream.handle())
+                        driver.memcpy_async(address, saved.as_ptr() as u64, bytes, stream.handle())
                     },
                     "cuMemcpyAsync",
                 )
