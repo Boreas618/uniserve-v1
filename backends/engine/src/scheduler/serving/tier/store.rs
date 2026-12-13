@@ -163,7 +163,7 @@ impl Scheduler {
                 // The answer to a store's `Finish` names no key: the copy's are those of its
                 // `Store`. Attribute deferred retire stamps strictly to bounds waiting on these
                 // keys before `self.stored(...)` clears them from `keeping`/`offloading`.
-                if let Some((_, _, keys)) = self.tier.store_copies.remove(&copy.0) {
+                if let Some((group, class, keys)) = self.tier.store_copies.remove(&copy.0) {
                     self.note_bound_deferred_store(&keys, after);
                     self.evict_kept();
                     let end = if matches!(completion, Completion::Stored { .. }) {
@@ -172,6 +172,7 @@ impl Scheduler {
                         StoreEnd::Lost(StoreLoss::Copied(completion.clone()))
                     };
                     self.stored(keys.into_iter().map(|key| (key, end.clone())));
+                    self.note_copy_released_class(self.group_index(group), class);
                 }
             }
             _ => {}

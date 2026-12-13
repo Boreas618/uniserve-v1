@@ -1582,9 +1582,6 @@ impl Scheduler {
         for key in unheld_for_bounds {
             self.note_unheld_key_for_bounds(key);
         }
-        if unheld_shared && let Some(home) = home {
-            self.notify_group_ro_donor_freed(home);
-        }
         // A load under way into the owner, or waiting to start, ends with it: the machine
         // forgot the request.
         let mut dropped_loading = Vec::new();
@@ -1634,6 +1631,9 @@ impl Scheduler {
             // the lend ends. The request leaves its group here; the row stays counted with the
             // standing lend ([`HandoffState::standing`]).
             _ => self.unhold(home),
+        }
+        if unheld_shared && let Some(home) = home {
+            self.notify_group_ro_donor_freed(home);
         }
         if dropped_transfer {
             self.wake_short_imports();
@@ -2593,21 +2593,6 @@ impl Scheduler {
     /// and `approach_bounds` pass.
     pub(super) fn handle_freed(&mut self, pages: &[runtime::Page]) {
         let answers = self.allocator.freed(pages);
-        // Notify verified `DualExpandPolicy` when live mutable pages are freed in `rw` so a
-        // pinned `rw` donor wakes deterministically. (`ro` frees only occur from evicting
-        // already-unheld cached blocks and cannot unpin a running holder; `ro` wakes in
-        // `release_cells`/`forget` when a running request actually unholds shared blocks.)
-        let mut freed_arenas = Vec::new();
-        for page in pages {
-            if self
-                .dual_pair(page.arena)
-                .is_some_and(|(rw, _)| page.arena == rw)
-                && !freed_arenas.contains(&page.arena)
-            {
-                freed_arenas.push(page.arena);
-                self.expand_donor_freed(page.arena);
-            }
-        }
         // The freed places count in the allocator's room from now on, so the page reserve's
         // evictions on their way back count them no more.
         let dual_pairs: Vec<(u32, u32)> = self
@@ -2622,6 +2607,22 @@ impl Scheduler {
                     (arena == rw).then_some(ro).or((arena == ro).then_some(rw))
                 })
             });
+        // Notify verified `DualExpandPolicy` when live mutable pages are freed in `rw` so a
+        // pinned `rw` donor wakes deterministically. (`ro` frees only occur from evicting
+        // already-unheld cached blocks and cannot unpin a running holder; `ro` wakes in
+        // `release_cells`/`forget` when a running request actually unholds shared blocks, and in
+        // `note_copy_released_class` when a `Store`/`Clone` copy releases its read pin.)
+        let mut freed_arenas = Vec::new();
+        for page in pages {
+            if self
+                .dual_pair(page.arena)
+                .is_some_and(|(rw, _)| page.arena == rw)
+                && !freed_arenas.contains(&page.arena)
+            {
+                freed_arenas.push(page.arena);
+                self.expand_donor_freed(page.arena);
+            }
+        }
         // A shrinking drain gives back, and each bound shrinks its region toward it, what the
         // freed places leave unheld.
         if !pages.is_empty() && self.control.is_draining() {

@@ -1712,9 +1712,51 @@ impl Scheduler {
         }
     }
 
+    /// Notes that a read-only `Store` or `Clone` copy reading `class` finished on `group_idx` (or
+    /// any group when `group_idx` is `None`), releasing its `BufferPool` read pin on the mapped
+    /// arenas. Any active [`BoundMode::Compact`] bound on those arenas retries eviction/shrink
+    /// immediately, and any dual-arena `ro` partner receives a deterministic `DonorFreed` wake.
+    pub(in crate::scheduler::serving) fn note_copy_released_class(
+        &mut self,
+        group_idx: Option<usize>,
+        class: u8,
+    ) {
+        let mut arenas: Vec<u32> = Vec::new();
+        let groups: &[crate::scheduler::WorkerGroup] = match group_idx {
+            Some(idx) => self.groups.get(idx).map_or(&[], std::slice::from_ref),
+            None => &self.groups,
+        };
+        for group in groups {
+            for &region in group.regions(class) {
+                let arena = self.arena(region);
+                if !arenas.contains(&arena) {
+                    arenas.push(arena);
+                }
+            }
+        }
+        let mut need_approach = false;
+        for &arena in &arenas {
+            for bound in &mut self.arenas.bounds {
+                if bound.arena == arena && bound.compact.is_some() {
+                    bound.freed = true;
+                    if matches!(bound.compact, Some(CompactState::Probing { .. })) {
+                        bound.compact = Some(CompactState::Preparing);
+                    }
+                    need_approach = true;
+                }
+            }
+            if self.dual_pair(arena).is_some_and(|(_, ro)| arena == ro) {
+                self.expand_donor_freed(arena);
+            }
+        }
+        if need_approach {
+            self.approach_bounds(Some(&[]));
+        }
+    }
+
     /// Drives [`BoundMode::Compact`] bounds after `refill()` and `flush_evicts()`:
-    /// - waits while any `SetTarget`, below-bound eviction, offload, or compaction move is in
-    ///   flight;
+    /// - waits while any `SetTarget`, below-bound eviction, offload, in-flight `Store`/`Clone`
+    ///   copy reading the arena, or compaction move is in flight;
     /// - once idle with free room below the bound (or nothing left to evict), enters `Probing` and
     ///   launches an empty carrier batch if no batch is currently in flight so `BufferPool::advance`
     ///   triggers `migrate(&[])`;
@@ -1731,6 +1773,7 @@ impl Scheduler {
         }
         let mut to_hold: Vec<u32> = Vec::new();
         let mut to_carry: Vec<runtime::GroupId> = Vec::new();
+        let mut urgent_carriers: Vec<runtime::GroupId> = Vec::new();
         let mut need_approach = false;
 
         for index in 0..self.arenas.bounds.len() {
@@ -1772,6 +1815,31 @@ impl Scheduler {
                         > 0
             }) || !self.blocks.evicts.pending_evicts.is_empty()
                 || !self.blocks.evicts.kept.is_empty();
+            let stores_reading_arena = self.tier.store_copies.values().any(|&(gid, class, _)| {
+                groups_of_arena.iter().any(|&(gidx, group_id)| {
+                    group_id == gid
+                        && self.groups[gidx]
+                            .regions(class)
+                            .iter()
+                            .any(|&region| self.arena(region) == arena)
+                })
+            }) || groups_of_arena.iter().any(|&(_, gid)| {
+                self.tier
+                    .store_bytes_in_flight
+                    .get(&gid)
+                    .copied()
+                    .unwrap_or(0)
+                    > 0
+            });
+            let clones_reading_arena = self.blocks.cloning.values().any(|&(_, class, _, _)| {
+                groups_of_arena.iter().any(|&(gidx, _)| {
+                    self.groups[gidx]
+                        .regions(class)
+                        .iter()
+                        .any(|&region| self.arena(region) == arena)
+                })
+            });
+            let copies_reading_arena = stores_reading_arena || clones_reading_arena;
             let in_flight = self.resizing(arena)
                 || !self.arenas.bounds[index].offloading.is_empty()
                 || self.arenas.bounds[index].freed
@@ -1779,16 +1847,41 @@ impl Scheduler {
                 || self.allocator.has_unstarted(arena)
                 || self.pair.has_moves()
                 || !self.tier.listing.is_empty()
-                || evictions_in_flight;
+                || evictions_in_flight
+                || copies_reading_arena;
 
             if in_flight {
-                if evictions_in_flight
+                if (evictions_in_flight || copies_reading_arena)
                     && matches!(
                         self.arenas.bounds[index].compact,
                         Some(CompactState::Probing { .. })
                     )
                 {
                     self.arenas.bounds[index].compact = Some(CompactState::Preparing);
+                }
+                if stores_reading_arena && !halted {
+                    for &(gid, class, _) in self.tier.store_copies.values() {
+                        let Some(&(gidx, _)) = groups_of_arena.iter().find(|&&(gidx, group_id)| {
+                            group_id == gid
+                                && self.groups[gidx]
+                                    .regions(class)
+                                    .iter()
+                                    .any(|&region| self.arena(region) == arena)
+                        }) else {
+                            continue;
+                        };
+                        if self.control.pending_carrier(u32::from(gid.0)) == Some(false) {
+                            let depth = u32::try_from(self.groups[gidx].config.queue_depth.max(1))
+                                .unwrap_or(u32::MAX);
+                            if self.groups[gidx].in_flight < depth {
+                                if !to_carry.contains(&gid) {
+                                    to_carry.push(gid);
+                                }
+                            } else if !urgent_carriers.contains(&gid) {
+                                urgent_carriers.push(gid);
+                            }
+                        }
+                    }
                 }
                 continue;
             }
@@ -1863,6 +1956,13 @@ impl Scheduler {
             }
         }
 
+        for gid in urgent_carriers {
+            self.control
+                .take(hlse_core::serving::ControlInput::MarkCarrier {
+                    group: u32::from(gid.0),
+                    urgent: true,
+                });
+        }
         for gid in to_carry {
             self.control
                 .take(hlse_core::serving::ControlInput::MarkCarrier {
