@@ -628,8 +628,10 @@ fn coalesce_copy_pairs(pairs: &[(CopyDst, Lease)]) -> Vec<(CopyDst, Lease)> {
     let mut merged: Vec<(CopyDst, Lease)> = Vec::with_capacity(sorted.len());
     for (to, from) in sorted {
         if let Some((prev_to, prev_from)) = merged.last_mut()
-            && let (Some(merged_to), Some(merged_from)) =
-                (prev_to.merge_contiguous(&to), prev_from.merge_contiguous(&from))
+            && let (Some(merged_to), Some(merged_from)) = (
+                prev_to.merge_contiguous(&to),
+                prev_from.merge_contiguous(&from),
+            )
         {
             *prev_to = merged_to;
             *prev_from = merged_from;
@@ -686,6 +688,17 @@ impl CopyBatch {
     /// [`Error::Capturing`] on a capturing stream, [`Error::InvalidArgument`] on the legacy NULL
     /// stream; the driver's refusal, after which the copies submitted before it stay held.
     pub fn submit(&self, stream: &Stream) -> Result<Event<Recording>> {
+        self.submit_with(stream, 0, None)
+    }
+
+    /// Submits every copy on `stream` with explicit `CUmemcpyAttributes::flags` and optional
+    /// background [`crate::driver_gate`] pacing (used by [`crate::runtime::CopyEngine`]).
+    pub(crate) fn submit_with(
+        &self,
+        stream: &Stream,
+        flags: u32,
+        background: Option<&Background>,
+    ) -> Result<Event<Recording>> {
         let mut recording = Event::recording(stream);
         if self.is_empty() {
             return Ok(recording);
@@ -701,6 +714,7 @@ impl CopyBatch {
             let bytes = to.bytes() as usize;
             recording.hold_erased(to.into_held());
             recording.hold(from);
+            let _gate = background.map(|bg| crate::driver_gate::enter_driver_op(bg, ENTRY_CALL));
             // SAFETY: both ends are leased, `recording` holds them from here on, and `_scope`
             // already made `stream`'s context current above.
             unsafe { memcpy_async_in_context(dst_addr, src_addr, bytes, stream) }?;
@@ -716,8 +730,9 @@ impl CopyBatch {
                 recording.hold_erased(to.clone().into_held());
                 recording.hold(from.clone());
             }
+            let _gate = background.map(|bg| crate::driver_gate::enter_driver_op(bg, BATCH_CALL));
             // SAFETY: every end of the chunk is device memory held by `recording`.
-            unsafe { submit_batch(&destinations, &sources, &sizes, stream) }?;
+            unsafe { submit_batch(&destinations, &sources, &sizes, flags, stream) }?;
         }
         Ok(recording)
     }
@@ -740,6 +755,7 @@ unsafe fn submit_batch(
     destinations: &[u64],
     sources: &[u64],
     sizes: &[usize],
+    flags: u32,
     stream: &Stream,
 ) -> Result<()> {
     let driver = driver()?;
@@ -747,6 +763,7 @@ unsafe fn submit_batch(
     // One attribute applies to every entry.
     let mut attributes = sys::CUmemcpyAttributes {
         srcAccessOrder: sys::CU_MEMCPY_SRC_ACCESS_ORDER_STREAM,
+        flags,
         ..Default::default()
     };
 

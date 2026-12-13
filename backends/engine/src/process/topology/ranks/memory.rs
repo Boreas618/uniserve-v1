@@ -109,39 +109,16 @@ impl ModelRunner {
         Storage::peers(device, &served).context("reading which served devices reach the rank's")
     }
 
-    /// Other devices served by this process that belong to a different worker group than this
-    /// rank's, and therefore may copy KV cache pages directly from or into `device`.
+    /// Other devices served by this process that may copy KV cache pages directly from or into
+    /// `device` during in-process layout switches (`tp4 <-> dp4 / dep4 / tep4`), matching the
+    /// peer-access set the Transfer Server grants on retained device allocations.
     ///
-    /// Within a single worker group, each rank addresses only its own KV cache shard, so omitting
-    /// same-group devices avoids granting unneeded P2P GPU page-table mappings across thousands of
-    /// KV cache segments.
+    /// Granting all served peer GPUs in the same `cuMemSetAccess` call (single driver call per
+    /// segment) lets [`platform::runtime::CopyEngine`] submit cross-GPU `LocalCopy` spans through
+    /// batched `cuMemcpyBatchAsync_v2` / `cuMemcpy3DBatchAsync_v2` rather than falling back to
+    /// serial unbatched `cuMemcpyPeerAsync` / `cuMemcpy3DPeerAsync` loops.
     pub(crate) fn kv_peers(&self, device: DeviceId) -> Result<Vec<DeviceId>> {
-        let groups = &self.engine_config().parallel.worker_groups;
-        let mut other_group_devices = Vec::new();
-        for group in groups {
-            if group.id.0 == self.group {
-                continue;
-            }
-            for rank in &group.ranks {
-                if rank.host != self.launch.host {
-                    continue;
-                }
-                if let Some(ordinal) = rank.device.cuda_ordinal()
-                    && self.launch.devices.contains(&ordinal)
-                    && let Ok(ordinal) = i32::try_from(ordinal)
-                {
-                    let peer = DeviceId(ordinal);
-                    if peer != device && !other_group_devices.contains(&peer) {
-                        other_group_devices.push(peer);
-                    }
-                }
-            }
-        }
-        if other_group_devices.is_empty() {
-            return Ok(Vec::new());
-        }
-        Storage::peers(device, &other_group_devices)
-            .context("reading which cross-group served devices reach the rank's KV cache")
+        self.peers(device)
     }
 
     /// The bytes of each allocation of the rank's cache planes on `device`, matching the resident

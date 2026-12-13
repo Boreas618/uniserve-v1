@@ -727,12 +727,31 @@ impl DeviceBufferRegistry {
     /// `(Key, gpu)` (such as a cross-binary process or unmapping segment), or overflows bounds,
     /// signalling the caller to fall back to the Transfer Server cleanly.
     pub(crate) fn resolve_spans(&self, spans: &[Span]) -> Option<ResolvedCopyPlan> {
-        let mut ops = Vec::new();
+        let mut ops = Vec::with_capacity(spans.len());
         let mut write_alias_ops = Vec::new();
         let mut keepalives: Vec<Arc<dyn Any + Send + Sync>> = Vec::new();
         let mut leases: Vec<BufferLeaseGuard> = Vec::new();
         let mut seen_tokens: HashSet<u64> = HashSet::new();
         let mut total_bytes = 0u64;
+
+        // Memoize resolved `(key, gpu)` source and destination entries across the batch: a single
+        // migration import commonly carries hundreds of spans referencing only a handful of live
+        // KV segments, so caching avoids redundant registry map probes, `Weak::upgrade()` calls,
+        // and base `Storage::lease()` constructions on every span.
+        struct CachedSrc {
+            device: DeviceId,
+            bytes: u64,
+            backing: PinnedBacking,
+            base_lease: Option<Lease>,
+        }
+        struct CachedDst {
+            device: DeviceId,
+            bytes: u64,
+            backing: PinnedBacking,
+            base_lease: Option<Lease>,
+        }
+        let mut src_cache: HashMap<(Key, [u8; 16]), CachedSrc> = HashMap::new();
+        let mut dst_cache: HashMap<(Key, [u8; 16]), CachedDst> = HashMap::new();
 
         let entries = lock(&self.entries);
         for span in spans {
@@ -750,20 +769,38 @@ impl DeviceBufferRegistry {
                 return None;
             };
 
-            let (src_token, src, src_backing) =
-                entries.get(&(*src_key, *src_gpu)).and_then(|map| {
+            let src_k = (*src_key, *src_gpu);
+            if let std::collections::hash_map::Entry::Vacant(slot) = src_cache.entry(src_k) {
+                let (src_token, src, src_backing) = entries.get(&src_k).and_then(|map| {
                     map.iter().rev().find_map(|(&token, entry)| {
                         entry.buffer.pin().map(|backing| (token, entry, backing))
                     })
                 })?;
+                if seen_tokens.insert(src_token) {
+                    leases.push(src.lease.acquire());
+                    keepalives.push(src_backing.keepalive_arc());
+                }
+                let base_lease = match &src_backing {
+                    PinnedBacking::Storage { storage, .. } => Some(storage.lease()),
+                    #[cfg(test)]
+                    PinnedBacking::Synthetic { .. } => None,
+                };
+                slot.insert(CachedSrc {
+                    device: src.buffer.device,
+                    bytes: src.buffer.bytes,
+                    backing: src_backing,
+                    base_lease,
+                });
+            }
 
-            // Prefer the newest live writable registration exposing an explicit writable alias
-            // (`DualReadOnly`) over a newer non-alias registration for the same `(key, gpu)` so a
-            // co-resident RO mapping cannot shadow a `DualReadOnly` segment's writable alias and
-            // trigger an RO-VA DMA page fault. Plain writable buffers fall back to the newest live
-            // writable registration.
-            let (dst_token, dst, dst_backing) =
-                entries.get(&(*dst_key, *dst_gpu)).and_then(|map| {
+            let dst_k = (*dst_key, *dst_gpu);
+            if let std::collections::hash_map::Entry::Vacant(slot) = dst_cache.entry(dst_k) {
+                // Prefer the newest live writable registration exposing an explicit writable alias
+                // (`DualReadOnly`) over a newer non-alias registration for the same `(key, gpu)`
+                // so a co-resident RO mapping cannot shadow a `DualReadOnly` segment's writable
+                // alias and trigger an RO-VA DMA page fault. Plain writable buffers fall back to
+                // the newest live writable registration.
+                let (dst_token, dst, dst_backing) = entries.get(&dst_k).and_then(|map| {
                     map.iter()
                         .rev()
                         .filter(|(_, entry)| {
@@ -781,35 +818,72 @@ impl DeviceBufferRegistry {
                                 })
                         })
                 })?;
-
-            // Deduplicate keepalives and active lease guards by each registration's unique
-            // monotonic `token` rather than casting fat `Arc<dyn Any>` pointers to `usize`.
-            for (token, entry, keepalive) in [
-                (src_token, src, src_backing.keepalive_arc()),
-                (dst_token, dst, dst_backing.keepalive_arc()),
-            ] {
-                if seen_tokens.insert(token) {
-                    leases.push(entry.lease.acquire());
-                    keepalives.push(keepalive);
+                if seen_tokens.insert(dst_token) {
+                    leases.push(dst.lease.acquire());
+                    keepalives.push(dst_backing.keepalive_arc());
                 }
+                let base_lease = match &dst_backing {
+                    PinnedBacking::Storage {
+                        storage,
+                        dual_ro: false,
+                        writable: true,
+                        ..
+                    } => Some(storage.lease()),
+                    _ => None,
+                };
+                slot.insert(CachedDst {
+                    device: dst.buffer.device,
+                    bytes: dst.buffer.bytes,
+                    backing: dst_backing,
+                    base_lease,
+                });
             }
 
+            let cached_src = &src_cache[&src_k];
+            let cached_dst = &dst_cache[&dst_k];
+
             let Some(validated) =
-                validate_span_bounds(span, src.buffer.bytes, dst.buffer.bytes).ok()?
+                validate_span_bounds(span, cached_src.bytes, cached_dst.bytes).ok()?
             else {
                 continue;
             };
-            let src_lease = src_backing
-                .read_lease(span.source_offset, validated.src_extent)
-                .ok()?;
-            match dst_backing.write_lease(span.destination_offset, validated.dst_extent)? {
+            let src_lease = match (&cached_src.base_lease, &cached_src.backing) {
+                (
+                    Some(base),
+                    PinnedBacking::Storage {
+                        offset: base_off, ..
+                    },
+                ) => {
+                    let start = base_off.checked_add(span.source_offset)?;
+                    base.slice(start, validated.src_extent).ok()?
+                }
+                _ => cached_src
+                    .backing
+                    .read_lease(span.source_offset, validated.src_extent)
+                    .ok()?,
+            };
+            let dst_lease = match (&cached_dst.base_lease, &cached_dst.backing) {
+                (
+                    Some(base),
+                    PinnedBacking::Storage {
+                        offset: base_off, ..
+                    },
+                ) => {
+                    let start = base_off.checked_add(span.destination_offset)?;
+                    DstLease::Kernel(base.slice(start, validated.dst_extent).ok()?)
+                }
+                _ => cached_dst
+                    .backing
+                    .write_lease(span.destination_offset, validated.dst_extent)?,
+            };
+            match dst_lease {
                 DstLease::Kernel(dst_lease) => {
                     let pitched = validated.into_pitched(src_lease, dst_lease).ok()?;
-                    ops.push((src.buffer.device, dst.buffer.device, pitched));
+                    ops.push((cached_src.device, cached_dst.device, pitched));
                 }
                 DstLease::WriteAlias(dst_lease) => {
                     let pitched = validated.into_pitched(src_lease, dst_lease).ok()?;
-                    write_alias_ops.push((src.buffer.device, dst.buffer.device, pitched));
+                    write_alias_ops.push((cached_src.device, cached_dst.device, pitched));
                 }
             }
             total_bytes = total_bytes.checked_add(validated.payload_bytes)?;

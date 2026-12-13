@@ -158,6 +158,10 @@ fn drain_registrations(
 /// created.
 pub struct Storage {
     kind: Kind,
+    /// Bitmask of local CUDA device ordinals granted VMM access to this storage's kernel-facing
+    /// range (`cuMemSetAccess`), cached once at construction so [`Storage::lease`] tags every
+    /// lease lock-free.
+    peer_mask: u64,
 }
 
 /// What a [`Storage`] holds.
@@ -716,6 +720,7 @@ impl Storage {
 
         Ok(Arc::new(Self {
             kind: Kind::Private(allocation),
+            peer_mask: Lease::peer_mask_from_devices(&[device]),
         }))
     }
 
@@ -729,9 +734,11 @@ impl Storage {
         access: &[DeviceId],
     ) -> Result<Arc<Self>> {
         let allocation = DeviceAllocation::exportable(background, device, bytes, access)?;
+        let peer_mask = Lease::peer_mask_from_devices(allocation.access());
 
         Ok(Arc::new(Self {
             kind: Kind::Device(allocation),
+            peer_mask,
         }))
     }
 
@@ -769,6 +776,7 @@ impl Storage {
             DualMapping::<SegmentPayload>::reserve_carrying(background, device, segments, access)?;
         let range = DeviceRange::from(&mapping);
         let view = mapping.view();
+        let peer_mask = Lease::peer_mask_from_devices(mapping.access());
 
         Ok(Arc::new(Self {
             kind: Kind::Segmented {
@@ -779,6 +787,7 @@ impl Storage {
                 runtime,
                 cancel,
             },
+            peer_mask,
         }))
     }
 
@@ -1601,9 +1610,11 @@ impl Storage {
         let mapping = PeerMapping::import_retained(
             background, device, descriptor, bytes, access, protection,
         )?;
+        let peer_mask = Lease::peer_mask_from_devices(mapping.access());
 
         Ok(Arc::new(Self {
             kind: Kind::Mapped(Mutex::new(mapping)),
+            peer_mask,
         }))
     }
 
@@ -1646,6 +1657,7 @@ impl Storage {
         let mapping = HostMapping::map(background, &descriptor, bytes, device, writable)?;
         Ok(Arc::new(Self {
             kind: Kind::HostMapped(mapping),
+            peer_mask: 0,
         }))
     }
 
@@ -1671,6 +1683,7 @@ impl Storage {
         )?;
         Ok(Arc::new(Self {
             kind: Kind::HostMapped(mapping),
+            peer_mask: 0,
         }))
     }
 
@@ -1805,8 +1818,10 @@ impl Storage {
         unsafe {
             match &self.kind {
                 Kind::HostMapped(_) => Lease::page_locked(Arc::clone(self), range),
-                Kind::Segmented { .. } => Lease::reservation(Arc::clone(self), range),
-                _ => Lease::new(Arc::clone(self), range),
+                Kind::Segmented { .. } => {
+                    Lease::reservation(Arc::clone(self), range).with_peer_mask(self.peer_mask)
+                }
+                _ => Lease::new(Arc::clone(self), range).with_peer_mask(self.peer_mask),
             }
         }
     }

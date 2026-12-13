@@ -1974,6 +1974,11 @@ impl<P: Send + 'static> DualMapping<P> {
         self.table.device
     }
 
+    /// Devices granted VMM access to `kernel_range` (`cuMemSetAccess`, owning device first).
+    pub fn access(&self) -> &[DeviceId] {
+        &self.table.access
+    }
+
     /// Base virtual address of the kernel-facing contiguous reservation.
     pub fn kernel_address(&self) -> u64 {
         self.table.kernel_address

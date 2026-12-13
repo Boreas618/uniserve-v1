@@ -283,6 +283,15 @@ impl DeviceAllocation {
         self.device
     }
 
+    /// Devices granted VMM access to this allocation (`cuMemSetAccess`), or `&[self.device]` for
+    /// linear `cuMemAlloc` storage.
+    pub fn access(&self) -> &[DeviceId] {
+        match &self.kind {
+            Kind::Linear { .. } => std::slice::from_ref(&self.device),
+            Kind::Exportable { access, .. } => access,
+        }
+    }
+
     /// The device address of byte 0.
     pub fn address(&self) -> u64 {
         self.address
@@ -792,6 +801,11 @@ impl PeerMapping {
 
     pub fn device(&self) -> DeviceId {
         self.device
+    }
+
+    /// Devices granted VMM access to this mapping (`cuMemSetAccess`).
+    pub fn access(&self) -> &[DeviceId] {
+        &self.access
     }
 
     pub fn address(&self) -> u64 {
