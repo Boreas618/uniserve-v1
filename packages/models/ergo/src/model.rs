@@ -296,7 +296,7 @@ pub struct Ergo {
     eps: f32,
     /// The rank's slice of each layer's key/value heads, their width, and each context's
     /// layers and the positions its window keeps (zero for every position).
-    kv: (Slice, usize, [(usize, usize); 2]),
+    kv: (AxisRange, usize, [(usize, usize); 2]),
     /// The drafter the deployment composes, whose draft cache the model declares, and the
     /// rank's tensor split it declares it over.
     drafter: Option<(dspark::Config, Split)>,
@@ -366,7 +366,7 @@ impl Model for Ergo {
             rotary: Rotary::new(config.attention.rope_theta, config.attention.heads.head_dim)?,
             eps: config.rms_norm_eps,
             kv: (
-                Slice::of(mesh.tensor, config.attention.heads.num_key_value_heads),
+                AxisRange::of(mesh.tensor, config.attention.heads.num_key_value_heads),
                 config.attention.heads.head_dim,
                 [(counts[0], window), (counts[1], 0)],
             ),

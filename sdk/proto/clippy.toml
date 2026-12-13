@@ -3,8 +3,8 @@
 # apart by their identity (the workspace's `[workspace.metadata.rules]`, `just rules`). Clippy
 # reads only the nearest `clippy.toml`, so this one repeats the workspace's.
 disallowed-methods = [
-  { path = "std::time::Instant::now", reason = "only a backend reads the clock; a package reads the base's, `hlse::time::Instant`" },
-  { path = "std::time::SystemTime::now", reason = "only a backend reads the clock; a package reads the base's, `hlse::time::Instant`" },
+  { path = "std::time::Instant::now", reason = "only a backend reads the clock; a package reads the host's, `hlse::time::Instant`" },
+  { path = "std::time::SystemTime::now", reason = "only a backend reads the clock; a package reads the host's, `hlse::time::Instant`" },
   { path = "std::fs::read", reason = "only a backend opens a file" },
   { path = "std::fs::read_to_string", reason = "only a backend opens a file" },
   { path = "std::fs::write", reason = "only a backend opens a file" },
@@ -19,8 +19,8 @@ disallowed-methods = [
   { path = "std::any::type_name_of_val", reason = "generic code does not tell its type parameters apart" },
 ]
 disallowed-types = [
-  { path = "std::time::Instant", reason = "only a backend reads the clock; a package reads the base's, `hlse::time::Instant`" },
-  { path = "std::time::SystemTime", reason = "only a backend reads the clock; a package reads the base's, `hlse::time::Instant`" },
+  { path = "std::time::Instant", reason = "only a backend reads the clock; a package reads the host's, `hlse::time::Instant`" },
+  { path = "std::time::SystemTime", reason = "only a backend reads the clock; a package reads the host's, `hlse::time::Instant`" },
   { path = "std::fs::File", reason = "only a backend opens a file" },
   { path = "std::fs::OpenOptions", reason = "only a backend opens a file" },
   { path = "std::net::TcpStream", reason = "only a backend opens a socket" },

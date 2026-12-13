@@ -1009,7 +1009,7 @@ pub(crate) struct DeviceTopology {
 }
 
 /// Deduplicated sideband log of storages touched since the backend last called
-/// [`DeviceStorage::take_changed`]; kept outside `DeviceStorageSpec`.
+/// [`DeviceStorage::take_changed`]; kept outside `SpecDeviceStorage`.
 pub(crate) struct ChangeLog {
     /// Whether the ledger notes the storages its changes touch in `changed`: a backend that keeps
     /// figures derived from the storages and their tensors turns it on

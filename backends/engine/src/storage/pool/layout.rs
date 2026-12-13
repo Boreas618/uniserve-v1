@@ -62,7 +62,7 @@
 
 use std::collections::BTreeMap;
 
-use hlse::context::{Shard, Slice};
+use hlse::context::{AxisRange, ShardConfig};
 use hlse_core::contexts::ContextDecl;
 use proto::config::ContextKind;
 use storage::manifest::Segment;
@@ -226,7 +226,7 @@ pub struct Part {
     /// The bytes of the block's entries of the field.
     pub bytes: u64,
     /// How the field is split over the tensor-parallel group, as the model declared it.
-    pub shard: Option<Shard>,
+    pub shard: Option<ShardConfig>,
 }
 
 impl Part {
@@ -354,7 +354,7 @@ pub struct StatePage {
     /// The alignment it lies at ([`align_of`]).
     pub align: u64,
     /// How the field is split over the tensor-parallel group, as the model declared it.
-    pub shard: Option<Shard>,
+    pub shard: Option<ShardConfig>,
 }
 
 impl StatePage {
@@ -947,16 +947,16 @@ fn describe(
     dims: &[usize],
     stored: (DType, DType, bool),
     entries: u64,
-    shard: Option<&Shard>,
+    shard: Option<&ShardConfig>,
     tensor: &str,
 ) -> Option<pages::Part> {
     if let Some(shard) = shard {
         return described(dims, stored, entries, shard, tensor);
     }
     let dims = if dims.is_empty() { &[1][..] } else { dims };
-    let whole = Shard {
+    let whole = ShardConfig {
         dim: 0,
-        slices: vec![Slice::whole(dims[0])],
+        slices: vec![AxisRange::whole(dims[0])],
     };
     described(dims, stored, entries, &whole, tensor).map(|part| pages::Part {
         local: true,
@@ -976,7 +976,7 @@ fn described(
     dims: &[usize],
     (stored, declared, scaled): (DType, DType, bool),
     entries: u64,
-    shard: &Shard,
+    shard: &ShardConfig,
     tensor: &str,
 ) -> Option<pages::Part> {
     let element = ops::abi::bytes(stored)?;
@@ -1066,7 +1066,7 @@ fn described(
 }
 
 /// The page of one state of `field`, split over the tensor-parallel group as `shard` states.
-fn state_page(field: &StateField, shard: Option<&Shard>) -> Result<StatePage> {
+fn state_page(field: &StateField, shard: Option<&ShardConfig>) -> Result<StatePage> {
     let state = field.bytes()?;
     if state == 0 {
         return Err(Error::Invalid(format!(
@@ -1336,15 +1336,15 @@ mod tests {
     /// the whole of each entry as the rank holds it.
     #[test]
     fn a_split_field_is_described_by_its_logical_tensors_and_their_slices() {
-        use hlse::context::Slice;
+        use hlse::context::AxisRange;
 
-        let slice = |extent, start, count| Slice {
+        let slice = |extent, start, count| AxisRange {
             extent,
             start,
             count,
         };
-        let shard = |dim, slices: &[Slice]| {
-            Some(Shard {
+        let shard = |dim, slices: &[AxisRange]| {
+            Some(ShardConfig {
                 dim,
                 slices: slices.to_vec(),
             })
@@ -1521,12 +1521,12 @@ mod tests {
 
     /// Regression for `#2273` item 2 (`qwen3.8-flash-next-nvfp4-8-4` cross-TP `index_keys`
     /// refusal): an E4M3 attention cache with replicated BF16 `index_keys` (`every(4)`,
-    /// `Slice::whole`), replicated PLE `window`, and replicated indexer `ring` must produce
+    /// `AxisRange::whole`), replicated PLE `window`, and replicated indexer `ring` must produce
     /// non-local `ArenaClass` parts across TP8 and TP4 so `storage::manifest::Manifest::compute`
     /// plans TP8 -> TP4 and TP4 -> TP8 handoffs cleanly with zero `missing` (`Absent`) entries.
     #[test]
     fn cross_tp_indexed_attention_and_replicated_states_plan_without_absent_errors() {
-        use hlse::context::Slice;
+        use hlse::context::AxisRange;
         use storage::Location;
         use storage::manifest::pages::{PartEntries, Piece};
         use storage::manifest::{Binding, Epoch, Gpu, Manifest, Rank, Request};
@@ -1549,7 +1549,7 @@ mod tests {
                         let rep = tp / total_kv_heads;
                         (rank / rep, 1)
                     };
-                    let kv_slice = Slice {
+                    let kv_slice = AxisRange {
                         extent: total_kv_heads,
                         start,
                         count,
@@ -1566,17 +1566,17 @@ mod tests {
                     );
                     kv.strides = vec![1, 1, 4];
                     kv = kv.shards(vec![
-                        Some(Shard {
+                        Some(ShardConfig {
                             dim: 0,
                             slices: vec![kv_slice],
                         }),
-                        Some(Shard {
+                        Some(ShardConfig {
                             dim: 0,
                             slices: vec![kv_slice],
                         }),
-                        Some(Shard {
+                        Some(ShardConfig {
                             dim: 0,
-                            slices: vec![Slice::whole(128)],
+                            slices: vec![AxisRange::whole(128)],
                         }),
                     ]);
                     let ple = ContextLayout::overwritten(
@@ -1584,9 +1584,9 @@ mod tests {
                         0,
                         vec![vec![field("window", DType::BF16, &[6, 256])]],
                     )
-                    .shards(vec![Some(Shard {
+                    .shards(vec![Some(ShardConfig {
                         dim: 1,
-                        slices: vec![Slice::whole(256)],
+                        slices: vec![AxisRange::whole(256)],
                     })]);
                     let ring = ContextLayout::overwritten(
                         "ring",
@@ -1597,13 +1597,13 @@ mod tests {
                         ]],
                     )
                     .shards(vec![
-                        Some(Shard {
+                        Some(ShardConfig {
                             dim: 1,
-                            slices: vec![Slice::whole(128)],
+                            slices: vec![AxisRange::whole(128)],
                         }),
-                        Some(Shard {
+                        Some(ShardConfig {
                             dim: 1,
-                            slices: vec![Slice::whole(4)],
+                            slices: vec![AxisRange::whole(4)],
                         }),
                     ]);
 

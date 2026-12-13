@@ -343,7 +343,7 @@ impl SpecStorage {
 /// `proc`, `shot`, `ten`, `sto`, `limits`, `res`, `lost`, `wonly`, `ts.res`, `room`,
 /// `outsideLimits`, `sessions`). Transfer Server process liveness and task state live in
 /// [`super::transfer_spec::SpecTransfer`].
-pub ghost struct DeviceStorageSpec {
+pub ghost struct SpecDeviceStorage {
     pub heads: Map<HeadId, (DeploymentId, bool)>,
     pub deployments: Map<DeploymentId, SpecDep>,
     pub procs: Map<ProcId, SpecProc>,
@@ -445,7 +445,7 @@ pub(crate) proof fn lemma_set_max_nat_in_set(s: Set<nat>)
     }
 }
 
-impl DeviceStorageSpec {
+impl SpecDeviceStorage {
     pub open spec fn dep_of(self, d: DeploymentId) -> SpecDep {
         dep_or_empty(self.deployments, d)
     }
@@ -797,7 +797,7 @@ impl DeviceStorageSpec {
     /// Whether, from `pre` to `self`, what `d` holds on `g` and the Transfer Server's
     /// reservations there did not grow: a step that keeps this at every deployment and GPU,
     /// and its room, keeps `device_bound` and `outside_bound`.
-    pub open spec fn shrinks_at(self, pre: DeviceStorageSpec, d: DeploymentId, g: LocationId) -> bool {
+    pub open spec fn shrinks_at(self, pre: SpecDeviceStorage, d: DeploymentId, g: LocationId) -> bool {
         &&& self.device_part(d, g) <= pre.device_part(d, g)
         &&& self.worker_outside_bytes(d, g) <= pre.worker_outside_bytes(d, g)
         &&& self.ts_bytes(g) <= pre.ts_bytes(g)
@@ -912,15 +912,15 @@ impl DeviceStorageSpec {
 // ---------------------------------------------------------------------------
 
 /// `GrantOK(q, t)` in `StorageSafety.tla`: `q` is held and reads `t`.
-pub open spec fn spec_grant_ok(s: DeviceStorageSpec, q: ProcId, t: SpecTensor) -> bool {
+pub open spec fn spec_grant_ok(s: SpecDeviceStorage, q: ProcId, t: SpecTensor) -> bool {
     s.is_held(q) && s.sees(q, t)
 }
 
 /// Whether `post.tensors[id]` gained retainer `r` from another copy of its key, which a move
 /// took away: the retention a relocation carries to the copy that takes its place.
 pub open spec fn spec_carried_retainer(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     id: (TensorKey, LocationId),
     r: Retainer,
 ) -> bool {
@@ -930,7 +930,7 @@ pub open spec fn spec_carried_retainer(
 }
 
 /// S2 `ScopedStep` in `StorageSafety.tla`.
-pub open spec fn spec_scoped_step(pre: DeviceStorageSpec, post: DeviceStorageSpec) -> bool {
+pub open spec fn spec_scoped_step(pre: SpecDeviceStorage, post: SpecDeviceStorage) -> bool {
     &&& forall|id: (TensorKey, LocationId)| #[trigger] post.tensors.contains_key(id) ==> {
         let t = post.tensors[id];
         let pre_ret = if pre.tensors.contains_key(id) { pre.tensors[id].retainers } else { Set::empty() };
@@ -953,12 +953,12 @@ pub open spec fn spec_scoped_step(pre: DeviceStorageSpec, post: DeviceStorageSpe
 }
 
 /// S3 `HandsOver` in `StorageSafety.tla`: Transfer Server reset preserves all carried state.
-pub open spec fn spec_hands_over_step(pre: DeviceStorageSpec, post: DeviceStorageSpec) -> bool {
+pub open spec fn spec_hands_over_step(pre: SpecDeviceStorage, post: SpecDeviceStorage) -> bool {
     spec_ts_reset(pre, post) ==> same_carried(pre, post)
 }
 
 /// S5 `RetiredStep` in `StorageSafety.tla`: retiring an epoch drops all its tensor retainers.
-pub open spec fn spec_retired_step(pre: DeviceStorageSpec, post: DeviceStorageSpec) -> bool {
+pub open spec fn spec_retired_step(pre: SpecDeviceStorage, post: SpecDeviceStorage) -> bool {
     forall|d: DeploymentId, e: EpochId|
         pre.dep_of(d).epochs.contains(e)
         && !post.dep_of(d).epochs.contains(e)
@@ -971,7 +971,7 @@ pub open spec fn spec_retired_step(pre: DeviceStorageSpec, post: DeviceStorageSp
 /// `SessionScoped` in `StorageSafety.tla`: a session opens only for a head connected before the
 /// step that serves the session's deployment, while that deployment holds a claim whose epochs
 /// include the session's epoch.
-pub open spec fn spec_session_scoped_step(pre: DeviceStorageSpec, post: DeviceStorageSpec) -> bool {
+pub open spec fn spec_session_scoped_step(pre: SpecDeviceStorage, post: SpecDeviceStorage) -> bool {
     forall|k: SessionId| #[trigger] post.sessions.contains_key(k) && !pre.sessions.contains_key(k) ==> {
         let h = post.sessions[k].0;
         &&& pre.heads.contains_key(h)

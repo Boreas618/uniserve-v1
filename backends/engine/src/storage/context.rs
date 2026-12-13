@@ -7,7 +7,7 @@
 //! video diffusion trajectories), and content-keyed contexts all use the same [`ContextLayout`]
 //! representation.
 
-use hlse::context::Shard;
+use hlse::context::ShardConfig;
 use hlse_core::contexts::{ContextDecl, Kind};
 use proto::config::ContextKind;
 use tensor::DType;
@@ -76,7 +76,7 @@ pub struct ContextLayout {
     /// How each field is split over the tensor-parallel group, in the fields' order
     /// (`hlse::context::Context::shard`); `None` for a field the model states no split of,
     /// which moves only between replicas of one layout.
-    pub shards: Vec<Option<Shard>>,
+    pub shards: Vec<Option<ShardConfig>>,
     /// True when this appended context carries ephemeral step rows rather than pool blocks.
     pub ephemeral: bool,
     /// The positions past a step's last one a step writes of this appended context of
@@ -196,7 +196,7 @@ impl ContextLayout {
     /// This context, its fields split over the tensor-parallel group as `shards` states, in
     /// their order.
     #[must_use]
-    pub fn shards(mut self, shards: Vec<Option<Shard>>) -> Self {
+    pub fn shards(mut self, shards: Vec<Option<ShardConfig>>) -> Self {
         self.shards = shards;
         self
     }

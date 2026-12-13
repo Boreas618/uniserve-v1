@@ -29,19 +29,19 @@ broadcast use {
 // ===========================================================================
 
 /// Whether `p` starts being shot down in the step from `pre` to `post`.
-pub(crate) open spec fn newly_killing(pre: DeviceStorageSpec, post: DeviceStorageSpec, p: ProcId) -> bool {
+pub(crate) open spec fn newly_killing(pre: SpecDeviceStorage, post: SpecDeviceStorage, p: ProcId) -> bool {
     &&& post.procs.contains_key(p)
     &&& post.procs[p].shoot == RevocationState::Killing
     &&& !(pre.procs.contains_key(p) && pre.procs[p].shoot == RevocationState::Killing)
 }
 
 /// Whether storage `s` is freed in the step.
-pub(crate) open spec fn freed(pre: DeviceStorageSpec, post: DeviceStorageSpec, s: StorageId) -> bool {
+pub(crate) open spec fn freed(pre: SpecDeviceStorage, post: SpecDeviceStorage, s: StorageId) -> bool {
     pre.storages.contains_key(s) && !post.storages.contains_key(s)
 }
 
 /// Whether storage `s` is created in the step, for `holder`.
-pub(crate) open spec fn created_for(pre: DeviceStorageSpec, post: DeviceStorageSpec, s: StorageId, move_target: bool) -> bool {
+pub(crate) open spec fn created_for(pre: SpecDeviceStorage, post: SpecDeviceStorage, s: StorageId, move_target: bool) -> bool {
     &&& !pre.storages.contains_key(s)
     &&& post.storages.contains_key(s)
     &&& match post.storages[s].state {
@@ -52,7 +52,7 @@ pub(crate) open spec fn created_for(pre: DeviceStorageSpec, post: DeviceStorageS
 }
 
 /// Whether storage `s` is created in the step for a derivation.
-pub(crate) open spec fn created_deriving(pre: DeviceStorageSpec, post: DeviceStorageSpec, s: StorageId) -> bool {
+pub(crate) open spec fn created_deriving(pre: SpecDeviceStorage, post: SpecDeviceStorage, s: StorageId) -> bool {
     &&& !pre.storages.contains_key(s)
     &&& post.storages.contains_key(s)
     &&& spec_deriving(post.storages[s].state)
@@ -65,7 +65,7 @@ pub(crate) open spec fn batch_contains_storage(entries: Seq<(StorageId, u64)>, s
 
 /// Every effect the outputs `out` of the step from `pre` to `post` name is a change of that step,
 /// and every fence, allocation, copy and release the step makes has its output, once.
-pub(crate) open spec fn spec_effects(pre: DeviceStorageSpec, post: DeviceStorageSpec, out: Seq<Output>) -> bool {
+pub(crate) open spec fn spec_effects(pre: SpecDeviceStorage, post: SpecDeviceStorage, out: Seq<Output>) -> bool {
     // Fences: each for a process the step starts shooting down, once.
     &&& forall|i: int| 0 <= i < out.len() ==> match #[trigger] out[i] {
         Output::Kill(k) => newly_killing(pre, post, k.proc_id) && pre.procs[k.proc_id].shoot == RevocationState::None,
@@ -213,7 +213,7 @@ pub(crate) open spec fn responses_only(out: Seq<Output>) -> bool {
 
 /// A step that starts no fence, frees and creates no storage and touches no session, with
 /// responses alone, makes the effects it states.
-pub(crate) proof fn lemma_effects_quiet(pre: DeviceStorageSpec, post: DeviceStorageSpec, out: Seq<Output>)
+pub(crate) proof fn lemma_effects_quiet(pre: SpecDeviceStorage, post: SpecDeviceStorage, out: Seq<Output>)
     requires
         responses_only(out),
         forall|p: ProcId| !newly_killing(pre, post, p),
@@ -231,7 +231,7 @@ pub(crate) proof fn lemma_effects_quiet(pre: DeviceStorageSpec, post: DeviceStor
 
 /// The effects a step's outputs state depend on the processes, tensors, storages and sessions
 /// before it alone.
-pub(crate) proof fn lemma_effects_frame(pre1: DeviceStorageSpec, pre: DeviceStorageSpec, post: DeviceStorageSpec, out: Seq<Output>)
+pub(crate) proof fn lemma_effects_frame(pre1: SpecDeviceStorage, pre: SpecDeviceStorage, post: SpecDeviceStorage, out: Seq<Output>)
     requires
         spec_effects(pre1, post, out),
         pre1.procs == pre.procs,
@@ -250,9 +250,9 @@ pub(crate) proof fn lemma_effects_frame(pre1: DeviceStorageSpec, pre: DeviceStor
 /// A step that frees the storages `rel`, creates none and starts no fence, answered by a
 /// response and the release of `rel`, makes the effects it states.
 pub(crate) proof fn lemma_effects_released(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
-    mid: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
+    mid: SpecDeviceStorage,
     rel: Seq<StorageId>,
     out: Seq<Output>,
 )
@@ -314,7 +314,7 @@ pub(crate) proof fn lemma_effects_released(
 
 /// A step that changes sessions alone, answered by responses and the session outputs it allows,
 /// makes the effects it states.
-pub(crate) proof fn lemma_effects_sessions(pre: DeviceStorageSpec, post: DeviceStorageSpec, out: Seq<Output>)
+pub(crate) proof fn lemma_effects_sessions(pre: SpecDeviceStorage, post: SpecDeviceStorage, out: Seq<Output>)
     requires
         post.procs == pre.procs,
         post.storages == pre.storages,
@@ -391,12 +391,12 @@ pub(crate) open spec fn grew(pre: Seq<Output>, post: Seq<Output>) -> bool {
 
 /// The copies `pre` holds that an input names: of `keys` at each location of `at`, or at every
 /// location when `at` is empty.
-pub(crate) open spec fn named_ids(pre: DeviceStorageSpec, keys: Seq<TensorKey>, at: Seq<LocationId>) -> Set<TensorId> {
+pub(crate) open spec fn named_ids(pre: SpecDeviceStorage, keys: Seq<TensorKey>, at: Seq<LocationId>) -> Set<TensorId> {
     pre.tensors.dom().filter(|x: TensorId| keys.contains(x.0) && (at.len() == 0 || at.contains(x.1)))
 }
 
 /// The put records of `tensors`, each at its storage's location in `pre`.
-pub(crate) open spec fn puts_view(pre: DeviceStorageSpec, tensors: Seq<Put>) -> Map<TensorId, SpecPut> {
+pub(crate) open spec fn puts_view(pre: SpecDeviceStorage, tensors: Seq<Put>) -> Map<TensorId, SpecPut> {
     Map::new(
         tensors.map_values(|t: Put| (t.key, pre.storages[t.storage].location)).to_set(),
         |x: TensorId| {
@@ -427,7 +427,7 @@ pub(crate) open spec fn batch_map(ids: Seq<StorageId>, sizes: Seq<u64>) -> Map<S
 
 /// The step `input` names from `pre` to `post`, or none (a refusal, or a notification that
 /// changes nothing).
-pub(crate) open spec fn spec_take(pre: DeviceStorageSpec, post: DeviceStorageSpec, input: Input) -> bool {
+pub(crate) open spec fn spec_take(pre: SpecDeviceStorage, post: SpecDeviceStorage, input: Input) -> bool {
     post == pre || match input {
         Input::HeadConnect { head, deployment } => spec_head_connect(pre, post, head, deployment),
         Input::HeadDisconnect { head } => spec_head_disconnect(pre, post, head),

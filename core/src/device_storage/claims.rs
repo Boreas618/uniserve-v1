@@ -446,7 +446,7 @@ impl DeviceStorage {
             final(self).wf_struct(),
             final(self).outputs == old(self).outputs,
             final(self).same_small_but_lists(old(self)),
-            final(self).spec_view() == (DeviceStorageSpec {
+            final(self).spec_view() == (SpecDeviceStorage {
                 limits: old(self).spec_view().limits.remove_keys(
                     old(self).spec_view().limits.dom().filter(|k: (DeploymentId, LocationId, EpochId)|
                         k.0 == d && retired@.to_set().contains(k.2))),
@@ -498,7 +498,7 @@ impl DeviceStorage {
             final(self).wf_struct(),
             final(self).outputs == old(self).outputs,
             final(self).same_small_but_lists(old(self)),
-            final(self).spec_view() == (DeviceStorageSpec {
+            final(self).spec_view() == (SpecDeviceStorage {
                 lost: old(self).spec_view().lost.remove_keys(
                     old(self).spec_view().lost.dom().filter(|r: Retainer|
                         r.0 == d && (!held || retired@.to_set().contains(r.2)))),
@@ -552,7 +552,7 @@ impl DeviceStorage {
             final(self).wf_struct(),
             final(self).outputs == old(self).outputs,
             final(self).same_small_but_lists(old(self)),
-            final(self).spec_view() == (DeviceStorageSpec {
+            final(self).spec_view() == (SpecDeviceStorage {
                 weights_only: old(self).spec_view().weights_only.filter(
                     |x: (DeploymentId, EpochId)| x.0 != d || (held && !retired@.to_set().contains(x.1))),
                 ..old(self).spec_view()
@@ -888,7 +888,7 @@ impl DeviceStorage {
             seq_unique(victims@),
         ensures
             final(self).wf_struct(),
-            final(self).spec_view() == (DeviceStorageSpec {
+            final(self).spec_view() == (SpecDeviceStorage {
                 procs: Map::new(
                     old(self).spec_view().procs.dom(),
                     |q: ProcId| if victims@.to_set().contains(q) && old(self).spec_view().procs[q].shoot == RevocationState::None {
@@ -919,7 +919,7 @@ impl DeviceStorage {
                 0 <= i <= victims@.len(),
                 seq_unique(victims@),
                 pre == old(self).spec_view(),
-                self.spec_view() == (DeviceStorageSpec { procs: self.spec_view().procs, ..pre }),
+                self.spec_view() == (SpecDeviceStorage { procs: self.spec_view().procs, ..pre }),
                 self.spec_view().procs.dom() == pre.procs.dom(),
                 forall|q: ProcId| #[trigger] self.spec_view().procs.contains_key(q) ==>
                     self.spec_view().procs[q] == (if (exists|j: int| 0 <= j < i && victims@[j] == q) && pre.procs[q].shoot == RevocationState::None {
@@ -1209,7 +1209,7 @@ impl DeviceStorage {
                 forall|j: int| 0 <= j < i ==> self.sessions@[j].1 == (
                     if old(self).sessions@[j].1.0 == head { (head, true) } else { old(self).sessions@[j].1 }),
                 forall|j: int| i <= j < self.sessions@.len() ==> self.sessions@[j] == old(self).sessions@[j],
-                self.spec_view() == (DeviceStorageSpec { sessions: self.spec_view().sessions, ..mid }),
+                self.spec_view() == (SpecDeviceStorage { sessions: self.spec_view().sessions, ..mid }),
                 q0 == old(self).queued(),
                 grew(q0, self.queued()),
                 forall|a: int| 0 <= a < appended(q0, self.queued()).len() ==> match #[trigger] appended(q0, self.queued())[a] {
@@ -1391,9 +1391,9 @@ impl DeviceStorage {
 
     /// Pure spec proof closing a non-fencing `Claim` step (`spec_claim` + effects).
     proof fn lemma_do_claim_step(
-        pre_s: DeviceStorageSpec,
-        after_dep: DeviceStorageSpec,
-        post_s: DeviceStorageSpec,
+        pre_s: SpecDeviceStorage,
+        after_dep: SpecDeviceStorage,
+        post_s: SpecDeviceStorage,
         head: HeadId,
         d: DeploymentId,
         claimant: ClaimantId,
@@ -1447,7 +1447,7 @@ impl DeviceStorage {
                     claimant,
                     g_scopes,
                 )[e],
-            after_dep == (DeviceStorageSpec {
+            after_dep == (SpecDeviceStorage {
                 deployments: pre_s.deployments.insert(d, dep1_view),
                 ..pre_s
             }),
@@ -1996,7 +1996,7 @@ impl DeviceStorage {
                 forall|x: (DeploymentId, EpochId)| #[trigger] self.weights_only@.to_set().contains(x) <==> (
                     wo0.contains(x) || (x.0 == d && epochs@.subrange(0, ei as int).to_set().contains(x.1))
                 ),
-                self.spec_view() == (DeviceStorageSpec { weights_only: self.spec_view().weights_only, ..pruned }),
+                self.spec_view() == (SpecDeviceStorage { weights_only: self.spec_view().weights_only, ..pruned }),
                 self.queued() == old(self).queued(),
             decreases epochs@.len() - ei,
         {

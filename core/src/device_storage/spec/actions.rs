@@ -13,7 +13,7 @@ broadcast use {
 };
 
 /// Helper: carried state unchanged across `Handover` (`carried` in `DeviceStorage.tla`).
-pub open spec fn same_carried(pre: DeviceStorageSpec, post: DeviceStorageSpec) -> bool {
+pub open spec fn same_carried(pre: SpecDeviceStorage, post: SpecDeviceStorage) -> bool {
     &&& post.heads == pre.heads
     &&& post.deployments == pre.deployments
     &&& post.procs == pre.procs
@@ -29,7 +29,7 @@ pub open spec fn same_carried(pre: DeviceStorageSpec, post: DeviceStorageSpec) -
 }
 
 /// Initial state predicate matching `Init` in `DeviceStorage.tla`.
-pub open spec fn spec_init(s: DeviceStorageSpec) -> bool {
+pub open spec fn spec_init(s: SpecDeviceStorage) -> bool {
     &&& s.heads == Map::<HeadId, (DeploymentId, bool)>::empty()
     &&& s.deployments == Map::<DeploymentId, SpecDep>::empty()
     &&& s.procs == Map::<ProcId, SpecProc>::empty()
@@ -48,30 +48,30 @@ pub open spec fn spec_init(s: DeviceStorageSpec) -> bool {
 /// room, the bytes the server found free on it as it started; only while what the ledger counts
 /// on it fits them. Nothing else changes.
 pub open spec fn spec_calibrate(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     gpu: LocationId,
     bytes: nat,
 ) -> bool {
     &&& pre.gpu_locations.contains(gpu)
     &&& !pre.device_room.contains_key(gpu)
     &&& pre.device_usage(gpu) <= bytes
-    &&& post == DeviceStorageSpec { device_room: pre.device_room.insert(gpu, bytes), ..pre }
+    &&& post == SpecDeviceStorage { device_room: pre.device_room.insert(gpu, bytes), ..pre }
 }
 
 /// `SetOutsideLimit(d, g, b)` in `DeviceStorage.tla`: sets deployment `d`'s outside-quota cap on
 /// GPU `gpu` to `bytes` (`0` clears it; a positive cap is admitted while current outside-quota
 /// usage for `(d, gpu)` fits). Nothing else changes.
 pub open spec fn spec_set_outside_limit(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     deployment: DeploymentId,
     gpu: LocationId,
     bytes: nat,
 ) -> bool {
     &&& pre.gpu_locations.contains(gpu)
     &&& (bytes > 0 ==> pre.worker_outside_bytes(deployment, gpu) <= bytes)
-    &&& post == DeviceStorageSpec {
+    &&& post == SpecDeviceStorage {
         outside_limits: if bytes == 0 {
             pre.outside_limits.remove((deployment, gpu))
         } else {
@@ -113,8 +113,8 @@ pub open spec fn spec_dropped(
 
 /// `HeadConnect(h)` in `DeviceStorage.tla`.
 pub open spec fn spec_head_connect(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     head: HeadId,
     deployment: DeploymentId,
 ) -> bool {
@@ -142,8 +142,8 @@ pub open spec fn spec_head_connect(
 /// `HeadMove(f, t)` in `DeviceStorage.tla`: the connected head `to` of the deployment whose
 /// claim the connected head `from` holds becomes the deployment's head; nothing else changes.
 pub open spec fn spec_head_move(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     from: HeadId,
     to: HeadId,
 ) -> bool {
@@ -188,8 +188,8 @@ pub open spec fn spec_sessions_follow(
 
 /// `HeadDisconnect(h)` in `DeviceStorage.tla`.
 pub open spec fn spec_head_disconnect(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     head: HeadId,
 ) -> bool {
     &&& pre.heads.contains_key(head)
@@ -219,8 +219,8 @@ pub open spec fn spec_head_disconnect(
 /// `ClaimWait(h)` in `DeviceStorage.tla`: shoot down previous claim's victims, unless the
 /// fence of one failed (the claim is then refused).
 pub open spec fn spec_claim_wait(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     head: HeadId,
 ) -> bool {
     &&& pre.claimable(head)
@@ -311,8 +311,8 @@ pub open spec fn spec_claim_named(
 
 /// `Claim(h, cl, S, e, R)` in `DeviceStorage.tla`.
 pub open spec fn spec_claim(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     head: HeadId,
     claimant: ClaimantId,
     scopes: Set<ScopeId>,
@@ -369,8 +369,8 @@ pub open spec fn spec_claim(
 
 /// `Unclaim(h, e, S)` in `DeviceStorage.tla`.
 pub open spec fn spec_unclaim(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     head: HeadId,
     epoch: EpochId,
     scopes: Set<ScopeId>,
@@ -410,8 +410,8 @@ pub open spec fn spec_unclaim(
 
 /// `Publish(h, E)` in `DeviceStorage.tla`.
 pub open spec fn spec_publish(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     head: HeadId,
     epochs: Set<EpochId>,
 ) -> bool {
@@ -445,8 +445,8 @@ pub open spec fn spec_publish(
 
 /// `KeepWeights(h, E, C)` in `DeviceStorage.tla`.
 pub open spec fn spec_keep_weights(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     head: HeadId,
     epochs: Set<EpochId>,
     keep_exclusive: Set<TensorKey>,
@@ -478,8 +478,8 @@ pub open spec fn spec_keep_weights(
 
 /// `Launch(p, e, c)` in `DeviceStorage.tla`.
 pub open spec fn spec_launch_proc(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     proc_id: ProcId,
     identity: ProcIdentity,
     epoch: EpochId,
@@ -520,8 +520,8 @@ pub open spec fn spec_launch_proc(
 
 /// `Connect(p)` in `DeviceStorage.tla`.
 pub open spec fn spec_connect_proc(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     proc_id: ProcId,
 ) -> bool {
     &&& pre.procs.contains_key(proc_id)
@@ -547,7 +547,7 @@ pub open spec fn spec_connect_proc(
 
 /// Retained lost-reservation byte value for `slot` when `proc_id` disconnects.
 pub open spec fn spec_disconnect_lost_slot(
-    pre: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
     proc_id: ProcId,
     slot: (LocationId, ItemId),
 ) -> nat {
@@ -569,7 +569,7 @@ pub open spec fn spec_disconnect_lost_slot(
 
 /// Lost-reservation map entry for `proc_id`'s retainer after `spec_disconnect_proc`.
 pub open spec fn spec_disconnect_lost_entry(
-    pre: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
     proc_id: ProcId,
 ) -> Map<(LocationId, ItemId), nat> {
     let st = pre.procs[proc_id];
@@ -595,8 +595,8 @@ pub open spec fn spec_drop_allocated(
 /// storages): what it reserved ends, kept for its relaunch where its epoch serves, and its
 /// tasks are cancelled.
 pub open spec fn spec_close_proc(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     proc_id: ProcId,
 ) -> bool {
     &&& pre.is_connected(proc_id)
@@ -641,17 +641,17 @@ pub open spec fn spec_close_proc(
 /// `Disconnect(p)` in `DeviceStorage.tla`: `p`'s connection closed; the allocations it was
 /// granted and did not put are freed, and it is closed (`spec_close_proc`).
 pub open spec fn spec_disconnect_proc(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     proc_id: ProcId,
 ) -> bool {
-    spec_close_proc(DeviceStorageSpec { storages: spec_drop_allocated(pre.storages, proc_id), ..pre }, post, proc_id)
+    spec_close_proc(SpecDeviceStorage { storages: spec_drop_allocated(pre.storages, proc_id), ..pre }, post, proc_id)
 }
 
 /// `Die(p)` in `DeviceStorage.tla`.
 pub open spec fn spec_proc_died(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     proc_id: ProcId,
 ) -> bool {
     &&& pre.procs.contains_key(proc_id)
@@ -675,8 +675,8 @@ pub open spec fn spec_proc_died(
 
 /// `ShootDone(p)` in `DeviceStorage.tla`.
 pub open spec fn spec_shoot_done(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     proc_id: ProcId,
 ) -> bool {
     &&& pre.procs.contains_key(proc_id)
@@ -719,7 +719,7 @@ pub ghost struct SpecPut {
 
 /// Whether put `pt` of tensor `id` lies in an allocation `p` holds and has not put yet, owned by
 /// `p`'s deployment at `id`'s location, within its observed size.
-pub open spec fn spec_put_fits(pre: DeviceStorageSpec, p: ProcId, id: (TensorKey, LocationId), pt: SpecPut) -> bool {
+pub open spec fn spec_put_fits(pre: SpecDeviceStorage, p: ProcId, id: (TensorKey, LocationId), pt: SpecPut) -> bool {
     &&& pre.storages.contains_key(pt.storage)
     &&& pre.storages[pt.storage].state == StorageState::Allocated(StorageHolder::Proc(p))
     &&& pre.storages[pt.storage].owner == pre.procs[p].identity.deployment
@@ -732,7 +732,7 @@ pub open spec fn spec_put_fits(pre: DeviceStorageSpec, p: ProcId, id: (TensorKey
 /// copy of an epoch held and not published); a read-only key `p` sees keeps its copy and adds
 /// `p`'s retainer.
 pub open spec fn spec_put_tensors(
-    pre: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
     p: ProcId,
     puts: Map<(TensorKey, LocationId), SpecPut>,
 ) -> Map<(TensorKey, LocationId), SpecTensor> {
@@ -773,7 +773,7 @@ pub open spec fn spec_put_tensors(
 
 /// Whether storage `s`, which a put of `p` names, is an allocation `p` holds and has not put
 /// yet, owned by `p`'s deployment.
-pub open spec fn spec_put_names(pre: DeviceStorageSpec, p: ProcId, s: StorageId) -> bool {
+pub open spec fn spec_put_names(pre: SpecDeviceStorage, p: ProcId, s: StorageId) -> bool {
     &&& pre.storages.contains_key(s)
     &&& pre.storages[s].state == StorageState::Allocated(StorageHolder::Proc(p))
     &&& pre.storages[s].owner == pre.procs[p].identity.deployment
@@ -800,8 +800,8 @@ pub open spec fn spec_put_storages(
 /// it was granted. The quota counted each allocation when it was made, at the size its allocator
 /// observed, so a put adds nothing to it.
 pub open spec fn spec_put(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     proc_id: ProcId,
     puts: Map<(TensorKey, LocationId), SpecPut>,
     named: Set<StorageId>,
@@ -836,7 +836,7 @@ pub open spec fn spec_put(
 
 /// Tensors visible to `proc_id` among `keys` in `spec_get` / `spec_get_wait`.
 pub open spec fn spec_get_found(
-    pre: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
     proc_id: ProcId,
     keys: Set<(TensorKey, LocationId)>,
 ) -> Set<(TensorKey, LocationId)> {
@@ -847,8 +847,8 @@ pub open spec fn spec_get_found(
 /// `GetWait(p, K)` in `DeviceStorage.tla`: the writers are shot down, unless the fence of one
 /// failed (the get is then refused).
 pub open spec fn spec_get_wait(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     proc_id: ProcId,
     keys: Set<(TensorKey, LocationId)>,
 ) -> bool {
@@ -885,8 +885,8 @@ pub open spec fn spec_get_wait(
 
 /// `Get(p, K, mode)` in `DeviceStorage.tla`.
 pub open spec fn spec_get(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     proc_id: ProcId,
     keys: Set<(TensorKey, LocationId)>,
     mode: GetMode,
@@ -951,7 +951,7 @@ pub open spec fn spec_get(
 }
 
 /// Whether `p` stands by for every copy of `ids` and still sees it: what a promotion takes.
-pub open spec fn spec_promotable(pre: DeviceStorageSpec, p: ProcId, ids: Set<(TensorKey, LocationId)>) -> bool {
+pub open spec fn spec_promotable(pre: SpecDeviceStorage, p: ProcId, ids: Set<(TensorKey, LocationId)>) -> bool {
     forall|id: (TensorKey, LocationId)| #[trigger] ids.contains(id) ==> (
         pre.tensors.contains_key(id)
         && pre.tensors[id].standby.contains(p)
@@ -959,7 +959,7 @@ pub open spec fn spec_promotable(pre: DeviceStorageSpec, p: ProcId, ids: Set<(Te
 }
 
 /// The writers of `ids` that must be out before `p` is promoted (`PromoteVictims(p, I)`).
-pub open spec fn spec_promote_victims(pre: DeviceStorageSpec, p: ProcId, ids: Set<(TensorKey, LocationId)>) -> Set<ProcId> {
+pub open spec fn spec_promote_victims(pre: SpecDeviceStorage, p: ProcId, ids: Set<(TensorKey, LocationId)>) -> Set<ProcId> {
     ids.filter(|id: (TensorKey, LocationId)| match pre.tensors[id].writer {
         Some(w) => w != p && !(pre.procs.contains_key(w) && pre.procs[w].shoot == RevocationState::Done),
         None => false,
@@ -972,8 +972,8 @@ pub open spec fn spec_promote_victims(pre: DeviceStorageSpec, p: ProcId, ids: Se
 /// `PromoteWait(p, I)` in `DeviceStorage.tla`: the writers of the copies are shot down, unless
 /// the fence of one failed (the promotion is then refused).
 pub open spec fn spec_promote_wait(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     proc_id: ProcId,
     ids: Set<(TensorKey, LocationId)>,
 ) -> bool {
@@ -1013,8 +1013,8 @@ pub open spec fn spec_promote_wait(
 /// `Promote(p, I)` in `DeviceStorage.tla`: `p` becomes the writer of the copies once their
 /// writers are out.
 pub open spec fn spec_promote(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     proc_id: ProcId,
     ids: Set<(TensorKey, LocationId)>,
 ) -> bool {
@@ -1050,8 +1050,8 @@ pub open spec fn spec_promote(
 
 /// `ReleaseWrite(p, C)` in `DeviceStorage.tla`.
 pub open spec fn spec_release_write(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     proc_id: ProcId,
     keys: Set<TensorKey>,
 ) -> bool {
@@ -1114,8 +1114,8 @@ pub open spec fn spec_reserve_lost_kept(
 
 /// `Reserve(p, g, lim, R)` in `DeviceStorage.tla`.
 pub open spec fn spec_reserve(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     proc_id: ProcId,
     gpu: LocationId,
     limit: Option<nat>,
@@ -1174,8 +1174,8 @@ pub open spec fn spec_reserve(
 
 /// `TsReserve(g, R)` in `DeviceStorage.tla`.
 pub open spec fn spec_ts_reserve(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     gpu: LocationId,
     items: Map<ItemId, nat>,
 ) -> bool {
@@ -1200,15 +1200,15 @@ pub open spec fn spec_ts_reserve(
 /// `TsClose` / `Handover` reservation reset (`TransferServerReset`): clears Transfer Server
 /// reservations while leaving all carried server state unchanged (`S3 HandsOver`).
 pub open spec fn spec_ts_reset(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
 ) -> bool {
     &&& same_carried(pre, post)
     &&& post.ts_res == Map::<(LocationId, ItemId), nat>::empty()
 }
 
 /// Every part of the state but the storages is unchanged.
-pub open spec fn spec_only_storages(pre: DeviceStorageSpec, post: DeviceStorageSpec) -> bool {
+pub open spec fn spec_only_storages(pre: SpecDeviceStorage, post: SpecDeviceStorage) -> bool {
     &&& post.heads == pre.heads
     &&& post.deployments == pre.deployments
     &&& post.procs == pre.procs
@@ -1224,15 +1224,15 @@ pub open spec fn spec_only_storages(pre: DeviceStorageSpec, post: DeviceStorageS
 }
 
 /// Whether every quota of `d` on `g` holds its usage once `g` is a GPU.
-pub open spec fn spec_fits_at(s: DeviceStorageSpec, d: DeploymentId, g: LocationId) -> bool {
+pub open spec fn spec_fits_at(s: SpecDeviceStorage, d: DeploymentId, g: LocationId) -> bool {
     s.gpu_locations.contains(g) ==> s.fits(d, g)
 }
 
 /// `Allocate(p, s, loc, bytes)` in `DeviceStorage.tla`: storage `storage` of `bytes` is created
 /// for `p` at `location`, counted on its deployment's quota at once; refused past the quota.
 pub open spec fn spec_allocate(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     proc_id: ProcId,
     storage: StorageId,
     location: LocationId,
@@ -1261,8 +1261,8 @@ pub open spec fn spec_allocate(
 /// bytes long, for a process still connected; its quota counts the observed size from then on,
 /// and a size its quota does not hold is refused (`Unallocate`).
 pub open spec fn spec_allocated(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     storage: StorageId,
     observed: nat,
 ) -> bool {
@@ -1289,8 +1289,8 @@ pub open spec fn spec_allocated(
 /// `Unallocate(s)` in `DeviceStorage.tla`: a pending allocation is freed; a derivation's storage
 /// is freed by its end alone (`spec_derived`).
 pub open spec fn spec_unallocate(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     storage: StorageId,
 ) -> bool {
     &&& pre.storages.contains_key(storage)
@@ -1304,8 +1304,8 @@ pub open spec fn spec_unallocate(
 /// is created for `proc_id` at `location`, counted on its deployment's quota and `location`'s
 /// room together; refused whole past either.
 pub open spec fn spec_allocate_batch(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     proc_id: ProcId,
     location: LocationId,
     batch: Map<StorageId, nat>,
@@ -1338,8 +1338,8 @@ pub open spec fn spec_allocate_batch(
 /// for a connected worker at one location; its quota and location room count all observed sizes
 /// together, or every storage of the batch is freed atomically (`spec_unallocate_batch`).
 pub open spec fn spec_allocated_batch(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     batch: Map<StorageId, nat>,
 ) -> bool {
     &&& !batch.dom().is_empty()
@@ -1371,8 +1371,8 @@ pub open spec fn spec_allocated_batch(
 /// `UnallocateBatch(S)` in `DeviceStorage.tla`: a non-empty batch of pending worker allocations
 /// `storages` is freed atomically.
 pub open spec fn spec_unallocate_batch(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     storages: Set<StorageId>,
 ) -> bool {
     &&& !storages.is_empty()
@@ -1390,7 +1390,7 @@ pub open spec fn spec_unallocate_batch(
 /// S11 Batch atomicity (`BatchAtomicityStep` in `StorageSafety.tla`): no step transitions one
 /// pending worker allocation to `Allocated` while dropping another pending allocation of the same
 /// worker in the same step.
-pub open spec fn spec_batch_atomicity_step(pre: DeviceStorageSpec, post: DeviceStorageSpec) -> bool {
+pub open spec fn spec_batch_atomicity_step(pre: SpecDeviceStorage, post: SpecDeviceStorage) -> bool {
     forall|s1: StorageId, s2: StorageId|
         #[trigger] pre.storages.contains_key(s1)
         && #[trigger] pre.storages.contains_key(s2)
@@ -1435,8 +1435,8 @@ pub open spec fn spec_retain_listed(
 /// `Retain(p, K)` in `DeviceStorage.tla`: `p`'s epoch retains the copies of `keys` it sees for
 /// `p`'s scope, and its retention of every other tensor of the scope ends.
 pub open spec fn spec_retain(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     proc_id: ProcId,
     keys: Set<(TensorKey, LocationId)>,
 ) -> bool {
@@ -1473,8 +1473,8 @@ pub open spec fn gone_unretain(
 /// Ends `proc_id`'s scope+epoch retention of `dropped` alone, keeping every other retained tensor
 /// untouched and freeing any tensor left with no retainer and any storage left with no tensor.
 pub open spec fn spec_unretain(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     proc_id: ProcId,
     dropped: Set<(TensorKey, LocationId)>,
 ) -> bool {
@@ -1501,19 +1501,19 @@ pub open spec fn spec_unretain(
 /// `Fenced(p)` in `DeviceStorage.tla`: a fence's process exited and left every GPU, so it died
 /// and its shoot-down is done, in one step (`Die(p)` then `ShootDone(p)`).
 pub open spec fn spec_fenced(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     proc_id: ProcId,
 ) -> bool {
-    exists|mid: DeviceStorageSpec|
+    exists|mid: SpecDeviceStorage|
         spec_proc_died(pre, mid, proc_id) && #[trigger] spec_shoot_done(mid, post, proc_id)
 }
 
 /// `ShootFail(p)` in `DeviceStorage.tla`: the fence's process did not leave its GPUs by the
 /// deadline; it keeps its access, and every request that waits for it is refused.
 pub open spec fn spec_shoot_failed(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     proc_id: ProcId,
 ) -> bool {
     &&& pre.procs.contains_key(proc_id)
@@ -1534,7 +1534,7 @@ pub open spec fn spec_shoot_failed(
 }
 
 /// Whether storage `s` of deployment `d` holds read-only tensors alone: what a move copies.
-pub open spec fn spec_movable(pre: DeviceStorageSpec, d: DeploymentId, s: StorageId) -> bool {
+pub open spec fn spec_movable(pre: SpecDeviceStorage, d: DeploymentId, s: StorageId) -> bool {
     &&& pre.storages.contains_key(s)
     &&& pre.storages[s].state == StorageState::Retained
     &&& pre.storages[s].owner == d
@@ -1546,8 +1546,8 @@ pub open spec fn spec_movable(pre: DeviceStorageSpec, d: DeploymentId, s: Storag
 /// `t` of `targets[t] = (source, location, origin)`, the size of its source, for the move to
 /// copy the source into; the quotas count the targets at once, and refuse a move past them.
 pub open spec fn spec_move_begin(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     head: HeadId,
     targets: Map<StorageId, (StorageId, LocationId, Option<LocationId>)>,
 ) -> bool {
@@ -1584,7 +1584,7 @@ pub open spec fn spec_moved_id(id: (TensorKey, LocationId), loc: LocationId) -> 
 /// The tensors once the copies in `source` lie in `target` at `loc`: each is keyed anew by
 /// `loc`; a key that has a copy there keeps that copy, which takes over this one's retainers.
 pub open spec fn spec_relocated(
-    pre: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
     source: StorageId,
     target: StorageId,
     loc: LocationId,
@@ -1616,8 +1616,8 @@ pub open spec fn spec_relocated(
 /// retainers read that copy (`seen_by`); `source` is freed, and `target` is retained at its
 /// observed size, or freed when no copy moved into it.
 pub open spec fn spec_relocate(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     source: StorageId,
     target: StorageId,
     observed: nat,
@@ -1677,8 +1677,8 @@ pub open spec fn spec_deriving(state: StorageState) -> bool {
 /// quota counts it at once and refuses a derivation past it. Nothing lies in the storage until
 /// the derivation ends (`spec_derived`).
 pub open spec fn spec_derive(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     proc_id: ProcId,
     storage: StorageId,
     key: TensorKey,
@@ -1717,7 +1717,7 @@ pub open spec fn spec_derive(
 /// `storage` landed and its allocator's `observed` size: the size is at least the one asked, the
 /// worker still reaches its deployment's tensors and its epoch still retains every source, and
 /// the key has no copy at the location.
-pub open spec fn spec_derive_ok(pre: DeviceStorageSpec, storage: StorageId, observed: nat) -> bool {
+pub open spec fn spec_derive_ok(pre: SpecDeviceStorage, storage: StorageId, observed: nat) -> bool {
     let st = pre.storages[storage];
     match (st.state, st.derive) {
         (StorageState::Allocating(StorageHolder::Derive(p)), Some((key, _len, sources))) => {
@@ -1737,7 +1737,7 @@ pub open spec fn spec_derive_ok(pre: DeviceStorageSpec, storage: StorageId, obse
 /// worker's scope and epoch, published by that epoch, of logical byte length `len` within the
 /// storage.
 pub open spec fn spec_derived_tensor(
-    pre: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
     storage: StorageId,
     p: ProcId,
     len: nat,
@@ -1760,8 +1760,8 @@ pub open spec fn spec_derived_tensor(
 /// landed and `spec_derive_ok`, its key is put, read-only, in the storage, retained at the observed
 /// size; otherwise (or whenever its task failed) the storage is freed and nothing is published.
 pub open spec fn spec_derived(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     storage: StorageId,
     observed: Option<nat>,
 ) -> bool {
@@ -1779,7 +1779,7 @@ pub open spec fn spec_derived(
                     )
                     &&& spec_fits_at(post, st.owner, st.location)
                     &&& post.device_fits(st.location)
-                    &&& post == (DeviceStorageSpec { tensors: post.tensors, storages: post.storages, ..pre })
+                    &&& post == (SpecDeviceStorage { tensors: post.tensors, storages: post.storages, ..pre })
                 }
                 None => false,
             }
@@ -1793,7 +1793,7 @@ pub open spec fn spec_derived(
 }
 
 /// Every part of the state but the sessions is unchanged.
-pub open spec fn spec_only_sessions(pre: DeviceStorageSpec, post: DeviceStorageSpec) -> bool {
+pub open spec fn spec_only_sessions(pre: SpecDeviceStorage, post: SpecDeviceStorage) -> bool {
     &&& post.heads == pre.heads
     &&& post.deployments == pre.deployments
     &&& post.procs == pre.procs
@@ -1811,8 +1811,8 @@ pub open spec fn spec_only_sessions(pre: DeviceStorageSpec, post: DeviceStorageS
 /// `OpenSession(h, e, gen, c)` in `DeviceStorage.tla`: an engine's main process opens its
 /// session, under the deployment's current claim `claim`, of an epoch the claim holds.
 pub open spec fn spec_open_session(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     head: HeadId,
     epoch: EpochId,
     generation: u64,
@@ -1833,8 +1833,8 @@ pub open spec fn spec_open_session(
 
 /// `CloseSession(h, k)` in `DeviceStorage.tla`: the session's opener closes it.
 pub open spec fn spec_close_session(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     head: HeadId,
     session: SessionId,
 ) -> bool {
@@ -1846,8 +1846,8 @@ pub open spec fn spec_close_session(
 
 /// `SessionEnd(k)` in `DeviceStorage.tla`: a session closed, or its buffer pool refused it.
 pub open spec fn spec_session_end(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     session: SessionId,
 ) -> bool {
     &&& pre.sessions.contains_key(session)
@@ -1857,7 +1857,7 @@ pub open spec fn spec_session_end(
 
 /// Whether process `p` may be forgotten: its connection closed, no fence of it runs, and no
 /// tensor names it.
-pub open spec fn spec_forgettable_proc(s: DeviceStorageSpec, p: ProcId) -> bool {
+pub open spec fn spec_forgettable_proc(s: SpecDeviceStorage, p: ProcId) -> bool {
     &&& s.procs.contains_key(p)
     &&& s.procs[p].lifecycle == ProcLifecycle::Closed
     &&& s.procs[p].shoot != RevocationState::Killing
@@ -1866,7 +1866,7 @@ pub open spec fn spec_forgettable_proc(s: DeviceStorageSpec, p: ProcId) -> bool 
 
 /// Whether head `h` may be forgotten: its connection closed, it heads no deployment and opened no
 /// session.
-pub open spec fn spec_forgettable_head(s: DeviceStorageSpec, h: HeadId) -> bool {
+pub open spec fn spec_forgettable_head(s: SpecDeviceStorage, h: HeadId) -> bool {
     &&& s.heads.contains_key(h)
     &&& !s.heads[h].1
     &&& forall|d: DeploymentId| #[trigger] s.deployments.contains_key(d) ==> s.deployments[d].head != Some(h)
@@ -1876,8 +1876,8 @@ pub open spec fn spec_forgettable_head(s: DeviceStorageSpec, h: HeadId) -> bool 
 /// `Prune(P, H)` in `DeviceStorage.tla`: the server forgets processes and heads nothing refers
 /// to any more, so what it holds stays bounded by what serves.
 pub open spec fn spec_prune(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
+    pre: SpecDeviceStorage,
+    post: SpecDeviceStorage,
     procs: Set<ProcId>,
     heads: Set<HeadId>,
 ) -> bool {
@@ -1899,7 +1899,7 @@ pub open spec fn spec_prune(
 }
 
 /// Complete next-state relation `Next` matching the ledger actions of `DeviceStorage.tla`.
-pub open spec fn spec_next(pre: DeviceStorageSpec, post: DeviceStorageSpec) -> bool {
+pub open spec fn spec_next(pre: SpecDeviceStorage, post: SpecDeviceStorage) -> bool {
     ||| exists|h: HeadId, d: DeploymentId| spec_head_connect(pre, post, h, d)
     ||| exists|h: HeadId| spec_head_disconnect(pre, post, h)
     ||| exists|f: HeadId, t: HeadId| spec_head_move(pre, post, f, t)

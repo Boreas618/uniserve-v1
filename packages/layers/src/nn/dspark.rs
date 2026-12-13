@@ -601,7 +601,7 @@ impl Drafter {
     /// drafts, zero among them, so the cache's layout is the same for every count and a kernel
     /// generation that starts drafting finds it laid out.
     pub fn context(config: &Config, split: Split, dtype: DType, drafts: usize) -> Context {
-        let heads = Slice::of(split, config.num_key_value_heads);
+        let heads = AxisRange::of(split, config.num_key_value_heads);
         attention_context(config.num_hidden_layers, heads, config.head_dim, dtype)
             .ahead(drafts)
             .draft()

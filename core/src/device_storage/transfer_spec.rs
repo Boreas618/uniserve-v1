@@ -52,10 +52,10 @@ pub ghost struct SpecTs {
     pub res: Map<(LocationId, ItemId), nat>,
 }
 
-/// Joint specification state composing the ledger (`DeviceStorageSpec`) with the Transfer Server's
+/// Joint specification state composing the ledger (`SpecDeviceStorage`) with the Transfer Server's
 /// external process lifecycle and copy-task table (`ts`, `tasks`).
 pub ghost struct SpecTransfer {
-    pub storage: DeviceStorageSpec,
+    pub storage: SpecDeviceStorage,
     pub ts: SpecTs,
     pub tasks: Map<u64, SpecTask>,
 }

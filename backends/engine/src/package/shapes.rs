@@ -545,7 +545,7 @@ fn layout(
 
 /// How each field of `context` is split over the tensor-parallel group, as the model declared it
 /// (`Context::shard`), in the fields' order.
-fn shards(context: &Context) -> Vec<Option<hlse::context::Shard>> {
+fn shards(context: &Context) -> Vec<Option<hlse::context::ShardConfig>> {
     (0..context.fields().len())
         .map(|field| context.shard_of(field).cloned())
         .collect()
