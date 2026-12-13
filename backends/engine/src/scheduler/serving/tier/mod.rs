@@ -113,6 +113,106 @@ pub(in crate::scheduler) struct Freeing {
     evicted: u32,
 }
 
+/// Keys whose host-tier store was triggered (or joined) by device eviction pressure, paired with
+/// O(1) per-group and per-`(group, class)` counts so reserve accounting and shortage-stall checks
+/// never scan all in-flight demotions.
+#[derive(Default)]
+pub(in crate::scheduler) struct EvictionDemotes {
+    /// Active eviction-demote keys mapped to their `(group_index, class)` when known.
+    keys: HashMap<Key, Option<(usize, u8)>>,
+    /// Exact count of active eviction-demote keys per `(group_index, class)`.
+    by_group_class: HashMap<(usize, u8), usize>,
+    /// Exact count of active eviction-demote keys per `group_index`.
+    by_group: HashMap<usize, usize>,
+    /// Count of active eviction-demote keys whose group could not be resolved at insertion.
+    unattributed: usize,
+}
+
+impl EvictionDemotes {
+    /// Records `key` as an active eviction-triggered demotion owned by `owner`.
+    pub(in crate::scheduler) fn insert(&mut self, key: Key, owner: Option<(usize, u8)>) -> bool {
+        if let Some(existing) = self.keys.get_mut(&key) {
+            if existing.is_none()
+                && let Some((group, class)) = owner
+            {
+                *existing = Some((group, class));
+                self.unattributed = self.unattributed.saturating_sub(1);
+                *self.by_group_class.entry((group, class)).or_insert(0) += 1;
+                *self.by_group.entry(group).or_insert(0) += 1;
+            }
+            return false;
+        }
+        self.keys.insert(key, owner);
+        match owner {
+            Some((group, class)) => {
+                *self.by_group_class.entry((group, class)).or_insert(0) += 1;
+                *self.by_group.entry(group).or_insert(0) += 1;
+            }
+            None => {
+                self.unattributed += 1;
+            }
+        }
+        true
+    }
+
+    /// Removes `key`, returning whether it was tracked as an active eviction demotion.
+    pub(in crate::scheduler) fn remove(&mut self, key: &Key) -> bool {
+        let Some(owner) = self.keys.remove(key) else {
+            return false;
+        };
+        match owner {
+            Some((group, class)) => {
+                if let Some(count) = self.by_group_class.get_mut(&(group, class)) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        self.by_group_class.remove(&(group, class));
+                    }
+                }
+                if let Some(count) = self.by_group.get_mut(&group) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        self.by_group.remove(&group);
+                    }
+                }
+            }
+            None => {
+                self.unattributed = self.unattributed.saturating_sub(1);
+            }
+        }
+        true
+    }
+
+    /// Whether `key` is currently tracked as an active eviction demotion.
+    #[inline]
+    pub(in crate::scheduler) fn contains(&self, key: &Key) -> bool {
+        self.keys.contains_key(key)
+    }
+
+    /// Number of currently tracked eviction-demote keys.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    pub(in crate::scheduler) fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// Whether any active eviction demotion may return room to worker group `group` in O(1).
+    #[inline]
+    pub(in crate::scheduler) fn has_group(&self, group: usize) -> bool {
+        self.unattributed > 0 || self.by_group.get(&group).copied().unwrap_or(0) > 0
+    }
+
+    /// Yields `(class, count)` for every context class with active eviction demotions on `group`.
+    pub(in crate::scheduler) fn group_class_counts(
+        &self,
+        group: usize,
+    ) -> impl Iterator<Item = (u8, usize)> + '_ {
+        self.by_group_class
+            .iter()
+            .filter(move |&(&(g, _), &count)| g == group && count > 0)
+            .map(|(&(_, class), &count)| (class, count))
+    }
+}
+
 /// Owns host-tier attachment, catalogue listing queues, host-tier store pacing, and host-tier
 /// loads.
 pub(in crate::scheduler) struct TierState {
@@ -162,7 +262,7 @@ pub(in crate::scheduler) struct TierState {
     /// Keys of granted reclaims whose block a host-tier store still copies.
     pub(in crate::scheduler) behind_stores: Vec<Key>,
     /// Keys whose host-tier store was triggered (or joined) by device eviction pressure.
-    pub(in crate::scheduler) eviction_demotes: HashSet<Key>,
+    pub(in crate::scheduler) eviction_demotes: EvictionDemotes,
     /// `List`s submitted in FIFO order.
     pub(in crate::scheduler) listing: VecDeque<Listing>,
     /// Whether the startup catalogue listing has been answered.
@@ -205,7 +305,7 @@ impl TierState {
             store_bytes_in_flight: HashMap::new(),
             store_copies: HashMap::new(),
             behind_stores: Vec::new(),
-            eviction_demotes: HashSet::new(),
+            eviction_demotes: EvictionDemotes::default(),
             listing: VecDeque::new(),
             catalogue_known: false,
             relist: false,
