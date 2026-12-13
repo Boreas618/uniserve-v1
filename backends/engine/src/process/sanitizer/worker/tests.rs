@@ -1462,7 +1462,7 @@ fn judge_in_predecessor_steps_builds_replays_releases_and_handles_errors() {
     let base_shape = |drafts: u32| ReplayShape {
         max_model_len: 512,
         prefill: Cow::Borrowed("prefill"),
-        decode: Cow::Borrowed("decode"),
+        decode: Cow::Borrowed(if drafts > 0 { "verify" } else { "decode" }),
         decode_rows: 4,
         drafts,
         max_prefill_chunk: 64,
@@ -1507,12 +1507,12 @@ fn judge_in_predecessor_steps_builds_replays_releases_and_handles_errors() {
         assert_eq!(derived.package.as_deref(), Some(&target_pkg));
         assert_eq!(*derived.builtins, target_builtins);
 
-        let own_shape = base_shape(own_drafts);
         let pred_shape = base_shape(pred_drafts);
         let pred_plan = CalibratedPlan::build(&batch, &pred_shape, page).expect("pred plan");
         let reference = synthetic_outputs(&pred_plan.full, vocab, 0.0);
         let expected_rows: usize = reference.scored_steps().iter().map(|s| s.rows).sum();
         assert!(expected_rows > 0);
+        let expected_decode_fn = if pred_drafts > 0 { "verify" } else { "decode" };
 
         let pred_cal = CalibrationBaseline {
             eps_nat_max: 0.02,
@@ -1538,7 +1538,7 @@ fn judge_in_predecessor_steps_builds_replays_releases_and_handles_errors() {
         let outcome = judge_in_steps(
             &mut events,
             41,
-            (&golden, &batch, &own_shape, page, own_drafts),
+            (&golden, &batch, &pred_shape, page, own_drafts),
             (
                 &speculation,
                 Some(&reference),
@@ -1552,6 +1552,16 @@ fn judge_in_predecessor_steps_builds_replays_releases_and_handles_errors() {
                 assert_eq!(options.num_draft_tokens, pred_drafts);
                 assert_eq!(options.package.as_deref(), Some(&target_pkg));
                 assert_eq!(plan.steps.len(), pred_plan.full.steps.len());
+                for bucket in plan.buckets.iter().filter(|b| b.is_decode()) {
+                    assert_eq!(bucket.function.as_ref(), expected_decode_fn);
+                }
+                for step in &plan.steps {
+                    if plan.buckets[step.bucket].is_decode() {
+                        for call in &step.columns.rows.calls {
+                            assert_eq!(call.function.as_ref(), expected_decode_fn);
+                        }
+                    }
+                }
                 Ok(42_u64)
             },
             |log, token, plan| {
@@ -1839,4 +1849,95 @@ fn isolated_sanitizer_context_retires_kept_accounting_guards_on_startup_unwind_w
         );
         assert!(platform::private::is_registered(serving_dev));
     });
+}
+
+/// Regression for cross-speculation succession (`drafts=3 -> own_drafts=0` and reverse):
+/// `resolve_predecessor_step_shape` must re-plan the deployment's runner under the predecessor's
+/// `drafts` so a plain target (`own_shape.decode == "decode"`) replays speculative predecessor
+/// steps under `"verify"` (executing verification and commit rollback) and a speculative target
+/// (`own_shape.decode == "verify"`) replays plain predecessor steps under `"decode"`.
+#[test]
+fn predecessor_step_shape_resolves_verify_for_speculative_and_decode_for_plain() {
+    use std::borrow::Cow;
+
+    use hlse::progress::{Drafting, Rule};
+
+    use super::super::published::Speculation;
+    use super::super::replay::{CalibratedPlan, ReplayBatch, ReplayKind, ReplayRow, ReplayShape};
+    use super::succession::{predecessor_replay_options, resolve_predecessor_step_shape};
+
+    let builtins = registry::tree_builtins().expect("built-in packages build");
+    let mut config = testkit::serving::launch().engine_config;
+    config.model.max_model_len = 512;
+    let golden = config.graph_options();
+
+    let batch = ReplayBatch {
+        seq: 1,
+        rows: vec![ReplayRow {
+            request_id: 1,
+            prefix_tokens: Vec::new(),
+            step_tokens: vec![1, 2, 3, 4],
+            followup_tokens: vec![5, 6, 7, 8],
+            seed: None,
+            kind: ReplayKind::Prefill,
+            has_multimodal: false,
+        }],
+    };
+
+    for (own_drafts, own_decode, pred_drafts, expected_decode) in [
+        (0_u32, "decode", 3_u32, "verify"),
+        (3_u32, "verify", 0_u32, "decode"),
+    ] {
+        let own_shape = ReplayShape {
+            max_model_len: 512,
+            prefill: Cow::Borrowed("prefill"),
+            decode: Cow::Borrowed(own_decode),
+            decode_rows: 4,
+            drafts: own_drafts,
+            max_prefill_chunk: 64,
+            vocabulary: 16,
+            expert_union: false,
+            serving_buckets: Vec::new(),
+        };
+        let speculation = Speculation {
+            drafts: pred_drafts,
+            rejection: Rule::Standard,
+            drafting: Drafting::Argmax,
+            acceptance_length: None,
+            drafter: None,
+        };
+        let replay_options = predecessor_replay_options(&golden, &speculation);
+        let step_shape = resolve_predecessor_step_shape(
+            &own_shape,
+            &config,
+            &replay_options,
+            &speculation,
+            Some((builtins, None)),
+        )
+        .expect("resolve predecessor step shape");
+
+        assert_eq!(step_shape.drafts, pred_drafts);
+        assert_eq!(step_shape.prefill.as_ref(), "prefill");
+        assert_eq!(step_shape.decode.as_ref(), expected_decode);
+
+        let plan = CalibratedPlan::build(&batch, &step_shape, 16).expect("calibrated plan");
+        let decode_buckets: Vec<_> = plan
+            .full
+            .buckets
+            .iter()
+            .filter(|bucket| bucket.is_decode())
+            .collect();
+        assert!(!decode_buckets.is_empty());
+        for bucket in decode_buckets {
+            assert_eq!(bucket.function.as_ref(), expected_decode);
+            assert_eq!(bucket.stride(), pred_drafts + 1);
+        }
+        for step in &plan.full.steps {
+            if plan.full.buckets[step.bucket].is_decode() {
+                for call in &step.columns.rows.calls {
+                    assert_eq!(call.function.as_ref(), expected_decode);
+                }
+            }
+        }
+    }
 }
