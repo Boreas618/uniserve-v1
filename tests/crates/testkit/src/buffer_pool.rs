@@ -40,7 +40,7 @@ use storage::queue::Lane;
 use storage::runtime::{self, Cause, Completion, GroupId, Open, Opened, Registers, Request};
 use storage::{Key, QueuePair, ServerSettings};
 use storage_server::buffer_pool::{
-    self, Allocate, BufferPool, ClientId, Input, Migrate, Move, Output, QueueId,
+    self, Allocate, BufferPool, ClientId, Input, Machine, Migrate, Move, Output, QueueId,
 };
 
 use crate::executor::FakeExecutor;
@@ -195,14 +195,23 @@ impl InProcessPool {
         // Server agrees it and stated in the response.
         let version = layout.agree(runtime::VERSIONS)?;
         let client = self.next_client;
-        let regions = self.pool.admit(client, layout)?;
+        let regions = match self.step_pool(Input::Admit {
+            client,
+            open: layout.clone(),
+        }) {
+            Some(Output::Admitted(res)) => res?,
+            other => unreachable!("Admit always responds with Admitted, got {other:?}"),
+        };
         self.next_client += 1;
 
         let made = self.queue_pairs(client, layout, executors);
         let (served, ends, registers) = match made {
             Ok(made) => made,
             Err(error) => {
-                self.pool.end(client);
+                let _ = self.step_pool(Input::Close {
+                    client,
+                    budget: usize::MAX,
+                });
                 return Err(format!("a queue pair cannot be made: {error}"));
             }
         };
@@ -268,13 +277,23 @@ impl InProcessPool {
         Ok((served, ends, registers))
     }
 
+    /// Drives the underlying `BufferPool` strictly through its verified [`Machine::take`] entry
+    /// and returns any synchronous control response queued by that step.
+    fn step_pool(&mut self, input: Input) -> Option<Output> {
+        Machine::take(&mut self.pool, input);
+        self.pool.next_response()
+    }
+
     /// Ends the session of `epoch` and drops its queue pairs, as the Storage Server does at its
     /// `Close` or when its engine is gone. Returns whether it was open.
     pub fn close(&mut self, epoch: u64) -> bool {
         let Some(client) = self.pool.session(epoch) else {
             return false;
         };
-        self.pool.end(client);
+        let _ = self.step_pool(Input::Close {
+            client,
+            budget: usize::MAX,
+        });
         self.queues.retain(|served| served.queue.0 != client);
         self.delayed.retain(|delayed| delayed.queue.0 != client);
         self.questions.retain(|(queue, _), _| queue.0 != client);
@@ -302,7 +321,14 @@ impl InProcessPool {
                 let completed = word.load(Ordering::Acquire);
                 if completed != *last {
                     *last = completed;
-                    self.pool.advance(served.queue.0, *group, completed);
+                    Machine::take(
+                        &mut self.pool,
+                        Input::Advance {
+                            client: served.queue.0,
+                            group: *group,
+                            completed,
+                        },
+                    );
                 }
             }
         }
@@ -336,11 +362,15 @@ impl InProcessPool {
             self.run(task);
         }
         while let Some(task) = self.pool.next_stopped() {
-            self.pool.ended(task, false);
+            let _ = self.step_pool(Input::Ended {
+                queue: task.0,
+                request: task.1,
+                ok: false,
+            });
         }
 
         // 4. The clock, and 5. the completions that are due.
-        self.pool.tick(runtime::monotonic_nanos());
+        let _ = self.step_pool(Input::Tick(runtime::monotonic_nanos()));
         while let Some((queue, pool_id, completion)) = self.pool.next_completion() {
             self.produced_from_pool(queue, pool_id, completion);
         }
@@ -421,7 +451,12 @@ impl InProcessPool {
                 finish_copy,
             },
         );
-        self.pool.take(queue, pool_id, request);
+        let _ = self.step_pool(Input::Request {
+            queue,
+            id: pool_id,
+            request,
+            budget: usize::MAX,
+        });
         if is_empty_grow {
             while let Some((c_queue, c_pool_id, completion)) = self.pool.next_completion() {
                 self.produced_from_pool(c_queue, c_pool_id, completion);
@@ -449,9 +484,7 @@ impl InProcessPool {
             },
             _ => return,
         };
-        if let Input::Reply(answer) = input {
-            self.pool.answered(answer);
-        }
+        let _ = self.step_pool(input);
     }
 
     /// An output the pool gave for a queue pair's allocator, stated to its scheduler under
@@ -495,7 +528,10 @@ impl InProcessPool {
         if let Some(work) = self.pool.import_work(task)
             && work.lender.endpoint.is_none()
         {
-            self.pool.give_back(work.lender.session, work.lender.owner);
+            let _ = self.step_pool(Input::GiveBack {
+                client: work.lender.session,
+                owner: work.lender.owner,
+            });
         }
         if ok {
             // A transfer's copies name no key; a prefetch's read nothing; a put's read its block.
@@ -511,10 +547,18 @@ impl InProcessPool {
                 } else {
                     0
                 };
-                self.pool.done(task, tokens);
+                let _ = self.step_pool(Input::Done {
+                    queue: task.0,
+                    request: task.1,
+                    tokens,
+                });
             }
         }
-        self.pool.ended(task, ok);
+        let _ = self.step_pool(Input::Ended {
+            queue: task.0,
+            request: task.1,
+            ok,
+        });
     }
 
     /// Resolves a `BufferPool` completion back to its original `(lane, engine_id)` via the queue's
@@ -703,7 +747,13 @@ impl InProcessPool {
     /// returns it, as another host's server does once its import ended
     /// (`StorageClient::give_back`). Returns whether such a lend stood.
     pub fn give_back(&mut self, session: ClientId, owner: runtime::OwnerId) -> bool {
-        self.pool.give_back(session, owner)
+        match self.step_pool(Input::GiveBack {
+            client: session,
+            owner,
+        }) {
+            Some(Output::Changed(changed)) => changed,
+            other => unreachable!("GiveBack always responds with Changed, got {other:?}"),
+        }
     }
 
     /// Every completion written into a completion queue, in the order written.
@@ -721,7 +771,15 @@ impl InProcessPool {
         run: &[(storage::protocol::Segment, u32)],
         by_epoch: Option<u64>,
     ) -> Result<(), String> {
-        self.pool.grant_segments(region, first, run, by_epoch)
+        match self.step_pool(Input::GrantSegments {
+            region,
+            first,
+            segments: run.to_vec(),
+            by_epoch,
+        }) {
+            Some(Output::Segment(result)) => result,
+            other => unreachable!("GrantSegments always responds with Segment, got {other:?}"),
+        }
     }
 
     /// The region number assigned to `name` (`kv-0`, `slots-0`, `buffers`, `host`, `latents`).
@@ -753,10 +811,16 @@ impl InProcessPool {
             .pool
             .session(epoch)
             .ok_or_else(|| format!("epoch {epoch} has no open session"))?;
-        self.pool.attach_host(client, attach)
+        match self.step_pool(Input::AttachHost {
+            client,
+            attach: attach.clone(),
+        }) {
+            Some(Output::HostAttached(result)) => result,
+            other => unreachable!("AttachHost always responds with HostAttached, got {other:?}"),
+        }
     }
 
-    /// Detaches host region `region` from open session `epoch` (`BufferPool::detach_host`).
+    /// Detaches host region `region` from open session `epoch` (`Input::DetachHost`).
     pub fn detach_host(&mut self, epoch: u64, region: &str) -> (bool, bool) {
         let Some(client) = self.pool.session(epoch) else {
             return (true, true);
@@ -764,7 +828,14 @@ impl InProcessPool {
         let Some(number) = self.pool.region_number(region) else {
             return (true, true);
         };
-        self.pool.detach_host(client, number)
+        match self.step_pool(Input::DetachHost {
+            client,
+            region: number,
+            budget: usize::MAX,
+        }) {
+            Some(Output::HostDetached { retired, unnamed }) => (retired, unnamed),
+            other => unreachable!("DetachHost always responds with HostDetached, got {other:?}"),
+        }
     }
 
     /// The blocks of the context classes held privately for requests: [`Self::held_blocks`]

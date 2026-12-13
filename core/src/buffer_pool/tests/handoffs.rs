@@ -5619,13 +5619,96 @@ impl MoveUnderImport {
     }
 }
 
-/// Builds a two-session pool with a lent block being moved by its prefill allocator while a
-/// decode session imports that block from its old place, stopping right before the prefill
-/// workers report the move finished.
-fn setup_move_under_import() -> (MoveUnderImport, crate::buffer_pool::Move) {
-    use crate::buffer_pool::ClientId;
+/// Opens a session with one KV arena (one page a block) and one slot region on `state`,
+/// returning its KV region number.
+fn open_move_under_import_session(
+    state: &mut MoveUnderImport,
+    client: crate::buffer_pool::ClientId,
+) -> u8 {
+    use crate::storage::{Open, Region as OpenRegion, VERSIONS};
+
+    let region =
+        |name: String, unit_bytes: u64, reserved: u32, units: u32, limit: u32| OpenRegion {
+            space: format!("{name}-space"),
+            name,
+            tier: Medium::Device,
+            unit_bytes,
+            part_bytes: unit_bytes,
+            reserved,
+            units,
+            limit,
+            segments: Vec::new(),
+            memory: String::new(),
+        };
+    let open = Open {
+        oldest: VERSIONS.oldest(),
+        newest: Some(VERSIONS.newest()),
+        epoch: u64::from(client),
+        trial: false,
+        regions: vec![
+            region(format!("kv-{client}"), PAGE, 0, 12, 12),
+            region(format!("slots-{client}"), 8, 1, 8, 9),
+        ],
+        classes: vec![Class {
+            units: 1,
+            host: None,
+            tensors: [0u8; 32],
+            encoding: [1u8; 32],
+            context: Some(Context::Appended { positions: 1 }),
+            pages: vec![(PAGE, PAGE)],
+        }],
+        trajectory: 0,
+        groups: vec![crate::storage::Group {
+            id: GroupId(0),
+            memory: format!("m{client}"),
+            slots: 1,
+            regions: vec![vec![0]],
+            receives: Vec::new(),
+            parts: vec![vec![("host".to_owned(), 0)]],
+        }],
+        schedulers: vec![vec![GroupId(0)]],
+    };
+    let kv = state
+        .pool
+        .admit(client, &open)
+        .expect("the session is admitted")[0]
+        .0;
+    state
+        .free
+        .insert(u32::from(kv), (1..=11u64).map(|page| page * PAGE).collect());
+    kv
+}
+
+/// Submits `request` on `queue`, answers allocator questions, and returns its request id and
+/// completion.
+fn ask_move_under_import(
+    state: &mut MoveUnderImport,
+    seq: &mut u64,
+    queue: QueueId,
+    request: Request,
+) -> (RequestId, Option<Completion>) {
+    *seq += 1;
+    let id = RequestId(*seq);
+    state.pool.take(queue, id, request);
+    let _ = state.answer();
+    let mut found = None;
+    while let Some((at, number, completion)) = state.pool.next_completion() {
+        if at == queue && number == id {
+            found = Some(completion);
+        }
+    }
+    (id, found)
+}
+
+/// Builds a pool whose prefill session (client 1, owner 1) has committed its first block,
+/// optionally lent it (`lend == true`), and started an arena move of that block's page, stopping
+/// right before the prefill workers report the move finished.
+fn setup_moving_prefill_block(
+    lend: bool,
+    follow_peer: Option<u64>,
+) -> (MoveUnderImport, crate::buffer_pool::Move, u8, u64) {
     use crate::machine::Machine;
-    use crate::storage::{Location, Open, Region as OpenRegion, TransportCode, VERSIONS};
+    use crate::storage::Location;
 
     let mut state = MoveUnderImport {
         pool: BufferPool::new((1_000_000, 1_000_000)),
@@ -5639,120 +5722,82 @@ fn setup_move_under_import() -> (MoveUnderImport, crate::buffer_pool::Move) {
         },
     };
     let mut seq = 0u64;
-
-    // Each session has a KV arena of its own (one page a block) and a slot region.
-    let open_session = |state: &mut MoveUnderImport, client: ClientId| {
-        let region =
-            |name: String, unit_bytes: u64, reserved: u32, units: u32, limit: u32| OpenRegion {
-                space: format!("{name}-space"),
-                name,
-                tier: Medium::Device,
-                unit_bytes,
-                part_bytes: unit_bytes,
-                reserved,
-                units,
-                limit,
-                segments: Vec::new(),
-                memory: String::new(),
-            };
-        let open = Open {
-            oldest: VERSIONS.oldest(),
-            newest: Some(VERSIONS.newest()),
-            epoch: u64::from(client),
-            trial: false,
-            regions: vec![
-                region(format!("kv-{client}"), PAGE, 0, 12, 12),
-                region(format!("slots-{client}"), 8, 1, 8, 9),
-            ],
-            classes: vec![Class {
-                units: 1,
-                host: None,
-                tensors: [0u8; 32],
-                encoding: [1u8; 32],
-                context: Some(Context::Appended { positions: 1 }),
-                pages: vec![(PAGE, PAGE)],
-            }],
-            trajectory: 0,
-            groups: vec![crate::storage::Group {
-                id: GroupId(0),
-                memory: format!("m{client}"),
-                slots: 1,
-                regions: vec![vec![0]],
-                receives: Vec::new(),
-                parts: vec![vec![("host".to_owned(), 0)]],
-            }],
-            schedulers: vec![vec![GroupId(0)]],
-        };
-        let kv = state
-            .pool
-            .admit(client, &open)
-            .expect("the session is admitted")[0]
-            .0;
-        state
-            .free
-            .insert(u32::from(kv), (1..=11u64).map(|page| page * PAGE).collect());
-        kv
-    };
-
-    let ask = |state: &mut MoveUnderImport,
-               seq: &mut u64,
-               queue: QueueId,
-               request: Request|
-     -> (RequestId, Option<Completion>) {
-        *seq += 1;
-        let id = RequestId(*seq);
-        state.pool.take(queue, id, request);
-        let _ = state.answer();
-        let mut found = None;
-        while let Some((at, number, completion)) = state.pool.next_completion() {
-            if at == queue && number == id {
-                found = Some(completion);
-            }
-        }
-        (id, found)
-    };
-
-    let kv1 = open_session(&mut state, 1);
-    let _kv2 = open_session(&mut state, 2);
+    let kv1 = open_move_under_import_session(&mut state, 1);
     let lender_queue: QueueId = (1, 0);
-    let importer_queue = state.importer_queue;
 
-    // The prefill session's owner 1 places and commits its first block, and lends it.
-    let attach = |owner: u64| Request::Attach {
-        owner: OwnerId(owner),
-        group: GroupId(0),
-    };
-    let (_, attached) = ask(&mut state, &mut seq, lender_queue, attach(1));
+    let (_, attached) = ask_move_under_import(
+        &mut state,
+        &mut seq,
+        lender_queue,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
     assert!(matches!(attached, Some(Completion::Attached { .. })));
-    let grow = Request::Grow {
-        group: GroupId(0),
-        stamp: 1,
-        items: vec![(OwnerId(1), vec![(KV, 1)])],
-    };
-    let (_, placed) = ask(&mut state, &mut seq, lender_queue, grow);
+
+    // Open cross-host streaming follow before commit when requested, mirroring live PD
+    // `BORROW_FOLLOW` -> `Commit` -> `FollowBatch` -> `Move`.
+    if let Some(peer) = follow_peer {
+        Machine::take(
+            &mut state.pool,
+            PoolInput::BorrowFollow {
+                peer,
+                client: 1,
+                owner: OwnerId(1),
+            },
+        );
+        let Some(PoolOutput::Borrowed(Some(initial))) = state.pool.next_response() else {
+            panic!("borrow_follow opens on running owner")
+        };
+        assert!(initial.1.is_empty());
+    }
+
+    let (_, placed) = ask_move_under_import(
+        &mut state,
+        &mut seq,
+        lender_queue,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(KV, 1)])],
+        },
+    );
     let Some(Completion::Place { blocks, .. }) = placed else {
         panic!("the step's page is placed: {placed:?}")
     };
     let old = blocks[0].2[0];
     assert_eq!(old.arena, u32::from(kv1));
     state.old = old;
-    let commit = Request::Commit {
-        owner: OwnerId(1),
-        class: KV,
-        at: 0,
-        key: key(7),
-        tokens: 1,
-        after: Vec::new(),
-    };
-    let (_, committed) = ask(&mut state, &mut seq, lender_queue, commit);
+
+    let (_, committed) = ask_move_under_import(
+        &mut state,
+        &mut seq,
+        lender_queue,
+        Request::Commit {
+            owner: OwnerId(1),
+            class: KV,
+            at: 0,
+            key: key(7),
+            tokens: 1,
+            after: Vec::new(),
+        },
+    );
     assert_eq!(committed, Some(Completion::Committed));
-    let lend = Request::Lend {
-        owner: OwnerId(1),
-        lease: 100_000,
-        after: Vec::new(),
-    };
-    let (_, lent) = ask(&mut state, &mut seq, lender_queue, lend);
-    assert_eq!(lent, Some(Completion::Done));
+
+    if lend {
+        let (_, lent) = ask_move_under_import(
+            &mut state,
+            &mut seq,
+            lender_queue,
+            Request::Lend {
+                owner: OwnerId(1),
+                lease: 100_000,
+                after: Vec::new(),
+            },
+        );
+        assert_eq!(lent, Some(Completion::Done));
+    }
 
     // The prefill group's batch 1 ends, and its allocator moves the block's page.
     state.pool.advance(1, GroupId(0), 1);
@@ -5771,9 +5816,31 @@ fn setup_move_under_import() -> (MoveUnderImport, crate::buffer_pool::Move) {
     assert!(moves.is_empty());
     assert_eq!((token.page(), token.to()), (old, Location::Page(new)));
 
+    (state, token, kv1, seq)
+}
+
+/// Builds a two-session pool with a lent block being moved by its prefill allocator while a
+/// decode session imports that block from its old place, stopping right before the prefill
+/// workers report the move finished.
+fn setup_move_under_import() -> (MoveUnderImport, crate::buffer_pool::Move) {
+    use crate::storage::TransportCode;
+
+    let (mut state, token, kv1, mut seq) = setup_moving_prefill_block(true, None);
+    let _kv2 = open_move_under_import_session(&mut state, 2);
+    let importer_queue = state.importer_queue;
+    let old = state.old;
+
     // The decode session imports the lent block while the page moves: the import's copy reads the
     // place the block states, the old one.
-    let (_, attached) = ask(&mut state, &mut seq, importer_queue, attach(2));
+    let (_, attached) = ask_move_under_import(
+        &mut state,
+        &mut seq,
+        importer_queue,
+        Request::Attach {
+            owner: OwnerId(2),
+            group: GroupId(0),
+        },
+    );
     assert!(matches!(attached, Some(Completion::Attached { .. })));
     let import = Request::Import {
         owner: OwnerId(2),
@@ -5783,7 +5850,7 @@ fn setup_move_under_import() -> (MoveUnderImport, crate::buffer_pool::Move) {
         transport: TransportCode(0),
         trace: 0,
     };
-    let (copy, started) = ask(&mut state, &mut seq, importer_queue, import);
+    let (copy, started) = ask_move_under_import(&mut state, &mut seq, importer_queue, import);
     assert_eq!(started, None);
     assert_eq!(state.pool.next_started(), Some((importer_queue, copy)));
     let work = state.pool.import_work((importer_queue, copy)).unwrap();
@@ -5977,5 +6044,113 @@ fn from_snapshot_refuses_two_held_ends_of_one_move() {
     assert!(
         err.contains("two ends of one move"),
         "expected duplicate held-end rejection, got: {err}"
+    );
+}
+
+/// A cross-host `Borrow` reads the lent block's pages over RDMA while the peer holds the borrow.
+/// Finishing a move of that block while the borrow stands must hold the move's end and keep the
+/// old place unfreed until `Input::ReleaseBorrows` ends the borrow.
+#[test]
+fn a_move_that_ends_while_a_cross_host_borrow_reads_its_block_frees_the_old_place_after_release() {
+    use crate::machine::Machine;
+
+    let (mut state, token, kv1, _) = setup_moving_prefill_block(true, None);
+    let peer = 501u64;
+    Machine::take(
+        &mut state.pool,
+        PoolInput::Borrow {
+            peer,
+            client: 1,
+            owner: OwnerId(1),
+        },
+    );
+    let Some(PoolOutput::Borrowed(Some((_, borrowed)))) = state.pool.next_response() else {
+        panic!("remote peer borrows the lent block")
+    };
+    let region = state.pool.region_name(kv1).to_owned();
+    assert_eq!(
+        borrowed,
+        vec![(KV, 0, vec![(region, state.old.offset, PAGE)])]
+    );
+
+    Machine::take(&mut state.pool, token.finished(true, vec![(GroupId(0), 1)]));
+    let (moves, freed) = state.answer();
+    assert!(moves.is_empty());
+    assert!(
+        !freed.contains(&state.old),
+        "the old place was freed while a cross-host borrow still read it"
+    );
+    assert!(
+        !state
+            .pool
+            .outstanding()
+            .iter()
+            .any(|output| matches!(output, PoolOutput::Move(_))),
+        "a held end's move gave its token out again while borrowed"
+    );
+
+    Machine::take(
+        &mut state.pool,
+        PoolInput::ReleaseBorrows {
+            peer,
+            lend: (1, OwnerId(1)),
+        },
+    );
+    assert_eq!(state.pool.next_response(), Some(PoolOutput::Changed(true)));
+    let (moves, freed) = state.answer();
+    assert!(moves.is_empty());
+    assert!(
+        freed.contains(&state.old),
+        "the old place must be freed once the cross-host borrow ends: {freed:?}"
+    );
+}
+
+/// A cross-host `BorrowFollow` (`PeerFollow`) appends each newly committed block to the peer's
+/// standing borrow before announcing `FollowBatch`. A move finishing while that borrow stands —
+/// and even after `Input::BorrowerGone` moves it into revocation — must keep the old place unfreed
+/// until `Input::Revoked` confirms all remote reads stopped.
+#[test]
+fn a_move_that_ends_while_a_cross_host_borrow_follow_reads_its_block_frees_after_revocation() {
+    use crate::machine::Machine;
+
+    let peer = 501u64;
+    let (mut state, token, _, _) = setup_moving_prefill_block(false, Some(peer));
+
+    Machine::take(&mut state.pool, token.finished(true, vec![(GroupId(0), 1)]));
+    let (moves, freed) = state.answer();
+    assert!(moves.is_empty());
+    assert!(
+        !freed.contains(&state.old),
+        "the old place was freed while a cross-host borrow_follow still read it"
+    );
+
+    // Disconnecting the peer moves the borrow to revocation: RDMA reads may still be in flight,
+    // so the old place must remain held.
+    Machine::take(&mut state.pool, PoolInput::BorrowerGone { peer });
+    let mut revocations = Vec::new();
+    while let Some(output) = state.pool.next_response() {
+        if let PoolOutput::Revoke(revoke) = output {
+            revocations.push(revoke);
+        }
+    }
+    assert_eq!(revocations.len(), 1);
+    let (moves, freed) = state.answer();
+    assert!(moves.is_empty());
+    assert!(
+        !freed.contains(&state.old),
+        "the old place was freed before borrow revocation completed"
+    );
+
+    // Once revocation completes, the held move end drains and frees the old place.
+    Machine::take(
+        &mut state.pool,
+        PoolInput::Revoked(revocations.pop().unwrap().revoked()),
+    );
+    assert_eq!(state.pool.next_response(), Some(PoolOutput::Changed(true)));
+    let (moves, freed) = state.answer();
+    assert!(moves.is_empty());
+    assert!(
+        freed.contains(&state.old),
+        "the old place must be freed once borrow revocation completes: {freed:?}"
     );
 }

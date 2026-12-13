@@ -4141,6 +4141,7 @@ pub open spec fn step_loan_budget(h_pre: PoolLedger, post: BufferPool) -> nat {
 /// **Invariant Bridge Theorem**: concrete `BufferPool::safe_inv` together with the ghost ledger
 /// coupling [`pool_track_inv`] implies `ledger::model::inv` and exact unit/quota correspondence
 /// with `topology.regions` and `store.blocks`.
+#[verifier::spinoff_prover]
 pub proof fn lemma_pool_inv_implies_ledger_inv(p: BufferPool, h: PoolLedger)
     requires
         p.safe_inv(),
@@ -4165,13 +4166,20 @@ pub proof fn lemma_pool_inv_implies_ledger_inv(p: BufferPool, h: PoolLedger)
                     #[trigger] m.quotas[q].drawn == 0
         }),
 {
+    // Hide the full `BufferPool::inv` quantifier suite except for extracting the region-count
+    // bound so Z3 does not cross-instantiate `blocks_runs_disjoint` against `ledger::model::inv`.
+    hide(BufferPool::inv);
+    assert(p.num_regions_spec() <= REGION_QUOTA_BOUND) by {
+        reveal(BufferPool::inv);
+    };
+    lemma_pool_units_facts(p);
     lemma_slots_abstraction_inv(h.slots, h.next);
     lemma_abstraction_of_facts(h.slots, h.next);
-    lemma_pool_units_facts(p);
     let m = pool_abstraction(h);
+    assert(h.slots.dom() =~= pool_units(p));
     assert(m.resources.dom() =~= pool_units(p));
 
-    assert forall|r: int, u: u32| 0 <= r < p.topology.regions@.len() implies {
+    assert forall|r: int, u: u32| 0 <= r < p.num_regions_spec() implies {
         let obj = unit_id(r as u8, u);
         &&& (m.resources.contains_key(obj) <==> #[trigger] region_unit_held(p, r, u))
         &&& (m.resources.contains_key(obj) ==> (
@@ -4187,9 +4195,12 @@ pub proof fn lemma_pool_inv_implies_ledger_inv(p: BufferPool, h: PoolLedger)
             assert(matches_shape(h.slots[obj], unit_shape(p, obj)));
             assert(h.slots[obj].region == r as u8);
         }
+        if region_unit_held(p, r, u) {
+            assert(pool_units(p).contains(obj));
+        }
     }
 
-    assert forall|q: QuotaId| p.topology.regions@.len() <= q < REGION_QUOTA_BOUND implies
+    assert forall|q: QuotaId| p.num_regions_spec() <= q < REGION_QUOTA_BOUND implies
         #[trigger] m.quotas[q].drawn == 0
     by {
         assert(slots_at(h.slots, q) =~= Set::<ObjectId>::empty()) by {
@@ -4198,7 +4209,7 @@ pub proof fn lemma_pool_inv_implies_ledger_inv(p: BufferPool, h: PoolLedger)
                     assert(h.slots.contains_key(obj));
                     assert(pool_units(p).contains(obj));
                     assert(matches_shape(h.slots[obj], unit_shape(p, obj)));
-                    assert((h.slots[obj].region as int) < p.topology.regions@.len());
+                    assert((h.slots[obj].region as int) < p.num_regions_spec());
                     assert(false);
                 }
             }

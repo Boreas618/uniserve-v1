@@ -544,7 +544,11 @@ fn admit(
         schedulers: vec![groups.iter().map(|group| group.id).collect()],
         groups,
     };
-    pool.admit(client, &open).map(|_| ())
+    Machine::take(pool, super::Input::Admit { client, open });
+    match pool.next_response() {
+        Some(super::Output::Admitted(result)) => result.map(|_| ()),
+        other => unreachable!("Admit always responds with Admitted, got {other:?}"),
+    }
 }
 
 impl Driver {
@@ -679,10 +683,13 @@ impl Driver {
         )?;
         // The target's slot rows grow from the rest of their space.
         if target_rows < shape.rows {
-            pool.grant(
-                2,
-                u64::from(1 + target_rows) * 8,
-                u64::from(shape.rows - target_rows) * 8,
+            Machine::take(
+                &mut pool,
+                super::Input::Grant {
+                    space: 2,
+                    offset: u64::from(1 + target_rows) * 8,
+                    bytes: u64::from(shape.rows - target_rows) * 8,
+                },
             );
         }
 
