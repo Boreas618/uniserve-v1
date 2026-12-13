@@ -1656,8 +1656,10 @@ impl Scheduler {
 }
 
 impl Scheduler {
-    /// Group `home` (by index) holds one owner fewer: the request left it.
-    pub(in crate::scheduler::serving) fn unhold(&mut self, home: Option<usize>) {
+    /// Decrements group `home`'s optimistic `held` owner count without signalling that the pool
+    /// freed a slot row (used when `Request::Attach` itself failed and never claimed a row in
+    /// `BufferPool`).
+    fn unwind_held(&mut self, home: Option<usize>) {
         if let Some(group) = home.and_then(|home| self.groups.get_mut(home)) {
             match group.held.checked_sub(1) {
                 Some(next) => group.held = next,
@@ -1673,6 +1675,13 @@ impl Scheduler {
                     );
                 }
             }
+        }
+    }
+
+    /// Group `home` (by index) holds one owner fewer: the request left it.
+    pub(in crate::scheduler::serving) fn unhold(&mut self, home: Option<usize>) {
+        if home.and_then(|home| self.groups.get(home)).is_some() {
+            self.unwind_held(home);
             self.slot_row_freed();
         }
     }
@@ -2706,19 +2715,20 @@ impl Scheduler {
                     );
                 }
                 ImportPhase::Following { .. } => {
-                    self.unhold(home);
+                    self.unwind_held(home);
                     self.finish_precopy_if_ready();
                 }
                 ImportPhase::Seed { .. } => {
-                    self.unhold(home);
+                    self.unwind_held(home);
                     self.advance_prefix_seed_after_attach_failure();
                 }
-                // The return is owed until the pool answered its import: it goes out again
-                // with the next row that comes free.
+                // The return is owed until the pool answered its import: unwind the optimistic
+                // `held` increment without pretending a pool slot row came free, and re-queue the
+                // lend to retry only when a real slot row frees or admission reopens.
                 ImportPhase::Returning {
                     then: AfterReturn::Detach(lend),
                 } => {
-                    self.unhold(home);
+                    self.unwind_held(home);
                     self.handoff.pending_returns.push_front(lend);
                 }
                 // The request's owner was refused with its return on the way: the request ends
@@ -2797,7 +2807,7 @@ impl Scheduler {
             );
             self.perform();
         } else {
-            self.unhold(home);
+            self.unwind_held(home);
         }
     }
 

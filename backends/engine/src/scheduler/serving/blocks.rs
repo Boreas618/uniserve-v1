@@ -1661,12 +1661,16 @@ impl Scheduler {
     }
 
     /// Launches transient zero-page `Attach` + `Import { tables: [] }` + `Detach` return cycles
-    /// for queued lends while any worker group has an open slot beyond `group_slot_demand`. A
-    /// return waits as every attach does: while its group's region holds rows past the backed
-    /// slots, and while every row is taken, the rows of this scheduler's own standing lends
-    /// included, which the pool frees only as those lends end. A transient owner the pool
-    /// attached nowhere would have its return refused.
+    /// for queued lends while session admission is open and any worker group has an open slot
+    /// beyond `group_slot_demand`. A return waits as every attach does: while session admission is
+    /// closed (`BufferPool::attach` refuses every `Attach` with `Cause::Request`), while its
+    /// group's region holds rows past the backed slots, and while every row is taken, the rows of
+    /// this scheduler's own standing lends included, which the pool frees only as those lends end.
+    /// A transient owner the pool attached nowhere would have its return refused.
     pub(in crate::scheduler) fn flush_pending_returns(&mut self) {
+        if self.control.is_admission_closed() {
+            return;
+        }
         while let Some(home) = (0..self.groups.len())
             .find(|&idx| self.group_slot_demand(idx) < self.groups[idx].open_slots())
         {

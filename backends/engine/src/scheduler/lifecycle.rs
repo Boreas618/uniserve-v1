@@ -116,6 +116,7 @@ impl Scheduler {
             self.take(grow.placed());
         }
         self.perform();
+        self.flush_pending_returns();
         self.admit();
     }
 
@@ -143,6 +144,10 @@ impl Scheduler {
             deadline,
             fallback: fallback_instant,
         });
+        // End waiting requests before closing session admission so any waiting continuation
+        // carrying a standing lend submits its zero-page return (`Attach` + `Import { tables: [] }`)
+        // on `Lane::Hot` strictly ahead of `Request::Admission { open: false }`.
+        self.end_waiting(cause);
         self.control.take(ControlInput::BeginDrain { shrink, lend });
         // Enforce `NoExpandDuringDrain` for shrinking, lending, or deadline-bounded drains while
         // permitting `complete: true` (`!shrink && !lend && deadline.is_none()`) drains to grow
@@ -163,7 +168,6 @@ impl Scheduler {
             self.fail(error);
             return;
         }
-        self.end_waiting(cause);
         self.end_bounds(None);
         self.abort_precopy();
         self.release_all_followers();
