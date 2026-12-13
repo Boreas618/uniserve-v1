@@ -339,6 +339,36 @@ impl Submission {
             }
         }
     }
+
+    /// Invokes `callback` once every leaf [`SubmissionState`] of this submission has settled
+    /// (whether succeeded, failed, or cancelled), without consuming `self` or requiring any caller
+    /// to poll [`Self::status`].
+    pub(crate) fn on_all_settled(&self, callback: impl FnOnce() + Send + 'static) {
+        let mut states = Vec::with_capacity(1 + self.peers.len());
+        self.collect_states(&mut states);
+        if states.is_empty() {
+            callback();
+            return;
+        }
+        type SettledCallback = Box<dyn FnOnce() + Send>;
+        let remaining = Arc::new(AtomicUsize::new(states.len()));
+        let slot: Arc<Mutex<Option<SettledCallback>>> =
+            Arc::new(Mutex::new(Some(Box::new(callback))));
+        for (state, _) in states {
+            let remaining = Arc::clone(&remaining);
+            let slot = Arc::clone(&slot);
+            let waker: Waker = Arc::new(move || {
+                if remaining.fetch_sub(1, Ordering::AcqRel) == 1
+                    && let Some(callback) = lock(&slot).take()
+                {
+                    callback();
+                }
+            });
+            if let Some(immediate) = state.completion.subscribe(waker) {
+                immediate();
+            }
+        }
+    }
 }
 
 /// Phase-2 or single-rank cold-graph installation action carried by [`crate::worker::Job::InstallCold`]

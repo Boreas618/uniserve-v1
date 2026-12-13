@@ -21,6 +21,7 @@
 //!   [`crate::ledger::model`] and [`crate::device::DeviceModel`].
 
 pub mod capture;
+pub mod collective;
 pub mod gate;
 pub mod lifecycle;
 #[cfg(verus_keep_ghost)]
@@ -30,6 +31,10 @@ pub use capture::{
     BucketId, CaptureAction, CaptureCoordinator, CaptureInput, CaptureOutput, ColdFinishDecision,
     ColdFinishKind, ColdInstallDecision, ColdQuery, ColdState, Generation, InstallDecision,
     OnDemandDecision, RunnerId, StashOutcome, WorkerKey,
+};
+pub use collective::{
+    CollectiveLease, CollectiveLeaseInput, CollectiveLeaseOutput, GpuId, Holder, HolderId,
+    HolderMode, OwnerId, StepLease,
 };
 pub use gate::{
     GateError, GateInput, GateOutput, GroupMode, GroupMutex, LockRank, ThreadLockInput,
@@ -619,6 +624,323 @@ mod tests {
         assert_eq!(
             step_pm(&mut cpm, RegionInput::Unmap { region: g1_reg }),
             RegionOutput::Granted { region: g1_reg }
+        );
+    }
+
+    fn drain_collective(m: &mut CollectiveLease) -> Vec<CollectiveLeaseOutput> {
+        let mut out = Vec::new();
+        while let Some(ev) = m.next() {
+            out.push(ev);
+        }
+        out
+    }
+
+    #[test]
+    fn collective_lease_disjoint_holders_start_exclusive_without_revocation() {
+        let mut m = CollectiveLease::new();
+        m.take(CollectiveLeaseInput::Register {
+            owner: 1,
+            holder: 10,
+            gpus: vec![3, 1, 0, 2, 1],
+        });
+        assert_eq!(
+            drain_collective(&mut m),
+            vec![CollectiveLeaseOutput::Registered {
+                owner: 1,
+                holder: 10,
+                exclusive: true,
+            }]
+        );
+        assert_eq!(m.holder_mode(10), Some(HolderMode::Exclusive));
+
+        m.take(CollectiveLeaseInput::Register {
+            owner: 2,
+            holder: 20,
+            gpus: vec![4, 5, 6, 7],
+        });
+        assert_eq!(
+            drain_collective(&mut m),
+            vec![CollectiveLeaseOutput::Registered {
+                owner: 2,
+                holder: 20,
+                exclusive: true,
+            }]
+        );
+        assert_eq!(m.holder_mode(10), Some(HolderMode::Exclusive));
+        assert_eq!(m.holder_mode(20), Some(HolderMode::Exclusive));
+    }
+
+    #[test]
+    fn collective_lease_overlap_revoke_yield_alternating_steps_and_repromotion() {
+        let mut m = CollectiveLease::new();
+        let all8: Vec<GpuId> = (0..8).collect();
+        m.take(CollectiveLeaseInput::Register {
+            owner: 1,
+            holder: 45,
+            gpus: all8.clone(),
+        });
+        assert_eq!(
+            drain_collective(&mut m),
+            vec![CollectiveLeaseOutput::Registered {
+                owner: 1,
+                holder: 45,
+                exclusive: true,
+            }]
+        );
+
+        // Epoch 46 registers on the same 8 GPUs -> revokes 45, registers 46 Contended.
+        m.take(CollectiveLeaseInput::Register {
+            owner: 2,
+            holder: 46,
+            gpus: all8,
+        });
+        assert_eq!(
+            drain_collective(&mut m),
+            vec![
+                CollectiveLeaseOutput::RevokeExclusive {
+                    owner: 1,
+                    holder: 45,
+                },
+                CollectiveLeaseOutput::Registered {
+                    owner: 2,
+                    holder: 46,
+                    exclusive: false,
+                },
+            ]
+        );
+        assert_eq!(m.holder_mode(45), Some(HolderMode::Revoking));
+        assert_eq!(m.holder_mode(46), Some(HolderMode::Contended));
+
+        // 46 cannot start a step while 45 is still Revoking.
+        m.take(CollectiveLeaseInput::AcquireStep {
+            owner: 2,
+            holder: 46,
+            seq: 1,
+        });
+        assert!(drain_collective(&mut m).is_empty());
+        assert!(m.active_steps().is_empty());
+        assert_eq!(m.waiting_steps().len(), 1);
+
+        // 45 yields -> 46 immediately receives StepGranted(seq=1).
+        m.take(CollectiveLeaseInput::Yielded {
+            owner: 1,
+            holder: 45,
+        });
+        assert_eq!(
+            drain_collective(&mut m),
+            vec![CollectiveLeaseOutput::StepGranted {
+                owner: 2,
+                holder: 46,
+                seq: 1,
+            }]
+        );
+        assert_eq!(m.active_steps().len(), 1);
+
+        // 45 queues while 46 is active; 46 releases -> 45 granted.
+        m.take(CollectiveLeaseInput::AcquireStep {
+            owner: 1,
+            holder: 45,
+            seq: 1,
+        });
+        assert!(drain_collective(&mut m).is_empty());
+        m.take(CollectiveLeaseInput::ReleaseStep {
+            owner: 2,
+            holder: 46,
+            seq: 1,
+        });
+        assert_eq!(
+            drain_collective(&mut m),
+            vec![CollectiveLeaseOutput::StepGranted {
+                owner: 1,
+                holder: 45,
+                seq: 1,
+            }]
+        );
+
+        // 45 unregisters -> 46 is idle and uncontended -> automatically promoted to Exclusive!
+        m.take(CollectiveLeaseInput::Unregister {
+            owner: 1,
+            holder: 45,
+        });
+        assert_eq!(
+            drain_collective(&mut m),
+            vec![CollectiveLeaseOutput::GrantExclusive {
+                owner: 2,
+                holder: 46,
+            }]
+        );
+        assert_eq!(m.holder_mode(46), Some(HolderMode::Exclusive));
+    }
+
+    #[test]
+    fn collective_lease_dp2_tp4_vs_tp8_parallel_disjoint_and_fair_fifo_non_starvation() {
+        let mut m = CollectiveLease::new();
+        m.take(CollectiveLeaseInput::Register {
+            owner: 1,
+            holder: 1,
+            gpus: vec![0, 1, 2, 3],
+        });
+        m.take(CollectiveLeaseInput::Register {
+            owner: 1,
+            holder: 2,
+            gpus: vec![4, 5, 6, 7],
+        });
+        m.take(CollectiveLeaseInput::Register {
+            owner: 2,
+            holder: 3,
+            gpus: vec![0, 1, 2, 3, 4, 5, 6, 7],
+        });
+        let _ = drain_collective(&mut m);
+        m.take(CollectiveLeaseInput::Yielded {
+            owner: 1,
+            holder: 1,
+        });
+        m.take(CollectiveLeaseInput::Yielded {
+            owner: 1,
+            holder: 2,
+        });
+        let _ = drain_collective(&mut m);
+
+        // Disjoint DP0 and DP1 run in parallel.
+        m.take(CollectiveLeaseInput::AcquireStep {
+            owner: 1,
+            holder: 1,
+            seq: 1,
+        });
+        m.take(CollectiveLeaseInput::AcquireStep {
+            owner: 1,
+            holder: 2,
+            seq: 1,
+        });
+        assert_eq!(drain_collective(&mut m).len(), 2);
+        assert_eq!(m.active_steps().len(), 2);
+
+        // TP8 waits behind DP0 + DP1.
+        m.take(CollectiveLeaseInput::AcquireStep {
+            owner: 2,
+            holder: 3,
+            seq: 1,
+        });
+        assert!(drain_collective(&mut m).is_empty());
+
+        // DP0 releases and immediately re-requests while DP1 is still active -> MUST NOT starve TP8!
+        m.take(CollectiveLeaseInput::ReleaseStep {
+            owner: 1,
+            holder: 1,
+            seq: 1,
+        });
+        assert!(drain_collective(&mut m).is_empty());
+        m.take(CollectiveLeaseInput::AcquireStep {
+            owner: 1,
+            holder: 1,
+            seq: 2,
+        });
+        assert!(
+            drain_collective(&mut m).is_empty(),
+            "DP0 must wait behind head-of-line TP8 reservation"
+        );
+
+        // DP1 releases -> TP8 is granted immediately!
+        m.take(CollectiveLeaseInput::ReleaseStep {
+            owner: 1,
+            holder: 2,
+            seq: 1,
+        });
+        assert_eq!(
+            drain_collective(&mut m),
+            vec![CollectiveLeaseOutput::StepGranted {
+                owner: 2,
+                holder: 3,
+                seq: 1,
+            }]
+        );
+    }
+
+    #[test]
+    fn collective_lease_three_way_partial_overlap_and_disconnect_cleanup() {
+        let mut m = CollectiveLease::new();
+        m.take(CollectiveLeaseInput::Register {
+            owner: 1,
+            holder: 1,
+            gpus: vec![0, 1],
+        });
+        m.take(CollectiveLeaseInput::Register {
+            owner: 2,
+            holder: 2,
+            gpus: vec![1, 2],
+        });
+        m.take(CollectiveLeaseInput::Register {
+            owner: 3,
+            holder: 3,
+            gpus: vec![2, 0],
+        });
+        let _ = drain_collective(&mut m);
+        m.take(CollectiveLeaseInput::Yielded {
+            owner: 1,
+            holder: 1,
+        });
+        let _ = drain_collective(&mut m);
+
+        // All three request steps -> strictly 1 active at a time.
+        m.take(CollectiveLeaseInput::AcquireStep {
+            owner: 1,
+            holder: 1,
+            seq: 1,
+        });
+        m.take(CollectiveLeaseInput::AcquireStep {
+            owner: 2,
+            holder: 2,
+            seq: 1,
+        });
+        m.take(CollectiveLeaseInput::AcquireStep {
+            owner: 3,
+            holder: 3,
+            seq: 1,
+        });
+        assert_eq!(
+            drain_collective(&mut m),
+            vec![CollectiveLeaseOutput::StepGranted {
+                owner: 1,
+                holder: 1,
+                seq: 1,
+            }]
+        );
+        assert_eq!(m.active_steps().len(), 1);
+        assert_eq!(m.waiting_steps().len(), 2);
+
+        // Owner 1 crashes (Disconnect) -> Owner 2 immediately receives StepGranted!
+        m.take(CollectiveLeaseInput::Disconnect { owner: 1 });
+        assert_eq!(
+            drain_collective(&mut m),
+            vec![CollectiveLeaseOutput::StepGranted {
+                owner: 2,
+                holder: 2,
+                seq: 1,
+            }]
+        );
+        assert_eq!(m.holder_mode(1), None);
+
+        // Owner 2 crashes -> Owner 3 immediately receives StepGranted, and upon release promotes Exclusive!
+        m.take(CollectiveLeaseInput::Disconnect { owner: 2 });
+        assert_eq!(
+            drain_collective(&mut m),
+            vec![CollectiveLeaseOutput::StepGranted {
+                owner: 3,
+                holder: 3,
+                seq: 1,
+            }]
+        );
+        m.take(CollectiveLeaseInput::ReleaseStep {
+            owner: 3,
+            holder: 3,
+            seq: 1,
+        });
+        assert_eq!(
+            drain_collective(&mut m),
+            vec![CollectiveLeaseOutput::GrantExclusive {
+                owner: 3,
+                holder: 3,
+            }]
         );
     }
 }

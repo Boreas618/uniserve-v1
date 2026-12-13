@@ -64,6 +64,7 @@ use crate::supervision::supervisor::{
 use crate::supervision::{EngineHello, Start};
 
 mod checkpoint;
+mod collective;
 mod leader;
 mod renewal;
 
@@ -1350,6 +1351,8 @@ pub(crate) struct LeaderService {
     next_member_exec: u64,
     /// Coordinated member-daemon exec or rollback awaiting member replies.
     member_exec: Option<MemberExecRound>,
+    /// Verus-verified cluster-wide GPU collective execution lease arbiter.
+    collective_arbiter: collective::CollectiveArbiter,
 }
 
 /// In-flight coordinated member-daemon exec or rollback round awaiting member replies.

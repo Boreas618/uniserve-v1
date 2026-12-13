@@ -59,6 +59,7 @@ pub(crate) fn serve_leader(start: LeaderStart, stop: &mut Stop) -> anyhow::Resul
             switchover: None,
             next_member_exec: 1,
             member_exec: None,
+            collective_arbiter: collective::CollectiveArbiter::default(),
         },
         stop,
     )
@@ -355,6 +356,22 @@ impl LeaderService {
                         "a connection that is no process link sent a report"
                     ),
                 },
+                Ok(Some(Upstream {
+                    kind: Some(upstream::Kind::CollectiveLease(request)),
+                })) => {
+                    let host = self.host.clone();
+                    let previous_host = self.previous_host.clone();
+                    let events = self.collective_arbiter.handle(connection, request, |h| {
+                        if h.is_empty() || previous_host.as_deref() == Some(h) {
+                            host.clone()
+                        } else {
+                            h.to_owned()
+                        }
+                    });
+                    if !self.deliver_collective_lease_events(connection, events) {
+                        return false;
+                    }
+                }
                 Ok(Some(_)) => {}
                 Ok(None) => return true,
                 Err(_) => return false,
@@ -425,12 +442,36 @@ impl LeaderService {
             .retain(|&(asker, _), _| asker != Requester::Connection(connection));
         self.held
             .retain(|held| held.asker != Requester::Connection(connection));
+        let lease_events = self.collective_arbiter.disconnect(connection);
+        self.deliver_collective_lease_events(connection, lease_events);
         self.local.supervisor.release(connection, engine);
         for member in &mut self.members {
             let _ = member.connection.deliver(&ToMember {
                 kind: Some(to_member::Kind::Released(Released { connection, engine })),
             });
         }
+    }
+
+    /// Delivers outbound GPU collective lease events to their target connections. Returns `false`
+    /// only when writing to `current_connection` itself failed so `serve_peer` closes it.
+    fn deliver_collective_lease_events(
+        &mut self,
+        current_connection: u64,
+        events: Vec<(u64, proto::process::CollectiveLeaseEvent)>,
+    ) -> bool {
+        let mut current_ok = true;
+        for (target, event) in events {
+            let frame = Downstream {
+                kind: Some(downstream::Kind::CollectiveLease(event)),
+            };
+            if let Some(peer) = self.peers.get_mut(&target)
+                && peer.connection.deliver(&frame).is_err()
+                && target == current_connection
+            {
+                current_ok = false;
+            }
+        }
+        current_ok
     }
 
     /// Reads the members' replies and exits, and fails what a lost member owed.

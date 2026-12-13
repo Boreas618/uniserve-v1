@@ -73,7 +73,65 @@ pub(crate) mod experts {
 
     use crate::error::{Error, Result};
     use crate::parallel::HostGroup;
+    use crate::process::control::collective_lease::{CollectiveLeaseHolder, StepLeaseGuard};
+    use crate::process::control::host::CancelSignal;
     use crate::runner::buckets::{Bucket, Buckets};
+
+    /// Cluster-wide GPU collective lease shared by all in-process members of one expert union.
+    ///
+    /// Union rank 0 acquires the step lease (`Exclusive` fast path with zero extra RTT, or
+    /// `Contended` `AcquireStep` RPC) and publishes one `Arc<StepLeaseGuard>` per step so every
+    /// member retains a reference across its own GPU execution (`land` / `observe`). The final
+    /// member to finish GPU execution drops the `StepLeaseGuard` automatically.
+    pub(crate) struct UnionLease {
+        holder: Arc<CollectiveLeaseHolder>,
+        cancel: Option<Arc<CancelSignal>>,
+        current: std::sync::Mutex<Option<(u64, Arc<StepLeaseGuard>, usize)>>,
+    }
+
+    impl UnionLease {
+        pub(crate) fn new(
+            holder: Arc<CollectiveLeaseHolder>,
+            cancel: Option<Arc<CancelSignal>>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                holder,
+                cancel,
+                current: std::sync::Mutex::new(None),
+            })
+        }
+
+        fn publish(&self, round: u64, guard: &Arc<StepLeaseGuard>, peer_count: usize) {
+            if peer_count == 0 {
+                return;
+            }
+            let mut slot = service::lock(&self.current);
+            *slot = Some((round, Arc::clone(guard), peer_count));
+        }
+
+        fn clear(&self) {
+            let mut slot = service::lock(&self.current);
+            *slot = None;
+        }
+
+        fn take_peer(&self, round: u64) -> Option<Arc<StepLeaseGuard>> {
+            let mut slot = service::lock(&self.current);
+            let (slot_round, guard, remaining) = slot.as_mut()?;
+            if *slot_round != round {
+                return None;
+            }
+            let cloned = Arc::clone(guard);
+            *remaining = remaining.saturating_sub(1);
+            if *remaining == 0 {
+                *slot = None;
+            }
+            Some(cloned)
+        }
+    }
+
+    /// Flag bit in `record[16..20]` indicating rank 0 acquired the `Exclusive` fast-path lease
+    /// (or no collective lease is attached) before `all_gather_fixed`.
+    const FLAG_LEASE_FAST: u32 = 1;
 
     /// What submits a join batch to the worker of every other member of the union.
     pub(crate) type JoinHook = Arc<dyn Fn(ScheduleOutput) -> Result<()> + Send + Sync>;
@@ -148,6 +206,10 @@ pub(crate) mod experts {
         /// The transport, once the members created it; owns its pinned C-ABI host-group link and
         /// retains an `Arc<HostGroup>` clone for as long as the transport or any view lease lives.
         transport: Option<Transport>,
+        /// Optional cluster-wide collective lease covering every GPU in this expert union.
+        collective_lease: Option<Arc<UnionLease>>,
+        /// Active step lease held from union agreement through GPU completion (`land` / `observe`).
+        active_lease: Option<Arc<StepLeaseGuard>>,
     }
 
     impl Member {
@@ -199,7 +261,20 @@ pub(crate) mod experts {
                 })?,
                 beside,
                 transport: None,
+                collective_lease: None,
+                active_lease: None,
             })
+        }
+
+        /// Binds the cluster-wide GPU collective lease shared by all members of this union.
+        pub(crate) fn set_collective_lease(&mut self, lease: Arc<UnionLease>) {
+            self.collective_lease = Some(lease);
+        }
+
+        /// Drops this member's handle to the current union step's collective lease once GPU
+        /// execution on this rank has completed (or failed).
+        pub(crate) fn release_step_lease(&mut self) {
+            self.active_lease = None;
         }
 
         /// Creates the transport with the transport module `kernels` loaded, collectively: every member
@@ -471,21 +546,54 @@ pub(crate) mod experts {
             parts: u32,
             kernels: u64,
         ) -> Result<Option<Agreed>> {
+            let round = self.round;
+            let mut fast_guard: Option<Arc<StepLeaseGuard>> = None;
+            let mut flags = 0u32;
+            if self.shape.rank == 0 {
+                match self.collective_lease.as_ref() {
+                    Some(lease) => {
+                        if let Some(guard) = lease.holder.try_acquire_fast() {
+                            let arc = Arc::new(guard);
+                            lease.publish(round, &arc, self.group.size().saturating_sub(1));
+                            fast_guard = Some(arc);
+                            flags |= FLAG_LEASE_FAST;
+                        }
+                    }
+                    None => {
+                        flags |= FLAG_LEASE_FAST;
+                    }
+                }
+            }
+
             let mut record = [0u8; RECORD];
             record[..4].copy_from_slice(&tokens.to_le_bytes());
             record[4..8].copy_from_slice(&parts.to_le_bytes());
             record[8..16].copy_from_slice(&kernels.to_le_bytes());
-            self.group.all_gather_fixed(&record, &mut self.records)?;
+            record[16..20].copy_from_slice(&flags.to_le_bytes());
+            if let Err(error) = self.group.all_gather_fixed(&record, &mut self.records) {
+                if self.shape.rank == 0
+                    && let Some(lease) = self.collective_lease.as_ref()
+                {
+                    lease.clear();
+                }
+                drop(fast_guard);
+                return Err(error);
+            }
 
             let mut entered: Vec<(u32, u32)> = Vec::with_capacity(self.group.size());
             let mut step_kernels = 0u64;
-            for record in self.records.as_chunks::<RECORD>().0 {
+            let mut rank0_flags = FLAG_LEASE_FAST;
+            for (idx, record) in self.records.as_chunks::<RECORD>().0.iter().enumerate() {
                 let rank_tokens = u32::from_le_bytes([record[0], record[1], record[2], record[3]]);
                 let rank_parts = u32::from_le_bytes([record[4], record[5], record[6], record[7]]);
                 let rank_kernels = u64::from_le_bytes([
                     record[8], record[9], record[10], record[11], record[12], record[13],
                     record[14], record[15],
                 ]);
+                if idx == 0 {
+                    rank0_flags =
+                        u32::from_le_bytes([record[16], record[17], record[18], record[19]]);
+                }
                 entered.push((rank_tokens, rank_parts));
                 if rank_tokens > 0 && rank_kernels > step_kernels {
                     step_kernels = rank_kernels;
@@ -493,6 +601,12 @@ pub(crate) mod experts {
             }
             let capacity = entered.iter().map(|(tokens, _)| *tokens).max().unwrap_or(0);
             if capacity > self.shape.max_tokens {
+                if self.shape.rank == 0
+                    && let Some(lease) = self.collective_lease.as_ref()
+                {
+                    lease.clear();
+                }
+                drop(fast_guard);
                 return Err(Error::Invariant(format!(
                     "expert step {} was agreed at {capacity} rows a member, and a member sends \
                      between one and {}",
@@ -500,11 +614,66 @@ pub(crate) mod experts {
                 )));
             }
 
-            let round = self.round;
             self.round += 1;
             if capacity == 0 {
+                if self.shape.rank == 0
+                    && let Some(lease) = self.collective_lease.as_ref()
+                {
+                    lease.clear();
+                }
+                drop(fast_guard);
                 return Ok(None);
             }
+
+            if let Some(lease) = self.collective_lease.as_ref() {
+                if rank0_flags & FLAG_LEASE_FAST != 0 {
+                    self.active_lease = if self.shape.rank == 0 {
+                        fast_guard
+                    } else {
+                        lease.take_peer(round)
+                    };
+                } else {
+                    let mut rank0_err: Option<String> = None;
+                    let mut status = 1u8;
+                    if self.shape.rank == 0 {
+                        match lease.holder.acquire_step(lease.cancel.as_deref()) {
+                            Ok(guard) => {
+                                let arc = Arc::new(guard);
+                                lease.publish(round, &arc, self.group.size().saturating_sub(1));
+                                fast_guard = Some(arc);
+                            }
+                            Err(error) => {
+                                status = 0u8;
+                                rank0_err = Some(format!("{error:#}"));
+                            }
+                        }
+                    }
+                    let mut statuses = vec![0u8; self.group.size()];
+                    if let Err(error) = self.group.all_gather_fixed(&[status], &mut statuses) {
+                        if self.shape.rank == 0 {
+                            lease.clear();
+                        }
+                        drop(fast_guard);
+                        return Err(error);
+                    }
+                    if statuses.first().copied().unwrap_or(0) == 0 {
+                        if self.shape.rank == 0 {
+                            lease.clear();
+                        }
+                        drop(fast_guard);
+                        let reason = rank0_err.unwrap_or_else(|| {
+                            "expert union rank 0 failed to acquire collective lease".to_owned()
+                        });
+                        return Err(Error::transport(reason));
+                    }
+                    self.active_lease = if self.shape.rank == 0 {
+                        fast_guard
+                    } else {
+                        lease.take_peer(round)
+                    };
+                }
+            }
+
             Ok(Some(Agreed {
                 round,
                 capacity,
@@ -515,8 +684,8 @@ pub(crate) mod experts {
     }
 
     /// The bytes one member states of a step it enters: its tokens (`u32`), the parts its bucket
-    /// asks for (`u32`), and its kernel generation (`u64`).
-    const RECORD: usize = 16;
+    /// asks for (`u32`), its kernel generation (`u64`), and step flags (`u32`).
+    const RECORD: usize = 20;
 
     /// The buckets a member of an expert union captures, from those its runner planned at their
     /// capacity classes (`planned`): each of them, a bucket the runner cuts into parts also whole,

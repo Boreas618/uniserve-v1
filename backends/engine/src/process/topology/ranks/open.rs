@@ -114,6 +114,45 @@ pub(crate) fn open_ranks_with(
             text.union.as_ref().map(|(group, ..)| Arc::clone(group))
         })
         .collect();
+    let union_lease = if !union_groups.is_empty()
+        && let Some(client) = crate::process::control::host::current_collective_lease()
+    {
+        let mut union_gpus: std::collections::BTreeSet<(String, u32)> =
+            std::collections::BTreeSet::new();
+        for rank in ranks.iter() {
+            let Loaded::Text(text) = &rank.loaded;
+            if text.union.is_some()
+                && let Some(device) = rank.model_runner.device()
+                && let Ok(ordinal) = u32::try_from(device.0)
+            {
+                let host = rank
+                    .model_runner
+                    .engine_config()
+                    .parallel
+                    .engine_host
+                    .clone();
+                union_gpus.insert((host, ordinal));
+            }
+        }
+        if union_gpus.len() >= 2 {
+            let gpus: Vec<(String, u32)> = union_gpus.into_iter().collect();
+            let holder = client.holder(gpus);
+            if let Some(first_union) = ranks.iter_mut().find(|rank| {
+                let Loaded::Text(text) = &rank.loaded;
+                text.union.is_some()
+            }) {
+                first_union.union_lease = Some(Arc::clone(&holder));
+            }
+            Some(crate::runner::step::plan::experts::UnionLease::new(
+                holder,
+                crate::process::control::host::current_cancel(),
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let specs: Vec<_> = regions
         .iter()
         .map(|region| {
@@ -128,7 +167,15 @@ pub(crate) fn open_ranks_with(
         &union_groups,
         |rank| rank.model_runner.rank(),
         |background, rank, spec, open_abort| {
-            open_rank(background, rank, spec, markers, store, open_abort)
+            open_rank(
+                background,
+                rank,
+                spec,
+                markers,
+                store,
+                union_lease.as_ref(),
+                open_abort,
+            )
         },
     ) {
         Ok(opened) => opened,
@@ -454,6 +501,7 @@ fn open_rank(
     region: Option<RankRegionSpec<'_>>,
     markers: Option<&Arc<crate::profiling::markers::Markers>>,
     store: &Arc<crate::stats::Store>,
+    union_lease: Option<&Arc<crate::runner::step::plan::experts::UnionLease>>,
     open_abort: &AtomicBool,
 ) -> Result<(Segments, Option<Segments>)> {
     let check_open_alive = || -> Result<()> {
@@ -509,7 +557,7 @@ fn open_rank(
     // slot for each, so a replay takes one without carving it from the rank's page-locked
     // reservation (`Graphs::new_with_markers`).
     let in_flight = model_runner.queue_depth()?;
-    let member = match &rank.union {
+    let mut member = match &rank.union {
         Some((group, targets, place, multiprocessors)) => model_runner.union_member(
             (device, *multiprocessors),
             rank.model.as_ref(),
@@ -518,6 +566,9 @@ fn open_rank(
         )?,
         None => None,
     };
+    if let (Some(member), Some(lease)) = (member.as_mut(), union_lease) {
+        member.set_collective_lease(Arc::clone(lease));
+    }
 
     let epoch = model_runner.epoch();
     let standing_by = model_runner.is_standby();
@@ -1284,6 +1335,7 @@ pub(crate) fn spawn(
         watermarks,
         workers,
         coupled_groups,
+        union_leases: _,
     } = spawn_workers(
         background,
         ranks,
@@ -1306,6 +1358,8 @@ pub(crate) struct SpawnedWorkers {
     pub(crate) watermarks: Vec<Arc<Watermark>>,
     pub(crate) workers: Vec<Arc<Worker>>,
     pub(crate) coupled_groups: Vec<std::collections::BTreeSet<GroupId>>,
+    pub(crate) union_leases:
+        Vec<Arc<crate::process::control::collective_lease::CollectiveLeaseHolder>>,
 }
 
 /// Spawns this process's workers and constructs each group's [`Watermark`] without issuing any
@@ -1487,10 +1541,15 @@ pub(crate) fn spawn_workers(
     } else {
         Vec::new()
     };
+    let union_leases: Vec<_> = ranks
+        .iter_mut()
+        .filter_map(|rank| rank.union_lease.take())
+        .collect();
     Ok(SpawnedWorkers {
         watermarks,
         workers,
         coupled_groups,
+        union_leases,
     })
 }
 
@@ -2112,6 +2171,7 @@ mod tests {
             watermarks,
             workers,
             coupled_groups,
+            union_leases: _,
         } = platform::background::run(platform::Admission::Immediate, |background| {
             spawn_workers(
                 background,

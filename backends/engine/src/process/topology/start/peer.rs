@@ -114,6 +114,7 @@ pub(super) fn start_peer(
             watermarks,
             workers,
             coupled_groups,
+            union_leases,
         } = spawn_workers(
             background,
             &mut ranks,
@@ -132,6 +133,15 @@ pub(super) fn start_peer(
         for coupled in coupled_groups {
             route.add_coupled_groups(coupled);
         }
+        for holder in union_leases {
+            route.add_extra_collective_lease(holder);
+        }
+        if let Some(cancel) = crate::process::control::host::current_cancel() {
+            route.set_cancel(cancel);
+        }
+        route.activate_collective_leases(
+            crate::process::control::host::current_cancel().as_deref(),
+        )?;
         let route = Arc::new(route);
 
         let streams: Vec<(&'static str, platform::Stream)> = ranks

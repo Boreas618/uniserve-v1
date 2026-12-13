@@ -187,7 +187,7 @@ pub(crate) fn claim(
             Some(downstream::Kind::Event(proto::process::Event {
                 kind: Some(proto::process::event::Kind::Command(command)),
             })) => filed.push(command),
-            Some(downstream::Kind::Event(_)) | None => {}
+            Some(downstream::Kind::Event(_) | downstream::Kind::CollectiveLease(_)) | None => {}
         }
     };
 
@@ -475,6 +475,7 @@ pub(crate) fn read_commands(
     connection: Connection,
     inbox: Sender<Input>,
     relay: Arc<crate::process::ingress::egress::Relay>,
+    collective_lease: Option<Arc<super::collective_lease::CollectiveLeaseClient>>,
 ) -> Result<JoinHandle<()>> {
     let closing = inbox.clone();
     read(
@@ -496,6 +497,12 @@ pub(crate) fn read_commands(
                     ))
                     .is_ok(),
             },
+            Some(downstream::Kind::CollectiveLease(event)) => {
+                if let Some(client) = &collective_lease {
+                    client.handle_event(event);
+                }
+                true
+            }
             // An exit names a group this process does not supervise, and this process sends no
             // request after its claim.
             Some(other) => {

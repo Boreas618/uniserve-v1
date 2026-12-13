@@ -328,6 +328,10 @@ pub(crate) struct LoadedRank {
     pub(crate) _context: Option<platform::PrimaryContext>,
     /// What the rank computes with.
     pub(crate) loaded: Loaded,
+    /// Shared cluster-wide GPU collective lease holder for an in-process expert union (stored once
+    /// on the union's first rank during `open_ranks_with` so `spawn_workers` passes it to `Route`).
+    pub(crate) union_lease:
+        Option<Arc<crate::process::control::collective_lease::CollectiveLeaseHolder>>,
 }
 
 impl LoadedRank {
@@ -2036,6 +2040,7 @@ fn load_rank(
                 kernels,
                 private,
                 _context,
+                union_lease: None,
                 loaded: Loaded::Text(Box::new(TextRank {
                     model,
                     units,
@@ -2083,6 +2088,7 @@ fn load_rank(
                 kernels: Arc::new(crate::modules::kernels::generation(FIRST_GENERATION)),
                 private: None,
                 _context: None,
+                union_lease: None,
                 loaded: Loaded::Text(Box::new(TextRank {
                     model: meta,
                     units,
@@ -2549,6 +2555,7 @@ fn load_rank(
         kernels,
         private,
         _context,
+        union_lease: None,
         loaded: Loaded::Text(Box::new(TextRank {
             model,
             units,
