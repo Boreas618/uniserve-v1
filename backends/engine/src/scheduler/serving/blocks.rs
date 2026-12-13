@@ -1338,7 +1338,8 @@ impl Scheduler {
             positions = ?(base, top),
             transport = %match wire_transport {
                 None => "local".to_owned(),
-                Some(wire) => format!("{wire:?}"),
+                Some(Some(wire)) => format!("{wire:?}"),
+                Some(None) => format!("unknown({})", transport.0),
             },
             realtime_ms = crate::profiling::markers::realtime() / 1_000_000,
             "a handoff's import starts"
