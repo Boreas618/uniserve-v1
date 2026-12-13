@@ -576,6 +576,11 @@ impl Thread {
                 _ => Ok(()),
             };
             if let Err(error) = reserve_result {
+                if let Job::Execute { batch, .. } = &job {
+                    let forward_step =
+                        (forwards(batch) || !batch.media.is_empty()).then_some(batch.id.0);
+                    self.abort_launch_step(forward_step);
+                }
                 drop(range);
                 tracing::warn!(device = ?self.device, %error, "a job's staging was not reserved");
                 self.queue.complete(submission, Err(error));
