@@ -288,6 +288,27 @@ impl Contexts {
         keys.iter().zip(vals.iter()).map(|(k, v)| (*k, v))
     }
 
+    /// Number of shared blocks currently tracked in `group` (`0` for an unknown group).
+    pub fn shared_block_count(&self, group: usize) -> usize {
+        self.shared.get(group).map_or(0, |map| map.keys().len())
+    }
+
+    /// Dense-index lookup of the shared-block entry at `index` in `group`.
+    ///
+    /// Because [`DenseMap::remove`] swaps the last entry into the removed index and inserts append
+    /// at the end, scanning backwards from `shared_block_count(group)` down to `0` across
+    /// incremental turns visits every pre-existing entry without cloning the map.
+    pub fn shared_block_at(
+        &self,
+        group: usize,
+        index: usize,
+    ) -> Option<(crate::key::Key, &Shared)> {
+        let map = self.shared.get(group)?;
+        let key = *map.keys().get(index)?;
+        let shared = map.vals().get(index)?;
+        Some((key, shared))
+    }
+
     /// O(1) lookup of the shared-block entry for `digest` in `group`.
     pub fn shared_entry(&self, group: usize, digest: &crate::key::Key) -> Option<&Shared> {
         self.shared.get(group).and_then(|map| map.get(digest))

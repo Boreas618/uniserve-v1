@@ -127,6 +127,11 @@ impl PublishTable {
         self.committing_keys.contains_key(key)
     }
 
+    /// Snapshot iterator over every key that currently has an unanswered `Commit` in flight.
+    pub(super) fn committing_keys(&self) -> impl Iterator<Item = Key> + '_ {
+        self.committing_keys.keys().copied()
+    }
+
     /// Whether `owner` has any unanswered commits in flight.
     pub(super) fn owner_has_pending(&self, owner: OwnerId) -> bool {
         self.by_owner.contains_key(&owner)
