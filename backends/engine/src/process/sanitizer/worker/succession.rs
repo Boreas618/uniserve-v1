@@ -1042,6 +1042,36 @@ where
     })
 }
 
+/// Derives the [`ReplayShape`] under which a target epoch replays its predecessor's speculative
+/// steps: resolves the `(prefill, decode)` model function names from the deployment's runner
+/// under `speculation.drafts` (e.g. `"verify"` when `drafts > 0` vs `"decode"` when `drafts == 0`)
+/// so speculative models actually execute verification & commit rollback instead of replaying
+/// `stride > 1` steps under a non-verifying `"decode"` function.
+pub(super) fn resolve_predecessor_step_shape(
+    own_shape: &ReplayShape,
+    config: &proto::config::EngineConfig,
+    replay_options: &proto::config::GraphOptions,
+    speculation: &Speculation,
+    loaded: Option<(&registry::Module, Option<&registry::Module>)>,
+) -> anyhow::Result<ReplayShape> {
+    let pred_buckets = crate::process::topology::ranks::graph_buckets_with_modules(
+        config,
+        &replay_options.cuda_graph,
+        speculation.drafts,
+        &replay_options.builtins,
+        replay_options.package.as_deref(),
+        loaded,
+    )?;
+    let (prefill, decode) = super::session::replay_step_functions(&pred_buckets);
+    Ok(ReplayShape {
+        drafts: speculation.drafts,
+        prefill,
+        decode,
+        serving_buckets: Vec::new(),
+        ..own_shape.clone()
+    })
+}
+
 impl Session<'_> {
     /// Judges this epoch against its predecessor's published reference when the predecessor
     /// speculated otherwise (`speculation`): the target's own model (`Session::golden`) replays
@@ -1077,8 +1107,20 @@ impl Session<'_> {
             .map_or(0, |own| own.drafts);
         let golden = self.golden.clone();
         let batch = self.plan.batch.clone();
-        let shape = self.shape.clone();
         let page = self.page;
+        let replay_options = predecessor_replay_options(&golden, &speculation);
+        let shape = resolve_predecessor_step_shape(
+            &self.shape,
+            self.ranks[0].model_runner.engine_config(),
+            &replay_options,
+            &speculation,
+            None,
+        )
+        .map_err(|error| {
+            Failure::clean(format!(
+                "planning epoch {predecessor}'s speculative step functions: {error:#}"
+            ))
+        })?;
 
         judge_in_steps(
             self,
