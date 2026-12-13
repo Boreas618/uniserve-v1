@@ -1941,3 +1941,414 @@ fn predecessor_step_shape_resolves_verify_for_speculative_and_decode_for_plain()
         }
     }
 }
+
+/// Regression for `#1088` (`h7`/`h5`): `with_quiescent_serving_devices` must wait for every
+/// prior job on overlapping serving workers, execute host-driven CUDA driver work (`cuLibraryLoadData`
+/// / `hlse_plan`) on the calling sanitizer thread while keeping all overlapping serving workers
+/// parked with zero `driver_gate` Side-A hold, and unconditionally wake parked serving workers on
+/// both `Ok` and `Err` returns so later serving batches resume promptly.
+#[test]
+fn quiescent_serving_window_parks_overlapping_workers_and_resumes_on_ok_and_error() {
+    platform::background::run(platform::Admission::Immediate, |background| {
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use platform::DeviceId;
+        use storage::runtime::GroupId;
+
+        use crate::executor::Route;
+        use crate::process::control::host::{
+            ActiveEpochs, CancelSignal, EpochContext, PrefixCompatibility,
+        };
+        use crate::process::control::sanitizer_slot::SanitizerSlotRegistry;
+        use crate::process::sanitizer::group::Peers;
+        use crate::worker::Watermark;
+
+        use self::idle_serving::spawn_worker;
+        use super::replay::with_quiescent_serving_devices;
+
+        let active_epochs = Arc::new(ActiveEpochs::default());
+        let slots = Arc::new(SanitizerSlotRegistry::default());
+        let mut ctx = EpochContext::default();
+        ctx.active_epochs = Some(Arc::clone(&active_epochs));
+        ctx.sanitizer_slots = Some(Arc::clone(&slots));
+
+        let group = GroupId(3);
+        let wm = Watermark::new(group, 2, Vec::new());
+        let w0 = spawn_worker(background, group, Arc::clone(&wm), 0, DeviceId(30));
+        let w1 = spawn_worker(background, group, Arc::clone(&wm), 1, DeviceId(31));
+        let route = Arc::new(
+            Route::new(vec![wm], vec![Arc::clone(&w0), Arc::clone(&w1)], Vec::new()).unwrap(),
+        );
+
+        let epoch_key = ("dep".to_owned(), 1_u64, 1_u64);
+        active_epochs.register(
+            epoch_key.clone(),
+            PrefixCompatibility::of(&testkit::serving::launch().engine_config),
+        );
+        active_epochs.publish_route(
+            &epoch_key,
+            &route,
+            None,
+            BTreeMap::from([(DeviceId(30), group), (DeviceId(31), group)]),
+            BTreeSet::new(),
+        );
+
+        let cancel = Arc::new(CancelSignal::default());
+        let peers = Peers::alone(Arc::clone(&cancel));
+        let devices = [DeviceId(30), DeviceId(31), DeviceId(32)];
+
+        // 1. Hold `w0` with an earlier serving job, launch the quiescent window, enqueue a later
+        //    serving job, and prove: (a) `work()` waits for the earlier job, (b) `work()` runs on
+        //    the sanitizer thread and can acquire `driver_gate::enter_driver_op`, (c) the later
+        //    serving job stays parked until `work()` exits, and (d) it runs immediately after.
+        let (earlier_began_tx, earlier_began_rx) = mpsc::channel::<()>();
+        let (release_earlier_tx, release_earlier_rx) = mpsc::channel::<()>();
+        let (work_began_tx, work_began_rx) = mpsc::channel::<()>();
+        let (release_work_tx, release_work_rx) = mpsc::channel::<()>();
+        let (later_ran_tx, later_ran_rx) = mpsc::channel::<()>();
+
+        let w0_earlier = Arc::clone(&w0);
+        let earlier_handle = std::thread::spawn(move || {
+            w0_earlier
+                .call("earlier serving step", move |_, _| {
+                    let _ = earlier_began_tx.send(());
+                    let _ = release_earlier_rx.recv();
+                    Ok(())
+                })
+                .expect("earlier serving job completes");
+        });
+        earlier_began_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("earlier job started");
+
+        let sanitizer_ctx = ctx.clone();
+        let sanitizer_peers = Peers::alone(Arc::clone(&cancel));
+        let sanitizer_handle = std::thread::spawn(move || {
+            platform::background::run(platform::Admission::Immediate, |bg| {
+                let _entered = sanitizer_ctx.enter();
+                let calling_thread = std::thread::current().id();
+                with_quiescent_serving_devices(&devices, &sanitizer_peers, move || {
+                    assert_eq!(
+                        std::thread::current().id(),
+                        calling_thread,
+                        "quiescent host op must run on the calling sanitizer thread"
+                    );
+                    // Acquiring Side B of `driver_gate` (as `cuLibraryLoadData` does) must succeed
+                    // cleanly because the quiescent slot holds zero `StepHold` / Side-A locks.
+                    let _gate = platform::driver_gate::enter_driver_op(bg, "test_quiescent_load");
+                    let _ = work_began_tx.send(());
+                    let _ = release_work_rx.recv();
+                    Ok(123_u64)
+                })
+            })
+        });
+
+        // While the earlier serving job is still running, the quiescent window cannot start.
+        assert!(
+            work_began_rx
+                .recv_timeout(Duration::from_millis(50))
+                .is_err(),
+            "quiescent window must wait for overlapping serving workers to finish prior work"
+        );
+        release_earlier_tx.send(()).unwrap();
+        earlier_handle.join().unwrap();
+
+        work_began_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("quiescent window must start once overlapping workers reach the slot");
+
+        // Enqueue a later serving job on `w0`: it must remain parked while `work()` is active.
+        let w0_later = Arc::clone(&w0);
+        let later_handle = std::thread::spawn(move || {
+            w0_later
+                .call("later serving step", move |_, _| {
+                    let _ = later_ran_tx.send(());
+                    Ok(())
+                })
+                .expect("later serving job completes after quiesce");
+        });
+        assert!(
+            later_ran_rx
+                .recv_timeout(Duration::from_millis(50))
+                .is_err(),
+            "overlapping serving worker must stay parked until quiescent work completes"
+        );
+
+        release_work_tx.send(()).unwrap();
+        assert_eq!(
+            sanitizer_handle
+                .join()
+                .unwrap()
+                .expect("quiescent window succeeds"),
+            123
+        );
+        later_ran_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("serving worker must resume promptly after quiescent window ends");
+        later_handle.join().unwrap();
+
+        // 2. When `work()` returns `Err`, parked workers must still wake and resume serving.
+        let _entered = ctx.enter();
+        let err = with_quiescent_serving_devices(&devices, &peers, || -> anyhow::Result<()> {
+            anyhow::bail!("injected module load failure");
+        })
+        .expect_err("work error must propagate");
+        assert!(err.to_string().contains("injected module load failure"));
+
+        let (post_err_tx, post_err_rx) = mpsc::channel::<()>();
+        w1.call("post-error serving step", move |_, _| {
+            let _ = post_err_tx.send(());
+            Ok(())
+        })
+        .expect("worker must remain usable after quiescent window error");
+        post_err_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("post-error serving step ran promptly");
+
+        active_epochs.clear_route(&epoch_key);
+    });
+}
+
+/// Regression for `#1088` (`h7`/`h5` dual-host): across a scheduler host and a peer host spanning
+/// one multi-host serving group (`Route` + `Remote` + `Upstream`) and one multi-host sanitizer
+/// (`Peers::leader` + `Peers::member`), `with_quiescent_serving_devices` must park BOTH hosts'
+/// overlapping serving workers before EITHER host executes `work()` and must hold BOTH hosts'
+/// serving workers parked until BOTH hosts finish `work()`.
+#[test]
+fn quiescent_serving_window_coordinates_cross_host_scheduler_and_peer_serving_workers() {
+    platform::background::run(platform::Admission::Immediate, |background| {
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        use platform::DeviceId;
+        use service::{Endpoint, Listener};
+        use storage::runtime::GroupId;
+
+        use crate::executor::Route;
+        use crate::executor::peers::{Liveness, Remote, accept, register};
+        use crate::executor::upstream::Upstream;
+        use crate::process::control::host::{
+            ActiveEpochs, CancelSignal, EpochContext, PrefixCompatibility,
+        };
+        use crate::process::control::sanitizer_slot::SanitizerSlotRegistry;
+        use crate::process::sanitizer::group::{Leader, Lost, Member, Peers};
+        use crate::process::sanitizer::progress::Progress;
+        use crate::worker::Watermark;
+
+        use self::idle_serving::spawn_worker;
+        use super::replay::with_quiescent_serving_devices;
+
+        const LONG: Duration = Duration::from_secs(20);
+        let group = GroupId(9);
+        let (sched_dev, peer_dev) = (DeviceId(50), DeviceId(51));
+
+        // Peer host context + serving worker driven by scheduler host's Route.
+        let peer_epochs = Arc::new(ActiveEpochs::default());
+        let mut peer_ctx = EpochContext::default();
+        peer_ctx.active_epochs = Some(Arc::clone(&peer_epochs));
+        peer_ctx.sanitizer_slots = Some(Arc::new(SanitizerSlotRegistry::default()));
+
+        let peer_wm = Watermark::new(group, 1, Vec::new());
+        let peer_worker = spawn_worker(background, group, Arc::clone(&peer_wm), 0, peer_dev);
+        let peer_route = Arc::new(
+            Route::new(vec![peer_wm], vec![Arc::clone(&peer_worker)], Vec::new()).unwrap(),
+        );
+
+        let listener = Listener::bind(&Endpoint::Tcp {
+            host: "127.0.0.1".into(),
+            port: 0,
+        })
+        .expect("scheduler listens");
+        let address = listener.endpoint().to_string();
+        let peer_serve_handle = {
+            let peer_ctx = peer_ctx.clone();
+            let peer_route = Arc::clone(&peer_route);
+            std::thread::spawn(move || {
+                let _entered = peer_ctx.enter();
+                let channel = register(&address, 1, 88, LONG).expect("peer registers");
+                Upstream::serve_jobs(channel, peer_route, Liveness::new(Arc::new(|| {})))
+                    .expect("peer serves")
+            })
+        };
+        let (_, channel) = accept(&listener, 1, 88, LONG)
+            .expect("scheduler accepts")
+            .pop()
+            .expect("one peer");
+        let upstream = peer_serve_handle.join().expect("peer serve thread");
+        let remote = Remote::spawn(1, channel, Liveness::new(Arc::new(|| {}))).expect("remote");
+
+        // Scheduler host context + serving route spanning both hosts.
+        let sched_epochs = Arc::new(ActiveEpochs::default());
+        let mut sched_ctx = EpochContext::default();
+        sched_ctx.active_epochs = Some(Arc::clone(&sched_epochs));
+        sched_ctx.sanitizer_slots = Some(Arc::new(SanitizerSlotRegistry::default()));
+        let sched_entered = sched_ctx.enter();
+        let sched_wm = Watermark::new(group, 2, Vec::new());
+        let sched_worker = spawn_worker(background, group, Arc::clone(&sched_wm), 0, sched_dev);
+        let sched_route = Arc::new(
+            Route::new(
+                vec![sched_wm],
+                vec![Arc::clone(&sched_worker)],
+                vec![(vec![group], Arc::clone(&remote))],
+            )
+            .expect("scheduler route"),
+        );
+        sched_route.serve_peer_slot_asks();
+        drop(sched_entered);
+
+        let sched_epoch = ("dep".to_owned(), 1_u64, 10_u64);
+        let peer_epoch = ("dep".to_owned(), 1_u64, 11_u64);
+        sched_epochs.register(
+            sched_epoch.clone(),
+            PrefixCompatibility::of(&testkit::serving::launch().engine_config),
+        );
+        sched_epochs.publish_route(
+            &sched_epoch,
+            &sched_route,
+            None,
+            BTreeMap::from([(sched_dev, group)]),
+            BTreeSet::from([group]),
+        );
+        peer_epochs.register(
+            peer_epoch.clone(),
+            PrefixCompatibility::of(&testkit::serving::launch().engine_config),
+        );
+        peer_epochs.publish_route(
+            &peer_epoch,
+            &peer_route,
+            Some(sched_epoch.2),
+            BTreeMap::from([(peer_dev, group)]),
+            BTreeSet::new(),
+        );
+
+        // Multi-host sanitizer Peers (leader on scheduler host, member on peer host).
+        let san_listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("sanitizer leader listens");
+        let san_endpoint = san_listener
+            .local_addr()
+            .expect("sanitizer leader local_addr")
+            .to_string();
+        let deadline = Instant::now() + LONG;
+        let cancel_leader = Arc::new(CancelSignal::default());
+        let cancel_member = Arc::new(CancelSignal::default());
+        let lost_leader: Lost = Arc::new(|_| {});
+        let lost_member: Lost = Arc::new(|_| {});
+        let progress = Arc::new(Progress::default());
+
+        let accept_thread = {
+            let lost = Arc::clone(&lost_leader);
+            let cancel = Arc::clone(&cancel_leader);
+            std::thread::spawn(move || {
+                Leader::accept(&san_listener, (1, 99), deadline, &lost, &cancel)
+                    .expect("sanitizer leader accepts")
+            })
+        };
+        let (member, _requests) = Member::connect(
+            &san_endpoint,
+            (99, 1, "peer-host"),
+            deadline,
+            &progress,
+            &lost_member,
+            &cancel_member,
+        )
+        .expect("sanitizer member connects");
+        let leader = Arc::new(accept_thread.join().unwrap());
+        let leader_peers = Peers::leader(Arc::clone(&leader), Arc::clone(&cancel_leader));
+        let member_peers = Peers::member(member, Arc::clone(&cancel_member));
+
+        // Hold the peer host's serving worker with an earlier job: NEITHER host's quiescent work
+        // may begin until the peer host's serving worker finishes its prior work and parks.
+        let (peer_busy_tx, peer_busy_rx) = mpsc::channel::<()>();
+        let (release_peer_busy_tx, release_peer_busy_rx) = mpsc::channel::<()>();
+        let peer_worker_busy = Arc::clone(&peer_worker);
+        let peer_busy_handle = std::thread::spawn(move || {
+            peer_worker_busy
+                .call("peer earlier collective", move |_, _| {
+                    let _ = peer_busy_tx.send(());
+                    let _ = release_peer_busy_rx.recv();
+                    Ok(())
+                })
+                .expect("peer earlier job completes");
+        });
+        peer_busy_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("peer serving worker became busy");
+
+        let (leader_work_began_tx, leader_work_began_rx) = mpsc::channel::<()>();
+        let (member_work_began_tx, member_work_began_rx) = mpsc::channel::<()>();
+        let (release_member_work_tx, release_member_work_rx) = mpsc::channel::<()>();
+        let (sched_later_ran_tx, sched_later_ran_rx) = mpsc::channel::<()>();
+
+        let leader_thread = {
+            let ctx = sched_ctx.clone();
+            std::thread::spawn(move || {
+                let _entered = ctx.enter();
+                with_quiescent_serving_devices(&[sched_dev], &leader_peers, move || {
+                    let _ = leader_work_began_tx.send(());
+                    Ok("leader-ok")
+                })
+            })
+        };
+        let member_thread = {
+            let ctx = peer_ctx.clone();
+            std::thread::spawn(move || {
+                let _entered = ctx.enter();
+                with_quiescent_serving_devices(&[peer_dev], &member_peers, move || {
+                    let _ = member_work_began_tx.send(());
+                    let _ = release_member_work_rx.recv();
+                    Ok("member-ok")
+                })
+            })
+        };
+
+        assert!(
+            leader_work_began_rx
+                .recv_timeout(Duration::from_millis(50))
+                .is_err(),
+            "leader host must not start cuLibraryLoadData/hlse_plan while peer host serving is active"
+        );
+        release_peer_busy_tx.send(()).unwrap();
+        peer_busy_handle.join().unwrap();
+
+        leader_work_began_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("leader entered quiescent work once both hosts parked");
+        member_work_began_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("member entered quiescent work once both hosts parked");
+
+        // Leader finishes `work()` immediately while member is still inside `work()`: scheduler
+        // host's serving worker must remain parked until member finishes `work()` too!
+        let sched_worker_later = Arc::clone(&sched_worker);
+        let sched_later_handle = std::thread::spawn(move || {
+            sched_worker_later
+                .call("scheduler later collective", move |_, _| {
+                    let _ = sched_later_ran_tx.send(());
+                    Ok(())
+                })
+                .expect("scheduler later job completes");
+        });
+        assert!(
+            sched_later_ran_rx
+                .recv_timeout(Duration::from_millis(50))
+                .is_err(),
+            "scheduler host must not resume serving while peer host is still in quiescent work"
+        );
+
+        release_member_work_tx.send(()).unwrap();
+        assert_eq!(leader_thread.join().unwrap().unwrap(), "leader-ok");
+        assert_eq!(member_thread.join().unwrap().unwrap(), "member-ok");
+        sched_later_ran_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("scheduler serving worker resumed once both hosts completed quiescent work");
+        sched_later_handle.join().unwrap();
+
+        sched_epochs.clear_route(&sched_epoch);
+        peer_epochs.clear_route(&peer_epoch);
+        remote.close();
+        upstream.close();
+    });
+}

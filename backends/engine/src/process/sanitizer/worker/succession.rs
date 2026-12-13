@@ -1095,7 +1095,6 @@ impl Session<'_> {
         (tolerance, read_ms): (f64, u64),
         peers: &Peers,
     ) -> std::result::Result<Succession, Failure> {
-        let cancel = peers.cancel_signal();
         let sources = Arc::new(
             crate::modules::sources(&self.golden.builtins, self.golden.package.as_deref(), None)
                 .map_err(|error| Failure::clean(format!("reading kernel sources: {error}")))?,
@@ -1143,7 +1142,7 @@ impl Session<'_> {
                     &session.compiler,
                     (&plan.buckets, required_pages),
                     (PREDECESSOR_STEPS, &sources, replay_options),
-                    cancel,
+                    peers,
                 )
             },
             |session, candidates: &mut Vec<super::candidate::Candidate>, plan| {

@@ -4,11 +4,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
-use platform::Background;
 use platform::driver_gate::GroupMode;
+use platform::{Background, DeviceId};
 use proto::config::GraphOptions;
 
 use crate::package::PackageModel;
@@ -30,7 +30,7 @@ use super::memory::{
     SANITIZER_UNIT, reserve_outside, sanitizer_cache_config, sanitizer_comparison,
     settle_sanitizer_outside, vmm_granularity,
 };
-use super::modules::compile_and_load;
+use super::modules::compile_and_load_quiescent;
 use super::rank::{GoldenRank, collect_rank_results, reserve_staging, reset_region, spawn_rank};
 use super::replay::{StepSync, StepSyncGuard};
 
@@ -151,87 +151,148 @@ type RankCompared = std::result::Result<(usize, f64, Option<String>), String>;
 type CandidateReplacement<M, R, G> = (M, R, Option<G>, Vec<(weights::WeightKey, bool)>);
 
 /// Compiles and loads replaced kernel modules across all ranks when model options and module graph
-/// structure did not change.
+/// structure did not change, routing uncached `cuLibraryLoadData` through a single cluster-wide
+/// quiescent serving window.
 pub(super) fn build_replaced_candidates(
     background: &Background,
     ranks: &mut [GoldenRank],
     compiler: &Arc<crate::modules::kernels::Compiler>,
     generation: u64,
     sources: &Arc<ops::compute::Sources>,
-    cancel: &CancelSignal,
+    peers: &Peers,
 ) -> std::result::Result<Vec<Candidate>, Failure> {
+    let cancel = peers.cancel_signal();
     if cancel.is_cancelled() {
         return Err(Failure::cancelled(
             "sanitizer cancelled before building candidate",
         ));
     }
-    let outcomes = std::thread::scope(|scope| {
+
+    let mut golden_keys_per_rank = Vec::with_capacity(ranks.len());
+    let mut next_per_rank = Vec::with_capacity(ranks.len());
+    let mut replaced_per_rank = Vec::with_capacity(ranks.len());
+    let mut missing_per_rank = Vec::with_capacity(ranks.len());
+    let mut devices = Vec::with_capacity(ranks.len());
+    for rank in ranks.iter() {
+        rank.watch.phase("compiling and loading replaced modules");
+        let golden_keys = crate::modules::kernels::module_keys(&rank.keys)
+            .map_err(|error| Failure::clean(format!("reading GoldenRef keys: {error:#}")))?;
+        let next = rank
+            .kernels
+            .next(generation)
+            .with_sources(Arc::clone(sources));
+        let replaced = next
+            .replaced(&golden_keys)
+            .map_err(|error| Failure::clean(format!("keying candidate modules: {error}")))?;
+        let missing: BTreeSet<builder::Key> = replaced
+            .values()
+            .filter(|key| rank.kernels.module(key).is_none())
+            .cloned()
+            .collect();
+        golden_keys_per_rank.push(golden_keys);
+        next_per_rank.push(next);
+        replaced_per_rank.push(replaced);
+        missing_per_rank.push(missing);
+        devices.push(rank.device);
+    }
+
+    let loaded_per_rank = compile_and_load_quiescent(
+        background,
+        compiler,
+        &devices,
+        &missing_per_rank,
+        peers,
+        "replaced candidate modules",
+    )?;
+    if cancel.is_cancelled() {
+        return Err(Failure::cancelled(
+            "sanitizer cancelled after compiling candidate modules",
+        ));
+    }
+
+    let mut candidates = Vec::with_capacity(ranks.len());
+    for ((((rank, golden_keys), next), replaced), loaded) in ranks
+        .iter()
+        .zip(golden_keys_per_rank)
+        .zip(next_per_rank)
+        .zip(replaced_per_rank)
+        .zip(loaded_per_rank)
+    {
+        let _ =
+            settle_sanitizer_outside(rank.client.as_deref(), rank.device, "load_replaced_modules")
+                .map_err(|error| Failure::clean(format!("{error:#}")))?;
+        let launched =
+            crate::process::updates::generation::sourced_modules(&golden_keys, &replaced);
+        let superseded: Vec<&builder::Key> = golden_keys.difference(&launched).collect();
+        let kernels = Arc::new(
+            next.without_modules(superseded.iter().copied())
+                .with_modules(loaded),
+        );
+        let kernel_entries = kernel_entries_of(&rank.keys, &kernels, Some(&replaced));
+        candidates.push(Candidate {
+            kernels,
+            changed: replaced_paths(&rank.keys, &replaced),
+            kernel_entries,
+            replacement: None,
+            pool: None,
+            opens: 0,
+            staging: None,
+        });
+    }
+    Ok(candidates)
+}
+
+/// Opens, profiles, compiles, and remodels candidate runners across all ranks in parallel, rolling
+/// back any partial allocations or ephemeral weights if any rank fails. All uncached CUDA module
+/// loads (`cuLibraryLoadData`) run inside cluster-wide quiescent serving windows.
+pub(super) fn build_remodeled_candidates(
+    background: &Background,
+    ranks: &mut [GoldenRank],
+    compiler: &Arc<crate::modules::kernels::Compiler>,
+    (buckets, required_pages): (&[Bucket], Option<&[u32]>),
+    (generation, sources, stated): (u64, &Arc<ops::compute::Sources>, &GraphOptions),
+    peers: &Peers,
+) -> std::result::Result<Vec<Candidate>, Failure> {
+    let cancel = peers.cancel_signal();
+    if cancel.is_cancelled() {
+        return Err(Failure::cancelled(
+            "sanitizer cancelled before remodeling candidate",
+        ));
+    }
+    let cleanup_partial_weights = |ranks: &[GoldenRank]| -> std::result::Result<(), Failure> {
+        let mut released_devices = Vec::new();
+        for rank in ranks {
+            let partial = rank.store.abandon();
+            if !partial.is_empty() {
+                forget_weights(
+                    background,
+                    rank,
+                    weights_beside(&partial, &rank.golden_weights),
+                )?;
+                released_devices.push((rank.client.as_deref(), rank.device));
+            }
+            rank.store.release_tables();
+        }
+        let _ = platform::reclaim::flush(background);
+        for (client, device) in released_devices {
+            let _ = settle_sanitizer_outside(client, device, "abort_remodel_activation_region");
+        }
+        Ok(())
+    };
+
+    let devices: Vec<DeviceId> = ranks.iter().map(|rank| rank.device).collect();
+
+    // Stage 1: aim each rank and attempt fast model open reusing `rank.kernels`. If any rank
+    // encounters a missing open-time kernel, discover meta open-keys, load them in a single
+    // cluster-wide quiescent window, and finish opening those ranks.
+    let stage1: Vec<std::result::Result<Stage1Open, Failure>> = std::thread::scope(|scope| {
         let handles: Vec<_> = ranks
-            .iter_mut()
+            .iter()
             .enumerate()
             .map(|(index, rank)| {
-                let compiler = Arc::clone(compiler);
-                let sources = Arc::clone(sources);
-                spawn_rank(
-                    background,
-                    scope,
-                    index,
-                    move |background| -> std::result::Result<Candidate, Failure> {
-                        if cancel.is_cancelled() {
-                            return Err(Failure::cancelled(
-                                "sanitizer cancelled before compiling candidate modules",
-                            ));
-                        }
-                        rank.watch.phase("compiling and loading replaced modules");
-                        let golden_keys = crate::modules::kernels::module_keys(&rank.keys)
-                            .map_err(|error| {
-                                Failure::clean(format!("reading GoldenRef keys: {error:#}"))
-                            })?;
-                        let next = rank.kernels.next(generation).with_sources(sources);
-                        let replaced = next.replaced(&golden_keys).map_err(|error| {
-                            Failure::clean(format!("keying candidate modules: {error}"))
-                        })?;
-                        let missing: BTreeSet<builder::Key> = replaced
-                            .values()
-                            .filter(|key| rank.kernels.module(key).is_none())
-                            .cloned()
-                            .collect();
-                        let loaded =
-                            compile_and_load(background, &compiler, rank.device, &missing)?;
-                        if cancel.is_cancelled() {
-                            return Err(Failure::cancelled(
-                                "sanitizer cancelled after compiling candidate modules",
-                            ));
-                        }
-                        let _ = settle_sanitizer_outside(
-                            rank.client.as_deref(),
-                            rank.device,
-                            "load_replaced_modules",
-                        )
-                        .map_err(|error| Failure::clean(format!("{error:#}")))?;
-                        let launched = crate::process::updates::generation::sourced_modules(
-                            &golden_keys,
-                            &replaced,
-                        );
-                        let superseded: Vec<&builder::Key> =
-                            golden_keys.difference(&launched).collect();
-                        let kernels = Arc::new(
-                            next.without_modules(superseded.iter().copied())
-                                .with_modules(loaded),
-                        );
-                        let kernel_entries =
-                            kernel_entries_of(&rank.keys, &kernels, Some(&replaced));
-                        Ok(Candidate {
-                            kernels,
-                            changed: replaced_paths(&rank.keys, &replaced),
-                            kernel_entries,
-                            replacement: None,
-                            pool: None,
-                            opens: 0,
-                            staging: None,
-                        })
-                    },
-                )
+                spawn_rank(background, scope, index, move |background| {
+                    open_rank_stage1(background, rank, (generation, sources, stated), cancel)
+                })
             })
             .collect();
         handles
@@ -240,7 +301,7 @@ pub(super) fn build_replaced_candidates(
             .map(|(index, spawned)| match spawned {
                 Ok(handle) => handle.join().unwrap_or_else(|_| {
                     Err(Failure::poisoned(format!(
-                        "replacing kernels on sanitizer rank {index} panicked"
+                        "opening candidate model on sanitizer rank {index} panicked"
                     )))
                 }),
                 Err(error) => Err(Failure::poisoned(format!(
@@ -249,45 +310,181 @@ pub(super) fn build_replaced_candidates(
             })
             .collect()
     });
-    collect_rank_results(outcomes)
-}
-
-/// Opens, profiles, compiles, and remodels candidate runners across all ranks in parallel, rolling
-/// back any partial allocations or ephemeral weights if any rank fails.
-pub(super) fn build_remodeled_candidates(
-    background: &Background,
-    ranks: &mut [GoldenRank],
-    compiler: &Arc<crate::modules::kernels::Compiler>,
-    (buckets, required_pages): (&[Bucket], Option<&[u32]>),
-    (generation, sources, stated): (u64, &Arc<ops::compute::Sources>, &GraphOptions),
-    cancel: &CancelSignal,
-) -> std::result::Result<Vec<Candidate>, Failure> {
-    if cancel.is_cancelled() {
-        return Err(Failure::cancelled(
-            "sanitizer cancelled before remodeling candidate",
-        ));
-    }
-    let given_back = |ranks: &[GoldenRank]| {
-        for rank in ranks {
-            rank.store.abandon();
-            rank.store.release_tables();
+    let mut stage1 = match collect_rank_results(stage1) {
+        Ok(opened) => opened,
+        Err(failure) => {
+            cleanup_partial_weights(ranks)?;
+            return Err(failure);
         }
     };
 
+    let local_needs_open_load = stage1
+        .iter()
+        .any(|entry| matches!(entry.state, OpenState::NeedsMeta { .. }));
+    let any_needs_open_load = match peers.agree(local_needs_open_load, |parts| {
+        parts.into_iter().any(|need| need)
+    }) {
+        Ok(flag) => flag,
+        Err(failure) => {
+            cleanup_partial_weights(ranks)?;
+            return Err(failure);
+        }
+    };
+    if any_needs_open_load {
+        let open_missing: Vec<BTreeSet<builder::Key>> = stage1
+            .iter()
+            .map(|entry| match &entry.state {
+                OpenState::NeedsMeta { missing, .. } => missing.clone(),
+                OpenState::Ready(_) => BTreeSet::new(),
+            })
+            .collect();
+        let open_loaded = match compile_and_load_quiescent(
+            background,
+            compiler,
+            &devices,
+            &open_missing,
+            peers,
+            "candidate open-key modules",
+        ) {
+            Ok(loaded) => loaded,
+            Err(failure) => {
+                cleanup_partial_weights(ranks)?;
+                return Err(failure);
+            }
+        };
+        let reopened: Vec<std::result::Result<Opened, Failure>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = ranks
+                .iter()
+                .zip(stage1.iter_mut())
+                .zip(open_loaded)
+                .enumerate()
+                .map(|(index, ((rank, entry), modules))| {
+                    spawn_rank(background, scope, index, move |background| {
+                        finish_meta_open(background, rank, entry, modules, generation)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .enumerate()
+                .map(|(index, spawned)| match spawned {
+                    Ok(handle) => handle.join().unwrap_or_else(|_| {
+                        Err(Failure::poisoned(format!(
+                            "reopening candidate model on sanitizer rank {index} panicked"
+                        )))
+                    }),
+                    Err(error) => Err(Failure::poisoned(format!(
+                        "starting sanitizer rank {index}'s thread: {error}"
+                    ))),
+                })
+                .collect()
+        });
+        let reopened = match collect_rank_results(reopened) {
+            Ok(opened) => opened,
+            Err(failure) => {
+                cleanup_partial_weights(ranks)?;
+                return Err(failure);
+            }
+        };
+        for (entry, opened) in stage1.iter_mut().zip(reopened) {
+            entry.state = OpenState::Ready(opened);
+        }
+    }
+
+    // Stage 2: finish recording candidate weights and profile each rank's shadow model to collect
+    // all missing candidate module keys, then load them across all hosts inside ONE quiescent
+    // serving window.
+    let profiled: Vec<std::result::Result<ProfiledRank, Failure>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = ranks
+            .iter()
+            .zip(stage1)
+            .enumerate()
+            .map(|(index, (rank, entry))| {
+                spawn_rank(background, scope, index, move |background| {
+                    profile_opened_rank(
+                        background,
+                        rank,
+                        entry,
+                        buckets,
+                        (generation, sources, stated),
+                    )
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .enumerate()
+            .map(|(index, spawned)| match spawned {
+                Ok(handle) => handle.join().unwrap_or_else(|_| {
+                    Err(Failure::poisoned(format!(
+                        "profiling candidate model on sanitizer rank {index} panicked"
+                    )))
+                }),
+                Err(error) => Err(Failure::poisoned(format!(
+                    "starting sanitizer rank {index}'s thread: {error}"
+                ))),
+            })
+            .collect()
+    });
+    let profiled = match collect_rank_results(profiled) {
+        Ok(items) => items,
+        Err(failure) => {
+            cleanup_partial_weights(ranks)?;
+            return Err(failure);
+        }
+    };
+
+    let missing_per_rank: Vec<BTreeSet<builder::Key>> =
+        profiled.iter().map(|item| item.missing.clone()).collect();
+    let loaded_per_rank = match compile_and_load_quiescent(
+        background,
+        compiler,
+        &devices,
+        &missing_per_rank,
+        peers,
+        "remodeled candidate modules",
+    ) {
+        Ok(loaded) => loaded,
+        Err(failure) => {
+            // Release recorded candidate weights on every rank before returning.
+            for (rank, item) in ranks.iter().zip(profiled) {
+                drop(item.opened);
+                let _ = forget_weights(
+                    background,
+                    rank,
+                    weights_beside(&item.order, &rank.golden_weights),
+                );
+                rank.store.release_tables();
+            }
+            let _ = platform::reclaim::flush(background);
+            for rank in ranks.iter() {
+                let _ = settle_sanitizer_outside(
+                    rank.client.as_deref(),
+                    rank.device,
+                    "abort_remodel_activation_region",
+                );
+            }
+            return Err(failure);
+        }
+    };
+
+    // Stage 3: size workspaces, allocate candidate activation regions/pools, and construct
+    // shadow runners in parallel across ranks.
     let mut outcomes: Vec<std::result::Result<Candidate, Failure>> = std::thread::scope(|scope| {
         let handles: Vec<_> = ranks
             .iter_mut()
+            .zip(profiled)
+            .zip(loaded_per_rank)
             .enumerate()
-            .map(|(index, rank)| {
-                let compiler = Arc::clone(compiler);
+            .map(|(index, ((rank, item), loaded))| {
                 spawn_rank(background, scope, index, move |background| {
-                    remodel_rank(
+                    finish_remodel_rank(
                         background,
-                        &compiler,
                         (buckets, required_pages),
                         (&*rank, index),
+                        item,
+                        loaded,
                         (generation, sources, stated),
-                        cancel,
                     )
                 })
             })
@@ -345,23 +542,49 @@ pub(super) fn build_remodeled_candidates(
         for (client, device) in released_devices {
             let _ = settle_sanitizer_outside(client, device, "abort_remodel_activation_region");
         }
-        given_back(ranks);
+        for rank in ranks.iter() {
+            rank.store.abandon();
+            rank.store.release_tables();
+        }
         return Err(failure);
     }
     collect_rank_results(outcomes)
 }
 
-/// Opens, profiles, compiles, and loads a candidate of another model on one rank against pinned
-/// Gen 0 `GoldenRef`, booking exact activation memory in Storage Server `DeviceStorage`
-/// (`Item::Sanitizer`, zero headroom, zero pre-allocated diagnostic comparison region).
-fn remodel_rank(
+enum OpenState {
+    Ready(Opened),
+    NeedsMeta {
+        keyed: Arc<ops::Generation>,
+        open_keys: BTreeSet<ops::LaunchRecord>,
+        missing: BTreeSet<builder::Key>,
+    },
+}
+
+struct Stage1Open {
+    began: Instant,
+    aimed: ModelRunner,
+    experts: ops::family::ExpertOrder,
+    state: OpenState,
+}
+
+struct ProfiledRank {
+    began: Instant,
+    opened_at: Duration,
+    profiled_at: Duration,
+    opened: Opened,
+    order: Vec<(weights::WeightKey, bool)>,
+    profile: step::ShadowProfile,
+    keys: BTreeSet<ops::LaunchRecord>,
+    wanted: BTreeSet<builder::Key>,
+    missing: BTreeSet<builder::Key>,
+}
+
+fn open_rank_stage1(
     background: &Background,
-    compiler: &crate::modules::kernels::Compiler,
-    (buckets, required_pages): (&[Bucket], Option<&[u32]>),
-    (rank, index): (&GoldenRank, usize),
+    rank: &GoldenRank,
     (generation, sources, stated): (u64, &Arc<ops::compute::Sources>, &GraphOptions),
     cancel: &CancelSignal,
-) -> std::result::Result<Candidate, Failure> {
+) -> std::result::Result<Stage1Open, Failure> {
     if cancel.is_cancelled() {
         return Err(Failure::cancelled(
             "sanitizer cancelled before opening candidate model",
@@ -376,14 +599,125 @@ fn remodel_rank(
     let experts = aimed.experts();
 
     rank.watch.phase("opening candidate model");
-    let opened = open_candidate(
+    let keyed = Arc::new(
+        rank.kernels
+            .next(generation)
+            .with_sources(Arc::clone(sources)),
+    );
+    let opened = load_model_weights(
         background,
-        compiler,
-        rank,
-        (&aimed, &experts),
-        generation,
-        sources,
-    )?;
+        &aimed,
+        &rank.store.bound(background),
+        &experts,
+        (rank.device, &keyed),
+    );
+    let state = match opened {
+        Ok((model, keys)) => OpenState::Ready(Opened {
+            model,
+            keys,
+            modules: Vec::new(),
+            opens: 1,
+        }),
+        Err(error) if crate::modules::kernels::missing_module(&error) => {
+            tracing::info!(
+                generation,
+                %error,
+                "candidate open launches a kernel absent from GoldenRef: reading keys over meta \
+                 weights"
+            );
+            rank.store.abandon();
+            let opening = ops::Context::meta(None);
+            opening.set_kernels(Arc::new(
+                crate::modules::kernels::generation(generation).with_sources(Arc::clone(sources)),
+            ));
+            opening.record_launches();
+            {
+                let _guard = opening.enter();
+                aimed.load_text(background, &weights::MetaWeights::new(), &experts)
+            }
+            .map_err(|error| Failure::clean(format!("loading candidate meta model: {error:#}")))?;
+            let open_keys: BTreeSet<ops::LaunchRecord> = opening
+                .take_launches()
+                .into_iter()
+                .map(|record| record.key_only())
+                .collect();
+            let missing: BTreeSet<builder::Key> = crate::modules::kernels::module_keys(&open_keys)
+                .map_err(|error| Failure::clean(format!("reading candidate open keys: {error:#}")))?
+                .into_iter()
+                .filter(|key| keyed.module(key).is_none())
+                .collect();
+            OpenState::NeedsMeta {
+                keyed,
+                open_keys,
+                missing,
+            }
+        }
+        Err(error) => {
+            return Err(Failure::poisoned(format!(
+                "opening candidate model: {error:#}"
+            )));
+        }
+    };
+    Ok(Stage1Open {
+        began,
+        aimed,
+        experts,
+        state,
+    })
+}
+
+fn finish_meta_open(
+    background: &Background,
+    rank: &GoldenRank,
+    entry: &mut Stage1Open,
+    modules: Vec<(builder::Key, Arc<ops::Image>)>,
+    generation: u64,
+) -> std::result::Result<Opened, Failure> {
+    let state = std::mem::replace(
+        &mut entry.state,
+        OpenState::NeedsMeta {
+            keyed: Arc::clone(&rank.kernels),
+            open_keys: BTreeSet::new(),
+            missing: BTreeSet::new(),
+        },
+    );
+    match state {
+        OpenState::Ready(opened) => Ok(opened),
+        OpenState::NeedsMeta {
+            keyed, open_keys, ..
+        } => {
+            let keyed = Arc::new(keyed.next(generation).with_modules(modules.clone()));
+            let (model, keys) = load_model_weights(
+                background,
+                &entry.aimed,
+                &rank.store.bound(background),
+                &entry.experts,
+                (rank.device, &keyed),
+            )
+            .map_err(|error| Failure::poisoned(format!("opening candidate model: {error:#}")))?;
+            Ok(Opened {
+                model,
+                keys: keys.into_iter().chain(open_keys).collect(),
+                modules,
+                opens: 3,
+            })
+        }
+    }
+}
+
+fn profile_opened_rank(
+    background: &Background,
+    rank: &GoldenRank,
+    entry: Stage1Open,
+    buckets: &[Bucket],
+    (generation, sources, stated): (u64, &Arc<ops::compute::Sources>, &GraphOptions),
+) -> std::result::Result<ProfiledRank, Failure> {
+    let Stage1Open { began, state, .. } = entry;
+    let OpenState::Ready(opened) = state else {
+        return Err(Failure::clean(
+            "candidate model did not complete open before profiling",
+        ));
+    };
     let order = rank
         .store
         .finish(background)
@@ -398,7 +732,7 @@ fn remodel_rank(
         .profile_shadow_model(background, &opened.model, &unserved, buckets, width)
         .map_err(|error| Failure::clean(format!("profiling candidate model: {error}")))?;
     let mut keys = profile.keys.clone();
-    keys.extend(opened.keys);
+    keys.extend(opened.keys.iter().cloned());
     let profiled_at = began.elapsed();
 
     let wanted = crate::modules::kernels::module_keys(&keys)
@@ -410,7 +744,42 @@ fn remodel_rank(
         .cloned()
         .collect();
     rank.watch.phase("compiling and loading candidate modules");
-    let mut loaded = compile_and_load(background, compiler, rank.device, &missing)?;
+
+    Ok(ProfiledRank {
+        began,
+        opened_at,
+        profiled_at,
+        opened,
+        order,
+        profile,
+        keys,
+        wanted,
+        missing,
+    })
+}
+
+/// Finishes remodeling one rank after cluster-wide quiescent candidate module loading, booking
+/// exact activation memory in Storage Server `DeviceStorage` (`Item::Sanitizer`).
+fn finish_remodel_rank(
+    background: &Background,
+    (buckets, required_pages): (&[Bucket], Option<&[u32]>),
+    (rank, index): (&GoldenRank, usize),
+    item: ProfiledRank,
+    mut loaded: Vec<(builder::Key, Arc<ops::Image>)>,
+    (generation, sources, stated): (u64, &Arc<ops::compute::Sources>, &GraphOptions),
+) -> std::result::Result<Candidate, Failure> {
+    let ProfiledRank {
+        began,
+        opened_at,
+        profiled_at,
+        opened,
+        order,
+        profile,
+        keys,
+        wanted,
+        ..
+    } = item;
+    let width = stated.num_draft_tokens.saturating_add(1);
     loaded.extend(opened.modules);
     let compiled_at = began.elapsed();
 
@@ -717,87 +1086,6 @@ fn remodel_rank(
     })
 }
 
-fn open_candidate(
-    background: &Background,
-    compiler: &crate::modules::kernels::Compiler,
-    rank: &GoldenRank,
-    (aimed, experts): (&ModelRunner, &ops::family::ExpertOrder),
-    generation: u64,
-    sources: &Arc<ops::compute::Sources>,
-) -> std::result::Result<Opened, Failure> {
-    let keyed = Arc::new(
-        rank.kernels
-            .next(generation)
-            .with_sources(Arc::clone(sources)),
-    );
-    let opened = load_model_weights(
-        background,
-        aimed,
-        &rank.store.bound(background),
-        experts,
-        (rank.device, &keyed),
-    );
-    let error = match opened {
-        Ok((model, keys)) => {
-            return Ok(Opened {
-                model,
-                keys,
-                modules: Vec::new(),
-                opens: 1,
-            });
-        }
-        Err(error) if crate::modules::kernels::missing_module(&error) => error,
-        Err(error) => {
-            return Err(Failure::poisoned(format!(
-                "opening candidate model: {error:#}"
-            )));
-        }
-    };
-    tracing::info!(
-        generation,
-        %error,
-        "candidate open launches a kernel absent from GoldenRef: reading keys over meta weights"
-    );
-    rank.store.abandon();
-
-    let opening = ops::Context::meta(None);
-    opening.set_kernels(Arc::new(
-        crate::modules::kernels::generation(generation).with_sources(Arc::clone(sources)),
-    ));
-    opening.record_launches();
-    {
-        let _guard = opening.enter();
-        aimed.load_text(background, &weights::MetaWeights::new(), experts)
-    }
-    .map_err(|error| Failure::clean(format!("loading candidate meta model: {error:#}")))?;
-    let open_keys: BTreeSet<ops::LaunchRecord> = opening
-        .take_launches()
-        .into_iter()
-        .map(|record| record.key_only())
-        .collect();
-    let missing: BTreeSet<builder::Key> = crate::modules::kernels::module_keys(&open_keys)
-        .map_err(|error| Failure::clean(format!("reading candidate open keys: {error:#}")))?
-        .into_iter()
-        .filter(|key| keyed.module(key).is_none())
-        .collect();
-    let modules = compile_and_load(background, compiler, rank.device, &missing)?;
-    let keyed = Arc::new(keyed.next(generation).with_modules(modules.clone()));
-    let (model, keys) = load_model_weights(
-        background,
-        aimed,
-        &rank.store.bound(background),
-        experts,
-        (rank.device, &keyed),
-    )
-    .map_err(|error| Failure::poisoned(format!("opening candidate model: {error:#}")))?;
-    Ok(Opened {
-        model,
-        keys: keys.into_iter().chain(open_keys).collect(),
-        modules,
-        opens: 3,
-    })
-}
-
 /// Releases a batch of candidate replacements on every rank in the mandatory drop-before-forget
 /// order: candidate `(runner, model, region)` are dropped first so every tensor lease over
 /// ephemeral candidate weight storage is gone before `forget_weights` triggers VMM flush/free.
@@ -980,75 +1268,71 @@ pub(super) fn compare_operators_offline(
         ..OperatorCheck::default()
     };
 
-    let load_outcomes = std::thread::scope(|scope| {
-        let handles: Vec<_> = ranks
-            .iter_mut()
-            .enumerate()
-            .map(|(index, rank)| {
-                let compiler = Arc::clone(compiler);
-                spawn_rank(
-                    background,
-                    scope,
-                    index,
-                    move |background| -> std::result::Result<(), Failure> {
-                        if rank.differences {
-                            return Ok(());
-                        }
-                        rank.watch.phase("loading offline diagnostic kernels");
-                        let layouts =
-                            Forward::graphs(&*service::lock(&rank.runner)).written_layouts();
-                        let keys: BTreeSet<ops::LaunchRecord> =
-                            ops::comparison::profile_difference(
-                                Arc::clone(&rank.kernels),
-                                rank.model.packages(),
-                                &layouts,
-                            )
-                            .into_iter()
-                            .map(|record| record.key_only())
-                            .collect();
-                        let wanted = crate::modules::kernels::module_keys(&keys)
-                            .map_err(|error| Failure::clean(format!("{error:#}")))?;
-                        let missing: BTreeSet<builder::Key> = wanted
-                            .into_iter()
-                            .filter(|key| rank.kernels.module(key).is_none())
-                            .collect();
-                        if !missing.is_empty() {
-                            let loaded =
-                                compile_and_load(background, &compiler, rank.device, &missing)?;
-                            rank.kernels = Arc::new(
-                                rank.kernels
-                                    .next(rank.kernels.number())
-                                    .with_modules(loaded),
-                            );
-                        }
-                        rank.differences = true;
-                        Ok(())
-                    },
-                )
-            })
-            .collect();
-        handles
-            .into_iter()
-            .enumerate()
-            .map(|(index, spawned)| match spawned {
-                Ok(handle) => handle.join().unwrap_or_else(|_| {
-                    Err(Failure::poisoned(format!(
-                        "loading offline diagnostic kernels on rank {index} panicked"
-                    )))
-                }),
-                Err(error) => Err(Failure::poisoned(format!(
-                    "starting sanitizer rank {index}'s thread: {error}"
-                ))),
-            })
-            .collect()
-    });
-    let loaded = collect_rank_results(load_outcomes)
-        .err()
-        .map(|failure| failure.reason);
-    let refused = peers.agree(loaded, |parts| parts.into_iter().flatten().next())?;
+    let mut missing_per_rank = Vec::with_capacity(ranks.len());
+    let mut devices = Vec::with_capacity(ranks.len());
+    let mut discover_err: Option<String> = None;
+    for rank in ranks.iter() {
+        devices.push(rank.device);
+        if rank.differences || discover_err.is_some() {
+            missing_per_rank.push(BTreeSet::new());
+            continue;
+        }
+        rank.watch.phase("loading offline diagnostic kernels");
+        let layouts = Forward::graphs(&*service::lock(&rank.runner)).written_layouts();
+        let keys: BTreeSet<ops::LaunchRecord> = ops::comparison::profile_difference(
+            Arc::clone(&rank.kernels),
+            rank.model.packages(),
+            &layouts,
+        )
+        .into_iter()
+        .map(|record| record.key_only())
+        .collect();
+        match crate::modules::kernels::module_keys(&keys) {
+            Ok(wanted) => {
+                let missing: BTreeSet<builder::Key> = wanted
+                    .into_iter()
+                    .filter(|key| rank.kernels.module(key).is_none())
+                    .collect();
+                missing_per_rank.push(missing);
+            }
+            Err(error) => {
+                discover_err = Some(format!("{error:#}"));
+                missing_per_rank.push(BTreeSet::new());
+            }
+        }
+    }
+    let refused = peers.agree(discover_err, |parts| parts.into_iter().flatten().next())?;
     if let Some(reason) = refused {
         check.refused = Some(reason);
         return Ok(Some(check));
+    }
+
+    let load_result = compile_and_load_quiescent(
+        background,
+        compiler,
+        &devices,
+        &missing_per_rank,
+        peers,
+        "offline diagnostic kernels",
+    );
+    let load_err = load_result
+        .as_ref()
+        .err()
+        .map(|failure| failure.reason.clone());
+    let refused = peers.agree(load_err, |parts| parts.into_iter().flatten().next())?;
+    if let Some(reason) = refused {
+        check.refused = Some(reason);
+        return Ok(Some(check));
+    }
+    for (rank, loaded) in ranks.iter_mut().zip(load_result.unwrap_or_default()) {
+        if !loaded.is_empty() {
+            rank.kernels = Arc::new(
+                rank.kernels
+                    .next(rank.kernels.number())
+                    .with_modules(loaded),
+            );
+        }
+        rank.differences = true;
     }
 
     let target_bucket = &plan.buckets[plan.steps[step].bucket];
