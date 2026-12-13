@@ -113,6 +113,12 @@ impl Plans {
     pub(crate) fn is_active(&self) -> bool {
         !self.active.is_empty() || !self.gpus.is_empty()
     }
+
+    /// Test helper: marks `gpu` as having an active handover plan.
+    #[cfg(test)]
+    pub(crate) fn insert_active_for_test(&mut self, gpu: [u8; 16]) {
+        self.active.insert(gpu);
+    }
 }
 
 /// Keeps `gpu` registered in `Plans::active` while `describe_release` runs; if `describe_release`
@@ -1895,16 +1901,18 @@ pub(crate) fn report_failed(parts: &Parts<'_>, gpu: [u8; 16], error: &anyhow::Er
 /// Answers `Event::LiftReclaim { gpu }` for the plans: the Storage Server ended the release
 /// plan of `gpu`. Once no GPU has a standing plan, arena fences are lifted (`Message::Unfence`),
 /// while handed requests' terminals stay held until the switch itself ends ([`end_switch`]) or
-/// this epoch drains.
-pub(crate) fn lift(schedulers: &[Sender<Message>], plans: &Mutex<Plans>, gpu: [u8; 16]) {
+/// this epoch drains. Returns `true` when every GPU's handover release plan is now cleared.
+pub(crate) fn lift(schedulers: &[Sender<Message>], plans: &Mutex<Plans>, gpu: [u8; 16]) -> bool {
     let mut plans = lock(plans);
     plans.gpus.remove(&gpu);
     plans.active.remove(&gpu);
-    if !plans.is_active() {
+    let all_cleared = !plans.is_active();
+    if all_cleared {
         for inbox in schedulers {
             let _ = inbox.send(Message::Unfence);
         }
     }
+    all_cleared
 }
 
 /// Ends the switch for the plans of an epoch that keeps serving (after rollback or once no other

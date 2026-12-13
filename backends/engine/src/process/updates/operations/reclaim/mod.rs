@@ -109,8 +109,8 @@ pub(crate) fn lift_reclaim(
     head: &StorageClient,
     binding: &WeightBinding,
     switch_host: &Mutex<ReclaimState>,
-    gpu: [u8; 16],
-    lift_gen: u64,
+    plans: &Mutex<super::handover::Plans>,
+    (gpu, lift_gen): ([u8; 16], u64),
 ) -> Result<bool> {
     let (should_grow, workers) = {
         let mut state = lock(switch_host);
@@ -126,6 +126,7 @@ pub(crate) fn lift_reclaim(
         if !state.is_current_lift(gpu, lift_gen)
             || state.has_active_reclaim()
             || state.has_pending_reclaim()
+            || lock(plans).is_active()
         {
             return Ok(false);
         }

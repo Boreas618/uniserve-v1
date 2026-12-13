@@ -249,31 +249,57 @@ impl EpochLoop {
         let Some(engine) = self.engine.as_ref() else {
             return;
         };
+        let plans_active = lock(&self.storage.plans).is_active();
         // The Storage Server ended the release plan of `gpu`: enqueue plan teardown on the
         // per-GPU FIFO handover lane so it runs strictly after any earlier `DescribeRelease`,
         // `Release`, or `Hand` and before any later `DescribeRelease` on `gpu`, keeping handed
         // requests' terminals held until the switch itself ends (`end_switch`) or this epoch
         // drains.
-        let lift_schedulers = engine.inboxes();
-        let lift_plans = Arc::clone(&self.storage.plans);
-        if all_clear {
-            for scheduler in &engine.schedulers.threads {
-                let _ = scheduler
-                    .inbox
-                    .send(crate::scheduler::Message::LiftBound(None));
-            }
-        } else {
-            for region in cancelled_regions {
+        //
+        // When handover release plans are active in `self.storage.plans`, `switch_host` has no
+        // pending legacy reclaims (`all_clear == true`), so blasting `Message::LiftBound(None)` or
+        // dispatching `reclaim::lift_reclaim` -> `epoch::grow_regions` immediately on the first
+        // lifted GPU would cancel sibling GPUs' in-flight `handover::release` `Message::Bound`
+        // waits (`Ended(kept + 1)`) and contend on `binding.restructuring()`. Defer `lift_reclaim`
+        // until `handover::lift` finishes on `Lane::Handover(gpu)` and clears the last active GPU.
+        if !plans_active {
+            if all_clear {
                 for scheduler in &engine.schedulers.threads {
                     let _ = scheduler
                         .inbox
-                        .send(crate::scheduler::Message::LiftBound(Some(region)));
+                        .send(crate::scheduler::Message::LiftBound(None));
+                }
+            } else {
+                for region in cancelled_regions {
+                    for scheduler in &engine.schedulers.threads {
+                        let _ = scheduler
+                            .inbox
+                            .send(crate::scheduler::Message::LiftBound(Some(region)));
+                    }
                 }
             }
         }
-        self.dispatch(SilentJob::on(Lane::Handover(gpu), move |_| {
-            operations::handover::lift(&lift_schedulers, &lift_plans, gpu);
-        }));
+        let lift_schedulers = engine.inboxes();
+        let lift_plans = Arc::clone(&self.storage.plans);
+        if plans_active {
+            self.dispatch(FnJob::new(
+                Lane::Handover(gpu),
+                move |_| operations::handover::lift(&lift_schedulers, &lift_plans, gpu),
+                move |all_plans_cleared, proc, _| {
+                    if all_plans_cleared {
+                        proc.dispatch_lift_reclaim(gpu, lift_gen);
+                    }
+                },
+            ));
+        } else {
+            self.dispatch(SilentJob::on(Lane::Handover(gpu), move |_| {
+                let _ = operations::handover::lift(&lift_schedulers, &lift_plans, gpu);
+            }));
+            self.dispatch_lift_reclaim(gpu, lift_gen);
+        }
+    }
+
+    fn dispatch_lift_reclaim(&mut self, gpu: [u8; 16], lift_gen: u64) {
         // An engine that does not serve regrows nothing. A draining engine's regions shrink and
         // its request slots' step pages go to the epoch that takes its requests: mapping them
         // again takes back what the drain gave, and raises this process's storage on GPUs the
@@ -296,6 +322,7 @@ impl EpochLoop {
         let schedulers = engine.inboxes();
         let binding = Arc::clone(&engine.execution.binding);
         let switch_host = Arc::clone(&self.storage.switch_host);
+        let plans = Arc::clone(&self.storage.plans);
         self.dispatch(FnJob::new(
             Lane::Serial,
             move |background| match operations::reclaim::lift_reclaim(
@@ -304,8 +331,8 @@ impl EpochLoop {
                 &head,
                 &binding,
                 &switch_host,
-                gpu,
-                lift_gen,
+                &plans,
+                (gpu, lift_gen),
             ) {
                 Ok(should_grow) => should_grow,
                 Err(error) => {
@@ -2354,6 +2381,126 @@ mod tests {
         remote.close();
         peer_thread.join().unwrap();
         drop(server);
+    }
+
+    /// Regression test (`04_to_dep4` / `14_to_dep4` `Ended(466)`/`Ended(484)`): when two GPUs have
+    /// active handover release plans in `self.storage.plans` (so legacy `switch_host` is empty),
+    /// receiving `Event::LiftReclaim` for GPU A must NOT blast `Message::LiftBound(None)` or
+    /// dispatch `reclaim::lift_reclaim` / `Unfence` while GPU B's handover release plan is still
+    /// active; once GPU B also lifts, `Unfence` fires and `plans.is_active()` clears cleanly.
+    #[test]
+    fn lift_reclaim_defers_lift_bound_and_grow_while_sibling_handover_plan_is_active() {
+        const GPU_A: [u8; 16] = [0xA1; 16];
+        const GPU_B: [u8; 16] = [0xB2; 16];
+
+        let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = listener.endpoint().to_string();
+        let peer_thread = std::thread::spawn(move || {
+            let mut channel = register(&address, 1, 1, LONG).expect("register peer");
+            loop {
+                let Ok(Some(ToPeer { request, .. })) = channel.recv::<ToPeer>(LONG) else {
+                    break;
+                };
+                if matches!(request, MainProcessRequest::Close) {
+                    return;
+                }
+            }
+        });
+        let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+        let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+
+        let (inbox, messages) = crossbeam_channel::unbounded::<crate::scheduler::Message>();
+        let (outputs_open, outputs) = crossbeam_channel::unbounded();
+        let observed = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let observed_bg = Arc::clone(&observed);
+        let thread = std::thread::spawn(move || {
+            let _outputs_open = outputs_open;
+            for message in messages {
+                match message {
+                    crate::scheduler::Message::LiftBound(_) => {
+                        lock(&observed_bg).push("lift_bound");
+                    }
+                    crate::scheduler::Message::Unfence => {
+                        lock(&observed_bg).push("unfence");
+                    }
+                    crate::scheduler::Message::Resize(_, units, reply) => {
+                        lock(&observed_bg).push("resize");
+                        let _ = reply.send(units);
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let scheduler = SchedulerThread {
+            inbox,
+            outputs,
+            thread,
+        };
+
+        let (mut main, _daemon) = serving_with(scheduler, &remote, None);
+        let done = main.jobs.completions();
+        {
+            let mut plans = lock(&main.storage.plans);
+            plans.insert_active_for_test(GPU_A);
+            plans.insert_active_for_test(GPU_B);
+        }
+
+        let drain_lane = |main: &mut EpochLoop, lane: Lane| {
+            let (flushed, flush) = crossbeam_channel::bounded(1);
+            main.dispatch(FnJob::new(
+                lane,
+                |_| (),
+                move |(), _, _| {
+                    let _ = flushed.send(());
+                },
+            ));
+            while flush.try_recv().is_err() {
+                let finish = done.recv_timeout(LONG).expect("worker lane drains cleanly");
+                platform::background::run(platform::Admission::Immediate, |bg| {
+                    finish.apply(main, bg)
+                });
+            }
+        };
+
+        // GPU A lifts first while GPU B still has an active handover plan.
+        main.on_lift_reclaim(GPU_A);
+        drain_lane(&mut main, Lane::Handover(GPU_A));
+        drain_lane(&mut main, Lane::Serial);
+
+        assert!(
+            lock(&main.storage.plans).is_active(),
+            "GPU B's active handover plan must remain active after GPU A lifts"
+        );
+        assert!(
+            lock(&observed).is_empty(),
+            "lifting GPU A while GPU B has an active handover plan must send neither LiftBound \
+             nor Unfence nor Resize, got {:?}",
+            *lock(&observed)
+        );
+
+        // Once GPU B lifts too, every handover plan clears and Unfence is delivered without
+        // ever having sent a spurious LiftBound.
+        main.on_lift_reclaim(GPU_B);
+        drain_lane(&mut main, Lane::Handover(GPU_B));
+        drain_lane(&mut main, Lane::Serial);
+
+        assert!(
+            !lock(&main.storage.plans).is_active(),
+            "all handover plans must be cleared after the last GPU lifts"
+        );
+        let events = lock(&observed).clone();
+        assert!(
+            !events.contains(&"lift_bound"),
+            "handover plan lift must never blast LiftBound: {events:?}"
+        );
+        assert!(
+            events.contains(&"unfence"),
+            "lifting the last active handover GPU must deliver Unfence: {events:?}"
+        );
+
+        drop(main);
+        remote.close();
+        peer_thread.join().unwrap();
     }
 
     /// An orderly shutdown abandons a drain's wait for its schedulers: the engine drops every
