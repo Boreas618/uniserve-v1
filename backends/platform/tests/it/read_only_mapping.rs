@@ -731,11 +731,11 @@ fn checker_refuses_read_only_copy_child() {
 
         let poison = vec![0xFFu8; 64];
         let err = platform::copy_from_host(background, &ro_sub, &poison, &stream)
-            .expect_err("copy_from_host into ReadOnly sub-slice must be refused by DeviceLedger");
+            .expect_err("copy_from_host into ReadOnly sub-slice must be refused by DeviceMonitor");
         assert!(
             matches!(
                 err,
-                platform::Error::Ledger(platform::ledger::Refusal {
+                platform::Error::Ledger(platform::ledger::DeviceRuleError {
                     op: "issue",
                     rule: platform::ledger::Rule::ReadOnly,
                 })

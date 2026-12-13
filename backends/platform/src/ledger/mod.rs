@@ -8,8 +8,8 @@
 //! [`DeviceModel::add_range`], [`DeviceModel::add_unit`], [`DeviceModel::add_entry`]) interns
 //! streams, ranks, ranges, units, and per-stream table entries as integer keys on first sight,
 //! without string allocation on the hot path. Points are forgotten when their owning event drops
-//! ([`DeviceLedger::forget_point`]) or swept automatically once a later observation on the same
-//! stream covers an overwritten event record ([`DeviceLedger::retire_point`]), keeping live state
+//! ([`DeviceMonitor::forget_point`]) or swept automatically once a later observation on the same
+//! stream covers an overwritten event record ([`DeviceMonitor::retire_point`]), keeping live state
 //! bounded by in-flight work.
 //!
 //! Set `HLSE_DEVICE_LEDGER=1` to activate the process-wide ledger on its own; full
@@ -37,7 +37,7 @@ use hlse_core::machine::Machine;
 
 use self::points::StreamPoints;
 use self::ranges::{
-    FLAG_FOLLOWED, FLAG_IMPLICIT_FOLLOWED, FLAG_UNOBSERVED_WRITE, FLAG_WRITTEN, Held,
+    FLAG_FOLLOWED, FLAG_IMPLICIT_FOLLOWED, FLAG_UNOBSERVED_WRITE, FLAG_WRITTEN,
 };
 use self::tables::{TableRegistry, UNSET_ENTRY};
 use crate::trace::{EntryWrite, IssueOp, KEPT, Range, Rank, RefusalLog, Refused};
@@ -46,7 +46,7 @@ pub use self::ranges::RangeRegistry;
 pub use hlse_core::device::Rule;
 pub use hlse_core::regions::RegionAccess;
 
-pub(crate) use self::ranges::Held as RangeHeld;
+pub(crate) use self::ranges::MapState;
 #[cfg(test)]
 pub(crate) use self::ranges::MAX_UNMAPPED_TOMBSTONES;
 
@@ -146,20 +146,20 @@ const UNTRACKED_STREAM: usize = 0;
 
 /// A single refusal produced by [`DeviceModel`] when an operation breaks a device-interface rule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Refusal {
+pub struct DeviceRuleError {
     /// Operation name (e.g. `"issue"`, `"return"`, `"report"`, `"unmap"`, `"entry"`).
     pub op: &'static str,
     /// The verified rule broken by the operation.
     pub rule: Rule,
 }
 
-impl fmt::Display for Refusal {
+impl fmt::Display for DeviceRuleError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{} (rule {:?})", self.op, self.rule)
     }
 }
 
-impl std::error::Error for Refusal {}
+impl std::error::Error for DeviceRuleError {}
 
 /// Bidirectional mapping between process [`Rank`] keys and `DeviceModel` rank ids.
 struct RankIndex {
@@ -189,7 +189,7 @@ impl RankIndex {
     }
 }
 
-/// Operational event counters summarized by [`DeviceLedger::summary`] and [`DeviceLedger::inputs`].
+/// Operational event counters summarized by [`DeviceMonitor::summary`] and [`DeviceMonitor::inputs`].
 #[derive(Default)]
 struct LedgerCounters {
     inputs: u64,
@@ -207,7 +207,7 @@ struct LedgerCounters {
 }
 
 /// Live and offline device-interface checker backed by [`DeviceModel`].
-pub struct DeviceLedger {
+pub struct DeviceMonitor {
     model: DeviceModel,
     streams: StreamPoints,
     tables: TableRegistry,
@@ -216,7 +216,7 @@ pub struct DeviceLedger {
     leases: FastMap<u64, (usize, usize)>,
     mode: Mode,
     refusals: RefusalLog,
-    pending: Option<Refusal>,
+    pending: Option<DeviceRuleError>,
     counters: LedgerCounters,
     /// Whether `resolve_access` consults the process-wide `AddressSpace` (`crate::regions`).
     /// Enabled for the process live ledger (`Self::live`), disabled for standalone unit tests and
@@ -227,13 +227,13 @@ pub struct DeviceLedger {
     steps: Option<Vec<(DeviceInput, bool)>>,
 }
 
-impl Default for DeviceLedger {
+impl Default for DeviceMonitor {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl DeviceLedger {
+impl DeviceMonitor {
     /// Creates an empty enforcing ledger with stream 0 reserved for untracked-content fills.
     pub fn new() -> Self {
         Self::with_mode(Mode::Enforce)
@@ -327,7 +327,7 @@ impl DeviceLedger {
         Ok(())
     }
 
-    fn record_refusal(&mut self, refusal: Refusal, format_input: impl FnOnce() -> String) {
+    fn record_refusal(&mut self, refusal: DeviceRuleError, format_input: impl FnOnce() -> String) {
         if self.refusals.kept().len() < KEPT {
             self.refusals
                 .record(refusal.op, format!("{:?}", refusal.rule), format_input());
@@ -341,7 +341,7 @@ impl DeviceLedger {
         ranges: &RangeRegistry,
         op: &'static str,
         input: DeviceInput,
-    ) -> std::result::Result<(), Refusal> {
+    ) -> std::result::Result<(), DeviceRuleError> {
         self.counters.inputs += 1;
         self.model.take(input);
         let mut refused = None;
@@ -352,7 +352,7 @@ impl DeviceLedger {
             steps.push((input, refused.is_some()));
         }
         if let Some(rule) = refused {
-            let refusal = Refusal { op, rule };
+            let refusal = DeviceRuleError { op, rule };
             let formatted =
                 (self.refusals.kept().len() < KEPT).then(|| self.describe(ranges, op, &input));
             self.record_refusal(refusal, || formatted.unwrap_or_default());
@@ -380,8 +380,8 @@ impl DeviceLedger {
     /// The refusal of `result`, in [`Mode::Enforce`].
     pub fn verdict(
         &self,
-        result: std::result::Result<(), Refusal>,
-    ) -> std::result::Result<(), Refusal> {
+        result: std::result::Result<(), DeviceRuleError>,
+    ) -> std::result::Result<(), DeviceRuleError> {
         match self.mode {
             Mode::Enforce => result,
             Mode::Report => Ok(()),
@@ -389,7 +389,7 @@ impl DeviceLedger {
     }
 
     /// Takes and clears any refusal previously recorded at an infallible (e.g. `Drop`) site.
-    pub fn take_pending_refusal(&mut self) -> Option<Refusal> {
+    pub fn take_pending_refusal(&mut self) -> Option<DeviceRuleError> {
         self.pending.take()
     }
 
@@ -427,7 +427,7 @@ impl DeviceLedger {
         ranges: &mut RangeRegistry,
         address: u64,
         access: RegionAccess,
-    ) -> std::result::Result<usize, Refusal> {
+    ) -> std::result::Result<usize, DeviceRuleError> {
         let id = self.model.ranges_len();
         let input = match access {
             RegionAccess::ReadWrite => DeviceInput::AddRange { direct: true },
@@ -435,7 +435,7 @@ impl DeviceLedger {
             RegionAccess::Guard => DeviceInput::AddGuardRange,
         };
         if let Some(rule) = self.take_admin(input) {
-            let refusal = Refusal { op: "range", rule };
+            let refusal = DeviceRuleError { op: "range", rule };
             self.record_refusal(refusal, || {
                 format!("range range={}", Range::Address(address))
             });
@@ -445,13 +445,13 @@ impl DeviceLedger {
         Ok(id)
     }
 
-    fn ensure_stream(&mut self, handle: usize) -> std::result::Result<usize, Refusal> {
+    fn ensure_stream(&mut self, handle: usize) -> std::result::Result<usize, DeviceRuleError> {
         if let Some(id) = self.streams.get_stream(handle) {
             return Ok(id);
         }
         let id = self.model.streams_len();
         if let Some(rule) = self.take_admin(DeviceInput::AddStream) {
-            let refusal = Refusal { op: "stream", rule };
+            let refusal = DeviceRuleError { op: "stream", rule };
             self.record_refusal(refusal, || format!("stream s={handle:#x}"));
             return Err(refusal);
         }
@@ -459,13 +459,13 @@ impl DeviceLedger {
         Ok(id)
     }
 
-    fn ensure_rank(&mut self, rank: Rank) -> std::result::Result<usize, Refusal> {
+    fn ensure_rank(&mut self, rank: Rank) -> std::result::Result<usize, DeviceRuleError> {
         if let Some(id) = self.ranks.get(&rank) {
             return Ok(id);
         }
         let id = self.model.ranks_len();
         if let Some(rule) = self.take_admin(DeviceInput::AddRank) {
-            let refusal = Refusal { op: "rank", rule };
+            let refusal = DeviceRuleError { op: "rank", rule };
             self.record_refusal(refusal, || format!("rank rank={rank}"));
             return Err(refusal);
         }
@@ -478,7 +478,7 @@ impl DeviceLedger {
         ranges: &mut RangeRegistry,
         address: u64,
         hint: Option<RegionAccess>,
-    ) -> std::result::Result<usize, Refusal> {
+    ) -> std::result::Result<usize, DeviceRuleError> {
         let desired = self.resolve_access(ranges, address, hint);
         if let Some(id) = ranges.get_direct(address) {
             if self.range_access(id) == desired {
@@ -501,7 +501,7 @@ impl DeviceLedger {
         &mut self,
         ranges: &mut RangeRegistry,
         range: Range,
-    ) -> std::result::Result<usize, Refusal> {
+    ) -> std::result::Result<usize, DeviceRuleError> {
         match range {
             Range::Address(address) => self.ensure_direct_range(ranges, address, None),
             Range::Page {
@@ -516,7 +516,7 @@ impl DeviceLedger {
                 // kernel-alias protection.
                 let id = self.model.ranges_len();
                 if let Some(rule) = self.take_admin(DeviceInput::AddRange { direct: false }) {
-                    let refusal = Refusal { op: "range", rule };
+                    let refusal = DeviceRuleError { op: "range", rule };
                     self.record_refusal(refusal, || format!("range range={range}"));
                     return Err(refusal);
                 }
@@ -526,13 +526,13 @@ impl DeviceLedger {
         }
     }
 
-    fn ensure_unit(&mut self, unit_address: u64) -> std::result::Result<usize, Refusal> {
+    fn ensure_unit(&mut self, unit_address: u64) -> std::result::Result<usize, DeviceRuleError> {
         if let Some(id) = self.tables.get_unit(unit_address) {
             return Ok(id);
         }
         let id = self.model.units_len();
         if let Some(rule) = self.take_admin(DeviceInput::AddUnit) {
-            let refusal = Refusal { op: "unit", rule };
+            let refusal = DeviceRuleError { op: "unit", rule };
             self.record_refusal(refusal, || {
                 format!("unit unit={}", Range::Address(unit_address))
             });
@@ -547,7 +547,7 @@ impl DeviceLedger {
         stream_handle: usize,
         arena: u64,
         entry: (u8, u32, u32),
-    ) -> std::result::Result<usize, Refusal> {
+    ) -> std::result::Result<usize, DeviceRuleError> {
         let stream = self.ensure_stream(stream_handle)?;
         if let Some(id) = self.tables.get_entry(stream_handle, arena, entry) {
             return Ok(id);
@@ -555,7 +555,7 @@ impl DeviceLedger {
         let (class, slot, position) = entry;
         let id = self.model.entries_len();
         if let Some(rule) = self.take_admin(DeviceInput::AddEntry { stream }) {
-            let refusal = Refusal { op: "entry", rule };
+            let refusal = DeviceRuleError { op: "entry", rule };
             self.record_refusal(refusal, || {
                 format!(
                     "entry s={stream_handle:#x} arena={} e={class}.{slot}.{position}",
@@ -573,7 +573,7 @@ impl DeviceLedger {
         &mut self,
         ranges: &mut RangeRegistry,
         range: usize,
-    ) -> std::result::Result<(), Refusal> {
+    ) -> std::result::Result<(), DeviceRuleError> {
         if ranges.flags(range) & FLAG_FOLLOWED == 0 {
             self.counters.untracked_maps += 1;
             self.take(ranges, "map", DeviceInput::Map { range })?;
@@ -595,7 +595,7 @@ impl DeviceLedger {
         address: u64,
         old_id: usize,
         new_access: RegionAccess,
-    ) -> std::result::Result<usize, Refusal> {
+    ) -> std::result::Result<usize, DeviceRuleError> {
         if ranges.flags(old_id) & FLAG_FOLLOWED == 0 {
             return self.alloc_direct_range(ranges, address, new_access);
         }
@@ -638,7 +638,7 @@ impl DeviceLedger {
         &mut self,
         ranges: &RangeRegistry,
         stream: usize,
-    ) -> std::result::Result<bool, Refusal> {
+    ) -> std::result::Result<bool, DeviceRuleError> {
         if self.model.is_lost(stream) {
             return Ok(false);
         }
@@ -656,7 +656,7 @@ impl DeviceLedger {
         &mut self,
         ranges: &RangeRegistry,
         point: usize,
-    ) -> std::result::Result<bool, Refusal> {
+    ) -> std::result::Result<bool, DeviceRuleError> {
         loop {
             let Some((stream, passed)) = self.model.point(point) else {
                 return Ok(false);
@@ -676,7 +676,7 @@ impl DeviceLedger {
         on_stream: usize,
         range: usize,
         lease: Option<usize>,
-    ) -> std::result::Result<(), Refusal> {
+    ) -> std::result::Result<(), DeviceRuleError> {
         if ranges.flags(range) & FLAG_WRITTEN != 0 {
             return Ok(());
         }
@@ -739,7 +739,7 @@ impl DeviceLedger {
         &mut self,
         ranges: &RangeRegistry,
         unit: usize,
-    ) -> std::result::Result<(), Refusal> {
+    ) -> std::result::Result<(), DeviceRuleError> {
         if self.model.unit_dtbl_refs(unit) == 0 {
             return Ok(());
         }
@@ -779,7 +779,7 @@ impl DeviceLedger {
         range_id: usize,
         op: IssueOp,
         tables: bool,
-    ) -> std::result::Result<(), Refusal> {
+    ) -> std::result::Result<(), DeviceRuleError> {
         let (rank, batch) = match rank_batch {
             Some((r, b)) => (Some(r), b),
             None => (None, 0),
@@ -831,7 +831,7 @@ impl DeviceLedger {
         rank: Option<(Rank, u64)>,
         op: IssueOp,
         tables: bool,
-    ) -> std::result::Result<(), Refusal> {
+    ) -> std::result::Result<(), DeviceRuleError> {
         let stream = self.ensure_stream(stream)?;
         let range_id = self.ensure_range(ranges, op.range)?;
         let rank_batch = match rank {
@@ -850,7 +850,7 @@ impl DeviceLedger {
         stream: usize,
         rank: Option<(Rank, u64)>,
         ops: &[IssueOp],
-    ) -> std::result::Result<(), Refusal> {
+    ) -> std::result::Result<(), DeviceRuleError> {
         if ops.is_empty() {
             return Ok(());
         }
@@ -877,7 +877,7 @@ impl DeviceLedger {
                     end += 1;
                 }
                 let mut table = ranges.take_page_table(base, arena);
-                let result = (|| -> std::result::Result<(), Refusal> {
+                let result = (|| -> std::result::Result<(), DeviceRuleError> {
                     for &op in &ops[idx..end] {
                         let Range::Page { offset, .. } = op.range else {
                             unreachable!();
@@ -889,7 +889,7 @@ impl DeviceLedger {
                             if let Some(rule) =
                                 self.take_admin(DeviceInput::AddRange { direct: false })
                             {
-                                let refusal = Refusal { op: "range", rule };
+                                let refusal = DeviceRuleError { op: "range", rule };
                                 self.record_refusal(refusal, || {
                                     format!("range range={}", op.range)
                                 });
@@ -922,7 +922,7 @@ impl DeviceLedger {
         ranges: &RangeRegistry,
         stream: usize,
         point: u64,
-    ) -> std::result::Result<(), Refusal> {
+    ) -> std::result::Result<(), DeviceRuleError> {
         let stream = self.ensure_stream(stream)?;
         let model_point = self.model.counts().1;
         self.take(ranges, "record", DeviceInput::Record { stream })?;
@@ -938,7 +938,7 @@ impl DeviceLedger {
         ranges: &RangeRegistry,
         stream: usize,
         point: u64,
-    ) -> std::result::Result<(), Refusal> {
+    ) -> std::result::Result<(), DeviceRuleError> {
         let stream = self.ensure_stream(stream)?;
         let Some((model_point, on_stream)) = self.streams.get_point(point) else {
             self.counters.unknown_points += 1;
@@ -964,7 +964,7 @@ impl DeviceLedger {
         &mut self,
         ranges: &RangeRegistry,
         point: u64,
-    ) -> std::result::Result<(), Refusal> {
+    ) -> std::result::Result<(), DeviceRuleError> {
         let Some((model_point, stream)) = self.streams.get_point(point) else {
             self.counters.unknown_points += 1;
             return Ok(());
@@ -1008,7 +1008,7 @@ impl DeviceLedger {
         ranges: &RangeRegistry,
         rank: Rank,
         batch: u64,
-    ) -> std::result::Result<(), Refusal> {
+    ) -> std::result::Result<(), DeviceRuleError> {
         let rank = self.ensure_rank(rank)?;
         self.counters.reports += 1;
         self.take(ranges, "report", DeviceInput::Report { rank, batch })
@@ -1020,7 +1020,7 @@ impl DeviceLedger {
         ranges: &mut RangeRegistry,
         lease: u64,
         range: Range,
-    ) -> std::result::Result<(), Refusal> {
+    ) -> std::result::Result<(), DeviceRuleError> {
         let range_id = self.ensure_range(ranges, range)?;
         if let Range::Address(address) = range {
             ranges.clear_unmapped(address);
@@ -1038,7 +1038,7 @@ impl DeviceLedger {
         &mut self,
         ranges: &RangeRegistry,
         lease: u64,
-    ) -> std::result::Result<(), Refusal> {
+    ) -> std::result::Result<(), DeviceRuleError> {
         let model_lease = self
             .leases
             .get(&lease)
@@ -1055,7 +1055,7 @@ impl DeviceLedger {
         ranges: &mut RangeRegistry,
         start: u64,
         bytes: u64,
-    ) -> std::result::Result<(), Refusal> {
+    ) -> std::result::Result<(), DeviceRuleError> {
         ranges.clear_unmapped(start);
         let end = start.saturating_add(bytes);
         if bytes > 0 {
@@ -1091,7 +1091,7 @@ impl DeviceLedger {
         &mut self,
         ranges: &mut RangeRegistry,
         range: Range,
-    ) -> std::result::Result<(), Refusal> {
+    ) -> std::result::Result<(), DeviceRuleError> {
         let Range::Address(address) = range else {
             return Ok(());
         };
@@ -1108,11 +1108,11 @@ impl DeviceLedger {
         range: Range,
         bytes: u64,
         access: RegionAccess,
-    ) -> std::result::Result<(), Refusal> {
+    ) -> std::result::Result<(), DeviceRuleError> {
         let Range::Address(address) = range else {
             return Ok(());
         };
-        if ranges.mapping_state(address) == Some(Held::Retiring) {
+        if ranges.mapping_state(address) == Some(MapState::Retiring) {
             self.unmap(ranges, range, false)?;
         }
         ranges.clear_unmapped(address);
@@ -1135,13 +1135,13 @@ impl DeviceLedger {
         if ranges.flags(range_id) & FLAG_IMPLICIT_FOLLOWED != 0 {
             ranges.clear_flags(range_id, FLAG_IMPLICIT_FOLLOWED);
             self.take(ranges, "release", DeviceInput::Release { range: range_id })?;
-            ranges.set_mapping(address, Held::Retiring);
+            ranges.set_mapping(address, MapState::Retiring);
             self.take(ranges, "unmap", DeviceInput::Unmap { range: range_id })?;
             ranges.clear_flags(range_id, FLAG_FOLLOWED);
         }
         let range_id = self.ensure_direct_range(ranges, address, Some(effective_access))?;
         self.take(ranges, "map", DeviceInput::Map { range: range_id })?;
-        ranges.set_mapping(address, Held::Owned);
+        ranges.set_mapping(address, MapState::Owned);
         if bytes > 0 {
             ranges.insert_span(address, bytes, effective_access);
         }
@@ -1159,17 +1159,17 @@ impl DeviceLedger {
         &mut self,
         ranges: &mut RangeRegistry,
         range: Range,
-    ) -> std::result::Result<(), Refusal> {
+    ) -> std::result::Result<(), DeviceRuleError> {
         let Range::Address(address) = range else {
             return Ok(());
         };
-        if ranges.mapping_state(address) == Some(Held::Retiring) || ranges.is_unmapped(address) {
+        if ranges.mapping_state(address) == Some(MapState::Retiring) || ranges.is_unmapped(address) {
             return Ok(());
         }
         let range_id = self.ensure_range(ranges, range)?;
         self.follow(ranges, range_id)?;
         self.take(ranges, "release", DeviceInput::Release { range: range_id })?;
-        ranges.set_mapping(address, Held::Retiring);
+        ranges.set_mapping(address, MapState::Retiring);
         Ok(())
     }
 
@@ -1180,7 +1180,7 @@ impl DeviceLedger {
         &mut self,
         ranges: &mut RangeRegistry,
         range: Range,
-    ) -> std::result::Result<(), Refusal> {
+    ) -> std::result::Result<(), DeviceRuleError> {
         let Range::Address(address) = range else {
             return Ok(());
         };
@@ -1200,12 +1200,12 @@ impl DeviceLedger {
         range: Range,
         bytes: u64,
         access: RegionAccess,
-    ) -> std::result::Result<(), Refusal> {
+    ) -> std::result::Result<(), DeviceRuleError> {
         let Range::Address(address) = range else {
             return Ok(());
         };
         if access == RegionAccess::Guard {
-            let refusal = Refusal {
+            let refusal = DeviceRuleError {
                 op: "remap",
                 rule: Rule::Guard,
             };
@@ -1244,7 +1244,7 @@ impl DeviceLedger {
         start: u64,
         bytes: u64,
         access: RegionAccess,
-    ) -> std::result::Result<(), Refusal> {
+    ) -> std::result::Result<(), DeviceRuleError> {
         if bytes == 0 || access == RegionAccess::Guard {
             return Ok(());
         }
@@ -1270,7 +1270,7 @@ impl DeviceLedger {
         start: u64,
         bytes: u64,
         access: RegionAccess,
-    ) -> std::result::Result<(), Refusal> {
+    ) -> std::result::Result<(), DeviceRuleError> {
         ranges.remove_span(start);
         if bytes == 0 {
             return Ok(());
@@ -1288,9 +1288,9 @@ impl DeviceLedger {
             } else if flags & FLAG_IMPLICIT_FOLLOWED != 0 {
                 let has_lease = self.leases.values().any(|&(_, rid)| rid == id);
                 if !has_lease {
-                    if ranges.mapping_state(addr) != Some(Held::Retiring) {
+                    if ranges.mapping_state(addr) != Some(MapState::Retiring) {
                         self.take(ranges, "release", DeviceInput::Release { range: id })?;
-                        ranges.set_mapping(addr, Held::Retiring);
+                        ranges.set_mapping(addr, MapState::Retiring);
                     }
                     self.take(ranges, "unmap", DeviceInput::Unmap { range: id })?;
                     ranges.clear_mapping(addr);
@@ -1310,7 +1310,7 @@ impl DeviceLedger {
         ranges: &mut RangeRegistry,
         range: Range,
         dropped: bool,
-    ) -> std::result::Result<(), Refusal> {
+    ) -> std::result::Result<(), DeviceRuleError> {
         let Range::Address(address) = range else {
             return Ok(());
         };
@@ -1359,9 +1359,9 @@ impl DeviceLedger {
                     continue;
                 }
                 if ranges.flags(sub_id) & FLAG_IMPLICIT_FOLLOWED != 0 {
-                    if ranges.mapping_state(sub_addr) != Some(Held::Retiring) {
+                    if ranges.mapping_state(sub_addr) != Some(MapState::Retiring) {
                         self.take(ranges, "release", DeviceInput::Release { range: sub_id })?;
-                        ranges.set_mapping(sub_addr, Held::Retiring);
+                        ranges.set_mapping(sub_addr, MapState::Retiring);
                     }
                     self.take(ranges, "unmap", DeviceInput::Unmap { range: sub_id })?;
                     ranges.clear_mapping(sub_addr);
@@ -1385,7 +1385,7 @@ impl DeviceLedger {
         &mut self,
         ranges: &mut RangeRegistry,
         range: Range,
-    ) -> std::result::Result<(), Refusal> {
+    ) -> std::result::Result<(), DeviceRuleError> {
         let range_id = self.ensure_range(ranges, range)?;
         ranges.add_flags(range_id, FLAG_WRITTEN);
         self.take(ranges, "place", DeviceInput::Place { range: range_id })
@@ -1400,7 +1400,7 @@ impl DeviceLedger {
         arena: u64,
         entry: (u8, u32, u32),
         unit: Option<u64>,
-    ) -> std::result::Result<(), Refusal> {
+    ) -> std::result::Result<(), DeviceRuleError> {
         let entry_id = self.ensure_entry(stream, arena, entry)?;
         let unit_id = match unit {
             Some(address) => {
@@ -1426,7 +1426,7 @@ impl DeviceLedger {
         &mut self,
         ranges: &mut RangeRegistry,
         pages: &[Range],
-    ) -> std::result::Result<(), Refusal> {
+    ) -> std::result::Result<(), DeviceRuleError> {
         for &range in pages {
             self.place(ranges, range)?;
         }
@@ -1442,7 +1442,7 @@ impl DeviceLedger {
         stream: usize,
         arena: u64,
         entries: &[EntryWrite],
-    ) -> std::result::Result<(), Refusal> {
+    ) -> std::result::Result<(), DeviceRuleError> {
         if entries.is_empty() {
             return Ok(());
         }
@@ -1466,7 +1466,7 @@ impl DeviceLedger {
                 .unwrap_or(0);
             let key = (stream, arena, class, slot);
             let mut positions = self.tables.take_slot_positions(key, max_pos + 1);
-            let result = (|| -> std::result::Result<(), Refusal> {
+            let result = (|| -> std::result::Result<(), DeviceRuleError> {
                 for &EntryWrite {
                     entry: (_, _, position),
                     unit,
@@ -1480,7 +1480,7 @@ impl DeviceLedger {
                         if let Some(rule) =
                             self.take_admin(DeviceInput::AddEntry { stream: stream_id })
                         {
-                            let refusal = Refusal { op: "entry", rule };
+                            let refusal = DeviceRuleError { op: "entry", rule };
                             self.record_refusal(refusal, || {
                                 format!(
                                     "entry s={stream:#x} arena={} e={class}.{slot}.{position}",
@@ -1532,7 +1532,7 @@ impl DeviceLedger {
     /// Records the result of an operation invoked from an infallible site (such as `Drop`): an
     /// enforcing ledger keeps the first refusal so the next fallible device call surfaces it as an
     /// error; a reporting one counted and kept it already.
-    pub fn note_infallible(&mut self, result: std::result::Result<(), Refusal>) {
+    pub fn note_infallible(&mut self, result: std::result::Result<(), DeviceRuleError>) {
         if let Err(refusal) = result
             && self.mode == Mode::Enforce
             && self.pending.is_none()

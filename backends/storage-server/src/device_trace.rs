@@ -1,10 +1,10 @@
 //! The check of an engine's memory trace (`platform::trace`) against the device interface's
-//! machine, `hlse_core::device::DeviceModel`, through the shared [`platform::ledger::DeviceLedger`].
+//! machine, `hlse_core::device::DeviceModel`, through the shared [`platform::ledger::DeviceMonitor`].
 //!
 //! A trace states what one process did with the device: uses of named ranges on streams, points
 //! recorded and observed, waits, reports, leases, mappings (including read-only and guard regions),
 //! page placements, and device-table entries. [`check`] parses each record and feeds it to the
-//! exact same [`DeviceLedger`] that checks live engines, keeping online and offline enforcement
+//! exact same [`DeviceMonitor`] that checks live engines, keeping online and offline enforcement
 //! identical.
 //!
 //! The joining of a memory trace with the buffer pool's (`join`) checks the `completed` words
@@ -15,7 +15,7 @@ use std::fmt::{self, Write as _};
 use std::io::Write;
 use std::path::Path;
 
-use platform::ledger::{DeviceLedger, Mode, RangeRegistry, RegionAccess};
+use platform::ledger::{DeviceMonitor, Mode, RangeRegistry, RegionAccess};
 use platform::trace::{IssueOp, Range, Rank};
 
 /// One record of a memory trace, by its kind and fields (`platform::trace`).
@@ -223,7 +223,7 @@ fn parse_access(raw: &str, line: usize) -> Result<RegionAccess, String> {
 /// Per-rank `(time_ns, batch)` report sequences extracted from a trace for [`join`].
 pub type ReportsByRank = BTreeMap<String, Vec<(u64, u64)>>;
 
-/// Replays `records` through [`DeviceLedger`]; with `steps`, writes the model header and every
+/// Replays `records` through [`DeviceMonitor`]; with `steps`, writes the model header and every
 /// input given to `DeviceModel`.
 ///
 /// Returns the populated ledger (carrying counts, summary, and kept refusals) and each rank's
@@ -236,7 +236,7 @@ pub type ReportsByRank = BTreeMap<String, Vec<(u64, u64)>>;
 pub fn check(
     records: &[Record],
     steps: Option<&mut dyn Write>,
-) -> Result<(DeviceLedger, ReportsByRank), String> {
+) -> Result<(DeviceMonitor, ReportsByRank), String> {
     let mut last_point_line: HashMap<u64, usize> = HashMap::new();
     for record in records {
         if matches!(record.kind.as_str(), "record" | "wait" | "observe")
@@ -246,7 +246,7 @@ pub fn check(
         }
     }
 
-    let mut ledger = DeviceLedger::with_mode(Mode::Report);
+    let mut ledger = DeviceMonitor::with_mode(Mode::Report);
     if steps.is_some() {
         ledger.enable_step_recording();
     }
@@ -454,7 +454,7 @@ pub fn join(words: &[(u64, u8, u64)], reports: &ReportsByRank) -> Joined {
 }
 
 /// A one-line description of the first refusals recorded by `ledger`, by rule.
-pub fn describe(ledger: &DeviceLedger, first: usize) -> String {
+pub fn describe(ledger: &DeviceMonitor, first: usize) -> String {
     let mut by_rule: BTreeMap<&str, usize> = BTreeMap::new();
     for refusal in ledger.kept() {
         *by_rule.entry(refusal.rule.as_str()).or_default() += 1;

@@ -722,7 +722,7 @@ pub(crate) enum RankOperation {
     /// (nanoseconds since the Unix epoch). Responds with [`RankReports::Spans`].
     ReadSpans { since: u64 },
     /// Serves the probes of a program's packages, the built-in packages `builtins` and the
-    /// deployment's `package`, on a peer process for an [`proto::reload::Effect::Program`] swap,
+    /// deployment's `package`, on a peer process for an [`proto::reload::UpdateKind::Program`] swap,
     /// installing the modules the scheduler node `built`, the built-in packages' and the
     /// deployment's, so the peer never runs `cargo`. Responds with [`RankReports::None`].
     ServeProbes {

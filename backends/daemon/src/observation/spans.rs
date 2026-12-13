@@ -22,7 +22,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime};
 
 use futures::future::BoxFuture;
-use service::span::{Label, Name, Process, Span};
+use service::span::{Label, Name, ProcessRole, Span};
 
 use super::{Event, Fields, Kind, Labels};
 
@@ -78,7 +78,7 @@ pub(crate) fn event(span: &Span, place: SpanOrigin<'_>, revision: u64) -> Event 
     // The Storage Server numbers a question or a request with its session ([`service::span::pool_id`]):
     // `<session>.<number>`, as a batch is qualified by its epoch.
     let pooled = |id: u64| match span.process {
-        Process::Storage => format!("{}.{}", id >> 32, id & 0xffff_ffff),
+        ProcessRole::Storage => format!("{}.{}", id >> 32, id & 0xffff_ffff),
         _ => id.to_string(),
     };
     if let Some(question) = span.question {
@@ -144,12 +144,12 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use service::span::Process;
+    use service::span::ProcessRole;
 
     use super::super::{Retention, Store, System};
     use super::*;
 
-    fn span(process: Process, label: Label, name: Name, start: u64) -> Span {
+    fn span(process: ProcessRole, label: Label, name: Name, start: u64) -> Span {
         Span {
             start,
             end: start + 10,
@@ -175,7 +175,7 @@ mod tests {
         let launch = Span {
             batch: Some(41),
             ..span(
-                Process::Worker,
+                ProcessRole::Worker,
                 Label::Worker { group: 1, rank: 3 },
                 stage("launch"),
                 1_000,
@@ -203,7 +203,7 @@ mod tests {
         let handoff = Span {
             request: Some(9),
             bytes: Some(4096),
-            ..span(Process::Storage, Label::None, stage("handoff"), 2_000)
+            ..span(ProcessRole::Storage, Label::None, stage("handoff"), 2_000)
         };
         let place = SpanOrigin {
             host: Some("node-1"),
@@ -225,7 +225,7 @@ mod tests {
             question,
             submission,
             bytes: Some(1 << 20),
-            ..span(Process::Storage, Label::None, stage(stage_name), 3_000)
+            ..span(ProcessRole::Storage, Label::None, stage(stage_name), 3_000)
         };
         let field = |span: &Span, key: &str| {
             let event = super::event(span, SpanOrigin::default(), 1);
@@ -244,7 +244,7 @@ mod tests {
         let answer = Span {
             question: Some(17),
             ..span(
-                Process::Scheduler,
+                ProcessRole::Scheduler,
                 Label::Scheduler(0),
                 stage("answer"),
                 3_002,
@@ -279,25 +279,35 @@ mod tests {
         let spans = [
             Span {
                 request: Some(9),
-                ..at(Process::Handler, Label::None, stage("tokenize"), 100)
+                ..at(ProcessRole::Handler, Label::None, stage("tokenize"), 100)
             },
             Span {
                 request: Some(9),
                 batch: Some(41),
-                ..at(Process::Scheduler, Label::Scheduler(0), stage("batch"), 200)
+                ..at(
+                    ProcessRole::Scheduler,
+                    Label::Scheduler(0),
+                    stage("batch"),
+                    200,
+                )
             },
             Span {
                 request: Some(8),
                 batch: Some(41),
-                ..at(Process::Scheduler, Label::Scheduler(0), stage("batch"), 200)
+                ..at(
+                    ProcessRole::Scheduler,
+                    Label::Scheduler(0),
+                    stage("batch"),
+                    200,
+                )
             },
             Span {
                 batch: Some(41),
-                ..at(Process::Worker, worker, stage("launch"), 300)
+                ..at(ProcessRole::Worker, worker, stage("launch"), 300)
             },
             Span {
                 batch: Some(42),
-                ..at(Process::Worker, worker, stage("launch"), 400)
+                ..at(ProcessRole::Worker, worker, stage("launch"), 400)
             },
         ];
         let place = SpanOrigin {

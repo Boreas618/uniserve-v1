@@ -462,7 +462,7 @@ impl EpochLoop {
         }
     }
 
-    /// Runs the step-boundary schedule swap for an [`proto::reload::Effect::Program`] update on
+    /// Runs the step-boundary schedule swap for an [`proto::reload::UpdateKind::Program`] update on
     /// the operations thread so it serializes cleanly with `Drain`, `Switch`, and `Flush`.
     /// The caller holds the program reservation from the time it accepted the request.
     pub(in crate::process) fn install_program(
@@ -504,7 +504,7 @@ impl EpochLoop {
         ));
     }
 
-    /// Finalizes an [`proto::reload::Effect::Program`] swap once every scheduler switched cleanly:
+    /// Finalizes an [`proto::reload::UpdateKind::Program`] swap once every scheduler switched cleanly:
     /// the generation serves the program's packages `target` from here on, so every host program
     /// opened after this point (the handlers, the router's schedule, the probes, each new
     /// request's processor) is the target's, while the devices keep computing with the modules
@@ -1589,7 +1589,9 @@ mod program_occupancy_tests {
             let finish = done
                 .recv_timeout(LONG)
                 .expect("program_installed completion");
-            platform::background::run(platform::Admission::Immediate, |bg| finish.apply(&mut main, bg));
+            platform::background::run(platform::Admission::Immediate, |bg| {
+                finish.apply(&mut main, bg)
+            });
         }
 
         let first = operation(&mut daemon_requests);
@@ -1609,7 +1611,9 @@ mod program_occupancy_tests {
             let finish = done
                 .recv_timeout(LONG)
                 .expect("failed apply_program completion");
-            platform::background::run(platform::Admission::Immediate, |bg| finish.apply(&mut main, bg));
+            platform::background::run(platform::Admission::Immediate, |bg| {
+                finish.apply(&mut main, bg)
+            });
         }
         let missing = operation(&mut daemon_requests);
         assert_eq!(missing.id, 43);

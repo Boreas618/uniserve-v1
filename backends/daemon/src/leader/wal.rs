@@ -873,7 +873,7 @@ pub struct Migrator {
     /// a migrator outlives no deployment it serves.
     routes: Option<Weak<dyn Router>>,
     /// Migrations caused by losses or failed transfers a request survives, updated in place when
-    /// `migration_config.max_migrations` changes (`Effect::Step`).
+    /// `migration_config.max_migrations` changes (`UpdateKind::Step`).
     max_migrations: AtomicU32,
     /// Optional host-RAM write-ahead log shared across the deployment's leader.
     wal: Option<Arc<Wal>>,

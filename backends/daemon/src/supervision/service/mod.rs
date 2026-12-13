@@ -104,7 +104,7 @@ pub(crate) struct Local {
     pub(crate) address: Option<IpAddr>,
     /// Cached end-sorted span snapshots so multi-page `Spans` queries read the daemon and
     /// Storage Server rings once instead of on every page.
-    pub(crate) span_pager: service::span::Pager,
+    pub(crate) span_pager: service::span::SpanCursor,
     /// The descriptions of epoch updates' targets running on this node (`process::Describe`),
     /// each replied to once its process ended ([`Local::described`]).
     descriptions: crate::supervision::describe::Descriptions,
@@ -130,7 +130,7 @@ impl Local {
             supervisor,
             claims,
             address,
-            span_pager: service::span::Pager::new(),
+            span_pager: service::span::SpanCursor::new(),
             descriptions: crate::supervision::describe::Descriptions::default(),
             awaiting: Vec::new(),
             gpus_path: super::gpus::node(),

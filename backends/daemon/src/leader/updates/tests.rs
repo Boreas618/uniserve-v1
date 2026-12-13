@@ -28,7 +28,7 @@ fn served(
 fn generation(paths: &[&str]) -> Vec<proto::reload::Change> {
     paths
         .iter()
-        .map(|path| proto::reload::Change::new((*path).to_owned(), Effect::Generation))
+        .map(|path| proto::reload::Change::new((*path).to_owned(), UpdateKind::Generation))
         .collect()
 }
 
@@ -56,7 +56,7 @@ fn a_change_of_modules_alone_may_be_a_program() {
     ));
 
     // A host-only deployment package (no kernel sources) switching to or from `package = None`
-    // (built-in schedule) changes no kernels and stays on the `Effect::Program` path.
+    // (built-in schedule) changes no kernels and stays on the `UpdateKind::Program` path.
     let host_only = proto::config::Package {
         directory: "/srv/packages/pd-1p3d".to_owned(),
         digest: "pd".to_owned(),
@@ -196,8 +196,8 @@ fn the_daemons_own_step_options_send_no_step_values() {
         changed(&|target| target.service.migration.max_migrations = 8),
     ] {
         assert_eq!(
-            Effects::of(&daemon).heaviest(),
-            Some(Effect::Step),
+            UpdateKinds::of(&daemon).heaviest(),
+            Some(UpdateKind::Step),
             "{daemon:?}"
         );
         assert!(!tunes(&daemon), "{daemon:?}");
@@ -213,8 +213,8 @@ fn the_daemons_own_step_options_send_no_step_values() {
         changed(&|target| target.engine.kv_cache.lease = Some(Duration::from_secs(90))),
     ] {
         assert_eq!(
-            Effects::of(&engine_step).heaviest(),
-            Some(Effect::Step),
+            UpdateKinds::of(&engine_step).heaviest(),
+            Some(UpdateKind::Step),
             "{engine_step:?}"
         );
         assert!(tunes(&engine_step), "{engine_step:?}");
@@ -223,16 +223,23 @@ fn the_daemons_own_step_options_send_no_step_values() {
     // capture: a new epoch, whose ranks capture them. A narrower one is a step value.
     let mut budgeted = served.clone();
     budgeted.engine.max_num_batched_tokens = std::num::NonZeroUsize::new(4096);
-    for (width, effect) in [(8192, Effect::Epoch), (2048, Effect::Step)] {
+    for (width, effect) in [(8192, UpdateKind::Epoch), (2048, UpdateKind::Step)] {
         let mut target = budgeted.clone();
         target.engine.max_num_batched_tokens = std::num::NonZeroUsize::new(width);
         let changes = proto::reload::changes(Some(&budgeted), &target);
-        assert_eq!(Effects::of(&changes).heaviest(), Some(effect), "{width}");
+        assert_eq!(
+            UpdateKinds::of(&changes).heaviest(),
+            Some(effect),
+            "{width}"
+        );
     }
     let mut unset = budgeted.clone();
     unset.engine.max_num_batched_tokens = None;
     let changes = proto::reload::changes(Some(&budgeted), &unset);
-    assert_eq!(Effects::of(&changes).heaviest(), Some(Effect::Epoch));
+    assert_eq!(
+        UpdateKinds::of(&changes).heaviest(),
+        Some(UpdateKind::Epoch)
+    );
 
     let order = changed(&|target| {
         target
@@ -241,7 +248,7 @@ fn the_daemons_own_step_options_send_no_step_values() {
             .expert_order
             .insert("model.layers.0.mlp".to_owned(), vec![1, 0]);
     });
-    assert_eq!(Effects::of(&order).heaviest(), Some(Effect::Order));
+    assert_eq!(UpdateKinds::of(&order).heaviest(), Some(UpdateKind::Order));
     assert!(!tunes(&order));
 }
 
@@ -2991,7 +2998,7 @@ async fn run_program_swap(leader: &Leader, number: u64, digest: &str, launches: 
         .expect("program update recorded a phase")
 }
 
-/// Committing an `Effect::Program` swap across PD topology transitions (`Unified→2P2D`,
+/// Committing an `UpdateKind::Program` swap across PD topology transitions (`Unified→2P2D`,
 /// `1P3D→2P2D`, `2P2D→3P1D`):
 /// 1. Tracks every replica's live requests distinctly in `Wal` (no cross-replica `stream.id()`
 ///    collision);
@@ -3640,7 +3647,7 @@ async fn program_swap_skips_route_held_and_set_transfer_on_older_engine_interfac
     leader.shutdown().await.unwrap();
 }
 
-/// When `Leader::submit_routed` completes `route()` before an `Effect::Program` commits,
+/// When `Leader::submit_routed` completes `route()` before an `UpdateKind::Program` commits,
 /// and finishes `submit()` + `wal.register_entry()` AFTER `swap_programs` committed and
 /// snapshotted `Wal`, `submit_routed` must observe the advanced
 /// `program_epoch`, clear any stale pre-swap `decode` target, and re-evaluate the newly admitted

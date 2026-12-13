@@ -44,7 +44,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
 use anyhow::{Context as _, ensure};
-use proto::reload::{Change, Effect, Effects};
+use proto::reload::{Change, UpdateKind, UpdateKinds};
 use serde::{Deserialize, Serialize};
 
 use super::Package;
@@ -143,7 +143,7 @@ pub enum Status {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Diff {
     pub path: String,
-    pub effect: Effect,
+    pub effect: UpdateKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previous: Option<toml::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -179,7 +179,7 @@ pub struct Record {
     pub hlse: String,
     /// The heaviest effect of the change; absent for a change of nothing.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub effect: Option<Effect>,
+    pub effect: Option<UpdateKind>,
     /// How the change ended.
     pub result: Status,
     /// Why it did not converge.
@@ -472,9 +472,9 @@ impl Revisions {
             builtins: package.config.engine.builtins.clone(),
             hlse: super::hlse_version(),
             effect: if image {
-                Some(Effect::Daemon)
+                Some(UpdateKind::Daemon)
             } else {
-                Effects::of(changes).heaviest()
+                UpdateKinds::of(changes).heaviest()
             },
             result: Status::Converging,
             reason: None,
@@ -611,10 +611,10 @@ impl Revisions {
     /// Records that the deployment converged to revision `number` after `seconds`, and makes it
     /// current: a new link is renamed over `current`, so `current` names one revision or the
     /// other at every moment. `modules` is the effect the change of the modules (`"package"`,
-    /// `"builtins"`) took when it was not the [`Effect::Generation`] their options declare, which
-    /// their changes are recorded as in the same write: [`Effect::Program`] for a change the
+    /// `"builtins"`) took when it was not the [`UpdateKind::Generation`] their options declare, which
+    /// their changes are recorded as in the same write: [`UpdateKind::Program`] for a change the
     /// serving engines swapped at a step boundary, their modules differing in host code alone;
-    /// [`Effect::Epoch`] for one whose modules read weights the serving epoch did not hold.
+    /// [`UpdateKind::Epoch`] for one whose modules read weights the serving epoch did not hold.
     /// `calibration` is the sample the sanitizer calibrated the bounds it admitted the change
     /// under on, `(rows, placements)` ([`Record::calibration_rows`],
     /// [`Record::calibration_placements`]). The revisions beyond the newest few stay until
@@ -627,7 +627,7 @@ impl Revisions {
         &self,
         number: u64,
         seconds: f64,
-        (modules, calibration): (Option<Effect>, Option<(u64, u64)>),
+        (modules, calibration): (Option<UpdateKind>, Option<(u64, u64)>),
     ) -> anyhow::Result<()> {
         self.record_converged(number, seconds, (modules, calibration))?;
         self.make_current(number)
@@ -644,7 +644,7 @@ impl Revisions {
         &self,
         number: u64,
         seconds: f64,
-        (modules, calibration): (Option<Effect>, Option<(u64, u64)>),
+        (modules, calibration): (Option<UpdateKind>, Option<(u64, u64)>),
     ) -> anyhow::Result<Record> {
         let mut record = self.record(number)?;
         if let Some(effect) = modules {
@@ -886,26 +886,27 @@ impl Revisions {
 }
 
 /// Records the changes of `record`'s modules, the deployment's package (`"package"`) and the
-/// built-in packages (`"builtins"`), as `effect` where they were [`Effect::Generation`], and
+/// built-in packages (`"builtins"`), as `effect` where they were [`UpdateKind::Generation`], and
 /// recomputes its heaviest effect: what a revision records of a change the serving engines
-/// swapped as a program ([`Effect::Program`]), or of one whose modules read weights the serving
-/// epoch did not hold, which a new epoch loaded ([`Effect::Epoch`]).
-fn modules_took(record: &mut Record, effect: Effect) {
+/// swapped as a program ([`UpdateKind::Program`]), or of one whose modules read weights the serving
+/// epoch did not hold, which a new epoch loaded ([`UpdateKind::Epoch`]).
+fn modules_took(record: &mut Record, effect: UpdateKind) {
     let mut updated = false;
     for diff in &mut record.changes {
-        if matches!(diff.path.as_str(), "package" | "builtins") && diff.effect == Effect::Generation
+        if matches!(diff.path.as_str(), "package" | "builtins")
+            && diff.effect == UpdateKind::Generation
         {
             diff.effect = effect;
             updated = true;
         }
     }
-    if updated && record.effect != Some(Effect::Daemon) {
+    if updated && record.effect != Some(UpdateKind::Daemon) {
         let changes: Vec<Change> = record
             .changes
             .iter()
             .map(|diff| Change::new(diff.path.clone(), diff.effect))
             .collect();
-        record.effect = Effects::of(&changes).heaviest();
+        record.effect = UpdateKinds::of(&changes).heaviest();
     }
 }
 
@@ -1151,12 +1152,12 @@ mod tests {
             .unwrap();
         let record = revisions.record(two).unwrap();
         assert_eq!(record.submitter, "chunk");
-        assert_eq!(record.effect, Some(Effect::Step));
+        assert_eq!(record.effect, Some(UpdateKind::Step));
         assert_eq!(
             record.changes,
             [Diff {
                 path: "scheduler_config.chunked_prefill_size".to_owned(),
-                effect: Effect::Step,
+                effect: UpdateKind::Step,
                 previous: None,
                 next: Some(toml::Value::Integer(4096)),
             }]
@@ -1231,13 +1232,13 @@ mod tests {
             .unwrap();
         revisions.converged(two, 0.5, (None, None)).unwrap();
         let record = revisions.record(two).unwrap();
-        assert_eq!(record.effect, Some(Effect::Daemon));
+        assert_eq!(record.effect, Some(UpdateKind::Daemon));
         assert!(record.changes.is_empty());
         assert_eq!(record.hlse, super::super::hlse_version());
     }
 
     /// Reclassifying a program promotes the changes of both modules, the deployment's package
-    /// and the built-in packages, from `Effect::Generation` to `Effect::Program` and updates the
+    /// and the built-in packages, from `UpdateKind::Generation` to `UpdateKind::Program` and updates the
     /// revision's heaviest effect accordingly.
     #[test]
     fn mark_program_effect_reclassifies_host_only_package_change() {
@@ -1285,26 +1286,29 @@ mod tests {
             .unwrap();
         assert_eq!(
             revisions.record(two).unwrap().effect,
-            Some(Effect::Generation)
+            Some(UpdateKind::Generation)
         );
 
         revisions
-            .converged(two, 0.05, (Some(Effect::Program), Some((2, 4))))
+            .converged(two, 0.05, (Some(UpdateKind::Program), Some((2, 4))))
             .unwrap();
         let record = revisions.record(two).unwrap();
-        assert_eq!(record.effect, Some(Effect::Program));
+        assert_eq!(record.effect, Some(UpdateKind::Program));
         // The sample the sanitizer calibrated the change's bounds on stays in its record: two
         // real rows, placed four times to fill the calibration's width.
         assert_eq!(record.calibration_rows, Some(2));
         assert_eq!(record.calibration_placements, Some(4));
-        let changed: Vec<(&str, Effect)> = record
+        let changed: Vec<(&str, UpdateKind)> = record
             .changes
             .iter()
             .map(|change| (change.path.as_str(), change.effect))
             .collect();
         assert_eq!(
             changed,
-            [("package", Effect::Program), ("builtins", Effect::Program)]
+            [
+                ("package", UpdateKind::Program),
+                ("builtins", UpdateKind::Program)
+            ]
         );
     }
 

@@ -98,7 +98,7 @@ impl Instances {
 
 impl EpochLoop {
     /// `ApplyProgram`: replaces the serving generation's packages (the built-in packages and the
-    /// deployment's) with `req`'s at the next step boundary (`Effect::Program`) when their modules
+    /// deployment's) with `req`'s at the next step boundary (`UpdateKind::Program`) when their modules
     /// compute on the devices as the serving ones do (`modules::computes_alike`: every layer's
     /// device slice and the device probe attachments are the same), so only host code differs;
     /// the models, kernels, graphs and contexts keep serving untouched.

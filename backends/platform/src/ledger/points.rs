@@ -1,4 +1,4 @@
-//! Stream interning and live/observed/retiring point tracking for [`super::DeviceLedger`].
+//! Stream interning and live/observed/retiring point tracking for [`super::DeviceMonitor`].
 
 use std::collections::VecDeque;
 

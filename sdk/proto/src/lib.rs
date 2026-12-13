@@ -98,7 +98,7 @@ pub const ENGINE_INTERFACE: service::Versions =
 pub const EPOCH_SLOTS: u32 = 44;
 
 /// The version of the engine interface in which the leader daemon re-evaluates active generation
-/// requests after a committed `Effect::Program` swap through `request::wire::Route::held` and
+/// requests after a committed `UpdateKind::Program` swap through `request::wire::Route::held` and
 /// updates their `transfer` handoff policy on the serving engines through
 /// `request::wire::SetTransfer` (`EngineCommand::set_transfer`). An engine whose request link
 /// agreed on an earlier version is sent neither `Route::held` nor `SetTransfer`.

@@ -8,7 +8,7 @@
 //! no lock is taken and nothing is allocated.
 //!
 //! **Rings.** Each thread writes two rings, one for the stages of a request's arrival and one for
-//! the stages that repeat as requests progress ([`Retention`]), each claimed at the thread's first
+//! the stages that repeat as requests progress ([`RingKind`]), each claimed at the thread's first
 //! record of its stages ([`begin`], [`end`], [`member`], [`bytes`]) and released when the thread
 //! exits for the next thread to claim, so a process holds at most two rings per thread it ran at
 //! once. A ring keeps its last [`Ring::capacity`] records and overwrites the oldest, so a
@@ -40,7 +40,7 @@ use serde::{Deserialize, Serialize};
 use crate::lock;
 
 /// The records each of a thread's rings holds: 1 MiB of records, the last tens of thousands of
-/// stages of its [`Retention`] the thread passed through.
+/// stages of its [`RingKind`] the thread passed through.
 pub const THREAD_RECORDS: usize = 1 << 16;
 
 /// The points a record can name: 14 bits.
@@ -67,7 +67,7 @@ pub enum Mark {
 /// The process a stage runs in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Process {
+pub enum ProcessRole {
     /// A node's daemon: the leader's request input and output.
     Daemon,
     /// A main process's request handling: its protocol handlers and processors, which parse a
@@ -81,7 +81,7 @@ pub enum Process {
     Storage,
 }
 
-impl Process {
+impl ProcessRole {
     /// The process's name in a span's `process` label.
     pub fn name(self) -> &'static str {
         match self {
@@ -96,7 +96,7 @@ impl Process {
 
 /// What a stage's id names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Owner {
+pub enum SubjectKind {
     /// A request, by its trace id.
     Request,
     /// A batch, by its id.
@@ -119,7 +119,7 @@ pub enum Owner {
 /// so a thread's arrival ring holds its last `THREAD_RECORDS / 2` arrival stages however many
 /// progress records the thread writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Retention {
+pub enum RingKind {
     /// A stage a request passes on its way to its first step: its receipt, parsing, rendering,
     /// tokenizing, media, routing, hand-over, enqueuing and admission, and a P/D handoff.
     Arrival,
@@ -128,7 +128,7 @@ pub enum Retention {
     Progress,
 }
 
-impl Retention {
+impl RingKind {
     /// The index of the thread's ring of this retention.
     const fn index(self) -> usize {
         match self {
@@ -161,23 +161,23 @@ macro_rules! stages {
             }
 
             /// The process the stage runs in.
-            pub fn process(self) -> Process {
+            pub fn process(self) -> ProcessRole {
                 match self {
-                    $(Self::$stage => Process::$process,)*
+                    $(Self::$stage => ProcessRole::$process,)*
                 }
             }
 
             /// What the stage's id names.
-            pub fn owner(self) -> Owner {
+            pub fn owner(self) -> SubjectKind {
                 match self {
-                    $(Self::$stage => Owner::$owner,)*
+                    $(Self::$stage => SubjectKind::$owner,)*
                 }
             }
 
             /// Which of its thread's rings keeps the stage's records.
-            pub fn retention(self) -> Retention {
+            pub fn retention(self) -> RingKind {
                 match self {
-                    $(Self::$stage => Retention::$retention,)*
+                    $(Self::$stage => RingKind::$retention,)*
                 }
             }
 
@@ -227,14 +227,14 @@ stages! {
     Batch = 35, "batch", Scheduler, Batch, Progress;
     /// The step's placement, before its formation: from the step's decision asking the buffer
     /// pool for the pages its rows write until the pool placed every one and the step launched.
-    Place = 36, "place", Scheduler, Batch, Progress;
+    Allocate = 36, "place", Scheduler, Batch, Progress;
     /// One request's growth for a step: from its reservation's `Grow` until the pool's placement
     /// or shortage of it was read.
     Grow = 37, "grow", Scheduler, Request, Progress;
     /// The scheduler's answer to one of the buffer pool's questions to its allocator: from reading
     /// the question until the answer was submitted, with the bytes of the pages it asks for. The
     /// schedule is served before the allocator is called, within it.
-    Answer = 38, "answer", Scheduler, Question, Progress;
+    UpcallResponse = 38, "answer", Scheduler, Question, Progress;
     /// The scheduler's application of a batch's outputs: the rows' tokens, commits and events,
     /// and the requests they submit. The loop reads no completion of the buffer pool meanwhile.
     Output = 39, "output", Scheduler, Batch, Progress;
@@ -276,17 +276,17 @@ stages! {
     Tables = 71, "tables", Worker, Batch, Progress;
     /// A prefill-to-decode handoff: the buffer pool copied the request's blocks into its decode
     /// group's memory, with the bytes it copied.
-    Handoff = 96, "handoff", Storage, Request, Arrival;
+    KvTransfer = 96, "handoff", Storage, Request, Arrival;
     /// One of the buffer pool's questions to a scheduler's allocator: from the pool stating it on
     /// the scheduler's queue pair until it took the reply, with the bytes of the pages it asks
     /// for. A queue pair has one question open at a time, so the questions of a step's placement
     /// follow one another.
-    Question = 97, "question", Storage, Question, Progress;
+    Upcall = 97, "question", Storage, Question, Progress;
     /// A request in the buffer pool: from the pool taking it from its submission queue until the
     /// pool wrote its completion, held meanwhile behind its owner's earlier requests, behind the
     /// pool's questions, or (a stamped request) until its group's `completed` word reaches its
     /// stamp. A request the pool completes with no completion makes no span.
-    Held = 98, "held", Storage, Submission, Progress;
+    PoolQueue = 98, "held", Storage, Submission, Progress;
 }
 
 impl Stage {
@@ -386,7 +386,7 @@ pub struct Ring {
     /// Whether a thread writes the ring; a thread ring that is free waits for the next thread.
     claimed: AtomicBool,
     /// The stages a thread keeps in it, for a thread's ring; `None` for a ring no thread claims.
-    retention: Option<Retention>,
+    retention: Option<RingKind>,
 }
 
 /// Entry stored in [`RINGS`]: pooled per-thread rings stay alive for reuse across thread
@@ -426,11 +426,11 @@ impl Ring {
 
     /// A thread's ring of the stages of `retention`, of the place `label`, claimed by the thread
     /// that creates it.
-    fn thread(retention: Retention, label: Label) -> Arc<Self> {
+    fn thread(retention: RingKind, label: Label) -> Arc<Self> {
         Self::registered(THREAD_RECORDS, label, Some(retention))
     }
 
-    fn registered(capacity: usize, label: Label, retention: Option<Retention>) -> Arc<Self> {
+    fn registered(capacity: usize, label: Label, retention: Option<RingKind>) -> Arc<Self> {
         let ring = Arc::new(Self {
             slots: zeroed(2 * capacity.max(1)),
             head: AtomicU64::new(0),
@@ -578,10 +578,10 @@ fn zeroed(words: usize) -> Box<[AtomicU64]> {
     unsafe { zeroed.assume_init() }
 }
 
-/// The rings a thread writes, one of each [`Retention`], each claimed at the thread's first
+/// The rings a thread writes, one of each [`RingKind`], each claimed at the thread's first
 /// record of its stages and freed as the thread exits.
 struct Claim {
-    /// The thread's ring of each retention, by [`Retention::index`].
+    /// The thread's ring of each retention, by [`RingKind::index`].
     rings: [OnceCell<Arc<Ring>>; 2],
     /// The place of the thread's records ([`label`]), which a ring it claims later takes too.
     label: Cell<Label>,
@@ -590,7 +590,7 @@ struct Claim {
 impl Claim {
     /// The thread's ring of `retention`: a free ring of that retention another thread released,
     /// or a new one.
-    fn ring(&self, retention: Retention) -> &Arc<Ring> {
+    fn ring(&self, retention: RingKind) -> &Arc<Ring> {
         self.rings[retention.index()].get_or_init(|| {
             let label = self.label.get();
             let free = lock(&RINGS).iter().find_map(|entry| match entry {
@@ -640,7 +640,7 @@ pub fn now() -> u64 {
 
 /// Writes `record` into the calling thread's ring of `retention`. A thread that is exiting,
 /// whose rings were released, writes nothing.
-fn write(retention: Retention, record: Record) {
+fn write(retention: RingKind, record: Record) {
     let _ = CLAIM.try_with(|claim| claim.ring(retention).write(&record));
 }
 
@@ -816,7 +816,7 @@ pub struct Span {
     /// Nanoseconds since the Unix epoch on the host clock.
     pub start: u64,
     pub end: u64,
-    pub process: Process,
+    pub process: ProcessRole,
     /// The place of the ring that recorded it.
     pub label: Label,
     pub name: Name,
@@ -936,10 +936,10 @@ pub fn spans_in(records: &[(Label, Vec<Record>)], since: u64, until: Option<u64>
             process,
             label,
             name,
-            request: (owner == Owner::Request).then_some(edge.id),
-            batch: (owner == Owner::Batch).then_some(edge.id),
-            question: (owner == Owner::Question).then_some(edge.id),
-            submission: (owner == Owner::Submission).then_some(edge.id),
+            request: (owner == SubjectKind::Request).then_some(edge.id),
+            batch: (owner == SubjectKind::Batch).then_some(edge.id),
+            question: (owner == SubjectKind::Question).then_some(edge.id),
+            submission: (owner == SubjectKind::Submission).then_some(edge.id),
             bytes: edge.bytes,
         });
     }
@@ -951,7 +951,7 @@ pub fn spans_in(records: &[(Label, Vec<Record>)], since: u64, until: Option<u64>
                 spans.push(Span {
                     start,
                     end,
-                    process: Process::Scheduler,
+                    process: ProcessRole::Scheduler,
                     label,
                     name: Name::Stage(Stage::Batch.name().to_owned()),
                     request: Some(request),
@@ -1061,7 +1061,7 @@ pub fn page(
 /// query so pages after the first slice directly in O(page) without re-reading rings, re-calling
 /// peer/storage processes, or chasing newly appended live spans.
 #[derive(Default)]
-pub struct Pager {
+pub struct SpanCursor {
     snapshots: std::collections::VecDeque<Snapshot>,
 }
 
@@ -1072,7 +1072,7 @@ struct Snapshot {
     spans: Vec<Span>,
 }
 
-impl Pager {
+impl SpanCursor {
     /// Maximum concurrent active span snapshots retained (matches query concurrency).
     const MAX_SNAPSHOTS: usize = 4;
     /// Idle snapshot lifetime before it is evicted to bound memory.
@@ -1262,7 +1262,7 @@ mod tests {
         let ring_of = || {
             std::thread::spawn(|| {
                 begin(Stage::Receive, 1);
-                CLAIM.with(|claim| Arc::as_ptr(claim.ring(Retention::Arrival)) as usize)
+                CLAIM.with(|claim| Arc::as_ptr(claim.ring(RingKind::Arrival)) as usize)
             })
             .join()
             .unwrap()
@@ -1360,11 +1360,11 @@ mod tests {
             Record {
                 time: 4096,
                 id: 7,
-                point: Stage::Handoff.point(),
+                point: Stage::KvTransfer.point(),
                 mark: Mark::Bytes,
             },
-            at(40, 7, Stage::Handoff, Mark::Begin),
-            at(50, 7, Stage::Handoff, Mark::End),
+            at(40, 7, Stage::KvTransfer, Mark::Begin),
+            at(50, 7, Stage::KvTransfer, Mark::End),
         ];
         let records = vec![
             (Label::None, daemon),
@@ -1382,13 +1382,13 @@ mod tests {
             ),
             (10, 20, &stage("submit"), Some(7))
         );
-        assert_eq!(spans[0].process, Process::Daemon);
+        assert_eq!(spans[0].process, ProcessRole::Daemon);
         // Begun on a ring of no place, it takes the place of the ring that ended it.
         assert_eq!(spans[0].label, Label::Worker { group: 0, rank: 1 });
         assert_eq!(
             (spans[1].process, spans[1].bytes, spans[1].label),
             (
-                Process::Storage,
+                ProcessRole::Storage,
                 Some(4096),
                 Label::Worker { group: 0, rank: 1 }
             )
@@ -1450,7 +1450,7 @@ mod tests {
             (100, 120, Some(9), Some(41))
         );
         assert_eq!(member[0].label, Label::Scheduler(2));
-        assert_eq!(member[0].process, Process::Scheduler);
+        assert_eq!(member[0].process, ProcessRole::Scheduler);
     }
 
     /// A read of many spans pages them: every page's encoding fits the bytes it is given, the
@@ -1463,7 +1463,7 @@ mod tests {
             .map(|at| Span {
                 start: at,
                 end: 1_000 + (at / 3) * 2,
-                process: Process::Daemon,
+                process: ProcessRole::Daemon,
                 label: Label::None,
                 name: stage("receive"),
                 request: Some(at),
@@ -1507,7 +1507,7 @@ mod tests {
         let span = |request: u64, end: u64| Span {
             start: 0,
             end,
-            process: Process::Daemon,
+            process: ProcessRole::Daemon,
             label: Label::None,
             name: stage("receive"),
             request: Some(request),
@@ -1533,7 +1533,7 @@ mod tests {
                 .map(|i| Span {
                     start: i,
                     end: 100 + i,
-                    process: Process::Worker,
+                    process: ProcessRole::Worker,
                     label: Label::Worker { group: 0, rank: 0 },
                     name: stage("step"),
                     request: None,
@@ -1623,7 +1623,7 @@ mod tests {
         assert!(!has_slot(&probe));
     }
 
-    /// `Pager` serves multi-page reads from a single bounded snapshot without re-collecting and
+    /// `SpanCursor` serves multi-page reads from a single bounded snapshot without re-collecting and
     /// drops spans ending past the snapshot cutoff.
     #[test]
     fn pager_serves_subsequent_pages_from_cached_snapshot_bounded_at_cutoff() {
@@ -1631,7 +1631,7 @@ mod tests {
             .map(|i| Span {
                 start: i,
                 end: 1_000 + i * 2,
-                process: Process::Scheduler,
+                process: ProcessRole::Scheduler,
                 label: Label::Scheduler(0),
                 name: stage("batch"),
                 request: None,
@@ -1642,7 +1642,7 @@ mod tests {
             })
             .collect();
         let cutoff = 1_000 + 1_500 * 2;
-        let mut pager = Pager::new();
+        let mut pager = SpanCursor::new();
         let mut collects = 0usize;
         let mut collected = Vec::new();
         let mut start = Some(1_000u64);

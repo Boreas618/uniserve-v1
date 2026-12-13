@@ -1,4 +1,4 @@
-//! Arena unit and device-table entry interning for [`super::DeviceLedger`].
+//! Arena unit and device-table entry interning for [`super::DeviceMonitor`].
 
 use super::{FastMap, FastSet};
 

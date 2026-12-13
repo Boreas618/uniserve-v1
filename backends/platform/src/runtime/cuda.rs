@@ -33,7 +33,7 @@ struct DeviceCopyStreams {
 }
 
 /// Builds the [`crate::trace::IssueOp`] list for a destination device's [`Pitched`] copies,
-/// carrying each operand's real held [`crate::Lease`] trace identifier so `DeviceLedger` validates
+/// carrying each operand's real held [`crate::Lease`] trace identifier so `DeviceMonitor` validates
 /// live ownership and read-only / guard rules with zero `Rule::Lease` refusals.
 pub(super) fn issue_ops_for_pitched<A: Access>(
     ops: &[(DeviceId, Pitched<A>)],

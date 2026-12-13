@@ -321,7 +321,7 @@ fn a_template_s_prompt_tokenizes_whole_with_its_special_tokens_matched() {
         )
         .unwrap()
         .unwrap();
-    let [Piece::Markup(text)] = &pieces[..] else {
+    let [PromptItem::Markup(text)] = &pieces[..] else {
         panic!("one markup piece, not {pieces:?}");
     };
 

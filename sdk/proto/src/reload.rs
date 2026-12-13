@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 /// How a change of an option takes effect, from the lightest to the heaviest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Effect {
+pub enum UpdateKind {
     /// Each scheduler reads the new value at its next step, from the configuration snapshot it
     /// takes when the step begins.
     Step,
@@ -42,7 +42,7 @@ pub enum Effect {
     Daemon,
 }
 
-impl Effect {
+impl UpdateKind {
     /// The option's effect as a configuration file and a report name it.
     pub fn name(self) -> &'static str {
         match self {
@@ -56,7 +56,7 @@ impl Effect {
     }
 }
 
-impl std::fmt::Display for Effect {
+impl std::fmt::Display for UpdateKind {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(self.name())
     }
@@ -68,18 +68,18 @@ pub struct Change {
     /// The option's path, such as `scheduler_config.chunked_prefill_size`.
     pub path: String,
     /// How its change takes effect.
-    pub effect: Effect,
+    pub effect: UpdateKind,
 }
 
 impl Change {
     /// The change of the option at `path`, taking effect as `effect`.
-    pub fn new(path: String, effect: Effect) -> Self {
+    pub fn new(path: String, effect: UpdateKind) -> Self {
         Self { path, effect }
     }
 }
 
 /// Canonical map of every option path whose declared reload effect at start (`previous == None`)
-/// is [`Effect::Epoch`], mapped to its JSON value for deterministic identity hashing.
+/// is [`UpdateKind::Epoch`], mapped to its JSON value for deterministic identity hashing.
 pub type EpochFields = BTreeMap<String, serde_json::Value>;
 
 /// A configuration structure whose fields declare how a change of each takes effect.
@@ -94,10 +94,10 @@ pub trait Reload {
     /// Takes from `next` the value of every option whose change would take effect as `effect`:
     /// what a process that applies that effect alone, such as the daemon's next image, serves
     /// with while the rest of the change is still to come.
-    fn take(&mut self, next: &Self, effect: Effect);
+    fn take(&mut self, next: &Self, effect: UpdateKind);
 
     /// Inserts into `fields` every option of `self`, under `path`, whose declared reload effect
-    /// at start (`previous == None`) is [`Effect::Epoch`].
+    /// at start (`previous == None`) is [`UpdateKind::Epoch`].
     fn epoch_fields(&self, path: &str, fields: &mut EpochFields);
 }
 
@@ -180,7 +180,7 @@ pub fn changes<T: Reload>(previous: Option<&T>, next: &T) -> Vec<Change> {
 }
 
 /// Every option of `value` whose declared reload effect at start (`previous == None`) is
-/// [`Effect::Epoch`], keyed by its full configuration path.
+/// [`UpdateKind::Epoch`], keyed by its full configuration path.
 pub fn epoch_fields<T: Reload>(value: &T) -> EpochFields {
     let mut fields = EpochFields::new();
     value.epoch_fields("", &mut fields);
@@ -188,7 +188,7 @@ pub fn epoch_fields<T: Reload>(value: &T) -> EpochFields {
 }
 
 /// Deterministic SHA-256 digest of every option of `value` whose declared reload effect at start
-/// (`previous == None`) is [`Effect::Epoch`].
+/// (`previous == None`) is [`UpdateKind::Epoch`].
 pub fn epoch_identity<T: Reload>(value: &T) -> String {
     canonical_sha256(&epoch_fields(value))
 }
@@ -205,42 +205,42 @@ pub fn epoch_identity<T: Reload>(value: &T) -> String {
 /// order, a kernel generation and a program replacement do not include one another: each
 /// prepares and switches by itself within one change.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Effects {
+pub struct UpdateKinds {
     /// Whether the daemon executes its image again, which applies the rest.
     pub daemon: bool,
     /// What the engines execute, the epoch alone when there is one.
-    pub engine: BTreeSet<Effect>,
+    pub engine: BTreeSet<UpdateKind>,
 }
 
-impl Effects {
+impl UpdateKinds {
     /// The merged effects of `changes`.
     pub fn of(changes: &[Change]) -> Self {
         let mut effects = Self::default();
         for change in changes {
             match change.effect {
-                Effect::Daemon => effects.daemon = true,
+                UpdateKind::Daemon => effects.daemon = true,
                 effect => {
                     effects.engine.insert(effect);
                 }
             }
         }
-        if effects.engine.contains(&Effect::Epoch) {
-            effects.engine = BTreeSet::from([Effect::Epoch]);
+        if effects.engine.contains(&UpdateKind::Epoch) {
+            effects.engine = BTreeSet::from([UpdateKind::Epoch]);
         }
         effects
     }
 
     /// The heaviest effect of the change, which a report names it by; `None` for a change of
     /// nothing.
-    pub fn heaviest(&self) -> Option<Effect> {
+    pub fn heaviest(&self) -> Option<UpdateKind> {
         if self.daemon {
-            return Some(Effect::Daemon);
+            return Some(UpdateKind::Daemon);
         }
         self.engine.iter().next_back().copied()
     }
 
     /// Whether the engines execute `effect`.
-    pub fn has(&self, effect: Effect) -> bool {
+    pub fn has(&self, effect: UpdateKind) -> bool {
         self.engine.contains(&effect)
     }
 }
@@ -259,10 +259,10 @@ mod tests {
     }
 
     /// A budget that shrinks takes effect at the next step; one that grows needs new processes.
-    fn budget(previous: Option<&u32>, next: &u32) -> Effect {
+    fn budget(previous: Option<&u32>, next: &u32) -> UpdateKind {
         match previous {
-            Some(previous) if next <= previous => Effect::Step,
-            _ => Effect::Epoch,
+            Some(previous) if next <= previous => UpdateKind::Step,
+            _ => UpdateKind::Epoch,
         }
     }
 
@@ -279,7 +279,7 @@ mod tests {
         layout: u32,
     }
 
-    fn paths(changes: &[Change]) -> Vec<(&str, Effect)> {
+    fn paths(changes: &[Change]) -> Vec<(&str, UpdateKind)> {
         changes
             .iter()
             .map(|change| (change.path.as_str(), change.effect))
@@ -293,16 +293,16 @@ mod tests {
         assert_eq!(
             paths(&start),
             [
-                ("limits.chunk", Effect::Step),
-                ("limits.budget", Effect::Epoch),
-                ("kernel", Effect::Generation),
-                ("level", Effect::Daemon),
-                ("layout", Effect::Epoch),
+                ("limits.chunk", UpdateKind::Step),
+                ("limits.budget", UpdateKind::Epoch),
+                ("kernel", UpdateKind::Generation),
+                ("level", UpdateKind::Daemon),
+                ("layout", UpdateKind::Epoch),
             ]
         );
-        let effects = Effects::of(&start);
+        let effects = UpdateKinds::of(&start);
         assert!(effects.daemon);
-        assert_eq!(effects.engine, BTreeSet::from([Effect::Epoch]));
+        assert_eq!(effects.engine, BTreeSet::from([UpdateKind::Epoch]));
     }
 
     /// Only the options that differ are changes, and a value-dependent effect is decided from
@@ -324,8 +324,8 @@ mod tests {
         assert_eq!(
             paths(&changes(Some(&base), &smaller)),
             [
-                ("limits.chunk", Effect::Step),
-                ("limits.budget", Effect::Step)
+                ("limits.chunk", UpdateKind::Step),
+                ("limits.budget", UpdateKind::Step)
             ]
         );
 
@@ -333,7 +333,7 @@ mod tests {
         larger.limits.budget = 32;
         assert_eq!(
             paths(&changes(Some(&base), &larger)),
-            [("limits.budget", Effect::Epoch)]
+            [("limits.budget", UpdateKind::Epoch)]
         );
     }
 
@@ -342,28 +342,36 @@ mod tests {
     /// engines to an epoch.
     #[test]
     fn an_epoch_includes_the_engines_lighter_effects() {
-        let change = |effects: &[Effect]| {
+        let change = |effects: &[UpdateKind]| {
             effects
                 .iter()
                 .map(|effect| Change::new(String::new(), *effect))
                 .collect::<Vec<_>>()
         };
-        let light = Effects::of(&change(&[Effect::Step, Effect::Generation, Effect::Order]));
+        let light = UpdateKinds::of(&change(&[
+            UpdateKind::Step,
+            UpdateKind::Generation,
+            UpdateKind::Order,
+        ]));
         assert_eq!(
             light.engine,
-            BTreeSet::from([Effect::Step, Effect::Order, Effect::Generation])
+            BTreeSet::from([UpdateKind::Step, UpdateKind::Order, UpdateKind::Generation])
         );
-        assert_eq!(light.heaviest(), Some(Effect::Generation));
+        assert_eq!(light.heaviest(), Some(UpdateKind::Generation));
 
-        let epoch = Effects::of(&change(&[Effect::Step, Effect::Epoch, Effect::Program]));
-        assert_eq!(epoch.engine, BTreeSet::from([Effect::Epoch]));
+        let epoch = UpdateKinds::of(&change(&[
+            UpdateKind::Step,
+            UpdateKind::Epoch,
+            UpdateKind::Program,
+        ]));
+        assert_eq!(epoch.engine, BTreeSet::from([UpdateKind::Epoch]));
 
-        let daemon = Effects::of(&change(&[Effect::Step, Effect::Daemon]));
+        let daemon = UpdateKinds::of(&change(&[UpdateKind::Step, UpdateKind::Daemon]));
         assert!(daemon.daemon);
-        assert_eq!(daemon.engine, BTreeSet::from([Effect::Step]));
-        assert_eq!(daemon.heaviest(), Some(Effect::Daemon));
+        assert_eq!(daemon.engine, BTreeSet::from([UpdateKind::Step]));
+        assert_eq!(daemon.heaviest(), Some(UpdateKind::Daemon));
 
-        assert_eq!(Effects::of(&[]).heaviest(), None);
+        assert_eq!(UpdateKinds::of(&[]).heaviest(), None);
     }
 
     /// Taking one effect's options moves exactly those, so a daemon's next image serves the new
@@ -387,12 +395,12 @@ mod tests {
             layout: 2,
         };
         let mut daemon = base.clone();
-        daemon.take(&target, Effect::Daemon);
+        daemon.take(&target, UpdateKind::Daemon);
         assert_eq!(daemon.level, "debug");
         assert_eq!(changes(Some(&daemon), &target).len(), 4);
 
         let mut stepped = base.clone();
-        stepped.take(&target, Effect::Step);
+        stepped.take(&target, UpdateKind::Step);
         assert_eq!(stepped.limits, target.limits);
         assert_eq!(stepped.kernel, base.kernel);
     }

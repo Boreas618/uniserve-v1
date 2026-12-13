@@ -24,7 +24,7 @@
 //   * 4-bucket LPT descending super-tile sort (`nb = 4, 3, 2, 1`) in persistent `s_sup_lpt` +
 //     deterministic 2-way snake stride over `5`-N-tile strips (`148` persistent CTAs -> zero
 //     surplus CLC teardown overhead on downstream `AllReduce`, `210,304 B` dynamic SMEM + `1,024 B`
-//     reserved = `211,328 <= 233,472 B`, `0 B` static SMEM, zero `Effect::Epoch`).
+//     reserved = `211,328 <= 233,472 B`, `0 B` static SMEM, zero `UpdateKind::Epoch`).
 // - Fallback (`tokens > 128 && routes > held` when `width < 512 || width % 256 != 0`): 1SM `S3C3`
 //   `nb in {1, 2}`.
 

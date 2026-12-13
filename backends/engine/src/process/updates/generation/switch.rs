@@ -120,7 +120,7 @@ fn set_schedules(
 }
 
 /// Replaces every scheduler's serving schedule with its schedule of `prepared`
-/// ([`prepare_schedules`]) at the scheduler's next step boundary (`Effect::Program`), rolling
+/// ([`prepare_schedules`]) at the scheduler's next step boundary (`UpdateKind::Program`), rolling
 /// back any scheduler that took it if another refuses it, and committing at once once every
 /// scheduler took it.
 ///

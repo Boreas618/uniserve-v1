@@ -23,10 +23,10 @@ use crate::request::{PrefixCacheDtype, StandbyStorage};
 /// How a change of `mem_fraction_static` from `previous` to `next` takes effect: a lower share
 /// in the serving engines, which give back what it leaves no room for (`step`); a higher one, and
 /// a start, as a new epoch, whose ranks divide the larger share.
-pub fn fraction_effect(previous: Option<&f64>, next: &f64) -> crate::reload::Effect {
+pub fn fraction_effect(previous: Option<&f64>, next: &f64) -> crate::reload::UpdateKind {
     match previous {
-        Some(previous) if next <= previous => crate::reload::Effect::Step,
-        _ => crate::reload::Effect::Epoch,
+        Some(previous) if next <= previous => crate::reload::UpdateKind::Step,
+        _ => crate::reload::UpdateKind::Epoch,
     }
 }
 
@@ -38,12 +38,12 @@ pub fn fraction_effect(previous: Option<&f64>, next: &f64) -> crate::reload::Eff
 pub fn budget_effect(
     previous: Option<&Option<NonZeroUsize>>,
     next: &Option<NonZeroUsize>,
-) -> crate::reload::Effect {
+) -> crate::reload::UpdateKind {
     // An unset budget admits up to the longest sequence: the widest of all.
     let width = |budget: &Option<NonZeroUsize>| budget.map_or(usize::MAX, NonZeroUsize::get);
     match previous {
-        Some(previous) if width(next) <= width(previous) => crate::reload::Effect::Step,
-        _ => crate::reload::Effect::Epoch,
+        Some(previous) if width(next) <= width(previous) => crate::reload::UpdateKind::Step,
+        _ => crate::reload::UpdateKind::Epoch,
     }
 }
 
@@ -53,7 +53,7 @@ pub fn budget_effect(
 pub fn worker_groups_effect(
     previous: Option<&[WorkerGroupConfig]>,
     next: &[WorkerGroupConfig],
-) -> crate::reload::Effect {
+) -> crate::reload::UpdateKind {
     let layout = |groups: &[WorkerGroupConfig]| -> Vec<WorkerGroupConfig> {
         groups
             .iter()
@@ -66,10 +66,10 @@ pub fn worker_groups_effect(
             .collect()
     };
     let Some(previous) = previous else {
-        return crate::reload::Effect::Epoch;
+        return crate::reload::UpdateKind::Epoch;
     };
     if previous.len() != next.len() {
-        return crate::reload::Effect::Epoch;
+        return crate::reload::UpdateKind::Epoch;
     }
     let lowered = previous.iter().zip(next.iter()).all(|(before, after)| {
         match (before.mem_fraction_static, after.mem_fraction_static) {
@@ -79,9 +79,9 @@ pub fn worker_groups_effect(
         }
     });
     if lowered && layout(previous) == layout(next) {
-        crate::reload::Effect::Step
+        crate::reload::UpdateKind::Step
     } else {
-        crate::reload::Effect::Epoch
+        crate::reload::UpdateKind::Epoch
     }
 }
 
@@ -90,7 +90,7 @@ pub fn worker_groups_effect(
 fn parallel_worker_groups_effect(
     previous: Option<&Vec<WorkerGroupConfig>>,
     next: &[WorkerGroupConfig],
-) -> crate::reload::Effect {
+) -> crate::reload::UpdateKind {
     worker_groups_effect(previous.map(Vec::as_slice), next)
 }
 
@@ -528,15 +528,15 @@ impl EngineConfig {
     ///
     /// Directional options (`kv_cache.prefix_caching`, `kv_cache.host_tier`,
     /// `mem_fraction_static`, and per-group `queue_depth` / lowered `mem_fraction_static`) are
-    /// classified in place (`Effect::Step`) when switched off or lowered, and as `Effect::Epoch`
+    /// classified in place (`UpdateKind::Step`) when switched off or lowered, and as `UpdateKind::Epoch`
     /// only when switched on or raised.
     pub fn requires_epoch(&self, next: &Self) -> bool {
-        crate::reload::Effects::of(&crate::reload::changes(Some(self), next))
-            .has(crate::reload::Effect::Epoch)
+        crate::reload::UpdateKinds::of(&crate::reload::changes(Some(self), next))
+            .has(crate::reload::UpdateKind::Epoch)
     }
 
     /// Deterministic SHA-256 identity of every option of `self` whose [`crate::reload::Reload`]
-    /// declaration can build a new epoch (`previous == None` yields [`crate::reload::Effect::Epoch`]).
+    /// declaration can build a new epoch (`previous == None` yields [`crate::reload::UpdateKind::Epoch`]).
     ///
     /// Derived directly from the single `#[reload(...)]` attributes on [`EngineConfig`] and its
     /// sub-configurations, so adding or reclassifying a field updates both
@@ -601,11 +601,11 @@ impl EngineConfig {
     }
 
     /// Takes from `target` every option whose [`crate::reload::Reload`] effect is
-    /// [`crate::reload::Effect::Generation`] (the graph options: buckets, `max_logprobs`,
+    /// [`crate::reload::UpdateKind::Generation`] (the graph options: buckets, `max_logprobs`,
     /// `speculative_config`, `package`, and `builtins`): what a relaunch and a standby start from
     /// once the generation committed.
     pub fn take_generation(&mut self, target: &EngineConfig) {
-        crate::reload::Reload::take(self, target, crate::reload::Effect::Generation);
+        crate::reload::Reload::take(self, target, crate::reload::UpdateKind::Generation);
     }
 
     /// The options this configuration's kernel generations capture the CUDA graphs for
@@ -1263,8 +1263,8 @@ mod tests {
         assert_eq!(base.build_identity(), step_policies.build_identity());
         let step_changes = crate::reload::changes(Some(&base), &step_policies);
         assert_eq!(
-            crate::reload::Effects::of(&step_changes).heaviest(),
-            Some(crate::reload::Effect::Step)
+            crate::reload::UpdateKinds::of(&step_changes).heaviest(),
+            Some(crate::reload::UpdateKind::Step)
         );
 
         // Epoch-shaping fields (e.g. standby, write_protection) still require an epoch and change
@@ -1336,7 +1336,7 @@ mod tests {
         assert!(
             forward_changes
                 .iter()
-                .all(|change| change.effect == crate::reload::Effect::Step),
+                .all(|change| change.effect == crate::reload::UpdateKind::Step),
             "every mutated field must be a Step change: {forward_changes:?}"
         );
 
@@ -1369,7 +1369,7 @@ mod tests {
             .map(|change| change.path.as_str())
             .collect();
         for change in crate::reload::changes(None, &base) {
-            if change.effect == crate::reload::Effect::Step
+            if change.effect == crate::reload::UpdateKind::Step
                 && !un_tuned_step_paths.contains(change.path.as_str())
             {
                 assert!(

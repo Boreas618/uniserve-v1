@@ -447,7 +447,7 @@ pub mod protocol {
 /// dropped, as the module keeps a registration for its instance's lifetime: no code of it is
 /// reachable, and the linker leaves it out. Two modules whose device slices are equal compute
 /// alike on the devices, which is how the base tells an edit of host code alone
-/// (`proto::reload::Effect::Program`) from one a generation takes.
+/// (`proto::reload::UpdateKind::Program`) from one a generation takes.
 #[cfg(hlse_slice = "device")]
 fn host<T>(implementation: T, _register: impl FnOnce(T)) {
     let _kept = std::mem::ManuallyDrop::new(implementation);

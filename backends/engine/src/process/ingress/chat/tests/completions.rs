@@ -588,7 +588,7 @@ fn completion_stream_of_several_choices_interleaves_by_index() {
 /// tokens decoded, the document assembled) are spans of the `handler` process under it.
 #[test]
 fn a_request_s_handler_stages_name_its_trace_id() {
-    use service::span::{Name, Process};
+    use service::span::{Name, ProcessRole};
 
     let dir = fixture_checkpoint(true, None);
     let engine = engine(dir.path(), 0);
@@ -649,7 +649,7 @@ fn a_request_s_handler_stages_name_its_trace_id() {
     let mut stages: Vec<&str> = spans
         .iter()
         .map(|span| {
-            assert_eq!(span.process, Process::Handler, "{span:?}");
+            assert_eq!(span.process, ProcessRole::Handler, "{span:?}");
             assert!(span.start <= span.end, "{span:?}");
             let Name::Stage(stage) = &span.name;
             stage.as_str()
