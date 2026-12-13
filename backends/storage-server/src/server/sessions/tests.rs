@@ -413,3 +413,76 @@ fn device_places_are_scoped_per_epoch_while_host_places_are_shared() {
             .is_empty()
     );
 }
+
+#[test]
+fn reserve_host_admits_declared_local_bytes_before_host_parts_exist() {
+    use super::HostReservation;
+    use ::storage::protocol::HOST_RESERVATIONS;
+    use ::storage::runtime::HostAttachment;
+
+    let mut sessions = Sessions::new(&ServerSettings::default()).unwrap();
+    let mut initial = layout(1, "device");
+    initial.regions.pop();
+    initial.classes[0].host = None;
+    let client = 99u64;
+    sessions
+        .open_pool(client, (DEPLOYMENT, 1, 1), &initial)
+        .unwrap();
+
+    // Attach a switch-time host region with 4 rank parts (unit_bytes = 4 * PART) before any rank
+    // calls `Request::HostPart` (`record.parts` is still empty).
+    let unit_bytes = 4 * PART;
+    let attach = HostAttachment {
+        region: Region {
+            space: "host-switch".to_owned(),
+            name: "host-switch".to_owned(),
+            tier: Medium::Host,
+            units: 0,
+            limit: 64,
+            reserved: 0,
+            unit_bytes,
+            part_bytes: PART,
+            segments: Vec::new(),
+            memory: String::new(),
+        },
+        bindings: vec![(0, 1)],
+        parts: vec![(GroupId(0), vec![(0, vec![("node-a".to_owned(), 0)])])],
+    };
+    sessions
+        .attach_host(client, (DEPLOYMENT, 1), &attach, HOST_RESERVATIONS)
+        .unwrap();
+
+    // First `reserve_host` with `record.parts.is_empty()` must demand exact bytes for all 4 local
+    // parts rather than 0 bytes.
+    let res = sessions
+        .reserve_host(client, (DEPLOYMENT, 1), ("host-switch", 10, 64), None)
+        .unwrap();
+    match res {
+        HostReservation::Grows { units, bytes } => {
+            assert_eq!(units, 10);
+            assert_eq!(bytes, 10 * unit_bytes);
+        }
+        HostReservation::Reserved(_) => {
+            panic!("expected Grows(10, {}), got Reserved", 10 * unit_bytes)
+        }
+    }
+
+    // When 2 of the 4 parts live on a remote host, `reserve_host` must demand only the 2 local
+    // parts' bytes on this host.
+    let engine_key = (DEPLOYMENT.to_owned(), 1u64, 1u64);
+    let session = sessions.persistent.engines.get_mut(&engine_key).unwrap();
+    session.remote_parts.insert((2, "peer-b:41001".to_owned()));
+    session.remote_parts.insert((3, "peer-b:41001".to_owned()));
+    let res_multi = sessions
+        .reserve_host(client, (DEPLOYMENT, 1), ("host-switch", 10, 64), None)
+        .unwrap();
+    match res_multi {
+        HostReservation::Grows { units, bytes } => {
+            assert_eq!(units, 10);
+            assert_eq!(bytes, 10 * (2 * PART));
+        }
+        HostReservation::Reserved(_) => {
+            panic!("expected Grows(10, {}), got Reserved", 10 * (2 * PART))
+        }
+    }
+}

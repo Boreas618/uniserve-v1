@@ -802,6 +802,30 @@ impl Network {
         }
     }
 
+    /// Registers a single fixed-stride segment `seg_idx` of host allocation `mapped` for
+    /// `transport`, returning `(RegionHandle, seg_start)` so sparse host-region `memfd`s only
+    /// pin segments actually reached by cross-host transfers.
+    pub(super) fn register_local_host_segment(
+        &self,
+        transport: Transport,
+        mapped: &Mapping,
+        seg_idx: usize,
+        segment_bytes: usize,
+    ) -> Result<(RegionHandle, u64), String> {
+        mapped.host_region_segment(
+            transport,
+            seg_idx,
+            segment_bytes,
+            |address, len, writable| {
+                // SAFETY: `Mapping::host_region_segment` keeps `host` valid (and writable when
+                // `writable`) until after every segment registration in `remote_segments` drops
+                // (`remote_segments` is declared before `host`); distinct segments never overlap
+                // and the Transfer Server holds no Rust reference to the mapped bytes.
+                unsafe { self.register_memory(transport, MemoryKind::Host, address, len, writable) }
+            },
+        )
+    }
+
     /// Exports this process's peer-discovery metadata for `transport` (NIXL agent metadata blob or
     /// Mooncake Transfer Engine segment name bytes).
     pub(super) fn export_metadata(&self, transport: Transport) -> Result<Vec<u8>, String> {

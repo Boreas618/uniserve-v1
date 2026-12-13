@@ -75,7 +75,7 @@ use hlse::kv::Transport;
 use platform::{DeviceId, DeviceRange, HostRegistration, PeerMapping, PrimaryContext};
 
 use super::TryOnce;
-use super::storage::{HostMap, Mapping};
+use super::storage::{Mapping, SegmentedHostRange, lcm_usize, os_page_size};
 use super::transport::{RegionHandle, RegisteredRange};
 
 /// One GPU as its context is reserved: its device, UUID and total storage, the
@@ -533,9 +533,14 @@ impl Slot {
                     driver_context_bytes(nvml_bytes, created_bytes, private_bytes),
                 )
             };
+            let host_segment_granularity = platform::DeviceAllocation::granularity(device)
+                .ok()
+                .filter(|&g| g > 0)
+                .unwrap_or_else(os_page_size);
             let session = Arc::new(Session {
                 device,
                 read_only_registration,
+                host_segment_granularity,
                 live: Mutex::new(Some(Live {
                     remote: HashMap::new(),
                     host: HashMap::new(),
@@ -841,6 +846,9 @@ pub(super) struct Session {
     device: DeviceId,
     /// Whether the GPU registers host storage for reads alone.
     read_only_registration: bool,
+    /// Hardware VMM granularity on this GPU (or host OS page size fallback), used as the
+    /// fixed-stride floor for incremental host-storage registration.
+    host_segment_granularity: usize,
     /// `None` once the session closed.
     live: Mutex<Option<Live>>,
 }
@@ -850,17 +858,9 @@ pub(super) struct Session {
 /// the CUDA context they live in.
 struct Live {
     remote: HashMap<(Transport, u64), Arc<TryOnce<RegisteredRange>>>,
-    host: HashMap<u64, Arc<TryOnce<HostRange>>>,
+    host: HashMap<u64, Arc<TryOnce<SegmentedHostRange<HostRegistration>>>>,
     mappings: HashMap<u64, Arc<TryOnce<PeerMapping>>>,
     _context: PrimaryContext,
-}
-
-/// A host allocation mapped for one GPU's copy engines: a mapping of its own
-/// (a range can be registered once, in one context) and its registration in
-/// the GPU's context, undone before the range is unmapped.
-struct HostRange {
-    registration: HostRegistration,
-    _map: HostMap,
 }
 
 impl Session {
@@ -886,9 +886,16 @@ impl Session {
         Ok(DeviceRange::from(mapping))
     }
 
-    /// The range of `mapped`, host storage, as this GPU's registration of its
-    /// own mapping of it states it, registered so that the GPU's copy engines
-    /// reach it.
+    /// Fixed-stride segment size in bytes for registering subranges of host allocation `mapped`
+    /// in this GPU's session: the least common multiple of the GPU's VMM allocation granularity
+    /// and the backing `memfd` alignment floor (`max(os_page, st_blksize)`).
+    pub(super) fn host_segment_bytes(&self, mapped: &Mapping) -> usize {
+        lcm_usize(self.host_segment_granularity, mapped.backing_page_size())
+    }
+
+    /// Registers segment `seg_idx` of `mapped`, host storage, in this GPU's session so its copy
+    /// engines reach `[seg_start, seg_start + seg_len)` without faulting or pinning the unfaulted
+    /// tail of a sparse host-region `memfd`. Returns `(segment_range, seg_start)`.
     ///
     /// A read-only allocation registers for reads alone on a GPU that
     /// supports it, and as a plain registration of its read-only mapping on
@@ -896,29 +903,37 @@ impl Session {
     /// ([`super::devices::Gpu::read_only_registration`]). Either way the
     /// Transfer Server only reads a read-only allocation: the server refuses
     /// it as a destination.
-    pub(super) fn host_range(&self, mapped: &Mapping) -> Result<DeviceRange, String> {
+    pub(super) fn host_range_segment(
+        &self,
+        mapped: &Mapping,
+        seg_idx: usize,
+    ) -> Result<(DeviceRange, u64), String> {
+        let segment_bytes = self.host_segment_bytes(mapped);
         let entry = self.entry(|live| &mut live.host, mapped.id())?;
-        let range = entry.get_or_try_init(|| -> Result<HostRange, String> {
-            let (map, length) = mapped.map_host()?;
-            let pointer = map.address() as *mut u8;
-            let read_only = !mapped.writable() && self.read_only_registration;
-            // SAFETY: `map` maps the whole range and is kept beside the
-            // registration, which is undone first.
-            let registered = unsafe {
-                if read_only {
-                    HostRegistration::read_only(self.device, pointer, length)
-                } else {
-                    HostRegistration::new(self.device, pointer, length)
-                }
-            };
-            let registration =
-                registered.map_err(|error| format!("registering host storage: {error}"))?;
-            Ok(HostRange {
-                registration,
-                _map: map,
-            })
-        })?;
-        Ok(DeviceRange::from(&range.registration))
+        let host_range =
+            entry.get_or_try_init(|| -> Result<SegmentedHostRange<HostRegistration>, String> {
+                let (map, length) = mapped.map_host()?;
+                SegmentedHostRange::new(map, length, segment_bytes)
+            })?;
+        let device = self.device;
+        let read_only = !mapped.writable() && self.read_only_registration;
+        host_range.ensure_segment(
+            seg_idx,
+            |pointer, seg_len| {
+                // SAFETY: `pointer..pointer + seg_len` lies strictly inside `host_range.map`,
+                // which outlives every segment registration by `SegmentedHostRange` field drop
+                // order, and distinct `seg_idx` subranges never overlap.
+                let registered = unsafe {
+                    if read_only {
+                        HostRegistration::read_only(device, pointer, seg_len)
+                    } else {
+                        HostRegistration::new(device, pointer, seg_len)
+                    }
+                };
+                registered.map_err(|error| format!("registering host storage segment: {error}"))
+            },
+            |reg| DeviceRange::from(reg),
+        )
     }
 
     /// Registers `mapped` (a device allocation on this GPU) for `transport` on first use via
@@ -1075,6 +1090,7 @@ mod tests {
             state.session = Some(Arc::new(Session {
                 device: DeviceId(0),
                 read_only_registration: false,
+                host_segment_granularity: os_page_size(),
                 live: Mutex::new(None),
             }));
         }
@@ -1130,6 +1146,7 @@ mod tests {
         contexts.slots[0].lock().session = Some(Arc::new(Session {
             device: DeviceId(0),
             read_only_registration: false,
+            host_segment_granularity: os_page_size(),
             live: Mutex::new(None),
         }));
         drop(hold_a);
@@ -1232,6 +1249,7 @@ mod tests {
                     Arc::new(Session {
                         device,
                         read_only_registration,
+                        host_segment_granularity: os_page_size(),
                         live: Mutex::new(None),
                     }),
                     calibrated_bytes,
@@ -1351,6 +1369,7 @@ mod tests {
                 Arc::new(Session {
                     device,
                     read_only_registration,
+                    host_segment_granularity: os_page_size(),
                     live: Mutex::new(None),
                 }),
                 measured,
@@ -1463,6 +1482,7 @@ mod tests {
                 Arc::new(Session {
                     device,
                     read_only_registration,
+                    host_segment_granularity: os_page_size(),
                     live: Mutex::new(None),
                 }),
                 measured,
@@ -1585,6 +1605,7 @@ mod tests {
             slot.lock().session = Some(Arc::new(Session {
                 device: DeviceId(0),
                 read_only_registration: false,
+                host_segment_granularity: os_page_size(),
                 live: Mutex::new(None),
             }));
         };

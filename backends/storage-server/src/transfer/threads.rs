@@ -152,24 +152,65 @@ impl End {
         }
     }
 
-    /// The end's range as the GPU that runs its copies reaches it, as its owner states it: the
-    /// GPU session's mapping or registration of the allocation, or the fabric import.
-    fn device_range(&self) -> Result<DeviceRange, String> {
+    /// Fixed-stride segment granularity in bytes when this end is a GPU-registered host
+    /// allocation; `None` for device allocations, fabric imports, or remote sources.
+    fn host_segment_bytes(&self) -> Result<Option<u64>, String> {
+        match self {
+            End::Given {
+                mapped,
+                hold: Some(hold),
+            } if matches!(mapped.link_end(), LinkEnd::Host) => {
+                Ok(Some(hold.session()?.host_segment_bytes(mapped) as u64))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Resolves the end's base [`DeviceRange`] and its starting byte offset inside the allocation
+    /// for `[offset, offset + bytes)`. Device and fabric allocations return `(whole_range, 0)`;
+    /// host allocations return the single fixed-stride segment containing `[offset, offset + bytes)`
+    /// so sparse host-region `memfd`s never pin unfaulted tail pages.
+    fn device_range_for(
+        &self,
+        offset: u64,
+        bytes: u64,
+        cache: &mut HashMap<(u64, u64), (DeviceRange, u64)>,
+    ) -> Result<(DeviceRange, u64), String> {
         match self {
             End::Given {
                 mapped,
                 hold: Some(hold),
             } => {
-                let session = hold.session()?;
+                let id = mapped.id();
                 match mapped.link_end() {
-                    LinkEnd::Device { .. } => session.device_range(mapped),
-                    LinkEnd::Host => session.host_range(mapped),
+                    LinkEnd::Device { .. } => {
+                        if let Some(&cached) = cache.get(&(id, 0)) {
+                            return Ok(cached);
+                        }
+                        let range = hold.session()?.device_range(mapped)?;
+                        cache.insert((id, 0), (range, 0));
+                        Ok((range, 0))
+                    }
+                    LinkEnd::Host => {
+                        let session = hold.session()?;
+                        let seg_bytes = session.host_segment_bytes(mapped) as u64;
+                        let seg_idx =
+                            segment_index_for_offset(offset, bytes, mapped.bytes(), seg_bytes);
+                        if let Some(&cached) = cache.get(&(id, seg_idx)) {
+                            return Ok(cached);
+                        }
+                        let seg_idx_usize = usize::try_from(seg_idx)
+                            .map_err(|_| "a host segment index exceeds the address space")?;
+                        let resolved = session.host_range_segment(mapped, seg_idx_usize)?;
+                        cache.insert((id, seg_idx), resolved);
+                        Ok(resolved)
+                    }
                     LinkEnd::Remote { .. } => {
                         Err("the server gives allocations of this host only".into())
                     }
                 }
             }
-            End::Fabric { import, .. } => import.range(),
+            End::Fabric { import, .. } => Ok((import.range()?, 0)),
             End::Remote(_) => {
                 Err("another host's storage is read by a READ, not copied by address".into())
             }
@@ -179,41 +220,30 @@ impl End {
         }
     }
 
-    /// Like [`Self::lease`], caching per-allocation [`DeviceRange`] lookups in `cache` across a
-    /// batched submission so many small pieces touching the same VMM segment acquire the GPU
-    /// session lock once per segment instead of once per piece.
+    /// Resolves a GPU copy lease for `[offset, offset + bytes)`, caching per-allocation (and for
+    /// host allocations, per-segment) [`DeviceRange`] lookups in `cache` across a batched
+    /// submission so many small pieces acquire the GPU session lock once per segment instead of
+    /// once per piece.
     fn lease_cached(
         &self,
         runner: Runner,
         offset: u64,
         bytes: u64,
-        cache: &mut HashMap<u64, DeviceRange>,
+        cache: &mut HashMap<(u64, u64), (DeviceRange, u64)>,
     ) -> Result<platform::Lease, String> {
         if !matches!(runner, Runner::Device(_)) {
             return Err("a copy's runner does not reach one of its ends".into());
         }
-        let offset =
-            usize::try_from(offset).map_err(|_| "a piece's range runs past the address space")?;
+        let (base, seg_start) = self.device_range_for(offset, bytes, cache)?;
+        let rel_offset = offset
+            .checked_sub(seg_start)
+            .ok_or_else(|| "a piece's offset precedes its host segment".to_owned())?;
+        let rel_offset = usize::try_from(rel_offset)
+            .map_err(|_| "a piece's range runs past the address space")?;
         let bytes =
             usize::try_from(bytes).map_err(|_| "a piece's range exceeds the address space")?;
-        let base = match self {
-            End::Given {
-                mapped,
-                hold: Some(_),
-            } => {
-                let id = mapped.id();
-                if let Some(&range) = cache.get(&id) {
-                    range
-                } else {
-                    let range = self.device_range()?;
-                    cache.insert(id, range);
-                    range
-                }
-            }
-            _ => self.device_range()?,
-        };
         let range = base
-            .slice(offset, bytes)
+            .slice(rel_offset, bytes)
             .map_err(|error| format!("a piece's range: {error}"))?;
         let owner = Arc::new(self.clone());
         // SAFETY: `owner` keeps the allocation (`Mapping`, `Fabric`) and the GPU session `Hold`
@@ -225,6 +255,173 @@ impl End {
             }
         })
     }
+}
+
+/// Segment index containing `[offset, offset + bytes)` within a mapping of `total_bytes`,
+/// clamping a zero-byte end-of-mapping slice onto the final segment.
+fn segment_index_for_offset(offset: u64, bytes: u64, total_bytes: u64, seg_bytes: u64) -> u64 {
+    if bytes == 0 && offset == total_bytes && offset > 0 {
+        (offset - 1) / seg_bytes
+    } else {
+        offset / seg_bytes
+    }
+}
+
+/// Whether `[offset, offset + extent)` lies strictly within a single fixed-stride segment when
+/// `segment` is `Some(s)`.
+fn within_single_segment(offset: u64, extent: u64, segment: Option<u64>) -> Result<bool, String> {
+    let Some(seg) = segment else {
+        return Ok(true);
+    };
+    if extent == 0 {
+        return Ok(true);
+    }
+    let last = offset
+        .checked_add(extent - 1)
+        .ok_or_else(|| "a copy span overflows the address space".to_owned())?;
+    Ok(offset / seg == last / seg)
+}
+
+/// Splits a contiguous 1D span into sub-spans that never cross `segments` (`(src, dst)`)
+/// boundaries.
+fn push_1d_segmented<E: Clone>(
+    (source, destination): (&E, &E),
+    (mut src_off, mut dst_off): (u64, u64),
+    mut rem: u64,
+    (src_segment, dst_segment): (Option<u64>, Option<u64>),
+    out: &mut Vec<Span<E>>,
+) {
+    while rem > 0 {
+        let mut step = rem;
+        if let Some(seg) = src_segment {
+            step = step.min(seg - (src_off % seg));
+        }
+        if let Some(seg) = dst_segment {
+            step = step.min(seg - (dst_off % seg));
+        }
+        out.push(Span {
+            source: source.clone(),
+            source_offset: src_off,
+            destination: destination.clone(),
+            destination_offset: dst_off,
+            bytes: step,
+            rows: 1,
+            source_pitch: step,
+            destination_pitch: step,
+        });
+        src_off += step;
+        dst_off += step;
+        rem -= step;
+    }
+}
+
+/// Coalesced run of consecutive 2D rows sharing the same `(src_seg, dst_seg)` segment indices.
+struct SegmentedRowRun {
+    src_start: u64,
+    dst_start: u64,
+    rows: u64,
+    src_seg: Option<u64>,
+    dst_seg: Option<u64>,
+}
+
+/// Splits `piece` into the minimum sequence of sub-spans such that every emitted sub-span lies
+/// strictly within a single fixed-stride segment on each end where `src_segment`/`dst_segment` is
+/// `Some(seg_bytes)`.
+///
+/// Fast path: when neither end is segmented or the entire span already fits in one segment on
+/// every segmented end, pushes `piece.clone()` directly. For 2D pitched spans (`rows > 1`),
+/// consecutive rows sharing the same `(src_seg, dst_seg)` remain coalesced as one pitched sub-span;
+/// any individual row crossing a segment boundary splits cleanly into 1D sub-spans.
+fn split_span_for_segments<E: Clone>(
+    piece: &Span<E>,
+    src_segment: Option<u64>,
+    dst_segment: Option<u64>,
+    out: &mut Vec<Span<E>>,
+) -> Result<(), String> {
+    if (src_segment.is_none() && dst_segment.is_none()) || piece.bytes == 0 || piece.rows == 0 {
+        out.push(piece.clone());
+        return Ok(());
+    }
+    let src_extent = piece_extent(piece.rows, piece.bytes, piece.source_pitch)
+        .ok_or_else(|| "a piece's source range overflows".to_owned())?;
+    let dst_extent = piece_extent(piece.rows, piece.bytes, piece.destination_pitch)
+        .ok_or_else(|| "a piece's destination range overflows".to_owned())?;
+    if within_single_segment(piece.source_offset, src_extent, src_segment)?
+        && within_single_segment(piece.destination_offset, dst_extent, dst_segment)?
+    {
+        out.push(piece.clone());
+        return Ok(());
+    }
+    if piece.rows == 1 {
+        push_1d_segmented(
+            (&piece.source, &piece.destination),
+            (piece.source_offset, piece.destination_offset),
+            piece.bytes,
+            (src_segment, dst_segment),
+            out,
+        );
+        return Ok(());
+    }
+
+    // Coalesce consecutive rows that each lie in one segment and share the same (src_seg, dst_seg).
+    let mut run: Option<SegmentedRowRun> = None;
+    let flush_run = |run: &mut Option<SegmentedRowRun>, out: &mut Vec<Span<E>>| {
+        if let Some(active) = run.take() {
+            out.push(Span {
+                source: piece.source.clone(),
+                source_offset: active.src_start,
+                destination: piece.destination.clone(),
+                destination_offset: active.dst_start,
+                bytes: piece.bytes,
+                rows: active.rows,
+                source_pitch: piece.source_pitch,
+                destination_pitch: piece.destination_pitch,
+            });
+        }
+    };
+
+    for row in 0..piece.rows {
+        let r_src = row
+            .checked_mul(piece.source_pitch)
+            .and_then(|step| piece.source_offset.checked_add(step))
+            .ok_or_else(|| "a piece's source row overflows".to_owned())?;
+        let r_dst = row
+            .checked_mul(piece.destination_pitch)
+            .and_then(|step| piece.destination_offset.checked_add(step))
+            .ok_or_else(|| "a piece's destination row overflows".to_owned())?;
+        let single_row_fits = within_single_segment(r_src, piece.bytes, src_segment)?
+            && within_single_segment(r_dst, piece.bytes, dst_segment)?;
+        if !single_row_fits {
+            flush_run(&mut run, out);
+            push_1d_segmented(
+                (&piece.source, &piece.destination),
+                (r_src, r_dst),
+                piece.bytes,
+                (src_segment, dst_segment),
+                out,
+            );
+            continue;
+        }
+        let src_seg_idx = src_segment.map(|s| r_src / s);
+        let dst_seg_idx = dst_segment.map(|d| r_dst / d);
+        match &mut run {
+            Some(active) if active.src_seg == src_seg_idx && active.dst_seg == dst_seg_idx => {
+                active.rows += 1;
+            }
+            _ => {
+                flush_run(&mut run, out);
+                run = Some(SegmentedRowRun {
+                    src_start: r_src,
+                    dst_start: r_dst,
+                    rows: 1,
+                    src_seg: src_seg_idx,
+                    dst_seg: dst_seg_idx,
+                });
+            }
+        }
+    }
+    flush_run(&mut run, out);
+    Ok(())
 }
 
 /// Maximum wait time past a network chunk's expected arrival, so a wedged RDMA operation or hung
@@ -1430,12 +1627,21 @@ impl Copier for DeviceCopier {
     const MAX_BATCH_PIECES: usize = MAX_DEVICE_BATCH_PIECES;
 
     fn submit_batch(&mut self, _task: u64, pieces: &[Span<End>]) -> Result<Event<Pending>, String> {
-        // Resolve every end's lease up front (caching per-segment `DeviceRange` across the batch)
-        // so any mapping error fails cleanly before submitting CUDA work.
-        let mut range_cache: HashMap<u64, DeviceRange> = HashMap::new();
-        let mut resolved: Vec<(platform::Lease, platform::Lease, &Span<End>)> =
-            Vec::with_capacity(pieces.len());
+        // Split any piece whose host end crosses a fixed-stride host registration boundary so
+        // every lease lies strictly inside one lazily registered host segment.
+        let mut expanded: Vec<Span<End>> = Vec::with_capacity(pieces.len());
         for piece in pieces {
+            let src_seg = piece.source.host_segment_bytes()?;
+            let dst_seg = piece.destination.host_segment_bytes()?;
+            split_span_for_segments(piece, src_seg, dst_seg, &mut expanded)?;
+        }
+
+        // Resolve every end's lease up front (caching per-(allocation, segment) `DeviceRange`
+        // across the batch) so any mapping error fails cleanly before submitting CUDA work.
+        let mut range_cache: HashMap<(u64, u64), (DeviceRange, u64)> = HashMap::new();
+        let mut resolved: Vec<(platform::Lease, platform::Lease, &Span<End>)> =
+            Vec::with_capacity(expanded.len());
+        for piece in &expanded {
             // Each end's lease spans the rows the piece copies: the last row starts `rows - 1`
             // pitches past the first.
             let span = |pitch: u64| (piece.rows - 1) * pitch + piece.bytes;
@@ -1801,37 +2007,79 @@ fn prepare_network_sub_batches(
     network: &Network,
     pieces: &[Span<End>],
 ) -> Result<(Vec<NetworkSubBatch>, VecDeque<NetworkSubBatch>), String> {
-    let mut reg_cache: HashMap<(Transport, u64), RegionHandle> = HashMap::new();
+    let mut reg_cache: HashMap<(Transport, u64, u64), (RegionHandle, u64)> = HashMap::new();
     let mut resolved = Vec::with_capacity(pieces.len());
+    let mut segmented: Vec<Span<End>> = Vec::new();
     for piece in pieces {
         let (End::Remote(source), End::Given { mapped, hold }) =
             (&piece.source, &piece.destination)
         else {
             return Err("a READ moves bytes from another host's storage into this host's".into());
         };
-        let span = piece_extent(piece.rows, piece.bytes, piece.destination_pitch)
-            .ok_or_else(|| "a piece's destination range overflows".to_owned())?;
-        let dst_end = piece
-            .destination_offset
-            .checked_add(span)
-            .ok_or_else(|| "a piece's destination range overflows".to_owned())?;
+        let dst_seg = hold.is_none().then(|| mapped.host_rdma_segment_bytes());
+        segmented.clear();
+        split_span_for_segments(piece, None, dst_seg, &mut segmented)?;
+
         let dst_key = mapped.id();
-        let dst_interval = (piece.destination_offset, dst_end);
         let transport = source.reach.transport();
-        let cache_key = (transport, mapped.id());
-        let local = match reg_cache.get(&cache_key) {
-            Some(&cached) => cached,
-            None => {
-                let handle = network.register_local(transport, mapped, hold.as_ref())?;
-                reg_cache.insert(cache_key, handle);
-                handle
-            }
-        };
-        resolved.push((
-            piece.with_ends(Arc::clone(source), local),
-            dst_key,
-            dst_interval,
-        ));
+        for sub in segmented.drain(..) {
+            let span = piece_extent(sub.rows, sub.bytes, sub.destination_pitch)
+                .ok_or_else(|| "a piece's destination range overflows".to_owned())?;
+            let dst_end = sub
+                .destination_offset
+                .checked_add(span)
+                .ok_or_else(|| "a piece's destination range overflows".to_owned())?;
+            let dst_interval = (sub.destination_offset, dst_end);
+
+            let (seg_idx, (local, seg_start)) = if let Some(seg_bytes) = dst_seg {
+                let seg_idx = segment_index_for_offset(
+                    sub.destination_offset,
+                    span,
+                    mapped.bytes(),
+                    seg_bytes,
+                );
+                let cache_key = (transport, dst_key, seg_idx);
+                let entry = match reg_cache.get(&cache_key) {
+                    Some(&cached) => cached,
+                    None => {
+                        let seg_idx_usize = usize::try_from(seg_idx)
+                            .map_err(|_| "a host RDMA segment index exceeds the address space")?;
+                        let seg_bytes_usize = usize::try_from(seg_bytes)
+                            .map_err(|_| "a host RDMA segment size exceeds the address space")?;
+                        let handle = network.register_local_host_segment(
+                            transport,
+                            mapped,
+                            seg_idx_usize,
+                            seg_bytes_usize,
+                        )?;
+                        reg_cache.insert(cache_key, handle);
+                        handle
+                    }
+                };
+                (seg_idx, entry)
+            } else {
+                let cache_key = (transport, dst_key, 0);
+                let entry = match reg_cache.get(&cache_key) {
+                    Some(&cached) => cached,
+                    None => {
+                        let handle = (network.register_local(transport, mapped, hold.as_ref())?, 0);
+                        reg_cache.insert(cache_key, handle);
+                        handle
+                    }
+                };
+                (0, entry)
+            };
+            let _ = seg_idx;
+            let rel_dst_offset =
+                sub.destination_offset
+                    .checked_sub(seg_start)
+                    .ok_or_else(|| {
+                        "a piece's destination offset precedes its host segment".to_owned()
+                    })?;
+            let mut item = sub.with_ends(Arc::clone(source), local);
+            item.destination_offset = rel_dst_offset;
+            resolved.push((item, dst_key, dst_interval));
+        }
     }
 
     Ok(partition_network_sub_batches(resolved))
@@ -2101,9 +2349,9 @@ fn build_pieces(
     let mut pieces = Vec::with_capacity(moves.len());
     // Each fabric handle is imported once per task and GPU.
     let mut imports: HashMap<([u8; 64], DeviceId), Arc<Fabric>> = HashMap::new();
-    // Each local allocation is checked/registered with a transport once per task instead of once
-    // per span, avoiding thousands of redundant `Session::live` mutex locks.
-    let mut registered_local: HashSet<(Transport, u64)> = HashSet::new();
+    // Each local allocation (or host segment) is checked/registered with a transport once per task
+    // instead of once per span, avoiding thousands of redundant `Session::live` mutex locks.
+    let mut registered_local: HashSet<(Transport, u64, u64)> = HashSet::new();
     for copy in moves {
         if cancelled.load(Ordering::Acquire) {
             return Err(copy_err(
@@ -2194,26 +2442,70 @@ fn build_pieces(
             }
         }
         let fallback_path = remote_path(transport);
-        let reg_key = (transport, mapped.id());
-        if !registered_local.contains(&reg_key) {
-            network
-                .register_local(transport, mapped, hold.as_ref())
-                .map_err(copy_err)?;
-            registered_local.insert(reg_key);
-        }
         let link = Link {
             source: source.end.clone(),
             destination: mapped.link_end(),
         };
-        pieces.push((
-            ThreadKey {
-                link,
-                runner: Runner::Network,
-                path: Some(fallback_path),
-            },
-            round,
-            read,
-        ));
+        if hold.is_some() {
+            let reg_key = (transport, mapped.id(), 0);
+            if !registered_local.contains(&reg_key) {
+                network
+                    .register_local(transport, mapped, hold.as_ref())
+                    .map_err(copy_err)?;
+                registered_local.insert(reg_key);
+            }
+            pieces.push((
+                ThreadKey {
+                    link,
+                    runner: Runner::Network,
+                    path: Some(fallback_path),
+                },
+                round,
+                read,
+            ));
+        } else {
+            let seg_bytes = mapped.host_rdma_segment_bytes();
+            let seg_bytes_usize = usize::try_from(seg_bytes).map_err(|_| {
+                copy_err("a host RDMA segment size exceeds the address space".into())
+            })?;
+            let mut sub_reads = Vec::new();
+            split_span_for_segments(&read, None, Some(seg_bytes), &mut sub_reads)
+                .map_err(copy_err)?;
+            for sub in sub_reads {
+                let span = piece_extent(sub.rows, sub.bytes, sub.destination_pitch)
+                    .ok_or_else(|| copy_err("a piece's destination range overflows".into()))?;
+                let seg_idx = segment_index_for_offset(
+                    sub.destination_offset,
+                    span,
+                    mapped.bytes(),
+                    seg_bytes,
+                );
+                let reg_key = (transport, mapped.id(), seg_idx);
+                if !registered_local.contains(&reg_key) {
+                    let seg_idx_usize = usize::try_from(seg_idx).map_err(|_| {
+                        copy_err("a host RDMA segment index exceeds the address space".into())
+                    })?;
+                    network
+                        .register_local_host_segment(
+                            transport,
+                            mapped,
+                            seg_idx_usize,
+                            seg_bytes_usize,
+                        )
+                        .map_err(copy_err)?;
+                    registered_local.insert(reg_key);
+                }
+                pieces.push((
+                    ThreadKey {
+                        link: link.clone(),
+                        runner: Runner::Network,
+                        path: Some(fallback_path),
+                    },
+                    round,
+                    sub,
+                ));
+            }
+        }
     }
     Ok(pieces)
 }
@@ -3060,5 +3352,93 @@ mod tests {
             "missing fabric cost must name Fabric instead of silently degrading: {}",
             err.1
         );
+    }
+
+    #[test]
+    fn split_span_for_segments_preserves_exact_1d_and_2d_coverage_across_boundaries() {
+        let seg = 1024u64;
+
+        // Fast path: a span within one segment emits unchanged.
+        let small = Span {
+            source: 1u32,
+            source_offset: 128,
+            destination: 2u32,
+            destination_offset: 256,
+            bytes: 512,
+            rows: 1,
+            source_pitch: 512,
+            destination_pitch: 512,
+        };
+        let mut out = Vec::new();
+        split_span_for_segments(&small, Some(seg), Some(seg), &mut out).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].bytes, 512);
+
+        // 1D copy crossing multiple segments with misaligned source and destination offsets.
+        let src_buf: Vec<u8> = (0..8192u32)
+            .map(|i| (i.wrapping_mul(37) & 0xFF) as u8)
+            .collect();
+        let mut dst_buf = vec![0u8; 8192];
+        let one_d = Span {
+            source: 1u32,
+            source_offset: 700,
+            destination: 2u32,
+            destination_offset: 300,
+            bytes: 2700,
+            rows: 1,
+            source_pitch: 2700,
+            destination_pitch: 2700,
+        };
+        out.clear();
+        split_span_for_segments(&one_d, Some(seg), Some(seg), &mut out).unwrap();
+        assert!(out.len() > 1);
+        for sub in &out {
+            assert_eq!(sub.rows, 1);
+            assert!(within_single_segment(sub.source_offset, sub.bytes, Some(seg)).unwrap());
+            assert!(within_single_segment(sub.destination_offset, sub.bytes, Some(seg)).unwrap());
+            let s = sub.source_offset as usize;
+            let d = sub.destination_offset as usize;
+            let n = sub.bytes as usize;
+            dst_buf[d..d + n].copy_from_slice(&src_buf[s..s + n]);
+        }
+        assert_eq!(&dst_buf[300..3000], &src_buf[700..3400]);
+
+        // 2D pitched copy: rows 0..3 lie in seg 0, row 3 crosses seg 0->1 boundary, rows 4..6 lie
+        // in seg 1. Same-segment rows stay coalesced and every copied byte matches direct 2D copy.
+        let mut dst_split = vec![0u8; 8192];
+        let mut dst_direct = vec![0u8; 8192];
+        let pitched = Span {
+            source: 1u32,
+            source_offset: 100,
+            destination: 2u32,
+            destination_offset: 50,
+            bytes: 180,
+            rows: 10,
+            source_pitch: 300,
+            destination_pitch: 260,
+        };
+        for row in 0..pitched.rows {
+            let s = (pitched.source_offset + row * pitched.source_pitch) as usize;
+            let d = (pitched.destination_offset + row * pitched.destination_pitch) as usize;
+            let n = pitched.bytes as usize;
+            dst_direct[d..d + n].copy_from_slice(&src_buf[s..s + n]);
+        }
+        out.clear();
+        split_span_for_segments(&pitched, Some(seg), None, &mut out).unwrap();
+        assert!(
+            out.iter().any(|sub| sub.rows > 1),
+            "consecutive same-segment rows must remain coalesced into pitched sub-spans"
+        );
+        for sub in &out {
+            let src_ext = piece_extent(sub.rows, sub.bytes, sub.source_pitch).unwrap();
+            assert!(within_single_segment(sub.source_offset, src_ext, Some(seg)).unwrap());
+            for row in 0..sub.rows {
+                let s = (sub.source_offset + row * sub.source_pitch) as usize;
+                let d = (sub.destination_offset + row * sub.destination_pitch) as usize;
+                let n = sub.bytes as usize;
+                dst_split[d..d + n].copy_from_slice(&src_buf[s..s + n]);
+            }
+        }
+        assert_eq!(dst_split, dst_direct);
     }
 }
