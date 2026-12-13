@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use hlse_core::updater::{EpochStatus as CoreEpochStatus, UpdateSpec};
+use hlse_core::updater::{EpochStatus as CoreEpochStatus, UpdateConfig};
 use proto::admin::{EpochStatus, Failure, FailureKind, Stage};
 use proto::process::{self, command};
 use proto::report::SchedulerStats;
@@ -173,7 +173,7 @@ impl Deployment {
         number: u64,
         engines: usize,
         trial: Duration,
-    ) -> (UpdateSpec, ActivePayload) {
+    ) -> (UpdateConfig, ActivePayload) {
         let nodes = self.nodes(engines);
         update::generation(
             number,
@@ -187,7 +187,7 @@ impl Deployment {
 
     /// An epoch update numbered `number` from the one serving engine to one
     /// target engine on the same node, which rolls back on a lost target.
-    fn epoch(&self, number: u64, trial: Duration) -> (UpdateSpec, ActivePayload) {
+    fn epoch(&self, number: u64, trial: Duration) -> (UpdateConfig, ActivePayload) {
         self.epoch_losing(number, trial, false)
     }
 
@@ -199,7 +199,7 @@ impl Deployment {
         number: u64,
         trial: Duration,
         relaunch: bool,
-    ) -> (UpdateSpec, ActivePayload) {
+    ) -> (UpdateConfig, ActivePayload) {
         let mut switch = self.switch(vec![(target_launch(HOST, 0, SPAWNED), Vec::new())]);
         switch.relaunch = relaunch;
         let nodes = vec![update::node(
@@ -247,7 +247,7 @@ impl Deployment {
         nodes: Vec<Node>,
         switch: SwitchFixture,
         trial: Duration,
-    ) -> (UpdateSpec, ActivePayload) {
+    ) -> (UpdateConfig, ActivePayload) {
         let plan = update::epoch_plan(
             &switch.record,
             &switch.launches,
@@ -324,7 +324,7 @@ impl Deployment {
         serving: Vec<Serving>,
         targets: Vec<proto::config::EngineArgs>,
         complete: bool,
-    ) -> (UpdateSpec, ActivePayload) {
+    ) -> (UpdateConfig, ActivePayload) {
         let sides = Sides::of(serving, targets);
         let mut switch = self.switch(Vec::new());
         switch.complete = complete;
@@ -353,7 +353,7 @@ impl Deployment {
 
     /// Applies `update` and runs it as far as the fakes take it; returns the update as it
     /// stood when it started, as the admin API serializes it.
-    fn apply(&mut self, update: (UpdateSpec, ActivePayload)) -> serde_json::Value {
+    fn apply(&mut self, update: (UpdateConfig, ActivePayload)) -> serde_json::Value {
         let report = self.updater.apply(update).expect("no update is in flight");
         self.run();
         serde_json::to_value(report).expect("a report serializes")
@@ -1835,6 +1835,7 @@ fn a_generation_updates_report_names_the_replicas_it_left_unserved() {
         switch_began_ns: Some(1),
         switched_in_ns: None,
         trial_began_ns: None,
+        trial_observed: false,
         trial_ns: 0,
         uncompared: Vec::new(),
         claim_failed: None,

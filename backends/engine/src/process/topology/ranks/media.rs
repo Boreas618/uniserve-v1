@@ -243,12 +243,12 @@ impl ModelRunner {
     }
 }
 
-/// Derives the video capabilities (`hlse::processor::Served`) directly from `config` without
+/// Derives the video capabilities (`hlse::processor::ProcessorLimits`) directly from `config` without
 /// depending on `process::ingress::video`.
 fn video_served(
     config: &proto::config::EngineConfig,
     max_model_len: u32,
-) -> std::result::Result<hlse::processor::Served, String> {
+) -> std::result::Result<hlse::processor::ProcessorLimits, String> {
     let video = &config.video;
     let sizes = video
         .sizes
@@ -272,7 +272,7 @@ fn video_served(
         .iter()
         .flat_map(|group| group.blocks.keys())
         .collect();
-    Ok(hlse::processor::Served {
+    Ok(hlse::processor::ProcessorLimits {
         sizes,
         max_seconds: video.max_seconds,
         text_capacities,

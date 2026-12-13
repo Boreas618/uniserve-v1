@@ -66,12 +66,15 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::os::fd::OwnedFd;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::time::Instant;
 
 use ::storage::protocol::StorageTag;
 use hlse::kv::Transport;
+use hlse_core::Machine as _;
+use hlse_core::transfer_context::{
+    Input as ContextInput, Output as ContextOutput, TransferContext,
+};
 use platform::{DeviceId, DeviceRange, HostRegistration, PeerMapping, PrimaryContext};
 
 use super::TryOnce;
@@ -160,7 +163,7 @@ impl Reservations {
 
 /// Bounded asynchronous release queue processed by `hlse-transfer-release`.
 ///
-/// Each GPU slot enqueues at most once (`State::queued_for_release`), so dropping the last
+/// Each GPU slot enqueues at most once (enforced by [`TransferContext`]), so dropping the last
 /// [`Hold`] on ANY thread (including the Transfer Server's main loop thread) never blocks on
 /// `WindowBegin` RPCs or CUDA driver teardown.
 struct ReleaseQueueState {
@@ -175,8 +178,6 @@ pub(super) struct Contexts {
     slots: Vec<Arc<Slot>>,
     /// Queue waking `release_thread` whenever any GPU slot's last [`Hold`] drops.
     release_queue: ReleaseQueue,
-    /// Shared shutdown flag so releases after Storage Server disconnect skip dead RPCs.
-    stopping: Arc<AtomicBool>,
     /// Background thread that runs [`Slot::release_if_idle`] off caller/main threads.
     release_thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -195,9 +196,9 @@ impl Drop for Contexts {
             tracing::warn!("the GPU context release thread panicked");
         }
         // Any remaining live sessions after the release thread exits are cleaned up under
-        // `stopping = true` without issuing RPCs.
-        self.stopping.store(true, Ordering::Release);
+        // shutdown without issuing RPCs.
         for slot in &self.slots {
+            slot.shutdown();
             slot.release_if_idle();
         }
     }
@@ -238,7 +239,6 @@ impl Contexts {
                     slot.release_if_idle();
                 }
             })?;
-        let stopping = Arc::new(AtomicBool::new(false));
         let slots: Vec<Arc<Slot>> = gpus
             .into_iter()
             .map(|gpu| {
@@ -246,13 +246,9 @@ impl Contexts {
                     gpu,
                     reservations: Arc::clone(&reservations),
                     release_queue: Arc::clone(&release_queue),
-                    stopping: Arc::clone(&stopping),
                     state: Mutex::new(State {
-                        holders: 0,
-                        release_requested: false,
+                        core: TransferContext::new(),
                         session: None,
-                        phase: Phase::Idle,
-                        queued_for_release: false,
                     }),
                     changed: Condvar::new(),
                 })
@@ -261,7 +257,6 @@ impl Contexts {
         Ok(Self {
             slots,
             release_queue,
-            stopping,
             release_thread: Some(release_thread),
         })
     }
@@ -269,7 +264,9 @@ impl Contexts {
     /// Marks the context manager as shutting down so any queued or subsequent release tears down
     /// its GPU session directly without issuing `WindowBegin`/`WindowEnd` RPCs to a dead server.
     pub(super) fn begin_shutdown(&self) {
-        self.stopping.store(true, Ordering::Release);
+        for slot in &self.slots {
+            slot.shutdown();
+        }
     }
 
     /// Hook called when an allocation mapping drops so live GPU sessions release its entries.
@@ -292,9 +289,11 @@ impl Contexts {
             .iter()
             .find(|slot| slot.gpu.device == device)
             .ok_or_else(|| format!("{device} is not visible to the Transfer Server"))?;
-        let mut state = slot.lock();
-        state.holders += 1;
-        drop(state);
+        {
+            let mut state = slot.lock();
+            state.core.take(ContextInput::AcquireHold);
+            while state.core.next().is_some() {}
+        }
         Ok(Hold(Arc::new(Guard {
             slot: Arc::clone(slot),
         })))
@@ -341,14 +340,16 @@ impl Contexts {
         let Some(slot) = self.slots.iter().find(|slot| slot.gpu.device == device) else {
             return;
         };
-        let enqueue = {
+        let mut enqueue = false;
+        {
             let mut state = slot.lock();
-            if state.session.is_none() && state.phase != Phase::Retaining {
-                return;
+            state.core.take(ContextInput::RequestRelease);
+            while let Some(output) = state.core.next() {
+                if output == ContextOutput::EnqueueRelease {
+                    enqueue = true;
+                }
             }
-            state.release_requested = true;
-            slot.should_enqueue_release(&mut state)
-        };
+        }
         if enqueue {
             slot.enqueue_release();
         }
@@ -369,41 +370,22 @@ impl Contexts {
 /// One GPU's holds and, while one of them used the GPU, its session.
 ///
 /// Each GPU retains, measures, and releases its primary context independently (serialized per-GPU
-/// by `state.changing` + `changed` and coordinated with other processes via per-GPU Storage Server
-/// `WindowBegin`/`WindowEnd` RPCs and `platform::private::lock_device_window(device)`).
+/// by [`TransferContext`] + `changed` and coordinated with other processes via per-GPU Storage
+/// Server `WindowBegin`/`WindowEnd` RPCs and `platform::private::lock_device_window(device)`).
 pub(super) struct Slot {
     gpu: GpuContext,
     reservations: Arc<Reservations>,
     release_queue: ReleaseQueue,
-    stopping: Arc<AtomicBool>,
     state: Mutex<State>,
     /// Signalled when a session started or closed.
     changed: Condvar,
 }
 
-/// In-flight out-of-lock lifecycle transition for a GPU [`Slot`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Phase {
-    /// No retain or release is currently running outside the slot lock.
-    Idle,
-    /// A thread holding a [`Hold`] is currently running [`Slot::retain`].
-    Retaining,
-    /// `hlse-transfer-release` (or shutdown) is currently running [`Slot::release`].
-    Releasing,
-}
-
 struct State {
-    /// Active execution pins ([`Hold`]). While `holders > 0`, the session cannot close.
-    holders: usize,
-    /// Explicit release flag (`Event::Reclaim` from Storage Server on empty GPU or memory
-    /// pressure); once `holders == 0`, closes the session immediately and resets.
-    release_requested: bool,
+    /// Formally verified context retention/release lifecycle machine.
+    core: TransferContext,
+    /// Data-plane GPU session handle; `Some` iff `core.is_retained()`.
     session: Option<Arc<Session>>,
-    /// Whether a session is starting or closing, outside the lock: its
-    /// reservation waits for the server, and its release for the driver.
-    phase: Phase,
-    /// Whether this slot is currently queued in `release_queue` awaiting `release_if_idle`.
-    queued_for_release: bool,
 }
 
 impl Slot {
@@ -411,20 +393,23 @@ impl Slot {
         ::service::lock(&self.state)
     }
 
-    /// Whether an idle session on this slot should tear down now: `holders == 0` and either
-    /// Storage Server requested explicit release (empty GPU or memory pressure) or the Transfer
-    /// Server is shutting down.
-    fn should_release(&self, state: &State) -> bool {
-        state.holders == 0 && (state.release_requested || self.stopping.load(Ordering::Acquire))
+    fn is_stopping(&self) -> bool {
+        self.lock().core.is_stopping()
     }
 
-    /// Marks this slot queued if it should release an active session and is not already queued.
-    fn should_enqueue_release(&self, state: &mut State) -> bool {
-        if self.should_release(state) && state.session.is_some() && !state.queued_for_release {
-            state.queued_for_release = true;
-            true
-        } else {
-            false
+    fn shutdown(self: &Arc<Self>) {
+        let mut enqueue = false;
+        {
+            let mut state = self.lock();
+            state.core.take(ContextInput::Shutdown);
+            while let Some(output) = state.core.next() {
+                if output == ContextOutput::EnqueueRelease {
+                    enqueue = true;
+                }
+            }
+        }
+        if enqueue {
+            self.enqueue_release();
         }
     }
 
@@ -440,42 +425,63 @@ impl Slot {
     /// The session, started when there is none. One session starts or
     /// closes at a time: a use while the previous session closes waits for
     /// the close, and then starts a new one.
-    fn session(&self) -> Result<Arc<Session>, String> {
+    fn session(self: &Arc<Self>) -> Result<Arc<Session>, String> {
         self.session_with(|| self.retain())
     }
 
     /// Per-GPU single-flight wrapper for [`Self::session`]: guarantees at most one retain/release
     /// runs per GPU slot at a time while leaving distinct GPUs completely concurrent.
     fn session_with(
-        &self,
+        self: &Arc<Self>,
         start: impl FnOnce() -> Result<Arc<Session>, String>,
     ) -> Result<Arc<Session>, String> {
         let mut state = self.lock();
         loop {
-            if let Some(session) = &state.session {
-                return Ok(Arc::clone(session));
+            state.core.take(ContextInput::TryBeginRetain);
+            match state.core.next() {
+                Some(ContextOutput::UseRetained) => {
+                    if let Some(session) = state.session.as_ref() {
+                        return Ok(Arc::clone(session));
+                    }
+                    return Err(
+                        "retained transfer context is missing its session handle".to_owned()
+                    );
+                }
+                Some(ContextOutput::BeginRetain) => break,
+                Some(ContextOutput::WaitPhaseChange) => {
+                    state = ::service::wait(&self.changed, state);
+                }
+                other => unreachable!("unexpected TryBeginRetain output: {other:?}"),
             }
-            if state.phase == Phase::Idle {
-                break;
-            }
-            state = ::service::wait(&self.changed, state);
         }
-        state.phase = Phase::Retaining;
         drop(state);
 
         // The caller's hold keeps the slot's holders above 0 meanwhile, so
         // no close runs beside the start.
         let started = start();
-        let mut state = self.lock();
-        state.phase = Phase::Idle;
-        if let Ok(session) = &started {
-            state.session = Some(Arc::clone(session));
-        } else {
-            // No session exists after a failed retain; clear any pressure flag targeting it.
-            state.release_requested = false;
+        let (mut enqueue, mut notify) = (false, false);
+        {
+            let mut state = self.lock();
+            state.core.take(ContextInput::FinishRetain {
+                succeeded: started.is_ok(),
+            });
+            if let Ok(session) = &started {
+                state.session = Some(Arc::clone(session));
+            }
+            while let Some(output) = state.core.next() {
+                match output {
+                    ContextOutput::EnqueueRelease => enqueue = true,
+                    ContextOutput::NotifyChanged => notify = true,
+                    _ => {}
+                }
+            }
         }
-        drop(state);
-        self.changed.notify_all();
+        if notify {
+            self.changed.notify_all();
+        }
+        if enqueue {
+            self.enqueue_release();
+        }
         started
     }
 
@@ -636,36 +642,49 @@ impl Slot {
     }
 
     /// Runs on `hlse-transfer-release` (or during final `Contexts::drop`) to tear down an idle
-    /// GPU session when [`Self::should_release`] holds. Returns immediately if a new hold arrived
-    /// meanwhile or passive ownership still keeps the context resident without pressure.
+    /// GPU session when [`TransferContext`] emits [`ContextOutput::BeginRelease`]. Returns
+    /// immediately if a new hold arrived meanwhile or passive ownership still keeps the context
+    /// resident without pressure.
     fn release_if_idle(&self) {
-        let session = {
+        let (session, stopping) = {
             let mut state = self.lock();
-            state.queued_for_release = false;
+            let mut dequeued = true;
             loop {
-                if !self.should_release(&state) {
-                    return;
+                state.core.take(ContextInput::TryBeginRelease { dequeued });
+                dequeued = false;
+                match state.core.next() {
+                    Some(ContextOutput::BeginRelease { stopping }) => {
+                        let Some(session) = state.session.take() else {
+                            state.core.take(ContextInput::FinishRelease);
+                            while state.core.next().is_some() {}
+                            drop(state);
+                            self.changed.notify_all();
+                            return;
+                        };
+                        break (session, stopping);
+                    }
+                    Some(ContextOutput::WaitPhaseChange) => {
+                        state = ::service::wait(&self.changed, state);
+                    }
+                    Some(ContextOutput::ReleaseNotNeeded) => return,
+                    other => unreachable!("unexpected TryBeginRelease output: {other:?}"),
                 }
-                if state.phase == Phase::Idle {
-                    break;
-                }
-                state = ::service::wait(&self.changed, state);
             }
-            if !self.should_release(&state) {
-                return;
-            }
-            let Some(session) = state.session.take() else {
-                state.release_requested = false;
-                return;
-            };
-            state.release_requested = false;
-            state.phase = Phase::Releasing;
-            session
         };
-        let stopping = self.stopping.load(Ordering::Acquire);
         self.release(&session, stopping);
-        self.lock().phase = Phase::Idle;
-        self.changed.notify_all();
+        let mut notify = false;
+        {
+            let mut state = self.lock();
+            state.core.take(ContextInput::FinishRelease);
+            while let Some(output) = state.core.next() {
+                if output == ContextOutput::NotifyChanged {
+                    notify = true;
+                }
+            }
+        }
+        if notify {
+            self.changed.notify_all();
+        }
     }
 
     /// The moment the Transfer Server stops holding the GPU's context: inside the GPU's exclusive
@@ -745,11 +764,16 @@ struct Guard {
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        let enqueue = {
+        let mut enqueue = false;
+        {
             let mut state = self.slot.lock();
-            state.holders -= 1;
-            self.slot.should_enqueue_release(&mut state)
-        };
+            state.core.take(ContextInput::ReleaseHold);
+            while let Some(output) = state.core.next() {
+                if output == ContextOutput::EnqueueRelease {
+                    enqueue = true;
+                }
+            }
+        }
         if enqueue {
             self.slot.enqueue_release();
         }
@@ -823,7 +847,7 @@ impl Drop for StagingReservation {
         if let Err(error) = platform::reclaim::flush() {
             tracing::warn!(%error, gpu = %self.slot.name(), "releasing a staging chunk failed");
         }
-        if !self.slot.stopping.load(Ordering::Acquire) {
+        if !self.slot.is_stopping() {
             // An ending is never refused and acquires no lock: the main thread subtracts `bytes`
             // from its authoritative per-GPU staging total without any reply channel.
             let _ = self.slot.reservations.send(Reservation::ReleaseStaging {
@@ -992,6 +1016,8 @@ fn driver_context_bytes(nvml_bytes: u64, created_bytes: u64, private_bytes: u64)
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
+
     use super::*;
 
     #[test]
@@ -1070,14 +1096,15 @@ mod tests {
 
         let hold_before_shutdown = contexts.hold(DeviceId(0)).unwrap();
         let hold_during_shutdown = contexts.hold(DeviceId(0)).unwrap();
-        {
-            let mut state = contexts.slots[0].lock();
-            state.session = Some(Arc::new(Session {
-                device: DeviceId(0),
-                read_only_registration: false,
-                live: Mutex::new(None),
-            }));
-        }
+        let _ = contexts.slots[0]
+            .session_with(|| {
+                Ok(Arc::new(Session {
+                    device: DeviceId(0),
+                    read_only_registration: false,
+                    live: Mutex::new(None),
+                }))
+            })
+            .unwrap();
         drop(hold_before_shutdown);
 
         let (done_tx, done_rx) = mpsc::channel();
@@ -1127,11 +1154,15 @@ mod tests {
 
         let hold_a = contexts.hold(DeviceId(0)).unwrap();
         let hold_b = contexts.hold(DeviceId(0)).unwrap();
-        contexts.slots[0].lock().session = Some(Arc::new(Session {
-            device: DeviceId(0),
-            read_only_registration: false,
-            live: Mutex::new(None),
-        }));
+        let _ = contexts.slots[0]
+            .session_with(|| {
+                Ok(Arc::new(Session {
+                    device: DeviceId(0),
+                    read_only_registration: false,
+                    live: Mutex::new(None),
+                }))
+            })
+            .unwrap();
         drop(hold_a);
         assert!(contexts.slots[0].lock().session.is_some());
 
@@ -1580,13 +1611,17 @@ mod tests {
 
         let slot = Arc::clone(&contexts.slots[0]);
 
-        // Helper: install a fresh session and await its async release settlement to 0.
-        let install_session = |slot: &Slot| {
-            slot.lock().session = Some(Arc::new(Session {
-                device: DeviceId(0),
-                read_only_registration: false,
-                live: Mutex::new(None),
-            }));
+        // Helper: install a fresh session through `TransferContext` and await its async release.
+        let install_session = |slot: &Arc<Slot>| {
+            let _ = slot
+                .session_with(|| {
+                    Ok(Arc::new(Session {
+                        device: DeviceId(0),
+                        read_only_registration: false,
+                        live: Mutex::new(None),
+                    }))
+                })
+                .unwrap();
         };
         let expect_release_to_zero = |rx: &mpsc::Receiver<Reservation>| {
             match rx
@@ -1617,11 +1652,11 @@ mod tests {
         contexts.request_release(DeviceId(0));
         expect_release_to_zero(&receiver);
         assert!(slot.lock().session.is_none());
-        assert!(!slot.lock().release_requested);
+        assert!(!slot.lock().core.release_requested());
 
         // 2) Stale release when no session is held must NOT poison a subsequent session.
         contexts.request_release(DeviceId(0));
-        assert!(!slot.lock().release_requested);
+        assert!(!slot.lock().core.release_requested());
         let warm_hold = contexts.hold(DeviceId(0)).unwrap();
         install_session(&slot);
         drop(warm_hold);

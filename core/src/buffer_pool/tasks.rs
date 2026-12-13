@@ -1714,7 +1714,7 @@ impl BufferPool {
 
     /// The next key of a prefetch or of a put is done.
     #[verifier::spinoff_prover]
-    pub fn done(&mut self, task: (QueueId, RequestId), tokens: u16)
+    pub(crate) fn done(&mut self, task: (QueueId, RequestId), tokens: u16)
         requires
             old(self).inv(),
         ensures
@@ -1779,6 +1779,12 @@ impl BufferPool {
                     };
                 }
                 self.drop_copy(task.0.0, copy);
+                let ghost pre_ret = *self;
+                self.return_due();
+                proof {
+                    super::invariants::lemma_keeps_held_trans(*old(self), pre_ret, *self);
+                    super::invariants::lemma_keeps_outputs_trans(*old(self), pre_ret, *self);
+                }
                 return;
             }
         };
@@ -1860,11 +1866,17 @@ impl BufferPool {
                 self.complete(task.0, task.1, completion);
             }
         }
+        let ghost pre_ret = *self;
+        self.return_due();
+        proof {
+            super::invariants::lemma_keeps_held_trans(*old(self), pre_ret, *self);
+            super::invariants::lemma_keeps_outputs_trans(*old(self), pre_ret, *self);
+        }
     }
 
     /// A5: a task is over and touches its blocks no more. R9: what it held
     /// is released now.
-    pub fn ended(&mut self, task: (QueueId, RequestId), ok: bool)
+    pub(crate) fn ended(&mut self, task: (QueueId, RequestId), ok: bool)
         requires
             old(self).inv(),
         ensures
@@ -2095,7 +2107,7 @@ impl BufferPool {
     }
 
     /// Tells the buffer pool the time. A task past its deadline is told to stop.
-    pub fn tick(&mut self, now: u64) -> (changed: bool)
+    pub(crate) fn tick(&mut self, now: u64) -> (changed: bool)
         requires
             old(self).inv(),
         ensures
@@ -2191,7 +2203,7 @@ impl BufferPool {
     /// table. R9: the task's copies keep every block they read and write, which no other request
     /// is given, until its end is reported ([`Self::ended`]), which may never come. A task
     /// already past its deadline or answered changes no more.
-    pub fn lost(&mut self, task: (QueueId, RequestId))
+    pub(crate) fn lost(&mut self, task: (QueueId, RequestId))
         requires
             old(self).inv(),
         ensures

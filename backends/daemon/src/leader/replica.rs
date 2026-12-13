@@ -20,15 +20,16 @@ use tracing::{debug, info, warn};
 use super::prepare::stats_sink;
 use super::replay_buffer::ReplayBuffer;
 use super::standby::{
-    Action, RunningProcess, StandbyOptions, StandbyRoom, Standbys, Storage, rooms,
+    Action, Input as StandbyInput, RunningProcess, StandbyOptions, StandbyRoom, Standbys, Storage,
+    drive as drive_standbys, rooms, storage_policy,
 };
-use super::wal::{Continuity, Migrator, Next, RequestEvents, Router, Wal};
+use super::wal::{Migrator, Next, RequestCheckpoint, RequestEvents, Router, Wal};
 use crate::config::Config;
 use crate::engine::client::{
     EngineClient, EngineOp, EngineReply, EngineState, Program, StateSeeds, SubmitError,
 };
 use crate::engine::control::{EngineControl, LaunchNumbers, NodeOp, NodeReply};
-use crate::engine::hold::{HoldChanges, HoldState, HoldTarget, RequestHold};
+use crate::engine::hold::{AdmissionGate, GateChanges, GateState, GateTarget};
 use crate::epoch::Epochs;
 use crate::node::switchover::ReplicaSnapshot;
 use crate::observation::record::Recorder;
@@ -296,18 +297,18 @@ impl FractionBoosts {
 
 /// RAII guard for an in-progress replica restart transition.
 ///
-/// Enters `HoldTarget::Holding` on construction. Unless explicitly completed
+/// Enters `GateTarget::Holding` on construction. Unless explicitly completed
 /// ([`Self::complete`]), handed off to failover or deferred rollback ([`Self::disarm`]), or closed
 /// with a specific failure reason ([`Self::close`]), dropping the guard closes `hold` so no
-/// failed, cancelled, or panicked restart can strand callers in `HoldTarget::Holding`.
+/// failed, cancelled, or panicked restart can strand callers in `GateTarget::Holding`.
 struct RestartHoldGuard<'a> {
-    hold: &'a RequestHold,
+    hold: &'a AdmissionGate,
     armed: bool,
 }
 
 impl<'a> RestartHoldGuard<'a> {
-    fn hold(hold: &'a RequestHold) -> Self {
-        hold.set_target(HoldTarget::Holding);
+    fn hold(hold: &'a AdmissionGate) -> Self {
+        hold.set_target(GateTarget::Holding);
         Self { hold, armed: true }
     }
 
@@ -318,7 +319,7 @@ impl<'a> RestartHoldGuard<'a> {
 
     fn close(mut self, reason: String) {
         self.armed = false;
-        self.hold.set_target(HoldTarget::Closed(reason));
+        self.hold.set_target(GateTarget::Closed(reason));
     }
 
     fn disarm(mut self) {
@@ -329,7 +330,7 @@ impl<'a> RestartHoldGuard<'a> {
 impl Drop for RestartHoldGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
-            self.hold.set_target(HoldTarget::Closed(
+            self.hold.set_target(GateTarget::Closed(
                 "the replica restart did not complete".to_owned(),
             ));
         }
@@ -377,7 +378,7 @@ pub(crate) struct Replica {
     pub(super) ordinal: usize,
     migrator: Migrator,
     /// The hold every request passes.
-    pub(super) hold: Arc<RequestHold>,
+    pub(super) hold: Arc<AdmissionGate>,
     /// What starts the leader's engine processes; unset for an engine run elsewhere.
     pub(super) control: std::sync::OnceLock<Arc<EngineControl>>,
     /// Co-locked serving state: `(served_engine_args, resolved_config)`.
@@ -513,7 +514,7 @@ impl Replica {
         wal: Arc<Wal>,
         replay_buffer: Arc<ReplayBuffer>,
     ) -> Arc<Self> {
-        let hold = Arc::new(RequestHold::new());
+        let hold = Arc::new(AdmissionGate::new());
         let replica = Arc::new(Self {
             epochs,
             updates,
@@ -553,7 +554,7 @@ impl Replica {
         });
         match client {
             Some(client) => replica.install_engine(client),
-            None => hold.set_target(HoldTarget::Closed(
+            None => hold.set_target(GateTarget::Closed(
                 "no engine serves the deployment; awaiting live update recovery".to_owned(),
             )),
         }
@@ -566,11 +567,11 @@ impl Replica {
             let ordinal = u32::try_from(self.ordinal).unwrap_or(u32::MAX);
             routes.on_client_installed(ordinal, &client);
         }
-        self.hold.set_target(HoldTarget::Engine(client));
+        self.hold.set_target(GateTarget::Engine(client));
     }
 
     /// Subscribes to changes in this replica's request hold.
-    pub(super) fn hold_changes(&self) -> HoldChanges {
+    pub(super) fn hold_changes(&self) -> GateChanges {
         self.hold.changes()
     }
 
@@ -586,7 +587,7 @@ impl Replica {
     /// Closes this replica's request hold with `reason` (for example when no healthy free GPU can
     /// serve failover).
     pub(crate) fn close(&self, reason: String) {
-        self.hold.set_target(HoldTarget::Closed(reason));
+        self.hold.set_target(GateTarget::Closed(reason));
     }
 
     /// Updates the live per-request migration ceiling applied by this replica's migrator.
@@ -851,8 +852,8 @@ impl Replica {
         ledger.active.is_some()
     }
 
-    /// Exposes `RequestHold::ready(None)` for tests verifying that failed restarts wake blocked
-    /// submission waiters promptly instead of stranding them in `HoldTarget::Holding`.
+    /// Exposes `AdmissionGate::ready(None)` for tests verifying that failed restarts wake blocked
+    /// submission waiters promptly instead of stranding them in `GateTarget::Holding`.
     #[cfg(test)]
     pub(crate) async fn hold_ready_for_test(&self) -> Result<(), SubmitError> {
         self.hold.ready(None).await.map(|_| ())
@@ -1042,9 +1043,9 @@ impl Replica {
         }
     }
 
-    /// The replica's shared request hold, used to dispatch or serialize requests against its
+    /// The replica's shared admission gate, used to dispatch or serialize requests against its
     /// current serving engine.
-    pub(super) fn hold(&self) -> Arc<RequestHold> {
+    pub(super) fn hold(&self) -> Arc<AdmissionGate> {
         Arc::clone(&self.hold)
     }
 
@@ -1080,7 +1081,7 @@ impl Replica {
         engine_request: proto::request::RequestId,
         consumed: u64,
         record: Option<Request>,
-        continuity: &Continuity,
+        continuity: &RequestCheckpoint,
     ) -> Result<RequestEvents, SubmitError> {
         if let Some(Request::Generation(ref generation)) = record
             && generation.sampling.requires_sampled_step()
@@ -1164,7 +1165,7 @@ impl Replica {
     /// Returns the launched client paired with its armed [`RestartHoldGuard`] (so the caller must
     /// either complete the hold transition, hand off to failover/rollback, or close the hold), or
     /// the launch error paired with the armed guard so failure paths can never strand
-    /// `HoldTarget::Holding`.
+    /// `GateTarget::Holding`.
     async fn launch_replacement(
         self: &Arc<Self>,
         relaunches: Option<&[(String, u64)]>,
@@ -1217,7 +1218,7 @@ impl Replica {
     }
 
     /// Finalizes a launched replacement engine: updates failure-domain records, reloads LoRA
-    /// adapters, releases the [`RestartHoldGuard`] onto `HoldTarget::Engine`, and starts a
+    /// adapters, releases the [`RestartHoldGuard`] onto `GateTarget::Engine`, and starts a
     /// standby.
     async fn complete_replacement(
         self: &Arc<Self>,
@@ -1229,7 +1230,13 @@ impl Replica {
             && let Some(standbys) = service::lock(&self.standby).1.as_mut()
         {
             for (host, launch) in relaunches {
-                standbys.relaunched(host, *launch);
+                let _ = drive_standbys(
+                    standbys,
+                    StandbyInput::Relaunched {
+                        host: host.clone(),
+                        launch: *launch,
+                    },
+                );
             }
         }
         self.reload_adapters(client).await;
@@ -1247,8 +1254,8 @@ impl Replica {
     /// engines, each host's in the world's order, at which the world starts and which the rules
     /// are told of once it serves ([`Standbys::relaunched`]); `None` starts it at fresh numbers.
     ///
-    /// On failure, closes `self.hold` with `HoldTarget::Closed(reason)` so waiting callers wake
-    /// immediately with `SubmitError::Unavailable` rather than stranding in `HoldTarget::Holding`.
+    /// On failure, closes `self.hold` with `GateTarget::Closed(reason)` so waiting callers wake
+    /// immediately with `SubmitError::Unavailable` rather than stranding in `GateTarget::Holding`.
     pub(crate) async fn recover(
         self: &Arc<Self>,
         relaunches: Option<Vec<(String, u64)>>,
@@ -1441,7 +1448,9 @@ impl Replica {
             let terminated = guard.1.as_mut().is_some_and(|standbys| {
                 hosts
                     .iter()
-                    .flat_map(|host| standbys.retired(host))
+                    .flat_map(|host| {
+                        drive_standbys(standbys, StandbyInput::Retired { host: host.clone() })
+                    })
                     .any(|action| matches!(action, Action::Terminate { .. }))
             });
             (terminated, guard.0.take())
@@ -1472,10 +1481,11 @@ impl Replica {
                     .and_then(|members| members.first().map(|process| process.host.clone()))
             });
             let terminated = match (guard.1.as_mut(), host) {
-                (Some(standbys), Some(host)) => standbys
-                    .standby_lost(&host)
-                    .iter()
-                    .any(|action| matches!(action, Action::Terminate { .. })),
+                (Some(standbys), Some(host)) => {
+                    drive_standbys(standbys, StandbyInput::StandbyLost { host })
+                        .iter()
+                        .any(|action| matches!(action, Action::Terminate { .. }))
+                }
                 _ => false,
             };
             (terminated, guard.0.take())
@@ -1591,8 +1601,12 @@ impl Replica {
         let rooms = self.standby_rooms(&control).await;
         let options = StandbyOptions {
             enabled: wanted,
-            storage,
+            storage: storage_policy(storage),
         };
+        let facts: Vec<(String, StandbyRoom)> = rooms
+            .iter()
+            .map(|(host, room)| (host.clone(), *room))
+            .collect();
 
         let (spawns, members) = {
             let mut guard = self.domain_of(&serving);
@@ -1605,17 +1619,37 @@ impl Replica {
                 .flatten()
                 .cloned()
                 .collect::<Vec<_>>();
-            let mut actions = standbys.serve(core::EpochStatus::Serving, options, &rooms);
+            let mut actions = drive_standbys(
+                standbys,
+                StandbyInput::Serve {
+                    status: core::EpochStatus::Serving,
+                    options,
+                    facts: facts.clone(),
+                },
+            );
             if actions
                 .iter()
                 .any(|action| matches!(action, Action::Allocate { .. }))
             {
                 for action in &actions {
                     if let Action::Allocate { host, .. } = action {
-                        standbys.allocated(host, control.launch_number());
+                        let _ = drive_standbys(
+                            standbys,
+                            StandbyInput::Allocated {
+                                host: host.clone(),
+                                launch: control.launch_number(),
+                            },
+                        );
                     }
                 }
-                actions = standbys.serve(core::EpochStatus::Serving, options, &rooms);
+                actions = drive_standbys(
+                    standbys,
+                    StandbyInput::Serve {
+                        status: core::EpochStatus::Serving,
+                        options,
+                        facts,
+                    },
+                );
             }
             let spawns: Vec<(String, u64, Storage)> = actions
                 .into_iter()
@@ -1695,7 +1729,13 @@ impl Replica {
             let mut guard = service::lock(&self.standby);
             if let Some(standbys) = guard.1.as_mut() {
                 for (host, launch) in &launches {
-                    standbys.parked(host, *launch);
+                    let _ = drive_standbys(
+                        standbys,
+                        StandbyInput::Parked {
+                            host: host.clone(),
+                            launch: *launch,
+                        },
+                    );
                 }
             }
             guard.0.replace(Standby {
@@ -1753,7 +1793,9 @@ impl Replica {
             let terminates = guard.1.as_mut().is_some_and(|standbys| {
                 launches
                     .iter()
-                    .flat_map(|(host, _)| standbys.standby_lost(host))
+                    .flat_map(|(host, _)| {
+                        drive_standbys(standbys, StandbyInput::StandbyLost { host: host.clone() })
+                    })
                     .any(|action| matches!(action, Action::Terminate { .. }))
             });
             terminates.then(|| guard.0.take()).flatten()
@@ -1802,7 +1844,13 @@ impl Replica {
                                 .map(|member| member.host.clone())
                         })?;
                     let domain_failure = domain_replacement_failure(failure);
-                    let actions = standbys.failed(&host, &domain_failure);
+                    let actions = drive_standbys(
+                        standbys,
+                        StandbyInput::Failed {
+                            host,
+                            replaces_domain: domain_failure.kind.replaces_domain(),
+                        },
+                    );
                     Some(match &control {
                         Some(control) => allocate(standbys, control, actions),
                         None => actions,
@@ -1837,7 +1885,7 @@ impl Replica {
         }
 
         let standby = service::lock(&self.standby).0.take();
-        self.hold.set_target(HoldTarget::Holding);
+        self.hold.set_target(GateTarget::Holding);
         drop(starting);
         let promoted = match standby {
             Some(standby) => self.promote(standby, &promotions).await,
@@ -1851,7 +1899,12 @@ impl Replica {
                     Some(standbys) => {
                         let failed = promotions
                             .iter()
-                            .flat_map(|(host, _)| standbys.promote_failed(host))
+                            .flat_map(|(host, _)| {
+                                drive_standbys(
+                                    standbys,
+                                    StandbyInput::PromoteFailed { host: host.clone() },
+                                )
+                            })
                             .collect();
                         match &control {
                             Some(control) => allocate(standbys, control, failed),
@@ -1925,7 +1978,15 @@ impl Replica {
         let replaced: Vec<Action> = match service::lock(&self.standby).1.as_mut() {
             Some(standbys) => promotions
                 .iter()
-                .flat_map(|(host, launch)| standbys.promoted(host, *launch))
+                .flat_map(|(host, launch)| {
+                    drive_standbys(
+                        standbys,
+                        StandbyInput::Promoted {
+                            host: host.clone(),
+                            launch: *launch,
+                        },
+                    )
+                })
                 .collect(),
             None => Vec::new(),
         };
@@ -2108,12 +2169,12 @@ impl Replica {
     /// decided ([`EngineHandoff::relaunch`]), or the previous engine a rollback could not start
     /// again while no target serves the replica. Requests wait in the hold while the start runs;
     /// if the start fails, [`Self::recover`] closes the hold with the failure reason so waiting
-    /// requests fail promptly instead of hanging indefinitely in `HoldTarget::Holding`.
+    /// requests fail promptly instead of hanging indefinitely in `GateTarget::Holding`.
     pub(crate) fn relaunch_lost(self: &Arc<Self>) {
         if self.stopping.load(Ordering::SeqCst) {
             return;
         }
-        self.hold.set_target(HoldTarget::Holding);
+        self.hold.set_target(GateTarget::Holding);
         if self.stopping.load(Ordering::SeqCst) {
             self.hold
                 .close_permanently("the daemon is shutting down".to_owned());
@@ -2150,7 +2211,7 @@ impl Replica {
             return false;
         }
         self.relaunch.store(true, Ordering::SeqCst);
-        self.hold.set_target(HoldTarget::Holding);
+        self.hold.set_target(GateTarget::Holding);
         tracing::warn!(
             %reason,
             "the engine was lost after the rollback was decided; the previous image starts it"
@@ -2170,7 +2231,7 @@ impl Replica {
     /// What this replica serves now.
     pub(crate) fn status(&self) -> ReplicaStatus {
         let (engine, reason) = match self.hold.state() {
-            HoldState::Engine(state) => match state {
+            GateState::Engine(state) => match state {
                 EngineState::Starting => (ServingState::Starting, None),
                 EngineState::Parked => (ServingState::Parked, None),
                 EngineState::Serving => (ServingState::Serving, None),
@@ -2178,8 +2239,8 @@ impl Replica {
                 EngineState::Stopped => (ServingState::Stopped, None),
                 EngineState::Failed(reason) => (ServingState::Failed, Some(reason)),
             },
-            HoldState::Holding => (ServingState::Holding, None),
-            HoldState::Closed(reason) => (ServingState::Closed, Some(reason)),
+            GateState::Holding => (ServingState::Holding, None),
+            GateState::Closed(reason) => (ServingState::Closed, Some(reason)),
         };
         let epoch = self.hold.client().map_or_else(
             || {
@@ -2325,7 +2386,12 @@ impl Replica {
                 let mut seen = std::collections::BTreeSet::new();
                 for gpu in unusable {
                     if seen.insert(gpu.host.clone()) {
-                        actions.extend(standbys.unusable(&gpu.host));
+                        actions.extend(drive_standbys(
+                            standbys,
+                            StandbyInput::Unusable {
+                                host: gpu.host.clone(),
+                            },
+                        ));
                     }
                 }
             }
@@ -2362,7 +2428,7 @@ impl Replica {
             // Keep the hold in `Holding` while the failover revision relocates this replica so
             // streaming requests wait cleanly (or route to healthy sibling replicas) instead of
             // failing immediately. `Node::handle_failover` closes the hold if placement fails.
-            self.hold.set_target(HoldTarget::Holding);
+            self.hold.set_target(GateTarget::Holding);
             drop(replacing);
             let request = super::failover::FailoverRequest {
                 replica_ordinal: self.ordinal,
@@ -2371,11 +2437,11 @@ impl Replica {
             };
             if tx.send(request).is_err() {
                 tracing::error!(%reason, "failover coordinator is gone; closing replica");
-                self.hold.set_target(HoldTarget::Closed(reason));
+                self.hold.set_target(GateTarget::Closed(reason));
             }
         } else {
             tracing::error!(%reason, "unusable GPU requires failover; closing replica");
-            self.hold.set_target(HoldTarget::Closed(reason));
+            self.hold.set_target(GateTarget::Closed(reason));
             drop(replacing);
         }
     }
@@ -2452,7 +2518,7 @@ impl Replica {
                     loss.reason
                 );
                 tracing::error!(%reason, "no engine serves requests");
-                self.hold.set_target(HoldTarget::Closed(reason));
+                self.hold.set_target(GateTarget::Closed(reason));
                 return;
             }
             if self.defer_relaunch(&loss.reason) {
@@ -2676,7 +2742,13 @@ fn allocate(standbys: &mut Standbys, control: &EngineControl, actions: Vec<Actio
     for action in actions {
         match action {
             Action::Allocate { host, .. } => {
-                round.extend(standbys.allocated(&host, control.launch_number()));
+                round.extend(drive_standbys(
+                    standbys,
+                    StandbyInput::Allocated {
+                        host,
+                        launch: control.launch_number(),
+                    },
+                ));
             }
             action => round.push(action),
         }
@@ -2791,17 +2863,32 @@ mod tests {
                 },
             ),
         ]);
-        let spawned = standbys.serve(
-            EpochStatus::Serving,
-            StandbyOptions {
-                enabled: true,
-                storage: StandbyStorage::Auto,
+        let spawned = drive_standbys(
+            &mut standbys,
+            StandbyInput::Serve {
+                status: EpochStatus::Serving,
+                options: StandbyOptions {
+                    enabled: true,
+                    storage: storage_policy(StandbyStorage::Auto),
+                },
+                facts: room.into_iter().collect(),
             },
-            &room,
         );
         assert_eq!(spawned.len(), 2);
-        standbys.parked("host-a", 2);
-        standbys.parked("host-b", 4);
+        let _ = drive_standbys(
+            &mut standbys,
+            StandbyInput::Parked {
+                host: "host-a".to_owned(),
+                launch: 2,
+            },
+        );
+        let _ = drive_standbys(
+            &mut standbys,
+            StandbyInput::Parked {
+                host: "host-b".to_owned(),
+                launch: 4,
+            },
+        );
 
         for kind in [
             FailureKind::Fault(FaultKind::Work),
@@ -2843,9 +2930,26 @@ mod tests {
             device: Some(0),
             reason: "worker batch failure caused exit".to_owned(),
         };
-        assert!(standbys.failed("host-a", &work_failure).is_empty());
+        assert!(
+            drive_standbys(
+                &mut standbys,
+                StandbyInput::Failed {
+                    host: "host-a".to_owned(),
+                    replaces_domain: work_failure.kind.replaces_domain(),
+                },
+            )
+            .is_empty()
+        );
 
-        let actions = standbys.failed("host-a", &domain_replacement_failure(&work_failure));
+        let actions = drive_standbys(
+            &mut standbys,
+            StandbyInput::Failed {
+                host: "host-a".to_owned(),
+                replaces_domain: domain_replacement_failure(&work_failure)
+                    .kind
+                    .replaces_domain(),
+            },
+        );
         assert_eq!(
             actions,
             vec![
@@ -2887,9 +2991,26 @@ mod tests {
             device: None,
             reason: "scheduler fatal exit".to_owned(),
         };
-        assert!(standbys.failed("host-a", &scheduler_failure).is_empty());
+        assert!(
+            drive_standbys(
+                &mut standbys,
+                StandbyInput::Failed {
+                    host: "host-a".to_owned(),
+                    replaces_domain: scheduler_failure.kind.replaces_domain(),
+                },
+            )
+            .is_empty()
+        );
 
-        let initial = standbys.failed("host-a", &domain_replacement_failure(&scheduler_failure));
+        let initial = drive_standbys(
+            &mut standbys,
+            StandbyInput::Failed {
+                host: "host-a".to_owned(),
+                replaces_domain: domain_replacement_failure(&scheduler_failure)
+                    .kind
+                    .replaces_domain(),
+            },
+        );
         assert!(
             initial
                 .iter()
@@ -2903,8 +3024,20 @@ mod tests {
             "expected host-b relaunch allocation, got {initial:?}"
         );
         let mut resolved = Vec::new();
-        resolved.extend(standbys.allocated("host-a", 10));
-        resolved.extend(standbys.allocated("host-b", 11));
+        resolved.extend(drive_standbys(
+            &mut standbys,
+            StandbyInput::Allocated {
+                host: "host-a".to_owned(),
+                launch: 10,
+            },
+        ));
+        resolved.extend(drive_standbys(
+            &mut standbys,
+            StandbyInput::Allocated {
+                host: "host-b".to_owned(),
+                launch: 11,
+            },
+        ));
         assert!(
             resolved.iter().any(|action| matches!(
                 action,

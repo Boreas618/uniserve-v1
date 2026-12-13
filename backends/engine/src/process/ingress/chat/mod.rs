@@ -1109,7 +1109,7 @@ fn resolve_max_tokens(
             ),
         )),
         TokenBound::Stated(tokens) => Ok(tokens),
-        TokenBound::Room { cap } => Ok(cap.map_or(room, |cap| cap.min(room))),
+        TokenBound::Remaining { cap } => Ok(cap.map_or(room, |cap| cap.min(room))),
     }
 }
 

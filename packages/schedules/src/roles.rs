@@ -1,5 +1,5 @@
 //! Shared prefill/decode role grouping, migration target selection, and role-aware waiting
-//! admission for disaggregated and mixed-role schedules (`Arrival`, `DemandSplit`,
+//! admission for disaggregated and mixed-role schedules (`Fcfs`, `DemandSplit`,
 //! `LatencySplit`, `Hierarchical`, and `SchedClass`).
 //!
 //! Together with [`crate::phase`] (stage rotation on mixed groups), this module isolates the

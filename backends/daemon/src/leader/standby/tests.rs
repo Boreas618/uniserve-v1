@@ -45,8 +45,110 @@ fn roomy(hosts: &[&str]) -> BTreeMap<String, StandbyRoom> {
 fn options(storage: StandbyStorage) -> StandbyOptions {
     StandbyOptions {
         enabled: true,
-        storage,
+        storage: storage_policy(storage),
     }
+}
+
+fn serve(
+    standbys: &mut Standbys,
+    status: EpochStatus,
+    options: StandbyOptions,
+    facts: &BTreeMap<String, StandbyRoom>,
+) -> Vec<Action> {
+    drive(
+        standbys,
+        Input::Serve {
+            status,
+            options,
+            facts: facts.iter().map(|(h, r)| (h.clone(), *r)).collect(),
+        },
+    )
+}
+
+fn parked_one(standbys: &mut Standbys, host: &str, launch: u64) -> Vec<Action> {
+    drive(
+        standbys,
+        Input::Parked {
+            host: host.to_owned(),
+            launch,
+        },
+    )
+}
+
+fn allocated_one(standbys: &mut Standbys, host: &str, launch: u64) -> Vec<Action> {
+    drive(
+        standbys,
+        Input::Allocated {
+            host: host.to_owned(),
+            launch,
+        },
+    )
+}
+
+fn failed(standbys: &mut Standbys, host: &str, failure: &Failure) -> Vec<Action> {
+    drive(
+        standbys,
+        Input::Failed {
+            host: host.to_owned(),
+            replaces_domain: failure.kind.replaces_domain(),
+        },
+    )
+}
+
+fn promoted(standbys: &mut Standbys, host: &str, launch: u64) -> Vec<Action> {
+    drive(
+        standbys,
+        Input::Promoted {
+            host: host.to_owned(),
+            launch,
+        },
+    )
+}
+
+fn promote_failed(standbys: &mut Standbys, host: &str) -> Vec<Action> {
+    drive(
+        standbys,
+        Input::PromoteFailed {
+            host: host.to_owned(),
+        },
+    )
+}
+
+fn relaunched(standbys: &mut Standbys, host: &str, launch: u64) -> Vec<Action> {
+    drive(
+        standbys,
+        Input::Relaunched {
+            host: host.to_owned(),
+            launch,
+        },
+    )
+}
+
+fn standby_lost(standbys: &mut Standbys, host: &str) -> Vec<Action> {
+    drive(
+        standbys,
+        Input::StandbyLost {
+            host: host.to_owned(),
+        },
+    )
+}
+
+fn retired(standbys: &mut Standbys, host: &str) -> Vec<Action> {
+    drive(
+        standbys,
+        Input::Retired {
+            host: host.to_owned(),
+        },
+    )
+}
+
+fn unusable(standbys: &mut Standbys, host: &str) -> Vec<Action> {
+    drive(
+        standbys,
+        Input::Unusable {
+            host: host.to_owned(),
+        },
+    )
 }
 
 /// A failure of `kind` on device 0.
@@ -127,7 +229,8 @@ fn standbys() -> Standbys {
 
 /// Starts the standby of every domain.
 fn start(standbys: &mut Standbys) {
-    let actions = standbys.serve(
+    let actions = serve(
+        standbys,
         EpochStatus::Serving,
         options(StandbyStorage::Auto),
         &roomy(&["a", "b", "c"]),
@@ -145,7 +248,7 @@ fn start(standbys: &mut Standbys) {
 /// Reports every standby as prepared and parked.
 fn parked(standbys: &mut Standbys) {
     for host in ["a", "b", "c"] {
-        standbys.parked(host, SERVING + 1);
+        parked_one(standbys, host, SERVING + 1);
     }
 }
 
@@ -153,7 +256,7 @@ fn parked(standbys: &mut Standbys) {
 /// its counter gives them.
 fn allocated(standbys: &mut Standbys, hosts: &[&str], launch: u64) {
     for host in hosts {
-        standbys.allocated(host, launch);
+        allocated_one(standbys, host, launch);
     }
 }
 
@@ -196,7 +299,8 @@ fn a_serving_epoch_starts_one_standby_a_launch_ahead_of_each_member() {
     let mut standbys = standbys();
     start(&mut standbys);
     // The standbys exist: serving again starts none beside them.
-    let again = standbys.serve(
+    let again = serve(
+        &mut standbys,
         EpochStatus::Serving,
         options(StandbyStorage::Auto),
         &roomy(&["a", "b", "c"]),
@@ -226,7 +330,8 @@ fn the_standby_launch_is_the_epoch_layers_number_and_is_never_computed() {
             ..process("c", Some(3))
         },
     ]);
-    let actions = standbys.serve(
+    let actions = serve(
+        &mut standbys,
         EpochStatus::Serving,
         options(StandbyStorage::Auto),
         &roomy(&["a", "b", "c"]),
@@ -250,18 +355,20 @@ fn an_epoch_that_does_not_serve_keeps_no_standby() {
         EpochStatus::Trial,
         EpochStatus::Released,
     ] {
-        let actions = standbys.serve(
+        let actions = serve(
+            &mut standbys,
             status,
             options(StandbyStorage::Auto),
             &roomy(&["a", "b", "c"]),
         );
         assert!(actions.is_empty(), "{status:?} keeps a standby");
     }
-    let disabled = standbys.serve(
+    let disabled = serve(
+        &mut standbys,
         EpochStatus::Serving,
         StandbyOptions {
             enabled: false,
-            storage: StandbyStorage::Auto,
+            storage: storage_policy(StandbyStorage::Auto),
         },
         &roomy(&["a", "b", "c"]),
     );
@@ -282,19 +389,19 @@ fn a_parked_domain_is_promoted_on_a_sticky_fault_and_a_new_standby_follows() {
 
     // One promotion per parked engine of the failing domain, all in one step;
     // the node in no cross-node group keeps its own standby.
-    let actions = standbys.failed("b", &failure(DEVICE));
+    let actions = failed(&mut standbys, "b", &failure(DEVICE));
     assert_eq!(
         actions,
         vec![promote("b", SERVING + 1), promote("c", SERVING + 1)]
     );
 
     // A further fault in the same round changes nothing: the first wins.
-    assert!(standbys.failed("c", &failure(DEVICE)).is_empty());
+    assert!(failed(&mut standbys, "c", &failure(DEVICE)).is_empty());
 
-    assert!(standbys.promoted("b", SERVING + 1).is_empty());
+    assert!(promoted(&mut standbys, "b", SERVING + 1).is_empty());
     // The last acknowledgement stops the old launch of the domain's members.
     assert_eq!(
-        standbys.promoted("c", SERVING + 1),
+        promoted(&mut standbys, "c", SERVING + 1),
         vec![stop("b", SERVING), stop("c", SERVING)]
     );
 
@@ -303,7 +410,8 @@ fn a_parked_domain_is_promoted_on_a_sticky_fault_and_a_new_standby_follows() {
     // counter, so the domain's next standby is at `SERVING + 2`, never beside
     // the old launch.
     allocated(&mut standbys, &["b", "c"], SERVING + 2);
-    let actions = standbys.serve(
+    let actions = serve(
+        &mut standbys,
         EpochStatus::Serving,
         options(StandbyStorage::Auto),
         &roomy(&["a", "b", "c"]),
@@ -328,7 +436,7 @@ fn a_request_level_failure_promotes_nothing() {
         FailureKind::Fault(FaultKind::Work),
     ] {
         assert!(
-            standbys.failed("b", &failure(kind)).is_empty(),
+            failed(&mut standbys, "b", &failure(kind)).is_empty(),
             "{kind} replaced the domain"
         );
     }
@@ -340,7 +448,7 @@ fn a_request_level_failure_promotes_nothing() {
     assert_eq!(phases, vec!["parked", "parked"]);
     // The domain still promotes on a process-fatal fault.
     assert_eq!(
-        standbys.failed("b", &failure(DEVICE)),
+        failed(&mut standbys, "b", &failure(DEVICE)),
         vec![promote("b", SERVING + 1), promote("c", SERVING + 1)]
     );
 }
@@ -350,10 +458,10 @@ fn a_domain_with_a_member_that_has_no_parked_standby_relaunches_wholly() {
     let mut standbys = standbys();
     start(&mut standbys);
     // `b` parked; `c` is still starting.
-    standbys.parked("b", SERVING + 1);
+    parked_one(&mut standbys, "b", SERVING + 1);
     // The caller takes the next number for each member's replacement.
     allocated(&mut standbys, &["b", "c"], SERVING + 2);
-    let actions = standbys.failed("b", &failure(DEVICE));
+    let actions = failed(&mut standbys, "b", &failure(DEVICE));
     assert_eq!(
         actions,
         vec![
@@ -366,10 +474,11 @@ fn a_domain_with_a_member_that_has_no_parked_standby_relaunches_wholly() {
         "a member without a parked standby relaunches its whole domain"
     );
 
-    standbys.relaunched("b", SERVING + 2);
-    standbys.relaunched("c", SERVING + 2);
+    relaunched(&mut standbys, "b", SERVING + 2);
+    relaunched(&mut standbys, "c", SERVING + 2);
     allocated(&mut standbys, &["b", "c"], SERVING + 3);
-    let actions = standbys.serve(
+    let actions = serve(
+        &mut standbys,
         EpochStatus::Serving,
         options(StandbyStorage::Auto),
         &roomy(&["a", "b", "c"]),
@@ -388,21 +497,21 @@ fn a_replacement_waits_for_the_epoch_layers_launch_numbers() {
     let mut standbys = standbys();
     start(&mut standbys);
     // Both standbys are gone; their numbers were spent when they started.
-    standbys.standby_lost("b");
-    assert_eq!(standbys.standby_lost("c"), vec![]);
+    standby_lost(&mut standbys, "b");
+    assert_eq!(standby_lost(&mut standbys, "c"), vec![]);
     // The fault cannot start the replacement: the rules do not mint a number.
     assert_eq!(
-        standbys.failed("b", &failure(DEVICE)),
+        failed(&mut standbys, "b", &failure(DEVICE)),
         vec![allocate("b"), allocate("c")]
     );
     assert_eq!(standbys.state()[1].phase.as_str(), "allocating");
     // The first number is not enough; the round starts with the last one.
-    assert!(standbys.allocated("b", 41).is_empty());
+    assert!(allocated_one(&mut standbys, "b", 41).is_empty());
     // The failed node's engine is gone, so it is not stopped; its sibling
     // still serves at the old launch and is stopped before its
     // replacement starts.
     assert_eq!(
-        standbys.allocated("c", 42),
+        allocated_one(&mut standbys, "c", 42),
         vec![relaunch("b", 41), stop("c", SERVING), relaunch("c", 42)]
     );
     assert_eq!(standbys.state()[1].phase.as_str(), "relaunching");
@@ -416,11 +525,11 @@ fn a_parked_standby_that_dies_leaves_the_domain_to_a_relaunch() {
     // A standby dies (its device faulted): the domain's standby epoch is
     // one, so the other members' standbys are dropped with it.
     assert_eq!(
-        standbys.standby_lost("c"),
+        standby_lost(&mut standbys, "c"),
         vec![terminate("b", SERVING + 1)]
     );
     allocated(&mut standbys, &["b", "c"], SERVING + 2);
-    let actions = standbys.failed("c", &failure(FailureKind::ProcessExit));
+    let actions = failed(&mut standbys, "c", &failure(FailureKind::ProcessExit));
     assert!(
         actions
             .iter()
@@ -438,21 +547,25 @@ fn an_epoch_that_stops_serving_retires_its_standby_and_its_domain_goes_on_short(
     parked(&mut standbys);
     // The epoch stops serving on `c`: the standby rules own that standby and
     // stop it, so the caller never needs its launch number.
-    assert_eq!(standbys.retired("c"), vec![terminate("c", SERVING + 1)]);
+    assert_eq!(
+        retired(&mut standbys, "c"),
+        vec![terminate("c", SERVING + 1)]
+    );
     // A fault of the retired node replaces nothing.
-    assert!(standbys.failed("c", &failure(DEVICE)).is_empty());
+    assert!(failed(&mut standbys, "c", &failure(DEVICE)).is_empty());
     // The domain's remaining member is promoted alone.
     assert_eq!(
-        standbys.failed("b", &failure(DEVICE)),
+        failed(&mut standbys, "b", &failure(DEVICE)),
         vec![promote("b", SERVING + 1)]
     );
     assert_eq!(
-        standbys.promoted("b", SERVING + 1),
+        promoted(&mut standbys, "b", SERVING + 1),
         vec![stop("b", SERVING)]
     );
     // Serving again starts no standby on the retired node.
     allocated(&mut standbys, &["b"], SERVING + 2);
-    let actions = standbys.serve(
+    let actions = serve(
+        &mut standbys,
         EpochStatus::Serving,
         options(StandbyStorage::Auto),
         &roomy(&["a", "b", "c"]),
@@ -468,7 +581,7 @@ fn a_device_that_needs_a_reset_stops_its_domain_without_relaunching_and_migrates
     // `c`'s GPU requires hardware recovery: its standby and every other member of its failure
     // domain are stopped without relaunching on the old layout, and `Migrate` hands placement off
     // to a failover configuration revision.
-    let actions = standbys.unusable("c");
+    let actions = unusable(&mut standbys, "c");
     assert_eq!(
         actions,
         vec![
@@ -479,7 +592,7 @@ fn a_device_that_needs_a_reset_stops_its_domain_without_relaunching_and_migrates
         ]
     );
     // The dead node's fault replaces nothing: it is already gone.
-    assert!(standbys.failed("c", &failure(DEVICE)).is_empty());
+    assert!(failed(&mut standbys, "c", &failure(DEVICE)).is_empty());
 }
 
 #[test]
@@ -490,7 +603,11 @@ fn every_member_is_asked_to_promote_before_any_acknowledgement_is_awaited() {
     // The whole round's promotions are returned in one call, so the caller
     // issues them all before it awaits any acknowledgement (a suspended epoch
     // restores its communication together).
-    let actions = standbys.failed("c", &failure(FailureKind::Fault(FaultKind::ProcessExit)));
+    let actions = failed(
+        &mut standbys,
+        "c",
+        &failure(FailureKind::Fault(FaultKind::ProcessExit)),
+    );
     assert_eq!(
         actions,
         vec![promote("b", SERVING + 1), promote("c", SERVING + 1)]
@@ -502,10 +619,10 @@ fn a_promotion_that_fails_relaunches_the_domain() {
     let mut standbys = standbys();
     start(&mut standbys);
     parked(&mut standbys);
-    standbys.failed("b", &failure(DEVICE));
-    standbys.promoted("b", SERVING + 1);
+    failed(&mut standbys, "b", &failure(DEVICE));
+    promoted(&mut standbys, "b", SERVING + 1);
     allocated(&mut standbys, &["b", "c"], SERVING + 2);
-    let actions = standbys.promote_failed("c");
+    let actions = promote_failed(&mut standbys, "c");
     // The node whose promotion failed has no serving engine to stop; every
     // other member of the domain is stopped and started again.
     assert_eq!(
@@ -531,7 +648,12 @@ fn one_crowded_device_suspends_the_whole_domain() {
     let mut standbys = standbys();
     let mut facts = roomy(&["a", "b", "c"]);
     facts.get_mut("b").expect("b's facts").crowded = true;
-    let actions = standbys.serve(EpochStatus::Serving, options(StandbyStorage::Auto), &facts);
+    let actions = serve(
+        &mut standbys,
+        EpochStatus::Serving,
+        options(StandbyStorage::Auto),
+        &facts,
+    );
     assert_eq!(
         actions,
         vec![
@@ -588,7 +710,12 @@ fn a_standby_that_cannot_fit_even_suspended_is_not_kept() {
     let c = facts.get_mut("c").expect("c's facts");
     c.crowded = true;
     c.fits_suspended = false;
-    let actions = standbys.serve(EpochStatus::Serving, options(StandbyStorage::Auto), &facts);
+    let actions = serve(
+        &mut standbys,
+        EpochStatus::Serving,
+        options(StandbyStorage::Auto),
+        &facts,
+    );
     assert_eq!(
         actions,
         vec![spawn("a", SERVING + 1, Storage::Resident)],
@@ -596,7 +723,7 @@ fn a_standby_that_cannot_fit_even_suspended_is_not_kept() {
     );
     // Without a standby the domain is replaced by a relaunch, with the
     // numbers the caller already took (nothing consumed them).
-    let actions = standbys.failed("b", &failure(DEVICE));
+    let actions = failed(&mut standbys, "b", &failure(DEVICE));
     assert!(actions.contains(&relaunch("b", SERVING + 1)));
     assert!(actions.contains(&relaunch("c", SERVING + 1)));
 }
@@ -605,14 +732,15 @@ fn a_standby_that_cannot_fit_even_suspended_is_not_kept() {
 fn a_standby_that_fails_to_start_is_left_out() {
     let mut standbys = standbys();
     start(&mut standbys);
-    assert!(standbys.standby_lost("a").is_empty());
+    assert!(standby_lost(&mut standbys, "a").is_empty());
     assert_eq!(standbys.state()[0].phase.as_str(), "absent");
     allocated(&mut standbys, &["a"], SERVING + 2);
-    let actions = standbys.failed("a", &failure(FailureKind::Stalled));
+    let actions = failed(&mut standbys, "a", &failure(FailureKind::Stalled));
     assert_eq!(actions, vec![relaunch("a", SERVING + 2)]);
-    standbys.relaunched("a", SERVING + 2);
+    relaunched(&mut standbys, "a", SERVING + 2);
     allocated(&mut standbys, &["a"], SERVING + 3);
-    let actions = standbys.serve(
+    let actions = serve(
+        &mut standbys,
         EpochStatus::Serving,
         options(StandbyStorage::Auto),
         &roomy(&["a", "b", "c"]),
@@ -624,8 +752,8 @@ fn a_standby_that_fails_to_start_is_left_out() {
 fn a_standby_report_of_another_launch_does_not_park_it() {
     let mut standbys = standbys();
     start(&mut standbys);
-    standbys.parked("a", SERVING);
+    parked_one(&mut standbys, "a", SERVING);
     assert_eq!(standbys.state()[0].phase.as_str(), "starting");
-    standbys.parked("a", SERVING + 1);
+    parked_one(&mut standbys, "a", SERVING + 1);
     assert_eq!(standbys.state()[0].phase.as_str(), "parked");
 }

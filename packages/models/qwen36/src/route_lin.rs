@@ -33,7 +33,7 @@
 
 use std::ops::Range;
 
-use hlse::checkpoint::Selection;
+use hlse::checkpoint::AxisRuns;
 use hlse::compute::{self, Arg, File, Grid, Source, Value, collective};
 use layers::nn::{ChosenRoutes, RmsNorm, SparseMoeConfig};
 use layers::prelude::*;
@@ -119,12 +119,12 @@ const ROUTE_LIN_SOURCE: Source = Source::Cuda {
 type RowPart<'a> = (Weights<'a>, [(usize, &'a [Range<usize>]); 1]);
 
 /// Pre-folded `[1288, 1536]` BF16 projection weights for one Qwen3.6 decoder layer.
-pub(crate) struct RouteLin {
+pub(crate) struct FoldedProjection {
     w_rlin: Tensor,
     rank: i32,
 }
 
-impl RouteLin {
+impl FoldedProjection {
     /// Attempts to pre-fold `[1288, 1536]` BF16 weights for one TP4 Qwen3.6 decoder layer.
     ///
     /// Returns `Ok(None)` cleanly whenever the layer shape, TP degree, norm kind, or quantization
@@ -186,7 +186,7 @@ impl RouteLin {
             parts.push((shared_gate_proj.at("weight"), [(0, slice)]));
             parts.push((shared_up_proj.at("weight"), [(0, slice)]));
         }
-        let selected: Vec<(Weights<'_>, Selection<'_>)> =
+        let selected: Vec<(Weights<'_>, AxisRuns<'_>)> =
             parts.iter().map(|(w, sel)| (w.clone(), &sel[..])).collect();
         let w_lin = Weights::concat(&[RLIN_ROWS, HIDDEN], &selected)?;
 

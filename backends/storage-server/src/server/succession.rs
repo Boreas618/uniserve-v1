@@ -56,7 +56,7 @@
 //! those to the successor's process once the predecessor ends ([`Server::rebind`]).
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::marker::PhantomData;
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
@@ -68,7 +68,12 @@ use std::time::{Duration, Instant};
 
 use ::storage::protocol::{Allocation, Child, Role, StorageRecord, VERSIONS};
 use ::storage::runtime;
+use hlse_core::Machine as _;
 use hlse_core::device_storage::Image as LedgerImage;
+use hlse_core::succession::{
+    AbortReason, Input as SuccessionInput, LedgerVersion as CoreLedgerVersion,
+    Output as SuccessionOutput, Succession as SuccessionMachine,
+};
 use serde::{Deserialize, Serialize};
 use service::frame::MAX_DESCRIPTORS;
 use service::host::{SocketLock, SocketLockSnapshot};
@@ -396,20 +401,6 @@ pub struct Switchover {
     pub outcome: mpsc::Sender<Result<(), String>>,
 }
 
-/// Where a handover under way stands.
-enum Phase {
-    /// The versions were sent; the successor has not answered.
-    Proposed,
-    /// The storages left to send, by number.
-    Copying(Vec<StorageId>),
-    /// A pre-copied [`Message::Ledger`] snapshot was sent; waiting for
-    /// [`HandoverReply::Prepared`] while the server and its buffer pools keep serving.
-    SyncingLedger(LedgerVersion),
-    /// The pools' snapshots were sent; carries the ledger version the successor already restored
-    /// and tallied, if any.
-    Converging(Option<LedgerVersion>),
-}
-
 /// A ledger snapshot already validated, restored, and tallied in the successor before the
 /// boundary arrives.
 struct PreparedLedger {
@@ -501,6 +492,8 @@ enum Step {
 
 /// A switchover under way on the predecessor.
 pub(super) struct Switching {
+    /// Formally verified predecessor live-switchover protocol machine.
+    core: SuccessionMachine,
     settings: ::storage::Settings,
     /// The format of the pools' images this switchover writes, as [`Message::Versions`] states
     /// it to the successor ([`Server::image_format`] when it began).
@@ -508,18 +501,15 @@ pub(super) struct Switching {
     link: Connection,
     outbox: Outbox,
     writer: Option<JoinHandle<io::Result<()>>>,
-    phase: Phase,
-    /// The storages whose descriptors left, by number.
-    sent: HashSet<StorageId>,
-    /// How many [`Message::Ledger`] pre-copy rounds have been sent; from the second round on,
-    /// new non-child client requests pause while the buffer pools keep serving so continuous
-    /// ledger mutations cannot livelock convergence.
-    ledger_rounds: u8,
     began: Instant,
     outcome: mpsc::Sender<Result<(), String>>,
 }
 
 impl Switching {
+    fn elapsed_ns(&self) -> u64 {
+        u64::try_from(self.began.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
+
     /// The switchover link's descriptor, polled so the successor's replies wake the main loop
     /// immediately.
     pub(super) fn link_fd(&self) -> BorrowedFd<'_> {
@@ -529,8 +519,7 @@ impl Switching {
     /// Whether the main loop pauses reading new non-child client requests so a follow-up ledger
     /// pre-copy round is guaranteed to converge without livelock while the buffer pools serve on.
     pub(super) fn pause_client_intake(&self) -> bool {
-        self.ledger_rounds >= 2
-            && matches!(self.phase, Phase::SyncingLedger(_) | Phase::Converging(_))
+        self.core.pause_client_intake()
     }
 
     /// How long the main loop may wait while the switchover converges:
@@ -539,13 +528,9 @@ impl Switching {
     /// - `Some(remaining_until_convergence)` otherwise so every real event (including the
     ///   buffer-pool thread's one-shot quiet wake) wakes `poll(2)` directly with zero spin.
     pub(super) fn wait(&self) -> Option<Duration> {
-        match self.phase {
-            Phase::Copying(_) => Some(Duration::ZERO),
-            Phase::Proposed => None,
-            Phase::SyncingLedger(_) | Phase::Converging(_) => {
-                Some(CONVERGENCE.saturating_sub(self.began.elapsed()))
-            }
-        }
+        self.core
+            .wait_ns(self.elapsed_ns())
+            .map(Duration::from_nanos)
     }
 }
 
@@ -591,15 +576,14 @@ impl Server {
                 },
                 Vec::new(),
             );
+            let convergence_ns = u64::try_from(CONVERGENCE.as_nanos()).unwrap_or(u64::MAX);
             Ok(Switching {
+                core: SuccessionMachine::new(MAX_DESCRIPTORS, convergence_ns),
                 settings,
                 format: self.image_format(),
                 link,
                 outbox,
                 writer: Some(writer),
-                phase: Phase::Proposed,
-                sent: HashSet::new(),
-                ledger_rounds: 0,
                 began: Instant::now(),
                 outcome: outcome.clone(),
             })
@@ -678,17 +662,37 @@ impl Server {
     /// once it serves.
     fn answer(&mut self, switching: &mut Switching, taken: Taken) -> io::Result<Step> {
         match switching.link.recv_next::<SuccessionReply>() {
-            Ok(HandoverReply::Serving { pid }) => Ok(Step::Serving(pid)),
-            Ok(HandoverReply::Refused { reason }) => Ok(Step::Refused(
-                format!("the successor refuses the boundary: {reason}"),
-                Some(taken),
-            )),
-            Ok(reply) => Err(io::Error::other(format!(
-                "the successor answered the boundary with {reply:?}"
-            ))),
-            Err(error) => Err(io::Error::other(format!(
-                "the successor did not answer the boundary, and may serve its pools: {error}"
-            ))),
+            Ok(HandoverReply::Serving { pid }) => {
+                switching.core.take(SuccessionInput::ReplyServing { pid });
+                while let Some(output) = switching.core.next() {
+                    if let SuccessionOutput::Complete { pid } = output {
+                        return Ok(Step::Serving(pid));
+                    }
+                }
+                Ok(Step::Serving(pid))
+            }
+            Ok(HandoverReply::Refused { reason }) => {
+                switching.core.take(SuccessionInput::ReplyRefused);
+                while switching.core.next().is_some() {}
+                Ok(Step::Refused(
+                    format!("the successor refuses the boundary: {reason}"),
+                    Some(taken),
+                ))
+            }
+            Ok(reply) => {
+                switching.core.take(SuccessionInput::UnexpectedReply);
+                while switching.core.next().is_some() {}
+                Err(io::Error::other(format!(
+                    "the successor answered the boundary with {reply:?}"
+                )))
+            }
+            Err(error) => {
+                switching.core.take(SuccessionInput::LinkFailed);
+                while switching.core.next().is_some() {}
+                Err(io::Error::other(format!(
+                    "the successor did not answer the boundary, and may serve its pools: {error}"
+                )))
+            }
         }
     }
 
@@ -706,6 +710,8 @@ impl Server {
                 .as_ref()
                 .is_some_and(JoinHandle::is_finished)
         {
+            switching.core.take(SuccessionInput::LinkFailed);
+            while switching.core.next().is_some() {}
             let ended = switching
                 .writer
                 .take()
@@ -716,77 +722,212 @@ impl Server {
                 .unwrap_or_default();
             return Err(format!("the switchover's link failed: {ended}"));
         }
-        let reply = switching
-            .link
-            .try_recv::<SuccessionReply>()
-            .map_err(|error| failed("the successor's link", error))?;
-        match (&mut switching.phase, reply) {
-            (_, Some(HandoverReply::Refused { reason })) => {
-                Err(format!("the successor refuses: {reason}"))
+        let reply = match switching.link.try_recv::<SuccessionReply>() {
+            Ok(reply) => reply,
+            Err(error) => {
+                switching.core.take(SuccessionInput::LinkFailed);
+                while switching.core.next().is_some() {}
+                return Err(failed("the successor's link", error));
             }
-            (Phase::Proposed, Some(HandoverReply::Accepted)) => {
+        };
+        let mut refusal_detail: Option<String> = None;
+        let mut unexpected_detail: Option<String> = None;
+        match reply {
+            Some(HandoverReply::Refused { reason }) => {
+                refusal_detail = Some(reason);
+                switching.core.take(SuccessionInput::ReplyRefused);
+            }
+            Some(HandoverReply::Accepted) => {
                 // The storages the pre-copy sends: every one but those whose allocation is under
                 // way, which the boundary carries once it settled.
-                let pending: Vec<StorageId> = self
+                let storages: Vec<StorageId> = self
                     .store
                     .storages()
                     .keys()
                     .filter(|storage| !self.transfers.in_flight.allocating.contains_key(storage))
                     .copied()
                     .collect();
-                switching.phase = Phase::Copying(pending);
-                Ok(None)
-            }
-            (Phase::SyncingLedger(expected), Some(HandoverReply::Prepared(ready))) => {
-                if ready != *expected {
-                    return Err(format!(
-                        "the successor prepared ledger {ready:?} instead of {expected:?}"
-                    ));
-                }
-                switching.phase = Phase::Converging(Some(ready));
-                self.try_converge(switching, lock)
-            }
-            (_, Some(reply)) => Err(format!("the successor answered {reply:?} out of turn")),
-            (Phase::Copying(pending), None) => {
-                let batch: Vec<StorageId> = pending
-                    .drain(pending.len().saturating_sub(MAX_DESCRIPTORS)..)
-                    .filter(|storage| self.store.storages().contains_key(storage))
-                    .collect();
-                let mut descriptors = Vec::with_capacity(batch.len());
-                for storage in &batch {
-                    let backing = &self.store.storages()[storage];
-                    descriptors.push(
-                        backing
-                            .descriptor
-                            .try_clone()
-                            .map_err(|error| failed("duplicating a storage's descriptor", error))?,
-                    );
-                }
-                switching.sent.extend(batch.iter().copied());
+                unexpected_detail = Some("Accepted".to_owned());
                 switching
-                    .outbox
-                    .send(&Message::Storages(batch), descriptors);
-                if pending.is_empty() {
-                    self.sessions
-                        .precopy(switching.outbox.clone(), switching.format)
-                        .map_err(|error| failed("snapshotting the buffer pools", error))?;
-                    switching.phase = Phase::Converging(None);
-                    return self.try_converge(switching, lock);
-                }
-                Ok(None)
+                    .core
+                    .take(SuccessionInput::ReplyAccepted { storages });
             }
-            (Phase::SyncingLedger(_), None) => {
-                if switching.began.elapsed() > CONVERGENCE {
-                    return Err(format!(
-                        "no boundary within {CONVERGENCE:?}: the successor did not finish \
-                         preparing the ledger"
-                    ));
-                }
-                Ok(None)
+            Some(HandoverReply::Prepared(ready)) => {
+                unexpected_detail = Some(format!("Prepared({ready:?})"));
+                switching.core.take(SuccessionInput::ReplyPrepared {
+                    version: CoreLedgerVersion::new(ready.0, ready.1, ready.2, ready.3),
+                });
             }
-            (Phase::Converging(_), None) => self.try_converge(switching, lock),
-            (Phase::Proposed, None) => Ok(None),
+            Some(reply @ HandoverReply::Serving { .. }) => {
+                unexpected_detail = Some(format!("{reply:?}"));
+                switching.core.take(SuccessionInput::UnexpectedReply);
+            }
+            None => {
+                switching.core.take(SuccessionInput::Step {
+                    elapsed_ns: switching.elapsed_ns(),
+                });
+            }
         }
+        self.drive_succession(switching, lock, refusal_detail, unexpected_detail)
+    }
+
+    /// Executes every output queued by `switching.core` until either a boundary leaves, the
+    /// switchover aborts, or the machine waits for the next turn/reply.
+    fn drive_succession(
+        &mut self,
+        switching: &mut Switching,
+        lock: &SocketLock,
+        refusal_detail: Option<String>,
+        unexpected_detail: Option<String>,
+    ) -> Result<Option<Taken>, String> {
+        let failed = |what: &str, error: io::Error| format!("{what}: {error}");
+        let mut proof: Option<BoundaryProof> = None;
+        while let Some(output) = switching.core.next() {
+            match output {
+                SuccessionOutput::SendStorages(candidates) => {
+                    let batch: Vec<StorageId> = candidates
+                        .into_iter()
+                        .filter(|storage| self.store.storages().contains_key(storage))
+                        .collect();
+                    let mut descriptors = Vec::with_capacity(batch.len());
+                    for storage in &batch {
+                        let backing = &self.store.storages()[storage];
+                        match backing.descriptor.try_clone() {
+                            Ok(fd) => descriptors.push(fd),
+                            Err(error) => {
+                                switching.core.take(SuccessionInput::LocalFailure);
+                                while switching.core.next().is_some() {}
+                                return Err(failed("duplicating a storage's descriptor", error));
+                            }
+                        }
+                    }
+                    switching
+                        .outbox
+                        .send(&Message::Storages(batch), descriptors);
+                }
+                SuccessionOutput::BeginPoolPrecopy => {
+                    if let Err(error) = self
+                        .sessions
+                        .precopy(switching.outbox.clone(), switching.format)
+                    {
+                        switching.core.take(SuccessionInput::LocalFailure);
+                        while switching.core.next().is_some() {}
+                        return Err(failed("snapshotting the buffer pools", error));
+                    }
+                }
+                SuccessionOutput::CheckConvergence => {
+                    // Gracefully end receiver-side cross-host follow helpers and quarantine probes
+                    // before placing the boundary so no helper thread crosses the boundary orphaned.
+                    self.sessions.drain_remote_follows();
+                    if let Some(quiescent) = self.prove_quiescent() {
+                        proof = Some(quiescent);
+                        let (l, n, p, g) = self.ledger_state_version();
+                        let storages = self.store.storages().keys().copied().collect();
+                        switching.core.take(SuccessionInput::Quiescent {
+                            current: CoreLedgerVersion::new(l, n, p, g),
+                            storages,
+                            elapsed_ns: switching.elapsed_ns(),
+                        });
+                    }
+                }
+                SuccessionOutput::SendLedger { version } => {
+                    let (ledger, names, storages, totals, _) = self.store.checkpoint_snapshot();
+                    let snapshot = LedgerSnapshot {
+                        version: version.to_tuple(),
+                        ledger,
+                        names,
+                        storages,
+                        totals,
+                        places: self.sessions.places_snapshot(),
+                        given: self.transfers.given_snapshot(),
+                    };
+                    switching
+                        .outbox
+                        .send(&Message::Ledger(Box::new(snapshot)), Vec::new());
+                }
+                SuccessionOutput::TryCheckpointBoundary { version } => {
+                    let Some(quiescent) = proof.take() else {
+                        return Ok(None);
+                    };
+                    let mut fds = FdTable::new();
+                    let sessions_boundary = match self
+                        .sessions
+                        .checkpoint_boundary(&quiescent.sessions, &mut fds)
+                    {
+                        Ok(Some(boundary)) => boundary,
+                        Ok(None) => return Ok(None),
+                        Err(error) => {
+                            switching.core.take(SuccessionInput::LocalFailure);
+                            while switching.core.next().is_some() {}
+                            return Err(failed("placing the buffer pools' boundary", error));
+                        }
+                    };
+                    let stopped = Instant::now();
+                    let (taken, boundary_bytes) = match self.send_boundary(
+                        switching,
+                        lock,
+                        quiescent,
+                        sessions_boundary,
+                        fds,
+                        version.to_tuple(),
+                    ) {
+                        Ok(sent) => sent,
+                        Err(error) => {
+                            // The pools' thread stopped for a boundary that did not leave.
+                            self.sessions.resume_serving();
+                            switching.core.take(SuccessionInput::LocalFailure);
+                            while switching.core.next().is_some() {}
+                            return Err(failed("sending the boundary", error));
+                        }
+                    };
+                    switching.core.take(SuccessionInput::BoundarySent);
+                    // How long the main loop stops for the boundary's encoding; the successor's
+                    // restore follows.
+                    let encoded_ms = stopped.elapsed().as_secs_f64() * 1e3;
+                    self.traced(
+                        |_| serde_json::json!({ "kind": "boundary", "encoded_ms": encoded_ms }),
+                    );
+                    tracing::info!(
+                        encoded_ms,
+                        boundary_bytes,
+                        since_request_ms = switching.began.elapsed().as_secs_f64() * 1e3,
+                        "the storage server's boundary left for its successor"
+                    );
+                    return Ok(Some(taken));
+                }
+                SuccessionOutput::Aborted(reason) => {
+                    return Err(match reason {
+                        AbortReason::SuccessorRefused => format!(
+                            "the successor refuses: {}",
+                            refusal_detail.as_deref().unwrap_or("refused")
+                        ),
+                        AbortReason::UnexpectedReply => format!(
+                            "the successor answered {} out of turn",
+                            unexpected_detail.as_deref().unwrap_or("unexpected reply")
+                        ),
+                        AbortReason::LedgerVersionMismatch { expected, found } => format!(
+                            "the successor prepared ledger {:?} instead of {:?}",
+                            found.to_tuple(),
+                            expected.to_tuple()
+                        ),
+                        AbortReason::LedgerTimeout => format!(
+                            "no boundary within {CONVERGENCE:?}: the successor did not finish \
+                             preparing the ledger"
+                        ),
+                        AbortReason::ConvergenceTimeout => format!(
+                            "no boundary within {CONVERGENCE:?}: something of the server stayed \
+                             in flight"
+                        ),
+                        AbortReason::LinkFailed => "the switchover's link failed".to_owned(),
+                        AbortReason::LocalError => "the switchover failed locally".to_owned(),
+                    });
+                }
+                SuccessionOutput::Complete { .. }
+                | SuccessionOutput::RefusedBoundary
+                | SuccessionOutput::BoundaryFailed(_) => {}
+            }
+        }
+        Ok(None)
     }
 
     /// The current version of the ledger, storage table, GPU totals, interned names, placed
@@ -798,104 +939,6 @@ impl Server {
             self.sessions.places_version(),
             self.transfers.given_version(),
         )
-    }
-
-    /// Advances `Phase::Converging`: pre-copies the ledger once the main loop is quiet (while
-    /// the buffer pools keep serving), and places the boundary once the successor has prepared
-    /// the current ledger version.
-    fn try_converge(
-        &mut self,
-        switching: &mut Switching,
-        lock: &SocketLock,
-    ) -> Result<Option<Taken>, String> {
-        let failed = |what: &str, error: io::Error| format!("{what}: {error}");
-        if switching.began.elapsed() > CONVERGENCE {
-            return Err(format!(
-                "no boundary within {CONVERGENCE:?}: something of the server stayed in flight"
-            ));
-        }
-        // Gracefully end receiver-side cross-host follow helpers and quarantine probes before
-        // placing the boundary so no helper thread crosses the boundary orphaned.
-        self.sessions.drain_remote_follows();
-        let Some(proof) = self.prove_quiescent() else {
-            return Ok(None);
-        };
-        let prepared = match switching.phase {
-            Phase::Converging(prepared) => prepared,
-            _ => return Ok(None),
-        };
-        let current = self.ledger_state_version();
-        if prepared != Some(current) {
-            // Send any storage descriptors created since the previous pre-copy round so the
-            // successor has every descriptor referenced by `LedgerSnapshot`.
-            let unsent: Vec<StorageId> = self
-                .store
-                .storages()
-                .keys()
-                .filter(|id| !switching.sent.contains(id))
-                .copied()
-                .collect();
-            for chunk in unsent.chunks(MAX_DESCRIPTORS) {
-                let mut descriptors = Vec::with_capacity(chunk.len());
-                for id in chunk {
-                    descriptors.push(
-                        self.store.storages()[id]
-                            .descriptor
-                            .try_clone()
-                            .map_err(|error| failed("duplicating a storage's descriptor", error))?,
-                    );
-                }
-                switching.sent.extend(chunk.iter().copied());
-                switching
-                    .outbox
-                    .send(&Message::Storages(chunk.to_vec()), descriptors);
-            }
-            let (ledger, names, storages, totals, _) = self.store.checkpoint_snapshot();
-            let snapshot = LedgerSnapshot {
-                version: current,
-                ledger,
-                names,
-                storages,
-                totals,
-                places: self.sessions.places_snapshot(),
-                given: self.transfers.given_snapshot(),
-            };
-            switching
-                .outbox
-                .send(&Message::Ledger(Box::new(snapshot)), Vec::new());
-            switching.ledger_rounds = switching.ledger_rounds.saturating_add(1);
-            switching.phase = Phase::SyncingLedger(current);
-            return Ok(None);
-        }
-        let mut fds = FdTable::new();
-        let Some(sessions_boundary) = self
-            .sessions
-            .checkpoint_boundary(&proof.sessions, &mut fds)
-            .map_err(|error| failed("placing the buffer pools' boundary", error))?
-        else {
-            return Ok(None);
-        };
-        let stopped = Instant::now();
-        let (taken, boundary_bytes) =
-            match self.send_boundary(switching, lock, proof, sessions_boundary, fds, current) {
-                Ok(sent) => sent,
-                Err(error) => {
-                    // The pools' thread stopped for a boundary that did not leave.
-                    self.sessions.resume_serving();
-                    return Err(failed("sending the boundary", error));
-                }
-            };
-        // How long the main loop stops for the boundary's encoding; the successor's
-        // restore follows.
-        let encoded_ms = stopped.elapsed().as_secs_f64() * 1e3;
-        self.traced(|_| serde_json::json!({ "kind": "boundary", "encoded_ms": encoded_ms }));
-        tracing::info!(
-            encoded_ms,
-            boundary_bytes,
-            since_request_ms = switching.began.elapsed().as_secs_f64() * 1e3,
-            "the storage server's boundary left for its successor"
-        );
-        Ok(Some(taken))
     }
 
     /// Proves that every transient in-flight subsystem of [`Server`] is completely empty before

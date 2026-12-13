@@ -187,7 +187,7 @@ mod ranges;
 mod safety;
 mod sorted;
 
-pub use handoff::HandoffSnapshot;
+pub use handoff::ConnectionsCheckpoint;
 // Globs: the specification items are erased outside Verus.
 use ranges::*;
 #[cfg(verus_keep_ghost)]
@@ -240,7 +240,7 @@ pub struct AcceptFlight {
 
 /// Faults emitted when an input violates a precondition of `Connections` without mutating state.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ConnectionFault {
+pub enum ConnectionError {
     /// Operation is disallowed while the daemon is mid-`exec` handover.
     ExecInProgress,
     /// `Accept` referenced a listener that does not exist.
@@ -312,7 +312,7 @@ pub enum ConnectionFault {
     TooManyDials,
     /// `RestartEngine` while engine is already alive.
     EngineAlreadyAlive,
-    /// `Connections::restore` rejected a malformed or invariant-violating [`HandoffSnapshot`].
+    /// `Connections::restore` rejected a malformed or invariant-violating [`ConnectionsCheckpoint`].
     CorruptSnapshot(&'static str),
 }
 
@@ -499,7 +499,7 @@ pub enum Output {
         generation: EngineGen,
     },
     /// Input was refused without mutating state.
-    Fault(ConnectionFault),
+    Fault(ConnectionError),
 }
 
 /// A take of one connection from a listener's backlog; settling it consumes it.
@@ -1357,7 +1357,7 @@ impl Machine for Connections {
 
 // ---------------------------------------------------------------------------
 // Plain-Rust Display/Error, Debug/PartialEq, ListenerSet interop, and
-// HandoffSnapshot boundary (outside `verus!`, zero `external_body`)
+// ConnectionsCheckpoint boundary (outside `verus!`, zero `external_body`)
 // ---------------------------------------------------------------------------
 
 impl fmt::Debug for Write {
@@ -1460,7 +1460,7 @@ impl PartialEq for Connections {
 
 impl Eq for Connections {}
 
-impl fmt::Display for ConnectionFault {
+impl fmt::Display for ConnectionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ExecInProgress => f.write_str("daemon exec handover in progress"),
@@ -1538,7 +1538,7 @@ impl fmt::Display for ConnectionFault {
     }
 }
 
-impl std::error::Error for ConnectionFault {}
+impl std::error::Error for ConnectionError {}
 
 impl ListenerSet {
     /// Iterates over active listener identifiers in ascending order.

@@ -2052,7 +2052,7 @@ impl Deployment {
         self.watch.log_failed = false;
     }
 
-    /// Bounds the tasks this deployment's pool starts from now on ([`BufferPool::set_deadlines`])
+    /// Bounds the tasks this deployment's pool starts from now on (`PoolInput::SetDeadlines`)
     /// and updates the per-turn maintenance time slice (`ServerSettings::transfer_chunk()`).
     pub(super) fn set_deadlines(
         &mut self,
@@ -2060,7 +2060,15 @@ impl Deployment {
         put: Duration,
         maintenance_slice: Duration,
     ) {
-        self.pool.set_deadlines(transfer, put);
+        let transfer_ns = u64::try_from(transfer.as_nanos()).unwrap_or(u64::MAX);
+        let put_ns = u64::try_from(put.as_nanos()).unwrap_or(u64::MAX);
+        Machine::take(
+            &mut self.pool,
+            PoolInput::SetDeadlines {
+                transfer_ns,
+                put_ns,
+            },
+        );
         self.maintenance_slice = maintenance_slice;
     }
 
@@ -2363,7 +2371,16 @@ impl Deployment {
         open: &Open,
     ) -> Result<(ClientId, Opened, Vec<OwnedFd>), String> {
         let client = self.next;
-        let admitted = self.pool.admit(client, open);
+        let admitted = match log::step(
+            &mut self.pool,
+            PoolInput::Admit {
+                client,
+                open: open.clone(),
+            },
+        ) {
+            Some(Output::Admitted(result)) => result,
+            other => unreachable!("Admit always responds with Admitted, got {other:?}"),
+        };
         let response = admitted.as_ref().map(|_| ()).map_err(Clone::clone);
         let input = || Input::Open(client, open.clone(), response);
         self.watch.acted(deployment, input);
@@ -2374,7 +2391,7 @@ impl Deployment {
         let version = match open.agree(VERSIONS) {
             Ok(version) => version,
             Err(refusal) => {
-                self.pool.end_budgeted(client, 0);
+                Machine::take(&mut self.pool, PoolInput::Close { client, budget: 0 });
                 self.watch.acted(deployment, || Input::Close(client, 0));
                 return Err(refusal);
             }
@@ -2392,7 +2409,7 @@ impl Deployment {
             let (pair, pair_descriptors) = match made {
                 Ok(made) => made,
                 Err(error) => {
-                    self.pool.end_budgeted(client, 0);
+                    Machine::take(&mut self.pool, PoolInput::Close { client, budget: 0 });
                     self.watch.acted(deployment, || Input::Close(client, 0));
                     return Err(format!("a queue pair cannot be made: {error}"));
                 }
@@ -2483,7 +2500,7 @@ impl Deployment {
         // What the pool produced goes out first: the session's own
         // completions leave with its queue pairs, the others' are kept.
         let mut notices = self.deliver(deployment);
-        self.pool.end_budgeted(client, 0);
+        Machine::take(&mut self.pool, PoolInput::Close { client, budget: 0 });
         self.watch.acted(deployment, || Input::Close(client, 0));
         self.queues.retain(|queue, _| queue.0 != client);
         self.session_class_tokens
@@ -2516,7 +2533,16 @@ impl Deployment {
         let Some(number) = self.pool.region_number(region) else {
             return true;
         };
-        let retired = self.pool.retire_region_budgeted(number, 0);
+        let retired = match log::step(
+            &mut self.pool,
+            PoolInput::RetireRegion {
+                region: number,
+                budget: 0,
+            },
+        ) {
+            Some(Output::Changed(retired)) => retired,
+            other => unreachable!("RetireRegion always responds with Changed, got {other:?}"),
+        };
         self.watch
             .acted(deployment, || Input::RetireRegion(region.to_owned(), 0));
         // Evictions in a device arena would ask its allocator; a host region's give back units.
@@ -2544,7 +2570,16 @@ impl Deployment {
         client: ClientId,
         attach: &storage::runtime::HostAttachment,
     ) -> Result<(u8, u32, u32), String> {
-        let attached = self.pool.attach_host(client, attach)?;
+        let attached = match log::step(
+            &mut self.pool,
+            PoolInput::AttachHost {
+                client,
+                attach: attach.clone(),
+            },
+        ) {
+            Some(Output::HostAttached(result)) => result?,
+            other => unreachable!("AttachHost always responds with HostAttached, got {other:?}"),
+        };
         let limit = self.pool.limit_of(attached.0);
         self.watch
             .acted(deployment, || Input::AttachHost(client, attach.clone()));
@@ -2581,7 +2616,17 @@ impl Deployment {
             .pool
             .region_number(region)
             .ok_or_else(|| format!("no session of {deployment} stated a region {region}"))?;
-        let mut reserved = self.pool.reserve_host(client, number, units)?;
+        let mut reserved = match log::step(
+            &mut self.pool,
+            PoolInput::ReserveHost {
+                client,
+                region: number,
+                units,
+            },
+        ) {
+            Some(Output::HostReserved(result)) => result?,
+            other => unreachable!("ReserveHost always responds with HostReserved, got {other:?}"),
+        };
         self.watch.acted(deployment, || {
             Input::ReserveHost(client, region.to_owned(), units)
         });
@@ -2589,12 +2634,34 @@ impl Deployment {
             && units - unreserved <= grow
         {
             let lacking = units - unreserved;
-            let grown = self.pool.grow_host(client, number, lacking);
+            let grown = match log::step(
+                &mut self.pool,
+                PoolInput::GrowHost {
+                    client,
+                    region: number,
+                    units: lacking,
+                },
+            ) {
+                Some(Output::HostGrown(grown)) => grown,
+                other => unreachable!("GrowHost always responds with HostGrown, got {other:?}"),
+            };
             self.watch.acted(deployment, || {
                 Input::GrowHost(client, region.to_owned(), lacking)
             });
             if grown == lacking {
-                reserved = self.pool.reserve_host(client, number, units)?;
+                reserved = match log::step(
+                    &mut self.pool,
+                    PoolInput::ReserveHost {
+                        client,
+                        region: number,
+                        units,
+                    },
+                ) {
+                    Some(Output::HostReserved(result)) => result?,
+                    other => {
+                        unreachable!("ReserveHost always responds with HostReserved, got {other:?}")
+                    }
+                };
                 self.watch.acted(deployment, || {
                     Input::ReserveHost(client, region.to_owned(), units)
                 });
@@ -2624,7 +2691,18 @@ impl Deployment {
         client: ClientId,
         reservation: u64,
     ) -> Option<u32> {
-        let left = self.pool.end_reservation(client, reservation);
+        let left = match log::step(
+            &mut self.pool,
+            PoolInput::EndReservation {
+                client,
+                reservation,
+            },
+        ) {
+            Some(Output::ReservationEnded(left)) => left,
+            other => {
+                unreachable!("EndReservation always responds with ReservationEnded, got {other:?}")
+            }
+        };
         self.watch
             .acted(deployment, || Input::EndReservation(client, reservation));
         self.deliver(deployment);
@@ -2649,7 +2727,17 @@ impl Deployment {
         let Some(number) = self.pool.region_number(region) else {
             return (true, true);
         };
-        let (retired, unnamed) = self.pool.detach_host_budgeted(client, number, 0);
+        let (retired, unnamed) = match log::step(
+            &mut self.pool,
+            PoolInput::DetachHost {
+                client,
+                region: number,
+                budget: 0,
+            },
+        ) {
+            Some(Output::HostDetached { retired, unnamed }) => (retired, unnamed),
+            other => unreachable!("DetachHost always responds with HostDetached, got {other:?}"),
+        };
         self.watch.acted(deployment, || {
             Input::DetachHost(client, region.to_owned(), 0)
         });
@@ -2726,41 +2814,61 @@ impl Deployment {
     /// so any subsequent `Lane::Hot` `Request::Pin` from another epoch immediately observes the
     /// newly published entries without racing background maintenance slices.
     pub(super) fn commit_update(&mut self, deployment: &str, epoch: u64) -> Vec<Notice> {
-        self.pool.commit_update(epoch);
+        Machine::take(&mut self.pool, PoolInput::CommitUpdate(epoch));
         self.watch.acted(deployment, || Input::Publish(epoch));
         self.deliver(deployment)
     }
 
-    /// Rolls back the update of an epoch on trial ([`BufferPool::roll_back_budgeted`]).
+    /// Rolls back the update of an epoch on trial (`PoolInput::RollBack`).
     pub(super) fn roll_back(&mut self, deployment: &str, epoch: u64) {
-        self.pool.roll_back_budgeted(epoch, 0);
+        Machine::take(&mut self.pool, PoolInput::RollBack { epoch, budget: 0 });
         self.watch.acted(deployment, || Input::RollBack(epoch, 0));
     }
 
-    /// Marks the next key of a task done ([`BufferPool::done`]).
+    /// Marks the next key of a task done (`PoolInput::Done`).
     pub(super) fn done(&mut self, deployment: &str, task: (QueueId, RequestId), tokens: u16) {
-        self.pool.done(task, tokens);
+        Machine::take(
+            &mut self.pool,
+            PoolInput::Done {
+                queue: task.0,
+                request: task.1,
+                tokens,
+            },
+        );
         self.watch.acted(deployment, || Input::Done(task, tokens));
     }
 
-    /// Marks a task ended ([`BufferPool::ended`]).
+    /// Marks a task ended (`PoolInput::Ended`).
     pub(super) fn ended(&mut self, deployment: &str, task: (QueueId, RequestId), ok: bool) {
         self.task_tokens.remove(&task);
-        self.pool.ended(task, ok);
+        Machine::take(
+            &mut self.pool,
+            PoolInput::Ended {
+                queue: task.0,
+                request: task.1,
+                ok,
+            },
+        );
         self.watch.acted(deployment, || Input::Ended(task, ok));
     }
 
-    /// Marks a task's executor lost ([`BufferPool::lost`]).
+    /// Marks a task's executor lost (`PoolInput::Lost`).
     pub(super) fn lost(&mut self, deployment: &str, task: (QueueId, RequestId)) {
         self.task_tokens.remove(&task);
-        self.pool.lost(task);
+        Machine::take(
+            &mut self.pool,
+            PoolInput::Lost {
+                queue: task.0,
+                request: task.1,
+            },
+        );
         self.watch.acted(deployment, || Input::Lost(task));
     }
 
-    /// Records that `peer`'s connection closed ([`BufferPool::borrower_gone`]) and returns the
+    /// Records that `peer`'s connection closed (`PoolInput::BorrowerGone`) and returns the
     /// revocations asked for this deployment.
     pub(super) fn peer_gone(&mut self, deployment: &str, peer: u64) -> Vec<(String, Revoke)> {
-        let revocations = self.pool.borrower_gone(peer);
+        let revocations = log::step_borrower_gone(&mut self.pool, peer);
         self.watch.acted(deployment, || Input::BorrowerGone(peer));
         revocations
             .into_iter()
@@ -2768,14 +2876,14 @@ impl Deployment {
             .collect()
     }
 
-    /// Records that `revoke` completed ([`BufferPool::revoked`]).
+    /// Records that `revoke` completed (`PoolInput::Revoked`).
     pub(super) fn revoked(&mut self, deployment: &str, revoke: Revoke) {
         let (peer, lend) = (revoke.peer(), revoke.lend());
-        self.pool.revoked(revoke.revoked());
+        let _ = log::step(&mut self.pool, PoolInput::Revoked(revoke.revoked()));
         self.watch.acted(deployment, || Input::Revoked(peer, lend));
     }
 
-    /// Borrows the blocks of `session`'s owner `owner` for `peer` ([`BufferPool::borrow`]).
+    /// Borrows the blocks of `session`'s owner `owner` for `peer` (`PoolInput::Borrow`).
     pub(super) fn borrow(
         &mut self,
         deployment: &str,
@@ -2783,14 +2891,24 @@ impl Deployment {
         session: ClientId,
         owner: OwnerId,
     ) -> Option<LentBlocks> {
-        let lent = self.pool.borrow(peer, session, owner);
+        let lent = match log::step(
+            &mut self.pool,
+            PoolInput::Borrow {
+                peer,
+                client: session,
+                owner,
+            },
+        ) {
+            Some(Output::Borrowed(lent)) => lent,
+            other => unreachable!("Borrow always responds with Borrowed, got {other:?}"),
+        };
         self.watch
             .acted(deployment, || Input::Borrow(peer, session, owner));
         lent
     }
 
     /// Starts a single-borrow cross-host streaming follow of running owner `owner` of `session`
-    /// for `peer` ([`BufferPool::borrow_follow`]).
+    /// for `peer` (`PoolInput::BorrowFollow`).
     pub(super) fn borrow_follow(
         &mut self,
         deployment: &str,
@@ -2798,29 +2916,52 @@ impl Deployment {
         session: ClientId,
         owner: OwnerId,
     ) -> Option<LentBlocks> {
-        let lent = self.pool.borrow_follow(peer, session, owner);
+        let lent = match log::step(
+            &mut self.pool,
+            PoolInput::BorrowFollow {
+                peer,
+                client: session,
+                owner,
+            },
+        ) {
+            Some(Output::Borrowed(lent)) => lent,
+            other => unreachable!("BorrowFollow always responds with Borrowed, got {other:?}"),
+        };
         self.watch
             .acted(deployment, || Input::BorrowFollow(peer, session, owner));
         lent
     }
 
     /// Feeds the blocks a remote lender newly committed into a cross-host streaming follow
-    /// ([`BufferPool::follow_remote_batch`]): `(class, position, positions)`.
+    /// (`PoolInput::FollowBatch`): `(class, position, positions)`.
     pub(super) fn follow_remote_batch(
         &mut self,
         deployment: &str,
         task: (QueueId, RequestId),
         positions: Vec<(u8, u32, u32)>,
     ) {
-        self.pool.follow_remote_batch(task, positions.clone());
+        Machine::take(
+            &mut self.pool,
+            PoolInput::FollowBatch {
+                queue: task.0,
+                request: task.1,
+                positions: positions.clone(),
+            },
+        );
         self.watch
             .acted(deployment, || Input::FollowRemoteBatch(task, positions));
     }
 
     /// Notifies a cross-host streaming follow that its remote lender ended
-    /// ([`BufferPool::follow_remote_ended`]).
+    /// (`PoolInput::FollowEnded`).
     pub(super) fn follow_remote_ended(&mut self, deployment: &str, task: (QueueId, RequestId)) {
-        self.pool.follow_remote_ended(task);
+        Machine::take(
+            &mut self.pool,
+            PoolInput::FollowEnded {
+                queue: task.0,
+                request: task.1,
+            },
+        );
         self.watch
             .acted(deployment, || Input::FollowRemoteEnded(task));
     }
@@ -2833,21 +2974,27 @@ impl Deployment {
         }
     }
 
-    /// Records that `peer` returned its borrow of `lend` ([`BufferPool::release_borrows`]).
+    /// Records that `peer` returned its borrow of `lend` (`PoolInput::ReleaseBorrows`).
     pub(super) fn release_borrows(
         &mut self,
         deployment: &str,
         peer: u64,
         lend: (ClientId, OwnerId),
     ) {
-        self.pool.release_borrows(peer, lend);
+        let _ = log::step(&mut self.pool, PoolInput::ReleaseBorrows { peer, lend });
         self.watch
             .acted(deployment, || Input::ReleaseBorrows(peer, lend));
     }
 
-    /// Ends the lend of `session`'s owner `owner` ([`BufferPool::give_back`]).
+    /// Ends the lend of `session`'s owner `owner` (`PoolInput::GiveBack`).
     pub(super) fn give_back(&mut self, deployment: &str, session: ClientId, owner: OwnerId) {
-        self.pool.give_back(session, owner);
+        let _ = log::step(
+            &mut self.pool,
+            PoolInput::GiveBack {
+                client: session,
+                owner,
+            },
+        );
         self.watch
             .acted(deployment, || Input::GiveBack(session, owner));
     }

@@ -23,7 +23,7 @@ const DESCRIPTION: &str = include_str!("../python/src/hlse_compile/targets.toml"
 /// compilation for the target is passed them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Facts {
+pub struct TargetConfig {
     /// The code generator's backend, `cuda`.
     pub backend: String,
     /// The compute capability as one number, 100 for 10.0.
@@ -53,8 +53,8 @@ pub struct Facts {
 }
 
 /// Every GPU target by name, parsed once from [`DESCRIPTION`].
-fn described() -> &'static BTreeMap<String, Facts> {
-    static DESCRIBED: OnceLock<BTreeMap<String, Facts>> = OnceLock::new();
+fn described() -> &'static BTreeMap<String, TargetConfig> {
+    static DESCRIBED: OnceLock<BTreeMap<String, TargetConfig>> = OnceLock::new();
     DESCRIBED.get_or_init(|| {
         #[expect(
             clippy::expect_used,
@@ -120,7 +120,7 @@ impl Target {
     }
 
     /// The hardware facts of this target.
-    pub fn facts(&self) -> &'static Facts {
+    pub fn facts(&self) -> &'static TargetConfig {
         #[expect(
             clippy::expect_used,
             reason = "a target is constructed only from a name the description states"

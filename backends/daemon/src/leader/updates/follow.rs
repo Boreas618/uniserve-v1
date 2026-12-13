@@ -59,7 +59,7 @@ impl Replica {
     pub(crate) async fn apply(
         self: &Arc<Self>,
         target: Config,
-        stated: Stated,
+        stated: ExplicitKeys,
         checkpoints: &Checkpoints,
         revision: u64,
     ) -> Result<Convergence, UpdateError> {

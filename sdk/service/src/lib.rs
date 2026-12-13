@@ -79,7 +79,7 @@ pub use directories::{
 pub use endpoint::{Endpoint, EndpointError};
 pub use mapping::{AtomicPage, Mapping};
 pub use os::{
-    Lifeline, ReadFile, SignalWatch, UnixSocket, dup_fd_cloexec, get_nofile_limit,
+    ParentDeathPipe, ReadFile, SignalWatch, UnixSocket, dup_fd_cloexec, get_nofile_limit,
     host_interface_addrs, memfd, mkfifo, ofd_is_locked, ofd_try_lock, ofd_unlock, peak_rss_bytes,
     pidfd_exited, pidfd_open, pipe_cloexec, pipe_cloexec_nonblock, poll_readable, read_bytes,
     read_dir, read_to_string, sealed_memfd, set_nofile_limit, signal_process, stop_signals,

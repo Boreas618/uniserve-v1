@@ -65,7 +65,7 @@ pub(crate) const AUDIO_ENCODER: Encoder = Encoder {
 pub(crate) const PCM_CHANNELS: u32 = 2;
 
 #[cfg(feature = "ffmpeg")]
-fn encoder_spec(encoder: &Encoder) -> crate::ffi::EncoderSpec {
+fn encoder_spec(encoder: &Encoder) -> crate::ffi::EncoderConfig {
     (
         encoder.name,
         encoder.options,

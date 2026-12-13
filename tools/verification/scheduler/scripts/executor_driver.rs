@@ -1,9 +1,9 @@
 // TLC -> Rust: behaviours of `KvExecutor.tla` (`MC_Executor`) drive the executor's parties
-// (`hlse_core::executor::{Sequencer, Rank, merge, Word}`) the way the engine runs them: the
+// (`hlse_core::executor::{Sequencer, Rank, merge, Watermark}`) the way the engine runs them: the
 // route draws a batch's number from the `Sequencer`, each rank's worker thread launches its
 // batches in the order of their numbers and ends them on its `Rank`, applies the table jobs in
 // their order and stamps a release with the rank's last launched batch, a release's stamps over
-// the ranks fold through `merge`, and each rank's ended number is reported to the `Word`. A rank
+// the ranks fold through `merge`, and each rank's ended number is reported to the `Watermark`. A rank
 // launches a batch once it applied the table jobs the batch reads the tables behind, and applies
 // a release once it launched the last batch handed before the release (`worker::queue`, "Two
 // lanes"); the driver checks both of the steps the model takes.
@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use hlse_core::replay::{JsonValue, ReplayDriver, StepAction, TraceReplay, TraceStep};
-use hlse_core::executor::{BatchSeq, Position, Rank, Sequencer, Unit, Word, merge};
+use hlse_core::executor::{BatchSeq, Position, Rank, Sequencer, Unit, Watermark, merge};
 
 /// A stamp job's index in the model's `stamps` sequence (from 1).
 type StampId = u64;
@@ -40,7 +40,7 @@ type Reads = Vec<(Position, Unit)>;
 struct Group {
     sequencer: Sequencer,
     ranks: Vec<Rank>,
-    word: Word,
+    word: Watermark,
     /// The table jobs handed, in order (`tables` of the model).
     log: Vec<TableJob>,
     /// Per batch handed, by its number from 1, the table jobs it reads the tables behind
@@ -65,7 +65,7 @@ impl Group {
         Self {
             sequencer: Sequencer::new(),
             ranks: (0..ranks).map(|_| Rank::new()).collect(),
-            word: Word::new(ranks),
+            word: Watermark::new(ranks),
             log: Vec::new(),
             needs: Vec::new(),
             applied: vec![0; ranks],
@@ -174,8 +174,8 @@ impl Names {
 /// The group's parties and the driver's bookkeeping agree with the model's state `st`.
 fn assert_matches(g: &Group, st: &JsonValue, names: &Names, ctx: &str) {
     assert_eq!(g.sequencer.last(), st.get("nbatch").as_u64(), "{ctx}: Sequencer::last vs nbatch");
-    assert_eq!(g.word.word(), st.get("word").as_u64(), "{ctx}: Word::word vs word");
-    assert_eq!(g.word.reporters(), names.ranks.len(), "{ctx}: Word::reporters");
+    assert_eq!(g.word.word(), st.get("word").as_u64(), "{ctx}: Watermark::word vs word");
+    assert_eq!(g.word.reporters(), names.ranks.len(), "{ctx}: Watermark::reporters");
     assert_eq!(g.log.len(), st.get("tables").as_arr().len(), "{ctx}: tables");
     let needs: Vec<usize> = st.get("needs").as_arr().iter().map(JsonValue::as_usize).collect();
     assert_eq!(g.needs, needs, "{ctx}: needs");
@@ -428,7 +428,7 @@ impl TraceReplay for ExecutorReplay {
                 let pre_word = pre.get("word").as_u64();
                 let post_word = post.get("word").as_u64();
                 let expected = (post_word > pre_word).then_some(post_word);
-                assert_eq!(raised, expected, "{ctx}: Word::report's raised word");
+                assert_eq!(raised, expected, "{ctx}: Watermark::report's raised word");
                 if raised.is_some() {
                     self.words_raised += 1;
                 }

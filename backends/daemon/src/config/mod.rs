@@ -30,7 +30,7 @@ pub use proto::request::StandbyStorage;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub use args::{Stated, parse, parse_printed, parse_table, printed};
+pub use args::{ExplicitKeys, parse, parse_printed, parse_table, printed};
 use proto::admin::InFlight;
 pub use proto::config::{
     ChatConfig, ContentFormat, CudaGraphConfig, DeviceConfig, KvCacheConfig, LoadConfig,
@@ -109,7 +109,7 @@ fn scoped_options() -> impl Iterator<Item = (&'static str, Scope)> {
         video => "video_config": Of(Kind::Video),
         media => "media_config": Of(Kind::Video),
     });
-    let placement = classified!(PlacementOptions, "", {
+    let placement = classified!(NodeTopology, "", {
         tensor_parallel_size: Shorthand,
         data_parallel_size: Every,
         worker_groups: Every,
@@ -228,7 +228,7 @@ impl ModelKind {
 /// Fails, naming the first such option and `model_label`, when a video pipeline states a chat
 /// option, or a chat model states a video table.
 pub fn refuse_foreign_options(
-    stated: &Stated,
+    stated: &ExplicitKeys,
     served: ModelKind,
     model_label: &str,
 ) -> anyhow::Result<()> {
@@ -255,7 +255,7 @@ pub struct Config {
     pub checkpoint: CheckpointOptions,
     /// Cluster hosts, rank placement, worker groups, and device ordering.
     #[reload(flatten)]
-    pub placement: PlacementOptions,
+    pub placement: NodeTopology,
     /// Engine build provenance, request/token/KV capacity budgets, scheduler, and graph execution.
     #[reload(flatten)]
     pub engine: EngineOptions,
@@ -352,7 +352,7 @@ impl Default for CheckpointOptions {
 
 /// Cluster topology, host membership, and rank placement options.
 #[derive(Debug, Clone, PartialEq, Reload)]
-pub struct PlacementOptions {
+pub struct NodeTopology {
     /// Tensor-parallel workers of each scheduler's group when the
     /// configuration states no `worker_groups`.
     #[reload(epoch)]
@@ -390,7 +390,7 @@ pub struct PlacementOptions {
     pub device: DeviceConfig,
 }
 
-impl Default for PlacementOptions {
+impl Default for NodeTopology {
     fn default() -> Self {
         Self {
             tensor_parallel_size: NonZeroUsize::MIN,
@@ -906,7 +906,7 @@ pub fn served_model_name(config: &Config) -> &str {
 /// `video_config.max_seconds` lies outside the durations the video API
 /// admits, or a deployment that caches prefixes without a host tier states no
 /// `kv_cache_config.host_gib` ([`validate_kv_cache`]).
-pub fn validate(config: &Config, stated: &Stated) -> anyhow::Result<()> {
+pub fn validate(config: &Config, stated: &ExplicitKeys) -> anyhow::Result<()> {
     validate_checkpoints_and_adapters(config)?;
     validate_network_and_hosts(config)?;
     validate_compute_and_graphs(config, stated)?;
@@ -1050,7 +1050,7 @@ fn validate_network_and_hosts(config: &Config) -> anyhow::Result<()> {
 
 /// Validates GPU placement, memory fraction, CUDA graph/video ladders, profiling counters, and
 /// speculative decoding configuration.
-fn validate_compute_and_graphs(config: &Config, stated: &Stated) -> anyhow::Result<()> {
+fn validate_compute_and_graphs(config: &Config, stated: &ExplicitKeys) -> anyhow::Result<()> {
     // A kernel's records are CUPTI's, which a process whose counters are off never loads.
     let profiling = &config.diagnostics.profiling;
     anyhow::ensure!(
@@ -1238,7 +1238,7 @@ pub fn identity(config: &Config, stated: Option<&str>) -> anyhow::Result<Identit
         );
         return Identity::of(&[], &this_host(), config.service.admin.join);
     }
-    let interfaces = node::Interfaces::of_host()?;
+    let interfaces = node::LocalAddresses::of_host()?;
     let entry = node::find(&config.placement.hosts, stated, node::resolve, &interfaces)?;
     Identity::placed(config, &entry, &interfaces)
 }
@@ -1251,9 +1251,9 @@ pub fn identity(config: &Config, stated: Option<&str>) -> anyhow::Result<Identit
 /// Fails when the first host of a deployment of several nodes resolves to no address.
 pub fn leader_identity(config: &Config) -> anyhow::Result<Identity> {
     let interfaces = if config.placement.hosts.len() > 1 {
-        node::Interfaces::of_host()?
+        node::LocalAddresses::of_host()?
     } else {
-        node::Interfaces::default()
+        node::LocalAddresses::default()
     };
     Identity::placed(config, &leader_host(config), &interfaces)
 }
@@ -1418,7 +1418,11 @@ impl Identity {
     ///
     /// Fails when `entry` is not one of `hosts`, or the entry of a node of several resolves to
     /// no address.
-    fn placed(config: &Config, entry: &str, interfaces: &node::Interfaces) -> anyhow::Result<Self> {
+    fn placed(
+        config: &Config,
+        entry: &str,
+        interfaces: &node::LocalAddresses,
+    ) -> anyhow::Result<Self> {
         let mut identity = Self::of(&config.placement.hosts, entry, config.service.admin.join)?;
         if identity.nodes > 1 {
             identity.address = Some(node::address(entry, &node::resolve(entry), interfaces)?);
@@ -1470,7 +1474,7 @@ mod tests {
     /// host tier, or one that caches no prefix, needs none.
     #[test]
     fn validate_requires_host_gib_for_prefix_caching_without_a_host_tier() {
-        let stated = Stated::default();
+        let stated = ExplicitKeys::default();
 
         let mut unbudgeted = valid_config();
         unbudgeted.engine.kv_cache.host_tier = false;
@@ -1490,7 +1494,7 @@ mod tests {
 
     #[test]
     fn validate_and_engine_config_require_explicit_mem_fraction_static() {
-        let stated = Stated::default();
+        let stated = ExplicitKeys::default();
         let mut missing = Config::default();
         missing.checkpoint.model = Some("org/model".to_owned());
 
@@ -1503,7 +1507,7 @@ mod tests {
 
     #[test]
     fn validate_enforces_timeout_bounds_and_media_ordering() {
-        let stated = Stated::default();
+        let stated = ExplicitKeys::default();
         validate(&valid_config(), &stated).expect("default config with model is valid");
 
         let mut zero_join = valid_config();

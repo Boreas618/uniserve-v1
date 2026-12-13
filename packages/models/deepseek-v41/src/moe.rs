@@ -17,7 +17,7 @@
 
 use std::ops::Range;
 
-use hlse::checkpoint::{Layout, Rows, Selection, Tiles};
+use hlse::checkpoint::{AxisRuns, Layout, Rows, Tiles};
 use hlse::compute::Started;
 use layers::ops::{Gemm, GemmArgs};
 use layers::prelude::*;
@@ -64,17 +64,17 @@ pub struct Experts {
     reduces: bool,
 }
 
-/// Stacks `names` (`w1`, `w2`, `w3` and their `scale`) over `held` experts with per-tensor slice
+/// StackedExpertWeights `names` (`w1`, `w2`, `w3` and their `scale`) over `held` experts with per-tensor slice
 /// `selection` into one tensor of `shape`.
 fn stack_selected(
     experts: &Weights<'_>,
     held: &Range<usize>,
     names: &[&str],
     tensor: &str,
-    selection: Selection<'_>,
+    selection: AxisRuns<'_>,
     shape: &[usize],
 ) -> Result<Tensor> {
-    let parts: Vec<(Weights<'_>, Selection<'_>)> = held
+    let parts: Vec<(Weights<'_>, AxisRuns<'_>)> = held
         .clone()
         .flat_map(|expert| {
             names
@@ -140,7 +140,7 @@ fn up_gate_scales(
         .collect();
 
     let slabs = Layout::new(Rows::Stored, Tiles::Swizzled);
-    let parts: Vec<(Weights<'_>, Selection<'_>)> = held
+    let parts: Vec<(Weights<'_>, AxisRuns<'_>)> = held
         .clone()
         .flat_map(|expert| {
             order.iter().map(move |&(selection, name)| {
@@ -273,7 +273,7 @@ impl Experts {
                 ),
             )
         } else {
-            let whole: Selection<'_> = &[];
+            let whole: AxisRuns<'_> = &[];
             (
                 (
                     stack_selected(

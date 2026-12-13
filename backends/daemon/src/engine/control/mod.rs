@@ -416,7 +416,7 @@ impl EngineControl {
         numbers: &[u64],
     ) -> anyhow::Result<(Vec<EngineArgs>, Vec<Vec<u64>>)> {
         let processes = self.processes.endpoint.to_string();
-        let interfaces = Interfaces {
+        let interfaces = LaunchEndpoints {
             deployment: &self.processes.deployment,
             requests: &self.request_address,
             processes: &processes,
@@ -1256,7 +1256,7 @@ impl EngineControl {
     /// As [`place_world`].
     pub(crate) fn host_launches(&self, args: &EngineArgs) -> anyhow::Result<Vec<EngineArgs>> {
         let processes = self.processes.endpoint.to_string();
-        let interfaces = Interfaces {
+        let interfaces = LaunchEndpoints {
             deployment: &self.processes.deployment,
             requests: &self.request_address,
             processes: &processes,
@@ -1823,7 +1823,7 @@ fn readable(fd: std::os::fd::RawFd) -> libc::pollfd {
 }
 
 /// What a node's engine reaches, as its launch file states it.
-pub(crate) struct Interfaces<'a> {
+pub(crate) struct LaunchEndpoints<'a> {
     /// The deployment the process serves, by its name.
     pub(crate) deployment: &'a str,
     /// The leader daemon's request interface.
@@ -1843,7 +1843,7 @@ pub(crate) struct Interfaces<'a> {
 fn place_world(
     args: EngineArgs,
     numbers: &[u64],
-    interfaces: &Interfaces<'_>,
+    interfaces: &LaunchEndpoints<'_>,
 ) -> anyhow::Result<Vec<EngineArgs>> {
     let hosts = world_hosts(&args.engine_config)?;
     anyhow::ensure!(
@@ -2034,7 +2034,7 @@ fn world_size(config: &proto::config::EngineConfig) -> anyhow::Result<u32> {
 fn place_on(
     mut args: EngineArgs,
     engine: u64,
-    interfaces: &Interfaces<'_>,
+    interfaces: &LaunchEndpoints<'_>,
     host: &HostRanks,
     world_size: u32,
 ) -> anyhow::Result<EngineArgs> {

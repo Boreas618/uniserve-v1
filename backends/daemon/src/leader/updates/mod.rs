@@ -37,7 +37,7 @@ use super::prepare::{
 use super::replica::{Ended, EpochTarget, FractionBoosts, Replica, apply_program, take};
 use super::replicas::Replicas;
 use super::wal::Wal;
-use crate::config::{Config, Stated};
+use crate::config::{Config, ExplicitKeys};
 use crate::engine::client::{EngineClient, EngineOp, EngineReply, Program};
 use crate::engine::control::{EngineControl, LaunchNumbers, NodeOp, NodeReply};
 use crate::epoch::Epoch;
@@ -694,7 +694,7 @@ impl Leader {
     pub(crate) async fn apply(
         &self,
         target: Config,
-        stated: Stated,
+        stated: ExplicitKeys,
         checkpoints: &Checkpoints,
         force: bool,
         number: u64,
@@ -713,7 +713,7 @@ impl Leader {
     async fn apply_change(
         &self,
         target: Config,
-        stated: Stated,
+        stated: ExplicitKeys,
         checkpoints: &Checkpoints,
         force: bool,
         number: u64,
@@ -927,7 +927,7 @@ impl Leader {
     async fn apply_in_place(
         &self,
         target: Config,
-        stated: Stated,
+        stated: ExplicitKeys,
         checkpoints: &Checkpoints,
         revision: u64,
     ) -> Result<Convergence, UpdateError> {
@@ -972,7 +972,7 @@ impl Leader {
         &self,
         replicas: &[Arc<Replica>],
         current: &Config,
-        (target, stated, checkpoints): (&Config, &Stated, &Checkpoints),
+        (target, stated, checkpoints): (&Config, &ExplicitKeys, &Checkpoints),
         number: u64,
         revision: u64,
     ) -> Result<bool, UpdateError> {
@@ -1466,7 +1466,7 @@ impl Leader {
 
         let mut engine = prepare_engine(
             target,
-            &Stated::from_paths(Vec::new()),
+            &ExplicitKeys::from_paths(Vec::new()),
             checkpoints,
             installed_media,
         )

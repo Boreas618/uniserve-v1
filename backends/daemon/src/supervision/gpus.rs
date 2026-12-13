@@ -17,7 +17,7 @@
 //! nothing of the deployment is left there ([`Gpus::release`]), so a deployment that an update
 //! moved to other GPUs or hosts leaves the GPUs it left free for other deployments. Two things
 //! keep a GPU: a process of the deployment that the daemon supervises on it (until it was
-//! reaped), and storage of an epoch on it ([`Retention`]): the GPUs the ranks of each epoch
+//! reaped), and storage of an epoch on it ([`GpuClaims`]): the GPUs the ranks of each epoch
 //! were launched on, by the Storage Server scope each rank retains its storage under, for as long
 //! as some claimant of the epoch names the scope at the node's Storage Server. An epoch's
 //! retirement, a claimant's later claim without the scope and the release of a scope end that
@@ -77,7 +77,7 @@ pub(crate) struct Gpus {
     /// The GPUs this daemon holds, by node ordinal: those its drop releases.
     held: BTreeSet<u32>,
     /// The GPUs the deployment's epochs keep storage on.
-    retention: Retention,
+    retention: GpuClaims,
     /// The GPUs of the node this daemon places engines on, by the ordinals launches state.
     devices: Devices,
 }
@@ -85,7 +85,7 @@ pub(crate) struct Gpus {
 /// A GPU another deployment holds.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("GPU {gpu} belongs to another deployment ({holder}): a GPU serves one deployment")]
-pub(crate) struct Held {
+pub(crate) struct ForeignGpu {
     /// The GPU, by node ordinal.
     pub(crate) gpu: u32,
     /// The holder as its slot names it.
@@ -103,7 +103,7 @@ pub(crate) struct NeedsRecovery {
 }
 
 /// Authoritative retention state read from this node's Storage Server, used to reconcile local
-/// [`Retention::named`] entries so epochs or scopes the server no longer retains do not pin GPUs.
+/// [`GpuClaims::named`] entries so epochs or scopes the server no longer retains do not pin GPUs.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct StorageRetention {
     /// `(epoch, claimant, scope)` claims currently held in the server's deployment ledger.
@@ -130,12 +130,12 @@ pub(crate) struct StorageClaim<'a> {
 /// The GPUs the deployment's epochs keep storage on, as the claims this daemon made at the
 /// node's Storage Server leave them: a scope of an epoch retains its storage while some claimant
 /// of the epoch names it (`storage::Claimant`), and that storage lies on the GPU the scope's rank
-/// was launched on. [`Retention::reconcile`] periodically checks `named` against the Storage
+/// was launched on. [`GpuClaims::reconcile`] periodically checks `named` against the Storage
 /// Server's authoritative ledger and device listings so any retention the server ended without an
 /// explicit `retire` (such as an uncommitted trial epoch rolled back on head takeover, or a
 /// partially failed claim) is pruned rather than pinning GPUs indefinitely.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
-pub(crate) struct Retention {
+pub(crate) struct GpuClaims {
     /// Each rank of each epoch launched on the node, with the GPU it was launched on.
     placed: BTreeSet<Placed>,
     /// Each scope each claimant of each epoch names at the node's Storage Server.
@@ -158,7 +158,7 @@ struct Named {
     scope: Scope,
 }
 
-impl Retention {
+impl GpuClaims {
     /// The GPUs storage of an epoch may lie on: each GPU a rank was launched on whose scope a
     /// claimant of its epoch names.
     fn kept(&self) -> BTreeSet<u32> {
@@ -233,7 +233,7 @@ pub(crate) struct GpusSnapshot {
     fd: usize,
     holder: String,
     held: BTreeSet<u32>,
-    retention: Retention,
+    retention: GpuClaims,
     /// A predecessor whose build states no devices read them from its environment, which its
     /// successor shares.
     #[serde(default = "Devices::of_environment")]
@@ -272,7 +272,7 @@ impl Gpus {
                 ::service::shell::process_id()
             ),
             held: BTreeSet::new(),
-            retention: Retention::default(),
+            retention: GpuClaims::default(),
             devices,
         })
     }
@@ -323,7 +323,7 @@ impl Gpus {
             };
             if !locked {
                 self.rollback_claims(&newly_claimed);
-                return Err(Refusal::Held(Held {
+                return Err(Refusal::Held(ForeignGpu {
                     gpu,
                     holder: self.named(gpu)?,
                 }));
@@ -445,7 +445,7 @@ impl Gpus {
     }
 
     /// Whether any held GPU is not currently used by a supervised process and is pinned solely by
-    /// [`Retention`].
+    /// [`GpuClaims`].
     pub(crate) fn has_idle_retained(&self, running: &BTreeSet<u32>) -> bool {
         self.held.iter().any(|gpu| !running.contains(gpu))
     }
@@ -529,7 +529,7 @@ impl Drop for Gpus {
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Refusal {
     #[error(transparent)]
-    Held(#[from] Held),
+    Held(#[from] ForeignGpu),
     #[error(transparent)]
     NeedsRecovery(#[from] NeedsRecovery),
     #[error("live NVML health check failed for GPU {gpu}: {reason}")]
@@ -1092,7 +1092,7 @@ mod tests {
         );
     }
 
-    /// Reconciling `Retention::named` against the Storage Server's authoritative claims and device
+    /// Reconciling `GpuClaims::named` against the Storage Server's authoritative claims and device
     /// storage prunes stale entries (e.g., an uncommitted trial epoch rolled back without an
     /// explicit `retire`) and releases their GPUs, while keeping GPUs backed by an active server
     /// claim, live device storage during shootdown, or a still-running epoch.

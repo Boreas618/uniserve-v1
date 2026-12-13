@@ -167,7 +167,7 @@ fn format_segment_name(segment: Segment) -> String {
 
 impl BufferPool {
     /// Adds a range of a memory space to its free ranges.
-    pub fn grant(&mut self, space: u8, offset: u64, bytes: u64)
+    pub(crate) fn grant(&mut self, space: u8, offset: u64, bytes: u64)
         requires
             old(self).inv(),
         ensures
@@ -330,7 +330,7 @@ impl BufferPool {
     }
 
     /// Takes a range out of a memory space's free ranges.
-    pub fn withdraw(&mut self, space: u8, offset: u64, bytes: u64) -> (ok: bool)
+    pub(crate) fn withdraw(&mut self, space: u8, offset: u64, bytes: u64) -> (ok: bool)
         requires
             old(self).inv(),
         ensures
@@ -1264,7 +1264,7 @@ impl BufferPool {
     /// epoch `by_epoch` raises `self.topology.mapped` only for the open sessions of that epoch;
     /// a grant on behalf of no epoch (`None`) raises it for every open session. Peers whose cap
     /// rose are notified (`Output::RegionCapLifted`).
-    pub fn grant_segments(
+    pub(crate) fn grant_segments(
         &mut self,
         region: u8,
         first: u32,
@@ -1345,7 +1345,7 @@ impl BufferPool {
     /// open sessions of `by_epoch` to at most the withdrawn segment's starting unit. A withdrawal on
     /// behalf of no epoch (`None`, the server reclaiming an entry nothing live holds) first shrinks a
     /// device region no session names to the withdrawn entry and closes it once it holds no unit.
-    pub fn withdraw_segment(
+    pub(crate) fn withdraw_segment(
         &mut self,
         region: u8,
         segment: Segment,
@@ -2162,7 +2162,8 @@ impl BufferPool {
     ///
     /// The Storage Server asks it of the host regions no session names, oldest first, when new
     /// host storage does not fit what the host admits, and releases a retired region's memory. A session that names a region before it is retired reopens it ([`Self::admit`]).
-    pub fn retire_region(&mut self, region: u8) -> (res: bool)
+    #[cfg(any(verus_keep_ghost, test))]
+    pub(crate) fn retire_region(&mut self, region: u8) -> (res: bool)
         requires
             old(self).inv(),
         ensures
@@ -2180,7 +2181,7 @@ impl BufferPool {
     /// return to quota), advances eviction by up to `budget` entries inline (`usize::MAX` runs
     /// synchronously; smaller budgets drain the remainder through [`Self::step_maintenance`]),
     /// and returns whether the region is already fully retired ([`Self::retired`]).
-    pub fn retire_region_budgeted(&mut self, region: u8, budget: usize) -> (res: bool)
+    pub(crate) fn retire_region_budgeted(&mut self, region: u8, budget: usize) -> (res: bool)
         requires
             old(self).inv(),
         ensures
@@ -2207,7 +2208,7 @@ impl BufferPool {
     /// and per-group host parts so the session may `Store` and `Load` blocks through it without
     /// altering steady-state sessions that already bind a different host region.
     #[verifier::spinoff_prover]
-    pub fn attach_host(
+    pub(crate) fn attach_host(
         &mut self,
         client: ClientId,
         attach: &crate::storage::HostAttachment,
@@ -2653,7 +2654,7 @@ impl BufferPool {
     /// Returns [`Reserved::Granted`] with the reservation's number, or [`Reserved::Short`] with
     /// the free units no reservation holds when they are fewer than `units`; an error when the
     /// session, the region or its binding does not allow a reservation.
-    pub fn reserve_host(&mut self, client: ClientId, region: u8, units: u32) -> (res: Result<Reserved, String>)
+    pub(crate) fn reserve_host(&mut self, client: ClientId, region: u8, units: u32) -> (res: Result<Reserved, String>)
         requires
             old(self).inv(),
         ensures
@@ -2718,7 +2719,7 @@ impl BufferPool {
     /// lacks ([`Self::reserve_host`]) once it admitted their host memory. Returns the units the
     /// region grew by, fewer than `units` when its address range ends first; none for a region
     /// that is not an open host region the session's classes bind.
-    pub fn grow_host(&mut self, client: ClientId, region: u8, units: u32) -> (res: u32)
+    pub(crate) fn grow_host(&mut self, client: ClientId, region: u8, units: u32) -> (res: u32)
         requires
             old(self).inv(),
         ensures
@@ -2743,7 +2744,7 @@ impl BufferPool {
     /// Ends reservation `reservation` of session `client` ([`Region::end_reservation`]): the
     /// units it still holds return to the free units no reservation holds. Returns them, `None`
     /// when no region holds such a reservation (it ended already, with its session or region).
-    pub fn end_reservation(&mut self, client: ClientId, reservation: u64) -> (res: Option<u32>)
+    pub(crate) fn end_reservation(&mut self, client: ClientId, reservation: u64) -> (res: Option<u32>)
         requires
             old(self).inv(),
         ensures
@@ -2822,7 +2823,8 @@ impl BufferPool {
     /// Returns `(retired, unnamed)`: `unnamed` is `true` when no open session names `region` any
     /// longer; `retired` is `true` when the region is closed with zero live blocks so its host
     /// parts can be released at once.
-    pub fn detach_host(&mut self, client: ClientId, region: u8) -> (res: (bool, bool))
+    #[cfg(any(verus_keep_ghost, test))]
+    pub(crate) fn detach_host(&mut self, client: ClientId, region: u8) -> (res: (bool, bool))
         requires
             old(self).inv(),
         ensures
@@ -2838,7 +2840,7 @@ impl BufferPool {
     /// Bounded variant of [`Self::detach_host`]: if `region` becomes unnamed, retires it with
     /// inline eviction budget `budget` ([`Self::retire_region_budgeted`]).
     #[verifier::spinoff_prover]
-    pub fn detach_host_budgeted(
+    pub(crate) fn detach_host_budgeted(
         &mut self,
         client: ClientId,
         region: u8,
@@ -2963,7 +2965,7 @@ impl BufferPool {
     }
 
     /// Admits session `client` with layout `open`.
-    pub fn admit(&mut self, client: ClientId, open: &Open) -> (res: Result<Vec<(u8, u32)>, String>)
+    pub(crate) fn admit(&mut self, client: ClientId, open: &Open) -> (res: Result<Vec<(u8, u32)>, String>)
         requires
             old(self).inv(),
         ensures
@@ -5555,7 +5557,8 @@ impl BufferPool {
     /// segments (preserving their published cached blocks across a sole-engine hard-fault
     /// relaunch; epoch-private `kv_rw` closes and retires immediately while `close_region`
     /// preserves blocks already published to `kv_ro`).
-    pub fn end(&mut self, client: ClientId)
+    #[cfg(any(verus_keep_ghost, test))]
+    pub(crate) fn end(&mut self, client: ClientId)
         requires
             old(self).inv(),
             old(self).closing_idle(),
@@ -5575,7 +5578,7 @@ impl BufferPool {
     /// invisible to foreground lookups and its free units return to quota at once, then evicts at
     /// most `budget` entries inline across all closing regions (`usize::MAX` runs synchronously;
     /// smaller budgets drain remaining blocks across [`Self::step_maintenance`] turns).
-    pub fn end_budgeted(&mut self, client: ClientId, budget: usize)
+    pub(crate) fn end_budgeted(&mut self, client: ClientId, budget: usize)
         requires
             old(self).inv(),
             old(self).closing_idle(),
@@ -5659,7 +5662,8 @@ impl BufferPool {
     }
 
     /// Closes a session (A7, R9).
-    pub fn close(&mut self, client: ClientId)
+    #[cfg(any(verus_keep_ghost, test))]
+    pub(crate) fn close(&mut self, client: ClientId)
         requires
             old(self).inv(),
             old(self).closing_idle(),
@@ -6471,7 +6475,7 @@ impl BufferPool {
     }
 
     /// The update of an epoch on trial is committed: what the epoch made is visible to every epoch.
-    pub fn commit_update(&mut self, epoch: u64)
+    pub(crate) fn commit_update(&mut self, epoch: u64)
         requires
             old(self).inv(),
         ensures
@@ -6650,7 +6654,8 @@ impl BufferPool {
     }
 
     /// The update of an epoch on trial is rolled back once its session is closed.
-    pub fn roll_back(&mut self, epoch: u64)
+    #[cfg(any(verus_keep_ghost, test))]
+    pub(crate) fn roll_back(&mut self, epoch: u64)
         requires
             old(self).inv(),
         ensures

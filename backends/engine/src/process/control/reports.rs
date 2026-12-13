@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use crossbeam_channel::Sender;
+use hlse_core::epoch::{EpochInput, EpochOutput};
 use proto::config::Tuning;
 use service::Connection;
 
@@ -27,6 +28,7 @@ pub(in crate::process) use super::program::{Instances, ProgramReady, program_app
 use crate::executor::messages::{RankOperation, RankReports};
 use crate::process::topology::binding::{WeightBinding, WeightsUpdated};
 use crate::process::updates::operations;
+use crate::process::updates::state::parse_prepared_experts;
 use crate::scheduler::Message;
 use crate::storage::client::StorageClient;
 
@@ -43,18 +45,19 @@ impl EpochLoop {
         } else {
             None
         };
+        let current = self.control.lifecycle();
         let state = wire::State {
-            state: self.lifecycle.state() as i32,
+            state: lifecycle::engine_state(current) as i32,
             info,
             error: String::new(),
-            stage: if self.lifecycle == Lifecycle::Starting {
+            stage: if current == Lifecycle::Starting {
                 self.start_stage.to_owned()
             } else {
                 String::new()
             },
             fault: None,
         };
-        tracing::info!(state = ?self.lifecycle.state(), "stating what this engine is");
+        tracing::info!(state = ?lifecycle::engine_state(current), "stating what this engine is");
         let kind = from_engine::Kind::State(state);
         if described {
             let pages = self
@@ -206,7 +209,7 @@ impl EpochLoop {
     /// Emits an `EngineState::Starting` progress frame carrying [`Self::start_stage`] on every
     /// live request front and schedules the next periodic startup heartbeat.
     pub(in crate::process) fn report_start_progress(&mut self, now: Instant) {
-        if self.lifecycle != Lifecycle::Starting {
+        if self.control.lifecycle() != Lifecycle::Starting {
             self.telemetry.next_start_progress = None;
             return;
         }
@@ -228,7 +231,7 @@ impl EpochLoop {
         now: Instant,
         in_flight: &mut Vec<Option<(Instant, Option<BatchId>)>>,
     ) {
-        if self.lifecycle == Lifecycle::Starting
+        if self.control.lifecycle() == Lifecycle::Starting
             && self
                 .telemetry
                 .next_start_progress
@@ -267,7 +270,7 @@ impl EpochLoop {
                 stall.running_ms
             );
             let stalled = lifecycle::report(report::Kind::Stalled(proto::process::Stalled {
-                generation: self.generations.generation,
+                generation: self.control.generation(),
                 batch: stall
                     .batch_id
                     .map(|batch| batch.to_string())
@@ -366,11 +369,13 @@ impl EpochLoop {
         if report_requires_sticky_fault(&report) {
             self.sticky_fault = true;
         }
-        if self.lifecycle == Lifecycle::Failed {
+        if matches!(
+            self.step_control(EpochInput::Fail).as_slice(),
+            [EpochOutput::AlreadyFailed]
+        ) {
             return;
         }
         tracing::error!(%reason, sticky_fault = self.sticky_fault, "the epoch fails");
-        self.lifecycle = Lifecycle::Failed;
         self.start_cancel_tx = None;
         self.telemetry.next_start_progress = None;
         // A front reads its frames in order: told first that this engine failed, a daemon holds
@@ -407,14 +412,20 @@ impl EpochLoop {
                 },
             )));
         }
-        if let Some(generation) =
-            lifecycle::fault_on_trial(self.lifecycle, &mut self.generations.update)
-        {
-            let reason = format!(
-                "batch {} of generation {generation} computed non-finite logits",
-                batch.0
-            );
-            self.roll_back(generation, true, true, reason);
+        for output in self.step_control(EpochInput::FaultOnTrial { generation: None }) {
+            if let EpochOutput::StartRollback {
+                generation,
+                kept,
+                update,
+                ..
+            } = output
+            {
+                let reason = format!(
+                    "batch {} of generation {generation} computed non-finite logits",
+                    batch.0
+                );
+                self.roll_back(generation, kept, update, true, true, reason);
+            }
         }
     }
 
@@ -429,11 +440,17 @@ impl EpochLoop {
         ));
         self.report(report);
 
-        if let Some(generation) =
-            lifecycle::fault_on_trial(self.lifecycle, &mut self.generations.update)
-        {
-            let reason = format!("the schedule of generation {generation} faulted: {reason}");
-            self.roll_back(generation, true, true, reason);
+        for output in self.step_control(EpochInput::FaultOnTrial { generation: None }) {
+            if let EpochOutput::StartRollback {
+                generation,
+                kept,
+                update,
+                ..
+            } = output
+            {
+                let reason = format!("the schedule of generation {generation} faulted: {reason}");
+                self.roll_back(generation, kept, update, true, true, reason);
+            }
         }
     }
 
@@ -442,7 +459,7 @@ impl EpochLoop {
     pub(in crate::process) fn report(&mut self, report: proto::process::Report) {
         // A report of the generation update in flight names it, unless its sender named the
         // update another command of which caused it.
-        let report = super::lifecycle::tagged(report, self.generations.updating);
+        let report = super::lifecycle::tagged(report, self.control.updating());
         tracing::info!(report = ?report.kind, "reporting to the daemon");
         self.links.process.send_report(report);
     }
@@ -574,7 +591,8 @@ impl EpochLoop {
             self.announce(true);
         }
         if let Ok(Some(wire::operated::Reports::ExpertAllocations(ref allocs))) = reports {
-            self.storage.record_prepared_experts(allocs);
+            let entries = parse_prepared_experts(allocs);
+            let _ = self.step_control(EpochInput::RecordPreparedExperts(entries));
         }
         let mut fatal_unmap: Option<String> = None;
         let operated = match reports {
@@ -798,11 +816,12 @@ impl EpochLoop {
             }
         };
         self.attach_ended(predecessor, Some(front));
+        let current = self.control.lifecycle();
         let state = wire::State {
-            state: self.lifecycle.state() as i32,
+            state: lifecycle::engine_state(current) as i32,
             info: self.links.announced.clone(),
             error: String::new(),
-            stage: if self.lifecycle == Lifecycle::Starting {
+            stage: if current == Lifecycle::Starting {
                 self.start_stage.to_owned()
             } else {
                 String::new()
@@ -836,9 +855,9 @@ impl EpochLoop {
         if matches!(
             change,
             Ok(wire::CacheChange::Sleep | wire::CacheChange::Wake)
-        ) && let Some(refusal) = self.lifecycle.boundary_refusal()
+        ) && self.control.is_boundary_blocked()
         {
-            return self.operated(front, id, Err(anyhow::anyhow!(refusal)));
+            return self.operated(front, id, Err(anyhow::anyhow!(lifecycle::BOUNDARY_REFUSAL)));
         }
         let (schedulers, head, binding) = match self.segment_parts() {
             Ok(parts) => parts,

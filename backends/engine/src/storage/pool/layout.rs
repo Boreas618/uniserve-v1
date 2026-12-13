@@ -1528,7 +1528,7 @@ mod tests {
     fn cross_tp_indexed_attention_and_replicated_states_plan_without_absent_errors() {
         use hlse::context::Slice;
         use storage::Location;
-        use storage::manifest::pages::{Held, Piece};
+        use storage::manifest::pages::{PartEntries, Piece};
         use storage::manifest::{Binding, Epoch, Gpu, Manifest, Rank, Request};
         use storage::protocol::{Bandwidths, Key, Link, LinkBandwidth, LinkEnd};
 
@@ -1646,7 +1646,7 @@ mod tests {
                             } else {
                                 String::new()
                             };
-                            let held = Held {
+                            let held = PartEntries {
                                 first: 0,
                                 entries: part.per_page,
                                 extent: part.per_page,

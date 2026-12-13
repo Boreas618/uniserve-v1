@@ -6698,6 +6698,175 @@ fn snapshot_persists_unpublished_retries_and_canonical_order() {
     assert_eq!(retry_alloc.demands()[0].1.arena, u32::from(ro_num));
 }
 
+#[test]
+fn snapshot_preserves_unpublished_fifo_order_across_swap_removals() {
+    let (mut pool, _rw_num, ro_num) = dual_arena_pool(6, 1, 2, false);
+    let q = (SERVING, 0);
+
+    pool.take(
+        q,
+        RequestId(10),
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    let _ = pool.next_completion();
+
+    // Grow 5 pages in kv_rw: pos 0 will publish into kv_ro (filling its 1 page),
+    // pos 1..=4 will park in `unpublished` and `unpublished_queues[ro]`.
+    pool.take(
+        q,
+        RequestId(11),
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(KV, 5)])],
+        },
+    );
+    let Some(Output::Allocate(a)) = pool.next_asked() else {
+        panic!("grow asks allocate");
+    };
+    crate::machine::Machine::take(
+        &mut pool,
+        a.answer(vec![
+            Some(0),
+            Some(PAGE),
+            Some(2 * PAGE),
+            Some(3 * PAGE),
+            Some(4 * PAGE),
+        ]),
+    );
+    let _ = pool.next_completion();
+
+    // Commit pos 0 and let its publish into kv_ro succeed, occupying kv_ro's single page.
+    pool.take(
+        q,
+        RequestId(12),
+        Request::Commit {
+            owner: OwnerId(1),
+            class: KV,
+            at: 0,
+            key: key(1),
+            tokens: 16,
+            after: vec![],
+        },
+    );
+    let _ = pool.next_completion();
+    let pub0 = next_allocate(&mut pool).expect("publish allocate for pos 0");
+    crate::machine::Machine::take(&mut pool, pub0.answer(vec![Some(0)]));
+    let mut moved = Vec::new();
+    while let Some(out) = pool.next_asked() {
+        if let Output::Move(m) = out {
+            moved.push(m);
+        }
+    }
+    assert_eq!(moved.len(), 1);
+    crate::machine::Machine::take(&mut pool, moved.pop().unwrap().finished(true, vec![]));
+    while pool.next_asked().is_some() {}
+
+    // Commit pos 1..=4 while kv_ro is full -> all four park in FIFO order [1, 2, 3, 4].
+    for (idx, pos) in (1u32..=4).enumerate() {
+        pool.take(
+            q,
+            RequestId(20 + idx as u64),
+            Request::Commit {
+                owner: OwnerId(1),
+                class: KV,
+                at: pos,
+                key: key(10 + pos as u8),
+                tokens: 16,
+                after: vec![],
+            },
+        );
+        let _ = pool.next_completion();
+        let ask = next_allocate(&mut pool).expect("publish allocate while kv_ro is full");
+        crate::machine::Machine::take(&mut pool, ask.answer(vec![None]));
+        while pool.next_asked().is_some() {}
+    }
+
+    // Release owner 1 so committed blocks are only held by cache, then evict pos 0 (`key(1)`)
+    // from kv_ro. That frees 1 page in kv_ro, so `retry_unpublished(ro, Some(PAGE))` pops pos 1
+    // via `DenseMap::remove`, which swap-removes pos 4 into slot 0 (DenseMap order becomes
+    // [4, 2, 3] while FIFO queue order stays [2, 3, 4]).
+    pool.take(
+        q,
+        RequestId(30),
+        Request::Detach {
+            owner: OwnerId(1),
+            after: vec![],
+        },
+    );
+    let _ = pool.next_completion();
+    pool.advance(SERVING, GroupId(0), 1);
+    while let Some(out) = pool.next_asked() {
+        if let Output::Migrate(m) = out {
+            crate::machine::Machine::take(&mut pool, m.answer(vec![]));
+        }
+    }
+    pool.take(q, RequestId(31), Request::Evict { keys: vec![key(1)] });
+    let _ = pool.next_completion();
+    let take_retry_allocate = |p: &mut BufferPool| {
+        while let Some(out) = p.next_asked() {
+            if let Output::Allocate(a) = out {
+                return a;
+            }
+        }
+        panic!("freed kv_ro page must trigger budgeted retry_unpublished");
+    };
+    let pub1 = take_retry_allocate(&mut pool);
+    assert_eq!(pub1.demands().len(), 1);
+    assert_eq!(pub1.demands()[0].1.position, 1);
+    crate::machine::Machine::take(&mut pool, pub1.answer(vec![Some(0)]));
+    let mut moved1 = Vec::new();
+    while let Some(out) = pool.next_asked() {
+        if let Output::Move(m) = out {
+            moved1.push(m);
+        }
+    }
+    assert_eq!(moved1.len(), 1);
+    crate::machine::Machine::take(&mut pool, moved1.pop().unwrap().finished(true, vec![]));
+    while pool.next_asked().is_some() {}
+
+    // Snapshot in newest format (27) and older format (26) and resume both successors.
+    let snap27 = pool.snapshot().expect("format 27 snapshot");
+    assert_eq!(snap27.unpublished.len(), 3);
+    let mut snap26 = pool.snapshot_in(26).expect("format 26 snapshot");
+    snap26.express(26).expect("express format 26");
+
+    let (mut resumed27, _) = BufferPool::resume(snap27.clone()).expect("resume format 27");
+    let snap27_again = resumed27.snapshot().expect("re-snapshot format 27");
+    assert_eq!(
+        snap27.unpublished, snap27_again.unpublished,
+        "re-snapshotting must preserve canonical unpublished FIFO order"
+    );
+    let (mut resumed26, _) = BufferPool::resume(snap26).expect("resume format 26");
+
+    // Evicting pos 1 (`key(11)`) frees one page in kv_ro (`Effect::Freed` with budget = PAGE),
+    // triggering `retry_unpublished(ro, Some(PAGE))`. Predecessor and both successors must all
+    // pop pos 2 (the FIFO head), not pos 4 (which DenseMap swap-remove moved to slot 0).
+    let evict_ro = |p: &mut BufferPool| {
+        p.take(
+            q,
+            RequestId(32),
+            Request::Evict {
+                keys: vec![key(11)],
+            },
+        );
+        let _ = p.next_completion();
+        take_retry_allocate(p)
+    };
+    let pred_alloc = evict_ro(&mut pool);
+    let succ27_alloc = evict_ro(&mut resumed27);
+    let succ26_alloc = evict_ro(&mut resumed26);
+
+    assert_eq!(pred_alloc.demands().len(), 1);
+    assert_eq!(pred_alloc.demands()[0].1.arena, u32::from(ro_num));
+    assert_eq!(pred_alloc.demands()[0].1.position, 2);
+    assert_eq!(succ27_alloc.demands(), pred_alloc.demands());
+    assert_eq!(succ26_alloc.demands(), pred_alloc.demands());
+}
+
 /// Regression for `S9-011`: verified `composed()` merges chained moves, cancels round-trips,
 /// and reports every vacated transit page without duplicates.
 #[test]

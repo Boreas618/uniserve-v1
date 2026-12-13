@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use hlse::interface::Interface;
 use hlse::objects::{Checkpoint, Media};
 use hlse::processor::{
-    ChatOptions, Completion, Decoded, Messages, Muxing, Prompt, Refusal, Served, Video,
-    methods as processor_methods,
+    ChatOptions, Completion, Decoded, Messages, Muxing, ProcessorLimits, Prompt, RenderError,
+    Video, methods as processor_methods,
 };
 use hlse::request::Media as Record;
 use registry::{Access, Budget, Extent, Handle, Handles, HostObject, Module, ObjectEntry, Term};
@@ -268,7 +268,7 @@ impl Processors {
         &self,
         modules: &Modules,
         messages: &Messages,
-    ) -> Result<Result<Prompt, Refusal>, String> {
+    ) -> Result<Result<Prompt, RenderError>, String> {
         self.pool(modules)?
             .call(processor_methods::RENDER, messages)
     }
@@ -300,8 +300,8 @@ impl Processors {
         &self,
         modules: &Modules,
         video: &Video,
-        served: &Served,
-    ) -> Result<Result<Record, Refusal>, String> {
+        served: &ProcessorLimits,
+    ) -> Result<Result<Record, RenderError>, String> {
         self.pool(modules)?
             .call(processor_methods::PROCESS, &(video, served))
     }
@@ -315,7 +315,11 @@ impl Processors {
     /// What the model generates for the deployment `served`, as the processor `modules` register
     /// states it (`Processor::capabilities`): JSON; `None` for a model that generates no media,
     /// or a checkpoint no processor is registered for.
-    pub(crate) fn capabilities(&self, modules: &Modules, served: &Served) -> Option<Vec<u8>> {
+    pub(crate) fn capabilities(
+        &self,
+        modules: &Modules,
+        served: &ProcessorLimits,
+    ) -> Option<Vec<u8>> {
         self.pool(modules)
             .ok()?
             .call::<_, Vec<u8>>(processor_methods::CAPABILITIES, served)
@@ -366,7 +370,7 @@ impl Processors {
     pub(crate) fn dummy_requests(
         &self,
         modules: &Modules,
-        served: &Served,
+        served: &ProcessorLimits,
     ) -> Result<Vec<hlse::request::Media>, String> {
         self.pool(modules)?
             .call(processor_methods::DUMMY_REQUESTS, served)

@@ -13,7 +13,7 @@
 use chat::conversation::{Content, ContentPart, Conversation, Message};
 use chat::{Formats, output::THINK as REASONING};
 use hlse::checkpoint::Checkpoint;
-use hlse::processor::{Completion, Messages, Piece, Processor, Prompt, Refusal};
+use hlse::processor::{Completion, Messages, Piece, Processor, Prompt, RenderError};
 use serde_json::Value;
 
 const BOS: &str = "<｜begin▁of▁sentence｜>";
@@ -42,10 +42,10 @@ impl Processor for Encoding {
         Ok(Self)
     }
 
-    fn render(&self, messages: &Messages) -> Result<Prompt, Refusal> {
+    fn render(&self, messages: &Messages) -> Result<Prompt, RenderError> {
         let conversation = Conversation::read(messages)?;
         if !conversation.images.is_empty() {
-            return Err(Refusal::of(
+            return Err(RenderError::of(
                 "messages",
                 "unsupported multimodal content: image_url",
             ));
@@ -141,7 +141,7 @@ enum Turn<'a> {
 }
 
 impl<'a> Turn<'a> {
-    fn of(message: &'a Message) -> Result<Self, Refusal> {
+    fn of(message: &'a Message) -> Result<Self, RenderError> {
         let text = |content: Option<&Content>| match content {
             None => String::new(),
             Some(Content::Text(text)) => text.clone(),
@@ -157,7 +157,7 @@ impl<'a> Turn<'a> {
             Message::System { content } => Ok(Self::System(text(Some(content)))),
             Message::Developer { content, tools } => {
                 if tools.as_deref().is_some_and(|tools| !tools.is_empty()) {
-                    return Err(Refusal::of(
+                    return Err(RenderError::of(
                         "messages",
                         "DeepSeek-V4.1 encoding does not support developer tools",
                     ));
@@ -171,7 +171,7 @@ impl<'a> Turn<'a> {
                 tool_calls,
             } => {
                 if !tool_calls.is_empty() {
-                    return Err(Refusal::of(
+                    return Err(RenderError::of(
                         "messages",
                         "DeepSeek-V4.1 encoding does not support tool calls",
                     ));
@@ -181,7 +181,10 @@ impl<'a> Turn<'a> {
                     reasoning: reasoning.as_deref(),
                 })
             }
-            Message::Tool { .. } => Err(Refusal::of("messages", "unsupported message role: tool")),
+            Message::Tool { .. } => Err(RenderError::of(
+                "messages",
+                "unsupported message role: tool",
+            )),
         }
     }
 }

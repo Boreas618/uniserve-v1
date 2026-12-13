@@ -18,8 +18,56 @@ use std::panic::Location;
 use std::sync::{Condvar, Mutex};
 use std::time::Instant;
 
-use hlse_core::graph_lease::{BipartiteGate, ThreadLockState};
+use hlse_core::graph_lease::{
+    BipartiteGate, GateInput, GateOutput, ThreadLockInput, ThreadLockOutput, ThreadLockState,
+};
 pub use hlse_core::graph_lease::{GateError, GroupMode, LockRank};
+use hlse_core::machine::Machine;
+
+#[inline]
+fn gate_ok(gate: &mut BipartiteGate, input: GateInput) -> bool {
+    gate.take(input);
+    match gate.next() {
+        Some(GateOutput::Ok(ok)) => ok,
+        other => unreachable!("unexpected BipartiteGate output {other:?} for {input:?}"),
+    }
+}
+
+#[inline]
+fn gate_notify(gate: &mut BipartiteGate, input: GateInput) -> bool {
+    gate.take(input);
+    match gate.next() {
+        Some(GateOutput::Notify(notify)) => notify,
+        other => unreachable!("unexpected BipartiteGate output {other:?} for {input:?}"),
+    }
+}
+
+#[inline]
+fn lock_unit(ts: &mut ThreadLockState, input: ThreadLockInput) -> Result<(), GateError> {
+    ts.take(input);
+    match ts.next() {
+        Some(ThreadLockOutput::Unit(res)) => res,
+        other => unreachable!("unexpected ThreadLockState output {other:?} for {input:?}"),
+    }
+}
+
+#[inline]
+fn lock_flag(ts: &mut ThreadLockState, input: ThreadLockInput) -> Result<bool, GateError> {
+    ts.take(input);
+    match ts.next() {
+        Some(ThreadLockOutput::Flag(res)) => res,
+        other => unreachable!("unexpected ThreadLockState output {other:?} for {input:?}"),
+    }
+}
+
+#[inline]
+fn lock_acquired(ts: &mut ThreadLockState, input: ThreadLockInput) -> bool {
+    ts.take(input);
+    match ts.next() {
+        Some(ThreadLockOutput::Acquired(acquired)) => acquired,
+        other => unreachable!("unexpected ThreadLockState output {other:?} for {input:?}"),
+    }
+}
 
 pub use crate::observability::{
     SlowOpSink, SlowOpThresholds, set_slow_op_sink, set_slow_op_thresholds,
@@ -113,7 +161,7 @@ impl Gate {
         mut state: std::sync::MutexGuard<'a, GateState>,
     ) -> std::sync::MutexGuard<'a, GateState> {
         if state.gate.should_defer_b() {
-            let deferred = state.gate.begin_defer_b();
+            let deferred = gate_ok(&mut state.gate, GateInput::BeginDeferB);
             while state.gate.should_defer_b() {
                 state = self
                     .wake
@@ -121,7 +169,7 @@ impl Gate {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
             if deferred {
-                let ended = state.gate.end_defer_b();
+                let ended = gate_ok(&mut state.gate, GateInput::EndDeferB);
                 debug_assert!(ended);
             }
         }
@@ -149,8 +197,8 @@ impl Gate {
             let start = Instant::now();
             let blocker = state.oldest_opposite(side);
             let waited = match side {
-                Side::A => state.gate.begin_wait_a(),
-                Side::B => state.gate.begin_wait_b(),
+                Side::A => gate_ok(&mut state.gate, GateInput::BeginWaitA),
+                Side::B => gate_ok(&mut state.gate, GateInput::BeginWaitB),
             };
             while !can_enter(&state.gate) {
                 state = self
@@ -159,15 +207,15 @@ impl Gate {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
             let entered = match side {
-                Side::A => state.gate.finish_enter_a(waited),
-                Side::B => state.gate.finish_enter_b(waited),
+                Side::A => gate_ok(&mut state.gate, GateInput::FinishEnterA { waited }),
+                Side::B => gate_ok(&mut state.gate, GateInput::FinishEnterB { waited }),
             };
             debug_assert!(entered);
             (Some(start), blocker, state.last_release_opposite(side))
         } else {
             let entered = match side {
-                Side::A => state.gate.finish_enter_a(false),
-                Side::B => state.gate.finish_enter_b(false),
+                Side::A => gate_ok(&mut state.gate, GateInput::FinishEnterA { waited: false }),
+                Side::B => gate_ok(&mut state.gate, GateInput::FinishEnterB { waited: false }),
             };
             debug_assert!(entered);
             (None, None, None)
@@ -206,8 +254,8 @@ impl Gate {
             .position(|&(t, _)| t == token)
             .map(|pos| slots.swap_remove(pos).1);
         let notify = match side {
-            Side::A => state.gate.exit_a(),
-            Side::B => state.gate.exit_b(),
+            Side::A => gate_notify(&mut state.gate, GateInput::ExitA),
+            Side::B => gate_notify(&mut state.gate, GateInput::ExitB),
         };
         if notify {
             if let Some(info) = exited_info {
@@ -266,7 +314,7 @@ fn record_gate_wait(
 #[cold]
 #[inline(never)]
 pub(crate) fn snapshot_active_driver_holder() -> String {
-    if LOCK_STATE.get().driver_op_depth > 0 {
+    if LOCK_STATE.get().driver_op_depth() > 0 {
         return String::new();
     }
     let now = Instant::now();
@@ -382,7 +430,7 @@ impl GroupHold {
     /// drop.
     pub fn try_join(&self) -> Result<GroupMember, GateError> {
         let mut ts = LOCK_STATE.get();
-        let _outer = ts.try_join_group(self.mode)?;
+        let _outer = lock_flag(&mut ts, ThreadLockInput::JoinGroup(self.mode))?;
         LOCK_STATE.set(ts);
         Ok(GroupMember {
             mode: self.mode,
@@ -411,7 +459,7 @@ impl GroupHold {
     pub fn try_enter(mode: GroupMode) -> Result<GroupMember, GateError> {
         if LOCK_STATE.get().in_group(mode) {
             let mut ts = LOCK_STATE.get();
-            let _outer = ts.try_join_group(mode)?;
+            let _outer = lock_flag(&mut ts, ThreadLockInput::JoinGroup(mode))?;
             LOCK_STATE.set(ts);
             return Ok(GroupMember {
                 mode,
@@ -421,7 +469,7 @@ impl GroupHold {
         }
         let hold = Self::try_acquire(mode)?;
         let mut ts = LOCK_STATE.get();
-        let _outer = ts.try_join_group(mode)?;
+        let _outer = lock_flag(&mut ts, ThreadLockInput::JoinGroup(mode))?;
         LOCK_STATE.set(ts);
         Ok(GroupMember {
             mode,
@@ -469,7 +517,7 @@ impl GroupMember {
 impl Drop for GroupMember {
     fn drop(&mut self) {
         let mut ts = LOCK_STATE.get();
-        let left = ts.leave_group(self.mode);
+        let left = lock_flag(&mut ts, ThreadLockInput::LeaveGroup(self.mode));
         debug_assert!(left.is_ok());
         LOCK_STATE.set(ts);
         drop(self.hold.take());
@@ -502,13 +550,13 @@ impl Drop for GateGuard {
         match self.kind {
             GuardKind::DeviceWindow => {
                 let mut ts = LOCK_STATE.get();
-                let exited = ts.exit_device_window();
+                let exited = lock_unit(&mut ts, ThreadLockInput::ExitDeviceWindow);
                 debug_assert!(exited.is_ok());
                 LOCK_STATE.set(ts);
             }
             GuardKind::Capture => {
                 let mut ts = LOCK_STATE.get();
-                let release = ts.exit_capture();
+                let release = lock_flag(&mut ts, ThreadLockInput::ExitCapture);
                 debug_assert!(release.is_ok());
                 LOCK_STATE.set(ts);
                 if release == Ok(true)
@@ -519,7 +567,7 @@ impl Drop for GateGuard {
             }
             GuardKind::Plan => {
                 let mut ts = LOCK_STATE.get();
-                let release = ts.exit_plan();
+                let release = lock_flag(&mut ts, ThreadLockInput::ExitPlan);
                 debug_assert!(release.is_ok());
                 LOCK_STATE.set(ts);
                 if release == Ok(true)
@@ -530,13 +578,13 @@ impl Drop for GateGuard {
             }
             GuardKind::GraphDriver => {
                 let mut ts = LOCK_STATE.get();
-                let exited = ts.exit_graph_driver();
+                let exited = lock_unit(&mut ts, ThreadLockInput::ExitGraphDriver);
                 debug_assert!(exited.is_ok());
                 LOCK_STATE.set(ts);
             }
             GuardKind::DriverOp => {
                 let mut ts = LOCK_STATE.get();
-                let release = ts.exit_driver_op();
+                let release = lock_flag(&mut ts, ThreadLockInput::ExitDriverOp);
                 debug_assert!(release.is_ok());
                 LOCK_STATE.set(ts);
                 if release == Ok(true)
@@ -551,7 +599,7 @@ impl Drop for GateGuard {
             GuardKind::GraphLaunch => {
                 if let Some(tok) = self.token.take() {
                     let mut ts = LOCK_STATE.get();
-                    let exited = ts.exit_graph_launch();
+                    let exited = lock_unit(&mut ts, ThreadLockInput::ExitGraphLaunch);
                     debug_assert!(exited.is_ok());
                     LOCK_STATE.set(ts);
                     GATE.exit(Side::A, tok);
@@ -572,7 +620,7 @@ pub(crate) fn try_enter_device_window<T>(
     acquire: impl FnOnce() -> T,
 ) -> Result<(T, GateGuard), GateError> {
     let mut ts = LOCK_STATE.get();
-    ts.try_enter_device_window()?;
+    lock_unit(&mut ts, ThreadLockInput::EnterDeviceWindow)?;
     let value = acquire();
     LOCK_STATE.set(ts);
     Ok((
@@ -600,7 +648,7 @@ pub(crate) fn try_enter_graph_driver<T>(
     acquire: impl FnOnce() -> T,
 ) -> Result<(T, GateGuard), GateError> {
     let mut ts = LOCK_STATE.get();
-    ts.try_enter_graph_driver()?;
+    lock_unit(&mut ts, ThreadLockInput::EnterGraphDriver)?;
     let value = acquire();
     LOCK_STATE.set(ts);
     Ok((
@@ -628,7 +676,7 @@ pub(crate) fn enter_graph_driver<T>(acquire: impl FnOnce() -> T) -> (T, GateGuar
 pub fn try_enter_capture() -> Result<GateGuard, GateError> {
     let caller = Location::caller();
     let mut ts = LOCK_STATE.get();
-    let outer = ts.try_enter_capture()?;
+    let outer = lock_flag(&mut ts, ThreadLockInput::EnterCapture)?;
     let token = outer.then(|| {
         CAPTURE_PLAN_GATE.enter(
             Side::A,
@@ -659,7 +707,7 @@ pub fn enter_capture() -> GateGuard {
 pub(crate) fn try_enter_plan(tag: &'static str) -> Result<GateGuard, GateError> {
     let caller = Location::caller();
     let mut ts = LOCK_STATE.get();
-    let outer = ts.try_enter_plan()?;
+    let outer = lock_flag(&mut ts, ThreadLockInput::EnterPlan)?;
     let token = outer.then(|| {
         CAPTURE_PLAN_GATE.enter(
             Side::B,
@@ -747,7 +795,7 @@ pub(crate) fn await_step_slack() -> Option<crate::step_slack::Site> {
 
 fn await_step_slack_at(caller: &'static Location<'static>) -> Option<crate::step_slack::Site> {
     // A call nested in another holds the gate already: only the outermost one is admitted.
-    if LOCK_STATE.get().driver_op_depth > 0 {
+    if LOCK_STATE.get().driver_op_depth() > 0 {
         return None;
     }
     crate::step_slack::admit(caller)
@@ -769,7 +817,7 @@ fn try_enter_driver_op_at(
     site: Option<crate::step_slack::Site>,
 ) -> Result<GateGuard, GateError> {
     let mut ts = LOCK_STATE.get();
-    let outer = ts.try_enter_driver_op()?;
+    let outer = lock_flag(&mut ts, ThreadLockInput::EnterDriverOp)?;
     let token = outer.then(|| GATE.enter(Side::B, true, tag, caller, None, u64::MAX));
     // The call is timed from its entry into the gate: the time a launch may wait for it.
     let admitted = site.filter(|_| outer).map(crate::step_slack::entered);
@@ -788,7 +836,7 @@ fn try_enter_driver_op_at(
 #[track_caller]
 pub(crate) fn enter_graph_launch() -> GateGuard {
     let mut ts = LOCK_STATE.get();
-    let token = if ts.try_enter_graph_launch() {
+    let token = if lock_acquired(&mut ts, ThreadLockInput::EnterGraphLaunch) {
         let tok = GATE.enter(
             Side::A,
             false,
@@ -902,7 +950,7 @@ mod tests {
         });
 
         let deadline = Instant::now() + Duration::from_secs(2);
-        while crate::lock(&gate.state).gate.waiters_a == 0 {
+        while crate::lock(&gate.state).gate.waiters_a() == 0 {
             assert!(Instant::now() < deadline, "side A waiter did not register");
             std::hint::spin_loop();
         }
@@ -920,11 +968,11 @@ mod tests {
         });
 
         let deadline = Instant::now() + Duration::from_secs(2);
-        while crate::lock(&gate.state).gate.deferred_b == 0 {
+        while crate::lock(&gate.state).gate.deferred_b() == 0 {
             assert!(Instant::now() < deadline, "deferred side B did not park");
             std::hint::spin_loop();
         }
-        assert_eq!(crate::lock(&gate.state).gate.waiters_b, 0);
+        assert_eq!(crate::lock(&gate.state).gate.waiters_b(), 0);
 
         b_release_tx.send(()).unwrap();
         t1.join().unwrap();
@@ -1038,7 +1086,7 @@ mod tests {
         });
 
         let deadline = Instant::now() + Duration::from_secs(2);
-        while crate::lock(&gate.state).gate.waiters_a == 0 {
+        while crate::lock(&gate.state).gate.waiters_a() == 0 {
             assert!(Instant::now() < deadline, "waiter did not register");
             std::hint::spin_loop();
         }
@@ -1261,12 +1309,12 @@ mod tests {
         });
 
         let deadline = Instant::now() + Duration::from_secs(2);
-        while crate::lock(&gate.state).gate.waiters_b == 0 {
+        while crate::lock(&gate.state).gate.waiters_b() == 0 {
             assert!(Instant::now() < deadline, "plan waiter did not register");
             std::hint::spin_loop();
         }
         // As soon as Side B registered, `prefer_a` flipped to `false`, blocking capture bucket 1.
-        assert!(!crate::lock(&gate.state).gate.prefer_a);
+        assert!(!crate::lock(&gate.state).gate.prefer_a());
         assert!(!crate::lock(&gate.state).gate.can_enter_a());
 
         // Release bucket 0 on all 4 capture workers: every worker must yield at the bucket 0 -> 1
@@ -1322,11 +1370,11 @@ mod tests {
         });
 
         let deadline = Instant::now() + Duration::from_secs(2);
-        while crate::lock(&gate.state).gate.waiters_a == 0 {
+        while crate::lock(&gate.state).gate.waiters_a() == 0 {
             assert!(Instant::now() < deadline, "capture waiter did not register");
             std::hint::spin_loop();
         }
-        assert!(crate::lock(&gate.state).gate.prefer_a);
+        assert!(crate::lock(&gate.state).gate.prefer_a());
         assert!(!crate::lock(&gate.state).gate.can_enter_b());
 
         let p2_jumped = Arc::new(AtomicBool::new(false));
@@ -1342,7 +1390,7 @@ mod tests {
         });
 
         let deadline = Instant::now() + Duration::from_secs(2);
-        while crate::lock(&gate.state).gate.waiters_b == 0 {
+        while crate::lock(&gate.state).gate.waiters_b() == 0 {
             assert!(Instant::now() < deadline, "late plan waiter did not park");
             std::hint::spin_loop();
         }

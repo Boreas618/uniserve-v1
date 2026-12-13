@@ -15,7 +15,7 @@
 //! writer stop first, between two system calls and with every byte they read or wrote reported
 //! to the machine, so the handover states exactly what the next image goes on from: it reads
 //! what the sockets received meanwhile and writes every unwritten byte once. An exec that does
-//! not replace the image gives the machine back to this one ([`Held`]).
+//! not replace the image gives the machine back to this one ([`FrozenConnections`]).
 
 pub mod command;
 pub(crate) mod egress;
@@ -34,7 +34,7 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use hlse_core::Machine as _;
 use hlse_core::connections::{
-    Call, ConnId, ConnectionFault, Connections, Delivered, EngineGen, Grant, HandoffSnapshot,
+    Call, ConnId, ConnectionError, Connections, ConnectionsCheckpoint, Delivered, EngineGen, Grant,
     Handover, Input, ListenerId, Output, Write,
 };
 use serde::{Deserialize, Serialize};
@@ -171,7 +171,7 @@ pub(crate) struct ConnectionRecord {
 /// Complete connection-layer snapshot crossing an in-place daemon checkpoint/restore boundary.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ConnectionsSnapshot {
-    pub(crate) machine: HandoffSnapshot,
+    pub(crate) machine: ConnectionsCheckpoint,
     pub(crate) connections: Vec<ConnectionRecord>,
     /// Next fresh [`ConnId`] to allocate after `exec`, preventing reuse of IDs already closed in
     /// `machine` when zero live connections cross `exec`.
@@ -340,7 +340,7 @@ impl Drop for AcceptStop {
 /// replaces the process and drops nothing; dropping it means the exec did not happen, and gives
 /// the machine and the connections back to this image: the handover's `failed` report, readers
 /// and writers started again, and every unwritten byte handed to them again.
-pub(crate) struct Held {
+pub(crate) struct FrozenConnections {
     manager: Arc<ConnectionManager>,
     handover: Option<Handover>,
     /// The writes the stopped writers had not written, per connection, while the machine holds no
@@ -348,7 +348,7 @@ pub(crate) struct Held {
     unwritten: BTreeMap<ConnId, Vec<Write>>,
 }
 
-impl Drop for Held {
+impl Drop for FrozenConnections {
     fn drop(&mut self) {
         self.manager
             .give_back(self.handover.take(), std::mem::take(&mut self.unwritten));
@@ -454,7 +454,7 @@ fn intake_of(machine: &Connections) -> (bool, u64) {
 }
 
 /// The refusal among `outputs`, if the machine refused the input that gave them.
-fn refusal(outputs: &[Output]) -> Option<&ConnectionFault> {
+fn refusal(outputs: &[Output]) -> Option<&ConnectionError> {
     outputs.iter().find_map(|output| match output {
         Output::Fault(fault) => Some(fault),
         _ => None,
@@ -826,7 +826,7 @@ impl ConnectionManager {
         id: ConnId,
         generation: EngineGen,
         bytes: Vec<u8>,
-    ) -> Result<(), ConnectionFault> {
+    ) -> Result<(), ConnectionError> {
         let mut state = service::lock(&self.state);
         let outputs = state.step(Input::Respond {
             connection: id,
@@ -928,7 +928,7 @@ impl ConnectionManager {
     /// reader and writer between two system calls (each having reported every byte it read or
     /// wrote to the machine), transitions the machine (`DaemonExecStart`), pushes each socket and
     /// its `(rx_memfd, tx_memfd)` pair into `fds`, and returns the serializable
-    /// [`ConnectionsSnapshot`] together with the [`Held`] rollback guard.
+    /// [`ConnectionsSnapshot`] together with the [`FrozenConnections`] rollback guard.
     ///
     /// Every connection's unconsumed received bytes and unwritten response bytes travel in its
     /// memfds so the checkpoint payload carries none of them.
@@ -941,7 +941,7 @@ impl ConnectionManager {
     pub(crate) async fn checkpoint(
         self: &Arc<Self>,
         fds: &mut service::FdTable,
-    ) -> io::Result<(ConnectionsSnapshot, Held)> {
+    ) -> io::Result<(ConnectionsSnapshot, FrozenConnections)> {
         let stopped: Vec<(ConnId, JoinHandle<Vec<Write>>)> = {
             if self.accept_gate.try_read().is_ok() {
                 return Err(io::Error::other(
@@ -958,7 +958,7 @@ impl ConnectionManager {
                 })
                 .collect()
         };
-        let mut held = Held {
+        let mut held = FrozenConnections {
             manager: Arc::clone(self),
             handover: None,
             unwritten: BTreeMap::new(),
@@ -1032,7 +1032,7 @@ impl ConnectionManager {
         ))
     }
 
-    /// Gives the connections held for an exec back to this image ([`Held`]): starts every
+    /// Gives the connections held for an exec back to this image ([`FrozenConnections`]): starts every
     /// stopped connection's reader and writer again, then reports the handover's failure, whose
     /// writes hand every unwritten byte to the new writers, or, when the machine held no
     /// handover, hands them the writes the stopped writers had not written.

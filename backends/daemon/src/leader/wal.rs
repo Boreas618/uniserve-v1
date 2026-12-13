@@ -7,7 +7,7 @@
 //!
 //! Detached from any worker CUDA context and never persisted to disk, this state survives:
 //! - transparent engine migrations (drains, handoffs, losses, failed transfers),
-//! - daemon in-place `exec` upgrades (carrying [`RecoveryCursor`] inside [`Continuity`]),
+//! - daemon in-place `exec` upgrades (carrying [`RecoveryCursor`] inside [`RequestCheckpoint`]),
 //! - untrusted trial generation/epoch rollbacks (cleanly terminating only streams that already
 //!   emitted untrusted tokens on the rolled-back engine epoch, while leaving unrelated epochs
 //!   and streams with no untrusted emitted tokens uninterrupted), and
@@ -34,7 +34,7 @@ use super::replay_buffer::{ReplayBuffer, TokenRangeSource, WalRowRef};
 use crate::engine::client::{
     EngineClient, EventStream, Landing, StateSeeds, StreamCancelCause, SubmitError,
 };
-use crate::engine::hold::RequestHold;
+use crate::engine::hold::AdmissionGate;
 use crate::node::choices::ChoiceSnapshot;
 
 #[cfg(test)]
@@ -63,7 +63,7 @@ impl TrialScope {
 }
 
 /// Lightweight per-request untrusted-token state embedded inside [`Wal`] and serialized across
-/// daemon `exec` upgrades inside [`Continuity`].
+/// daemon `exec` upgrades inside [`RequestCheckpoint`].
 ///
 /// Tracks only the highest engine epoch that has emitted a token to the consumer stream, whether
 /// any token was emitted while an uncommitted trial was active on an epoch, and any terminal
@@ -89,7 +89,7 @@ pub struct RecoveryCursor {
 #[derive(Clone)]
 pub(crate) struct ActivePlacement {
     /// Hold of the replica currently serving the request.
-    pub(crate) hold: Arc<RequestHold>,
+    pub(crate) hold: Arc<AdmissionGate>,
     /// Scheduler ordinal within that replica's engine (`None` only for an exec-adopted stream
     /// before its next migration).
     pub(crate) scheduler: Option<u32>,
@@ -136,7 +136,7 @@ fn arm_streaming_follow(
     wal_id: RequestId,
     record: &Request,
     stream: &EventStream,
-    source_hold: &RequestHold,
+    source_hold: &AdmissionGate,
     decode: &Next,
     entry: &Arc<Mutex<WalEntry>>,
 ) {
@@ -463,7 +463,7 @@ impl Wal {
     pub(crate) fn is_placed(
         &self,
         wal_id: RequestId,
-        hold: &Arc<RequestHold>,
+        hold: &Arc<AdmissionGate>,
         engine_request: RequestId,
     ) -> bool {
         let Some(entry) = ({
@@ -485,7 +485,7 @@ impl Wal {
     pub(crate) fn stage_decode_if_placed(
         &self,
         wal_id: RequestId,
-        hold: &Arc<RequestHold>,
+        hold: &Arc<AdmissionGate>,
         engine_request: RequestId,
         dest: (u32, u32),
     ) -> bool {
@@ -511,7 +511,7 @@ impl Wal {
     pub(crate) fn revert_staged_decode_if_placed(
         &self,
         wal_id: RequestId,
-        hold: &Arc<RequestHold>,
+        hold: &Arc<AdmissionGate>,
         engine_request: RequestId,
         dest: (u32, u32),
     ) {
@@ -536,7 +536,7 @@ impl Wal {
     pub(crate) fn confirm_transfer_if_placed(
         &self,
         wal_id: RequestId,
-        hold: &Arc<RequestHold>,
+        hold: &Arc<AdmissionGate>,
         engine_request: RequestId,
         transfer: bool,
         decode: Option<(u32, u32)>,
@@ -590,7 +590,7 @@ impl Wal {
     pub(crate) fn is_handoff_in_flight(
         &self,
         wal_id: RequestId,
-        hold: &Arc<RequestHold>,
+        hold: &Arc<AdmissionGate>,
         engine_request: RequestId,
     ) -> bool {
         let state = self.lock();
@@ -830,7 +830,7 @@ pub(crate) trait Router: Send + Sync {
 /// scheduler it names, the replica and the scheduler's index in its engine.
 #[derive(Clone)]
 pub struct Next {
-    pub hold: Arc<RequestHold>,
+    pub hold: Arc<AdmissionGate>,
     pub replica: u32,
     pub scheduler: u32,
 }
@@ -847,7 +847,7 @@ pub struct Target {
 /// Submits the leader's requests, registers them in [`Wal`], and moves token/media requests
 /// transparently across engine boundaries.
 pub struct Migrator {
-    hold: Arc<RequestHold>,
+    hold: Arc<AdmissionGate>,
     /// The deployment's replicas, through whose routing every migrated request's continuation
     /// selects its target replica (`Drain`, `Transfer`, `Loss`, and `Handoff`, [`Router::route`]);
     /// a migrator outlives no deployment it serves.
@@ -868,7 +868,7 @@ impl Migrator {
     /// `max_migrations` migrations caused by losses or failed transfers, and that routes every
     /// migration continuation over the deployment's replicas `routes`.
     pub(crate) fn new(
-        hold: Arc<RequestHold>,
+        hold: Arc<AdmissionGate>,
         max_migrations: u32,
         routes: Option<Weak<dyn Router>>,
     ) -> Self {
@@ -906,7 +906,7 @@ impl Migrator {
     ///
     /// # Errors
     ///
-    /// Fails as `RequestHold::submit` fails.
+    /// Fails as `AdmissionGate::submit` fails.
     pub async fn submit(
         &self,
         mut request: Request,
@@ -1022,7 +1022,7 @@ impl Migrator {
         stream: Option<EventStream>,
         consumed: u64,
         record: Option<Request>,
-        continuity: &Continuity,
+        continuity: &RequestCheckpoint,
     ) -> Result<RequestEvents, SubmitError> {
         let num_computed_tokens = record
             .as_ref()
@@ -1209,7 +1209,7 @@ fn reach_cache(cache: &mut CachePolicy, provenance: Option<CacheResume>, num_com
 #[derive(Clone)]
 struct Migration {
     /// The migratable event as the engine stated it, which a handoff carries
-    /// ([`Continuity::migratable`]).
+    /// ([`RequestCheckpoint::migratable`]).
     event: Event,
     cause: MigrationCause,
     /// The KV a prefill replica lent at a handoff, which the continuation
@@ -1245,7 +1245,7 @@ impl Migration {
 /// migration, consumer progress, migration count, and authoritative [`RecoveryCursor`]. Every
 /// field defaults to what an image that wrote none of them meant.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Continuity {
+pub(crate) struct RequestCheckpoint {
     /// The migratable event the request left its engine with, prost-encoded (`wire::Event`),
     /// while its continuation is not submitted: the next image submits it, and takes no engine
     /// stream over, the engine having ended the request.
@@ -1280,7 +1280,7 @@ pub(crate) struct Continuity {
     pub(crate) recovery: Option<RecoveryCursor>,
 }
 
-impl Continuity {
+impl RequestCheckpoint {
     /// The migration the handoff carries.
     ///
     /// # Errors
@@ -1436,7 +1436,7 @@ pub struct RequestEvents {
     /// The hold of the replica that serves the request now, through which a drain or a failed
     /// transfer continues it; `None` for a request this process took over without its record,
     /// which the engine that serves it admitted.
-    hold: Option<Arc<RequestHold>>,
+    hold: Option<Arc<AdmissionGate>>,
     /// The deployment's replicas, whose routing places a continuation a loss or a handoff moves.
     routes: Option<Weak<dyn Router>>,
     max_migrations: u32,
@@ -2329,7 +2329,7 @@ impl RequestEvents {
             consumed: self.stream.as_ref().map_or(0, EventStream::consumed),
             record,
             ended: false,
-            continuity: Continuity {
+            continuity: RequestCheckpoint {
                 migratable,
                 epoch: self.pending.as_ref().map_or(0, |migration| migration.epoch),
                 scheduled: Some(self.scheduled),

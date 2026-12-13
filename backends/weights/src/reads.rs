@@ -130,7 +130,7 @@ pub(crate) struct Shard<'f> {
 /// One byte range a gather copies: `length` bytes at byte `offset` of shard `shard`, written at
 /// byte `into` of the destination.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Piece {
+pub(crate) struct GatherSegment {
     pub(crate) shard: usize,
     pub(crate) offset: u64,
     pub(crate) length: usize,
@@ -158,7 +158,7 @@ struct Read {
 ///
 /// The first read that fails, naming its shard; a shard shorter than a piece states is a shard
 /// changed after it was opened.
-pub(crate) fn read(shards: &[Shard<'_>], pieces: &[Piece], into: &mut [u8]) -> Result<()> {
+pub(crate) fn read(shards: &[Shard<'_>], pieces: &[GatherSegment], into: &mut [u8]) -> Result<()> {
     if pieces.is_empty() {
         return Ok(());
     }
@@ -172,7 +172,7 @@ pub(crate) fn read(shards: &[Shard<'_>], pieces: &[Piece], into: &mut [u8]) -> R
 
 fn read_with_policy(
     shards: &[Shard<'_>],
-    pieces: &[Piece],
+    pieces: &[GatherSegment],
     into: &mut [u8],
     policy: ReadPolicy,
 ) -> Result<()> {
@@ -279,7 +279,7 @@ fn read_with_policy(
 /// Plans positioned reads under `policy`: coalesces consecutive pieces of one shard across holes
 /// up to `policy.gap` within `policy.coalesced_span` (or `policy.direct_chunk` when contiguous),
 /// and cuts oversized single pieces into `policy.direct_chunk`-byte reads.
-fn plan(pieces: &[Piece], policy: ReadPolicy) -> Vec<Read> {
+fn plan(pieces: &[GatherSegment], policy: ReadPolicy) -> Vec<Read> {
     let direct_chunk = policy.direct_chunk.max(1);
     let coalesced_span = policy.coalesced_span.max(1);
     let mut reads = Vec::new();
@@ -349,7 +349,7 @@ fn plan(pieces: &[Piece], policy: ReadPolicy) -> Vec<Read> {
 /// The bytes of the destination `read` writes: a read without holes lands where its first byte
 /// goes and runs on for its length (a chunk of a long piece lands within that piece), and a read
 /// across holes writes from its first piece's place to its last piece's end.
-fn destination(read: &Read, pieces: &[Piece]) -> Range<usize> {
+fn destination(read: &Read, pieces: &[GatherSegment]) -> Range<usize> {
     let first = pieces[read.pieces.start];
     let from = first.into + (read.offset - first.offset) as usize;
 
@@ -365,7 +365,7 @@ fn destination(read: &Read, pieces: &[Piece]) -> Range<usize> {
 /// cover.
 fn perform(
     shards: &[Shard<'_>],
-    pieces: &[Piece],
+    pieces: &[GatherSegment],
     read: &Read,
     part: &mut [u8],
     at: usize,
@@ -428,12 +428,12 @@ mod tests {
     }
 
     /// The pieces `ranges` of shard 0, concatenated in order.
-    fn pieces(ranges: &[Range<usize>]) -> Vec<Piece> {
+    fn pieces(ranges: &[Range<usize>]) -> Vec<GatherSegment> {
         let mut into = 0;
         ranges
             .iter()
             .map(|range| {
-                let piece = Piece {
+                let piece = GatherSegment {
                     shard: 0,
                     offset: range.start as u64,
                     length: range.len(),
@@ -540,13 +540,13 @@ mod tests {
 
         // Overlapping destination ranges.
         let overlapping = [
-            Piece {
+            GatherSegment {
                 shard: 0,
                 offset: 0,
                 length: 16,
                 into: 0,
             },
-            Piece {
+            GatherSegment {
                 shard: 0,
                 offset: 16,
                 length: 16,
@@ -556,7 +556,7 @@ mod tests {
         assert!(read(&shards, &overlapping, &mut into).is_err());
 
         // Out-of-bounds destination.
-        let oob = [Piece {
+        let oob = [GatherSegment {
             shard: 0,
             offset: 0,
             length: 40,

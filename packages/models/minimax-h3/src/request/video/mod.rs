@@ -100,7 +100,7 @@ pub struct ConditionVision {
 
 /// A video generation request parsed by MiniMax-H3's request processor.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct VideoSpec {
+pub struct VideoConfig {
     pub prompt: String,
     pub negative_prompt: Option<String>,
     pub size: Option<Resolution>,
@@ -113,7 +113,7 @@ pub struct VideoSpec {
     pub extra_params_json: Vec<u8>,
 }
 
-impl VideoSpec {
+impl VideoConfig {
     pub fn extra_params(&self) -> std::result::Result<Map<String, Value>, InputError> {
         if self.extra_params_json.is_empty() {
             return Ok(Map::new());

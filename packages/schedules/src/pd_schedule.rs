@@ -72,7 +72,7 @@ pub const PREFILL_GROUPS: &str = "prefill_groups";
 /// tuning cadence, and initial prefill group share. Load-imbalance thresholds are read from
 /// `scheduler_config` (`hlse::schedule::balance_thresholds`).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Targets {
+pub struct Slo {
     /// The p99 time to first token target.
     pub ttft: Duration,
     /// The p99 time per output token target.
@@ -90,7 +90,7 @@ pub struct Targets {
 
 /// Prompts on the first groups, decodes on the others, tuned by TTFT/TPOT latencies.
 pub struct LatencySplit {
-    targets: Targets,
+    targets: Slo,
     /// The count of prefill groups the deployment pinned, if any.
     pinned: Option<usize>,
     /// How many groups prefill. Soft state: `None` until the first queue of two groups or more,
@@ -110,7 +110,7 @@ impl LatencySplit {
     ///
     /// Panics if `targets.keep` or `targets.initial_prefill_share` is non-finite or outside
     /// `[0.0, 1.0]`.
-    pub fn new(targets: Targets, pinned: Option<usize>) -> Self {
+    pub fn new(targets: Slo, pinned: Option<usize>) -> Self {
         assert!(
             targets.keep.is_finite() && (0.0..=1.0).contains(&targets.keep),
             "LatencySplit targets.keep must be finite and within [0.0, 1.0], got {}",
@@ -193,7 +193,7 @@ impl LatencySplit {
 }
 
 struct LatencyPhasePolicy<'a> {
-    targets: Targets,
+    targets: Slo,
     budget: &'a Budget,
     chunk: NonZeroU32,
     fallback_share: f64,
@@ -341,7 +341,7 @@ impl Schedule for LatencySplit {
 
 /// Registers the schedule with the deployment's targets: `pinned` prefill groups when stated
 /// (a static split), as many as the latencies ask otherwise.
-pub fn register(targets: Targets, pinned: Option<usize>) {
+pub fn register(targets: Slo, pinned: Option<usize>) {
     register::policy::schedule(LatencySplit::new(targets, pinned));
 }
 
@@ -353,7 +353,7 @@ mod tests {
 
     use super::*;
 
-    const TARGETS: Targets = Targets {
+    const TARGETS: Slo = Slo {
         ttft: secs(2),
         tpot: Duration::from_millis(50),
         keep: 0.6,
@@ -1109,7 +1109,7 @@ mod tests {
     fn zero_groups_and_extreme_valid_shares_are_handled_cleanly() {
         let mut base = Base::default();
         let mut zero_share = LatencySplit::new(
-            Targets {
+            Slo {
                 keep: 0.0,
                 initial_prefill_share: 0.0,
                 ..TARGETS
@@ -1123,7 +1123,7 @@ mod tests {
         assert!(base.pick(&mut zero_share, &[], budget(1024, 16)).is_empty());
 
         let full_share = LatencySplit::new(
-            Targets {
+            Slo {
                 keep: 1.0,
                 initial_prefill_share: 1.0,
                 ..TARGETS
@@ -1137,7 +1137,7 @@ mod tests {
     #[should_panic(expected = "targets.keep")]
     fn rejects_nan_keep() {
         let _ = LatencySplit::new(
-            Targets {
+            Slo {
                 keep: f32::NAN,
                 ..TARGETS
             },
@@ -1149,7 +1149,7 @@ mod tests {
     #[should_panic(expected = "targets.keep")]
     fn rejects_out_of_range_keep() {
         let _ = LatencySplit::new(
-            Targets {
+            Slo {
                 keep: 1.1,
                 ..TARGETS
             },
@@ -1161,7 +1161,7 @@ mod tests {
     #[should_panic(expected = "targets.initial_prefill_share")]
     fn rejects_nan_initial_prefill_share() {
         let _ = LatencySplit::new(
-            Targets {
+            Slo {
                 initial_prefill_share: f64::NAN,
                 ..TARGETS
             },
@@ -1173,7 +1173,7 @@ mod tests {
     #[should_panic(expected = "targets.initial_prefill_share")]
     fn rejects_out_of_range_initial_prefill_share() {
         let _ = LatencySplit::new(
-            Targets {
+            Slo {
                 initial_prefill_share: -0.01,
                 ..TARGETS
             },

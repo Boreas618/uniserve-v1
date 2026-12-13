@@ -265,7 +265,7 @@ pub enum UpdateForm {
 
 /// Immutable specification supplied when starting a new update.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UpdateSpec {
+pub struct UpdateConfig {
     pub number: u64,
     pub digest: String,
     pub serving_epoch: u64,
@@ -336,6 +336,11 @@ pub enum EngineReport {
     },
     Shrunk {
         host: String,
+    },
+    /// The engine finished releasing what a committed generation update kept (`update == 0`
+    /// matches any releasing commit).
+    Committed {
+        update: u64,
     },
     Fault(Failure),
     /// The daemon's own account of a rolled-back epoch update's target, which the engine does
@@ -631,8 +636,8 @@ pub enum Input {
         retire: Vec<u64>,
         held: Vec<(u64, u64)>,
     },
-    /// Start a new update (`UpdateSpec`) at monotonic time `now_ns`.
-    Apply { spec: UpdateSpec, now_ns: u64 },
+    /// Start a new update (`UpdateConfig`) at monotonic time `now_ns`.
+    Apply { spec: UpdateConfig, now_ns: u64 },
     /// Process a wake's batch of engine events at `now_ns`.
     Events {
         events: Vec<EngineEvent>,
@@ -726,6 +731,8 @@ pub struct UpdateSnapshot {
     pub switch_began_ns: Option<u64>,
     pub switched_in_ns: Option<u64>,
     pub trial_began_ns: Option<u64>,
+    /// Whether trial observation had begun (`Input::BeginTrial`) for this update.
+    pub trial_observed: bool,
     pub trial_ns: u64,
     pub uncompared: Vec<String>,
     pub claim_failed: Option<String>,
@@ -791,6 +798,13 @@ pub enum Output {
     Program(Program),
     Restart(Restart),
     HoldSanitizer(HoldSanitizer),
+    /// Tell `host` that an abandoned or rolled-back epoch update `update` gave up its target
+    /// `epochs`, emitted once per update per host so Storage Server returns the target's booking.
+    GiveUpEpochs {
+        update: u64,
+        host: String,
+        epochs: Vec<u64>,
+    },
     /// Notify that update `update` entered `stage`.
     StageEntered { update: u64, stage: Stage },
     /// Notify that epoch `epoch`'s record changed to `record` (carrying the reported engine
@@ -838,7 +852,7 @@ pub enum Output {
 
 /// Epoch-specific state of an active update.
 #[derive(Clone, Debug)]
-pub struct EpochTrial {
+pub struct EpochUpdate {
     pub plan: EpochPlan,
     /// The epochs whose storage the update's claims retire: those earlier updates dropped once
     /// their engines were proven ended, and the target's when the update ends without it.
@@ -871,12 +885,14 @@ pub struct EpochTrial {
     /// could not start again (`Updater.tla` `tstaying`): the rollback neither drains nor stops
     /// them, and retires the target epoch only when none is left.
     pub staying: Vec<u64>,
+    /// Whether [`Output::GiveUpEpochs`] has been emitted for this epoch update's targets.
+    pub gave_up_targets: bool,
 }
 
 #[derive(Clone, Debug)]
 pub enum ActiveForm {
     Generation,
-    Epoch(Box<EpochTrial>),
+    Epoch(Box<EpochUpdate>),
     Recovery(Box<Recovery>),
 }
 
@@ -1098,6 +1114,9 @@ pub struct Updater {
     pub(super) next_ticket: Ticket,
     /// The retention of the weights of epochs no replica serves, while one is in flight.
     pub(super) retention: Option<Retention>,
+    /// Engines that received a committed generation update's `Commit` and have not yet reported
+    /// `Committed`, exited, or failed command delivery: `(update_number, [(host, launch)])`.
+    pub(super) releasing_commit: Option<(u64, Vec<(String, u64)>)>,
     /// The responses taken that answered nothing the updater asked for.
     pub(super) refused: u64,
     /// Ghost prefix of `outputs` present before the current `take` step began; every output
@@ -1136,6 +1155,7 @@ impl fmt::Debug for Updater {
             .field("asked", &self.asked)
             .field("next_ticket", &self.next_ticket)
             .field("retention", &self.retention)
+            .field("releasing_commit", &self.releasing_commit)
             .field("refused", &self.refused)
             .finish()
     }

@@ -80,7 +80,7 @@ impl<'s> Running<'s> {
 
 /// Outcome of a [`SchedClass`] choosing a group for a waiting request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Placement {
+pub enum AdmissionDecision {
     /// Defer group selection to the next composed class, or default worst-fit if none decides.
     Defer,
     /// Admit the request onto `group`, reserving `reserved` positions there.
@@ -134,8 +134,8 @@ pub trait SchedClass: hlse::Checkpointable {
         _request: &Request,
         _pending: NonZeroU32,
         _step: &Packing<'_>,
-    ) -> Placement {
-        Placement::Defer
+    ) -> AdmissionDecision {
+        AdmissionDecision::Defer
     }
 
     /// Whether a shortage may evict held shared blocks (after unheld shared blocks) before
@@ -204,9 +204,14 @@ impl<A: SchedClass, B: SchedClass> SchedClass for Compose<A, B> {
         self.1.on_scheduled(request, tokens);
     }
 
-    fn place_group(&self, request: &Request, pending: NonZeroU32, step: &Packing<'_>) -> Placement {
+    fn place_group(
+        &self,
+        request: &Request,
+        pending: NonZeroU32,
+        step: &Packing<'_>,
+    ) -> AdmissionDecision {
         match self.0.place_group(request, pending, step) {
-            Placement::Defer => self.1.place_group(request, pending, step),
+            AdmissionDecision::Defer => self.1.place_group(request, pending, step),
             decided => decided,
         }
     }
@@ -327,9 +332,9 @@ pub fn pick_class<'s, C: SchedClass>(
             break;
         }
         let (group, reserved) = match class.place_group(&request, pending, &step) {
-            Placement::Admit { group, reserved } => (group, reserved),
-            Placement::NoRoom => break,
-            Placement::Defer => {
+            AdmissionDecision::Admit { group, reserved } => (group, reserved),
+            AdmissionDecision::NoRoom => break,
+            AdmissionDecision::Defer => {
                 let Some(group) = step.worst_fit(0..step.groups().len(), pending.get()) else {
                     break;
                 };
@@ -490,7 +495,7 @@ mod tests {
         // Stateless composition produces empty state.
         assert!(Reclaim.compose(ShortestFirst).save().is_empty());
 
-        // Stateful composition (Deadline<Arrival> delegates to Arrival) preserves child state.
+        // Stateful composition (Deadline<Fcfs> delegates to Fcfs) preserves child state.
         let mut base = Base::default();
         base.options_mut().chunked_prefill_size = 256;
         base.record(

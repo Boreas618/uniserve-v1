@@ -520,8 +520,16 @@ fn pool(model: &Model, arena: u64) -> BufferPool {
     // states them, from the lowest number of a pool that holds none: the arena's is 0, the slot
     // rows' 1. Neither region states units of its own, so the admission grants them no quota;
     // the arena's space gets its bytes, and the slot rows' space its rows past the reserved one.
-    pool.grant(0, 0, arena);
-    pool.grant(1, 1, u64::from(ROWS));
+    pool.take(Input::Grant {
+        space: 0,
+        offset: 0,
+        bytes: arena,
+    });
+    pool.take(Input::Grant {
+        space: 1,
+        offset: 1,
+        bytes: u64::from(ROWS),
+    });
     pool
 }
 

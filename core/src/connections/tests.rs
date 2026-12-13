@@ -59,12 +59,12 @@ fn a_dial_settles_by_its_connection_or_its_failure_before_an_exec() {
     });
     assert_eq!(
         drain(&mut machine),
-        vec![Output::Fault(ConnectionFault::IntakeStopped)]
+        vec![Output::Fault(ConnectionError::IntakeStopped)]
     );
     machine.take(Input::DaemonExecStart);
     assert_eq!(
         drain(&mut machine),
-        vec![Output::Fault(ConnectionFault::IntakeOpen)]
+        vec![Output::Fault(ConnectionError::IntakeOpen)]
     );
 
     machine.take(otlp.established(1));
@@ -79,7 +79,7 @@ fn a_dial_settles_by_its_connection_or_its_failure_before_an_exec() {
     machine.take(recorded::dial_failed("127.0.0.1:5557".to_owned()));
     assert_eq!(
         drain(&mut machine),
-        vec![Output::Fault(ConnectionFault::NoDial)]
+        vec![Output::Fault(ConnectionError::NoDial)]
     );
 
     machine.take(Input::DaemonExecStart);
@@ -118,7 +118,7 @@ fn an_exec_that_does_not_happen_gives_the_machine_back() {
     });
     assert_eq!(
         drain(&mut machine),
-        vec![Output::Fault(ConnectionFault::ExecInProgress)]
+        vec![Output::Fault(ConnectionError::ExecInProgress)]
     );
 
     machine.take(handover.failed());
@@ -145,7 +145,7 @@ fn an_exec_that_does_not_happen_gives_the_machine_back() {
     machine.take(Input::Take { listener: 1 });
     assert_eq!(
         drain(&mut machine),
-        vec![Output::Fault(ConnectionFault::IntakeStopped)]
+        vec![Output::Fault(ConnectionError::IntakeStopped)]
     );
     machine.take(Input::ResumeIntake);
     machine.take(Input::Take { listener: 1 });
@@ -156,7 +156,7 @@ fn an_exec_that_does_not_happen_gives_the_machine_back() {
     machine.take(recorded::exec_cancel(1));
     assert_eq!(
         drain(&mut machine),
-        vec![Output::Fault(ConnectionFault::NotExecing)]
+        vec![Output::Fault(ConnectionError::NotExecing)]
     );
     assert_eq!(machine.refusals(), refused + 1);
     assert!(machine.invariants_hold());
@@ -226,7 +226,7 @@ fn restore_reproduces_the_handed_over_machine() {
         drain(&mut resumed),
         vec![
             recorded::grant(1),
-            Output::Fault(ConnectionFault::ConnectionAlreadyUsed(3)),
+            Output::Fault(ConnectionError::ConnectionAlreadyUsed(3)),
         ]
     );
 }
@@ -378,7 +378,7 @@ fn c5_small_reads_hand_each_byte_once() {
         });
         assert_eq!(
             drain(&mut machine),
-            vec![Output::Fault(ConnectionFault::EmptyAccept(4))]
+            vec![Output::Fault(ConnectionError::EmptyAccept(4))]
         );
     }
 
@@ -530,7 +530,7 @@ fn c3_daemon_exec_preserves_listeners_connections_and_buffers() {
     });
     assert_eq!(
         drain(&mut machine),
-        vec![Output::Fault(ConnectionFault::ExecInProgress)]
+        vec![Output::Fault(ConnectionError::ExecInProgress)]
     );
     assert_eq!(machine.rx_buf(42), b"POST /v1/chat/completions");
 
@@ -593,7 +593,7 @@ fn c3_engine_loss_preserves_bytes_and_rejects_stale_generation() {
     machine.take(recorded::commit(9, 0, 3));
     assert_eq!(
         drain(&mut machine),
-        vec![Output::Fault(ConnectionFault::EngineNotAlive)]
+        vec![Output::Fault(ConnectionError::EngineNotAlive)]
     );
 
     // Engine restarts at generation 1.
@@ -623,12 +623,12 @@ fn c3_engine_loss_preserves_bytes_and_rejects_stale_generation() {
     assert_eq!(
         drain(&mut machine),
         vec![
-            Output::Fault(ConnectionFault::StaleGeneration {
+            Output::Fault(ConnectionError::StaleGeneration {
                 connection: 9,
                 expected: 1,
                 found: 0,
             }),
-            Output::Fault(ConnectionFault::StaleGeneration {
+            Output::Fault(ConnectionError::StaleGeneration {
                 connection: 9,
                 expected: 1,
                 found: 0,
@@ -857,7 +857,7 @@ fn c1_c2_c3_properties_and_deterministic_replay() {
 
 /// Opening, transferring data, and closing many connections drains runtime `rx_buf`/`tx_buf` on
 /// commit/write, evicts closed connections so live state stays O(live connections), coalesces
-/// closed IDs into bounded ranges, rejects reuse of closed IDs, and keeps `HandoffSnapshot`
+/// closed IDs into bounded ranges, rejects reuse of closed IDs, and keeps `ConnectionsCheckpoint`
 /// bounded to live state.
 #[test]
 fn bounded_memory_drains_buffers_and_evicts_closed_connections() {
@@ -974,7 +974,7 @@ fn bounded_memory_drains_buffers_and_evicts_closed_connections() {
             drain(&mut machine),
             vec![
                 recorded::grant(1),
-                Output::Fault(ConnectionFault::ConnectionAlreadyUsed(cid)),
+                Output::Fault(ConnectionError::ConnectionAlreadyUsed(cid)),
             ]
         );
     }
@@ -1050,7 +1050,7 @@ fn write_wrote_panics_when_count_exceeds_remaining() {
 
 #[test]
 fn restore_rejects_malformed_closed_ranges_fail_closed() {
-    let snap = HandoffSnapshot {
+    let snap = ConnectionsCheckpoint {
         listeners: vec![1],
         connections: BTreeMap::new(),
         closed: vec![(5, 3)],
@@ -1061,13 +1061,13 @@ fn restore_rejects_malformed_closed_ranges_fail_closed() {
     };
     assert!(matches!(
         Connections::restore(snap),
-        Err(ConnectionFault::CorruptSnapshot(_))
+        Err(ConnectionError::CorruptSnapshot(_))
     ));
 }
 
 #[test]
 fn restore_rejects_live_connection_overlapping_closed_range() {
-    let snap = HandoffSnapshot {
+    let snap = ConnectionsCheckpoint {
         listeners: vec![1],
         connections: BTreeMap::from([(
             3,
@@ -1087,13 +1087,13 @@ fn restore_rejects_live_connection_overlapping_closed_range() {
     };
     assert!(matches!(
         Connections::restore(snap),
-        Err(ConnectionFault::CorruptSnapshot(_))
+        Err(ConnectionError::CorruptSnapshot(_))
     ));
 }
 
 #[test]
 fn restore_rejects_non_open_record_and_offset_overflow() {
-    let non_open = HandoffSnapshot {
+    let non_open = ConnectionsCheckpoint {
         listeners: vec![1],
         connections: BTreeMap::from([(
             1,
@@ -1113,10 +1113,10 @@ fn restore_rejects_non_open_record_and_offset_overflow() {
     };
     assert!(matches!(
         Connections::restore(non_open),
-        Err(ConnectionFault::CorruptSnapshot(_))
+        Err(ConnectionError::CorruptSnapshot(_))
     ));
 
-    let overflow = HandoffSnapshot {
+    let overflow = ConnectionsCheckpoint {
         listeners: vec![1],
         connections: BTreeMap::from([(
             1,
@@ -1136,7 +1136,7 @@ fn restore_rejects_non_open_record_and_offset_overflow() {
     };
     assert!(matches!(
         Connections::restore(overflow),
-        Err(ConnectionFault::CorruptSnapshot(_))
+        Err(ConnectionError::CorruptSnapshot(_))
     ));
 }
 
@@ -1146,14 +1146,14 @@ fn snapshot_fails_closed_when_not_execing_or_mismatched_exec_count() {
     // Not execing even at exec_count == 0 must fail closed.
     assert_eq!(
         machine.snapshot(&recorded::handover_permit(0)),
-        Err(ConnectionFault::NotExecing)
+        Err(ConnectionError::NotExecing)
     );
 
     let handover = hand_over(&mut machine);
     // Mismatched exec_count while execing must fail closed.
     assert_eq!(
         machine.snapshot(&recorded::handover_permit(99)),
-        Err(ConnectionFault::NotExecing)
+        Err(ConnectionError::NotExecing)
     );
     assert!(machine.snapshot(&handover).is_ok());
 
@@ -1162,7 +1162,7 @@ fn snapshot_fails_closed_when_not_execing_or_mismatched_exec_count() {
     // Stale permit after cancel must fail closed.
     assert_eq!(
         machine.snapshot(&recorded::handover_permit(1)),
-        Err(ConnectionFault::NotExecing)
+        Err(ConnectionError::NotExecing)
     );
 }
 
@@ -1186,7 +1186,7 @@ fn daemon_exec_rejects_in_flight_accept_and_blocks_accept_while_execing() {
     machine.take(Input::DaemonExecStart);
     assert_eq!(
         drain(&mut machine),
-        vec![Output::Fault(ConnectionFault::AcceptAlreadyInFlight(7))]
+        vec![Output::Fault(ConnectionError::AcceptAlreadyInFlight(7))]
     );
     assert!(!machine.execing());
 
@@ -1210,12 +1210,12 @@ fn daemon_exec_rejects_in_flight_accept_and_blocks_accept_while_execing() {
     });
     assert_eq!(
         drain(&mut machine),
-        vec![Output::Fault(ConnectionFault::ExecInProgress)]
+        vec![Output::Fault(ConnectionError::ExecInProgress)]
     );
     machine.take(recorded::need_more(7, 0));
     assert_eq!(
         drain(&mut machine),
-        vec![Output::Fault(ConnectionFault::ExecInProgress)]
+        vec![Output::Fault(ConnectionError::ExecInProgress)]
     );
 
     // Snapshot -> restore reproduces the exact post-DaemonExecStart state.

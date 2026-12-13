@@ -435,18 +435,8 @@ pub(super) fn retain_sources(
         retained.extend(got.iter().copied());
         // Every source is a read-only tensor the server retains there: one the get does not
         // find is no source, which the manifest named from the host's listing.
-        let lacking: Vec<String> = keys
-            .iter()
-            .filter(|key| !got.contains(key))
-            .map(Key::hex)
-            .collect();
-        if !lacking.is_empty() {
-            return Err(Error::Invalid(format!(
-                "{} of the {} sources at {at:?} are not retained there: {}",
-                lacking.len(),
-                keys.len(),
-                lacking.join(", ")
-            )));
+        if let Some(message) = format_missing_sources(*at, keys, &got) {
+            return Err(Error::Invalid(message));
         }
         if let Location::Device { gpu } = *at {
             let base_idx = batch.storages.len();
@@ -465,4 +455,30 @@ pub(super) fn retain_sources(
         }
     }
     Ok(batch)
+}
+
+/// Formats an O(1)-bounded error naming how many required derivation sources at `at` were not
+/// retained by the Storage Server and identifying the first missing key. Keeping the returned
+/// error independent of the total key count ensures the failure always fits in one daemon control
+/// frame even when an entire epoch's weight manifest is missing.
+pub(super) fn format_missing_sources(
+    at: Location,
+    keys: &BTreeSet<Key>,
+    got: &BTreeSet<Key>,
+) -> Option<String> {
+    let mut missing = keys.iter().filter(|key| !got.contains(key));
+    let first = missing.next()?;
+    let lacking_count = 1 + missing.count();
+    tracing::warn!(
+        at = ?at,
+        lacking = lacking_count,
+        total = keys.len(),
+        first = %first.hex(),
+        "weight derivation sources are not retained at location"
+    );
+    Some(format!(
+        "{lacking_count} of the {} sources at {at:?} are not retained there; first missing is {}",
+        keys.len(),
+        first.hex()
+    ))
 }

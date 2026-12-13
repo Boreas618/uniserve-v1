@@ -695,7 +695,7 @@ impl Ergo {
                 parameters: batch.sampling,
                 draws: batch.draws,
             },
-            &dspark::Target {
+            &dspark::TargetModules {
                 embedding: &self.embed_tokens,
                 head: &self.lm_head,
             },

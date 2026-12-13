@@ -69,8 +69,8 @@ fn processor(tasks: &[VideoTask], max_seconds: f64) -> Result<H3Processor, Strin
     ))
 }
 
-fn spec(size: Option<(u32, u32)>, length: Option<Length>) -> VideoSpec {
-    VideoSpec {
+fn spec(size: Option<(u32, u32)>, length: Option<Length>) -> VideoConfig {
+    VideoConfig {
         prompt: "a river".to_owned(),
         negative_prompt: None,
         size: size.map(|(width, height)| Resolution { width, height }),
@@ -198,10 +198,10 @@ fn a_deployment_that_names_no_size_serves_the_default_sizes() {
         },
     );
     let sizes = |sizes: Vec<(u32, u32)>| -> Vec<String> {
-        let served = Served {
+        let served = ProcessorLimits {
             sizes,
             blocks: placed(),
-            ..Served::default()
+            ..ProcessorLimits::default()
         };
         let stated = Processor::capabilities(&processor, &served).unwrap();
         let stated: Value = serde_json::from_slice(&stated).unwrap();
@@ -219,10 +219,10 @@ fn a_deployment_that_names_no_size_serves_the_default_sizes() {
 fn a_deployment_serves_the_tasks_of_the_networks_it_places() {
     let processor = processor(&VideoTask::ALL, 5.0).unwrap();
     let tasks = |blocks: &[&str]| -> Vec<String> {
-        let served = Served {
+        let served = ProcessorLimits {
             sizes: vec![(1344, 768)],
             blocks: blocks.iter().map(|block| (*block).to_owned()).collect(),
-            ..Served::default()
+            ..ProcessorLimits::default()
         };
         let stated = Processor::capabilities(&processor, &served).unwrap();
         let stated: Value = serde_json::from_slice(&stated).unwrap();
@@ -261,13 +261,13 @@ fn a_deployment_serves_the_tasks_of_the_networks_it_places() {
 fn the_deployment_s_processor_options_size_its_references() {
     let mut processor = processor(&[VideoTask::ReferenceToVideoAudio], 5.0).unwrap();
     processor.denoiser.references = REFERENCE_LIMITS;
-    let served = |options: Value| Served {
+    let served = |options: Value| ProcessorLimits {
         sizes: vec![(1344, 768)],
         max_seconds: Some(5.0),
         max_condition_rows: Some(1 << 20),
         blocks: placed(),
         options: serde_json::to_vec(&options).unwrap(),
-        ..Served::default()
+        ..ProcessorLimits::default()
     };
     let mut request = spec(Some((1344, 768)), Some(Length::Seconds(5.0)));
     request.references.push(Reference {
@@ -341,13 +341,13 @@ fn condition_rows_climb_eight_rungs_of_whole_tiles() {
 fn the_profile_computes_every_condition_rung() {
     let mut processor = processor(&[VideoTask::ReferenceToVideoAudio], 5.0).unwrap();
     processor.denoiser.references = REFERENCE_LIMITS;
-    let served = Served {
+    let served = ProcessorLimits {
         sizes: vec![(1344, 768)],
         max_seconds: Some(5.0),
         text_capacities: vec![1 << 20],
         max_condition_rows: Some(16384),
         blocks: placed(),
-        ..Served::default()
+        ..ProcessorLimits::default()
     };
     let deployed = processor.deployed(&served).unwrap();
     let rungs = deployed.denoiser.condition_packing.rungs();
@@ -397,13 +397,13 @@ fn a_prompt_beyond_the_longest_prompt_capacity_is_refused() {
     let mut processor = processor(&[VideoTask::ReferenceToVideoAudio], 5.0).unwrap();
     processor.denoiser.references = REFERENCE_LIMITS;
     let deployed = |capacity: u32| {
-        let served = Served {
+        let served = ProcessorLimits {
             sizes: vec![(1344, 768)],
             max_seconds: Some(5.0),
             text_capacities: vec![capacity],
             max_condition_rows: Some(1 << 20),
             blocks: placed(),
-            ..Served::default()
+            ..ProcessorLimits::default()
         };
         processor.deployed(&served).unwrap()
     };
@@ -448,13 +448,13 @@ fn a_prompt_beyond_the_longest_prompt_capacity_is_refused() {
 fn the_dummy_inputs_fit_the_longest_prompt_capacity() {
     let mut processor = processor(&[VideoTask::ReferenceToVideoAudio], 5.0).unwrap();
     processor.denoiser.references = REFERENCE_LIMITS;
-    let served = |capacity: u32| Served {
+    let served = |capacity: u32| ProcessorLimits {
         sizes: vec![(1344, 768)],
         max_seconds: Some(5.0),
         text_capacities: vec![capacity],
         max_condition_rows: Some(1 << 20),
         blocks: placed(),
-        ..Served::default()
+        ..ProcessorLimits::default()
     };
     let longest = |capacity: u32| {
         processor
@@ -482,13 +482,13 @@ fn the_dummy_inputs_fit_the_longest_prompt_capacity() {
 fn the_dummy_inputs_are_each_tasks_request_at_every_admitted_length() {
     let mut processor = processor(&VideoTask::ALL, 5.0).unwrap();
     processor.denoiser.references = REFERENCE_LIMITS;
-    let served = Served {
+    let served = ProcessorLimits {
         sizes: vec![(1344, 768), (768, 1344)],
         max_seconds: Some(5.0),
         text_capacities: vec![4096],
         max_condition_rows: Some(1 << 20),
         blocks: placed(),
-        ..Served::default()
+        ..ProcessorLimits::default()
     };
     let deployed = processor.deployed(&served).unwrap();
     let inputs = deployed.dummy_inputs(&CharacterTokenizer);
@@ -540,13 +540,13 @@ fn the_dummy_inputs_are_each_tasks_request_at_every_admitted_length() {
 fn the_profile_records_each_kinds_largest_single_condition() {
     let mut processor = processor(&[VideoTask::ReferenceToVideoAudio], 5.0).unwrap();
     processor.denoiser.references = REFERENCE_LIMITS;
-    let served = Served {
+    let served = ProcessorLimits {
         sizes: vec![(1344, 768)],
         max_seconds: Some(5.0),
         text_capacities: vec![1 << 20],
         max_condition_rows: Some(1 << 22),
         blocks: placed(),
-        ..Served::default()
+        ..ProcessorLimits::default()
     };
     let deployed = processor.deployed(&served).unwrap();
     let records = deployed.dummy_records(&CharacterTokenizer, &served);
@@ -583,11 +583,11 @@ fn the_profile_records_each_kinds_largest_single_condition() {
 fn a_deployment_beyond_the_models_duration_is_refused() {
     let processor = processor(&[VideoTask::TextToVideoAudio], MAX_SECONDS).unwrap();
     let binds = |max_seconds: f64| {
-        let served = Served {
+        let served = ProcessorLimits {
             sizes: vec![(1344, 768)],
             max_seconds: Some(max_seconds),
             blocks: placed(),
-            ..Served::default()
+            ..ProcessorLimits::default()
         };
         processor.deployed(&served).is_ok()
     };
@@ -762,8 +762,8 @@ impl hlse::objects::Media for Probe {
 fn lowered(
     tasks: &[VideoTask],
     video: &Video,
-    served: &Served,
-) -> std::result::Result<hlse::request::Media, Refusal> {
+    served: &ProcessorLimits,
+) -> std::result::Result<hlse::request::Media, RenderError> {
     let processor = processor(tasks, 15.0).unwrap();
     let (_, result) =
         hlse::base::test_objects::scope(Box::new(Services), || processor.process(video, served));
@@ -781,11 +781,11 @@ fn a_text_request_lowers_into_its_typed_record() {
         seed: 7,
         ..Video::default()
     };
-    let served = Served {
+    let served = ProcessorLimits {
         sizes: vec![(1344, 768)],
         text_capacities: vec![4, 1024, 4096],
         blocks: placed(),
-        ..Served::default()
+        ..ProcessorLimits::default()
     };
     let media = lowered(&[VideoTask::TextToVideoAudio], &video, &served).unwrap();
 
@@ -822,10 +822,10 @@ fn a_keyframe_lowers_into_a_decoded_and_presented_condition() {
         }],
         ..Video::default()
     };
-    let served = Served {
+    let served = ProcessorLimits {
         sizes: vec![(1344, 768)],
         blocks: placed(),
-        ..Served::default()
+        ..ProcessorLimits::default()
     };
     let media = lowered(&[VideoTask::FirstLastToVideoAudio], &video, &served).unwrap();
 
@@ -865,10 +865,10 @@ fn a_request_the_deployment_does_not_serve_names_its_parameter() {
         seconds: Some(5.0),
         ..Video::default()
     };
-    let served = Served {
+    let served = ProcessorLimits {
         sizes: vec![(1344, 768)],
         blocks: placed(),
-        ..Served::default()
+        ..ProcessorLimits::default()
     };
     let refusal = lowered(&[VideoTask::TextToVideoAudio], &video, &served).unwrap_err();
     assert_eq!(refusal.param.as_deref(), Some("size"));
