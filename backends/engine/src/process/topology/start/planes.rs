@@ -231,6 +231,12 @@ impl ExecutionPlane {
 }
 
 impl StorageTeardown {
+    /// Aborts every bound rank's `StorageClient` transport so background jobs parked on Storage
+    /// Server allocations unwind before [`Self::finish`] asserts unique ownership of `binding`.
+    pub(crate) fn abort_rank_storage(&self) {
+        self.binding.abort_rank_storage();
+    }
+
     /// Releases weight bindings, flushes or discards deferred CUDA unmaps, closes the Storage
     /// Server session, and resets primary contexts on standalone (non-hosted) engines.
     pub(crate) fn finish(

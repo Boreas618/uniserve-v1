@@ -503,11 +503,16 @@ impl Engine {
     /// The first failure: a scheduler or a worker thread that panicked, a leaked worker strong
     /// reference, the session's end, or a context's reset. Every step runs whatever an earlier one
     /// returned.
-    pub fn close(
+    /// Executes Steps 0–7 of engine shutdown (clearing serving route, closing sanitizers,
+    /// schedulers, counters, peer links, local workers, and GPU markers) and returns
+    /// `(compute_result, EngineTeardown)` so the caller can quiesce any remaining background job
+    /// threads holding `Arc<WeightBinding>` before Steps 8–9 release storage and close the
+    /// session.
+    pub(crate) fn close_compute(
         self,
         background: &Background,
         mut forward: impl FnMut(usize, Output),
-    ) -> Result<()> {
+    ) -> (Result<()>, EngineTeardown) {
         let Self {
             schedulers,
             execution,
@@ -573,9 +578,55 @@ impl Engine {
         // 7. Release GPU marker buffers/images once workers dropped their graphs and stream guards.
         drop(markers);
 
+        (
+            result,
+            EngineTeardown {
+                storage: storage_teardown,
+                streams_released,
+                peer_hosts,
+                upstream,
+            },
+        )
+    }
+
+    pub fn close(self, background: &Background, forward: impl FnMut(usize, Output)) -> Result<()> {
+        let (compute, teardown) = self.close_compute(background, forward);
+        teardown.abort_rank_storage();
+        compute.and(teardown.finish(background))
+    }
+}
+
+/// Storage-session and peer-upstream finalizer returned by [`Engine::close_compute`], allowing
+/// [`crate::process::control::EpochLoop::end`] to quiesce and join all background job threads
+/// holding `Arc<WeightBinding>` strictly before [`StorageTeardown::finish`] releases bindings,
+/// flushes deferred CUDA unmaps, closes the Storage Server session, and announces `Stopped`.
+pub(crate) struct EngineTeardown {
+    storage: planes::StorageTeardown,
+    streams_released: bool,
+    peer_hosts: Option<StorageClient>,
+    upstream: Option<crate::executor::upstream::Upstream>,
+}
+
+impl EngineTeardown {
+    /// Aborts every bound rank's worker `StorageClient` transport so background jobs parked on
+    /// Storage Server allocation RPCs unwind immediately before joining.
+    pub(crate) fn abort_rank_storage(&self) {
+        self.storage.abort_rank_storage();
+    }
+
+    /// Executes Steps 8–9 of engine teardown: releases weight bindings, flushes or discards
+    /// deferred CUDA unmaps, closes the Storage Server session, resets standalone primary
+    /// contexts, and drops the peer upstream link last.
+    pub(crate) fn finish(self, background: &Background) -> Result<()> {
+        let Self {
+            storage,
+            streams_released,
+            peer_hosts,
+            upstream,
+        } = self;
         // 8. Release weight bindings, flush/discard deferred unmaps, close Storage Server session,
         //    and reset CUDA primary contexts on standalone engines.
-        result = result.and(storage_teardown.finish(background, streams_released, peer_hosts));
+        let result = storage.finish(background, streams_released, peer_hosts);
 
         // 9. Peer's last step: closing the upstream connection signals close completion to the
         //    scheduler node.

@@ -315,6 +315,18 @@ impl FullDuplex {
         self.shared.events.stop();
     }
 
+    /// Aborts the transport immediately on epoch shutdown: fails all pending RPCs and task waits
+    /// with `Interrupted`, closes the event queue, and issues `shutdown(SHUT_RDWR)` on the socket
+    /// descriptor so the Storage Server immediately cancels any parked allocation/reclaim
+    /// requests for this client instead of holding engine background threads until revocation.
+    pub(super) fn abort(&self) {
+        self.shared.fail_all(TerminalError::Io(
+            IoErrorKind::Interrupted,
+            "the epoch shut down".to_owned(),
+        ));
+        let _ = rustix::net::shutdown(&self.close_fd, rustix::net::Shutdown::Both);
+    }
+
     pub(super) fn reserve(
         &self,
         gpu: [u8; 16],

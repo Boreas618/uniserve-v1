@@ -673,6 +673,14 @@ impl WeightBinding {
             .any(|rank| rank.client.runtime().is_some())
     }
 
+    /// Aborts every bound rank's worker `StorageClient` transport so background jobs parked on
+    /// Storage Server allocation RPCs unwind immediately before teardown drops this binding.
+    pub(crate) fn abort_rank_storage(&self) {
+        for rank in &self.ranks {
+            rank.client.abort_transport();
+        }
+    }
+
     /// The weight binding over `ranks`, which serve `target`, and the ranks of the peers behind
     /// `remotes`, the links to the epoch's other main processes with the worker groups each holds
     /// ranks of, in the order of their first ranks.
