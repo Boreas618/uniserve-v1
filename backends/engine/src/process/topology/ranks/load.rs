@@ -1596,7 +1596,7 @@ fn load_rank(
     let has_symmetric = groups_guard
         .group
         .as_ref()
-        .is_some_and(|g| g.communicator().symmetric().is_some());
+        .is_some_and(|g| g.symmetric().is_some());
     let images = model_runner.image_rows(meta.as_ref());
 
     // When a peer rank already ran the identical profile pass for this symmetric TP group with the
@@ -1870,7 +1870,7 @@ fn load_rank(
     let materialize_pending =
         |label: &str, group: Option<&Arc<ops::Group>>, members: Option<&[usize]>| -> Result<()> {
             if let (Some(group), Some(members)) = (group, members)
-                && let Some(heap) = group.communicator().symmetric()
+                && let Some(heap) = group.symmetric()
                 && heap.is_fabric_pending()
             {
                 let demand = symmetric_demands.get(&heap.team_id()).copied().unwrap_or(0);
@@ -1925,7 +1925,7 @@ fn load_rank(
         let group_digest = groups_guard
             .group
             .as_ref()
-            .and_then(|g| g.communicator().symmetric())
+            .and_then(|g| g.symmetric())
             .and_then(|heap| heap.layout_digest());
         check_fabric_layout_digests(&host, "worker group", group_idx, group_digest)
             .context("verifying cross-host fabric symmetric buffer layout")?;
@@ -1941,7 +1941,7 @@ fn load_rank(
             let digest = check
                 .axis_slot
                 .and_then(|slot| groups_guard.block_axes.get(slot))
-                .and_then(|(_, _, g)| g.communicator().symmetric())
+                .and_then(|(_, _, g)| g.symmetric())
                 .and_then(|heap| heap.layout_digest());
             check_fabric_layout_digests(&host, &check.label, check.index, digest).with_context(
                 || {
@@ -2681,8 +2681,7 @@ fn plan_load(
     .filter(|bucket| !selected.contains(bucket))
     .collect();
     let (rank, ranks) = group.map_or((model_runner.rank() as usize, 1), |group| {
-        let comm = group.communicator();
-        (comm.rank().max(0) as usize, comm.size().max(1) as usize)
+        (group.rank().max(0) as usize, group.size().max(1) as usize)
     });
     let buckets = crate::runner::buckets::rank_sharded_order(&selected, rank, ranks);
     let walked: Vec<_> = buckets

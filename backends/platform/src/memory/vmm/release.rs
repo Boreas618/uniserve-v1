@@ -165,10 +165,10 @@ fn release_handles_on_reclaimer(
     }
     let driver = driver()?;
     release_handles_with(raw_handles, reservations, |raw| {
-        let _gate = crate::driver_gate::enter_driver_op(reclaim, "cuMemRelease");
+        let gate = crate::driver_gate::enter_driver_op(reclaim, "cuMemRelease");
         // SAFETY: caller detached the sole remaining handle reference after all
         // virtual mappings were unmapped.
-        driver.check(unsafe { driver.mem_release(raw) }, "cuMemRelease")
+        driver.check(unsafe { driver.mem_release(&gate, raw) }, "cuMemRelease")
     })
 }
 
