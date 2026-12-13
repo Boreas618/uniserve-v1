@@ -360,7 +360,12 @@ impl BoundRank {
 
 /// What a control operation computes on one rank: called on the rank's worker thread with its
 /// runners, once the device has passed everything they issued.
-type Work<T> = Box<dyn FnOnce(&Background, &mut [Box<dyn Runner>]) -> Result<T> + Send>;
+type HostWork<T> = Box<dyn FnOnce(&mut [Box<dyn Runner>]) -> Result<T> + Send>;
+type FencedWork<T> =
+    Box<dyn FnOnce(platform::Event<platform::Pending>, &mut [Box<dyn Runner>]) -> Result<T> + Send>;
+type QuiescedWork<T> = Box<
+    dyn FnOnce(&Background, Option<&platform::Quiet>, &mut [Box<dyn Runner>]) -> Result<T> + Send,
+>;
 
 /// What a segment decision reads of one rank whose KV planes are split: its GPU's identity, its
 /// device's room, its segment table, and the device bytes one unit of its planes takes, which a
@@ -673,6 +678,14 @@ impl WeightBinding {
             .any(|rank| rank.client.runtime().is_some())
     }
 
+    /// Aborts every bound rank's worker `StorageClient` transport so background jobs parked on
+    /// Storage Server allocation RPCs unwind immediately before teardown drops this binding.
+    pub(crate) fn abort_rank_storage(&self) {
+        for rank in &self.ranks {
+            rank.client.abort_transport();
+        }
+    }
+
     /// The weight binding over `ranks`, which serve `target`, and the ranks of the peers behind
     /// `remotes`, the links to the epoch's other main processes with the worker groups each holds
     /// ranks of, in the order of their first ranks.
@@ -722,33 +735,19 @@ impl WeightBinding {
         self.ledger.kv_gauge(index)
     }
 
-    /// Runs the operation `work` makes for each rank, given its index, as a control operation
-    /// named `label` on the rank's worker, and returns each rank's value in rank order.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::each_of`].
-    fn each<T: Send + 'static>(
-        &self,
-        label: &str,
-        work: impl Fn(usize, &BoundRank) -> Work<T>,
-    ) -> Result<Vec<T>> {
-        self.each_of(None, label, work)
-    }
-
-    /// Runs the operation `work` makes for each rank of the worker groups `groups` (every rank
-    /// for `None`), given its index among all ranks, as a control operation named `label` on the
-    /// rank's worker, and returns each such rank's value in rank order.
-    ///
-    /// # Errors
-    ///
-    /// The first rank's failure, once every rank's operation has ended: a rank whose worker
-    /// closed, an operation that failed, or a worker that closed before it ran the operation.
-    fn each_of<T: Send + 'static>(
+    /// Submits a per-rank worker control job across every rank of `groups` (or every rank for
+    /// `None`) before waiting on any rank, returning each rank's value in rank order once every
+    /// rank's job has ended.
+    fn collect_ranks<T: Send + 'static>(
         &self,
         groups: Option<&[GroupId]>,
-        label: &str,
-        work: impl Fn(usize, &BoundRank) -> Work<T>,
+        submit: impl Fn(
+            usize,
+            &BoundRank,
+        ) -> (
+            Result<crate::worker::completion::Submission>,
+            crossbeam_channel::Receiver<T>,
+        ),
     ) -> Result<Vec<T>> {
         // Every rank's operation is passed on before any is waited for.
         let mut submitted = Vec::with_capacity(self.ranks.len());
@@ -758,22 +757,7 @@ impl WeightBinding {
             {
                 continue;
             }
-            let work = work(index, rank);
-            let (value, produced) = crossbeam_channel::bounded(1);
-
-            let submission = rank.worker().and_then(|worker| {
-                worker.control(
-                    format!("{label} on rank {}", rank.rank),
-                    Box::new(
-                        move |background: &Background, runners: &mut [Box<dyn Runner>]| {
-                            // A weight binding that stopped waiting has nothing to be told.
-                            let _ = value.send(work(background, runners)?);
-                            Ok(())
-                        },
-                    ),
-                )
-            });
-            submitted.push((submission, produced));
+            submitted.push(submit(index, rank));
         }
 
         // A failure is reported once every operation has ended, so the caller acts on it with
@@ -803,6 +787,98 @@ impl WeightBinding {
             Some(error) => Err(error),
             None => Ok(values),
         }
+    }
+
+    /// Runs a pure host-state operation on every rank's worker with zero GPU synchronization and
+    /// no `&Background` capability.
+    fn each_host<T: Send + 'static>(
+        &self,
+        label: &str,
+        work: impl Fn(usize, &BoundRank) -> HostWork<T>,
+    ) -> Result<Vec<T>> {
+        self.collect_ranks(None, |index, rank| {
+            let work = work(index, rank);
+            let (value, produced) = crossbeam_channel::bounded(1);
+            let submission = rank.worker().and_then(|worker| {
+                worker.host(
+                    format!("{label} on rank {}", rank.rank),
+                    Box::new(move |runners: &mut [Box<dyn Runner>]| {
+                        let _ = value.send(work(runners)?);
+                        Ok(())
+                    }),
+                )
+            });
+            (submission, produced)
+        })
+    }
+
+    /// Runs a non-blocking fenced control operation on every rank's worker: flushes pending device
+    /// page-table writes, records a non-blocking [`platform::fence_streams`], and hands the combined
+    /// `Event<Pending>` to `work` with no `&Background` capability so the worker immediately
+    /// resumes online batches while the caller awaits GPU completion off-worker.
+    fn each_fenced<T: Send + 'static>(
+        &self,
+        label: &str,
+        work: impl Fn(usize, &BoundRank) -> FencedWork<T>,
+    ) -> Result<Vec<T>> {
+        self.each_of_fenced(None, label, work)
+    }
+
+    /// Runs a non-blocking fenced control operation on each rank of `groups` (every rank for
+    /// `None`), returning each rank's value in rank order without blocking the serving worker on
+    /// `cuEventSynchronize`.
+    fn each_of_fenced<T: Send + 'static>(
+        &self,
+        groups: Option<&[GroupId]>,
+        label: &str,
+        work: impl Fn(usize, &BoundRank) -> FencedWork<T>,
+    ) -> Result<Vec<T>> {
+        self.collect_ranks(groups, |index, rank| {
+            let work = work(index, rank);
+            let (value, produced) = crossbeam_channel::bounded(1);
+            let submission = rank.worker().and_then(|worker| {
+                worker.fence(
+                    format!("{label} on rank {}", rank.rank),
+                    Box::new(
+                        move |fence: platform::Event<platform::Pending>,
+                              runners: &mut [Box<dyn Runner>]| {
+                            let _ = value.send(work(fence, runners)?);
+                            Ok(())
+                        },
+                    ),
+                )
+            });
+            (submission, produced)
+        })
+    }
+
+    /// Runs an exclusive quiesced operation on every rank's worker (passing `&Background` and the
+    /// already-observed `Option<&platform::Quiet>`), strictly for in-place VA mutations where no
+    /// online batch may launch until the mutation completes.
+    fn each_quiesced<T: Send + 'static>(
+        &self,
+        label: &str,
+        work: impl Fn(usize, &BoundRank) -> QuiescedWork<T>,
+    ) -> Result<Vec<T>> {
+        self.collect_ranks(None, |index, rank| {
+            let work = work(index, rank);
+            let (value, produced) = crossbeam_channel::bounded(1);
+            let submission = rank.worker().and_then(|worker| {
+                worker.control(
+                    format!("{label} on rank {}", rank.rank),
+                    Box::new(
+                        move |background: &Background,
+                              quiet: Option<&platform::Quiet>,
+                              runners: &mut [Box<dyn Runner>]| {
+                            // A weight binding that stopped waiting has nothing to be told.
+                            let _ = value.send(work(background, quiet, runners)?);
+                            Ok(())
+                        },
+                    ),
+                )
+            });
+            (submission, produced)
+        })
     }
 
     /// Sends `operation` to every peer link that holds a rank of `groups`, or to every link for
@@ -1012,7 +1088,7 @@ impl WeightBinding {
         let _ = self
             .ledger
             .reserve_here(background, &self.ranks, |label, work| {
-                self.each(label, work)
+                self.each_fenced(label, work)
             })?;
         Ok(())
     }
@@ -1271,15 +1347,26 @@ impl WeightBinding {
 
     /// Suspends this process's local graph pools on every rank's worker.
     fn suspend_local_ranks(&self) -> Result<()> {
-        self.each("suspending the graph pools", |_, rank| {
+        self.each_quiesced("suspending the graph pools", |_, rank| {
             let graphs = Arc::clone(&rank.graphs);
-            Box::new(move |background: &Background, _: &mut [Box<dyn Runner>]| {
-                let mut graphs = lock(&graphs);
-                let quiet = platform::quiesce(background, graphs.device())?;
-                graphs.suspend(background, &quiet)?;
-                crate::profiling::storage_remapped();
-                Ok(())
-            })
+            Box::new(
+                move |background: &Background,
+                      quiet: Option<&platform::Quiet>,
+                      _: &mut [Box<dyn Runner>]| {
+                    let mut graphs = lock(&graphs);
+                    match quiet {
+                        Some(quiet) if quiet.device() == graphs.device() => {
+                            graphs.suspend(background, quiet)?;
+                        }
+                        _ => {
+                            let quiet = platform::quiesce(background, graphs.device())?;
+                            graphs.suspend(background, &quiet)?;
+                        }
+                    }
+                    crate::profiling::storage_remapped();
+                    Ok(())
+                },
+            )
         })
         .map(drop)
     }
@@ -1287,14 +1374,23 @@ impl WeightBinding {
     /// Restores this process's local graph pools on every rank's worker (a no-op on pools that are
     /// not suspended), recomputing derived weight tables when `stale` is true.
     fn restore_local_ranks(&self, stale: bool) -> Result<()> {
-        self.each("restoring the graph pools", |_, rank| {
+        self.each_quiesced("restoring the graph pools", |_, rank| {
             let graphs = Arc::clone(&rank.graphs);
             Box::new(
-                move |background: &Background, runners: &mut [Box<dyn Runner>]| {
+                move |background: &Background,
+                      quiet: Option<&platform::Quiet>,
+                      runners: &mut [Box<dyn Runner>]| {
                     {
                         let mut graphs = lock(&graphs);
-                        let quiet = platform::quiesce(background, graphs.device())?;
-                        graphs.restore(background, &quiet)?;
+                        match quiet {
+                            Some(quiet) if quiet.device() == graphs.device() => {
+                                graphs.restore(background, quiet)?;
+                            }
+                            _ => {
+                                let quiet = platform::quiesce(background, graphs.device())?;
+                                graphs.restore(background, &quiet)?;
+                            }
+                        }
                     }
                     crate::profiling::storage_remapped();
 
@@ -1424,9 +1520,9 @@ impl WeightBinding {
 
         // Phase 1: extract uninstantiated templates off each rank's runners on the worker thread
         // without calling CUDA, NVML, or Storage Server RPCs.
-        let planned = self.each("preparing warm-up graph templates", |_, rank| {
+        let planned = self.each_host("preparing warm-up graph templates", |_, rank| {
             let (number, device) = (rank.rank, rank.device);
-            Box::new(move |_, runners: &mut [Box<dyn Runner>]| {
+            Box::new(move |runners: &mut [Box<dyn Runner>]| {
                 let mut per_runner = Vec::new();
                 for (runner_index, runner) in runners.iter().enumerate() {
                     let items = runner.graphs().plan_instantiate()?;
@@ -1477,9 +1573,9 @@ impl WeightBinding {
         // Phase 3: install the instantiated executables and measured costs back into each rank's
         // runners in microseconds.
         let ready: Vec<Mutex<Option<_>>> = ready.into_iter().map(|v| Mutex::new(Some(v))).collect();
-        self.each("installing instantiated warm-up graphs", |index, _| {
+        self.each_host("installing instantiated warm-up graphs", |index, _| {
             let done = lock(&ready[index]).take().unwrap_or_default();
-            Box::new(move |_, runners: &mut [Box<dyn Runner>]| {
+            Box::new(move |runners: &mut [Box<dyn Runner>]| {
                 for (runner_index, items) in done {
                     if let Some(runner) = runners.get(runner_index) {
                         runner.graphs().install_instantiated(items);

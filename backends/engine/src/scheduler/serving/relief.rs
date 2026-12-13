@@ -460,11 +460,20 @@ impl Scheduler {
             return;
         };
         let loading = &mut self.tier.loading[position];
+        let was_yielding = loading.yielding;
         loading.yielding = true;
         for index in std::mem::take(&mut loading.short) {
             if let Some(block) = loading.blocks.get_mut(index) {
                 block.3 = Some(false);
             }
+        }
+        if !was_yielding {
+            let keys: Vec<storage::Key> = self.tier.loading[position]
+                .protected_keys
+                .iter()
+                .copied()
+                .collect();
+            self.unprotect_loading_keys(&keys);
         }
         if self.tier.loading[position]
             .blocks
@@ -906,11 +915,9 @@ impl Scheduler {
             if let Some((rw, ro)) = self.dual_pair(arena)
                 && arena == rw
             {
-                let free_pool = self.free_pool_bytes(rw, ro)?;
-                let can_grow_private = self.can_grow_mutable_under_shared_ro(rw)?;
                 let (ro_held, ro_size) = self.allocator.usage(ro);
                 let ro_reclaimable = ro_size.saturating_sub(ro_held).saturating_add(unheld_bytes);
-                if free_pool > 0 || (ro_size > 0 && ro_reclaimable > 0) || can_grow_private {
+                if self.can_grow_dual_mutable(rw, ro, ro_size > 0 && ro_reclaimable > 0)? {
                     self.expand_arena(rw, bytes);
                 }
             }
@@ -1058,7 +1065,12 @@ impl Scheduler {
             if let Some((rw, ro)) = dual {
                 let (ro_held, ro_size) = self.allocator.usage(ro);
                 let free_pool = self.free_pool_bytes(rw, ro)?;
-                if free_pool > 0 || (self.arenas.expand.is_expanding(rw) && ro_size > ro_held) {
+                if free_pool > 0
+                    || (shortage_role == ArenaRole::Mutable
+                        && (self.arenas.region_sessions(ro) > 1
+                            || self.can_grow_mutable_under_shared_ro(rw)?))
+                    || (self.arenas.expand.is_expanding(rw) && ro_size > ro_held)
+                {
                     continue;
                 }
             }
@@ -1864,12 +1876,7 @@ impl Scheduler {
                 .is_some()
             || self.blocks.evicts.pending_evicts_for_group(index)
             || self.blocks.evicts.kept_for_group(index)
-            || self.tier.eviction_demotes.iter().any(|key| {
-                self.tier
-                    .storing
-                    .get(key)
-                    .is_none_or(|storing| storing.bucket.group == group_id)
-            })
+            || self.tier.eviction_demotes.has_group(index)
     }
 
     /// Whether room may still return to any worker group's arenas.

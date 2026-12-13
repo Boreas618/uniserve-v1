@@ -2488,6 +2488,111 @@ fn storage_client_uses_explicit_storage_context_independent_of_thread_local_epoc
     });
 }
 
+/// Triggering the epoch `CancelSignal` bound to a rank `StorageClient` immediately aborts a
+/// parked `AllocateBatch` RPC and shuts down the rank's socket so the Storage Server cancels the
+/// pending allocation instead of stalling shutdown until external revocation.
+#[test]
+fn connect_rank_aborts_blocked_allocate_batch_when_cancel_triggers() {
+    use std::os::unix::net::UnixListener;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use crate::process::control::host::CancelSignal;
+    use storage::protocol::{ClientMessage, Request, ServerMessage, VERSIONS, Welcome};
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("storage.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+
+    let (got_alloc_tx, got_alloc_rx) = mpsc::channel::<()>();
+    let (saw_eof_tx, saw_eof_rx) = mpsc::channel::<bool>();
+    let server_thread = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut conn = Connection::new(stream).unwrap();
+        let hello: ClientMessage = conn.recv(Duration::from_secs(5)).unwrap().unwrap();
+        assert!(matches!(hello, ClientMessage::Hello { .. }));
+        conn.send(&ServerMessage::Welcome(Welcome::Agreed {
+            version: VERSIONS.newest(),
+        }))
+        .unwrap();
+        let req: ClientMessage = conn.recv(Duration::from_secs(5)).unwrap().unwrap();
+        assert!(matches!(
+            req,
+            ClientMessage::Request {
+                request: Request::AllocateBatch { .. },
+                ..
+            }
+        ));
+        let _ = got_alloc_tx.send(());
+        // Deliberately do not reply (simulating Storage Server quota/reclaim park); wait for
+        // the client's transport abort (`shutdown(SHUT_RDWR)`) to deliver EOF.
+        let closed = conn.recv::<ClientMessage>(Duration::from_secs(5));
+        let saw_eof = matches!(closed, Ok(None) | Err(_));
+        let _ = saw_eof_tx.send(saw_eof);
+    });
+
+    let cancel = Arc::new(CancelSignal::new().unwrap());
+    let launch = StorageLaunch {
+        socket: socket.to_string_lossy().into_owned(),
+        deployment: "dep".into(),
+        claim: [1; 16],
+        tcp: None,
+        peers: Vec::new(),
+        epoch: 22,
+        standby: false,
+        standby_storage: StandbyStorage::default(),
+    };
+    let client = StorageClient::connect_rank(
+        &launch,
+        "model-0",
+        0,
+        71,
+        StorageContext::new(None, None, Some(Arc::clone(&cancel))),
+    )
+    .unwrap();
+
+    let client_bg = Arc::clone(&client);
+    let rpc_thread = std::thread::spawn(move || {
+        client_bg.allocate_batch_segments(
+            "creating a cache plane's segment batch",
+            Location::Host { numa_node: None },
+            vec![4096],
+            vec![Some(Segment {
+                epoch: 22,
+                ordinal: 0,
+            })],
+        )
+    });
+
+    got_alloc_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("server received AllocateBatch");
+    let began = Instant::now();
+    cancel.trigger();
+
+    let err = rpc_thread
+        .join()
+        .expect("rpc thread did not panic")
+        .expect_err("parked AllocateBatch must abort when CancelSignal triggers");
+    assert!(
+        began.elapsed() < Duration::from_secs(2),
+        "aborted AllocateBatch took too long: {:?}",
+        began.elapsed()
+    );
+    assert!(
+        error_chain(&err).contains("the epoch shut down"),
+        "unexpected error chain: {}",
+        error_chain(&err)
+    );
+    assert!(
+        saw_eof_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("server observed disconnect"),
+        "rank socket must disconnect on abort so Storage Server cancels parked allocations"
+    );
+    server_thread.join().unwrap();
+}
+
 /// Renders `error` followed by every `source()` cause, since [`Error::Transport`] displays only
 /// what the worker was doing and keeps the Storage Server's message in its source.
 fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {

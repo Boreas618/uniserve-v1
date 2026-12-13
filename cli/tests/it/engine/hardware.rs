@@ -173,29 +173,49 @@ fn an_engine_killed_while_it_serves_leaves_no_nccl_shared_memory_once_reaped() {
 
 /// An engine of the released Qwen3-30B-A3B at tensor degree 2 on GPUs 0 and 1 whose start fails
 /// once its tensor group's communicators formed leaves none of NCCL's shared memory once its
-/// daemon reaped it. Its checkpoint lacks a weight file its index names: each rank forms the
-/// group while it reads the checkpoint's headers beside it, states the linked `/dev/shm/nccl-*`
-/// files as soon as the communicators form (`service::shm`), and then fails the read with the
-/// group formed. A clean non-sticky startup unwind aborts its unshared communicators before exit
-/// (`RankGroupsGuard`), and the daemon's `service::shm::release` reclaims any stated file that
-/// remained linked and unmapped (`docs/architecture.md`, the orderly close).
+/// daemon reaped it. Its last shard (`model-00016-of-00016.safetensors`) is replaced by a valid
+/// empty safetensors file so `HostServices::load` (`ChatEngine::of` -> `ranks::read_checkpoint`)
+/// opens every shard header cleanly before `load_rank` starts; then each rank forms the tensor
+/// group, states the linked `/dev/shm/nccl-*` files as soon as the communicators form
+/// (`service::shm`), and fails when `ModelRunner::load_text` looks up the tensors missing from
+/// shard 16 with the group formed. A clean non-sticky startup unwind aborts its unshared
+/// communicators before exit (`RankGroupsGuard`), and the daemon's `service::shm::release`
+/// reclaims any stated file that remained linked and unmapped (`docs/architecture.md`, the
+/// orderly close).
 #[test]
 #[ignore = "[hw:gpu4] needs GPUs 0 and 1 and the released Qwen3-30B-A3B"]
 fn an_engine_whose_start_fails_after_its_group_formed_leaves_no_nccl_shared_memory_once_reaped() {
+    /// Valid empty safetensors file (`safetensors::serialize({})`: 8-byte LE header length 8
+    /// followed by 8-byte space-padded `{}`).
+    const EMPTY_SAFETENSORS: [u8; 16] = [
+        8, 0, 0, 0, 0, 0, 0, 0, b'{', b'}', b' ', b' ', b' ', b' ', b' ', b' ',
+    ];
+
     let directory = tempfile::tempdir().unwrap();
     let storage = StorageServer::with_transfer_server(transfer_program());
 
-    // The release's files but its last weight file, which its index names.
+    // Symlink every release file except the last shard, which becomes a valid empty safetensors
+    // file so checkpoint open succeeds before `load_rank` and tensor lookup fails after NCCL
+    // communicators form and state `/dev/shm/nccl-*`.
     let release = testkit::assets::QWEN3_30B_A3B.snapshot();
     let checkpoint = directory.path().join("checkpoint");
     std::fs::create_dir(&checkpoint).unwrap();
+    let mut replaced_last_shard = false;
     for entry in std::fs::read_dir(&release).unwrap() {
         let path = entry.unwrap().path();
         let name = path.file_name().unwrap().to_owned();
-        if name != "model-00016-of-00016.safetensors" {
-            std::os::unix::fs::symlink(&path, checkpoint.join(name)).unwrap();
+        if name == "model-00016-of-00016.safetensors" {
+            std::fs::write(checkpoint.join(&name), EMPTY_SAFETENSORS).unwrap();
+            replaced_last_shard = true;
+        } else {
+            std::os::unix::fs::symlink(&path, checkpoint.join(&name)).unwrap();
         }
     }
+    assert!(
+        replaced_last_shard,
+        "expected model-00016-of-00016.safetensors in {}",
+        release.display()
+    );
 
     let mut launch = launch(directory.path());
     launch.engine_config.device.device = proto::config::DeviceKind::Cuda;

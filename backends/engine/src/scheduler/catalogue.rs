@@ -95,7 +95,7 @@ struct BlockEntry {
     key: Key,
     class: u8,
     published: Instant,
-    /// Unique position key in `Blocks::unheld[class]`: negative for superseded checkpoints
+    /// Unique position key in `Blocks::evictable[class]`: negative for superseded checkpoints
     /// (front/oldest end), positive for normal blocks (back/newest end).
     order_key: i64,
     released_at: Instant,
@@ -105,6 +105,24 @@ struct BlockEntry {
     /// Whether this block is a published sub-block tail (`tokens < block_size`): never stored to
     /// a host tier and always reclaimed directly via `Input::Reclaim`.
     tail: bool,
+    /// Whether every caching group currently holds this block (`holder_count > 0`), excluding it
+    /// from `Blocks::evictable[class]` until a holder release drops a group to zero holders.
+    held: bool,
+    /// Whether an in-flight host-tier demotion (`eviction_demotes` or `storing.store.demotes()`)
+    /// currently covers this block, excluding it from `Blocks::evictable[class]` until forgotten
+    /// or the demoting store ends without reclaiming the block.
+    demoting: bool,
+    /// Number of active non-yielding host-tier `Loading` operations pinning this block as part of
+    /// their resident prefix, excluding it from `Blocks::evictable[class]` while `> 0`.
+    load_protected: u32,
+}
+
+impl BlockEntry {
+    /// Whether this block belongs in `Blocks::evictable[class]`.
+    #[inline]
+    const fn is_evictable(&self) -> bool {
+        !self.held && !self.demoting && self.load_protected == 0
+    }
 }
 
 /// The requests and shared blocks a scheduler names to the machine and the pool.
@@ -115,11 +133,12 @@ pub(super) struct Blocks {
     /// Consolidated metadata per published block identity.
     entries: HashMap<usize, BlockEntry, FastBuildHasher>,
     next: usize,
-    /// The eviction order of the published blocks, indexed by `usize::from(class)`: each live
-    /// block holds exactly one `(order_key, id)` slot in this ordered set (negative keys for
-    /// superseded checkpoints at the oldest end, positive keys for ordinary LRU blocks), so
-    /// releases move in place and forgets remove immediately with zero duplicate growth.
-    unheld: Vec<BTreeSet<(i64, usize)>>,
+    /// Ordered eviction index of currently evictable published blocks (`!held && !demoting &&
+    /// load_protected == 0`), indexed by `usize::from(class)`. Each eligible block holds exactly
+    /// one `(order_key, id)` slot (negative keys for superseded checkpoints at the oldest end,
+    /// positive keys for ordinary LRU blocks), so held, demoting, and load-protected blocks are
+    /// excluded in O(log N) on state transitions and never scanned on eviction passes.
+    evictable: Vec<BTreeSet<(i64, usize)>>,
     /// Monotonically decreasing negative key generator for front/oldest superseded insertions.
     front_seq: i64,
     /// Monotonically increasing positive key generator for back/newest LRU insertions.
@@ -137,8 +156,8 @@ impl Blocks {
     /// Ensures class-indexed vectors hold slot `idx`.
     #[inline]
     fn ensure_class_slot(&mut self, idx: usize) {
-        if self.unheld.len() <= idx {
-            self.unheld.resize_with(idx + 1, BTreeSet::new);
+        if self.evictable.len() <= idx {
+            self.evictable.resize_with(idx + 1, BTreeSet::new);
         }
         if self.class_counts.len() <= idx {
             self.class_counts.resize(idx + 1, 0);
@@ -180,12 +199,16 @@ impl Blocks {
                 released_at: now,
                 superseded: false,
                 tail: false,
+                held: false,
+                demoting: false,
+                load_protected: 0,
             },
         );
         self.class_counts[idx] += 1;
         // A block enters the eviction order at its publication, which may come after the request
-        // that computed it left.
-        self.unheld[idx].insert((order_key, id));
+        // that computed it left; callers that immediately bind it to a running request mark it
+        // held via [`Blocks::set_held`].
+        self.evictable[idx].insert((order_key, id));
         id
     }
 
@@ -204,6 +227,103 @@ impl Blocks {
             .get(usize::from(class))
             .copied()
             .unwrap_or(0)
+    }
+
+    /// Number of currently evictable (unheld, non-demoting, non-load-protected) published blocks
+    /// belonging to context class `class` in O(1).
+    pub(super) fn evictable_len(&self, class: u8) -> usize {
+        self.evictable
+            .get(usize::from(class))
+            .map_or(0, BTreeSet::len)
+    }
+
+    /// Updates whether block `id` is currently held on every caching group, removing it from or
+    /// restoring it to `Blocks::evictable[class]` in O(log N) on state transitions.
+    pub(super) fn set_held(&mut self, id: usize, held: bool) {
+        let Some(entry) = self.entries.get_mut(&id) else {
+            return;
+        };
+        if entry.held == held {
+            return;
+        }
+        let was_evictable = entry.is_evictable();
+        entry.held = held;
+        let now_evictable = entry.is_evictable();
+        let idx = usize::from(entry.class);
+        let order_key = entry.order_key;
+        if was_evictable && !now_evictable {
+            self.evictable[idx].remove(&(order_key, id));
+        } else if !was_evictable && now_evictable {
+            self.evictable[idx].insert((order_key, id));
+        }
+    }
+
+    /// Updates whether block `id` currently has an in-flight host-tier demotion (`eviction_demotes`
+    /// or `storing.store.demotes()`), excluding it from `Blocks::evictable[class]` while demoting
+    /// and restoring it at its preserved LRU position if the store fails without reclaiming it.
+    pub(super) fn set_demoting(&mut self, id: usize, demoting: bool) {
+        let Some(entry) = self.entries.get_mut(&id) else {
+            return;
+        };
+        if entry.demoting == demoting {
+            return;
+        }
+        let was_evictable = entry.is_evictable();
+        entry.demoting = demoting;
+        let now_evictable = entry.is_evictable();
+        let idx = usize::from(entry.class);
+        let order_key = entry.order_key;
+        if was_evictable && !now_evictable {
+            self.evictable[idx].remove(&(order_key, id));
+        } else if !was_evictable && now_evictable {
+            self.evictable[idx].insert((order_key, id));
+        }
+    }
+
+    /// Key-addressed wrapper for [`Blocks::set_demoting`].
+    pub(super) fn set_demoting_by_key(&mut self, key: &Key, demoting: bool) {
+        if let Some(&id) = self.ids.get(key) {
+            self.set_demoting(id, demoting);
+        }
+    }
+
+    /// Increments the active non-yielding host-tier load protection count for `key`, removing it
+    /// from `Blocks::evictable[class]` in O(log N) on the `0 -> 1` transition.
+    pub(super) fn protect_for_load(&mut self, key: &Key) {
+        let Some(&id) = self.ids.get(key) else {
+            return;
+        };
+        let Some(entry) = self.entries.get_mut(&id) else {
+            return;
+        };
+        let was_evictable = entry.is_evictable();
+        entry.load_protected = entry.load_protected.saturating_add(1);
+        if was_evictable {
+            let idx = usize::from(entry.class);
+            let order_key = entry.order_key;
+            self.evictable[idx].remove(&(order_key, id));
+        }
+    }
+
+    /// Decrements the active non-yielding host-tier load protection count for `key`, restoring it
+    /// to `Blocks::evictable[class]` in O(log N) once no load pins it and it is neither held nor
+    /// demoting.
+    pub(super) fn unprotect_for_load(&mut self, key: &Key) {
+        let Some(&id) = self.ids.get(key) else {
+            return;
+        };
+        let Some(entry) = self.entries.get_mut(&id) else {
+            return;
+        };
+        if entry.load_protected == 0 {
+            return;
+        }
+        entry.load_protected -= 1;
+        if entry.is_evictable() {
+            let idx = usize::from(entry.class);
+            let order_key = entry.order_key;
+            self.evictable[idx].insert((order_key, id));
+        }
     }
 
     /// The identity of a published block by its key, if currently tracked.
@@ -265,11 +385,13 @@ impl Blocks {
     }
 
     /// Forgets the block `id`, returning its key and immediately removing its single slot from
-    /// the class's eviction order.
+    /// the class's eviction order if present.
     pub(super) fn forget(&mut self, id: usize) -> Option<Key> {
         let entry = self.entries.remove(&id)?;
         let idx = usize::from(entry.class);
-        if let Some(order) = self.unheld.get_mut(idx) {
+        if entry.is_evictable()
+            && let Some(order) = self.evictable.get_mut(idx)
+        {
             order.remove(&(entry.order_key, id));
         }
         if let Some(count) = self.class_counts.get_mut(idx) {
@@ -335,14 +457,19 @@ impl Blocks {
     }
 
     /// Block `id` was used at `now`: a cell holding it lost its last holder (or was released),
-    /// or a read found it held. Moves its single slot to the newest end of the eviction order, or
-    /// to its oldest end while it is a superseded decode checkpoint ([`Blocks::supersede`]).
+    /// or a read found it held. Marks it unheld and moves its single slot to the newest end of the
+    /// eviction order (or to its oldest end while it is a superseded decode checkpoint,
+    /// [`Blocks::supersede`]), inserting it into `Blocks::evictable[class]` iff neither demoting
+    /// nor load-protected.
     pub(super) fn release_at(&mut self, id: usize, now: Instant) {
-        let Some((idx, old_key, superseded)) = self
-            .entries
-            .get(&id)
-            .map(|entry| (usize::from(entry.class), entry.order_key, entry.superseded))
-        else {
+        let Some((idx, old_key, superseded, was_evictable)) = self.entries.get(&id).map(|entry| {
+            (
+                usize::from(entry.class),
+                entry.order_key,
+                entry.superseded,
+                entry.is_evictable(),
+            )
+        }) else {
             return;
         };
         let new_key = if superseded {
@@ -350,9 +477,11 @@ impl Blocks {
         } else {
             self.next_back_seq()
         };
-        self.unheld[idx].remove(&(old_key, id));
-        self.unheld[idx].insert((new_key, id));
-        if let Some(entry) = self.entries.get_mut(&id) {
+        if was_evictable {
+            self.evictable[idx].remove(&(old_key, id));
+        }
+        let now_evictable = if let Some(entry) = self.entries.get_mut(&id) {
+            entry.held = false;
             entry.order_key = new_key;
             if superseded {
                 // Its last use is stated as its publication, so a relief lending the block to the
@@ -361,6 +490,12 @@ impl Blocks {
             } else {
                 entry.released_at = now;
             }
+            entry.is_evictable()
+        } else {
+            false
+        };
+        if now_evictable {
+            self.evictable[idx].insert((new_key, id));
         }
     }
 
@@ -383,17 +518,22 @@ impl Blocks {
     /// of the same decode: it moves to the oldest end of the eviction order and stays there
     /// whenever its holders release it, until another request maps it ([`Blocks::reused`]).
     pub(super) fn supersede(&mut self, id: usize) {
-        let Some((idx, old_key, already)) = self
-            .entries
-            .get(&id)
-            .map(|entry| (usize::from(entry.class), entry.order_key, entry.superseded))
-        else {
+        let Some((idx, old_key, already, was_evictable)) = self.entries.get(&id).map(|entry| {
+            (
+                usize::from(entry.class),
+                entry.order_key,
+                entry.superseded,
+                entry.is_evictable(),
+            )
+        }) else {
             return;
         };
         if !already {
             let new_key = self.next_front_seq();
-            self.unheld[idx].remove(&(old_key, id));
-            self.unheld[idx].insert((new_key, id));
+            if was_evictable {
+                self.evictable[idx].remove(&(old_key, id));
+                self.evictable[idx].insert((new_key, id));
+            }
             if let Some(entry) = self.entries.get_mut(&id) {
                 entry.superseded = true;
                 entry.order_key = new_key;
@@ -416,8 +556,11 @@ impl Blocks {
     /// non-superseded overwritten snapshots whose anchored appended prefix is actively shared by
     /// multiple running requests (`holders(anchor) >= 2`) behind ordinary unheld blocks.
     ///
-    /// A block found held moves to the newest end so it stays in the order without repeated
-    /// re-scans; a held superseded decode checkpoint keeps its place at the oldest end.
+    /// Iterates strictly `self.evictable[class]` (which excludes held, demoting, and
+    /// load-protected blocks in O(log N) on state transitions). Any remaining held/skipped block
+    /// (for example on multi-group schedulers where another group still holds a shared key) is
+    /// only rotated when the pass actually yields victims, so zero-progress calls never churn the
+    /// ordered set.
     pub(super) fn oldest_unheld_skipping(
         &mut self,
         class: u8,
@@ -430,7 +573,7 @@ impl Blocks {
             return oldest;
         }
         let idx = usize::from(class);
-        let Some(order) = self.unheld.get(idx) else {
+        let Some(order) = self.evictable.get(idx) else {
             return oldest;
         };
         if order.is_empty() {
@@ -451,9 +594,6 @@ impl Blocks {
             let superseded = entry.superseded;
             if skip(&key) {
                 if !superseded {
-                    // Rotate currently-demoting blocks to the back without touching their
-                    // `released_at` timestamp so subsequent eviction passes do not re-scan every
-                    // in-flight demotion at the front of `order` on each scheduler step.
                     skipped.push(id);
                 }
             } else if holders(&key) == 0 {
@@ -480,13 +620,18 @@ impl Blocks {
             }
             oldest.push((id, released));
         }
+        if oldest.is_empty() {
+            // Every inspected entry was held or skipped: rotating the entire set to the back
+            // preserves its exact relative order while burning O(N log N) CPU.
+            return oldest;
+        }
         for id in skipped {
             let Some(old_key) = self.entries.get(&id).map(|entry| entry.order_key) else {
                 continue;
             };
             let new_key = self.next_back_seq();
-            self.unheld[idx].remove(&(old_key, id));
-            self.unheld[idx].insert((new_key, id));
+            self.evictable[idx].remove(&(old_key, id));
+            self.evictable[idx].insert((new_key, id));
             if let Some(entry) = self.entries.get_mut(&id) {
                 entry.order_key = new_key;
             }
@@ -500,8 +645,8 @@ impl Blocks {
                     continue;
                 };
                 let new_key = self.next_back_seq();
-                self.unheld[idx].remove(&(old_key, id));
-                self.unheld[idx].insert((new_key, id));
+                self.evictable[idx].remove(&(old_key, id));
+                self.evictable[idx].insert((new_key, id));
                 if let Some(entry) = self.entries.get_mut(&id) {
                     entry.order_key = new_key;
                     entry.released_at = now;
@@ -730,7 +875,7 @@ mod tests {
                 blocks.release_at(id, now);
             }
             assert_eq!(
-                blocks.unheld[0].len(),
+                blocks.evictable[0].len(),
                 blocks.class_count(class),
                 "eviction order must never accumulate duplicate entries (round {round})"
             );
@@ -741,12 +886,123 @@ mod tests {
             assert!(blocks.forget(id).is_some());
         }
         assert_eq!(blocks.class_count(class), 32);
-        assert_eq!(blocks.unheld[0].len(), 32);
+        assert_eq!(blocks.evictable[0].len(), 32);
 
         for &id in &ids[32..] {
             assert!(blocks.forget(id).is_some());
         }
         assert_eq!(blocks.class_count(class), 0);
-        assert!(blocks.unheld[0].is_empty());
+        assert!(blocks.evictable[0].is_empty());
+    }
+
+    #[test]
+    fn evictable_excludes_held_demoting_and_load_protected_blocks_in_o1() {
+        let key_of = |n: u64| {
+            let mut bytes = [0u8; 32];
+            bytes[..8].copy_from_slice(&n.to_le_bytes());
+            Key(bytes)
+        };
+        let mut blocks = Blocks::default();
+        let class = 0u8;
+        let now = Instant::now();
+
+        // Populate 20_000 held blocks, 300 demoting blocks, and 64 load-protected blocks.
+        for n in 0u64..20_000 {
+            let id = blocks.identity_at(key_of(n), class, now);
+            blocks.set_held(id, true);
+        }
+        let demoting_ids: Vec<usize> = (20_000u64..20_300)
+            .map(|n| {
+                let id = blocks.identity_at(key_of(n), class, now);
+                blocks.set_demoting(id, true);
+                id
+            })
+            .collect();
+        let protected_keys: Vec<Key> = (20_300u64..20_364)
+            .map(|n| {
+                let k = key_of(n);
+                let _ = blocks.identity_at(k, class, now);
+                blocks.protect_for_load(&k);
+                k
+            })
+            .collect();
+
+        assert_eq!(blocks.class_count(class), 20_364);
+        assert_eq!(blocks.evictable_len(class), 0);
+
+        // With zero evictable blocks, `oldest_unheld_skipping` never inspects any held/demoting
+        // block.
+        let inspected = std::cell::Cell::new(0usize);
+        let empty = blocks.oldest_unheld_skipping(
+            class,
+            304,
+            |_| {
+                inspected.set(inspected.get() + 1);
+                0
+            },
+            |_| {
+                inspected.set(inspected.get() + 1);
+                false
+            },
+        );
+        assert!(empty.is_empty());
+        assert_eq!(inspected.get(), 0);
+
+        // Clearing demoting on one block and load-protection on another restores them into
+        // `evictable` in their exact original LRU order without scanning the 20_000 held blocks.
+        blocks.set_demoting(demoting_ids[5], false);
+        blocks.unprotect_for_load(&protected_keys[3]);
+        assert_eq!(blocks.evictable_len(class), 2);
+        let found = blocks.oldest_unheld_skipping(
+            class,
+            4,
+            |_| {
+                inspected.set(inspected.get() + 1);
+                0
+            },
+            |_| false,
+        );
+        assert_eq!(
+            found.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
+            vec![demoting_ids[5], blocks.id_of(&protected_keys[3]).unwrap()]
+        );
+        assert_eq!(inspected.get(), 2);
+
+        // Releasing a held block appends it to `evictable`, and forgetting a held or demoting
+        // block leaves `evictable_len` exact.
+        let released_id = blocks.id_of(&key_of(42)).unwrap();
+        blocks.release_at(released_id, now);
+        assert_eq!(blocks.evictable_len(class), 3);
+        assert!(blocks.forget(blocks.id_of(&key_of(0)).unwrap()).is_some());
+        assert!(blocks.forget(demoting_ids[0]).is_some());
+        assert_eq!(blocks.evictable_len(class), 3);
+    }
+
+    #[test]
+    fn zero_progress_oldest_unheld_does_not_churn_order_keys() {
+        let key_of = |n: u64| {
+            let mut bytes = [0u8; 32];
+            bytes[..8].copy_from_slice(&n.to_le_bytes());
+            Key(bytes)
+        };
+        let mut blocks = Blocks::default();
+        let class = 0u8;
+        let ids: Vec<usize> = (0u64..16)
+            .map(|n| blocks.identity(key_of(n), class))
+            .collect();
+        let before_seq = blocks.back_seq;
+        let before_keys: Vec<i64> = ids.iter().map(|id| blocks.entries[id].order_key).collect();
+
+        // When every candidate is skipped or held, `oldest_unheld_skipping` must return empty
+        // without removing/re-inserting any entries or advancing `back_seq`.
+        let empty_skip = blocks.oldest_unheld_skipping(class, 8, |_| 0, |_| true);
+        assert!(empty_skip.is_empty());
+        assert_eq!(blocks.back_seq, before_seq);
+        let after_keys: Vec<i64> = ids.iter().map(|id| blocks.entries[id].order_key).collect();
+        assert_eq!(after_keys, before_keys);
+
+        let empty_held = blocks.oldest_unheld_skipping(class, 8, |_| 1, |_| false);
+        assert!(empty_held.is_empty());
+        assert_eq!(blocks.back_seq, before_seq);
     }
 }

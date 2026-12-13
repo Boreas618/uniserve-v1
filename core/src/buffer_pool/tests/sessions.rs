@@ -8597,3 +8597,251 @@ fn unsegmented_open_retains_initial_mapped_extent_when_successor_grants_tail_seg
     }
     pool.check().unwrap();
 }
+
+/// Regression for `#462`/`#475`: when `kv_ro` is full (or under a shrink bound) while an open
+/// `Question::Publish` is in flight and N more blocks commit in `kv_rw` (queueing N batches in
+/// `ro_ledger.pending_publishes` and pinning `PUBLISH_PIN` on `kv_rw`), answering the open publish
+/// with `[None]` must drain ALL queued same-arena publish batches to `unpublished` in one pass,
+/// emit ZERO follow-up `Output::Allocate` upcalls, unpin `PUBLISH_PIN` on `kv_rw` immediately, and
+/// preserve strict FIFO retry ordering on subsequent `Effect::Freed` and `Resize` growth.
+#[test]
+fn dual_arena_publish_refusal_drains_queued_publishes_and_unpins_rw_without_upcall_storm() {
+    let (mut pool, rw_num, ro_num) = dual_arena_pool(12, 2, 12, false);
+    let q = (SERVING, 0);
+    let mut req: u64 = 10;
+    let mut next_req = || {
+        let id = RequestId(req);
+        req += 1;
+        id
+    };
+
+    pool.take(
+        q,
+        next_req(),
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    let _ = pool.next_completion();
+
+    // Grow 8 blocks in `rw` at offsets 0..8 * PAGE.
+    pool.take(
+        q,
+        next_req(),
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(KV, 8)])],
+        },
+    );
+    let grow_alloc = next_allocate(&mut pool).expect("grow asks 8 pages in rw");
+    let rw_offsets: Vec<Option<u64>> = (0..8).map(|i| Some(i * PAGE)).collect();
+    crate::machine::Machine::take(&mut pool, grow_alloc.answer(rw_offsets));
+    let _ = pool.next_completion();
+    while pool.next_asked().is_some() {}
+
+    // Commit blocks 0 and 1 -> fill `ro`'s 2 pages at offsets 0 and PAGE.
+    for i in 0u32..2 {
+        pool.take(
+            q,
+            next_req(),
+            Request::Commit {
+                owner: OwnerId(1),
+                class: KV,
+                at: i,
+                key: key(150 + i as u8),
+                tokens: 16,
+                after: vec![],
+            },
+        );
+        let _ = pool.next_completion();
+        let pub_alloc = next_allocate(&mut pool).expect("ro publish allocate");
+        crate::machine::Machine::take(&mut pool, pub_alloc.answer(vec![Some(u64::from(i) * PAGE)]));
+        let mut mv = None;
+        while let Some(out) = pool.next_asked() {
+            if let Output::Move(m) = out {
+                mv = Some(m);
+            }
+        }
+        crate::machine::Machine::take(&mut pool, mv.expect("publish move").finished(true, vec![]));
+        while pool.next_asked().is_some() {}
+    }
+
+    // Commit block 2 -> opens Question::Publish on `ro` (leave it open!).
+    pool.take(
+        q,
+        next_req(),
+        Request::Commit {
+            owner: OwnerId(1),
+            class: KV,
+            at: 2,
+            key: key(152),
+            tokens: 16,
+            after: vec![],
+        },
+    );
+    let _ = pool.next_completion();
+    let open_pub = next_allocate(&mut pool).expect("block 2 opens Question::Publish on ro");
+    assert_eq!(open_pub.arena(), Some(u32::from(ro_num)));
+
+    // While `open_pub` is in flight, commit blocks 3..8 in `rw` -> all 5 queue in
+    // `ro_ledger.pending_publishes` and pin `PUBLISH_PIN` on their `kv_rw` pages.
+    for i in 3u32..8 {
+        pool.take(
+            q,
+            next_req(),
+            Request::Commit {
+                owner: OwnerId(1),
+                class: KV,
+                at: i,
+                key: key(150 + i as u8),
+                tokens: 16,
+                after: vec![],
+            },
+        );
+        let _ = pool.next_completion();
+        while let Some(out) = pool.next_asked() {
+            assert!(
+                !matches!(out, Output::Allocate(ref a) if a.arena() == Some(u32::from(ro_num))),
+                "queued publish behind open Question::Publish must not emit extra Allocate: {out:?}"
+            );
+        }
+    }
+
+    // Answer `open_pub` with [None] (refused because `ro` is full or under a shrink bound).
+    // Must emit ZERO follow-up `Output::Allocate` upcalls and unpin `PUBLISH_PIN` on all 6
+    // `kv_rw` source pages (offsets 2..8 * PAGE).
+    crate::machine::Machine::take(&mut pool, open_pub.answer(vec![None]));
+    let mut unpinned_rw_offsets = Vec::new();
+    while let Some(out) = pool.next_asked() {
+        match out {
+            Output::Allocate(a) => {
+                panic!(
+                    "refused publish must drain queued same-arena publishes with ZERO follow-up Allocate, got {a:?}"
+                );
+            }
+            Output::Fixed { pages, fixed, .. } if !fixed => {
+                for p in pages {
+                    if p.arena == u32::from(rw_num) {
+                        unpinned_rw_offsets.push(p.offset);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    unpinned_rw_offsets.sort_unstable();
+    let expected_rw_offsets: Vec<u64> = (2..8u64).map(|i| i * PAGE).collect();
+    assert_eq!(
+        unpinned_rw_offsets, expected_rw_offsets,
+        "all 6 parked blocks must immediately unpin PUBLISH_PIN on kv_rw"
+    );
+
+    // Detach OwnerId(1) so cached blocks in `ro` are evictable, then evict block 0 (1 page) ->
+    // `Effect::Freed` must retry strictly block 2 (offset 2 * PAGE, oldest in FIFO order).
+    pool.take(
+        q,
+        next_req(),
+        Request::Detach {
+            owner: OwnerId(1),
+            after: vec![],
+        },
+    );
+    let _ = pool.next_completion();
+    while pool.next_asked().is_some() {}
+
+    pool.take(
+        q,
+        next_req(),
+        Request::Evict {
+            keys: vec![key(150)],
+        },
+    );
+    let _ = pool.next_completion();
+    let mut retry_one = None;
+    while let Some(out) = pool.next_asked() {
+        match out {
+            Output::Allocate(a) if a.arena() == Some(u32::from(ro_num)) => {
+                assert!(retry_one.is_none(), "single freed page triggers 1 Allocate");
+                retry_one = Some(a);
+            }
+            Output::Migrate(m) => {
+                crate::machine::Machine::take(&mut pool, m.answer(Vec::new()));
+            }
+            _ => {}
+        }
+    }
+    let retry_one = retry_one.expect("evicting 1 page from ro retries oldest unpublished block");
+    assert_eq!(retry_one.demands().len(), 1);
+    assert_eq!(
+        retry_one.demands()[0].1.copy_of,
+        Some(Location::Page(Page {
+            arena: u32::from(rw_num),
+            offset: 2 * PAGE,
+            bytes: PAGE,
+        })),
+        "strict FIFO: block 2 (offset 2*PAGE) must retry first"
+    );
+    crate::machine::Machine::take(&mut pool, retry_one.answer(vec![Some(0)]));
+    let mut mv = None;
+    while let Some(out) = pool.next_asked() {
+        if let Output::Move(m) = out {
+            mv = Some(m);
+        }
+    }
+    crate::machine::Machine::take(&mut pool, mv.expect("move block 2").finished(true, vec![]));
+    while pool.next_asked().is_some() {}
+
+    // Grow `ro` to hold the remaining 5 parked blocks (blocks 3..8) -> Resize triggers 1 batched
+    // Allocate in exact FIFO order (offsets 3..8 * PAGE).
+    let extra_segs: Vec<(Segment, u32)> = (0..6u32)
+        .map(|ord| {
+            (
+                Segment {
+                    epoch: 1,
+                    ordinal: 400 + ord,
+                },
+                1,
+            )
+        })
+        .collect();
+    pool.grant_segments(ro_num, 2, &extra_segs, None).unwrap();
+    pool.take(
+        q,
+        next_req(),
+        Request::SetTarget {
+            arena: u32::from(ro_num),
+            bytes: 8 * PAGE,
+        },
+    );
+    let _ = pool.next_completion();
+    let retry_rest = next_allocate(&mut pool).expect("growing ro retries remaining 5 parked items");
+    let retry_src_offsets: Vec<u64> = retry_rest
+        .demands()
+        .iter()
+        .map(|d| match d.1.copy_of {
+            Some(Location::Page(p)) => p.offset,
+            other => panic!("expected source page, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        retry_src_offsets,
+        (3..8u64).map(|i| i * PAGE).collect::<Vec<_>>(),
+        "remaining 5 parked blocks must retry in exact FIFO order"
+    );
+    let dest_offsets: Vec<Option<u64>> = (2..7u64).map(|i| Some(i * PAGE)).collect();
+    crate::machine::Machine::take(&mut pool, retry_rest.answer(dest_offsets));
+    let mut moves = Vec::new();
+    while let Some(out) = pool.next_asked() {
+        if let Output::Move(m) = out {
+            moves.push(m);
+        }
+    }
+    assert_eq!(moves.len(), 5);
+    for m in moves {
+        crate::machine::Machine::take(&mut pool, m.finished(true, vec![]));
+        while pool.next_asked().is_some() {}
+    }
+    pool.check().unwrap();
+}

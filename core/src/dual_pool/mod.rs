@@ -568,6 +568,7 @@ proof fn lemma_count_true_set_true(s: Seq<bool>, idx: int)
 /// `capacity` slots: each `(src, dst)` maps the handle at slot `dst` (below `len`) also at its old
 /// slot `src` (at or past `len`, inside the window), both strictly ascending, so no two aliases
 /// share a slot.
+#[verifier::opaque]
 pub open spec fn spec_aliases_wf(aliases: Seq<(usize, usize)>, len: int, capacity: int) -> bool {
     &&& forall|a: int|
         0 <= a < aliases.len() ==> {
@@ -576,6 +577,133 @@ pub open spec fn spec_aliases_wf(aliases: Seq<(usize, usize)>, len: int, capacit
         }
     &&& forall|a: int, c: int|
         0 <= a < c < aliases.len() ==> aliases[a].0 < aliases[c].0 && aliases[a].1 < aliases[c].1
+}
+
+/// Count of handles in `s` owned by `owner` whose corresponding entry in `mask` equals `want`.
+spec fn spec_count_owned_masked(
+    s: Seq<SlotHandle>,
+    mask: Seq<bool>,
+    want: bool,
+    owner: Subregion,
+) -> nat
+    decreases s.len(),
+{
+    if s.len() == 0 || mask.len() != s.len() {
+        0nat
+    } else {
+        let last = s.len() - 1;
+        spec_count_owned_masked(s.drop_last(), mask.drop_last(), want, owner)
+            + if mask[last] == want && s[last].owner == owner { 1nat } else { 0nat }
+    }
+}
+
+proof fn lemma_count_owned_masked_push(
+    s: Seq<SlotHandle>,
+    mask: Seq<bool>,
+    h: SlotHandle,
+    b: bool,
+    want: bool,
+    owner: Subregion,
+)
+    requires
+        s.len() == mask.len(),
+    ensures
+        spec_count_owned_masked(s.push(h), mask.push(b), want, owner)
+            == spec_count_owned_masked(s, mask, want, owner)
+                + if b == want && h.owner == owner { 1nat } else { 0nat },
+{
+    assert(s.push(h).drop_last() =~= s);
+    assert(mask.push(b).drop_last() =~= mask);
+}
+
+proof fn lemma_count_owned_masked_split(s: Seq<SlotHandle>, mask: Seq<bool>, owner: Subregion)
+    requires
+        s.len() == mask.len(),
+    ensures
+        spec_count_owned_masked(s, mask, true, owner)
+            + spec_count_owned_masked(s, mask, false, owner)
+            == spec_count_owned(s, owner),
+    decreases s.len(),
+{
+    if s.len() > 0 {
+        lemma_count_owned_masked_split(s.drop_last(), mask.drop_last(), owner);
+    }
+}
+
+proof fn lemma_count_owned_masked_all_false(s: Seq<SlotHandle>, mask: Seq<bool>, owner: Subregion)
+    requires
+        s.len() == mask.len(),
+        forall|i: int| 0 <= i < mask.len() ==> !mask[i],
+    ensures
+        spec_count_owned_masked(s, mask, true, owner) == 0nat,
+    decreases s.len(),
+{
+    if s.len() > 0 {
+        lemma_count_owned_masked_all_false(s.drop_last(), mask.drop_last(), owner);
+    }
+}
+
+proof fn lemma_count_owned_masked_set_true(
+    s: Seq<SlotHandle>,
+    mask: Seq<bool>,
+    idx: int,
+    owner: Subregion,
+)
+    requires
+        s.len() == mask.len(),
+        0 <= idx < s.len(),
+        !mask[idx],
+    ensures
+        spec_count_owned_masked(s, mask.update(idx, true), true, owner)
+            == spec_count_owned_masked(s, mask, true, owner)
+                + if s[idx].owner == owner { 1nat } else { 0nat },
+    decreases s.len(),
+{
+    let last = s.len() - 1;
+    let m2 = mask.update(idx, true);
+    if idx == last {
+        assert(m2.drop_last() =~= mask.drop_last());
+    } else {
+        assert(m2.drop_last() =~= mask.drop_last().update(idx, true));
+        assert(m2[last] == mask[last]);
+        lemma_count_owned_masked_set_true(s.drop_last(), mask.drop_last(), idx, owner);
+    }
+}
+
+proof fn lemma_count_true_subset_eq(a: Seq<bool>, b: Seq<bool>)
+    requires
+        a.len() == b.len(),
+        forall|i: int| 0 <= i < a.len() ==> (a[i] ==> b[i]),
+        spec_count_true(a) == spec_count_true(b),
+    ensures
+        a =~= b,
+    decreases a.len(),
+{
+    if a.len() > 0 {
+        let last = a.len() - 1;
+        assert(a[last] ==> b[last]);
+        lemma_count_true_subset_le(a.drop_last(), b.drop_last());
+        assert(a[last] == b[last]);
+        lemma_count_true_subset_eq(a.drop_last(), b.drop_last());
+        assert forall|i: int| 0 <= i < a.len() implies a[i] == b[i] by {
+            if i < last {
+                assert(a.drop_last()[i] == b.drop_last()[i]);
+            }
+        };
+    }
+}
+
+proof fn lemma_count_true_subset_le(a: Seq<bool>, b: Seq<bool>)
+    requires
+        a.len() == b.len(),
+        forall|i: int| 0 <= i < a.len() ==> (a[i] ==> b[i]),
+    ensures
+        spec_count_true(a) <= spec_count_true(b),
+    decreases a.len(),
+{
+    if a.len() > 0 {
+        lemma_count_true_subset_le(a.drop_last(), b.drop_last());
+    }
 }
 
 /// Rank-local single-pool dual-arena physical segment and `GuardPage` state machine.
@@ -601,7 +729,12 @@ impl DualPool {
     pub closed spec fn spec_inv(&self) -> bool {
         &&& self.capacity <= usize::MAX / 2 - 2
         &&& self.outputs.wf()
-        &&& self.ro_slots@.len() + self.rw_slots@.len() + self.free_slots@.len() <= self.capacity
+        &&& self.ro_slots@.len() <= self.capacity
+        &&& self.rw_slots@.len() <= self.capacity
+        &&& self.spec_total_owned(Subregion::Immutable) <= self.capacity
+        &&& self.spec_total_owned(Subregion::Mutable) <= self.capacity
+        &&& self.ro_slots@.len() + self.rw_slots@.len() + self.free_slots@.len()
+            <= 2 * self.capacity
         &&& seq_slots_wf(self.ro_slots@)
         &&& seq_slots_wf(self.rw_slots@)
         &&& seq_slots_wf(self.free_slots@)
@@ -627,7 +760,21 @@ impl DualPool {
                         &&& p.publish_drained
                         &&& spec_aliases_wf(self.aliases@, src_len as int, self.capacity as int)
                     }
-                    _ => {
+                    RetireKind::Migrate(MigrateDir::RoToRw) => {
+                        &&& p.count > 0
+                        &&& p.count <= src_len
+                        &&& p.new_extent_units == src_len - p.count
+                        &&& self.rw_slots@.len() + p.count <= self.capacity
+                        &&& self.aliases@.len() == 0
+                    }
+                    RetireKind::Migrate(MigrateDir::RwToRo) => {
+                        &&& p.count > 0
+                        &&& p.count <= src_len
+                        &&& p.new_extent_units == src_len - p.count
+                        &&& self.ro_slots@.len() + p.count <= self.capacity
+                        &&& self.aliases@.len() == 0
+                    }
+                    RetireKind::Park(_) => {
                         &&& p.count > 0
                         &&& p.count <= src_len
                         &&& p.new_extent_units == src_len - p.count
@@ -799,7 +946,7 @@ impl DualPool {
             self.inv(),
         ensures
             n == self.spec_ro_slots().len() + self.spec_rw_slots().len() + self.spec_free_slots().len(),
-            n <= self.spec_capacity(),
+            n <= 2 * self.spec_capacity(),
     {
         self.ro_slots.len() + self.rw_slots.len() + self.free_slots.len()
     }
@@ -822,15 +969,18 @@ impl DualPool {
         self.detaching
     }
 
-    pub fn can_allocate_parked(&self, count: usize) -> (ok: bool)
+    pub fn can_allocate_parked(&self, owner: Subregion, count: usize) -> (ok: bool)
         requires
             self.inv(),
         ensures
             ok == (self.spec_detaching() is None
-                && count <= self.spec_capacity() - (self.spec_ro_slots().len()
+                && count <= self.spec_capacity() - self.spec_total_owned(owner)
+                && count <= 2 * self.spec_capacity() - (self.spec_ro_slots().len()
                     + self.spec_rw_slots().len() + self.spec_free_slots().len())),
     {
-        self.detaching.is_none() && count <= self.capacity - self.total_held()
+        self.detaching.is_none()
+            && count <= self.capacity - self.owned_count(owner)
+            && count <= 2 * self.capacity - self.total_held()
     }
 
     pub fn ro_slots(&self) -> (s: &[SlotHandle])
@@ -1278,8 +1428,10 @@ impl DualPool {
             (old(self).spec_pending() is None
                 && old(self).spec_detaching() is None
                 && handle.wf()
+                && old(self).spec_slots_of(subregion).len() < old(self).spec_capacity()
+                && old(self).spec_total_owned(handle.owner) < old(self).spec_capacity()
                 && old(self).spec_ro_slots().len() + old(self).spec_rw_slots().len()
-                    + old(self).spec_free_slots().len() < old(self).spec_capacity()
+                    + old(self).spec_free_slots().len() < 2 * old(self).spec_capacity()
                 && !seq_contains_id(old(self).spec_ro_slots(), handle.handle_id)
                 && !seq_contains_id(old(self).spec_rw_slots(), handle.handle_id)
                 && !seq_contains_id(old(self).spec_free_slots(), handle.handle_id)) ==> {
@@ -1305,21 +1457,34 @@ impl DualPool {
         if handle.column != owner_column(handle.owner) {
             return self.refuse(DualPoolRule::InvalidColumn);
         }
-        if self.total_held() >= self.capacity {
+        if self.mapped_held(subregion) >= self.capacity
+            || self.owned_count(handle.owner) >= self.capacity
+            || self.total_held() >= 2 * self.capacity
+        {
             return self.refuse(DualPoolRule::Capacity);
         }
         if self.contains_id(handle.handle_id) {
             return self.refuse(DualPoolRule::DuplicateHandle);
         }
+        let ghost pre_ro = self.ro_slots@;
+        let ghost pre_rw = self.rw_slots@;
         let slot_idx = match subregion {
             Subregion::Immutable => {
                 let idx = self.ro_slots.len();
                 self.ro_slots.push(handle);
+                proof {
+                    lemma_count_owned_push(pre_ro, handle, Subregion::Immutable);
+                    lemma_count_owned_push(pre_ro, handle, Subregion::Mutable);
+                }
                 idx
             }
             Subregion::Mutable => {
                 let idx = self.rw_slots.len();
                 self.rw_slots.push(handle);
+                proof {
+                    lemma_count_owned_push(pre_rw, handle, Subregion::Immutable);
+                    lemma_count_owned_push(pre_rw, handle, Subregion::Mutable);
+                }
                 idx
             }
         };
@@ -1340,8 +1505,9 @@ impl DualPool {
             final(self).spec_outputs().len() == old(self).spec_outputs().len() + 1,
             (old(self).spec_detaching() is None
                 && handle.wf()
+                && old(self).spec_total_owned(handle.owner) < old(self).spec_capacity()
                 && old(self).spec_ro_slots().len() + old(self).spec_rw_slots().len()
-                    + old(self).spec_free_slots().len() < old(self).spec_capacity()
+                    + old(self).spec_free_slots().len() < 2 * old(self).spec_capacity()
                 && !seq_contains_id(old(self).spec_ro_slots(), handle.handle_id)
                 && !seq_contains_id(old(self).spec_rw_slots(), handle.handle_id)
                 && !seq_contains_id(old(self).spec_free_slots(), handle.handle_id)) ==> {
@@ -1359,16 +1525,31 @@ impl DualPool {
         if handle.column != owner_column(handle.owner) {
             return self.refuse(DualPoolRule::InvalidColumn);
         }
-        if self.total_held() >= self.capacity {
+        if self.owned_count(handle.owner) >= self.capacity
+            || self.total_held() >= 2 * self.capacity
+        {
             return self.refuse(DualPoolRule::Capacity);
         }
         if self.contains_id(handle.handle_id) {
             return self.refuse(DualPoolRule::DuplicateHandle);
         }
+        let ghost pre_free = self.free_slots@;
         if front {
             self.free_slots.insert(0, handle);
+            proof {
+                let one = seq![handle];
+                assert(self.free_slots@ =~= one + pre_free);
+                lemma_count_owned_concat(one, pre_free, Subregion::Immutable);
+                lemma_count_owned_concat(one, pre_free, Subregion::Mutable);
+                lemma_count_owned_singleton(handle, Subregion::Immutable);
+                lemma_count_owned_singleton(handle, Subregion::Mutable);
+            }
         } else {
             self.free_slots.push(handle);
+            proof {
+                lemma_count_owned_push(pre_free, handle, Subregion::Immutable);
+                lemma_count_owned_push(pre_free, handle, Subregion::Mutable);
+            }
         }
         self.outputs.push_back(DualPoolOutput::Parked {
             handle_id: handle.handle_id,
@@ -1622,6 +1803,7 @@ impl DualPool {
                 && old(self).spec_detaching() is None
                 && count > 0
                 && count <= old(self).spec_free_slots().len()
+                && old(self).spec_slots_of(target).len() + count <= old(self).spec_capacity()
                 && old(self).spec_parked_owned(target) >= count as nat) ==> {
                 &&& final(self).spec_slots_of(target).len()
                     == old(self).spec_slots_of(target).len() + count
@@ -1643,10 +1825,19 @@ impl DualPool {
         if count > self.free_slots.len() {
             return self.refuse(DualPoolRule::Underflow);
         }
+        if count > self.capacity - self.mapped_held(target) {
+            return self.refuse(DualPoolRule::Capacity);
+        }
         let (parked_indices, chosen) = self.select_free_indices(target, count);
         let ghost old_ro = self.ro_slots@;
         let ghost old_rw = self.rw_slots@;
         let ghost old_free = self.free_slots@;
+        let ghost mut picked: Seq<bool> = Seq::new(old_free.len(), |_k: int| false);
+        proof {
+            lemma_count_true_all_false(picked);
+            lemma_count_owned_masked_all_false(old_free, picked, Subregion::Immutable);
+            lemma_count_owned_masked_all_false(old_free, picked, Subregion::Mutable);
+        }
         let dst_start = match target {
             Subregion::Immutable => self.ro_slots.len(),
             Subregion::Mutable => self.rw_start_index() + self.rw_slots.len(),
@@ -1665,11 +1856,24 @@ impl DualPool {
                         self.outputs.wf(),
                         self.rw_slots@ == old_rw,
                         self.free_slots@ == old_free,
-                        old_ro.len() + old_rw.len() + old_free.len() <= self.capacity,
+                        old_ro.len() + count <= self.capacity,
+                        old_rw.len() <= self.capacity,
+                        old_ro.len() + old_rw.len() + old_free.len() <= 2 * self.capacity,
                         0 <= i <= count,
                         count <= old_free.len(),
                         parked_indices@.len() == count,
                         chosen@.len() == old_free.len(),
+                        picked.len() == old_free.len(),
+                        spec_count_true(picked) == i as nat,
+                        forall|k: int| 0 <= k < old_free.len() ==> (
+                            picked[k] <==> exists|a: int| 0 <= a < i && (#[trigger] parked_indices@[a]) == k
+                        ),
+                        spec_count_owned(self.ro_slots@, Subregion::Immutable)
+                            == spec_count_owned(old_ro, Subregion::Immutable)
+                                + spec_count_owned_masked(old_free, picked, true, Subregion::Immutable),
+                        spec_count_owned(self.ro_slots@, Subregion::Mutable)
+                            == spec_count_owned(old_ro, Subregion::Mutable)
+                                + spec_count_owned_masked(old_free, picked, true, Subregion::Mutable),
                         self.ro_slots@.len() == old_ro.len() + i,
                         self.ro_slots@.subrange(0, old_ro.len() as int) =~= old_ro,
                         forall|k: int| 0 <= k < i ==>
@@ -1693,8 +1897,34 @@ impl DualPool {
                     let idx = parked_indices[i];
                     let h = self.free_slots[idx];
                     let ghost pre_ro = self.ro_slots@;
+                    let ghost pre_picked = picked;
                     self.ro_slots.push(h);
                     proof {
+                        assert(!pre_picked[idx as int]);
+                        picked = pre_picked.update(idx as int, true);
+                        lemma_count_true_set_true(pre_picked, idx as int);
+                        lemma_count_owned_push(pre_ro, h, Subregion::Immutable);
+                        lemma_count_owned_push(pre_ro, h, Subregion::Mutable);
+                        lemma_count_owned_masked_set_true(old_free, pre_picked, idx as int, Subregion::Immutable);
+                        lemma_count_owned_masked_set_true(old_free, pre_picked, idx as int, Subregion::Mutable);
+                        assert forall|k: int| 0 <= k < old_free.len() implies (
+                            picked[k] <==> exists|a: int| 0 <= a < i + 1 && (#[trigger] parked_indices@[a]) == k
+                        ) by {
+                            if k == idx as int {
+                                assert(parked_indices@[i as int] == k);
+                            } else {
+                                if picked[k] {
+                                    assert(pre_picked[k]);
+                                    let a = choose|a: int| 0 <= a < i && (#[trigger] parked_indices@[a]) == k;
+                                    assert(0 <= a < i + 1 && parked_indices@[a] == k);
+                                }
+                                if exists|a: int| 0 <= a < i + 1 && (#[trigger] parked_indices@[a]) == k {
+                                    let a = choose|a: int| 0 <= a < i + 1 && (#[trigger] parked_indices@[a]) == k;
+                                    assert(a < i);
+                                    assert(pre_picked[k]);
+                                }
+                            }
+                        };
                         assert(seq_unique_ids(self.ro_slots@)) by {
                             assert forall|a: int, b: int|
                                 0 <= a < self.ro_slots@.len()
@@ -1734,11 +1964,24 @@ impl DualPool {
                         self.outputs.wf(),
                         self.ro_slots@ == old_ro,
                         self.free_slots@ == old_free,
-                        old_ro.len() + old_rw.len() + old_free.len() <= self.capacity,
+                        old_ro.len() <= self.capacity,
+                        old_rw.len() + count <= self.capacity,
+                        old_ro.len() + old_rw.len() + old_free.len() <= 2 * self.capacity,
                         0 <= i <= count,
                         count <= old_free.len(),
                         parked_indices@.len() == count,
                         chosen@.len() == old_free.len(),
+                        picked.len() == old_free.len(),
+                        spec_count_true(picked) == i as nat,
+                        forall|k: int| 0 <= k < old_free.len() ==> (
+                            picked[k] <==> exists|a: int| 0 <= a < i && (#[trigger] parked_indices@[a]) == k
+                        ),
+                        spec_count_owned(self.rw_slots@, Subregion::Immutable)
+                            == spec_count_owned(old_rw, Subregion::Immutable)
+                                + spec_count_owned_masked(old_free, picked, true, Subregion::Immutable),
+                        spec_count_owned(self.rw_slots@, Subregion::Mutable)
+                            == spec_count_owned(old_rw, Subregion::Mutable)
+                                + spec_count_owned_masked(old_free, picked, true, Subregion::Mutable),
                         self.rw_slots@.len() == old_rw.len() + i,
                         self.rw_slots@.subrange(0, old_rw.len() as int) =~= old_rw,
                         forall|k: int| 0 <= k < i ==>
@@ -1762,8 +2005,34 @@ impl DualPool {
                     let idx = parked_indices[i];
                     let h = self.free_slots[idx];
                     let ghost pre_rw = self.rw_slots@;
+                    let ghost pre_picked = picked;
                     self.rw_slots.push(h);
                     proof {
+                        assert(!pre_picked[idx as int]);
+                        picked = pre_picked.update(idx as int, true);
+                        lemma_count_true_set_true(pre_picked, idx as int);
+                        lemma_count_owned_push(pre_rw, h, Subregion::Immutable);
+                        lemma_count_owned_push(pre_rw, h, Subregion::Mutable);
+                        lemma_count_owned_masked_set_true(old_free, pre_picked, idx as int, Subregion::Immutable);
+                        lemma_count_owned_masked_set_true(old_free, pre_picked, idx as int, Subregion::Mutable);
+                        assert forall|k: int| 0 <= k < old_free.len() implies (
+                            picked[k] <==> exists|a: int| 0 <= a < i + 1 && (#[trigger] parked_indices@[a]) == k
+                        ) by {
+                            if k == idx as int {
+                                assert(parked_indices@[i as int] == k);
+                            } else {
+                                if picked[k] {
+                                    assert(pre_picked[k]);
+                                    let a = choose|a: int| 0 <= a < i && (#[trigger] parked_indices@[a]) == k;
+                                    assert(0 <= a < i + 1 && parked_indices@[a] == k);
+                                }
+                                if exists|a: int| 0 <= a < i + 1 && (#[trigger] parked_indices@[a]) == k {
+                                    let a = choose|a: int| 0 <= a < i + 1 && (#[trigger] parked_indices@[a]) == k;
+                                    assert(a < i);
+                                    assert(pre_picked[k]);
+                                }
+                            }
+                        };
                         assert(seq_unique_ids(self.rw_slots@)) by {
                             assert forall|a: int, b: int|
                                 0 <= a < self.rw_slots@.len()
@@ -1793,6 +2062,14 @@ impl DualPool {
                 }
             }
         }
+        proof {
+            assert forall|k: int| 0 <= k < old_free.len() && picked[k] implies chosen@[k] by {
+                let a = choose|a: int| 0 <= a < count && (#[trigger] parked_indices@[a]) == k;
+                assert(chosen@[parked_indices@[a] as int]);
+            };
+            lemma_count_true_subset_eq(picked, chosen@);
+            assert(picked == chosen@);
+        }
 
         // Compact remaining unchosen handles into `new_free`, preserving their relative order.
         let mut new_free: Vec<SlotHandle> = Vec::new();
@@ -1804,6 +2081,20 @@ impl DualPool {
                 chosen@.len() == old_free.len(),
                 0 <= j <= old_free.len(),
                 new_free@.len() + spec_count_true(chosen@.subrange(0, j as int)) == j as nat,
+                spec_count_owned(new_free@, Subregion::Immutable)
+                    == spec_count_owned_masked(
+                        old_free.subrange(0, j as int),
+                        chosen@.subrange(0, j as int),
+                        false,
+                        Subregion::Immutable,
+                    ),
+                spec_count_owned(new_free@, Subregion::Mutable)
+                    == spec_count_owned_masked(
+                        old_free.subrange(0, j as int),
+                        chosen@.subrange(0, j as int),
+                        false,
+                        Subregion::Mutable,
+                    ),
                 ghost_src.len() == new_free@.len(),
                 forall|a: int| 0 <= a < new_free@.len() ==> {
                     &&& 0 <= (#[trigger] ghost_src[a]) < j
@@ -1816,15 +2107,24 @@ impl DualPool {
             decreases old_free.len() - j,
         {
             let flag = chosen[j];
+            let h = self.free_slots[j];
+            let ghost pre_new = new_free@;
             proof {
                 let prev = chosen@.subrange(0, j as int);
                 let next = chosen@.subrange(0, (j + 1) as int);
+                let prev_f = old_free.subrange(0, j as int);
+                let next_f = old_free.subrange(0, (j + 1) as int);
                 assert(next =~= prev.push(flag));
+                assert(next_f =~= prev_f.push(h));
                 lemma_count_true_push(prev, flag);
+                lemma_count_owned_masked_push(prev_f, prev, h, flag, false, Subregion::Immutable);
+                lemma_count_owned_masked_push(prev_f, prev, h, flag, false, Subregion::Mutable);
             }
             if !flag {
-                new_free.push(self.free_slots[j]);
+                new_free.push(h);
                 proof {
+                    lemma_count_owned_push(pre_new, h, Subregion::Immutable);
+                    lemma_count_owned_push(pre_new, h, Subregion::Mutable);
                     ghost_src = ghost_src.push(j as int);
                 }
             }
@@ -1832,7 +2132,10 @@ impl DualPool {
         }
         proof {
             assert(chosen@.subrange(0, old_free.len() as int) =~= chosen@);
+            assert(old_free.subrange(0, old_free.len() as int) =~= old_free);
             assert(new_free@.len() == old_free.len() - count);
+            lemma_count_owned_masked_split(old_free, chosen@, Subregion::Immutable);
+            lemma_count_owned_masked_split(old_free, chosen@, Subregion::Mutable);
         }
         self.free_slots = new_free;
         proof {
@@ -1936,7 +2239,15 @@ impl DualPool {
                 && !(kind is Relocate)
                 && old(self).spec_detaching() is None
                 && count > 0
-                && count <= old(self).spec_slots_of(spec_retire_source(kind)).len()) ==> {
+                && count <= old(self).spec_slots_of(spec_retire_source(kind)).len()
+                && match kind {
+                    RetireKind::Migrate(MigrateDir::RoToRw) =>
+                        old(self).spec_rw_slots().len() + count <= old(self).spec_capacity(),
+                    RetireKind::Migrate(MigrateDir::RwToRo) =>
+                        old(self).spec_ro_slots().len() + count <= old(self).spec_capacity(),
+                    RetireKind::Park(_) => true,
+                    RetireKind::Relocate(_) => false,
+                }) ==> {
                 let source = spec_retire_source(kind);
                 let new_units = (old(self).spec_slots_of(source).len() - count) as usize;
                 &&& final(self).spec_pending() == Some(RetireState {
@@ -1972,6 +2283,19 @@ impl DualPool {
         };
         if count > src_len {
             return self.refuse(DualPoolRule::Underflow);
+        }
+        match kind {
+            RetireKind::Migrate(MigrateDir::RoToRw) => {
+                if count > self.capacity - self.rw_slots.len() {
+                    return self.refuse(DualPoolRule::Capacity);
+                }
+            }
+            RetireKind::Migrate(MigrateDir::RwToRo) => {
+                if count > self.capacity - self.ro_slots.len() {
+                    return self.refuse(DualPoolRule::Capacity);
+                }
+            }
+            RetireKind::Park(_) | RetireKind::Relocate(_) => {}
         }
         let new_units = src_len - count;
         self.pending = Some(RetireState {
@@ -2132,11 +2456,21 @@ impl DualPool {
                         self.detaching is None,
                         0 <= i <= count,
                         self.ro_slots@.len() >= count - i,
+                        self.rw_slots@.len() + (count - i) <= self.capacity,
                     decreases count - i,
                 {
+                    let ghost pre_ro = self.ro_slots@;
+                    let ghost pre_rw = self.rw_slots@;
                     let popped = self.ro_slots.pop();
                     if let Some(h) = popped {
                         self.rw_slots.push(h);
+                        proof {
+                            assert(pre_ro =~= self.ro_slots@.push(h));
+                            lemma_count_owned_push(self.ro_slots@, h, Subregion::Immutable);
+                            lemma_count_owned_push(self.ro_slots@, h, Subregion::Mutable);
+                            lemma_count_owned_push(pre_rw, h, Subregion::Immutable);
+                            lemma_count_owned_push(pre_rw, h, Subregion::Mutable);
+                        }
                     }
                     i = i + 1;
                 }
@@ -2158,11 +2492,21 @@ impl DualPool {
                         self.detaching is None,
                         0 <= i <= count,
                         self.rw_slots@.len() >= count - i,
+                        self.ro_slots@.len() + (count - i) <= self.capacity,
                     decreases count - i,
                 {
+                    let ghost pre_ro = self.ro_slots@;
+                    let ghost pre_rw = self.rw_slots@;
                     let popped = self.rw_slots.pop();
                     if let Some(h) = popped {
                         self.ro_slots.push(h);
+                        proof {
+                            assert(pre_rw =~= self.rw_slots@.push(h));
+                            lemma_count_owned_push(self.rw_slots@, h, Subregion::Immutable);
+                            lemma_count_owned_push(self.rw_slots@, h, Subregion::Mutable);
+                            lemma_count_owned_push(pre_ro, h, Subregion::Immutable);
+                            lemma_count_owned_push(pre_ro, h, Subregion::Mutable);
+                        }
                     }
                     i = i + 1;
                 }
@@ -2185,9 +2529,22 @@ impl DualPool {
                         self.ro_slots@.len() >= count - i,
                     decreases count - i,
                 {
+                    let ghost pre_ro = self.ro_slots@;
+                    let ghost pre_free = self.free_slots@;
                     let popped = self.ro_slots.pop();
                     if let Some(h) = popped {
                         self.free_slots.insert(0, h);
+                        proof {
+                            assert(pre_ro =~= self.ro_slots@.push(h));
+                            lemma_count_owned_push(self.ro_slots@, h, Subregion::Immutable);
+                            lemma_count_owned_push(self.ro_slots@, h, Subregion::Mutable);
+                            let one = seq![h];
+                            assert(self.free_slots@ =~= one + pre_free);
+                            lemma_count_owned_concat(one, pre_free, Subregion::Immutable);
+                            lemma_count_owned_concat(one, pre_free, Subregion::Mutable);
+                            lemma_count_owned_singleton(h, Subregion::Immutable);
+                            lemma_count_owned_singleton(h, Subregion::Mutable);
+                        }
                     }
                     i = i + 1;
                 }
@@ -2210,9 +2567,18 @@ impl DualPool {
                         self.rw_slots@.len() >= count - i,
                     decreases count - i,
                 {
+                    let ghost pre_rw = self.rw_slots@;
+                    let ghost pre_free = self.free_slots@;
                     let popped = self.rw_slots.pop();
                     if let Some(h) = popped {
                         self.free_slots.push(h);
+                        proof {
+                            assert(pre_rw =~= self.rw_slots@.push(h));
+                            lemma_count_owned_push(self.rw_slots@, h, Subregion::Immutable);
+                            lemma_count_owned_push(self.rw_slots@, h, Subregion::Mutable);
+                            lemma_count_owned_push(pre_free, h, Subregion::Immutable);
+                            lemma_count_owned_push(pre_free, h, Subregion::Mutable);
+                        }
                     }
                     i = i + 1;
                 }
@@ -2312,6 +2678,10 @@ impl DualPool {
                     lemma_count_owned_concat(one, right, Subregion::Mutable);
                     lemma_count_owned_singleton(_h, Subregion::Mutable);
                     lemma_count_owned_concat(left, right, Subregion::Mutable);
+                    lemma_count_owned_concat(left, one + right, Subregion::Immutable);
+                    lemma_count_owned_concat(one, right, Subregion::Immutable);
+                    lemma_count_owned_singleton(_h, Subregion::Immutable);
+                    lemma_count_owned_concat(left, right, Subregion::Immutable);
                 }
                 release_parked_indices.push(fi);
                 removed_parked = removed_parked + 1;
@@ -2445,6 +2815,10 @@ impl DualPool {
                 lemma_count_owned_concat(one, right, Subregion::Immutable);
                 lemma_count_owned_singleton(_h, Subregion::Immutable);
                 lemma_count_owned_concat(left, right, Subregion::Immutable);
+                lemma_count_owned_concat(left, one + right, Subregion::Mutable);
+                lemma_count_owned_concat(one, right, Subregion::Mutable);
+                lemma_count_owned_singleton(_h, Subregion::Mutable);
+                lemma_count_owned_concat(left, right, Subregion::Mutable);
                 assert forall|a: int| 0 <= a < ti implies {
                     &&& (#[trigger] targets@[a]) < self.free_slots@.len()
                     &&& self.free_slots@[targets@[a] as int].owner == Subregion::Mutable
@@ -2542,10 +2916,13 @@ impl DualPool {
                             assert(pre_ro =~= old(self).spec_slots_of(subregion).subrange(0, (mapped_before as int) - (pi as int)));
                             assert(self.ro_slots@ =~= old(self).spec_slots_of(subregion).subrange(0, (mapped_before as int) - (pi as int) - 1));
                             lemma_count_owned_push(self.ro_slots@, h, peer);
+                            lemma_count_owned_push(self.ro_slots@, h, subregion);
                             let one = seq![h];
                             assert(self.free_slots@ =~= one + pre_free);
                             lemma_count_owned_concat(one, pre_free, peer);
                             lemma_count_owned_singleton(h, peer);
+                            lemma_count_owned_concat(one, pre_free, subregion);
+                            lemma_count_owned_singleton(h, subregion);
                         }
                     }
                 }
@@ -2562,6 +2939,8 @@ impl DualPool {
                             assert(self.rw_slots@ =~= old(self).spec_slots_of(subregion).subrange(0, (mapped_before as int) - (pi as int) - 1));
                             lemma_count_owned_push(self.rw_slots@, h, peer);
                             lemma_count_owned_push(pre_free, h, peer);
+                            lemma_count_owned_push(self.rw_slots@, h, subregion);
+                            lemma_count_owned_push(pre_free, h, subregion);
                         }
                     }
                 }
@@ -2668,6 +3047,7 @@ impl DualPool {
                             );
                             assert(_h == pre_ro[pre_ro.len() - 1]);
                             lemma_count_owned_push(self.ro_slots@, _h, peer);
+                            lemma_count_owned_push(self.ro_slots@, _h, subregion);
                         }
                     }
                 }
@@ -2686,6 +3066,7 @@ impl DualPool {
                             );
                             assert(_h == pre_rw[pre_rw.len() - 1]);
                             lemma_count_owned_push(self.rw_slots@, _h, peer);
+                            lemma_count_owned_push(self.rw_slots@, _h, subregion);
                         }
                     }
                 }
@@ -2696,6 +3077,7 @@ impl DualPool {
         release_mapped_count
     }
 
+    #[verifier::spinoff_prover]
     fn detach(
         &mut self,
         subregion: Subregion,
@@ -2866,7 +3248,11 @@ impl DualPool {
                 + final(self).spec_total_owned(Subregion::Mutable)
                 == old(self).spec_total_owned(Subregion::Immutable)
                     + old(self).spec_total_owned(Subregion::Mutable),
-            (old(self).spec_pending() is None && old(self).spec_detaching() is None) ==> {
+            (old(self).spec_pending() is None
+                && old(self).spec_detaching() is None
+                && old(self).spec_total_owned(target)
+                    + old(self).spec_peer_borrowed(Self::spec_peer(target))
+                    <= old(self).spec_capacity()) ==> {
                 let peer = Self::spec_peer(target);
                 &&& final(self).spec_peer_borrowed(peer) == 0nat
                 &&& final(self).spec_total_owned(target)
@@ -2881,7 +3267,16 @@ impl DualPool {
         if self.detaching.is_some() {
             return self.refuse(DualPoolRule::ActiveDetach);
         }
+        let peer_sub = match target {
+            Subregion::Immutable => Subregion::Mutable,
+            Subregion::Mutable => Subregion::Immutable,
+        };
         let ghost peer = Self::spec_peer(target);
+        let target_owned_before = self.owned_count(target);
+        let peer_in_target_before = self.borrowed_by_peer(peer_sub);
+        if peer_in_target_before > self.capacity - target_owned_before {
+            return self.refuse(DualPoolRule::Capacity);
+        }
         let target_col = owner_column(target);
         let mut count: usize = 0;
         let len = match target {
@@ -2904,7 +3299,10 @@ impl DualPool {
                 len == old_target_slots.len(),
                 self.spec_slots_of(target).len() == len,
                 self.spec_slots_of(peer) == old(self).spec_slots_of(peer),
-                self.free_slots == old(self).free_slots,
+                self.free_slots@ == old(self).free_slots@,
+                old_target_slots == old(self).spec_slots_of(target),
+                old_target_in_target == spec_count_owned(old(self).spec_slots_of(target), target),
+                old(self).spec_total_owned(target) + old_peer_in_target <= self.capacity,
                 forall|k: int|
                     0 <= k < len ==> (#[trigger] self.spec_slots_of(target)[k]).handle_id
                         == old_target_slots[k].handle_id,
@@ -2937,11 +3335,27 @@ impl DualPool {
                     }
                 }
                 proof {
+                    assert(self.spec_slots_of(target) == pre_slots.update(i as int, rehomed));
                     lemma_count_owned_update(pre_slots, i as int, rehomed, peer);
                     lemma_count_owned_update(pre_slots, i as int, rehomed, target);
                     assert(h.owner == peer);
                     assert(rehomed.owner == target);
                     assert(rehomed.wf());
+                    if target == Subregion::Immutable {
+                        assert(peer == Subregion::Mutable);
+                    } else {
+                        assert(peer == Subregion::Immutable);
+                    }
+                    assert(self.spec_total_owned(target)
+                        == spec_count_owned(self.spec_slots_of(target), target)
+                            + spec_count_owned(self.spec_slots_of(peer), target)
+                            + spec_count_owned(self.free_slots@, target));
+                    assert(old(self).spec_total_owned(target)
+                        == spec_count_owned(old(self).spec_slots_of(target), target)
+                            + spec_count_owned(old(self).spec_slots_of(peer), target)
+                            + spec_count_owned(old(self).free_slots@, target));
+                    assert(self.spec_total_owned(target) + spec_count_owned(self.spec_slots_of(target), peer)
+                        == old(self).spec_total_owned(target) + old_peer_in_target);
                 }
                 count = count + 1;
             }
@@ -2978,12 +3392,19 @@ impl DualPool {
         false
     }
 
-    fn validate_restore(&self, subregion: Subregion, handles: &Vec<SlotHandle>) -> (err: Option<DualPoolRule>)
+    fn validate_restore(
+        &self,
+        subregion: Subregion,
+        direct_mapped: bool,
+        handles: &Vec<SlotHandle>,
+    ) -> (err: Option<DualPoolRule>)
         requires
             self.inv(),
         ensures
             err is None ==> {
-                &&& handles@.len() <= self.capacity - (self.ro_slots@.len() + self.rw_slots@.len() + self.free_slots@.len())
+                &&& handles@.len() <= self.capacity - self.spec_total_owned(subregion)
+                &&& handles@.len() <= 2 * self.capacity - (self.ro_slots@.len() + self.rw_slots@.len() + self.free_slots@.len())
+                &&& (direct_mapped ==> handles@.len() <= self.capacity - self.spec_slots_of(subregion).len())
                 &&& forall|k: int| 0 <= k < handles@.len() ==> {
                     &&& (#[trigger] handles@[k]).wf()
                     &&& handles@[k].owner == subregion
@@ -2997,7 +3418,10 @@ impl DualPool {
             },
     {
         let count = handles.len();
-        if count > self.capacity - self.total_held() {
+        if count > self.capacity - self.owned_count(subregion)
+            || count > 2 * self.capacity - self.total_held()
+            || (direct_mapped && count > self.capacity - self.mapped_held(subregion))
+        {
             return Some(DualPoolRule::Capacity);
         }
         let mut i: usize = 0;
@@ -3081,11 +3505,11 @@ impl DualPool {
             });
             return;
         }
-        if let Some(rule) = self.validate_restore(subregion, &handles) {
+        let direct_mapped = !self.has_foreign_in_subregion(subregion);
+        if let Some(rule) = self.validate_restore(subregion, direct_mapped, &handles) {
             return self.refuse(rule);
         }
 
-        let direct_mapped = !self.has_foreign_in_subregion(subregion);
         let dst_start = match subregion {
             Subregion::Immutable => self.ro_slots.len(),
             Subregion::Mutable => self.rw_start_index() + self.rw_slots.len(),
@@ -3098,10 +3522,13 @@ impl DualPool {
                 self.detaching is None,
                 0 <= k <= count,
                 count == handles@.len(),
+                self.spec_total_owned(subregion) + (count - k) <= self.capacity,
                 self.ro_slots@.len() + self.rw_slots@.len() + self.free_slots@.len()
-                    + (count - k) <= self.capacity,
+                    + (count - k) <= 2 * self.capacity,
+                direct_mapped ==> self.spec_slots_of(subregion).len() + (count - k) <= self.capacity,
                 forall|m: int| k <= m < count ==> {
                     &&& (#[trigger] handles@[m]).wf()
+                    &&& handles@[m].owner == subregion
                     &&& !seq_contains_id(self.ro_slots@, handles@[m].handle_id)
                     &&& !seq_contains_id(self.rw_slots@, handles@[m].handle_id)
                     &&& !seq_contains_id(self.free_slots@, handles@[m].handle_id)
@@ -3112,15 +3539,46 @@ impl DualPool {
             decreases count - k,
         {
             let h = handles[k];
+            let ghost pre_ro = self.ro_slots@;
+            let ghost pre_rw = self.rw_slots@;
+            let ghost pre_free = self.free_slots@;
             if direct_mapped {
                 match subregion {
-                    Subregion::Immutable => self.ro_slots.push(h),
-                    Subregion::Mutable => self.rw_slots.push(h),
+                    Subregion::Immutable => {
+                        self.ro_slots.push(h);
+                        proof {
+                            lemma_count_owned_push(pre_ro, h, Subregion::Immutable);
+                            lemma_count_owned_push(pre_ro, h, Subregion::Mutable);
+                        }
+                    }
+                    Subregion::Mutable => {
+                        self.rw_slots.push(h);
+                        proof {
+                            lemma_count_owned_push(pre_rw, h, Subregion::Immutable);
+                            lemma_count_owned_push(pre_rw, h, Subregion::Mutable);
+                        }
+                    }
                 }
             } else {
                 match subregion {
-                    Subregion::Immutable => self.free_slots.insert(0, h),
-                    Subregion::Mutable => self.free_slots.push(h),
+                    Subregion::Immutable => {
+                        self.free_slots.insert(0, h);
+                        proof {
+                            let one = seq![h];
+                            assert(self.free_slots@ =~= one + pre_free);
+                            lemma_count_owned_concat(one, pre_free, Subregion::Immutable);
+                            lemma_count_owned_concat(one, pre_free, Subregion::Mutable);
+                            lemma_count_owned_singleton(h, Subregion::Immutable);
+                            lemma_count_owned_singleton(h, Subregion::Mutable);
+                        }
+                    }
+                    Subregion::Mutable => {
+                        self.free_slots.push(h);
+                        proof {
+                            lemma_count_owned_push(pre_free, h, Subregion::Immutable);
+                            lemma_count_owned_push(pre_free, h, Subregion::Mutable);
+                        }
+                    }
                 }
             }
             k = k + 1;
@@ -3299,6 +3757,9 @@ impl DualPool {
             Subregion::Mutable => self.rw_start_index(),
         };
         let ghost capacity = self.capacity;
+        proof {
+            reveal(spec_aliases_wf);
+        }
         let aliases = &self.aliases;
         let mut slots: Vec<usize> = Vec::new();
         let mut a: usize = 0;
@@ -3529,7 +3990,8 @@ impl DualPool {
         lemma_count_owned_concat(old_free, parked, subregion);
         lemma_count_owned_concat(old_free, parked, peer);
         assert(spec_count_owned(slots, peer) == b);
-        assert(pre.ro_slots@.len() + pre.rw_slots@.len() + old_free.len() <= pre.capacity);
+        reveal(spec_aliases_wf);
+        assert(pre.ro_slots@.len() + pre.rw_slots@.len() + old_free.len() <= 2 * pre.capacity);
         if subregion == Subregion::Mutable {
             assert(post.spec_free_slots().subrange(0, old_free.len() as int) =~= old_free);
         } else {
@@ -3659,6 +4121,9 @@ impl DualPool {
         if count > self.free_slots.len() {
             return DualPoolOutput::Refused { rule: DualPoolRule::Underflow };
         }
+        if count > self.capacity - self.mapped_held(target) {
+            return DualPoolOutput::Refused { rule: DualPoolRule::Capacity };
+        }
         let (parked_indices, _chosen) = self.select_free_indices(target, count);
         let dst_start = match target {
             Subregion::Immutable => self.ro_slots.len(),
@@ -3717,6 +4182,9 @@ impl DualPool {
                     Subregion::Mutable => self.rw_start_index(),
                 };
                 let mut slots: Vec<usize> = Vec::new();
+                proof {
+                    reveal(spec_aliases_wf);
+                }
                 let mut a: usize = 0;
                 while a < self.aliases.len()
                     invariant
@@ -3724,6 +4192,7 @@ impl DualPool {
                         self.pending == Some(p),
                         p.kind == RetireKind::Relocate(subregion),
                         base == self.spec_part(subregion, 0),
+                        forall|q: int| 0 <= q < self.aliases@.len() ==> (#[trigger] self.aliases@[q]).0 < self.capacity,
                         0 <= a <= self.aliases@.len(),
                         slots@.len() == a,
                     decreases self.aliases@.len() - a,
@@ -3754,6 +4223,9 @@ impl DualPool {
         let free_len = self.free_slots.len();
         if count > free_len {
             return DualPoolOutput::Refused { rule: DualPoolRule::Underflow };
+        }
+        if count > self.capacity - self.mapped_held(target) {
+            return DualPoolOutput::Refused { rule: DualPoolRule::Capacity };
         }
         let mut parked_indices: Vec<usize> = Vec::new();
         match target {
@@ -4012,7 +4484,8 @@ impl DualPool {
             (old(self).spec_pending() is None
                 && old(self).spec_detaching() is None
                 && count > 0
-                && count <= old(self).spec_free_slots().len()) ==> {
+                && count <= old(self).spec_free_slots().len()
+                && old(self).spec_slots_of(target).len() + count <= old(self).spec_capacity()) ==> {
                 &&& final(self).spec_slots_of(target).len()
                     == old(self).spec_slots_of(target).len() + count
                 &&& final(self).spec_free_slots().len()
@@ -4032,6 +4505,9 @@ impl DualPool {
         if count > free_len {
             return self.refuse(DualPoolRule::Underflow);
         }
+        if count > self.capacity - self.mapped_held(target) {
+            return self.refuse(DualPoolRule::Capacity);
+        }
         let dst_start = match target {
             Subregion::Immutable => self.ro_slots.len(),
             Subregion::Mutable => self.rw_start_index() + self.rw_slots.len(),
@@ -4049,12 +4525,25 @@ impl DualPool {
                         count <= free_len,
                         self.free_slots@.len() == free_len - i,
                         self.ro_slots@.len() == old(self).ro_slots@.len() + i,
+                        self.ro_slots@.len() + (count - i) <= self.capacity,
                         self.rw_slots@ == old(self).rw_slots@,
                         self.outputs.view() == old(self).outputs.view(),
                     decreases count - i,
                 {
+                    let ghost pre_ro = self.ro_slots@;
+                    let ghost pre_free = self.free_slots@;
                     let h = self.free_slots.remove(0);
                     self.ro_slots.push(h);
+                    proof {
+                        let one = seq![h];
+                        assert(pre_free =~= one + self.free_slots@);
+                        lemma_count_owned_concat(one, self.free_slots@, Subregion::Immutable);
+                        lemma_count_owned_concat(one, self.free_slots@, Subregion::Mutable);
+                        lemma_count_owned_singleton(h, Subregion::Immutable);
+                        lemma_count_owned_singleton(h, Subregion::Mutable);
+                        lemma_count_owned_push(pre_ro, h, Subregion::Immutable);
+                        lemma_count_owned_push(pre_ro, h, Subregion::Mutable);
+                    }
                     parked_indices.push(i);
                     i = i + 1;
                 }
@@ -4070,13 +4559,23 @@ impl DualPool {
                         count <= free_len,
                         self.free_slots@.len() == free_len - i,
                         self.rw_slots@.len() == old(self).rw_slots@.len() + i,
+                        self.rw_slots@.len() + (count - i) <= self.capacity,
                         self.ro_slots@ == old(self).ro_slots@,
                         self.outputs.view() == old(self).outputs.view(),
                     decreases count - i,
                 {
+                    let ghost pre_rw = self.rw_slots@;
+                    let ghost pre_free = self.free_slots@;
                     let popped = self.free_slots.pop();
                     if let Some(h) = popped {
                         self.rw_slots.push(h);
+                        proof {
+                            assert(pre_free =~= self.free_slots@.push(h));
+                            lemma_count_owned_push(self.free_slots@, h, Subregion::Immutable);
+                            lemma_count_owned_push(self.free_slots@, h, Subregion::Mutable);
+                            lemma_count_owned_push(pre_rw, h, Subregion::Immutable);
+                            lemma_count_owned_push(pre_rw, h, Subregion::Mutable);
+                        }
                     }
                     parked_indices.push(free_len - 1 - i);
                     i = i + 1;
@@ -4438,7 +4937,14 @@ impl DualPool {
                 ro_held >= old(self).ro_slots@.len() ==> self.ro_slots@.len() == old(self).ro_slots@.len(),
             decreases self.ro_slots@.len(),
         {
-            let _ = self.ro_slots.pop();
+            let ghost pre_ro = self.ro_slots@;
+            if let Some(_h) = self.ro_slots.pop() {
+                proof {
+                    assert(pre_ro =~= self.ro_slots@.push(_h));
+                    lemma_count_owned_push(self.ro_slots@, _h, Subregion::Immutable);
+                    lemma_count_owned_push(self.ro_slots@, _h, Subregion::Mutable);
+                }
+            }
         }
         let ghost ro_after = self.ro_slots@;
         while self.rw_slots.len() > rw_held
@@ -4453,7 +4959,14 @@ impl DualPool {
                 rw_held >= old(self).rw_slots@.len() ==> self.rw_slots@.len() == old(self).rw_slots@.len(),
             decreases self.rw_slots@.len(),
         {
-            let _ = self.rw_slots.pop();
+            let ghost pre_rw = self.rw_slots@;
+            if let Some(_h) = self.rw_slots.pop() {
+                proof {
+                    assert(pre_rw =~= self.rw_slots@.push(_h));
+                    lemma_count_owned_push(self.rw_slots@, _h, Subregion::Immutable);
+                    lemma_count_owned_push(self.rw_slots@, _h, Subregion::Mutable);
+                }
+            }
         }
         let ghost rw_after = self.rw_slots@;
         while self.free_slots.len() > free_held
@@ -4468,7 +4981,14 @@ impl DualPool {
                 free_held >= old(self).free_slots@.len() ==> self.free_slots@.len() == old(self).free_slots@.len(),
             decreases self.free_slots@.len(),
         {
-            let _ = self.free_slots.pop();
+            let ghost pre_free = self.free_slots@;
+            if let Some(_h) = self.free_slots.pop() {
+                proof {
+                    assert(pre_free =~= self.free_slots@.push(_h));
+                    lemma_count_owned_push(self.free_slots@, _h, Subregion::Immutable);
+                    lemma_count_owned_push(self.free_slots@, _h, Subregion::Mutable);
+                }
+            }
         }
     }
 
@@ -4545,8 +5065,10 @@ impl Machine for DualPool {
                 &&& ((pre.spec_pending() is None
                     && pre.spec_detaching() is None
                     && handle.wf()
+                    && pre.spec_slots_of(subregion).len() < pre.spec_capacity()
+                    && pre.spec_total_owned(handle.owner) < pre.spec_capacity()
                     && pre.spec_ro_slots().len() + pre.spec_rw_slots().len()
-                        + pre.spec_free_slots().len() < pre.spec_capacity()
+                        + pre.spec_free_slots().len() < 2 * pre.spec_capacity()
                     && !seq_contains_id(pre.spec_ro_slots(), handle.handle_id)
                     && !seq_contains_id(pre.spec_rw_slots(), handle.handle_id)
                     && !seq_contains_id(pre.spec_free_slots(), handle.handle_id)) ==> {
@@ -4569,8 +5091,9 @@ impl Machine for DualPool {
                 &&& post.spec_outputs().len() == pre.spec_outputs().len() + 1
                 &&& ((pre.spec_detaching() is None
                     && handle.wf()
+                    && pre.spec_total_owned(handle.owner) < pre.spec_capacity()
                     && pre.spec_ro_slots().len() + pre.spec_rw_slots().len()
-                        + pre.spec_free_slots().len() < pre.spec_capacity()
+                        + pre.spec_free_slots().len() < 2 * pre.spec_capacity()
                     && !seq_contains_id(pre.spec_ro_slots(), handle.handle_id)
                     && !seq_contains_id(pre.spec_rw_slots(), handle.handle_id)
                     && !seq_contains_id(pre.spec_free_slots(), handle.handle_id)) ==> {
@@ -4587,6 +5110,7 @@ impl Machine for DualPool {
                     && pre.spec_detaching() is None
                     && count > 0
                     && count <= pre.spec_free_slots().len()
+                    && pre.spec_slots_of(target).len() + count <= pre.spec_capacity()
                     && pre.spec_parked_owned(target) >= count as nat) ==> {
                     &&& post.spec_slots_of(target).len()
                         == pre.spec_slots_of(target).len() + count
@@ -4600,7 +5124,8 @@ impl Machine for DualPool {
                 &&& ((pre.spec_pending() is None
                     && pre.spec_detaching() is None
                     && count > 0
-                    && count <= pre.spec_free_slots().len()) ==> {
+                    && count <= pre.spec_free_slots().len()
+                    && pre.spec_slots_of(target).len() + count <= pre.spec_capacity()) ==> {
                     &&& post.spec_slots_of(target).len()
                         == pre.spec_slots_of(target).len() + count
                     &&& post.spec_free_slots().len()
@@ -4622,7 +5147,15 @@ impl Machine for DualPool {
                     && !(kind is Relocate)
                     && pre.spec_detaching() is None
                     && count > 0
-                    && count <= pre.spec_slots_of(spec_retire_source(kind)).len()) ==> {
+                    && count <= pre.spec_slots_of(spec_retire_source(kind)).len()
+                    && match kind {
+                        RetireKind::Migrate(MigrateDir::RoToRw) =>
+                            pre.spec_rw_slots().len() + count <= pre.spec_capacity(),
+                        RetireKind::Migrate(MigrateDir::RwToRo) =>
+                            pre.spec_ro_slots().len() + count <= pre.spec_capacity(),
+                        RetireKind::Park(_) => true,
+                        RetireKind::Relocate(_) => false,
+                    }) ==> {
                     let source = spec_retire_source(kind);
                     let new_units = (pre.spec_slots_of(source).len() - count) as usize;
                     &&& post.spec_pending() == Some(RetireState {
@@ -4776,7 +5309,10 @@ impl Machine for DualPool {
                     + post.spec_total_owned(Subregion::Mutable)
                     == pre.spec_total_owned(Subregion::Immutable)
                         + pre.spec_total_owned(Subregion::Mutable)
-                &&& ((pre.spec_pending() is None && pre.spec_detaching() is None) ==> {
+                &&& ((pre.spec_pending() is None
+                    && pre.spec_detaching() is None
+                    && pre.spec_total_owned(target) + pre.spec_peer_borrowed(peer)
+                        <= pre.spec_capacity()) ==> {
                     &&& post.spec_peer_borrowed(peer) == 0nat
                     &&& post.spec_total_owned(target)
                         == pre.spec_total_owned(target) + pre.spec_peer_borrowed(peer)
@@ -4805,6 +5341,7 @@ impl Machine for DualPool {
         }
     }
 
+    #[verifier::spinoff_prover]
     fn take(&mut self, input: Self::Input) {
         match input {
             DualPoolInput::SeedMapped { subregion, handle } => self.seed_mapped(subregion, handle),
@@ -4912,13 +5449,45 @@ mod tests {
             (2, 1, 1)
         );
 
-        // 5th handle refused by capacity conservation.
-        pool.take(DualPoolInput::AllocateParked {
-            handle: rw_handle(22),
+        // Per-subregion VA ceiling (`capacity == 4`): a 5th `Mutable`-owned handle is refused once
+        // `Mutable` owns `capacity` handles, while `Mutable` can grow up to `capacity` beside a
+        // shared `Immutable` half.
+        let mut cap_pool = DualPool::new(4);
+        for id in 0..4u64 {
+            cap_pool.take(DualPoolInput::SeedMapped {
+                subregion: Subregion::Immutable,
+                handle: ro_handle(100 + id),
+            });
+            cap_pool.take(DualPoolInput::SeedMapped {
+                subregion: Subregion::Mutable,
+                handle: rw_handle(200 + id),
+            });
+        }
+        let _ = drain(&mut cap_pool);
+        assert_eq!(
+            (
+                cap_pool.ro_held(),
+                cap_pool.rw_held(),
+                cap_pool.total_held()
+            ),
+            (4, 4, 8)
+        );
+        cap_pool.take(DualPoolInput::AllocateParked {
+            handle: rw_handle(299),
             front: false,
         });
         assert_eq!(
-            drain(&mut pool),
+            drain(&mut cap_pool),
+            vec![DualPoolOutput::Refused {
+                rule: DualPoolRule::Capacity
+            }]
+        );
+        cap_pool.take(DualPoolInput::BeginRetire {
+            kind: RetireKind::Migrate(MigrateDir::RoToRw),
+            count: 1,
+        });
+        assert_eq!(
+            drain(&mut cap_pool),
             vec![DualPoolOutput::Refused {
                 rule: DualPoolRule::Capacity
             }]

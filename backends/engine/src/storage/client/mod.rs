@@ -320,7 +320,7 @@ impl StorageClient {
         let client = Client::connect(&socket, role.clone())
             .map_err(|error| storage_error("connecting to the storage server", error))?;
 
-        Ok(Arc::new(
+        let client = Arc::new(
             Self::over(
                 client,
                 launch.deployment.clone(),
@@ -331,7 +331,20 @@ impl StorageClient {
                 context,
             )
             .map_err(|error| storage_error("starting full-duplex storage transport", error))?,
-        ))
+        );
+        // Rank worker connections carry potentially blocking allocation RPCs (`Allocate` /
+        // `AllocateBatch`). Link the epoch's `CancelSignal` via a weak handle so epoch shutdown
+        // aborts parked Storage Server RPCs and closes the rank socket immediately without
+        // extending client lifetime or affecting the head session's orderly `CloseSession`.
+        if let Some(cancel) = client.cancel() {
+            let weak = Arc::downgrade(&client.inner);
+            cancel.on_cancel(move || {
+                if let Some(inner) = weak.upgrade() {
+                    inner.transport.abort();
+                }
+            });
+        }
+        Ok(client)
     }
 
     /// The client over `client`, a connection of `deployment` in `epoch`, of the rank of `scope`
@@ -382,6 +395,12 @@ impl StorageClient {
     /// Returns the epoch [`CancelSignal`] bound to this client at construction, if any.
     pub(crate) fn cancel(&self) -> Option<&Arc<CancelSignal>> {
         self.inner.cancel.as_ref()
+    }
+
+    /// Aborts this client's full-duplex Storage Server transport immediately so any in-flight
+    /// blocking RPC wakes with `Interrupted` and the Storage Server cancels parked allocations.
+    pub(crate) fn abort_transport(&self) {
+        self.inner.transport.abort();
     }
 
     /// Returns the host-owned [`DeviceBufferRegistry`] shared by all co-resident epochs bound to

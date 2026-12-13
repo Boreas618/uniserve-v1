@@ -20,7 +20,8 @@ use platform::reclaim::Completion;
 use platform::runtime::{DeviceRuntime, EpochId, SlabLease};
 use platform::{
     Background, DeviceAllocation, DeviceId, DeviceRange, DualMapping, DualView, HostRegistration,
-    Lease, PeerMapping, Protection, Quiet, ReadWrite, SegmentKind,
+    Lease, LocalAllocation, PeerMapping, PhysicalAllocation, Protection, Quiet, ReadWrite, Reclaim,
+    SegmentKind,
 };
 use storage::Key;
 use tensor::{DType, Shape, Tensor};
@@ -982,16 +983,39 @@ impl Storage {
     /// Creates the storage of segment `index`, this process's own, and returns its descriptor.
     /// Contents are uninitialized. Retained segments are created by the Storage Server instead
     /// and mapped through [`Storage::import_segments`].
+    ///
+    /// Allocates the exportable [`PhysicalAllocation`] outside `mapping` so
+    /// `private::lock_device_window` is never acquired while holding `mapping` (preserving strict
+    /// acyclicity against deferred `Spare::drop` unmaps on `cuda-reclaim`).
     pub(crate) fn create_segment(&self, background: &Background, index: usize) -> Result<OwnedFd> {
-        match &self.kind {
-            Kind::Segmented { mapping, .. } => Ok(lock(mapping).create_segment(background, index)?),
-            _ => Err(Error::Invariant("the storage is not segmented".into())),
+        let Kind::Segmented {
+            device,
+            view,
+            mapping,
+            ..
+        } = &self.kind
+        else {
+            return Err(Error::Invariant("the storage is not segmented".into()));
+        };
+        let Some(reserved) = view.segment_reserved(index) else {
+            return Err(Error::Invalid(format!("segment {index} does not exist")));
+        };
+        if view.segment_kind(index) == Some(SegmentKind::Guard) {
+            return Err(Error::Invalid(format!(
+                "segment {index} is a Guard hole and cannot be mapped"
+            )));
         }
+        if view.is_mapped(index) {
+            return Err(Error::Invalid(format!("segment {index} is already mapped")));
+        }
+        let (created, descriptor) = PhysicalAllocation::create(background, *device, reserved)?;
+        lock(mapping).map_created_segment(background, index, created)?;
+        Ok(descriptor)
     }
 
-    /// Shared local-segment creation helper that books `Item::Private` bytes OUTSIDE `mapping`
-    /// mutex (because quota accounting may re-enter `StorageClient`) and drops the reservation
-    /// outside the mutex if mapping fails.
+    /// Shared local-segment creation helper that books `Item::Private` bytes and creates physical
+    /// pages OUTSIDE `mapping` mutex (so neither quota RPCs nor `private::lock_device_window` ever
+    /// execute under `mapping`), then maps the pre-created allocation under `mapping`.
     fn create_segment_local_bytes(
         &self,
         background: &Background,
@@ -1025,28 +1049,31 @@ impl Storage {
         }
         let reservation = private::reserve(*device, bytes as u64, private::NvmlPresence::Counted)
             .map_err(map_private_reserve_error)?;
-        Self::create_segment_reserved(background, mapping, index, requested, reservation)
+        Self::create_segment_reserved(background, *device, mapping, index, bytes, reservation)
     }
 
     /// Creates the storage of segment `index` of `mapping` over `reservation`, the bytes its
-    /// caller booked: nothing is stated to the Storage Server here. A refused creation drops
-    /// the reservation outside the mapping mutex, which gives its bytes back.
+    /// caller booked: nothing is stated to the Storage Server here. Physical allocation runs
+    /// outside `mapping` so `private::lock_device_window` is never acquired under `mapping`; a
+    /// refused creation drops the reservation outside the mutex, which gives its bytes back.
     fn create_segment_reserved(
         background: &Background,
+        device: DeviceId,
         mapping: &Mutex<DualMapping<SegmentPayload>>,
         index: usize,
-        requested: Option<usize>,
+        bytes: usize,
         reservation: PrivateReservation,
     ) -> Result<()> {
-        let created =
-            lock(mapping).create_segment_local_reserved(background, index, requested, reservation);
-        match created {
-            Ok(()) => Ok(()),
+        let local = match LocalAllocation::create(background, device, bytes, reservation) {
+            Ok(local) => local,
             Err((error, reservation)) => {
                 drop(reservation);
-                Err(map_private_reserve_error(error))
+                return Err(map_private_reserve_error(error));
             }
-        }
+        };
+        lock(mapping)
+            .map_local_segment(background, index, local)
+            .map_err(map_private_reserve_error)
     }
 
     /// Creates process-local (non-exported) physical storage for segment `index` inside a
@@ -1171,7 +1198,7 @@ impl Storage {
                 "segment {index} cannot map {bytes} bytes within {reserved} reserved bytes"
             )));
         }
-        Self::create_segment_reserved(background, mapping, index, Some(bytes), reservation)
+        Self::create_segment_reserved(background, *device, mapping, index, bytes, reservation)
     }
 
     /// Maps each segment of `imports`, an `(index, descriptor)` of storage another process created
@@ -1205,13 +1232,13 @@ impl Storage {
     /// passes it to [`await_returned`] first.
     pub(crate) fn release_segments(
         &self,
-        background: &Background,
+        reclaim: &Reclaim,
         indices: &[usize],
     ) -> Result<Completion> {
         self.prepare_unmap_segments(indices, true)?;
         let (mut released, payloads) = match &self.kind {
             Kind::Segmented { mapping, .. } => {
-                lock(mapping).take_release_segments_with_payloads(background, indices)?
+                lock(mapping).take_release_segments_with_payloads(reclaim, indices)?
             }
             _ => return Err(Error::Invariant("the storage is not segmented".into())),
         };

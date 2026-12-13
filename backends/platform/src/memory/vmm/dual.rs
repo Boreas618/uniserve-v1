@@ -13,12 +13,127 @@ use super::handle::{
 use super::physical::PhysicalAllocation;
 use super::range::{VirtualRange, create_local_allocation, grant_devices};
 use super::release::{ReleasedItem, ReleasedSegments, defer_backing};
-use crate::Background;
 use crate::driver::{Driver, driver};
 use crate::regions::{Region, RegionAccess, region_access};
 use crate::{
-    DeviceId, DevicePtr, DeviceRange, Error, Lease, PrimaryContext, ReadWrite, Result, reclaim,
+    Background, DeviceId, DevicePtr, DeviceRange, Error, Lease, PrimaryContext, ReadWrite, Reclaim,
+    Result, reclaim,
 };
+
+/// Process-local (`CU_MEM_HANDLE_TYPE_NONE`) physical VMM allocation paired with its pre-booked
+/// [`crate::private::PrivateReservation`], created outside any outer `DualMapping` mutex so
+/// `private::lock_device_window` is never acquired while holding a mapping lock.
+pub struct LocalAllocation {
+    device: DeviceId,
+    bytes: usize,
+    handle: Option<OwnedAllocationHandle>,
+    reservation: Option<crate::private::PrivateReservation>,
+}
+
+impl LocalAllocation {
+    /// Creates `bytes` of process-local physical storage on `device` backed by `reservation`,
+    /// holding `private::lock_device_window(background, device)` strictly around `cuMemCreate`
+    /// and `reservation.mark_nvml_live()`.
+    ///
+    /// Returns the reservation untouched on error so callers can drop it outside any lock.
+    pub fn create(
+        background: &Background,
+        device: DeviceId,
+        bytes: usize,
+        reservation: crate::private::PrivateReservation,
+    ) -> std::result::Result<Self, (Error, crate::private::PrivateReservation)> {
+        let granularity = match HandleType::Descriptor.granularity(device) {
+            Ok(granularity) => granularity,
+            Err(error) => return Err((error, reservation)),
+        };
+        if bytes == 0 || !bytes.is_multiple_of(granularity) {
+            return Err((
+                Error::invalid(format!(
+                    "local physical allocation of {bytes} bytes must be a positive multiple of \
+                     the {granularity}-byte granularity"
+                )),
+                reservation,
+            ));
+        }
+        let handle = {
+            let _window = crate::private::lock_device_window(background, device);
+            let context = match PrimaryContext::retain(device) {
+                Ok(context) => context,
+                Err(error) => return Err((error, reservation)),
+            };
+            let _guard = match context.enter() {
+                Ok(guard) => guard,
+                Err(error) => return Err((error, reservation)),
+            };
+            let handle = match create_local_allocation(background, device, bytes) {
+                Ok(handle) => handle,
+                Err(error) => return Err((error, reservation)),
+            };
+            reservation.mark_nvml_live();
+            handle
+        };
+        Ok(Self {
+            device,
+            bytes,
+            handle: Some(handle),
+            reservation: Some(reservation),
+        })
+    }
+
+    /// Device this allocation resides on.
+    pub const fn device(&self) -> DeviceId {
+        self.device
+    }
+
+    /// Physical byte length of this allocation.
+    pub const fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    fn into_parts(mut self) -> Result<(OwnedAllocationHandle, crate::private::PrivateReservation)> {
+        let handle = self
+            .handle
+            .take()
+            .ok_or_else(|| Error::invalid("local physical allocation was already consumed"))?;
+        let reservation = self
+            .reservation
+            .take()
+            .ok_or_else(|| Error::invalid("local physical reservation was already consumed"))?;
+        Ok((handle, reservation))
+    }
+}
+
+impl Drop for LocalAllocation {
+    fn drop(&mut self) {
+        let handle = self.handle.take();
+        let reservation = self.reservation.take();
+        if let Some(handle) = handle {
+            if reclaim::discarding() {
+                drop(handle);
+                drop(reservation);
+                return;
+            }
+            let raw = handle.into_raw();
+            if raw != 0 {
+                reclaim::defer(move |reclaim| {
+                    let result = match driver() {
+                        Ok(driver) => {
+                            let _op = crate::driver_gate::enter_driver_op(reclaim, "cuMemRelease");
+                            // SAFETY: `raw` is this unmapped `LocalAllocation`'s sole handle.
+                            driver.check(unsafe { driver.mem_release(raw) }, "cuMemRelease")
+                        }
+                        Err(error) => Err(error),
+                    };
+                    // Drop the private reservation strictly after `cuMemRelease` returns HBM.
+                    drop(reservation);
+                    result
+                });
+                return;
+            }
+        }
+        drop(reservation);
+    }
+}
 
 /// Access role of one segment inside a contiguous [`DualMapping`] virtual reservation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2042,6 +2157,56 @@ impl<P: Send + 'static> DualMapping<P> {
         Ok(descriptor)
     }
 
+    /// Maps a pre-created exportable [`PhysicalAllocation`] into segment `index` without acquiring
+    /// `private::lock_device_window`. Callers holding an outer `Mutex<DualMapping>` must create
+    /// the [`PhysicalAllocation`] outside that mutex and install it here so `mapping` is never
+    /// ordered above `lock_device_window`.
+    pub fn map_created_segment(
+        &mut self,
+        background: &Background,
+        index: usize,
+        created: PhysicalAllocation,
+    ) -> Result<()> {
+        if created.device() != self.table.device {
+            return Err(Error::invalid(format!(
+                "segment {index} on {} cannot map physical allocation from {}",
+                self.table.device,
+                created.device()
+            )));
+        }
+        let plan = self
+            .table
+            .prepare_map_slots(&[(index, Some(created.len()))])?;
+        let batch = plan.execute_map_created(background, created)?;
+        self.table.commit_mapped(batch);
+        Ok(())
+    }
+
+    /// Maps a pre-created [`LocalAllocation`] into segment `index` without acquiring
+    /// `private::lock_device_window`. Callers holding an outer `Mutex<DualMapping>` must create
+    /// the [`LocalAllocation`] outside that mutex and install it here so `mapping` is never
+    /// ordered above `lock_device_window`.
+    pub fn map_local_segment(
+        &mut self,
+        background: &Background,
+        index: usize,
+        local: LocalAllocation,
+    ) -> Result<()> {
+        if local.device() != self.table.device {
+            return Err(Error::invalid(format!(
+                "segment {index} on {} cannot map local allocation from {}",
+                self.table.device,
+                local.device()
+            )));
+        }
+        let plan = self
+            .table
+            .prepare_map_slots(&[(index, Some(local.bytes()))])?;
+        let batch = plan.execute_map_local(background, local)?;
+        self.table.commit_mapped(batch);
+        Ok(())
+    }
+
     /// Creates process-local (non-exported) physical storage for segment `index` and maps it.
     /// Consumes no POSIX file descriptor.
     pub fn create_segment_local(&mut self, background: &Background, index: usize) -> Result<()> {
@@ -2063,29 +2228,6 @@ impl<P: Send + 'static> DualMapping<P> {
         let batch = plan.execute_create_local(background)?;
         self.table.commit_mapped(batch);
         Ok(())
-    }
-
-    /// Creates process-local physical storage for segment `index` using a caller-supplied
-    /// [`crate::private::PrivateReservation`] booked outside the mapping mutex, returning the
-    /// reservation back on failure so the caller drops it outside the mutex.
-    pub fn create_segment_local_reserved(
-        &mut self,
-        background: &Background,
-        index: usize,
-        bytes: Option<usize>,
-        reservation: crate::private::PrivateReservation,
-    ) -> std::result::Result<(), (Error, crate::private::PrivateReservation)> {
-        let plan = match self.table.prepare_map_slots(&[(index, bytes)]) {
-            Ok(plan) => plan,
-            Err(error) => return Err((error, reservation)),
-        };
-        match plan.execute_create_local_reserved(background, reservation) {
-            Ok(batch) => {
-                self.table.commit_mapped(batch);
-                Ok(())
-            }
-            Err((error, reservation)) => Err((error, reservation)),
-        }
     }
 
     /// Maps every `(index, descriptor)` in `imports` in one context entry, using parallel
@@ -2113,15 +2255,15 @@ impl<P: Send + 'static> DualMapping<P> {
 
     /// Unmaps segment `index` from `kernel_range` (and `rw_range` if [`SegmentKind::DualReadOnly`])
     /// and synchronously releases its physical handle if unshared.
-    pub fn release_segment(&mut self, background: &Background, index: usize) -> Result<()> {
-        self.release_segments(background, &[index])
+    pub fn release_segment(&mut self, reclaim: &Reclaim, index: usize) -> Result<()> {
+        self.release_segments(reclaim, &[index])
     }
 
     /// Unmaps every mapped segment in `indices` in one context entry using per-segment
     /// `cuMemUnmap` calls per alias and releases their physical handles synchronously. Unmapped or
     /// [`SegmentKind::Guard`] segments in `indices` are no-ops once bounds are checked.
-    pub fn release_segments(&mut self, background: &Background, indices: &[usize]) -> Result<()> {
-        let (released, payloads) = self.take_release_segments_with_payloads(background, indices)?;
+    pub fn release_segments(&mut self, reclaim: &Reclaim, indices: &[usize]) -> Result<()> {
+        let (released, payloads) = self.take_release_segments_with_payloads(reclaim, indices)?;
         let res = released.release();
         drop(payloads);
         res.map(drop)
@@ -2132,11 +2274,10 @@ impl<P: Send + 'static> DualMapping<P> {
     /// [`ReleasedSegments`] batch so callers can run `cuMemRelease` outside the mapping mutex.
     pub fn take_release_segments(
         &mut self,
-        background: &Background,
+        reclaim: &Reclaim,
         indices: &[usize],
     ) -> Result<ReleasedSegments> {
-        let (released, _payloads) =
-            self.take_release_segments_with_payloads(background, indices)?;
+        let (released, _payloads) = self.take_release_segments_with_payloads(reclaim, indices)?;
         Ok(released)
     }
 
@@ -2144,11 +2285,11 @@ impl<P: Send + 'static> DualMapping<P> {
     /// run `ReleasedSegments::release()` first and drop payloads second outside any mutex.
     pub fn take_release_segments_with_payloads(
         &mut self,
-        background: &Background,
+        reclaim: &Reclaim,
         indices: &[usize],
     ) -> Result<(ReleasedSegments, Vec<P>)> {
         let plan = self.table.prepare_unmap_release(indices)?;
-        let outcome = plan.execute(background);
+        let outcome = plan.execute(reclaim);
         Ok(self.table.commit_unmap_release(outcome))
     }
 
@@ -2820,23 +2961,23 @@ fn map_targets_in_context<P>(
 /// `collective_submit` preempts between segments rather than waiting behind a monolithic
 /// multi-GiB unmap.
 fn execute_unmap_spans(
-    background: &Background,
+    reclaim: &Reclaim,
     driver: &Driver,
     count: usize,
     rw_spans: Vec<(u64, usize, usize)>,
     kernel_spans: Vec<(u64, usize, usize)>,
 ) -> (Result<()>, Vec<bool>, Vec<bool>) {
-    execute_unmap_spans_with(background, count, rw_spans, kernel_spans, |addr, bytes| {
+    execute_unmap_spans_with(reclaim, count, rw_spans, kernel_spans, |addr, bytes| {
         // SAFETY: `[addr, addr + bytes)` is one mapped segment owned by this mapping.
         driver.check(unsafe { driver.mem_unmap(addr, bytes) }, "cuMemUnmap")
     })
 }
 
 /// Runs `unmap` once per non-empty segment in ascending address order (first `rw_spans`, then
-/// `kernel_spans`) with a dedicated `driver_gate::enter_driver_op(background, "cuMemUnmap")` guard around
+/// `kernel_spans`) with a dedicated `driver_gate::enter_driver_op(reclaim, "cuMemUnmap")` guard around
 /// every segment.
 fn execute_unmap_spans_with(
-    background: &Background,
+    reclaim: &Reclaim,
     count: usize,
     mut rw_spans: Vec<(u64, usize, usize)>,
     mut kernel_spans: Vec<(u64, usize, usize)>,
@@ -2850,7 +2991,7 @@ fn execute_unmap_spans_with(
     rw_spans.sort_unstable_by_key(|&(addr, _, _)| addr);
     for (rw_addr, bytes, pos) in rw_spans {
         let res = {
-            let _gate = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
+            let _gate = crate::driver_gate::enter_driver_op(reclaim, "cuMemUnmap");
             unmap(rw_addr, bytes)
         };
         if res.is_ok() {
@@ -2863,7 +3004,7 @@ fn execute_unmap_spans_with(
     kernel_spans.sort_unstable_by_key(|&(addr, _, _)| addr);
     for (kernel_addr, bytes, pos) in kernel_spans {
         let res = {
-            let _gate = crate::driver_gate::enter_driver_op(background, "cuMemUnmap");
+            let _gate = crate::driver_gate::enter_driver_op(reclaim, "cuMemUnmap");
             unmap(kernel_addr, bytes)
         };
         if res.is_ok() {
@@ -2886,6 +3027,30 @@ impl DualMapReservation {
         };
         let (created, descriptor) =
             PhysicalAllocation::create(background, self.device, slot.bytes)?;
+        let batch = self.execute_map_created(background, created)?;
+        Ok((batch, descriptor))
+    }
+
+    /// Maps a pre-created exportable [`PhysicalAllocation`] into the single reserved slot without
+    /// acquiring `private::lock_device_window`.
+    fn execute_map_created<P>(
+        self,
+        background: &Background,
+        created: PhysicalAllocation,
+    ) -> Result<DualMappedBatch<P>> {
+        let Some(&slot) = self.slots.first() else {
+            return Err(Error::invalid(
+                "map_created_segment requires one reserved slot",
+            ));
+        };
+        if created.len() != slot.bytes {
+            return Err(Error::invalid(format!(
+                "segment {} expects {} bytes, got {}-byte physical allocation",
+                slot.index,
+                slot.bytes,
+                created.len()
+            )));
+        }
         let context = PrimaryContext::retain(self.device)?;
         let _guard = context.enter()?;
         match map_targets_in_context::<P>(
@@ -2903,7 +3068,7 @@ impl DualMapReservation {
                 payload: None,
             }],
         ) {
-            Ok(staged) => Ok((DualMappedBatch { staged }, descriptor)),
+            Ok(staged) => Ok(DualMappedBatch { staged }),
             Err((error, _)) => Err(error),
         }
     }
@@ -2930,55 +3095,41 @@ impl DualMapReservation {
             slot.bytes as u64,
             crate::private::NvmlPresence::Counted,
         )?;
-        self.execute_create_local_reserved(background, reservation)
-            .map_err(|(error, reservation)| {
+        let local = match LocalAllocation::create(background, self.device, slot.bytes, reservation)
+        {
+            Ok(local) => local,
+            Err((error, reservation)) => {
                 drop(reservation);
-                error
-            })
+                return Err(error);
+            }
+        };
+        self.execute_map_local(background, local)
     }
 
-    /// Creates process-local physical storage using a caller-supplied [`PrivateReservation`],
-    /// returning the reservation untouched on error so the caller can drop it outside any lock.
-    fn execute_create_local_reserved<P>(
+    /// Maps a pre-created [`LocalAllocation`] into the single reserved slot without acquiring
+    /// `private::lock_device_window`.
+    fn execute_map_local<P>(
         self,
         background: &Background,
-        reservation: crate::private::PrivateReservation,
-    ) -> std::result::Result<DualMappedBatch<P>, (Error, crate::private::PrivateReservation)> {
+        local: LocalAllocation,
+    ) -> Result<DualMappedBatch<P>> {
         let Some(&slot) = self.slots.first() else {
-            return Err((
-                Error::invalid("create_segment_local requires one reserved slot"),
-                reservation,
+            return Err(Error::invalid(
+                "map_local_segment requires one reserved slot",
             ));
         };
-        let granularity = match HandleType::Descriptor.granularity(self.device) {
-            Ok(granularity) => granularity,
-            Err(error) => return Err((error, reservation)),
-        };
-        if slot.bytes == 0 || !slot.bytes.is_multiple_of(granularity) || slot.bytes > slot.reserved
-        {
-            return Err((
-                Error::invalid(format!(
-                    "segment {} of {} bytes cannot hold {} bytes in multiples of the \
-                     {granularity}-byte granularity",
-                    slot.index, slot.reserved, slot.bytes
-                )),
-                reservation,
-            ));
+        if local.bytes() != slot.bytes || slot.bytes > slot.reserved {
+            return Err(Error::invalid(format!(
+                "segment {} of {} bytes cannot map {}-byte local allocation (planned {} bytes)",
+                slot.index,
+                slot.reserved,
+                local.bytes(),
+                slot.bytes
+            )));
         }
-        let _window = crate::private::lock_device_window(background, self.device);
-        let context = match PrimaryContext::retain(self.device) {
-            Ok(context) => context,
-            Err(error) => return Err((error, reservation)),
-        };
-        let _guard = match context.enter() {
-            Ok(guard) => guard,
-            Err(error) => return Err((error, reservation)),
-        };
-        let handle = match create_local_allocation(background, self.device, slot.bytes) {
-            Ok(handle) => handle,
-            Err(error) => return Err((error, reservation)),
-        };
-        reservation.mark_nvml_live();
+        let context = PrimaryContext::retain(self.device)?;
+        let _guard = context.enter()?;
+        let (handle, reservation) = local.into_parts()?;
         match map_targets_in_context::<P>(
             background,
             self.device,
@@ -3001,9 +3152,15 @@ impl DualMapReservation {
                 Ok(DualMappedBatch { staged })
             }
             Err((error, returned)) => {
-                // Unwind handle before returning reservation so NVML drops before `Item::Private`.
+                // Drop `returned` first so `OwnedAllocationHandle::drop` queues `cuMemRelease` on
+                // `cuda-reclaim`, then defer dropping `reservation` behind it so `Item::Private`
+                // lowers strictly after physical HBM returns to CUDA.
                 drop(returned);
-                Err((error, reservation))
+                reclaim::defer(move |_reclaim| {
+                    drop(reservation);
+                    Ok(())
+                });
+                Err(error)
             }
         }
     }
@@ -3138,7 +3295,7 @@ impl DualUnmapPlan {
     }
 
     /// Executes per-segment `cuMemUnmap` calls for every alias in this plan.
-    fn execute(self, background: &Background) -> DualUnmapOutcome {
+    fn execute(self, reclaim: &Reclaim) -> DualUnmapOutcome {
         let count = self.authorized.len();
         if count == 0 {
             return DualUnmapOutcome {
@@ -3194,7 +3351,7 @@ impl DualUnmapPlan {
             }
         };
         let (unmap_result, rw_unmapped, kernel_unmapped) =
-            execute_unmap_spans(background, driver, count, self.rw_spans, self.kernel_spans);
+            execute_unmap_spans(reclaim, driver, count, self.rw_spans, self.kernel_spans);
         DualUnmapOutcome {
             authorized: self.authorized,
             needs_rw: self.needs_rw,

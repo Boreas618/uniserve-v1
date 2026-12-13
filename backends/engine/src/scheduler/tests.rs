@@ -11325,3 +11325,203 @@ fn page_relocation_moves_only_movers_above_new_end_with_zero_copy_budget() {
     assert_eq!(pages_of(&sched, r_o5), vec![(2 * seg, PAGE)]);
     assert_eq!(pages_of(&sched, r_o3), vec![(3 * seg, PAGE)]);
 }
+
+/// Regression for zero-progress busy-spin on expired `passed_over` deadlines: `starvation_due()`
+/// must return `None` while the scheduler is paused or waiting on an open `Serving` decision
+/// (`deciding() == true`), and must never return a deadline `<= now` (which would turn
+/// `next_deadline()` into `Duration::ZERO` and busy-spin at 100% CPU).
+#[test]
+fn starvation_due_never_spins_when_paused_deciding_or_expired() {
+    let (mut sched, _pool, _out_rx) = make_dual_scheduler(16, 16);
+    sched.policy.config.report_period = Some(Duration::from_secs(60));
+    let timeout = Duration::from_millis(50);
+    sched.policy.config.starvation_timeout = Some(timeout);
+
+    // Future deadline is reported while active and not deciding.
+    let start = sched.clock.now();
+    sched
+        .requests
+        .passed_over
+        .insert(proto::request::RequestId(1), start);
+    assert!(sched.starvation_due().is_some());
+
+    // Pausing suppresses `starvation_due()` immediately because `dispatch()` cannot run.
+    sched.control.take(hlse_core::serving::ControlInput::Pause);
+    assert_eq!(sched.starvation_due(), None);
+    sched.control.take(hlse_core::serving::ControlInput::Resume);
+    assert!(sched.starvation_due().is_some());
+
+    // Once `starvation_timeout` has elapsed (`due <= now`), `starvation_due()` must return `None`
+    // rather than re-arming a zero-duration wake-up spin.
+    sched
+        .requests
+        .passed_over
+        .insert(proto::request::RequestId(1), start - Duration::from_secs(1));
+    assert_eq!(sched.starvation_due(), None);
+}
+
+/// Regression for zero-progress idle-move spin while halted: `has_idle_moves()` must return
+/// `false` while `control.is_halted()` is true because carrier batches cannot launch until
+/// `Resume`.
+#[test]
+fn has_idle_moves_is_false_while_halted() {
+    let (mut sched, mut pool, _out_rx) = make_dual_scheduler(16, 16);
+    let _ = drain_requests(&mut pool);
+
+    let page = storage::runtime::Page {
+        arena: 1,
+        offset: 0,
+        bytes: PAGE,
+    };
+    let dest = storage::runtime::Page {
+        arena: 1,
+        offset: 4 * PAGE,
+        bytes: PAGE,
+    };
+    push_completion(
+        &mut pool,
+        RequestId(0),
+        Completion::Upcall {
+            question: 1,
+            migrate: false,
+            arena: Some(1),
+            demands: Vec::new(),
+            held: Some(vec![page]),
+        },
+    );
+    sched.step();
+    let _ = drain_requests(&mut pool);
+
+    // Transition cleanly to `Halt::Granted` before queueing the move so no carrier launches.
+    sched.control.take(hlse_core::serving::ControlInput::Halt);
+    sched.step();
+    assert!(
+        sched.control.is_halted(),
+        "scheduler must reach Halt::Granted"
+    );
+
+    push_completion(
+        &mut pool,
+        RequestId(0),
+        Completion::Move {
+            id: 1,
+            page,
+            to: storage::runtime::Location::Page(dest),
+            after: Vec::new(),
+        },
+    );
+
+    // Hold `pending_carrier` during `step()` so `start_moves` keeps the move queued in
+    // `pair.moves`; because `is_halted()` is true, `carry_groups` does not launch a batch.
+    // Clearing `pending_carrier` while still halted must still keep `has_idle_moves()` false
+    // until `Resume`.
+    sched
+        .control
+        .take(hlse_core::serving::ControlInput::MarkCarrier {
+            group: 0,
+            urgent: false,
+        });
+    sched.step();
+    assert!(!sched.control.is_stopped(), "move must apply without fault");
+    assert_eq!(sched.groups[0].in_flight, 0);
+    sched
+        .control
+        .take(hlse_core::serving::ControlInput::ClearCarrier { group: 0 });
+    assert!(
+        !sched.has_idle_moves(),
+        "halted scheduler must not report idle moves as ready"
+    );
+    sched.control.take(hlse_core::serving::ControlInput::Resume);
+    assert!(
+        sched.has_idle_moves(),
+        "resumed scheduler with queued moves on an idle group must wake to carry them"
+    );
+}
+
+/// Regression for `#440` (`test_a_change_of_model_files_loads_the_targets_weights[rollback]`):
+/// - Under a complete non-shrinking, non-lending drain (`deadline == None, shrink == false,
+///   lend == false`) with shared `kv_ro` (`ro_sessions == 2`) and `rw_mapped + ro_mapped ==
+///   pool_ceiling_units`, `Scheduler` must still allow epoch-private `kv_rw` expansion up to
+///   `kv_rw`'s per-region ceiling (`pool_ceiling_units`), emit `Output::ExpandArena`, and report
+///   `below_reach == true` so in-flight decoding requests finish instead of failing with
+///   `cache_capacity`.
+/// - Under a shrinking or lending drain (`shrink == true` or `lend == true` or `deadline.is_some()`),
+///   `NoExpandDuringDrain` remains strictly enforced and refuses expansion.
+#[test]
+fn complete_drain_under_shared_ro_expands_private_rw_while_lending_drain_refuses() {
+    // `make_dual_scheduler` opens with `limit = 8192`: `3072 + 5120 == 8192` (`free_units == 0`).
+    let (mut sched, mut pool, out_rx) = make_dual_scheduler(3072, 5120);
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    sched.apply(Message::RegionSessions(0, 1, 1));
+    sched.apply(Message::RegionSessions(1, 2, 1));
+    assert_eq!(sched.arenas.expand.free_units(0), Some(0));
+
+    // Start a complete non-shrinking, non-lending drain (`deadline = None, shrink = false, lend = false`).
+    let (drain_tx, _drain_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Drain(
+        MigrationCause::Drain,
+        None,
+        false,
+        false,
+        drain_tx,
+    ));
+    assert!(
+        sched.serving.allows_arena_expansion(),
+        "complete non-lending drain without deadline must permit private kv_rw expansion"
+    );
+    assert!(
+        sched.can_grow_mutable_under_shared_ro(0).unwrap(),
+        "shared kv_ro with rw_mapped (3072) < pool_ceiling_units (8192) must allow private kv_rw growth"
+    );
+    assert!(
+        sched.can_grow_dual_mutable(0, 1, false).unwrap(),
+        "unified can_grow_dual_mutable must allow private kv_rw growth during complete drain"
+    );
+    while out_rx.try_recv().is_ok() {}
+    assert!(
+        sched.expand_arena(0, PAGE),
+        "complete drain under shared kv_ro must emit ExpandArena for epoch-private kv_rw"
+    );
+    let flight_id = match out_rx.try_recv() {
+        Ok(Output::ExpandArena {
+            target: 0,
+            donor: 1,
+            units,
+            flight_id,
+        }) if units > 0 => flight_id,
+        other => panic!("expected Output::ExpandArena(0, 1), got {other:?}"),
+    };
+    assert!(
+        sched.below_reach(0).unwrap(),
+        "below_reach must be true while private kv_rw expansion is in flight during complete drain"
+    );
+    // Cancel in-flight and resume so we can verify lending/shrinking drain still forbids expansion.
+    sched.apply(Message::CancelExpand {
+        target: 0,
+        flight_id,
+        free_units: Some((0, 1)),
+        donor_pinned: false,
+    });
+    sched.apply(Message::Resume);
+    // Clear exhaustion via session/capacity update, then start a lending/shrinking drain.
+    sched.apply(Message::RegionSessions(1, 2, 2));
+    let (lend_tx, _lend_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Drain(
+        MigrationCause::Drain,
+        None,
+        true,
+        true,
+        lend_tx,
+    ));
+    assert!(
+        !sched.serving.allows_arena_expansion(),
+        "lending/shrinking drain must enforce NoExpandDuringDrain"
+    );
+    assert!(!sched.can_grow_mutable_under_shared_ro(0).unwrap());
+    assert!(!sched.can_grow_dual_mutable(0, 1, true).unwrap());
+    assert!(
+        !sched.expand_arena(0, PAGE),
+        "lending/shrinking drain must refuse ExpandArena"
+    );
+}

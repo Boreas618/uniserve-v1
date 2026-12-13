@@ -1785,3 +1785,194 @@ fn many_simultaneous_flights_and_sparse_single_page_retirements_preserve_invaria
     assert_eq!(arenas.arenas()[1].held().len(), expected_host_live);
     assert_apart(&arenas);
 }
+
+#[test]
+fn publish_and_shortage_refusal_drain_same_arena_pending_publishes_without_follow_up_allocate() {
+    const EXTRA: u32 = 2;
+    const PAGE_BYTES: u64 = 4096;
+    let mut arenas = Arenas::new(
+        OWNER,
+        &vec![
+            (DEVICE, Medium::Device, 16 * PAGE_BYTES),
+            (HOST, Medium::Host, 4 * PAGE_BYTES),
+            (EXTRA, Medium::Host, 4 * PAGE_BYTES),
+        ],
+    )
+    .expect("three arenas under distinct numbers");
+
+    // Place blocks 1..=6 in DEVICE.
+    let init_demands: Vec<(BlockId, Demand)> = (1..=6)
+        .map(|b| demand(b, DEVICE, PAGE_BYTES, PAGE_BYTES))
+        .collect();
+    let init_offsets: Vec<Option<u64>> = (0..6u64).map(|i| Some(i * PAGE_BYTES)).collect();
+    let _ = place(&mut arenas, 1, init_demands, init_offsets);
+
+    let publish_demand = |block: BlockId, src_slot: u64, dst_arena: u32| -> (BlockId, Demand) {
+        let src = Page {
+            arena: DEVICE,
+            offset: src_slot * PAGE_BYTES,
+            bytes: PAGE_BYTES,
+        };
+        (
+            block,
+            Demand {
+                owner: OwnerId(block as u64),
+                context: 0,
+                position: 0,
+                arena: dst_arena,
+                bytes: PAGE_BYTES,
+                align: PAGE_BYTES,
+                optional: false,
+                copy_of: Some(Location::Page(src)),
+            },
+        )
+    };
+
+    // Part 1: Open Question::Publish targeting HOST for block 1. While it is open, queue 3 more
+    // Publish batches targeting HOST (blocks 2, 3, 4), 1 Publish batch targeting EXTRA (block 5),
+    // and 1 Step targeting DEVICE (block 7).
+    arenas.take(Input::Publish {
+        demands: vec![publish_demand(1, 0, HOST)],
+    });
+    let pub_q = match drain(&mut arenas).into_iter().next() {
+        Some(Output::Allocate(q)) => q,
+        other => panic!("expected open Publish Allocate, got {other:?}"),
+    };
+    for (b, slot) in [(2usize, 1u64), (3, 2), (4, 3)] {
+        arenas.take(Input::Publish {
+            demands: vec![publish_demand(b, slot, HOST)],
+        });
+        assert!(drain(&mut arenas).is_empty());
+    }
+    arenas.take(Input::Publish {
+        demands: vec![publish_demand(5, 4, EXTRA)],
+    });
+    assert!(drain(&mut arenas).is_empty());
+    arenas.take(Input::Step {
+        stamp: stamp(2),
+        queue: OWNER,
+        demands: vec![demand(7, DEVICE, PAGE_BYTES, PAGE_BYTES)],
+    });
+    assert!(drain(&mut arenas).is_empty());
+
+    // Refuse block 1 on HOST ([None]). All 4 HOST batches (1, 2, 3, 4) must emit as Unpublished
+    // in exact FIFO order with ZERO follow-up Allocate for HOST, publish index cleared for 1..=4
+    // and preserved for 5, and the waiting Step (block 7 on DEVICE) immediately promoted.
+    arenas.take(pub_q.answer_ledger(vec![None]));
+    let outs = drain(&mut arenas);
+    let mut unpub_blocks = Vec::new();
+    let mut next_alloc = None;
+    for out in outs {
+        match out {
+            Output::Unpublished(u) => {
+                unpub_blocks.extend(u.into_demands().into_iter().map(|(b, _)| b));
+            }
+            Output::Allocate(q) => {
+                assert!(next_alloc.is_none(), "at most one follow-up Allocate");
+                next_alloc = Some(q);
+            }
+            other => panic!("unexpected output on publish refusal: {other:?}"),
+        }
+    }
+    assert_eq!(
+        unpub_blocks,
+        vec![1, 2, 3, 4],
+        "current and all queued same-arena HOST publishes must drain in strict FIFO order"
+    );
+    for slot in 0..4u64 {
+        let src = Page {
+            arena: DEVICE,
+            offset: slot * PAGE_BYTES,
+            bytes: PAGE_BYTES,
+        };
+        assert!(
+            !arenas.has_publish_from_page(src),
+            "drained HOST publish at slot {slot} must be removed from publish_demand_counts"
+        );
+    }
+    let extra_src = Page {
+        arena: DEVICE,
+        offset: 4 * PAGE_BYTES,
+        bytes: PAGE_BYTES,
+    };
+    assert!(
+        arenas.has_publish_from_page(extra_src),
+        "unrelated EXTRA publish must remain indexed and queued"
+    );
+
+    // The waiting Step (block 7 on DEVICE) must open immediately, and answering it promotes the
+    // surviving EXTRA publish (block 5).
+    let step_q = next_alloc.expect("waiting Step on DEVICE must open immediately");
+    assert_eq!(step_q.demands().len(), 1);
+    assert_eq!(step_q.demands()[0].1.arena, DEVICE);
+    arenas.take(step_q.answer_ledger(vec![Some(6 * PAGE_BYTES)]));
+    let step_outs = drain(&mut arenas);
+    let extra_q = step_outs
+        .into_iter()
+        .find_map(|o| match o {
+            Output::Allocate(q) => Some(q),
+            _ => None,
+        })
+        .expect("surviving EXTRA publish must open after Step completes");
+    assert_eq!(extra_q.demands().len(), 1);
+    assert_eq!(extra_q.demands()[0].1.arena, EXTRA);
+    arenas.take(extra_q.answer_ledger(vec![None]));
+    let _ = drain(&mut arenas);
+
+    // Part 2: Question::Allocate { second: true } ending in Output::Shortage on HOST drains queued
+    // HOST publishes while still prioritizing surviving publishes targeting unrelated EXTRA.
+    arenas.take(Input::Step {
+        stamp: stamp(3),
+        queue: OWNER,
+        demands: vec![demand(8, HOST, PAGE_BYTES, PAGE_BYTES)],
+    });
+    let first_q = match drain(&mut arenas).into_iter().next() {
+        Some(Output::Allocate(q)) => q,
+        other => panic!("expected first Allocate on HOST, got {other:?}"),
+    };
+    arenas.take(first_q.answer_ledger(vec![None]));
+    let mig_q = match drain(&mut arenas).into_iter().next() {
+        Some(Output::Migrate(q)) => q,
+        other => panic!("expected Migrate after first Allocate refusal, got {other:?}"),
+    };
+    arenas.take(mig_q.answer_ledger(Vec::new()));
+    let second_q = match drain(&mut arenas).into_iter().next() {
+        Some(Output::Allocate(q)) => q,
+        other => panic!("expected second Allocate on HOST after Migrate, got {other:?}"),
+    };
+    // Queue a doomed HOST publish (block 1) and an unrelated EXTRA publish (block 6) behind the
+    // second attempt.
+    arenas.take(Input::Publish {
+        demands: vec![publish_demand(1, 0, HOST)],
+    });
+    arenas.take(Input::Publish {
+        demands: vec![publish_demand(6, 5, EXTRA)],
+    });
+    assert!(drain(&mut arenas).is_empty());
+
+    arenas.take(second_q.answer_ledger(vec![None]));
+    let short_outs = drain(&mut arenas);
+    let mut saw_shortage = false;
+    let mut short_unpub = Vec::new();
+    let mut promoted_q = None;
+    for out in short_outs {
+        match out {
+            Output::Shortage(_) => saw_shortage = true,
+            Output::Unpublished(u) => {
+                short_unpub.extend(u.into_demands().into_iter().map(|(b, _)| b));
+            }
+            Output::Allocate(q) => promoted_q = Some(q),
+            other => panic!("unexpected output on second Allocate shortage: {other:?}"),
+        }
+    }
+    assert!(saw_shortage, "second Allocate refusal must emit Shortage");
+    assert_eq!(
+        short_unpub,
+        vec![1],
+        "queued HOST publish must drain on HOST Shortage"
+    );
+    let promoted = promoted_q.expect("unrelated EXTRA publish must still be promoted on Shortage");
+    assert_eq!(promoted.demands().len(), 1);
+    assert_eq!(promoted.demands()[0].1.arena, EXTRA);
+    assert_apart(&arenas);
+}

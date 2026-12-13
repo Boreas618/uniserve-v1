@@ -9,15 +9,15 @@ use std::time::{Duration, Instant};
 use hlse_core::executor::Rank;
 use ops::Generation;
 use platform::cupti::blocking::{Calls, Watched};
-use platform::{Completed, DeviceId, Event, Pending};
+use platform::{Completed, DeviceId, Event, Pending, Quiet};
 use storage::runtime::{Request, RequestId};
 
 use super::capture::{self, Capturer, Key, Readiness, Work};
 use super::completion::{Status, SubmissionState, Waker, add_stamp};
 use super::queue::{Entry, ParkKey, Progress, Queue};
 use super::{
-    COUNT_PERIOD, Change, Counters, Error, Fault, Job, PassGate, PassGuard, Profiled, Reshape,
-    Result, Started, Watermark, alone, empty, forwards,
+    COUNT_PERIOD, Change, ControlOperation, Counters, Error, Fault, Job, PassGate, PassGuard,
+    Profiled, Reshape, Result, Started, Watermark, alone, empty, forwards,
 };
 use crate::batch::{BatchOutput, ScheduleOutput};
 use crate::profiling;
@@ -677,14 +677,13 @@ impl Thread {
                                 let installing = Arc::clone(&renewer);
                                 let submitted = queue.submit(Job::Control {
                                     label: "installing renewed executables".into(),
-                                    operation: Box::new(move |_, runners| {
+                                    operation: ControlOperation::Host(Box::new(move |runners| {
                                         if let Some(runner) = runners.get(index) {
                                             runner.graphs().install_instantiated(ready);
                                         }
                                         installing.store(false, Ordering::Release);
                                         Ok(())
-                                    }),
-                                    quiesce: false,
+                                    })),
                                 });
                                 if submitted.is_err() {
                                     renewer.store(false, Ordering::Release);
@@ -1137,19 +1136,36 @@ impl Thread {
                 self.sanitizer_slot(&mut ticket)?;
                 Ok(done)
             }
-            Job::Control {
-                operation, quiesce, ..
-            } => {
-                if quiesce {
-                    // Flush pending host table changes (such as clearing writes queued by
-                    // Release/Detach before Sleep, MakeRoom, or Shrink) ahead of the observation,
-                    // so no GPU table entry keeps naming an arena unit that is about to be
-                    // unmapped; the observation of the device covers the writes.
-                    let written = self.write_tables()?;
-                    self.quiesce(handed(background)?)?;
-                    written.wait()?;
+            Job::Control { operation, .. } => {
+                match operation {
+                    ControlOperation::Host(operation) => {
+                        operation(&mut self.runners)?;
+                    }
+                    ControlOperation::Fence(operation) => {
+                        // Flush pending host table changes (such as clears queued by Release or
+                        // Detach before MakeRoom or Shrink) ahead of the non-blocking stream fence
+                        // so no later batch reads a GPU table entry naming an unmapped segment,
+                        // while keeping `cuEventSynchronize` strictly off the serving worker thread.
+                        let mut fence = self.write_tables()?;
+                        if let Some(device) = self.device {
+                            fence.join(platform::fence_streams(device)?);
+                        }
+                        operation(fence, &mut self.runners)?;
+                    }
+                    ControlOperation::Call(operation) => {
+                        operation(handed(background)?, &mut self.runners)?;
+                    }
+                    ControlOperation::Quiesce(operation) => {
+                        let background = handed(background)?;
+                        // Flush pending host table changes ahead of the observation, so no GPU
+                        // table entry keeps naming an arena unit that is about to be unmapped;
+                        // the observation of the device covers the writes.
+                        let written = self.write_tables()?;
+                        let (quiet, _moved) = self.quiesce(background)?;
+                        written.wait()?;
+                        operation(background, quiet.as_ref(), &mut self.runners)?;
+                    }
                 }
-                operation(handed(background)?, &mut self.runners)?;
                 Ok(done)
             }
             Job::Settle {
@@ -1733,7 +1749,7 @@ impl Thread {
     ) -> Error {
         // The moves stay the job's until the device passed their copies: a job whose device work
         // cannot be observed keeps them, and their pending work is quarantined.
-        let quiet = match self.quiesce(background) {
+        let (_device_quiet, quiet) = match self.quiesce(background) {
             Ok(quiet) => quiet,
             Err(unsettled) => {
                 tracing::error!(
@@ -3427,17 +3443,18 @@ impl Thread {
     /// A device fault: whether the work ended is unknown then, and nothing is stated ended; the
     /// moves' pending work stays with its batches, and what it holds is never released before
     /// its points are observed.
-    fn quiesce(&mut self, background: &Background) -> Result<Event<Completed>> {
-        if let Some(device) = self.device {
-            platform::quiesce(background, device)?;
-        }
+    fn quiesce(&mut self, background: &Background) -> Result<(Option<Quiet>, Event<Completed>)> {
+        let quiet = match self.device {
+            Some(device) => Some(platform::quiesce(background, device)?),
+            None => None,
+        };
         let mut pending = Event::empty();
         for carried in self.moved.values_mut() {
             for move_copy in std::mem::take(&mut carried.copies) {
                 pending.join(move_copy);
             }
         }
-        Ok(pending.wait()?)
+        Ok((quiet, pending.wait()?))
     }
 
     /// Reads the device's context for a sticky error, keeps the first one found and settles the

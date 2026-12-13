@@ -334,6 +334,7 @@ fn borrowed(slots: &Vec<SlotHandle>, peer: Subregion, base: usize) -> (res: (
     let res = (parked, parked_at);
     proof {
         reveal(spec_borrowed);
+    reveal(spec_aliases_wf);
         assert forall|j: int| 0 <= j < res.0@.len() implies {
             &&& base <= #[trigger] res.1@[j]
             &&& res.1@[j] < base + slots@.len()
@@ -718,6 +719,7 @@ proof fn lemma_plan(
         spec_plan(slots, sub, base, kept, parked, parked_at, aliases, aliases_at),
 {
     reveal(spec_borrowed);
+    reveal(spec_aliases_wf);
     let sigma = choose|sigma: Seq<int>|
         spec_filled_by(slots, sub, l, base, kept, sigma, aliases, aliases_at);
     reveal(spec_filled_by);

@@ -75,7 +75,7 @@ mod stream;
 mod sys;
 pub mod trace;
 
-pub use background::{Admission, Background};
+pub use background::{Admission, Background, Reclaim};
 pub use context::{DeviceGuard, PrimaryContext};
 pub use device::{
     Device, DeviceAttribute, DeviceId, DevicePtr, DeviceRange, DeviceUuid, MemoryInfo,
@@ -104,8 +104,8 @@ pub use memory::pinned::{PinnedBuffer, PinnedReservation, reserve_pinned};
 pub use memory::pool::{Budget, PoolKind};
 pub use memory::private;
 pub use memory::vmm::{
-    DualMapping, DualParkCommit, DualView, HandleType, PhysicalAllocation, Protection,
-    ReleasedSegments, SegmentKind, ShareableHandle, created_bytes,
+    DualMapping, DualParkCommit, DualView, HandleType, LocalAllocation, PhysicalAllocation,
+    Protection, ReleasedSegments, SegmentKind, ShareableHandle, created_bytes,
 };
 pub use nccl::{Communicator, DataType, SymmetricHeap, SymmetricWindow, UniqueId};
 pub use nvml::{
@@ -114,7 +114,7 @@ pub use nvml::{
 pub use observability::{SlowOpSink, SlowOpThresholds, set_slow_op_sink, set_slow_op_thresholds};
 pub use stream::{
     CaptureStatus, CudaEvent, EventFlags, Observed, Point, Quiet, Stream, StreamScope,
-    StreamScopeGuard, WaitValue, Watch, current_stream_scope, quiesce,
+    StreamScopeGuard, WaitValue, Watch, current_stream_scope, fence_streams, quiesce,
 };
 
 /// Lock `mutex`.

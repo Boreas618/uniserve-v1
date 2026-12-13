@@ -1967,6 +1967,54 @@ pub open spec fn spec_closed(pre: ArenasView, post: ArenasView, input: Input) ->
     }
 }
 
+/// An arena for which `input` is an `Answered` reply to the open `Allocate` or `Publish` question
+/// that returned `None` (or omitted the offset) for at least one demand targeting `arena`.
+pub open spec fn spec_arena_refused(pre: ArenasView, input: Input, arena: u32) -> bool {
+    match input {
+        Input::Answered(ans) => match pre.question {
+            Question::Publish { id, demands } | Question::Allocate { id, demands, .. } => {
+                id == ans.spec_id()
+                    && exists|i: int|
+                        0 <= i < demands@.len()
+                            && (#[trigger] demands@[i]).1.arena == arena
+                            && (i >= ans.spec_offsets().len() || ans.spec_offsets()[i] is None)
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Every demand in `batch` targets an arena refused by `(pre, input)`.
+pub open spec fn spec_batch_all_refused(
+    pre: ArenasView,
+    input: Input,
+    batch: Seq<(BlockId, Demand)>,
+) -> bool {
+    batch.len() > 0
+        && forall|j: int| 0 <= j < batch.len() ==> spec_arena_refused(pre, input, (#[trigger] batch[j]).1.arena)
+}
+
+/// Publish backpressure invariant: after an `Answered` reply refuses room in an arena (and the
+/// ledger is not entering `Question::Migrate` to compact room first), no queued publish batch whose
+/// demands all target refused arenas may remain in `pending_publishes` or immediately open as
+/// `Question::Publish`. Those doomed batches are drained to `Output::Unpublished` so the pool
+/// cannot spin in a zero-progress `Output::Allocate` upcall storm.
+pub open spec fn spec_publish_backpressure(pre: ArenasView, post: ArenasView, input: Input) -> bool {
+    match input {
+        Input::Answered(_) => !(post.question is Migrate) ==> (
+            (match post.question {
+                Question::Publish { demands, .. } => !spec_batch_all_refused(pre, input, demands@),
+                _ => true,
+            })
+            && forall|p: int|
+                0 <= p < post.pending_publishes.len()
+                    ==> !spec_batch_all_refused(pre, input, (#[trigger] post.pending_publishes[p])@)
+        ),
+        _ => true,
+    }
+}
+
 /// One step of the ledger for `input`, from `pre` to `post`.
 pub open spec fn spec_take(pre: ArenasView, post: ArenasView, input: Input) -> bool {
     &&& spec_leased(pre, post, input)
@@ -1980,6 +2028,7 @@ pub open spec fn spec_take(pre: ArenasView, post: ArenasView, input: Input) -> b
     &&& spec_ends(pre, post, input)
     &&& spec_frees(pre, post, input)
     &&& spec_counts(pre, post, input)
+    &&& spec_publish_backpressure(pre, post, input)
     &&& (unasked(pre, input) ==> ignored(pre, post))
 }
 
@@ -2617,7 +2666,13 @@ pub(super) proof fn lemma_ignored(pre: ArenasView, post: ArenasView, input: Inpu
                 assert(false);
             };
         },
-        Input::Answered(ans) => {},
+        Input::Answered(_) => {
+            assert forall|batch: Seq<(BlockId, Demand)>| !spec_batch_all_refused(pre, input, batch) by {
+                if batch.len() > 0 {
+                    assert(!spec_arena_refused(pre, input, batch[0].1.arena));
+                }
+            };
+        },
         _ => {},
     }
 }

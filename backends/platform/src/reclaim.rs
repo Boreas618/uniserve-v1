@@ -46,10 +46,12 @@ use std::thread::{self, JoinHandle};
 use crate::driver::driver;
 use crate::step_slack::StepSlack;
 use crate::sys::cuda as sys;
-use crate::{Admission, Background, DeviceId, Error, Result, lock};
+use crate::{Admission, Background, DeviceId, Error, Reclaim, Result, lock};
 
-/// A release: the driver calls it makes run with the release thread's capability.
-type Release = Box<dyn FnOnce(&Background) -> Result<()> + Send>;
+/// A release: the driver calls it makes run with the release thread's [`Reclaim`] capability,
+/// which excludes `reclaim::flush`, `Completion::wait`, `private::flush_releases`,
+/// `private::lock_device_window`, and `MeasuredWindow` at compile time.
+type Release = Box<dyn FnOnce(&Reclaim) -> Result<()> + Send>;
 
 /// Shared lease container split across one or more per-device waiter lanes: drops the held leases
 /// once every device's recorded points complete, or moves them into [`QUARANTINE`] immediately if
@@ -98,8 +100,8 @@ impl QueuedRelease {
     /// Runs the release and delivers its outcome to the [`Completion`] that observes it. The
     /// failure of a release nobody observes (none was asked for, or the observer dropped its
     /// completion) goes to `record`, so [`flush`] still reports it.
-    fn run(self, background: &Background, record: &(impl Fn(Error) + ?Sized)) {
-        let outcome = (self.release)(background);
+    fn run(self, reclaim: &Reclaim, record: &(impl Fn(Error) + ?Sized)) {
+        let outcome = (self.release)(reclaim);
 
         let unobserved = match self.done {
             Some(done) => match done.send(outcome) {
@@ -145,6 +147,18 @@ impl Completion {
     /// not be reached, or the process is discarding its releases to exit.
     pub fn wait(self, _background: &Background) -> Result<()> {
         match self.0 {
+            Some(ended) if ON_RECLAIMER.get() => {
+                // On `cuda-reclaim`, an inline nested `defer_observed` already delivered its
+                // result before returning; blocking on a completion queued ahead/behind on the
+                // same release thread would self-deadlock.
+                match ended.try_recv() {
+                    Ok(outcome) => outcome,
+                    Err(mpsc::TryRecvError::Empty) => Err(Error::invalid(
+                        "reclaim::Completion::wait called on cuda-reclaim for an incomplete external release",
+                    )),
+                    Err(mpsc::TryRecvError::Disconnected) => Err(Error::ReclaimThreadExited),
+                }
+            }
             Some(ended) => ended.recv().map_err(|_| Error::ReclaimThreadExited)?,
             None => Ok(()),
         }
@@ -320,11 +334,12 @@ impl ReclaimerWorker {
         let rel_record = Arc::clone(&record_failure);
         let rel_init = Arc::clone(&init_thread);
         // Nothing a release frees is awaited by a step: every driver call of the release thread
-        // enters in the slack of the online steps in flight.
-        let release_handle = crate::background::spawn(
-            thread::Builder::new().name(name.into()),
-            Admission::Slack(StepSlack::new()),
-            move |background| {
+        // enters in the slack of the online steps in flight, holding only `&Reclaim` so deferred
+        // releases cannot flush the reclaimer or acquire device measurement windows.
+        let release_handle = thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                let reclaim = Reclaim::new(Admission::Slack(StepSlack::new()));
                 ON_RECLAIMER.set(true);
                 rel_init();
                 while let Ok(message) = release_receiver.recv() {
@@ -333,7 +348,7 @@ impl ReclaimerWorker {
                             // A release skipped at process exit is dropped unrun, which ends
                             // its completion with `ReclaimThreadExited`.
                             if !rel_discarding() {
-                                queued.run(background, &*rel_record);
+                                queued.run(&reclaim, &*rel_record);
                             }
                         }
                         ReleaseMessage::Flush(done) => {
@@ -342,9 +357,8 @@ impl ReclaimerWorker {
                         ReleaseMessage::Shutdown => break,
                     }
                 }
-            },
-        )
-        .ok()?;
+            })
+            .ok()?;
 
         Some(Self {
             name: name.to_owned(),
@@ -461,27 +475,41 @@ impl ReclaimerWorker {
     /// Waits for all queued parked work across every active per-device lane and all queued
     /// releases to finish. Returns [`Error::ReclaimThreadExited`] if any active park lane or the
     /// release worker thread has exited or panicked before acknowledging the flush.
+    ///
+    /// Preserves the strict acyclic wait order `external caller -> park lanes -> cuda-reclaim`:
+    /// - On `cuda-reclaim` (`ON_RECLAIMER`), every release queued before the active callback has
+    ///   already completed and every nested `defer()` / `park()` runs synchronously inline, so
+    ///   returning immediately avoids self-deadlocking the release queue or AB-BA against park
+    ///   lanes.
+    /// - On a per-device park lane (`ON_PARK_RECLAIMER`), nested `park()` runs inline, so skip
+    ///   the park-lane barrier (which would self-deadlock this lane) and flush only the downstream
+    ///   `cuda-reclaim` release queue.
     fn flush_barrier(&self) -> Result<()> {
-        // Flush per-device park lanes first: dropping parked `held` values synchronously enqueues
-        // any resulting deferred releases onto `release_sender`, so placing the release barrier
-        // afterward covers both pre-existing and park-triggered releases.
-        let lane_senders: Vec<Sender<ParkMessage>> = {
-            let lanes = self
-                .park_lanes
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            lanes.values().map(|lane| lane.sender.clone()).collect()
-        };
-        let mut waiters = Vec::with_capacity(lane_senders.len());
-        for sender in lane_senders {
-            let (tx, rx) = mpsc::sync_channel(1);
-            sender
-                .send(ParkMessage::Flush(tx))
-                .map_err(|_| Error::ReclaimThreadExited)?;
-            waiters.push(rx);
+        if ON_RECLAIMER.get() {
+            return Ok(());
         }
-        for rx in waiters {
-            rx.recv().map_err(|_| Error::ReclaimThreadExited)?;
+        if !ON_PARK_RECLAIMER.get() {
+            // Flush per-device park lanes first: dropping parked `held` values synchronously
+            // enqueues any resulting deferred releases onto `release_sender`, so placing the
+            // release barrier afterward covers both pre-existing and park-triggered releases.
+            let lane_senders: Vec<Sender<ParkMessage>> = {
+                let lanes = self
+                    .park_lanes
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                lanes.values().map(|lane| lane.sender.clone()).collect()
+            };
+            let mut waiters = Vec::with_capacity(lane_senders.len());
+            for sender in lane_senders {
+                let (tx, rx) = mpsc::sync_channel(1);
+                sender
+                    .send(ParkMessage::Flush(tx))
+                    .map_err(|_| Error::ReclaimThreadExited)?;
+                waiters.push(rx);
+            }
+            for rx in waiters {
+                rx.recv().map_err(|_| Error::ReclaimThreadExited)?;
+            }
         }
 
         let (release_done, release_completed) = mpsc::sync_channel(1);
@@ -641,7 +669,7 @@ pub fn relaxed<T>(work: impl FnOnce() -> T) -> T {
 ///
 /// A release frees what no lease is held of any more: the last share of its
 /// owner dropped, and each use returned its lease only once observed ended.
-pub fn defer(release: impl FnOnce(&Background) -> Result<()> + Send + 'static) {
+pub fn defer(release: impl FnOnce(&Reclaim) -> Result<()> + Send + 'static) {
     queue(QueuedRelease::unobserved(Box::new(release)));
 }
 
@@ -652,9 +680,7 @@ pub fn defer(release: impl FnOnce(&Background) -> Result<()> + Send + 'static) {
 /// thread that serves inference steps: the wait lasts until the driver took the storage back,
 /// behind every release queued earlier. An observed release's failure is the observer's to
 /// handle and is not recorded for [`flush`].
-pub fn defer_observed(
-    release: impl FnOnce(&Background) -> Result<()> + Send + 'static,
-) -> Completion {
+pub fn defer_observed(release: impl FnOnce(&Reclaim) -> Result<()> + Send + 'static) -> Completion {
     let (done, ended) = mpsc::sync_channel(1);
 
     queue(QueuedRelease {
@@ -673,9 +699,9 @@ fn queue(queued: QueuedRelease) {
     }
     if ON_RECLAIMER.get() {
         // The release thread runs a release that a release of its own deferred inside that
-        // one, with the capability the thread's releases run with.
-        let background = Background::new(Admission::Slack(StepSlack::new()));
-        queued.run(&background, &|error| record_in(&FAILURES, error));
+        // one, with the release-only capability the thread's releases run with.
+        let reclaim = Reclaim::new(Admission::Slack(StepSlack::new()));
+        queued.run(&reclaim, &|error| record_in(&FAILURES, error));
         return;
     }
     match worker_for_enqueue() {
@@ -766,8 +792,26 @@ pub(crate) fn discard() -> Result<()> {
     stopped.and(failures)
 }
 
+/// Whether the calling thread is the `cuda-reclaim` release worker thread.
+///
+/// Deferred release callbacks running on `cuda-reclaim` receive only `&Reclaim` (excluding
+/// `lock_device_window`, `MeasuredWindow`, `reclaim::flush`, and `Completion::wait` at compile
+/// time); this query also backs runtime defense-in-depth guards in `driver_gate` and `background`.
+pub(crate) fn on_reclaimer() -> bool {
+    ON_RECLAIMER.get()
+}
+
+/// Whether the calling thread is one of the per-device `cuda-reclaim-park-d<N>` waiter lanes.
+pub(crate) fn on_park_reclaimer() -> bool {
+    ON_PARK_RECLAIMER.get()
+}
+
 /// Waits until every release queued before this call has run, and every
 /// release those deferred in turn.
+///
+/// Re-entrant on `cuda-reclaim` (`ON_RECLAIMER`) and per-device park lanes (`ON_PARK_RECLAIMER`)
+/// without self-deadlocking: on `cuda-reclaim`, prior releases have already completed and nested
+/// `defer()` / `park()` execute inline, so `flush` immediately drains recorded failures.
 ///
 /// # Errors
 ///
@@ -776,6 +820,9 @@ pub(crate) fn discard() -> Result<()> {
 /// release failed since the previous flush (the failed storage remains
 /// allocated until process exit).
 pub fn flush(_background: &Background) -> Result<()> {
+    if ON_RECLAIMER.get() {
+        return take_failures(&FAILURES);
+    }
     let barrier = match current_worker() {
         Some(worker) => worker.flush_barrier(),
         None => Ok(()),
@@ -819,7 +866,7 @@ mod tests {
     /// Queues `release` on `worker` as an observed release and returns its completion.
     fn observe(
         worker: &ReclaimerWorker,
-        release: impl FnOnce(&Background) -> Result<()> + Send + 'static,
+        release: impl FnOnce(&Reclaim) -> Result<()> + Send + 'static,
     ) -> Completion {
         let (done, ended) = mpsc::sync_channel(1);
         worker.enqueue(QueuedRelease {
@@ -883,7 +930,7 @@ mod tests {
         let (unblock_tx, unblock_rx) = mpsc::sync_channel::<()>(1);
         enqueue_release(
             &worker,
-            Box::new(move |_background: &Background| {
+            Box::new(move |_background: &Reclaim| {
                 let _ = entered_tx.send(());
                 let _ = unblock_rx.recv();
                 Ok(())
@@ -941,7 +988,7 @@ mod tests {
         let ran_cb = Arc::clone(&ran);
         enqueue_release(
             &worker,
-            Box::new(move |_background: &Background| {
+            Box::new(move |_background: &Reclaim| {
                 ran_cb.fetch_add(1, Ordering::AcqRel);
                 Ok(())
             }),
@@ -952,7 +999,7 @@ mod tests {
 
         enqueue_release(
             &worker,
-            Box::new(|_background: &Background| Err(Error::invalid("boom"))),
+            Box::new(|_background: &Reclaim| Err(Error::invalid("boom"))),
         );
         worker.flush_barrier().unwrap();
         assert!(matches!(
@@ -1072,7 +1119,7 @@ mod tests {
         let (unblock_release_tx, unblock_release_rx) = mpsc::sync_channel(1);
         enqueue_release(
             &worker,
-            Box::new(move |_background: &Background| {
+            Box::new(move |_background: &Reclaim| {
                 let _ = release_entered_tx.send(());
                 let _ = unblock_release_rx.recv();
                 Ok(())
@@ -1168,7 +1215,7 @@ mod tests {
             let (done_tx, done_rx) = mpsc::sync_channel(1);
             enqueue_release(
                 &worker,
-                Box::new(move |_background: &Background| {
+                Box::new(move |_background: &Reclaim| {
                     let _ = done_tx.send(());
                     Ok(())
                 }),
@@ -1249,7 +1296,7 @@ mod tests {
 
         enqueue_release(
             &worker,
-            Box::new(move |_background: &Background| {
+            Box::new(move |_background: &Reclaim| {
                 let _ = entered_tx.send(());
                 let _ = release_rx.recv();
                 Ok(())
@@ -1260,7 +1307,7 @@ mod tests {
 
         enqueue_release(
             &worker,
-            Box::new(move |_background: &Background| {
+            Box::new(move |_background: &Reclaim| {
                 skipped_cb.fetch_add(1, Ordering::AcqRel);
                 Ok(())
             }),
@@ -1290,7 +1337,7 @@ mod tests {
         let ran_cb = Arc::clone(&ran);
         enqueue_release(
             &worker,
-            Box::new(move |_background: &Background| {
+            Box::new(move |_background: &Reclaim| {
                 ran_cb.fetch_add(1, Ordering::AcqRel);
                 Ok(())
             }),
@@ -1336,5 +1383,114 @@ mod tests {
             }
             other => panic!("expected explicit ReclaimThreadExited failure, got {other:?}"),
         }
+    }
+
+    /// Runtime defense-in-depth: even if an internal caller on `cuda-reclaim` invokes `flush()`,
+    /// `Completion::wait()`, or `driver_gate::try_enter_device_window()`, `flush()` returns
+    /// immediately after inline nested defers, `Completion::wait()` refuses an incomplete external
+    /// completion without blocking, and `try_enter_device_window()` returns
+    /// `Err(GateError::LockOrderViolation)` instead of AB-BA deadlocking.
+    #[test]
+    fn reclaimer_thread_guards_against_reentrant_flush_completion_and_device_window() {
+        crate::background::run(crate::Admission::Immediate, |background| {
+            assert!(!on_reclaimer());
+            let ran = Arc::new(AtomicUsize::new(0));
+            let saw_on_reclaimer = Arc::new(AtomicBool::new(false));
+            let window_refused = Arc::new(AtomicBool::new(false));
+            let ext_completion_refused = Arc::new(AtomicBool::new(false));
+            let inner_ran = Arc::clone(&ran);
+            let outer_ran = Arc::clone(&ran);
+            let saw_flag = Arc::clone(&saw_on_reclaimer);
+            let window_flag = Arc::clone(&window_refused);
+            let completion_flag = Arc::clone(&ext_completion_refused);
+
+            // Create a pending external completion whose release sits behind our test release.
+            let (_tx, rx) = mpsc::sync_channel::<Result<()>>(1);
+            let pending_external = Completion(Some(rx));
+
+            defer(move |_reclaim| {
+                saw_flag.store(on_reclaimer(), Ordering::Release);
+                let inline_completion = defer_observed(move |_reclaim| {
+                    inner_ran.fetch_add(1, Ordering::AcqRel);
+                    Ok(())
+                });
+                // Construct an internal `Background` solely to exercise runtime defense-in-depth;
+                // external crates cannot obtain `&Background` inside `reclaim::defer`.
+                let internal_bg = Background::new(Admission::Immediate);
+                inline_completion.wait(&internal_bg)?;
+                flush(&internal_bg)?;
+                assert_eq!(
+                    outer_ran.load(Ordering::Acquire),
+                    1,
+                    "nested defer must have executed inline before re-entrant flush returns"
+                );
+                let win_res = crate::driver_gate::try_enter_device_window(&internal_bg, || ());
+                window_flag.store(
+                    matches!(
+                        win_res,
+                        Err(crate::driver_gate::GateError::LockOrderViolation)
+                    ),
+                    Ordering::Release,
+                );
+                completion_flag.store(
+                    pending_external.wait(&internal_bg).is_err(),
+                    Ordering::Release,
+                );
+                let run_panicked = std::panic::catch_unwind(|| {
+                    crate::background::run(Admission::Immediate, |_bg| {});
+                })
+                .is_err();
+                assert!(
+                    run_panicked,
+                    "background::run must refuse to launder &Background on cuda-reclaim"
+                );
+                Ok(())
+            });
+
+            flush(background).unwrap();
+            assert!(saw_on_reclaimer.load(Ordering::Acquire));
+            assert!(window_refused.load(Ordering::Acquire));
+            assert!(ext_completion_refused.load(Ordering::Acquire));
+            assert_eq!(ran.load(Ordering::Acquire), 1);
+        })
+    }
+
+    /// Calling `flush_barrier` on a per-device park lane (`ON_PARK_RECLAIMER`) must not
+    /// self-deadlock on the park lane itself, while still flushing queued releases on the
+    /// downstream release worker thread; attempting `try_enter_device_window` on a park lane must
+    /// also be refused with `GateError::LockOrderViolation`.
+    #[test]
+    fn flush_barrier_on_park_lane_flushes_release_queue_without_self_deadlock() {
+        let worker = Arc::new(
+            ReclaimerWorker::spawn("test-reclaim-park-flush", || false, |_| {}, || {}).unwrap(),
+        );
+        let ran = Arc::new(AtomicUsize::new(0));
+        let ran_cb = Arc::clone(&ran);
+        enqueue_release(
+            &worker,
+            Box::new(move |_reclaim: &Reclaim| {
+                ran_cb.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }),
+        );
+
+        let worker_for_lane = Arc::clone(&worker);
+        let ran_for_lane = Arc::clone(&ran);
+        let lane_thread = thread::spawn(move || {
+            ON_PARK_RECLAIMER.set(true);
+            let internal_bg = Background::new(Admission::Immediate);
+            assert!(matches!(
+                crate::driver_gate::try_enter_device_window(&internal_bg, || ()),
+                Err(crate::driver_gate::GateError::LockOrderViolation)
+            ));
+            worker_for_lane.flush_barrier().unwrap();
+            assert_eq!(
+                ran_for_lane.load(Ordering::Acquire),
+                1,
+                "park-lane flush_barrier must still wait for downstream release queue"
+            );
+        });
+        lane_thread.join().unwrap();
+        worker.shutdown_and_join().unwrap();
     }
 }

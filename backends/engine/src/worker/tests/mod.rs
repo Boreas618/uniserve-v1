@@ -796,7 +796,7 @@ fn hold(worker: &Worker) -> (Sender<()>, Submission) {
     let submission = worker
         .control(
             "holding the worker for a test",
-            Box::new(move |_, _| {
+            Box::new(move |_, _, _| {
                 entered.send(()).unwrap();
                 let _ = released.recv();
                 Ok(())
@@ -861,7 +861,7 @@ fn jobs_run_in_submission_order_and_a_control_operation_runs_between_two_batches
         let control = worker
             .control(
                 "recomputing what the runners derive from their weights",
-                Box::new(|_, runners| {
+                Box::new(|_, _, runners| {
                     runners
                         .iter_mut()
                         .try_for_each(|runner| runner.weights_changed())
@@ -1584,7 +1584,7 @@ fn a_failed_job_states_the_work_in_flight_and_the_jobs_behind_it_run() {
         let (release, held) = hold(&worker);
         let refused = worker.submit(1, batch(REFUSED, "decode", 2)).unwrap();
         let broken = worker
-            .control(
+            .fence(
                 "giving the cache's segments back",
                 Box::new(|_, _| Err(Error::Resource("the storage refused"))),
             )
@@ -2262,7 +2262,7 @@ fn failed_switch_rolls_back_earlier_runners_without_splitting_generation() {
             &worker
                 .control(
                     "rollback-runner-1",
-                    Box::new(|_, runners| runners[1].graphs().rollback(2)),
+                    Box::new(|_, _, runners| runners[1].graphs().rollback(2)),
                 )
                 .unwrap(),
         );
@@ -2675,7 +2675,7 @@ fn cold_bucket_runs_nonblocking_eager_while_capture_paused_deduplicates_and_swit
         output_of(&cold_ready);
         output_of(
             &worker
-                .control("fence install", Box::new(|_, _| Ok(())))
+                .control("fence install", Box::new(|_, _, _| Ok(())))
                 .unwrap(),
         );
         output_of(&worker.submit(5, batch(5, "decode", 6)).unwrap());
@@ -2824,7 +2824,7 @@ fn cold_capture_cancelled_by_prepare_and_shutdown_drops_stashed_graphs_cleanly()
             release_tx.send(Ok(())).unwrap();
             output_of(
                 &worker
-                    .control("fence after cancel", Box::new(|_, _| Ok(())))
+                    .control("fence after cancel", Box::new(|_, _, _| Ok(())))
                     .unwrap(),
             );
             let cold_check = cold.clone();
@@ -3191,7 +3191,7 @@ fn cold_capture_resumes_after_prepare_and_rollback_without_bricking() {
         output_of(&cold_ready);
         output_of(
             &worker
-                .control("fence post-rollback install", Box::new(|_, _| Ok(())))
+                .control("fence post-rollback install", Box::new(|_, _, _| Ok(())))
                 .unwrap(),
         );
         output_of(&worker.submit(2, batch(2, "decode", 6)).unwrap());
@@ -3584,7 +3584,7 @@ fn evict_unused_on_prepare_rollback_forces_peer_cold_ready_to_wait_for_recapture
         output_of(&first_ready);
         output_of(
             &worker
-                .control("fence first decode/8 install", Box::new(|_, _| Ok(())))
+                .control("fence first decode/8 install", Box::new(|_, _, _| Ok(())))
                 .unwrap(),
         );
         assert!(matches!(
@@ -3643,7 +3643,10 @@ fn evict_unused_on_prepare_rollback_forces_peer_cold_ready_to_wait_for_recapture
         output_of(&cold_ready);
         output_of(
             &worker
-                .control("fence post-eviction cold install", Box::new(|_, _| Ok(())))
+                .control(
+                    "fence post-eviction cold install",
+                    Box::new(|_, _, _| Ok(())),
+                )
                 .unwrap(),
         );
         output_of(&worker.submit(4, batch(4, "decode", 6)).unwrap());
@@ -4221,7 +4224,7 @@ fn cross_host_stage_cold_drop_aborts_activation_preventing_graph_eager_split() {
                     let ctrl = peer_worker
                         .control(
                             "hold peer ahead of StageCold then advance serving gen",
-                            Box::new(move |_, runners| {
+                            Box::new(move |_, _, runners| {
                                 let _ = parked.send(());
                                 let _ = unpark.recv();
                                 // Advance peer's Graphs to gen 2 so the pending `StageCold(gen 1)` is
@@ -4495,7 +4498,7 @@ fn cold_capture_during_live_prepare_admits_new_serving_bucket_without_pause() {
             &worker
                 .control(
                     "fence live cold install during Prepare",
-                    Box::new(|_, _| Ok(())),
+                    Box::new(|_, _, _| Ok(())),
                 )
                 .unwrap(),
         );

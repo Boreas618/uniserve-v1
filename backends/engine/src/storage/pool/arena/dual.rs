@@ -146,15 +146,14 @@ impl DualShell {
         runs
     }
 
-    /// Computes the conserved physical segment budget `(ro_target, rw_target)` directly from
+    /// Computes the target segment-table lengths `(ro_target, rw_target)` directly from
     /// [`DualPool`] ownership and live `rw_warm_segments` / `rw_demand_segments` targets.
+    ///
+    /// Under single-session conservation (`ro_owned + rw_owned <= N`), `ro_target + rw_target == N`.
+    /// When shared `kv_ro` forces temporary epoch-private `kv_rw` overflow (`ro_owned + rw_owned > N`,
+    /// each `<= N`), neither target clamps below its own live `owned` count so every owned segment
+    /// remains visible in the segment table until the overflow is released.
     fn table_targets(&self) -> (u32, u32) {
-        // Physical conservation for `create_fitting` / `whole` / `fitting_segments`:
-        // `rw_target + ro_target == pool.capacity() == N`, `rw_owned <= rw_target`, and
-        // `ro_owned <= ro_target`. Budget `MutableArena` (`rw`) to its layout-derived working set
-        // (`rw_warm_segments`) or live demand floor (`rw_demand_segments`) rather than rigidly
-        // pinning 50% of large GPUs in non-shareable `kv_rw`; remaining capacity flows into
-        // shareable `ImmutableArena` (`ro`).
         let total = self.pool.capacity() as u32;
         let ro_owned = self.pool.owned_count(Subregion::Immutable) as u32;
         let rw_owned = self.pool.owned_count(Subregion::Mutable) as u32;
@@ -162,11 +161,11 @@ impl DualShell {
             .rw_warm_segments
             .min(max_dual_rw_segments(total))
             .max(u32::from(total > 0));
-        let rw_target = warm_floor
+        let rw_budget = warm_floor
             .max(self.rw_demand_segments)
-            .max(rw_owned)
             .min(total.saturating_sub(ro_owned));
-        let ro_target = total.saturating_sub(rw_target);
+        let rw_target = rw_budget.max(rw_owned).min(total);
+        let ro_target = total.saturating_sub(rw_target).max(ro_owned).min(total);
         (ro_target, rw_target)
     }
 
