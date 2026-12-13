@@ -5553,3 +5553,129 @@ fn donor_freed_on_ro_wakes_stranded_host_loads_after_donor_pinned() {
         "woken host load must re-trigger ExpandArena once donor_pinned clears"
     );
 }
+
+/// Routine buffer-pool completion signals (`pair.signals() != seen`, e.g. online `Commit`/`Grow`
+/// completions landing immediately after `pair.post()`) and mid-wave inbox ticks (`Message::Submit`)
+/// must NOT truncate an already-started `DemoteUnheld` `Request::Store` wave to 1 block; the wave
+/// fills its full physics budget (`host_link_bytes_per_second * online_step_time()`) within
+/// `step_time / 2`.
+#[test]
+fn online_demote_unheld_wave_not_truncated_by_pair_signals_or_mid_wave_submit() {
+    let (mut sched, mut pool, _, _) = make_hybrid_scheduler();
+    finish_listing(&mut sched, &mut pool, Vec::new());
+
+    let mut custom_tuning = (*sched.policy.tuning.load_full()).clone();
+    custom_tuning.copy_budget = Some(0);
+    sched.policy.tuning.store(Arc::new(custom_tuning));
+    sched.policy.budget.copy_budget = 0;
+
+    // 20ms step time (10ms half-step slice) and host link bandwidth sized to 8 blocks per step.
+    let block_bytes = sched.class_block_bytes(0);
+    let step_us = 20_000u64;
+    let bps = (8 * block_bytes) * (1_000_000 / step_us);
+
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::AttachHost(vec![0], Some(bps), tx));
+    sched.step();
+    assert_eq!(rx.try_recv(), Ok(()));
+
+    let keys: Vec<Key> = (1..=8u32)
+        .map(|i| {
+            let mut raw = [0u8; 32];
+            raw[..4].copy_from_slice(&i.to_le_bytes());
+            raw[31] = 0xE4;
+            Key(raw)
+        })
+        .collect();
+    sched.apply(Message::Relist);
+    finish_listing(
+        &mut sched,
+        &mut pool,
+        keys.iter().map(|&k| (k, 0, 16, 0, 1, 0)).collect(),
+    );
+
+    sched.apply(Message::AddRequest(
+        gen_request(4, vec![40, 41, 42, 43]),
+        NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    sched
+        .exec
+        .step_times
+        .insert(("decode".to_owned(), 1, 1), step_us);
+
+    let (demote_tx, _demote_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::DemoteUnheld(
+        0,
+        cached(0, 0, keys.iter().copied()),
+        Reservations::default(),
+        demote_tx,
+    ));
+
+    let _ = drain_requests(&mut pool);
+    sched.step();
+    let wave1: usize = drain_requests(&mut pool)
+        .into_iter()
+        .filter_map(|(_, req)| match req {
+            PoolRequest::Store { keys, .. } => Some(keys.len()),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(
+        wave1, 8,
+        "Wave 1 must fill full 8-block physics budget instead of truncating to 1-3 blocks"
+    );
+
+    // Repeat with an artificial `pair.signals() != sched.seen` mismatch AND a mid-wave
+    // `should_yield` flip after the wave starts: must still stage all 8 blocks in one wave.
+    let keys2: Vec<Key> = (9..=16u32)
+        .map(|i| {
+            let mut raw = [0u8; 32];
+            raw[..4].copy_from_slice(&i.to_le_bytes());
+            raw[31] = 0xE5;
+            Key(raw)
+        })
+        .collect();
+    sched.apply(Message::Relist);
+    finish_listing(
+        &mut sched,
+        &mut pool,
+        keys2.iter().map(|&k| (k, 0, 16, 0, 1, 0)).collect(),
+    );
+    sched.tier.store_bytes_in_flight.clear();
+    sched.tier.demoting_unheld.clear();
+
+    let (demote_tx2, _demote_rx2) = crossbeam_channel::bounded(1);
+    sched.apply(Message::DemoteUnheld(
+        0,
+        cached(0, 0, keys2.iter().copied()),
+        Reservations::default(),
+        demote_tx2,
+    ));
+    let mut calls = 0usize;
+    let deadline = Some(Instant::now() + std::time::Duration::from_millis(50));
+    // Push a pool completion so `pair.signals()` genuinely differs from `sched.seen`.
+    push_completion(
+        &mut pool,
+        storage::runtime::RequestId(u64::MAX),
+        Completion::Done,
+    );
+    assert_ne!(sched.pair.signals(), sched.seen);
+    sched.advance_demote_unheld(deadline, &mut || {
+        calls += 1;
+        calls > 10
+    });
+    sched.pair.flush(sched.executor.as_ref());
+    sched.pair.post().unwrap();
+    let wave2: usize = drain_requests(&mut pool)
+        .into_iter()
+        .filter_map(|(_, req)| match req {
+            PoolRequest::Store { keys, .. } => Some(keys.len()),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(
+        wave2, 8,
+        "mid-wave pair.signals() mismatch or submit tick must not truncate Wave 2 to 1 block"
+    );
+}

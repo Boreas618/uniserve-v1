@@ -857,7 +857,7 @@ impl Scheduler {
             {
                 if let Some(limit) = deadline {
                     let now = Instant::now();
-                    if now >= limit || should_yield() || self.pair.signals() != self.seen {
+                    if now >= limit || should_yield() {
                         break 'regions;
                     }
                     if done_total > 0 {
@@ -899,7 +899,7 @@ impl Scheduler {
                 }
                 if let Some(limit) = deadline {
                     let now = Instant::now();
-                    if now >= limit || should_yield() || self.pair.signals() != self.seen {
+                    if now >= limit || should_yield() {
                         break 'regions;
                     }
                     if done_total > 0 {
@@ -982,6 +982,11 @@ impl Scheduler {
                 }
                 let block_bytes = self.class_block_bytes(class).max(1);
                 let mut staged_for_bucket = false;
+                // Measure Phase 3's own `Input::Demote + perform_into` rate independently from
+                // Phase 1/2 so cheaper classify loops cannot overestimate Phase 3's quantum.
+                let wave_start = Instant::now();
+                let mut wave_done = 0usize;
+                let mut wave_quantum = 1usize;
 
                 while wave_budget > 0 {
                     let queue_len = self
@@ -995,20 +1000,25 @@ impl Scheduler {
                     }
                     if let Some(limit) = deadline {
                         let now = Instant::now();
-                        if now >= limit || should_yield() || self.pair.signals() != self.seen {
+                        // Yield to an inbox message BEFORE staging any keys for this wave; once
+                        // a `Request::Store` wave has begun, fill it up to `limit` (at most
+                        // `step_time / 2`) or `wave_budget` so routine `Message::Submit` /
+                        // `pair.signals()` traffic never truncates a wave to 1-3 blocks and
+                        // wastes a multi-step GPU copy round-trip.
+                        if now >= limit || (!staged_for_bucket && should_yield()) {
                             break 'regions;
                         }
-                        if done_total > 0 {
-                            quantum = next_slice_quantum(
-                                quantum,
-                                done_total,
-                                now.saturating_duration_since(slice_start),
+                        if wave_done > 0 {
+                            wave_quantum = next_slice_quantum(
+                                wave_quantum,
+                                wave_done,
+                                now.saturating_duration_since(wave_start),
                                 limit.saturating_duration_since(now),
                             );
                         }
                     }
                     let take = if deadline.is_some() {
-                        quantum.min(wave_budget).min(queue_len)
+                        wave_quantum.min(wave_budget).min(queue_len)
                     } else {
                         wave_budget.min(queue_len)
                     };
@@ -1095,7 +1105,7 @@ impl Scheduler {
                             }
                         }
                     }
-                    done_total = done_total.saturating_add(popped.max(1));
+                    wave_done = wave_done.saturating_add(popped.max(1));
                 }
 
                 // Under online pacing, keep one active `Request::Store` wave per region at a time
