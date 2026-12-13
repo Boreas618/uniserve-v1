@@ -632,7 +632,8 @@ impl Arena {
 
         let mut parts = segments.parts.clone();
         if kind == RestoreKind::Create {
-            for &part_idx in &indices {
+            let ordinals = segments.plan_create_ordinals(&indices)?;
+            for (&part_idx, ordinal) in indices.iter().zip(ordinals) {
                 let part = parts.get_mut(part_idx).ok_or_else(|| {
                     Error::Invariant(format!(
                         "planned restore part index {part_idx} exceeds part table length {}",
@@ -640,6 +641,7 @@ impl Arena {
                     ))
                 })?;
                 part.segment.epoch = segments.own_epoch;
+                part.segment.ordinal = ordinal;
             }
         }
 
@@ -663,10 +665,12 @@ impl Arena {
     /// `released_from`): the extent grows only once they are mapped again.
     ///
     /// When `kind == RestoreKind::Create`, updates the committed segment metadata (`dual.meta`,
-    /// `segments.parts`, and `segments.segments` for `Immutable`/single arenas) to `own_epoch`
-    /// only after [`DualPool`]/[`SegmentRange`] accepts the commit so subsequent grants and
-    /// releases match the own-epoch tensors actually allocated on the Storage Server. When
-    /// `kind == RestoreKind::Import`, preserves each imported segment's predecessor epoch.
+    /// `segments.parts`, `segments.segments`, and `device.runs` keys when supplied) to the
+    /// collision-free `(own_epoch, ordinal)` allocated by [`Segments::plan_create_ordinals`] only
+    /// after [`DualPool`]/[`SegmentRange`] accepts the commit so subsequent grants, placements,
+    /// and releases match the own-epoch tensors actually allocated on the Storage Server. When
+    /// `kind == RestoreKind::Import`, preserves each imported segment's predecessor `(epoch,
+    /// ordinal)`.
     ///
     /// Fails cleanly without mutating [`DualPool`] or `meta` whenever any restored `slot` lacks
     /// authoritative segment metadata (never clamping indices or fabricating `1` unit) or
@@ -677,8 +681,16 @@ impl Arena {
         held: u32,
         parked: Option<bool>,
         part_indices: Option<&[usize]>,
+        restored_keys: Option<&[Option<super::SegmentKey>]>,
         kind: RestoreKind,
     ) -> Result<()> {
+        struct RetaggedPart {
+            part_idx: usize,
+            seg_slot: Option<usize>,
+            ordinal: u32,
+            run_key: Option<super::SegmentKey>,
+        }
+
         let Some(device) = self.device.as_mut() else {
             return Err(Error::State(
                 "cannot commit restored segments on an arena with no device",
@@ -692,9 +704,8 @@ impl Arena {
 
         let own_epoch = segments.own_epoch;
         let parts_len = segments.parts.len();
-        let all_ro = &segments.segments;
-        let mut retagged_parts: Vec<(usize, Option<usize>)> = Vec::new();
-        match (&mut segments.dual, subregion) {
+        let mut retagged_parts: Vec<RetaggedPart> = Vec::new();
+        match (segments.dual.as_ref(), subregion) {
             (Some(dual), Some(sub)) => {
                 let owned = dual.pool.owned_count(sub) as u32;
                 let mapped_before = match sub {
@@ -723,10 +734,19 @@ impl Arena {
                             (0..add).map(|k| base_idx + start_slot + k).collect()
                         }
                     };
+                    // Compute collision-free `own_epoch` ordinals BEFORE mutating `dual.meta` or
+                    // stepping `DualPool` so the pre-commit state matches
+                    // `prepare_restore_subregion` identically.
+                    let create_ordinals = if kind == RestoreKind::Create {
+                        Some(segments.plan_create_ordinals(&resolved)?)
+                    } else {
+                        None
+                    };
+                    let all_ro = &segments.segments;
                     // Validate every restored slot's segment metadata BEFORE allocating handles
                     // or stepping `DualPool`.
                     let mut validated = Vec::with_capacity(resolved.len());
-                    for part_index in resolved {
+                    for (pos, part_index) in resolved.into_iter().enumerate() {
                         if part_index >= parts_len {
                             return Err(Error::Invariant(format!(
                                 "restored part index {part_index} exceeds part table length \
@@ -745,17 +765,30 @@ impl Arena {
                                 all_ro.len()
                             ))
                         })?;
+                        let new_key =
+                            restored_keys.and_then(|keys| keys.get(pos).copied().flatten());
                         let (seg, run) = match sub {
                             Subregion::Immutable => {
-                                let seg = if kind == RestoreKind::Create {
-                                    CacheSegment {
-                                        epoch: own_epoch,
-                                        ..base_seg
-                                    }
+                                let (seg, mut run) = if let Some(ordinals) = &create_ordinals {
+                                    (
+                                        CacheSegment {
+                                            epoch: own_epoch,
+                                            ordinal: ordinals[pos],
+                                            units: base_seg.units,
+                                        },
+                                        device.runs.get(slot).cloned(),
+                                    )
                                 } else {
-                                    base_seg
+                                    (base_seg, device.runs.get(slot).cloned())
                                 };
-                                (seg, device.runs.get(slot).cloned())
+                                if kind == RestoreKind::Create
+                                    && let Some((key, gpu)) = new_key
+                                    && let Some(run) = run.as_mut()
+                                {
+                                    run.key = key;
+                                    run.gpu = gpu;
+                                }
+                                (seg, run)
                             }
                             Subregion::Mutable => (
                                 CacheSegment {
@@ -770,13 +803,26 @@ impl Arena {
                                 device.runs_rw.get(slot).cloned(),
                             ),
                         };
-                        if kind == RestoreKind::Create {
+                        if let Some(ordinals) = &create_ordinals {
                             let seg_slot = matches!(sub, Subregion::Immutable).then_some(slot);
-                            retagged_parts.push((part_index, seg_slot));
+                            let run_key = matches!(sub, Subregion::Immutable)
+                                .then_some(new_key)
+                                .flatten();
+                            retagged_parts.push(RetaggedPart {
+                                part_idx: part_index,
+                                seg_slot,
+                                ordinal: ordinals[pos],
+                                run_key,
+                            });
                         }
                         validated.push((part_index, seg, run));
                     }
 
+                    let Some(dual) = segments.dual.as_mut() else {
+                        return Err(Error::Invariant(
+                            "dual pool missing during restore commit".into(),
+                        ));
+                    };
                     if parked.is_some() {
                         if !dual.pool.can_allocate_parked(sub, validated.len()) {
                             return Err(Error::Invariant(format!(
@@ -876,21 +922,46 @@ impl Arena {
                     )));
                 }
                 let prev_mapped = segments.range.mapped();
+                if kind == RestoreKind::Create && held > prev_mapped {
+                    let resolved: Vec<usize> = ((prev_mapped as usize)..(held as usize)).collect();
+                    let create_ordinals = segments.plan_create_ordinals(&resolved)?;
+                    for (pos, (idx, ordinal)) in
+                        resolved.into_iter().zip(create_ordinals).enumerate()
+                    {
+                        let run_key =
+                            restored_keys.and_then(|keys| keys.get(pos).copied().flatten());
+                        retagged_parts.push(RetaggedPart {
+                            part_idx: idx,
+                            seg_slot: Some(idx),
+                            ordinal,
+                            run_key,
+                        });
+                    }
+                }
                 segments
                     .range
                     .take(SegmentRangeInput::Restore { up_to: held });
                 let _ = segments.range.next();
-                if kind == RestoreKind::Create {
-                    for idx in (prev_mapped as usize)..(held as usize) {
-                        retagged_parts.push((idx, Some(idx)));
-                    }
-                }
             }
         }
-        for (part_idx, seg_slot) in retagged_parts {
+        for RetaggedPart {
+            part_idx,
+            seg_slot,
+            ordinal,
+            run_key,
+        } in retagged_parts
+        {
             segments.parts[part_idx].segment.epoch = own_epoch;
+            segments.parts[part_idx].segment.ordinal = ordinal;
             if let Some(slot) = seg_slot {
                 segments.segments[slot].epoch = own_epoch;
+                segments.segments[slot].ordinal = ordinal;
+                if let Some((key, gpu)) = run_key
+                    && let Some(run) = device.runs.get_mut(slot)
+                {
+                    run.key = key;
+                    run.gpu = gpu;
+                }
             }
         }
         self.sync_extents();

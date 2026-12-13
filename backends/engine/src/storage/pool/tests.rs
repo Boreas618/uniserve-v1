@@ -1118,7 +1118,7 @@ fn dual_arena_always_mode_publishes_via_sm_copier_and_migrates_2mib_on_gpu() {
         let part_indices = wake.part_indices().to_vec();
         wake.run(background, &storage, &stream).unwrap();
         cache
-            .commit_wake(0, wake.count(), parked, Some(&part_indices))
+            .commit_wake(0, wake.count(), parked, Some(&part_indices), None)
             .unwrap();
         assert_eq!(cache.dual_held_segments(), Some((4, 4)));
         assert!(

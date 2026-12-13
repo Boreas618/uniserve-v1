@@ -482,6 +482,21 @@ impl SplitRestore {
         &self.indices
     }
 
+    /// Resolves the exact Storage Server `(Key, gpu_uuid)` for every part in `self.indices` from
+    /// `self.target.parts` (which carries the re-tagged `(own_epoch, ordinal)` for
+    /// `RestoreKind::Create`) so `commit_wake` keeps `device.runs` and `dual.meta` keys in sync
+    /// with the tensors published by [`Self::run`].
+    pub(crate) fn segment_keys(
+        &self,
+        owner: &dyn ExclusiveStorage,
+    ) -> Result<Vec<Option<super::SegmentKey>>> {
+        let config = self.target.segmented_config();
+        self.indices
+            .iter()
+            .map(|&part_idx| owner.segment_key(&config, part_idx))
+            .collect()
+    }
+
     /// Creates the segments again at their addresses in one atomic Storage Server + VMM batch,
     /// then either parks them into the free pool (`park_into_free.is_some()`) or zeroes them on
     /// `stream` and synchronizes it (via `Lease<ReadWrite>` for hardware-RO `DualReadOnly`

@@ -763,11 +763,33 @@ pub(crate) fn plane_segments(
         )
     })?;
 
+    // On same-epoch rollback/relaunch, `mapped` (`ro_table`) may already retain `epoch` segments
+    // with non-monotonic ordinals (e.g. `ordinal >= covered` after predecessor `DualPool`
+    // `MapFree`/`Rehome`). Reserve those ordinals so freshly planned `past` segments never
+    // duplicate an already-retained `(epoch, ordinal)` key.
+    let mut used_own: std::collections::HashSet<u32> = mapped
+        .iter()
+        .filter(|part| part.segment.epoch == epoch)
+        .map(|part| part.segment.ordinal)
+        .collect();
+    let mut next_overflow = u32::try_from(split.len())
+        .map_err(|_| anyhow::anyhow!("segment split length {} exceeds u32", split.len()))?;
+
     let mut first = 0;
     let mut past = Vec::new();
     let mut stated = Vec::new();
     for mut part in split {
         if first >= covered {
+            if !used_own.insert(part.segment.ordinal) {
+                while used_own.contains(&next_overflow) {
+                    next_overflow = next_overflow
+                        .checked_add(1)
+                        .ok_or_else(|| anyhow::anyhow!("own-epoch segment ordinals exhausted"))?;
+                }
+                used_own.insert(next_overflow);
+                part.segment.ordinal = next_overflow;
+                next_overflow = next_overflow.saturating_add(1);
+            }
             // A segment the quota does not hold yet is left given back: unmapped, and created
             // by a grow.
             part.create = first + part.segment.units <= held;
@@ -1181,6 +1203,36 @@ mod tests {
         let (segments, stated) = plane_segments(2, (1024, 0), PART, GRANULARITY, &whole).unwrap();
         assert_eq!(segments.len(), 16);
         assert!(stated.is_empty());
+    }
+
+    /// On same-epoch rollback/relaunch, `table` may carry non-monotonic own-epoch ordinals past
+    /// `covered` (e.g. `ordinal = 4` at slot `2` after predecessor `DualPool` `MapFree`/`Rehome`).
+    /// `plane_segments` must assign fresh overflow ordinals to `past` slots instead of duplicating
+    /// an already-present `(epoch, ordinal)`.
+    #[test]
+    fn plane_segments_avoids_duplicate_own_epoch_ordinals_from_non_monotonic_table() {
+        let same = |ordinal| Segment { epoch: 2, ordinal };
+        let table = [(same(0), 0, 64), (same(1), 64, 64), (same(4), 128, 64)];
+
+        let (segments, stated) = plane_segments(2, (1024, 384), PART, GRANULARITY, &table).unwrap();
+        assert_eq!(segments.len(), 16);
+        let ordinals: Vec<u32> = segments.iter().map(|p| p.segment.ordinal).collect();
+        let unique: std::collections::HashSet<u32> = ordinals.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            ordinals.len(),
+            "every own-epoch segment ordinal must be unique: {ordinals:?}"
+        );
+        // Slot 2 keeps imported ordinal 4; slot 4 shifts to overflow ordinal 16 rather than
+        // colliding with slot 2.
+        assert_eq!(segments[2].segment.ordinal, 4);
+        assert_eq!(segments[3].segment.ordinal, 3);
+        assert_eq!(segments[4].segment.ordinal, 16);
+        assert_eq!(segments[5].segment.ordinal, 5);
+        assert_eq!(
+            stated,
+            vec![(same(3), 192, 64), (same(16), 256, 64), (same(5), 320, 64),]
+        );
     }
 
     /// Overwritten-only media arenas stay single writable arenas under `WriteProtection::Always`,

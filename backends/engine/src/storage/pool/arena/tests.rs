@@ -2100,6 +2100,7 @@ fn shared_ro_restore_retags_created_segments_to_own_epoch_while_imports_preserve
                     import_work.count,
                     import_work.parked(),
                     Some(&import_work.indices),
+                    None,
                     RestoreKind::Import,
                 )
                 .expect("commit import");
@@ -2155,6 +2156,7 @@ fn shared_ro_restore_retags_created_segments_to_own_epoch_while_imports_preserve
                     create_work.count,
                     create_work.parked(),
                     Some(&create_work.indices),
+                    None,
                     RestoreKind::Create,
                 )
                 .expect("commit create");
@@ -2247,7 +2249,7 @@ fn shared_ro_restore_retags_created_segments_to_own_epoch_while_imports_preserve
             assert_eq!(single_import.kind, RestoreKind::Import);
             assert_eq!(single_import.target.parts[1].segment.epoch, PRED_EPOCH);
             single_arena
-                .commit_restore_subregion(None, 2, None, None, RestoreKind::Import)
+                .commit_restore_subregion(None, 2, None, None, None, RestoreKind::Import)
                 .expect("single import commit");
 
             let single_create = single_arena
@@ -2258,7 +2260,7 @@ fn shared_ro_restore_retags_created_segments_to_own_epoch_while_imports_preserve
             assert_eq!(single_create.target.parts[1].segment.epoch, PRED_EPOCH);
             assert_eq!(single_create.target.parts[2].segment.epoch, OWN_EPOCH);
             single_arena
-                .commit_restore_subregion(None, 3, None, None, RestoreKind::Create)
+                .commit_restore_subregion(None, 3, None, None, None, RestoreKind::Create)
                 .expect("single create commit");
             let segs = single_arena
                 .device
@@ -2283,4 +2285,494 @@ fn shared_ro_restore_retags_created_segments_to_own_epoch_while_imports_preserve
     .expect("spawn background thread")
     .join()
     .expect("shared RO restore test thread");
+}
+
+/// Regression test for `#989` (`ExclusivePutExists` on `fastvideo-dev-r2` `pid=477173` `epoch=34`
+/// when `RestoreKind::Create` crossed `covered` after `b08b895840` re-tagged `epoch` without
+/// ensuring collision-free `own_epoch` ordinals):
+///
+/// 1. Predecessor `ro_table` with a non-monotonic high ordinal (`ro_table[2] = (32, 5)` from
+///    `DualPool` `MapFree`, `covered = 4`) followed by `segments::own(34, 6)` at slots `4..6`:
+///    growing Round 1 `[2]` then Round 2 `[3, 4, 5]` (crossing `covered = 4`) must assign
+///    collision-free own-epoch ordinals `[2, 3, 4, 5]` (never reusing stale ordinal `5` at slot 2
+///    and colliding with slot 5) AND update `device.runs` / `Arena::runs_of` keys to the new
+///    own-epoch keys.
+/// 2. Cross-epoch duplicate ordinals in `ro_table` (`(28, 7)` at slot 1 and `(32, 7)` at slot 2):
+///    growing both under `own_epoch = 34` must assign distinct ordinals `[1, 2]` (never two
+///    `(34, 7)` segments).
+/// 3. Same-epoch rollback/relaunch + `RoToRw` + `Rehome(Mutable)`: imported `(34, 4)` at slot 2
+///    migrated and rehomed to `rw_slots` still holds `column == 0` tensor `(34, 4)` in
+///    `dual.meta`; growing `part_idx = 4` must skip live ordinal `4` and allocate overflow
+///    ordinal `6` (`capacity`).
+/// 4. Single-arena same-epoch non-monotonic table (`[(34, 0), (34, 2)]`, `count = 3`): growing
+///    slot `2` must allocate overflow ordinal `3` and refresh `runs_of(None)[2].key`.
+#[test]
+fn shared_ro_create_assigns_unique_own_ordinals_and_refreshes_run_keys() {
+    use std::collections::{HashMap, HashSet};
+    use std::os::fd::OwnedFd;
+    use std::sync::Mutex;
+
+    use hlse_core::Machine;
+    use hlse_core::dual_pool::{
+        DualPool, DualPoolInput, MigrateDir, RetireKind, SegmentRange, Subregion,
+    };
+    use platform::{DeviceId, SegmentKind};
+    use proto::config::WriteProtection;
+    use storage::{Key, Scope};
+
+    use super::{ARENA, DeviceArena, RestoreKind, Segments};
+    use crate::storage::allocation::Storage;
+    use crate::storage::exclusive::{CachePlaneRun, CacheSegment, SegmentPart};
+
+    const OWN_EPOCH: u64 = 34;
+    const PRED_EPOCH: u64 = 32;
+    const OLDER_EPOCH: u64 = 28;
+    const UNIT_BYTES: u64 = 4096;
+    const GPU: [u8; 16] = [0x42; 16];
+
+    platform::background::spawn(
+        std::thread::Builder::new(),
+        platform::Admission::Immediate,
+        move |background| {
+            let scope = Scope {
+                deployment: "test-deploy".into(),
+                group: "model-0".into(),
+                rank: 0,
+            };
+            let key_for = |seg: CacheSegment| -> Key {
+                storage::key::exclusive(
+                    &scope,
+                    &format!("{ARENA}#0/{}", seg.ordinal),
+                    UNIT_BYTES,
+                    &GPU,
+                    seg.epoch,
+                )
+            };
+            let run_for = |first: u32, seg: CacheSegment| -> CachePlaneRun {
+                CachePlaneRun {
+                    field: format!("{ARENA}/0"),
+                    key: key_for(seg),
+                    gpu: GPU,
+                    first,
+                    count: seg.units,
+                    offset: 0,
+                    bytes: UNIT_BYTES,
+                }
+            };
+            let make_cpu_storage = || -> Arc<Storage> {
+                let file = tempfile::tempfile().expect("create backing tempfile");
+                file.set_len(UNIT_BYTES).expect("size backing tempfile");
+                let fd: OwnedFd = file.into();
+                Storage::map_host_units(
+                    background,
+                    fd,
+                    (1, 0, UNIT_BYTES),
+                    UNIT_BYTES,
+                    DeviceId(0),
+                    true,
+                )
+                .expect("pure-CPU host unit storage")
+            };
+
+            let make_dual_arena = |ro_segments: Vec<CacheSegment>, seeded: usize| -> Arena {
+                let count = ro_segments.len();
+                let mut parts: Vec<SegmentPart> = ro_segments
+                    .iter()
+                    .copied()
+                    .map(|segment| SegmentPart {
+                        length: UNIT_BYTES as usize,
+                        column: 0,
+                        segment,
+                        create: true,
+                        kind: SegmentKind::DualReadOnly,
+                        local: false,
+                    })
+                    .collect();
+                parts.push(SegmentPart {
+                    length: 4096,
+                    column: 2,
+                    segment: CacheSegment {
+                        epoch: OWN_EPOCH,
+                        ordinal: 0,
+                        units: 0,
+                    },
+                    create: false,
+                    kind: SegmentKind::Guard,
+                    local: true,
+                });
+                for ordinal in 0..count as u32 {
+                    parts.push(SegmentPart {
+                        length: UNIT_BYTES as usize,
+                        column: 3,
+                        segment: CacheSegment {
+                            epoch: OWN_EPOCH,
+                            ordinal,
+                            units: 1,
+                        },
+                        create: false,
+                        kind: SegmentKind::ReadWrite,
+                        local: false,
+                    });
+                }
+                let runs: Vec<CachePlaneRun> = ro_segments
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &seg)| run_for(i as u32, seg))
+                    .collect();
+
+                let mut shell = DualShell {
+                    pool: DualPool::new(count),
+                    mut_va_start: (count as u64) * UNIT_BYTES + 4096,
+                    meta: HashMap::new(),
+                    next_handle_id: 1,
+                    rw_warm_segments: 0,
+                    rw_demand_segments: 0,
+                };
+                for (i, &seg) in ro_segments.iter().enumerate().take(seeded) {
+                    let h = shell.alloc_handle(Subregion::Immutable, seg, i, runs.get(i).cloned());
+                    shell.pool.take(DualPoolInput::SeedMapped {
+                        subregion: Subregion::Immutable,
+                        handle: h,
+                    });
+                    let _ = shell.pool.next();
+                }
+
+                Arena {
+                    units: count as u32,
+                    unit_bytes: UNIT_BYTES,
+                    step_bytes: 0,
+                    step_grow: None,
+                    protection: ArenaProtection {
+                        mode: WriteProtection::Always,
+                        initial_rw_segments: Some(0),
+                        rw_warm_segments: Some(0),
+                        defer_shared_prefix: Some(1),
+                    },
+                    guard_bytes: 4096,
+                    device: Some(DeviceArena {
+                        device: DeviceId(0),
+                        peers: Vec::new(),
+                        storage: make_cpu_storage(),
+                        segments: Some(Segments {
+                            segments: ro_segments,
+                            own_epoch: OWN_EPOCH,
+                            range: SegmentRange::new(count as u32, seeded as u32),
+                            parts,
+                            spares: Vec::new(),
+                            dual: Some(shell),
+                        }),
+                        spares: None,
+                        runs,
+                        runs_rw: Vec::new(),
+                    }),
+                    extent: Extent::new((seeded as u64) * UNIT_BYTES, None, None),
+                    vmm_gate: Arc::new(Mutex::new(())),
+                }
+            };
+
+            // --- Case 1: Exact #989 scenario (`ro_table[2]` holds predecessor ordinal 5 >= covered 4) ---
+            let ro_case1 = vec![
+                CacheSegment { epoch: PRED_EPOCH, ordinal: 0, units: 1 },
+                CacheSegment { epoch: PRED_EPOCH, ordinal: 1, units: 1 },
+                CacheSegment { epoch: PRED_EPOCH, ordinal: 5, units: 1 }, // non-monotonic from DualPool MapFree
+                CacheSegment { epoch: PRED_EPOCH, ordinal: 3, units: 1 },
+                CacheSegment { epoch: OWN_EPOCH, ordinal: 4, units: 1 },  // from segments::own
+                CacheSegment { epoch: OWN_EPOCH, ordinal: 5, units: 1 },  // from segments::own
+            ];
+            let mut arena1 = make_dual_arena(ro_case1, 2);
+
+            // Round 1: create slot 2 (was `(32, 5)`). Must re-tag to `(34, 2)` — NOT `(34, 5)`!
+            let r1 = arena1
+                .prepare_restore_subregion(Some(Subregion::Immutable), Some(3), RestoreKind::Create)
+                .expect("prepare round 1")
+                .expect("round 1 work");
+            assert_eq!(r1.indices, vec![2]);
+            assert_eq!(
+                r1.target.parts[2].segment,
+                CacheSegment { epoch: OWN_EPOCH, ordinal: 2, units: 1 }
+            );
+            let r1_keys: Vec<Option<(Key, [u8; 16])>> = r1
+                .indices
+                .iter()
+                .map(|&idx| Some((key_for(r1.target.parts[idx].segment), GPU)))
+                .collect();
+            arena1
+                .commit_restore_subregion(
+                    Some(Subregion::Immutable),
+                    r1.count,
+                    r1.parked(),
+                    Some(&r1.indices),
+                    Some(&r1_keys),
+                    RestoreKind::Create,
+                )
+                .expect("commit round 1");
+
+            // Round 2: create slots 3..6 (crossing `covered = 4` into `segments::own` slots 4, 5).
+            let r2 = arena1
+                .prepare_restore_subregion(Some(Subregion::Immutable), Some(6), RestoreKind::Create)
+                .expect("prepare round 2")
+                .expect("round 2 work");
+            assert_eq!(r2.indices, vec![3, 4, 5]);
+            assert_eq!(
+                r2.indices
+                    .iter()
+                    .map(|&idx| (r2.target.parts[idx].segment.epoch, r2.target.parts[idx].segment.ordinal))
+                    .collect::<Vec<_>>(),
+                vec![(OWN_EPOCH, 3), (OWN_EPOCH, 4), (OWN_EPOCH, 5)]
+            );
+            let r2_keys: Vec<Option<(Key, [u8; 16])>> = r2
+                .indices
+                .iter()
+                .map(|&idx| Some((key_for(r2.target.parts[idx].segment), GPU)))
+                .collect();
+            arena1
+                .commit_restore_subregion(
+                    Some(Subregion::Immutable),
+                    r2.count,
+                    r2.parked(),
+                    Some(&r2.indices),
+                    Some(&r2_keys),
+                    RestoreKind::Create,
+                )
+                .expect("commit round 2");
+
+            let (table1, held1, mapped1) = arena1
+                .subregion_segments(Some(Subregion::Immutable))
+                .expect("table1");
+            assert_eq!((held1, mapped1), (6, 6));
+            let pairs1: Vec<(u64, u32)> = table1.iter().map(|s| (s.epoch, s.ordinal)).collect();
+            assert_eq!(
+                pairs1,
+                vec![
+                    (PRED_EPOCH, 0),
+                    (PRED_EPOCH, 1),
+                    (OWN_EPOCH, 2),
+                    (OWN_EPOCH, 3),
+                    (OWN_EPOCH, 4),
+                    (OWN_EPOCH, 5),
+                ]
+            );
+            // Verify `runs_of` reflects the refreshed own-epoch keys (never stale predecessor key).
+            let runs1 = arena1.runs_of(Some(Subregion::Immutable));
+            assert_eq!(runs1.len(), 6);
+            for (slot, (run, &seg)) in runs1.iter().zip(table1.iter()).enumerate() {
+                assert_eq!(
+                    run.key,
+                    key_for(seg),
+                    "slot {slot} run key must match committed segment {seg:?}"
+                );
+            }
+
+            // --- Case 2: Cross-epoch duplicate ordinals in `ro_table` (`(28, 7)` and `(32, 7)`) ---
+            let ro_case2 = vec![
+                CacheSegment { epoch: OLDER_EPOCH, ordinal: 0, units: 1 },
+                CacheSegment { epoch: OLDER_EPOCH, ordinal: 7, units: 1 },
+                CacheSegment { epoch: PRED_EPOCH, ordinal: 7, units: 1 },
+                CacheSegment { epoch: PRED_EPOCH, ordinal: 3, units: 1 },
+            ];
+            let mut arena2 = make_dual_arena(ro_case2, 1);
+            let w2a = arena2
+                .prepare_restore_subregion(Some(Subregion::Immutable), Some(2), RestoreKind::Create)
+                .unwrap()
+                .unwrap();
+            arena2
+                .commit_restore_subregion(
+                    Some(Subregion::Immutable),
+                    w2a.count,
+                    w2a.parked(),
+                    Some(&w2a.indices),
+                    None,
+                    RestoreKind::Create,
+                )
+                .unwrap();
+            let w2b = arena2
+                .prepare_restore_subregion(Some(Subregion::Immutable), Some(4), RestoreKind::Create)
+                .unwrap()
+                .unwrap();
+            arena2
+                .commit_restore_subregion(
+                    Some(Subregion::Immutable),
+                    w2b.count,
+                    w2b.parked(),
+                    Some(&w2b.indices),
+                    None,
+                    RestoreKind::Create,
+                )
+                .unwrap();
+            let (table2, _, _) = arena2
+                .subregion_segments(Some(Subregion::Immutable))
+                .unwrap();
+            let own_ords2: Vec<u32> = table2
+                .iter()
+                .filter(|s| s.epoch == OWN_EPOCH)
+                .map(|s| s.ordinal)
+                .collect();
+            assert_eq!(own_ords2, vec![1, 2, 3]);
+
+            // --- Case 3: Same-epoch relaunch + `RoToRw` + `Rehome(Mutable)` ---
+            // Slot 2 holds `(OWN_EPOCH, 4)` on `column == 0`; migrate slot 2 to `rw_slots` and
+            // `Rehome` it to `Mutable`, then grow `Immutable` across `part_idx = 4`: must NOT
+            // reuse live ordinal `4` (still retained on `column == 0` in `dual.meta`), allocating
+            // overflow ordinal `6` (`capacity`) instead.
+            let ro_case3 = vec![
+                CacheSegment { epoch: OWN_EPOCH, ordinal: 0, units: 1 },
+                CacheSegment { epoch: OWN_EPOCH, ordinal: 1, units: 1 },
+                CacheSegment { epoch: OWN_EPOCH, ordinal: 4, units: 1 },
+                CacheSegment { epoch: OWN_EPOCH, ordinal: 3, units: 1 },
+                CacheSegment { epoch: OWN_EPOCH, ordinal: 6, units: 1 },
+                CacheSegment { epoch: OWN_EPOCH, ordinal: 5, units: 1 },
+            ];
+            let mut arena3 = make_dual_arena(ro_case3, 3);
+            {
+                let dual = arena3
+                    .device
+                    .as_mut()
+                    .unwrap()
+                    .segments
+                    .as_mut()
+                    .unwrap()
+                    .dual
+                    .as_mut()
+                    .unwrap();
+                dual.pool.take(DualPoolInput::BeginRetire {
+                    kind: RetireKind::Migrate(MigrateDir::RoToRw),
+                    count: 1,
+                });
+                let _ = dual.pool.next();
+                dual.pool.take(DualPoolInput::ObserveLeaseDrain);
+                let _ = dual.pool.next();
+                dual.pool.take(DualPoolInput::ObservePublishDrain);
+                let _ = dual.pool.next();
+                dual.pool.take(DualPoolInput::CompleteRetire);
+                let _ = dual.pool.next();
+                dual.pool.take(DualPoolInput::Rehome {
+                    target: Subregion::Mutable,
+                });
+                let _ = dual.pool.next();
+            }
+            // Now `ro_held == 2` (`part_idx 0, 1`), `rw_held == 1` (`part_idx 2` = `(34, 4)`).
+            // Grow `Immutable` by 3 (`part_indices = [3, 4, 5]`, parked into `free_slots`).
+            let w3 = arena3
+                .prepare_restore_subregion(Some(Subregion::Immutable), Some(5), RestoreKind::Create)
+                .unwrap()
+                .unwrap();
+            assert_eq!(w3.indices, vec![3, 4, 5]);
+            assert_eq!(w3.target.parts[3].segment.ordinal, 3);
+            assert_eq!(
+                w3.target.parts[4].segment.ordinal, 6,
+                "part_idx 4 must skip ordinal 4 still live in rehomed rw_slots handle"
+            );
+            assert_eq!(w3.target.parts[5].segment.ordinal, 5);
+            arena3
+                .commit_restore_subregion(
+                    Some(Subregion::Immutable),
+                    w3.count,
+                    w3.parked(),
+                    Some(&w3.indices),
+                    None,
+                    RestoreKind::Create,
+                )
+                .unwrap();
+            let live_ro_ords: Vec<u32> = {
+                let segs = arena3
+                    .device
+                    .as_ref()
+                    .unwrap()
+                    .segments
+                    .as_ref()
+                    .unwrap();
+                segs.dual
+                    .as_ref()
+                    .unwrap()
+                    .meta
+                    .values()
+                    .filter(|(_, p, _)| segs.parts[*p].column == 0)
+                    .map(|(s, _, _)| s.ordinal)
+                    .collect()
+            };
+            let unique_ro: HashSet<u32> = live_ro_ords.iter().copied().collect();
+            assert_eq!(
+                unique_ro.len(),
+                live_ro_ords.len(),
+                "all live column-0 handles (including rehomed) must have unique ordinals: {live_ro_ords:?}"
+            );
+
+            // --- Case 4: Single-arena same-epoch non-monotonic table + `runs_of` refresh ---
+            let single_segs = vec![
+                CacheSegment { epoch: OWN_EPOCH, ordinal: 0, units: 1 },
+                CacheSegment { epoch: OWN_EPOCH, ordinal: 2, units: 1 },
+                CacheSegment { epoch: PRED_EPOCH, ordinal: 2, units: 1 },
+            ];
+            let single_parts: Vec<SegmentPart> = single_segs
+                .iter()
+                .copied()
+                .map(|segment| SegmentPart {
+                    length: UNIT_BYTES as usize,
+                    column: 0,
+                    segment,
+                    create: true,
+                    kind: SegmentKind::ReadWrite,
+                    local: false,
+                })
+                .collect();
+            let single_runs: Vec<CachePlaneRun> = single_segs
+                .iter()
+                .enumerate()
+                .map(|(i, &seg)| run_for(i as u32, seg))
+                .collect();
+            let mut single = Arena {
+                units: 3,
+                unit_bytes: UNIT_BYTES,
+                step_bytes: 0,
+                step_grow: None,
+                protection: ArenaProtection {
+                    mode: WriteProtection::Off,
+                    initial_rw_segments: None,
+                    rw_warm_segments: None,
+                    defer_shared_prefix: None,
+                },
+                guard_bytes: 0,
+                device: Some(DeviceArena {
+                    device: DeviceId(0),
+                    peers: Vec::new(),
+                    storage: make_cpu_storage(),
+                    segments: Some(Segments {
+                        segments: single_segs,
+                        own_epoch: OWN_EPOCH,
+                        range: SegmentRange::new(3, 2),
+                        parts: single_parts,
+                        spares: Vec::new(),
+                        dual: None,
+                    }),
+                    spares: None,
+                    runs: single_runs,
+                    runs_rw: Vec::new(),
+                }),
+                extent: Extent::new(2 * UNIT_BYTES, None, None),
+                vmm_gate: Arc::new(Mutex::new(())),
+            };
+            let sw = single
+                .prepare_restore_subregion(None, Some(3), RestoreKind::Create)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                sw.target.parts[2].segment,
+                CacheSegment { epoch: OWN_EPOCH, ordinal: 3, units: 1 },
+                "single-arena create must avoid ordinal 2 already live at slot 1"
+            );
+            let sw_keys = vec![Some((key_for(sw.target.parts[2].segment), GPU))];
+            single
+                .commit_restore_subregion(None, 3, None, None, Some(&sw_keys), RestoreKind::Create)
+                .unwrap();
+            let sruns = single.runs_of(None);
+            assert_eq!(sruns.len(), 3);
+            assert_eq!(
+                sruns[2].key,
+                key_for(CacheSegment { epoch: OWN_EPOCH, ordinal: 3, units: 1 })
+            );
+        },
+    )
+    .expect("spawn background thread")
+    .join()
+    .expect("shared RO ordinal uniqueness test thread");
 }
