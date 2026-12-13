@@ -1158,6 +1158,10 @@ impl Pager {
 mod tests {
     use super::*;
 
+    /// Serializes tests that invoke [`records`] so a sibling test cannot momentarily upgrade
+    /// another test's explicit [`Ring`] across `drop(ring)`.
+    static RECORDS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     fn at(time: u64, id: u64, stage: Stage, mark: Mark) -> Record {
         Record {
             time,
@@ -1326,10 +1330,13 @@ mod tests {
         .join()
         .unwrap();
 
-        let admissions: Vec<Span> = spans(&records())
-            .into_iter()
-            .filter(|span| span.request == Some(trace))
-            .collect();
+        let admissions: Vec<Span> = {
+            let _guard = lock(&RECORDS_TEST_LOCK);
+            spans(&records())
+        }
+        .into_iter()
+        .filter(|span| span.request == Some(trace))
+        .collect();
         assert_eq!(admissions.len(), 1, "{admissions:?}");
         assert_eq!(admissions[0].name, stage("admit"));
         assert_eq!(admissions[0].label, Label::Scheduler(5));
@@ -1587,15 +1594,33 @@ mod tests {
 
     #[test]
     fn explicit_ring_is_reclaimed_when_caller_drops_it() {
-        let ring = Ring::new(16, Label::Scheduler(99));
+        let _guard = lock(&RECORDS_TEST_LOCK);
+        let ring_label = Label::Scheduler(99);
+        let ring = Ring::new(16, ring_label);
+        let marker = at(42, 7, Stage::Launch, Mark::Begin);
+        ring.write(&marker);
         let probe = Arc::downgrade(&ring);
+        let has_slot = |weak: &Weak<Ring>| {
+            lock(&RINGS)
+                .iter()
+                .any(|entry| matches!(entry, RingEntry::Explicit(w) if Weak::ptr_eq(w, weak)))
+        };
         assert!(probe.upgrade().is_some());
+        assert!(has_slot(&probe));
+        assert!(
+            records()
+                .iter()
+                .any(|(label, recs)| *label == ring_label && recs.as_slice() == [marker])
+        );
+
         drop(ring);
+
         // Dropping the caller's handle releases the ring immediately because `RINGS` holds
-        // explicit rings weakly; subsequent `records()` prunes the dead slot.
+        // explicit rings weakly; subsequent `records()` prunes the dead slot and omits its data.
         assert!(probe.upgrade().is_none());
-        let _ = records();
-        assert!(lock(&RINGS).iter().all(RingEntry::is_live));
+        let after = records();
+        assert!(!after.iter().any(|(label, _)| *label == ring_label));
+        assert!(!has_slot(&probe));
     }
 
     /// `Pager` serves multi-page reads from a single bounded snapshot without re-collecting and
