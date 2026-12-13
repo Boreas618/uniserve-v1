@@ -5120,3 +5120,66 @@ async fn a_request_that_reaches_its_engine_after_the_drain_began_completes_on_th
     assert!(resubmitted.cache.resume.is_none());
     assert!(resubmitted.lend.is_none());
 }
+
+/// Regression test: a stream blocked mid-migration (e.g. waiting for a replacement engine after
+/// `MigrationCause::Loss`) must abort immediately with `Event::Error` when
+/// `Wal::terminate_untrusted_streams` terminates it, without waiting for or submitting to a live
+/// engine.
+#[tokio::test]
+async fn wal_termination_aborts_in_flight_migration_without_submitting_to_live_engine() {
+    let hold = Arc::new(AdmissionGate::new());
+    let (trial_engine, _) = scripted_client(29, |arrival| match arrival {
+        Arrival::Submitted(_) => vec![
+            scheduling(),
+            Event::TextToken {
+                id: 99,
+                logprob: None,
+            },
+            migratable(MigrationCause::Drain, 0, &[]),
+        ],
+        _ => Vec::new(),
+    });
+    let trial_engine = Arc::new(trial_engine);
+    hold.set_target(GateTarget::Engine(Arc::clone(&trial_engine)));
+
+    let wal = Arc::new(Wal::new());
+    let replay = Arc::new(ReplayBuffer::default());
+    let migrator =
+        Migrator::new(Arc::clone(&hold), 2, None).with_wal_and_replay(Arc::clone(&wal), replay, 0);
+
+    let (mut events, _) = migrator
+        .submit(Request::Generation(Box::new(request(8))), None, None)
+        .await
+        .unwrap();
+    assert!(matches!(events.recv().await, Some(Event::Scheduled { .. })));
+    assert!(matches!(
+        events.recv().await,
+        Some(Event::TextToken { id: 99, .. })
+    ));
+
+    // Park the gate so the `Loss` migration blocks inside `carry_out() -> hold.ready()`.
+    hold.set_target(GateTarget::Holding);
+
+    let wal_trigger = Arc::clone(&wal);
+    let trigger = tokio::spawn(async move {
+        tokio::task::yield_now().await;
+        wal_trigger.terminate_untrusted_streams(
+            33,
+            TrialScope::Epoch { epoch: 29 },
+            "rollback while migrating",
+        )
+    });
+
+    let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+        .await
+        .expect("in-flight migration must abort immediately on WAL termination");
+    assert!(
+        matches!(
+            event,
+            Some(Event::Error { ref message }) if message.contains("rollback while migrating")
+        ),
+        "expected Event::Error aborting migration, got {event:?}"
+    );
+    assert_eq!(trigger.await.unwrap().len(), 1);
+    assert_eq!(wal.active_count(), 0);
+}

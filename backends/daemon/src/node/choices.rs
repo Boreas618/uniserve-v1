@@ -105,23 +105,24 @@ impl Choices {
     /// Waiting is cancel-safe, as `RequestEvents::recv` is: a migration in progress stays pending
     /// and the next call carries it out.
     pub(crate) async fn recv(&mut self) -> Option<(u32, Event)> {
-        loop {
-            let (index, step) = std::future::poll_fn(|cx| self.poll_step(cx)).await?;
-            let event = match step {
-                Step::Event(event) => Some(event),
-                Step::Ended => None,
-                // The stream carries its migration out and delivers its next event: the request
-                // goes on on the engine that serves it now.
-                Step::Migrate => match self.choices[index].events.as_mut() {
-                    Some(events) => events.recv().await,
-                    None => None,
-                },
-            };
-            match event {
-                Some(event) => return Some(self.deliver(index, event)),
-                None => self.ended(index),
-            }
-        }
+        let (index, step) = std::future::poll_fn(|cx| self.poll_step(cx)).await?;
+        let event = match step {
+            Step::Event(event) => Some(event),
+            Step::Ended => None,
+            // The stream carries its migration out and delivers its next event: the request
+            // goes on on the engine that serves it now.
+            Step::Migrate => match self.choices[index].events.as_mut() {
+                Some(events) => events.recv().await,
+                None => None,
+            },
+        };
+        let event = event.unwrap_or_else(|| Event::Error {
+            // A choice whose stream ended without a terminal event failed: synthesize an
+            // explicit terminal `Event::Error` so the response loop never silently truncates a
+            // response without reporting an error.
+            message: "the request stream ended before its terminal event".to_owned(),
+        });
+        Some(self.deliver(index, event))
     }
 
     /// The next event of the step choice `choice`'s last event came with
@@ -130,6 +131,37 @@ impl Choices {
         let index = usize::try_from(choice).ok()?;
         let event = self.choices.get_mut(index)?.events.as_mut()?.same_step()?;
         Some(self.deliver(index, event).1)
+    }
+
+    /// Takes the first open choice that was terminated in [`crate::leader::wal::Wal`] by an
+    /// untrusted trial rollback, closing it and returning its terminal `Event::Error`.
+    pub(crate) fn take_termination(&mut self) -> Option<(u32, Event)> {
+        for index in 0..self.choices.len() {
+            let event = self.choices[index]
+                .events
+                .as_mut()
+                .and_then(RequestEvents::take_wal_termination);
+            if let Some(event) = event {
+                return Some(self.deliver(index, event));
+            }
+        }
+        None
+    }
+
+    /// Waits until any open choice is terminated in [`crate::leader::wal::Wal`] by an untrusted
+    /// trial rollback. Stays pending forever when no choice remains open.
+    pub(crate) async fn terminated(&self) -> (u32, String) {
+        std::future::poll_fn(|cx| {
+            for (index, choice) in self.choices.iter().enumerate() {
+                if let Some(events) = &choice.events
+                    && let Poll::Ready(message) = events.poll_terminated(cx)
+                {
+                    return Poll::Ready((u32::try_from(index).unwrap_or(u32::MAX), message));
+                }
+            }
+            Poll::Pending
+        })
+        .await
     }
 
     /// Cancels every open choice, whose request is recorded as aborted: the client is gone.
@@ -212,15 +244,6 @@ impl Choices {
             choice.events = None;
         }
         (u32::try_from(index).unwrap_or(u32::MAX), event)
-    }
-
-    /// Choice `index`'s stream ended without a terminal event: its request failed.
-    fn ended(&mut self, index: usize) {
-        let choice = &mut self.choices[index];
-        choice.events = None;
-        if let Some(request) = &mut choice.request {
-            request.end("error");
-        }
     }
 
     /// Polls every open choice's stream, from the one after the choice the last event came from.
@@ -518,5 +541,171 @@ mod tests {
         let (tokens, ends) = read(&mut choices, 2).await;
         assert_eq!(tokens, [vec![0, 1, 2, 3], vec![0, 1]]);
         assert!(ends.iter().all(Option::is_some), "{ends:?}");
+    }
+
+    /// Regression test: `Choices::recv()` (which drives `RequestEvents::poll_step`) must wake
+    /// immediately with `Event::Error` when `Wal::terminate_untrusted_streams` terminates a live
+    /// choice on an idle engine, without waiting for another engine frame or socket EOF.
+    #[tokio::test]
+    async fn choices_recv_wakes_immediately_on_wal_untrusted_rollback_without_engine_frame() {
+        use std::os::unix::net::UnixStream;
+        use std::path::Path;
+        use std::time::Duration;
+
+        use proto::request::wire::{self, from_engine, to_engine};
+        use service::Connection;
+
+        use crate::leader::wal::{TrialScope, Wal};
+
+        let (daemon_sock, engine_sock) = UnixStream::pair().unwrap();
+        let reader = Connection::new(daemon_sock.try_clone().unwrap()).unwrap();
+        let writer = Connection::new(daemon_sock).unwrap();
+        let mut engine_end = Connection::new(engine_sock).unwrap();
+        let client = Arc::new(
+            crate::engine::client::EngineClient::new(
+                reader,
+                writer,
+                29,
+                crate::test_support::engine_info(),
+                crate::engine::client::EngineState::Serving,
+                Box::new(|_| {}),
+                crate::engine::client::EngineProcess {
+                    engine: 29,
+                    processes: crate::engine::ProcessSocket::new(
+                        service::Endpoint::unix(Path::new("/nonexistent/test.sock")),
+                        "test".to_owned(),
+                    ),
+                    control: None,
+                },
+            )
+            .unwrap(),
+        );
+        let hold = Arc::new(AdmissionGate::new());
+        hold.set_target(GateTarget::Engine(Arc::clone(&client)));
+        let wal = Arc::new(Wal::new());
+        let replay = Arc::new(crate::leader::replay_buffer::ReplayBuffer::default());
+        let migrator = Migrator::new(Arc::clone(&hold), 0, None).with_wal_and_replay(
+            Arc::clone(&wal),
+            replay,
+            0,
+        );
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let engine_thread = std::thread::spawn(move || {
+            let msg: wire::ToEngine = engine_end.recv_next().unwrap();
+            let req_id = match msg.kind {
+                Some(to_engine::Kind::Submit(sub)) => sub.requests[0].id,
+                other => panic!("expected Submit, got {other:?}"),
+            };
+            engine_end
+                .deliver(&wire::FromEngine {
+                    kind: Some(from_engine::Kind::Accepted(wire::Accepted {
+                        request: req_id,
+                        scheduler: 0,
+                        engine_request: req_id,
+                        session: None,
+                        owner: None,
+                        endpoint: None,
+                    })),
+                })
+                .unwrap();
+            let (wire_ev, _) = Event::TextToken {
+                id: 7,
+                logprob: None,
+            }
+            .to_wire(proto::request::RequestId(req_id));
+            engine_end
+                .deliver(&wire::FromEngine {
+                    kind: Some(from_engine::Kind::Events(wire::Events {
+                        events: vec![wire_ev],
+                    })),
+                })
+                .unwrap();
+            // Keep the socket open without sending another frame.
+            let _ = done_rx.recv();
+        });
+
+        let (events, _) = migrator.submit(request(16), None, None).await.unwrap();
+        let mut choices = Choices::new(vec![(Some(events), None)]);
+
+        // Consume the single token emitted on target epoch 29.
+        let first = tokio::time::timeout(Duration::from_secs(2), choices.recv())
+            .await
+            .expect("first token arrives");
+        assert!(matches!(first, Some((0, Event::TextToken { id: 7, .. }))));
+
+        // Park `choices.recv()` and trigger untrusted epoch rollback from another task.
+        let wal_trigger = Arc::clone(&wal);
+        let trigger = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            wal_trigger.terminate_untrusted_streams(
+                33,
+                TrialScope::Epoch { epoch: 29 },
+                "non-finite logits on epoch 29",
+            )
+        });
+
+        let next = tokio::time::timeout(Duration::from_secs(2), choices.recv())
+            .await
+            .expect("Choices::recv must wake immediately on WAL termination without engine frame");
+        assert!(
+            matches!(
+                next,
+                Some((0, Event::Error { ref message }))
+                    if message.contains("non-finite logits on epoch 29")
+            ),
+            "expected terminal Event::Error from Choices::recv, got {next:?}"
+        );
+        assert!(choices.recv().await.is_none());
+        assert_eq!(trigger.await.unwrap().len(), 1);
+
+        let _ = done_tx.send(());
+        client.detach();
+        let _ = engine_thread.join();
+    }
+
+    /// Regression test: a choice whose underlying stream ends without emitting a terminal event
+    /// (`Step::Ended`) must synthesize an explicit `Event::Error` (and record `"error"`) rather
+    /// than silently disappearing into `None`.
+    #[tokio::test]
+    async fn choices_recv_synthesizes_error_when_stream_ends_without_terminal_event() {
+        use crate::leader::wal::RequestCheckpoint;
+        use crate::observation::record::Recorder;
+        use crate::observation::{Kind, Retention, Store, System};
+
+        let hold = Arc::new(AdmissionGate::new());
+        let migrator = Migrator::new(Arc::clone(&hold), 0, None);
+        let recorder = Recorder::new(
+            Store::new(Arc::new(System), Retention::default()).unwrap(),
+            1,
+        );
+        // Taking over with no live stream and no pending migration yields `Step::Ended` directly.
+        let events = migrator
+            .take_over(None, 0, None, &RequestCheckpoint::default())
+            .unwrap();
+        let record = record::Request::new(
+            recorder.clone(),
+            (0, Some(0)),
+            std::time::SystemTime::now(),
+            0,
+        );
+        let mut choices = Choices::new(vec![(Some(events), Some(record))]);
+
+        let (tokens, ends) = read(&mut choices, 1).await;
+        assert!(tokens[0].is_empty());
+        assert!(
+            matches!(
+                &ends[0],
+                Some(Event::Error { message }) if message.contains("terminal event")
+            ),
+            "expected synthesized Event::Error on silent EOF, got {ends:?}"
+        );
+        let recorded = recorder
+            .store()
+            .events()
+            .kind(Kind::Request)
+            .window(std::time::Duration::from_secs(60));
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].fields["finish_reason"], "error");
     }
 }
