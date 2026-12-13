@@ -235,9 +235,9 @@ impl LeaderService {
         // This node's exits, then the stops they ended: a stop's asker reads each exit before the
         // stop's reply.
         let exits = step("exits", String::new, || self.local.exits());
-        for (asker, exit) in exits {
+        for (targets, exit) in exits {
             report_exit(
-                asker,
+                targets,
                 exit,
                 &self.updater.exits,
                 &self.updater.wake,
@@ -515,12 +515,19 @@ impl LeaderService {
                                 exit: Some(exit),
                             })),
                     })) => {
+                        let mut launched = None;
                         member.started.retain(|started| {
-                            (started.group.as_str(), started.rank, started.generation)
-                                != (exit.group.as_str(), exit.rank, exit.generation)
+                            let same = (started.group.as_str(), started.rank, started.generation)
+                                == (exit.group.as_str(), exit.rank, exit.generation);
+                            if same {
+                                launched = launched.or(started.asker);
+                            }
+                            !same
                         });
+                        let reported = Requester::of_wire(connection);
+                        let targets = ExitTargets::for_stop(launched.unwrap_or(reported), reported);
                         // The member's report of a process it reaped.
-                        exits.push((Requester::of_wire(connection), Reaped::relayed(exit)));
+                        exits.push((targets, Reaped::relayed(exit)));
                     }
                     Ok(Some(FromMember {
                         kind: Some(from_member::Kind::HandoverReply(reply)),
@@ -574,7 +581,7 @@ impl LeaderService {
                         .iter_mut()
                         .find(|member| member.node_rank == node_rank)
                 {
-                    member.started.push(InDoubt::of(&spawn));
+                    member.started.push(InDoubt::of(&spawn, Some(asker)));
                 }
                 self.started(&spawn, epoch, &reply);
             }
@@ -587,9 +594,9 @@ impl LeaderService {
             stop.awaiting.retain(|&rank| rank != node_rank);
             self.settle_stop(key);
         }
-        for (asker, exit) in exits {
+        for (targets, exit) in exits {
             report_exit(
-                asker,
+                targets,
                 exit,
                 &self.updater.exits,
                 &self.updater.wake,
@@ -631,7 +638,7 @@ impl LeaderService {
                         .forwarded
                         .iter()
                         .filter_map(|key| self.spawning.get(key))
-                        .map(|(spawn, _)| InDoubt::of(spawn)),
+                        .map(|(spawn, _)| InDoubt::of(spawn, None)),
                 )
                 .map(|launch| InDoubt {
                     expires: Some(expires),

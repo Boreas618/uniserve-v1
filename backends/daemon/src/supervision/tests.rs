@@ -1666,3 +1666,179 @@ fn join_endpoint_rejects_zero_node_lease() {
     );
     server.join().unwrap();
 }
+
+/// Stopping a process from a different requester than the control connection that spawned it
+/// (whether via `Updater` or another client connection, and on either the leader or a member
+/// node) must still deliver `Downstream::Event(Exit)` to the original launcher's control
+/// connection — preventing `EngineControl::accept` / `await_started` from hanging indefinitely —
+/// while emitting exactly one `Reaped` exit to the updater.
+#[test]
+fn external_stop_delivers_downstream_exit_to_launch_connection_on_leader_and_member() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = sleeper_image(dir.path());
+    let (join_listener, join_ep) = Daemon::bind_join(&"127.0.0.1:0".parse().unwrap()).unwrap();
+    let mk_opts = |rank: u32, host: &str, ip: [u8; 4]| {
+        let runtime_dir = dir.path().join(host);
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        DaemonOptions {
+            deployment: "exit-fanout".to_owned(),
+            runtime: ::service::RuntimeDirectory::within(&runtime_dir).unwrap(),
+            gpus: dir.path().join(format!("{host}.gpus")),
+            devices: crate::supervision::gpus::Devices::All,
+            nnodes: 2,
+            node_rank: rank,
+            host: host.to_owned(),
+            address: Some(ip.into()),
+            dist_init_addr: Some(join_ep.clone()),
+            socket: dir.path().join(format!("{host}.sock")),
+            join_timeout: JOIN_TIMEOUT,
+            join_wait: JOIN_WAIT,
+            node_lease: lease::DEFAULT_NODE_LEASE,
+            storage: storage::Settings::default(),
+            image: image.clone(),
+        }
+    };
+    let leader_thread = std::thread::spawn({
+        let opts = mk_opts(0, "leader", [127, 0, 0, 1]);
+        move || start(opts, Some(join_listener)).unwrap()
+    });
+    let mut member = start(mk_opts(1, "member", [127, 0, 0, 2]), None).unwrap();
+    let mut leader = leader_thread.join().unwrap();
+    let (link, _awake, _table) = leader.take_leader_handles().expect("leader handles");
+
+    let addr = leader.address().unwrap().to_owned();
+    let mut launcher = connect_client(&addr, "exit-fanout");
+    let mut stopper = connect_client(&addr, "exit-fanout");
+
+    // 1. Local process on leader spawned by `launcher`, stopped by `Requester::Updater`.
+    let spawned_local = ask(
+        &mut launcher,
+        1,
+        request::Kind::Spawn(proto::process::Spawn {
+            host: "leader".to_owned(),
+            group: "engine".to_owned(),
+            rank: 0,
+            generation: 50,
+            inherit: Vec::new(),
+            launch: cpu_launch("leader", 50, 50),
+        }),
+    );
+    assert!(
+        matches!(spawned_local.kind, Some(reply::Kind::Spawned(_))),
+        "{spawned_local:?}"
+    );
+    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+    link.requests
+        .send((
+            Request {
+                id: 100,
+                kind: Some(request::Kind::Stop(Stop {
+                    group: "engine".to_owned(),
+                    generation: Some(50),
+                })),
+            },
+            reply_tx,
+        ))
+        .unwrap();
+    let stop_reply = reply_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("updater stop settles");
+    assert!(stop_reply.error.is_empty(), "{stop_reply:?}");
+
+    // `launcher` MUST receive `Downstream::Event(Exit { generation: 50 })`.
+    let launcher_event: Downstream = launcher
+        .recv(Duration::from_secs(5))
+        .unwrap()
+        .expect("launcher control connection must receive Exit after Updater stop");
+    match launcher_event.kind {
+        Some(downstream::Kind::Event(proto::process::Event {
+            kind: Some(proto::process::event::Kind::Exit(exit)),
+        })) => {
+            assert_eq!(exit.generation, 50);
+            assert_eq!(exit.retire_reason(), proto::process::RetireReason::Stopped);
+        }
+        other => panic!("expected Exit event on launcher connection, got {other:?}"),
+    }
+    let updater_exit = link
+        .exits
+        .recv_timeout(Duration::from_secs(5))
+        .expect("updater receives exit once");
+    assert_eq!(updater_exit.exit().generation, 50);
+    assert!(
+        link.exits.try_recv().is_err(),
+        "updater must not receive duplicate exit for generation 50"
+    );
+
+    // 2. Remote process on member spawned by `launcher`, stopped by a second client `stopper`.
+    let spawned_remote = ask(
+        &mut launcher,
+        2,
+        request::Kind::Spawn(proto::process::Spawn {
+            host: "member".to_owned(),
+            group: "engine".to_owned(),
+            rank: 0,
+            generation: 51,
+            inherit: Vec::new(),
+            launch: cpu_launch("member", 51, 51),
+        }),
+    );
+    assert!(
+        matches!(spawned_remote.kind, Some(reply::Kind::Spawned(_))),
+        "{spawned_remote:?}"
+    );
+    stopper
+        .deliver(&Upstream {
+            kind: Some(upstream::Kind::Request(Request {
+                id: 200,
+                kind: Some(request::Kind::Stop(Stop {
+                    group: "engine".to_owned(),
+                    generation: Some(51),
+                })),
+            })),
+        })
+        .unwrap();
+    let mut stopper_saw_exit = false;
+    let mut stopper_saw_reply = false;
+    while !(stopper_saw_exit && stopper_saw_reply) {
+        let msg: Downstream = stopper
+            .recv(Duration::from_secs(10))
+            .unwrap()
+            .expect("stopper receives Exit and Reply");
+        match msg.kind {
+            Some(downstream::Kind::Event(proto::process::Event {
+                kind: Some(proto::process::event::Kind::Exit(exit)),
+            })) if exit.generation == 51 => stopper_saw_exit = true,
+            Some(downstream::Kind::Reply(reply)) if reply.id == 200 => {
+                assert!(reply.error.is_empty(), "{reply:?}");
+                stopper_saw_reply = true;
+            }
+            other => panic!("unexpected downstream on stopper: {other:?}"),
+        }
+    }
+
+    // `launcher` MUST also receive `Downstream::Event(Exit { generation: 51 })`.
+    let remote_launcher_event: Downstream = launcher
+        .recv(Duration::from_secs(5))
+        .unwrap()
+        .expect("launcher control connection must receive Exit after cross-client member stop");
+    match remote_launcher_event.kind {
+        Some(downstream::Kind::Event(proto::process::Event {
+            kind: Some(proto::process::event::Kind::Exit(exit)),
+        })) => {
+            assert_eq!(exit.generation, 51);
+        }
+        other => panic!("expected Exit event on launcher for member engine, got {other:?}"),
+    }
+    let updater_remote_exit = link
+        .exits
+        .recv_timeout(Duration::from_secs(5))
+        .expect("updater receives remote exit once");
+    assert_eq!(updater_remote_exit.exit().generation, 51);
+    assert!(
+        link.exits.try_recv().is_err(),
+        "updater must not receive duplicate exit for generation 51"
+    );
+
+    member.stop().unwrap();
+    leader.stop().unwrap();
+}
