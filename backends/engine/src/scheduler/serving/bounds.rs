@@ -248,6 +248,18 @@ pub(in crate::scheduler) struct Bound {
     /// One-shot snapshot of active local `Request::Clone` copy IDs on `arena` captured when
     /// `Request::Moved` settles an intra-arena move, cleared when each clone's `Finish` completes.
     move_clones: HashSet<u64>,
+    /// Whether this yielding reclaim bound has already performed its one-shot wait for active
+    /// same-epoch P/D handoff lends on `arena`, preventing unbounded retries if an external pin
+    /// still holds the tail afterward.
+    awaited_lends: bool,
+    /// One-shot snapshot of active same-epoch non-drain P/D handoff lend owners on `arena` that a
+    /// reclaim bound waits for under an armed allocator bound before re-submitting
+    /// `Request::SetTarget`.
+    waiting_lends: BTreeSet<OwnerId>,
+    /// Set whenever any owner in `waiting_lends` returns via `Completion::Returned` so the bound
+    /// immediately probes `Request::SetTarget` instead of waiting for unrelated lends below the
+    /// bound to finish too; cleared when `approach_bounds` submits `Request::SetTarget`.
+    lend_returned: bool,
 }
 
 /// One live unheld cached tail block eligible for switch-time host offload.
@@ -645,6 +657,9 @@ impl Scheduler {
             moving: MovingSet::default(),
             move_readers: HashSet::new(),
             move_clones: HashSet::new(),
+            awaited_lends: false,
+            waiting_lends: BTreeSet::new(),
+            lend_returned: false,
         });
         self.sync_expand_bound(arena);
     }
@@ -687,6 +702,9 @@ impl Scheduler {
             moving: MovingSet::default(),
             move_readers: HashSet::new(),
             move_clones: HashSet::new(),
+            awaited_lends: false,
+            waiting_lends: BTreeSet::new(),
+            lend_returned: false,
         });
         self.sync_expand_bound(arena);
     }
@@ -699,6 +717,55 @@ impl Scheduler {
                 .iter()
                 .any(|&region| self.arena(region) == arena)
         })
+    }
+
+    /// Whether worker group `index` maps any context class onto device `arena`.
+    fn group_uses_arena(&self, index: usize, arena: u32) -> bool {
+        let Some(group) = self.groups.get(index) else {
+            return false;
+        };
+        self.arenas.contexts.iter().any(|&class| {
+            group
+                .regions(class)
+                .iter()
+                .any(|&region| self.arena(region) == arena)
+        })
+    }
+
+    /// Active same-epoch P/D handoff lend owners (`drain == false`, either already standing in
+    /// `handoff.standing` or with `Request::Lend` in flight in `handoff.lending`) whose home group
+    /// places context pages on `arena`.
+    ///
+    /// Cross-epoch drain lends (`drain == true`) are excluded: their borrower may be a successor
+    /// epoch waiting on this GPU's reclaim queue, so waiting for them risks AB-BA deadlock.
+    ///
+    /// In dual-arena mode, mutable `kv_rw` is also excluded: locking `kv_rw` behind remote P/D
+    /// decode leases starves live prefill/decode allocations (`ExpandRule::Bounded`) while the
+    /// retained immutable `kv_ro` arena holds the bulk of reclaimable cache segments.
+    fn standing_handoff_lends_for_arena(&self, arena: u32) -> BTreeSet<OwnerId> {
+        if self.dual_pair(arena).is_some_and(|(rw, _)| rw == arena) {
+            return BTreeSet::new();
+        }
+        let mut owners: BTreeSet<OwnerId> = self
+            .handoff
+            .standing
+            .iter()
+            .filter_map(|(&owner, entry)| {
+                (!entry.drain && self.group_uses_arena(entry.home, arena)).then_some(owner)
+            })
+            .collect();
+        owners.extend(self.handoff.lending.iter().filter_map(|(&owner, lend)| {
+            if lend.drains() {
+                return None;
+            }
+            let uses_arena = self
+                .requests
+                .homes
+                .get(&lend.request())
+                .is_none_or(|&home| self.group_uses_arena(home, arena));
+            uses_arena.then_some(owner)
+        }));
+        owners
     }
 
     /// Records that published key `key` just dropped to zero holders so any active non-yielding
@@ -1201,6 +1268,7 @@ impl Scheduler {
         );
         // A yielding bound is a `Message::Bound`'s, which always has a reply.
         if let Some(reply) = bound.reply {
+            self.wake_shortage_after_bound_end();
             let _ = reply.send(answer);
         }
     }
@@ -1260,6 +1328,7 @@ impl Scheduler {
             || !bound.moving.is_empty()
             || !bound.move_readers.is_empty()
             || !bound.move_clones.is_empty()
+            || (!bound.waiting_lends.is_empty() && !bound.lend_returned)
             || self
                 .pair
                 .has_intra_arena_moves_past(bound.arena, bound.bytes)
@@ -1543,6 +1612,7 @@ impl Scheduler {
                 .find(|bound| bound.arena == arena)
             {
                 bound.freed = false;
+                bound.lend_returned = false;
                 bound.last_resize_reach_units = Some(reach_units);
                 if bound.compact.is_some() {
                     bound.compact = Some(CompactState::Resizing);
@@ -1659,6 +1729,21 @@ impl Scheduler {
                 && !bound.freed
                 && !self.bound_work_in_flight(bound)
             {
+                // A reclaim bound authorized to await lends (`await_lends == true`, Stage 2 with
+                // physical GPU headroom or freed bytes) waits once under its armed allocator bound
+                // for the finite snapshot of active same-epoch P/D handoff lends on `arena` to
+                // return, probing `SetTarget` on each return so an unrelated lend below the bound
+                // cannot delay settling once the tail-pinning lend finishes.
+                if bound.mode.awaits_lends() && !bound.awaited_lends {
+                    let lends = self.standing_handoff_lends_for_arena(arena);
+                    if !lends.is_empty() {
+                        let bound = &mut self.arenas.bounds[position];
+                        bound.awaited_lends = true;
+                        bound.waiting_lends = lends;
+                        bound.lend_returned = false;
+                        return;
+                    }
+                }
                 // A standing loan or running holder keeps the tail occupied, and this bound has
                 // no remaining bound-local work in flight. Give the reclaimer the actual ceiling
                 // immediately so it can harvest the free suffix or advance to Pass 2 / next region
@@ -1676,6 +1761,7 @@ impl Scheduler {
         self.allocator.bound(arena, None);
         self.release_bound_yielding(bound.yielding);
         if let Some(reply) = bound.reply {
+            self.wake_shortage_after_bound_end();
             let _ = reply.send(Bounded::Reached(self.units_of(arena, bytes)));
         }
     }
@@ -1849,6 +1935,30 @@ impl Scheduler {
                 ) {
                     self.arenas.bounds[index].compact = Some(CompactState::Preparing);
                 }
+                woke = true;
+            }
+        }
+        if woke {
+            self.approach_bounds(Some(&[]));
+        }
+    }
+
+    /// Clears `owner` from any active bound's one-shot `waiting_lends` snapshot once its
+    /// same-epoch P/D handoff lend returns or fails, immediately probing `Request::SetTarget`
+    /// once no other bound-local work is in flight rather than waiting for unrelated lends below
+    /// the bound to finish too.
+    pub(in crate::scheduler) fn note_standing_lend_ended(&mut self, owner: OwnerId) {
+        if self.arenas.bounds.is_empty() {
+            return;
+        }
+        let mut woke = false;
+        for index in 0..self.arenas.bounds.len() {
+            if !self.arenas.bounds[index].waiting_lends.remove(&owner) {
+                continue;
+            }
+            self.arenas.bounds[index].lend_returned = true;
+            if !self.bound_work_in_flight(&self.arenas.bounds[index]) {
+                self.arenas.bounds[index].freed = true;
                 woke = true;
             }
         }
@@ -2245,11 +2355,18 @@ impl Scheduler {
         self.allocator.bound(bound.arena, None);
         let (_, holds) = self.allocator.usage(bound.arena);
         let (reach, _) = self.allocator.reach(bound.arena);
+        let lends = if bound.awaited_lends || bound.mode.yields() || bound.mode.awaits_lends() {
+            0
+        } else {
+            self.standing_handoff_lends_for_arena(bound.arena).len()
+        };
         let held = Bounded::Held {
             units: self.units_of(bound.arena, holds),
             reach: u32::try_from(reach.div_ceil(self.part(bound.arena))).unwrap_or(u32::MAX),
             requests: requests.len(),
+            lends,
         };
+        self.wake_shortage_after_bound_end();
         let _ = reply.send(held);
     }
 
@@ -2260,14 +2377,27 @@ impl Scheduler {
             .into_iter()
             .partition(|bound| arena.is_none_or(|arena| bound.arena == arena));
         self.arenas.bounds = kept;
+        let mut ended_message_bound = false;
         for bound in ended {
             self.sync_expand_bound(bound.arena);
             self.allocator.bound(bound.arena, None);
             self.release_bound_yielding(bound.yielding);
             let (_, holds) = self.allocator.usage(bound.arena);
             if let Some(reply) = bound.reply {
+                ended_message_bound = true;
                 let _ = reply.send(Bounded::Ended(self.units_of(bound.arena, holds)));
             }
+        }
+        if ended_message_bound {
+            self.wake_shortage_after_bound_end();
+        }
+    }
+
+    /// Wakes requests parked in `Input::DeferShortage` while a `Message::Bound` was constraining
+    /// their worker group's context arenas (`Scheduler::group_room_pending`).
+    fn wake_shortage_after_bound_end(&mut self) {
+        if self.serving.shortage_waiting() > 0 {
+            self.take(hlse_core::serving::Input::WakeShortage { group: None });
         }
     }
 
@@ -2921,6 +3051,7 @@ mod tests {
             BoundMode::Reclaim {
                 tail: tail.iter().map(|cached| cached.key).collect(),
                 yields: true,
+                await_lends: false,
                 reservations,
             },
             bound_tx,
@@ -2987,6 +3118,7 @@ mod tests {
             BoundMode::Reclaim {
                 tail: [held].into(),
                 yields: true,
+                await_lends: false,
                 reservations: Reservations::new(vec![(class, 100, 0)]),
             },
             bound_tx,
@@ -3444,6 +3576,9 @@ mod tests {
             moving: MovingSet::default(),
             move_readers: std::collections::HashSet::new(),
             move_clones: std::collections::HashSet::new(),
+            awaited_lends: false,
+            waiting_lends: std::collections::BTreeSet::new(),
+            lend_returned: false,
         });
         assert!(sched.is_yielding(req_id));
         assert!(sched.has_yielding());
@@ -3479,6 +3614,9 @@ mod tests {
             moving: MovingSet::default(),
             move_readers: std::collections::HashSet::new(),
             move_clones: std::collections::HashSet::new(),
+            awaited_lends: false,
+            waiting_lends: std::collections::BTreeSet::new(),
+            lend_returned: false,
         });
         assert!(sched.is_yielding(req_id));
         sched.end_bounds(Some(0));
@@ -3790,6 +3928,7 @@ mod tests {
             BoundMode::Reclaim {
                 tail: [held].into(),
                 yields: false,
+                await_lends: false,
                 reservations: Reservations::default(),
             },
             p1_tx,
@@ -3839,6 +3978,7 @@ mod tests {
             BoundMode::Reclaim {
                 tail: [held].into(),
                 yields: true,
+                await_lends: false,
                 reservations: Reservations::new(vec![(class, 200, 1)]),
             },
             p2_tx,
@@ -4098,6 +4238,7 @@ mod tests {
             BoundMode::Reclaim {
                 tail: [held].into(),
                 yields: false,
+                await_lends: false,
                 reservations: Reservations::default(),
             },
             p1_tx,
@@ -4150,6 +4291,7 @@ mod tests {
             BoundMode::Reclaim {
                 tail: [held].into(),
                 yields: true,
+                await_lends: false,
                 reservations: Reservations::new(vec![(class, 200, 1)]),
             },
             p2_tx,
@@ -4303,6 +4445,7 @@ mod tests {
             BoundMode::Reclaim {
                 tail: [].into(),
                 yields: false,
+                await_lends: false,
                 reservations: Reservations::default(),
             },
             reply_tx,
@@ -4447,6 +4590,7 @@ mod tests {
             BoundMode::Reclaim {
                 tail: [].into(),
                 yields: false,
+                await_lends: false,
                 reservations: Reservations::default(),
             },
             reply_tx,
@@ -4566,6 +4710,822 @@ mod tests {
         assert_eq!(
             extra_resizes, 0,
             "settled bound must not submit extra SetTarget"
+        );
+    }
+
+    /// Regression for `#879`/`#884` (`dp4tp2-2p2d` Prefill premature `exhausted=true`):
+    /// 1. Pass 1 (`yields: false`) with zero running holders and an active same-epoch P/D handoff
+    ///    lend (`drain: false`) settles immediately with `Bounded::Held { requests: 0, lends: 1 }`.
+    /// 2. Pass 2 (`yields: true`) keeps the allocator bound armed on the arena while waiting once
+    ///    for that finite snapshot of same-epoch lends to end (`Completion::Returned`), then
+    ///    immediately re-submits `Request::SetTarget` and settles `Bounded::Reached`.
+    /// 3. One-shot termination: if the post-snapshot `Request::SetTarget` still returns short
+    ///    (even if a newer lend started meanwhile), Pass 2 settles immediately with `lends: 0`
+    ///    without waiting a second time or spinning.
+    /// 4. AB-BA deadlock safety: cross-epoch drain lends (`drain: true`) are never reported in
+    ///    `lends` and never waited on in Pass 2.
+    #[test]
+    fn reclaim_bound_reports_and_waits_once_for_same_epoch_standing_lends_without_waiting_on_drain_lends()
+     {
+        let (mut sched, mut pool, _submitted, _stamped) = make_scheduler();
+        finish_initial_listing(&mut sched, &mut pool);
+
+        let pd_owner = storage::runtime::OwnerId(77);
+        sched.handoff.standing.insert(
+            pd_owner,
+            crate::scheduler::handoff::StandingLend {
+                home: 0,
+                drain: false,
+            },
+        );
+
+        // 1. Pass 1 (`yields: false`): settles immediately with `requests: 0, lends: 1`.
+        let (p1_tx, p1_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Bound(
+            0,
+            0,
+            None,
+            BoundMode::Reclaim {
+                tail: [].into(),
+                yields: false,
+                await_lends: false,
+                reservations: Reservations::default(),
+            },
+            p1_tx,
+        ));
+        sched.step();
+        let p1_resize = drain_requests(&mut pool)
+            .into_iter()
+            .find_map(|(req_id, req)| {
+                matches!(req, PoolRequest::SetTarget { arena: 0, bytes: 0 }).then_some(req_id)
+            })
+            .expect("Pass 1 must submit SetTarget");
+        push_completion(
+            &mut pool,
+            p1_resize,
+            Completion::Resized { bytes: 2 * PAGE },
+        );
+        sched.step();
+        assert!(
+            matches!(
+                p1_rx.try_recv(),
+                Ok(Bounded::Held {
+                    requests: 0,
+                    lends: 1,
+                    ..
+                })
+            ),
+            "Pass 1 must report active same-epoch P/D handoff lend in Bounded::Held::lends"
+        );
+
+        // 2. Pass 2 (`yields: true`): keeps allocator bound armed while waiting once for `pd_owner`
+        //    to return, then re-submits `SetTarget` and reaches `Bounded::Reached(0)`.
+        let (p2_tx, p2_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Bound(
+            0,
+            0,
+            None,
+            BoundMode::Reclaim {
+                tail: [].into(),
+                yields: false,
+                await_lends: true,
+                reservations: Reservations::default(),
+            },
+            p2_tx,
+        ));
+        sched.step();
+        let p2_first = drain_requests(&mut pool)
+            .into_iter()
+            .find_map(|(req_id, req)| {
+                matches!(req, PoolRequest::SetTarget { arena: 0, bytes: 0 }).then_some(req_id)
+            })
+            .expect("Pass 2 must submit initial SetTarget");
+        push_completion(&mut pool, p2_first, Completion::Resized { bytes: 2 * PAGE });
+        sched.step();
+        assert_eq!(
+            p2_rx.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Empty),
+            "Pass 2 must wait once for snapshot same-epoch P/D handoff lend instead of failing immediately"
+        );
+        assert!(
+            sched.bounded(0),
+            "Pass 2 must keep the allocator bound armed on arena 0 while waiting for standing lends"
+        );
+        let extra_while_waiting = drain_requests(&mut pool)
+            .into_iter()
+            .filter(|(_, req)| matches!(req, PoolRequest::SetTarget { .. }))
+            .count();
+        assert_eq!(
+            extra_while_waiting, 0,
+            "Pass 2 must not spam SetTarget while waiting for standing lend to return"
+        );
+
+        // Standing P/D lend finishes (`Completion::Returned`): Pass 2 immediately re-submits
+        // `SetTarget` and settles `Bounded::Reached(0)`.
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Returned { owner: pd_owner },
+        );
+        sched.step();
+        let p2_second = drain_requests(&mut pool)
+            .into_iter()
+            .find_map(|(req_id, req)| {
+                matches!(req, PoolRequest::SetTarget { arena: 0, bytes: 0 }).then_some(req_id)
+            })
+            .expect("Pass 2 must immediately re-submit SetTarget once snapshot lend returns");
+        push_completion(&mut pool, p2_second, Completion::Resized { bytes: 0 });
+        sched.step();
+        assert_eq!(
+            p2_rx.try_recv(),
+            Ok(Bounded::Reached(0)),
+            "Pass 2 must settle Bounded::Reached(0) once post-lend SetTarget succeeds"
+        );
+
+        // 3. One-shot guarantee: on a fresh scheduler (arena back at 2 * PAGE), after waiting for
+        //    `{pd_owner2}`, a still-short `Resized` settles immediately with `lends: 0` even if a
+        //    newer lend `{pd_owner3}` started meanwhile.
+        let (mut sched, mut pool, _submitted, _stamped) = make_scheduler();
+        finish_initial_listing(&mut sched, &mut pool);
+        let pd_owner2 = storage::runtime::OwnerId(78);
+        let pd_owner3 = storage::runtime::OwnerId(79);
+        sched.handoff.standing.insert(
+            pd_owner2,
+            crate::scheduler::handoff::StandingLend {
+                home: 0,
+                drain: false,
+            },
+        );
+        let (os_tx, os_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Bound(
+            0,
+            0,
+            None,
+            BoundMode::Reclaim {
+                tail: [].into(),
+                yields: false,
+                await_lends: true,
+                reservations: Reservations::default(),
+            },
+            os_tx,
+        ));
+        sched.step();
+        let os_first = drain_requests(&mut pool)
+            .into_iter()
+            .find_map(|(req_id, req)| {
+                matches!(req, PoolRequest::SetTarget { arena: 0, bytes: 0 }).then_some(req_id)
+            })
+            .expect("one-shot Pass 2 must submit initial SetTarget");
+        push_completion(&mut pool, os_first, Completion::Resized { bytes: 2 * PAGE });
+        sched.step();
+        assert_eq!(
+            os_rx.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Empty)
+        );
+
+        // Newer lend starts while waiting; original snapshot lend finishes.
+        sched.handoff.standing.insert(
+            pd_owner3,
+            crate::scheduler::handoff::StandingLend {
+                home: 0,
+                drain: false,
+            },
+        );
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Returned { owner: pd_owner2 },
+        );
+        sched.step();
+        let os_second = drain_requests(&mut pool)
+            .into_iter()
+            .find_map(|(req_id, req)| {
+                matches!(req, PoolRequest::SetTarget { arena: 0, bytes: 0 }).then_some(req_id)
+            })
+            .expect("one-shot Pass 2 must re-submit SetTarget when snapshot lend returns");
+        push_completion(
+            &mut pool,
+            os_second,
+            Completion::Resized { bytes: 2 * PAGE },
+        );
+        sched.step();
+        assert!(
+            matches!(
+                os_rx.try_recv(),
+                Ok(Bounded::Held {
+                    requests: 0,
+                    lends: 0,
+                    ..
+                })
+            ),
+            "one-shot Pass 2 must settle immediately with lends: 0 if still short after snapshot drains"
+        );
+        sched.handoff.standing.clear();
+
+        // 4. AB-BA deadlock safety: cross-epoch drain lends (`drain: true`) are excluded from
+        //    `lends` and never waited on in Pass 2.
+        let drain_owner = storage::runtime::OwnerId(80);
+        sched.handoff.standing.insert(
+            drain_owner,
+            crate::scheduler::handoff::StandingLend {
+                home: 0,
+                drain: true,
+            },
+        );
+        for (yields, await_lends) in [(false, false), (true, true)] {
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            sched.apply(Message::Bound(
+                0,
+                0,
+                None,
+                BoundMode::Reclaim {
+                    tail: [].into(),
+                    yields,
+                    await_lends,
+                    reservations: Reservations::default(),
+                },
+                tx,
+            ));
+            sched.step();
+            let resize_id = drain_requests(&mut pool)
+                .into_iter()
+                .find_map(|(req_id, req)| {
+                    matches!(req, PoolRequest::SetTarget { arena: 0, bytes: 0 }).then_some(req_id)
+                })
+                .expect("drain-lend probe must submit SetTarget");
+            push_completion(
+                &mut pool,
+                resize_id,
+                Completion::Resized { bytes: 2 * PAGE },
+            );
+            sched.step();
+            assert!(
+                matches!(
+                    rx.try_recv(),
+                    Ok(Bounded::Held {
+                        requests: 0,
+                        lends: 0,
+                        ..
+                    })
+                ),
+                "cross-epoch drain lend must never be counted in lends or waited on (yields={yields}, await_lends={await_lends})"
+            );
+        }
+    }
+
+    fn make_dual_scheduler(rw_units: u32, ro_units: u32) -> TestHarness {
+        let mut pool = QueuePair::create(1 << 20, 1).unwrap();
+        let engine = QueuePair::open(pool.duplicate().unwrap(), true).unwrap();
+        let mut scratch = Vec::new();
+        while pool.next_request(&mut scratch).unwrap() {}
+
+        let group_id = GroupId(0);
+        let limit = rw_units + ro_units + 4;
+        let layout = Open {
+            oldest: storage::runtime::VERSIONS.oldest(),
+            newest: Some(storage::runtime::VERSIONS.newest()),
+            epoch: 1,
+            trial: false,
+            regions: vec![
+                Region {
+                    name: "kv_rw".to_owned(),
+                    tier: Medium::Device,
+                    space: "kv".to_owned(),
+                    unit_bytes: PAGE,
+                    part_bytes: PAGE,
+                    reserved: 0,
+                    units: rw_units,
+                    limit,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                Region {
+                    name: "kv_ro".to_owned(),
+                    tier: Medium::Device,
+                    space: "kv".to_owned(),
+                    unit_bytes: PAGE,
+                    part_bytes: PAGE,
+                    reserved: 0,
+                    units: ro_units,
+                    limit,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                Region {
+                    name: "slots".to_owned(),
+                    tier: Medium::Device,
+                    space: "slots".to_owned(),
+                    unit_bytes: 256,
+                    part_bytes: 256,
+                    reserved: 0,
+                    units: 4,
+                    limit: 4,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+            ],
+            classes: vec![
+                Class {
+                    units: 1,
+                    host: None,
+                    tensors: [0; 32],
+                    encoding: [0; 32],
+                    context: Some(Context::Appended { positions: 16 }),
+                    pages: vec![(PAGE, 64)],
+                },
+                Class {
+                    units: 0,
+                    host: None,
+                    tensors: [0; 32],
+                    encoding: [0; 32],
+                    context: None,
+                    pages: Vec::new(),
+                },
+            ],
+            trajectory: 1,
+            groups: vec![Group {
+                id: group_id,
+                memory: "memory".to_owned(),
+                slots: 16,
+                regions: vec![vec![0, 1], Vec::new()],
+                receives: Vec::new(),
+                parts: Vec::new(),
+            }],
+            schedulers: vec![vec![group_id]],
+        };
+        let opened = Opened {
+            regions: vec![(0, rw_units), (1, ro_units), (2, 4)],
+            segments: vec![
+                Segments::default(),
+                Segments::default(),
+                Segments::default(),
+            ],
+            limits: vec![limit, limit, 4],
+            registers: vec![Registers { completed: vec![0] }],
+            session: 1,
+            version: Some(storage::runtime::VERSIONS.newest()),
+            transports: Vec::new(),
+        };
+
+        let mut cap = capacity();
+        cap.call_window = 1;
+        cap.kv_cache = Some(KvCacheConfig {
+            block_size: NonZeroU32::new(16),
+            host_tier: false,
+            ..KvCacheConfig::default()
+        });
+        cap.cache_groups = vec![(ContextDecl::append(), 16)];
+        cap.functions.insert("prefill".to_owned(), 16);
+        cap.functions.insert("decode".to_owned(), 16);
+        cap.buckets = CapturedShapes::from(vec![
+            Shape::prefill(16, 64, StepMode::PREFILL_GREEDY),
+            Shape::prefill(16, 64, StepMode::PREFILL_WRITE),
+            Shape::prefill(16, 64, StepMode::PREFILL_OUTPUT),
+            Shape::decode(16, true),
+            Shape::decode(16, false),
+        ]);
+        let group_cfg = WorkerGroupConfig::data_parallel(
+            &["localhost".to_owned()],
+            DeviceKind::Cpu,
+            1,
+            1,
+            1,
+            BTreeMap::new(),
+        )
+        .remove(0);
+
+        let executor = TestExecutor::default();
+        let submitted = Arc::clone(&executor.submitted);
+        let stamped = Arc::clone(&executor.stamped);
+        let (out_tx, _out_rx) = crossbeam_channel::unbounded();
+        let sched = Scheduler::new(
+            SchedulerConfig::default(),
+            GenerationLimits {
+                features: GenerationFeatures::UNDERSTANDING,
+                ..GenerationLimits::default()
+            },
+            &layout,
+            &opened,
+            0,
+            engine,
+            vec![(group_cfg, cap)],
+            built_in(),
+            Box::new(executor),
+            out_tx,
+            Arc::new(Generations::new(1, 1)),
+            tuned(),
+        )
+        .expect("dual scheduler constructs");
+        (sched, pool, submitted, stamped)
+    }
+
+    /// Dual-arena `kv_rw` exclusion, per-return `SetTarget` re-probe, and `await_lends: false`
+    /// boundary for switch reclaim:
+    /// 1. In dual-arena mode (`rw=0, ro=1`), mutable `kv_rw` never counts or awaits standing P/D
+    ///    lends (`lends: 0`), preventing `ExpandRule::Bounded` starvation on `kv_rw` while `kv_ro`
+    ///    reports `lends: 2`.
+    /// 2. With `{owner_a, owner_b}` snapshotted on `kv_ro`, returning `owner_a` immediately probes
+    ///    `SetTarget` without waiting for `owner_b`: a short reply keeps waiting on `{owner_b}`,
+    ///    while a reached reply settles `Bounded::Reached` immediately even with `owner_b` active.
+    /// 3. With `await_lends: false` (99.9%-full GPU boundary), even `kv_ro` settles `Bounded::Held`
+    ///    immediately with `lends: 0` instead of parking in `waiting_lends`.
+    #[test]
+    fn dual_arena_rw_never_awaits_standing_lends_and_per_return_reprobe_settles_early() {
+        let (mut sched, mut pool, _submitted, _stamped) = make_dual_scheduler(2, 2);
+        finish_initial_listing(&mut sched, &mut pool);
+        assert_eq!(sched.dual_pair(0), Some((0, 1)));
+        assert_eq!(sched.dual_pair(1), Some((0, 1)));
+
+        let owner_a = storage::runtime::OwnerId(91);
+        let owner_b = storage::runtime::OwnerId(92);
+        for owner in [owner_a, owner_b] {
+            sched.handoff.standing.insert(
+                owner,
+                crate::scheduler::handoff::StandingLend {
+                    home: 0,
+                    drain: false,
+                },
+            );
+        }
+
+        // 1. Mutable `kv_rw` (arena 0): neither Pass 1 nor Pass 2 awaits standing lends.
+        for await_lends in [false, true] {
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            sched.apply(Message::Bound(
+                0,
+                0,
+                None,
+                BoundMode::Reclaim {
+                    tail: [].into(),
+                    yields: false,
+                    await_lends,
+                    reservations: Reservations::default(),
+                },
+                tx,
+            ));
+            sched.step();
+            let req_id = drain_requests(&mut pool)
+                .into_iter()
+                .find_map(|(id, req)| {
+                    matches!(req, PoolRequest::SetTarget { arena: 0, bytes: 0 }).then_some(id)
+                })
+                .expect("kv_rw bound submits SetTarget");
+            push_completion(&mut pool, req_id, Completion::Resized { bytes: 2 * PAGE });
+            sched.step();
+            assert!(
+                matches!(
+                    rx.try_recv(),
+                    Ok(Bounded::Held {
+                        requests: 0,
+                        lends: 0,
+                        ..
+                    })
+                ),
+                "dual-arena kv_rw must never count or await standing lends (await_lends={await_lends})"
+            );
+        }
+
+        // 2. Immutable `kv_ro` (arena 1): Pass 1 reports `lends: 2`; `await_lends: false` settles
+        //    immediately with `lends: 0` (99.9%-full GPU boundary).
+        let (p1_tx, p1_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Bound(
+            1,
+            0,
+            None,
+            BoundMode::Reclaim {
+                tail: [].into(),
+                yields: false,
+                await_lends: false,
+                reservations: Reservations::default(),
+            },
+            p1_tx,
+        ));
+        sched.step();
+        let req_id = drain_requests(&mut pool)
+            .into_iter()
+            .find_map(|(id, req)| {
+                matches!(req, PoolRequest::SetTarget { arena: 1, bytes: 0 }).then_some(id)
+            })
+            .expect("kv_ro Pass 1 submits SetTarget");
+        push_completion(&mut pool, req_id, Completion::Resized { bytes: 2 * PAGE });
+        sched.step();
+        assert!(matches!(
+            p1_rx.try_recv(),
+            Ok(Bounded::Held {
+                requests: 0,
+                lends: 2,
+                ..
+            })
+        ));
+
+        let (full_tx, full_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Bound(
+            1,
+            0,
+            None,
+            BoundMode::Reclaim {
+                tail: [].into(),
+                yields: true,
+                await_lends: false,
+                reservations: Reservations::default(),
+            },
+            full_tx,
+        ));
+        sched.step();
+        let req_id = drain_requests(&mut pool)
+            .into_iter()
+            .find_map(|(id, req)| {
+                matches!(req, PoolRequest::SetTarget { arena: 1, bytes: 0 }).then_some(id)
+            })
+            .expect("kv_ro await_lends=false submits SetTarget");
+        push_completion(&mut pool, req_id, Completion::Resized { bytes: 2 * PAGE });
+        sched.step();
+        assert!(
+            matches!(
+                full_rx.try_recv(),
+                Ok(Bounded::Held {
+                    requests: 0,
+                    lends: 0,
+                    ..
+                })
+            ),
+            "await_lends=false must never wait in waiting_lends even when standing lends exist"
+        );
+
+        // 3. Per-return re-probe on `kv_ro`: snapshot `{owner_a, owner_b}`, return `owner_a`
+        //    first -> immediate `SetTarget` probe settles `Bounded::Reached(0)` without waiting
+        //    for `owner_b`.
+        let (p2_tx, p2_rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Bound(
+            1,
+            0,
+            None,
+            BoundMode::Reclaim {
+                tail: [].into(),
+                yields: false,
+                await_lends: true,
+                reservations: Reservations::default(),
+            },
+            p2_tx,
+        ));
+        sched.step();
+        let first_id = drain_requests(&mut pool)
+            .into_iter()
+            .find_map(|(id, req)| {
+                matches!(req, PoolRequest::SetTarget { arena: 1, bytes: 0 }).then_some(id)
+            })
+            .expect("kv_ro Pass 2 submits initial SetTarget");
+        push_completion(&mut pool, first_id, Completion::Resized { bytes: 2 * PAGE });
+        sched.step();
+        assert_eq!(
+            p2_rx.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Empty)
+        );
+
+        // First lend returns while `owner_b` stays active: immediately triggers a `SetTarget`
+        // probe, and reaching the bound settles immediately without waiting for `owner_b`.
+        push_completion(
+            &mut pool,
+            PoolRequestId(0),
+            Completion::Returned { owner: owner_a },
+        );
+        sched.step();
+        let probe_id = drain_requests(&mut pool)
+            .into_iter()
+            .find_map(|(id, req)| {
+                matches!(req, PoolRequest::SetTarget { arena: 1, bytes: 0 }).then_some(id)
+            })
+            .expect("returning one lend must immediately probe SetTarget while owner_b stands");
+        push_completion(&mut pool, probe_id, Completion::Resized { bytes: 0 });
+        sched.step();
+        assert_eq!(
+            p2_rx.try_recv(),
+            Ok(Bounded::Reached(0)),
+            "early probe reaching bound must settle immediately without waiting for unrelated lends"
+        );
+        assert!(
+            sched.handoff.standing.contains_key(&owner_b),
+            "unrelated owner_b still stands while bound already settled"
+        );
+
+        // 4. Short intermediate re-probe keeps waiting for the remaining lend without spamming.
+        let (mut sched2, mut pool2, _, _) = make_dual_scheduler(2, 2);
+        finish_initial_listing(&mut sched2, &mut pool2);
+        for owner in [owner_a, owner_b] {
+            sched2.handoff.standing.insert(
+                owner,
+                crate::scheduler::handoff::StandingLend {
+                    home: 0,
+                    drain: false,
+                },
+            );
+        }
+        let (s_tx, s_rx) = crossbeam_channel::bounded(1);
+        sched2.apply(Message::Bound(
+            1,
+            0,
+            None,
+            BoundMode::Reclaim {
+                tail: [].into(),
+                yields: false,
+                await_lends: true,
+                reservations: Reservations::default(),
+            },
+            s_tx,
+        ));
+        sched2.step();
+        let id1 = drain_requests(&mut pool2)
+            .into_iter()
+            .find_map(|(id, req)| {
+                matches!(req, PoolRequest::SetTarget { arena: 1, bytes: 0 }).then_some(id)
+            })
+            .unwrap();
+        push_completion(&mut pool2, id1, Completion::Resized { bytes: 2 * PAGE });
+        sched2.step();
+        push_completion(
+            &mut pool2,
+            PoolRequestId(0),
+            Completion::Returned { owner: owner_a },
+        );
+        sched2.step();
+        let id2 = drain_requests(&mut pool2)
+            .into_iter()
+            .find_map(|(id, req)| {
+                matches!(req, PoolRequest::SetTarget { arena: 1, bytes: 0 }).then_some(id)
+            })
+            .unwrap();
+        push_completion(&mut pool2, id2, Completion::Resized { bytes: 2 * PAGE });
+        sched2.step();
+        assert_eq!(
+            s_rx.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Empty),
+            "short intermediate probe must stay parked until remaining snapshotted lend returns"
+        );
+        let spam = drain_requests(&mut pool2)
+            .into_iter()
+            .filter(|(_, req)| matches!(req, PoolRequest::SetTarget { .. }))
+            .count();
+        assert_eq!(spam, 0, "must not spam SetTarget while waiting for owner_b");
+        push_completion(
+            &mut pool2,
+            PoolRequestId(0),
+            Completion::Returned { owner: owner_b },
+        );
+        sched2.step();
+        let id3 = drain_requests(&mut pool2)
+            .into_iter()
+            .find_map(|(id, req)| {
+                matches!(req, PoolRequest::SetTarget { arena: 1, bytes: 0 }).then_some(id)
+            })
+            .unwrap();
+        push_completion(&mut pool2, id3, Completion::Resized { bytes: 2 * PAGE });
+        sched2.step();
+        assert!(matches!(
+            s_rx.try_recv(),
+            Ok(Bounded::Held {
+                requests: 0,
+                lends: 0,
+                ..
+            })
+        ));
+    }
+
+    /// An active `Message::Bound` constraining a group's context arena counts as
+    /// `group_room_pending`, preventing `Input::ResolveShortageStall` from waking shortage-parked
+    /// requests on every tick and spinning `BufferPool` `Allocate`/`Migrate` requests; ending the
+    /// bound immediately issues `Input::WakeShortage`.
+    #[test]
+    fn bounded_arena_suppresses_shortage_stall_grow_spin_and_wakes_on_bound_end() {
+        let (mut sched, mut pool, submitted, _stamped) = make_scheduler();
+        finish_initial_listing(&mut sched, &mut pool);
+
+        let r1 = ProtoRequestId(101);
+        let r2 = ProtoRequestId(102);
+        for req_id in [r1, r2] {
+            sched.apply(Message::AddRequest(
+                gen_request(req_id.0, vec![1, 2, 3, 4]),
+                NonZeroU32::new(16).unwrap(),
+                Vec::new(),
+            ));
+        }
+        // Drive both requests through Attach + Grow + their initial prefill batch so both are
+        // settled in `Serving` (`reserved == false`, `live == 2 > 1` -> `shared == true` in
+        // `core::Serving::resolve_shortage_stall`).
+        let mut next_slot = 0u32;
+        let batch = loop {
+            sched.step();
+            if let Some(batch) = submitted.lock().unwrap().pop() {
+                break batch;
+            }
+            for (id, req) in drain_requests(&mut pool) {
+                match req {
+                    PoolRequest::Attach { .. } => {
+                        push_completion(&mut pool, id, Completion::Attached { slot: next_slot });
+                        next_slot += 1;
+                    }
+                    PoolRequest::Grow { items, .. } => {
+                        for (idx, (owner, reaches)) in items.into_iter().enumerate() {
+                            let through = reaches.iter().map(|&(_, t)| t).max().unwrap_or(0);
+                            push_completion(
+                                &mut pool,
+                                id,
+                                Completion::Place {
+                                    owner,
+                                    through,
+                                    blocks: vec![(
+                                        0,
+                                        0,
+                                        vec![Page {
+                                            arena: 0,
+                                            offset: (idx as u64) * PAGE,
+                                            bytes: PAGE,
+                                        }],
+                                    )],
+                                },
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        };
+        let calls = batch
+            .columns
+            .rows
+            .calls
+            .iter()
+            .map(|_| CallOutput {
+                status: CallStatus::Ok,
+                error_code: None,
+                error_message: None,
+                tokens: vec![9],
+                committed: 4,
+                token_logprobs: Vec::new(),
+                prompt_logprobs: Vec::new(),
+                media_output: None,
+            })
+            .collect();
+        sched.apply(Message::Output(
+            batch,
+            Ok(BatchOutput {
+                calls,
+                timing: TimingCounters::default(),
+                forward_stats: None,
+            }),
+        ));
+        // Both requests are now settled (`reserved == false`, `in_flight == 0`); park both in
+        // `DeferShortage` under an active `Message::Bound` (matching the post-`Shortage` state
+        // before `ResolveShortageStall` runs on the next step).
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        sched.apply(Message::Bound(0, 0, None, BoundMode::Wait, tx));
+        sched.take(hlse_core::serving::Input::DeferShortage { request: r1 });
+        sched.take(hlse_core::serving::Input::DeferShortage { request: r2 });
+        sched.perform();
+        let _ = drain_requests(&mut pool);
+        assert!(sched.bounded(0));
+        assert!(sched.group_room_pending(0));
+        assert_eq!(
+            sched.serving.shortage_waiting(),
+            2,
+            "both requests must be parked in DeferShortage"
+        );
+
+        // Repeated ticks while the bound is active must keep both requests parked (`ResolveShortageStall`
+        // sees `group_room_pending(0) == true`) with zero spinning `BufferPool` `Grow` requests.
+        for _ in 0..5 {
+            sched.step();
+        }
+        assert_eq!(
+            sched.serving.shortage_waiting(),
+            2,
+            "ResolveShortageStall must not wake shortage-deferred requests while Message::Bound is active"
+        );
+        let grow_spin = drain_requests(&mut pool)
+            .into_iter()
+            .filter(|(_, req)| matches!(req, PoolRequest::Grow { .. }))
+            .count();
+        assert_eq!(
+            grow_spin, 0,
+            "must not submit spinning BufferPool Grow requests while arena is bounded"
+        );
+
+        // Lifting the bound clears `bounded(0)` and immediately wakes both parked requests via
+        // `WakeShortage`, and the next step immediately resumes scheduling.
+        sched.apply(Message::LiftBound(Some(0)));
+        assert!(matches!(rx.try_recv(), Ok(Bounded::Ended(_))));
+        assert!(!sched.bounded(0));
+        assert_eq!(
+            sched.serving.shortage_waiting(),
+            0,
+            "ending Message::Bound must wake shortage-deferred requests immediately"
+        );
+        sched.step();
+        assert!(
+            !submitted.lock().unwrap().is_empty()
+                || drain_requests(&mut pool)
+                    .into_iter()
+                    .any(|(_, req)| matches!(req, PoolRequest::Grow { .. })),
+            "woken requests must resume progress on the step after Message::Bound ends"
         );
     }
 }
