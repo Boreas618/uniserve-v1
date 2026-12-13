@@ -914,10 +914,20 @@ impl Server {
                             "no boundary within {CONVERGENCE:?}: the successor did not finish \
                              preparing the ledger"
                         ),
-                        AbortReason::ConvergenceTimeout => format!(
-                            "no boundary within {CONVERGENCE:?}: something of the server stayed \
-                             in flight"
-                        ),
+                        AbortReason::ConvergenceTimeout => {
+                            let blockers = self.in_flight_summary();
+                            if blockers.is_empty() {
+                                format!(
+                                    "no boundary within {CONVERGENCE:?}: something of the server \
+                                     stayed in flight"
+                                )
+                            } else {
+                                format!(
+                                    "no boundary within {CONVERGENCE:?}: something of the server \
+                                     stayed in flight ({blockers})"
+                                )
+                            }
+                        }
                         AbortReason::LinkFailed => "the switchover's link failed".to_owned(),
                         AbortReason::LocalError => "the switchover failed locally".to_owned(),
                     });
@@ -978,6 +988,40 @@ impl Server {
             transfers: transfers.prove_empty()?,
             _connections: connections.prove_empty()?,
         })
+    }
+
+    /// Read-only summary of every subsystem or buffer pool currently blocking switchover
+    /// quiescence, formatted for diagnostics on [`AbortReason::ConvergenceTimeout`].
+    fn in_flight_summary(&self) -> String {
+        let mut blockers = Vec::new();
+        if self.shootdowns.prove_empty().is_none() {
+            blockers.push("shootdowns".to_owned());
+        }
+        if self.reclaim.prove_empty().is_none() {
+            blockers.push("reclaim".to_owned());
+        }
+        if self.moves.prove_empty().is_none() {
+            blockers.push("moves".to_owned());
+        }
+        if self.derives.prove_empty().is_none() {
+            blockers.push("derives".to_owned());
+        }
+        if self.sessions.prove_empty().is_none() {
+            blockers.push("sessions".to_owned());
+        }
+        if self.kv_storage.prove_empty().is_none() {
+            blockers.push("kv_storage".to_owned());
+        }
+        if self.transfers.prove_empty().is_none() {
+            blockers.push("transfers".to_owned());
+        }
+        if self.connections.prove_empty().is_none() {
+            blockers.push("connections".to_owned());
+        }
+        for pool in self.sessions.busy_pools_summary() {
+            blockers.push(format!("pool:{pool}"));
+        }
+        blockers.join(", ")
     }
 
     /// Encodes the main loop's state with `sessions` and sends it with its [`FdTable`]. The
