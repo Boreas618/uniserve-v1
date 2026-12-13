@@ -335,7 +335,7 @@ impl Scheduler {
         // not the allocator's effective quota, which a fence of a release plan or a mapped limit
         // lowers while the pool's region still spans the units past it.
         let holds = self.allocator.bytes(arena);
-        if holds <= bytes {
+        if holds <= bytes && !self.resizing(arena) {
             let _ = reply.send(Bounded::Reached(self.units_of(arena, holds)));
             return;
         }
@@ -2772,5 +2772,188 @@ mod tests {
         sched.end_bounds(Some(0));
         assert!(matches!(end_rx.try_recv(), Ok(Bounded::Ended(_))));
         assert!(!sched.is_yielding(req_id));
+    }
+
+    #[test]
+    fn bound_waits_for_in_flight_resize_even_when_current_holds_are_within_bound() {
+        let mut pool = QueuePair::create(1 << 20, 1).expect("QueuePair::create");
+        let engine = QueuePair::open(pool.duplicate().expect("QueuePair::duplicate"), true)
+            .expect("QueuePair::open");
+        let mut scratch = Vec::new();
+        while pool.next_request(&mut scratch).expect("drain init") {}
+
+        let part = 2 * PAGE;
+        let group_id = GroupId(0);
+        let layout = Open {
+            oldest: storage::runtime::VERSIONS.oldest(),
+            newest: Some(storage::runtime::VERSIONS.newest()),
+            epoch: 1,
+            trial: false,
+            regions: vec![
+                Region {
+                    name: "kv".to_owned(),
+                    tier: Medium::Device,
+                    space: "kv".to_owned(),
+                    unit_bytes: part,
+                    part_bytes: part,
+                    reserved: 0,
+                    units: 2,
+                    limit: 4,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                Region {
+                    name: "slots".to_owned(),
+                    tier: Medium::Device,
+                    space: "slots".to_owned(),
+                    unit_bytes: 256,
+                    part_bytes: 256,
+                    reserved: 0,
+                    units: 4,
+                    limit: 4,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+            ],
+            classes: vec![
+                Class {
+                    units: 1,
+                    host: None,
+                    tensors: [0; 32],
+                    encoding: [0; 32],
+                    context: Some(Context::Appended { positions: 16 }),
+                    pages: vec![(PAGE, 64)],
+                },
+                Class {
+                    units: 0,
+                    host: None,
+                    tensors: [0; 32],
+                    encoding: [0; 32],
+                    context: None,
+                    pages: Vec::new(),
+                },
+            ],
+            trajectory: 1,
+            groups: vec![Group {
+                id: group_id,
+                memory: "memory".to_owned(),
+                slots: 16,
+                regions: vec![vec![0], Vec::new()],
+                receives: Vec::new(),
+                parts: Vec::new(),
+            }],
+            schedulers: vec![vec![group_id]],
+        };
+        let opened = Opened {
+            regions: vec![(0, 2), (1, 4)],
+            segments: vec![Segments::default(), Segments::default()],
+            limits: vec![4, 4],
+            registers: vec![Registers { completed: vec![0] }],
+            session: 1,
+            version: Some(storage::runtime::VERSIONS.newest()),
+            transports: Vec::new(),
+        };
+        let mut cap = capacity();
+        cap.kv_cache = Some(KvCacheConfig {
+            block_size: NonZeroU32::new(16),
+            host_tier: false,
+            ..KvCacheConfig::default()
+        });
+        cap.cache_groups = vec![(ContextDecl::append(), 16)];
+        cap.functions.insert("prefill".to_owned(), 16);
+        cap.functions.insert("decode".to_owned(), 16);
+        cap.buckets = CapturedShapes::from(vec![
+            Shape::prefill(16, 64, StepMode::PREFILL_GREEDY),
+            Shape::decode(16, false),
+        ]);
+        let group_cfg = WorkerGroupConfig::data_parallel(
+            &["localhost".to_owned()],
+            DeviceKind::Cpu,
+            1,
+            1,
+            1,
+            BTreeMap::new(),
+        )
+        .remove(0);
+        let (out_tx, _out_rx) = crossbeam_channel::unbounded();
+        let mut sched = Scheduler::new(
+            SchedulerConfig::default(),
+            GenerationLimits {
+                features: GenerationFeatures::UNDERSTANDING,
+                ..GenerationLimits::default()
+            },
+            &layout,
+            &opened,
+            0,
+            engine,
+            vec![(group_cfg, cap)],
+            built_in(),
+            Box::new(TestExecutor::default()),
+            out_tx,
+            Arc::new(Generations::new(1, 1)),
+            tuned(),
+        )
+        .expect("scheduler builds on CPU");
+        finish_initial_listing(&mut sched, &mut pool);
+
+        // Start a grow resize from 2 -> 4 units and leave it unanswered at the pool.
+        let (grow_tx, grow_rx) = crossbeam_channel::bounded(1);
+        sched.resize(0, 4, grow_tx);
+        sched.step();
+        let grow_req = drain_requests(&mut pool)
+            .into_iter()
+            .find_map(|(id, req)| match req {
+                PoolRequest::SetTarget { arena: 0, bytes } => Some((id, bytes)),
+                _ => None,
+            })
+            .expect("grow resize submitted");
+        assert_eq!(grow_req.1, 4 * part);
+        assert!(sched.resizing(0));
+        assert_eq!(sched.allocator.bytes(0), 2 * part);
+
+        // A bound to 2 units must NOT short-circuit while the 2 -> 4 grow is in flight.
+        let (bound_tx, bound_rx) = crossbeam_channel::bounded(1);
+        sched.bound(0, 2, None, crate::scheduler::BoundMode::Wait, bound_tx);
+        sched.step();
+        assert!(
+            bound_rx.try_recv().is_err(),
+            "bound must wait while an arena resize is still in flight"
+        );
+        // Drain any Lease request queued by `bound`; no shrink SetTarget may be sent until the
+        // grow settles.
+        let while_growing: Vec<_> = drain_requests(&mut pool)
+            .into_iter()
+            .filter(|(_, req)| matches!(req, PoolRequest::SetTarget { arena: 0, .. }))
+            .collect();
+        assert!(while_growing.is_empty(), "must not overlap two resizes");
+
+        // The in-flight grow completes at 4 units; the pending bound must immediately submit a
+        // shrink SetTarget back to 2 units rather than answering prematurely.
+        push_completion(
+            &mut pool,
+            grow_req.0,
+            Completion::Resized { bytes: 4 * part },
+        );
+        sched.step();
+        assert_eq!(grow_rx.try_recv(), Ok(4));
+        assert!(bound_rx.try_recv().is_err());
+
+        let shrink_req = drain_requests(&mut pool)
+            .into_iter()
+            .find_map(|(id, req)| match req {
+                PoolRequest::SetTarget { arena: 0, bytes } => Some((id, bytes)),
+                _ => None,
+            })
+            .expect("bound submits shrink resize once grow settles");
+        assert_eq!(shrink_req.1, 2 * part);
+
+        push_completion(
+            &mut pool,
+            shrink_req.0,
+            Completion::Resized { bytes: 2 * part },
+        );
+        sched.step();
+        assert_eq!(bound_rx.try_recv(), Ok(Bounded::Reached(2)));
+        assert_eq!(sched.allocator.bytes(0), 2 * part);
     }
 }

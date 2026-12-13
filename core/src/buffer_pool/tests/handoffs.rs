@@ -5545,3 +5545,150 @@ fn a_transferred_lend_pairs_by_the_lender_s_block_size_after_the_lender_closes()
     assert!(!fixture.pool.has_transfer(SERVING, OwnerId(1)));
     fixture.checked();
 }
+
+/// A target epoch with multiple sessions (such as DP4 opening one pool session per replica)
+/// shares its transferred host lends across every sibling session of that epoch: a transfer
+/// recorded under one sibling session is imported cleanly by another sibling session, survives
+/// closing the first sibling by re-homing to the surviving sibling, and releases its host blocks
+/// once the last session of the target epoch closes.
+#[test]
+fn a_transferred_lend_is_imported_by_sibling_sessions_of_same_epoch_and_rehomes_on_close() {
+    let mut fixture = Fixture::new();
+    let host_before = fixture.free(HOST);
+    fixture.attach(1, PREFILL);
+    fixture.allocate(1, 0, 2);
+    let lend = Request::Lend {
+        owner: OwnerId(1),
+        lease: 1_000,
+        after: Vec::new(),
+    };
+    assert_eq!(fixture.ask(lend), Some(Completion::Done));
+    let swap = fixture.submit(
+        QUEUE,
+        Request::SwapOut {
+            owner: OwnerId(1),
+            reservations: Vec::new(),
+        },
+    );
+    assert!(matches!(
+        fixture.response(swap),
+        Some(Completion::Copy { .. })
+    ));
+    assert_eq!(fixture.finish(swap, true), Some(Completion::Done));
+    assert_eq!(fixture.free(HOST), host_before - 2);
+
+    // Target epoch 2 opens two sibling sessions: IMPORTER (session 2) and SIBLING (session 3).
+    const SIBLING: u32 = 3;
+    const SIBLING_QUEUE: (u32, u16) = (SIBLING, 0);
+    fixture.pool.grant(8, 0, 1 << 20);
+    let dev_a = fixture.pool.open_region(
+        "units of sibling session a",
+        Medium::Device,
+        8,
+        (PAGE, PAGE),
+        (0, 5, 5),
+    );
+    let dev_b = fixture.pool.open_region(
+        "units of sibling session b",
+        Medium::Device,
+        8,
+        (PAGE, PAGE),
+        (0, 5, 5),
+    );
+    let regions_a = vec![vec![dev_a], Vec::new(), vec![5, 6], vec![5]];
+    let regions_b = vec![vec![dev_b], Vec::new(), vec![5, 6], vec![5]];
+    fixture.pool.open(
+        IMPORTER,
+        2,
+        false,
+        classes(),
+        vec![(GroupId(0), group(0, 2, regions_a, PART))],
+    );
+    fixture.pool.open(
+        SIBLING,
+        2,
+        false,
+        classes(),
+        vec![(GroupId(0), group(0, 2, regions_b, PART))],
+    );
+    fixture.arena(IMPORTER_QUEUE, dev_a, 4);
+    fixture.arena(SIBLING_QUEUE, dev_b, 4);
+
+    // Transfer the host lend to IMPORTER (session 2) and close the lender's session.
+    assert!(fixture.pool.transfer_lend(SERVING, OwnerId(1), IMPORTER));
+    fixture.pool.end(SERVING);
+    fixture.checked();
+
+    // SIBLING (session 3, same epoch 2) imports the lend transferred to IMPORTER (session 2).
+    let attach = fixture.submit(
+        SIBLING_QUEUE,
+        Request::Attach {
+            owner: OwnerId(9),
+            group: GroupId(0),
+        },
+    );
+    assert!(matches!(
+        fixture.response(attach),
+        Some(Completion::Attached { .. })
+    ));
+    let id = fixture.submit(
+        SIBLING_QUEUE,
+        Request::Import {
+            owner: OwnerId(9),
+            tables: vec![(KV, 0, 2)],
+            lender: lender(SERVING, 1),
+            follow: false,
+            transport: crate::storage::TransportCode(0),
+            trace: 0,
+        },
+    );
+    assert_eq!(drain_started(&mut fixture.pool), [(SIBLING_QUEUE, id)]);
+    fixture.pool.ended((SIBLING_QUEUE, id), true);
+    assert!(matches!(
+        fixture.response(id),
+        Some(Completion::Imported { .. })
+    ));
+    fixture.checked();
+
+    // Closing IMPORTER re-homes the transfer to SIBLING instead of dropping the host blocks.
+    fixture.pool.end(IMPORTER);
+    fixture.checked();
+    assert!(fixture.pool.has_transfer(SERVING, OwnerId(1)));
+    assert_eq!(fixture.free(HOST), host_before - 2);
+
+    // SIBLING can still import the re-homed transfer.
+    let attach2 = fixture.submit(
+        SIBLING_QUEUE,
+        Request::Attach {
+            owner: OwnerId(10),
+            group: GroupId(0),
+        },
+    );
+    assert!(matches!(
+        fixture.response(attach2),
+        Some(Completion::Attached { .. })
+    ));
+    let id2 = fixture.submit(
+        SIBLING_QUEUE,
+        Request::Import {
+            owner: OwnerId(10),
+            tables: vec![(KV, 0, 2)],
+            lender: lender(SERVING, 1),
+            follow: false,
+            transport: crate::storage::TransportCode(0),
+            trace: 0,
+        },
+    );
+    assert_eq!(drain_started(&mut fixture.pool), [(SIBLING_QUEUE, id2)]);
+    fixture.pool.ended((SIBLING_QUEUE, id2), true);
+    assert!(matches!(
+        fixture.response(id2),
+        Some(Completion::Imported { .. })
+    ));
+
+    // Closing SIBLING (the last session of epoch 2) releases the transfer and its host blocks.
+    fixture.pool.end(SIBLING);
+    fixture.checked();
+    assert!(!fixture.pool.has_transfer(SERVING, OwnerId(1)));
+    assert_eq!(fixture.free(HOST), host_before);
+}

@@ -1923,10 +1923,26 @@ impl Sessions {
                 self.persistent.unnamed_host_regions.push(held);
             }
         }
-        // The lends transferred to the closing session end with it.
-        self.persistent
-            .transferred
-            .retain(|(of, ..), lend| of != &engine.0 || lend.importer != pool);
+        // Lends transferred to an epoch stay alive until the epoch's last session closes: if
+        // another session of the same epoch remains open (e.g. DP4's sibling groups), re-home the
+        // recorded importer to it; otherwise drop the closing epoch's transferred layouts.
+        let sibling_pool = self
+            .persistent
+            .engines
+            .iter()
+            .find(|((of, ep, _), _)| of == &engine.0 && *ep == engine.1)
+            .map(|(_, other)| other.pool);
+        if let Some(replacement) = sibling_pool {
+            for ((of, ..), lend) in &mut self.persistent.transferred {
+                if of == &engine.0 && lend.importer == pool {
+                    lend.importer = replacement;
+                }
+            }
+        } else {
+            self.persistent
+                .transferred
+                .retain(|(of, ..), lend| of != &engine.0 || lend.importer != pool);
+        }
         let rolled = self.epoch_ends(engine);
         let (named, epoch, _) = engine.clone();
         let closed = self.thread.call(move |pools| {

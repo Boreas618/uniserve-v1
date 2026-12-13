@@ -2894,33 +2894,38 @@ impl Deployment {
         from: u64,
         to: u64,
     ) -> Vec<Transferred> {
-        let (Some(lender), Some(importer)) = (self.pool.session(from), self.pool.session(to))
-        else {
+        let Some(importer) = self.pool.session(to) else {
             return Vec::new();
         };
+        let lenders = self.pool.sessions_of_epoch(from);
+        if lenders.is_empty() {
+            return Vec::new();
+        }
         let mut moved = Vec::new();
-        for owner in self.pool.lent_owners(lender) {
-            // What the lend states of itself, read before it moves to the importing session.
-            let memory = self.pool.lend_memory(lender, owner);
-            let hosted = self.pool.lent_host_classes(lender, owner);
-            Machine::take(
-                &mut self.pool,
-                PoolInput::TransferLend {
-                    client: lender,
-                    owner,
-                    to: importer,
-                },
-            );
-            if matches!(self.pool.next_response(), Some(Output::Changed(true))) {
-                self.watch
-                    .acted(deployment, || Input::TransferLend(lender, owner, importer));
-                moved.push(Transferred {
-                    lender,
-                    owner,
-                    importer,
-                    memory,
-                    hosted,
-                });
+        for lender in lenders {
+            for owner in self.pool.lent_owners(lender) {
+                // What the lend states of itself, read before it moves to the importing session.
+                let memory = self.pool.lend_memory(lender, owner);
+                let hosted = self.pool.lent_host_classes(lender, owner);
+                Machine::take(
+                    &mut self.pool,
+                    PoolInput::TransferLend {
+                        client: lender,
+                        owner,
+                        to: importer,
+                    },
+                );
+                if matches!(self.pool.next_response(), Some(Output::Changed(true))) {
+                    self.watch
+                        .acted(deployment, || Input::TransferLend(lender, owner, importer));
+                    moved.push(Transferred {
+                        lender,
+                        owner,
+                        importer,
+                        memory,
+                        hosted,
+                    });
+                }
             }
         }
         if !moved.is_empty() {

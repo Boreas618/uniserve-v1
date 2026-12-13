@@ -1107,15 +1107,14 @@ fn release_segments(parts: &Parts<'_>, gpu: [u8; 16], region: &Region, from: usi
     })?;
     // A bound another operation of the region ended still released the tail when the region
     // held no more than the units this release keeps by then.
-    let reached = match bounded {
-        Bounded::Reached(units) => units,
-        Bounded::Ended(units) if units <= kept => units,
+    match bounded {
+        Bounded::Reached(_) => {}
+        Bounded::Ended(units) if units <= kept => {}
         other => bail!(
             "region {} did not reach the {kept} units a release from segment {from} keeps: {other:?}",
             region.number
         ),
-    };
-    let bounded_mapped = epoch::bounded_mapped_segments(&region.table, region.reserved, reached);
+    }
 
     let mut held = parts.binding.restructuring();
     // The writable half gives back, under the lock the release runs under, every handle it
@@ -1147,6 +1146,22 @@ fn release_segments(parts: &Parts<'_>, gpu: [u8; 16], region: &Region, from: usi
             );
         }
     }
+    // Re-confirm the bound under `restructuring()` right before withdrawing segments: another
+    // GPU's concurrent release, growth, or dual-arena expansion may have run while this command
+    // waited for `restructuring()`, leaving the pool's region spanning `from` again.
+    let bounded_locked = ask_one(inbox, region.scheduler, |reply| {
+        Message::Bound(region.number, kept, None, BoundMode::Wait, reply)
+    })?;
+    let reached = match bounded_locked {
+        Bounded::Reached(units) => units,
+        Bounded::Ended(units) if units <= kept => units,
+        other => bail!(
+            "region {} did not remain at the {kept} units a release from segment {from} keeps \
+             under restructuring lock: {other:?}",
+            region.number
+        ),
+    };
+    let bounded_mapped = epoch::bounded_mapped_segments(&region.table, region.reserved, reached);
     // What the release starts from: the units the bound reached, and, for a dual arena, how many
     // of this half's handles the other half maps, which a withdrawal of their segments meets.
     let before = parts.binding.dual_layout(&region.groups, region.number)?;
