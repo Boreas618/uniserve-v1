@@ -356,14 +356,20 @@ ServingNodes ==
 
 \* The leader retires the epochs awaiting retirement once nothing is in flight (`Input::Retire`):
 \* it states the engines that serve and every host to claim on, theirs and those the epochs to
-\* retire ran on (`Updater::retire`).
+\* retire ran on (`Updater::retire`). It acts only once a serving engine exists (`nodes # << >>`,
+\* matching `spawn_retirer` retrying until `updater.retire` takes a non-empty layout), and as
+\* `spawn_retirer` acts once per `Output::Retirable` notice rather than looping on a refused claim,
+\* each set `d.retire` is issued at most once outside an update's own claims.
 RetireKept ==
     /\ ~d.active /\ d.asked = {} /\ d.cont.k = "none" /\ ~d.retention.on /\ ~d.retirement.on
     /\ d.retire # {}
+    /\ [k |-> "retire", epochs |-> d.retire] \notin issued
     /\ LET nodes == ServingNodes
            hosts == {nodes[i].host : i \in DOMAIN nodes} \cup {Info[l].host : l \in {x \in Launches : Info[x].epoch \in d.retire}}
-       IN DaemonActs([k |-> "retire", nodes |-> nodes, hosts |-> Sorted(hosts)], exits)
-    /\ UNCHANGED <<next, hellos, reports, replies, issued>> /\ OutsideDaemon
+       IN /\ nodes # << >>
+          /\ DaemonActs([k |-> "retire", nodes |-> nodes, hosts |-> Sorted(hosts)], exits)
+    /\ issued' = issued \cup {[k |-> "retire", epochs |-> d.retire]}
+    /\ UNCHANGED <<next, hellos, reports, replies>> /\ OutsideDaemon
 
 (***************************************************************************)
 (* Effects carried out: each executor performs the effect at the head of  *)
