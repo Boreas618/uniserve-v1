@@ -31,7 +31,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use hlse_core::device_storage::{Close, Kill};
+use hlse_core::device_storage::{Close, DeploymentId, Kill};
 use platform::{DeviceUuid, Nvml};
 use rustix::event::{PollFd, PollFlags, poll};
 
@@ -45,7 +45,11 @@ const PIDFD_SIGNAL_PROCESS_GROUP: libc::c_uint = 1 << 2;
 /// How long a shoot-down that waits for NVML to stop listing its process waits before it asks
 /// again: NVML states no event when a process leaves a GPU, so the question is asked at this
 /// period, on the shoot-downs' own timer.
-const NVML_PERIOD: Duration = Duration::from_millis(20);
+///
+/// The same interval bounds switchover shared-host classification so a 1ms `SIGKILL` fd-close
+/// teardown race across sibling hosted epochs on one OS process settles via `pidfd` exit rather
+/// than prematurely quarantining the first-disconnected session.
+pub(super) const NVML_PERIOD: Duration = Duration::from_millis(20);
 
 /// One process watched until it is out: it exited and no GPU of `gpus` lists it.
 struct ProcessWatch {
@@ -120,6 +124,10 @@ struct Fence {
 struct Follow {
     close: Close,
     processes: Vec<ProcessWatch>,
+    /// Monotonic timestamp when this follow began (never reset by shared-host deadline refreshes),
+    /// used during live switchover to distinguish a genuinely live shared resident host from a
+    /// brief `SIGKILL` fd-close race across hosted epochs of the same OS process.
+    started: Instant,
 }
 
 /// A fence or a follow that ended.
@@ -218,7 +226,11 @@ impl ShootDowns {
             .filter(|(pid, _)| seen.insert(*pid))
             .map(|(pid, pidfd)| ProcessWatch::new(pid, pidfd, gpus.clone(), false))
             .collect();
-        self.follows.push(Follow { close, processes });
+        self.follows.push(Follow {
+            close,
+            processes,
+            started: Instant::now(),
+        });
         self.rearm();
     }
 
@@ -264,16 +276,83 @@ impl ShootDowns {
         }
     }
 
+    /// Remaining wait before an active `Follow` reaches [`NVML_PERIOD`] during live switchover,
+    /// ensuring the server's `poll` loop wakes promptly to classify genuinely live shared hosts
+    /// without spinning once all follows are past the grace window.
+    pub(super) fn switchover_shared_wait(&self) -> Option<Duration> {
+        let now = Instant::now();
+        self.follows
+            .iter()
+            .filter_map(|follow| {
+                let elapsed = now.saturating_duration_since(follow.started);
+                (elapsed < NVML_PERIOD).then(|| NVML_PERIOD - elapsed)
+            })
+            .min()
+    }
+
+    /// Drains any active follow whose age is at least [`NVML_PERIOD`] and at least one of whose
+    /// unexited processes still satisfies `is_live_shared` (genuinely serving a live sibling
+    /// epoch). Called only during live switchover so a resident host never deadlocks
+    /// `BoundaryProof` convergence while a dying `SIGKILL`ed process finishes closing every
+    /// hosted session cleanly.
+    pub(super) fn drain_live_shared_for_switchover(
+        &mut self,
+        is_live_shared: impl Fn(i32, BorrowedFd<'_>, (DeploymentId, u64, u64)) -> bool,
+    ) -> Vec<Close> {
+        let now = Instant::now();
+        let mut drained = Vec::new();
+        let mut kept = Vec::with_capacity(self.follows.len());
+        for follow in std::mem::take(&mut self.follows) {
+            let session = follow.close.session();
+            let live_shared = now.saturating_duration_since(follow.started) >= NVML_PERIOD
+                && follow.processes.iter().any(|process| {
+                    process.end.is_none()
+                        && !process.exited
+                        && is_live_shared(process.pid, process.pidfd.as_fd(), session)
+                });
+            if live_shared {
+                drained.push(follow.close);
+            } else {
+                kept.push(follow);
+            }
+        }
+        self.follows = kept;
+        if !drained.is_empty() {
+            self.rearm();
+        }
+        drained
+    }
+
     /// Follows every fence and follow under way; returns those that ended.
+    #[cfg(test)]
     pub(super) fn advance(&mut self) -> Vec<Ended> {
+        self.advance_with_shared(|_, _, _| false)
+    }
+
+    /// Follows every fence and follow under way; returns those that ended.
+    ///
+    /// When an unexited followed process reaches `self.deadline`, `is_live_shared` distinguishes
+    /// a wedged standalone process (which fails out and quarantines) from a healthy resident
+    /// process still serving a live sibling epoch (which stays parked on its `pidfd` so all
+    /// hosted sessions close cleanly if and when that OS process eventually exits).
+    pub(super) fn advance_with_shared(
+        &mut self,
+        is_live_shared: impl Fn(i32, BorrowedFd<'_>, (DeploymentId, u64, u64)) -> bool,
+    ) -> Vec<Ended> {
         let deadline = self.deadline;
         let mut nvml = self.nvml.take();
         for fence in &mut self.fences {
-            step(&mut fence.process, deadline, &mut nvml);
+            step(&mut fence.process, deadline, &mut nvml, false);
         }
         for follow in &mut self.follows {
+            let session = follow.close.session();
             for process in &mut follow.processes {
-                step(process, deadline, &mut nvml);
+                let keep_shared = process.end.is_none()
+                    && !process.exited
+                    && !process.killed
+                    && process.started.elapsed() >= deadline
+                    && is_live_shared(process.pid, process.pidfd.as_fd(), session);
+                step(process, deadline, &mut nvml, keep_shared);
             }
         }
         self.nvml = nvml;
@@ -317,8 +396,16 @@ impl ShootDowns {
 }
 
 /// Follows `watched` one step: whether it exited, then whether it left every GPU, or passed its
-/// deadline.
-fn step(watched: &mut ProcessWatch, deadline: Duration, nvml: &mut Option<Nvml>) {
+/// deadline. When `keep_shared` is `true` for an unexited followed process still hosting a live
+/// sibling epoch, refreshes `watched.started` instead of failing the follow so its [`Close`]
+/// token remains bound to the OS `pidfd` until the process eventually exits or switchover
+/// quarantines it.
+fn step(
+    watched: &mut ProcessWatch,
+    deadline: Duration,
+    nvml: &mut Option<Nvml>,
+    keep_shared: bool,
+) {
     if watched.end.is_some() {
         return;
     }
@@ -365,6 +452,10 @@ fn step(watched: &mut ProcessWatch, deadline: Duration, nvml: &mut Option<Nvml>)
         );
         watched.end = Some(true);
     } else if watched.started.elapsed() >= deadline {
+        if keep_shared && !watched.exited && !watched.killed {
+            watched.started = Instant::now();
+            return;
+        }
         if watched.exited {
             tracing::error!(
                 pid = watched.pid,
@@ -702,6 +793,7 @@ mod tests {
         shoot_downs.follows.push(Follow {
             close: close_of_a_session(),
             processes: vec![ok_proc, failed_proc],
+            started: Instant::now(),
         });
         assert!(!shoot_downs.is_empty());
 
@@ -721,6 +813,7 @@ mod tests {
         shoot_downs.follows.push(Follow {
             close: close_of_a_session(),
             processes: vec![still_running, failed_sibling],
+            started: Instant::now(),
         });
 
         let ended = shoot_downs.advance();
