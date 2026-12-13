@@ -193,6 +193,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).topology.sessions == old(self).topology.sessions,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).handoffs.imports == old(self).handoffs.imports,
             final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
             final(self).inv(),
@@ -300,6 +301,7 @@ impl BufferPool {
             offset as int + bytes as int <= u64::MAX as int,
         ensures
             final(self).topology.sessions == old(self).topology.sessions,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).handoffs.imports == old(self).handoffs.imports,
             final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
             final(self).inv(),
@@ -974,11 +976,98 @@ impl BufferPool {
         cap
     }
 
+    /// Spec predicate for [`Self::block_within_client_mapped`]: `bid` is a live block whose every
+    /// run and page on a segmented device region lies within `client`'s mapped range.
+    pub(crate) open spec fn block_within_client_mapped_spec(
+        &self,
+        client: ClientId,
+        bid: BlockId,
+    ) -> bool {
+        &&& (bid as int) < self.store.blocks@.len()
+        &&& self.store.blocks@[bid as int].is_some()
+        &&& {
+            let block = self.store.blocks@[bid as int].unwrap();
+            &&& (forall|ri: int|
+                0 <= ri < block.runs@.len() ==> {
+                    let run = #[trigger] block.runs@[ri];
+                    let r = run.region;
+                    ((r as int) < self.topology.regions@.len()
+                        && self.topology.regions@[r as int].tier == Medium::Device
+                        && (self.topology.regions@[r as int].space as int)
+                            < self.topology.segments@.len()
+                        && self.topology.segments@[self.topology.regions@[r as int].space as int]@.len()
+                            > 0) ==> {
+                        &&& self.topology.mapped.dom_spec().contains((client, r))
+                        &&& {
+                            let mapped = self.topology.mapped.map_view()[(client, r)];
+                            let cap_raw = self.topology.regions@[r as int].span_spec().0 as int
+                                + mapped as int;
+                            let cap_end = if cap_raw > u32::MAX as int {
+                                u32::MAX as int
+                            } else {
+                                cap_raw
+                            };
+                            let run_raw = run.first as int + run.count as int;
+                            let run_end = if run_raw > u32::MAX as int {
+                                u32::MAX as int
+                            } else {
+                                run_raw
+                            };
+                            run_end <= cap_end
+                        }
+                    }
+                })
+            &&& match block.paged {
+                Some(paged) => forall|pi: int|
+                    0 <= pi < paged.pages@.len() ==> match #[trigger] paged.pages@[pi] {
+                        Location::Page(p) => (p.arena <= 255
+                            && (p.arena as int) < self.topology.regions@.len()
+                            && self.topology.regions@[p.arena as int].tier == Medium::Device
+                            && (self.topology.regions@[p.arena as int].space as int)
+                                < self.topology.segments@.len()
+                            && self.topology.segments@[self.topology.regions@[p.arena as int].space as int]@.len()
+                                > 0) ==> {
+                            let r = p.arena as u8;
+                            &&& self.topology.mapped.dom_spec().contains((client, r))
+                            &&& {
+                                let mapped = self.topology.mapped.map_view()[(client, r)];
+                                let cu_raw = self.topology.regions@[r as int].span_spec().0 as int
+                                    + mapped as int;
+                                let cap_units = if cu_raw > u32::MAX as int {
+                                    u32::MAX as int
+                                } else {
+                                    cu_raw
+                                };
+                                let part = self.topology.regions@[r as int].part_bytes as int;
+                                let cb_raw = cap_units * part;
+                                let cap_bytes = if cb_raw > u64::MAX as int {
+                                    u64::MAX as int
+                                } else {
+                                    cb_raw
+                                };
+                                let pe_raw = p.offset as int + p.bytes as int;
+                                let pe_end = if pe_raw > u64::MAX as int {
+                                    u64::MAX as int
+                                } else {
+                                    pe_raw
+                                };
+                                pe_end <= cap_bytes
+                            }
+                        },
+                        _ => true,
+                    },
+                None => true,
+            }
+        }
+    }
+
     /// Whether `bid` lies completely inside `client`'s mapped range for every segmented device
     /// region holding its runs or pages. Unsegmented regions are unrestricted.
-    pub(crate) fn block_within_client_mapped(&self, client: ClientId, bid: BlockId) -> bool
+    pub(crate) fn block_within_client_mapped(&self, client: ClientId, bid: BlockId) -> (res: bool)
         requires
             self.inv(),
+        ensures
+            res <==> self.block_within_client_mapped_spec(client, bid),
     {
         if bid >= self.store.blocks.len() {
             return false;
@@ -991,7 +1080,39 @@ impl BufferPool {
         while ri < block.runs.len()
             invariant
                 self.inv(),
+                (bid as int) < self.store.blocks@.len(),
+                self.store.blocks@[bid as int] == Some(*block),
                 0 <= ri <= block.runs@.len(),
+                forall|k: int|
+                    0 <= k < ri ==> {
+                        let run = #[trigger] block.runs@[k];
+                        let r = run.region;
+                        ((r as int) < self.topology.regions@.len()
+                            && self.topology.regions@[r as int].tier == Medium::Device
+                            && (self.topology.regions@[r as int].space as int)
+                                < self.topology.segments@.len()
+                            && self.topology.segments@[self.topology.regions@[r as int].space as int]@.len()
+                                > 0) ==> {
+                            &&& self.topology.mapped.dom_spec().contains((client, r))
+                            &&& {
+                                let mapped = self.topology.mapped.map_view()[(client, r)];
+                                let cap_raw = self.topology.regions@[r as int].span_spec().0 as int
+                                    + mapped as int;
+                                let cap_end = if cap_raw > u32::MAX as int {
+                                    u32::MAX as int
+                                } else {
+                                    cap_raw
+                                };
+                                let run_raw = run.first as int + run.count as int;
+                                let run_end = if run_raw > u32::MAX as int {
+                                    u32::MAX as int
+                                } else {
+                                    run_raw
+                                };
+                                run_end <= cap_end
+                            }
+                        }
+                    },
             decreases block.runs@.len() - ri,
         {
             let run = block.runs[ri];
@@ -1003,10 +1124,18 @@ impl BufferPool {
                 if sp < self.topology.segments.len() && self.topology.segments[sp].len() > 0 {
                     let mapped = match self.topology.mapped.get(&(client, r)) {
                         Some(m) => *m,
-                        None => return false,
+                        None => {
+                            proof {
+                                assert(block.runs@[ri as int] == run);
+                            }
+                            return false;
+                        }
                     };
                     let cap_end = sat_add_u32(self.topology.regions[r as usize].span().0, mapped);
                     if sat_add_u32(run.first, run.count) > cap_end {
+                        proof {
+                            assert(block.runs@[ri as int] == run);
+                        }
                         return false;
                     }
                 }
@@ -1018,7 +1147,48 @@ impl BufferPool {
             while pi < paged.pages.len()
                 invariant
                     self.inv(),
+                    (bid as int) < self.store.blocks@.len(),
+                    self.store.blocks@[bid as int] == Some(*block),
+                    block.paged == Some(*paged),
                     0 <= pi <= paged.pages@.len(),
+                    forall|k: int|
+                        0 <= k < pi ==> match #[trigger] paged.pages@[k] {
+                            Location::Page(p) => (p.arena <= 255
+                                && (p.arena as int) < self.topology.regions@.len()
+                                && self.topology.regions@[p.arena as int].tier == Medium::Device
+                                && (self.topology.regions@[p.arena as int].space as int)
+                                    < self.topology.segments@.len()
+                                && self.topology.segments@[self.topology.regions@[p.arena as int].space as int]@.len()
+                                    > 0) ==> {
+                                let r = p.arena as u8;
+                                &&& self.topology.mapped.dom_spec().contains((client, r))
+                                &&& {
+                                    let mapped = self.topology.mapped.map_view()[(client, r)];
+                                    let cu_raw = self.topology.regions@[r as int].span_spec().0 as int
+                                        + mapped as int;
+                                    let cap_units = if cu_raw > u32::MAX as int {
+                                        u32::MAX as int
+                                    } else {
+                                        cu_raw
+                                    };
+                                    let part = self.topology.regions@[r as int].part_bytes as int;
+                                    let cb_raw = cap_units * part;
+                                    let cap_bytes = if cb_raw > u64::MAX as int {
+                                        u64::MAX as int
+                                    } else {
+                                        cb_raw
+                                    };
+                                    let pe_raw = p.offset as int + p.bytes as int;
+                                    let pe_end = if pe_raw > u64::MAX as int {
+                                        u64::MAX as int
+                                    } else {
+                                        pe_raw
+                                    };
+                                    pe_end <= cap_bytes
+                                }
+                            },
+                            _ => true,
+                        },
                 decreases paged.pages@.len() - pi,
             {
                 if let Location::Page(p) = paged.pages[pi] {
@@ -1031,7 +1201,12 @@ impl BufferPool {
                         if sp < self.topology.segments.len() && self.topology.segments[sp].len() > 0 {
                             let mapped = match self.topology.mapped.get(&(client, r)) {
                                 Some(m) => *m,
-                                None => return false,
+                                None => {
+                                    proof {
+                                        assert(paged.pages@[pi as int] == Location::Page(p));
+                                    }
+                                    return false;
+                                }
                             };
                             let cap_units = sat_add_u32(self.topology.regions[r as usize].span().0, mapped);
                             let part = self.topology.regions[r as usize].part_bytes;
@@ -1040,6 +1215,9 @@ impl BufferPool {
                                 None => u64::MAX,
                             };
                             if super::util::sat_add_u64(p.offset, p.bytes) > cap_bytes {
+                                proof {
+                                    assert(paged.pages@[pi as int] == Location::Page(p));
+                                }
                                 return false;
                             }
                         }
@@ -1190,6 +1368,7 @@ impl BufferPool {
             final(self).workload.owners == old(self).workload.owners,
             final(self).workload.copies == old(self).workload.copies,
             final(self).topology.sessions == old(self).topology.sessions,
+            final(self).paging.placing == old(self).paging.placing,
             final(self).handoffs.imports == old(self).handoffs.imports,
             forall|r: u8| !final(self).topology.mapped.dom_spec().contains((client, r)),
     {
@@ -1784,8 +1963,8 @@ impl BufferPool {
     }
 
     /// Opens a region named `name` of `limit` units over a memory space (`bounds = (reserved, units, limit)`).
-    #[cfg(any(verus_keep_ghost, test, feature = "verification"))]
-    pub fn open_region(
+    #[cfg(any(verus_keep_ghost, test))]
+    pub(crate) fn open_region(
         &mut self,
         name: &str,
         tier: Medium,
@@ -2133,6 +2312,8 @@ impl BufferPool {
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
+            final(self).topology.sessions == old(self).topology.sessions,
+            super::reclaim_frame(*old(self), *final(self)),
     {
         if (region as usize) >= self.topology.regions.len() {
             return;
@@ -2149,6 +2330,8 @@ impl BufferPool {
                 super::keeps_outputs(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
+                self.topology.sessions == old(self).topology.sessions,
+                super::reclaim_frame(*old(self), *self),
             decreases if done { 0nat } else { 1nat },
         {
             let (d, o, pd, nc, _) = self.close_region_slice(
@@ -2596,6 +2779,8 @@ impl BufferPool {
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             final(self).topology.sessions == old(self).topology.sessions,
             final(self).topology.classes == old(self).topology.classes,
+            final(self).paging.placing == old(self).paging.placing,
+            final(self).workload.copies == old(self).workload.copies,
     {
         let ghost old_regions = self.topology.regions@;
         let ghost pre_host = *self;
@@ -2804,6 +2989,8 @@ impl BufferPool {
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             final(self).topology.sessions == old(self).topology.sessions,
             final(self).topology.classes == old(self).topology.classes,
+            final(self).paging.placing == old(self).paging.placing,
+            final(self).workload.copies == old(self).workload.copies,
     {
         let mut r_idx: usize = 0;
         while r_idx < self.topology.regions.len()
@@ -2818,6 +3005,8 @@ impl BufferPool {
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
                 self.topology.sessions == old(self).topology.sessions,
                 self.topology.classes == old(self).topology.classes,
+                self.paging.placing == old(self).paging.placing,
+                self.workload.copies == old(self).workload.copies,
                 0 <= r_idx <= self.topology.regions@.len(),
             decreases self.topology.regions@.len() - r_idx,
         {
@@ -2990,6 +3179,35 @@ impl BufferPool {
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() >= old(self).num_regions_spec(),
+            match res {
+                Ok(opened) => {
+                    &&& opened@.len() == open.regions@.len()
+                    &&& forall|i: int|
+                        0 <= i < opened@.len() ==> {
+                            let num = (#[trigger] opened@[i]).0;
+                            ((num as int) < final(self).topology.regions@.len()
+                                && final(self).topology.regions@[num as int].tier == Medium::Device)
+                                ==> final(self).topology.mapped.dom_spec().contains((client, num))
+                        }
+                    &&& forall|i: int|
+                        0 <= i < opened@.len() ==> {
+                            let num = (#[trigger] opened@[i]).0;
+                            ((num as int) < final(self).topology.regions@.len()
+                                && final(self).topology.regions@[num as int].tier == Medium::Device
+                                && forall|k: int|
+                                    i < k < opened@.len() ==> (#[trigger] opened@[k]).0 != num)
+                                ==> final(self).topology.mapped.map_view()[(client, num)]
+                                    == if final(self).table_mapped_units_spec(num) > 0 {
+                                        final(self).table_mapped_units_spec(num)
+                                    } else {
+                                        let ru = final(self).topology.regions@[num as int].units_spec();
+                                        let su = open.regions@[i].units;
+                                        if su < ru { su } else { ru }
+                                    }
+                        }
+                }
+                Err(_) => true,
+            },
     {
         if self.topology.sessions_find(client).is_some() {
             let mut msg = "session ".to_owned();
@@ -3243,6 +3461,8 @@ impl BufferPool {
         self.open(client, open.epoch, open.trial, (classes, open.trajectory), groups);
         self.open_ledgers(client, open, numbers.as_slice());
 
+        let ghost pre_mapped_regions = self.topology.regions@;
+        let ghost pre_mapped_segments = self.topology.segments@;
         let mut mi: usize = 0;
         while mi < numbers.len()
             invariant
@@ -3252,9 +3472,34 @@ impl BufferPool {
                 held_eq(self._ghost_commit@, old(self)._ghost_commit@),
                 super::keeps_outputs(*old(self), *self),
                 self.workload.now == old(self).workload.now,
+                self.topology.regions@ == pre_mapped_regions,
+                self.topology.segments@ == pre_mapped_segments,
                 self.topology.regions@.len() >= old(self).topology.regions@.len(),
                 numbers@.len() == open.regions@.len(),
                 0 <= mi <= numbers@.len(),
+                forall|i: int|
+                    0 <= i < mi ==> {
+                        let num = #[trigger] numbers@[i];
+                        ((num as int) < self.topology.regions@.len()
+                            && self.topology.regions@[num as int].tier == Medium::Device)
+                            ==> self.topology.mapped.dom_spec().contains((client, num))
+                    },
+                forall|i: int|
+                    0 <= i < mi ==> {
+                        let num = #[trigger] numbers@[i];
+                        ((num as int) < self.topology.regions@.len()
+                            && self.topology.regions@[num as int].tier == Medium::Device
+                            && forall|k: int|
+                                i < k < mi ==> (#[trigger] numbers@[k]) != num)
+                            ==> self.topology.mapped.map_view()[(client, num)]
+                                == if self.table_mapped_units_spec(num) > 0 {
+                                    self.table_mapped_units_spec(num)
+                                } else {
+                                    let ru = self.topology.regions@[num as int].units_spec();
+                                    let su = open.regions@[i].units;
+                                    if su < ru { su } else { ru }
+                                }
+                    },
             decreases numbers@.len() - mi,
         {
             let num = numbers[mi];
@@ -3292,6 +3537,8 @@ impl BufferPool {
                 held_eq(self._ghost_commit@, old(self)._ghost_commit@),
                 super::keeps_outputs(*old(self), *self),
                 0 <= oi <= numbers@.len(),
+                out@.len() == oi,
+                forall|i: int| 0 <= i < oi ==> (#[trigger] out@[i]).0 == numbers@[i],
             decreases numbers@.len() - oi,
         {
             let num = numbers[oi];
@@ -3302,6 +3549,44 @@ impl BufferPool {
             };
             out.push((num, u));
             oi = oi + 1;
+        }
+        proof {
+            assert forall|i: int|
+                0 <= i < out@.len() implies {
+                    let num = (#[trigger] out@[i]).0;
+                    ((num as int) < self.topology.regions@.len()
+                        && self.topology.regions@[num as int].tier == Medium::Device)
+                        ==> self.topology.mapped.dom_spec().contains((client, num))
+                } by {
+                assert(out@[i].0 == numbers@[i]);
+            };
+            assert forall|i: int|
+                0 <= i < out@.len() implies {
+                    let num = (#[trigger] out@[i]).0;
+                    ((num as int) < self.topology.regions@.len()
+                        && self.topology.regions@[num as int].tier == Medium::Device
+                        && forall|k: int|
+                            i < k < out@.len() ==> (#[trigger] out@[k]).0 != num)
+                        ==> self.topology.mapped.map_view()[(client, num)]
+                            == if self.table_mapped_units_spec(num) > 0 {
+                                self.table_mapped_units_spec(num)
+                            } else {
+                                let ru = self.topology.regions@[num as int].units_spec();
+                                let su = open.regions@[i].units;
+                                if su < ru { su } else { ru }
+                            }
+                } by {
+                let num = out@[i].0;
+                assert(num == numbers@[i]);
+                if (num as int) < self.topology.regions@.len()
+                    && self.topology.regions@[num as int].tier == Medium::Device
+                    && forall|k: int| i < k < out@.len() ==> (#[trigger] out@[k]).0 != num
+                {
+                    assert forall|k: int| i < k < numbers@.len() implies (#[trigger] numbers@[k]) != num by {
+                        assert(out@[k].0 == numbers@[k]);
+                    };
+                }
+            };
         }
         Ok(out)
     }
@@ -4698,6 +4983,8 @@ impl BufferPool {
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             final(self).workload.groups == old(self).workload.groups,
+            final(self).topology.sessions == old(self).topology.sessions,
+            !super::client_is_placing(final(self).paging.placing, client),
             final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
             forall|t: (QueueId, crate::storage::RequestId)| #[trigger] final(self).workload.copies.dom_spec().contains(t) ==> (
                 old(self).workload.copies.dom_spec().contains(t)
@@ -4712,13 +4999,38 @@ impl BufferPool {
                 self._ghost_held@ == old(self)._ghost_held@,
                 self._ghost_priv@ == old(self)._ghost_priv@,
                 self._ghost_commit@ == old(self)._ghost_commit@,
-                0 <= i,
+                self.topology.sessions == old(self).topology.sessions,
+                self.paging.placing == old(self).paging.placing,
+                0 <= i <= self.paging.placing.keys_spec().len(),
+                forall|a: int|
+                    0 <= a < i && (#[trigger] self.paging.placing.vals_spec()[a]).queue.0 == client
+                        ==> sets@.contains(self.paging.placing.keys_spec()[a]),
             decreases self.paging.placing.keys_spec().len() - i,
         {
             if self.paging.placing.val_at(i).queue.0 == client {
+                proof {
+                    crate::collections::lemma_seq_push_contains(
+                        sets@,
+                        self.paging.placing.keys_spec()[i as int],
+                    );
+                }
                 sets.push(*self.paging.placing.key_at(i));
             }
             i = i + 1;
+        }
+        proof {
+            assert forall|p: u64|
+                #[trigger] self.paging.placing.dom_spec().contains(p)
+                    && self.paging.placing.map_view()[p].queue.0 == client
+                implies sets@.contains(p)
+            by {
+                self.paging.placing.lemma_wf_facts();
+                let a = choose|a: int|
+                    0 <= a < self.paging.placing.keys_spec().len()
+                        && self.paging.placing.keys_spec()[a] == p;
+                self.paging.placing.lemma_map_view_at(a);
+                assert(self.paging.placing.vals_spec()[a].queue.0 == client);
+            };
         }
         let mut k: usize = 0;
         while k < sets.len()
@@ -4733,12 +5045,24 @@ impl BufferPool {
                 self.workload.groups == old(self).workload.groups,
                 self.workload.owners == old(self).workload.owners,
                 self.workload.copies == old(self).workload.copies,
+                self.topology.sessions == old(self).topology.sessions,
+                forall|p: u64| #[trigger] self.paging.placing.dom_spec().contains(p) ==> (
+                    old(self).paging.placing.dom_spec().contains(p)
+                    && self.paging.placing.map_view()[p] == old(self).paging.placing.map_view()[p]
+                ),
+                forall|p: u64|
+                    #[trigger] old(self).paging.placing.dom_spec().contains(p)
+                        && old(self).paging.placing.map_view()[p].queue.0 == client
+                    ==> sets@.contains(p),
+                forall|m: int|
+                    0 <= m < k ==> !self.paging.placing.dom_spec().contains(#[trigger] sets@[m]),
                 0 <= k <= sets@.len(),
             decreases sets@.len() - k,
         {
             let ghost pre_rm = *self;
             if let Some(placing) = self.placing_remove(sets[k]) {
                 let ghost after_rm = self._ghost_held@;
+                let ghost after_rm_placing = self.paging.placing;
                 proof {
                     assert forall|bid: BlockId| #[trigger] held_at(old(self)._ghost_priv@, bid)
                         <= held_at(old(self)._ghost_held@, bid)
@@ -4785,6 +5109,8 @@ impl BufferPool {
                         self.workload.groups == old(self).workload.groups,
                         self.workload.owners == old(self).workload.owners,
                         self.workload.copies == old(self).workload.copies,
+                        self.topology.sessions == old(self).topology.sessions,
+                        self.paging.placing == after_rm_placing,
                         0 <= b <= placing.blocks@.len(),
                         forall|bid: BlockId| #[trigger] held_at(old(self)._ghost_priv@, bid)
                             <= held_at(old(self)._ghost_held@, bid),
@@ -4833,6 +5159,24 @@ impl BufferPool {
             }
             k = k + 1;
         }
+        proof {
+            assert(!super::client_is_placing(self.paging.placing, client)) by {
+                if super::client_is_placing(self.paging.placing, client) {
+                    let idx = choose|idx: int|
+                        0 <= idx < self.paging.placing.vals_spec().len()
+                            && (#[trigger] self.paging.placing.vals_spec()[idx]).queue.0 == client;
+                    self.paging.placing.lemma_wf_facts();
+                    self.paging.placing.lemma_map_view_at(idx);
+                    let p = self.paging.placing.keys_spec()[idx];
+                    assert(self.paging.placing.dom_spec().contains(p));
+                    assert(old(self).paging.placing.dom_spec().contains(p));
+                    assert(old(self).paging.placing.map_view()[p].queue.0 == client);
+                    assert(sets@.contains(p));
+                    let m = choose|m: int| 0 <= m < sets@.len() && sets@[m] == p;
+                    assert(!self.paging.placing.dom_spec().contains(sets@[m]));
+                }
+            };
+        }
         let mut g: usize = 0;
         while g < groups.len()
             invariant
@@ -4844,6 +5188,8 @@ impl BufferPool {
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
                 self.workload.groups == old(self).workload.groups,
+                self.topology.sessions == old(self).topology.sessions,
+                !super::client_is_placing(self.paging.placing, client),
                 self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
                 forall|t: (QueueId, crate::storage::RequestId)| #[trigger] self.workload.copies.dom_spec().contains(t) ==> (
                     old(self).workload.copies.dom_spec().contains(t)
@@ -4852,7 +5198,15 @@ impl BufferPool {
                 0 <= g <= groups@.len(),
             decreases groups@.len() - g,
         {
+            let ghost pre_adv = *self;
             self.advance_ledgers(client, groups[g], u64::MAX);
+            proof {
+                super::lemma_client_not_placing_from_tasks(
+                    pre_adv.paging.placing,
+                    self.paging.placing,
+                    client,
+                );
+            }
             g = g + 1;
         }
         self.retire_ledgers(Some(client));
@@ -5334,6 +5688,7 @@ impl BufferPool {
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             final(self).workload.groups == old(self).workload.groups,
+            final(self).topology.sessions == old(self).topology.sessions,
             super::reclaim_frame(*old(self), *final(self)),
     {
         let region = match self.store.cache_get(key) {
@@ -5621,6 +5976,8 @@ impl BufferPool {
             super::keeps_outputs_of_others(*old(self), *final(self), client),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
+            !final(self).topology.sessions.dom_spec().contains(client),
+            !super::client_is_placing(final(self).paging.placing, client),
     {
         let named = self.named(client);
         let retained_ro = self.retained_dual_immutable_of(client);
@@ -5645,6 +6002,8 @@ impl BufferPool {
                 closed.closing_idle(),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
+                !self.topology.sessions.dom_spec().contains(client),
+                !super::client_is_placing(self.paging.placing, client),
                 0 <= i <= named@.len(),
             decreases named@.len() - i,
         {
@@ -5674,6 +6033,8 @@ impl BufferPool {
                 closed.closing_idle(),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
+                !self.topology.sessions.dom_spec().contains(client),
+                !super::client_is_placing(self.paging.placing, client),
                 0 <= d <= dual_rw@.len(),
             decreases dual_rw@.len() - d,
         {
@@ -5689,8 +6050,12 @@ impl BufferPool {
             }
             d = d + 1;
         }
+        let ghost pre_ret = *self;
         // The pages the session's end gave up that no step reads return with it.
         self.return_due();
+        proof {
+            super::lemma_reclaim_frame_closed_placing(pre_ret, *self);
+        }
     }
 
     /// Closes a session (A7, R9).
@@ -5706,6 +6071,8 @@ impl BufferPool {
             super::keeps_outputs_of_others(*old(self), *final(self), client),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
+            !final(self).topology.sessions.dom_spec().contains(client),
+            !super::client_is_placing(final(self).paging.placing, client),
     {
         self.close_inner(client, true);
     }
@@ -5725,6 +6092,8 @@ impl BufferPool {
             super::keeps_outputs_of_others(*old(self), *final(self), client),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
+            !final(self).topology.sessions.dom_spec().contains(client),
+            !super::client_is_placing(final(self).paging.placing, client),
     {
         let mut mine: Vec<((u32, u16), u64)> = Vec::new();
         let mut ci: usize = 0;
@@ -5771,6 +6140,7 @@ impl BufferPool {
                 super::keeps_outputs(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
+                self.paging.placing == old(self).paging.placing,
                 self.workload.copies.dom_spec().subset_of(old(self).workload.copies.dom_spec()),
                 forall|t: (QueueId, crate::storage::RequestId)| #[trigger] self.workload.copies.dom_spec().contains(t) ==> (
                     old(self).workload.copies.dom_spec().contains(t)
@@ -5780,6 +6150,13 @@ impl BufferPool {
                     #[trigger] old(self).workload.copies.dom_spec().contains(task) && task.0.0 == client
                     ==> mine@.contains((task.0, task.1.0)),
                 0 <= mi <= mine@.len(),
+                forall|m: int|
+                    0 <= m < mi
+                        && self.workload.copies.dom_spec().contains((#[trigger] mine@[m].0, crate::storage::RequestId(mine@[m].1)))
+                    ==> !super::task_is_placing(
+                        old(self).paging.placing,
+                        (mine@[m].0, crate::storage::RequestId(mine@[m].1)),
+                    ),
                 forall|m: int, j: int|
                     #![trigger mine@[m], self.workload.copies.map_view()[(mine@[m].0, crate::storage::RequestId(mine@[m].1))]@[j]]
                     0 <= m < mi
@@ -5847,6 +6224,8 @@ impl BufferPool {
                 self.outbox.stopped.push_back(task);
             }
             proof {
+                assert(self.workload.copies.dom_spec().contains(task)
+                    ==> !super::task_is_placing(old(self).paging.placing, task));
                 assert forall|j: int|
                     self.workload.copies.dom_spec().contains(task)
                         && 0 <= j < (#[trigger] self.workload.copies.map_view()[task])@.len()
@@ -5863,6 +6242,14 @@ impl BufferPool {
             mi = mi + 1;
         }
         proof {
+            assert forall|task: (QueueId, crate::storage::RequestId)|
+                #[trigger] self.workload.copies.dom_spec().contains(task) && task.0.0 == client
+            implies !super::task_is_placing(old(self).paging.placing, task) by {
+                assert(old(self).workload.copies.dom_spec().contains(task));
+                assert(mine@.contains((task.0, task.1.0)));
+                let m = choose|m: int| 0 <= m < mine@.len() && mine@[m] == (task.0, task.1.0);
+                assert((mine@[m].0, crate::storage::RequestId(mine@[m].1)) == task);
+            };
             assert forall|task: (QueueId, crate::storage::RequestId), j: int|
                 #![trigger self.workload.copies.map_view()[task]@[j]]
                 self.workload.copies.dom_spec().contains(task)
@@ -6226,14 +6613,21 @@ impl BufferPool {
         }
         let ghost dropped = *self;
         self.classes_remove(client);
+        let ghost pre_sweep = *self;
         if sync_evict {
             self.sweep();
+            proof {
+                super::lemma_reclaim_frame_closed_placing(pre_sweep, *self);
+            }
         } else {
             self.enqueue_rollback_sweep(0);
         }
+        let ghost pre_settle = *self;
         self.settle();
         proof {
             assert(super::keeps_outputs(dropped, *self));
+            assert(!pre_settle.topology.sessions.dom_spec().contains(client));
+            assert(!super::client_is_placing(pre_settle.paging.placing, client));
         }
     }
 
@@ -6260,6 +6654,7 @@ impl BufferPool {
             final(self).topology.regions@ == old(self).topology.regions@,
             final(self).topology.trial == old(self).topology.trial,
             final(self).workload.groups == old(self).workload.groups,
+            final(self).topology.sessions == old(self).topology.sessions,
             final(self).handoffs.borrows == old(self).handoffs.borrows,
             final(self).workload.copies == old(self).workload.copies,
             final(self).paging.placing == old(self).paging.placing,

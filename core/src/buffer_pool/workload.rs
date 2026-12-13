@@ -334,6 +334,7 @@ impl BufferPool {
             keeps_pending_commits(*old(self), *final(self)),
             keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
+            final(self).topology.sessions == old(self).topology.sessions,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
@@ -354,6 +355,7 @@ impl BufferPool {
                         keeps_pending_commits(*old(self), *self),
                         keeps_outputs(*old(self), *self),
                         self.workload.now == old(self).workload.now,
+                        self.topology.sessions == old(self).topology.sessions,
                         self.topology.regions@.len() == old(self).topology.regions@.len(),
                         self.workload.groups == old(self).workload.groups,
                         self.workload.owners == old(self).workload.owners,
@@ -1040,6 +1042,8 @@ impl BufferPool {
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
             final(self).workload.copies == old(self).workload.copies,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).paging.placing == old(self).paging.placing,
     {
         let mut kept: DenseMap<QueueId, (u64, u64)> = DenseMap::new();
         let mut i: usize = 0;
@@ -1166,6 +1170,7 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).topology.sessions == old(self).topology.sessions,
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
             final(self).store.cache == old(self).store.cache,
@@ -1874,6 +1879,7 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).topology.sessions == old(self).topology.sessions,
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.copies == old(self).workload.copies,
             final(self).handoffs.borrows == old(self).handoffs.borrows,
@@ -1894,6 +1900,7 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).topology.sessions == old(self).topology.sessions,
             final(self).workload.groups == old(self).workload.groups,
             final(self).workload.owners == old(self).workload.owners,
             final(self).workload.copies == old(self).workload.copies,
