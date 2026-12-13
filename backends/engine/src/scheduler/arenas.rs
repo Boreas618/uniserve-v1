@@ -547,7 +547,7 @@ impl Scheduler {
         if self.expand_ro_with_rw_reserve(ro, lack_bytes, rw_reserve_bytes) || growing(self) {
             return ImmutableGrowth::Expanding;
         }
-        let (rw_held, _) = self.allocator.usage(rw);
+        let (rw_held, _) = self.allocator.occupied_usage(rw);
         let rw_held_units = u32::try_from(rw_held.div_ceil(segment_bytes)).unwrap_or(u32::MAX);
         let rw_reserve_units =
             u32::try_from(rw_reserve_bytes.div_ceil(segment_bytes)).unwrap_or(u32::MAX);
@@ -770,7 +770,7 @@ impl Scheduler {
         let missing_units =
             u32::try_from(missing_bytes.div_ceil(target_part).max(1)).unwrap_or(u32::MAX);
         let rw_part = self.arenas.part_bytes_of(rw)?;
-        let (rw_held, _) = self.allocator.usage(rw);
+        let (rw_held, _) = self.allocator.occupied_usage(rw);
         let rw_held_units = u32::try_from(rw_held.div_ceil(rw_part)).unwrap_or(u32::MAX);
         let rw_reserve_units =
             u32::try_from(rw_reserve_bytes.div_ceil(rw_part)).unwrap_or(u32::MAX);

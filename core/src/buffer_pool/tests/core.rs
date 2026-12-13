@@ -2931,3 +2931,46 @@ fn a_restore_refuses_block_numbers_or_a_free_list_no_pool_has() {
         "names a slot twice or one that holds a block",
     );
 }
+
+/// `BufferPool::cached_page` must report published cached blocks even while running readers hold
+/// them (`refs > 1`) so switch-reclaim tail demand, holder identification, and yielding offload
+/// see every cached block past a bound, while still omitting uncached private pages.
+#[test]
+fn cached_page_includes_held_published_blocks_and_omits_private_pages() {
+    let mut fixture = Fixture::new();
+    fixture.attach(1, PREFILL);
+    let Some(Completion::Place { blocks, .. }) = fixture.grow(1, 2) else {
+        panic!("grow failed");
+    };
+    let p0 = &blocks.iter().find(|b| b.1 == 0).unwrap().2[0];
+    let p1 = &blocks.iter().find(|b| b.1 == 1).unwrap().2[0];
+
+    // Before commit, both pages are private (uncached) and omitted by `cached_page`.
+    assert_eq!(
+        fixture
+            .pool
+            .cached_page(QUEUE.0, PREFILL, p0.arena, p0.offset),
+        None
+    );
+
+    // Commit position 0 while owner 1 continues holding it (`refs == 2`: cache + owner 1).
+    assert_eq!(
+        fixture.commit(1, 0, 0xAB, Vec::new()),
+        Some(Completion::Committed)
+    );
+
+    assert_eq!(
+        fixture
+            .pool
+            .cached_page(QUEUE.0, PREFILL, p0.arena, p0.offset),
+        Some((key(0xAB), KV, false)),
+        "held published cached block must be visible to cached_page"
+    );
+    assert_eq!(
+        fixture
+            .pool
+            .cached_page(QUEUE.0, PREFILL, p1.arena, p1.offset),
+        None,
+        "uncommitted private page must still be omitted by cached_page"
+    );
+}
