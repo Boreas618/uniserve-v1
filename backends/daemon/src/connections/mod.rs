@@ -7,7 +7,7 @@
 //! take from a backlog from a `AcceptPermit`, serving a socket from an `Accepted`, handing bytes to the
 //! handler from a `Call`, starting a stream from a `Delivered` commit, writing bytes from a
 //! `SocketWrite` (whose progress the writer reports by consuming it), closing from a `Close`, and an
-//! exec's handover from a `Handover`. A response the machine refuses therefore has no effect.
+//! exec's handover from a `Checkpoint`. A response the machine refuses therefore has no effect.
 //! Protocol parsing (HTTP/1.1, OpenAI, SQL, Dynamo, OTLP, Prometheus) lives outside the daemon in
 //! wasm packages (`packages/*`); the daemon never parses HTTP or runs package code.
 //!
@@ -34,8 +34,8 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use hlse_core::Machine as _;
 use hlse_core::connections::{
-    AcceptPermit, Call, ConnId, ConnectionError, Connections, ConnectionsCheckpoint, Delivered,
-    Handover, Input, Launch, ListenerId, Output, SocketWrite,
+    AcceptPermit, Call, Checkpoint, ConnId, ConnectionError, Connections, ConnectionsCheckpoint,
+    Delivered, Input, Launch, ListenerId, Output, SocketWrite,
 };
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpStream, UnixStream};
@@ -336,13 +336,13 @@ impl Drop for AcceptStop {
 }
 
 /// The connections held for an exec's handover ([`ConnectionManager::checkpoint_in_place`]): every
-/// connection's reader and writer stopped, and the machine's [`Handover`]. A successful exec
+/// connection's reader and writer stopped, and the machine's [`Checkpoint`]. A successful exec
 /// replaces the process and drops nothing; dropping it means the exec did not happen, and gives
 /// the machine and the connections back to this image: the handover's `failed` report, readers
 /// and writers started again, and every unwritten byte handed to them again.
 pub(crate) struct FrozenConnections {
     manager: Arc<ConnectionManager>,
-    handover: Option<Handover>,
+    handover: Option<Checkpoint>,
     /// The writes the stopped writers had not written, per connection, while the machine holds no
     /// handover: given back to the restarted writers in order.
     unwritten: BTreeMap<ConnId, Vec<SocketWrite>>,
@@ -1038,7 +1038,7 @@ impl ConnectionManager {
     /// handover, hands them the writes the stopped writers had not written.
     fn give_back(
         self: &Arc<Self>,
-        handover: Option<Handover>,
+        handover: Option<Checkpoint>,
         unwritten: BTreeMap<ConnId, Vec<SocketWrite>>,
     ) {
         let mut state = service::lock(&self.state);

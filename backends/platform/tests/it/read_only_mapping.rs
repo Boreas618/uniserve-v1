@@ -753,7 +753,7 @@ fn checker_refuses_read_only_copy_child() {
 }
 
 /// Spawns [`checker_refuses_read_only_copy_child`] with `HLSE_DEVICE_LEDGER=1` to confirm the
-/// live device checker resolves a `DualMapping` `ReadOnly` sub-slice through `PermissionMap` and
+/// live device checker resolves a `DualMapping` `ReadOnly` sub-slice through `AddressSpace` and
 /// refuses platform-level writes with `Rule::ReadOnly` before any CUDA driver call.
 #[test]
 #[ignore = "[hw:gpu1] requires a CUDA device"]

@@ -22,7 +22,7 @@ use vstd::utf8::encode_utf8;
 use crate::fault::Fault;
 #[cfg(verus_keep_ghost)]
 use crate::ledger::model::reachable;
-use crate::ledger::{Generation, ObjectId};
+use crate::ledger::{Generation, ResourceId};
 
 mod calls;
 pub mod refinement;
@@ -319,7 +319,7 @@ struct PathEntry<I> {
     /// new calls are refused and the top implementation falls back as soon as `active == 0`.
     faulty: bool,
     /// Ghost ledger identity of this mount point (erased outside Verus).
-    point: Ghost<ObjectId>,
+    point: Ghost<ResourceId>,
     /// Ghost ledger implementation identifiers parallel to `stack` (bottom to top).
     impl_ids: Ghost<Seq<u64>>,
     /// Ghost ledger loan generations of the active calls at this mount point.
@@ -351,8 +351,8 @@ pub struct Registry<I> {
     table: Vec<InterfaceEntry<I>>,
     /// Sealed after `main` returns: further `register` calls are refused.
     sealed: bool,
-    /// Next monotonic ledger mount-point identity (`ObjectId`).
-    next_point: ObjectId,
+    /// Next monotonic ledger mount-point identity (`ResourceId`).
+    next_point: ResourceId,
     /// Next monotonic ledger loan generation given to each entered call.
     next_gen: Generation,
     /// Ghost counter for distinct implementation identifiers across registrations.
@@ -573,7 +573,7 @@ impl<I> Registry<I> {
     closed spec fn entry_mount_wf(
         e: PathEntry<I>,
         sealed: bool,
-        next_point: ObjectId,
+        next_point: ResourceId,
         next_gen: Generation,
     ) -> bool {
         &&& e.point@ < next_point
@@ -662,7 +662,7 @@ impl<I> Registry<I> {
     }
 
     /// Ghost ledger mount-point identity of `(interface, path)`.
-    pub closed spec fn spec_point(&self, interface: SpecPath, path: SpecPath) -> ObjectId {
+    pub closed spec fn spec_point(&self, interface: SpecPath, path: SpecPath) -> ResourceId {
         let ii = choose|i: int|
             0 <= i < self.table@.len() && self.table@[i].iface_bytes() =~= interface;
         let ps = self.table@[ii].paths@;

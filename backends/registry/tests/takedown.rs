@@ -200,7 +200,7 @@ fn twenty_reinstantiations_do_not_exhaust_store_limits() {
 /// and triggers `Fault::Aliased`, and `Objects::inherit` is atomic on an invalid caller handle.
 #[test]
 fn borrow_argument_aliases_write_and_inherit_is_atomic() {
-    use registry::{Access, Extent, Fault, Term, check_operator_arguments};
+    use registry::{Access, Extent, Fault, Lifetime, check_operator_arguments};
 
     let mut objects = Objects::empty();
     let caller = objects.instantiate().unwrap();
@@ -212,7 +212,7 @@ fn borrow_argument_aliases_write_and_inherit_is_atomic() {
             1_u64,
             Extent::whole(),
             Access::Write,
-            Term::Mount,
+            Lifetime::Mount,
         )
         .unwrap();
 

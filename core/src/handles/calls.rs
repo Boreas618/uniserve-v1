@@ -18,7 +18,7 @@ impl<T> Handles<T> {
             final(self).next == old(self).next,
             final(self).lent@ == old(self).lent@.drop_last(),
             old(self).view_map().dom().contains(old(self).lent@.last()),
-            old(self).view_map()[old(self).lent@.last()].term == Term::Call,
+            old(self).view_map()[old(self).lent@.last()].term == Lifetime::Call,
             final(self).view_map() =~= old(self).view_map().remove(old(self).lent@.last()),
             final(self).stale(old(self).lent@.last()),
             forall|h: Handle| old(self).stale(h) && spec_number(h) != spec_number(old(self).lent@.last())
@@ -69,14 +69,14 @@ impl<T> Handles<T> {
             final(self).spec_next() == old(self).spec_next(),
             // No handle lent for a call remains.
             forall|h: Handle| final(self).view_map().dom().contains(h) ==>
-                final(self).view_map()[h].term != Term::Call,
+                final(self).view_map()[h].term != Lifetime::Call,
             // Every handle lent for a call ended, and is recognised as stale.
             forall|h: Handle|
-                old(self).view_map().dom().contains(h) && old(self).view_map()[h].term == Term::Call ==>
+                old(self).view_map().dom().contains(h) && old(self).view_map()[h].term == Lifetime::Call ==>
                     !final(self).view_map().dom().contains(h) && final(self).stale(h),
             // Every handle of another term is preserved unchanged.
             forall|h: Handle|
-                old(self).view_map().dom().contains(h) && old(self).view_map()[h].term != Term::Call ==>
+                old(self).view_map().dom().contains(h) && old(self).view_map()[h].term != Lifetime::Call ==>
                     final(self).view_map().dom().contains(h)
                     && final(self).view_map()[h] == old(self).view_map()[h],
             // No new handle appeared.
@@ -102,7 +102,7 @@ impl<T> Handles<T> {
                     old(self).view_map().dom().contains(h)
                     && self.view_map()[h] == old(self).view_map()[h],
                 forall|h: Handle|
-                    old(self).view_map().dom().contains(h) && old(self).view_map()[h].term != Term::Call ==>
+                    old(self).view_map().dom().contains(h) && old(self).view_map()[h].term != Lifetime::Call ==>
                         #[trigger] self.view_map().dom().contains(h),
                 forall|h: Handle|
                     old(self).view_map().dom().contains(h) && !self.view_map().dom().contains(h) ==>
@@ -141,16 +141,16 @@ impl<T> Handles<T> {
             ended.lemma_same_abstraction(self);
             old(self).lemma_reachable_trans(&ended, self);
             assert forall|h: Handle| self.view_map().dom().contains(h) implies
-                self.view_map()[h].term != Term::Call
+                self.view_map()[h].term != Lifetime::Call
             by {
-                if self.view_map()[h].term == Term::Call {
+                if self.view_map()[h].term == Lifetime::Call {
                     assert(ended.lent@.contains(h));
                 }
             };
             assert(self.lent_wf());
             assert(self.loan_wf());
             assert forall|h: Handle|
-                old(self).view_map().dom().contains(h) && old(self).view_map()[h].term == Term::Call
+                old(self).view_map().dom().contains(h) && old(self).view_map()[h].term == Lifetime::Call
                     implies !self.view_map().dom().contains(h) && self.stale(h) by {
                 if self.view_map().dom().contains(h) {
                     assert(ended.view_map().dom().contains(h));
@@ -161,7 +161,7 @@ impl<T> Handles<T> {
                 assert(ended.stale(h));
             };
             assert forall|h: Handle|
-                old(self).view_map().dom().contains(h) && old(self).view_map()[h].term != Term::Call
+                old(self).view_map().dom().contains(h) && old(self).view_map()[h].term != Lifetime::Call
                     implies self.view_map().dom().contains(h)
                     && self.view_map()[h] == old(self).view_map()[h]
             by {
@@ -219,7 +219,7 @@ impl<T> Handles<T> {
             forall|h: Handle| #[trigger] old(self).view_map().dom().contains(h) ==> (
                 !final(self).view_map().dom().contains(h) <==> (
                     old(self).spec_depth() > 0
-                    && old(self).view_map()[h].term == Term::Call
+                    && old(self).view_map()[h].term == Lifetime::Call
                     && old(self).view_map()[h].frame == old(self).spec_depth()
                 )
             ),
@@ -258,7 +258,7 @@ impl<T> Handles<T> {
                 old(self).reachable(self),
                 forall|h: Handle| #[trigger] old(self).view_map().dom().contains(h)
                     && !self.view_map().dom().contains(h) ==>
-                        old(self).view_map()[h].term == Term::Call
+                        old(self).view_map()[h].term == Lifetime::Call
                         && old(self).view_map()[h].frame == depth
                         && self.stale(h)
                         && self.slots@[spec_number(h) - 1].is_none(),
@@ -271,7 +271,7 @@ impl<T> Handles<T> {
                 old(self).lemma_reachable_trans(&before, self);
                 assert forall|h: Handle| #[trigger] old(self).view_map().dom().contains(h)
                     && !self.view_map().dom().contains(h) implies
-                        old(self).view_map()[h].term == Term::Call
+                        old(self).view_map()[h].term == Lifetime::Call
                         && old(self).view_map()[h].frame == depth
                         && self.stale(h)
                         && self.slots@[spec_number(h) - 1].is_none()
@@ -310,12 +310,12 @@ impl<T> Handles<T> {
             assert forall|h: Handle| #[trigger] old(self).view_map().dom().contains(h) implies (
                 !self.view_map().dom().contains(h) <==> (
                     old(self).depth > 0
-                    && old(self).view_map()[h].term == Term::Call
+                    && old(self).view_map()[h].term == Lifetime::Call
                     && old(self).view_map()[h].frame == old(self).depth
                 )
             ) by {
-                if self.view_map().dom().contains(h) && old(self).view_map()[h].term == Term::Call {
-                    assert(self.view_map()[h].term == Term::Call);
+                if self.view_map().dom().contains(h) && old(self).view_map()[h].term == Lifetime::Call {
+                    assert(self.view_map()[h].term == Lifetime::Call);
                     assert(self.lent@.contains(h));
                     let k = choose|k: int| 0 <= k < self.lent@.len() && self.lent@[k] == h;
                     assert(m[self.lent@[k]].frame <= self.depth);

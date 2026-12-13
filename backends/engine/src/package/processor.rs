@@ -13,7 +13,9 @@ use hlse::processor::{
     Video, methods as processor_methods,
 };
 use hlse::request::Media as Record;
-use registry::{Access, Budget, Extent, Handle, Handles, HostObject, Module, ObjectEntry, Term};
+use registry::{
+    Access, Budget, Extent, Handle, Handles, HostObject, Lifetime, Module, ObjectEntry,
+};
 use registry::{Registry, decode_borrowed, reply};
 use serde::{Deserialize, Serialize};
 use service::lock;
@@ -680,7 +682,7 @@ fn lend_checkpoint(registry: &mut Registry, architecture: &str) -> Result<Handle
             (),
             Extent::whole(),
             Access::Read,
-            Term::Call,
+            Lifetime::Call,
         )
         .map_err(|fault| format!("lending the processor of {architecture} its checkpoint: {fault}"))
 }

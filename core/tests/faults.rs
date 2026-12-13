@@ -22,7 +22,7 @@ use hlse_core::device_storage::{
 use hlse_core::executor::{Rank, Sequencer, Watermark, merge};
 use hlse_core::fault::{GroupId, RequestId};
 use hlse_core::handles::{Access, Extent, Handles};
-use hlse_core::ledger::Term;
+use hlse_core::ledger::Lifetime;
 use hlse_core::registry::{Binding, Registry};
 use hlse_core::requests::{Input as ReqInput, Requests, Stop};
 use hlse_core::scheduler::{Answer, Budget, Input as SchedInput, Output as SchedOutput, Scheduler};
@@ -189,11 +189,11 @@ fn handle_boundary_blocks_readonly_wrong_interface_alias_and_dangling() {
             .unwrap()
     };
 
-    let weight = lend("Tensor", "w_qkv", Access::Read, Term::Mount);
-    let past_kv = lend("Tensor", "past_kv", Access::Read, Term::Call);
-    let present_kv = lend("Tensor", "present_kv", Access::Write, Term::Call);
-    let queue = lend("Queue", "sched_queue", Access::Read, Term::Call);
-    let rope = lend("Tensor", "rope_cos_sin", Access::Write, Term::Mount);
+    let weight = lend("Tensor", "w_qkv", Access::Read, Lifetime::Mount);
+    let past_kv = lend("Tensor", "past_kv", Access::Read, Lifetime::Call);
+    let present_kv = lend("Tensor", "present_kv", Access::Write, Lifetime::Call);
+    let queue = lend("Queue", "sched_queue", Access::Read, Lifetime::Call);
+    let rope = lend("Tensor", "rope_cos_sin", Access::Write, Lifetime::Mount);
 
     // Writing a weight or past KV is refused at the handle boundary.
     assert_eq!(

@@ -52,10 +52,10 @@
 //! ([`AcceptPermit`]), serving an accepted socket ([`Accepted`]), a dial ([`Dial`]) and serving the
 //! socket it established ([`Established`]), handing bytes to a handler
 //! ([`Call`]), acting on committed request bytes ([`Delivered`]), writing bytes ([`SocketWrite`]),
-//! closing ([`Close`]) and handing the machine to the next image ([`Handover`]). Every input that
+//! closing ([`Close`]) and handing the machine to the next image ([`Checkpoint`]). Every input that
 //! answers one is made by consuming it ([`AcceptPermit::accepted`], [`Dial::established`],
 //! [`Dial::failed`], [`Call::commit`], [`SocketWrite::wrote`],
-//! [`Handover::failed`], ...), so the OS backend cannot act on a commit the machine refused,
+//! [`Checkpoint::failed`], ...), so the OS backend cannot act on a commit the machine refused,
 //! report a write it was not handed, or report one twice. The machine still checks each response
 //! (a recorded trace may replay one out of order) and refuses, counts
 //! ([`Connections::refusals`]) and ignores what answers nothing it asked for.
@@ -321,7 +321,7 @@ pub enum ConnectionError {
 /// An input that answers an output is made only by consuming that output: a take's settlement by
 /// [`AcceptPermit::accepted`] or [`AcceptPermit::untaken`], a handler call's result by [`Call::need_more`] or
 /// [`Call::commit`], a socket write's progress by [`SocketWrite::wrote`] or [`SocketWrite::failed`], a failed
-/// exec by [`Handover::failed`], and the next image's adoption by [`CheckpointRestored::finished`]. The
+/// exec by [`Checkpoint::failed`], and the next image's adoption by [`CheckpointRestored::finished`]. The
 /// other inputs are what the OS backend and the engine observe (bytes read, a peer that closed,
 /// response bytes a handler returned, an engine that was lost or attached) and what the daemon
 /// asks (a take, an accept call, an exec), each checked against the machine's state.
@@ -387,15 +387,15 @@ pub enum Input {
     Close {
         connection: ConnId,
     },
-    /// Daemon begins in-place `exec` handover (`DaemonExecStart`): answered by a [`Handover`].
+    /// Daemon begins in-place `exec` handover (`DaemonExecStart`): answered by a [`Checkpoint`].
     DaemonExecStart,
     /// New daemon image finishes adopting preserved descriptors and buffers (`DaemonExecFinish`),
     /// from [`CheckpointRestored::finished`].
     DaemonExecFinish(CheckpointRestored),
     /// An exec whose handover began did not replace this image, which goes on with the machine
-    /// it handed over (`DaemonExecCancel`), from [`Handover::failed`]; its intake stays stopped
+    /// it handed over (`DaemonExecCancel`), from [`Checkpoint::failed`]; its intake stays stopped
     /// until `ResumeIntake`.
-    DaemonExecCancel(Handover),
+    DaemonExecCancel(Checkpoint),
     /// Engine process crashed or disconnected (`LoseEngine`).
     LoseEngine,
     /// Replacement engine process attached (`RestartEngine`).
@@ -451,7 +451,7 @@ pub struct WriteFailed {
 /// connection only under a [`AcceptPermit`], serves a socket only for an [`Accepted`] connection,
 /// dials only for a [`Dial`], serves a dialed socket only for an [`Established`] connection, hands bytes to a handler only from a [`Call`], acts on consumed
 /// request bytes only for a [`Delivered`] commit, writes bytes only from a [`SocketWrite`], closes only
-/// for a [`Close`], and hands the machine to a next image only under a [`Handover`]. Records
+/// for a [`Close`], and hands the machine to a next image only under a [`Checkpoint`]. Records
 /// (`Flushed`, `ExecFinished`, `ExecCancelled`, `EngineLost`, `EngineRestarted`, `Fault`) permit
 /// nothing.
 #[must_use]
@@ -481,7 +481,7 @@ pub enum Output {
     /// Asks the OS backend to close a connection.
     Close(Close),
     /// Daemon entered `exec` handover: the machine may be handed to the next image.
-    Handover(Handover),
+    Handover(Checkpoint),
     /// Daemon completed `exec` handover.
     ExecFinished {
         exec_count: u64,
@@ -575,7 +575,7 @@ pub struct Close {
 /// The machine held for an exec's handover; reporting the exec's failure consumes it.
 #[must_use]
 #[derive(Debug, PartialEq, Eq)]
-pub struct Handover {
+pub struct Checkpoint {
     exec_count: u64,
 }
 
@@ -662,7 +662,7 @@ impl CheckpointRestored {
     }
 }
 
-impl Handover {
+impl Checkpoint {
     pub closed spec fn spec_exec_count(&self) -> u64 {
         self.exec_count
     }
@@ -722,7 +722,7 @@ impl Output {
     }
 
     pub closed spec fn spec_handover(exec_count: u64) -> Output {
-        Output::Handover(Handover { exec_count })
+        Output::Handover(Checkpoint { exec_count })
     }
 }
 
@@ -1768,7 +1768,7 @@ impl Close {
     }
 }
 
-impl Handover {
+impl Checkpoint {
     /// The exec this handover is of, counted from the deployment's first image.
     pub fn exec_count(&self) -> u64 {
         self.exec_count

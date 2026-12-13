@@ -21,7 +21,7 @@ fn open(machine: &mut Connections, listener: ListenerId, connection: ConnId) {
 }
 
 /// The handover of an exec, held once the intake stopped.
-fn hand_over(machine: &mut Connections) -> Handover {
+fn hand_over(machine: &mut Connections) -> Checkpoint {
     machine.take(Input::StopIntake);
     machine.take(Input::DaemonExecStart);
     let Output::Handover(handover) = only(machine) else {
@@ -1197,7 +1197,7 @@ fn daemon_exec_rejects_in_flight_accept_and_blocks_accept_while_execing() {
 
     machine.take(Input::DaemonExecStart);
     let Output::Handover(handover) = only(&mut machine) else {
-        panic!("expected Handover");
+        panic!("expected Checkpoint");
     };
     assert!(machine.execing());
     assert_eq!(machine.peek_off(7), 0);

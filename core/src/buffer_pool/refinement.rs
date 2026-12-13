@@ -7,33 +7,33 @@
 //! `spec_view`, and without adding any inputs to [`crate::ledger::model`]:
 //!
 //! - **Resources & region quotas**: each live physical unit `(region, u)` held by a live block's
-//!   runs is one [`ObjectType::Page`] resource (`unit_id(region, u)`) drawn from its region's
+//!   runs is one [`ResourceKind::Page`] resource (`unit_id(region, u)`) drawn from its region's
 //!   quota (`region as QuotaId`, `amount = 1`). Free and outside region units are absent from
 //!   `m.resources`; every non-free member unit of every region is drawn from its region quota.
-//! - **Whole loans (`Access::Whole`, `Term::Completion`)**: private owner blocks (`Held::Private`
+//! - **Whole loans (`PermissionMode::Whole`, `Lifetime::Completion`)**: private owner blocks (`Held::Private`
 //!   and `Owner::slot`), dedicated private/slot copy write targets (`cw == 1` or `sw == 1`), and
 //!   detached private blocks awaiting `Deferred::Commit` (with no cache/import entry, shared pin,
 //!   host hold, cross-host borrow, non-commit deferred work, non-write copy, or placement) are
-//!   lent whole to their unique writer/owner under [`Term::Completion`].
-//! - **Shared loans (`Access::Share`)**: cached, imported-dedup, multi-holder, deferred-release,
+//!   lent whole to their unique writer/owner under [`Lifetime::Completion`].
+//! - **Shared loans (`PermissionMode::Share`)**: cached, imported-dedup, multi-holder, deferred-release,
 //!   deferred-replicate, read/fill/put copy, host-held, and cross-host borrowed blocks are
 //!   published (`Carrier::Frac(WHOLE, Value::Named(u))`) and lend one unit share per active holder:
 //!   - Local owners, deferred work groups waiting on device batch completion (`Deferred::Release`,
 //!     `Deferred::Commit`, `Deferred::Replicate`), KV-program host holds (`store.holds`), in-flight
 //!     copy tasks (`workload.copies`), and arena placements (`paging.placing`) hold
-//!     [`Term::Completion`] shares.
+//!     [`Lifetime::Completion`] shares.
 //!   - Cross-host borrows in `handoffs.borrows` — both active (`peer < REVOKING`) and revoking
-//!     (`peer >= REVOKING`) — hold [`Term::CrossHost`] shares under `Holder::Remote(borrow_peer(peer))`.
+//!     (`peer >= REVOKING`) — hold [`Lifetime::CrossHost`] shares under `Holder::Remote(borrow_peer(peer))`.
 //!     Disconnecting a borrower (`Input::BorrowerGone`) moves its key from `peer` to
 //!     `peer + REVOKING`, preserving the normalized `CrossHostBorrow` share key so no cross-host
 //!     loan ends without fencing evidence; only normal return (`Input::ReleaseBorrows` ->
 //!     `Step::Return`) or completed revocation (`Input::Revoked` -> `Step::End { status: None }`)
-//!     ends the `Term::CrossHost` loan permanently.
+//!     ends the `Lifetime::CrossHost` loan permanently.
 //!
 //! The proof is structured in two layers so Verus verifies every transition at default `rlimit`:
 //! 1. **Layer 1 (`UnitSlot` map -> `ledger::model::View`)**: characterizes the ledger view,
 //!    proves `slots_inv ==> model::inv`, proves all nine atomic ledger steps (including
-//!    `Term::CrossHost` lending, return, and `Step::End { status: None }` revocation), and
+//!    `Lifetime::CrossHost` lending, return, and `Step::End { status: None }` revocation), and
 //!    composes them into a general multi-unit transition theorem ([`lemma_slots_transition`]).
 //! 2. **Layer 2 (Concrete `BufferPool` + `PoolLedger` -> `UnitSlot` map)**: projects concrete
 //!    `BufferPool` state into per-unit permission shapes, proves `safe_inv ==> ledger::model::inv`,
@@ -221,25 +221,25 @@ proof fn lemma_set_union_len_le<A>(a: Set<A>, b: Set<A>)
 pub const REGION_QUOTA_BOUND: QuotaId = 256;
 
 /// Upper bound of encoded physical unit object ids (`256 * 2^32`).
-pub const UNIT_ID_BOUND: ObjectId = 256u64 << 32u64;
+pub const UNIT_ID_BOUND: ResourceId = 256u64 << 32u64;
 
 /// Set of all per-region quotas (`0 .. 256`).
 pub open spec fn all_region_quotas() -> Set<QuotaId> {
     Set::<QuotaId>::range(0, REGION_QUOTA_BOUND)
 }
 
-/// Encodes physical unit `(region, unit)` injectively into a ledger [`ObjectId`].
-pub open spec fn unit_id(region: u8, unit: u32) -> ObjectId {
+/// Encodes physical unit `(region, unit)` injectively into a ledger [`ResourceId`].
+pub open spec fn unit_id(region: u8, unit: u32) -> ResourceId {
     ((region as u64) << 32u64) | (unit as u64)
 }
 
-/// Recovers the region index encoded in a physical unit [`ObjectId`].
-pub open spec fn unit_region(obj: ObjectId) -> u8 {
+/// Recovers the region index encoded in a physical unit [`ResourceId`].
+pub open spec fn unit_region(obj: ResourceId) -> u8 {
     (obj >> 32u64) as u8
 }
 
-/// Recovers the unit index encoded in a physical unit [`ObjectId`].
-pub open spec fn unit_index(obj: ObjectId) -> u32 {
+/// Recovers the unit index encoded in a physical unit [`ResourceId`].
+pub open spec fn unit_index(obj: ResourceId) -> u32 {
     (obj & 0xFFFF_FFFFu64) as u32
 }
 
@@ -278,7 +278,7 @@ pub proof fn lemma_unit_id_injective(r1: u8, u1: u32, r2: u8, u2: u32)
 
 /// Strips the [`REVOKING`] bit from a borrow key's peer id so an active borrow (`peer < REVOKING`)
 /// and its in-flight revocation (`peer + REVOKING`) identify the same remote host and keep the
-/// same [`Term::CrossHost`] share across [`Input::BorrowerGone`].
+/// same [`Lifetime::CrossHost`] share across [`Input::BorrowerGone`].
 pub open spec fn borrow_peer(peer: u64) -> u64 {
     if peer >= REVOKING {
         (peer - REVOKING) as u64
@@ -416,8 +416,8 @@ pub proof fn lemma_holder_kinds_disjoint(
             v5 == (5u64 << 61u64) | (p5 & 0x1FFF_FFFF_FFFF_FFFFu64);
 }
 
-/// Collision-free concrete principal identity for an exclusively lent block (`Access::Whole`,
-/// `Term::Completion`). Storing the full un-truncated principal key inside [`UnitState::Exclusive`]
+/// Collision-free concrete principal identity for an exclusively lent block (`PermissionMode::Whole`,
+/// `Lifetime::Completion`). Storing the full un-truncated principal key inside [`UnitState::Exclusive`]
 /// and [`UnitShapeKind::Exclusive`] ensures that transferring an exclusive block between any two
 /// distinct principals — even within the same class or with matching low bits — always ends the
 /// previous loan and allocates a strictly fresh generation.
@@ -472,12 +472,12 @@ pub open spec fn share_holder(k: ShareKey) -> Holder {
     }
 }
 
-/// Ledger [`Term`] corresponding to share key `k`: [`Term::CrossHost`] for remote borrows and
-/// revocations, [`Term::Completion`] for all local holders and deferred device completions.
-pub open spec fn share_term(k: ShareKey) -> Term {
+/// Ledger [`Lifetime`] corresponding to share key `k`: [`Lifetime::CrossHost`] for remote borrows and
+/// revocations, [`Lifetime::Completion`] for all local holders and deferred device completions.
+pub open spec fn share_term(k: ShareKey) -> Lifetime {
     match k {
-        ShareKey::CrossHostBorrow(_, _, _) => Term::CrossHost,
-        _ => Term::Completion,
+        ShareKey::CrossHostBorrow(_, _, _) => Lifetime::CrossHost,
+        _ => Lifetime::Completion,
     }
 }
 
@@ -485,9 +485,9 @@ pub open spec fn share_term(k: ShareKey) -> Term {
 pub ghost enum UnitState {
     /// Held whole by the core with nothing lent (`content = Excl(content)`, `lent = Unit`).
     Idle { content: Value },
-    /// Lent whole (`Access::Whole`, `Term::Completion`) to `owner` under loan generation `loan`.
+    /// Lent whole (`PermissionMode::Whole`, `Lifetime::Completion`) to `owner` under loan generation `loan`.
     Exclusive { owner: ExclusiveKey, loan: Generation, content: Value },
-    /// Published read-only (`Frac(WHOLE, Named(u))`), with one `Access::Share` loan per key in
+    /// Published read-only (`Frac(WHOLE, Named(u))`), with one `PermissionMode::Share` loan per key in
     /// `shares` (using `share_holder(k)` and `share_term(k)`).
     Shared { shares: Map<ShareKey, Generation> },
 }
@@ -502,9 +502,9 @@ pub ghost struct UnitSlot {
 pub ghost enum UnitShapeKind {
     /// Held whole by the core with nothing lent.
     Idle,
-    /// Lent whole (`Access::Whole`, `Term::Completion`) to concrete principal `owner`.
+    /// Lent whole (`PermissionMode::Whole`, `Lifetime::Completion`) to concrete principal `owner`.
     Exclusive(ExclusiveKey),
-    /// Published read-only with one `Access::Share` loan per key in `shares`.
+    /// Published read-only with one `PermissionMode::Share` loan per key in `shares`.
     Shared(Set<ShareKey>),
 }
 
@@ -527,11 +527,11 @@ pub open spec fn matches_shape(slot: UnitSlot, shape: UnitShape) -> bool {
 
 /// Whether every unit in `slots` matches `shapes` and their domains coincide.
 pub open spec fn matches_all(
-    slots: Map<ObjectId, UnitSlot>,
-    shapes: Map<ObjectId, UnitShape>,
+    slots: Map<ResourceId, UnitSlot>,
+    shapes: Map<ResourceId, UnitShape>,
 ) -> bool {
     &&& slots.dom() == shapes.dom()
-    &&& forall|u: ObjectId| #[trigger] slots.contains_key(u) ==> matches_shape(slots[u], shapes[u])
+    &&& forall|u: ResourceId| #[trigger] slots.contains_key(u) ==> matches_shape(slots[u], shapes[u])
 }
 
 /// Whether `slot` currently holds a live loan of generation `g`.
@@ -545,8 +545,8 @@ pub open spec fn slot_has_loan(slot: UnitSlot, g: Generation) -> bool {
 }
 
 /// The unit whose live loans include generation `g`.
-pub open spec fn loan_owner(slots: Map<ObjectId, UnitSlot>, g: Generation) -> ObjectId {
-    choose|u: ObjectId| #[trigger] slots.contains_key(u) && slot_has_loan(slots[u], g)
+pub open spec fn loan_owner(slots: Map<ResourceId, UnitSlot>, g: Generation) -> ResourceId {
+    choose|u: ResourceId| #[trigger] slots.contains_key(u) && slot_has_loan(slots[u], g)
 }
 
 /// The share key whose share loan on a `Shared` slot has generation `g`.
@@ -563,26 +563,26 @@ pub open spec fn loan_holder(slot: UnitSlot, g: Generation) -> Holder {
     }
 }
 
-/// Term of live loan `g` on `slot`.
-pub open spec fn loan_term(slot: UnitSlot, g: Generation) -> Term {
+/// Lifetime of live loan `g` on `slot`.
+pub open spec fn loan_term(slot: UnitSlot, g: Generation) -> Lifetime {
     match slot.state {
-        UnitState::Exclusive { .. } => Term::Completion,
+        UnitState::Exclusive { .. } => Lifetime::Completion,
         UnitState::Shared { shares } => share_term(loan_share_key(shares, g)),
-        UnitState::Idle { .. } => Term::Completion,
+        UnitState::Idle { .. } => Lifetime::Completion,
     }
 }
 
-/// Access mode of live loans on `slot`.
-pub open spec fn loan_access(slot: UnitSlot) -> Access {
+/// PermissionMode mode of live loans on `slot`.
+pub open spec fn loan_access(slot: UnitSlot) -> PermissionMode {
     match slot.state {
-        UnitState::Exclusive { .. } => Access::Whole,
-        UnitState::Shared { .. } => Access::Share,
-        UnitState::Idle { .. } => Access::Whole,
+        UnitState::Exclusive { .. } => PermissionMode::Whole,
+        UnitState::Shared { .. } => PermissionMode::Share,
+        UnitState::Idle { .. } => PermissionMode::Whole,
     }
 }
 
-/// Fragment element of live loans on unit `u` with `slot`.
-pub open spec fn loan_element(u: ObjectId, slot: UnitSlot) -> Carrier<Value> {
+/// Permission element of live loans on unit `u` with `slot`.
+pub open spec fn loan_element(u: ResourceId, slot: UnitSlot) -> Carrier<Value> {
     match slot.state {
         UnitState::Exclusive { content, .. } => Carrier::Excl(content),
         UnitState::Shared { .. } => Carrier::Frac(1, Value::Named(u)),
@@ -591,7 +591,7 @@ pub open spec fn loan_element(u: ObjectId, slot: UnitSlot) -> Carrier<Value> {
 }
 
 /// Authoritative ledger record of physical unit `u` with `slot`.
-pub open spec fn slot_record(u: ObjectId, slot: UnitSlot) -> Auth {
+pub open spec fn slot_record(u: ResourceId, slot: UnitSlot) -> ResourceEntry {
     let (content, lent) = match slot.state {
         UnitState::Idle { content } => (Carrier::Excl(content), Carrier::Unit),
         UnitState::Exclusive { content, .. } => (Carrier::Excl(content), Carrier::Excl(content)),
@@ -604,8 +604,8 @@ pub open spec fn slot_record(u: ObjectId, slot: UnitSlot) -> Auth {
             },
         ),
     };
-    Auth {
-        kind: ObjectType::Page,
+    ResourceEntry {
+        kind: ResourceKind::Page,
         quota: slot.region as QuotaId,
         amount: 1,
         content,
@@ -618,12 +618,12 @@ pub open spec fn slot_record(u: ObjectId, slot: UnitSlot) -> Auth {
 }
 
 /// Units drawn from region quota `q`.
-pub open spec fn slots_at(slots: Map<ObjectId, UnitSlot>, q: QuotaId) -> Set<ObjectId> {
-    slots.dom().filter(|u: ObjectId| (slots[u].region as QuotaId) == q)
+pub open spec fn slots_at(slots: Map<ResourceId, UnitSlot>, q: QuotaId) -> Set<ResourceId> {
+    slots.dom().filter(|u: ResourceId| (slots[u].region as QuotaId) == q)
 }
 
 /// Whether an `Idle` or `Exclusive` content value belongs to unit `u`.
-pub open spec fn slot_content_ok(u: ObjectId, content: Value) -> bool {
+pub open spec fn slot_content_ok(u: ResourceId, content: Value) -> bool {
     content == Value::Undefined || content == Value::Written || content == Value::Named(u)
 }
 
@@ -639,9 +639,9 @@ pub open spec fn slot_content(st: UnitState) -> Value {
 /// Layer-1 invariant on `(slots, next)`: bounded unit count, all live generations `< next`,
 /// valid per-unit content, and pairwise-distinct generations within each shared slot and across
 /// distinct units.
-pub open spec fn slots_inv(slots: Map<ObjectId, UnitSlot>, next: Generation) -> bool {
+pub open spec fn slots_inv(slots: Map<ResourceId, UnitSlot>, next: Generation) -> bool {
     &&& slots.dom().len() <= u64::MAX
-    &&& forall|u: ObjectId| #[trigger] slots.contains_key(u) ==> match slots[u].state {
+    &&& forall|u: ResourceId| #[trigger] slots.contains_key(u) ==> match slots[u].state {
         UnitState::Idle { content } => slot_content_ok(u, content),
         UnitState::Exclusive { loan, content, .. } => loan < next && slot_content_ok(u, content),
         UnitState::Shared { shares } => {
@@ -653,7 +653,7 @@ pub open spec fn slots_inv(slots: Map<ObjectId, UnitSlot>, next: Generation) -> 
                     ==> shares[k1] != shares[k2]
         }
     }
-    &&& forall|u1: ObjectId, u2: ObjectId, g: Generation|
+    &&& forall|u1: ResourceId, u2: ResourceId, g: Generation|
         #[trigger] slots.contains_key(u1) && #[trigger] slots.contains_key(u2)
         && u1 != u2
         && #[trigger] slot_has_loan(slots[u1], g)
@@ -661,21 +661,21 @@ pub open spec fn slots_inv(slots: Map<ObjectId, UnitSlot>, next: Generation) -> 
 }
 
 /// Ledger [`View`] induced by `(slots, next)`.
-pub open spec fn abstraction_of(slots: Map<ObjectId, UnitSlot>, next: Generation) -> View {
+pub open spec fn abstraction_of(slots: Map<ResourceId, UnitSlot>, next: Generation) -> View {
     let loans_dom = Set::<Generation>::range(0, next).filter(
-        |g: Generation| exists|u: ObjectId| #[trigger] slots.contains_key(u) && slot_has_loan(slots[u], g),
+        |g: Generation| exists|u: ResourceId| #[trigger] slots.contains_key(u) && slot_has_loan(slots[u], g),
     );
     let frags_dom = loans_dom.map_by(
         |g: Generation| (g, loan_owner(slots, g)),
-        |k: (Generation, ObjectId)| k.0,
+        |k: (Generation, ResourceId)| k.0,
     );
     View {
-        resources: Map::new(slots.dom(), |u: ObjectId| slot_record(u, slots[u])),
+        resources: Map::new(slots.dom(), |u: ResourceId| slot_record(u, slots[u])),
         fragments: Map::new(
             frags_dom,
-            |k: (Generation, ObjectId)| {
+            |k: (Generation, ResourceId)| {
                 let sl = slots[k.1];
-                Fragment {
+                Permission {
                     resource: k.1,
                     access: loan_access(sl),
                     element: loan_element(k.1, sl),
@@ -711,9 +711,9 @@ pub open spec fn abstraction_of(slots: Map<ObjectId, UnitSlot>, next: Generation
 
 /// Uniqueness of [`loan_owner`].
 proof fn lemma_loan_owner(
-    slots: Map<ObjectId, UnitSlot>,
+    slots: Map<ResourceId, UnitSlot>,
     next: Generation,
-    u: ObjectId,
+    u: ResourceId,
     g: Generation,
 )
     requires
@@ -741,9 +741,9 @@ proof fn lemma_loan_owner(
 
 /// Uniqueness of [`loan_share_key`].
 proof fn lemma_loan_share_key(
-    slots: Map<ObjectId, UnitSlot>,
+    slots: Map<ResourceId, UnitSlot>,
     next: Generation,
-    u: ObjectId,
+    u: ResourceId,
     k: ShareKey,
 )
     requires
@@ -775,20 +775,20 @@ proof fn lemma_loan_share_key(
 }
 
 /// Characterizes all maps of [`abstraction_of`] under [`slots_inv`].
-proof fn lemma_abstraction_of_facts(slots: Map<ObjectId, UnitSlot>, next: Generation)
+proof fn lemma_abstraction_of_facts(slots: Map<ResourceId, UnitSlot>, next: Generation)
     requires
         slots_inv(slots, next),
     ensures
         ({
             let m = abstraction_of(slots, next);
             &&& m.resources.dom() == slots.dom()
-            &&& forall|u: ObjectId| #[trigger] slots.contains_key(u) ==>
+            &&& forall|u: ResourceId| #[trigger] slots.contains_key(u) ==>
                 m.resources[u] == slot_record(u, slots[u])
             &&& forall|g: Generation| #[trigger] m.loans.contains_key(g) <==>
-                exists|u: ObjectId| #[trigger] slots.contains_key(u) && slot_has_loan(slots[u], g)
-            &&& forall|k: (Generation, ObjectId)| #[trigger] m.fragments.contains_key(k) <==> (
+                exists|u: ResourceId| #[trigger] slots.contains_key(u) && slot_has_loan(slots[u], g)
+            &&& forall|k: (Generation, ResourceId)| #[trigger] m.fragments.contains_key(k) <==> (
                 slots.contains_key(k.1) && slot_has_loan(slots[k.1], k.0))
-            &&& forall|u: ObjectId, g: Generation|
+            &&& forall|u: ResourceId, g: Generation|
                 #[trigger] slots.contains_key(u) && #[trigger] slot_has_loan(slots[u], g) ==> {
                     &&& m.loans.contains_key(g)
                     &&& m.fragments.contains_key((g, u))
@@ -798,7 +798,7 @@ proof fn lemma_abstraction_of_facts(slots: Map<ObjectId, UnitSlot>, next: Genera
                         resources: seq![u],
                         mount: None,
                     }
-                    &&& m.fragments[(g, u)] == Fragment {
+                    &&& m.fragments[(g, u)] == Permission {
                         resource: u,
                         access: loan_access(slots[u]),
                         element: loan_element(u, slots[u]),
@@ -813,7 +813,7 @@ proof fn lemma_abstraction_of_facts(slots: Map<ObjectId, UnitSlot>, next: Genera
                     limit: u64::MAX,
                     drawn: slots_at(slots, q).len() as u64,
                 }
-            &&& m.covered == Map::<(ObjectId, u64), u64>::empty()
+            &&& m.covered == Map::<(ResourceId, u64), u64>::empty()
             &&& m.next == next
         }),
 {
@@ -822,19 +822,19 @@ proof fn lemma_abstraction_of_facts(slots: Map<ObjectId, UnitSlot>, next: Genera
 
     let m = abstraction_of(slots, next);
     let loans_dom = Set::<Generation>::range(0, next).filter(
-        |g: Generation| exists|u: ObjectId| #[trigger] slots.contains_key(u) && slot_has_loan(slots[u], g),
+        |g: Generation| exists|u: ResourceId| #[trigger] slots.contains_key(u) && slot_has_loan(slots[u], g),
     );
     assert forall|g: Generation| #[trigger] m.loans.contains_key(g) <==>
-        exists|u: ObjectId| #[trigger] slots.contains_key(u) && slot_has_loan(slots[u], g)
+        exists|u: ResourceId| #[trigger] slots.contains_key(u) && slot_has_loan(slots[u], g)
     by {
-        if exists|u: ObjectId| #[trigger] slots.contains_key(u) && slot_has_loan(slots[u], g) {
-            let u = choose|u: ObjectId| #[trigger] slots.contains_key(u) && slot_has_loan(slots[u], g);
+        if exists|u: ResourceId| #[trigger] slots.contains_key(u) && slot_has_loan(slots[u], g) {
+            let u = choose|u: ResourceId| #[trigger] slots.contains_key(u) && slot_has_loan(slots[u], g);
             lemma_loan_owner(slots, next, u, g);
             assert(Set::<Generation>::range(0, next).contains(g));
             assert(loans_dom.contains(g));
         }
     }
-    assert forall|k: (Generation, ObjectId)| #[trigger] m.fragments.contains_key(k) <==> (
+    assert forall|k: (Generation, ResourceId)| #[trigger] m.fragments.contains_key(k) <==> (
         slots.contains_key(k.1) && slot_has_loan(slots[k.1], k.0))
     by {
         if m.fragments.contains_key(k) {
@@ -849,7 +849,7 @@ proof fn lemma_abstraction_of_facts(slots: Map<ObjectId, UnitSlot>, next: Genera
             assert(loan_owner(slots, k.0) == k.1);
         }
     }
-    assert forall|u: ObjectId, g: Generation|
+    assert forall|u: ResourceId, g: Generation|
         #[trigger] slots.contains_key(u) && #[trigger] slot_has_loan(slots[u], g)
     implies {
         &&& m.loans.contains_key(g)
@@ -860,7 +860,7 @@ proof fn lemma_abstraction_of_facts(slots: Map<ObjectId, UnitSlot>, next: Genera
             resources: seq![u],
             mount: None,
         }
-        &&& m.fragments[(g, u)] == Fragment {
+        &&& m.fragments[(g, u)] == Permission {
             resource: u,
             access: loan_access(slots[u]),
             element: loan_element(u, slots[u]),
@@ -874,34 +874,34 @@ proof fn lemma_abstraction_of_facts(slots: Map<ObjectId, UnitSlot>, next: Genera
 }
 
 /// Combining `dom.len()` unit draws gives `drawn_element(dom.len() as u64)`.
-proof fn lemma_unit_draws(dom: Set<ObjectId>)
+proof fn lemma_unit_draws(dom: Set<ResourceId>)
     requires
         dom.len() <= u64::MAX,
     ensures
-        big_op(Map::new(dom, |_u: ObjectId| Carrier::<()>::Frac(1, ())))
+        big_op(Map::new(dom, |_u: ResourceId| Carrier::<()>::Frac(1, ())))
             == drawn_element(dom.len() as u64),
     decreases dom.len(),
 {
-    let parts = Map::new(dom, |_u: ObjectId| Carrier::<()>::Frac(1, ()));
+    let parts = Map::new(dom, |_u: ResourceId| Carrier::<()>::Frac(1, ()));
     if dom.is_empty() {
-        assert(parts =~= Map::<ObjectId, Carrier<()>>::empty());
-        lemma_combine_empty::<ObjectId, Carrier<()>>();
+        assert(parts =~= Map::<ResourceId, Carrier<()>>::empty());
+        lemma_combine_empty::<ResourceId, Carrier<()>>();
     } else {
         let u0 = dom.choose();
         let rest = dom.remove(u0);
         lemma_unit_draws(rest);
-        let rest_parts = Map::new(rest, |_u: ObjectId| Carrier::<()>::Frac(1, ()));
+        let rest_parts = Map::new(rest, |_u: ResourceId| Carrier::<()>::Frac(1, ()));
         assert(parts =~= rest_parts.insert(u0, Carrier::<()>::Frac(1, ())));
         lemma_combine_insert(rest_parts, u0, Carrier::<()>::Frac(1, ()));
     }
 }
 
 /// Combining `dom.len()` unit shares of `Named(u)` gives `Frac(dom.len(), Named(u))` (or `Unit`).
-proof fn lemma_unit_shares(dom: Set<(Generation, ObjectId)>, u: ObjectId)
+proof fn lemma_unit_shares(dom: Set<(Generation, ResourceId)>, u: ResourceId)
     requires
         dom.len() <= WHOLE,
     ensures
-        big_op(Map::new(dom, |_k: (Generation, ObjectId)| Carrier::Frac(1, Value::Named(u))))
+        big_op(Map::new(dom, |_k: (Generation, ResourceId)| Carrier::Frac(1, Value::Named(u))))
             == if dom.len() == 0 {
                 Carrier::Unit
             } else {
@@ -909,15 +909,15 @@ proof fn lemma_unit_shares(dom: Set<(Generation, ObjectId)>, u: ObjectId)
             },
     decreases dom.len(),
 {
-    let parts = Map::new(dom, |_k: (Generation, ObjectId)| Carrier::Frac(1, Value::Named(u)));
+    let parts = Map::new(dom, |_k: (Generation, ResourceId)| Carrier::Frac(1, Value::Named(u)));
     if dom.is_empty() {
-        assert(parts =~= Map::<(Generation, ObjectId), Carrier<Value>>::empty());
-        lemma_combine_empty::<(Generation, ObjectId), Carrier<Value>>();
+        assert(parts =~= Map::<(Generation, ResourceId), Carrier<Value>>::empty());
+        lemma_combine_empty::<(Generation, ResourceId), Carrier<Value>>();
     } else {
         let k0 = dom.choose();
         let rest = dom.remove(k0);
         lemma_unit_shares(rest, u);
-        let rest_parts = Map::new(rest, |_k: (Generation, ObjectId)| Carrier::Frac(1, Value::Named(u)));
+        let rest_parts = Map::new(rest, |_k: (Generation, ResourceId)| Carrier::Frac(1, Value::Named(u)));
         assert(parts =~= rest_parts.insert(k0, Carrier::Frac(1, Value::Named(u))));
         lemma_combine_insert(rest_parts, k0, Carrier::Frac(1, Value::Named(u)));
     }
@@ -925,7 +925,7 @@ proof fn lemma_unit_shares(dom: Set<(Generation, ObjectId)>, u: ObjectId)
 
 /// Bijection cardinality: an injective `shares: Map<ShareKey, Generation>` has the same
 /// cardinality as its fragment-key image `{(shares[k], u)}`.
-proof fn lemma_share_frag_dom_len(shares: Map<ShareKey, Generation>, u: ObjectId)
+proof fn lemma_share_frag_dom_len(shares: Map<ShareKey, Generation>, u: ResourceId)
     requires
         forall|k1: ShareKey, k2: ShareKey|
             #[trigger] shares.contains_key(k1) && #[trigger] shares.contains_key(k2) && k1 != k2
@@ -934,13 +934,13 @@ proof fn lemma_share_frag_dom_len(shares: Map<ShareKey, Generation>, u: ObjectId
         ({
             let fdom = shares.dom().map(|sk: ShareKey| (shares[sk], u));
             &&& fdom.len() == shares.dom().len()
-            &&& forall|k: (Generation, ObjectId)| #[trigger] fdom.contains(k) <==> (
+            &&& forall|k: (Generation, ResourceId)| #[trigger] fdom.contains(k) <==> (
                 k.1 == u && exists|sk: ShareKey| #[trigger] shares.contains_key(sk) && shares[sk] == k.0)
         }),
     decreases shares.dom().len(),
 {
     let fdom = shares.dom().map(|sk: ShareKey| (shares[sk], u));
-    assert forall|k: (Generation, ObjectId)| #[trigger] fdom.contains(k) <==> (
+    assert forall|k: (Generation, ResourceId)| #[trigger] fdom.contains(k) <==> (
         k.1 == u && exists|sk: ShareKey| #[trigger] shares.contains_key(sk) && shares[sk] == k.0)
     by {
         if fdom.contains(k) {
@@ -954,7 +954,7 @@ proof fn lemma_share_frag_dom_len(shares: Map<ShareKey, Generation>, u: ObjectId
         }
     }
     if shares.dom().is_empty() {
-        assert(fdom =~= Set::<(Generation, ObjectId)>::empty());
+        assert(fdom =~= Set::<(Generation, ResourceId)>::empty());
     } else {
         let sk0 = shares.dom().choose();
         let rest = shares.remove(sk0);
@@ -974,7 +974,7 @@ proof fn lemma_share_frag_dom_len(shares: Map<ShareKey, Generation>, u: ObjectId
             }
         }
         assert(fdom =~= rdom.insert(k0)) by {
-            assert forall|k: (Generation, ObjectId)| fdom.contains(k) <==> rdom.insert(k0).contains(k) by {
+            assert forall|k: (Generation, ResourceId)| fdom.contains(k) <==> rdom.insert(k0).contains(k) by {
                 if fdom.contains(k) {
                     let sk = choose|sk: ShareKey| #[trigger] shares.contains_key(sk) && shares[sk] == k.0;
                     if sk != sk0 {
@@ -994,7 +994,7 @@ proof fn lemma_share_frag_dom_len(shares: Map<ShareKey, Generation>, u: ObjectId
 }
 
 /// **Layer-1 invariant bridge**: [`slots_inv`] implies `ledger::model::inv`.
-pub proof fn lemma_slots_abstraction_inv(slots: Map<ObjectId, UnitSlot>, next: Generation)
+pub proof fn lemma_slots_abstraction_inv(slots: Map<ResourceId, UnitSlot>, next: Generation)
     requires
         slots_inv(slots, next),
     ensures
@@ -1002,22 +1002,22 @@ pub proof fn lemma_slots_abstraction_inv(slots: Map<ObjectId, UnitSlot>, next: G
 {
     let m = abstraction_of(slots, next);
     lemma_abstraction_of_facts(slots, next);
-    assert forall|u: ObjectId| #[trigger] m.resources.contains_key(u) implies record_valid(m, u) by {
+    assert forall|u: ResourceId| #[trigger] m.resources.contains_key(u) implies record_valid(m, u) by {
         let sl = slots[u];
         let parts = content_parts(m.fragments, u);
         assert((sl.region as QuotaId) < REGION_QUOTA_BOUND);
         assert(m.quotas.contains_key(sl.region as QuotaId));
         match sl.state {
             UnitState::Idle { .. } => {
-                assert(parts =~= Map::<(Generation, ObjectId), Carrier<Value>>::empty());
-                lemma_combine_empty::<(Generation, ObjectId), Carrier<Value>>();
+                assert(parts =~= Map::<(Generation, ResourceId), Carrier<Value>>::empty());
+                lemma_combine_empty::<(Generation, ResourceId), Carrier<Value>>();
             }
             UnitState::Exclusive { loan, content, .. } => {
                 assert(slot_has_loan(sl, loan));
                 let k = (loan, u);
-                assert(parts =~= Map::<(Generation, ObjectId), Carrier<Value>>::empty()
+                assert(parts =~= Map::<(Generation, ResourceId), Carrier<Value>>::empty()
                     .insert(k, Carrier::Excl(content))) by {
-                    assert forall|k2: (Generation, ObjectId)|
+                    assert forall|k2: (Generation, ResourceId)|
                         parts.contains_key(k2) <==> k2 == k
                     by {
                         if parts.contains_key(k2) {
@@ -1026,9 +1026,9 @@ pub proof fn lemma_slots_abstraction_inv(slots: Map<ObjectId, UnitSlot>, next: G
                         }
                     }
                 }
-                lemma_combine_empty::<(Generation, ObjectId), Carrier<Value>>();
+                lemma_combine_empty::<(Generation, ResourceId), Carrier<Value>>();
                 lemma_combine_insert(
-                    Map::<(Generation, ObjectId), Carrier<Value>>::empty(),
+                    Map::<(Generation, ResourceId), Carrier<Value>>::empty(),
                     k,
                     Carrier::Excl(content),
                 );
@@ -1036,8 +1036,8 @@ pub proof fn lemma_slots_abstraction_inv(slots: Map<ObjectId, UnitSlot>, next: G
             UnitState::Shared { shares } => {
                 lemma_share_frag_dom_len(shares, u);
                 let fdom = shares.dom().map(|sk: ShareKey| (shares[sk], u));
-                assert(parts =~= Map::new(fdom, |_k: (Generation, ObjectId)| Carrier::Frac(1, Value::Named(u)))) by {
-                    assert forall|k2: (Generation, ObjectId)|
+                assert(parts =~= Map::new(fdom, |_k: (Generation, ResourceId)| Carrier::Frac(1, Value::Named(u)))) by {
+                    assert forall|k2: (Generation, ResourceId)|
                         parts.contains_key(k2) <==> fdom.contains(k2)
                     by {
                         if parts.contains_key(k2) {
@@ -1050,7 +1050,7 @@ pub proof fn lemma_slots_abstraction_inv(slots: Map<ObjectId, UnitSlot>, next: G
                             assert(m.fragments.contains_key(k2));
                         }
                     }
-                    assert forall|k2: (Generation, ObjectId)| #[trigger] parts.contains_key(k2)
+                    assert forall|k2: (Generation, ResourceId)| #[trigger] parts.contains_key(k2)
                         implies parts[k2] == Carrier::Frac(1, Value::Named(u))
                     by {}
                 }
@@ -1058,10 +1058,10 @@ pub proof fn lemma_slots_abstraction_inv(slots: Map<ObjectId, UnitSlot>, next: G
             }
         }
         assert forall|g: Generation| #[trigger]
-            m.fragments.contains_key((g, u)) && m.fragments[(g, u)].access == Access::Rearrange
+            m.fragments.contains_key((g, u)) && m.fragments[(g, u)].access == PermissionMode::Assign
         implies m.resources[u].deciding == Some(g) by {}
     }
-    assert forall|k: (Generation, ObjectId)| #[trigger] m.fragments.contains_key(k)
+    assert forall|k: (Generation, ResourceId)| #[trigger] m.fragments.contains_key(k)
         implies fragment_valid(m, k)
     by {
         assert(slots.contains_key(k.1) && slot_has_loan(slots[k.1], k.0));
@@ -1069,7 +1069,7 @@ pub proof fn lemma_slots_abstraction_inv(slots: Map<ObjectId, UnitSlot>, next: G
         assert(m.loans[k.0].resources[0] == k.1);
     }
     assert forall|g: Generation| #[trigger] m.loans.contains_key(g) implies loan_valid(m, g) by {
-        let u = choose|u: ObjectId| #[trigger] slots.contains_key(u) && slot_has_loan(slots[u], g);
+        let u = choose|u: ResourceId| #[trigger] slots.contains_key(u) && slot_has_loan(slots[u], g);
         lemma_loan_owner(slots, next, u, g);
         assert(m.loans[g].resources == seq![u]);
         assert(m.fragments.contains_key((g, u)));
@@ -1083,7 +1083,7 @@ pub proof fn lemma_slots_abstraction_inv(slots: Map<ObjectId, UnitSlot>, next: G
         let at_q = slots_at(slots, q);
         vstd::set_lib::lemma_len_subset(at_q, slots.dom());
         assert(at_q.len() <= u64::MAX);
-        assert(draws(m.resources, q) =~= Map::new(at_q, |_u: ObjectId| Carrier::<()>::Frac(1, ())));
+        assert(draws(m.resources, q) =~= Map::new(at_q, |_u: ResourceId| Carrier::<()>::Frac(1, ())));
         lemma_unit_draws(at_q);
     }
 }
@@ -1094,8 +1094,8 @@ pub proof fn lemma_slots_abstraction_inv(slots: Map<ObjectId, UnitSlot>, next: G
 
 /// Helper: updating `slots[u]` without changing `region` preserves `slots_at` for every quota.
 proof fn lemma_slots_at_same_region(
-    slots: Map<ObjectId, UnitSlot>,
-    u: ObjectId,
+    slots: Map<ResourceId, UnitSlot>,
+    u: ResourceId,
     new_slot: UnitSlot,
 )
     requires
@@ -1107,7 +1107,7 @@ proof fn lemma_slots_at_same_region(
     let post_slots = slots.insert(u, new_slot);
     assert(post_slots.dom() =~= slots.dom());
     assert forall|q: QuotaId| #[trigger] slots_at(post_slots, q) =~= slots_at(slots, q) by {
-        assert forall|x: ObjectId|
+        assert forall|x: ResourceId|
             slots_at(post_slots, q).contains(x) <==> slots_at(slots, q).contains(x)
         by {
             if slots.contains_key(x) {
@@ -1119,9 +1119,9 @@ proof fn lemma_slots_at_same_region(
 
 /// Atomic step 1: `Draw(region, u, Page, 1)` inserts fresh `Idle { Undefined }` unit `u`.
 proof fn lemma_slots_draw(
-    slots: Map<ObjectId, UnitSlot>,
+    slots: Map<ResourceId, UnitSlot>,
     next: Generation,
-    u: ObjectId,
+    u: ResourceId,
     region: u8,
 )
     requires
@@ -1144,7 +1144,7 @@ proof fn lemma_slots_draw(
     });
     assert(post_slots.dom() =~= slots.dom().insert(u));
     assert(slots_inv(post_slots, next)) by {
-        assert forall|u1: ObjectId, u2: ObjectId, g: Generation|
+        assert forall|u1: ResourceId, u2: ResourceId, g: Generation|
             #[trigger] post_slots.contains_key(u1) && #[trigger] post_slots.contains_key(u2)
             && u1 != u2 && #[trigger] slot_has_loan(post_slots[u1], g)
         implies !slot_has_loan(post_slots[u2], g) by {
@@ -1162,11 +1162,11 @@ proof fn lemma_slots_draw(
     assert(q < REGION_QUOTA_BOUND);
     vstd::set_lib::lemma_len_subset(slots_at(slots, q), slots.dom());
     assert(can_draw(pre, q, u, 1));
-    let after = draw(pre, q, u, ObjectType::Page, 1);
-    lemma_next_draw(pre, q, u, ObjectType::Page, 1);
+    let after = draw(pre, q, u, ResourceKind::Page, 1);
+    lemma_next_draw(pre, q, u, ResourceKind::Page, 1);
     assert(after.resources =~= post.resources);
     assert(after.fragments =~= post.fragments) by {
-        assert forall|k: (Generation, ObjectId)|
+        assert forall|k: (Generation, ResourceId)|
             after.fragments.contains_key(k) <==> #[trigger] post.fragments.contains_key(k)
         by {
             if k.1 == u {
@@ -1179,19 +1179,19 @@ proof fn lemma_slots_draw(
             after.loans.contains_key(g) <==> #[trigger] post.loans.contains_key(g)
         by {
             if post.loans.contains_key(g) {
-                let u0 = choose|u0: ObjectId| #[trigger] post_slots.contains_key(u0) && slot_has_loan(post_slots[u0], g);
+                let u0 = choose|u0: ResourceId| #[trigger] post_slots.contains_key(u0) && slot_has_loan(post_slots[u0], g);
                 assert(u0 != u);
                 assert(slots.contains_key(u0) && slot_has_loan(slots[u0], g));
             }
             if after.loans.contains_key(g) {
-                let u0 = choose|u0: ObjectId| #[trigger] slots.contains_key(u0) && slot_has_loan(slots[u0], g);
+                let u0 = choose|u0: ResourceId| #[trigger] slots.contains_key(u0) && slot_has_loan(slots[u0], g);
                 assert(post_slots.contains_key(u0) && slot_has_loan(post_slots[u0], g));
             }
         }
         assert forall|g: Generation| #[trigger] after.loans.contains_key(g)
             implies after.loans[g] == post.loans[g]
         by {
-            let u0 = choose|u0: ObjectId| #[trigger] slots.contains_key(u0) && slot_has_loan(slots[u0], g);
+            let u0 = choose|u0: ResourceId| #[trigger] slots.contains_key(u0) && slot_has_loan(slots[u0], g);
             assert(u0 != u && post_slots[u0] == slots[u0]);
         }
     }
@@ -1212,9 +1212,9 @@ proof fn lemma_slots_draw(
 
 /// Atomic step 2: `Free(u)` removes an `Idle` unit `u`.
 proof fn lemma_slots_free(
-    slots: Map<ObjectId, UnitSlot>,
+    slots: Map<ResourceId, UnitSlot>,
     next: Generation,
-    u: ObjectId,
+    u: ResourceId,
 )
     requires
         slots_inv(slots, next),
@@ -1230,7 +1230,7 @@ proof fn lemma_slots_free(
     let post_slots = slots.remove(u);
     assert(post_slots.dom() =~= slots.dom().remove(u));
     assert(slots_inv(post_slots, next)) by {
-        assert forall|u1: ObjectId, u2: ObjectId, g: Generation|
+        assert forall|u1: ResourceId, u2: ResourceId, g: Generation|
             #[trigger] post_slots.contains_key(u1) && #[trigger] post_slots.contains_key(u2)
             && u1 != u2 && #[trigger] slot_has_loan(post_slots[u1], g)
         implies !slot_has_loan(post_slots[u2], g) by {
@@ -1248,7 +1248,7 @@ proof fn lemma_slots_free(
     lemma_next_free(pre, u);
     assert(after.resources =~= post.resources);
     assert(after.fragments =~= post.fragments) by {
-        assert forall|k: (Generation, ObjectId)|
+        assert forall|k: (Generation, ResourceId)|
             after.fragments.contains_key(k) <==> #[trigger] post.fragments.contains_key(k)
         by {
             if k.1 == u {
@@ -1261,19 +1261,19 @@ proof fn lemma_slots_free(
             after.loans.contains_key(g) <==> #[trigger] post.loans.contains_key(g)
         by {
             if after.loans.contains_key(g) {
-                let u0 = choose|u0: ObjectId| #[trigger] slots.contains_key(u0) && slot_has_loan(slots[u0], g);
+                let u0 = choose|u0: ResourceId| #[trigger] slots.contains_key(u0) && slot_has_loan(slots[u0], g);
                 assert(u0 != u);
                 assert(post_slots.contains_key(u0) && slot_has_loan(post_slots[u0], g));
             }
             if post.loans.contains_key(g) {
-                let u0 = choose|u0: ObjectId| #[trigger] post_slots.contains_key(u0) && slot_has_loan(post_slots[u0], g);
+                let u0 = choose|u0: ResourceId| #[trigger] post_slots.contains_key(u0) && slot_has_loan(post_slots[u0], g);
                 assert(slots.contains_key(u0) && slot_has_loan(slots[u0], g));
             }
         }
         assert forall|g: Generation| #[trigger] after.loans.contains_key(g)
             implies after.loans[g] == post.loans[g]
         by {
-            let u0 = choose|u0: ObjectId| #[trigger] post_slots.contains_key(u0) && slot_has_loan(post_slots[u0], g);
+            let u0 = choose|u0: ResourceId| #[trigger] post_slots.contains_key(u0) && slot_has_loan(post_slots[u0], g);
             assert(slots.contains_key(u0) && slots[u0] == post_slots[u0]);
         }
     }
@@ -1293,12 +1293,12 @@ proof fn lemma_slots_free(
     assert(after =~= post);
 }
 
-/// Atomic step 3: `Lend(exclusive_key_holder(owner), Term::Completion, 1, [(u, Whole)])`
+/// Atomic step 3: `Lend(exclusive_key_holder(owner), Lifetime::Completion, 1, [(u, Whole)])`
 /// transitions `Idle { content }` -> `Exclusive { owner, loan: next, content }`.
 proof fn lemma_slots_lend_whole(
-    slots: Map<ObjectId, UnitSlot>,
+    slots: Map<ResourceId, UnitSlot>,
     next: Generation,
-    u: ObjectId,
+    u: ResourceId,
     owner: ExclusiveKey,
 )
     requires
@@ -1328,7 +1328,7 @@ proof fn lemma_slots_lend_whole(
     let post_next = (next + 1) as Generation;
     assert(post_slots.dom() =~= slots.dom());
     assert(slots_inv(post_slots, post_next)) by {
-        assert forall|u1: ObjectId, u2: ObjectId, g: Generation|
+        assert forall|u1: ResourceId, u2: ResourceId, g: Generation|
             #[trigger] post_slots.contains_key(u1) && #[trigger] post_slots.contains_key(u2)
             && u1 != u2 && #[trigger] slot_has_loan(post_slots[u1], g)
         implies !slot_has_loan(post_slots[u2], g) by {
@@ -1349,21 +1349,21 @@ proof fn lemma_slots_lend_whole(
     let post = abstraction_of(post_slots, post_next);
     lemma_abstraction_of_facts(slots, next);
     lemma_abstraction_of_facts(post_slots, post_next);
-    let items = seq![(u, Access::Whole)];
-    assert(items.drop_last() =~= Seq::<(ObjectId, Access)>::empty());
-    assert(items.last() == (u, Access::Whole));
+    let items = seq![(u, PermissionMode::Whole)];
+    assert(items.drop_last() =~= Seq::<(ResourceId, PermissionMode)>::empty());
+    assert(items.last() == (u, PermissionMode::Whole));
     assert(item_resources(items) =~= seq![u]);
     assert(mount_items(pre, items.drop_last()) == 0);
     assert(mount_items(pre, items) == 0);
     assert(can_lend(pre, 1, items));
-    let m0 = open(pre, holder, Term::Completion);
+    let m0 = open(pre, holder, Lifetime::Completion);
     assert(lend_items(m0, next, 1, items.drop_last()) == m0);
-    let after = lend(pre, holder, Term::Completion, 1, items);
-    lemma_next_lend(pre, holder, Term::Completion, 1, items);
-    assert(after == lend_one(m0, next, 1, u, Access::Whole));
+    let after = lend(pre, holder, Lifetime::Completion, 1, items);
+    lemma_next_lend(pre, holder, Lifetime::Completion, 1, items);
+    assert(after == lend_one(m0, next, 1, u, PermissionMode::Whole));
     assert(after.resources =~= post.resources);
     assert(after.fragments =~= post.fragments) by {
-        assert forall|k: (Generation, ObjectId)|
+        assert forall|k: (Generation, ResourceId)|
             after.fragments.contains_key(k) <==> #[trigger] post.fragments.contains_key(k)
         by {
             if k.1 == u {
@@ -1382,12 +1382,12 @@ proof fn lemma_slots_lend_whole(
                 assert(post_slots.contains_key(u) && slot_has_loan(post_slots[u], next));
             } else {
                 if after.loans.contains_key(g) {
-                    let u0 = choose|u0: ObjectId| #[trigger] slots.contains_key(u0) && slot_has_loan(slots[u0], g);
+                    let u0 = choose|u0: ResourceId| #[trigger] slots.contains_key(u0) && slot_has_loan(slots[u0], g);
                     assert(u0 != u);
                     assert(post_slots.contains_key(u0) && slot_has_loan(post_slots[u0], g));
                 }
                 if post.loans.contains_key(g) {
-                    let u0 = choose|u0: ObjectId| #[trigger] post_slots.contains_key(u0) && slot_has_loan(post_slots[u0], g);
+                    let u0 = choose|u0: ResourceId| #[trigger] post_slots.contains_key(u0) && slot_has_loan(post_slots[u0], g);
                     assert(u0 != u);
                     assert(slots.contains_key(u0) && slot_has_loan(slots[u0], g));
                 }
@@ -1400,7 +1400,7 @@ proof fn lemma_slots_lend_whole(
                 assert(post_slots.contains_key(u) && slot_has_loan(post_slots[u], next));
                 lemma_loan_owner(post_slots, post_next, u, next);
             } else {
-                let u0 = choose|u0: ObjectId| #[trigger] slots.contains_key(u0) && slot_has_loan(slots[u0], g);
+                let u0 = choose|u0: ResourceId| #[trigger] slots.contains_key(u0) && slot_has_loan(slots[u0], g);
                 assert(u0 != u && post_slots[u0] == slots[u0]);
             }
         }
@@ -1413,9 +1413,9 @@ proof fn lemma_slots_lend_whole(
 /// Atomic step 4: ends an `Exclusive` loan via `Return` (`!fault`, leaving `Value::Written`)
 /// or `End { status: None }` (`fault`, leaving `Value::Undefined`).
 proof fn lemma_slots_end_exclusive(
-    slots: Map<ObjectId, UnitSlot>,
+    slots: Map<ResourceId, UnitSlot>,
     next: Generation,
-    u: ObjectId,
+    u: ResourceId,
     fault: bool,
 )
     requires
@@ -1450,7 +1450,7 @@ proof fn lemma_slots_end_exclusive(
     let post_slots = slots.insert(u, new_slot);
     assert(post_slots.dom() =~= slots.dom());
     assert(slots_inv(post_slots, next)) by {
-        assert forall|u1: ObjectId, u2: ObjectId, g2: Generation|
+        assert forall|u1: ResourceId, u2: ResourceId, g2: Generation|
             #[trigger] post_slots.contains_key(u1) && #[trigger] post_slots.contains_key(u2)
             && u1 != u2 && #[trigger] slot_has_loan(post_slots[u1], g2)
         implies !slot_has_loan(post_slots[u2], g2) by {
@@ -1466,17 +1466,17 @@ proof fn lemma_slots_end_exclusive(
     lemma_abstraction_of_facts(post_slots, next);
     assert(slot_has_loan(slots[u], g));
     assert(pre.loans.contains_key(g));
-    assert(pre.loans[g].term == Term::Completion);
+    assert(pre.loans[g].term == Lifetime::Completion);
     assert(pre.loans[g].resources == seq![u]);
-    assert(pre.loans[g].resources.drop_last() =~= Seq::<ObjectId>::empty());
+    assert(pre.loans[g].resources.drop_last() =~= Seq::<ResourceId>::empty());
     let e1 = end_one(pre, g, fault, Map::empty());
-    assert(e1.loans[g].resources =~= Seq::<ObjectId>::empty());
+    assert(e1.loans[g].resources =~= Seq::<ResourceId>::empty());
     assert(end_all(e1, g, fault, Map::empty()) == e1);
     let after = ended(pre, g, fault, Map::empty(), false);
     assert(after == close(e1, g));
     assert(after.resources =~= post.resources);
     assert(after.fragments =~= post.fragments) by {
-        assert forall|k: (Generation, ObjectId)|
+        assert forall|k: (Generation, ResourceId)|
             after.fragments.contains_key(k) <==> #[trigger] post.fragments.contains_key(k)
         by {
             if k.1 == u {
@@ -1497,7 +1497,7 @@ proof fn lemma_slots_end_exclusive(
             if g2 == g {
                 assert(!after.loans.contains_key(g));
                 if post.loans.contains_key(g) {
-                    let u0 = choose|u0: ObjectId| #[trigger] post_slots.contains_key(u0) && slot_has_loan(post_slots[u0], g);
+                    let u0 = choose|u0: ResourceId| #[trigger] post_slots.contains_key(u0) && slot_has_loan(post_slots[u0], g);
                     assert(u0 != u);
                     assert(slots.contains_key(u0) && slot_has_loan(slots[u0], g));
                     lemma_loan_owner(slots, next, u0, g);
@@ -1505,12 +1505,12 @@ proof fn lemma_slots_end_exclusive(
                 }
             } else {
                 if after.loans.contains_key(g2) {
-                    let u0 = choose|u0: ObjectId| #[trigger] slots.contains_key(u0) && slot_has_loan(slots[u0], g2);
+                    let u0 = choose|u0: ResourceId| #[trigger] slots.contains_key(u0) && slot_has_loan(slots[u0], g2);
                     assert(u0 != u);
                     assert(post_slots.contains_key(u0) && slot_has_loan(post_slots[u0], g2));
                 }
                 if post.loans.contains_key(g2) {
-                    let u0 = choose|u0: ObjectId| #[trigger] post_slots.contains_key(u0) && slot_has_loan(post_slots[u0], g2);
+                    let u0 = choose|u0: ResourceId| #[trigger] post_slots.contains_key(u0) && slot_has_loan(post_slots[u0], g2);
                     assert(u0 != u);
                     assert(slots.contains_key(u0) && slot_has_loan(slots[u0], g2));
                 }
@@ -1519,7 +1519,7 @@ proof fn lemma_slots_end_exclusive(
         assert forall|g2: Generation| #[trigger] after.loans.contains_key(g2)
             implies after.loans[g2] == post.loans[g2]
         by {
-            let u0 = choose|u0: ObjectId| #[trigger] post_slots.contains_key(u0) && slot_has_loan(post_slots[u0], g2);
+            let u0 = choose|u0: ResourceId| #[trigger] post_slots.contains_key(u0) && slot_has_loan(post_slots[u0], g2);
             assert(u0 != u && slots[u0] == post_slots[u0]);
         }
     }
@@ -1531,7 +1531,7 @@ proof fn lemma_slots_end_exclusive(
     } else {
         Step::Return { generation: g }
     };
-    assert(evidence_fits(None, Term::Completion));
+    assert(evidence_fits(None, Lifetime::Completion));
     assert(model::accepted(pre, st));
     assert(model::step(pre, post, st));
     lemma_step_next(pre, post, st);
@@ -1539,9 +1539,9 @@ proof fn lemma_slots_end_exclusive(
 
 /// Atomic step 5: `Commit(u, u)` transitions `Idle { Written }` -> `Idle { Named(u) }`.
 proof fn lemma_slots_commit(
-    slots: Map<ObjectId, UnitSlot>,
+    slots: Map<ResourceId, UnitSlot>,
     next: Generation,
-    u: ObjectId,
+    u: ResourceId,
 )
     requires
         slots_inv(slots, next),
@@ -1564,7 +1564,7 @@ proof fn lemma_slots_commit(
     let post_slots = slots.insert(u, new_slot);
     assert(post_slots.dom() =~= slots.dom());
     assert(slots_inv(post_slots, next)) by {
-        assert forall|u1: ObjectId, u2: ObjectId, g: Generation|
+        assert forall|u1: ResourceId, u2: ResourceId, g: Generation|
             #[trigger] post_slots.contains_key(u1) && #[trigger] post_slots.contains_key(u2)
             && u1 != u2 && #[trigger] slot_has_loan(post_slots[u1], g)
         implies !slot_has_loan(post_slots[u2], g) by {
@@ -1583,7 +1583,7 @@ proof fn lemma_slots_commit(
     lemma_next_commit(pre, u, u);
     assert(after.resources =~= post.resources);
     assert(after.fragments =~= post.fragments) by {
-        assert forall|k: (Generation, ObjectId)|
+        assert forall|k: (Generation, ResourceId)|
             after.fragments.contains_key(k) <==> #[trigger] post.fragments.contains_key(k)
         by {
             if k.1 == u {
@@ -1596,18 +1596,18 @@ proof fn lemma_slots_commit(
             after.loans.contains_key(g) <==> #[trigger] post.loans.contains_key(g)
         by {
             if after.loans.contains_key(g) {
-                let u0 = choose|u0: ObjectId| #[trigger] slots.contains_key(u0) && slot_has_loan(slots[u0], g);
+                let u0 = choose|u0: ResourceId| #[trigger] slots.contains_key(u0) && slot_has_loan(slots[u0], g);
                 assert(u0 != u && post_slots.contains_key(u0) && slot_has_loan(post_slots[u0], g));
             }
             if post.loans.contains_key(g) {
-                let u0 = choose|u0: ObjectId| #[trigger] post_slots.contains_key(u0) && slot_has_loan(post_slots[u0], g);
+                let u0 = choose|u0: ResourceId| #[trigger] post_slots.contains_key(u0) && slot_has_loan(post_slots[u0], g);
                 assert(u0 != u && slots.contains_key(u0) && slot_has_loan(slots[u0], g));
             }
         }
         assert forall|g: Generation| #[trigger] after.loans.contains_key(g)
             implies after.loans[g] == post.loans[g]
         by {
-            let u0 = choose|u0: ObjectId| #[trigger] slots.contains_key(u0) && slot_has_loan(slots[u0], g);
+            let u0 = choose|u0: ResourceId| #[trigger] slots.contains_key(u0) && slot_has_loan(slots[u0], g);
             assert(u0 != u && post_slots[u0] == slots[u0]);
         }
     }
@@ -1618,9 +1618,9 @@ proof fn lemma_slots_commit(
 
 /// Atomic step 6: `Publish(u)` transitions `Idle { Named(u) }` -> `Shared { empty }`.
 proof fn lemma_slots_publish(
-    slots: Map<ObjectId, UnitSlot>,
+    slots: Map<ResourceId, UnitSlot>,
     next: Generation,
-    u: ObjectId,
+    u: ResourceId,
 )
     requires
         slots_inv(slots, next),
@@ -1643,7 +1643,7 @@ proof fn lemma_slots_publish(
     let post_slots = slots.insert(u, new_slot);
     assert(post_slots.dom() =~= slots.dom());
     assert(slots_inv(post_slots, next)) by {
-        assert forall|u1: ObjectId, u2: ObjectId, g: Generation|
+        assert forall|u1: ResourceId, u2: ResourceId, g: Generation|
             #[trigger] post_slots.contains_key(u1) && #[trigger] post_slots.contains_key(u2)
             && u1 != u2 && #[trigger] slot_has_loan(post_slots[u1], g)
         implies !slot_has_loan(post_slots[u2], g) by {
@@ -1662,7 +1662,7 @@ proof fn lemma_slots_publish(
     lemma_next_publish(pre, u);
     assert(after.resources =~= post.resources);
     assert(after.fragments =~= post.fragments) by {
-        assert forall|k: (Generation, ObjectId)|
+        assert forall|k: (Generation, ResourceId)|
             after.fragments.contains_key(k) <==> #[trigger] post.fragments.contains_key(k)
         by {
             if k.1 == u {
@@ -1675,18 +1675,18 @@ proof fn lemma_slots_publish(
             after.loans.contains_key(g) <==> #[trigger] post.loans.contains_key(g)
         by {
             if after.loans.contains_key(g) {
-                let u0 = choose|u0: ObjectId| #[trigger] slots.contains_key(u0) && slot_has_loan(slots[u0], g);
+                let u0 = choose|u0: ResourceId| #[trigger] slots.contains_key(u0) && slot_has_loan(slots[u0], g);
                 assert(u0 != u && post_slots.contains_key(u0) && slot_has_loan(post_slots[u0], g));
             }
             if post.loans.contains_key(g) {
-                let u0 = choose|u0: ObjectId| #[trigger] post_slots.contains_key(u0) && slot_has_loan(post_slots[u0], g);
+                let u0 = choose|u0: ResourceId| #[trigger] post_slots.contains_key(u0) && slot_has_loan(post_slots[u0], g);
                 assert(u0 != u && slots.contains_key(u0) && slot_has_loan(slots[u0], g));
             }
         }
         assert forall|g: Generation| #[trigger] after.loans.contains_key(g)
             implies after.loans[g] == post.loans[g]
         by {
-            let u0 = choose|u0: ObjectId| #[trigger] slots.contains_key(u0) && slot_has_loan(slots[u0], g);
+            let u0 = choose|u0: ResourceId| #[trigger] slots.contains_key(u0) && slot_has_loan(slots[u0], g);
             assert(u0 != u && post_slots[u0] == slots[u0]);
         }
     }
@@ -1697,9 +1697,9 @@ proof fn lemma_slots_publish(
 
 /// Atomic step 7: `Reclaim(u)` transitions `Shared { empty }` -> `Idle { Named(u) }`.
 proof fn lemma_slots_reclaim(
-    slots: Map<ObjectId, UnitSlot>,
+    slots: Map<ResourceId, UnitSlot>,
     next: Generation,
-    u: ObjectId,
+    u: ResourceId,
 )
     requires
         slots_inv(slots, next),
@@ -1723,7 +1723,7 @@ proof fn lemma_slots_reclaim(
     let post_slots = slots.insert(u, new_slot);
     assert(post_slots.dom() =~= slots.dom());
     assert(slots_inv(post_slots, next)) by {
-        assert forall|u1: ObjectId, u2: ObjectId, g: Generation|
+        assert forall|u1: ResourceId, u2: ResourceId, g: Generation|
             #[trigger] post_slots.contains_key(u1) && #[trigger] post_slots.contains_key(u2)
             && u1 != u2 && #[trigger] slot_has_loan(post_slots[u1], g)
         implies !slot_has_loan(post_slots[u2], g) by {
@@ -1742,7 +1742,7 @@ proof fn lemma_slots_reclaim(
     lemma_next_reclaim(pre, u);
     assert(after.resources =~= post.resources);
     assert(after.fragments =~= post.fragments) by {
-        assert forall|k: (Generation, ObjectId)|
+        assert forall|k: (Generation, ResourceId)|
             after.fragments.contains_key(k) <==> #[trigger] post.fragments.contains_key(k)
         by {
             if k.1 == u {
@@ -1755,18 +1755,18 @@ proof fn lemma_slots_reclaim(
             after.loans.contains_key(g) <==> #[trigger] post.loans.contains_key(g)
         by {
             if after.loans.contains_key(g) {
-                let u0 = choose|u0: ObjectId| #[trigger] slots.contains_key(u0) && slot_has_loan(slots[u0], g);
+                let u0 = choose|u0: ResourceId| #[trigger] slots.contains_key(u0) && slot_has_loan(slots[u0], g);
                 assert(u0 != u && post_slots.contains_key(u0) && slot_has_loan(post_slots[u0], g));
             }
             if post.loans.contains_key(g) {
-                let u0 = choose|u0: ObjectId| #[trigger] post_slots.contains_key(u0) && slot_has_loan(post_slots[u0], g);
+                let u0 = choose|u0: ResourceId| #[trigger] post_slots.contains_key(u0) && slot_has_loan(post_slots[u0], g);
                 assert(u0 != u && slots.contains_key(u0) && slot_has_loan(slots[u0], g));
             }
         }
         assert forall|g: Generation| #[trigger] after.loans.contains_key(g)
             implies after.loans[g] == post.loans[g]
         by {
-            let u0 = choose|u0: ObjectId| #[trigger] slots.contains_key(u0) && slot_has_loan(slots[u0], g);
+            let u0 = choose|u0: ResourceId| #[trigger] slots.contains_key(u0) && slot_has_loan(slots[u0], g);
             assert(u0 != u && post_slots[u0] == slots[u0]);
         }
     }
@@ -1776,12 +1776,12 @@ proof fn lemma_slots_reclaim(
 }
 
 /// Atomic step 8: `Lend(share_holder(sk), share_term(sk), 1, [(u, Share)])` adds share key `sk`
-/// (`Term::Completion` for local/deferred holders, `Term::CrossHost` for remote borrows) to a
+/// (`Lifetime::Completion` for local/deferred holders, `Lifetime::CrossHost` for remote borrows) to a
 /// `Shared` unit `u`.
 proof fn lemma_slots_lend_share(
-    slots: Map<ObjectId, UnitSlot>,
+    slots: Map<ResourceId, UnitSlot>,
     next: Generation,
-    u: ObjectId,
+    u: ResourceId,
     sk: ShareKey,
 )
     requires
@@ -1826,7 +1826,7 @@ proof fn lemma_slots_lend_share(
                 assert(shares.contains_key(k1) && shares.contains_key(k2));
             }
         }
-        assert forall|u1: ObjectId, u2: ObjectId, g: Generation|
+        assert forall|u1: ResourceId, u2: ResourceId, g: Generation|
             #[trigger] post_slots.contains_key(u1) && #[trigger] post_slots.contains_key(u2)
             && u1 != u2 && #[trigger] slot_has_loan(post_slots[u1], g)
         implies !slot_has_loan(post_slots[u2], g) by {
@@ -1859,9 +1859,9 @@ proof fn lemma_slots_lend_share(
     let post = abstraction_of(post_slots, post_next);
     lemma_abstraction_of_facts(slots, next);
     lemma_abstraction_of_facts(post_slots, post_next);
-    let items = seq![(u, Access::Share)];
-    assert(items.drop_last() =~= Seq::<(ObjectId, Access)>::empty());
-    assert(items.last() == (u, Access::Share));
+    let items = seq![(u, PermissionMode::Share)];
+    assert(items.drop_last() =~= Seq::<(ResourceId, PermissionMode)>::empty());
+    assert(items.last() == (u, PermissionMode::Share));
     assert(item_resources(items) =~= seq![u]);
     assert(mount_items(pre, items.drop_last()) == 0);
     assert(mount_items(pre, items) == 0);
@@ -1870,10 +1870,10 @@ proof fn lemma_slots_lend_share(
     assert(lend_items(m0, next, 1, items.drop_last()) == m0);
     let after = lend(pre, share_holder(sk), share_term(sk), 1, items);
     lemma_next_lend(pre, share_holder(sk), share_term(sk), 1, items);
-    assert(after == lend_one(m0, next, 1, u, Access::Share));
+    assert(after == lend_one(m0, next, 1, u, PermissionMode::Share));
     assert(after.resources =~= post.resources);
     assert(after.fragments =~= post.fragments) by {
-        assert forall|k: (Generation, ObjectId)|
+        assert forall|k: (Generation, ResourceId)|
             after.fragments.contains_key(k) <==> #[trigger] post.fragments.contains_key(k)
         by {
             if k == (next, u) {
@@ -1891,7 +1891,7 @@ proof fn lemma_slots_lend_share(
                 }
             }
         }
-        assert forall|k: (Generation, ObjectId)| #[trigger] after.fragments.contains_key(k)
+        assert forall|k: (Generation, ResourceId)| #[trigger] after.fragments.contains_key(k)
             implies after.fragments[k] == post.fragments[k]
         by {
             if k == (next, u) {
@@ -1913,7 +1913,7 @@ proof fn lemma_slots_lend_share(
                 assert(post_slots.contains_key(u) && slot_has_loan(post_slots[u], next));
             } else {
                 if after.loans.contains_key(g) {
-                    let u0 = choose|u0: ObjectId| #[trigger] slots.contains_key(u0) && slot_has_loan(slots[u0], g);
+                    let u0 = choose|u0: ResourceId| #[trigger] slots.contains_key(u0) && slot_has_loan(slots[u0], g);
                     if u0 == u {
                         let k0 = choose|k0: ShareKey| #[trigger] shares.contains_key(k0) && shares[k0] == g;
                         assert(new_shares.contains_key(k0) && new_shares[k0] == g);
@@ -1921,7 +1921,7 @@ proof fn lemma_slots_lend_share(
                     assert(post_slots.contains_key(u0) && slot_has_loan(post_slots[u0], g));
                 }
                 if post.loans.contains_key(g) {
-                    let u0 = choose|u0: ObjectId| #[trigger] post_slots.contains_key(u0) && slot_has_loan(post_slots[u0], g);
+                    let u0 = choose|u0: ResourceId| #[trigger] post_slots.contains_key(u0) && slot_has_loan(post_slots[u0], g);
                     if u0 == u {
                         let k0 = choose|k0: ShareKey| #[trigger] new_shares.contains_key(k0) && new_shares[k0] == g;
                         assert(k0 != sk);
@@ -1937,7 +1937,7 @@ proof fn lemma_slots_lend_share(
             if g == next {
                 lemma_loan_share_key(post_slots, post_next, u, sk);
             } else {
-                let u0 = choose|u0: ObjectId| #[trigger] slots.contains_key(u0) && slot_has_loan(slots[u0], g);
+                let u0 = choose|u0: ResourceId| #[trigger] slots.contains_key(u0) && slot_has_loan(slots[u0], g);
                 if u0 == u {
                     let k0 = choose|k0: ShareKey| #[trigger] shares.contains_key(k0) && shares[k0] == g;
                     lemma_loan_share_key(slots, next, u, k0);
@@ -1956,11 +1956,11 @@ proof fn lemma_slots_lend_share(
 
 /// Atomic step 9: ends share key `sk`'s share loan on `Shared` unit `u`, via `Step::Return`
 /// (`!fault`, normal return) or `Step::End { status: None }` (`fault`, completed fencing /
-/// revocation evidence valid for both `Term::Completion` and `Term::CrossHost`).
+/// revocation evidence valid for both `Lifetime::Completion` and `Lifetime::CrossHost`).
 proof fn lemma_slots_end_share(
-    slots: Map<ObjectId, UnitSlot>,
+    slots: Map<ResourceId, UnitSlot>,
     next: Generation,
-    u: ObjectId,
+    u: ResourceId,
     sk: ShareKey,
     fault: bool,
 )
@@ -2005,7 +2005,7 @@ proof fn lemma_slots_end_share(
         implies new_shares[k1] != new_shares[k2] by {
             assert(shares.contains_key(k1) && shares.contains_key(k2));
         }
-        assert forall|u1: ObjectId, u2: ObjectId, g2: Generation|
+        assert forall|u1: ResourceId, u2: ResourceId, g2: Generation|
             #[trigger] post_slots.contains_key(u1) && #[trigger] post_slots.contains_key(u2)
             && u1 != u2 && #[trigger] slot_has_loan(post_slots[u1], g2)
         implies !slot_has_loan(post_slots[u2], g2) by {
@@ -2032,15 +2032,15 @@ proof fn lemma_slots_end_share(
     assert(pre.loans.contains_key(g));
     assert(pre.loans[g].term == share_term(sk));
     assert(pre.loans[g].resources == seq![u]);
-    assert(pre.loans[g].resources.drop_last() =~= Seq::<ObjectId>::empty());
+    assert(pre.loans[g].resources.drop_last() =~= Seq::<ResourceId>::empty());
     let e1 = end_one(pre, g, fault, Map::empty());
-    assert(e1.loans[g].resources =~= Seq::<ObjectId>::empty());
+    assert(e1.loans[g].resources =~= Seq::<ResourceId>::empty());
     assert(end_all(e1, g, fault, Map::empty()) == e1);
     let after = ended(pre, g, fault, Map::empty(), false);
     assert(after == close(e1, g));
     assert(after.resources =~= post.resources);
     assert(after.fragments =~= post.fragments) by {
-        assert forall|k: (Generation, ObjectId)|
+        assert forall|k: (Generation, ResourceId)|
             after.fragments.contains_key(k) <==> #[trigger] post.fragments.contains_key(k)
         by {
             if k == (g, u) {
@@ -2061,7 +2061,7 @@ proof fn lemma_slots_end_share(
                 }
             }
         }
-        assert forall|k: (Generation, ObjectId)| #[trigger] after.fragments.contains_key(k)
+        assert forall|k: (Generation, ResourceId)| #[trigger] after.fragments.contains_key(k)
             implies after.fragments[k] == post.fragments[k]
         by {
             if k.1 == u {
@@ -2079,7 +2079,7 @@ proof fn lemma_slots_end_share(
             if g2 == g {
                 assert(!after.loans.contains_key(g));
                 if post.loans.contains_key(g) {
-                    let u0 = choose|u0: ObjectId| #[trigger] post_slots.contains_key(u0) && slot_has_loan(post_slots[u0], g);
+                    let u0 = choose|u0: ResourceId| #[trigger] post_slots.contains_key(u0) && slot_has_loan(post_slots[u0], g);
                     if u0 == u {
                         let k0 = choose|k0: ShareKey| #[trigger] new_shares.contains_key(k0) && new_shares[k0] == g;
                         assert(k0 != sk && shares.contains_key(k0) && shares[k0] == shares[sk]);
@@ -2089,7 +2089,7 @@ proof fn lemma_slots_end_share(
                 }
             } else {
                 if after.loans.contains_key(g2) {
-                    let u0 = choose|u0: ObjectId| #[trigger] slots.contains_key(u0) && slot_has_loan(slots[u0], g2);
+                    let u0 = choose|u0: ResourceId| #[trigger] slots.contains_key(u0) && slot_has_loan(slots[u0], g2);
                     if u0 == u {
                         let k0 = choose|k0: ShareKey| #[trigger] shares.contains_key(k0) && shares[k0] == g2;
                         assert(k0 != sk && new_shares.contains_key(k0) && new_shares[k0] == g2);
@@ -2097,7 +2097,7 @@ proof fn lemma_slots_end_share(
                     assert(post_slots.contains_key(u0) && slot_has_loan(post_slots[u0], g2));
                 }
                 if post.loans.contains_key(g2) {
-                    let u0 = choose|u0: ObjectId| #[trigger] post_slots.contains_key(u0) && slot_has_loan(post_slots[u0], g2);
+                    let u0 = choose|u0: ResourceId| #[trigger] post_slots.contains_key(u0) && slot_has_loan(post_slots[u0], g2);
                     if u0 == u {
                         let k0 = choose|k0: ShareKey| #[trigger] new_shares.contains_key(k0) && new_shares[k0] == g2;
                         assert(shares.contains_key(k0) && shares[k0] == g2);
@@ -2109,7 +2109,7 @@ proof fn lemma_slots_end_share(
         assert forall|g2: Generation| #[trigger] after.loans.contains_key(g2)
             implies after.loans[g2] == post.loans[g2]
         by {
-            let u0 = choose|u0: ObjectId| #[trigger] post_slots.contains_key(u0) && slot_has_loan(post_slots[u0], g2);
+            let u0 = choose|u0: ResourceId| #[trigger] post_slots.contains_key(u0) && slot_has_loan(post_slots[u0], g2);
             if u0 == u {
                 let k0 = choose|k0: ShareKey| #[trigger] new_shares.contains_key(k0) && new_shares[k0] == g2;
                 lemma_loan_share_key(post_slots, next, u, k0);
@@ -2141,10 +2141,10 @@ proof fn lemma_slots_end_share(
 /// Composite: publishes an `Idle` unit `u` into `Shared { empty }`.
 /// Consumes 0 generations for `Written`/`Named(u)`, and 1 generation for `Undefined`.
 proof fn lemma_slots_publish_from_idle(
-    slots: Map<ObjectId, UnitSlot>,
+    slots: Map<ResourceId, UnitSlot>,
     next: Generation,
-    u: ObjectId,
-) -> (res: (Map<ObjectId, UnitSlot>, Generation))
+    u: ResourceId,
+) -> (res: (Map<ResourceId, UnitSlot>, Generation))
     requires
         slots_inv(slots, next),
         slots.contains_key(u),
@@ -2249,11 +2249,11 @@ proof fn lemma_slots_publish_from_idle(
 /// Composite: ends all shares in `rem` on a `Shared` unit `u` (0 gens), using
 /// `Step::End { status: None }` for keys satisfying `fenced(u, sk)` and `Step::Return` otherwise.
 proof fn lemma_slots_remove_shares(
-    slots: Map<ObjectId, UnitSlot>,
+    slots: Map<ResourceId, UnitSlot>,
     next: Generation,
-    u: ObjectId,
+    u: ResourceId,
     rem: Set<ShareKey>,
-    fenced: spec_fn(ObjectId, ShareKey) -> bool,
+    fenced: spec_fn(ResourceId, ShareKey) -> bool,
 )
     requires
         slots_inv(slots, next),
@@ -2314,11 +2314,11 @@ proof fn lemma_slots_remove_shares(
 /// Composite: lends unit shares for all share keys in `add` on a `Shared` unit `u`
 /// (`add.len()` generations consumed, preserving all pre-existing share generations).
 proof fn lemma_slots_add_shares(
-    slots: Map<ObjectId, UnitSlot>,
+    slots: Map<ResourceId, UnitSlot>,
     next: Generation,
-    u: ObjectId,
+    u: ResourceId,
     add: Set<ShareKey>,
-) -> (res: (Map<ObjectId, UnitSlot>, Generation))
+) -> (res: (Map<ResourceId, UnitSlot>, Generation))
     requires
         slots_inv(slots, next),
         slots.contains_key(u),
@@ -2333,7 +2333,7 @@ proof fn lemma_slots_add_shares(
             &&& post_next == next + add.len()
             &&& slots_inv(post_slots, post_next)
             &&& post_slots.dom() == slots.dom()
-            &&& forall|x: ObjectId| #[trigger] slots.contains_key(x) && x != u ==>
+            &&& forall|x: ResourceId| #[trigger] slots.contains_key(x) && x != u ==>
                 post_slots[x] == slots[x]
             &&& post_slots[u].region == slots[u].region
             &&& post_slots[u].state is Shared
@@ -2397,11 +2397,11 @@ proof fn lemma_slots_add_shares(
 
 /// Composite: drops one unit `u` of any state (`Idle`, `Exclusive`, or `Shared`), consuming 0 gens.
 proof fn lemma_slots_drop_unit(
-    slots: Map<ObjectId, UnitSlot>,
+    slots: Map<ResourceId, UnitSlot>,
     next: Generation,
-    u: ObjectId,
-    fenced_excl: spec_fn(ObjectId) -> bool,
-    fenced_shares: spec_fn(ObjectId, ShareKey) -> bool,
+    u: ResourceId,
+    fenced_excl: spec_fn(ResourceId) -> bool,
+    fenced_shares: spec_fn(ResourceId, ShareKey) -> bool,
 )
     requires
         slots_inv(slots, next),
@@ -2471,11 +2471,11 @@ proof fn lemma_slots_drop_unit(
 
 /// Composite: drops every unit in `removed` (0 generations consumed).
 proof fn lemma_slots_drop_set(
-    slots: Map<ObjectId, UnitSlot>,
+    slots: Map<ResourceId, UnitSlot>,
     next: Generation,
-    removed: Set<ObjectId>,
-    fenced_excl: spec_fn(ObjectId) -> bool,
-    fenced_shares: spec_fn(ObjectId, ShareKey) -> bool,
+    removed: Set<ResourceId>,
+    fenced_excl: spec_fn(ResourceId) -> bool,
+    fenced_shares: spec_fn(ResourceId, ShareKey) -> bool,
 )
     requires
         slots_inv(slots, next),
@@ -2538,13 +2538,13 @@ pub open spec fn slot_add_gens(shape: UnitShape) -> nat {
 
 /// Total fresh loan generations needed to transition `(slots, next)` to `target`.
 pub open spec fn total_transition_gens(
-    slots: Map<ObjectId, UnitSlot>,
-    target: Map<ObjectId, UnitShape>,
+    slots: Map<ResourceId, UnitSlot>,
+    target: Map<ResourceId, UnitShape>,
 ) -> nat {
     let kept = slots.dom().intersect(target.dom());
     let added = target.dom().difference(slots.dom());
-    set_sum(kept, |u: ObjectId| slot_update_gens(slots[u], target[u]))
-        + set_sum(added, |u: ObjectId| slot_add_gens(target[u]))
+    set_sum(kept, |u: ResourceId| slot_update_gens(slots[u], target[u]))
+        + set_sum(added, |u: ResourceId| slot_add_gens(target[u]))
 }
 
 /// Whether `target_shape` has a valid share count (`<= WHOLE`).
@@ -2559,13 +2559,13 @@ pub open spec fn shape_wf(shape: UnitShape) -> bool {
 /// all 9 state pairs (`Idle`/`Exclusive`/`Shared`), preserving all other units and all kept
 /// share/exclusive loan generations.
 proof fn lemma_slots_update_one(
-    slots: Map<ObjectId, UnitSlot>,
+    slots: Map<ResourceId, UnitSlot>,
     next: Generation,
-    u: ObjectId,
+    u: ResourceId,
     target_shape: UnitShape,
     fenced_excl: bool,
-    fenced_shares: spec_fn(ObjectId, ShareKey) -> bool,
-) -> (res: (Map<ObjectId, UnitSlot>, Generation))
+    fenced_shares: spec_fn(ResourceId, ShareKey) -> bool,
+) -> (res: (Map<ResourceId, UnitSlot>, Generation))
     requires
         slots_inv(slots, next),
         slots.contains_key(u),
@@ -2576,7 +2576,7 @@ proof fn lemma_slots_update_one(
         res.1 == next + slot_update_gens(slots[u], target_shape),
         slots_inv(res.0, res.1),
         res.0.dom() =~= slots.dom(),
-        forall|x: ObjectId| #[trigger] slots.contains_key(x) && x != u ==>
+        forall|x: ResourceId| #[trigger] slots.contains_key(x) && x != u ==>
             res.0[x] == slots[x],
         matches_shape(res.0[u], target_shape),
         // Kept share generations on `Shared -> Shared` stay unchanged; newly added shares get `>= next`.
@@ -2627,7 +2627,7 @@ proof fn lemma_slots_update_one(
             assert(sh.disjoint(s1[u].state->shares.dom()));
             let (s2, n2) = lemma_slots_add_shares(s1, n1, u, sh);
             assert(s2[u].state->shares.dom() =~= sh);
-            assert forall|x: ObjectId| #[trigger] slots.contains_key(x) && x != u implies
+            assert forall|x: ResourceId| #[trigger] slots.contains_key(x) && x != u implies
                 s2[x] == slots[x]
             by {
                 assert(s1.contains_key(x) && s1[x] == slots[x]);
@@ -2695,7 +2695,7 @@ proof fn lemma_slots_update_one(
             assert(sh.disjoint(s2[u].state->shares.dom()));
             let (s3, n3) = lemma_slots_add_shares(s2, n2, u, sh);
             assert(s3[u].state->shares.dom() =~= sh);
-            assert forall|x: ObjectId| #[trigger] slots.contains_key(x) && x != u implies
+            assert forall|x: ResourceId| #[trigger] slots.contains_key(x) && x != u implies
                 s3[x] == slots[x]
             by {
                 assert(s1.contains_key(x) && s1[x] == slots[x]);
@@ -2793,7 +2793,7 @@ proof fn lemma_slots_update_one(
             assert(kept.dom().len() + add.len() == s2.len());
             let (st2, n2) = lemma_slots_add_shares(st1, next, u, add);
             assert(st2[u].state->shares.dom() =~= s2);
-            assert forall|x: ObjectId| #[trigger] slots.contains_key(x) && x != u implies
+            assert forall|x: ResourceId| #[trigger] slots.contains_key(x) && x != u implies
                 st2[x] == slots[x]
             by {
                 assert(st1.contains_key(x) && st1[x] == slots[x]);
@@ -2828,31 +2828,31 @@ proof fn lemma_slots_update_one(
 
 /// Composite: updates every surviving unit in `todo` (`todo ⊆ slots.dom() ∩ target.dom()`).
 proof fn lemma_slots_update_set(
-    slots: Map<ObjectId, UnitSlot>,
+    slots: Map<ResourceId, UnitSlot>,
     next: Generation,
-    todo: Set<ObjectId>,
-    target: Map<ObjectId, UnitShape>,
-    fenced_excl: spec_fn(ObjectId) -> bool,
-    fenced_shares: spec_fn(ObjectId, ShareKey) -> bool,
-) -> (res: (Map<ObjectId, UnitSlot>, Generation))
+    todo: Set<ResourceId>,
+    target: Map<ResourceId, UnitShape>,
+    fenced_excl: spec_fn(ResourceId) -> bool,
+    fenced_shares: spec_fn(ResourceId, ShareKey) -> bool,
+) -> (res: (Map<ResourceId, UnitSlot>, Generation))
     requires
         slots_inv(slots, next),
         todo.subset_of(slots.dom()),
         todo.subset_of(target.dom()),
-        forall|u: ObjectId| #[trigger] todo.contains(u) ==>
+        forall|u: ResourceId| #[trigger] todo.contains(u) ==>
             slots[u].region == target[u].region && shape_wf(target[u]),
-        next + set_sum(todo, |u: ObjectId| slot_update_gens(slots[u], target[u])) <= u64::MAX,
+        next + set_sum(todo, |u: ResourceId| slot_update_gens(slots[u], target[u])) <= u64::MAX,
     ensures
         ({
             let (post_slots, post_next) = res;
-            &&& post_next == next + set_sum(todo, |u: ObjectId| slot_update_gens(slots[u], target[u]))
+            &&& post_next == next + set_sum(todo, |u: ResourceId| slot_update_gens(slots[u], target[u]))
             &&& slots_inv(post_slots, post_next)
             &&& post_slots.dom() == slots.dom()
-            &&& forall|x: ObjectId| #[trigger] slots.contains_key(x) && !todo.contains(x) ==>
+            &&& forall|x: ResourceId| #[trigger] slots.contains_key(x) && !todo.contains(x) ==>
                 post_slots[x] == slots[x]
-            &&& forall|u: ObjectId| #[trigger] todo.contains(u) ==>
+            &&& forall|u: ResourceId| #[trigger] todo.contains(u) ==>
                 matches_shape(post_slots[u], target[u])
-            &&& forall|u: ObjectId, sk: ShareKey|
+            &&& forall|u: ResourceId, sk: ShareKey|
                 #[trigger] todo.contains(u)
                 && slots[u].state is Shared
                 && target[u].shape is Shared
@@ -2861,20 +2861,20 @@ proof fn lemma_slots_update_set(
                     post_slots[u].state is Shared
                     && post_slots[u].state->shares.contains_key(sk)
                     && post_slots[u].state->shares[sk] == slots[u].state->shares[sk]
-            &&& forall|u: ObjectId, sk: ShareKey|
+            &&& forall|u: ResourceId, sk: ShareKey|
                 #[trigger] todo.contains(u)
                 && slots[u].state is Shared
                 && target[u].shape is Shared
                 && #[trigger] post_slots[u].state->shares.contains_key(sk)
                 && !slots[u].state->shares.contains_key(sk) ==>
                     next <= post_slots[u].state->shares[sk]
-            &&& forall|u: ObjectId|
+            &&& forall|u: ResourceId|
                 #[trigger] todo.contains(u)
                 && slots[u].state is Shared
                 && target[u].shape is Exclusive ==>
                     post_slots[u].state is Exclusive
                     && next <= post_slots[u].state->loan
-            &&& forall|u: ObjectId|
+            &&& forall|u: ResourceId|
                 #[trigger] todo.contains(u)
                 && slots[u].state is Exclusive
                 && target[u].shape is Exclusive ==> {
@@ -2884,14 +2884,14 @@ proof fn lemma_slots_update_set(
                     &&& (slots[u].state->owner != target[u].shape->Exclusive_0 ==>
                             next <= post_slots[u].state->loan)
                 }
-            &&& forall|x: ObjectId, g: Generation|
+            &&& forall|x: ResourceId, g: Generation|
                 #[trigger] post_slots.contains_key(x) && #[trigger] slot_has_loan(post_slots[x], g) ==>
                     (slots.contains_key(x) && slot_has_loan(slots[x], g)) || next <= g
             &&& model::reachable(abstraction_of(slots, next), abstraction_of(post_slots, post_next))
         }),
     decreases todo.len(),
 {
-    let f = |u: ObjectId| slot_update_gens(slots[u], target[u]);
+    let f = |u: ResourceId| slot_update_gens(slots[u], target[u]);
     if todo.is_empty() {
         lemma_set_sum_empty(f);
         lemma_reachable_refl(abstraction_of(slots, next));
@@ -2908,22 +2908,22 @@ proof fn lemma_slots_update_set(
             fenced_excl(u0),
             fenced_shares,
         );
-        let f1 = |u: ObjectId| slot_update_gens(s1[u], target[u]);
-        assert forall|u: ObjectId| rest.contains(u) implies
+        let f1 = |u: ResourceId| slot_update_gens(s1[u], target[u]);
+        assert forall|u: ResourceId| rest.contains(u) implies
             f1(u) == f(u) && s1[u].region == target[u].region && shape_wf(target[u])
         by {
             assert(u != u0 && s1[u] == slots[u]);
         }
         lemma_set_sum_eq(rest, rest, f1, f);
         let (s2, n2) = lemma_slots_update_set(s1, n1, rest, target, fenced_excl, fenced_shares);
-        assert forall|u: ObjectId| #[trigger] todo.contains(u) implies
+        assert forall|u: ResourceId| #[trigger] todo.contains(u) implies
             matches_shape(s2[u], target[u])
         by {
             if u == u0 {
                 assert(!rest.contains(u0) && s2[u0] == s1[u0]);
             }
         }
-        assert forall|u: ObjectId, sk: ShareKey|
+        assert forall|u: ResourceId, sk: ShareKey|
             #[trigger] todo.contains(u)
             && slots[u].state is Shared
             && target[u].shape is Shared
@@ -2940,7 +2940,7 @@ proof fn lemma_slots_update_set(
                 assert(rest.contains(u) && s1[u] == slots[u]);
             }
         }
-        assert forall|u: ObjectId, sk: ShareKey|
+        assert forall|u: ResourceId, sk: ShareKey|
             #[trigger] todo.contains(u)
             && slots[u].state is Shared
             && target[u].shape is Shared
@@ -2954,7 +2954,7 @@ proof fn lemma_slots_update_set(
                 assert(n1 <= s2[u].state->shares[sk]);
             }
         }
-        assert forall|u: ObjectId|
+        assert forall|u: ResourceId|
             #[trigger] todo.contains(u)
             && slots[u].state is Shared
             && target[u].shape is Exclusive
@@ -2966,7 +2966,7 @@ proof fn lemma_slots_update_set(
                 assert(n1 <= s2[u].state->loan);
             }
         }
-        assert forall|u: ObjectId|
+        assert forall|u: ResourceId|
             #[trigger] todo.contains(u)
             && slots[u].state is Exclusive
             && target[u].shape is Exclusive
@@ -2984,7 +2984,7 @@ proof fn lemma_slots_update_set(
                 }
             }
         }
-        assert forall|x: ObjectId, g: Generation|
+        assert forall|x: ResourceId, g: Generation|
             #[trigger] s2.contains_key(x) && #[trigger] slot_has_loan(s2[x], g)
         implies (slots.contains_key(x) && slot_has_loan(slots[x], g)) || next <= g by {
             if n1 <= g {
@@ -3010,34 +3010,34 @@ proof fn lemma_slots_update_set(
 /// Composite: draws and initializes every fresh unit in `added` (`added ∩ slots.dom() == ∅`)
 /// directly to its target shape (`Idle`, `Exclusive`, or `Shared`).
 proof fn lemma_slots_draw_and_init_set(
-    slots: Map<ObjectId, UnitSlot>,
+    slots: Map<ResourceId, UnitSlot>,
     next: Generation,
-    added: Set<ObjectId>,
-    target: Map<ObjectId, UnitShape>,
-) -> (res: (Map<ObjectId, UnitSlot>, Generation))
+    added: Set<ResourceId>,
+    target: Map<ResourceId, UnitShape>,
+) -> (res: (Map<ResourceId, UnitSlot>, Generation))
     requires
         slots_inv(slots, next),
         added.disjoint(slots.dom()),
         added.subset_of(target.dom()),
         slots.dom().len() + added.len() <= u64::MAX,
-        forall|u: ObjectId| #[trigger] added.contains(u) ==> shape_wf(target[u]),
-        next + set_sum(added, |u: ObjectId| slot_add_gens(target[u])) <= u64::MAX,
+        forall|u: ResourceId| #[trigger] added.contains(u) ==> shape_wf(target[u]),
+        next + set_sum(added, |u: ResourceId| slot_add_gens(target[u])) <= u64::MAX,
     ensures
         ({
             let (post_slots, post_next) = res;
-            &&& post_next == next + set_sum(added, |u: ObjectId| slot_add_gens(target[u]))
+            &&& post_next == next + set_sum(added, |u: ResourceId| slot_add_gens(target[u]))
             &&& slots_inv(post_slots, post_next)
             &&& post_slots.dom() == slots.dom().union(added)
-            &&& forall|x: ObjectId| #[trigger] slots.contains_key(x) ==> post_slots[x] == slots[x]
-            &&& forall|u: ObjectId| #[trigger] added.contains(u) ==> matches_shape(post_slots[u], target[u])
-            &&& forall|x: ObjectId, g: Generation|
+            &&& forall|x: ResourceId| #[trigger] slots.contains_key(x) ==> post_slots[x] == slots[x]
+            &&& forall|u: ResourceId| #[trigger] added.contains(u) ==> matches_shape(post_slots[u], target[u])
+            &&& forall|x: ResourceId, g: Generation|
                 #[trigger] post_slots.contains_key(x) && #[trigger] slot_has_loan(post_slots[x], g) ==>
                     (slots.contains_key(x) && slot_has_loan(slots[x], g)) || next <= g
             &&& model::reachable(abstraction_of(slots, next), abstraction_of(post_slots, post_next))
         }),
     decreases added.len(),
 {
-    let f = |u: ObjectId| slot_add_gens(target[u]);
+    let f = |u: ResourceId| slot_add_gens(target[u]);
     if added.is_empty() {
         lemma_set_sum_empty(f);
         assert(slots.dom().union(added) =~= slots.dom());
@@ -3060,25 +3060,25 @@ proof fn lemma_slots_draw_and_init_set(
             u0,
             target[u0],
             false,
-            |_u: ObjectId, _sk: ShareKey| false,
+            |_u: ResourceId, _sk: ShareKey| false,
         );
         assert(s2.dom() =~= slots.dom().insert(u0));
         assert(s2.contains_key(u0));
         assert(rest.disjoint(s2.dom()));
         let (s3, n3) = lemma_slots_draw_and_init_set(s2, n2, rest, target);
         assert(s3.dom() =~= slots.dom().union(added));
-        assert forall|x: ObjectId| #[trigger] slots.contains_key(x) implies s3[x] == slots[x] by {
+        assert forall|x: ResourceId| #[trigger] slots.contains_key(x) implies s3[x] == slots[x] by {
             assert(x != u0);
             assert(s1.contains_key(x) && s1[x] == slots[x]);
             assert(s2.contains_key(x) && s2[x] == s1[x]);
         }
-        assert forall|u: ObjectId| #[trigger] added.contains(u) implies matches_shape(s3[u], target[u]) by {
+        assert forall|u: ResourceId| #[trigger] added.contains(u) implies matches_shape(s3[u], target[u]) by {
             if u == u0 {
                 assert(s2.contains_key(u0));
                 assert(s3[u0] == s2[u0]);
             }
         }
-        assert forall|x: ObjectId, g: Generation|
+        assert forall|x: ResourceId, g: Generation|
             #[trigger] s3.contains_key(x) && #[trigger] slot_has_loan(s3[x], g)
         implies (slots.contains_key(x) && slot_has_loan(slots[x], g)) || next <= g by {
             if n2 <= g {
@@ -3115,17 +3115,17 @@ proof fn lemma_slots_draw_and_init_set(
 /// 2. Update surviving units (`slots.dom() ∩ target.dom()`), preserving kept share generations;
 /// 3. Draw and initialize fresh units (`target.dom() \ slots.dom()`).
 proof fn lemma_slots_transition(
-    slots: Map<ObjectId, UnitSlot>,
+    slots: Map<ResourceId, UnitSlot>,
     next: Generation,
-    target: Map<ObjectId, UnitShape>,
-    fenced_excl: spec_fn(ObjectId) -> bool,
-    fenced_shares: spec_fn(ObjectId, ShareKey) -> bool,
-) -> (res: (Map<ObjectId, UnitSlot>, Generation))
+    target: Map<ResourceId, UnitShape>,
+    fenced_excl: spec_fn(ResourceId) -> bool,
+    fenced_shares: spec_fn(ResourceId, ShareKey) -> bool,
+) -> (res: (Map<ResourceId, UnitSlot>, Generation))
     requires
         slots_inv(slots, next),
         target.dom().len() <= u64::MAX,
-        forall|u: ObjectId| #[trigger] target.contains_key(u) ==> shape_wf(target[u]),
-        forall|u: ObjectId| #[trigger] slots.contains_key(u) && #[trigger] target.contains_key(u) ==>
+        forall|u: ResourceId| #[trigger] target.contains_key(u) ==> shape_wf(target[u]),
+        forall|u: ResourceId| #[trigger] slots.contains_key(u) && #[trigger] target.contains_key(u) ==>
             slots[u].region == target[u].region,
         next + total_transition_gens(slots, target) <= u64::MAX,
     ensures
@@ -3134,7 +3134,7 @@ proof fn lemma_slots_transition(
             &&& post_next == next + total_transition_gens(slots, target)
             &&& slots_inv(post_slots, post_next)
             &&& matches_all(post_slots, target)
-            &&& forall|u: ObjectId, sk: ShareKey|
+            &&& forall|u: ResourceId, sk: ShareKey|
                 #[trigger] slots.contains_key(u)
                 && target.contains_key(u)
                 && slots[u].state is Shared
@@ -3144,7 +3144,7 @@ proof fn lemma_slots_transition(
                     post_slots[u].state is Shared
                     && post_slots[u].state->shares.contains_key(sk)
                     && post_slots[u].state->shares[sk] == slots[u].state->shares[sk]
-            &&& forall|u: ObjectId, sk: ShareKey|
+            &&& forall|u: ResourceId, sk: ShareKey|
                 #[trigger] slots.contains_key(u)
                 && target.contains_key(u)
                 && slots[u].state is Shared
@@ -3152,14 +3152,14 @@ proof fn lemma_slots_transition(
                 && #[trigger] post_slots[u].state->shares.contains_key(sk)
                 && !slots[u].state->shares.contains_key(sk) ==>
                     next <= post_slots[u].state->shares[sk]
-            &&& forall|u: ObjectId|
+            &&& forall|u: ResourceId|
                 #[trigger] slots.contains_key(u)
                 && target.contains_key(u)
                 && slots[u].state is Shared
                 && target[u].shape is Exclusive ==>
                     post_slots[u].state is Exclusive
                     && next <= post_slots[u].state->loan
-            &&& forall|u: ObjectId|
+            &&& forall|u: ResourceId|
                 #[trigger] slots.contains_key(u)
                 && target.contains_key(u)
                 && slots[u].state is Exclusive
@@ -3170,7 +3170,7 @@ proof fn lemma_slots_transition(
                     &&& (slots[u].state->owner != target[u].shape->Exclusive_0 ==>
                             next <= post_slots[u].state->loan)
                 }
-            &&& forall|x: ObjectId, g: Generation|
+            &&& forall|x: ResourceId, g: Generation|
                 #[trigger] post_slots.contains_key(x) && #[trigger] slot_has_loan(post_slots[x], g) ==>
                     (slots.contains_key(x) && slot_has_loan(slots[x], g)) || next <= g
             &&& model::reachable(abstraction_of(slots, next), abstraction_of(post_slots, post_next))
@@ -3184,9 +3184,9 @@ proof fn lemma_slots_transition(
     lemma_slots_drop_set(slots, next, removed, fenced_excl, fenced_shares);
     let s1 = slots.remove_keys(removed);
     assert(s1.dom() =~= kept);
-    let f0 = |u: ObjectId| slot_update_gens(slots[u], target[u]);
-    let f1 = |u: ObjectId| slot_update_gens(s1[u], target[u]);
-    assert forall|u: ObjectId| kept.contains(u) implies
+    let f0 = |u: ResourceId| slot_update_gens(slots[u], target[u]);
+    let f1 = |u: ResourceId| slot_update_gens(s1[u], target[u]);
+    assert forall|u: ResourceId| kept.contains(u) implies
         f1(u) == f0(u) && s1[u].region == target[u].region && shape_wf(target[u])
     by {
         assert(s1[u] == slots[u]);
@@ -3209,13 +3209,13 @@ proof fn lemma_slots_transition(
     assert(s2.dom().len() + added.len() == target.dom().len());
     let (s3, n3) = lemma_slots_draw_and_init_set(s2, n2, added, target);
     assert(s3.dom() =~= target.dom());
-    assert forall|u: ObjectId| #[trigger] s3.contains_key(u) implies matches_shape(s3[u], target[u]) by {
+    assert forall|u: ResourceId| #[trigger] s3.contains_key(u) implies matches_shape(s3[u], target[u]) by {
         if !added.contains(u) {
             assert(kept.contains(u));
             assert(s3[u] == s2[u]);
         }
     }
-    assert forall|u: ObjectId, sk: ShareKey|
+    assert forall|u: ResourceId, sk: ShareKey|
         #[trigger] slots.contains_key(u)
         && target.contains_key(u)
         && slots[u].state is Shared
@@ -3232,7 +3232,7 @@ proof fn lemma_slots_transition(
         assert(s2.contains_key(u));
         assert(s3[u] == s2[u]);
     }
-    assert forall|u: ObjectId, sk: ShareKey|
+    assert forall|u: ResourceId, sk: ShareKey|
         #[trigger] slots.contains_key(u)
         && target.contains_key(u)
         && slots[u].state is Shared
@@ -3245,7 +3245,7 @@ proof fn lemma_slots_transition(
         assert(s2.contains_key(u));
         assert(s3[u] == s2[u]);
     }
-    assert forall|u: ObjectId|
+    assert forall|u: ResourceId|
         #[trigger] slots.contains_key(u)
         && target.contains_key(u)
         && slots[u].state is Shared
@@ -3256,7 +3256,7 @@ proof fn lemma_slots_transition(
         assert(s2.contains_key(u));
         assert(s3[u] == s2[u]);
     }
-    assert forall|u: ObjectId|
+    assert forall|u: ResourceId|
         #[trigger] slots.contains_key(u)
         && target.contains_key(u)
         && slots[u].state is Exclusive
@@ -3271,7 +3271,7 @@ proof fn lemma_slots_transition(
         assert(s2.contains_key(u));
         assert(s3[u] == s2[u]);
     }
-    assert forall|x: ObjectId, g: Generation|
+    assert forall|x: ResourceId, g: Generation|
         #[trigger] s3.contains_key(x) && #[trigger] slot_has_loan(s3[x], g)
     implies (slots.contains_key(x) && slot_has_loan(slots[x], g)) || next <= g by {
         if n2 <= g {
@@ -3297,14 +3297,14 @@ proof fn lemma_slots_transition(
 // 2a. Physical unit sets directly from `BufferPool::store.blocks`
 // ---------------------------------------------------------------------------
 
-/// Finite set of encoded physical unit [`ObjectId`]s covered by one [`Run`].
-pub(crate) open spec fn run_units(run: Run) -> Set<ObjectId> {
+/// Finite set of encoded physical unit [`ResourceId`]s covered by one [`Run`].
+pub(crate) open spec fn run_units(run: Run) -> Set<ResourceId> {
     Set::<u64>::range(run.first as u64, (run.first as u64 + run.count as u64) as u64)
         .map(|u: u64| unit_id(run.region, u as u32))
 }
 
-/// Finite set of encoded physical unit [`ObjectId`]s covered by a run sequence.
-pub(crate) open spec fn runs_units(runs: Seq<Run>) -> Set<ObjectId>
+/// Finite set of encoded physical unit [`ResourceId`]s covered by a run sequence.
+pub(crate) open spec fn runs_units(runs: Seq<Run>) -> Set<ResourceId>
     decreases runs.len(),
 {
     if runs.len() == 0 {
@@ -3314,8 +3314,8 @@ pub(crate) open spec fn runs_units(runs: Seq<Run>) -> Set<ObjectId>
     }
 }
 
-/// Finite set of encoded physical unit [`ObjectId`]s held by all live blocks in `blocks`.
-pub(crate) open spec fn blocks_units(blocks: Seq<Option<Block>>) -> Set<ObjectId>
+/// Finite set of encoded physical unit [`ResourceId`]s held by all live blocks in `blocks`.
+pub(crate) open spec fn blocks_units(blocks: Seq<Option<Block>>) -> Set<ResourceId>
     decreases blocks.len(),
 {
     if blocks.len() == 0 {
@@ -3329,8 +3329,8 @@ pub(crate) open spec fn blocks_units(blocks: Seq<Option<Block>>) -> Set<ObjectId
     }
 }
 
-/// All live physical unit [`ObjectId`]s currently held by concrete [`BufferPool`] `p`.
-pub open(crate) spec fn pool_units(p: BufferPool) -> Set<ObjectId> {
+/// All live physical unit [`ResourceId`]s currently held by concrete [`BufferPool`] `p`.
+pub open(crate) spec fn pool_units(p: BufferPool) -> Set<ResourceId> {
     blocks_units(p.store.blocks@)
 }
 
@@ -3349,7 +3349,7 @@ pub open(crate) spec fn region_unit_unheld(p: BufferPool, r: int, u: u32) -> boo
 }
 
 /// Exact membership of [`run_units`] for a well-formed run (`first + count <= u32::MAX`).
-proof fn lemma_run_units_membership(run: Run, obj: ObjectId)
+proof fn lemma_run_units_membership(run: Run, obj: ResourceId)
     requires
         run.end_spec() <= u32::MAX as int,
     ensures
@@ -3381,7 +3381,7 @@ proof fn lemma_run_units_membership(run: Run, obj: ObjectId)
 }
 
 /// Exact membership of [`runs_units`] relative to [`runs_hold_unit`].
-proof fn lemma_runs_units_membership(runs: Seq<Run>, obj: ObjectId)
+proof fn lemma_runs_units_membership(runs: Seq<Run>, obj: ResourceId)
     requires
         forall|k: int| 0 <= k < runs.len() ==> (#[trigger] runs[k]).end_spec() <= u32::MAX as int,
     ensures
@@ -3440,7 +3440,7 @@ proof fn lemma_runs_units_membership(runs: Seq<Run>, obj: ObjectId)
 proof fn lemma_blocks_units_membership(
     blocks: Seq<Option<Block>>,
     regions: Seq<super::region::Region>,
-    obj: ObjectId,
+    obj: ResourceId,
 )
     requires
         forall|bid: int| 0 <= bid < blocks.len() && (#[trigger] blocks[bid]).is_some() ==>
@@ -3538,7 +3538,7 @@ proof fn lemma_blocks_units_membership(
 }
 
 /// The unique live [`BlockId`] owning physical unit `obj` in `p` (unique under `blocks_disjoint`).
-pub open(crate) spec fn block_of_unit(p: BufferPool, obj: ObjectId) -> BlockId {
+pub open(crate) spec fn block_of_unit(p: BufferPool, obj: ResourceId) -> BlockId {
     (choose|bid: int|
         0 <= bid < p.store.blocks@.len()
         && (#[trigger] p.store.blocks@[bid]).is_some()
@@ -3558,7 +3558,7 @@ pub(crate) proof fn lemma_pool_units_facts(p: BufferPool)
     ensures
         pool_units(p).len() <= UNIT_ID_BOUND,
         pool_units(p).len() <= u64::MAX,
-        forall|obj: ObjectId| #[trigger] pool_units(p).contains(obj) ==> {
+        forall|obj: ResourceId| #[trigger] pool_units(p).contains(obj) ==> {
             let r = unit_region(obj);
             let u = unit_index(obj);
             let bid = block_of_unit(p, obj);
@@ -3594,7 +3594,7 @@ pub(crate) proof fn lemma_pool_units_facts(p: BufferPool)
     let regions = p.topology.regions@;
     assert(p.store.blocks@.len() <= usize::MAX);
 
-    assert forall|obj: ObjectId| #[trigger] pool_units(p).contains(obj) implies {
+    assert forall|obj: ResourceId| #[trigger] pool_units(p).contains(obj) implies {
         let r = unit_region(obj);
         let u = unit_index(obj);
         let bid = block_of_unit(p, obj);
@@ -3640,8 +3640,8 @@ pub(crate) proof fn lemma_pool_units_facts(p: BufferPool)
         assert(regions[r as int].member_set().contains(u as int));
     }
 
-    assert(pool_units(p).subset_of(Set::<ObjectId>::range(0, UNIT_ID_BOUND)));
-    vstd::set_lib::lemma_len_subset(pool_units(p), Set::<ObjectId>::range(0, UNIT_ID_BOUND));
+    assert(pool_units(p).subset_of(Set::<ResourceId>::range(0, UNIT_ID_BOUND)));
+    vstd::set_lib::lemma_len_subset(pool_units(p), Set::<ResourceId>::range(0, UNIT_ID_BOUND));
 
     assert forall|bid: int, k: int, u: u32|
         0 <= bid < blocks.len()
@@ -3858,7 +3858,7 @@ pub open(crate) spec fn block_has_placing(p: BufferPool, bid: BlockId) -> bool {
     seq_sum(p.paging.placing.vals_spec(), f_placing_refs(bid)) > 0
 }
 
-/// Whether live block `bid` is exclusively lent whole (`Access::Whole`, `Term::Completion`):
+/// Whether live block `bid` is exclusively lent whole (`PermissionMode::Whole`, `Lifetime::Completion`):
 /// held as a private owner block / slot row, dedicated private/slot copy write target, or
 /// detached private block waiting on `Deferred::Commit`, with zero cache/import entries, shared
 /// pins, host holds, cross-host borrows, non-commit deferred work, non-write copies, or placements.
@@ -3926,7 +3926,7 @@ pub open spec fn block_shape_kind(p: BufferPool, bid: BlockId) -> UnitShapeKind 
 }
 
 /// Pure ledger permission shape of physical unit `obj` in `p`.
-pub open spec fn unit_shape(p: BufferPool, obj: ObjectId) -> UnitShape {
+pub open spec fn unit_shape(p: BufferPool, obj: ResourceId) -> UnitShape {
     UnitShape {
         region: unit_region(obj),
         shape: block_shape_kind(p, block_of_unit(p, obj)),
@@ -3934,8 +3934,8 @@ pub open spec fn unit_shape(p: BufferPool, obj: ObjectId) -> UnitShape {
 }
 
 /// Map of permission shapes for every live physical unit in `p`.
-pub open spec fn unit_shapes(p: BufferPool) -> Map<ObjectId, UnitShape> {
-    Map::new(pool_units(p), |obj: ObjectId| unit_shape(p, obj))
+pub open spec fn unit_shapes(p: BufferPool) -> Map<ResourceId, UnitShape> {
+    Map::new(pool_units(p), |obj: ResourceId| unit_shape(p, obj))
 }
 
 // ---------------------------------------------------------------------------
@@ -4107,7 +4107,7 @@ pub(crate) proof fn lemma_deferred_commit_unique(
 /// Abadi-Lamport history variable preserves monotonic loan generations without adding any runtime
 /// fields to [`BufferPool`].
 pub ghost struct PoolLedger {
-    pub slots: Map<ObjectId, UnitSlot>,
+    pub slots: Map<ResourceId, UnitSlot>,
     pub next: Generation,
 }
 
@@ -4156,7 +4156,7 @@ pub proof fn lemma_pool_inv_implies_ledger_inv(p: BufferPool, h: PoolLedger)
                     let obj = unit_id(r as u8, u);
                     &&& (m.resources.contains_key(obj) <==> #[trigger] region_unit_held(p, r, u))
                     &&& (m.resources.contains_key(obj) ==> (
-                        m.resources[obj].kind == ObjectType::Page
+                        m.resources[obj].kind == ResourceKind::Page
                         && m.resources[obj].quota == r as QuotaId
                         && m.resources[obj].amount == 1
                     ))
@@ -4183,7 +4183,7 @@ pub proof fn lemma_pool_inv_implies_ledger_inv(p: BufferPool, h: PoolLedger)
         let obj = unit_id(r as u8, u);
         &&& (m.resources.contains_key(obj) <==> #[trigger] region_unit_held(p, r, u))
         &&& (m.resources.contains_key(obj) ==> (
-            m.resources[obj].kind == ObjectType::Page
+            m.resources[obj].kind == ResourceKind::Page
             && m.resources[obj].quota == r as QuotaId
             && m.resources[obj].amount == 1
         ))
@@ -4203,8 +4203,8 @@ pub proof fn lemma_pool_inv_implies_ledger_inv(p: BufferPool, h: PoolLedger)
     assert forall|q: QuotaId| p.num_regions_spec() <= q < REGION_QUOTA_BOUND implies
         #[trigger] m.quotas[q].drawn == 0
     by {
-        assert(slots_at(h.slots, q) =~= Set::<ObjectId>::empty()) by {
-            assert forall|obj: ObjectId| !slots_at(h.slots, q).contains(obj) by {
+        assert(slots_at(h.slots, q) =~= Set::<ResourceId>::empty()) by {
+            assert forall|obj: ResourceId| !slots_at(h.slots, q).contains(obj) by {
                 if slots_at(h.slots, q).contains(obj) {
                     assert(h.slots.contains_key(obj));
                     assert(pool_units(p).contains(obj));
@@ -4230,8 +4230,8 @@ pub proof fn lemma_pool_init_refines(p: BufferPool)
 {
     broadcast use vstd::set_lib::range_set_properties;
     lemma_pool_units_facts(p);
-    assert(pool_units(p) =~= Set::<ObjectId>::empty()) by {
-        assert forall|obj: ObjectId| !pool_units(p).contains(obj) by {
+    assert(pool_units(p) =~= Set::<ResourceId>::empty()) by {
+        assert forall|obj: ResourceId| !pool_units(p).contains(obj) by {
             if pool_units(p).contains(obj) {
                 assert((unit_region(obj) as int) < p.topology.regions@.len());
                 assert(false);
@@ -4240,7 +4240,7 @@ pub proof fn lemma_pool_init_refines(p: BufferPool)
     }
     let h0 = PoolLedger::empty();
     assert(slots_inv(h0.slots, h0.next));
-    assert(unit_shapes(p).dom() =~= Set::<ObjectId>::empty());
+    assert(unit_shapes(p).dom() =~= Set::<ResourceId>::empty());
     assert(matches_all(h0.slots, unit_shapes(p)));
     lemma_slots_abstraction_inv(h0.slots, h0.next);
     lemma_abstraction_of_facts(h0.slots, h0.next);
@@ -4253,7 +4253,7 @@ pub proof fn lemma_pool_init_refines(p: BufferPool)
         assert forall|q: QuotaId| q < REGION_QUOTA_BOUND implies
             #[trigger] m0.quotas[q] == init.quotas[q]
         by {
-            assert(slots_at(h0.slots, q) =~= Set::<ObjectId>::empty());
+            assert(slots_at(h0.slots, q) =~= Set::<ResourceId>::empty());
         }
     }
     assert(m0 =~= init);
@@ -4264,7 +4264,7 @@ pub proof fn lemma_pool_init_refines(p: BufferPool)
 // ---------------------------------------------------------------------------
 
 /// Every unit of an exclusively held private owner block (`Held::Private` or `o.slot`) is lent
-/// whole (`Access::Whole`, `Term::Completion`) to `owner_holder(o.0, o.1)` with zero competing
+/// whole (`PermissionMode::Whole`, `Lifetime::Completion`) to `owner_holder(o.0, o.1)` with zero competing
 /// fragments.
 pub(crate) proof fn lemma_private_block_is_whole_loan(
     p: BufferPool,
@@ -4298,8 +4298,8 @@ pub(crate) proof fn lemma_private_block_is_whole_loan(
             &&& exists|g: Generation|
                 #[trigger] m.loans.contains_key(g)
                 && m.loans[g].holder == owner_holder(o.0, o.1)
-                && m.loans[g].term == Term::Completion
-                && allowed(m, owner_holder(o.0, o.1), g, obj, Access::Whole)
+                && m.loans[g].term == Lifetime::Completion
+                && allowed(m, owner_holder(o.0, o.1), g, obj, PermissionMode::Whole)
                 && (forall|g2: Generation| #[trigger] m.fragments.contains_key((g2, obj)) ==> g2 == g)
         }),
 {
@@ -4338,14 +4338,14 @@ pub(crate) proof fn lemma_private_block_is_whole_loan(
     lemma_loan_owner(h.slots, h.next, obj, g);
     let m = pool_abstraction(h);
     assert(m.loans.contains_key(g));
-    assert(allowed(m, owner_holder(o.0, o.1), g, obj, Access::Whole));
+    assert(allowed(m, owner_holder(o.0, o.1), g, obj, PermissionMode::Whole));
     assert forall|g2: Generation| #[trigger] m.fragments.contains_key((g2, obj)) implies g2 == g by {
         assert(slot_has_loan(h.slots[obj], g2));
     }
 }
 
 /// Every unit of a dedicated private/slot copy write target (`cw == 1` or `sw == 1`) is lent
-/// whole (`Access::Whole`, `Term::Completion`) to `task_holder(t.0, t.1)` with zero competing
+/// whole (`PermissionMode::Whole`, `Lifetime::Completion`) to `task_holder(t.0, t.1)` with zero competing
 /// fragments.
 pub(crate) proof fn lemma_copy_target_is_whole_loan(
     p: BufferPool,
@@ -4378,8 +4378,8 @@ pub(crate) proof fn lemma_copy_target_is_whole_loan(
             &&& exists|g: Generation|
                 #[trigger] m.loans.contains_key(g)
                 && m.loans[g].holder == task_holder(t.0, t.1)
-                && m.loans[g].term == Term::Completion
-                && allowed(m, task_holder(t.0, t.1), g, obj, Access::Whole)
+                && m.loans[g].term == Lifetime::Completion
+                && allowed(m, task_holder(t.0, t.1), g, obj, PermissionMode::Whole)
                 && (forall|g2: Generation| #[trigger] m.fragments.contains_key((g2, obj)) ==> g2 == g)
         }),
 {
@@ -4418,14 +4418,14 @@ pub(crate) proof fn lemma_copy_target_is_whole_loan(
     lemma_loan_owner(h.slots, h.next, obj, g);
     let m = pool_abstraction(h);
     assert(m.loans.contains_key(g));
-    assert(allowed(m, task_holder(t.0, t.1), g, obj, Access::Whole));
+    assert(allowed(m, task_holder(t.0, t.1), g, obj, PermissionMode::Whole));
     assert forall|g2: Generation| #[trigger] m.fragments.contains_key((g2, obj)) implies g2 == g by {
         assert(slot_has_loan(h.slots[obj], g2));
     }
 }
 
-/// Every unit of a shared/cached block lends one `Access::Share` fragment per active holder in
-/// `block_shares(p, bid)`, and no concurrent `Access::Whole` fragment exists on that unit.
+/// Every unit of a shared/cached block lends one `PermissionMode::Share` fragment per active holder in
+/// `block_shares(p, bid)`, and no concurrent `PermissionMode::Whole` fragment exists on that unit.
 pub(crate) proof fn lemma_shared_block_holder_share(
     p: BufferPool,
     h: PoolLedger,
@@ -4457,9 +4457,9 @@ pub(crate) proof fn lemma_shared_block_holder_share(
                 #[trigger] m.loans.contains_key(g)
                 && m.loans[g].holder == share_holder(sk)
                 && m.loans[g].term == share_term(sk)
-                && allowed(m, share_holder(sk), g, obj, Access::Share)
+                && allowed(m, share_holder(sk), g, obj, PermissionMode::Share)
             &&& forall|g2: Generation| #[trigger] m.fragments.contains_key((g2, obj)) ==>
-                m.fragments[(g2, obj)].access == Access::Share
+                m.fragments[(g2, obj)].access == PermissionMode::Share
         }),
 {
     lemma_pool_units_facts(p);
@@ -4476,12 +4476,12 @@ pub(crate) proof fn lemma_shared_block_holder_share(
     lemma_loan_share_key(h.slots, h.next, obj, sk);
     let m = pool_abstraction(h);
     assert(m.loans.contains_key(g));
-    assert(allowed(m, share_holder(sk), g, obj, Access::Share));
+    assert(allowed(m, share_holder(sk), g, obj, PermissionMode::Share));
 }
 
 /// Every unit of a block referenced in any worker group's `deferred` queue (`Deferred::Release`,
 /// `Deferred::Commit`, or `Deferred::Replicate`) remains actively lent (`lent != Unit`, holding a
-/// live `Term::Completion` loan, never `can_free`) until device completion settles it.
+/// live `Lifetime::Completion` loan, never `can_free`) until device completion settles it.
 pub(crate) proof fn lemma_deferred_block_remains_lent(
     p: BufferPool,
     h: PoolLedger,
@@ -4509,7 +4509,7 @@ pub(crate) proof fn lemma_deferred_block_remains_lent(
             &&& !can_free(m, obj)
             &&& exists|g: Generation|
                 #[trigger] m.fragments.contains_key((g, obj))
-                && m.fragments[(g, obj)].term == Term::Completion
+                && m.fragments[(g, obj)].term == Lifetime::Completion
         }),
 {
     lemma_pool_units_facts(p);
@@ -4525,7 +4525,7 @@ pub(crate) proof fn lemma_deferred_block_remains_lent(
         assert(slot_has_loan(h.slots[obj], g));
         lemma_loan_owner(h.slots, h.next, obj, g);
         assert(m.fragments.contains_key((g, obj)));
-        assert(m.fragments[(g, obj)].term == Term::Completion);
+        assert(m.fragments[(g, obj)].term == Lifetime::Completion);
     } else {
         let sk = ShareKey::Deferred(gk.0, gk.1);
         assert(block_deferred_shares(p, bid).contains(sk)) by {
@@ -4540,13 +4540,13 @@ pub(crate) proof fn lemma_deferred_block_remains_lent(
         let g = shares[sk];
         lemma_loan_share_key(h.slots, h.next, obj, sk);
         assert(m.fragments.contains_key((g, obj)));
-        assert(m.fragments[(g, obj)].term == Term::Completion);
+        assert(m.fragments[(g, obj)].term == Lifetime::Completion);
     }
 }
 
 /// Every unit of a block borrowed by a remote host in `handoffs.borrows` (whether active
 /// `peer < REVOKING` or revoking `peer >= REVOKING`) is published (`Frac(WHOLE, Named(obj))`) and
-/// holds a live `Access::Share` loan with [`Term::CrossHost`] for `Holder::Remote(borrow_peer(peer))`.
+/// holds a live `PermissionMode::Share` loan with [`Lifetime::CrossHost`] for `Holder::Remote(borrow_peer(peer))`.
 pub(crate) proof fn lemma_cross_host_borrow_uses_cross_host_term(
     p: BufferPool,
     h: PoolLedger,
@@ -4578,8 +4578,8 @@ pub(crate) proof fn lemma_cross_host_borrow_uses_cross_host_term(
                 let g = h.slots[obj].state->shares[sk];
                 &&& m.loans.contains_key(g)
                 &&& m.loans[g].holder == remote_holder(raw_peer)
-                &&& m.loans[g].term == Term::CrossHost
-                &&& allowed(m, remote_holder(raw_peer), g, obj, Access::Share)
+                &&& m.loans[g].term == Lifetime::CrossHost
+                &&& allowed(m, remote_holder(raw_peer), g, obj, PermissionMode::Share)
                 &&& !can_free(m, obj)
             }
         }),
@@ -4769,8 +4769,8 @@ pub proof fn lemma_pool_transition_refines(
     pre: BufferPool,
     post: BufferPool,
     h_pre: PoolLedger,
-    fenced_excl: spec_fn(ObjectId) -> bool,
-    fenced_shares: spec_fn(ObjectId, ShareKey) -> bool,
+    fenced_excl: spec_fn(ResourceId) -> bool,
+    fenced_shares: spec_fn(ResourceId, ShareKey) -> bool,
 ) -> (h_post: PoolLedger)
     requires
         pre.safe_inv(),
@@ -4783,7 +4783,7 @@ pub proof fn lemma_pool_transition_refines(
         h_post.next == h_pre.next + step_loan_budget(h_pre, post),
         model::inv(pool_abstraction(h_post)),
         model::reachable(pool_abstraction(h_pre), pool_abstraction(h_post)),
-        forall|u: ObjectId, sk: ShareKey|
+        forall|u: ResourceId, sk: ShareKey|
             #[trigger] h_pre.slots.contains_key(u)
             && unit_shapes(post).contains_key(u)
             && h_pre.slots[u].state is Shared
@@ -4793,7 +4793,7 @@ pub proof fn lemma_pool_transition_refines(
                 h_post.slots[u].state is Shared
                 && h_post.slots[u].state->shares.contains_key(sk)
                 && h_post.slots[u].state->shares[sk] == h_pre.slots[u].state->shares[sk],
-        forall|u: ObjectId, sk: ShareKey|
+        forall|u: ResourceId, sk: ShareKey|
             #[trigger] h_pre.slots.contains_key(u)
             && unit_shapes(post).contains_key(u)
             && h_pre.slots[u].state is Shared
@@ -4801,14 +4801,14 @@ pub proof fn lemma_pool_transition_refines(
             && #[trigger] h_post.slots[u].state->shares.contains_key(sk)
             && !h_pre.slots[u].state->shares.contains_key(sk) ==>
                 h_pre.next <= h_post.slots[u].state->shares[sk],
-        forall|u: ObjectId|
+        forall|u: ResourceId|
             #[trigger] h_pre.slots.contains_key(u)
             && unit_shapes(post).contains_key(u)
             && h_pre.slots[u].state is Shared
             && unit_shapes(post)[u].shape is Exclusive ==>
                 h_post.slots[u].state is Exclusive
                 && h_pre.next <= h_post.slots[u].state->loan,
-        forall|u: ObjectId|
+        forall|u: ResourceId|
             #[trigger] h_pre.slots.contains_key(u)
             && unit_shapes(post).contains_key(u)
             && h_pre.slots[u].state is Exclusive
@@ -4819,7 +4819,7 @@ pub proof fn lemma_pool_transition_refines(
                 &&& (h_pre.slots[u].state->owner != unit_shapes(post)[u].shape->Exclusive_0 ==>
                         h_pre.next <= h_post.slots[u].state->loan)
             },
-        forall|x: ObjectId, g: Generation|
+        forall|x: ResourceId, g: Generation|
             #[trigger] h_post.slots.contains_key(x) && #[trigger] slot_has_loan(h_post.slots[x], g) ==>
                 (h_pre.slots.contains_key(x) && slot_has_loan(h_pre.slots[x], g)) || h_pre.next <= g,
 {
@@ -4828,12 +4828,12 @@ pub proof fn lemma_pool_transition_refines(
     let target = unit_shapes(post);
     assert(target.dom() =~= pool_units(post));
     assert(target.dom().len() <= u64::MAX);
-    assert forall|u: ObjectId| #[trigger] target.contains_key(u) implies shape_wf(target[u]) by {
+    assert forall|u: ResourceId| #[trigger] target.contains_key(u) implies shape_wf(target[u]) by {
         assert(pool_units(post).contains(u));
         let bid = block_of_unit(post, u);
         assert(block_shares(post, bid).len() <= WHOLE);
     }
-    assert forall|u: ObjectId|
+    assert forall|u: ResourceId|
         #[trigger] h_pre.slots.contains_key(u) && #[trigger] target.contains_key(u)
     implies h_pre.slots[u].region == target[u].region by {
         assert(matches_shape(h_pre.slots[u], unit_shape(pre, u)));
@@ -4878,14 +4878,14 @@ proof fn lemma_borrower_gone_frame_preserves_shapes(pre: BufferPool, post: Buffe
         borrower_gone_frame(pre, post),
     ensures
         pool_units(post) == pool_units(pre),
-        forall|obj: ObjectId| pool_units(pre).contains(obj) ==>
+        forall|obj: ResourceId| pool_units(pre).contains(obj) ==>
             block_of_unit(post, obj) == block_of_unit(pre, obj),
         unit_shapes(post) == unit_shapes(pre),
 {
     lemma_pool_units_facts(pre);
     lemma_pool_units_facts(post);
     assert(pool_units(post) =~= pool_units(pre));
-    assert forall|obj: ObjectId| pool_units(pre).contains(obj) implies
+    assert forall|obj: ResourceId| pool_units(pre).contains(obj) implies
         block_of_unit(post, obj) == block_of_unit(pre, obj)
     by {
         assert(post.store.blocks@ == pre.store.blocks@);
@@ -5043,7 +5043,7 @@ proof fn lemma_borrower_gone_frame_preserves_shapes(pre: BufferPool, post: Buffe
     };
 
     assert(unit_shapes(post) =~= unit_shapes(pre)) by {
-        assert forall|obj: ObjectId| pool_units(pre).contains(obj) implies
+        assert forall|obj: ResourceId| pool_units(pre).contains(obj) implies
             unit_shape(post, obj) == unit_shape(pre, obj)
         by {
             let bid = block_of_unit(pre, obj);
@@ -5070,10 +5070,10 @@ proof fn lemma_step_loan_budget_zero_same_shapes(
     let kept = h_pre.slots.dom().intersect(target.dom());
     let added = target.dom().difference(h_pre.slots.dom());
     assert(target.dom() =~= h_pre.slots.dom());
-    assert(added =~= Set::<ObjectId>::empty());
+    assert(added =~= Set::<ResourceId>::empty());
     assert(kept =~= h_pre.slots.dom());
-    lemma_set_sum_empty(|u: ObjectId| slot_add_gens(target[u]));
-    assert forall|u: ObjectId| kept.contains(u) implies
+    lemma_set_sum_empty(|u: ResourceId| slot_add_gens(target[u]));
+    assert forall|u: ResourceId| kept.contains(u) implies
         slot_update_gens(h_pre.slots[u], target[u]) == 0
     by {
         assert(matches_shape(h_pre.slots[u], unit_shapes(pre)[u]));
@@ -5085,7 +5085,7 @@ proof fn lemma_step_loan_budget_zero_same_shapes(
             _ => {}
         }
     };
-    lemma_set_sum_zero(kept, |u: ObjectId| slot_update_gens(h_pre.slots[u], target[u]));
+    lemma_set_sum_zero(kept, |u: ResourceId| slot_update_gens(h_pre.slots[u], target[u]));
 }
 
 /// **Machine-Step Refinement**: every [`Machine::take`] step of [`BufferPool`] (all 27 [`Input`]
@@ -5116,7 +5116,7 @@ pub proof fn lemma_machine_step_refines(
         input is BorrowerGone ==> h_post == h_pre,
         model::inv(pool_abstraction(h_post)),
         model::reachable(pool_abstraction(h_pre), pool_abstraction(h_post)),
-        forall|u: ObjectId, sk: ShareKey|
+        forall|u: ResourceId, sk: ShareKey|
             #[trigger] h_pre.slots.contains_key(u)
             && unit_shapes(post).contains_key(u)
             && h_pre.slots[u].state is Shared
@@ -5126,7 +5126,7 @@ pub proof fn lemma_machine_step_refines(
                 h_post.slots[u].state is Shared
                 && h_post.slots[u].state->shares.contains_key(sk)
                 && h_post.slots[u].state->shares[sk] == h_pre.slots[u].state->shares[sk],
-        forall|u: ObjectId, sk: ShareKey|
+        forall|u: ResourceId, sk: ShareKey|
             #[trigger] h_pre.slots.contains_key(u)
             && unit_shapes(post).contains_key(u)
             && h_pre.slots[u].state is Shared
@@ -5134,14 +5134,14 @@ pub proof fn lemma_machine_step_refines(
             && #[trigger] h_post.slots[u].state->shares.contains_key(sk)
             && !h_pre.slots[u].state->shares.contains_key(sk) ==>
                 h_pre.next <= h_post.slots[u].state->shares[sk],
-        forall|u: ObjectId|
+        forall|u: ResourceId|
             #[trigger] h_pre.slots.contains_key(u)
             && unit_shapes(post).contains_key(u)
             && h_pre.slots[u].state is Shared
             && unit_shapes(post)[u].shape is Exclusive ==>
                 h_post.slots[u].state is Exclusive
                 && h_pre.next <= h_post.slots[u].state->loan,
-        forall|u: ObjectId|
+        forall|u: ResourceId|
             #[trigger] h_pre.slots.contains_key(u)
             && unit_shapes(post).contains_key(u)
             && h_pre.slots[u].state is Exclusive
@@ -5152,7 +5152,7 @@ pub proof fn lemma_machine_step_refines(
                 &&& (h_pre.slots[u].state->owner != unit_shapes(post)[u].shape->Exclusive_0 ==>
                         h_pre.next <= h_post.slots[u].state->loan)
             },
-        forall|x: ObjectId, g: Generation|
+        forall|x: ResourceId, g: Generation|
             #[trigger] h_post.slots.contains_key(x) && #[trigger] slot_has_loan(h_post.slots[x], g) ==>
                 (h_pre.slots.contains_key(x) && slot_has_loan(h_pre.slots[x], g)) || h_pre.next <= g,
 {
@@ -5173,16 +5173,16 @@ pub proof fn lemma_machine_step_refines(
                 pre,
                 post,
                 h_pre,
-                |_u: ObjectId| false,
-                |_u: ObjectId, sk: ShareKey| sk == ShareKey::CrossHostBorrow(rev_key.0, rev_key.1, rev_key.2),
+                |_u: ResourceId| false,
+                |_u: ResourceId, sk: ShareKey| sk == ShareKey::CrossHostBorrow(rev_key.0, rev_key.1, rev_key.2),
             )
         }
         _ => lemma_pool_transition_refines(
             pre,
             post,
             h_pre,
-            |_u: ObjectId| false,
-            |_u: ObjectId, _sk: ShareKey| false,
+            |_u: ResourceId| false,
+            |_u: ResourceId, _sk: ShareKey| false,
         ),
     }
 }
@@ -5475,7 +5475,7 @@ pub proof fn lemma_handoff_refines(
 proof fn lemma_removed_share_dead_forever(
     h_pre: PoolLedger,
     h_post: PoolLedger,
-    obj: ObjectId,
+    obj: ResourceId,
     sk: ShareKey,
 )
     requires
@@ -5499,7 +5499,7 @@ proof fn lemma_removed_share_dead_forever(
                         }
                 }
             },
-        forall|x: ObjectId, g: Generation|
+        forall|x: ResourceId, g: Generation|
             #[trigger] h_post.slots.contains_key(x) && #[trigger] slot_has_loan(h_post.slots[x], g) ==>
                 (h_pre.slots.contains_key(x) && slot_has_loan(h_pre.slots[x], g)) || h_pre.next <= g,
     ensures
@@ -5525,7 +5525,7 @@ proof fn lemma_removed_share_dead_forever(
 
     assert(!m_post.loans.contains_key(g)) by {
         if m_post.loans.contains_key(g) {
-            let x = choose|x: ObjectId| #[trigger] h_post.slots.contains_key(x) && slot_has_loan(h_post.slots[x], g);
+            let x = choose|x: ResourceId| #[trigger] h_post.slots.contains_key(x) && slot_has_loan(h_post.slots[x], g);
             if x != obj {
                 lemma_loan_owner(h_pre.slots, h_pre.next, obj, g);
                 assert(h_pre.slots.contains_key(x) && slot_has_loan(h_pre.slots[x], g));
@@ -5607,7 +5607,7 @@ proof fn lemma_cross_host_share_absent(
 proof fn lemma_preserved_share_unchanged(
     h_pre: PoolLedger,
     h_post: PoolLedger,
-    obj: ObjectId,
+    obj: ResourceId,
     sk: ShareKey,
 )
     requires
@@ -5644,7 +5644,7 @@ proof fn lemma_preserved_share_unchanged(
 /// Directly from `<BufferPool as Machine>::spec_step(pre, post, Input::BorrowerGone { peer })`
 /// (which carries `BufferPool::borrower_gone`'s proved executable frame `borrower_gone_frame`),
 /// disconnecting `peer` is a literal 0-step stutter (`h_post == h_pre`): every unit of every
-/// borrowed block `bid` keeps its exact live `Term::CrossHost` loan generation `g` untouched and
+/// borrowed block `bid` keeps its exact live `Lifetime::CrossHost` loan generation `g` untouched and
 /// remains `!can_free`.
 pub(crate) proof fn lemma_borrower_gone_preserves_cross_host_loan(
     pre: BufferPool,
@@ -5683,7 +5683,7 @@ pub(crate) proof fn lemma_borrower_gone_preserves_cross_host_loan(
             &&& {
                 let g = h_pre.slots[obj].state->shares[sk];
                 &&& m_pre.loans.contains_key(g)
-                &&& m_pre.loans[g].term == Term::CrossHost
+                &&& m_pre.loans[g].term == Lifetime::CrossHost
                 &&& m_post.loans.contains_key(g)
                 &&& m_post.loans[g] == m_pre.loans[g]
                 &&& m_post.fragments.contains_key((g, obj))
@@ -5711,7 +5711,7 @@ pub(crate) proof fn lemma_borrower_gone_preserves_cross_host_loan(
 /// `answer.spec_key() == (peer, client, owner)` and pure pre-state absence of an active
 /// `(peer, client, owner)` borrow, `BufferPool::revoked`'s executable frame
 /// (`borrow_released_frame`) removes `(peer + REVOKING, client, owner)` globally without
-/// reintroducing `(peer, client, owner)`. Therefore the `Term::CrossHost` loan `g` on every unit
+/// reintroducing `(peer, client, owner)`. Therefore the `Lifetime::CrossHost` loan `g` on every unit
 /// of `bid` ends via accepted `Step::End { generation: g, status: None }`, fragment `(g, obj)` is
 /// reclaimed immediately, and `g` stays permanently dead in every future reachable ledger state.
 #[verifier::spinoff_prover]
@@ -5758,7 +5758,7 @@ pub(crate) proof fn lemma_revoked_ends_cross_host_loan(
                 let st = Step::End { generation: g, status: None };
                 &&& m_pre.loans.contains_key(g)
                 &&& m_pre.loans[g].holder == remote_holder(peer)
-                &&& m_pre.loans[g].term == Term::CrossHost
+                &&& m_pre.loans[g].term == Lifetime::CrossHost
                 &&& model::accepted(m_pre, st)
                 &&& !m_post.loans.contains_key(g)
                 &&& !m_post.fragments.contains_key((g, obj))
@@ -5801,7 +5801,7 @@ proof fn lemma_removed_cross_host_key_dead(
     peer: u64,
     client: ClientId,
     owner: OwnerId,
-    obj: ObjectId,
+    obj: ResourceId,
 )
     requires
         pre.safe_inv(),
@@ -5825,7 +5825,7 @@ proof fn lemma_removed_cross_host_key_dead(
                     h_pre.next <= shares[sk2]
                 },
         },
-        forall|x: ObjectId, g: Generation|
+        forall|x: ResourceId, g: Generation|
             #[trigger] h_post.slots.contains_key(x) && #[trigger] slot_has_loan(h_post.slots[x], g) ==>
                 (h_pre.slots.contains_key(x) && slot_has_loan(h_pre.slots[x], g)) || h_pre.next <= g,
     ensures
@@ -5879,7 +5879,7 @@ proof fn lemma_removed_cross_host_key_dead(
 /// for a connection's holder `peer` (no transfer bit) with pure pre-state absence of a revoking
 /// `(peer + REVOKING, client, owner)` entry,
 /// `BufferPool::release_borrows`'s executable frame (`borrow_released_frame`) removes
-/// `(peer, client, owner)` globally, ending the `Term::CrossHost` loan `g` via accepted
+/// `(peer, client, owner)` globally, ending the `Lifetime::CrossHost` loan `g` via accepted
 /// `Step::Return { generation: g }` and rendering `g` permanently dead in every future reachable
 /// ledger state.
 #[verifier::spinoff_prover]
@@ -5925,7 +5925,7 @@ pub(crate) proof fn lemma_release_borrows_returns_cross_host_loan(
                 let st = Step::Return { generation: g };
                 &&& m_pre.loans.contains_key(g)
                 &&& m_pre.loans[g].holder == remote_holder(peer)
-                &&& m_pre.loans[g].term == Term::CrossHost
+                &&& m_pre.loans[g].term == Lifetime::CrossHost
                 &&& model::accepted(m_pre, st)
                 &&& !m_post.loans.contains_key(g)
                 &&& !m_post.fragments.contains_key((g, obj))
@@ -5963,7 +5963,7 @@ pub(crate) proof fn lemma_release_borrows_returns_cross_host_loan(
 }
 
 /// Shared proof engine for steps whose executable frame satisfies `borrows_preserved(pre, post)`:
-/// any standing cross-host borrow (active or revoking) keeps its exact `Term::CrossHost` loan
+/// any standing cross-host borrow (active or revoking) keeps its exact `Lifetime::CrossHost` loan
 /// generation `g` and fragment untouched with zero post-state hypotheses.
 proof fn lemma_preserved_borrow_step(
     pre: BufferPool,
@@ -6004,7 +6004,7 @@ proof fn lemma_preserved_borrow_step(
                 let g = h_pre.slots[obj].state->shares[sk];
                 &&& m_pre.loans.contains_key(g)
                 &&& m_pre.loans[g].holder == remote_holder(raw_peer)
-                &&& m_pre.loans[g].term == Term::CrossHost
+                &&& m_pre.loans[g].term == Lifetime::CrossHost
                 &&& m_post.loans.contains_key(g)
                 &&& m_post.loans[g] == m_pre.loans[g]
                 &&& m_post.fragments.contains_key((g, obj))
@@ -6038,7 +6038,7 @@ proof fn lemma_preserved_borrow_step(
 /// **Clock Tick & Lease Expiration Preservation (`Input::Tick`, Rule 3)** — zero post-state
 /// hypotheses:
 /// Advancing the monotonic clock (even past lend lease expiry via `expire_lends`/`give_back`)
-/// never ends any standing cross-host borrow: every `Term::CrossHost` loan `g` remains live with
+/// never ends any standing cross-host borrow: every `Lifetime::CrossHost` loan `g` remains live with
 /// identical generation and fragment.
 pub(crate) proof fn lemma_tick_preserves_cross_host_loan(
     pre: BufferPool,
@@ -6078,7 +6078,7 @@ pub(crate) proof fn lemma_tick_preserves_cross_host_loan(
                 let g = h_pre.slots[obj].state->shares[sk];
                 &&& m_pre.loans.contains_key(g)
                 &&& m_pre.loans[g].holder == remote_holder(raw_peer)
-                &&& m_pre.loans[g].term == Term::CrossHost
+                &&& m_pre.loans[g].term == Lifetime::CrossHost
                 &&& m_post.loans.contains_key(g)
                 &&& m_post.loans[g] == m_pre.loans[g]
                 &&& m_post.fragments.contains_key((g, obj))
@@ -6093,7 +6093,7 @@ pub(crate) proof fn lemma_tick_preserves_cross_host_loan(
 
 /// **Lend Return Preservation (`Input::GiveBack`, Rule 3 / R9)** — zero post-state hypotheses:
 /// Returning a lend (`Input::GiveBack`) never ends any standing cross-host borrow: every
-/// `Term::CrossHost` loan `g` keeps its exact generation and fragment untouched.
+/// `Lifetime::CrossHost` loan `g` keeps its exact generation and fragment untouched.
 pub(crate) proof fn lemma_give_back_preserves_cross_host_loan(
     pre: BufferPool,
     post: BufferPool,
@@ -6133,7 +6133,7 @@ pub(crate) proof fn lemma_give_back_preserves_cross_host_loan(
                 let g = h_pre.slots[obj].state->shares[sk];
                 &&& m_pre.loans.contains_key(g)
                 &&& m_pre.loans[g].holder == remote_holder(raw_peer)
-                &&& m_pre.loans[g].term == Term::CrossHost
+                &&& m_pre.loans[g].term == Lifetime::CrossHost
                 &&& m_post.loans.contains_key(g)
                 &&& m_post.loans[g] == m_pre.loans[g]
                 &&& m_post.fragments.contains_key((g, obj))
@@ -6247,7 +6247,7 @@ proof fn lemma_copy_task_non_write_implies_shared(
 }
 
 /// Structural helper: in any tracked state `p`, a copy task `task` holding `bid` owns a live
-/// `Term::Completion` loan (`Access::Whole` if exclusive, `Access::Share` if shared) on unit `obj`
+/// `Lifetime::Completion` loan (`PermissionMode::Whole` if exclusive, `PermissionMode::Share` if shared) on unit `obj`
 /// and prevents freeing `obj`.
 proof fn lemma_copy_task_holds_live_loan(
     p: BufferPool,
@@ -6274,10 +6274,10 @@ proof fn lemma_copy_task_holds_live_loan(
             let m = pool_abstraction(h);
             &&& m.resources.contains_key(obj)
             &&& !can_free(m, obj)
-            &&& exists|g: Generation, a: Access|
+            &&& exists|g: Generation, a: PermissionMode|
                 m.loans.contains_key(g)
                 && m.loans[g].holder == holder
-                && m.loans[g].term == Term::Completion
+                && m.loans[g].term == Lifetime::Completion
                 && #[trigger] allowed(m, holder, g, obj, a)
                 && m.fragments.contains_key((g, obj))
         }),
@@ -6306,7 +6306,7 @@ proof fn lemma_copy_task_holds_live_loan(
         assert(slot_has_loan(h.slots[obj], g));
         lemma_loan_owner(h.slots, h.next, obj, g);
         assert(m.loans.contains_key(g));
-        assert(allowed(m, holder, g, obj, Access::Whole));
+        assert(allowed(m, holder, g, obj, PermissionMode::Whole));
         assert(m.fragments.contains_key((g, obj)));
         assert(!can_free(m, obj));
     } else {
@@ -6321,7 +6321,7 @@ proof fn lemma_copy_task_holds_live_loan(
         lemma_loan_share_key(h.slots, h.next, obj, sk);
         assert(h.slots[obj].state->shares.dom().len() > 0);
         assert(m.loans.contains_key(g));
-        assert(allowed(m, holder, g, obj, Access::Share));
+        assert(allowed(m, holder, g, obj, PermissionMode::Share));
         assert(m.fragments.contains_key((g, obj)));
         assert(!can_free(m, obj));
     }
@@ -6390,7 +6390,7 @@ proof fn lemma_non_write_copy_preserved_share(
                 let g = h_pre.slots[obj].state->shares[sk];
                 &&& m_pre.loans.contains_key(g)
                 &&& m_pre.loans[g].holder == holder
-                &&& m_pre.loans[g].term == Term::Completion
+                &&& m_pre.loans[g].term == Lifetime::Completion
                 &&& m_post.loans.contains_key(g)
                 &&& m_post.loans[g] == m_pre.loans[g]
                 &&& m_post.fragments.contains_key((g, obj))
@@ -6426,7 +6426,7 @@ proof fn lemma_non_write_copy_preserved_share(
 
 /// Shared proof engine for steps whose executable frame satisfies `live_copies_preserved(pre, post)`
 /// (`Input::Tick` and `Input::Lost`): every started live copy task `task` retains a live
-/// `Term::Completion` loan on every unit of every block it holds (and never frees the unit), with
+/// `Lifetime::Completion` loan on every unit of every block it holds (and never frees the unit), with
 /// exact generation preservation for every read/fill/put copy reference.
 #[verifier::spinoff_prover]
 proof fn lemma_live_copy_preserved_step(
@@ -6463,10 +6463,10 @@ proof fn lemma_live_copy_preserved_step(
             &&& m_pre.resources.contains_key(obj)
             &&& m_post.resources.contains_key(obj)
             &&& !can_free(m_post, obj)
-            &&& exists|g: Generation, a: Access|
+            &&& exists|g: Generation, a: PermissionMode|
                 m_post.loans.contains_key(g)
                 && m_post.loans[g].holder == holder
-                && m_post.loans[g].term == Term::Completion
+                && m_post.loans[g].term == Lifetime::Completion
                 && #[trigger] allowed(m_post, holder, g, obj, a)
                 && m_post.fragments.contains_key((g, obj))
             &&& (copy_list_refs(pre.workload.copies.map_view()[task]@, bid)
@@ -6481,7 +6481,7 @@ proof fn lemma_live_copy_preserved_step(
                         let g = h_pre.slots[obj].state->shares[sk];
                         &&& m_pre.loans.contains_key(g)
                         &&& m_pre.loans[g].holder == holder
-                        &&& m_pre.loans[g].term == Term::Completion
+                        &&& m_pre.loans[g].term == Lifetime::Completion
                         &&& m_post.loans.contains_key(g)
                         &&& m_post.loans[g] == m_pre.loans[g]
                         &&& m_post.fragments.contains_key((g, obj))
@@ -6513,7 +6513,7 @@ proof fn lemma_live_copy_preserved_step(
 
 /// **Deadline Tick Copy Preservation (`Input::Tick`, R9)** — zero post-state hypotheses:
 /// Passing a started copy task's deadline on `Input::Tick(now)` never releases its blocks or ends
-/// its `Term::Completion` loan (for reads, fills, puts, or write targets) until `Input::Ended`.
+/// its `Lifetime::Completion` loan (for reads, fills, puts, or write targets) until `Input::Ended`.
 pub(crate) proof fn lemma_tick_preserves_copy_loan(
     pre: BufferPool,
     post: BufferPool,
@@ -6547,10 +6547,10 @@ pub(crate) proof fn lemma_tick_preserves_copy_loan(
             &&& m_pre.resources.contains_key(obj)
             &&& m_post.resources.contains_key(obj)
             &&& !can_free(m_post, obj)
-            &&& exists|g: Generation, a: Access|
+            &&& exists|g: Generation, a: PermissionMode|
                 m_post.loans.contains_key(g)
                 && m_post.loans[g].holder == holder
-                && m_post.loans[g].term == Term::Completion
+                && m_post.loans[g].term == Lifetime::Completion
                 && #[trigger] allowed(m_post, holder, g, obj, a)
                 && m_post.fragments.contains_key((g, obj))
             &&& (copy_list_refs(pre.workload.copies.map_view()[task]@, bid)
@@ -6565,7 +6565,7 @@ pub(crate) proof fn lemma_tick_preserves_copy_loan(
                         let g = h_pre.slots[obj].state->shares[sk];
                         &&& m_pre.loans.contains_key(g)
                         &&& m_pre.loans[g].holder == holder
-                        &&& m_pre.loans[g].term == Term::Completion
+                        &&& m_pre.loans[g].term == Lifetime::Completion
                         &&& m_post.loans.contains_key(g)
                         &&& m_post.loans[g] == m_pre.loans[g]
                         &&& m_post.fragments.contains_key((g, obj))
@@ -6580,7 +6580,7 @@ pub(crate) proof fn lemma_tick_preserves_copy_loan(
 
 /// **Executor Loss Copy Preservation (`Input::Lost`, R9)** — zero post-state hypotheses:
 /// Losing the executor of a started task (`Input::Lost { queue, request }`) never frees its blocks
-/// or ends its `Term::Completion` loan (including for the lost task itself) until `Input::Ended`.
+/// or ends its `Lifetime::Completion` loan (including for the lost task itself) until `Input::Ended`.
 pub(crate) proof fn lemma_lost_preserves_copy_loan(
     pre: BufferPool,
     post: BufferPool,
@@ -6615,10 +6615,10 @@ pub(crate) proof fn lemma_lost_preserves_copy_loan(
             &&& m_pre.resources.contains_key(obj)
             &&& m_post.resources.contains_key(obj)
             &&& !can_free(m_post, obj)
-            &&& exists|g: Generation, a: Access|
+            &&& exists|g: Generation, a: PermissionMode|
                 m_post.loans.contains_key(g)
                 && m_post.loans[g].holder == holder
-                && m_post.loans[g].term == Term::Completion
+                && m_post.loans[g].term == Lifetime::Completion
                 && #[trigger] allowed(m_post, holder, g, obj, a)
                 && m_post.fragments.contains_key((g, obj))
             &&& (copy_list_refs(pre.workload.copies.map_view()[task]@, bid)
@@ -6633,7 +6633,7 @@ pub(crate) proof fn lemma_lost_preserves_copy_loan(
                         let g = h_pre.slots[obj].state->shares[sk];
                         &&& m_pre.loans.contains_key(g)
                         &&& m_pre.loans[g].holder == holder
-                        &&& m_pre.loans[g].term == Term::Completion
+                        &&& m_pre.loans[g].term == Lifetime::Completion
                         &&& m_post.loans.contains_key(g)
                         &&& m_post.loans[g] == m_pre.loans[g]
                         &&& m_post.fragments.contains_key((g, obj))
@@ -6650,7 +6650,7 @@ pub(crate) proof fn lemma_lost_preserves_copy_loan(
 /// post-state hypotheses:
 /// Advancing any bounded maintenance slice (`List`, shrinking `SetTarget`, batch `Evict`,
 /// `CloseRegion`, `RollBackSweep`, `CommitUpdate`) never ends any standing cross-host borrow:
-/// every `Term::CrossHost` loan `g` keeps its exact generation and fragment untouched and stays
+/// every `Lifetime::CrossHost` loan `g` keeps its exact generation and fragment untouched and stays
 /// `!can_free`.
 pub(crate) proof fn lemma_step_maintenance_preserves_cross_host_loan(
     pre: BufferPool,
@@ -6690,7 +6690,7 @@ pub(crate) proof fn lemma_step_maintenance_preserves_cross_host_loan(
                 let g = h_pre.slots[obj].state->shares[sk];
                 &&& m_pre.loans.contains_key(g)
                 &&& m_pre.loans[g].holder == remote_holder(raw_peer)
-                &&& m_pre.loans[g].term == Term::CrossHost
+                &&& m_pre.loans[g].term == Lifetime::CrossHost
                 &&& m_post.loans.contains_key(g)
                 &&& m_post.loans[g] == m_pre.loans[g]
                 &&& m_post.fragments.contains_key((g, obj))
@@ -6706,7 +6706,7 @@ pub(crate) proof fn lemma_step_maintenance_preserves_cross_host_loan(
 /// **Segmented Maintenance Copy Preservation (`Input::StepMaintenance`, R9)** — zero post-state
 /// hypotheses:
 /// Advancing any bounded maintenance slice never releases blocks of a started live copy task or
-/// ends its `Term::Completion` loan (with exact generation preservation for read/fill/put copy
+/// ends its `Lifetime::Completion` loan (with exact generation preservation for read/fill/put copy
 /// references).
 pub(crate) proof fn lemma_step_maintenance_preserves_copy_loan(
     pre: BufferPool,
@@ -6741,10 +6741,10 @@ pub(crate) proof fn lemma_step_maintenance_preserves_copy_loan(
             &&& m_pre.resources.contains_key(obj)
             &&& m_post.resources.contains_key(obj)
             &&& !can_free(m_post, obj)
-            &&& exists|g: Generation, a: Access|
+            &&& exists|g: Generation, a: PermissionMode|
                 m_post.loans.contains_key(g)
                 && m_post.loans[g].holder == holder
-                && m_post.loans[g].term == Term::Completion
+                && m_post.loans[g].term == Lifetime::Completion
                 && #[trigger] allowed(m_post, holder, g, obj, a)
                 && m_post.fragments.contains_key((g, obj))
             &&& (copy_list_refs(pre.workload.copies.map_view()[task]@, bid)
@@ -6759,7 +6759,7 @@ pub(crate) proof fn lemma_step_maintenance_preserves_copy_loan(
                         let g = h_pre.slots[obj].state->shares[sk];
                         &&& m_pre.loans.contains_key(g)
                         &&& m_pre.loans[g].holder == holder
-                        &&& m_pre.loans[g].term == Term::Completion
+                        &&& m_pre.loans[g].term == Lifetime::Completion
                         &&& m_post.loans.contains_key(g)
                         &&& m_post.loans[g] == m_pre.loans[g]
                         &&& m_post.fragments.contains_key((g, obj))
@@ -6776,7 +6776,7 @@ pub(crate) proof fn lemma_step_maintenance_preserves_copy_loan(
 /// Whenever a physical unit `obj` transitions from exclusive ownership under `k_pre` to exclusive
 /// ownership under any distinct concrete principal `k_post != k_pre` — even if their 64-bit
 /// `Holder::Backend` encodings coincide (e.g., two `OwnerId`s sharing the same low 32 bits) —
-/// the refinement ends the prior `Access::Whole` loan `g_pre`, allocates a strictly fresher
+/// the refinement ends the prior `PermissionMode::Whole` loan `g_pre`, allocates a strictly fresher
 /// generation `g_post >= h_pre.next > g_pre`, and leaves `g_pre` permanently dead across all
 /// future reachable ledger states.
 pub(crate) proof fn lemma_exclusive_transfer_rotates_generation(
@@ -6784,7 +6784,7 @@ pub(crate) proof fn lemma_exclusive_transfer_rotates_generation(
     post: BufferPool,
     input: Input,
     h_pre: PoolLedger,
-    obj: ObjectId,
+    obj: ResourceId,
 ) -> (h_post: PoolLedger)
     requires
         <BufferPool as Machine>::spec_step(pre, post, input),
@@ -6847,7 +6847,7 @@ pub(crate) proof fn lemma_exclusive_transfer_rotates_generation(
     let m_post = pool_abstraction(h_post);
     assert(!m_post.loans.contains_key(g_pre)) by {
         if m_post.loans.contains_key(g_pre) {
-            let x = choose|x: ObjectId| #[trigger] h_post.slots.contains_key(x) && slot_has_loan(h_post.slots[x], g_pre);
+            let x = choose|x: ResourceId| #[trigger] h_post.slots.contains_key(x) && slot_has_loan(h_post.slots[x], g_pre);
             if x != obj {
                 assert(h_pre.slots.contains_key(x) && slot_has_loan(h_pre.slots[x], g_pre));
                 assert(!slot_has_loan(h_pre.slots[x], g_pre));
@@ -6891,11 +6891,11 @@ pub(crate) proof fn lemma_exclusive_transfer_rotates_generation(
 ///   (actions require an authorizing fragment; content changes require `Whole` or `is_final`;
 ///   freeing requires zero live fragments).
 /// - (b) Every live physical unit of an exclusively held private block or copy write target has
-///   a single `Access::Whole` (`Term::Completion`) fragment held by `exclusive_holder(p, bid)`
+///   a single `PermissionMode::Whole` (`Lifetime::Completion`) fragment held by `exclusive_holder(p, bid)`
 ///   and zero other fragments.
-/// - (c) Every live physical unit of a shared/cached/borrowed block has only `Access::Share`
-///   fragments, one per active holder in `block_shares(p, bid)` (with `Term::CrossHost` for
-///   cross-host borrows and `Term::Completion` for local/deferred holders).
+/// - (c) Every live physical unit of a shared/cached/borrowed block has only `PermissionMode::Share`
+///   fragments, one per active holder in `block_shares(p, bid)` (with `Lifetime::CrossHost` for
+///   cross-host borrows and `Lifetime::Completion` for local/deferred holders).
 /// - (d) Every free or outside unit of every region is absent from `m.resources` and carries
 ///   zero live fragments.
 pub proof fn theorem_buffer_pool_isolation(p: BufferPool, h: PoolLedger)
@@ -6907,15 +6907,15 @@ pub proof fn theorem_buffer_pool_isolation(p: BufferPool, h: PoolLedger)
             let m = pool_abstraction(h);
             &&& model::inv(m)
             &&& (forall|m2: View, s: Step| #[trigger] model::step(m, m2, s) ==> {
-                &&& (forall|holder: Holder, g: Generation, r: ObjectId, a: Access|
+                &&& (forall|holder: Holder, g: Generation, r: ResourceId, a: PermissionMode|
                     s == (Step::Act { holder, generation: g, resource: r, access: a })
                         && accepted(m, s)
                     ==> allowed(m, holder, g, r, a))
-                &&& (forall|r: ObjectId| #[trigger]
+                &&& (forall|r: ResourceId| #[trigger]
                     m.resources.contains_key(r) && !m2.resources.contains_key(r)
-                    ==> forall|k: (Generation, ObjectId)| #[trigger] m.fragments.contains_key(k) ==> k.1 != r)
+                    ==> forall|k: (Generation, ResourceId)| #[trigger] m.fragments.contains_key(k) ==> k.1 != r)
             })
-            &&& (forall|obj: ObjectId|
+            &&& (forall|obj: ResourceId|
                 #[trigger] pool_units(p).contains(obj)
                 && block_is_exclusive(p, block_of_unit(p, obj))
             ==> {
@@ -6923,11 +6923,11 @@ pub proof fn theorem_buffer_pool_isolation(p: BufferPool, h: PoolLedger)
                 exists|g: Generation|
                     #[trigger] m.loans.contains_key(g)
                     && m.loans[g].holder == holder
-                    && m.loans[g].term == Term::Completion
-                    && allowed(m, holder, g, obj, Access::Whole)
+                    && m.loans[g].term == Lifetime::Completion
+                    && allowed(m, holder, g, obj, PermissionMode::Whole)
                     && (forall|g2: Generation| #[trigger] m.fragments.contains_key((g2, obj)) ==> g2 == g)
             })
-            &&& (forall|obj: ObjectId, sk: ShareKey|
+            &&& (forall|obj: ResourceId, sk: ShareKey|
                 #[trigger] pool_units(p).contains(obj)
                 && !block_is_exclusive(p, block_of_unit(p, obj))
                 && #[trigger] block_shares(p, block_of_unit(p, obj)).contains(sk)
@@ -6936,16 +6936,16 @@ pub proof fn theorem_buffer_pool_isolation(p: BufferPool, h: PoolLedger)
                     #[trigger] m.loans.contains_key(g)
                     && m.loans[g].holder == share_holder(sk)
                     && m.loans[g].term == share_term(sk)
-                    && allowed(m, share_holder(sk), g, obj, Access::Share)
+                    && allowed(m, share_holder(sk), g, obj, PermissionMode::Share)
                 &&& forall|g2: Generation| #[trigger] m.fragments.contains_key((g2, obj)) ==>
-                    m.fragments[(g2, obj)].access == Access::Share
+                    m.fragments[(g2, obj)].access == PermissionMode::Share
             })
             &&& (forall|r: int, u: u32|
                 #[trigger] region_unit_unheld(p, r, u)
             ==> {
                 let obj = unit_id(r as u8, u);
                 &&& !m.resources.contains_key(obj)
-                &&& forall|k: (Generation, ObjectId)| #[trigger] m.fragments.contains_key(k) ==> k.1 != obj
+                &&& forall|k: (Generation, ResourceId)| #[trigger] m.fragments.contains_key(k) ==> k.1 != obj
             })
         }),
 {
@@ -6955,18 +6955,18 @@ pub proof fn theorem_buffer_pool_isolation(p: BufferPool, h: PoolLedger)
     lemma_abstraction_of_facts(h.slots, h.next);
 
     assert forall|m2: View, s: Step| #[trigger] model::step(m, m2, s) implies {
-        &&& (forall|holder: Holder, g: Generation, r: ObjectId, a: Access|
+        &&& (forall|holder: Holder, g: Generation, r: ResourceId, a: PermissionMode|
             s == (Step::Act { holder, generation: g, resource: r, access: a })
                 && accepted(m, s)
             ==> allowed(m, holder, g, r, a))
-        &&& (forall|r: ObjectId| #[trigger]
+        &&& (forall|r: ResourceId| #[trigger]
             m.resources.contains_key(r) && !m2.resources.contains_key(r)
-            ==> forall|k: (Generation, ObjectId)| #[trigger] m.fragments.contains_key(k) ==> k.1 != r)
+            ==> forall|k: (Generation, ResourceId)| #[trigger] m.fragments.contains_key(k) ==> k.1 != r)
     } by {
         theorems::theorem_isolation(m, m2, s);
     }
 
-    assert forall|obj: ObjectId|
+    assert forall|obj: ResourceId|
         #[trigger] pool_units(p).contains(obj)
         && block_is_exclusive(p, block_of_unit(p, obj))
     implies {
@@ -6974,8 +6974,8 @@ pub proof fn theorem_buffer_pool_isolation(p: BufferPool, h: PoolLedger)
         exists|g: Generation|
             #[trigger] m.loans.contains_key(g)
             && m.loans[g].holder == holder
-            && m.loans[g].term == Term::Completion
-            && allowed(m, holder, g, obj, Access::Whole)
+            && m.loans[g].term == Lifetime::Completion
+            && allowed(m, holder, g, obj, PermissionMode::Whole)
             && (forall|g2: Generation| #[trigger] m.fragments.contains_key((g2, obj)) ==> g2 == g)
     } by {
         assert(matches_shape(h.slots[obj], unit_shape(p, obj)));
@@ -6983,13 +6983,13 @@ pub proof fn theorem_buffer_pool_isolation(p: BufferPool, h: PoolLedger)
         assert(slot_has_loan(h.slots[obj], g));
         lemma_loan_owner(h.slots, h.next, obj, g);
         assert(m.loans.contains_key(g));
-        assert(allowed(m, exclusive_holder(p, block_of_unit(p, obj)), g, obj, Access::Whole));
+        assert(allowed(m, exclusive_holder(p, block_of_unit(p, obj)), g, obj, PermissionMode::Whole));
         assert forall|g2: Generation| #[trigger] m.fragments.contains_key((g2, obj)) implies g2 == g by {
             assert(slot_has_loan(h.slots[obj], g2));
         }
     }
 
-    assert forall|obj: ObjectId, sk: ShareKey|
+    assert forall|obj: ResourceId, sk: ShareKey|
         #[trigger] pool_units(p).contains(obj)
         && !block_is_exclusive(p, block_of_unit(p, obj))
         && #[trigger] block_shares(p, block_of_unit(p, obj)).contains(sk)
@@ -6998,9 +6998,9 @@ pub proof fn theorem_buffer_pool_isolation(p: BufferPool, h: PoolLedger)
             #[trigger] m.loans.contains_key(g)
             && m.loans[g].holder == share_holder(sk)
             && m.loans[g].term == share_term(sk)
-            && allowed(m, share_holder(sk), g, obj, Access::Share)
+            && allowed(m, share_holder(sk), g, obj, PermissionMode::Share)
         &&& forall|g2: Generation| #[trigger] m.fragments.contains_key((g2, obj)) ==>
-            m.fragments[(g2, obj)].access == Access::Share
+            m.fragments[(g2, obj)].access == PermissionMode::Share
     } by {
         assert(matches_shape(h.slots[obj], unit_shape(p, obj)));
         let shares = h.slots[obj].state->shares;
@@ -7008,7 +7008,7 @@ pub proof fn theorem_buffer_pool_isolation(p: BufferPool, h: PoolLedger)
         let g = shares[sk];
         lemma_loan_share_key(h.slots, h.next, obj, sk);
         assert(m.loans.contains_key(g));
-        assert(allowed(m, share_holder(sk), g, obj, Access::Share));
+        assert(allowed(m, share_holder(sk), g, obj, PermissionMode::Share));
     }
 
     assert forall|r: int, u: u32|
@@ -7016,13 +7016,13 @@ pub proof fn theorem_buffer_pool_isolation(p: BufferPool, h: PoolLedger)
     implies {
         let obj = unit_id(r as u8, u);
         &&& !m.resources.contains_key(obj)
-        &&& forall|k: (Generation, ObjectId)| #[trigger] m.fragments.contains_key(k) ==> k.1 != obj
+        &&& forall|k: (Generation, ResourceId)| #[trigger] m.fragments.contains_key(k) ==> k.1 != obj
     } by {
         let obj = unit_id(r as u8, u);
         lemma_unit_id_roundtrip(r as u8, u);
         assert(!pool_units(p).contains(obj));
         assert(!m.resources.contains_key(obj));
-        assert forall|k: (Generation, ObjectId)| #[trigger] m.fragments.contains_key(k) implies k.1 != obj by {
+        assert forall|k: (Generation, ResourceId)| #[trigger] m.fragments.contains_key(k) implies k.1 != obj by {
             assert(fragment_valid(m, k));
         }
     }
@@ -7053,10 +7053,10 @@ pub proof fn theorem_buffer_pool_reclamation(
             let m_pre = pool_abstraction(h_pre);
             let m_post = pool_abstraction(h_post);
             &&& m_post.next >= m_pre.next
-            &&& forall|obj: ObjectId|
+            &&& forall|obj: ResourceId|
                 #[trigger] pool_units(pre).contains(obj) && !pool_units(post).contains(obj) ==> {
                     &&& !m_post.resources.contains_key(obj)
-                    &&& forall|k: (Generation, ObjectId)|
+                    &&& forall|k: (Generation, ResourceId)|
                         #[trigger] m_post.fragments.contains_key(k) ==> k.1 != obj
                 }
             &&& forall|g: Generation|
@@ -7080,14 +7080,14 @@ pub proof fn theorem_buffer_pool_reclamation(
     lemma_abstraction_of_facts(h_post.slots, h_post.next);
     model::lemma_reachable(m_pre, m_post);
 
-    assert forall|obj: ObjectId|
+    assert forall|obj: ResourceId|
         #[trigger] pool_units(pre).contains(obj) && !pool_units(post).contains(obj)
     implies {
         &&& !m_post.resources.contains_key(obj)
-        &&& forall|k: (Generation, ObjectId)| #[trigger] m_post.fragments.contains_key(k) ==> k.1 != obj
+        &&& forall|k: (Generation, ResourceId)| #[trigger] m_post.fragments.contains_key(k) ==> k.1 != obj
     } by {
         assert(!h_post.slots.contains_key(obj));
-        assert forall|k: (Generation, ObjectId)| #[trigger] m_post.fragments.contains_key(k) implies k.1 != obj by {
+        assert forall|k: (Generation, ResourceId)| #[trigger] m_post.fragments.contains_key(k) implies k.1 != obj by {
             assert(fragment_valid(m_post, k));
         }
     }

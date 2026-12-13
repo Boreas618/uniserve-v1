@@ -164,7 +164,7 @@ The engines' device operations (the uses each batch issues over device ranges, t
 | `hlse_conformance_refusals` | `replica`, `epoch`, `checker` | Operations it refused since the engine process started (`0` while none) |
 | `log` event, `source` `conformance` | `replica`, `epoch`, `checker` | `operation`, `rule`, `input` (the refused operation's fields), `message` |
 
-Two checkers report in these rows. `device_model` is the device ledger, which runs only in an epoch with `device_check = true`. `permission_map` is the region permission map (`hlse_core::regions::PermissionMap`, proved with Verus beside the device model), which every engine process runs always: each map, unmap and in-place remap of a directly addressed region (a graph-pool block, a weight's mapping, an allocation of the process) asks it first, and an operation it refuses is not made, so the region stays mapped and its memory leaks rather than being released early. A refusal of either checker fails the gate.
+Two checkers report in these rows. `device_model` is the device ledger, which runs only in an epoch with `device_check = true`. `permission_map` is the region permission map (`hlse_core::regions::AddressSpace`, proved with Verus beside the device model), which every engine process runs always: each map, unmap and in-place remap of a directly addressed region (a graph-pool block, a weight's mapping, an allocation of the process) asks it first, and an operation it refuses is not made, so the region stays mapped and its memory leaks rather than being released early. A refusal of either checker fails the gate.
 
 **The gate.** Once the update converged, the gate command reads these rows through the admin socket and judges the epoch every replica serves now:
 

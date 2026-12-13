@@ -165,7 +165,7 @@ pub struct Measure {
     /// Of `storage`, the bytes of the step pages the shape holds of its own, when it steps
     /// through more of them than the runner's arena laid out; zero otherwise. A preparation
     /// books exactly these bytes on the runner's device before it holds the runner's worker
-    /// ([`PrepareSpec::Shape`]).
+    /// ([`PrepareConfig::Shape`]).
     pub pages: u64,
     /// The bytes the device's quota books for the rest of `storage`, the shape's private
     /// allocations beside its step pages (its ban masks, its future, its content staging, its
@@ -186,7 +186,7 @@ pub enum Resource {
 }
 
 /// Input required to prepare one two-phase [`Resource`] for a generation.
-pub enum PrepareSpec<'a> {
+pub enum PrepareConfig<'a> {
     /// Replacement model loaded over the serving weights (`Change::Model`).
     Model(&'a model::Model),
     /// Replacement graph shape (`Change::Shape`): options, optional model, kernels,
@@ -724,7 +724,7 @@ pub trait Runner: Forward {
         &mut self,
         background: &platform::Background,
         number: u64,
-        spec: PrepareSpec<'_>,
+        spec: PrepareConfig<'_>,
     ) -> Result<bool> {
         let _ = (background, number, spec);
         Ok(false)

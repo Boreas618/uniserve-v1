@@ -218,7 +218,7 @@ pub struct DeviceLedger {
     refusals: RefusalLog,
     pending: Option<Refusal>,
     counters: LedgerCounters,
-    /// Whether `resolve_access` consults the process-wide `PermissionMap` (`crate::regions`).
+    /// Whether `resolve_access` consults the process-wide `AddressSpace` (`crate::regions`).
     /// Enabled for the process live ledger (`Self::live`), disabled for standalone unit tests and
     /// offline trace replay (`Self::new` / `Self::with_mode`).
     use_permission_map: bool,
@@ -1235,7 +1235,7 @@ impl DeviceLedger {
         Ok(())
     }
 
-    /// Updates the recorded span `[start, start + bytes)` to `access` after `PermissionMap`
+    /// Updates the recorded span `[start, start + bytes)` to `access` after `AddressSpace`
     /// authorized an in-place rebind, migrating only already-registered direct addresses inside
     /// that span so untouched reservations emit zero model inputs.
     pub(crate) fn on_region_rebind(
@@ -1259,7 +1259,7 @@ impl DeviceLedger {
         Ok(())
     }
 
-    /// Cleans up a region span `[start, start + bytes)` after `PermissionMap` granted its unmap.
+    /// Cleans up a region span `[start, start + bytes)` after `AddressSpace` granted its unmap.
     ///
     /// Guard ranges and implicitly-followed sub-slices with no live leases are retired so future
     /// VA reuse starts clean; explicitly-mapped ranges are left for the immediately following

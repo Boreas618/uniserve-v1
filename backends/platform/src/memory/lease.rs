@@ -113,17 +113,17 @@ pub enum Memory {
     PageLocked,
 }
 
-/// Cached `PermissionMap` region span `(start, end)` for an active coalescing run:
+/// Cached `AddressSpace` region span `(start, end)` for an active coalescing run:
 /// - `None`: region for the run's base address has not been queried yet;
-/// - `Some(None)`: no active `PermissionMap` region covers the run's base address;
-/// - `Some(Some((start, end)))`: active `PermissionMap` region `[start, end)` covers the run.
+/// - `Some(None)`: no active `AddressSpace` region covers the run's base address;
+/// - `Some(Some((start, end)))`: active `AddressSpace` region `[start, end)` covers the run.
 ///
 /// Valid only within a single coalescing pass while the run's live [`Lease`] pins its backing
 /// owner (preventing unmap or rebind of that region).
 pub(crate) type CachedRegionBounds = Option<Option<(u64, u64)>>;
 
 /// Verifies that `[base_addr, merged_end)` and `next_addr` (`base_addr <= next_addr <= merged_end`)
-/// belong to the exact same `PermissionMap` region (or both lie outside any tracked region),
+/// belong to the exact same `AddressSpace` region (or both lie outside any tracked region),
 /// querying [`crate::regions`] at most once per coalescing run.
 fn same_permission_region(
     base_addr: u64,
@@ -140,7 +140,7 @@ fn same_permission_region(
         lookup(base_addr).map(|(start, bytes, _)| (start, start.saturating_add(bytes)))
     });
     match bounds {
-        // `PermissionMap` regions are pairwise disjoint half-open intervals `[start, end)`.
+        // `AddressSpace` regions are pairwise disjoint half-open intervals `[start, end)`.
         // Since `start <= base_addr <= next_addr`, requiring `next_addr < region_end` and
         // `merged_end <= region_end` guarantees `next_addr` and the entire merged range lie
         // inside the exact same region without a second lookup.
@@ -192,7 +192,7 @@ impl CopyDst {
     }
 
     /// Merges two adjacent contiguous destinations `[A, B)` and `[B, C)` sharing the same backing
-    /// owner, memory kind, and [`crate::regions`] `PermissionMap` region into `[A, C)`, reusing
+    /// owner, memory kind, and [`crate::regions`] `AddressSpace` region into `[A, C)`, reusing
     /// `region_cache` across a coalescing run.
     pub(crate) fn merge_contiguous_cached(
         &self,
@@ -401,10 +401,10 @@ impl<A: Access> Lease<A> {
     }
 
     /// Merges two adjacent contiguous slices `[A, B)` and `[B, C)` sharing the exact same backing
-    /// owner, memory attributes, and [`crate::regions`] `PermissionMap` region into `[A, C)`,
+    /// owner, memory attributes, and [`crate::regions`] `AddressSpace` region into `[A, C)`,
     /// reusing `self`'s live trace lease at address `A`.
     ///
-    /// Refuses to merge across distinct `PermissionMap` regions (such as adjacent `DualMapping`
+    /// Refuses to merge across distinct `AddressSpace` regions (such as adjacent `DualMapping`
     /// segments that share one owner `Arc` but hold independent `Region`s and `TraceId`s) so each
     /// region retains its own live trace lease and `DeviceLedger` permission check.
     #[cfg(test)]
@@ -457,11 +457,11 @@ impl<A: Access> Lease<A> {
     }
 
     /// Extends `self` to `total_bytes` when `next` shares the exact same backing owner, memory
-    /// attributes, and [`crate::regions`] `PermissionMap` region, and `next`'s range ends at
+    /// attributes, and [`crate::regions`] `AddressSpace` region, and `next`'s range ends at
     /// `self.raw_address() + total_bytes` (used to coalesce adjacent identical-stride 2D pitched
     /// copies along `height`), reusing `self`'s live trace lease at `self.raw_address()`.
     ///
-    /// Refuses to extend across distinct `PermissionMap` regions so `extend_same_owner` can never
+    /// Refuses to extend across distinct `AddressSpace` regions so `extend_same_owner` can never
     /// bridge an intermediate guard page or drop a second segment's `TraceId` / permission check.
     #[cfg(test)]
     pub(crate) fn extend_same_owner(&self, next: &Self, total_bytes: usize) -> Option<Self> {
@@ -1937,7 +1937,7 @@ mod tests {
             Region::map(DeviceId(0), direct_base, 0x1_0000, RegionAccess::ReadWrite)
                 .expect("map direct");
         trace::map(Range::Address(direct_base));
-        // SAFETY: synthetic pure-CPU address mapped in `PermissionMap` above; never dereferenced.
+        // SAFETY: synthetic pure-CPU address mapped in `AddressSpace` above; never dereferenced.
         let direct_owner_lease = unsafe {
             Lease::new(
                 Arc::clone(&owner),

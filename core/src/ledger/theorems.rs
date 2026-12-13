@@ -5,7 +5,7 @@
 //!   every behaviour of the system that lets a plugin resolve the decision points (any plugin:
 //!   nothing is assumed of how it chooses) is a behaviour of `S`, so every invariant of `S` holds
 //!   whatever the plugin. [`theorem_ledger_plugin_independence`] instantiates it for the ledger's
-//!   model, whose decision answers are its `Step::Rearrange` transitions, and
+//!   model, whose decision answers are its `Step::Assign` transitions, and
 //!   [`lemma_runs_are_plugged`] shows that every sequence of the model's steps is such a
 //!   behaviour.
 //! - **Theorem 2 (isolation)**, [`theorem_isolation`]: every action of every party is authorised
@@ -145,32 +145,32 @@ pub open spec fn ledger_spec(s: View, t: View) -> bool {
 /// The ledger's determined steps: every step but an accepted decision's answer (a refused answer
 /// leaves the state unchanged).
 pub open spec fn ledger_determined(s: View, t: View) -> bool {
-    exists|st: Step| #[trigger] step(s, t, st) && (st is Rearrange ==> !accepted(s, st))
+    exists|st: Step| #[trigger] step(s, t, st) && (st is Assign ==> !accepted(s, st))
 }
 
 /// What a decision point of the ledger lends: the rearrangements built from the candidates of a
 /// live decision loan `c.0` — picks `c.1` each assigning a distinct candidate the loan may
 /// rearrange to a resource the loan was lent.
-pub open spec fn ledger_lent(s: View, c: (Generation, Seq<(ObjectId, ObjectId)>)) -> bool {
+pub open spec fn ledger_lent(s: View, c: (Generation, Seq<(ResourceId, ResourceId)>)) -> bool {
     &&& s.loans.contains_key(c.0)
-    &&& s.loans[c.0].term == Term::Call
+    &&& s.loans[c.0].term == Lifetime::Call
     &&& valid_picks(s, c.0, c.1)
 }
 
 /// The ledger's step that applies a decision's answer `c`.
 pub open spec fn ledger_decide(
     s: View,
-    c: (Generation, Seq<(ObjectId, ObjectId)>),
+    c: (Generation, Seq<(ResourceId, ResourceId)>),
     t: View,
 ) -> bool {
-    step(s, t, Step::Rearrange { generation: c.0, picks: c.1 })
+    step(s, t, Step::Assign { generation: c.0, picks: c.1 })
 }
 
 /// Every rearrangement built from the candidates a decision point lends is an `S`-successor: the
 /// ledger applies it (never refuses it), and the state it gives keeps the invariant.
 pub proof fn lemma_decisions_are_successors(
     s: View,
-    c: (Generation, Seq<(ObjectId, ObjectId)>),
+    c: (Generation, Seq<(ResourceId, ResourceId)>),
     t: View,
 )
     requires
@@ -181,7 +181,7 @@ pub proof fn lemma_decisions_are_successors(
         t == ended(s, c.0, false, pick_map(c.1), false),
         inv(s) ==> inv(t),
 {
-    let st = Step::Rearrange { generation: c.0, picks: c.1 };
+    let st = Step::Assign { generation: c.0, picks: c.1 };
     assert(step(s, t, st));
     if inv(s) {
         lemma_step_inv(s, t, st);
@@ -195,11 +195,11 @@ pub proof fn lemma_runs_are_plugged(s: View, t: View, st: Step)
     requires
         step(s, t, st),
     ensures
-        ledger_determined(s, t) || exists|c: (Generation, Seq<(ObjectId, ObjectId)>)|
+        ledger_determined(s, t) || exists|c: (Generation, Seq<(ResourceId, ResourceId)>)|
             #[trigger] ledger_lent(s, c) && ledger_decide(s, c, t),
 {
     match st {
-        Step::Rearrange { generation, picks } => {
+        Step::Assign { generation, picks } => {
             let c = (generation, picks);
             if ledger_lent(s, c) {
                 assert(ledger_decide(s, c, t));
@@ -220,8 +220,8 @@ pub proof fn theorem_ledger_plugin_independence(run: Seq<View>)
         composed_with(
             run,
             |s: View, t: View| ledger_determined(s, t),
-            |s: View, c: (Generation, Seq<(ObjectId, ObjectId)>)| ledger_lent(s, c),
-            |s: View, c: (Generation, Seq<(ObjectId, ObjectId)>), t: View| ledger_decide(s, c, t),
+            |s: View, c: (Generation, Seq<(ResourceId, ResourceId)>)| ledger_lent(s, c),
+            |s: View, c: (Generation, Seq<(ResourceId, ResourceId)>), t: View| ledger_decide(s, c, t),
         ),
         run.len() > 0 ==> inv(run[0]),
     ensures
@@ -230,16 +230,16 @@ pub proof fn theorem_ledger_plugin_independence(run: Seq<View>)
 {
     let spec = |s: View, t: View| ledger_spec(s, t);
     let determined = |s: View, t: View| ledger_determined(s, t);
-    let lent = |s: View, c: (Generation, Seq<(ObjectId, ObjectId)>)| ledger_lent(s, c);
-    let decide = |s: View, c: (Generation, Seq<(ObjectId, ObjectId)>), t: View|
+    let lent = |s: View, c: (Generation, Seq<(ResourceId, ResourceId)>)| ledger_lent(s, c);
+    let decide = |s: View, c: (Generation, Seq<(ResourceId, ResourceId)>), t: View|
         ledger_decide(s, c, t);
     let property = |s: View| inv(s);
     assert forall|s: View, t: View| #[trigger] determined(s, t) implies spec(s, t) by {
         let st = choose|st: Step|
-            #[trigger] step(s, t, st) && (st is Rearrange ==> !accepted(s, st));
+            #[trigger] step(s, t, st) && (st is Assign ==> !accepted(s, st));
         assert(step(s, t, st));
     }
-    assert forall|s: View, c: (Generation, Seq<(ObjectId, ObjectId)>), t: View|
+    assert forall|s: View, c: (Generation, Seq<(ResourceId, ResourceId)>), t: View|
         lent(s, c) && #[trigger] decide(s, c, t) implies spec(s, t) by {
         lemma_decisions_are_successors(s, c, t);
     }
@@ -265,7 +265,7 @@ pub open spec fn ended_lease(m: View, s: Step) -> Option<Generation> {
     } else {
         match s {
             Step::Return { generation } => Some(generation),
-            Step::Rearrange { generation, .. } => Some(generation),
+            Step::Assign { generation, .. } => Some(generation),
             Step::End { generation, .. } => Some(generation),
             Step::Expire { generation } => Some(generation),
             _ => None,
@@ -291,28 +291,28 @@ pub proof fn theorem_isolation(pre: View, post: View, s: Step)
         inv(pre),
         step(pre, post, s),
     ensures
-        forall|holder: Holder, g: Generation, resource: ObjectId, access: Access|
+        forall|holder: Holder, g: Generation, resource: ResourceId, access: PermissionMode|
             s == (Step::Act { holder, generation: g, resource, access }) && accepted(pre, s)
                 ==> allowed(pre, holder, g, resource, access),
-        forall|r: ObjectId| #[trigger]
+        forall|r: ResourceId| #[trigger]
             pre.resources.contains_key(r) && post.resources.contains_key(r)
                 && post.resources[r].content != pre.resources[r].content ==> {
                 ||| (ended_lease(pre, s) is Some && pre.fragments.contains_key(
                     (ended_lease(pre, s)->Some_0, r),
-                ) && pre.fragments[(ended_lease(pre, s)->Some_0, r)].access == Access::Whole)
+                ) && pre.fragments[(ended_lease(pre, s)->Some_0, r)].access == PermissionMode::Whole)
                 ||| is_final(pre, r, ended_lease(pre, s))
             },
-        forall|r: ObjectId| #[trigger]
+        forall|r: ResourceId| #[trigger]
             pre.resources.contains_key(r) && post.resources.contains_key(r)
                 && post.resources[r].assignment != pre.resources[r].assignment ==> {
-                &&& s is Rearrange
+                &&& s is Assign
                 &&& ended_lease(pre, s) is Some
                 &&& pre.fragments.contains_key((ended_lease(pre, s)->Some_0, r))
-                &&& pre.fragments[(ended_lease(pre, s)->Some_0, r)].access == Access::Rearrange
+                &&& pre.fragments[(ended_lease(pre, s)->Some_0, r)].access == PermissionMode::Assign
             },
-        forall|r: ObjectId| #[trigger]
+        forall|r: ResourceId| #[trigger]
             pre.resources.contains_key(r) && !post.resources.contains_key(r)
-                ==> forall|k: (Generation, ObjectId)| #[trigger]
+                ==> forall|k: (Generation, ResourceId)| #[trigger]
                 pre.fragments.contains_key(k) ==> k.1 != r,
 {
     if accepted(pre, s) {
@@ -320,7 +320,7 @@ pub proof fn theorem_isolation(pre: View, post: View, s: Step)
             Step::Draw { .. } => {},
             Step::Free { resource } => {
                 lemma_nothing_lent(pre, resource);
-                assert forall|k: (Generation, ObjectId)| #[trigger]
+                assert forall|k: (Generation, ResourceId)| #[trigger]
                     pre.fragments.contains_key(k) implies k.1 != resource by {
                     assert(fragment_valid(pre, k));
                 }
@@ -353,7 +353,7 @@ pub proof fn theorem_isolation(pre: View, post: View, s: Step)
             Step::Return { generation } => {
                 lemma_ended_effect(pre, generation, false, Map::empty(), false);
             },
-            Step::Rearrange { generation, picks } => {
+            Step::Assign { generation, picks } => {
                 lemma_ended_effect(pre, generation, false, pick_map(picks), false);
             },
             Step::End { generation, .. } => {
@@ -373,8 +373,8 @@ pub proof fn theorem_isolation(pre: View, post: View, s: Step)
 
 /// Validity (Definition 2) of the authoritative elements of `m` with the fragment map `fragments`:
 /// every resource's fragments combine to something included in its authoritative element.
-pub open spec fn auth_valid(m: View, fragments: Map<(Generation, ObjectId), Fragment>) -> bool {
-    forall|r: ObjectId| #[trigger]
+pub open spec fn auth_valid(m: View, fragments: Map<(Generation, ResourceId), Permission>) -> bool {
+    forall|r: ResourceId| #[trigger]
         m.resources.contains_key(r) ==> m.resources[r].content.valid() && incl(
             big_op(content_parts(fragments, r)),
             m.resources[r].content,
@@ -383,10 +383,10 @@ pub open spec fn auth_valid(m: View, fragments: Map<(Generation, ObjectId), Frag
 
 /// Two fragment maps name no fragment in common.
 pub open spec fn disjoint(
-    a: Map<(Generation, ObjectId), Fragment>,
-    b: Map<(Generation, ObjectId), Fragment>,
+    a: Map<(Generation, ResourceId), Permission>,
+    b: Map<(Generation, ResourceId), Permission>,
 ) -> bool {
-    forall|k: (Generation, ObjectId)| #[trigger] a.contains_key(k) ==> !b.contains_key(k)
+    forall|k: (Generation, ResourceId)| #[trigger] a.contains_key(k) ==> !b.contains_key(k)
 }
 
 /// A party's update of the fragments it holds, `mine` to `mine2`, is frame-preserving
@@ -394,10 +394,10 @@ pub open spec fn disjoint(
 /// after.
 pub open spec fn frame_preserving(
     m: View,
-    mine: Map<(Generation, ObjectId), Fragment>,
-    mine2: Map<(Generation, ObjectId), Fragment>,
+    mine: Map<(Generation, ResourceId), Permission>,
+    mine2: Map<(Generation, ResourceId), Permission>,
 ) -> bool {
-    forall|frame: Map<(Generation, ObjectId), Fragment>|
+    forall|frame: Map<(Generation, ResourceId), Permission>|
         disjoint(mine, frame) && disjoint(mine2, frame) && #[trigger] auth_valid(
             m,
             mine.union_prefer_right(frame),
@@ -411,7 +411,7 @@ pub proof fn lemma_inv_valid(m: View)
     ensures
         auth_valid(m, m.fragments),
 {
-    assert forall|r: ObjectId| #[trigger] m.resources.contains_key(r) implies m.resources[r].content.valid() && incl(big_op(content_parts(m.fragments, r)), m.resources[r].content) by {
+    assert forall|r: ResourceId| #[trigger] m.resources.contains_key(r) implies m.resources[r].content.valid() && incl(big_op(content_parts(m.fragments, r)), m.resources[r].content) by {
         assert(record_valid(m, r));
         lemma_fits_included(m.resources[r].lent, m.resources[r].content);
     }
@@ -420,9 +420,9 @@ pub proof fn lemma_inv_valid(m: View)
 /// The parts of a resource in the union of disjoint fragment maps combine to the composition of
 /// each map's parts: holders of disjoint fragments compose in the algebra.
 pub proof fn lemma_parts_union(
-    a: Map<(Generation, ObjectId), Fragment>,
-    b: Map<(Generation, ObjectId), Fragment>,
-    r: ObjectId,
+    a: Map<(Generation, ResourceId), Permission>,
+    b: Map<(Generation, ResourceId), Permission>,
+    r: ResourceId,
 )
     requires
         disjoint(a, b),
@@ -440,18 +440,18 @@ pub proof fn lemma_parts_union(
 
 /// Returning fragments to the ledger is frame-preserving: a borrower that returns what it holds
 /// keeps validity whatever the other parties hold.
-pub proof fn lemma_return_preserves(m: View, mine: Map<(Generation, ObjectId), Fragment>)
+pub proof fn lemma_return_preserves(m: View, mine: Map<(Generation, ResourceId), Permission>)
     ensures
         frame_preserving(m, mine, Map::empty()),
 {
-    assert forall|frame: Map<(Generation, ObjectId), Fragment>|
+    assert forall|frame: Map<(Generation, ResourceId), Permission>|
         disjoint(mine, frame) && disjoint(Map::empty(), frame) && #[trigger] auth_valid(
             m,
             mine.union_prefer_right(frame),
         ) implies auth_valid(m, Map::empty().union_prefer_right(frame)) by {
-        assert(Map::<(Generation, ObjectId), Fragment>::empty().union_prefer_right(frame)
+        assert(Map::<(Generation, ResourceId), Permission>::empty().union_prefer_right(frame)
             =~= frame);
-        assert forall|r: ObjectId| #[trigger] m.resources.contains_key(r) implies m.resources[r].content.valid() && incl(big_op(content_parts(frame, r)), m.resources[r].content) by {
+        assert forall|r: ResourceId| #[trigger] m.resources.contains_key(r) implies m.resources[r].content.valid() && incl(big_op(content_parts(frame, r)), m.resources[r].content) by {
             let all = mine.union_prefer_right(frame);
             assert(m.resources[r].content.valid() && incl(
                 big_op(content_parts(all, r)),
@@ -472,10 +472,10 @@ pub proof fn lemma_return_preserves(m: View, mine: Map<(Generation, ObjectId), F
 /// the frame rule of separation logic.
 pub proof fn theorem_composition_in_space(
     m: View,
-    a: Map<(Generation, ObjectId), Fragment>,
-    a2: Map<(Generation, ObjectId), Fragment>,
-    b: Map<(Generation, ObjectId), Fragment>,
-    b2: Map<(Generation, ObjectId), Fragment>,
+    a: Map<(Generation, ResourceId), Permission>,
+    a2: Map<(Generation, ResourceId), Permission>,
+    b: Map<(Generation, ResourceId), Permission>,
+    b2: Map<(Generation, ResourceId), Permission>,
 )
     requires
         frame_preserving(m, a, a2),
@@ -487,7 +487,7 @@ pub proof fn theorem_composition_in_space(
     ensures
         frame_preserving(m, a.union_prefer_right(b), a2.union_prefer_right(b2)),
 {
-    assert forall|frame: Map<(Generation, ObjectId), Fragment>|
+    assert forall|frame: Map<(Generation, ResourceId), Permission>|
         disjoint(a.union_prefer_right(b), frame) && disjoint(a2.union_prefer_right(b2), frame)
             && #[trigger] auth_valid(
             m,
@@ -496,10 +496,10 @@ pub proof fn theorem_composition_in_space(
         // `a` updates first, with the frame `b ∪ frame`.
         let fa = b.union_prefer_right(frame);
         assert(a.union_prefer_right(b).union_prefer_right(frame) =~= a.union_prefer_right(fa));
-        assert forall|k: (Generation, ObjectId)| #[trigger] a.contains_key(k) implies !fa.contains_key(k) by {
+        assert forall|k: (Generation, ResourceId)| #[trigger] a.contains_key(k) implies !fa.contains_key(k) by {
             assert(a.union_prefer_right(b).contains_key(k));
         }
-        assert forall|k: (Generation, ObjectId)| #[trigger] a2.contains_key(k) implies !fa.contains_key(k) by {
+        assert forall|k: (Generation, ResourceId)| #[trigger] a2.contains_key(k) implies !fa.contains_key(k) by {
             assert(a2.union_prefer_right(b2).contains_key(k));
         }
         assert(auth_valid(m, a.union_prefer_right(fa)));
@@ -507,10 +507,10 @@ pub proof fn theorem_composition_in_space(
         // Then `b`, with the frame `a2 ∪ frame`.
         let fb = a2.union_prefer_right(frame);
         assert(a2.union_prefer_right(fa) =~= b.union_prefer_right(fb));
-        assert forall|k: (Generation, ObjectId)| #[trigger] b.contains_key(k) implies !fb.contains_key(k) by {
+        assert forall|k: (Generation, ResourceId)| #[trigger] b.contains_key(k) implies !fb.contains_key(k) by {
             assert(a.union_prefer_right(b).contains_key(k));
         }
-        assert forall|k: (Generation, ObjectId)| #[trigger] b2.contains_key(k) implies !fb.contains_key(k) by {
+        assert forall|k: (Generation, ResourceId)| #[trigger] b2.contains_key(k) implies !fb.contains_key(k) by {
             assert(a2.union_prefer_right(b2).contains_key(k));
         }
         assert(auth_valid(m, b.union_prefer_right(fb)));
@@ -531,7 +531,7 @@ pub proof fn lemma_decisions_hold_shares(m: View, g: Generation)
         m.loans[g].mount is Some,
     ensures
         m.fragments.contains_key((g, m.loans[g].mount->Some_0)),
-        m.fragments[(g, m.loans[g].mount->Some_0)].access == Access::Share,
+        m.fragments[(g, m.loans[g].mount->Some_0)].access == PermissionMode::Share,
 {
     let p = m.loans[g].mount->Some_0;
     assert(loan_valid(m, g));
@@ -544,16 +544,16 @@ pub proof fn lemma_decisions_hold_shares(m: View, g: Generation)
 /// after every fragment lent at it has returned: when a step changes the implementation a mount
 /// point names, no fragment of the mount point is out after the step, and every loan that held one
 /// before it (each decision in progress and the implementation's mount) has ended.
-pub proof fn theorem_composition_in_time(pre: View, post: View, s: Step, p: ObjectId)
+pub proof fn theorem_composition_in_time(pre: View, post: View, s: Step, p: ResourceId)
     requires
         inv(pre),
         step(pre, post, s),
         pre.resources.contains_key(p),
-        pre.resources[p].kind == ObjectType::MountPoint,
+        pre.resources[p].kind == ResourceKind::MountPoint,
         post.resources.contains_key(p),
         post.resources[p].content != pre.resources[p].content,
     ensures
-        forall|k: (Generation, ObjectId)| #[trigger] post.fragments.contains_key(k) ==> k.1 != p,
+        forall|k: (Generation, ResourceId)| #[trigger] post.fragments.contains_key(k) ==> k.1 != p,
         forall|g: Generation| #[trigger]
             pre.fragments.contains_key((g, p)) ==> !post.loans.contains_key(g),
 {
@@ -577,7 +577,7 @@ pub proof fn theorem_composition_in_time(pre: View, post: View, s: Step, p: Obje
             Step::Return { generation } => {
                 lemma_ended_effect(pre, generation, false, Map::empty(), false);
             },
-            Step::Rearrange { generation, picks } => {
+            Step::Assign { generation, picks } => {
                 lemma_ended_effect(pre, generation, false, pick_map(picks), false);
             },
             Step::End { generation, .. } => {
@@ -596,7 +596,7 @@ pub proof fn theorem_composition_in_time(pre: View, post: View, s: Step, p: Obje
                 Step::Return { generation } => {
                     lemma_ended_effect(pre, generation, false, Map::empty(), false);
                 },
-                Step::Rearrange { generation, picks } => {
+                Step::Assign { generation, picks } => {
                     lemma_ended_effect(pre, generation, false, pick_map(picks), false);
                 },
                 Step::End { generation, .. } => {
@@ -612,16 +612,16 @@ pub proof fn theorem_composition_in_time(pre: View, post: View, s: Step, p: Obje
 }
 
 /// Corollary of [`theorem_composition_in_time`] over unlabelled [`next`] steps.
-pub proof fn theorem_composition_in_time_next(pre: View, post: View, p: ObjectId)
+pub proof fn theorem_composition_in_time_next(pre: View, post: View, p: ResourceId)
     requires
         inv(pre),
         next(pre, post),
         pre.resources.contains_key(p),
-        pre.resources[p].kind == ObjectType::MountPoint,
+        pre.resources[p].kind == ResourceKind::MountPoint,
         post.resources.contains_key(p),
         post.resources[p].content != pre.resources[p].content,
     ensures
-        forall|k: (Generation, ObjectId)| #[trigger] post.fragments.contains_key(k) ==> k.1 != p,
+        forall|k: (Generation, ResourceId)| #[trigger] post.fragments.contains_key(k) ==> k.1 != p,
         forall|g: Generation| #[trigger]
             pre.fragments.contains_key((g, p)) ==> !post.loans.contains_key(g),
 {
@@ -640,7 +640,7 @@ pub open spec fn completes(s: Step, g: Generation) -> bool {
     match s {
         Step::Act { generation, .. } => generation == g,
         Step::Return { generation } => generation == g,
-        Step::Rearrange { generation, .. } => generation == g,
+        Step::Assign { generation, .. } => generation == g,
         Step::End { generation, .. } => generation == g,
         Step::Expire { generation } => generation == g,
         Step::TimedOut { generation } => generation == g,
@@ -658,10 +658,10 @@ pub proof fn theorem_reclamation(pre: View, post: View, s: Step)
         inv(pre),
         step(pre, post, s),
     ensures
-        forall|k: (Generation, ObjectId)| #[trigger]
+        forall|k: (Generation, ResourceId)| #[trigger]
             pre.fragments.contains_key(k) && !post.fragments.contains_key(k)
                 ==> ended_lease(pre, s) == Some(k.0),
-        forall|k: (Generation, ObjectId)| #[trigger]
+        forall|k: (Generation, ResourceId)| #[trigger]
             post.fragments.contains_key(k) ==> ended_lease(pre, s) != Some(k.0),
         s is TimedOut ==> post == pre,
         forall|g: Generation| #[trigger]
@@ -693,7 +693,7 @@ pub proof fn theorem_reclamation(pre: View, post: View, s: Step)
             Step::Return { generation } => {
                 lemma_ended_effect(pre, generation, false, Map::empty(), false);
             },
-            Step::Rearrange { generation, picks } => {
+            Step::Assign { generation, picks } => {
                 lemma_ended_effect(pre, generation, false, pick_map(picks), false);
             },
             Step::End { generation, .. } => {

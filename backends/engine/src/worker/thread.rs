@@ -3099,7 +3099,7 @@ impl Thread {
             if !runner.prepare_resource(
                 background,
                 number,
-                crate::runner::PrepareSpec::Model(model),
+                crate::runner::PrepareConfig::Model(model),
             )? {
                 return Err(Error::Invariant(format!(
                     "runner {index} was profiled with the generation's model and does not \
@@ -3209,7 +3209,7 @@ impl Thread {
                 runner.prepare_resource(
                     background,
                     number,
-                    crate::runner::PrepareSpec::Shape {
+                    crate::runner::PrepareConfig::Shape {
                         options: &reshape.options,
                         model: reshape.model.as_ref(),
                         kernels: Arc::clone(next),

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use hlse_core::fault::Fault;
 use hlse_core::handles::{Access, Extent, Handle, Handles};
-use hlse_core::ledger::Term;
+use hlse_core::ledger::Lifetime;
 use hlse_core::registry::{Binding, Registry};
 use hlse_core::replay::{JsonValue, ReplayDriver, StepAction, TraceReplay, TraceStep};
 
@@ -19,10 +19,10 @@ fn parse_access(s: &str) -> Access {
     }
 }
 
-fn parse_term(s: &str) -> Term {
+fn parse_term(s: &str) -> Lifetime {
     match s {
-        "Call" => Term::Call,
-        "Mount" => Term::Mount,
+        "Call" => Lifetime::Call,
+        "Mount" => Lifetime::Mount,
         other => panic!("unknown term {other:?}"),
     }
 }
@@ -242,7 +242,7 @@ impl TraceReplay for RegistryReplay {
                         .unwrap_or_else(|e| panic!("{ctx}: lend failed: {e:?}"));
                     assert_ne!(h_rs, 0);
                     assert!(bijection.insert((inst.to_owned(), h_tla.to_owned()), h_rs).is_none());
-                    if term == Term::Call {
+                    if term == Lifetime::Call {
                         lent_tla.entry(inst.to_owned()).or_default().push(h_tla.to_owned());
                     }
                 }

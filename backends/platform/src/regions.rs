@@ -1,6 +1,6 @@
 //! The process's region permissions: every directly addressed region an owner of this process
 //! maps (a block of a graph pool, a mapping of a retained weight) is asked of the verified
-//! [`PermissionMap`] of its device before the driver maps, unmaps or remaps it.
+//! [`AddressSpace`] of its device before the driver maps, unmaps or remaps it.
 //!
 //! The map grants a mapping only over addresses no held region covers, an unmap only once the
 //! owner retired the region and drained it (no lease of it is held, [`Drained`]), and a
@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use hlse_core::machine::Machine;
 pub(crate) use hlse_core::regions::RegionAccess;
-use hlse_core::regions::{PermissionMap, RegionInput, RegionOutput, RegionState};
+use hlse_core::regions::{AddressSpace, RegionInput, RegionOutput, RegionState};
 
 use crate::memory::lease::RegionLeaseGuard;
 use crate::trace::{RefusalLog, Refused};
@@ -42,7 +42,7 @@ pub(crate) struct DeviceRegions {
 
 #[derive(Default)]
 struct DeviceRegionsState {
-    map: PermissionMap,
+    map: AddressSpace,
     /// Per-region single-shot lease guards keyed by region id; kept in `DeviceRegionsState` so
     /// `Region` stays 16 bytes (`Option<Region>` preserves its `Arc` niche).
     guards: HashMap<u64, Arc<RegionLeaseGuard>>,
@@ -82,7 +82,7 @@ impl DeviceRegions {
     /// conformance counts monotone.
     pub(crate) fn take_stats_and_clear(&self) -> (u64, RefusalLog) {
         let mut state = lock(&self.state);
-        state.map = PermissionMap::default();
+        state.map = AddressSpace::default();
         state.guards.clear();
         let inputs = std::mem::take(&mut state.inputs);
         let refusals = std::mem::take(&mut state.refusals);
@@ -172,7 +172,7 @@ fn owner_state_mut<'a, 'b>(
         .map(|(_, guard)| &mut **guard)
 }
 
-/// Looks up the active region covering `address` across all devices' [`PermissionMap`]s in the
+/// Looks up the active region covering `address` across all devices' [`AddressSpace`]s in the
 /// active device table, returning `(start, bytes, access)`.
 pub(crate) fn lookup(address: u64) -> Option<(u64, u64, RegionAccess)> {
     for state in crate::context::active_table().all_devices() {
@@ -183,7 +183,7 @@ pub(crate) fn lookup(address: u64) -> Option<(u64, u64, RegionAccess)> {
     None
 }
 
-/// Looks up the active region covering `address`, checking `hint`'s [`PermissionMap`] first
+/// Looks up the active region covering `address`, checking `hint`'s [`AddressSpace`] first
 /// before falling back to any other device in the active device table.
 pub(crate) fn lookup_hint(hint: DeviceId, address: u64) -> Option<(u64, u64, RegionAccess)> {
     let table = crate::context::active_table();
@@ -378,7 +378,7 @@ impl Region {
     /// observed for this exact `(device, region)` pair, before the driver unmaps it.
     ///
     /// This is the sole entry point that feeds [`RegionInput::Drain`] and [`RegionInput::Unmap`]
-    /// into [`PermissionMap`]. A refused region stays held, and its owner keeps it mapped.
+    /// into [`AddressSpace`]. A refused region stays held, and its owner keeps it mapped.
     ///
     /// # Errors
     ///

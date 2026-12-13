@@ -10,7 +10,7 @@ use platform::{
 use service::lock;
 use storage::runtime::Page;
 
-use super::host::{HostCache, HostRegionSpec};
+use super::host::{HostCache, HostRegionConfig};
 use super::host_pages::HostParts;
 use super::layout;
 use super::per_page::push_matching_moves;
@@ -221,7 +221,7 @@ impl KvStorage {
         &mut self,
         background: &Background,
         (mapped, client): (&HostParts, &StorageClient),
-        (regions, part): (&[Option<HostRegionSpec<'_>>], u32),
+        (regions, part): (&[Option<HostRegionConfig<'_>>], u32),
         stream: Stream,
     ) -> Result<()> {
         let device = self.arena.device_id().ok_or(Error::State(

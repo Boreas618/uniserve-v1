@@ -1,6 +1,6 @@
 # The GraphLease model
 
-The formal model and verification suite for HLSE's graph-lease, dual-generation bucket lifecycle, capture-thread coordination, two-tier CUDA driver-gate state machines, and `PermissionMap` / `ledger::model` refinement (`core/src/graph_lease/{mod,lifecycle,capture,gate,refinement}.rs`, consumed by `backends/platform/src/driver_gate.rs`, `backends/engine/src/runner/graphs/update.rs`, and `backends/engine/src/worker/{capture,thread,mod}.rs`).
+The formal model and verification suite for HLSE's graph-lease, dual-generation bucket lifecycle, capture-thread coordination, two-tier CUDA driver-gate state machines, and `AddressSpace` / `ledger::model` refinement (`core/src/graph_lease/{mod,lifecycle,capture,gate,refinement}.rs`, consumed by `backends/platform/src/driver_gate.rs`, `backends/engine/src/runner/graphs/update.rs`, and `backends/engine/src/worker/{capture,thread,mod}.rs`).
 
 The model covers four coupled domains:
 
@@ -20,13 +20,13 @@ The model covers four coupled domains:
 
 | Property | States | Established |
 | --- | --- | --- |
-| `NoUnmappedUse` | No range is unmapped or remapped while a live graph or queued replay addresses it | Proved (TLAPS `GraphLeaseProof`, Verus `core/src/graph_lease/{lifecycle,refinement}.rs` refined to `PermissionMap` + `ledger::model`); checked (TLC `MC_GraphLease`); violated by `MissingLease`, `EarlyDrop`, `IgnoreLeases` (TLA+ & Rust) |
+| `NoUnmappedUse` | No range is unmapped or remapped while a live graph or queued replay addresses it | Proved (TLAPS `GraphLeaseProof`, Verus `core/src/graph_lease/{lifecycle,refinement}.rs` refined to `AddressSpace` + `ledger::model`); checked (TLC `MC_GraphLease`); violated by `MissingLease`, `EarlyDrop`, `IgnoreLeases` (TLA+ & Rust) |
 | `RetargetLeaseInherited` | Every live (including retargeted) graph leases all ranges it addresses | Proved (TLAPS, Verus `lifecycle.rs` + `refinement.rs::theorem_retarget_inherits_region_protection`); checked (TLC `MC_GraphLease`); violated by `RetargetDropsLease` (TLA+ & Rust) |
 | `UnexaminedNeverServedAsTrial` | During `Trial`, unexamined older-gen cold buckets never serve as the trial generation | Proved (TLAPS, Verus); checked (TLC `MC_Lifecycle`); violated by `UnexaminedUsedAsTrial` (TLA+ & Rust) |
 | `UnexaminedEvictedOnCommit` | `Commit` evicts all unexamined older-gen graphs; `PendingEmptyBeforeCommit` gates commit | Proved (TLAPS, Verus); checked (TLC `MC_Lifecycle`); violated by `UnexaminedLeakedAtCommit` (TLA+ & Rust) |
 | `NoStaleInstallAfterCancel` | Background-cancelled generations never enter `stash` or install | Proved (TLAPS, Verus `core/src/graph_lease/capture.rs`); checked (TLC `MC_Capture`); violated by `StaleBackgroundInstall` (TLA+ & Rust) |
 | `NoStaleColdStash` | Blocked (`< committed_gen`, retired, or shut down) generations never hold a stashed cold graph | Proved (TLAPS, Verus `core/src/graph_lease/capture.rs`); checked (TLC `MC_Capture`); violated by `StaleColdStash` |
-| `NoUnmapWhileCaptureHoldsLease` | No generation is marked drained while any capture-thread lease (`active_work`, `active_cold`, `queued_work`, `stash`, `cold_state[Stashed]`, `default_instances`) of it remains held | Proved (TLAPS, Verus `core/src/graph_lease/{capture,refinement}.rs` refined to `PermissionMap` + `ledger::model`); checked (TLC `MC_Capture`); violated by `DrainBeforeWorkDropped` (TLA+ & Rust) |
+| `NoUnmapWhileCaptureHoldsLease` | No generation is marked drained while any capture-thread lease (`active_work`, `active_cold`, `queued_work`, `stash`, `cold_state[Stashed]`, `default_instances`) of it remains held | Proved (TLAPS, Verus `core/src/graph_lease/{capture,refinement}.rs` refined to `AddressSpace` + `ledger::model`); checked (TLC `MC_Capture`); violated by `DrainBeforeWorkDropped` (TLA+ & Rust) |
 | `RenewPreemptsColdCapture` | Pending high-priority `Renew` always preempts starting or advancing cold captures | Proved (TLAPS, Verus); checked (TLC `MC_Capture`); violated by `ColdCaptureBlocksRenew` (TLA+ & Rust) |
 | `GateMutualExclusion` | Neither tier ever runs both sides concurrently | Proved (TLAPS, Verus `core/src/graph_lease/gate.rs`); checked (TLC `MC_Gate`); violated by `GateMutualExclusionBroken` |
 | `LockOrderAcyclic` / `WaitGraphAcyclic` | Five-rank total lock order and physical wait-for graph (including `GroupHold`, `DeviceWindow`, `GRAPH_DRIVER_LOCK`, and explicit waiting) remain strictly acyclic | Proved (TLAPS, Verus `GateSystem`); checked (TLC `MC_Gate`); violated by `OmitGroupParticipation` (self-wait cycle) and `ReverseTierOrder` (2-thread AB-BA wait cycle) |

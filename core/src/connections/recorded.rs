@@ -52,7 +52,7 @@ pub fn exec_finish(exec_count: u64) -> Input {
 }
 
 pub fn exec_cancel(exec_count: u64) -> Input {
-    Input::DaemonExecCancel(Handover { exec_count })
+    Input::DaemonExecCancel(Checkpoint { exec_count })
 }
 
 pub fn grant(listener: ListenerId) -> Output {
@@ -112,10 +112,10 @@ pub fn close(connection: ConnId) -> Output {
 }
 
 pub fn handover(exec_count: u64) -> Output {
-    Output::Handover(Handover { exec_count })
+    Output::Handover(Checkpoint { exec_count })
 }
 
 /// The handover permit of `exec_count`, for snapshotting a machine a trace replays.
-pub fn handover_permit(exec_count: u64) -> Handover {
-    Handover { exec_count }
+pub fn handover_permit(exec_count: u64) -> Checkpoint {
+    Checkpoint { exec_count }
 }

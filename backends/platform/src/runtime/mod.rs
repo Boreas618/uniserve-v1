@@ -154,7 +154,7 @@ pub(crate) fn coalesce_pitched<A: Access>(
     });
 
     let mut merged: Vec<(DeviceId, DeviceId, Pitched<A>)> = Vec::with_capacity(active.len());
-    // Per-run `PermissionMap` bounds for `merged.last()`, valid for the duration of this pass
+    // Per-run `AddressSpace` bounds for `merged.last()`, valid for the duration of this pass
     // because the leases in `merged` pin their backing owners and prevent unmap/rebind.
     let mut prev_src_region: crate::memory::lease::CachedRegionBounds = None;
     let mut prev_dst_region: crate::memory::lease::CachedRegionBounds = None;
@@ -1549,7 +1549,7 @@ mod tests {
         let dst_rw_addr = 0x6000_0000u64;
         let len = 16 * 1024usize;
 
-        // Register real `PermissionMap` regions (RO source + RO kernel VA + RW write alias).
+        // Register real `AddressSpace` regions (RO source + RO kernel VA + RW write alias).
         let src_region =
             Region::map(DeviceId(0), src_addr, len, RegionAccess::ReadOnly).expect("map src RO");
         let dst_ro_region =
@@ -1563,14 +1563,14 @@ mod tests {
         // 1. Real `Lease` (source) + real `Lease<ReadWrite>` (destination alias) for both linear
         //    and 2D strided `Pitched` copies carry non-zero traced lease IDs and pass live
         //    `DeviceLedger` with zero refusals.
-        // SAFETY: synthetic pure-CPU addresses mapped in `PermissionMap` above; never dereferenced.
+        // SAFETY: synthetic pure-CPU addresses mapped in `AddressSpace` above; never dereferenced.
         let src_base = unsafe {
             Lease::new(
                 Arc::clone(&src_owner),
                 DeviceRange::new(DevicePtr::from_address(src_addr), len),
             )
         };
-        // SAFETY: synthetic pure-CPU RW alias mapped in `PermissionMap` above; never dereferenced.
+        // SAFETY: synthetic pure-CPU RW alias mapped in `AddressSpace` above; never dereferenced.
         let dst_rw_base = unsafe {
             Lease::<ReadWrite>::new_read_write(
                 Arc::clone(&dst_owner),
@@ -1650,7 +1650,7 @@ mod tests {
 
         // 3. Writing into the hardware read-only VA via `Pitched<ReadOnly>` is refused with
         //    `Rule::ReadOnly` before any CUDA call.
-        // SAFETY: synthetic pure-CPU RO range mapped in `PermissionMap` above; never dereferenced.
+        // SAFETY: synthetic pure-CPU RO range mapped in `AddressSpace` above; never dereferenced.
         let dst_ro_lease = unsafe {
             Lease::new(
                 Arc::clone(&dst_owner),
@@ -1673,7 +1673,7 @@ mod tests {
             "expected Rule::ReadOnly, got: {err}"
         );
 
-        // 4. Regression proof (P1-2): two adjacent independent `PermissionMap` regions sharing the
+        // 4. Regression proof (P1-2): two adjacent independent `AddressSpace` regions sharing the
         //    exact same backing owner `Arc` (RW immediately followed by RO, as across adjacent
         //    `DualMapping` segments) must NEVER coalesce across the region boundary in either
         //    linear (`merge_contiguous`) or 2D strided (`extend_same_owner`) copies: both retain
@@ -1687,14 +1687,14 @@ mod tests {
         let seg_b =
             Region::map(DeviceId(1), seg_b_addr, seg_len, RegionAccess::ReadOnly).expect("seg B");
         let shared_owner = Arc::new(());
-        // SAFETY: synthetic pure-CPU ranges mapped in `PermissionMap` above; never dereferenced.
+        // SAFETY: synthetic pure-CPU ranges mapped in `AddressSpace` above; never dereferenced.
         let seg_a_lease = unsafe {
             Lease::new(
                 Arc::clone(&shared_owner),
                 DeviceRange::new(DevicePtr::from_address(seg_a_addr), seg_len),
             )
         };
-        // SAFETY: synthetic pure-CPU range mapped in `PermissionMap` above; never dereferenced.
+        // SAFETY: synthetic pure-CPU range mapped in `AddressSpace` above; never dereferenced.
         let seg_b_lease = unsafe {
             Lease::new(
                 Arc::clone(&shared_owner),
@@ -1720,7 +1720,7 @@ mod tests {
         assert_eq!(
             cross_lin.len(),
             2,
-            "coalesce_pitched must not merge linear leases across independent PermissionMap regions"
+            "coalesce_pitched must not merge linear leases across independent AddressSpace regions"
         );
         let cross_lin_ops: Vec<(DeviceId, Pitched)> = cross_lin
             .into_iter()
@@ -1775,7 +1775,7 @@ mod tests {
         assert_eq!(
             cross_strided.len(),
             2,
-            "coalesce_pitched must not merge strided 2D leases across independent PermissionMap regions"
+            "coalesce_pitched must not merge strided 2D leases across independent AddressSpace regions"
         );
         let cross_strided_ops: Vec<(DeviceId, Pitched)> = cross_strided
             .into_iter()

@@ -9,7 +9,7 @@
 //! and proved in [`theorems`] directly over [`model::View`].
 //!
 //! **Definition 1 (Resource).** A resource is anything two parties cannot freely act on at the same
-//! time without error. The ledger's kinds (`hlse_core::ledger::ObjectType`) are: a page (a byte
+//! time without error. The ledger's kinds (`hlse_core::ledger::ResourceKind`) are: a page (a byte
 //! range of device or host memory that a kernel reads from one starting address), the next
 //! positions of a request, one step of a group of GPUs, the unread or unsent bytes of a connection,
 //! an in-flight copy or device batch, and the decision right at a mount point of the plugin
@@ -43,7 +43,7 @@
 //!
 //! **Definition 5 (Loan).** Following the lifetime logic of RustBelt (Jung et al., POPL 2018),
 //! lending a resource yields an inheritance: when the lifetime of the loan ends, the lender
-//! recovers the resource. A loan's term (`hlse_core::ledger::Term`) is a plugin call (`Call`), a
+//! recovers the resource. A loan's term (`hlse_core::ledger::Lifetime`) is a plugin call (`Call`), a
 //! backend's completion event (`Completion`), a mount (`Mount`) or a cross-host operation
 //! (`CrossHost`). A loan ends in exactly two ways: the borrower returns its fragment (a call
 //! returns, a completion is reported), or the lender obtains evidence that the borrower has ended,
@@ -65,5 +65,6 @@ pub mod theorems;
 
 pub use algebra::{Carrier, WHOLE};
 pub use model::{
-    Access, Auth, Fragment, Generation, Holder, ObjectId, ObjectType, Quota, QuotaId, Term, Value,
+    Generation, Holder, Lifetime, Permission, PermissionMode, Quota, QuotaId, ResourceEntry,
+    ResourceId, ResourceKind, Value,
 };

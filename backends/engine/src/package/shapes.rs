@@ -9,7 +9,7 @@ use hlse::model::{Outputs, methods as model_methods};
 use hlse::objects::Checkpoint;
 use hlse::request::Request;
 use ops::family::{ExpertOrder, ExpertShape, TokenHistory};
-use registry::{Access, Budget, Extent, Handle, Module, Objects, Registry, Term};
+use registry::{Access, Budget, Extent, Handle, Lifetime, Module, Objects, Registry};
 use service::lock;
 use tensor::DType;
 
@@ -43,7 +43,7 @@ pub(super) fn lend_checkpoint(
             (),
             Extent::whole(),
             Access::Read,
-            Term::Call,
+            Lifetime::Call,
         )
         .map_err(refused)
 }

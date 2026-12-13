@@ -578,11 +578,11 @@ impl Runner for LoggingRunner {
         &mut self,
         _: &platform::Background,
         number: u64,
-        spec: crate::runner::PrepareSpec<'_>,
+        spec: crate::runner::PrepareConfig<'_>,
     ) -> Result<bool> {
         match spec {
-            crate::runner::PrepareSpec::Model(_) => Ok(self.accept_model),
-            crate::runner::PrepareSpec::Shape { kernels, .. } => match self.shapes.as_mut() {
+            crate::runner::PrepareConfig::Model(_) => Ok(self.accept_model),
+            crate::runner::PrepareConfig::Shape { kernels, .. } => match self.shapes.as_mut() {
                 Some(shapes) => {
                     shapes.prepare(number, Graphs::meta(kernels, INPUTS))?;
                     Ok(true)

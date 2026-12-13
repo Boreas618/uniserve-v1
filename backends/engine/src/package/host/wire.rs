@@ -9,7 +9,7 @@ use hlse::mesh::Split;
 use hlse::objects::{Checkpoint, Device, Module, Runner, Scheduler, Tensor};
 use ops::family::ExpertShape;
 use registry::{
-    Access, Argument, Extent, Fault, Handle, Handles, HostObject, ObjectEntry, Objects, Term,
+    Access, Argument, Extent, Fault, Handle, Handles, HostObject, Lifetime, ObjectEntry, Objects,
     Tracer, check_operator_arguments, decode_borrowed, module_extra_borrows, ok_reply, reply,
     tensor_extra_borrows,
 };
@@ -625,7 +625,7 @@ impl ObjectWire {
                             ObjectEntry::payload(()),
                             Extent::whole(),
                             Access::Read,
-                            Term::Mount,
+                            Lifetime::Mount,
                         )
                         .map_err(|fault| fault.to_string()),
                 })

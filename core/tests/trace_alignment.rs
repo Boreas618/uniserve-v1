@@ -33,7 +33,7 @@ use hlse_core::fault::{Fault, RequestId};
 use hlse_core::handles::{Access, Extent, Handle, Handles};
 use hlse_core::harness::{self, Mutation};
 use hlse_core::key::Key;
-use hlse_core::ledger::Term;
+use hlse_core::ledger::Lifetime;
 use hlse_core::machine::{Machine, drain};
 use hlse_core::registry::{Binding, Registry};
 use hlse_core::requests::{
@@ -312,10 +312,10 @@ fn extent_json(extent: Extent) -> Json {
 }
 
 /// A term as `Registry.tla` writes it; the base lends a module instance no other term.
-fn term_name(term: Term) -> &'static str {
+fn term_name(term: Lifetime) -> &'static str {
     match term {
-        Term::Call => "Call",
-        Term::Mount => "Mount",
+        Lifetime::Call => "Call",
+        Lifetime::Mount => "Mount",
         other => panic!("no module instance is lent a handle with term {other:?}"),
     }
 }
@@ -690,7 +690,7 @@ impl RegistryDriver {
         obj: &'static str,
         extent: Extent,
         acc: Access,
-        term: Term,
+        term: Lifetime,
     ) -> Handle {
         let iface = self.cfg.obj_iface[obj];
         let Some(tbl) = self.handles.get_mut(inst) else {
@@ -997,9 +997,9 @@ fn export_registry_traces() {
 
         // Lend the read-only weight until the instance ends, and the writable buffer and the
         // read-only queue for the call; derive a writable view of the buffer's low half.
-        let h_weight = drv.lend("i1", "o_weight", EIGHT, Access::Read, Term::Mount);
-        let h_buf = drv.lend("i1", "o_buf", EIGHT, Access::Write, Term::Call);
-        let h_queue = drv.lend("i1", "o_queue", ONE, Access::Read, Term::Call);
+        let h_weight = drv.lend("i1", "o_weight", EIGHT, Access::Read, Lifetime::Mount);
+        let h_buf = drv.lend("i1", "o_buf", EIGHT, Access::Write, Lifetime::Call);
+        let h_queue = drv.lend("i1", "o_queue", ONE, Access::Read, Lifetime::Call);
         let h_view = match drv.derive("i1", h_buf, "o_buf", LOW, Access::Write) {
             Ok(h) => h,
             Err(err) => panic!("derive failed: {err}"),
@@ -1100,7 +1100,7 @@ fn export_registry_traces() {
         // number, and the released number names nothing.
         assert_eq!(drv.release("i1", h_weight), Some("o_weight"));
         assert_eq!(drv.release("i1", h_weight), None);
-        let h_reused = drv.lend("i1", "o_buf", EIGHT, Access::Write, Term::Mount);
+        let h_reused = drv.lend("i1", "o_buf", EIGHT, Access::Write, Lifetime::Mount);
         assert_eq!(h_reused, REUSED);
         assert!(matches!(
             drv.base_call1("i1", "Tensor", h_weight, Access::Read),
@@ -1112,7 +1112,7 @@ fn export_registry_traces() {
 
         // Instance i2 can now exclusively hold o_buf for write.
         assert!(drv.invoke("i2", "op"));
-        let h2 = drv.lend("i2", "o_buf", EIGHT, Access::Write, Term::Call);
+        let h2 = drv.lend("i2", "o_buf", EIGHT, Access::Write, Lifetime::Call);
         assert_eq!(
             drv.base_call1("i2", "Tensor", h2, Access::Write),
             Ok("o_buf")
@@ -1238,9 +1238,9 @@ fn export_registry_traces() {
         drv.begin_step();
         assert!(!drv.switch());
         assert!(drv.invoke("i1", "sched/pd"));
-        let h1 = drv.lend("i1", "o_w", ONE, Access::Read, Term::Mount);
+        let h1 = drv.lend("i1", "o_w", ONE, Access::Read, Lifetime::Mount);
         assert!(drv.invoke("i2", "sched"));
-        let h2 = drv.lend("i2", "o_rw", ONE, Access::Write, Term::Call);
+        let h2 = drv.lend("i2", "o_rw", ONE, Access::Write, Lifetime::Call);
         assert_eq!(drv.base_call1("i1", "Tensor", h1, Access::Read), Ok("o_w"));
         assert_eq!(
             drv.base_call1("i2", "Tensor", h2, Access::Write),
