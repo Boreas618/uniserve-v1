@@ -475,7 +475,12 @@ impl Server {
             Some(sessions::Dispatch::RegionCapLifted { engine }) => {
                 self.notify_region_cap_lifted(&engine);
             }
-            Some(sessions::Dispatch::PeerEvent { peer, event }) => {
+            Some(sessions::Dispatch::PeerEvent { peer, mut event }) => {
+                if let ::storage::protocol::Event::FollowBatch { ref mut ranks, .. } = event
+                    && self.connections.version(peer) < ::storage::protocol::FOLLOW_BATCH_RANKS
+                {
+                    ranks.clear();
+                }
                 self.connections.push_event(peer, event, Vec::new());
                 self.send_events();
             }
