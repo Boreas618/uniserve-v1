@@ -24,7 +24,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use storage::Location;
@@ -149,46 +149,62 @@ pub(super) struct PlanInput {
     calibration: CopyCosts,
 }
 
-/// The thread that computes the copy manifests of imports ([`compute_import_tasks`]).
+/// Worker pool that computes the copy manifests of imports ([`compute_import_tasks`]) in parallel.
 ///
-/// A manifest is computed from an owned snapshot of the two layouts and the import's pages
-/// ([`PlanInput`]) and a cache of per-class copy templates that only planning reads and writes:
-/// it touches no buffer pool and no state of the main loop. It costs time in proportion to the
-/// import's pages, so it runs on neither of the threads that others wait for: the main loop,
-/// which serves every connection, and the buffer pool's thread, which answers the serving
-/// engines' requests. The thread takes the inputs in the order they were sent, delivers each
-/// result to the main loop ([`Notice::ImportPlanned`]), and frees each input itself.
+/// Each manifest is computed from an owned snapshot of the two layouts and the import's pages
+/// ([`PlanInput`]) and a thread-local cache of per-class copy templates that only planning reads
+/// and writes: it touches no buffer pool and no state of the main loop. Running across
+/// `available_parallelism().isqrt()` worker threads keeps planning off both the main loop and the
+/// buffer-pool thread while preventing 64-request layout switches from serializing behind one core.
 pub(super) struct Planner {
     inputs: Option<mpsc::Sender<(u64, PlanInput)>>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    threads: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl Planner {
-    /// Starts the thread, which delivers its results through `notifier`.
+    /// Starts the worker pool, delivering planned results through `notifier`.
     ///
     /// # Errors
     ///
-    /// Fails when the thread cannot be made.
+    /// Fails when a worker thread cannot be spawned.
     pub(super) fn start(notifier: Notifier) -> io::Result<Self> {
         let (inputs, waiting) = mpsc::channel::<(u64, PlanInput)>();
-        let thread = std::thread::Builder::new()
-            .name("import-planner".into())
-            .spawn(move || {
-                let mut templates = arena::TemplateCache::new();
-                for (number, input) in waiting {
-                    let started = Instant::now();
-                    let result = compute_import_tasks(&input, &mut templates);
-                    let elapsed = started.elapsed();
-                    notifier.send(Notice::ImportPlanned {
-                        number,
-                        elapsed,
-                        result,
-                    });
-                }
-            })?;
+        let shared = Arc::new(Mutex::new(waiting));
+        let workers =
+            std::thread::available_parallelism().map_or(1, |cpus| cpus.get().isqrt().max(1));
+        let mut threads = Vec::with_capacity(workers);
+        for index in 0..workers {
+            let shared = Arc::clone(&shared);
+            let notifier = notifier.clone();
+            let thread = std::thread::Builder::new()
+                .name(format!("import-planner-{index}"))
+                .spawn(move || {
+                    let mut templates = arena::TemplateCache::new();
+                    loop {
+                        let next = {
+                            let guard = shared
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            guard.recv()
+                        };
+                        let Ok((number, input)) = next else {
+                            break;
+                        };
+                        let started = Instant::now();
+                        let result = compute_import_tasks(&input, &mut templates);
+                        let elapsed = started.elapsed();
+                        notifier.send(Notice::ImportPlanned {
+                            number,
+                            elapsed,
+                            result,
+                        });
+                    }
+                })?;
+            threads.push(thread);
+        }
         Ok(Self {
             inputs: Some(inputs),
-            thread: Some(thread),
+            threads,
         })
     }
 
@@ -202,9 +218,9 @@ impl Planner {
 
 impl Drop for Planner {
     fn drop(&mut self) {
-        // The thread ends once it planned what was sent and no more can arrive.
+        // Workers exit once the sender closes and every already-queued plan has been drained.
         self.inputs = None;
-        if let Some(thread) = self.thread.take() {
+        for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
     }
@@ -353,6 +369,15 @@ impl ImportClock {
 }
 
 impl Sessions {
+    /// Whether any import plan is currently executing on the background [`Planner`] pool (already
+    /// past peer calibration and guaranteed to emit [`Notice::ImportPlanned`] unconditionally).
+    pub(in crate::server) fn has_active_import_plans(&self) -> bool {
+        self.in_flight
+            .pending_plans
+            .values()
+            .any(|plan| !plan.is_waiting_calibration())
+    }
+
     /// An import of the pool task `task` of `session` starts ([`ImportWork`]), its copies planned
     /// by this host's `calibration`.
     pub(super) fn start_import(
