@@ -637,14 +637,7 @@ fn open_regular(path: &Path) -> io::Result<File> {
 /// The SHA-256 of everything `reader` yields, in hexadecimal.
 fn digest_reader(reader: &mut impl io::Read) -> io::Result<String> {
     let mut hasher = Sha256::new();
-    let mut buffer = vec![0_u8; 1 << 20];
-    loop {
-        let read = reader.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
+    io::copy(reader, &mut hasher)?;
     Ok(hex(&hasher.finalize()))
 }
 
