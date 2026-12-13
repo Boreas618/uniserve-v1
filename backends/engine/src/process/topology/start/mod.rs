@@ -1026,6 +1026,10 @@ pub(crate) fn start(
         )?;
 
         let registers = |group: GroupId| head.completed_registers(group, &pairs);
+        let queue_depths: Vec<usize> = ranks
+            .iter()
+            .map(|rank| rank.model_runner.queue_depth().unwrap_or(2))
+            .collect();
         let crate::process::topology::ranks::SpawnedWorkers {
             watermarks,
             workers,
@@ -1053,6 +1057,7 @@ pub(crate) fn start(
         // `launch.predecessor`.
         progress.stage("warming_up");
         warm_up(&workers, warmup_profile(launch))?;
+        peer::warm_staging(&workers, &queue_depths)?;
 
         // What every peer's ranks hold, once they are warm: collect responses concurrently so the
         // first peer failure or local cancellation aborts startup immediately instead of waiting on

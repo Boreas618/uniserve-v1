@@ -642,15 +642,23 @@ impl Thread {
             // newly instantiated graphs take effect immediately instead of waiting behind
             // `queue_depth` already-queued batches. Steady-state cost is one Acquire load.
             self.install_ready_renewals();
-            // A job that carves page-locked staging (a batch step, or a stamp/switch/rollback
-            // that may settle rotated state rings via `Graphs::run_eager`) reserves its own
-            // exclusive staging slab here before its turn and binds it to this worker thread for
-            // the turn so no job can steal from or fragment another's reservation.
+            // A job that carves page-locked staging (a batch step, a lend stamp that may settle
+            // rotated state rings via `Graphs::run_eager`, or a shape switch/rollback) reserves
+            // its own exclusive staging slab here before its turn and binds it to this worker
+            // thread for the turn so no job can steal from or fragment another's reservation.
+            // Non-lend stamps (`Release`, `Detach`, `Commit`, `Finish`) never settle rotated state
+            // rings and carve no pinned staging.
             let reserve_result = match &job {
                 Job::Execute { batch, .. } => self.reserve_staging(background, number, batch),
-                Job::Stamp { .. } | Job::Copied { .. } | Job::Switch(_) | Job::Rollback(_)
-                    if !self.staging.contains_key(&number) =>
+                Job::Stamp { requests, .. } | Job::Copied { requests, .. }
+                    if !self.staging.contains_key(&number)
+                        && requests
+                            .iter()
+                            .any(|request| matches!(request, Request::Lend { .. })) =>
                 {
+                    self.reserve_settle_staging(background, number)
+                }
+                Job::Switch(_) | Job::Rollback(_) if !self.staging.contains_key(&number) => {
                     self.reserve_settle_staging(background, number)
                 }
                 _ => Ok(()),
@@ -706,6 +714,12 @@ impl Thread {
 
             match turn {
                 Ok(Turn::Continue(job)) => {
+                    // A stamp parked waiting for off-thread block copies (`Job::Copied`) has not
+                    // invoked `settle_slot` yet; release its staging reservation back to the pool
+                    // until its copies complete and it resumes.
+                    if matches!(job, Job::Copied { .. }) {
+                        self.staging.remove(&number);
+                    }
                     let waits = job.waits();
                     let entry = Entry {
                         job,
