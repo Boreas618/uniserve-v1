@@ -1440,7 +1440,10 @@ impl BufferPool {
                 }
                 _ => break,
             };
-            // Find existing device copy in `region`, if any.
+            // Find existing device copy in `region`, or an already-published visible copy in its
+            // paired shared immutable arena `kv_ro` (rehomed by `rehome_published_block`).
+            let immutable_dst = self.immutable_region_for(region);
+            let wanted_rep = self.topology.representation(client, class);
             let mut dev_found: Option<(BlockId, Option<u64>)> = None;
             let dev_len = self.store.cache.val_at(cidx).device.len();
             let mut di: usize = 0;
@@ -1464,7 +1467,21 @@ impl BufferPool {
                 decreases dev_len - di,
             {
                 let (bid, maker) = self.store.cache.val_at(cidx).device[di];
-                if self.store.region(bid) == region {
+                let in_region = self.store.region(bid) == region;
+                let in_immutable_usable = match immutable_dst {
+                    Some(dst) => {
+                        let held_rep = self.store.encoding(bid);
+                        self.store.region(bid) == dst
+                            && self.store.valid(bid).meets(memory)
+                            && self.topology.visible(maker, client)
+                            && bytes32_eq(&held_rep.0, &wanted_rep.0)
+                            && bytes32_eq(&held_rep.1, &wanted_rep.1)
+                            && !self.block_in_closed_region(bid)
+                            && self.block_within_client_mapped(client, bid)
+                    }
+                    None => false,
+                };
+                if in_region || in_immutable_usable {
                     proof {
                         lemma_seq_sum_at(
                             self.store.cache.vals_spec()[cidx as int].device@,

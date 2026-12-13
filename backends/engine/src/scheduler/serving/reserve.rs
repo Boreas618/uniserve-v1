@@ -263,41 +263,68 @@ impl Reserve {
         self.awaiting_evict.remove(key);
     }
 
+    fn decrement_free(&mut self, arena: u32, bytes: u64) -> bool {
+        if let Some(count) = self
+            .awaiting_free
+            .iter_mut()
+            .find(|((_, (of, page, _)), count)| (*of, *page) == (arena, bytes) && **count > 0)
+            .map(|(_, count)| count)
+        {
+            *count -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn decrement_evict(&mut self, arena: u32, bytes: u64) -> bool {
+        let matching_key = self.awaiting_evict.iter().find_map(|(&key, (_, places))| {
+            places
+                .iter()
+                .find(|&(&(of, page, _), &n)| (of, page) == (arena, bytes) && n > 0)
+                .map(|(&size, _)| (key, size))
+        });
+        let Some((key, size)) = matching_key else {
+            return false;
+        };
+        let empty = if let Some((_, places)) = self.awaiting_evict.get_mut(&key) {
+            if let Some(count) = places.0.get_mut(&size) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    places.0.remove(&size);
+                }
+            }
+            places.is_empty()
+        } else {
+            false
+        };
+        if empty {
+            self.awaiting_evict.remove(&key);
+        }
+        true
+    }
+
     /// The pool freed `pages`, each `(arena, bytes)`: subtracts one returning place of that size
     /// from `awaiting_free` first (or from `awaiting_evict` if `Completion::Freed` arrived on the
     /// hot lane ahead of `Completion::Evicted` on the cold lane).
-    pub(in crate::scheduler) fn arrived(&mut self, pages: impl IntoIterator<Item = (u32, u64)>) {
+    ///
+    /// In dual-arena mode (`[rw, ro]`), an evicted cached block may still reside physically in
+    /// `rw` (unpublished) when `refill_immutable` recorded it under `ro`, or already in `ro` when
+    /// recorded under `rw`. When no exact `(arena, bytes)` entry is pending, `partner(arena)`
+    /// resolves the paired half so freed pages from the opposite half never leave `awaiting_free`
+    /// permanently leaked (which would stall `BoundMode::Compact` forever).
+    pub(in crate::scheduler) fn arrived(
+        &mut self,
+        pages: impl IntoIterator<Item = (u32, u64)>,
+        partner: impl Fn(u32) -> Option<u32>,
+    ) {
         for (arena, bytes) in pages {
-            if let Some(count) = self
-                .awaiting_free
-                .iter_mut()
-                .find(|((_, (of, page, _)), count)| (*of, *page) == (arena, bytes) && **count > 0)
-                .map(|(_, count)| count)
+            if self.decrement_free(arena, bytes)
+                || partner(arena).is_some_and(|p| self.decrement_free(p, bytes))
+                || self.decrement_evict(arena, bytes)
+                || partner(arena).is_some_and(|p| self.decrement_evict(p, bytes))
             {
-                *count -= 1;
                 continue;
-            }
-            let matching_key = self.awaiting_evict.iter().find_map(|(&key, (_, places))| {
-                places
-                    .iter()
-                    .find(|&(&(of, page, _), &n)| (of, page) == (arena, bytes) && n > 0)
-                    .map(|(&size, _)| (key, size))
-            });
-            if let Some((key, size)) = matching_key {
-                let empty = if let Some((_, places)) = self.awaiting_evict.get_mut(&key) {
-                    if let Some(count) = places.0.get_mut(&size) {
-                        *count = count.saturating_sub(1);
-                        if *count == 0 {
-                            places.0.remove(&size);
-                        }
-                    }
-                    places.is_empty()
-                } else {
-                    false
-                };
-                if empty {
-                    self.awaiting_evict.remove(&key);
-                }
             }
         }
         self.awaiting_free.retain(|_, count| *count > 0);
@@ -1531,11 +1558,14 @@ mod tests {
         assert_eq!(reserve.returning(0), places(&[(LARGE_STATE, 2)]));
 
         // Unrelated page sizes leave them untouched; matching `Freed` pages clear them exactly.
-        reserve.arrived([
-            (0, SMALL_CLASSES[0].1),
-            (0, LARGE_STATE.1),
-            (0, LARGE_STATE.1),
-        ]);
+        reserve.arrived(
+            [
+                (0, SMALL_CLASSES[0].1),
+                (0, LARGE_STATE.1),
+                (0, LARGE_STATE.1),
+            ],
+            |_| None,
+        );
         let need = places(&[(LARGE_STATE, 3)]);
         let room = places(&[(LARGE_STATE, 2)]);
         let returning = reserve.returning(0);
@@ -1548,6 +1578,21 @@ mod tests {
         reserve.evicted(0, key_kept, &places(&[(LARGE_STATE, 1)]));
         assert_eq!(reserve.returning(0), places(&[(LARGE_STATE, 1)]));
         reserve.kept(&key_kept);
+        assert!(reserve.returning(0).is_empty());
+
+        // Dual-arena eviction whose block still resided unpublished in `rw` (arena 0) while
+        // `refill_immutable` recorded it under `ro` (arena 2) must clear on `Freed` from `rw`
+        // via the dual-arena partner resolver instead of leaking `returning(0)` forever.
+        const RO_KV: Size = (2, 2 * 1024 * 1024, 1);
+        let key_unpub = Key([9; 32]);
+        reserve.evicted(0, key_unpub, &places(&[(RO_KV, 1)]));
+        reserve.confirm_evicted(&key_unpub);
+        assert_eq!(reserve.returning(0), places(&[(RO_KV, 1)]));
+        reserve.arrived([(0, RO_KV.1)], |a| match a {
+            0 => Some(2),
+            2 => Some(0),
+            _ => None,
+        });
         assert!(reserve.returning(0).is_empty());
     }
 

@@ -951,25 +951,47 @@ impl Executor for FakeExecutor {
         // place, and each move's `Moved` returns stamped with this batch.
         let mut moved = Vec::new();
         for (id, page, to, read_only) in std::mem::take(&mut tables.moves) {
-            if let Location::Page(to) = to {
-                for entry in tables.entries.values_mut() {
-                    let mut repointed = false;
-                    for held in &mut entry.pages {
-                        if *held == page {
-                            *held = to;
-                            repointed = true;
+            if let Location::Page(raw_to) = to {
+                let to = if read_only {
+                    tables
+                        .carried
+                        .get(&(raw_to.arena, raw_to.offset))
+                        .copied()
+                        .unwrap_or(raw_to)
+                } else {
+                    raw_to
+                };
+                if !(read_only && (to.arena, to.offset) == (page.arena, page.offset)) {
+                    let mut holders = 0usize;
+                    for entry in tables.entries.values_mut() {
+                        let mut repointed = false;
+                        for held in &mut entry.pages {
+                            if *held == page {
+                                *held = to;
+                                repointed = true;
+                            }
+                        }
+                        if repointed && read_only {
+                            entry.writable = false;
+                        }
+                        if entry.pages.contains(&to) {
+                            holders += 1;
                         }
                     }
-                    if repointed && read_only {
-                        entry.writable = false;
+                    if holders > 1 {
+                        for entry in tables.entries.values_mut() {
+                            if entry.pages.contains(&to) {
+                                entry.writable = false;
+                            }
+                        }
                     }
-                }
-                for carried in tables.carried.values_mut() {
-                    if *carried == page {
-                        *carried = to;
+                    for carried in tables.carried.values_mut() {
+                        if *carried == page {
+                            *carried = to;
+                        }
                     }
+                    tables.carried.insert((page.arena, page.offset), to);
                 }
-                tables.carried.insert((page.arena, page.offset), to);
             }
             moved.push(Request::Moved {
                 id,
