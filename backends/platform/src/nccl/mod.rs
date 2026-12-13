@@ -241,7 +241,9 @@ impl CommLifecycle {
                 drop(context);
                 return Ok(());
             }
-            let before_driver = crate::private::snapshot_driver(device);
+            let before_driver = (!crate::reclaim::on_reclaimer())
+                .then(|| crate::private::snapshot_driver(device))
+                .flatten();
             let res = match context.enter() {
                 Ok(_guard) => {
                     // SAFETY: `teardown` guarantees `raw` is torn down once and never concurrently
@@ -257,14 +259,21 @@ impl CommLifecycle {
         drop(released_context);
         // Settle driver-attributed process memory outside the `teardown` lock so entering
         // `MeasuredWindow` never blocks a concurrent worker thread checking `is_aborted`.
-        let prior = crate::private::process_bytes(device_for_settle);
-        if let Ok(window) = crate::private::MeasuredWindow::enter(
-            background,
-            device_for_settle,
-            crate::private::StorageTag::Process,
-            prior,
-        ) {
-            let _ = window.settle_observed_since(before_driver);
+        // Skip `MeasuredWindow::enter` when running on `cuda-reclaim` itself: `MeasuredWindow`
+        // holds `lock_device_window(device)` while synchronously calling `reclaim::flush()`, so
+        // acquiring `lock_device_window` inside a deferred release would form an AB-BA deadlock
+        // against any concurrent sibling epoch. The retiring epoch's `retire_accounting` /
+        // `sync_owner` settles live `StorageTag::Process` after `reclaim::flush()` returns.
+        if !crate::reclaim::on_reclaimer() {
+            let prior = crate::private::process_bytes(device_for_settle);
+            if let Ok(window) = crate::private::MeasuredWindow::enter(
+                background,
+                device_for_settle,
+                crate::private::StorageTag::Process,
+                prior,
+            ) {
+                let _ = window.settle_observed_since(before_driver);
+            }
         }
         res
     }
