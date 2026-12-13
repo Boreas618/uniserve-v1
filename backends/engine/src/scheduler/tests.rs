@@ -8185,17 +8185,21 @@ fn a_short_continuation_demands_the_exact_bytes_its_arena_lacks_once() {
             .any(|out| matches!(out, Output::DrainFailed(_))),
         "a continuation waiting for its demand's answer must not fail the update: {outputs:?}"
     );
-    let demands: Vec<(u8, u64)> = outputs
+    let demands: Vec<(u8, u64, u64)> = outputs
         .iter()
         .filter_map(|out| match out {
-            Output::Demand { region, bytes } => Some((*region, *bytes)),
+            Output::Demand {
+                region,
+                bytes,
+                baseline,
+            } => Some((*region, *bytes, *baseline)),
             _ => None,
         })
         .collect();
     assert_eq!(
         demands,
-        vec![(1, 2 * PAGE)],
-        "the import lacks 2 pages of kv_rw, asked of kv_ro"
+        vec![(1, 2 * PAGE, 3 * PAGE)],
+        "the import lacks 2 pages of kv_rw, asked of kv_ro past the 3-page dual-pair baseline (2 rw + 1 ro)"
     );
     assert!(matches!(
         sched.handoff.imports.get(&owner).map(|p| &p.phase),
@@ -8302,14 +8306,18 @@ fn demand_room_demands_slab_shortage_when_raw_free_bytes_cover_need() {
     // With slab-aware `shortage`, `demand_room` demands exact `PAGE` on donor `kv_ro` (region 1)
     // and returns `true` so `relief.rs` defers instead of spinning `Grow -> Shortage`.
     assert!(sched.demand_room(&needs, &in_flight, Some(&shortage)));
-    let demands: Vec<(u8, u64)> = out_rx
+    let demands: Vec<(u8, u64, u64)> = out_rx
         .try_iter()
         .filter_map(|out| match out {
-            Output::Demand { region, bytes } => Some((region, bytes)),
+            Output::Demand {
+                region,
+                bytes,
+                baseline,
+            } => Some((region, bytes, baseline)),
             _ => None,
         })
         .collect();
-    assert_eq!(demands, vec![(1, PAGE)]);
+    assert_eq!(demands, vec![(1, PAGE, 3 * PAGE)]);
 
     // While that demand is in flight, repeated calls with `shortage` continue returning `true`
     // without emitting duplicate demands.

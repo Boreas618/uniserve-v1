@@ -1169,15 +1169,21 @@ impl EpochLoop {
         ));
     }
 
-    /// Handles a scheduler's `Output::Demand { region, bytes }` on the operations thread's serial
-    /// lane, off the scheduler and worker step loops: creates the region's next segments that
-    /// cover the bytes, which the Storage Server grants from the leaving epoch's release plan,
-    /// has every scheduler resize to them, and answers the demanding scheduler
-    /// (`Message::Answered`) after those resizes ([`epoch::answer_demand`]). Every demand is
-    /// answered: a failure of the work answers it refused with the whole demand as the
-    /// shortfall, since no growth is known then, and a partial unmap divergence also fails the
-    /// engine.
-    pub(in crate::process) fn demand(&mut self, scheduler: usize, region: u8, bytes: u64) {
+    /// Handles a scheduler's `Output::Demand { region, bytes, baseline }` on the operations
+    /// thread's serial lane, off the scheduler and worker step loops: ensures the region reaches
+    /// `baseline + bytes` (creating only segments not already granted by concurrent growth), which
+    /// the Storage Server grants from the leaving epoch's release plan, has every scheduler resize
+    /// to them, and answers the demanding scheduler (`Message::Answered`) after those resizes
+    /// ([`epoch::answer_demand`]). Every demand is answered: a failure of the work answers it
+    /// refused with the whole demand as the shortfall, since no growth is known then, and a partial
+    /// unmap divergence also fails the engine.
+    pub(in crate::process) fn demand(
+        &mut self,
+        scheduler: usize,
+        region: u8,
+        bytes: u64,
+        baseline: u64,
+    ) {
         let Some(engine) = self.engine.as_ref() else {
             return;
         };
@@ -1204,8 +1210,15 @@ impl EpochLoop {
         self.dispatch(FnJob::new(
             Lane::Scheduler(scheduler),
             move |background| {
-                let answer =
-                    epoch::answer_demand(background, &schedulers, &head, &binding, region, bytes);
+                let answer = epoch::answer_demand(
+                    background,
+                    &schedulers,
+                    &head,
+                    &binding,
+                    region,
+                    bytes,
+                    baseline,
+                );
                 let refusal = match &answer {
                     Ok(refusal) => refusal.clone(),
                     Err(error) => Some(crate::scheduler::Refusal {
